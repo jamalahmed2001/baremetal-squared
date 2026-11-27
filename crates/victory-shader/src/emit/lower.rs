@@ -655,6 +655,12 @@ fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
 }
 
+/// [`unsupported`] where the construct also has a reason it could not be made: both are kept,
+/// so a refusal log names the site and the cause.
+fn unsupported_because(offset: usize, what: Why, why: Why) -> Stop {
+    Stop::Fail(ShaderError::UnsupportedBecause { offset, what, why })
+}
+
 /// The scalar instruction defining an SSA value in this block and its operands.
 fn scalar_def<'a, const N: usize>(
     block: &'a Block,
@@ -15069,7 +15075,9 @@ impl<'a> Lower<'a> {
                         return Err(unsupported(offset, HOST_LANES));
                     }
                     (None, Some(Val::I32(_))) => return Err(unsupported(offset, DIVERGENT)),
-                    (None, Some(Val::Missing(_))) => return Err(unsupported(offset, MISSING)),
+                    (None, Some(Val::Missing(why))) => {
+                        return Err(unsupported_because(offset, MISSING, why));
+                    }
                     (None, Some(Val::Bit(_))) => return Err(unsupported(offset, BIT)),
                     (None, None) => return Err(unsupported(offset, NONE)),
                 };
