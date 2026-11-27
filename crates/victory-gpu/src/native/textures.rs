@@ -250,11 +250,81 @@ struct Watch {
     dirty: std::collections::HashSet<usize>,
 }
 
-static WATCH: std::sync::Mutex<Option<Watch>> = std::sync::Mutex::new(None);
+type Watched = std::sync::Mutex<Option<Watch>>;
+
+static WATCH: Watched = std::sync::Mutex::new(None);
 
 fn watch<R>(f: impl FnOnce(&mut Watch) -> R) -> R {
-    f(WATCH.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
+    watch_in(&WATCH, f)
 }
+
+fn watch_in<R>(watched: &Watched, f: impl FnOnce(&mut Watch) -> R) -> R {
+    f(watched.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
+}
+
+/// One round of the scanner: hashes the memory of each texture `watched` lists, without holding
+/// it, and marks those that changed since they were last read whole.
+///
+/// A round reads at most [`SCAN_BUDGET`] bytes, resuming at the key after the last one it did, so
+/// the scan's cost is bounded however many textures are watched. Before, a round hashed every
+/// watched texture and the loop ran again 5 ms later: on a world run that was the largest single
+/// cost in the frame (BLAKE3 texture hashing ~39% of samples). A full pass now takes
+/// `watched bytes / SCAN_BUDGET` rounds, which is the staleness a texture the probes miss can have.
+fn scan_round(watched: &Watched, seen: &mut HashMap<usize, blake3::Hash>, buf: &mut [u8]) {
+    scan_round_within(watched, seen, buf, SCAN_BUDGET, &SCAN_CURSOR);
+}
+
+/// [`scan_round`] with an explicit byte budget and cursor (tests pin a small budget).
+fn scan_round_within(
+    watched: &Watched,
+    seen: &mut HashMap<usize, blake3::Hash>,
+    buf: &mut [u8],
+    budget: usize,
+    cursor: &std::sync::atomic::AtomicUsize,
+) {
+    let mut list: Vec<(usize, (usize, usize, bool))> =
+        watch_in(watched, |w| w.entries.iter().map(|(&k, &v)| (k, v)).collect());
+    seen.retain(|k, _| list.iter().any(|(l, _)| l == k));
+    if list.is_empty() {
+        cursor.store(0, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    // A stable order, so the cursor means the same thing from one round to the next.
+    list.sort_unstable_by_key(|&(k, _)| k);
+    let start = cursor.load(std::sync::atomic::Ordering::Relaxed) % list.len();
+    let mut spent = 0usize;
+    let mut done = 0usize;
+    for i in 0..list.len() {
+        if spent >= budget {
+            break;
+        }
+        let (key, (at, size, target)) = list[(start + i) % list.len()];
+        spent += size;
+        done += 1;
+        let mut h = blake3::Hasher::new();
+        for off in (0..size).step_by(buf.len()) {
+            let n = buf.len().min(size - off);
+            buf[..n].fill(0);
+            let _ = super::safe_read((at + off) as *const u8, &mut buf[..n]);
+            h.update(&buf[..n]);
+        }
+        let h = h.finalize();
+        let before = seen.insert(key, h);
+        if before != Some(h) && !(target && before.is_none()) {
+            watch_in(watched, |w| {
+                w.dirty.insert(key);
+            });
+        }
+    }
+    cursor.store((start + done) % list.len(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Bytes one scanner round may read. A pass over the watched textures takes
+/// `watched bytes / SCAN_BUDGET` rounds, each 5 ms apart.
+const SCAN_BUDGET: usize = 8 << 20;
+
+/// The key the scanner resumes at, an index into the round's key-sorted list.
+static SCAN_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn start_scanner() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -263,23 +333,7 @@ fn start_scanner() {
             let mut seen: HashMap<usize, blake3::Hash> = HashMap::new();
             let mut buf = vec![0u8; 1 << 20];
             loop {
-                let list: Vec<(usize, (usize, usize, bool))> =
-                    watch(|w| w.entries.iter().map(|(&k, &v)| (k, v)).collect());
-                seen.retain(|k, _| list.iter().any(|(l, _)| l == k));
-                for &(key, (at, size, target)) in &list {
-                    let mut h = blake3::Hasher::new();
-                    for off in (0..size).step_by(buf.len()) {
-                        let n = buf.len().min(size - off);
-                        buf[..n].fill(0);
-                        let _ = super::safe_read((at + off) as *const u8, &mut buf[..n]);
-                        h.update(&buf[..n]);
-                    }
-                    let h = h.finalize();
-                    let before = seen.insert(key, h);
-                    if before != Some(h) && !(target && before.is_none()) {
-                        watch(|w| w.dirty.insert(key));
-                    }
-                }
+                scan_round(&WATCH, &mut seen, &mut buf);
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         });
@@ -910,5 +964,36 @@ mod tests {
         mem[42] = 0;
         mem[1000] = 0xCD;
         assert_ne!(h0_whole, probe_hash(mem.as_ptr() as usize, mem.len(), true, &mut scratch));
+    }
+
+    /// A round stops once it has spent the byte budget and the next round resumes at the next key
+    /// (values in the test: three 4-byte textures, budget of 8 bytes).
+    #[test]
+    fn scanner_stops_at_the_byte_budget_and_resumes_at_the_next_key() {
+        let a = [1u8; 4];
+        let b = [2u8; 4];
+        let c = [3u8; 4];
+        let entry = |bytes: &[u8]| (bytes.as_ptr() as usize, bytes.len(), false);
+        let watched = Watched::new(Some(Watch {
+            entries: [(1, entry(&a)), (2, entry(&b)), (3, entry(&c))].into(),
+            dirty: Default::default(),
+        }));
+        let mut seen = HashMap::new();
+        let mut buf = [0u8; 64];
+        let cursor = std::sync::atomic::AtomicUsize::new(0);
+        const BUDGET: usize = 8;
+
+        scan_round_within(&watched, &mut seen, &mut buf, BUDGET, &cursor);
+        assert_eq!(seen.len(), 2, "first round hashes two 4-byte textures under an 8-byte budget");
+        assert!(seen.contains_key(&1) && seen.contains_key(&2));
+        assert!(!seen.contains_key(&3));
+        assert_eq!(cursor.load(std::sync::atomic::Ordering::Relaxed), 2);
+        let dirty = watch_in(&watched, |w| std::mem::take(&mut w.dirty));
+        assert_eq!(dirty, [1, 2].into());
+
+        scan_round_within(&watched, &mut seen, &mut buf, BUDGET, &cursor);
+        assert!(seen.contains_key(&3), "second round resumes at key 3");
+        let dirty = watch_in(&watched, |w| std::mem::take(&mut w.dirty));
+        assert_eq!(dirty, [3].into(), "only the new key is dirty; key 1 rehashed unchanged");
     }
 }
