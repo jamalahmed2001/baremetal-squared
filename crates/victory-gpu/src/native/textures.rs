@@ -2870,6 +2870,191 @@ mod tests {
         }
     }
 
+    /// Offline breakdown of one budgeted `probe_round` over a world-sized hot set: where the time
+    /// goes among sample reads, expiry walks, and a hot set smaller than `MIN_SYNC_HOT`.
+    #[test]
+    fn probe_round_cost_is_mostly_sample_reads() {
+        use crate::native::vertex_tests::Capture;
+        use std::time::Instant;
+        use victory_formats::texture::{Desc, Swizzle};
+
+        // 256 KiB: larger than a sampling probe, in the range of streamed title textures.
+        const N: usize = 5_000;
+        const SIZE: usize = 256 << 10;
+        const SMALL: usize = 16; // below MIN_SYNC_HOT: what a short first-content window leaves
+        let backing = vec![0x5au8; N * SIZE];
+        let pools = PoolTable::default();
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 256,
+            height: 256,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        let mut scratch = Vec::new();
+        // Identical fill → one shared sample hash matches every texture's probe.
+        let shared_probe = probe_hash(
+            Some(&pools),
+            backing.as_ptr() as usize,
+            SIZE,
+            Some(&layout),
+            false,
+            false,
+            &mut scratch,
+        );
+        let make = |i: usize, hot_until: u64| {
+            let ptr = unsafe { backing.as_ptr().add(i * SIZE) };
+            (
+                i,
+                Tracked::<Capture> {
+                    texture: Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 256, 256)),
+                    used: 0,
+                    info: TextureInfo {
+                        dimension: Dimension::Tex2d,
+                        format: 28,
+                        width: 256,
+                        height: 256,
+                        depth_or_layers: 1,
+                        flags: 0,
+                        layout: layout.clone(),
+                        memory: ptr,
+                        size: SIZE,
+                    },
+                    serial: 1,
+                    last: Some(blake3::hash(&[0x5au8; 16])),
+                    // uploads >= 2 so an unchanged whole-check path bumps `skipped` (probe counter).
+                    uploads: 2,
+                    uploaded_mips: u32::MAX,
+                    hot_until,
+                    probe: Some(shared_probe),
+                    sampled_sees_writes: true,
+                    unchanged_whole: 1,
+                    skipped: 0,
+                    partial: false,
+                    blank: false,
+                    target_views: Vec::new(),
+                    gpu_written: false,
+                },
+            )
+        };
+
+        // 1. Sample reads alone: MIN_SYNC_HOT probes' hashes under the lock.
+        let t0 = Instant::now();
+        for i in 0..MIN_SYNC_HOT {
+            let ptr = unsafe { backing.as_ptr().add(i * SIZE) };
+            let _ = probe_hash(Some(&pools), ptr as usize, SIZE, Some(&layout), false, false, &mut scratch);
+        }
+        let sample_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // 2. Budgeted probe_round over N still-hot textures (the world case).
+        let mut textures: Textures<Capture> = (0..N).map(|i| make(i, 1_000)).collect();
+        let mut keys: Vec<usize> = (0..N).collect();
+        let mut cursor = 0usize;
+        let mut dirty = HashSet::new();
+        let t0 = Instant::now();
+        probe_round(
+            &pools,
+            &mut textures,
+            &mut keys,
+            &mut cursor,
+            Some(t0 + PROBE_BUDGET),
+            Some(1),
+            &mut scratch,
+            &mut dirty,
+        );
+        let round_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let probed_live = textures.values().filter(|t| t.skipped > 0).count();
+
+        // 3. Expiry walk only: every entry already past hot_until.
+        let mut textures_exp: Textures<Capture> = (0..N).map(|i| make(i, 1)).collect();
+        let mut keys_exp: Vec<usize> = (0..N).collect();
+        let mut cursor_exp = 0usize;
+        let mut dirty_exp = HashSet::new();
+        let t0 = Instant::now();
+        probe_round(
+            &pools,
+            &mut textures_exp,
+            &mut keys_exp,
+            &mut cursor_exp,
+            Some(t0 + PROBE_BUDGET),
+            Some(10),
+            &mut scratch,
+            &mut dirty_exp,
+        );
+        let expire_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // 4. Hot set below MIN_SYNC_HOT (short first-content window's steady state).
+        let mut textures_small: Textures<Capture> = (0..SMALL).map(|i| make(i, 1_000)).collect();
+        let mut keys_small: Vec<usize> = (0..SMALL).collect();
+        let mut cursor_small = 0usize;
+        let mut dirty_small = HashSet::new();
+        let t0 = Instant::now();
+        probe_round(
+            &pools,
+            &mut textures_small,
+            &mut keys_small,
+            &mut cursor_small,
+            Some(t0 + PROBE_BUDGET),
+            Some(1),
+            &mut scratch,
+            &mut dirty_small,
+        );
+        let small_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let probed_small = textures_small.values().filter(|t| t.skipped > 0).count();
+
+        // 5. Bookkeeping floor: HashMap get + Instant over N (no memory reads).
+        let t0 = Instant::now();
+        let mut hits = 0usize;
+        for i in 0..N {
+            if textures.get(&i).is_some_and(|t| t.hot_until >= 1) {
+                hits += 1;
+            }
+            if i >= MIN_SYNC_HOT {
+                let _ = Instant::now();
+            }
+        }
+        let book_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "PROBE COST ({N} hot {SIZE} B textures, budget {} ms, MIN_SYNC_HOT={MIN_SYNC_HOT}):\n\
+             - {MIN_SYNC_HOT} sample reads alone: {sample_ms:.3} ms ({:.3} ms/probe)\n\
+             - probe_round still-hot: {round_ms:.3} ms (probed {probed_live}, dirty {})\n\
+             - probe_round all-expired: {expire_ms:.3} ms (keys left {})\n\
+             - probe_round {SMALL} hot (< MIN_SYNC_HOT): {small_ms:.3} ms (probed {probed_small})\n\
+             - HashMap+Instant walk of {N}: {book_ms:.3} ms (hits {hits})",
+            PROBE_BUDGET.as_millis(),
+            sample_ms / MIN_SYNC_HOT as f64,
+            dirty.len(),
+            keys_exp.len(),
+        );
+
+        assert_eq!(keys_exp.len(), 0, "expired hot set must drain without sample reads");
+        assert!(
+            probed_live >= MIN_SYNC_HOT,
+            "budgeted round must still take its MIN_SYNC_HOT probes ({probed_live})"
+        );
+        assert_eq!(probed_small, SMALL, "small hot set is probed in full");
+        // Floor: with >= MIN_SYNC_HOT hot textures the round pays for at least that many sample reads.
+        // A hot set below the floor (short first-content window) is cheaper by that ratio.
+        assert!(
+            small_ms < round_ms,
+            "hot set of {SMALL} ({small_ms:.3} ms) must be cheaper than {N} ({round_ms:.3} ms)"
+        );
+        assert!(
+            expire_ms < round_ms,
+            "expiry walk ({expire_ms:.3} ms) is not the live-round cost ({round_ms:.3} ms)"
+        );
+        assert!(
+            book_ms < round_ms || sample_ms > book_ms,
+            "live cost is sample probes, not bare bookkeeping"
+        );
+    }
+
     #[test]
     #[ignore = "benchmark"]
     fn bench_hot_texture_serial_cooling_under_probe_budget() {
