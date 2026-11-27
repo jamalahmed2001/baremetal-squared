@@ -37,6 +37,18 @@ mod texture_tests;
 #[path = "title_tests.rs"]
 mod title_tests;
 
+#[cfg(target_os = "macos")]
+#[test]
+fn hud_counters_are_monotonic() {
+    let a = super::glue::hud();
+    let b = super::glue::hud();
+    assert!(b.0 >= a.0, "frames {a:?} -> {b:?}");
+    assert!(b.1 >= a.1, "recorded {a:?} -> {b:?}");
+    assert!(b.2 >= a.2, "dropped {a:?} -> {b:?}");
+    // take_gpu_us resets on read; a second call with no GPU work sees 0.
+    assert_eq!(b.3, 0);
+}
+
 fn host() -> Option<Host> {
     if !std::path::Path::new(victory_metal::msc::DEFAULT_DYLIB).exists()
         && std::env::var_os("VICTORY_MSC_DYLIB").is_none()

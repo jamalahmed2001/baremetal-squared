@@ -638,6 +638,7 @@ fn trace_present_draw(t: &MetalTitle, l: &MetalList) {
 /// `PresentX` on title queue `queue`: title textures `planes` over the layer, the first under the
 /// others (`Title::present`). The traces name the first.
 pub(crate) fn present(queue: This, planes: &[This]) {
+    let at = std::time::Instant::now();
     let Some(&resource) = planes.first() else { return };
     if present_every().is_some() {
         let mut shown = PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -675,6 +676,17 @@ pub(crate) fn present(queue: This, planes: &[This]) {
         }
         _ => {}
     }
+    super::perf::presented(at);
+}
+
+/// Frames, draws recorded, draws dropped, GPU µs since last hud call — for the window title bar.
+pub fn hud() -> (u64, u64, u64, u64) {
+    (
+        crate::queue::presented(),
+        RECORDED.load(Ordering::Relaxed),
+        DROPPED.load(Ordering::Relaxed),
+        victory_metal::gfx::take_gpu_us(),
+    )
 }
 
 /// Frames presented to the layer so far.
@@ -1343,6 +1355,7 @@ pub(crate) fn log_draw_counts(frame: u64) {
     })
     .unwrap_or_default();
     tracing::info!(frame, recorded, encoded, no_pipeline, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, copies_recorded, use_resource = r.use_resource, heap_resources = r.heap_resources, heap_entries = r.heap_entries, heap_allocations = r.heap_allocations, heap_set_mb = r.heap_set_bytes >> 20, heap_cleared, dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps, "native draws so far");
+    super::perf::log(frame, recorded, encoded);
     if let Some(n) = super::host::heap_set_trace()
         && let Some([all, idle, never]) = with_title(|t| t.host.heap_set_report(n)).flatten()
     {
@@ -1508,6 +1521,7 @@ pub(crate) fn install_test_render_pipeline(
 }
 
 pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
+    let _perf = super::perf::record();
     with_list(this, |t, l| match pipe(t, l.pipeline, &TargetFormats::default()) {
         Pipe::Compute(pso) => {
             trace_record_dispatch(t, l, "ran");
@@ -1558,6 +1572,7 @@ fn stage_hashes(pipeline: usize) -> Vec<String> {
 /// them it is dropped: run as group counts, its lanes past the counts would write over memory
 /// that is not theirs.
 pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
+    let _perf = super::perf::record();
     with_list(this, |t, l| match thread_pipe(t, l.pipeline) {
         Pipe::Compute(pso) => {
             if pass_on() {
@@ -1806,6 +1821,7 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<b
 }
 
 pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
+    let _perf = super::perf::record();
     RECORDED.fetch_add(1, Ordering::Relaxed);
     if tracing_targets() {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1858,6 +1874,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
 }
 
 pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
+    let _perf = super::perf::record();
     RECORDED.fetch_add(1, Ordering::Relaxed);
     with_list(this, |t, l| {
         if let Some(rect) = graphics(t, l, false) {
@@ -1895,6 +1912,7 @@ pub(crate) fn execute_indirect(
     records: u64,
     count: Option<u64>,
 ) -> bool {
+    let _perf = super::perf::record();
     use crate::signature::Command;
     let at = |i: u32| records + u64::from(i) * u64::from(stride);
     match command {

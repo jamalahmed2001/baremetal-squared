@@ -38,6 +38,7 @@ pub(crate) mod glue;
 pub mod host;
 pub mod list;
 pub mod memory;
+pub mod perf;
 pub mod shaders;
 pub mod state;
 pub mod textures;
@@ -48,7 +49,7 @@ pub type Host = host::NativeHost<victory_metal::metal::Metal>;
 
 #[cfg(target_os = "macos")]
 pub use glue::{
-    create_layer, frames_presented, last_frame, pool_observer, pools, set_event_hook, set_layer,
+    create_layer, frames_presented, hud, last_frame, pool_observer, pools, set_event_hook, set_layer,
     shader_stats,
 };
 
