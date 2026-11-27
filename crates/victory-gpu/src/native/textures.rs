@@ -569,8 +569,15 @@ fn watch_in<R>(watched: &Watched, f: impl FnOnce(&mut Watch) -> R) -> R {
 
 /// One round of the scanner: hashes the memory of each texture `watched` lists, without holding
 /// it, and marks those that changed since they were last read whole.
+///
+/// A round reads at most [`SCAN_BUDGET`] bytes, resuming at the key after the last one it did, so
+/// the scan's cost is bounded however many textures are watched. Before, a round hashed every
+/// watched texture and the loop ran again 5 ms later: on a world run that was 978 `victory
+/// texture read` threads with 395 of them inside BLAKE3, the largest single cost in the frame
+/// (`runs/main-sample-000018.txt`). A full pass now takes `watched bytes / SCAN_BUDGET` rounds,
+/// which is the staleness a texture the probes miss can have.
 fn scan_round(watched: &Watched, buf: &mut [u8]) {
-    let list: Vec<(usize, (usize, usize, bool, u64))> = watch_in(watched, |w| {
+    let mut list: Vec<(usize, (usize, usize, bool, u64))> = watch_in(watched, |w| {
         let Watch { entries, pools, seen, partial, epoch, .. } = w;
         pools.retain(|k, _| entries.contains_key(k));
         seen.retain(|k, _| entries.contains_key(k));
@@ -578,7 +585,22 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
         epoch.retain(|k, _| entries.contains_key(k));
         entries.iter().map(|(&k, &v)| (k, v)).collect()
     });
-    for &(key, entry) in &list {
+    if list.is_empty() {
+        SCAN_CURSOR.store(0, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    // A stable order, so the cursor means the same thing from one round to the next.
+    list.sort_unstable_by_key(|&(k, _)| k);
+    let start = SCAN_CURSOR.load(std::sync::atomic::Ordering::Relaxed) % list.len();
+    let mut spent = 0usize;
+    let mut done = 0usize;
+    for i in 0..list.len() {
+        if spent >= SCAN_BUDGET {
+            break;
+        }
+        let (key, entry) = list[(start + i) % list.len()];
+        spent += entry.1;
+        done += 1;
         let (at, size, target, _) = entry;
         // What it is compared with; `None` (skipped) if it was released since the list.
         let known = |w: &Watch| {
@@ -615,7 +637,15 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
             }
         });
     }
+    SCAN_CURSOR.store((start + done) % list.len(), std::sync::atomic::Ordering::Relaxed);
 }
+
+/// Bytes one scanner round may read. A pass over the watched textures takes
+/// `watched bytes / SCAN_BUDGET` rounds, each 5 ms apart.
+const SCAN_BUDGET: usize = 8 << 20;
+
+/// The key the scanner resumes at, an index into the round's key-sorted list.
+static SCAN_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn start_scanner() {
     static ONCE: std::sync::Once = std::sync::Once::new();
