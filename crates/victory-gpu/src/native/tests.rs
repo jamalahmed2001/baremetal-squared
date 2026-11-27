@@ -978,3 +978,214 @@ fn a_released_pool_leaves_the_residency_set() {
     assert_eq!(h.backend.residency_counts().added, 2);
     assert_eq!(second.read::<u32>(4096, 64), (0..64).map(|i| i * 2).collect::<Vec<_>>());
 }
+
+/// Compute writes a depth texture through an unordered view of its depth plane, and a draw after
+/// it in the same list tests against what compute wrote. A full-screen draw at depth 0.02 with
+/// `LessEqual` passes where `tex_fill` stored x / 255 >= 0.02 (columns 6 and up) and fails left of
+/// them. Without the twin the unordered view is of the depth texture itself, and the depth test
+/// does not see the compute writes.
+#[test]
+fn a_draw_tests_against_the_depth_compute_wrote_through_an_unordered_view() {
+    let Some(h) = host() else { return };
+    const W: usize = 16;
+    let pool = Pool::new(&h, 4);
+    const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
+    pool.write(0, &[vertex(-1.0, -1.0, GREEN), vertex(3.0, -1.0, GREEN), vertex(-1.0, 3.0, GREEN)]);
+    let attrs = [
+        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 0 },
+        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 8 },
+        VertexAttr { format: VertexFormat::Float4, slot: 0, offset: 16 },
+    ];
+    let pso = h
+        .render_pipeline(&RenderPipelineDesc {
+            vs: &fixture("tri_vs"),
+            ps: Some(&fixture("tri_ps")),
+            vs_layout: None,
+            ps_layout: None,
+            attributes: &attrs,
+            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false }],
+            color: &[Format::Rgba8Unorm],
+            depth: Some(Format::D32Float),
+            depth_test: Some((false, Compare::LessEqual)),
+            cull: Cull::None,
+            ..Default::default()
+        })
+        .unwrap();
+    let fill = h.compute_pipeline(&fixture("tex_fill"), [8, 8, 1]).unwrap();
+    let mut rt = TextureDesc::d2(Format::Rgba8Unorm, W, W);
+    rt.render_target = true;
+    let color = h.texture(&rt).unwrap();
+    let res = crate::resource::test_texture_at(
+        pool.va(16384),
+        (W as u64, W as u32),
+        1,
+        40,
+        victory_formats::texture::Swizzle::LINEAR.0,
+        2 | 4,
+    );
+    let desc = crate::resource::texture_info(res).unwrap().desc().unwrap();
+    assert_eq!(desc.format, Format::D32Float);
+    let depth = h.texture(&desc).unwrap();
+    h.register_texture(res as usize, &depth);
+    let white = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 1, 1)).unwrap();
+    h.backend.upload_texture(&white, 0, 0, &[255; 4], 4, 0);
+    h.register_texture(0xA11CF, &white);
+
+    let views = vec![0u32; 8 * 4];
+    let smp = vec![0u32; 4 * 4];
+    let (vstart, sstart) = (views.as_ptr() as u64, smp.as_ptr() as u64);
+    let vheap = h.heap(HeapKind::Resource, vstart, 4).unwrap();
+    let sheap = h.heap(HeapKind::Sampler, sstart, 4).unwrap();
+    let mut srv = [0u32; 10];
+    (srv[0], srv[1], srv[5]) = (28, 4, 1);
+    crate::descriptor::create_srv(std::ptr::null_mut(), 0xA11CF as _, &srv, vstart);
+    crate::descriptor::create_uav(
+        std::ptr::null_mut(),
+        res,
+        std::ptr::null_mut(),
+        &[41u32, 4, 0, 0, 0, 0, 0, 0, 0, 0],
+        vstart + 32,
+    );
+    let mut sw = [0u32; 27];
+    (sw[1], sw[2], sw[6], sw[7], sw[8]) = (1, 1, 3, 3, 3);
+    crate::descriptor::create_sampler_x(std::ptr::null_mut(), &sw, sstart);
+    assert!(h.mirror(vstart).unwrap() && h.mirror(vstart + 32).unwrap() && h.mirror(sstart).unwrap());
+    assert!(h.twin_of(&depth).is_some(), "the unordered view made a twin");
+
+    let mut l = NativeList::default();
+    l.set_render_targets(std::slice::from_ref(&color), Some(&depth));
+    l.clear_render_target(&color, [0.0, 0.0, 0.0, 1.0]);
+    l.clear_depth(&depth, 1.0);
+    l.set_heaps(Some(&vheap), Some(&sheap));
+    l.set_compute_pipeline(&fill);
+    l.set_compute_root_table(0, &vheap, 1);
+    l.dispatch((W / 8) as u32, (W / 8) as u32, 1).unwrap();
+    l.set_graphics_pipeline(&pso, Topology::Triangles);
+    l.set_graphics_root_constants(0, &[0.02f32.to_bits(), 0, 0, 0]);
+    l.set_graphics_root_table(1, &vheap, 0);
+    l.set_graphics_root_table(2, &sheap, 0);
+    l.set_vertex_buffer(0, pool.va(0));
+    l.draw_instanced(3, 1, 0, 0).unwrap();
+    run(&h, &[&l]);
+
+    let mut out = vec![0u8; W * W * 4];
+    h.backend.read_texture(&color, 0, 0, &mut out, W * 4, 0);
+    let row: Vec<u8> = (0..W).map(|x| out[(8 * W + x) * 4 + 1]).collect();
+    let want: Vec<u8> = (0..W).map(|x| if x >= 6 { 255 } else { 0 }).collect();
+    assert_eq!(row, want, "green where the depth compute wrote is 0.02 or more");
+    drop((views, smp));
+}
+
+/// Console DXGI 119 / DXGI 21 depth-plane SRVs mirrored before any UAV exist are immediately
+/// re-mirrored onto the twin and read both compute-written depth (surviving a stencil-only clear)
+/// and render-cleared depth when sampled by a render pass with no compute pass in between.
+#[test]
+fn depth_plane_srvs_and_render_sampled_twins_read_compute_and_depth_writes() {
+    let Some(h) = host() else { return };
+    const W: usize = 16;
+    let pool = Pool::new(&h, 4);
+    let verts: [Vertex; 3] = [
+        [-1.0, -1.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0],
+        [3.0, -1.0, 2.0, 0.5, 1.0, 1.0, 1.0, 1.0],
+        [-1.0, 3.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0],
+    ];
+    pool.write(0, &verts);
+    let attrs = [
+        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 0 },
+        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 8 },
+        VertexAttr { format: VertexFormat::Float4, slot: 0, offset: 16 },
+    ];
+    let pso = h
+        .render_pipeline(&RenderPipelineDesc {
+            vs: &fixture("tri_vs"),
+            ps: Some(&fixture("tri_ps")),
+            vs_layout: None,
+            ps_layout: None,
+            attributes: &attrs,
+            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false }],
+            color: &[Format::Rgba8Unorm],
+            depth: None,
+            depth_test: None,
+            cull: Cull::None,
+            ..Default::default()
+        })
+        .unwrap();
+    let fill = h.compute_pipeline(&fixture("tex_fill"), [8, 8, 1]).unwrap();
+    let mut rt = TextureDesc::d2(Format::Rgba8Unorm, W, W);
+    rt.render_target = true;
+    let color = h.texture(&rt).unwrap();
+
+    let res = crate::resource::test_texture_at(
+        pool.va(16384),
+        (W as u64, W as u32),
+        1,
+        118,
+        victory_formats::texture::Swizzle::LINEAR.0,
+        2 | 4,
+    );
+    let desc = crate::resource::texture_info(res).unwrap().desc().unwrap();
+    assert_eq!(desc.format, Format::D32FloatS8);
+    let depth = h.texture(&desc).unwrap();
+    h.register_texture(res as usize, &depth);
+
+    let views = vec![0u32; 8 * 4];
+    let smp = vec![0u32; 4 * 4];
+    let (vstart, sstart) = (views.as_ptr() as u64, smp.as_ptr() as u64);
+    let vheap = h.heap(HeapKind::Resource, vstart, 4).unwrap();
+    let sheap = h.heap(HeapKind::Sampler, sstart, 4).unwrap();
+
+    let srv_119 = [119u32, 4, 5768, 0, 0, 1, 0, 0, 0, 0];
+    let srv_21 = [21u32, 4, 5768, 0, 0, 1, 0, 0, 0, 0];
+    let uav_56 = [56u32, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+    crate::descriptor::create_srv(std::ptr::null_mut(), res, &srv_119, vstart);
+    crate::descriptor::create_srv(std::ptr::null_mut(), res, &srv_21, vstart + 64);
+    assert!(h.mirror(vstart).unwrap() && h.mirror(vstart + 64).unwrap());
+    crate::descriptor::create_uav(std::ptr::null_mut(), res, std::ptr::null_mut(), &uav_56, vstart + 32);
+    assert!(h.mirror(vstart + 32).unwrap());
+
+    let mut sw = [0u32; 27];
+    (sw[6], sw[7], sw[8]) = (3, 3, 3);
+    crate::descriptor::create_sampler_x(std::ptr::null_mut(), &sw, sstart);
+    assert!(h.mirror(sstart).unwrap());
+
+    let mut l1 = NativeList::default();
+    l1.clear_depth(&depth, 1.0);
+    l1.set_heaps(Some(&vheap), Some(&sheap));
+    l1.set_compute_pipeline(&fill);
+    l1.set_compute_root_table(0, &vheap, 1);
+    l1.dispatch((W / 8) as u32, (W / 8) as u32, 1).unwrap();
+    l1.clear_depth_stencil(&depth, None, Some(5));
+    l1.set_render_targets(std::slice::from_ref(&color), None);
+    l1.clear_render_target(&color, [0.0, 0.0, 0.0, 1.0]);
+    l1.set_graphics_pipeline(&pso, Topology::Triangles);
+    l1.set_graphics_root_constants(0, &[0.5f32.to_bits(), 0, 0, 0]);
+    l1.set_graphics_root_table(1, &vheap, 0);
+    l1.set_graphics_root_table(2, &sheap, 0);
+    l1.set_vertex_buffer(0, pool.va(0));
+    l1.draw_instanced(3, 1, 0, 0).unwrap();
+    run(&h, &[&l1]);
+
+    let mut out = vec![0u8; W * W * 4];
+    h.backend.read_texture(&color, 0, 0, &mut out, W * 4, 0);
+    let row: Vec<u8> = (0..W).map(|x| out[(8 * W + x) * 4]).collect();
+    assert_eq!(row, (0..W as u8).collect::<Vec<_>>(), "DXGI 119 SRV reads compute-written twin");
+
+    let mut l2 = NativeList::default();
+    l2.clear_depth(&depth, 128.0 / 255.0);
+    l2.set_heaps(Some(&vheap), Some(&sheap));
+    l2.set_render_targets(std::slice::from_ref(&color), None);
+    l2.clear_render_target(&color, [0.0, 0.0, 0.0, 1.0]);
+    l2.set_graphics_pipeline(&pso, Topology::Triangles);
+    l2.set_graphics_root_constants(0, &[0.5f32.to_bits(), 0, 0, 0]);
+    l2.set_graphics_root_table(1, &vheap, 2);
+    l2.set_graphics_root_table(2, &sheap, 0);
+    l2.set_vertex_buffer(0, pool.va(0));
+    l2.draw_instanced(3, 1, 0, 0).unwrap();
+    run(&h, &[&l2]);
+
+    h.backend.read_texture(&color, 0, 0, &mut out, W * 4, 0);
+    let row: Vec<u8> = (0..W).map(|x| out[(8 * W + x) * 4]).collect();
+    assert_eq!(row, vec![128u8; W], "render pass samples freshly cleared depth via DXGI 21 SRV");
+    crate::native::glue::resource_released(res);
+    drop((views, smp));
+}

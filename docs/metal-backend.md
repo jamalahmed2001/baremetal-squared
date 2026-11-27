@@ -33,7 +33,7 @@ already assumes ("a resource's GPU address is its CPU address"). On Metal that c
 | title GPU address = CPU address | a constant or table offset from title address to GPU address (below) |
 | pipeline states (`pipeline.rs`, `pipeline/*`): made at first draw, ~60,000 created, dozens drawn | same laziness. Compute: `MTLComputePipelineState` from the converted function. Graphics: `MTLRenderPipelineState`, with the stage-in function, blending and render-target formats the converter needs at link time; mesh shaders (`ms_6_6`) map to Metal mesh pipelines |
 | `shader_cache.rs` (translated DXIL by content hash) | cache the converted `.metallib` next to it; conversion averages 84 ms (compute), 32 ms (pixel) over the corpus below |
-| `twin.rs` (depth also written by UAV: colour twin) | Metal textures allow `shaderWrite` on depth-format views only through a pixel-format view; likely still needs the twin until checked on real shaders |
+| `twin.rs` (depth also written by UAV: colour twin) | Native host: `NativeHost::depth_twin` (`VICTORY_DEPTH_TWINS=0` off). Colour twin at first depth-plane UAV (object or placed); DXGI 21/46/119 SRVs read it; mips/slices copied; stale heap entries remirror immediately; render passes that sample sync depth→twin (`Depth`/`Twin`/`Both`) |
 | `query.rs` | `MTLCounterSampleBuffer` / visibility result buffer |
 | `signature.rs` (ExecuteIndirect) | Metal indirect draws and dispatches that read the records in title memory; with a count buffer, a one-thread gate kernel per record first copies the record or zeros (`gfx.rs`, `GATE`) |
 | present | `CAMetalLayer` |

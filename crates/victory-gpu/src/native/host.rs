@@ -9,7 +9,7 @@ use super::addr::{self, Mapping, Pages, Pairs};
 use super::descriptors::{Decoded, decode};
 use super::list::{Binding, Cmd, ComputePso, NativeHeap, NativeList, Root, Targets};
 use super::memory::PoolTable;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -50,6 +50,42 @@ pub struct NativeHost<B: GraphicsBackend> {
     /// With texture copy-back on: the keys dispatches had bound for unordered access, not yet
     /// taken by [`Self::take_written`].
     written: RefCell<Option<std::collections::HashSet<usize>>>,
+    /// Colour twins of depth textures compute writes, by the depth texture's address
+    /// ([`Self::depth_twin`]).
+    twins: RefCell<HashMap<usize, Rc<DepthTwin<B>>>>,
+}
+
+/// Which side of a [`DepthTwin`] holds the newer contents.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TwinNewer {
+    Depth,
+    Twin,
+    Both,
+}
+
+/// One `(slice, mip)` subresource's layout in [`DepthTwin::stage`].
+#[derive(Clone, Copy)]
+struct TwinRoute {
+    mip: usize,
+    slice: usize,
+    width: usize,
+    height: usize,
+    row_pitch: usize,
+    slice_pitch: usize,
+    offset: usize,
+}
+
+/// A colour texture standing in for a depth texture that compute writes ([`NativeHost::depth_twin`]).
+/// Metal does not support shader writes to a depth texture, so unordered views of its depth plane
+/// and depth-plane shader reads made after the first of those get this twin. Newer contents move
+/// between the two by copies where the use changes ([`NativeHost::twin_copies`]).
+pub(crate) struct DepthTwin<B: GraphicsBackend> {
+    depth: std::rc::Weak<B::Texture>,
+    texture: Rc<B::Texture>,
+    stage: Pages<B>,
+    routes: Vec<TwinRoute>,
+    texel: usize,
+    newer: Cell<TwinNewer>,
 }
 
 /// Warns that a dropped command was a fill: a bottom-of-pipe value write, which another queue's
@@ -156,6 +192,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
             failed: std::cell::Cell::new(0),
             passes: std::cell::Cell::new(0),
             written: Default::default(),
+            twins: RefCell::default(),
         }
     }
 
@@ -394,6 +431,314 @@ impl<B: GraphicsBackend> NativeHost<B> {
         u64::from(crate::descriptor::increment(u32::from(kind == HeapKind::Sampler)).unwrap_or(32))
     }
 
+    /// Colour twin for a depth texture that compute writes through a depth-plane UAV (object or
+    /// placed). Returns the twin texture + view format, and heap handles that must be re-mirrored
+    /// onto the new twin. `VICTORY_DEPTH_TWINS=0` turns it off.
+    #[allow(clippy::type_complexity)]
+    fn depth_twin(
+        &self,
+        resource: usize,
+        depth: &Rc<B::Texture>,
+        format: Option<Format>,
+        view: &crate::descriptor::View,
+        resources: &HashMap<usize, Res<B>>,
+    ) -> (Option<(Rc<B::Texture>, Format)>, Vec<u64>) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_DEPTH_TWINS").is_none_or(|v| v != "0")) {
+            return (None, Vec::new());
+        }
+        if let Some(f) = format
+            && !matches!(
+                f,
+                Format::R32Float
+                    | Format::R32Uint
+                    | Format::R16Unorm
+                    | Format::R16Uint
+                    | Format::D32Float
+                    | Format::D32FloatS8
+                    | Format::D16Unorm
+            )
+        {
+            return (None, Vec::new());
+        }
+        let view_on = |texel: usize, fmt: Option<Format>| match (texel, fmt) {
+            (2, None | Some(Format::R16Unorm | Format::D16Unorm)) => Some(Format::R16Unorm),
+            (2, Some(Format::R16Uint)) => Some(Format::R16Uint),
+            (
+                4,
+                None | Some(Format::R32Float | Format::R16Unorm | Format::D32Float | Format::D32FloatS8),
+            ) => Some(Format::R32Float),
+            (4, Some(Format::R32Uint)) => Some(Format::R32Uint),
+            _ => None,
+        };
+        let at = Rc::as_ptr(depth) as usize;
+        let known = self
+            .twins
+            .borrow()
+            .get(&at)
+            .filter(|t| t.depth.upgrade().is_some_and(|d| Rc::ptr_eq(&d, depth)))
+            .map(|t| (t.texture.clone(), t.texel));
+        if let Some((texture, texel)) = known {
+            return (view_on(texel, format).map(|v| (texture, v)), Vec::new());
+        }
+        let unordered = matches!(
+            view,
+            crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)
+        );
+        if !unordered || format.is_none() {
+            return (None, Vec::new());
+        }
+        let info = match view {
+            crate::descriptor::View::Placed(true, res, d) if res[0] > 1 => {
+                let address = u64::from(d[10]) | u64::from(d[11]) << 32;
+                placed_info_of(address, res)
+            }
+            _ => texture_info_of(resource),
+        };
+        let Some(info) = info else {
+            return (None, Vec::new());
+        };
+        let Some(desc) = info.desc() else {
+            return (None, Vec::new());
+        };
+        if !desc.format.is_depth() || !matches!(desc.dim, TexDim::D2 | TexDim::D2Array) {
+            return (None, Vec::new());
+        }
+        let (texel, twin_format) = if desc.format == Format::D16Unorm {
+            (2, Format::R16Unorm)
+        } else {
+            (4, Format::R32Float)
+        };
+        let Some(view_fmt) = view_on(texel, format) else {
+            return (None, Vec::new());
+        };
+        let (width, height, mips) = (desc.width, desc.height, desc.mips.max(1));
+        let slices = if desc.dim == TexDim::D2Array {
+            desc.depth_or_layers.max(1)
+        } else {
+            1
+        };
+        let mut routes = Vec::with_capacity(slices * mips);
+        let mut stage_bytes = 0usize;
+        for slice in 0..slices {
+            for mip in 0..mips {
+                let mw = (width >> mip).max(1);
+                let mh = (height >> mip).max(1);
+                let row_pitch = mw * texel;
+                let slice_pitch = row_pitch * mh;
+                let offset = stage_bytes;
+                stage_bytes = (stage_bytes + slice_pitch).next_multiple_of(256);
+                routes.push(TwinRoute {
+                    mip,
+                    slice,
+                    width: mw,
+                    height: mh,
+                    row_pitch,
+                    slice_pitch,
+                    offset,
+                });
+            }
+        }
+        let Ok(texture) = self.texture(&TextureDesc {
+            dim: desc.dim,
+            format: twin_format,
+            width,
+            height,
+            depth_or_layers: slices,
+            mips,
+            render_target: false,
+            unordered_access: true,
+        }) else {
+            return (None, Vec::new());
+        };
+        let Ok(stage) = Pages::new(&self.backend, stage_bytes.max(256)) else {
+            return (None, Vec::new());
+        };
+        tracing::info!(
+            format = info.format,
+            w = width,
+            h = height,
+            slices,
+            mips,
+            "a depth texture compute writes gets a colour twin"
+        );
+        let twin = DepthTwin {
+            depth: Rc::downgrade(depth),
+            texture: texture.clone(),
+            stage,
+            routes,
+            texel,
+            newer: Cell::new(TwinNewer::Depth),
+        };
+        self.twins.borrow_mut().insert(at, Rc::new(twin));
+        let alias_keys: Vec<usize> = resources
+            .iter()
+            .filter_map(|(&k, r)| match r {
+                Res::Texture(t) if Rc::ptr_eq(t, depth) => Some(k),
+                _ => None,
+            })
+            .collect();
+        let mut stale = Vec::new();
+        for heap in self.heaps.borrow().iter() {
+            let step = Self::step(heap.kind);
+            for &key in &alias_keys {
+                for index in heap.take_entries(key) {
+                    heap.mirrored.borrow_mut().remove(&index);
+                    stale.push(heap.start + index as u64 * step);
+                }
+            }
+        }
+        (Some((texture, view_fmt)), stale)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn twin_of(&self, depth: &Rc<B::Texture>) -> Option<Rc<B::Texture>> {
+        let twins = self.twins.borrow();
+        let twin = twins.get(&(Rc::as_ptr(depth) as usize))?;
+        twin.depth.upgrade().is_some_and(|d| Rc::ptr_eq(&d, depth)).then(|| twin.texture.clone())
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn is_mirrored(&self, handle: u64) -> bool {
+        self.heaps.borrow().iter().any(|h| {
+            handle
+                .checked_sub(h.start)
+                .map(|at| (at / Self::step(h.kind)) as usize)
+                .is_some_and(|idx| idx < h.count && h.mirrored.borrow().contains_key(&idx))
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn twin_copies(
+        &self,
+        compute: bool,
+        sample_twins: bool,
+        depths: &[(&Rc<B::Texture>, bool, bool)],
+    ) -> Vec<(Rc<DepthTwin<B>>, Rc<B::Texture>, bool)> {
+        let mut out = Vec::new();
+        let mut twins = self.twins.borrow_mut();
+        if twins.is_empty() {
+            return out;
+        }
+        twins.retain(|_, t| t.depth.strong_count() > 0);
+        if compute || sample_twins {
+            for (&at, t) in twins.iter() {
+                let in_depths = depths.iter().any(|&(d, ..)| Rc::as_ptr(d) as usize == at);
+                if compute {
+                    if t.newer.get() == TwinNewer::Depth
+                        && let Some(d) = t.depth.upgrade()
+                    {
+                        out.push((t.clone(), d, false));
+                    }
+                    t.newer.set(TwinNewer::Twin);
+                } else if !in_depths
+                    && t.newer.get() == TwinNewer::Depth
+                    && let Some(d) = t.depth.upgrade()
+                {
+                    t.newer.set(TwinNewer::Both);
+                    out.push((t.clone(), d, false));
+                }
+            }
+        }
+        for &(d, whole, writes) in depths {
+            if let Some(t) = twins.get(&(Rc::as_ptr(d) as usize))
+                && t.depth.upgrade().is_some_and(|x| Rc::ptr_eq(&x, d))
+            {
+                if t.newer.get() == TwinNewer::Twin && !whole {
+                    out.push((t.clone(), d.clone(), true));
+                    t.newer.set(TwinNewer::Both);
+                }
+                if writes {
+                    t.newer.set(TwinNewer::Depth);
+                }
+            }
+        }
+        out
+    }
+
+    fn twin_uses<'a>(&self, cmds: &[&'a Cmd<B>]) -> Vec<(&'a Rc<B::Texture>, bool, bool)> {
+        if self.twins.borrow().is_empty() {
+            return vec![];
+        }
+        let mut uses = vec![];
+        for &c in cmds {
+            match c {
+                Cmd::Draw { targets: Targets { depth: Some(d), .. }, .. } => uses.push((d, false, true)),
+                Cmd::Clear { depth: Some((d, Some(_), _)), .. } => uses.push((d, true, true)),
+                _ => {}
+            }
+        }
+        uses
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn twin_copies_for_test(&self, compute: bool, depth: &Rc<B::Texture>) -> Vec<bool> {
+        let depths: &[(&Rc<B::Texture>, bool, bool)] = if compute { &[] } else { &[(depth, false, true)] };
+        self.twin_copies(compute, !compute, depths)
+            .into_iter()
+            .filter(|c| Rc::ptr_eq(&c.1, depth))
+            .map(|c| c.2)
+            .collect()
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn twin_blits<'a>(copies: &'a [(Rc<DepthTwin<B>>, Rc<B::Texture>, bool)]) -> Vec<BlitOp<'a, B>> {
+        let mut ops = Vec::new();
+        for (twin, depth, to_depth) in copies {
+            let (src, dst): (&B::Texture, &B::Texture) =
+                if *to_depth { (&twin.texture, depth) } else { (depth, &twin.texture) };
+            for r in &twin.routes {
+                // SAFETY: offset + slice_pitch fits the stage buffer by construction in depth_twin.
+                let stage = (&*twin.stage.buf, unsafe { twin.stage.ptr().cast_const().add(r.offset) });
+                ops.push(BlitOp::CopyTextureToBuffer {
+                    src,
+                    src_mip: r.mip,
+                    src_slice: r.slice,
+                    src_origin: [0; 3],
+                    size: [r.width, r.height, 1],
+                    dst: stage,
+                    len: r.slice_pitch,
+                    row_pitch: r.row_pitch,
+                    slice_pitch: r.slice_pitch,
+                });
+            }
+            for r in &twin.routes {
+                // SAFETY: as above.
+                let stage = (&*twin.stage.buf, unsafe { twin.stage.ptr().cast_const().add(r.offset) });
+                ops.push(BlitOp::CopyBufferToTexture {
+                    src: stage,
+                    len: r.slice_pitch,
+                    row_pitch: r.row_pitch,
+                    slice_pitch: r.slice_pitch,
+                    size: [r.width, r.height, 1],
+                    dst,
+                    dst_mip: r.mip,
+                    dst_slice: r.slice,
+                    dst_origin: [0; 3],
+                });
+            }
+        }
+        ops
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn run_twin_copies_for_test(&self, compute: bool, depth: &Rc<B::Texture>) -> usize {
+        let depths: &[(&Rc<B::Texture>, bool, bool)] = if compute { &[] } else { &[(depth, false, true)] };
+        let copies: Vec<_> = self
+            .twin_copies(compute, !compute, depths)
+            .into_iter()
+            .filter(|c| Rc::ptr_eq(&c.1, depth))
+            .collect();
+        let q = self.backend.create_queue().unwrap();
+        let f = self.backend.create_fence(0).unwrap();
+        let passes = [Pass::Blit(Self::twin_blits(&copies))];
+        self.backend
+            .submit_passes(&q, &PassSubmission { waits: &[], passes: &passes, signals: &[(&f, 1)] })
+            .unwrap();
+        assert!(self.backend.wait(&f, 1, 10_000), "GPU did not finish");
+        copies.len()
+    }
+
     /// The title wrote a view at descriptor `handle` (the call `descriptor::mirror` makes on
     /// D3D12): decode its record and write the backend's entry; returns whether an entry was
     /// written. A buffer view of memory in no pool gets the null view (no bytes) and the error:
@@ -424,6 +769,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
             set_stride(&heap, index, 0);
             return Ok(false);
         };
+        let mut remirror = Vec::new();
         match decoded {
             Decoded::Buffer { addr, size } => {
                 let (buf, ptr) = match self.resolve(addr, u64::from(size)) {
@@ -456,6 +802,12 @@ impl<B: GraphicsBackend> NativeHost<B> {
                     set_stride(&heap, index, 0);
                     return Ok(false);
                 };
+                let (twin, stale) = self.depth_twin(resource, tex, format, &view, &resources);
+                remirror = stale;
+                let (tex, format) = match &twin {
+                    Some((t, f)) => (t, Some(*f)),
+                    None => (tex, format),
+                };
                 set_stride(&heap, index, 0);
                 match (mips, format) {
                     (Some((first, count)), Some(format)) if count > 0 => {
@@ -482,7 +834,13 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 heap.shows(index, None);
             }
         }
+        drop(resources);
         heap.mirrored.borrow_mut().insert(index, record_at(handle));
+        for h in remirror {
+            if h != handle {
+                let _ = self.mirror(h);
+            }
+        }
         Ok(true)
     }
 
@@ -1336,8 +1694,21 @@ impl<B: GraphicsBackend> NativeHost<B> {
             })
             .collect();
 
+        #[allow(clippy::type_complexity)]
+        let twin_copies: Vec<Vec<(Rc<DepthTwin<B>>, Rc<B::Texture>, bool)>> = groups
+            .iter()
+            .map(|g| match *g {
+                Group::Compute(..) => self.twin_copies(true, false, &[]),
+                Group::Render(a, _) => self.twin_copies(false, true, &self.twin_uses(&cmds[a..a + 1])),
+                Group::Clear(a) => self.twin_copies(false, false, &self.twin_uses(&cmds[a..a + 1])),
+                Group::Blit(a, b) => self.twin_copies(false, false, &self.twin_uses(&cmds[a..b])),
+            })
+            .collect();
         let mut passes: Vec<Pass<'_, B>> = vec![];
         for (n, g) in groups.iter().enumerate() {
+            if !twin_copies[n].is_empty() {
+                passes.push(Pass::Blit(Self::twin_blits(&twin_copies[n])));
+            }
             passes.push(match g {
                 Group::Compute(..) => Pass::Compute(&compute[n]),
                 Group::Blit(a, b) => Pass::Blit(
