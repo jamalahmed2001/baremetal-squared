@@ -735,6 +735,13 @@ fn srgb_twin(f: Format) -> Option<Format> {
 
 /// Submissions a texture whose memory changed stays hot without a further change.
 pub(super) const HOT: u32 = 600;
+/// Submissions a *first* contentful upload (`Tracked::uploads == 0`) stays hot. Full [`HOT`] is
+/// for a rewrite (and for blank-then-content: that contentful upload already has `uploads >= 1`).
+/// Chosen so a world streaming ~10 first-contentful textures a submission keeps the hot set below
+/// [`MIN_SYNC_HOT`] (16 hot probes 0.149 ms offline vs the 2 ms budget floor at 5,000; see
+/// `probe_round_cost_is_mostly_sample_reads`): 2 leaves one submission of margin for the next
+/// rewrite after a deferred plane's first contentful upload.
+pub(super) const HOT_FIRST: u32 = 2;
 /// Time one submission spends probing hot textures, and again blank ones. Boot movies and UI
 /// glyph caches have a few hot textures and a few hundred blank ones (the movie's planes among
 /// them, blank until the title decodes into them), all of which a submission must reach: a count
@@ -1741,7 +1748,10 @@ impl<B: PresentBackend> Title<B> {
                     if t.hot_until == 0 {
                         hot_keys.push(key);
                     }
-                    t.hot_until = sync_serial.wrapping_add(u64::from(HOT));
+                    // First contentful only: short window ([`HOT_FIRST`]). A rewrite inside it
+                    // (or blank-then-content, where `uploads >= 1` already) takes the full [`HOT`].
+                    let window = if t.uploads == 0 { HOT_FIRST } else { HOT };
+                    t.hot_until = sync_serial.wrapping_add(u64::from(window));
                 }
                 t.blank = r.blank;
             }
