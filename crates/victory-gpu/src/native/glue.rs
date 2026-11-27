@@ -110,6 +110,11 @@ fn start_timer() {
         .spawn(|| {
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(1));
+                // The process is going: `stop_gpu` is about to empty the residency sets this
+                // thread commits, and committing one while it is emptied aborts in the driver.
+                if victory_metal::gfx::STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
                 if let Some(t) = lock().as_mut() {
                     refresh(&mut t.0);
                 }
@@ -292,7 +297,13 @@ pub(crate) fn fence_wait(fence: This, value: u64, timeout: std::time::Duration) 
         if start.elapsed() >= timeout {
             return false;
         }
-        std::thread::sleep(std::time::Duration::from_micros(200));
+        // The poll takes the host's one lock (the fence's value lives on the title, and
+        // `try_wait` pumps the queues), so the interval is the lock traffic: at 200 us a waiting
+        // thread acquired it about 5,000 times a second, and a world frame measured 1,575,830
+        // acquisitions at 45.7 us each (VICTORY_TRACE_PERF's lock_n/lock_us_each), more total
+        // waiting than the 329 ms frame took. A millisecond cuts the traffic fivefold and is far
+        // below what a frame can tell apart.
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
 

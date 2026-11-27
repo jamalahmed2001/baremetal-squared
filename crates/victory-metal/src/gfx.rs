@@ -2049,7 +2049,17 @@ const STOP_VALUE: u64 = 1 << 62;
 /// leave the GPU memory they hold allocated after it exits: on macOS 26.5 an M5 Max kept about
 /// 20 GB "in use" by the GPU driver, owned by no process, until a reboot (#357). Woken first, they
 /// finish and the process exits with nothing pending.
+/// Set by [`stop_gpu`] before it releases the residency sets: the native host's refresh thread
+/// commits those sets every millisecond and must stop first. Without this it committed a set
+/// while `release_sets` was emptying it, and the driver aborted the process
+/// (`-[IOGPUMetalResidencySet commit]`, `EXC_BAD_ACCESS at 0x30`, on the "victory native host"
+/// thread; four runs, always after a clean drain).
+pub static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn stop_gpu(wait: std::time::Duration) -> (usize, usize) {
+    STOPPING.store(true, std::sync::atomic::Ordering::SeqCst);
+    // Let the refresh thread see it and leave before the sets it commits are emptied.
+    std::thread::sleep(std::time::Duration::from_millis(20));
     let events: Vec<_> = EVENTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
