@@ -172,7 +172,24 @@ pub struct Queue(
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub(crate) std::cell::Cell<u64>,
 );
-pub struct Fence(pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>);
+/// An `MTLSharedEvent` plus a cell the host updates as the value rises: pollers read the cell
+/// without the title lock (see `victory-gpu` native glue).
+pub struct Fence(
+    pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    pub(crate) std::sync::Arc<AtomicU64>,
+);
+
+impl Fence {
+    /// The completed-value cell; the title may hold this Arc and load it without its lock.
+    pub fn completed_cell(&self) -> std::sync::Arc<AtomicU64> {
+        self.1.clone()
+    }
+
+    /// Raises the cell to `value` (never lowers it).
+    pub(crate) fn publish(&self, value: u64) {
+        self.1.fetch_max(value, Ordering::AcqRel);
+    }
+}
 pub struct Pipeline(
     pub(crate) Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// The shader's static samplers, which its argument buffer points at.
@@ -493,7 +510,7 @@ impl ComputeBackend for Metal {
     fn create_fence(&self, initial: u64) -> Result<Fence, String> {
         let e = crate::gfx::track_event(self.dev.newSharedEvent().ok_or("newSharedEvent failed")?);
         e.setSignaledValue(initial);
-        Ok(Fence(e))
+        Ok(Fence(e, std::sync::Arc::new(AtomicU64::new(initial))))
     }
 
     fn allocated_bytes(&self) -> u64 {
@@ -623,14 +640,27 @@ impl ComputeBackend for Metal {
 
     fn signal(&self, fence: &Fence, value: u64) {
         fence.0.setSignaledValue(value);
+        fence.publish(value);
     }
 
     fn completed(&self, fence: &Fence) -> u64 {
-        fence.0.signaledValue()
+        // Metal may have raised the event before our completion handler published; keep the cell
+        // in step so lock-free readers see the same value.
+        let v = fence.0.signaledValue();
+        fence.publish(v);
+        fence.1.load(Ordering::Acquire)
     }
 
     fn wait(&self, fence: &Fence, value: u64, timeout_ms: u64) -> bool {
-        fence.0.waitUntilSignaledValue_timeoutMS(value, timeout_ms)
+        let reached = fence.0.waitUntilSignaledValue_timeoutMS(value, timeout_ms);
+        if reached {
+            fence.publish(value.max(fence.0.signaledValue()));
+        }
+        reached
+    }
+
+    fn fence_completed_cell(&self, fence: &Fence) -> Option<std::sync::Arc<AtomicU64>> {
+        Some(fence.completed_cell())
     }
 }
 

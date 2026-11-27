@@ -1380,7 +1380,7 @@ impl GraphicsBackend for Metal {
             {
                 let piece = ((n + 1) / per) as u64;
                 cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), piece);
-                let owed = Owed::of(vec![(event.clone(), piece)], &work.passes[first..=n], 0);
+                let owed = Owed::of(vec![(event.clone(), piece, None)], &work.passes[first..=n], 0);
                 // The trace names what this piece holds, not the whole submission.
                 let tinfo = self.trace_fails.then(|| {
                     let enc = std::mem::take(&mut *self.trace_enc.borrow_mut()).join(" | ");
@@ -1415,9 +1415,9 @@ impl GraphicsBackend for Metal {
         }
         let mut events = Vec::with_capacity(work.signals.len() + 1);
         if set_on_queue {
-            events.push((queue.2.clone(), queue.3.get()));
+            events.push((queue.2.clone(), queue.3.get(), None));
         }
-        events.extend(work.signals.iter().map(|(f, v)| (f.0.clone(), *v)));
+        events.extend(work.signals.iter().map(|(f, v)| (f.0.clone(), *v, Some(f.1.clone()))));
         let owed = std::sync::Arc::new(Owed::of(events, &work.passes[first..], work.signals.len()));
         flights().push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone() });
         // A command buffer the GPU fails is logged (the first few), not silently dropped.
@@ -1459,6 +1459,8 @@ impl GraphicsBackend for Metal {
                     }
                 }
                 owed.recover();
+            } else {
+                owed.publish_cells();
             }
             let secs = done.GPUEndTime() - done.GPUStartTime();
             if secs > 0.0 && secs < 10.0 {
@@ -1596,6 +1598,8 @@ impl Metal {
             }
             if dropped || error.is_some() {
                 owed.recover();
+            } else {
+                owed.publish_cells();
             }
             let secs = done.GPUEndTime() - done.GPUStartTime();
             if secs > 0.0 && secs < 10.0 {
@@ -1817,6 +1821,14 @@ impl crate::metal::Compiler {
 }
 
 
+/// A shared event a submission raises, and the title-fence cell to publish when it does
+/// (`None` for queue-order and piece events).
+type OwedEvent = (
+    Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    u64,
+    Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+);
+
 /// What a submission owes the title once it completes: the order event, the title's fence signals
 /// and its value writes (fills). A command buffer the GPU fails does none of them, so the queue and
 /// every fence and barrier word waiting on it would hang; `recover` pays them from the CPU.
@@ -1824,7 +1836,7 @@ impl crate::metal::Compiler {
 /// The fills retain their buffer wrappers so the pool keeps the title memory mapped.
 pub(crate) struct Owed {
     recovery: std::sync::Once,
-    events: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
+    events: Vec<OwedEvent>,
     /// Buffer, offset, length, byte.
     #[allow(clippy::type_complexity)]
     fills: Vec<(Retained<ProtocolObject<dyn MTLBuffer>>, usize, usize, u8)>,
@@ -1835,20 +1847,15 @@ impl Owed {
     pub(crate) fn new(queue: &Queue, work: &PassSubmission<'_, Metal>, set_on_queue: bool) -> Owed {
         let mut events = Vec::with_capacity(work.signals.len() + 1);
         if set_on_queue {
-            events.push((queue.2.clone(), queue.3.get()));
+            events.push((queue.2.clone(), queue.3.get(), None));
         }
-        events.extend(work.signals.iter().map(|(f, v)| (f.0.clone(), *v)));
+        events.extend(work.signals.iter().map(|(f, v)| (f.0.clone(), *v, Some(f.1.clone()))));
         Owed::of(events, work.passes, work.signals.len())
     }
 
     /// What `passes` owe if they fail: their value writes, then `events` raised (`signals` of them
     /// the submission's fence signals, for the log).
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn of(
-        events: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
-        passes: &[Pass<'_, Metal>],
-        signals: usize,
-    ) -> Owed {
+    pub(crate) fn of(events: Vec<OwedEvent>, passes: &[Pass<'_, Metal>], signals: usize) -> Owed {
         let mut fills = Vec::new();
         for pass in passes {
             if let Pass::Blit(ops) = pass {
@@ -1865,6 +1872,15 @@ impl Owed {
         Owed { recovery: std::sync::Once::new(), events, fills, signals }
     }
 
+    /// Publishes each title-fence cell to the value this submission signals (never lowers them).
+    pub(crate) fn publish_cells(&self) {
+        for (e, v, cell) in &self.events {
+            let Some(cell) = cell else { continue };
+            let now = e.signaledValue().max(*v);
+            cell.fetch_max(now, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
     /// Writes each fill, in order, then raises each event (never lowers it): a waiter that sees
     /// its fence reached reads the values the submission wrote before it.
     pub(crate) fn recover(&self) {
@@ -1875,11 +1891,12 @@ impl Owed {
                 unsafe { std::ptr::write_bytes(buf.contents().as_ptr().cast::<u8>().add(*off), *value, *len) };
             }
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-            for (e, v) in &self.events {
+            for (e, v, _) in &self.events {
                 if e.signaledValue() < *v {
                     e.setSignaledValue(*v);
                 }
             }
+            self.publish_cells();
             if WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
                 tracing::warn!(
                     "metal: a command buffer failed; paid {} fence signals and {} value writes on the CPU",
