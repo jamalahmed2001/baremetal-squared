@@ -938,12 +938,15 @@ pub(crate) fn mirror(handle: u64) {
                     }
                 }
             }
-            // A view of a texture object that no list has used yet.
+            // A view of a texture object that no list has used yet. The texture is NOT made here:
+            // tens of thousands of views are created and most are never bound by a table, and a
+            // world run showed 27,162 of them holding 8,550 MB of host textures nothing ever drew
+            // with (`VICTORY_TRACE_HEAP_SET`, prove 21). `keep_named` makes the ones a table
+            // actually names, and registering bumps `resources_epoch`, which re-mirrors this
+            // entry at the next submission (`remirror_tables`).
             Some(
-                crate::descriptor::View::Shader(r, _) | crate::descriptor::View::Unordered(r, ..),
-            ) => {
-                t.realize(r);
-            }
+                crate::descriptor::View::Shader(..) | crate::descriptor::View::Unordered(..),
+            ) => {}
             _ => {}
         }
         if let Err(e) = t.host.mirror(handle) {
