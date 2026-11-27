@@ -455,11 +455,27 @@ fn resource_id(id: MTLResourceID) -> u64 {
     unsafe { std::mem::transmute::<MTLResourceID, u64>(id) }
 }
 
+fn origin(a: [usize; 3]) -> MTLOrigin {
+    MTLOrigin {
+        x: a[0],
+        y: a[1],
+        z: a[2],
+    }
+}
+
 fn size(a: [usize; 3]) -> MTLSize {
     MTLSize {
         width: a[0],
         height: a[1],
         depth: a[2],
+    }
+}
+
+fn depth_plane(t: &Texture) -> MTLBlitOption {
+    if t.format == Format::D32FloatS8 {
+        MTLBlitOption::DepthFromDepthStencil
+    } else {
+        MTLBlitOption::None
     }
 }
 
@@ -1581,6 +1597,14 @@ impl Metal {
         ops: &[BlitOp<'_, Metal>],
         order: Ordering<'_>,
     ) -> Result<(), String> {
+        let nonzero = |op: &BlitOp<'_, Metal>| match op {
+            BlitOp::Copy { len, .. } | BlitOp::Fill { len, .. } => *len > 0,
+            BlitOp::CopyBufferToTexture { len, size, .. }
+            | BlitOp::CopyTextureToBuffer { len, size, .. } => *len > 0 && !size.contains(&0),
+        };
+        if !ops.iter().any(nonzero) {
+            return Ok(());
+        }
         let e = cb.blitCommandEncoder().ok_or("no blit encoder")?;
         if let Some((f, started)) = order
             && started.get()
@@ -1588,7 +1612,62 @@ impl Metal {
             e.waitForFence(f);
         }
         let off = |b: &Buffer, p: *const u8| p as usize - b.base as usize;
-        for op in ops {
+        let tex_slices = |t: &ProtocolObject<dyn MTLTexture>| {
+            if t.textureType() == MTLTextureType::Type2DArray {
+                t.arrayLength()
+            } else {
+                1
+            }
+        };
+        let fits_region = |t: &ProtocolObject<dyn MTLTexture>, mip: usize, slice: usize, at: [usize; 3], sz: [usize; 3]| {
+            if sz.contains(&0) || mip >= t.mipmapLevelCount() || slice >= tex_slices(t) {
+                return false;
+            }
+            let dims = [
+                (t.width() >> mip).max(1),
+                (t.height() >> mip).max(1),
+                (t.depth() >> mip).max(1),
+            ];
+            (0..3).all(|i| at[i].saturating_add(sz[i]) <= dims[i])
+        };
+        let fits_buffer_transfer = |what: &str,
+                                    buf: (&Buffer, *const u8),
+                                    t: &Texture,
+                                    mip: usize,
+                                    slice: usize,
+                                    at: [usize; 3],
+                                    sz: [usize; 3],
+                                    row_pitch: usize,
+                                    slice_pitch: usize,
+                                    len: usize|
+         -> Option<(usize, usize)> {
+            let plane = t.format == Format::D32FloatS8;
+            let align = if plane { 4 } else { t.format.block().1 };
+            let buf_off = off(buf.0, buf.1);
+            let rows_fit = if plane {
+                (sz[2] - 1) * slice_pitch + (sz[1] - 1) * row_pitch + sz[0] * 4 <= len
+                    && row_pitch >= sz[0] * 4
+            } else {
+                transfer_fits(what, t, mip, sz, row_pitch, slice_pitch, len)
+            };
+            if (is_depth(t.tex.pixelFormat())
+                && !matches!(t.format, Format::D32FloatS8 | Format::D32Float | Format::D16Unorm))
+                || !fits_region(&t.tex, mip, slice, at, sz)
+                || buf_off % align != 0
+                || row_pitch % align != 0
+                || buf_off.saturating_add(len) > buf.0.buf.length()
+                || !rows_fit
+            {
+                return None;
+            }
+            let slice_bytes = if sz[2] > 1 || t.tex.textureType() == MTLTextureType::Type3D {
+                slice_pitch
+            } else {
+                0
+            };
+            (slice_bytes % align == 0).then_some((buf_off, slice_bytes))
+        };
+        for op in ops.iter().filter(|op| nonzero(op)) {
             match op {
                 BlitOp::Copy { src, dst, len } => {
                     // SAFETY: both ranges lie inside live buffers (the caller resolved them).
@@ -1605,6 +1684,88 @@ impl Metal {
                 BlitOp::Fill { dst, len, value } => {
                     let o = off(dst.0, dst.1);
                     e.fillBuffer_range_value(&dst.0.buf, NSRange::new(o, *len), *value);
+                }
+                BlitOp::CopyBufferToTexture {
+                    src,
+                    len,
+                    row_pitch,
+                    slice_pitch,
+                    size: sz,
+                    dst,
+                    dst_mip,
+                    dst_slice,
+                    dst_origin,
+                } => {
+                    let Some((src_off, slice_bytes)) = fits_buffer_transfer(
+                        "copy_buffer_to_texture",
+                        *src,
+                        dst,
+                        *dst_mip,
+                        *dst_slice,
+                        *dst_origin,
+                        *sz,
+                        *row_pitch,
+                        *slice_pitch,
+                        *len,
+                    ) else {
+                        continue;
+                    };
+                    // SAFETY: buffer bounds, pitches, and texture region validated above.
+                    unsafe {
+                        e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
+                            &src.0.buf,
+                            src_off,
+                            *row_pitch,
+                            slice_bytes,
+                            size(*sz),
+                            &dst.tex,
+                            *dst_slice,
+                            *dst_mip,
+                            origin(*dst_origin),
+                            depth_plane(dst),
+                        )
+                    };
+                }
+                BlitOp::CopyTextureToBuffer {
+                    src,
+                    src_mip,
+                    src_slice,
+                    src_origin,
+                    size: sz,
+                    dst,
+                    len,
+                    row_pitch,
+                    slice_pitch,
+                } => {
+                    let Some((dst_off, slice_bytes)) = fits_buffer_transfer(
+                        "copy_texture_to_buffer",
+                        *dst,
+                        src,
+                        *src_mip,
+                        *src_slice,
+                        *src_origin,
+                        *sz,
+                        *row_pitch,
+                        *slice_pitch,
+                        *len,
+                    ) else {
+                        continue;
+                    };
+                    // SAFETY: buffer bounds, pitches, and texture region validated above.
+                    unsafe {
+                        e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
+                            &src.tex,
+                            *src_slice,
+                            *src_mip,
+                            origin(*src_origin),
+                            size(*sz),
+                            &dst.0.buf,
+                            dst_off,
+                            *row_pitch,
+                            slice_bytes,
+                            depth_plane(src),
+                        )
+                    };
                 }
             }
         }
