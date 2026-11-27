@@ -255,6 +255,88 @@ fn a_plane_first_uploaded_with_content_is_hot_for_the_next_rewrite() {
     });
 }
 
+/// A first contentful upload is probed inside `HOT_FIRST` submissions (the short window that keeps
+/// the world hot set below `MIN_SYNC_HOT` without undoing the deferred-plane flicker fix).
+#[test]
+fn a_first_contentful_upload_is_probed_inside_hot_first() {
+    let _aging = AGING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(pool) = pool(9135, (256 << 10) / page_size() + 1) else { return };
+    let res = crate::resource::test_texture_at(pool.va(0), (256, 256), 1, 28, Swizzle::LINEAR.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    let key = res as usize;
+    pool.write(0, &vec![0xABu8; info.size]);
+    with_title(|t| {
+        assert!(t.realize(key));
+        t.sync_dirty_without_probe_deadline();
+        assert_eq!(t.uploads_of(key), 1);
+        assert!(t.hot_keys.contains(&key));
+        pool.write(0, &vec![0xCDu8; info.size]);
+        // Within HOT_FIRST: the rewrite must be seen (same guarantee as the flicker fix).
+        let seen = (0..crate::native::textures::HOT_FIRST).find(|_| {
+            t.sync_dirty_without_probe_deadline();
+            t.uploads_of(key) == 2
+        });
+        assert!(seen.is_some(), "rewrite must be probed inside HOT_FIRST");
+    });
+}
+
+/// A texture uploaded once with content and never rewritten leaves the hot set after `HOT_FIRST`
+/// (world streaming must not keep thousands hot for the full `HOT` window).
+#[test]
+fn a_first_contentful_upload_never_rewritten_leaves_the_hot_set() {
+    let _aging = AGING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(pool) = pool(9136, (256 << 10) / page_size() + 1) else { return };
+    let res = crate::resource::test_texture_at(pool.va(0), (256, 256), 1, 28, Swizzle::LINEAR.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    let key = res as usize;
+    pool.write(0, &vec![0xABu8; info.size]);
+    with_title(|t| {
+        assert!(t.realize(key));
+        t.sync_dirty_without_probe_deadline();
+        assert_eq!(t.uploads_of(key), 1);
+        assert!(t.hot_keys.contains(&key), "hot after first contentful upload");
+        for _ in 0..crate::native::textures::HOT_FIRST {
+            t.sync_dirty_without_probe_deadline();
+        }
+        // One more submission sweeps the expired entry (hot_until == sync_serial cools on probe).
+        t.sync_dirty_without_probe_deadline();
+        assert!(
+            !t.hot_keys.contains(&key),
+            "unchanged first-contentful texture must leave after HOT_FIRST"
+        );
+        assert_eq!(t.uploads_of(key), 1, "never rewritten");
+    });
+}
+
+/// A rewrite inside the short first-contentful window takes the full `HOT` window (movie planes
+/// and any texture that keeps being rewritten stay hot).
+#[test]
+fn a_rewrite_inside_hot_first_takes_the_full_hot_window() {
+    let _aging = AGING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(pool) = pool(9137, (256 << 10) / page_size() + 1) else { return };
+    let res = crate::resource::test_texture_at(pool.va(0), (256, 256), 1, 28, Swizzle::LINEAR.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    let key = res as usize;
+    pool.write(0, &vec![0xABu8; info.size]);
+    with_title(|t| {
+        assert!(t.realize(key));
+        t.sync_dirty_without_probe_deadline();
+        assert_eq!(t.uploads_of(key), 1);
+        pool.write(0, &vec![0xCDu8; info.size]);
+        t.sync_dirty_without_probe_deadline();
+        assert_eq!(t.uploads_of(key), 2, "rewrite inside HOT_FIRST");
+        assert!(t.hot_keys.contains(&key));
+        // Past HOT_FIRST but inside HOT: must still be hot (full window from the rewrite).
+        for _ in 0..crate::native::textures::HOT_FIRST + 2 {
+            t.sync_dirty_without_probe_deadline();
+        }
+        assert!(
+            t.hot_keys.contains(&key),
+            "rewrite must extend hot_until by HOT, not HOT_FIRST"
+        );
+    });
+}
+
 /// A blank plane whose probe sees a write stays on `blank_keys` until that write is uploaded, so a
 /// whole read that still hashes empty does not leave it neither blank nor hot.
 #[test]
