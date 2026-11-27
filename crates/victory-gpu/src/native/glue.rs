@@ -115,49 +115,71 @@ fn start_timer() {
                 if victory_metal::gfx::STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
                     return;
                 }
-                if let Some(t) = lock().as_mut() {
-                    refresh(&mut t.0);
-                }
+                refresh();
             }
         });
 }
 
-fn refresh(t: &mut MetalTitle) {
-    t.pump();
+/// Raises title fence memory from the backend cells without the title lock; takes the lock only
+/// to `pump` / `copy_back` when held work or pending backs need it, and for the stuck diagnostic.
+///
+/// `copy_back` runs before the raises when backs are pending: the title must not see a completed
+/// fence value in memory until the GPU writes that fence covers are in title memory.
+fn refresh() {
+    use std::sync::atomic::Ordering;
+    let need_lock = super::fence_cells::held() || super::fence_cells::back_pending();
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_none_or(|l| l.elapsed().as_secs() >= 5) {
-            let stuck = t.stuck(std::time::Duration::from_secs(2));
-            if !stuck.is_empty() {
-                *last = Some(std::time::Instant::now());
-                tracing::warn!("work held for a wait that does not hold: {stuck:?}");
-                // What a held queue or a fence waits for may be owed by a command buffer the GPU
-                // lost (out of memory): those are paid from the CPU so the title goes on.
-                let lost = victory_metal::gfx::recover_lost();
-                if lost > 0 {
-                    tracing::warn!("recovered {lost} command buffers the GPU never reported on");
-                }
-                // Nothing is submitted while every queue is held, so the per-submission report
-                // of command buffers the GPU has not finished would stay silent.
-                if env_set!("VICTORY_TRACE_GPU_FAILS") {
-                    let flying = victory_metal::gfx::report_in_flight();
-                    let order: Vec<String> = t
-                        .backend_queues()
-                        .map(|(k, q)| (k, q.order_state()))
-                        .filter(|(_, (done, made))| done != made)
-                        .map(|(k, (done, made))| format!("queue {k:#x} at {done} of {made}"))
-                        .collect();
-                    tracing::warn!(
-                        "command buffers in flight while work is held: {flying}; order events behind: {order:?}; commands dropped at unmapped memory so far: {}",
-                        t.host.unmapped()
-                    );
+    let check_stuck = {
+        let last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        last.is_none_or(|l| l.elapsed().as_secs() >= 5)
+    };
+    if need_lock || check_stuck {
+        let mut guard = lock();
+        if let Some(t) = guard.as_mut() {
+            let t = &mut t.0;
+            if need_lock {
+                t.pump();
+            }
+            if check_stuck {
+                let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+                if last.is_none_or(|l| l.elapsed().as_secs() >= 5) {
+                    let stuck = t.stuck(std::time::Duration::from_secs(2));
+                    if !stuck.is_empty() {
+                        *last = Some(std::time::Instant::now());
+                        tracing::warn!("work held for a wait that does not hold: {stuck:?}");
+                        // What a held queue or a fence waits for may be owed by a command buffer the GPU
+                        // lost (out of memory): those are paid from the CPU so the title goes on.
+                        let lost = victory_metal::gfx::recover_lost();
+                        if lost > 0 {
+                            tracing::warn!("recovered {lost} command buffers the GPU never reported on");
+                        }
+                        // Nothing is submitted while every queue is held, so the per-submission report
+                        // of command buffers the GPU has not finished would stay silent.
+                        if env_set!("VICTORY_TRACE_GPU_FAILS") {
+                            let flying = victory_metal::gfx::report_in_flight();
+                            let order: Vec<String> = t
+                                .backend_queues()
+                                .map(|(k, q)| (k, q.order_state()))
+                                .filter(|(_, (done, made))| done != made)
+                                .map(|(k, (done, made))| format!("queue {k:#x} at {done} of {made}"))
+                                .collect();
+                            tracing::warn!(
+                                "command buffers in flight while work is held: {flying}; order events behind: {order:?}; commands dropped at unmapped memory so far: {}",
+                                t.host.unmapped()
+                            );
+                        }
+                    }
                 }
             }
         }
     }
-    for (fence, value) in t.completed() {
-        crate::fence::raise(fence as This, value);
+    for (fence, cell) in super::fence_cells::all() {
+        // Title object addresses only: unit tests' local `Title` maps use small integer keys
+        // that must not be cast to `This` (the shared host's fences are heap `This` pointers).
+        if fence < 0x1000 || fence % 8 != 0 {
+            continue;
+        }
+        crate::fence::raise(fence as This, cell.load(Ordering::Acquire));
     }
 }
 
@@ -268,12 +290,20 @@ pub(crate) fn fence_signal(fence: This, value: u64) {
     with_title(|t| t.signal_cpu(fence as usize, initial, value));
 }
 
-/// The value fence `fence` has completed, queues pumped first.
+/// The value fence `fence` has completed, queues pumped first when work is held.
 pub(crate) fn fence_poll(fence: This) -> u64 {
+    use std::sync::atomic::Ordering;
     let initial = crate::fence::initial(fence);
+    let key = fence as usize;
+    if let Some(cell) = super::fence_cells::get(key) {
+        if super::fence_cells::held() || super::fence_cells::back_pending() {
+            with_title(|t| t.pump());
+        }
+        return cell.load(Ordering::Acquire).max(initial);
+    }
     with_title(|t| {
         t.pump();
-        t.fence_value(fence as usize, initial)
+        t.fence_value(key, initial)
     })
     .unwrap_or(initial)
 }
@@ -285,24 +315,44 @@ pub(crate) fn fence_released(fence: This) {
 
 /// Blocks until fence `fence` reaches `value` (the title's `SetEventOnCompletion` with no event):
 /// held work keeps moving while it waits. False after `timeout`.
+///
+/// The completed value is read from the backend cell without the title lock; the lock is taken
+/// only to `pump` when queues hold work (or to create the host fence the first time).
 pub(crate) fn fence_wait(fence: This, value: u64, timeout: std::time::Duration) -> bool {
+    use std::sync::atomic::Ordering;
     let initial = crate::fence::initial(fence);
+    let key = fence as usize;
     let start = std::time::Instant::now();
     loop {
-        match with_title(|t| t.try_wait(fence as usize, initial, value)) {
-            Some(true) => return true,
-            None => return false,
-            Some(false) => {}
+        if let Some(cell) = super::fence_cells::get(key) {
+            if cell.load(Ordering::Acquire).max(initial) >= value {
+                return true;
+            }
+            if super::fence_cells::held() {
+                match with_title(|t| {
+                    t.pump();
+                }) {
+                    None => return false,
+                    Some(()) => {}
+                }
+                // Recheck after pump: completion may have landed while we held the lock.
+                if cell.load(Ordering::Acquire).max(initial) >= value {
+                    return true;
+                }
+            }
+        } else {
+            // No host fence yet: create it under the lock, then poll the cell.
+            match with_title(|t| t.try_wait(key, initial, value)) {
+                Some(true) => return true,
+                None => return false,
+                Some(false) => {}
+            }
         }
         if start.elapsed() >= timeout {
             return false;
         }
-        // The poll takes the host's one lock (the fence's value lives on the title, and
-        // `try_wait` pumps the queues), so the interval is the lock traffic: at 200 us a waiting
-        // thread acquired it about 5,000 times a second, and a world frame measured 1,575,830
-        // acquisitions at 45.7 us each (VICTORY_TRACE_PERF's lock_n/lock_us_each), more total
-        // waiting than the 329 ms frame took. A millisecond cuts the traffic fivefold and is far
-        // below what a frame can tell apart.
+        // Sleep, then load the cell again: a completion between the check above and this sleep
+        // must not be missed (the next iteration sees it).
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }

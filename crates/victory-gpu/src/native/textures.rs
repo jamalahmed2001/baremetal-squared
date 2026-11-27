@@ -479,6 +479,11 @@ impl<B: PresentBackend> Default for Back<B> {
 }
 
 impl<B: PresentBackend> Back<B> {
+    /// Whether any GPU-written texture still waits for its fence before copy-back.
+    pub(super) fn pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     /// The signal the next work of title queue `key` carries (`None` with copy-back off): in the
     /// work's own command buffer, so it does not hang on the order command buffers complete in.
     pub(super) fn next(&mut self, host: &NativeHost<B>, key: usize) -> Option<(Rc<B::Fence>, u64)> {

@@ -314,6 +314,9 @@ impl<B: PresentBackend> Title<B> {
             return Ok(f.clone());
         }
         let f = Rc::new(self.host.backend.create_fence(initial)?);
+        if let Some(cell) = self.host.backend.fence_completed_cell(&f) {
+            super::fence_cells::remember(key, cell);
+        }
         self.fences.insert(key, f.clone());
         Ok(f)
     }
@@ -322,6 +325,7 @@ impl<B: PresentBackend> Title<B> {
     pub fn forget_fence(&mut self, key: usize) {
         self.fences.remove(&key);
         self.requested.remove(&key);
+        super::fence_cells::forget(key);
     }
 
     /// The title released queue `key`; held work stays held (the title does not do it).
@@ -331,27 +335,22 @@ impl<B: PresentBackend> Title<B> {
 
     /// Every title fence with a backend fence and the value it has completed: what the title's own
     /// copy of the value (read from memory) is raised to.
+    ///
+    /// Does not `copy_back`: that needs the title under the lock and runs from [`Self::pump`] (and
+    /// refresh when backs are pending), so lock-free cell reads never pull texture state with them.
     pub fn completed(&mut self) -> Vec<(usize, u64)> {
-        let values = self
-            .fences
+        self.fences
             .iter()
             .map(|(k, f)| (*k, self.host.backend.completed(f)))
-            .collect();
-        // After the values are read: the work they cover is done, so what it wrote is in title
-        // memory before the title sees them.
-        self.copy_back();
-        values
+            .collect()
     }
 
     /// Fence `key`'s completed value (made with `initial` if it has no backend fence yet).
     pub fn fence_value(&mut self, key: usize, initial: u64) -> u64 {
-        let value = match self.fence(key, initial) {
+        match self.fence(key, initial) {
             Ok(f) => self.host.backend.completed(&f).max(initial),
             Err(_) => initial,
-        };
-        // As in `completed`: read first, then copy back.
-        self.copy_back();
-        value
+        }
     }
 
     /// `ID3D12Fence::Signal`: the value is reached now; queues waiting for it go on.
@@ -367,6 +366,13 @@ impl<B: PresentBackend> Title<B> {
     pub fn try_wait(&mut self, key: usize, initial: u64, value: u64) -> bool {
         self.pump();
         self.fence_value(key, initial) >= value
+    }
+
+    /// Notes whether queues hold work and whether texture copy-backs are pending, for lock-free
+    /// pollers that only take the title lock when one of those is true.
+    fn note_poll_flags(&self) {
+        super::fence_cells::set_held(!self.held.is_empty());
+        super::fence_cells::set_back_pending(self.back.pending());
     }
 
     /// `ExecuteCommandLists` on title queue `queue`: the lists' segments join what the queue holds
@@ -430,70 +436,73 @@ impl<B: PresentBackend> Title<B> {
 
     /// Runs the heads of held queues that may run, until none can.
     pub fn pump(&mut self) {
-        if self.held.is_empty() {
-            return;
-        }
-        let Title {
-            host,
-            queues,
-            waiting,
-            held,
-            actions,
-            stats,
-            back,
-            ..
-        } = self;
-        let memory = host.memory();
-        let read = |address: u64, bytes: u8| read_title(&memory, address, bytes);
-        let fence = |f: usize| {
-            waiting
-                .get(&f)
-                .map_or(0, |fence| host.backend.completed(fence))
-        };
-        let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>| {
-            stats.pieces += 1;
-            let Some(q) = queues.get(&queue).cloned() else {
-                return;
+        if !self.held.is_empty() {
+            let Title {
+                host,
+                queues,
+                waiting,
+                held,
+                actions,
+                stats,
+                back,
+                ..
+            } = self;
+            let memory = host.memory();
+            let read = |address: u64, bytes: u8| read_title(&memory, address, bytes);
+            let fence = |f: usize| {
+                waiting
+                    .get(&f)
+                    .map_or(0, |fence| host.backend.completed(fence))
             };
-            let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
-            let ours = back.next(host, queue);
-            let signals: Vec<(&B::Fence, u64)> = ours.iter().map(|(f, v)| (&**f, *v)).collect();
-            if let Err(e) = host.execute(&q, &refs, &[], &signals) {
-                stats.refused += 1;
-                tracing::warn!(error = %e, "a piece of title work was refused");
-            }
-            back.submitted(host, ours);
-        };
-        let mut signal = |n: usize, _: u64| {
-            match actions.get(&n) {
-                Some(QueuedAction::Signal(q, f, value)) => {
-                    if let Err(e) = host.execute(q, &[], &[], &[(&**f, *value)]) {
-                        tracing::warn!(error = %e, "a held fence signal was not queued");
-                    }
+            let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>| {
+                stats.pieces += 1;
+                let Some(q) = queues.get(&queue).cloned() else {
+                    return;
+                };
+                let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
+                let ours = back.next(host, queue);
+                let signals: Vec<(&B::Fence, u64)> = ours.iter().map(|(f, v)| (&**f, *v)).collect();
+                if let Err(e) = host.execute(&q, &refs, &[], &signals) {
+                    stats.refused += 1;
+                    tracing::warn!(error = %e, "a piece of title work was refused");
                 }
-                Some(QueuedAction::Present(queue, surface, planes)) => {
-                    let planes: Vec<&B::Texture> = planes.iter().map(|t| &**t).collect();
-                    match host.backend.try_present(queue, surface, &planes) {
-                        Ok(false) => return false,
-                        Ok(true) => {}
-                        Err(e) => tracing::warn!(error = %e, "a held present was not queued"),
+                back.submitted(host, ours);
+            };
+            let mut signal = |n: usize, _: u64| {
+                match actions.get(&n) {
+                    Some(QueuedAction::Signal(q, f, value)) => {
+                        if let Err(e) = host.execute(q, &[], &[], &[(&**f, *value)]) {
+                            tracing::warn!(error = %e, "a held fence signal was not queued");
+                        }
                     }
+                    Some(QueuedAction::Present(queue, surface, planes)) => {
+                        let planes: Vec<&B::Texture> = planes.iter().map(|t| &**t).collect();
+                        match host.backend.try_present(queue, surface, &planes) {
+                            Ok(false) => return false,
+                            Ok(true) => {}
+                            Err(e) => tracing::warn!(error = %e, "a held present was not queued"),
+                        }
+                    }
+                    None => {}
                 }
-                None => {}
+                actions.remove(&n);
+                true
+            };
+            let done = held.pump(&mut World {
+                read: &read,
+                fence: &fence,
+                run: &mut run,
+                signal: &mut signal,
+            });
+            stats.waited += done.waited.len() as u64;
+            for token in done.retired_waits {
+                waiting.remove(&token);
             }
-            actions.remove(&n);
-            true
-        };
-        let done = held.pump(&mut World {
-            read: &read,
-            fence: &fence,
-            run: &mut run,
-            signal: &mut signal,
-        });
-        stats.waited += done.waited.len() as u64;
-        for token in done.retired_waits {
-            waiting.remove(&token);
         }
+        // Fences covering GPU writes may have advanced while held work moved: copy those textures
+        // back under this lock (the lock-free fence cell path must not do it).
+        self.copy_back();
+        self.note_poll_flags();
     }
 
     /// The backend queue of each title queue made so far.
@@ -667,5 +676,56 @@ mod scheduling_tests {
             title.pump();
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+
+    /// A GPU-signalled fence is visible to `fence_wait` while another thread holds the title lock:
+    /// the completed value lives on the backend cell, not behind `glue::TITLE`.
+    #[test]
+    fn fence_wait_sees_gpu_completion_while_title_lock_is_held() {
+        use crate::native::glue::{self, with_title};
+        use crate::object::{S_OK, This};
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        let Ok(_) = Metal::new() else {
+            eprintln!("skipping fence lock-free test: no Metal device");
+            return;
+        };
+        assert!(with_title(|_| ()).is_some(), "native host");
+
+        let mut raw: This = std::ptr::null_mut();
+        assert_eq!(
+            crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut raw),
+            S_OK
+        );
+        let key = raw as usize;
+        with_title(|t| {
+            let f = t.fence(key, 0).unwrap();
+            let q = t.queue(0x10c_ffee).unwrap();
+            t.host.execute(&q, &[], &[], &[(&*f, 1)]).unwrap();
+        })
+        .unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let holder = {
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                with_title(|_| {
+                    barrier.wait();
+                    // Hold long enough that fence_wait must succeed without this lock.
+                    std::thread::sleep(Duration::from_millis(250));
+                });
+            })
+        };
+        barrier.wait();
+        assert!(
+            glue::fence_wait(raw, 1, Duration::from_secs(3)),
+            "fence_wait must see the GPU signal while the title lock is held"
+        );
+        holder.join().unwrap();
+        assert_eq!(
+            crate::object::slot::<extern "system" fn(This) -> u32>(raw, 0x10)(raw),
+            0
+        );
     }
 }
