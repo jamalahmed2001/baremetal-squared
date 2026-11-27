@@ -384,12 +384,10 @@ run):
   descriptor in `s[16:19]` read the mask. A 64-bit SOP naming VCC is now a weak wave64 sign
   (`graphics::infer_wave64`; one naming EXEC stays a strong one); with a wave32-only instruction
   the program is wave32. Guess: a wave64 program never uses the wave32-only instructions.
-* **A descriptor made raw before a typed load that names its own format**
-  (`tbuffer_load_format_*`, 961 dumped compute containers, "dword 1 masked or merged (s_and_b32 with
-  0xc000ffff)"): the same made-raw words as above, read by bytes. That load is lowered as a format
-  read of the raw view by bytes anyway, so the loaded view serves it. `buffer_load_format_*`, which
-  reads the view's elements in the descriptor's format, stays refused: the cleared stride would
-  change which element an offset names.
+* **A descriptor made raw (or stride-cleared with exactly `0xc000ffff`) before a typed format load**
+  (`tbuffer_load_format_*` / `buffer_load_format_*`): the same loaded view as the dword forms. The
+  instruction's format (and the index, dropped when stride is 0 via `Resources::unstrided`) gives the
+  address, so the cleared stride is unused. Other masks stay refused.
 * The third form, a dword swapped into another register by three `s_xor` (about 150 of each
   dump), is lowered on main by `Tracer::xor_undone` (below).
 

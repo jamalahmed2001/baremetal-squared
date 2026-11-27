@@ -1181,8 +1181,13 @@ impl<'a> Tracer<'a> {
             .collect::<Option<Vec<_>>>()
             .ok_or("a descriptor not in SGPRs")?;
         // A byte access through a buffer descriptor made raw reads what the
-        // descriptor's view does with a raw host view.
-        if !inst.name().contains("format")
+        // descriptor's view does with a raw host view. A typed format load
+        // (`buffer_load_format_*` / `tbuffer_load_format_*`) is the same: it
+        // addresses by the instruction's format, so the made-raw words are
+        // still the loaded view.
+        let typed_load = inst.name().starts_with("buffer_load_format_")
+            || inst.name().starts_with("tbuffer_load_format_");
+        if (!inst.name().contains("format") || typed_load)
             && let Some(raw) = self.made_raw(&words)
         {
             words = raw.to_vec();
@@ -1702,19 +1707,23 @@ impl<'a> Tracer<'a> {
 
     /// The loaded words of a buffer descriptor whose dword 1 is the load's ANDed with a constant
     /// that clears the whole stride and nothing else (bits 16-29 cleared; the base address bits
-    /// 0-15 and the swizzle bits 30-31 kept), for a buffer access that is not typed. With
-    /// stride 0 the address is base + offsets (the index times the stride adds nothing, RDNA2
-    /// ISA 8.1.5), which the loaded view's raw access gives once the index is dropped
-    /// (`Resources::unstrided`).
+    /// 0-15 and the swizzle bits 30-31 kept). With stride 0 the address is base + offsets (the
+    /// index times the stride adds nothing, RDNA2 ISA 8.1.5), which the loaded view's raw access
+    /// gives once the index is dropped (`Resources::unstrided`). A typed format load
+    /// (`buffer_load_format_*` / `tbuffer_load_format_*`) is the same loaded view: the format and
+    /// the index give the address, so the cleared stride is unused. Other format ops (stores)
+    /// stay out.
     // Guess: the bounds stay the host view's size. That is the console's when the title's V#
     // checks raw bounds in bytes (OOB_SELECT 3, no swizzle: offset + payload > num_records, in
     // bytes with stride 0, ISA tables 33 and 35); select 0 would put every access out of range,
     // and select 1 would check the dropped index against num_records.
     fn stride_cleared(&self, inst: &Inst, op: &Operand) -> Option<Vec<Term>> {
-        let Fields::Buffer { format: None, .. } = inst.fields else {
+        let Fields::Buffer { .. } = inst.fields else {
             return None;
         };
-        if inst.name().contains("format") {
+        let typed_load = inst.name().starts_with("buffer_load_format_")
+            || inst.name().starts_with("tbuffer_load_format_");
+        if inst.name().contains("format") && !typed_load {
             return None;
         }
         let Operand::Scalar { code, dwords: 4 } = *op else {

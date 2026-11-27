@@ -943,9 +943,10 @@ fn lds_instructions_addressed_by_m0_translate() {
 
 /// A loaded buffer descriptor whose stride the program clears (`s_and_b32` of dword 1 with
 /// 0xc000ffff, a title's form) is the loaded view read raw, the index adding nothing (RDNA2 ISA
-/// 8.1.5): its dword loads translate, by index or by offset. A mask that clears only part of the
-/// stride (which may then not be 0), one that also clears base address bits, and a typed load stay
-/// refused.
+/// 8.1.5): its dword loads translate, by index or by offset, and so does a typed format load
+/// (`buffer_load_format_*` / `tbuffer_load_format_*`) — the format and the index give the address,
+/// so the cleared stride is unused. A mask that clears only part of the stride (which may then not
+/// be 0), or one that also clears base address bits, stays refused for every form.
 #[test]
 fn a_descriptor_with_its_stride_cleared_reads_the_loaded_view_raw() {
     use crate::native::tests::{fspx, fspx_resource};
@@ -971,9 +972,11 @@ fn a_descriptor_with_its_stride_cleared_reads_the_loaded_view_raw() {
         let part = fspx(&bytes_of(&code), 5 << 1, [32, 1, 1], true, &resources);
         translate_with(&crate::dxbc::build(&[(FourCC::ACCC, &part)]), Options::default())
     };
+    // typed: buffer_load_format_x idxen (MUBUF); was refused, now the loaded view like idxen/offen.
     let (idxen, offen, typed) = (0xE030_2000, 0xE030_1000, 0xE000_2000);
     program(0xC000_FFFF, idxen).unwrap();
     program(0xC000_FFFF, offen).unwrap();
+    program(0xC000_FFFF, typed).unwrap();
     let refused = |r: Result<_, ShaderError>| match r {
         Err(ShaderError::Unsupported { what, .. }) => what,
         Ok(_) => panic!("translated"),
@@ -984,8 +987,11 @@ fn a_descriptor_with_its_stride_cleared_reads_the_loaded_view_raw() {
     assert!(part.contains("dword 1 masked or merged"), "{part}");
     let base = refused(program(0xC000_FFFE, idxen));
     assert!(base.contains("dword 1 masked or merged"), "{base}");
-    let format = refused(program(0xC000_FFFF, typed));
-    assert!(format.contains("dword 1 masked or merged"), "{format}");
+    // Wider or narrower masks stay refused for the typed form too.
+    let part_typed = refused(program(0xC03F_FFFF, typed));
+    assert!(part_typed.contains("dword 1 masked or merged"), "{part_typed}");
+    let base_typed = refused(program(0xC000_FFFE, typed));
+    assert!(base_typed.contains("dword 1 masked or merged"), "{base_typed}");
 }
 
 #[test]
