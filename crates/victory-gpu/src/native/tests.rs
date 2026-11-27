@@ -45,8 +45,8 @@ fn hud_counters_are_monotonic() {
     assert!(b.0 >= a.0, "frames {a:?} -> {b:?}");
     assert!(b.1 >= a.1, "recorded {a:?} -> {b:?}");
     assert!(b.2 >= a.2, "dropped {a:?} -> {b:?}");
-    // take_gpu_us resets on read; a second call with no GPU work sees 0.
-    assert_eq!(b.3, 0);
+    // The GPU total is monotonic too: each reader keeps its own baseline instead of stealing.
+    assert!(b.3 >= a.3, "gpu_us {a:?} -> {b:?}");
 }
 
 fn host() -> Option<Host> {

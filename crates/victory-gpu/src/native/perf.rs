@@ -116,7 +116,13 @@ pub fn log(frame: u64, recorded: u64, encoded: u64) {
     let lock_n = LOCK_N.swap(0, Ordering::Relaxed);
     let (hits, misses) = crate::shader_cache::counts();
     #[cfg(target_os = "macos")]
-    let gpu_ms = victory_metal::gfx::take_gpu_us() as f64 / 1000.0;
+    let gpu_ms = {
+        // A monotonic total: the interval's GPU time is this sample's minus the last, so the window
+        // title's own read no longer steals it (a destructive read had the two disagree).
+        static LAST_GPU_US: AtomicU64 = AtomicU64::new(0);
+        let total = victory_metal::gfx::gpu_us_total();
+        total.saturating_sub(LAST_GPU_US.swap(total, Ordering::Relaxed)) as f64 / 1000.0
+    };
     #[cfg(not(target_os = "macos"))]
     let gpu_ms = 0.0;
     tracing::info!(

@@ -797,7 +797,7 @@ pub fn hud() -> (u64, u64, u64, u64) {
         crate::queue::presented(),
         RECORDED.load(Ordering::Relaxed),
         DROPPED.load(Ordering::Relaxed),
-        victory_metal::gfx::take_gpu_us(),
+        victory_metal::gfx::gpu_us_total(),
     )
 }
 

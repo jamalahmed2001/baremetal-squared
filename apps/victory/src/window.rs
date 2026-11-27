@@ -460,11 +460,15 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
 struct Hud {
     since: std::time::Instant,
     last: (u64, u64, u64),
+    /// The GPU's total microseconds at the last sample. `hud()` reports a monotonic total, so the
+    /// interval's GPU time is this sample's minus the last: two readers no longer steal each
+    /// other's time.
+    gpu_us: u64,
 }
 
 impl Default for Hud {
     fn default() -> Self {
-        Hud { since: std::time::Instant::now(), last: (0, 0, 0) }
+        Hud { since: std::time::Instant::now(), last: (0, 0, 0), gpu_us: 0 }
     }
 }
 
@@ -501,9 +505,11 @@ impl Hud {
         if elapsed < 1.0 {
             return;
         }
-        let (frames, draws, dropped, gpu_us) = victory_gpu::native::hud();
+        let (frames, draws, dropped, gpu_total) = victory_gpu::native::hud();
+        let gpu_us = gpu_total.saturating_sub(self.gpu_us);
         let title = format_hud(elapsed, frames, draws, dropped, gpu_us, self.last);
         self.last = (frames, draws, dropped);
+        self.gpu_us = gpu_total;
         self.since = std::time::Instant::now();
         // SAFETY: AppKit setter on the main thread.
         unsafe {

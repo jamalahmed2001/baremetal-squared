@@ -3383,9 +3383,13 @@ fn is_depth(f: MTLPixelFormat) -> bool {
 
 static GPU_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Microseconds the GPU spent on our command buffers since the last call.
-pub fn take_gpu_us() -> u64 {
-    GPU_US.swap(0, std::sync::atomic::Ordering::Relaxed)
+/// Microseconds the GPU has spent on our command buffers so far, **monotonic**.
+///
+/// A reader that wants a rate keeps its own last value and subtracts. A destructive read here
+/// (the old `take_gpu_us`, a swap to 0) let the window title and the perf line steal each other's
+/// GPU time: with both on, neither showed the frame's real GPU cost, and the two disagreed.
+pub fn gpu_us_total() -> u64 {
+    GPU_US.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]
