@@ -820,6 +820,21 @@ impl<B: PresentBackend> Title<B> {
     }
 
     fn sync_keys(&mut self, keys: Vec<usize>) {
+        let jobs: Vec<SyncJob> = keys
+            .into_iter()
+            .filter_map(|key| {
+                let t = self.textures.get(&key)?;
+                Some(SyncJob {
+                    key,
+                    memory: t.info.memory as usize,
+                    size: t.info.size,
+                })
+            })
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        let prepared = prepare(&jobs);
         let Title {
             host,
             textures,
@@ -828,42 +843,97 @@ impl<B: PresentBackend> Title<B> {
             stats,
             ..
         } = self;
-        for key in keys {
-            let Some(t) = textures.get_mut(&key) else {
+        for r in prepared {
+            let Some(t) = textures.get_mut(&r.key) else {
                 continue;
             };
-            let tiled = read_memory(t.info.memory, t.info.size);
-            let hash = blake3::hash(&tiled);
-            if t.last == Some(hash) {
+            if t.last == Some(r.hash) {
                 continue;
             }
-            let blank = tiled.iter().all(|&b| b == 0);
+            let blank = r.tiled.iter().all(|&b| b == 0);
             if !t.info.render_target() {
                 if blank && !t.blank {
-                    blank_keys.push(key);
+                    blank_keys.push(r.key);
                 } else if !blank && t.uploads > 0 {
                     // Written again after its first upload: hot.
                     if t.hot == 0 {
-                        hot_keys.push(key);
+                        hot_keys.push(r.key);
                     }
                     t.hot = HOT;
                 }
                 t.blank = blank;
             }
-            match upload(&host.backend, &t.texture, &t.info, &tiled) {
+            match upload(&host.backend, &t.texture, &t.info, &r.tiled) {
                 Ok(()) => {
-                    t.last = Some(hash);
+                    t.last = Some(r.hash);
                     t.uploads += 1;
                     stats.detiles += 1;
                 }
                 Err(e) => {
-                    t.last = Some(hash);
+                    t.last = Some(r.hash);
                     stats.undetilable += 1;
-                    tracing::warn!(texture = key, error = %e, "a title texture was not detiled");
+                    tracing::warn!(texture = r.key, error = %e, "a title texture was not detiled");
                 }
             }
         }
     }
+}
+
+/// A texture whose memory a submission reads: address and size, taken under the host's lock so
+/// that [`prepare`] runs without it.
+struct SyncJob {
+    key: usize,
+    memory: usize,
+    size: usize,
+}
+
+/// What [`prepare`] made of one job.
+struct Ready {
+    key: usize,
+    tiled: Vec<u8>,
+    hash: blake3::Hash,
+    /// Time reading and hashing.
+    cost: [std::time::Duration; 2],
+}
+
+/// Threads a submission's textures are read on (the submitting thread is one of them).
+const SYNC_THREADS: usize = 6;
+
+/// Reads and hashes the textures of `jobs`, in their order. This is the bulk of a texture sync and
+/// needs nothing of the host, so it runs without the host's lock, on a few threads.
+fn prepare(jobs: &[SyncJob]) -> Vec<Ready> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done = std::sync::Mutex::new(Vec::with_capacity(jobs.len()));
+    let work = || {
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(job) = jobs.get(i) else { break };
+            let started = std::time::Instant::now();
+            let tiled = read_memory(job.memory as *const u8, job.size);
+            let read = started.elapsed();
+            let hash = blake3::hash(&tiled);
+            let hashed = started.elapsed();
+            done.lock().unwrap_or_else(|e| e.into_inner()).push((
+                i,
+                Ready {
+                    key: job.key,
+                    tiled,
+                    hash,
+                    cost: [read, hashed - read],
+                },
+            ));
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..SYNC_THREADS.min(jobs.len()) {
+            // Without the thread, the others (this one at least) read its share.
+            let _ = std::thread::Builder::new().name("victory texture read".into()).spawn_scoped(s, &work);
+        }
+        work();
+    });
+    let mut done = done.into_inner().unwrap_or_else(|e| e.into_inner());
+    done.sort_by_key(|&(i, _)| i);
+    done.into_iter().map(|(_, r)| r).collect()
 }
 
 /// The textures of a title host, by title resource key.
@@ -964,6 +1034,27 @@ mod tests {
         mem[42] = 0;
         mem[1000] = 0xCD;
         assert_ne!(h0_whole, probe_hash(mem.as_ptr() as usize, mem.len(), true, &mut scratch));
+    }
+
+    #[test]
+    fn prepare_reads_and_hashes_jobs_in_key_order() {
+        let a = [1u8; 16];
+        let b = [2u8; 32];
+        let c = [3u8; 8];
+        let jobs = [
+            SyncJob { key: 10, memory: a.as_ptr() as usize, size: a.len() },
+            SyncJob { key: 20, memory: b.as_ptr() as usize, size: b.len() },
+            SyncJob { key: 30, memory: c.as_ptr() as usize, size: c.len() },
+        ];
+        let ready = prepare(&jobs);
+        assert_eq!(ready.len(), 3);
+        assert_eq!(ready[0].key, 10);
+        assert_eq!(ready[0].hash, blake3::hash(&a));
+        assert_eq!(ready[0].tiled, a);
+        assert_eq!(ready[1].key, 20);
+        assert_eq!(ready[1].hash, blake3::hash(&b));
+        assert_eq!(ready[2].key, 30);
+        assert_eq!(ready[2].hash, blake3::hash(&c));
     }
 
     /// Past the probe deadline the round still takes [`MIN_SYNC_HOT`] probes, then stops (values in
