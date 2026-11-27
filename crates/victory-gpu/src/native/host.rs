@@ -1147,11 +1147,13 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 format,
             } => {
                 let Some(Res::Texture(tex)) = resources.get(&resource) else {
-                    // An evicted texture: made again at the next submission, which writes this
-                    // entry then (registering bumps the epoch its retry waits for). Until then the
-                    // entry shows nothing rather than what it showed before.
+                    // Pending (not realized until a table names it) or evicted: ask the next
+                    // submission to make it; remirror then writes the entry. Evicted entries are
+                    // cleared so they do not keep showing the old texture. With the texture budget
+                    // off, `names_wanted` skips `keep_named`, so pending textures only reach the
+                    // host through this path.
+                    self.wanted.borrow_mut().push(resource);
                     if self.evicted.borrow().contains(&resource) {
-                        self.wanted.borrow_mut().push(resource);
                         self.backend.clear_entry(&heap.heap, index);
                         heap.shows(index, None);
                     }
