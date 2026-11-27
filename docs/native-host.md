@@ -1086,6 +1086,11 @@ outside one. That read was refused as "v_readlane_b32 of a constant lane in a pi
 reduction or one lane's value is now that value at any lane (`Lower::section_uniform`).
 Test: `emit::gfx_refusal_tests::a_pixel_program_reads_a_lane_of_a_whole_wave_reduction_as_the_reduction`.
 
+The simulator keeps the original source lane of a VGPR value through a shuffle. A constant
+`v_readlane_b32` of that value reads the original lane with `WaveReadLaneAt`, or through the
+group-shared exchange when a console wave spans two host waves. Uniform values and whole-wave
+reductions already have the same result in every lane and need no extra lane read.
+
 A section of `v_mul_f32` steps is now followed: it is the product of the lanes
 (`WaveActiveProduct`, identity 1.0), lowered to `waveActiveOp` with the product kind, and the two
 host waves of a console wave multiply their results (`split_wave_tests::
