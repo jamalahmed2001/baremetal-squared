@@ -801,11 +801,21 @@ impl<B: PresentBackend> Title<B> {
         // Hot textures (a movie's planes, a glyph cache) are probed synchronously, round-robin within
         // a time budget so world streaming (thousands of blank textures) never stalls submissions;
         // the ones that changed lately first, then the blank ones.
-        let until = std::time::Instant::now() + PROBE_BUDGET;
+        let started = std::time::Instant::now();
+        let until = started + PROBE_BUDGET;
         probe_round(&mut self.textures, &mut self.hot_keys, &mut self.hot_cursor, until, false, &mut self.probe_buf, &mut dirty);
         // The blank ones get a budget of their own: a busy movie must not starve its next planes.
-        let until = std::time::Instant::now() + PROBE_BUDGET;
+        let hot = std::time::Instant::now();
+        let until = hot + PROBE_BUDGET;
         probe_round(&mut self.textures, &mut self.blank_keys, &mut self.blank_cursor, until, true, &mut self.probe_buf, &mut dirty);
+        if env_set!("VICTORY_TRACE_TEXTURE_SYNC") {
+            SyncCost {
+                probe: [hot - started, hot.elapsed()],
+                hot: self.hot_keys.len() as u64,
+                ..Default::default()
+            }
+            .log();
+        }
         let unloaded = std::mem::take(&mut self.unloaded);
         if unloaded.is_empty() && dirty.is_empty() {
             return;
@@ -843,14 +853,27 @@ impl<B: PresentBackend> Title<B> {
             stats,
             ..
         } = self;
-        for r in prepared {
+        let started = std::time::Instant::now();
+        let mut cost = SyncCost {
+            batches: 1,
+            prepare: prepared.took,
+            ..Default::default()
+        };
+        for r in prepared.ready {
+            cost.textures += 1;
+            cost.bytes += r.tiled.len() as u64;
+            cost.read += r.cost[0];
+            cost.hash += r.cost[1];
             let Some(t) = textures.get_mut(&r.key) else {
                 continue;
             };
             if t.last == Some(r.hash) {
+                cost.unchanged += 1;
                 continue;
             }
+            cost.first += u64::from(t.last.is_none());
             let blank = r.tiled.iter().all(|&b| b == 0);
+            cost.blank += u64::from(blank);
             if !t.info.render_target() {
                 if blank && !t.blank {
                     blank_keys.push(r.key);
@@ -876,6 +899,10 @@ impl<B: PresentBackend> Title<B> {
                 }
             }
         }
+        if env_set!("VICTORY_TRACE_TEXTURE_SYNC") {
+            cost.upload = started.elapsed();
+            cost.log();
+        }
     }
 }
 
@@ -896,12 +923,19 @@ struct Ready {
     cost: [std::time::Duration; 2],
 }
 
+/// What [`prepare`] made of a batch of jobs, and how long it took.
+struct Prepared {
+    ready: Vec<Ready>,
+    took: std::time::Duration,
+}
+
 /// Threads a submission's textures are read on (the submitting thread is one of them).
 const SYNC_THREADS: usize = 6;
 
 /// Reads and hashes the textures of `jobs`, in their order. This is the bulk of a texture sync and
 /// needs nothing of the host, so it runs without the host's lock, on a few threads.
-fn prepare(jobs: &[SyncJob]) -> Vec<Ready> {
+fn prepare(jobs: &[SyncJob]) -> Prepared {
+    let started = std::time::Instant::now();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::Mutex::new(Vec::with_capacity(jobs.len()));
     let work = || {
@@ -933,7 +967,87 @@ fn prepare(jobs: &[SyncJob]) -> Vec<Ready> {
     });
     let mut done = done.into_inner().unwrap_or_else(|e| e.into_inner());
     done.sort_by_key(|&(i, _)| i);
-    done.into_iter().map(|(_, r)| r).collect()
+    Prepared {
+        ready: done.into_iter().map(|(_, r)| r).collect(),
+        took: started.elapsed(),
+    }
+}
+
+/// What syncing textures cost: logged with `VICTORY_TRACE_TEXTURE_SYNC=1`, summed over each second.
+#[derive(Default)]
+struct SyncCost {
+    batches: u64,
+    textures: u64,
+    /// Never uploaded before (a new texture, or a render target's memory written for the first time).
+    first: u64,
+    /// Read and hashed, and what the host texture holds already.
+    unchanged: u64,
+    /// All zeros (detiled and uploaded all the same).
+    blank: u64,
+    bytes: u64,
+    /// Hot textures at a submission (the last of the second is logged).
+    hot: u64,
+    /// Under the host's lock: probing hot textures and blank ones, and uploading.
+    probe: [std::time::Duration; 2],
+    upload: std::time::Duration,
+    /// What the reading took the submission, without the host's lock.
+    prepare: std::time::Duration,
+    /// On the reading threads, summed: reading title memory, hashing it.
+    read: std::time::Duration,
+    hash: std::time::Duration,
+}
+
+impl SyncCost {
+    /// Counts the trace line prints, in the order of its fields (test pins them).
+    fn counts(&self) -> [u64; 12] {
+        let us = |d: std::time::Duration| d.as_micros() as u64;
+        [
+            self.batches,
+            self.textures,
+            self.first,
+            self.unchanged,
+            self.blank,
+            self.bytes,
+            us(self.probe[0]),
+            us(self.probe[1]),
+            us(self.upload),
+            us(self.prepare),
+            us(self.read),
+            us(self.hash),
+        ]
+    }
+
+    fn log(self) {
+        static SUM: std::sync::Mutex<Option<(std::time::Instant, [u64; 12])>> = std::sync::Mutex::new(None);
+        let mut sum = SUM.lock().unwrap_or_else(|e| e.into_inner());
+        let (since, s) = sum.get_or_insert_with(|| (std::time::Instant::now(), [0; 12]));
+        s.iter_mut().zip(self.counts()).for_each(|(s, a)| *s += a);
+        static HOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if self.hot > 0 {
+            HOT.store(self.hot, std::sync::atomic::Ordering::Relaxed);
+        }
+        if since.elapsed().as_secs() >= 1 {
+            let hot = HOT.swap(0, std::sync::atomic::Ordering::Relaxed);
+            tracing::info!(
+                "texture sync in the last {:.1} s: {} batches, {} textures ({} for the first time, {} unchanged, {} blank), {} MiB; under the lock: probes of {} hot textures {} ms, of blank ones {} ms, uploads {} ms; off it: {} ms (on its threads: read {} ms, hash {} ms)",
+                since.elapsed().as_secs_f32(),
+                s[0],
+                s[1],
+                s[2],
+                s[3],
+                s[4],
+                s[5] >> 20,
+                hot,
+                s[6] / 1000,
+                s[7] / 1000,
+                s[8] / 1000,
+                s[9] / 1000,
+                s[10] / 1000,
+                s[11] / 1000,
+            );
+            *sum = None;
+        }
+    }
 }
 
 /// The textures of a title host, by title resource key.
@@ -1046,7 +1160,8 @@ mod tests {
             SyncJob { key: 20, memory: b.as_ptr() as usize, size: b.len() },
             SyncJob { key: 30, memory: c.as_ptr() as usize, size: c.len() },
         ];
-        let ready = prepare(&jobs);
+        let prepared = prepare(&jobs);
+        let ready = &prepared.ready;
         assert_eq!(ready.len(), 3);
         assert_eq!(ready[0].key, 10);
         assert_eq!(ready[0].hash, blake3::hash(&a));
@@ -1055,6 +1170,41 @@ mod tests {
         assert_eq!(ready[1].hash, blake3::hash(&b));
         assert_eq!(ready[2].key, 30);
         assert_eq!(ready[2].hash, blake3::hash(&c));
+    }
+
+    /// The trace line's counts are the SyncCost fields in order (values in the test).
+    #[test]
+    fn texture_sync_trace_counts_match_the_fields_the_line_prints() {
+        let cost = SyncCost {
+            batches: 2,
+            textures: 5,
+            first: 1,
+            unchanged: 2,
+            blank: 1,
+            bytes: 3 << 20,
+            hot: 7,
+            probe: [
+                std::time::Duration::from_millis(4),
+                std::time::Duration::from_millis(6),
+            ],
+            upload: std::time::Duration::from_millis(8),
+            prepare: std::time::Duration::from_millis(10),
+            read: std::time::Duration::from_millis(3),
+            hash: std::time::Duration::from_millis(9),
+        };
+        let c = cost.counts();
+        assert_eq!(c[0], 2, "batches");
+        assert_eq!(c[1], 5, "textures");
+        assert_eq!(c[2], 1, "first");
+        assert_eq!(c[3], 2, "unchanged");
+        assert_eq!(c[4], 1, "blank");
+        assert_eq!(c[5] >> 20, 3, "MiB");
+        assert_eq!(c[6] / 1000, 4, "hot probe ms");
+        assert_eq!(c[7] / 1000, 6, "blank probe ms");
+        assert_eq!(c[8] / 1000, 8, "upload ms");
+        assert_eq!(c[9] / 1000, 10, "prepare ms");
+        assert_eq!(c[10] / 1000, 3, "read ms");
+        assert_eq!(c[11] / 1000, 9, "hash ms");
     }
 
     /// Past the probe deadline the round still takes [`MIN_SYNC_HOT`] probes, then stops (values in
