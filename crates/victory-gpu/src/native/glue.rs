@@ -919,6 +919,19 @@ fn heap_of(t: &mut MetalTitle, handle: u64) -> Option<(Rc<super::list::NativeHea
 }
 
 /// The title wrote a view at `handle` (the call `descriptor::mirror` is on Windows).
+/// `VICTORY_REALIZE_EAGER=1`: make a host texture for every view the title creates, as before
+/// realise moved to first bind. Off by default; a world run costs about 6 GB with it on.
+fn realize_eager() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_REALIZE_EAGER").is_some_and(|v| !v.is_empty() && v != "0");
+        if on {
+            tracing::info!("VICTORY_REALIZE_EAGER: a host texture for every view the title creates");
+        }
+        on
+    })
+}
+
 pub(crate) fn mirror(handle: u64) {
     with_title(|t| {
         match crate::descriptor::view(handle) {
@@ -933,16 +946,22 @@ pub(crate) fn mirror(handle: u64) {
                 {
                     t.texture_placed(address, key, pool.id, info.size);
                     if !t.alias_placed(address, key, &info) {
+                        // Left pending: `keep_named` makes it when a table names it, as for a view
+                        // of a texture object.
                         t.texture_created(key, info);
-                        t.realize(key);
                     }
                 }
             }
-            // A view of a texture object that no list has used yet.
+            // A view of a texture object that no list has used yet: left pending, `keep_named`
+            // makes it when a table names it.
             Some(
                 crate::descriptor::View::Shader(r, _) | crate::descriptor::View::Unordered(r, ..),
             ) => {
-                t.realize(r);
+                // `VICTORY_REALIZE_EAGER=1` restores the old behaviour (a host texture for every
+                // view the title creates), for an A/B against the deferred one.
+                if realize_eager() {
+                    t.realize(r);
+                }
             }
             _ => {}
         }
@@ -1412,7 +1431,7 @@ pub(crate) fn log_draw_counts(frame: u64) {
         && let Some([all, idle, never]) = with_title(|t| t.host.heap_set_report(n)).flatten()
     {
         let mb = |b: u64| b >> 20;
-        tracing::info!(frame, idle_frames = n, textures = all.0, textures_mb = mb(all.1), buffers = all.2, buffers_mb = mb(all.3), idle_textures = idle.0, idle_textures_mb = mb(idle.1), idle_buffers = idle.2, idle_buffers_mb = mb(idle.3), never_textures = never.0, never_textures_mb = mb(never.1), never_buffers = never.2, never_buffers_mb = mb(never.3), "heap set: allocations (once over all heaps) no bound table named for that many frames (idle), or ever (never)");
+        tracing::info!(realized_by_view = super::textures::REALIZED_BY[0].load(Ordering::Relaxed), realized_by_named = super::textures::REALIZED_BY[1].load(Ordering::Relaxed), realized_by_wanted = super::textures::REALIZED_BY[2].load(Ordering::Relaxed), frame, idle_frames = n, textures = all.0, textures_mb = mb(all.1), buffers = all.2, buffers_mb = mb(all.3), idle_textures = idle.0, idle_textures_mb = mb(idle.1), idle_buffers = idle.2, idle_buffers_mb = mb(idle.3), never_textures = never.0, never_textures_mb = mb(never.1), never_buffers = never.2, never_buffers_mb = mb(never.3), "heap set: allocations (once over all heaps) no bound table named for that many frames (idle), or ever (never)");
     }
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *TRACE.get_or_init(|| std::env::var_os("VICTORY_TRACE_SHADER_CACHE").is_some_and(|v| !v.is_empty() && v != "0")) {

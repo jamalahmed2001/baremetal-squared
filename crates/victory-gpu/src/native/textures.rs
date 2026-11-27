@@ -711,6 +711,11 @@ impl<B: ResourceBackend> Tracked<B> {
     }
 }
 
+/// Why a host texture was made: 0 a view named it (placed), 1 a table the submission binds named
+/// it, 2 the host wanted an entry's texture again. For `VICTORY_TRACE_HEAP_SET`.
+pub(crate) static REALIZED_BY: [std::sync::atomic::AtomicU64; 3] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
 /// The other format of an sRGB pair.
 #[cfg(target_os = "macos")]
 fn srgb_twin(f: Format) -> Option<Format> {
@@ -1583,7 +1588,7 @@ impl<B: PresentBackend> Title<B> {
         self.sync_serial = self.sync_serial.wrapping_add(1);
         self.release_placed();
         for key in self.host.take_wanted() {
-            self.realize(key);
+            REALIZED_BY[2].fetch_add(u64::from(self.realize(key)), std::sync::atomic::Ordering::Relaxed);
         }
         self.keep_to_budget();
         self.give_up_covered();
@@ -2121,10 +2126,10 @@ impl<B: PresentBackend> Title<B> {
         let mut all: Vec<&NativeList<B>> = lists.collect();
         all.extend(held.iter().map(|l| &**l));
         let named = self.host.resources_named(all.into_iter());
+        // The host texture is made the first time a table names the resource: the other half of
+        // `glue::mirror` no longer making one for every view the title creates.
         for &key in &named {
-            if self.host.is_evicted(key) {
-                self.realize(key);
-            }
+            REALIZED_BY[1].fetch_add(u64::from(self.realize(key)), std::sync::atomic::Ordering::Relaxed);
         }
         for &key in &named {
             *self.budget.named.entry(key).or_default() += 1;
