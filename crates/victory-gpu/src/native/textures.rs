@@ -966,6 +966,72 @@ mod tests {
         assert_ne!(h0_whole, probe_hash(mem.as_ptr() as usize, mem.len(), true, &mut scratch));
     }
 
+    /// Past the probe deadline the round still takes [`MIN_SYNC_HOT`] probes, then stops (values in
+    /// the test: `MIN_SYNC_HOT + 8` hot textures, an already-elapsed deadline).
+    #[test]
+    fn probe_round_stops_at_its_budget_after_the_minimum() {
+        use victory_formats::texture::{Desc, Swizzle};
+
+        let Ok(metal) = victory_metal::metal::Metal::new() else { return };
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 4,
+            height: 4,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+        let tex = Rc::new(
+            metal
+                .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4))
+                .unwrap(),
+        );
+        let mem = [0x42u8; 256];
+        let n = MIN_SYNC_HOT + 8;
+        let mut textures: Textures<victory_metal::metal::Metal> = (0..n)
+            .map(|k| {
+                (
+                    k,
+                    Tracked {
+                        texture: tex.clone(),
+                        info: TextureInfo {
+                            dimension: Dimension::Tex2d,
+                            format: 28,
+                            width: 4,
+                            height: 4,
+                            depth_or_layers: 1,
+                            flags: 0,
+                            layout: layout.clone(),
+                            memory: mem.as_ptr(),
+                            size: mem.len(),
+                        },
+                        last: Some(blake3::hash(&mem)),
+                        uploads: 2,
+                        hot: HOT,
+                        probe: None,
+                        sampled_sees_writes: false,
+                        skipped: 0,
+                        blank: false,
+                        twin: None,
+                    },
+                )
+            })
+            .collect();
+        let mut keys: Vec<usize> = (0..n).collect();
+        let mut cursor = 0usize;
+        let mut scratch = Vec::new();
+        let mut dirty = std::collections::HashSet::new();
+        let until = std::time::Instant::now();
+        probe_round(&mut textures, &mut keys, &mut cursor, until, false, &mut scratch, &mut dirty);
+        let probed = textures.values().filter(|t| t.probe.is_some()).count();
+        assert_eq!(probed, MIN_SYNC_HOT, "budgeted round takes its minimum then stops");
+        assert_eq!(keys.len(), n, "unchanged hot textures stay for the next submission");
+    }
+
     /// A round stops once it has spent the byte budget and the next round resumes at the next key
     /// (values in the test: three 4-byte textures, budget of 8 bytes).
     #[test]
