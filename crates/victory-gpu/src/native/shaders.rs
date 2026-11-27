@@ -65,6 +65,7 @@ pub fn read_kept(file: &std::path::Path) -> Option<Vec<u8>> {
 fn translate_cached(container: &[u8], o: Options) -> Result<HostShader, String> {
     #[cfg(any(windows, target_os = "macos"))]
     return crate::shader_cache::native_shader(container, &format!("{o:?}"), |c| {
+        let _perf = super::perf::translate();
         victory_shader::emit::translate_with(c, o).map_err(|e| e.to_string())
     });
     #[cfg(not(any(windows, target_os = "macos")))]

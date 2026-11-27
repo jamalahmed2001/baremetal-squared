@@ -402,6 +402,7 @@ unsafe fn poll_controller() {
 /// Runs the loop until `finished`, or the window is gone.
 unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
     let mode = NSString::from_str("kCFRunLoopDefaultMode"); // NSDefaultRunLoopMode
+    let mut hud = Hud::default();
     loop {
         let go_on = autoreleasepool(|_| {
             // SAFETY: AppKit calls on the main thread.
@@ -427,6 +428,7 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
                 } else {
                     poll_controller();
                 }
+                hud.tick(window);
                 let _: () = msg_send![app, updateWindows];
                 let shown: Bool = msg_send![window, isVisible];
                 let minimized: Bool = msg_send![window, isMiniaturized];
@@ -453,9 +455,78 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
     }
 }
 
+/// The window title's figures, once a second: frame rate, frame time, the GPU's time a frame,
+/// draws a frame, draws dropped and the frame number.
+struct Hud {
+    since: std::time::Instant,
+    last: (u64, u64, u64),
+}
+
+impl Default for Hud {
+    fn default() -> Self {
+        Hud { since: std::time::Instant::now(), last: (0, 0, 0) }
+    }
+}
+
+/// Title-bar text for the last `elapsed` seconds given `hud()`'s counters and the previous sample.
+fn format_hud(
+    elapsed: f64,
+    frames: u64,
+    draws: u64,
+    dropped: u64,
+    gpu_us: u64,
+    last: (u64, u64, u64),
+) -> String {
+    let n = frames.saturating_sub(last.0);
+    let per = |v: u64, was: u64| if n > 0 { v.saturating_sub(was) as f64 / n as f64 } else { 0.0 };
+    if n > 0 {
+        format!(
+            "VIctory — {:.1} fps · {:.1} ms · GPU {:.1} ms · {:.0} draws · {:.0} dropped · frame {frames}",
+            n as f64 / elapsed,
+            elapsed * 1e3 / n as f64,
+            gpu_us as f64 / 1e3 / n as f64,
+            per(draws, last.1),
+            per(dropped, last.2),
+        )
+    } else {
+        format!("VIctory — no frame in {elapsed:.1} s · frame {frames}")
+    }
+}
+
+impl Hud {
+    /// # Safety
+    /// On the main thread, with our window.
+    unsafe fn tick(&mut self, window: &AnyObject) {
+        let elapsed = self.since.elapsed().as_secs_f64();
+        if elapsed < 1.0 {
+            return;
+        }
+        let (frames, draws, dropped, gpu_us) = victory_gpu::native::hud();
+        let title = format_hud(elapsed, frames, draws, dropped, gpu_us, self.last);
+        self.last = (frames, draws, dropped);
+        self.since = std::time::Instant::now();
+        // SAFETY: AppKit setter on the main thread.
+        unsafe {
+            let _: () = msg_send![window, setTitle: &*NSString::from_str(&title)];
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hud_title_formats_fps_and_idle() {
+        // 27 frames in 1 s, 110700 µs GPU total → 4.1 ms/frame; draws/dropped are per-frame means.
+        let running = format_hud(1.0, 8192, 6234 * 27, 12 * 27, 110_700, (8192 - 27, 0, 0));
+        assert_eq!(
+            running,
+            "VIctory — 27.0 fps · 37.0 ms · GPU 4.1 ms · 6234 draws · 12 dropped · frame 8192"
+        );
+        let idle = format_hud(3.2, 8192, 6234, 12, 0, (8192, 6234, 12));
+        assert_eq!(idle, "VIctory — no frame in 3.2 s · frame 8192");
+    }
 
     #[test]
     fn keys_map_to_the_pad_keys() {

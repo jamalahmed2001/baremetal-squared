@@ -1460,6 +1460,10 @@ impl GraphicsBackend for Metal {
                 }
                 owed.recover();
             }
+            let secs = done.GPUEndTime() - done.GPUStartTime();
+            if secs > 0.0 && secs < 10.0 {
+                GPU_US.fetch_add((secs * 1e6) as u64, std::sync::atomic::Ordering::Relaxed);
+            }
         });
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
@@ -1592,6 +1596,10 @@ impl Metal {
             }
             if dropped || error.is_some() {
                 owed.recover();
+            }
+            let secs = done.GPUEndTime() - done.GPUStartTime();
+            if secs > 0.0 && secs < 10.0 {
+                GPU_US.fetch_add((secs * 1e6) as u64, std::sync::atomic::Ordering::Relaxed);
             }
         });
         // SAFETY: the block is retained by Metal until it has run.
@@ -3344,6 +3352,13 @@ fn is_depth(f: MTLPixelFormat) -> bool {
         MTLPixelFormat::Depth32Float_Stencil8,
     ]
     .contains(&f)
+}
+
+static GPU_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Microseconds the GPU spent on our command buffers since the last call.
+pub fn take_gpu_us() -> u64 {
+    GPU_US.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]
