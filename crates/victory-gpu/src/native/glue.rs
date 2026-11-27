@@ -198,6 +198,23 @@ pub(crate) fn with_list<R>(
     })
 }
 
+/// Runs `f` on a title list's recording **without** the host lock, for a call that only writes the
+/// list's own state (`SetPipelineState`, the viewport, the vertex buffers, a root constant). The
+/// host lock protects the host, not the list, and taking it for these was most of the world's lock
+/// traffic: the title records on its own threads, and each only ever needs its own list's lock.
+///
+/// The host lock is taken **before** the list lock everywhere else (`with_list`, `submit`), so a
+/// call here must not reach for the host: doing so would invert that order and could deadlock. Use
+/// this only where the closure touches `l` alone.
+pub(crate) fn with_list_at<R>(this: This, f: impl FnOnce(&mut MetalList) -> R) -> Option<R> {
+    if this.is_null() {
+        return None;
+    }
+    let list = crate::list::native(this);
+    let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut list))
+}
+
 // --- queues and fences ---
 
 /// `ExecuteCommandLists`.
@@ -1038,7 +1055,7 @@ pub(crate) fn mirror(handle: u64) {
 // --- list recording ---
 
 pub(crate) fn set_pipeline(this: This, pipeline: This) {
-    with_list(this, |_, l| l.pipeline = pipeline as usize);
+    with_list_at(this, |l| l.pipeline = pipeline as usize);
 }
 
 /// The host pipeline of title pipeline `key` for a draw into `targets`, made at first use. A
@@ -1726,7 +1743,7 @@ pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
 
 /// `IASetPrimitiveTopology`.
 pub(crate) fn topology(this: This, topology: u32) {
-    with_list(this, |_, l| l.topology = topology);
+    with_list_at(this, |l| l.topology = topology);
 }
 
 /// `RSSetViewports`: the first one.
@@ -1737,7 +1754,7 @@ pub(crate) fn viewports(this: This, first: Option<[f32; 6]>) {
             tracing::info!(?first, "viewport set");
         }
     }
-    with_list(this, |_, l| {
+    with_list_at(this, |l| {
         l.list.set_viewport(first.map(|v| victory_backend::resources::Viewport {
             x: v[0],
             y: v[1],
@@ -1751,20 +1768,20 @@ pub(crate) fn viewports(this: This, first: Option<[f32; 6]>) {
 
 /// `RSSetScissorRects`: the first one (left, top, right, bottom).
 pub(crate) fn scissors(this: This, first: Option<[i32; 4]>) {
-    with_list(this, |_, l| l.list.set_scissor(first));
+    with_list_at(this, |l| l.list.set_scissor(first));
 }
 
 pub(crate) fn blend_factor(this: This, factor: Option<[f32; 4]>) {
-    with_list(this, |_, l| l.list.set_blend_factor(factor.unwrap_or([1.0; 4])));
+    with_list_at(this, |l| l.list.set_blend_factor(factor.unwrap_or([1.0; 4])));
 }
 
 pub(crate) fn stencil_ref(this: This, reference: u32) {
-    with_list(this, |_, l| l.list.set_stencil_ref(reference));
+    with_list_at(this, |l| l.list.set_stencil_ref(reference));
 }
 
 /// `IASetIndexBuffer`: the buffer's address and whether its indices are 32 bits.
 pub(crate) fn index_buffer(this: This, view: Option<(u64, bool)>) {
-    with_list(this, |_, l| match view {
+    with_list_at(this, |l| match view {
         Some((address, wide)) => l.list.set_index_buffer(address, wide),
         None => l.list.clear_index_buffer(),
     });
@@ -1779,7 +1796,7 @@ pub(crate) struct VertexBufferView {
 }
 
 pub(crate) fn vertex_buffers(this: This, start: u32, count: u32, views: &[VertexBufferView]) {
-    with_list(this, |_, l| {
+    with_list_at(this, |l| {
         for i in 0..count as usize {
             let slot = start as usize + i;
             let (address, stride) = match views.get(i) {
@@ -2188,14 +2205,14 @@ pub(crate) fn execute_indirect(
 }
 
 pub(crate) fn root_constants(this: This, compute: bool, slot: u32, offset: u32, words: &[u32]) {
-    with_list(this, |_, l| {
+    with_list_at(this, |l| {
         l.list
             .set_root_constants_at(compute, slot as usize, offset as usize, words)
     });
 }
 
 pub(crate) fn root_view(this: This, compute: bool, slot: u32, address: u64) {
-    with_list(this, |_, l| {
+    with_list_at(this, |l| {
         if compute {
             l.list.set_compute_root_view(slot as usize, address)
         } else {
@@ -2257,7 +2274,7 @@ pub(crate) fn copy_buffer(this: This, dst: (This, u64), src: (This, u64), len: u
 
 /// `CopyMemoryToMemoryX` and buffer copies: title addresses.
 pub(crate) fn copy_memory(this: This, dst: u64, src: u64, len: u64) {
-    with_list(this, |_, l| {
+    with_list_at(this, |l| {
         l.list.copy_buffer_region(dst, src, len as usize);
     });
 }
@@ -2648,7 +2665,7 @@ pub(crate) fn write_value(this: This, address: u64, value: u64, bytes: usize) ->
         let inside = pools().resolve(address, bytes as u64).is_some();
         tracing::warn!("list write {value:#x} ({bytes} bytes) at {address:#x}, in a pool: {inside}, list {this:p}");
     }
-    with_list(this, |_, l| l.list.write_value(address, value, bytes)).is_some()
+    with_list_at(this, |l| l.list.write_value(address, value, bytes)).is_some()
 }
 
 /// A wait for a memory value, recorded at the current position of the list.
