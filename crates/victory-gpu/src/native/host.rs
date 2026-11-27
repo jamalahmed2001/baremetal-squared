@@ -1698,15 +1698,25 @@ impl<B: GraphicsBackend> NativeHost<B> {
     }
 
     /// The four dwords of a heap entry in the view addresses: a buffer view's title address
-    /// (dword 0, and dword 1 bits 0-15), a texture view's size fields
-    /// ([`crate::descriptor::texture_words`]), zeros for anything else.
+    /// (dword 0, and dword 1 bits 0-15) with its element size in dword 1 bits 16-29, a texture
+    /// view's size fields ([`crate::descriptor::texture_words`]), zeros for anything else.
+    ///
+    /// The console's buffer descriptor carries the stride there, so a shader that reads it to do
+    /// its own addressing gets the figure the console would have: the view's structure stride, 4
+    /// for a raw view or a constant buffer, else its format's element size
+    /// ([`super::descriptors::stride_word`], the same figure the view-stride table carries).
+    /// shortcut: 14 bits, the console's field width, so a stride over 16383 reads truncated; the
+    /// swizzle bits (30-31) read 0, the identity.
     fn address_words(&self, view: Option<&crate::descriptor::View>) -> [u32; 4] {
         let Some(view) = view else { return [0; 4] };
         if let Some(words) = crate::descriptor::texture_words(view) {
             return words;
         }
         match decode(view, &self.resources.borrow()) {
-            Some(Decoded::Buffer { addr, .. }) => [addr as u32, (addr >> 32) as u32 & 0xFFFF, 0, 0],
+            Some(Decoded::Buffer { addr, .. }) => {
+                let stride = super::descriptors::stride_word(view, &self.resources.borrow()) & 0x3FFF;
+                [addr as u32, ((addr >> 32) as u32 & 0xFFFF) | (stride << 16), 0, 0]
+            }
             _ => [0; 4],
         }
     }

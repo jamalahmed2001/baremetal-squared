@@ -913,6 +913,14 @@ fn view_address_fields_the_table_gives_as_0_are_refused() {
         (false, mov(12)),
         (false, and(13, 0xFFFF)),
         (false, shifted(0xFF)),
+        // A buffer's element size (dword 1 bits 16-29): the host writes the view's stride there,
+        // so a program that reads it for its own addressing is no longer refused. `shifted` reads
+        // dword 1 bits 8-23, which is inside that field.
+        (false, and(13, 0x3FFF_0000)),
+        (false, shifted(0xFFFF)),
+        // The whole dword, the swizzle (bits 30-31) included: the host never swizzles, so those
+        // bits are the identity the console would have.
+        (false, mov(13)),
         (true, and(13, 0xC000_0000)),
         (true, and(14, 0x3FFF_FFFF)),
         (true, and(15, 0xF00F_FFFF)),
@@ -928,9 +936,6 @@ fn view_address_fields_the_table_gives_as_0_are_refused() {
     let prefix = "a view address field the table gives as 0: ";
     let dword_1 = "an image's base address, minimum level or format (dword 1)";
     let refused = [
-        (false, mov(13), "a buffer's stride or swizzle"),
-        (false, and(13, 0x3FFF_0000), "a buffer's stride or swizzle"),
-        (false, shifted(0xFFFF), "a buffer's stride or swizzle"),
         (false, mov(14), "a buffer's record count or format"),
         (true, mov(12), "an image's base address"),
         (true, and(13, 0xFF), dword_1),

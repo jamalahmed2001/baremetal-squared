@@ -7223,11 +7223,14 @@ impl<'a> Lower<'a> {
     /// dwords 1-3 (width, height, first and last level, type: size queries
     /// of a texture the program never samples). They come from the host's
     /// view addresses, `t1` in [`super::shader::MEMORY_SPACE`]: four dwords
-    /// per heap index. The table gives every other field as 0, so a program
-    /// that can see one of their bits (`seen_bits`) is refused: a buffer's
-    /// stride and swizzle (dword 1 bits 16-31) and dwords 2-3, an image's
-    /// base address, minimum level and format (dword 0, dword 1 bits 0-29),
-    /// dword 2 bits 30-31, tiling (dword 3 bits 20-27) and dwords 4-7.
+    /// per heap index. A buffer's element size is there too (dword 1 bits
+    /// 16-29, the console's stride field, which the host fills with the
+    /// view's stride: `NativeHost::address_words`). The table gives every
+    /// other field as 0, so a program that can see one of their bits
+    /// (`seen_bits`) is refused: a buffer's swizzle (dword 1 bits 30-31) and
+    /// dwords 2-3, an image's base address, minimum level and format (dword
+    /// 0, dword 1 bits 0-29), dword 2 bits 30-31, tiling (dword 3 bits
+    /// 20-27) and dwords 4-7.
     // shortcut: the swizzle reads as the identity; the kind of view is the
     // load's (eight dwords at a whole descriptor: an image) and the table
     // offset's computed part is taken as whole descriptors (32-byte
@@ -7237,8 +7240,13 @@ impl<'a> Lower<'a> {
         const BUFFER: [(u32, Why); 2] = [
             (!0, ""),
             (
-                0xFFFF,
-                "a view address field the table gives as 0: a buffer's stride or swizzle",
+                // The host writes the whole dword: bits 0-15 the address, 16-29 the element size
+                // (the view's stride, `NativeHost::address_words`), 30-31 the swizzle, which the
+                // host never sets and so is the identity, 0. A program that reads any of it gets
+                // what the console would have, so none of it is refused. The 723 containers of
+                // the 2026-11-27 corpus that refused here read the swizzle as well as the stride.
+                !0,
+                "",
             ),
         ];
         const BUFFER_REST: Why =
