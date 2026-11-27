@@ -639,6 +639,16 @@ pub(crate) extern "system" fn create_compute(
     )
 }
 
+/// Whether the console pipeline methods (0x1b8, 0x1c8, 0x218) are answered. They take hardware
+/// code without stage descriptions, so the native host has to guess graphics stages (a mesh
+/// producer is read as a vertex shader and refused). `VICTORY_CONSOLE_PIPELINES=0` answers
+/// `E_NOTIMPL` instead, as the D3D12 host does: the title then falls back to stream pipelines
+/// (0x2b0), whose containers describe every stage.
+pub(crate) fn console_pipelines() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CONSOLE_PIPELINES").is_none_or(|v| v != "0"))
+}
+
 /// Device methods 0x1c8 and 0x218: a pipeline state from a console description whose layout is
 /// not known yet (`(desc, iid, out)`, the pipeline state's IID; title+0x2477578 and +0x24800d5).
 /// With graphics inference enabled on macOS, read the shader pieces of the first slot.
@@ -649,6 +659,9 @@ pub(crate) extern "system" fn create_unread_1c8(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    if !console_pipelines() {
+        return object::E_NOTIMPL;
+    }
     // `VICTORY_GUESS_GRAPHICS=1`: a pipeline from the pieces of the first slot, with the
     // inferred state of `victory_shader::emit::graphics` and `native::state::Graphics::guessed`.
     #[cfg(target_os = "macos")]
@@ -756,6 +769,9 @@ pub(crate) extern "system" fn create_compute_pieces(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    if !console_pipelines() {
+        return object::E_NOTIMPL;
+    }
     if desc.is_null() {
         return E_INVALIDARG;
     }
@@ -1050,6 +1066,22 @@ fn read_stream(
     (shaders, graphics)
 }
 
+/// A described stream for native draw-path tests, with the same creation and shader ownership
+/// as a title stream. `stream` includes its subobject headers and live bytecode pointers.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn test_stream(stream: &[u8]) -> This {
+    let desc = StreamDesc {
+        size: stream.len(),
+        stream: stream.as_ptr(),
+    };
+    let mut out = std::ptr::null();
+    assert_eq!(
+        create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut out),
+        crate::object::S_OK
+    );
+    out
+}
+
 /// A compute pipeline whose shader is `code` (a container, or any bytes).
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) fn test_compute(code: &[u8]) -> This {
@@ -1286,6 +1318,23 @@ mod tests {
 
     use super::*;
     use crate::object::{S_OK, slot};
+    use std::ffi::OsStr;
+
+    /// `VICTORY_CONSOLE_PIPELINES` is on unless set to `0` (same rule as `console_pipelines`).
+    #[test]
+    fn console_pipelines_defaults_on_and_reads_zero() {
+        let on = |v: Option<&str>| v.map(OsStr::new).is_none_or(|v| v != "0");
+        assert!(on(None));
+        assert!(on(Some("1")));
+        assert!(on(Some("")));
+        assert!(on(Some("true")));
+        assert!(!on(Some("0")));
+        // The process switch matches that rule once cached.
+        assert_eq!(
+            console_pipelines(),
+            std::env::var_os("VICTORY_CONSOLE_PIPELINES").is_none_or(|v| v != "0")
+        );
+    }
 
     /// A registered shader is translated without anyone calling `native()`.
     #[cfg(target_os = "macos")]
@@ -1449,6 +1498,77 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    /// A stream whose stages are described containers reaches a host render pipeline: the parser
+    /// keeps the shaders and graphics state, translation succeeds, and the native host makes the pipe.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_described_streams_stages_reach_a_host_pipeline() {
+        use crate::native::memory::PoolTable;
+        use crate::native::title::{Pipe, Title};
+        use victory_metal::metal::Metal;
+        use victory_shader::native::HwStage;
+
+        if !std::path::Path::new(victory_metal::msc::DEFAULT_DYLIB).exists()
+            && std::env::var_os("VICTORY_MSC_DYLIB").is_none()
+        {
+            eprintln!("skipped: Metal Shader Converter not installed");
+            return;
+        }
+        let Ok(metal) = Metal::new() else {
+            eprintln!("skipped: no Metal device");
+            return;
+        };
+
+        let code = |words: &[u32]| -> Vec<u8> {
+            words.iter().flat_map(|w| w.to_le_bytes()).collect()
+        };
+        let meta = [0u8; 0x10];
+        let vs_code = code(&[
+            0x7E00_02F2, // v_mov_b32 v0, 1.0
+            0xF800_08CF,
+            0, // exp pos0 v0, v0, v0, v0 done
+            0xBF81_0000, // s_endpgm
+        ]);
+        let ps_code = code(&[
+            0x7E00_02F2, // v_mov_b32 v0, 1.0
+            0x7E02_02F0, // v_mov_b32 v1, 0.5
+            0xF800_180F,
+            0x0001_0100, // exp mrt0 v0, v1, v1, v0 done vm
+            0xBF81_0000, // s_endpgm
+        ]);
+        let vs = victory_shader::emit::graphics::container(HwStage::Vs, &vs_code, &meta).unwrap();
+        let ps = victory_shader::emit::graphics::container(HwStage::Ps, &ps_code, &meta).unwrap();
+
+        // Vertex, pixel, one RGBA8 render target (kind 15): the pieces a described stream needs.
+        let mut stream = vec![0u8; 24 * 2 + 40];
+        for (at, kind, bytes) in [(0, 1u32, &vs), (24, 2, &ps)] {
+            stream[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+            stream[at + 8..at + 16].copy_from_slice(&(bytes.as_ptr() as u64).to_le_bytes());
+            stream[at + 16..at + 24].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+        }
+        stream[48..52].copy_from_slice(&15u32.to_le_bytes());
+        stream[52..56].copy_from_slice(&28u32.to_le_bytes());
+        stream[84..88].copy_from_slice(&1u32.to_le_bytes());
+
+        let pipeline = test_stream(&stream);
+        let (stages, graphics) = native_stages(pipeline).expect("a stream pipeline");
+        let graphics = graphics.expect("stream graphics state");
+        assert!(graphics.names_targets());
+        assert_eq!(
+            stages.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+            ["vertex", "pixel"]
+        );
+        let vs = stages[0].1.native().expect("vertex translates");
+        let ps = stages[1].1.native().expect("pixel translates");
+
+        let mut t = Title::new(metal, Arc::new(PoolTable::default()));
+        assert!(
+            matches!(t.render_pipe(vs, Some(ps), &graphics, "stream"), Pipe::Render(..)),
+            "{:?}",
+            t.shaders
+        );
     }
 
     /// The pre-build reads a stream as the title's creation does: the same
