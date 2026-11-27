@@ -44,6 +44,25 @@ pub fn translate() -> Option<Timer> {
     Timer::started(&TRANSLATE_NS, &TRANSLATE_N)
 }
 
+/// Nanoseconds spent waiting for the host's own lock (`glue::with_title`). `record()` is taken
+/// before the lock, so without this the record time cannot be told apart from waiting for it.
+static LOCK_NS: AtomicU64 = AtomicU64::new(0);
+static LOCK_N: AtomicU64 = AtomicU64::new(0);
+
+/// Times one acquisition of the host lock; dropped when it is held.
+pub fn lock_wait() -> Option<LockTimer> {
+    every().map(|_| LockTimer(Instant::now()))
+}
+
+pub struct LockTimer(Instant);
+
+impl Drop for LockTimer {
+    fn drop(&mut self) {
+        LOCK_NS.fetch_add(self.0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        LOCK_N.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Counts a present that started at `at`.
 pub fn presented(at: Instant) {
     if every().is_none() {
@@ -93,6 +112,8 @@ pub fn log(frame: u64, recorded: u64, encoded: u64) {
     let present_n = PRESENT_N.swap(0, Ordering::Relaxed);
     let translate = TRANSLATE_NS.swap(0, Ordering::Relaxed);
     let translate_n = TRANSLATE_N.swap(0, Ordering::Relaxed);
+    let lock = LOCK_NS.swap(0, Ordering::Relaxed);
+    let lock_n = LOCK_N.swap(0, Ordering::Relaxed);
     let (hits, misses) = crate::shader_cache::counts();
     #[cfg(target_os = "macos")]
     let gpu_ms = victory_metal::gfx::take_gpu_us() as f64 / 1000.0;
@@ -105,6 +126,9 @@ pub fn log(frame: u64, recorded: u64, encoded: u64) {
         record_ms = record as f64 / 1e6,
         record_n,
         record_us_each = record as f64 / 1e3 / record_n.max(1) as f64,
+        lock_ms = lock as f64 / 1e6,
+        lock_n,
+        lock_us_each = lock as f64 / 1e3 / lock_n.max(1) as f64,
         present_ms = present as f64 / 1e6,
         present_n,
         translate_ms = translate as f64 / 1e6,

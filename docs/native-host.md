@@ -1842,8 +1842,13 @@ a decoy view's word instead.
 
 The table gives every field it doesn't hold as 0. The translator refuses a program that can see a
 bit of one of them, rather than let it read 0 (`Lower::view_addresses`, `Lower::seen_bits`).
+A buffer's element size is held, not given as 0: dword 1 bits 16-29 carry the view's stride (its
+structure stride, 4 for a raw view or a constant buffer, else its format's element size;
+`NativeHost::address_words` from `descriptors::stride_word`, the figure the view-stride table
+carries too), so a program that reads it for its own addressing is no longer refused.
 Refused fields:
-- a buffer's stride and swizzle (dword 1 bits 16-31) and its dwords 2-3;
+- a buffer's swizzle (dword 1 bits 30-31), still the identity the table gives as 0, and its
+  dwords 2-3;
 - an image's base address, minimum level and format (dword 0, dword 1 bits 0-29);
 - an image's dword 2 bits 30-31, its tiling (dword 3 bits 20-27) and its dwords 4-7.
 

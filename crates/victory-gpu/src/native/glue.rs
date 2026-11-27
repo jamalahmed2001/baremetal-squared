@@ -62,6 +62,8 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Shared>> {
 /// Runs `f` on the native host, made on first use; `None` if there is no Metal device (the call
 /// is then ignored, as when there is no host GPU on Windows).
 pub(crate) fn with_title<R>(f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
+    // Time the wait for the host lock, so the frame log can tell it from the work under it.
+    let _wait = super::perf::lock_wait();
     let mut guard = lock();
     if guard.is_none() {
         if FAILED.load(Ordering::Relaxed) {
