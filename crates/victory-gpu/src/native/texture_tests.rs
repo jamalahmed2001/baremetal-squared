@@ -202,6 +202,64 @@ fn a_texture_uploaded_blank_is_probed_at_each_submission() {
     });
 }
 
+/// A plane realized after the decoder already wrote it (deferred host textures) is hot from its
+/// first contentful upload, so the next whole rewrite is re-read at the next submission instead of
+/// waiting for the scanner (green flicker on the boot movie).
+#[test]
+fn a_plane_first_uploaded_with_content_is_hot_for_the_next_rewrite() {
+    let _aging = AGING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(pool) = pool(9133, (256 << 10) / page_size() + 1) else { return };
+    let res = crate::resource::test_texture_at(pool.va(0), (256, 256), 1, 28, Swizzle::LINEAR.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    let key = res as usize;
+    pool.write(0, &vec![0xABu8; info.size]);
+    with_title(|t| {
+        assert!(t.realize(key));
+        t.sync_dirty_without_probe_deadline();
+        assert_eq!(t.uploads_of(key), 1, "first upload already has content");
+        assert!(
+            t.hot_keys.contains(&key),
+            "first contentful upload must be hot (no blank phase)"
+        );
+        assert!(!t.blank_keys.contains(&key));
+        pool.write(0, &vec![0xCDu8; info.size]);
+        t.sync_dirty_without_probe_deadline();
+        assert_eq!(t.uploads_of(key), 2, "whole rewrite re-read at the next submission");
+    });
+}
+
+/// A blank plane whose probe sees a write stays on `blank_keys` until that write is uploaded, so a
+/// whole read that still hashes empty does not leave it neither blank nor hot.
+#[test]
+fn a_blank_plane_stays_probed_until_content_uploads() {
+    let _aging = AGING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(pool) = pool(9134, (256 << 10) / page_size() + 1) else { return };
+    let res = crate::resource::test_texture_at(pool.va(0), (256, 256), 1, 28, Swizzle::LINEAR.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    let key = res as usize;
+    with_title(|t| {
+        assert!(t.realize(key));
+        t.sync_dirty_without_probe_deadline();
+        assert_eq!(t.uploads_of(key), 1, "the blank first upload");
+        assert!(t.blank_keys.contains(&key));
+        pool.write(0, &vec![0xABu8; info.size]);
+        // Probe only: must still be blank until sync_apply confirms non-zero content.
+        let jobs = t.sync_jobs_within(None);
+        assert!(
+            t.blank_keys.contains(&key),
+            "probe must not drop blank_keys before the upload"
+        );
+        assert!(jobs.iter().any(|j| j.key == key), "queued for the contentful read");
+        t.sync(jobs);
+        assert_eq!(t.uploads_of(key), 2, "content uploaded at the next submission");
+        assert!(!t.blank_keys.contains(&key), "left blank_keys only once content uploaded");
+        assert!(t.hot_keys.contains(&key), "and hot for the next rewrites");
+        pool.write(0, &vec![0xCDu8; info.size]);
+        t.sync_dirty_without_probe_deadline();
+        assert_eq!(t.uploads_of(key), 3, "next whole rewrite at the next submission");
+    });
+}
+
 /// A texture uploaded blank stays hot however long it stays blank: the boot movie's planes are
 /// made about 40 s (thousands of submissions) before the movie decodes into them, and once cold
 /// their first frames waited seconds for the scanner (green).
