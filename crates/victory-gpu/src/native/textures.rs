@@ -2121,12 +2121,10 @@ impl<B: PresentBackend> Title<B> {
         let mut all: Vec<&NativeList<B>> = lists.collect();
         all.extend(held.iter().map(|l| &**l));
         let named = self.host.resources_named(all.into_iter());
-        // The host texture is made the first time a table names the resource: this is the other
-        // half of `glue::mirror` no longer making one for every view the title creates. It is
-        // idempotent and does nothing for a key that is no title texture, so a buffer or a heap
-        // entry costs a lookup.
         for &key in &named {
-            self.realize(key);
+            if self.host.is_evicted(key) {
+                self.realize(key);
+            }
         }
         for &key in &named {
             *self.budget.named.entry(key).or_default() += 1;
