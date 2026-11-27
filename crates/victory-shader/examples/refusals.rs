@@ -47,6 +47,10 @@ fn main() {
         match victory_shader::emit::translate_with(&bytes, options) {
             Ok(_) => ok += 1,
             Err(e) => {
+                // `REFUSALS_VERBOSE=1` keeps the offset, to find the instruction.
+                if std::env::var_os("REFUSALS_VERBOSE").is_some() {
+                    println!("{name}\t{e}");
+                }
                 let entry = refused.entry(reason(&e.to_string())).or_insert((0, name));
                 entry.0 += 1;
             }
