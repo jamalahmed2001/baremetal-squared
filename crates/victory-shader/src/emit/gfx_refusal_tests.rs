@@ -736,6 +736,25 @@ fn refusal1_split_exec_and_guessed_wave64_inference() {
     assert!(!translated.dxil.is_empty());
 }
 
+/// A pixel program moves a tracked lane mask into a VGPR (`v_mov_b32` of `s_and` of VCC and
+/// EXEC). `get` used to require `mask_ok`, which `v_mov` does not set, so the Missing from `sop`
+/// refused as "a lane mask read as data". It now takes the mask's ballot on Host.
+#[test]
+fn a_pixel_program_reads_a_lane_mask_as_data_through_v_mov() {
+    let code = [
+        0x7D82_0085, // v_cmp_lt_u32_e32 vcc, 5, v0
+        0x8782_7E6A, // s_and_b64 s[2:3], vcc, exec
+        0x7E00_0202, // v_mov_b32_e32 v0, s2
+        0xF800_180F,
+        0x0000_0000, // exp mrt0 v0, v0, v0, v0 done vm
+        0xBF81_0000,
+    ];
+    for host32 in [true, false] {
+        lower_ps(&code, true, vec![], vec![], 0, 0, vec![], host32)
+            .unwrap_or_else(|e| panic!("wave32_host={host32}: {e}"));
+    }
+}
+
 #[test]
 fn refusal1_console_layout_dependent_masks_remain_refused() {
     // 1. Opaque mask from root constants s[0:1]

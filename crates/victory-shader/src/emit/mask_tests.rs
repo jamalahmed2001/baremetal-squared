@@ -622,6 +622,8 @@ fn pixel_and_other_width_mask_number_negatives_stay_refused() {
             "shifted on the host's lanes",
         ),
         (
+            // Was "a lane mask read as data" when `get` gated ballots on `mask_ok`; now the
+            // reader reaches `mask_dword`, which names the shift.
             "pixel s_bfm_b64 written to EXEC",
             &[
                 0x7D88_0485, // v_cmp_gt_u32_e32 vcc, 5, v2
@@ -631,7 +633,7 @@ fn pixel_and_other_width_mask_number_negatives_stay_refused() {
                 0x7E02_02F2, // v_mov_b32_e32 v1, 1.0
                 0xBEFE_0402, // s_mov_b64 exec, s[2:3]
             ][..],
-            "a lane mask read as data",
+            "shifted on the host's lanes",
         ),
         (
             "pixel s_brev_b64 in mask_number",
