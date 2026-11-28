@@ -3062,6 +3062,81 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.trace_args(root, binding);
     }
 
+    /// `VICTORY_TRACE_ROOT_VALUES=<hash>[,<hash>…]` or `=1`: at submit, for matching pipelines, the
+    /// root-constant words and root-CBV dwords the shader binds (sizes and `u32` values only — no
+    /// addresses). See [`root_values_filter`]. Off by default; first 8 dispatches per pipeline name.
+    fn trace_root_values(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
+        use super::list::View;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let Some(filter) = root_values_filter() else { return };
+        let Some(b) = binding else { return };
+        if !filter.matches(&b.name) {
+            return;
+        }
+        thread_local! {
+            static SEEN: RefCell<std::collections::HashMap<Rc<str>, u32>> = RefCell::default();
+        }
+        let n = SEEN.with_borrow_mut(|s| {
+            let e = s.entry(b.name.clone()).or_insert(0);
+            let n = *e;
+            if n < 8 {
+                *e = n + 1;
+            }
+            n
+        });
+        if n >= 8 {
+            return;
+        }
+        static TOTAL: AtomicU32 = AtomicU32::new(0);
+        if TOTAL.fetch_add(1, Ordering::Relaxed) >= 512 {
+            return;
+        }
+        let words = filter.dwords;
+        for (slot, r) in root.iter().enumerate() {
+            match r {
+                Some(Root::Constants(c)) => {
+                    let take = c.len().min(words);
+                    let nonzero = c.iter().take(take).filter(|&&w| w != 0).count();
+                    let values: Vec<String> =
+                        c.iter().take(take).map(|w| format!("{w:08x}")).collect();
+                    tracing::info!(
+                        pipeline = &*b.name,
+                        slot,
+                        len_u32 = c.len(),
+                        words = take,
+                        nonzero_u32 = nonzero,
+                        values = %values.join(" "),
+                        "root constant values"
+                    );
+                }
+                Some(Root::View(a)) => {
+                    let is_cbv = b.views.iter().any(|&(s, k)| usize::from(s) == slot && k == View::Cbv);
+                    if !is_cbv {
+                        continue;
+                    }
+                    let nbytes = words.saturating_mul(4);
+                    let mut bytes = vec![0u8; nbytes];
+                    let ok = super::safe_read(*a as *const u8, &mut bytes);
+                    let nonzero = bytes.chunks(4).filter(|c| c != &[0, 0, 0, 0]).count();
+                    let values: Vec<String> = bytes
+                        .chunks(4)
+                        .map(|w| format!("{:08x}", u32::from_le_bytes(w.try_into().unwrap())))
+                        .collect();
+                    tracing::info!(
+                        pipeline = &*b.name,
+                        slot,
+                        readable = ok,
+                        words,
+                        nonzero_u32 = nonzero,
+                        values = %values.join(" "),
+                        "root CBV values"
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// `VICTORY_TRACE_ROOT_SPAN[=<bytes>]`: each root SRV or UAV a translated shader binds whose
     /// title range stays linear in its pool for less than `<bytes>` (default 1 MiB) from its address:
     /// what the shader reaches past that is not what the title has there when it reads the root
@@ -3720,6 +3795,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                 }
                 self.trace_draw(root, pso.binding.as_ref(), true);
+                self.trace_root_values(root, pso.binding.as_ref());
                 self.trace_root_span(root, pso.binding.as_ref(), groups);
                 self.remirror_tables(root, pso.binding.as_ref());
                 self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
@@ -4347,6 +4423,55 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 }
 
+/// `VICTORY_TRACE_ROOT_VALUES` filter: pipeline-name substrings (shader hashes) and how many `u32`
+/// words to print. `=1` / `=*` matches every pipeline; default word count is 48 (covers CBV dword 42).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RootValuesFilter {
+    all: bool,
+    hashes: Vec<String>,
+    dwords: usize,
+}
+
+impl RootValuesFilter {
+    fn matches(&self, pipeline: &str) -> bool {
+        self.all || self.hashes.iter().any(|h| !h.is_empty() && pipeline.contains(h.as_str()))
+    }
+}
+
+fn root_values_filter() -> Option<&'static RootValuesFilter> {
+    static FILTER: std::sync::OnceLock<Option<RootValuesFilter>> = std::sync::OnceLock::new();
+    FILTER
+        .get_or_init(|| {
+            let raw = std::env::var("VICTORY_TRACE_ROOT_VALUES").ok()?;
+            Some(parse_root_values_filter(&raw))
+        })
+        .as_ref()
+}
+
+fn parse_root_values_filter(raw: &str) -> RootValuesFilter {
+    let mut dwords = 48usize;
+    let mut hashes = Vec::new();
+    let mut all = false;
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(n) = part.strip_prefix("dwords=") {
+            if let Ok(v) = n.parse::<usize>() {
+                dwords = v.clamp(1, 256);
+            }
+            continue;
+        }
+        if part == "1" || part == "*" {
+            all = true;
+            continue;
+        }
+        hashes.push(part.to_ascii_lowercase());
+    }
+    if hashes.is_empty() && !all {
+        // Bare `VICTORY_TRACE_ROOT_VALUES=1` already handled; empty / unknown → all.
+        all = true;
+    }
+    RootValuesFilter { all, hashes, dwords }
+}
+
 /// What an unordered access clear writes ([`NativeHost::unordered_clear_target`]).
 #[cfg(target_os = "macos")]
 pub(crate) enum ClearTarget<B: GraphicsBackend> {
@@ -4389,6 +4514,20 @@ fn an_entry_rewritten_after_recording_is_listed_at_submit() {
     assert_eq!(changed_entries(note, now.iter()), [&now[1]]);
     // A prefix of an entry is not that entry.
     assert_eq!(changed_entries(r#"rd=["1.3=0x2"]"#, ["1.3=0x".to_owned()].iter()).len(), 1);
+}
+
+#[test]
+fn root_values_filter_matches_hash_substrings_and_dwords() {
+    let f = parse_root_values_filter("d95f558b98c9a026,2a9c3a0930911a90,dwords=64");
+    assert!(!f.all);
+    assert_eq!(f.dwords, 64);
+    assert!(f.matches("d95f558b98c9a026"));
+    assert!(f.matches("cs:d95f558b98c9a026"));
+    assert!(f.matches("2a9c3a0930911a90"));
+    assert!(!f.matches("08aeb5e5c0096fb6"));
+    let all = parse_root_values_filter("1");
+    assert!(all.all && all.matches("anything"));
+    assert_eq!(parse_root_values_filter("dwords=8").dwords, 8);
 }
 
 #[cfg(any(test, target_os = "macos"))]
