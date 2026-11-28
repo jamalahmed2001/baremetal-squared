@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use victory_backend::backend::{
-    Dispatch, HeapAccess, HeapRange, Heaps, RootArgs, STAGE_FIRST, STAGE_FRAGMENT,
+    BufRefs, Dispatch, HeapAccess, HeapRange, Heaps, RootArgs, STAGE_FIRST, STAGE_FRAGMENT,
 };
 use victory_backend::resources::*;
 use super::twin::{self, Twin};
@@ -121,6 +121,10 @@ pub struct NativeHost<B: DescriptorBackend> {
     prep_reuse: bool,
     /// Preparations reused so far ([`Self::prep_reused`]).
     prep_reused: Cell<u64>,
+    /// Borrow prep buffer lists into `Dispatch`/`Draw` via an arena (`VICTORY_PASS_REUSE=0` off).
+    pass_reuse: bool,
+    /// Commands that took a `BufRefs::Slice` from the pass arena ([`Self::pass_reused`]).
+    pass_reused: Cell<u64>,
     clean_tables: table_clean::CleanTables,
     last_pool: PoolHit<B::Buffer>,
     release_generation: Cell<u64>,
@@ -546,6 +550,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             table_clean: std::env::var("VICTORY_TABLE_CLEAN").as_deref() != Ok("0"),
             prep_reuse: std::env::var("VICTORY_PREP_REUSE").as_deref() != Ok("0"),
             prep_reused: Cell::new(0),
+            pass_reuse: std::env::var("VICTORY_PASS_REUSE").as_deref() != Ok("0"),
+            pass_reused: Cell::new(0),
             clean_tables: Default::default(),
             last_pool: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
@@ -827,6 +833,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// submission (`VICTORY_PREP_REUSE`).
     pub fn prep_reused(&self) -> u64 {
         self.prep_reused.get()
+    }
+
+    /// Commands whose `Dispatch`/`Draw` resources borrowed the pass arena (`VICTORY_PASS_REUSE`).
+    pub fn pass_reused(&self) -> u64 {
+        self.pass_reused.get()
     }
 
     /// Buffer heap entries promoted lazily to `texture_buffer` views so far.
@@ -4677,12 +4688,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         drop(prep);
 
-        #[cfg(target_os = "macos")]
-        let group = Timer::new(Metric::Group);
         // Depth textures with a writable twin: before each command, the copies that bring the
         // side it uses up to date (`super::twin`), in a pass of their own.
         let pre = self.twin_copies_before(&cmds, &mut cut);
 
+        #[cfg(target_os = "macos")]
+        let group = Timer::new(Metric::Group);
         let mut groups = vec![];
         let mut i = 0;
         while i < cmds.len() {
@@ -4709,6 +4720,36 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // Move root args out of prep before borrowing prep buffers into passes (no RootArgs clone).
         let mut roots: Vec<RootArgs> = preps.iter_mut().map(|p| std::mem::take(&mut p.root)).collect();
         let mut ps_roots: Vec<Option<RootArgs>> = preps.iter_mut().map(|p| p.ps_root.take()).collect();
+        // One arena of buffer refs for every kept command; Dispatch/Draw borrow slices (`VICTORY_PASS_REUSE`).
+        let mut res_arena: Vec<&B::Buffer> = Vec::new();
+        let mut res_off: Vec<usize> = Vec::with_capacity(preps.len() + 1);
+        res_off.push(0);
+        if self.pass_reuse {
+            let n: usize = preps.iter().map(|p| p.bufs.len()).sum();
+            res_arena.reserve(n);
+            for p in &preps {
+                res_arena.extend(p.bufs.iter().map(|b| &**b));
+                res_off.push(res_arena.len());
+            }
+        } else {
+            res_off.resize(preps.len() + 1, 0);
+        }
+        let resources_for = |k: usize| -> BufRefs<'_, B> {
+            if self.pass_reuse {
+                #[cfg(target_os = "macos")]
+                {
+                    self.pass_reused.set(self.pass_reused.get() + 1);
+                    frame_time::count(Metric::PassReuse, 1);
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    self.pass_reused.set(self.pass_reused.get() + 1);
+                }
+                BufRefs::Slice(&res_arena[res_off[k]..res_off[k + 1]])
+            } else {
+                BufRefs::Owned(preps[k].bufs.iter().map(|b| &**b).collect())
+            }
+        };
         let mut compute: Vec<Vec<Dispatch<'_, B>>> = Vec::with_capacity(groups.len());
         for g in &groups {
             compute.push(match g {
@@ -4727,7 +4768,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         batch.push(Dispatch {
                             pipeline: &pso.pso,
                             root: std::mem::take(&mut roots[k]),
-                            resources: preps[k].bufs.iter().map(|b| &**b).collect(),
+                            resources: resources_for(k),
                             heaps: match &preps[k].heap {
                                 Some(m) => Heaps {
                                     resource: Some(&m.heap),
@@ -4921,7 +4962,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 all_writes: preps[k].heap_all_writes,
                                 ranges: &heap_ranges[preps[k].heap_ranges.0..preps[k].heap_ranges.1],
                             },
-                            resources: preps[k].bufs.iter().map(|b| &**b).collect(),
+                            resources: resources_for(k),
                             vertex_buffers: preps[k]
                                 .vertex
                                 .iter()
@@ -4956,15 +4997,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // Every pool buffer the work reaches is resident for the queue's work from now on (once).
         #[cfg(target_os = "macos")]
         let resident = Timer::new(Metric::Resident);
-        let mut buffers: Vec<&B::Buffer> = Vec::new();
-        for p in &preps {
-            buffers.extend(p.bufs.iter().map(|b| &**b));
-            buffers.extend(p.vertex.iter().map(|(_, buffer, _)| &**buffer));
-            buffers.extend(p.index.iter().map(|b| &*b.0));
-            buffers.extend(p.blit.iter().map(|b| &*b.0));
-            buffers.extend(p.indirect.iter().map(|b| &*b.0));
-            buffers.extend(p.count.iter().map(|b| &*b.0));
-        }
+        let mut buffers: Vec<&B::Buffer> = if self.pass_reuse && !res_arena.is_empty() {
+            let mut b = res_arena.clone();
+            for p in &preps {
+                b.extend(p.vertex.iter().map(|(_, buffer, _)| &**buffer));
+                b.extend(p.index.iter().map(|x| &*x.0));
+                b.extend(p.blit.iter().map(|x| &*x.0));
+                b.extend(p.indirect.iter().map(|x| &*x.0));
+                b.extend(p.count.iter().map(|x| &*x.0));
+            }
+            b
+        } else {
+            let mut b = Vec::new();
+            for p in &preps {
+                b.extend(p.bufs.iter().map(|x| &**x));
+                b.extend(p.vertex.iter().map(|(_, buffer, _)| &**buffer));
+                b.extend(p.index.iter().map(|x| &*x.0));
+                b.extend(p.blit.iter().map(|x| &*x.0));
+                b.extend(p.indirect.iter().map(|x| &*x.0));
+                b.extend(p.count.iter().map(|x| &*x.0));
+            }
+            b
+        };
         if let Err(e) = self.backend.make_resident(queue, &buffers) {
             tracing::warn!(error = %e, "pool buffers were not made resident");
         }
@@ -5025,6 +5079,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 tracing::debug!("native host paid {paid} value writes of a submission that never committed on the CPU: {f}");
             }
         }
+        #[cfg(target_os = "macos")]
+        let exec_drop = Timer::new(Metric::ExecDrop);
+        drop(passes);
+        drop(compute);
+        drop(buffers);
+        drop(res_arena);
+        drop(preps);
+        #[cfg(target_os = "macos")]
+        drop(exec_drop);
         submitted.map_err(|e| e.to_string())
     }
 }

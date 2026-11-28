@@ -5232,7 +5232,7 @@ mod render_target_tests {
                 object_root: None,
                 heaps: Heaps::default(),
                 heap_access: Default::default(),
-                resources: vec![],
+                resources: vec![].into(),
                 vertex_buffers: vec![],
                 index_buffer: None,
                 call: DrawCall::Arrays {

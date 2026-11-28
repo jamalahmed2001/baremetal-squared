@@ -670,7 +670,7 @@ pub struct Draw<'a, B: GraphicsBackend + ?Sized> {
     pub object_root: Option<RootArgs>,
     pub heaps: Heaps<'a, B>,
     pub heap_access: HeapAccess<'a>,
-    pub resources: Vec<&'a B::Buffer>,
+    pub resources: crate::backend::BufRefs<'a, B>,
     /// `(input slot, buffer, title address)` for each bound vertex stream.
     pub vertex_buffers: Vec<(usize, &'a B::Buffer, *const u8)>,
     pub index_buffer: Option<(&'a B::Buffer, *const u8)>,

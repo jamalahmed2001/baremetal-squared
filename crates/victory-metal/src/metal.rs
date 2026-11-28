@@ -1047,7 +1047,7 @@ mod tests {
                 .constants(&[mul, add])
                 .address(mem.gpu(m, src))
                 .address(mem.gpu(m, dst)),
-            resources: vec![&mem.buf],
+            resources: vec![&mem.buf].into(),
             heaps: Default::default(),
             heap_access: Default::default(),
             groups: [N / 64, 1, 1],

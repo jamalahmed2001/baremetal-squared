@@ -1781,6 +1781,44 @@ fn consecutive_identical_dispatches_reuse_prep() {
     );
 }
 
+/// `VICTORY_PASS_REUSE` (default on): every kept command borrows prep buffers from one arena
+/// (`pass_reused` counts them); GPU output matches a fresh per-command `resources` Vec.
+#[test]
+fn identical_dispatches_borrow_pass_arena() {
+    let Some(h) = host() else { return };
+    let pool = Pool::new(&h, 2);
+    pool.write(0, &(0..N as u32).collect::<Vec<_>>());
+    pool.write(16384, &[0u32; N]);
+    let pso = h.compute_pipeline(&fixture_affine(), [64, 1, 1]).unwrap();
+    let mut l = NativeList::default();
+    l.set_compute_pipeline(&pso);
+    l.set_compute_root_constants(0, &[5, 7]);
+    l.set_compute_root_view(1, pool.va(0));
+    l.set_compute_root_view(2, pool.va(16384));
+    const M: usize = 64;
+    for _ in 0..M {
+        l.dispatch((N / 64) as u32, 1, 1).unwrap();
+    }
+    let before = h.pass_reused();
+    let t0 = std::time::Instant::now();
+    run(&h, &[&l]);
+    let ms = t0.elapsed().as_secs_f64() * 1e3;
+    assert!(
+        h.pass_reused() >= before + M as u64,
+        "each kept dispatch borrows the arena: before={before} after={}",
+        h.pass_reused()
+    );
+    assert_eq!(h.passes(), 1);
+    let out: Vec<u32> = pool.read(16384, N);
+    assert!(
+        out.iter().enumerate().all(|(i, v)| *v == i as u32 * 5 + 7),
+        "pass arena must match owned resources Vec: {:?}",
+        &out[..4]
+    );
+    // Offline scale note only (not a gate): world frames have ~6600 cmds; this is M of them.
+    let _ = ms;
+}
+
 /// Two draws into the same target with a dispatch between them are two render passes, and stay two
 /// when the dispatch is dropped (it reads a root parameter nothing was set in): one encoder for
 /// both would lose the ordering of their pool-buffer accesses the backend keeps between passes.

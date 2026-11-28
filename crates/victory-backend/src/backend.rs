@@ -90,6 +90,73 @@ impl Default for HeapAccess<'_> {
     }
 }
 
+/// Title buffers named for encoder residency (`Owned` or arena `Slice`).
+pub enum BufRefs<'a, B: ComputeBackend + ?Sized> {
+    Owned(Vec<&'a B::Buffer>),
+    Slice(&'a [&'a B::Buffer]),
+}
+
+impl<'a, B: ComputeBackend + ?Sized> BufRefs<'a, B> {
+    #[inline]
+    pub fn iter(&self) -> BufRefsIter<'a, '_, B> {
+        match self {
+            Self::Owned(v) => BufRefsIter::Owned(v.iter()),
+            Self::Slice(s) => BufRefsIter::Slice(s.iter()),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Owned(v) => v.is_empty(),
+            Self::Slice(s) => s.is_empty(),
+        }
+    }
+
+    pub fn push(&mut self, b: &'a B::Buffer) {
+        match self {
+            Self::Owned(v) => v.push(b),
+            Self::Slice(s) => {
+                let mut v = s.to_vec();
+                v.push(b);
+                *self = Self::Owned(v);
+            }
+        }
+    }
+}
+
+impl<'a, B: ComputeBackend + ?Sized> Default for BufRefs<'a, B> {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl<'a, B: ComputeBackend + ?Sized> From<Vec<&'a B::Buffer>> for BufRefs<'a, B> {
+    fn from(v: Vec<&'a B::Buffer>) -> Self {
+        Self::Owned(v)
+    }
+}
+
+impl<'a, B: ComputeBackend + ?Sized> From<&'a [&'a B::Buffer]> for BufRefs<'a, B> {
+    fn from(s: &'a [&'a B::Buffer]) -> Self {
+        Self::Slice(s)
+    }
+}
+
+pub enum BufRefsIter<'a, 'b, B: ComputeBackend + ?Sized> {
+    Owned(std::slice::Iter<'b, &'a B::Buffer>),
+    Slice(std::slice::Iter<'b, &'a B::Buffer>),
+}
+
+impl<'a, 'b, B: ComputeBackend + ?Sized> Iterator for BufRefsIter<'a, 'b, B> {
+    type Item = &'a B::Buffer;
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Owned(i) | Self::Slice(i) => i.next().copied(),
+        }
+    }
+}
+
 /// One `Dispatch` call: the pipeline, its root arguments, the memory it touches (for residency),
 /// and the group counts and sizes.
 pub struct Dispatch<'a, B: ComputeBackend + ?Sized> {
@@ -97,7 +164,7 @@ pub struct Dispatch<'a, B: ComputeBackend + ?Sized> {
     pub root: RootArgs,
     /// Every title buffer the shader reaches through `root` (heap-referenced resources are made
     /// resident by the heaps themselves).
-    pub resources: Vec<&'a B::Buffer>,
+    pub resources: BufRefs<'a, B>,
     pub heaps: Heaps<'a, B>,
     pub heap_access: HeapAccess<'a>,
     pub groups: [usize; 3],

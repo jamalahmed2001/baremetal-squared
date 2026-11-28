@@ -132,7 +132,7 @@ impl<'a> Scene<'a> {
                 sampler: Some(&self.smp),
             },
             heap_access: Default::default(),
-            resources: vec![],
+            resources: vec![].into(),
             vertex_buffers: vec![(0, &self.arena.buf, self.arena.at(verts))],
             index_buffer: idx.then(|| (&self.arena.buf, self.arena.at(4096) as *const u8)),
             call,
@@ -288,7 +288,7 @@ fn indexed_draw_with_depth_test_and_depth_sampling() {
             .constants(&[W as u32, W as u32])
             .address(m.heap_address(&res, 0))
             .address(m.heap_address(&s.smp, 1)),
-        resources: vec![],
+        resources: vec![].into(),
         heaps: Heaps {
             resource: Some(&res),
             sampler: Some(&s.smp),
@@ -757,7 +757,7 @@ fn a_target_drawn_in_one_pass_is_sampled_by_the_next() {
                 sampler: Some(&s.smp),
             },
             heap_access: Default::default(),
-            resources: vec![],
+            resources: vec![].into(),
             vertex_buffers: vec![(0, &s.arena.buf, s.arena.at(512))],
             index_buffer: None,
             call,
@@ -876,7 +876,7 @@ fn heap_sampled(m: &Metal, ps: &str, index: usize, sampler: [u32; 10]) -> [u8; 4
             sampler: Some(&s.smp),
         },
         heap_access: Default::default(),
-        resources: vec![],
+        resources: vec![].into(),
         vertex_buffers: vec![(0, &s.arena.buf, s.arena.at(512))],
         index_buffer: None,
         call,

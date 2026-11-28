@@ -75,7 +75,7 @@ fn triangle_direct_and_indirect(amplified: bool) {
                     sampler: None,
                 },
                 heap_access: Default::default(),
-                resources: vec![],
+                resources: vec![].into(),
                 vertex_buffers: vec![],
                 index_buffer: None,
                 call: DrawCall::Mesh { groups: [1; 3] },
@@ -147,7 +147,7 @@ fn mesh_draw(pipe: &victory_metal::gfx::RenderPipeline) -> Draw<'_, Metal> {
             sampler: None,
         },
         heap_access: Default::default(),
-        resources: vec![],
+        resources: vec![].into(),
         vertex_buffers: vec![],
         index_buffer: None,
         call: DrawCall::Mesh { groups: [1; 3] },
@@ -166,7 +166,8 @@ fn submit_mesh<'a>(
     let q = m.create_queue().unwrap();
     // Exercise queue residency and inter-encoder fences as well as useResource fallback.
     if !draw.resources.is_empty() {
-        m.make_resident(&q, &draw.resources).unwrap();
+        let named: Vec<_> = draw.resources.iter().collect();
+        m.make_resident(&q, &named).unwrap();
     }
     passes.push(Pass::Render(RenderPass {
         color: vec![ColorTarget {

@@ -32,7 +32,7 @@ fn srv_and_uav_through_a_descriptor_table() {
             root: RootArgs::default()
                 .constants(&[5, 7])
                 .address(m.heap_address(&heap, 5)),
-            resources: vec![],
+            resources: vec![].into(),
             heaps: victory_metal::backend::Heaps {
                 resource: Some(&heap),
                 sampler: None,
@@ -119,7 +119,7 @@ impl Grid<'_> {
                 .constants(&self.g)
                 .address(m.heap_address(&res, 0))
                 .address(m.heap_address(&smp, 0)),
-            resources: vec![],
+            resources: vec![].into(),
             heaps: victory_metal::backend::Heaps {
                 resource: Some(&res),
                 sampler: Some(&smp),
@@ -671,7 +671,7 @@ fn indirect_dispatch_reads_its_group_counts_from_title_memory() {
             root: RootArgs::default()
                 .constants(&[5, 7])
                 .address(m.heap_address(&heap, 5)),
-            resources: vec![],
+            resources: vec![].into(),
             heaps: victory_metal::backend::Heaps {
                 resource: Some(&heap),
                 sampler: None,
@@ -702,7 +702,7 @@ fn indirect(m: &Metal, record: [u32; 3]) -> Vec<u32> {
     let w = [Dispatch {
         pipeline: &p,
         root: RootArgs::default().constants(&[5, 7]).address(m.heap_address(&heap, 5)),
-        resources: vec![],
+        resources: vec![].into(),
         heaps: victory_metal::backend::Heaps { resource: Some(&heap), sampler: None },
         heap_access: Default::default(),
         groups: [0, 0, 0],
@@ -751,7 +751,7 @@ fn a_count_buffer_limits_the_indirect_dispatches_that_run() {
                     root: RootArgs::default()
                         .constants(&[5, 7])
                         .address(m.heap_address(&heap, 5)),
-                    resources: vec![],
+                    resources: vec![].into(),
                     heaps: victory_metal::backend::Heaps {
                         resource: Some(&heap),
                         sampler: None,
@@ -803,7 +803,7 @@ fn gate_dispatches_for_many_indirect_records() {
                     root: RootArgs::default()
                         .constants(&[5, 7])
                         .address(m.heap_address(&heap, 5)),
-                    resources: vec![],
+                    resources: vec![].into(),
                     heaps: victory_metal::backend::Heaps {
                         resource: Some(&heap),
                         sampler: None,
@@ -848,7 +848,7 @@ fn a_batched_gate_runs_the_same_indirect_dispatches_as_one_per_record() {
                     root: RootArgs::default()
                         .constants(&[5, 7])
                         .address(m.heap_address(&heap, 5)),
-                    resources: vec![],
+                    resources: vec![].into(),
                     heaps: victory_metal::backend::Heaps {
                         resource: Some(&heap),
                         sampler: None,
@@ -883,7 +883,7 @@ fn zero_sized_dispatch_and_blit_do_not_fail_validation() {
             root: RootArgs::default()
                 .constants(&[5, 7])
                 .address(m.heap_address(&heap, 5)),
-            resources: vec![],
+            resources: vec![].into(),
             heaps: victory_metal::backend::Heaps {
                 resource: Some(&heap),
                 sampler: None,
@@ -1006,7 +1006,7 @@ fn fill(m: &Metal, dxil: &[u8], tex: &<Metal as ResourceBackend>::Texture, k: &[
         &[Dispatch {
             pipeline: &p,
             root: root.address(m.heap_address(&res, 0)),
-            resources: vec![],
+            resources: vec![].into(),
             heaps: victory_metal::backend::Heaps { resource: Some(&res), sampler: None },
             heap_access: Default::default(),
             groups: [w.div_ceil(g[0]), h.div_ceil(g[1]), 1],
