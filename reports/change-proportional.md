@@ -98,7 +98,18 @@ A unit test drives a fake resource heap (N records, OS page size) and a set of t
 - **Records mirrored / checked** fall from “all bound” to “only records overlapping dirty pages”.
 - **Texture bytes read** fall from sum of bound sizes to `D * page_size` (capped per range).
 
-Numbers are recorded in the test output and summarised below after `cargo test` (see “CONFIRMED” in the session handoff). They are the ceiling for a correct dirty oracle — what write-watch on descriptors approximates, and what a texture dirty oracle (watch-with-PATCH_MASKED, or page-sample/ring differential) would need to approach.
+Numbers from `cargo test -p victory-gpu --lib change_proportional_offline_measurement -- --ignored --nocapture` (4 KiB page model; no game run):
+
+| Surface | All bound | Dirty-only | Ratio |
+|---|---|---|---|
+| Descriptor records checked | 532 000 | 40 064 | ~7.5% |
+| Descriptor record bytes read | 6 384 000 | 480 768 | ~7.5% |
+| Descriptor mirrors | 40 000 | 40 000 | (unchanged count; work is the checks) |
+| Texture bytes read | 115 343 360 (~110 MiB) | 11 534 336 | 10% (illustrative 1/10 pages dirty) |
+
+Unit tests (always on): `descriptor_work_falls_from_all_bound_to_dirty_pages` (256 → 128 checked on one dirty page of two) and `texture_bytes_fall_from_all_bound_to_dirty_pages` (192 KiB → 8 KiB).
+
+These are the ceiling for a correct dirty oracle — what write-watch on descriptors approximates, and what a texture dirty oracle (watch-with-PATCH_MASKED, or page-sample/ring differential) would need to approach.
 
 ### Page-sample / ring-differential alternative (textures)
 

@@ -2560,6 +2560,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let mut views = None;
                     let mut stamps = mirrored.cursor();
                     for index in *at..end {
+                        let handle = h.start + (index * step) as u64;
+                        // Clean page + known stamp: bytes unchanged; revalidate deps only.
+                        if super::change_proportional::skip_clean_record(handle, step)
+                            && let Some(stamp) = stamps.get(index)
+                        {
+                            if self.stamp_current(stamp, pool_gen, classified) {
+                                continue;
+                            }
+                            let views = views.get_or_insert_with(crate::descriptor::view_records);
+                            quick.push((
+                                index,
+                                stamp.record,
+                                Self::classify(views.get(stamp.record), &resources),
+                            ));
+                            continue;
+                        }
                         let record = record_of(index);
                         let current = match stamps.get(index) {
                             Some(stamp) => same_record(&stamp.record, &record) && self.stamp_current(stamp, pool_gen, classified),
@@ -2584,6 +2600,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.quick.replace(quick);
             }
             for index in exact_from..end {
+                let handle = h.start + (index * step) as u64;
+                if super::change_proportional::skip_clean_record(handle, step) {
+                    let res_gen = self.resources_epoch.get();
+                    if let Some(stamp) = h.mirrored.borrow().get(&index).cloned() {
+                        if self.stamp_current(&stamp, pool_gen, res_gen) {
+                            continue;
+                        }
+                        checked += 1;
+                        mirror_entry(index, stamp.record, Quick::General, res_gen);
+                        continue;
+                    }
+                }
                 let record = record_of(index);
                 checked += 1;
                 // A preceding UAV can create a twin and invalidate later SRVs in this table.

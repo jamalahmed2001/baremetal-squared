@@ -409,10 +409,12 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             t.submit(queue as usize, segments);
         }
         t.let_named_go(named);
-        // `VICTORY_TRACE_DESCRIPTORS=sites`: the heaps' pages are closed again for the next
-        // interval, so the title's first store into each is seen.
-        if super::descriptor_trace::sites() {
+        // `VICTORY_TRACE_DESCRIPTORS=sites` / `VICTORY_CHANGE_PROPORTIONAL`: heaps' pages closed
+        // again so the title's first store into each is seen (and marks the page dirty).
+        if super::descriptor_trace::sites() || super::change_proportional::enabled() {
             victory_platform::watch::watch(&t.host.heap_ranges());
+        } else if victory_platform::watch::active() {
+            victory_platform::watch::watch(&[]);
         }
     });
 }
