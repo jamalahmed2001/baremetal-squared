@@ -156,3 +156,127 @@ fn a_device_mirror_skips_identical_records_but_writes_a_changed_record() {
     crate::descriptor::forget(key_a);
     crate::descriptor::forget(key_b);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn unrelated_resources_do_not_rewrite_a_mirrored_table_entry() {
+    use super::super::list::Root;
+    let h = NativeHost::new(Recording::default());
+    let (texture, other) = (Rc::new(11usize), Rc::new(22usize));
+    let (key, unrelated) = (Rc::as_ptr(&texture) as usize, Rc::as_ptr(&other) as usize);
+    h.register_texture(key, &texture);
+    let mut slot = [0u32; 8];
+    let handle = slot.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, handle, 1).unwrap();
+    texture_srv(key, handle);
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    let before = h.backend.writes.get();
+    h.remirror_tables(&roots, None);
+    assert_eq!(h.backend.writes.get(), before + 1);
+
+    h.register_texture(unrelated, &other);
+    h.remirror_tables(&roots, None);
+    assert_eq!(
+        h.backend.writes.get(),
+        before + 1,
+        "an unrelated registration only revalidates"
+    );
+    assert_eq!(
+        heap.mirrored.borrow()[&0].epoch,
+        h.resources_epoch.get(),
+        "the next scan is cheap again"
+    );
+    h.release_resource(unrelated);
+    h.remirror_tables(&roots, None);
+    h.register_buffer(unrelated, 0x1000, 256);
+    h.remirror_tables(&roots, None);
+    h.forget_resource(unrelated);
+    h.remirror_tables(&roots, None);
+    assert_eq!(
+        h.backend.writes.get(),
+        before + 1,
+        "unrelated buffers and removals are also irrelevant"
+    );
+    assert_eq!(heap.heap.borrow()[&0], (11, u32::MAX));
+    crate::descriptor::forget(key);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_texture_key_replacement_and_release_follow_the_new_texture() {
+    use super::super::list::Root;
+    let h = NativeHost::new(Recording::default());
+    let texture = Rc::new(11usize);
+    let key = Rc::as_ptr(&texture) as usize;
+    h.register_texture(key, &texture);
+    let mut slot = [0u32; 8];
+    let handle = slot.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, handle, 1).unwrap();
+    texture_srv(key, handle);
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    let before = h.backend.writes.get();
+    h.remirror_tables(&roots, None);
+    let record = record_at(handle);
+    let first_version = h.resource_version(key);
+
+    h.register_texture(key, &Rc::new(22usize));
+    h.remirror_tables(&roots, None);
+    assert_eq!(
+        h.backend.writes.get(),
+        before + 2,
+        "replacement without release invalidates too"
+    );
+    assert_eq!(heap.heap.borrow()[&0], (22, u32::MAX));
+    h.release_resource(key);
+    assert_eq!(
+        heap.heap.borrow()[&0],
+        (0, 0),
+        "released textures clear their entries immediately"
+    );
+    assert_eq!(h.resource_version(key), 0);
+    h.remirror_tables(&roots, None);
+    assert_eq!(
+        h.backend.writes.get(),
+        before + 3,
+        "an absent resource must not restore its old texture"
+    );
+    h.register_texture(key, &Rc::new(33usize));
+    assert!(h.resource_version(key) > first_version);
+    h.remirror_tables(&roots, None);
+    assert_eq!(h.backend.writes.get(), before + 4);
+    assert_eq!(heap.heap.borrow()[&0], (33, u32::MAX));
+    assert_eq!(
+        record_at(handle),
+        record,
+        "resource identity, not descriptor bytes, changed"
+    );
+    crate::descriptor::forget(key);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn placed_texture_stamps_follow_the_placement_key_and_keep_the_pool_generation() {
+    use super::super::list::Root;
+    let h = NativeHost::new(Recording::default());
+    let mut slot = [0u32; 8];
+    let handle = slot.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, handle, 1).unwrap();
+    let mut res = [0u32; 14];
+    res[0] = 3;
+    let mut view = [0u32; 16];
+    (view[0], view[1], view[5], view[10]) = (28, 4, 1, 0x7000_0000);
+    let key = super::super::textures::placed_key(u64::from(view[10]), &res);
+    h.register_texture(key, &Rc::new(11usize));
+    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &res, &view, handle);
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    let before = h.backend.writes.get();
+    h.remirror_tables(&roots, None);
+    h.register_texture(1, &Rc::new(99usize));
+    h.remirror_tables(&roots, None);
+    assert_eq!(h.backend.writes.get(), before + 1);
+    h.register_texture(key, &Rc::new(22usize));
+    h.remirror_tables(&roots, None);
+    assert_eq!(h.backend.writes.get(), before + 2);
+    assert_eq!(heap.heap.borrow()[&0], (22, u32::MAX));
+    crate::descriptor::forget(key);
+}

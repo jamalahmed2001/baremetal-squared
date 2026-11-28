@@ -35,6 +35,9 @@ pub struct NativeHost<B: GraphicsBackend> {
     resources: RefCell<HashMap<usize, Res<B>>>,
     /// Counts changes to [`Self::resources`], so unrealized table entries retry once registered.
     resources_epoch: Cell<u64>,
+    /// Each live resource key's last change, from `resources_epoch`. Absent keys have version 0;
+    /// a re-registration always gets a fresh nonzero version, even at the same title address.
+    resource_versions: RefCell<HashMap<usize, u64>>,
     heaps: RefCell<Vec<Rc<NativeHeap<B>>>>,
     contract: RefCell<Contract<B>>,
     /// Draws and dispatches dropped because they read a root parameter the title never set.
@@ -72,7 +75,7 @@ pub struct MirrorStamp {
     resources: Option<(usize, u64)>,
     /// Global epoch when the dependency was last checked, so the usual table scan needs no
     /// descriptor decode or resource-version lookup. Pending mirrors always use this epoch.
-    epoch: u64,
+    pub(crate) epoch: u64,
 }
 
 /// Which side of a [`DepthTwin`] holds the newer contents.
@@ -204,6 +207,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
             maps: RefCell::default(),
             resources: RefCell::default(),
             resources_epoch: Cell::new(0),
+            resource_versions: RefCell::default(),
             heaps: RefCell::default(),
             contract: RefCell::default(),
             unset_roots: std::cell::Cell::new(0),
@@ -320,14 +324,14 @@ impl<B: GraphicsBackend> NativeHost<B> {
         self.resources
             .borrow_mut()
             .insert(key, Res::Buffer(addr, len));
-        self.resources_epoch.set(self.resources_epoch.get() + 1);
+        self.resources_changed(key);
     }
 
     pub fn register_texture(&self, key: usize, texture: &Rc<B::Texture>) {
         self.resources
             .borrow_mut()
             .insert(key, Res::Texture(texture.clone()));
-        self.resources_epoch.set(self.resources_epoch.get() + 1);
+        self.resources_changed(key);
         // The entries cleared when the texture last at this address was released are checked
         // again: the record the title writes for the new one may equal the old one's.
         for heap in self.heaps.borrow().iter() {
@@ -335,6 +339,21 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 heap.mirrored.borrow_mut().remove(&index);
                 heap.pending_mirror.borrow_mut().remove(&index);
             }
+        }
+    }
+
+    fn resources_changed(&self, key: usize) {
+        let epoch = self
+            .resources_epoch
+            .get()
+            .checked_add(1)
+            .expect("resource version overflow");
+        self.resources_epoch.set(epoch);
+        let mut versions = self.resource_versions.borrow_mut();
+        if self.resources.borrow().contains_key(&key) {
+            versions.insert(key, epoch);
+        } else {
+            versions.remove(&key);
         }
     }
 
@@ -426,7 +445,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
     /// The title released resource object `key`: later views naming it decode to nothing.
     pub fn forget_resource(&self, key: usize) {
         if self.resources.borrow_mut().remove(&key).is_some() {
-            self.resources_epoch.set(self.resources_epoch.get() + 1);
+            self.resources_changed(key);
         }
     }
 
@@ -440,7 +459,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
     pub fn release_resource(&self, key: usize) {
         let removed = self.resources.borrow_mut().remove(&key);
         if removed.is_some() {
-            self.resources_epoch.set(self.resources_epoch.get() + 1);
+            self.resources_changed(key);
         }
         let texture = matches!(removed, Some(Res::Texture(_)));
         if !texture {
@@ -777,14 +796,23 @@ impl<B: GraphicsBackend> NativeHost<B> {
     }
 
     /// Only decode dependencies when actually mirroring, never on an unchanged table scan.
-    fn stamp_of(&self, record: [u8; 12], memory: u64, epoch: u64, _view: &crate::descriptor::View) -> MirrorStamp {
-        // Per-resource versions land with the next change; until then the global epoch alone
-        // decides whether a stamp is current (`resources` stays None).
+    fn stamp_of(&self, record: [u8; 12], memory: u64, epoch: u64, view: &crate::descriptor::View) -> MirrorStamp {
+        use crate::descriptor::View;
+        let key = match view {
+            View::Shader(r, _) | View::Unordered(r, 0, _) => Some(*r),
+            View::Placed(_, res, d) if res[0] > 1 => {
+                let address = u64::from(d[10]) | u64::from(d[11]) << 32;
+                Some(super::textures::placed_key(address, res))
+            }
+            // A UAV counter is a second resource: forget of either invalidates the record.
+            // Address-only views and samplers have no single resource key.
+            _ => None,
+        };
         MirrorStamp {
             record,
             memory,
             fixed_null: false,
-            resources: None,
+            resources: key.map(|key| (key, self.resource_version(key))),
             epoch,
         }
     }
@@ -817,9 +845,12 @@ impl<B: GraphicsBackend> NativeHost<B> {
         false
     }
 
-    fn resource_version(&self, _key: usize) -> u64 {
-        // Filled in once `resource_versions` tracks per-key stamps.
-        0
+    fn resource_version(&self, key: usize) -> u64 {
+        self.resource_versions
+            .borrow()
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// The title wrote a view at descriptor `handle` (the call `descriptor::mirror` makes on
@@ -1018,10 +1049,8 @@ impl<B: GraphicsBackend> NativeHost<B> {
                     record_at(handle)
                 };
                 checked += 1;
-                // Record-only skip for already-mirrored entries (per-resource stamps later make
-                // `mirror_current` cheap after unrelated registrations). Device-path `mirror`
-                // uses `mirror_current` (record + pool + epoch).
-                if h.mirrored.borrow().get(&index).is_some_and(|s| s.record == record)
+                if (record == [0; 12] && !h.mirrored.borrow().contains_key(&index))
+                    || self.mirror_current(h, index, record, pool_gen, res_gen)
                     || h.pending_mirror.borrow().get(&index) == Some(&(record, pool_gen, res_gen))
                 {
                     continue;
