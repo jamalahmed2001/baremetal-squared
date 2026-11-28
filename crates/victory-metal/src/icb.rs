@@ -13,12 +13,13 @@ pub fn env_enabled() -> bool {
     std::env::var("VICTORY_INDIRECT_COMMANDS").is_ok_and(|v| v.trim() == "1")
 }
 
-/// Descriptor for a compute ICB that inherits pipeline and kernel buffers from the parent encoder.
+/// Compute ICB: inherit pipeline; each slot binds its own buffers (`inheritBuffers = false`).
 pub fn make_compute_icb(dev: &Dev, max_commands: usize) -> Result<Icb, String> {
     let d = MTLIndirectCommandBufferDescriptor::new();
     d.setCommandTypes(MTLIndirectCommandType::ConcurrentDispatch);
     d.setInheritPipelineState(true);
-    d.setInheritBuffers(true);
+    // Different root bytes per dispatch (bulk hash×N) still coalesce when each slot binds itself.
+    d.setInheritBuffers(false);
     d.setMaxKernelBufferBindCount(31);
     // SAFETY: descriptor is configured for ConcurrentDispatch only; max_commands > 0.
     unsafe {
@@ -31,13 +32,52 @@ pub fn make_compute_icb(dev: &Dev, max_commands: usize) -> Result<Icb, String> {
     .ok_or_else(|| "newIndirectCommandBuffer failed".into())
 }
 
-/// CPU-encode `groups` / `tpg` into slots `0..groups.len()` of `icb`.
+/// One slot's CPU-known group count plus the kernel buffers it binds (heap + argument buffer).
+pub struct DirectBind<'a> {
+    pub groups: [usize; 3],
+    /// `(buffer, offset, slot)` — typically heaps at 0/1 and the root argument buffer at 2.
+    pub buffers: &'a [(&'a ProtocolObject<dyn MTLBuffer>, usize, usize)],
+}
+
+/// CPU-encode `binds` into slots `0..binds.len()` of `icb` with `tpg`.
+pub fn encode_direct_dispatches_bound(
+    icb: &ProtocolObject<dyn MTLIndirectCommandBuffer>,
+    binds: &[DirectBind<'_>],
+    tpg: [usize; 3],
+) {
+    let tpg = MTLSize {
+        width: tpg[0],
+        height: tpg[1],
+        depth: tpg[2],
+    };
+    for (i, b) in binds.iter().enumerate() {
+        // SAFETY: index is below the ICB's maxCommandCount (caller sized it).
+        let cmd = unsafe { icb.indirectComputeCommandAtIndex(i) };
+        cmd.reset();
+        for &(buf, offset, slot) in b.buffers {
+            // SAFETY: slot < maxKernelBufferBindCount; buffer lives for the execute.
+            unsafe { cmd.setKernelBuffer_offset_atIndex(buf, offset, slot) };
+        }
+        cmd.concurrentDispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: b.groups[0],
+                height: b.groups[1],
+                depth: b.groups[2],
+            },
+            tpg,
+        );
+    }
+}
+
+/// CPU-encode `groups` / `tpg` into slots `0..groups.len()`, binding `kernel` at `slot` on each
+/// (offline `--icb-cost` and tests that share one buffer across the run).
 pub fn encode_direct_dispatches(
     icb: &ProtocolObject<dyn MTLIndirectCommandBuffer>,
     groups: &[[usize; 3]],
     tpg: [usize; 3],
+    kernel: Option<(&ProtocolObject<dyn MTLBuffer>, usize)>,
 ) {
-    let tpg = MTLSize {
+    let tpg_sz = MTLSize {
         width: tpg[0],
         height: tpg[1],
         depth: tpg[2],
@@ -46,19 +86,22 @@ pub fn encode_direct_dispatches(
         // SAFETY: index is below the ICB's maxCommandCount (caller sized it).
         let cmd = unsafe { icb.indirectComputeCommandAtIndex(i) };
         cmd.reset();
+        if let Some((buf, slot)) = kernel {
+            // SAFETY: slot in range; buffer lives for the execute.
+            unsafe { cmd.setKernelBuffer_offset_atIndex(buf, 0, slot) };
+        }
         cmd.concurrentDispatchThreadgroups_threadsPerThreadgroup(
             MTLSize {
                 width: g[0],
                 height: g[1],
                 depth: g[2],
             },
-            tpg,
+            tpg_sz,
         );
     }
 }
 
-/// One `executeCommandsInBuffer` over `0..n` on a compute encoder that already holds the pipeline
-/// and bindings.
+/// One `executeCommandsInBuffer` over `0..n` on a compute encoder that already holds the pipeline.
 pub fn execute(
     encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
     icb: &ProtocolObject<dyn MTLIndirectCommandBuffer>,

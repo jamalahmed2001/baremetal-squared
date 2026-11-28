@@ -124,6 +124,7 @@ fn pass_label(metal: &Metal, pass: &Pass<'_, Metal>, kind: PassKind, cmds: u32, 
             groups,
         })
         .collect();
+    gpu_passes::log_all_pipes(cmds, gates, &pipes);
     gpu_passes::compute_label(cmds, gates, &pipes)
 }
 
@@ -3775,7 +3776,7 @@ impl Metal {
         Ok(())
     }
 
-    /// One ICB execute for a run of compatible direct dispatches (same pipeline, root, heaps, tpg).
+    /// One ICB execute for a run of same-pipeline direct dispatches (roots/heaps may differ).
     fn encode_compute_icb_direct(
         &self,
         e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
@@ -3787,20 +3788,78 @@ impl Metal {
     ) -> Result<(), String> {
         let d0 = run[0];
         let icb = crate::icb::make_compute_icb(&self.dev, run.len())?;
-        let groups: Vec<[usize; 3]> = run.iter().map(|d| d.groups).collect();
-        crate::icb::encode_direct_dispatches(&icb, &groups, d0.threads_per_group);
+        // One staging buffer of per-dispatch root bytes (ICB slots cannot `setBytes`).
+        let roots: Vec<std::borrow::Cow<'_, [u8]>> = run
+            .iter()
+            .map(|d| StaticSamplers::args(d.pipeline.1.as_ref(), &d.root.0))
+            .collect();
+        let align = 256usize;
+        let mut offsets = Vec::with_capacity(run.len());
+        let mut cursor = 0usize;
+        for r in &roots {
+            offsets.push(cursor);
+            cursor = (cursor + r.len().max(8)).next_multiple_of(align);
+        }
+        let staging = self
+            .dev
+            .newBufferWithLength_options(cursor.max(16), MTLResourceOptions::StorageModeShared)
+            .ok_or("icb root staging alloc")?;
+        // SAFETY: staging is shared CPU-writable; offsets lie inside `cursor`.
+        unsafe {
+            let base = staging.contents().as_ptr().cast::<u8>();
+            for (r, at) in roots.iter().zip(offsets.iter().copied()) {
+                if !r.is_empty() {
+                    std::ptr::copy_nonoverlapping(r.as_ptr(), base.add(at), r.len());
+                }
+            }
+        }
+        let mut bind_bufs: Vec<Vec<(&ProtocolObject<dyn MTLBuffer>, usize, usize)>> =
+            Vec::with_capacity(run.len());
+        for (i, d) in run.iter().enumerate() {
+            let mut v = Vec::with_capacity(3);
+            if let Some(h) = d.heaps.resource {
+                v.push((ProtocolObject::from_ref(&*h.buf), 0usize, HEAP_SLOT[0]));
+            }
+            if let Some(h) = d.heaps.sampler {
+                v.push((ProtocolObject::from_ref(&*h.buf), 0usize, HEAP_SLOT[1]));
+            }
+            if !roots[i].is_empty() || d.pipeline.1.is_some() {
+                v.push((
+                    ProtocolObject::from_ref(&*staging),
+                    offsets[i],
+                    ARGUMENT_BUFFER,
+                ));
+            }
+            bind_bufs.push(v);
+        }
+        let binds: Vec<crate::icb::DirectBind<'_>> = run
+            .iter()
+            .zip(bind_bufs.iter())
+            .map(|(d, bufs)| crate::icb::DirectBind {
+                groups: d.groups,
+                buffers: bufs.as_slice(),
+            })
+            .collect();
+        crate::icb::encode_direct_dispatches_bound(&icb, &binds, d0.threads_per_group);
         if self.gate_stats.is_some() {
             let id = Retained::as_ptr(&d0.pipeline.0) as *const u8 as usize as u32;
             for d in run {
-                self.cb_pipes.borrow_mut().push((id, d.groups.map(|g| g as u32)));
+                self.cb_pipes
+                    .borrow_mut()
+                    .push((id, d.groups.map(|g| g as u32)));
             }
         }
         e.setComputePipelineState(&d0.pipeline.0);
-        for h in [d0.heaps.resource, d0.heaps.sampler].into_iter().flatten() {
-            self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
-        }
-        self.bind_root_compute(e, &d0.root, &d0.heaps, d0.pipeline.1.as_ref(), named);
         for d in run {
+            for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
+                self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
+                self.use_heap_encoder(h, named, |r| {
+                    e.useResource_usage(r, MTLResourceUsage::Read | MTLResourceUsage::Write)
+                });
+            }
+            if let Some(t) = StaticSamplers::table(d.pipeline.1.as_ref()) {
+                e.useResource_usage(t, MTLResourceUsage::Read);
+            }
             for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
                 e.useResource_usage(
                     ProtocolObject::from_ref(&*b.buf),
@@ -3808,12 +3867,16 @@ impl Metal {
                 );
             }
         }
+        e.useResource_usage(
+            ProtocolObject::from_ref(&*staging),
+            MTLResourceUsage::Read,
+        );
         crate::icb::execute(e, &icb, run.len());
         frame_time::count(Metric::Dispatches, 1);
         Ok(())
     }
 
-    /// Same pipeline, root, heaps, and threadgroup size; both direct (no indirect record).
+    /// Same pipeline and threadgroup size; both direct. Roots/heaps may differ (bound per ICB slot).
     fn same_direct_compute_run(
         a: &crate::backend::Dispatch<'_, Metal>,
         b: &crate::backend::Dispatch<'_, Metal>,
@@ -3824,12 +3887,7 @@ impl Metal {
         if !std::ptr::eq(Retained::as_ptr(&a.pipeline.0), Retained::as_ptr(&b.pipeline.0)) {
             return false;
         }
-        if a.threads_per_group != b.threads_per_group || a.root.0 != b.root.0 {
-            return false;
-        }
-        let heap_ptr = |h: Option<&Heap>| h.map(|h| std::ptr::from_ref(h) as usize);
-        heap_ptr(a.heaps.resource) == heap_ptr(b.heaps.resource)
-            && heap_ptr(a.heaps.sampler) == heap_ptr(b.heaps.sampler)
+        a.threads_per_group == b.threads_per_group
     }
 
     fn encode_color_clear_rects(

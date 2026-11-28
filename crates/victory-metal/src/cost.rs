@@ -237,11 +237,15 @@ fn hash_prefix(path: &Path) -> String {
         .collect()
 }
 
+/// `IRDescriptorTableEntry` size (gpuVA, textureViewID, metadata).
+const ENTRY: usize = 24;
+
 fn probe_one(
     path: &Path,
     group_shapes: &[[usize; 3]],
     tpg_override: Option<[usize; 3]>,
     iters: usize,
+    uav_tex: Option<[usize; 2]>,
 ) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let hash = hash_prefix(path);
@@ -393,10 +397,77 @@ fn probe_one(
         .ok_or("scratch alloc")?;
     let gpu = scratch.gpuAddress();
 
-    // Argument buffer: user-data zeros, then a GPU address per root view / memory SRV.
+    // Optional real-sized texture UAV/SRV traffic (`--uav-tex WxH`).
+    let (uav_tex_obj, heap_buf) = if let Some([w, h]) = uav_tex {
+        let td = MTLTextureDescriptor::new();
+        td.setPixelFormat(MTLPixelFormat::RGBA16Float);
+        td.setTextureType(MTLTextureType::Type2D);
+        td.setStorageMode(MTLStorageMode::Private);
+        td.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
+        // SAFETY: nonzero dimensions from the caller.
+        unsafe {
+            td.setWidth(w);
+            td.setHeight(h);
+        }
+        let tex = dev
+            .newTextureWithDescriptor(&td)
+            .ok_or("uav-tex alloc")?;
+        let tex_id = {
+            let id = tex.gpuResourceID();
+            // MTLResourceID is a 64-bit handle on Apple Silicon.
+            unsafe { std::mem::transmute::<_, u64>(id) }
+        };
+        let max_lb = native
+            .used
+            .iter()
+            .map(|u| u.lower_bound as usize)
+            .max()
+            .unwrap_or(0);
+        let heap_len = (max_lb + 1).max(1) * ENTRY;
+        let heap = dev
+            .newBufferWithLength_options(heap_len, MTLResourceOptions::StorageModeShared)
+            .ok_or("uav-tex heap alloc")?;
+        // SAFETY: shared heap; each entry is three u64 words.
+        unsafe {
+            let base = heap.contents().as_ptr().cast::<u64>();
+            for u in &native.used {
+                let i = u.lower_bound as usize;
+                let p = base.add(i * ENTRY / 8);
+                if u.dwords >= 8 {
+                    // IRDescriptorTableSetTexture: {0, textureViewID, minLOD}.
+                    *p = 0;
+                    *p.add(1) = tex_id;
+                    *p.add(2) = 0;
+                } else {
+                    // Buffer-shaped entry → a scratch slice.
+                    let addr = gpu + ((i * 65536) % (scratch_bytes.saturating_sub(65536))) as u64;
+                    *p = addr;
+                    *p.add(1) = 0;
+                    *p.add(2) = 65536;
+                }
+            }
+        }
+        println!("  uav_tex={}x{} heap_entries≈{}", w, h, max_lb + 1);
+        (Some(tex), Some(heap))
+    } else {
+        (None, None)
+    };
+
+    // Argument buffer: user-data zeros (with table bases when a heap is bound), then root views.
     let mut ab = Vec::<u8>::new();
     let dwords = shader.user_data_dwords() as usize;
     ab.extend(std::iter::repeat_n(0u8, dwords * 4));
+    if let Some(heap) = &heap_buf {
+        let heap_gpu = heap.gpuAddress();
+        for u in &shader.user_data {
+            if matches!(u.root, victory_shader::native::RootType::Table) {
+                let at = (u.index as usize) * 4;
+                if at + 8 <= ab.len() {
+                    ab[at..at + 8].copy_from_slice(&heap_gpu.to_le_bytes());
+                }
+            }
+        }
+    }
     let view_count = shader.root_cbvs.len()
         + shader.root_srvs.len()
         + shader.root_uavs.len()
@@ -417,22 +488,41 @@ fn probe_one(
     let nop = noop_pso(&dev)?;
     let q = dev.newCommandQueue().ok_or("no queue")?;
 
-    // Warmup once per shape so first-compile noise is out of the timings.
-    for &groups in group_shapes {
-        let _ = time_dispatch(&q, &pso, groups, tpg, |e| {
-            // SAFETY: setBytes copies `ab`.
+    let bind_real = |e: &ProtocolObject<dyn MTLComputeCommandEncoder>| {
+        // SAFETY: setBytes copies `ab`.
+        unsafe {
+            e.setBytes_length_atIndex(
+                NonNull::new(ab.as_ptr() as *mut _).unwrap(),
+                ab.len(),
+                2,
+            );
+        }
+        e.useResource_usage(
+            ProtocolObject::from_ref(&*scratch),
+            MTLResourceUsage::Read | MTLResourceUsage::Write,
+        );
+        if let Some(heap) = &heap_buf {
+            // SAFETY: live heap buffer at the converter's heap bind points.
             unsafe {
-                e.setBytes_length_atIndex(
-                    NonNull::new(ab.as_ptr() as *mut _).unwrap(),
-                    ab.len(),
-                    2,
-                );
+                e.setBuffer_offset_atIndex(Some(heap), 0, 0);
+                e.setBuffer_offset_atIndex(Some(heap), 0, 1);
             }
             e.useResource_usage(
-                ProtocolObject::from_ref(&*scratch),
+                ProtocolObject::from_ref(&**heap),
                 MTLResourceUsage::Read | MTLResourceUsage::Write,
             );
-        });
+        }
+        if let Some(tex) = &uav_tex_obj {
+            e.useResource_usage(
+                ProtocolObject::from_ref(&**tex),
+                MTLResourceUsage::Read | MTLResourceUsage::Write,
+            );
+        }
+    };
+
+    // Warmup once per shape so first-compile noise is out of the timings.
+    for &groups in group_shapes {
+        let _ = time_dispatch(&q, &pso, groups, tpg, bind_real);
         let _ = time_dispatch(&q, &nop, groups, tpg, |e| {
             // SAFETY: scratch lives for the dispatch.
             unsafe { e.setBuffer_offset_atIndex(Some(&scratch), 0, 0) };
@@ -450,20 +540,7 @@ fn probe_one(
         let mut noop = Vec::with_capacity(iters);
         let mut real_err = None;
         for _ in 0..iters {
-            match time_dispatch(&q, &pso, groups, tpg, |e| {
-                // SAFETY: setBytes copies `ab`.
-                unsafe {
-                    e.setBytes_length_atIndex(
-                        NonNull::new(ab.as_ptr() as *mut _).unwrap(),
-                        ab.len(),
-                        2,
-                    );
-                }
-                e.useResource_usage(
-                    ProtocolObject::from_ref(&*scratch),
-                    MTLResourceUsage::Read | MTLResourceUsage::Write,
-                );
-            }) {
+            match time_dispatch(&q, &pso, groups, tpg, bind_real) {
                 Ok(ms) => real.push(ms),
                 Err(e) => {
                     real_err = Some(e);
@@ -601,12 +678,19 @@ fn probe_icb(n: usize, iters: usize, groups: [usize; 3], tpg: [usize; 3]) -> Res
     let time_icb = || -> Result<f64, String> {
         let icb = victory_metal::icb::make_compute_icb(&dev, n)?;
         let gs = vec![groups; n];
-        victory_metal::icb::encode_direct_dispatches(&icb, &gs, tpg);
+        victory_metal::icb::encode_direct_dispatches(
+            &icb,
+            &gs,
+            tpg,
+            Some((ProtocolObject::from_ref(&*scratch), 0)),
+        );
         let cb = q.commandBuffer().ok_or("no cb")?;
         let e = cb.computeCommandEncoder().ok_or("no enc")?;
         e.setComputePipelineState(&nop);
-        // SAFETY: scratch lives for the CB.
-        unsafe { e.setBuffer_offset_atIndex(Some(&scratch), 0, 0) };
+        e.useResource_usage(
+            ProtocolObject::from_ref(&*scratch),
+            MTLResourceUsage::Read | MTLResourceUsage::Write,
+        );
         victory_metal::icb::execute(&e, &icb, n);
         e.endEncoding();
         cb.commit();
@@ -677,6 +761,7 @@ pub fn run(args: &[String]) {
     ];
     let mut tpg = None;
     let mut iters = 16usize;
+    let mut uav_tex = None;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -715,6 +800,25 @@ pub fn run(args: &[String]) {
                         std::process::exit(2);
                     });
             }
+            "--uav-tex" => {
+                i += 1;
+                let Some(s) = args.get(i) else {
+                    eprintln!("--uav-tex needs WxH");
+                    std::process::exit(2);
+                };
+                let parts: Vec<_> = s.split(['x', 'X']).filter(|p| !p.is_empty()).collect();
+                if parts.len() != 2 {
+                    eprintln!("--uav-tex needs WxH");
+                    std::process::exit(2);
+                }
+                let w: usize = parts[0].parse().unwrap_or(0);
+                let h: usize = parts[1].parse().unwrap_or(0);
+                if w == 0 || h == 0 {
+                    eprintln!("--uav-tex needs nonzero WxH");
+                    std::process::exit(2);
+                }
+                uav_tex = Some([w, h]);
+            }
             s if s.starts_with('-') => {
                 eprintln!("unknown flag {s}");
                 std::process::exit(2);
@@ -725,12 +829,12 @@ pub fn run(args: &[String]) {
     }
     if paths.is_empty() {
         eprintln!(
-            "usage: victory-metal --cost <container> [--groups WxHxD[,...]] [--tpg XxYxZ] [--iters N]"
+            "usage: victory-metal --cost <container> [--groups WxHxD[,...]] [--tpg XxYxZ] [--uav-tex WxH] [--iters N]"
         );
         std::process::exit(2);
     }
     for p in &paths {
-        if let Err(e) = probe_one(p, &groups, tpg, iters) {
+        if let Err(e) = probe_one(p, &groups, tpg, iters, uav_tex) {
             println!("hash={}: FAILED {e}", hash_prefix(p));
         }
         println!();

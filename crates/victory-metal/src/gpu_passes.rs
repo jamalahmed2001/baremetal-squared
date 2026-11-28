@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use std::sync::{Mutex, OnceLock};
 
 const TOP_N: usize = 12;
-/// Enough for a multi-pipe top-3 with `tpg=` / `groups=` (counts/hashes only).
+/// Top-label cap (counts/hashes only). Full multi-pipe lists go to `gpu pass pipes:`.
 const LABEL_CAP: usize = 192;
 
 #[inline]
@@ -410,28 +410,51 @@ pub fn compute_label(cmds: u32, gates: u32, pipes: &[ComputePipeShare]) -> Strin
     }
     let _ = write!(&mut s, " pipes={}", ranked.len());
     for p in ranked.iter().take(3) {
-        let _ = write!(
-            &mut s,
-            " {}×{} tpg={}x{}x{}",
-            short_pipe_name(&p.name),
-            p.cmds,
-            p.threads_per_group[0],
-            p.threads_per_group[1],
-            p.threads_per_group[2]
-        );
-        match p.groups {
-            Some(g) => {
-                let _ = write!(&mut s, " groups={}x{}x{}", g[0], g[1], g[2]);
-            }
-            None => {
-                let _ = write!(&mut s, " indirect");
-            }
-        }
+        append_pipe(&mut s, p);
     }
     if ranked.len() > 3 {
         let _ = write!(&mut s, " …");
     }
     s
+}
+
+fn append_pipe(s: &mut String, p: &ComputePipeShare) {
+    let _ = write!(
+        s,
+        " {}×{} tpg={}x{}x{}",
+        short_pipe_name(&p.name),
+        p.cmds,
+        p.threads_per_group[0],
+        p.threads_per_group[1],
+        p.threads_per_group[2]
+    );
+    match p.groups {
+        Some(g) => {
+            let _ = write!(s, " groups={}x{}x{}", g[0], g[1], g[2]);
+        }
+        None => {
+            let _ = write!(s, " indirect");
+        }
+    }
+}
+
+/// Uncapped list of every pipe in a multi-pipe compute pass (hashes/counts only).
+pub fn log_all_pipes(cmds: u32, gates: u32, pipes: &[ComputePipeShare]) {
+    if !enabled() || pipes.len() <= 3 {
+        return;
+    }
+    let mut ranked = pipes.to_vec();
+    ranked.sort_by(|a, b| b.cmds.cmp(&a.cmds).then_with(|| a.name.cmp(&b.name)));
+    let mut s = String::new();
+    let _ = write!(&mut s, "cmds={cmds}");
+    if gates != 0 {
+        let _ = write!(&mut s, " gates={gates}");
+    }
+    let _ = write!(&mut s, " pipes={}", ranked.len());
+    for p in &ranked {
+        append_pipe(&mut s, p);
+    }
+    tracing::warn!("gpu pass pipes:{s}");
 }
 
 fn short_pipe_name(name: &str) -> String {
@@ -555,5 +578,13 @@ mod tests {
             short_pipe_name("compute 0123456789abcdef0123456789abcdef"),
             "0123456789abcdef"
         );
+        // Full dump names every pipe, including the 4th the top label drops.
+        let mut full = String::from("cmds=1060 gates=3 pipes=4");
+        let mut ranked = pipes.to_vec();
+        ranked.sort_by(|a, b| b.cmds.cmp(&a.cmds).then_with(|| a.name.cmp(&b.name)));
+        for p in &ranked {
+            append_pipe(&mut full, p);
+        }
+        assert!(full.contains("dddddddddddddddd×10 tpg=64x1x1 groups=2x1x1"), "{full}");
     }
 }
