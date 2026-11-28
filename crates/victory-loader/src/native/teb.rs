@@ -41,6 +41,116 @@ pub const OFF_IN_HOST_CTX: usize = 0x1F20;
 pub const OFF_IN_HOST_RBP: usize = 0x1F28;
 /// Modules with static TLS one thread can hold (the array's length).
 pub const MAX_TLS_MODULES: usize = 64;
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".p2align 4",
+    ".globl _victory_GetLastError",
+    "_victory_GetLastError:",
+    "mov eax, gs:[{last_error}]",
+    "ret",
+    ".p2align 4",
+    ".globl _victory_SetLastError",
+    "_victory_SetLastError:",
+    "mov gs:[{last_error}], ecx",
+    "ret",
+    ".p2align 4",
+    ".globl _victory_TlsGetValue",
+    "_victory_TlsGetValue:",
+    "cmp ecx, {slots}",
+    "jae 1f",
+    "mov dword ptr gs:[{last_error}], 0",
+    "mov rax, gs:[rcx*8 + {tls_slots}]",
+    "ret",
+    "1:",
+    "mov dword ptr gs:[{last_error}], 87",
+    "xor eax, eax",
+    "ret",
+    ".p2align 4",
+    ".globl _victory_TlsSetValue",
+    "_victory_TlsSetValue:",
+    "cmp ecx, {slots}",
+    "jae 1f",
+    "mov gs:[rcx*8 + {tls_slots}], rdx",
+    "mov dword ptr gs:[{last_error}], 0",
+    "mov eax, 1",
+    "ret",
+    "1:",
+    "mov dword ptr gs:[{last_error}], 87",
+    "xor eax, eax",
+    "ret",
+    ".p2align 4",
+    ".globl _victory_GetCurrentThreadId",
+    "_victory_GetCurrentThreadId:",
+    "mov eax, gs:[{thread_id}]",
+    "ret",
+    ".p2align 4",
+    ".globl _victory_GetCurrentProcessId",
+    "_victory_GetCurrentProcessId:",
+    "mov eax, gs:[{process_id}]",
+    "ret",
+    ".p2align 4",
+    ".globl _victory_GetCurrentProcess",
+    "_victory_GetCurrentProcess:",
+    "mov rax, -1",
+    "ret",
+    ".p2align 4",
+    ".globl _victory_GetCurrentThread",
+    "_victory_GetCurrentThread:",
+    "mov rax, -2",
+    "ret",
+    last_error = const OFF_LAST_ERROR,
+    tls_slots = const OFF_TLS_SLOTS,
+    slots = const TLS_SLOT_COUNT,
+    thread_id = const OFF_THREAD_ID,
+    process_id = const OFF_PROCESS_ID,
+);
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "win64" {
+    fn victory_GetLastError() -> u32;
+    fn victory_SetLastError(code: u32);
+    fn victory_TlsGetValue(index: u32) -> usize;
+    fn victory_TlsSetValue(index: u32, value: usize) -> u32;
+    fn victory_GetCurrentThreadId() -> u32;
+    fn victory_GetCurrentProcessId() -> u32;
+    fn victory_GetCurrentProcess() -> isize;
+    fn victory_GetCurrentThread() -> isize;
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn direct_get_last_error_address() -> usize {
+    victory_GetLastError as *const () as usize
+}
+#[cfg(target_arch = "x86_64")]
+pub fn direct_set_last_error_address() -> usize {
+    victory_SetLastError as *const () as usize
+}
+#[cfg(target_arch = "x86_64")]
+pub fn direct_tls_get_value_address() -> usize {
+    victory_TlsGetValue as *const () as usize
+}
+#[cfg(target_arch = "x86_64")]
+pub fn direct_tls_set_value_address() -> usize {
+    victory_TlsSetValue as *const () as usize
+}
+#[cfg(target_arch = "x86_64")]
+pub fn direct_get_current_thread_id_address() -> usize {
+    victory_GetCurrentThreadId as *const () as usize
+}
+#[cfg(target_arch = "x86_64")]
+pub fn direct_get_current_process_id_address() -> usize {
+    victory_GetCurrentProcessId as *const () as usize
+}
+#[cfg(target_arch = "x86_64")]
+pub fn direct_get_current_process_address() -> usize {
+    victory_GetCurrentProcess as *const () as usize
+}
+#[cfg(target_arch = "x86_64")]
+pub fn direct_get_current_thread_address() -> usize {
+    victory_GetCurrentThread as *const () as usize
+}
+
 const PEB_SIZE: usize = 0x800;
 const OFF_PEB_IMAGE_BASE: usize = 0x10;
 
@@ -336,5 +446,71 @@ mod tests {
         let bytes = unsafe { std::slice::from_raw_parts(block, 16) };
         assert_eq!(&bytes[..8], &init);
         assert_eq!(&bytes[8..16], &[0u8; 8]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn direct_last_error_reads_and_writes_the_callers_gs_base() {
+        unsafe fn set_gs(base: usize) {
+            #[allow(unused_unsafe)]
+            unsafe {
+                std::arch::asm!(
+                    "mov rdi, {base}",
+                    "mov eax, 0x3000003",
+                    "syscall",
+                    base = in(reg) base,
+                    out("rax") _,
+                    lateout("rcx") _,
+                    lateout("r11") _,
+                    options(nostack),
+                );
+            }
+        }
+        let mut fake = vec![0u8; TEB_SIZE];
+        fake[OFF_LAST_ERROR..OFF_LAST_ERROR + 4].copy_from_slice(&0xBEEFu32.to_le_bytes());
+        let fake_base = fake.as_mut_ptr() as usize;
+        let host_gs = host_tsd_base();
+        struct Restore(usize);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe { set_gs(self.0) };
+            }
+        }
+        let _restore = Restore(host_gs);
+        fake[OFF_TLS_SLOTS + 3 * 8..OFF_TLS_SLOTS + 4 * 8].copy_from_slice(&0xABCDusize.to_le_bytes());
+        fake[OFF_THREAD_ID..OFF_THREAD_ID + 4].copy_from_slice(&0x7EADu32.to_le_bytes());
+        fake[OFF_PROCESS_ID..OFF_PROCESS_ID + 4].copy_from_slice(&0xC0DEu32.to_le_bytes());
+        let got;
+        let wrote;
+        let (tls_ok, tls_bad, tls_wrote, tls_err, tid, pid, hproc, hthread);
+        unsafe {
+            set_gs(fake_base);
+            got = victory_GetLastError();
+            victory_SetLastError(0x1234);
+            wrote = u32::from_le_bytes(fake[OFF_LAST_ERROR..OFF_LAST_ERROR + 4].try_into().unwrap());
+            tls_ok = victory_TlsGetValue(3);
+            tls_wrote = victory_TlsSetValue(4, 0x5678);
+            tls_bad = victory_TlsGetValue(TLS_SLOT_COUNT as u32);
+            tls_err = u32::from_le_bytes(fake[OFF_LAST_ERROR..OFF_LAST_ERROR + 4].try_into().unwrap());
+            tid = victory_GetCurrentThreadId();
+            pid = victory_GetCurrentProcessId();
+            hproc = victory_GetCurrentProcess();
+            hthread = victory_GetCurrentThread();
+            set_gs(host_gs);
+        }
+        assert_eq!(got, 0xBEEF);
+        assert_eq!(wrote, 0x1234);
+        assert_eq!(tls_ok, 0xABCD);
+        assert_eq!(tls_wrote, 1);
+        assert_eq!(
+            usize::from_le_bytes(fake[OFF_TLS_SLOTS + 4 * 8..OFF_TLS_SLOTS + 5 * 8].try_into().unwrap()),
+            0x5678
+        );
+        assert_eq!(tls_bad, 0);
+        assert_eq!(tls_err, 87);
+        assert_eq!(tid, 0x7EAD);
+        assert_eq!(pid, 0xC0DE);
+        assert_eq!(hproc, -1);
+        assert_eq!(hthread, -2);
     }
 }

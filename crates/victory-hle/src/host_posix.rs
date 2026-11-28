@@ -957,15 +957,6 @@ pub extern "system" fn GetExitCodeThread(handle: *mut c_void, code: *mut u32) ->
 /// The function table `HostPolicy` consults on macOS.
 pub(crate) fn lookup(dll: &str, name: &str) -> Option<usize> {
     let dll = dll.to_ascii_lowercase();
-    if let Some(address) = system::lookup(&dll, name)
-        .or_else(|| ucrt::lookup(&dll, name))
-        .or_else(|| winsock::lookup(&dll, name))
-        .or_else(|| winhttp::lookup(&dll, name))
-        .or_else(|| mf::lookup(&dll, name))
-        .or_else(|| xaudio2::lookup(&dll, name))
-    {
-        return Some(address);
-    }
     // The API sets and kernelbase forward to kernel32's functions; the
     // exception functions are ntdll's (and `__C_specific_handler` the C
     // runtime's).
@@ -976,6 +967,34 @@ pub(crate) fn lookup(dll: &str, name: &str) -> Option<usize> {
         || (dll.starts_with("vcruntime140")
             && victory_loader::native::dll::find(&dll).is_none())
         || dll.starts_with("api-ms-win-core-");
+    // TEB-only / constant functions: no bridge GS swap (~370 ns each way). x86_64 Rosetta only.
+    #[cfg(target_arch = "x86_64")]
+    if kernel {
+        let direct = |address: usize| {
+            native::declare_direct(address);
+            Some(address)
+        };
+        match name {
+            "GetLastError" => return direct(teb::direct_get_last_error_address()),
+            "SetLastError" => return direct(teb::direct_set_last_error_address()),
+            "TlsGetValue" => return direct(teb::direct_tls_get_value_address()),
+            "TlsSetValue" => return direct(teb::direct_tls_set_value_address()),
+            "GetCurrentThreadId" => return direct(teb::direct_get_current_thread_id_address()),
+            "GetCurrentProcessId" => return direct(teb::direct_get_current_process_id_address()),
+            "GetCurrentProcess" => return direct(teb::direct_get_current_process_address()),
+            "GetCurrentThread" => return direct(teb::direct_get_current_thread_address()),
+            _ => {}
+        }
+    }
+    if let Some(address) = system::lookup(&dll, name)
+        .or_else(|| ucrt::lookup(&dll, name))
+        .or_else(|| winsock::lookup(&dll, name))
+        .or_else(|| winhttp::lookup(&dll, name))
+        .or_else(|| mf::lookup(&dll, name))
+        .or_else(|| xaudio2::lookup(&dll, name))
+    {
+        return Some(address);
+    }
     if !kernel {
         return None;
     }
@@ -1558,5 +1577,36 @@ mod memory_tests {
         assert_eq!(CloseHandle(auto_ev), 1);
         assert_eq!(CloseHandle(other_ev), 1);
         assert_eq!(CloseHandle(never_ev), 1);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn teb_only_functions_are_bound_direct_so_the_title_needs_no_bridge_stub() {
+        for dll in [
+            "kernel32.dll",
+            "kernelbase.dll",
+            "ntdll.dll",
+            "api-ms-win-core-errorhandling-l1-1-0.dll",
+        ] {
+            let get = lookup(dll, "GetLastError").expect("GetLastError resolves");
+            let set = lookup(dll, "SetLastError").expect("SetLastError resolves");
+            assert_eq!(get, teb::direct_get_last_error_address(), "{dll}");
+            assert_eq!(set, teb::direct_set_last_error_address(), "{dll}");
+            let tls_get = lookup(dll, "TlsGetValue").expect("TlsGetValue resolves");
+            let tls_set = lookup(dll, "TlsSetValue").expect("TlsSetValue resolves");
+            assert_eq!(tls_get, teb::direct_tls_get_value_address(), "{dll}");
+            assert_eq!(tls_set, teb::direct_tls_set_value_address(), "{dll}");
+            let tid = lookup(dll, "GetCurrentThreadId").expect("GetCurrentThreadId resolves");
+            let pid = lookup(dll, "GetCurrentProcessId").expect("GetCurrentProcessId resolves");
+            assert_eq!(tid, teb::direct_get_current_thread_id_address(), "{dll}");
+            assert_eq!(pid, teb::direct_get_current_process_id_address(), "{dll}");
+            let hproc = lookup(dll, "GetCurrentProcess").expect("GetCurrentProcess resolves");
+            let hthread = lookup(dll, "GetCurrentThread").expect("GetCurrentThread resolves");
+            assert_eq!(hproc, teb::direct_get_current_process_address(), "{dll}");
+            assert_eq!(hthread, teb::direct_get_current_thread_address(), "{dll}");
+            for address in [get, set, tls_get, tls_set, tid, pid, hproc, hthread] {
+                assert_eq!(native::bridge::stub_for(address).unwrap(), address, "{dll}");
+            }
+        }
     }
 }
