@@ -72,6 +72,32 @@ struct Map {
     offset: usize,
 }
 
+/// Half-open title ranges the pool table changed since the last [`PoolTable::take_dirty`].
+/// [`DirtyRanges::Full`] means walk every followed view (flooded log or a whole-table event).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirtyRanges {
+    Full,
+    Ranges(Vec<(usize, usize)>),
+}
+
+impl DirtyRanges {
+    /// Whether `[base, end)` (half-open title addresses) overlaps any dirty range.
+    #[inline]
+    pub fn overlaps(&self, base: usize, end: usize) -> bool {
+        match self {
+            Self::Full => true,
+            Self::Ranges(r) => r.iter().any(|&(a, e)| base < e && a < end),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Ranges(r) if r.is_empty())
+    }
+}
+
+/// Cap on coalesced dirty ranges before a follow must walk every view.
+const DIRTY_CAP: usize = 256;
+
 #[derive(Default)]
 struct Inner {
     pools: BTreeMap<usize, PoolInfo>,
@@ -81,12 +107,42 @@ struct Inner {
     released: Vec<usize>,
     /// Counts every change to pools and mappings ([`PoolTable::generation`]).
     generation: u64,
+    /// Coalesced title ranges changed since the last [`PoolTable::take_dirty`].
+    dirty: Vec<(usize, usize)>,
+    /// `dirty` overflowed [`DIRTY_CAP`]: next take reports [`DirtyRanges::Full`].
+    dirty_full: bool,
 }
 
 impl Inner {
+    /// Records that title `[at, at + len)` changed (map, unmap, or cut).
+    fn note_dirty(&mut self, at: usize, len: usize) {
+        if self.dirty_full || len == 0 {
+            return;
+        }
+        let end = at.saturating_add(len);
+        if end <= at {
+            return;
+        }
+        if let Some(last) = self.dirty.last_mut() {
+            // Overlap or touch: coalesce (mappings are often adjacent pages).
+            if at <= last.1 && end >= last.0 {
+                last.0 = last.0.min(at);
+                last.1 = last.1.max(end);
+                return;
+            }
+        }
+        if self.dirty.len() >= DIRTY_CAP {
+            self.dirty.clear();
+            self.dirty_full = true;
+            return;
+        }
+        self.dirty.push((at, end));
+    }
+
     /// Removes `[at, at + len)` from the mappings, keeping what is left of any it cuts.
     fn cut(&mut self, at: usize, len: usize) {
         self.generation += 1;
+        self.note_dirty(at, len);
         let end = at + len;
         // Only the immediate predecessor can overlap the start of the cut.
         let mut preceding = self
@@ -292,6 +348,27 @@ impl PoolTable {
         std::mem::take(&mut self.lock().released)
     }
 
+    /// Current dirty ranges without clearing (for [`super::host::NativeHost::refresh_spans`]).
+    pub fn dirty(&self) -> DirtyRanges {
+        let g = self.lock();
+        if g.dirty_full {
+            return DirtyRanges::Full;
+        }
+        DirtyRanges::Ranges(g.dirty.clone())
+    }
+
+    /// Title ranges that changed since the last call (for change-only follow). Empty means no
+    /// mapping changed; [`DirtyRanges::Full`] means walk every followed view.
+    pub fn take_dirty(&self) -> DirtyRanges {
+        let mut g = self.lock();
+        if g.dirty_full {
+            g.dirty_full = false;
+            g.dirty.clear();
+            return DirtyRanges::Full;
+        }
+        DirtyRanges::Ranges(std::mem::take(&mut g.dirty))
+    }
+
     /// Reads `[addr, addr + out.len())` across the title-address spans mapped in this table,
     /// coalescing adjacent mappings (even across different pools or out-of-order physical pages)
     /// into one `read_span` call each and zeroing unmapped gaps without calling `read_span` or
@@ -378,9 +455,23 @@ impl PoolObserver for PoolTable {
     fn pool_released(&self, pool: &PoolInfo) {
         let mut g = self.lock();
         g.generation += 1;
+        let gone: Vec<(usize, usize)> = g
+            .maps
+            .iter()
+            .filter(|(_, m)| m.pool == pool.id)
+            .map(|(&at, m)| (at, m.len))
+            .collect();
         g.pools.remove(&pool.id);
         g.maps.retain(|_, m| m.pool != pool.id);
         g.released.push(pool.id);
+        if gone.len() > DIRTY_CAP {
+            g.dirty.clear();
+            g.dirty_full = true;
+        } else {
+            for (at, len) in gone {
+                g.note_dirty(at, len);
+            }
+        }
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
 
@@ -416,6 +507,29 @@ mod tests {
             base: 0x1000_0000 * id,
             len: 0x100_0000,
             memory_entry: None,
+        }
+    }
+
+    #[test]
+    fn take_dirty_coalesces_maps_and_reports_empty_after_pool_created_alone() {
+        let t = PoolTable::default();
+        let p = pool(1);
+        t.pool_created(&p);
+        assert!(t.take_dirty().is_empty(), "pool_created leaves no dirty ranges");
+        t.mapped(0x7000_0000, 0x10_0000, &p, 0);
+        t.mapped(0x7010_0000, 0x10_0000, &p, 0x10_0000);
+        match t.take_dirty() {
+            DirtyRanges::Ranges(r) => {
+                assert_eq!(r, vec![(0x7000_0000, 0x7020_0000)], "adjacent maps coalesce");
+            }
+            DirtyRanges::Full => panic!("two maps must not flood"),
+        }
+        assert!(t.take_dirty().is_empty());
+        t.mapped(0x8000_0000, 0x1000, &p, 0);
+        t.unmapped(0x8000_0000, 0x1000);
+        match t.take_dirty() {
+            DirtyRanges::Ranges(r) => assert_eq!(r, vec![(0x8000_0000, 0x8000_1000)]),
+            DirtyRanges::Full => panic!("unmap of one range must not flood"),
         }
     }
 

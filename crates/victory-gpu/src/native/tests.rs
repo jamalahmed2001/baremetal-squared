@@ -507,12 +507,13 @@ fn copies_of_a_wrapped_view_are_followed_with_one_walk() {
     crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &uav, start + 96);
     assert!(h.mirror(start + 96).unwrap());
     let walks = || super::host::SIGNATURES.with(|n| n.replace(0));
-    // A pool-table change elsewhere: one walk for the three copies and one for the output's view
-    // (one pool run holds it, and it is followed too), none moved.
+    // Drain setup maps' dirty ranges so the next look is change-only.
+    run(&h, &[]);
+    // A pool-table change elsewhere: generation bumps with no mapping dirty → no re-sign.
     h.memory().pool_created(&PoolInfo { id: 2, base: 0x1000, len: 0x1000, memory_entry: None });
     walks();
     run(&h, &[]);
-    assert_eq!(walks(), 2);
+    assert_eq!(walks(), 0, "pool_created alone leaves no dirty ranges under FOLLOW_CHANGED");
     // Remapped under them: one comparison walk a range, then one fresh validation of the
     // remapped wrap; the two other copies hold the same record and replay that decode from the
     // mirror cache, which is keyed by the mapping generation the validation just checked.
@@ -527,10 +528,9 @@ fn copies_of_a_wrapped_view_are_followed_with_one_walk() {
     l.dispatch(1, 1, 1).unwrap();
     walks();
     run(&h, &[&l]);
-    // Two ranges compared (the copies', the output's). Remapped wrap validation goes through
-    // main's generation-tagged `title_alias` / `memory.signature`, which does not bump
-    // SIGNATURES (pr437real's `alias_signature` path did; that expect was 3 + reaches_out).
-    assert_eq!(walks(), 2);
+    // Change-only follow (`VICTORY_FOLLOW_CHANGED`): only the remapped copies' range is
+    // re-signed; the output view is outside the dirty page and is skipped.
+    assert_eq!(walks(), 1);
     let expect: Vec<u32> = (0..64u32).map(|i| if i < 32 { i * 3 + 1 } else { (i + 68) * 3 + 1 }).collect();
     assert_eq!(title.read::<u32>(dst, 64), expect);
     drop(slots);

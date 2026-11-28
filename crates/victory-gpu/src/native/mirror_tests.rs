@@ -896,17 +896,17 @@ fn copied_wraps_follow_remaps_and_gaps_with_one_comparison_walk() {
         assert!(h.mirror(start + 32 * i).unwrap());
     }
     let walks = || SIGNATURES.with(|n| n.replace(0));
+    // Drain dirty ranges from the setup maps so the next look is change-only.
+    h.follow_title_pages();
     h.memory.pool_created(&PoolInfo { id: 2, base: 0x2000_0000, len: PAGE, memory_entry: None });
     walks();
     h.follow_title_pages();
-    assert_eq!(walks(), 1);
+    assert_eq!(walks(), 0, "pool_created alone does not re-sign followed views");
     let old = h.aliases.borrow()[&(VA as u64, (VA + 2 * PAGE) as u64)].3.clone();
     let writes = h.backend.writes.get();
     h.memory.mapped(VA + PAGE, PAGE, &pool, 3 * PAGE);
     h.follow_title_pages();
-    // Main's generation-tagged `title_alias` (docs/native-host.md) resolves the remapped wrap
-    // through `memory.signature` without a second `alias_signature` walk; only the comparison
-    // walk bumps SIGNATURES. Cached copies still remirror (3 writes) from the shared wrap.
+    // Remap dirties that page: one signature walk; remirror still refreshes every copy.
     assert_eq!(walks(), 1, "one comparison walk; remapped wrap validation is not a SIGNATURES walk");
     assert_eq!(h.backend.writes.get() - writes, 3);
     let aliases = h.aliases.borrow();
@@ -933,6 +933,69 @@ fn copied_wraps_follow_remaps_and_gaps_with_one_comparison_walk() {
     assert!(signature.is_some() && heap.title_views.borrow().len() == 3);
     assert!(heap.title_views.borrow().values().all(|v| v.2 == signature), "a view one pool run holds follows its pages");
     assert!(heap.spanned.borrow().is_empty());
+}
+
+/// Change-only follow (`VICTORY_FOLLOW_CHANGED`, default on): a remap under one view remirrors
+/// that view and leaves a far view's signature walk uncounted; the full walk (`=0`) matches the
+/// remirror set.
+#[test]
+fn follow_changed_only_resigns_views_over_dirty_ranges() {
+    const PAGE: usize = 16384;
+    const NEAR: usize = 0x7300_0000;
+    const FAR: usize = 0x7400_0000;
+    let pool = PoolInfo { id: 1, base: 0x1000_0000, len: 8 * PAGE, memory_entry: None };
+    let run = |changed: bool| {
+        let mut h = NativeHost::new(Recording::default());
+        h.follow_changed = changed;
+        h.memory.mapped(NEAR, PAGE, &pool, 0);
+        h.memory.mapped(FAR, PAGE, &pool, PAGE);
+        let records = [0u32; 16];
+        let start = records.as_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 2).unwrap();
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        for (i, va) in [NEAR + 64, FAR + 64].into_iter().enumerate() {
+            let mut view = [0u32; 16];
+            (view[1], view[6], view[8], view[10]) = (1, 64, 1, va as u32);
+            crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &view, start + 32 * i as u64);
+            assert!(h.mirror(start + 32 * i as u64).unwrap());
+        }
+        h.follow_title_pages(); // drain setup dirty
+        let before = h.backend.writes.get();
+        let skipped = h.follow_skipped();
+        let checked = h.follow_checked();
+        let walks = || SIGNATURES.with(|n| n.replace(0));
+        walks();
+        h.memory.mapped(NEAR, PAGE, &pool, 2 * PAGE);
+        h.follow_title_pages();
+        let sig_walks = walks();
+        let writes = h.backend.writes.get() - before;
+        let near_at = heap.heap.borrow()[&0].0;
+        let far_at = heap.heap.borrow()[&1].0;
+        (
+            changed,
+            sig_walks,
+            writes,
+            h.follow_checked() - checked,
+            h.follow_skipped() - skipped,
+            near_at,
+            far_at,
+        )
+    };
+    let on = run(true);
+    let off = run(false);
+    assert_eq!(on.1, 1, "change-only: one signature walk for the dirty near range");
+    assert_eq!(on.2, 1, "change-only: only the near entry remirrors");
+    assert_eq!(on.3, 1, "change-only: one view checked");
+    assert_eq!(on.4, 1, "change-only: far view skipped");
+    assert_eq!(off.1, 2, "full walk: both distinct ranges re-signed");
+    assert_eq!(off.2, 1, "full walk: far signature unchanged, only near remirrors");
+    assert_eq!(off.3, 2, "full walk: both views checked");
+    assert_eq!(off.4, 0, "full walk: nothing skipped");
+    // Same GPU-visible outcome: near moved, far stayed.
+    assert_eq!(on.5, off.5);
+    assert_eq!(on.6, off.6);
+    assert_ne!(on.5, 0);
 }
 
 /// A view one pool run holds is followed on both mirror paths (the quick one takes its mapping's

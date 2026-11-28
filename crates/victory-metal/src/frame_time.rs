@@ -121,6 +121,8 @@ metrics! {
     Remirror => ("remirror", Ms),
     Remirrors => ("remirrors", Count),
     RefreshSpans => ("refresh_spans", Ms),
+    FollowCheck => ("follow_check", Count),
+    FollowSkip => ("follow_skip", Count),
     Twin => ("twin", Ms),
     Backend => ("backend", Ms),
     Cbs => ("cbs", Count),
