@@ -700,7 +700,7 @@ impl ComputeBackend for Metal {
     }
 
     fn name_pipeline(&self, p: &Pipeline, name: &str) {
-        if self.trace_fails || self.gate_stats.is_some() {
+        if self.trace_fails || self.gate_stats.is_some() || crate::gpu_passes::enabled() {
             let key = Retained::as_ptr(&p.0) as *const u8 as usize;
             self.pipe_names.borrow_mut().insert(key, name.to_string());
         }

@@ -83,6 +83,50 @@ fn summarize_pass(pass: &Pass<'_, Metal>) -> (PassKind, u32, u32, u32) {
     }
 }
 
+fn pass_label(metal: &Metal, pass: &Pass<'_, Metal>, kind: PassKind, cmds: u32, gates: u32, mesh_extra: u32) -> String {
+    let Pass::Compute(dispatches) = pass else {
+        return gpu_passes::label(kind, cmds, gates, mesh_extra);
+    };
+    let names = metal.pipe_names.borrow();
+    let mut by_key: HashMap<usize, (String, u32, [usize; 3], Option<[usize; 3]>, bool)> = HashMap::new();
+    for d in dispatches.iter().filter(|d| d.indirect.is_some() || !d.groups.contains(&0)) {
+        let key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
+        let entry = by_key.entry(key).or_insert_with(|| {
+            let name = names
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| format!("{key:#x}"));
+            (name, 0, d.threads_per_group, None, false)
+        });
+        entry.1 += 1;
+        entry.2 = d.threads_per_group;
+        if d.indirect.is_some() {
+            entry.4 = true;
+            entry.3 = None;
+        } else if !entry.4 {
+            match entry.3 {
+                None => entry.3 = Some(d.groups),
+                Some(prev) if prev != d.groups => {
+                    entry.4 = true;
+                    entry.3 = None;
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    drop(names);
+    let pipes: Vec<_> = by_key
+        .into_values()
+        .map(|(name, cmds, threads_per_group, groups, _)| gpu_passes::ComputePipeShare {
+            name,
+            cmds,
+            threads_per_group,
+            groups,
+        })
+        .collect();
+    gpu_passes::compute_label(cmds, gates, &pipes)
+}
+
 /// `IRDescriptorTableEntry`: `{ gpuVA, textureViewID, metadata }`.
 const ENTRY: usize = 24;
 
@@ -1705,7 +1749,7 @@ impl GraphicsBackend for Metal {
     }
 
     fn name_render_pipeline(&self, p: &RenderPipeline, name: &str) {
-        if self.trace_fails || self.gate_stats.is_some() {
+        if self.trace_fails || self.gate_stats.is_some() || gpu_passes::enabled() {
             let key = Retained::as_ptr(&p.pso) as *const u8 as usize;
             self.pipe_names.borrow_mut().insert(key, name.to_string());
         }
@@ -1790,7 +1834,7 @@ impl GraphicsBackend for Metal {
                 let (kind, cmds, gates, mesh_extra) = summarize_pass(pass);
                 gpu_passes::open(
                     kind,
-                    &gpu_passes::label(kind, cmds, gates, mesh_extra),
+                    &pass_label(self, pass, kind, cmds, gates, mesh_extra),
                     cmds,
                     gates,
                     mesh_extra,

@@ -366,6 +366,66 @@ pub fn label(kind: PassKind, cmds: u32, gates: u32, mesh_extra: u32) -> String {
     s
 }
 
+/// Pipeline share of a compute pass: hash name, cmds, `numthreads`, direct groups (or none).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComputePipeShare {
+    pub name: String,
+    pub cmds: u32,
+    pub threads_per_group: [usize; 3],
+    pub groups: Option<[usize; 3]>,
+}
+
+/// Compute-pass label: shader hash(es), thread-group size, group counts (hashes/counts only).
+pub fn compute_label(cmds: u32, gates: u32, pipes: &[ComputePipeShare]) -> String {
+    let mut s = String::new();
+    let _ = write!(&mut s, "compute cmds={cmds}");
+    if gates != 0 {
+        let _ = write!(&mut s, " gates={gates}");
+    }
+    if pipes.is_empty() {
+        return s;
+    }
+    let mut ranked = pipes.to_vec();
+    ranked.sort_by(|a, b| b.cmds.cmp(&a.cmds).then_with(|| a.name.cmp(&b.name)));
+    if ranked.len() == 1 {
+        let p = &ranked[0];
+        let _ = write!(
+            &mut s,
+            " {} tpg={}x{}x{}",
+            short_pipe_name(&p.name),
+            p.threads_per_group[0],
+            p.threads_per_group[1],
+            p.threads_per_group[2]
+        );
+        match p.groups {
+            Some(g) => {
+                let _ = write!(&mut s, " groups={}x{}x{}", g[0], g[1], g[2]);
+            }
+            None => {
+                let _ = write!(&mut s, " indirect");
+            }
+        }
+        return s;
+    }
+    let _ = write!(&mut s, " pipes={}", ranked.len());
+    for p in ranked.iter().take(3) {
+        let _ = write!(&mut s, " {}×{}", short_pipe_name(&p.name), p.cmds);
+    }
+    if ranked.len() > 3 {
+        let _ = write!(&mut s, " …");
+    }
+    s
+}
+
+fn short_pipe_name(name: &str) -> String {
+    let rest = name.strip_prefix("compute ").unwrap_or(name);
+    let token = rest.split_whitespace().next().unwrap_or(rest);
+    if token.len() <= 16 {
+        return token.to_string();
+    }
+    token.chars().rev().take(16).collect::<String>().chars().rev().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,5 +480,61 @@ mod tests {
         assert_eq!(cap_label(&"y".repeat(200)).chars().count(), LABEL_CAP);
         assert_eq!(gpu_ns(1.0, 1.04), 40_000_000);
         assert_eq!(gpu_ns(0.0, 1.0), 0);
+    }
+
+    #[test]
+    fn compute_label_names_one_pipeline_by_hash_and_groups() {
+        let pipes = [ComputePipeShare {
+            name: "compute deadbeefcafef00d".into(),
+            cmds: 15,
+            threads_per_group: [8, 8, 1],
+            groups: Some([64, 64, 1]),
+        }];
+        let line = compute_label(15, 0, &pipes);
+        assert_eq!(
+            line,
+            "compute cmds=15 deadbeefcafef00d tpg=8x8x1 groups=64x64x1"
+        );
+        assert!(line.len() <= LABEL_CAP, "{line}");
+    }
+
+    #[test]
+    fn compute_label_ranks_mixed_pipelines_without_game_bytes() {
+        let pipes = [
+            ComputePipeShare {
+                name: "compute aaaaaaaaaaaaaaaa".into(),
+                cmds: 100,
+                threads_per_group: [64, 1, 1],
+                groups: Some([1, 1, 1]),
+            },
+            ComputePipeShare {
+                name: "compute bbbbbbbbbbbbbbbb".into(),
+                cmds: 900,
+                threads_per_group: [64, 1, 1],
+                groups: None,
+            },
+            ComputePipeShare {
+                name: "compute cccccccccccccccc".into(),
+                cmds: 50,
+                threads_per_group: [8, 8, 1],
+                groups: Some([4, 4, 1]),
+            },
+            ComputePipeShare {
+                name: "compute dddddddddddddddd".into(),
+                cmds: 10,
+                threads_per_group: [64, 1, 1],
+                groups: Some([2, 1, 1]),
+            },
+        ];
+        let line = compute_label(1060, 3, &pipes);
+        assert!(line.starts_with("compute cmds=1060 gates=3 pipes=4"), "{line}");
+        assert!(line.contains("bbbbbbbbbbbbbbbb×900"), "{line}");
+        assert!(line.contains("aaaaaaaaaaaaaaaa×100"), "{line}");
+        assert!(line.contains('…'), "{line}");
+        assert_eq!(short_pipe_name("compute deadbeefcafef00d by thread counts"), "deadbeefcafef00d");
+        assert_eq!(
+            short_pipe_name("compute 0123456789abcdef0123456789abcdef"),
+            "0123456789abcdef"
+        );
     }
 }
