@@ -844,6 +844,11 @@ fn content_hash(bytes: &[u8]) -> ContentHash {
     h.finalize()
 }
 
+/// Whole-buffer change fingerprint (#603 used blake3 rayon; we keep scalar [`ContentHash`]).
+fn hash_of(bytes: &[u8]) -> ContentHash {
+    content_hash(bytes)
+}
+
 /// Textures whose memory the scanner thread watches, and those it found changed.
 ///
 /// Hashing every sampled texture's memory on every submission (150 ms at 170 MiB, under the
@@ -923,15 +928,25 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
         }) else {
             continue;
         };
+        // Big textures are hashed whole (same fingerprint as chunked updates); smaller ones stream.
+        let big = size >= (1 << 20);
+        let mut whole: Vec<u8> = Vec::new();
+        if big {
+            whole.reserve(size);
+        }
         let mut h = ContentHasher::new();
         let mut unreadable = false;
         for off in (0..size).step_by(buf.len()) {
             let n = buf.len().min(size - off);
             unreadable |= !read_bytes(pool.as_deref(), at + off, &mut buf[..n], was_partial);
-            h.update(&buf[..n]);
+            if big {
+                whole.extend_from_slice(&buf[..n]);
+            } else {
+                h.update(&buf[..n]);
+            }
             scan_pace(n);
         }
-        let h = h.finalize();
+        let h = if big { hash_of(&whole) } else { h.finalize() };
         watch_in(watched, |w| {
             // Released, or begun/applied by a submission while it was hashed here: this reading is
             // the older one, and the next round compares with the submission's.
@@ -1453,7 +1468,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let _ = read_into(Some(&pools), info.memory as usize, &mut tiled, t.partial);
         // The title wrote the memory since the host texture was filled from it: its bytes stay,
         // and the next submission uploads them.
-        if t.last != Some(content_hash(&tiled)) {
+        if t.last != Some(hash_of(&tiled)) {
             return;
         }
         if let Err(error) = download(&self.host.backend, &t.texture, info, &mut tiled) {
@@ -1462,7 +1477,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             return;
         }
-        let hash = content_hash(&tiled);
+        let hash = hash_of(&tiled);
         if t.last == Some(hash) {
             return;
         }
@@ -3020,7 +3035,7 @@ impl Job {
         let tiled = &mut tiled[..self.size];
         let unreadable = read_into(Some(&self.pools), self.memory, tiled, self.partial);
         let read = started.elapsed();
-        let hash = content_hash(tiled);
+        let hash = hash_of(tiled);
         let hashed = started.elapsed();
         let changed = self.last != Some(hash);
         let addressable = self.layout.addressable();
@@ -4579,7 +4594,20 @@ mod tests {
 
 #[cfg(test)]
 mod content_hash_tests {
-    use super::{content_hash, ContentHash, ContentHasher};
+    use super::{content_hash, hash_of, ContentHash, ContentHasher};
+
+    #[test]
+    fn hash_of_matches_content_hash_across_the_parallel_threshold() {
+        // Sizes straddling the upstream 1 MiB rayon cutoff (ContentHash path is size-agnostic).
+        let sizes = [
+            0usize, 1, 63, 64, 65, (1 << 20) - 1, 1 << 20, (1 << 20) + 1, (1 << 20) + 63,
+            (1 << 20) * 3 + 7,
+        ];
+        for size in sizes {
+            let bytes: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            assert_eq!(hash_of(&bytes), content_hash(&bytes), "size {size}");
+        }
+    }
 
     /// Pinned values and agreement with BLAKE3 on whether the same bytes changed.
     #[test]
