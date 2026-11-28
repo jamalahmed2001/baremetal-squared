@@ -2791,6 +2791,21 @@ fn trace_done(serial: u64, done: &ProtocolObject<dyn MTLCommandBuffer>) {
 
 static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+thread_local! {
+    /// When set, [`encode_gate`] counts into [`GATE_DISPATCHES`] for this thread only.
+    static GATE_COUNTING: Cell<bool> = const { Cell::new(false) };
+    static GATE_DISPATCHES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Runs `f` while counting this thread's gate dispatches; returns `(gates, f's result)`.
+pub fn with_gate_count<R>(f: impl FnOnce() -> R) -> (u64, R) {
+    GATE_COUNTING.with(|c| c.set(true));
+    GATE_DISPATCHES.with(|c| c.set(0));
+    let out = f();
+    GATE_COUNTING.with(|c| c.set(false));
+    (GATE_DISPATCHES.with(Cell::get), out)
+}
+
 #[cfg(test)]
 std::thread_local! {
     /// Tests: the piece of this thread's split submissions that the GPU drops, as one it fails.
@@ -3354,6 +3369,92 @@ pub fn direct_copy(a: Format, b: Format) -> bool {
     a == b || (plain(a) && plain(b) && a.block() == b.block())
 }
 
+/// End index (exclusive) and byte stride of the longest run of consecutive gateable compute
+/// records starting at `start`. With `batch` off, the run is always one record.
+fn gate_run_compute(work: &[&crate::backend::Dispatch<'_, Metal>], start: usize, batch: bool) -> (usize, u32) {
+    let first = work[start];
+    let Some((buf, ptr)) = first.indirect else {
+        return (start + 1, 0);
+    };
+    if !batch {
+        return (start + 1, 0);
+    }
+    let mut end = start + 1;
+    let mut stride = 0u32;
+    while end < work.len() {
+        let next = work[end];
+        let Some((nb, np)) = next.indirect else { break };
+        if !std::ptr::eq(nb, buf) {
+            break;
+        }
+        match (first.count, next.count) {
+            (None, None) => {}
+            (Some((cb, cp, i0)), Some((cb2, cp2, i)))
+                if std::ptr::eq(cb, cb2) && cp == cp2 && i == i0 + (end - start) as u32 => {}
+            _ => break,
+        }
+        let delta = (np as usize).wrapping_sub(ptr as usize);
+        if end == start + 1 {
+            if delta == 0 || !delta.is_multiple_of(4) || delta > u32::MAX as usize {
+                break;
+            }
+            stride = delta as u32;
+        } else if delta != stride as usize * (end - start) {
+            break;
+        }
+        end += 1;
+    }
+    (end, stride)
+}
+
+/// As [`gate_run_compute`], for draws that share `words` and `kind`.
+fn gate_run_draw(draws: &[Draw<'_, Metal>], start: usize, words: u32, kind: u32, batch: bool) -> (usize, u32) {
+    let first = &draws[start];
+    let Some((buf, ptr)) = first.indirect else {
+        return (start + 1, 0);
+    };
+    if !batch {
+        return (start + 1, 0);
+    }
+    let mut end = start + 1;
+    let mut stride = 0u32;
+    while end < draws.len() {
+        let next = &draws[end];
+        let Some((nb, np)) = next.indirect else { break };
+        let next_words = match next.call {
+            DrawCall::Indexed { .. } => 5,
+            DrawCall::Arrays { .. } | DrawCall::Rects => 4,
+            DrawCall::Mesh { .. } => 3,
+        };
+        let next_kind = match next.call {
+            DrawCall::Rects => 1,
+            DrawCall::Mesh { .. } => 2,
+            _ if next.topology == Topology::Rectangles => 3,
+            _ => 0,
+        };
+        if next_words != words || next_kind != kind || !std::ptr::eq(nb, buf) {
+            break;
+        }
+        match (first.count, next.count) {
+            (None, None) => {}
+            (Some((cb, cp, i0)), Some((cb2, cp2, i)))
+                if std::ptr::eq(cb, cb2) && cp == cp2 && i == i0 + (end - start) as u32 => {}
+            _ => break,
+        }
+        let delta = (np as usize).wrapping_sub(ptr as usize);
+        if end == start + 1 {
+            if delta == 0 || !delta.is_multiple_of(4) || delta > u32::MAX as usize {
+                break;
+            }
+            stride = delta as u32;
+        } else if delta != stride as usize * (end - start) {
+            break;
+        }
+        end += 1;
+    }
+    (end, stride)
+}
+
 /// The same mapping as GATE: starts align to a rectangle boundary. The shader divides the
 /// converted SV_VertexID by six; the converter subtracts the doubled start from Metal's ID,
 /// preserving ordinary draws' relative IDs. Keep instance count/base in their original units.
@@ -3386,53 +3487,59 @@ fn rectangle_arguments([vertices, instances, first, instance]: [u32; 4]) -> Opti
 const GATE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
+// One thread per record. `at`: first index, words, counted, kind. `trace.z`: record stride in
+// uints (0 when n is 1). Slot `tid` writes `words*2` uints at `out + tid * words * 2`.
 kernel void gate(device const uint *count [[buffer(20)]],
                  device const uint *record [[buffer(21)]],
                  device uint *out [[buffer(22)]],
                  constant uint4 &at [[buffer(23)]],
                  constant uint4 &trace [[buffer(24)]],
-                 device atomic_uint *stats [[buffer(25)]]) {
-    bool run = at.z == 0u || at.x < count[0];
+                 device atomic_uint *stats [[buffer(25)]],
+                 uint tid [[thread_position_in_grid]]) {
+    uint index = at.x + tid;
+    device const uint *rec = record + tid * trace.z;
+    device uint *slot = out + tid * at.y * 2u;
+    bool run = at.z == 0u || index < count[0];
     if (at.w == 2u) {
         // Two steps: the product of three words does not fit 64 bits.
-        ulong plane = ulong(record[0]) * record[1];
-        run = run && plane <= 4194304ul && plane * record[2] <= 4194304ul;
+        ulong plane = ulong(rec[0]) * rec[1];
+        run = run && plane <= 4194304ul && plane * rec[2] <= 4194304ul;
         // `VICTORY_TRACE_GATE`: the largest record run (words 0-4: groups, pipeline, record) and
         // stopped (5-9), by groups capped at 2^32 - 1; racing writers may mix two records' words.
-        if (trace.x != 0u && (at.z == 0u || at.x < count[0])) {
-            ulong all = min(plane, 0xfffffffful) * record[2];
+        if (trace.x != 0u && (at.z == 0u || index < count[0])) {
+            ulong all = min(plane, 0xfffffffful) * rec[2];
             uint groups = uint(min(all, 0xfffffffful));
             uint base = run ? 0u : 5u;
             if (atomic_fetch_max_explicit(&stats[base], groups, memory_order_relaxed) < groups) {
                 atomic_store_explicit(&stats[base + 1u], trace.y, memory_order_relaxed);
                 for (uint w = 0; w < 3u; w++) {
-                    atomic_store_explicit(&stats[base + 2u + w], record[w], memory_order_relaxed);
+                    atomic_store_explicit(&stats[base + 2u + w], rec[w], memory_order_relaxed);
                 }
             }
         }
     } else if (at.w == 1u) {
         // A rectangle a vertex triple.
-        run = run && record[0] <= (3u << 20);
+        run = run && rec[0] <= (3u << 20);
     } else {
-        run = run && record[1] <= (1u << 20) && ulong(record[0]) * record[1] <= (1ul << 26);
+        run = run && rec[1] <= (1u << 20) && ulong(rec[0]) * rec[1] <= (1ul << 26);
     }
     for (uint w = 0; w < at.y; w++) {
-        out[w] = run ? record[w] : 0u;
-        out[at.y + w] = record[w];
+        slot[w] = run ? rec[w] : 0u;
+        slot[at.y + w] = rec[w];
     }
     if (at.w == 1u) {
         // shortcut: an instanced rectangle list draws nothing (the rectangle translation takes the
         // instance for the rectangle); draw its instances when a title is seen to use them.
-        out[0] = 4u;
-        out[1] = run && record[1] == 1u ? record[0] / 3u : 0u;
-        out[2] = 0u;
-        out[3] = run ? record[2] / 3u : 0u;
+        slot[0] = 4u;
+        slot[1] = run && rec[1] == 1u ? rec[0] / 3u : 0u;
+        slot[2] = 0u;
+        slot[3] = run ? rec[2] / 3u : 0u;
     } else if (at.w == 3u) {
-        ulong vertices = ulong(out[0] / 3) * 6;
-        ulong first = ulong(out[2]) * 2;
-        bool fits = vertices + first <= 0xfffffffful && out[2] % 3 == 0;
-        out[0] = fits ? uint(vertices) : 0u;
-        out[2] = fits ? uint(first) : 0u;
+        ulong vertices = ulong(slot[0] / 3) * 6;
+        ulong first = ulong(slot[2]) * 2;
+        bool fits = vertices + first <= 0xfffffffful && slot[2] % 3 == 0;
+        slot[0] = fits ? uint(vertices) : 0u;
+        slot[2] = fits ? uint(first) : 0u;
     }
 }
 "#;
@@ -3459,12 +3566,11 @@ impl Metal {
             .map_err(Clone::clone)
     }
 
-    /// Encodes the gate of one counted (`count`: buffer, address, index), rectangle-list (`kind` 1)
-    /// or dispatch or mesh dispatch (`kind` 2) record (`words` long at `record`) into `e`; returns the
-    /// buffer the indirect command reads instead of the record. Tracked by Metal (unlike the
-    /// title's pools), so whatever reads it later in the command buffer waits for the write.
-    /// shortcut: one gate dispatch and one small buffer per record; gate all the records of one
-    /// `ExecuteIndirect` in a single dispatch if a large `MaxCommandCount` shows up in profiles.
+    /// Encodes the gate of `n` consecutive counted (`count`: buffer, address, first index),
+    /// rectangle-list (`kind` 1) or dispatch or mesh dispatch (`kind` 2) records (`words` long,
+    /// `stride` bytes apart from `record`) into `e`; returns the Metal-tracked buffer the indirect
+    /// commands read instead (record `i` at byte offset `i * words * 8`). One compute dispatch for
+    /// the whole run; `VICTORY_GATE_BATCH=0` keeps runs of length 1.
     fn encode_gate(
         &self,
         e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
@@ -3474,12 +3580,15 @@ impl Metal {
         kind: u32,
         set_on_queue: bool,
         pipe: u32,
+        n: u32,
+        stride: u32,
     ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, String> {
+        let n = n.max(1);
         let out = self
             .dev
             .newBufferWithLength_options(
-                // The words it runs, then the words the record asked for.
-                words as usize * 8,
+                // Per record: the words it runs, then the words the record asked for.
+                words as usize * 8 * n as usize,
                 // Tracing reads the record the GPU used back (`GATED`).
                 if self.trace_fails { MTLResourceOptions::StorageModeShared } else { MTLResourceOptions::StorageModePrivate },
             )
@@ -3499,6 +3608,7 @@ impl Metal {
         e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
         e.setComputePipelineState(self.gate_pipeline()?);
         let args = [index, words, counted, kind];
+        let stride_u = if n > 1 { stride / 4 } else { 0 };
         // SAFETY: both title ranges lie inside live buffers (the caller resolved them); the bytes
         // are copied before the call returns.
         unsafe {
@@ -3514,13 +3624,17 @@ impl Metal {
                 16,
                 23,
             );
-            let trace = [u32::from(self.gate_stats.is_some()), pipe, 0, 0];
+            let trace = [u32::from(self.gate_stats.is_some()), pipe, stride_u, 0];
             e.setBytes_length_atIndex(NonNull::new(trace.as_ptr().cast_mut().cast()).unwrap(), 16, 24);
             // Without the trace the kernel never touches it: the gate's own buffer stands in.
             e.setBuffer_offset_atIndex(Some(self.gate_stats.as_ref().map_or(&*out, |(b, _)| &**b)), 0, 25);
         }
-        e.dispatchThreadgroups_threadsPerThreadgroup(size([1, 1, 1]), size([1, 1, 1]));
+        e.dispatchThreadgroups_threadsPerThreadgroup(size([n as usize, 1, 1]), size([1, 1, 1]));
+        if GATE_COUNTING.with(Cell::get) {
+            GATE_DISPATCHES.with(|c| c.set(c.get() + 1));
+        }
         frame_time::count(Metric::Dispatches, 1);
+        frame_time::count(Metric::Gates, 1);
         e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
         Ok(out)
     }
@@ -3555,23 +3669,38 @@ impl Metal {
         {
             e.waitForFence(f);
         }
-        let mut named = Vec::new();
-        for d in dispatches.iter().filter(|d| runs(d)) {
-            // Every indirect record goes through the gate: the count buffer's limit, and the most
-            // groups a record may ask for.
-            let gated = match d.indirect {
-                // An open encoder left behind makes Metal abort at the next pass's encoder.
-                Some(record) => Some(
-                    self.encode_gate(&e, d.count, record, 3, 2, set_on_queue, Retained::as_ptr(&d.pipeline.0) as *const u8 as usize as u32)
-                        .inspect_err(|_| e.endEncoding())?,
-                ),
-                None => None,
+        let work: Vec<_> = dispatches.iter().filter(|d| runs(d)).collect();
+        // Gate consecutive indirect records in one dispatch when `gate_batch` is on; never across a
+        // direct dispatch (it may write the next records or count).
+        let mut gated: Vec<Option<(Retained<ProtocolObject<dyn MTLBuffer>>, usize)>> = vec![None; work.len()];
+        let mut i = 0;
+        while i < work.len() {
+            let Some(record) = work[i].indirect else {
+                i += 1;
+                continue;
             };
-            if let (true, Some(g)) = (self.trace_fails, &gated) {
-                let k = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
-                let name = self.pipe_names.borrow().get(&k).cloned().unwrap_or_else(|| format!("{k:#x}"));
-                self.trace_args.borrow_mut().push((name, g.contents().as_ptr() as usize, 3));
+            let (end, stride) = gate_run_compute(&work, i, self.gate_batch);
+            let n = (end - i) as u32;
+            let d = work[i];
+            let pipe = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize as u32;
+            // An open encoder left behind makes Metal abort at the next pass's encoder.
+            let buf = self
+                .encode_gate(&e, d.count, record, 3, 2, set_on_queue, pipe, n, stride)
+                .inspect_err(|_| e.endEncoding())?;
+            let slot = 3usize * 8;
+            for (k, j) in (i..end).enumerate() {
+                if self.trace_fails {
+                    let p = Retained::as_ptr(&work[j].pipeline.0) as *const u8 as usize;
+                    let name = self.pipe_names.borrow().get(&p).cloned().unwrap_or_else(|| format!("{p:#x}"));
+                    let at = buf.contents().as_ptr() as usize + k * slot;
+                    self.trace_args.borrow_mut().push((name, at, 3));
+                }
+                gated[j] = Some((buf.clone(), k * slot));
             }
+            i = end;
+        }
+        let mut named = Vec::new();
+        for (j, d) in work.iter().enumerate() {
             if self.gate_stats.is_some() {
                 let id = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize as u32;
                 self.cb_pipes.borrow_mut().push((id, if d.indirect.is_some() { [0; 3] } else { d.groups.map(|g| g as u32) }));
@@ -3587,12 +3716,12 @@ impl Metal {
                     MTLResourceUsage::Read | MTLResourceUsage::Write,
                 );
             }
-            match &gated {
-                // SAFETY: the gate wrote three words to its own buffer.
-                Some(g) => unsafe {
+            match &gated[j] {
+                // SAFETY: the gate wrote three words at `off` in its own buffer.
+                Some((g, off)) => unsafe {
                     e.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
                         g,
-                        0,
+                        *off,
                         size(d.threads_per_group),
                     )
                 },
@@ -3800,17 +3929,23 @@ impl Metal {
             }
         }
         // Indirect draws are gated first, in a compute pass of their own: the count buffer's
-        // limit, a rectangle list's record, and the most a record may ask for.
-        let gated = |d: &Draw<'_, Metal>| d.indirect.is_some();
-        let mut gates = Vec::new();
-        if rp.draws.iter().any(gated) {
+        // limit, a rectangle list's record, and the most a record may ask for. Consecutive
+        // compatible records share one gate dispatch when `gate_batch` is on.
+        let mut gates: Vec<Option<(Retained<ProtocolObject<dyn MTLBuffer>>, usize)>> = vec![None; rp.draws.len()];
+        if rp.draws.iter().any(|d| d.indirect.is_some()) {
             let c = cb.computeCommandEncoder().ok_or("no compute encoder")?;
             if let Some((f, started)) = order
                 && started.get()
             {
                 c.waitForFence(f);
             }
-            for d in &rp.draws {
+            let mut i = 0;
+            while i < rp.draws.len() {
+                let d = &rp.draws[i];
+                let Some(record) = d.indirect else {
+                    i += 1;
+                    continue;
+                };
                 let words = match d.call {
                     DrawCall::Indexed { .. } => 5,
                     DrawCall::Arrays { .. } | DrawCall::Rects => 4,
@@ -3822,17 +3957,22 @@ impl Metal {
                     _ if d.topology == Topology::Rectangles => 3,
                     _ => 0,
                 };
-                gates.push(match d.indirect {
-                    Some(record) if gated(d) => {
-                        let g = self.encode_gate(&c, d.count, record, words, kind, set_on_queue, Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize as u32).inspect_err(|_| c.endEncoding())?;
-                        if self.trace_fails {
-                            let name = format!("{} {}", if kind == 2 { "mesh draw" } else { "draw" }, gates.len());
-                            self.trace_args.borrow_mut().push((name, g.contents().as_ptr() as usize, words as usize));
-                        }
-                        Some(g)
+                let (end, stride) = gate_run_draw(&rp.draws, i, words, kind, self.gate_batch);
+                let n = (end - i) as u32;
+                let pipe = Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize as u32;
+                let buf = self
+                    .encode_gate(&c, d.count, record, words, kind, set_on_queue, pipe, n, stride)
+                    .inspect_err(|_| c.endEncoding())?;
+                let slot = words as usize * 8;
+                for (k, j) in (i..end).enumerate() {
+                    if self.trace_fails {
+                        let name = format!("{} {j}", if kind == 2 { "mesh draw" } else { "draw" });
+                        let at = buf.contents().as_ptr() as usize + k * slot;
+                        self.trace_args.borrow_mut().push((name, at, words as usize));
                     }
-                    _ => None,
-                });
+                    gates[j] = Some((buf.clone(), k * slot));
+                }
+                i = end;
             }
             if let Some((f, started)) = order {
                 c.updateFence(f);
@@ -4016,7 +4156,7 @@ impl Metal {
                         e.useResource_usage_stages(ProtocolObject::from_ref(&*ab.buf), MTLResourceUsage::Read, producer);
                     }
                     match gates.get(k).and_then(Option::as_ref) {
-                        Some(g) => (&**g, 0),
+                        Some((g, off)) => (&**g, *off),
                         None => (&*ab.buf, title as usize - ab.base as usize),
                     }
                 });
@@ -4073,9 +4213,9 @@ impl Metal {
                         first,
                     );
                 }
-                // A counted record is read from its gate's buffer.
+                // A gated record is read from its gate's buffer (offset within a batch).
                 let (args, at) = match gates.get(k).and_then(Option::as_ref) {
-                    Some(g) => (&**g, 0),
+                    Some((g, off)) => (&**g, *off),
                     None => (&*ab.buf, title as usize - ab.base as usize),
                 };
                 // SAFETY: the record is inside the live buffer (the caller resolved it).

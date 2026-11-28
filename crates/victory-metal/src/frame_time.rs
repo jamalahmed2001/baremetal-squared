@@ -129,6 +129,7 @@ metrics! {
     PassesBlit => ("passes_blit", Count),
     PassesClear => ("passes_clear", Count),
     Dispatches => ("dispatches", Count),
+    Gates => ("gates", Count),
     Draws => ("draws", Count),
     EncCompute => ("enc_compute", Ms),
     EncRender => ("enc_render", Ms),
