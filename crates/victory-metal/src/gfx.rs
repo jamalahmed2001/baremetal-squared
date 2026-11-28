@@ -17,6 +17,12 @@ use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 
 type Res = Retained<ProtocolObject<dyn MTLResource>>;
+type TextureObject = Retained<ProtocolObject<dyn MTLTexture>>;
+/// `(pixel format, texture type, mip start, mip count, slice start, slice count)` after fitting.
+type TextureViewKey = (usize, usize, usize, usize, usize, usize);
+
+/// Cap on cached views per texture. Past it the map is cleared; heap entries still retain theirs.
+const TEXTURE_VIEWS: usize = 64;
 
 /// A fence chaining the encoders of one command buffer, and whether one has run: what a pass waits
 /// for and updates when the queue's buffers are made resident by a set instead of named.
@@ -70,6 +76,9 @@ pub struct Texture {
     tex: Retained<ProtocolObject<dyn MTLTexture>>,
     /// What the pixels are as Metal reads them: sizes the CPU transfers' bounds check.
     format: Format,
+    /// Fitted format/type/mip/slice views. A view retains the Metal parent; that parent does
+    /// not retain the view. Heap entries retain views independently when this cache is cleared.
+    views: RefCell<std::collections::HashMap<TextureViewKey, TextureObject>>,
 }
 
 /// What a CPU transfer of a `w` x `h` x `d` mip needs of `format`: `(row bytes, total bytes)`, or the
@@ -860,7 +869,7 @@ impl ResourceBackend for Metal {
             .dev
             .newTextureWithDescriptor(&td)
             .ok_or("newTextureWithDescriptor failed")?;
-        Ok(Texture { tex, format: d.format })
+        Ok(Texture { tex, format: d.format, views: Default::default() })
     }
 
     fn create_texture_view(&self, t: &Texture, v: &ViewDesc) -> Result<Texture, String> {
@@ -899,13 +908,24 @@ impl ResourceBackend for Metal {
                 v.mips, v.slices
             ));
         };
-        // SAFETY: the ranges are inside the texture.
-        let tex = unsafe {
-            t.tex
-                .newTextureViewWithPixelFormat_textureType_levels_slices(format, ty, levels, layers)
-        }
-        .ok_or("newTextureView refused (format not view-compatible)")?;
-        Ok(Texture { tex, format: title_format })
+        let key = (format.0, ty.0, levels.location, levels.length, layers.location, layers.length);
+        let mut views = t.views.borrow_mut();
+        let tex = if let Some(tex) = views.get(&key) {
+            tex.clone()
+        } else {
+            // SAFETY: the ranges are inside the texture.
+            let tex = unsafe {
+                t.tex
+                    .newTextureViewWithPixelFormat_textureType_levels_slices(format, ty, levels, layers)
+            }
+            .ok_or("newTextureView refused (format not view-compatible)")?;
+            if views.len() >= TEXTURE_VIEWS {
+                views.clear();
+            }
+            views.insert(key, tex.clone());
+            tex
+        };
+        Ok(Texture { tex, format: title_format, views: Default::default() })
     }
 
     fn create_texture_over_memory(
@@ -935,7 +955,7 @@ impl ResourceBackend for Metal {
             .buf
             .newTextureWithDescriptor_offset_bytesPerRow(&td, offset, row_pitch)
             .ok_or("buffer-backed texture refused (offset, pitch or format)")?;
-        Ok(Texture { tex, format: d.format })
+        Ok(Texture { tex, format: d.format, views: Default::default() })
     }
 
     fn linear_alignment(&self, f: Format) -> usize {
@@ -2549,6 +2569,62 @@ mod sampler_tests {
         let second = id(&m.create_sampler(&desc(Filter::Linear)).unwrap());
         assert_ne!(first, second, "a freed sampler's ID was reused while a heap still names it");
         assert_eq!(id(&m.create_sampler(&desc(Filter::Nearest)).unwrap()), first, "samplers are shared by descriptor");
+    }
+}
+
+#[cfg(test)]
+mod view_cache_tests {
+    use super::*;
+
+    #[test]
+    fn texture_views_are_cached_by_the_fitted_ranges() {
+        let m = Metal::new().unwrap();
+        let texture = m
+            .create_texture(&TextureDesc {
+                dim: TexDim::D2Array,
+                depth_or_layers: 4,
+                mips: 4,
+                ..TextureDesc::d2(Format::Rgba8Unorm, 32, 32)
+            })
+            .unwrap();
+        let all = ViewDesc {
+            format: Format::Rgba8Unorm,
+            mips: (1, usize::MAX),
+            slices: (1, usize::MAX),
+        };
+        let fitted = ViewDesc {
+            mips: (1, 3),
+            slices: (1, 3),
+            ..all
+        };
+        let first = m.create_texture_view(&texture, &all).unwrap();
+        let second = m.create_texture_view(&texture, &fitted).unwrap();
+        assert!(
+            std::ptr::eq(&*first.tex, &*second.tex),
+            "a second view with the same fitted ranges must reuse the Metal object"
+        );
+        assert_eq!(texture.views.borrow().len(), 1);
+        for other in [
+            ViewDesc {
+                mips: (2, 2),
+                ..fitted
+            },
+            ViewDesc {
+                slices: (0, 3),
+                ..fitted
+            },
+            ViewDesc {
+                format: Format::Rgba8UnormSrgb,
+                ..fitted
+            },
+        ] {
+            let view = m.create_texture_view(&texture, &other).unwrap();
+            assert!(
+                !std::ptr::eq(&*first.tex, &*view.tex),
+                "distinct views must stay distinct"
+            );
+        }
+        assert_eq!(texture.views.borrow().len(), 4);
     }
 }
 
