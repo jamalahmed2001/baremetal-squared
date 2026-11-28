@@ -3238,8 +3238,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     read.push((key, entry, r.hash, r.unreadable));
                 }
                 cost.unchanged += 1;
+                victory_metal::frame_time::count(victory_metal::frame_time::Metric::SyncUnchanged, 1);
+                victory_metal::frame_time::count(
+                    victory_metal::frame_time::Metric::SyncUnchangedBytes,
+                    r.bytes as u64,
+                );
                 continue;
             };
+            victory_metal::frame_time::count(victory_metal::frame_time::Metric::SyncChanged, 1);
+            victory_metal::frame_time::count(
+                victory_metal::frame_time::Metric::SyncChangedBytes,
+                r.bytes as u64,
+            );
             t.unchanged_whole = 0;
             if let Some(sampled) = sampled {
                 // Whoever found this write: one its samples do not show has it read whole at

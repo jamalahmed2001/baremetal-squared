@@ -155,6 +155,13 @@ metrics! {
     FencePolls => ("fence_polls", Count),
     TimerSkipped => ("timer_skipped", Count),
     TimerTicks => ("timer_ticks", Count),
+    SpanWraps => ("span_wraps", Count),
+    SpanStitches => ("span_stitches", Count),
+    SpanPieces => ("span_pieces", Count),
+    SyncUnchanged => ("sync_unchanged", Count),
+    SyncChanged => ("sync_changed", Count),
+    SyncUnchangedBytes => ("sync_unchanged_bytes", Count),
+    SyncChangedBytes => ("sync_changed_bytes", Count),
 }
 
 const N: usize = FIELDS.len();

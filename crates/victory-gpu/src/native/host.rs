@@ -1228,6 +1228,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let made = self.spans_made.get() + 1;
         self.spans_made.set(made);
+        if piece_count == 0 {
+            frame_time::count(Metric::SpanWraps, 1);
+        } else {
+            frame_time::count(Metric::SpanStitches, 1);
+            frame_time::count(Metric::SpanPieces, piece_count as u64);
+        }
         if made <= 64 || made.is_power_of_two() {
             tracing::info!(
                 start = format!("{start:#x}"),
