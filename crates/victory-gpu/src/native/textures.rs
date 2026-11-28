@@ -742,6 +742,92 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Back<B> {
     }
 }
 
+/// 128-bit non-crypto fingerprint for texture change detection (not a cache key).
+/// Scalar so Rosetta does not emulate BLAKE3's AVX2 path (~24% of a world frame sample).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct ContentHash(u64, u64);
+
+/// Incremental [`ContentHash`] (chunked `update`s match one whole-buffer hash).
+struct ContentHasher {
+    lo: u64,
+    hi: u64,
+    n: u64,
+    buf: [u8; 8],
+    filled: usize,
+}
+
+impl ContentHasher {
+    const P1: u64 = 0xBF58_476D_1CE4_E5B9;
+    const P2: u64 = 0x94D0_49BB_1331_11EB;
+    const P3: u64 = 0xC2B2_AE3D_27D4_EB4F;
+
+    fn new() -> Self {
+        Self {
+            lo: 0x9E37_79B9_7F4A_7C15,
+            hi: 0x6A09_E667_F3BC_C909,
+            n: 0,
+            buf: [0; 8],
+            filled: 0,
+        }
+    }
+
+    fn mix(&mut self, w: u64) {
+        self.lo = self.lo.wrapping_add(w).wrapping_mul(Self::P2);
+        self.lo = self.lo.rotate_left(31) ^ self.hi;
+        self.hi = self.hi.wrapping_add(w.rotate_left(17)).wrapping_mul(Self::P3);
+        self.hi ^= self.lo;
+        self.n = self.n.wrapping_add(8);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        if self.filled > 0 {
+            let need = 8 - self.filled;
+            let take = need.min(data.len());
+            self.buf[self.filled..self.filled + take].copy_from_slice(&data[..take]);
+            self.filled += take;
+            data = &data[take..];
+            if self.filled == 8 {
+                let w = u64::from_le_bytes(self.buf);
+                self.mix(w);
+                self.filled = 0;
+            }
+        }
+        while data.len() >= 8 {
+            let w = u64::from_le_bytes(data[..8].try_into().expect("8 bytes"));
+            self.mix(w);
+            data = &data[8..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.filled = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> ContentHash {
+        if self.filled > 0 {
+            let mut tail = [0u8; 8];
+            tail[..self.filled].copy_from_slice(&self.buf[..self.filled]);
+            let w = u64::from_le_bytes(tail);
+            self.lo = self.lo.wrapping_add(w).wrapping_mul(Self::P2);
+            self.hi = self.hi.wrapping_add(w ^ 0x9E37_79B9_7F4A_7C15).wrapping_mul(Self::P3);
+            self.n = self.n.wrapping_add(self.filled as u64);
+        }
+        let mut lo = self.lo ^ self.n;
+        let mut hi = self.hi ^ self.n.wrapping_mul(Self::P1);
+        lo = (lo ^ (lo >> 30)).wrapping_mul(Self::P1);
+        hi = (hi ^ (hi >> 27)).wrapping_mul(Self::P2);
+        lo ^= hi >> 33;
+        hi ^= lo >> 29;
+        ContentHash(lo, hi)
+    }
+}
+
+fn content_hash(bytes: &[u8]) -> ContentHash {
+    let mut h = ContentHasher::new();
+    h.update(bytes);
+    h.finalize()
+}
+
 /// Textures whose memory the scanner thread watches, and those it found changed.
 ///
 /// Hashing every sampled texture's memory on every submission (150 ms at 170 MiB, under the
@@ -764,7 +850,7 @@ struct Watch {
     /// What a submission read, the host texture holds: the scanner does not report it again (it
     /// used to report every new texture and every write a probe had caught already, and each
     /// report is the whole texture read once more).
-    seen: HashMap<usize, blake3::Hash>,
+    seen: HashMap<usize, ContentHash>,
     /// Textures whose last whole read met an unmapped or protected range (fine mips not mapped yet).
     partial: std::collections::HashSet<usize>,
     /// Bumped whenever a submission begins or applies a whole read of a watched texture, so an
@@ -821,7 +907,7 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
         }) else {
             continue;
         };
-        let mut h = blake3::Hasher::new();
+        let mut h = ContentHasher::new();
         let mut unreadable = false;
         for off in (0..size).step_by(buf.len()) {
             let n = buf.len().min(size - off);
@@ -898,7 +984,7 @@ pub struct Tracked<B: ResourceBackend> {
     /// Which texture this is: its key (an object's address, a placement) names another one later.
     serial: u64,
     /// The hash of the memory last uploaded; `None` for targets and before the first upload.
-    last: Option<blake3::Hash>,
+    last: Option<ContentHash>,
     /// Uploads of its memory so far.
     pub uploads: u64,
     /// Bitmask of mip levels (`mip < 32`) uploaded with non-zero texels (or `u32::MAX` for targets
@@ -909,7 +995,7 @@ pub struct Tracked<B: ResourceBackend> {
     /// rather than left to the scanner (0: cold), and the hash of its samples when it was last
     /// read whole (a probe that reads others reports a write).
     hot_until: u64,
-    probe: Option<blake3::Hash>,
+    probe: Option<ContentHash>,
     /// Whether its last write showed in the sampled probe (a movie's planes, a streamed texture:
     /// written whole): then it is read whole only every `WHOLE_EVERY` probes (backing off across
     /// consecutive unchanged whole checks), and probes skipped since. Set at each upload
@@ -1023,8 +1109,8 @@ fn probe_hash(
     whole: bool,
     known_partial: bool,
     scratch: &mut Vec<u8>,
-) -> blake3::Hash {
-    let mut hasher = blake3::Hasher::new();
+) -> ContentHash {
+    let mut hasher = ContentHasher::new();
     probe_read(memory, at, size, layout, whole, known_partial, scratch, |b| {
         hasher.update(b);
     });
@@ -1237,7 +1323,7 @@ fn probe_round<B: ResourceBackend>(
 }
 
 #[derive(Clone, Copy)]
-enum ProbeSample { Hot(blake3::Hash), Blank(bool) }
+enum ProbeSample { Hot(ContentHash), Blank(bool) }
 
 // Shared by the locked reference path and off-lock snapshots: scheduling/backoff is unchanged.
 fn apply_probe<B: ResourceBackend>(
@@ -1351,7 +1437,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let _ = read_into(Some(&pools), info.memory as usize, &mut tiled, t.partial);
         // The title wrote the memory since the host texture was filled from it: its bytes stay,
         // and the next submission uploads them.
-        if t.last != Some(blake3::hash(&tiled)) {
+        if t.last != Some(content_hash(&tiled)) {
             return;
         }
         if let Err(error) = download(&self.host.backend, &t.texture, info, &mut tiled) {
@@ -1360,7 +1446,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             return;
         }
-        let hash = blake3::hash(&tiled);
+        let hash = content_hash(&tiled);
         if t.last == Some(hash) {
             return;
         }
@@ -1860,7 +1946,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let mut tiled = vec![0u8; t.info.size];
         t.partial = read_into(Some(&pools), t.info.memory as usize, &mut tiled, t.partial);
-        let hash = blake3::hash(&tiled);
+        let hash = content_hash(&tiled);
         (t.gpu_written, t.last, t.probe) = (false, Some(hash), None);
         // Every level holds texels: a level that reads zero later is uploaded as zeros.
         (t.uploads, t.uploaded_mips) = (t.uploads.max(1), u32::MAX);
@@ -2042,7 +2128,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let changed = if t.info.size <= PLACED_WHOLE {
             let mut tiled = vec![0u8; t.info.size];
             let _ = read_into(Some(&pools), at, &mut tiled, t.partial);
-            t.last != Some(blake3::hash(&tiled))
+            t.last != Some(content_hash(&tiled))
         } else {
             // Its samples, as at its last whole read ([`probe_read`]).
             t.probe.is_some_and(|p| p != probe_hash(Some(&pools), at, t.info.size, Some(&t.info.layout), false, t.partial, &mut self.probe_buf))
@@ -2653,7 +2739,7 @@ const PROBE_JOBS: usize = 1024;
 struct ProbeJob {
     key: usize,
     serial: u64,
-    last: Option<blake3::Hash>,
+    last: Option<ContentHash>,
     uploads: u64,
     at: usize,
     size: usize,
@@ -2709,7 +2795,7 @@ pub(super) struct Job {
     dimension: Dimension,
     layout: Layout,
     /// The hash of what the host texture holds: memory that still hashes to it is not detiled.
-    last: Option<blake3::Hash>,
+    last: Option<ContentHash>,
     uploaded_mips: u32,
     /// Whether an earlier whole read met an unmapped or protected range.
     partial: bool,
@@ -2722,9 +2808,9 @@ struct Ready {
     key: usize,
     serial: u64,
     bytes: usize,
-    hash: blake3::Hash,
+    hash: ContentHash,
     /// What a sampled probe of that memory hashes to ([`probe_hash`]).
-    probe: blake3::Hash,
+    probe: ContentHash,
     /// Some of it could not be read (and counts as zeros).
     unreadable: bool,
     /// All zeros.
@@ -2784,7 +2870,7 @@ impl Job {
         let tiled = &mut tiled[..self.size];
         let unreadable = read_into(Some(&self.pools), self.memory, tiled, self.partial);
         let read = started.elapsed();
-        let hash = blake3::hash(tiled);
+        let hash = content_hash(tiled);
         let hashed = started.elapsed();
         let changed = self.last != Some(hash);
         let addressable = self.layout.addressable();
@@ -3147,7 +3233,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let mut by_size: [Sum; 6] = Default::default();
         let mut by_range: HashMap<(usize, usize), Sum> = HashMap::new();
         let mut by_start: HashMap<usize, (u64, u64)> = HashMap::new();
-        let mut by_hash: HashMap<blake3::Hash, Sum> = HashMap::new();
+        let mut by_hash: HashMap<ContentHash, Sum> = HashMap::new();
         let mut ranges = Vec::new();
         for (&key, t) in &self.textures {
             let ptr = Rc::as_ptr(&t.texture);
@@ -3405,7 +3491,7 @@ struct Replaced {
     size: usize,
     layout: Layout,
     partial: bool,
-    probe: Option<blake3::Hash>,
+    probe: Option<ContentHash>,
     described: (u32, u32, u32),
 }
 
@@ -3628,7 +3714,7 @@ mod tests {
         watch_in(watched, |w| std::mem::take(&mut w.dirty))
     }
 
-    fn seen(watched: &Watched) -> HashMap<usize, blake3::Hash> {
+    fn seen(watched: &Watched) -> HashMap<usize, ContentHash> {
         watch_in(watched, |w| w.seen.clone())
     }
 
@@ -3643,7 +3729,7 @@ mod tests {
 
         watch_in(&w, |w| w.entries.remove(&1));
         assert!(dirty_this_round(&w).is_empty());
-        assert_eq!(seen(&w), HashMap::from([(2, blake3::hash(&bytes))]));
+        assert_eq!(seen(&w), HashMap::from([(2, content_hash(&bytes))]));
 
         watch_in(&w, |w| w.entries.insert(1, entry));
         assert_eq!(dirty_this_round(&w), [1].into());
@@ -3654,11 +3740,11 @@ mod tests {
         let mut bytes = [3u8];
         let w = watched([(1, (bytes.as_ptr() as usize, bytes.len(), true, 0))]);
         assert!(dirty_this_round(&w).is_empty());
-        assert_eq!(seen(&w)[&1], blake3::hash(&bytes));
+        assert_eq!(seen(&w)[&1], content_hash(&bytes));
 
         bytes[0] = 4;
         assert_eq!(dirty_this_round(&w), [1].into());
-        assert_eq!(seen(&w)[&1], blake3::hash(&bytes));
+        assert_eq!(seen(&w)[&1], content_hash(&bytes));
     }
 
     /// What a submission read whole is what the scanner compares with: it reports the write after
@@ -3670,7 +3756,7 @@ mod tests {
         assert_eq!(dirty_this_round(&w), [1].into());
         bytes[0] = 4;
         // A submission read it meanwhile (`sync_apply`).
-        watch_in(&w, |w| w.seen.insert(1, blake3::hash(&bytes)));
+        watch_in(&w, |w| w.seen.insert(1, content_hash(&bytes)));
         assert!(dirty_this_round(&w).is_empty());
         bytes[0] = 5;
         assert_eq!(dirty_this_round(&w), [1].into());
@@ -3686,7 +3772,7 @@ mod tests {
         let (old, new) = (entry(0), entry(1));
         let w = watched([(1, old)]);
         assert!(dirty_this_round(&w).is_empty());
-        assert_eq!(seen(&w)[&1], blake3::hash(&bytes));
+        assert_eq!(seen(&w)[&1], content_hash(&bytes));
 
         // Released and made again between two rounds, its memory holding something else by then.
         watch_in(&w, |w| {
@@ -3695,7 +3781,7 @@ mod tests {
         });
         bytes[0] = 6;
         assert!(dirty_this_round(&w).is_empty(), "the new texture's first sight is not a change");
-        assert_eq!(seen(&w)[&1], blake3::hash(&bytes));
+        assert_eq!(seen(&w)[&1], content_hash(&bytes));
         bytes[0] = 7;
         assert_eq!(dirty_this_round(&w), [1].into(), "a write into it after that is");
     }
@@ -3861,7 +3947,7 @@ mod tests {
         let mut scratch = vec![0xff; expected.len()];
         assert_eq!(
             probe_hash(None, start as usize, expected.len(), None, true, false, &mut scratch),
-            blake3::hash(&expected)
+            content_hash(&expected)
         );
     }
 
@@ -4124,7 +4210,7 @@ mod tests {
                 size: mem.len(),
             },
             serial: 1,
-            last: Some(blake3::hash(&mem)),
+            last: Some(content_hash(&mem)),
             uploads: 2,
             uploaded_mips: u32::MAX,
             hot_until,
@@ -4335,6 +4421,40 @@ mod tests {
 }
 
 #[cfg(test)]
+mod content_hash_tests {
+    use super::{content_hash, ContentHash, ContentHasher};
+
+    /// Pinned values and agreement with BLAKE3 on whether the same bytes changed.
+    #[test]
+    fn content_hash_agrees_with_blake3_on_whether_bytes_changed() {
+        let a = b"texture-bytes-aaaaaaaa";
+        let b = b"texture-bytes-aaaaaaab";
+        let c = vec![0xABu8; 64 << 10];
+        let mut d = c.clone();
+        d[1000] ^= 1;
+        assert_eq!(content_hash(b""), ContentHash(8027708233472549093, 10301719340033036389));
+        assert_eq!(content_hash(a), ContentHash(6292997107380661050, 12422351728579037972));
+        assert_eq!(content_hash(b), ContentHash(10620400049577584835, 15328248589350828983));
+        assert_eq!(content_hash(&c), ContentHash(12984740277539872413, 10917709035445657474));
+        assert_eq!(content_hash(&d), ContentHash(3275717820096320065, 3741331810031381363));
+        assert_eq!(content_hash(a) == content_hash(a), blake3::hash(a) == blake3::hash(a));
+        assert_eq!(content_hash(a) == content_hash(b), blake3::hash(a) == blake3::hash(b));
+        assert_eq!(content_hash(&c) == content_hash(&d), blake3::hash(&c) == blake3::hash(&d));
+        assert_eq!(content_hash(&c) == content_hash(&c), blake3::hash(&c) == blake3::hash(&c));
+    }
+
+    #[test]
+    fn content_hash_chunked_matches_whole() {
+        let bytes = [1u8, 2, 3, 4, 5, 6, 7, 9, 10];
+        let mut h = ContentHasher::new();
+        h.update(&bytes[..2]);
+        h.update(&bytes[2..5]);
+        h.update(&bytes[5..]);
+        assert_eq!(h.finalize(), content_hash(&bytes));
+    }
+}
+
+#[cfg(test)]
 mod drop_top_mip_tests {
     use super::{dropped_levels, host_mip_range};
 
@@ -4380,8 +4500,8 @@ mod offlock_probe_tests {
                 dimension: Dimension::Tex2d, format: 28, width: 4, height: 4, depth_or_layers: 1,
                 flags: 0, layout, memory: memory.as_ptr(), size: memory.len(),
             },
-            serial: key as u64 + 1, last: Some(blake3::hash(memory)), uploads: 2, uploaded_mips: 1,
-            hot_until: 100, probe: Some(blake3::hash(memory)), sampled_sees_writes: false,
+            serial: key as u64 + 1, last: Some(content_hash(memory)), uploads: 2, uploaded_mips: 1,
+            hot_until: 100, probe: Some(content_hash(memory)), sampled_sees_writes: false,
             unchanged_whole: 0, skipped: 0, partial: false, blank: false,
             #[cfg(target_os = "macos")]
             target_views: Vec::new(),
