@@ -904,6 +904,54 @@ fn descriptor_dwords_read_as_data_say_which() {
     }
 }
 
+/// An image descriptor's dword 5 (MAX_MIP / ARRAY_PITCH) is rebuilt from
+/// `getDimensions`; dwords 6–7 (metadata) stay refused.
+#[test]
+fn image_descriptor_dword_5_reads_as_data_and_6_to_7_stay_refused() {
+    use crate::native::tests::{fspx, fspx_resource};
+    // Table: raw UAV at dword 0 (s[8:11]), 2D SRV at dword 8 loaded to s[12:19].
+    // image_load uses the SRV; then `read` copies one dword into s20 for the store.
+    let program = |read: &[u32]| {
+        let mut code = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xF40C_0302,
+            0xFA00_0020, // s_load_dwordx8 s[12:19], s[4:5], 0x20
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0xF000_1F08,
+            0x0003_0200, // image_load v[2:5], v[0:1], s[12:19] dmask:0xf dim:2D unorm
+        ];
+        code.extend_from_slice(read);
+        code.extend_from_slice(&[
+            0x7E02_0214, // v_mov_b32 v1, s20
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0xE070_0000,
+            0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ]);
+        // kind 0 = SRV, kind 3 = UAV; the SRV record's dword count is 8.
+        let mut srv = fspx_resource(0, 3, 8, 0, 4, 0);
+        srv[20] = 8;
+        let resources = [fspx_resource(3, 3, 0, 0, 4, 0), srv];
+        let part = fspx(&bytes_of(&code), 5 << 1, [1, 1, 1], true, &resources);
+        crate::dxbc::build(&[(FourCC::ACCC, &part)])
+    };
+    // s_bfe_u32 s20, s17, 0x00040004: dword 5 bits 4–7 (MAX_MIP).
+    let max_mip = [0x9314_FF11, 0x0004_0004];
+    translate_with(&program(&max_mip), Options::default()).unwrap_or_else(|e| panic!("{e}"));
+    // s_mov_b32 s20, s18: dword 6 — metadata, still refused.
+    let dword6 = [0xBE94_0312u32];
+    let err = translate_with(&program(&dword6), Options::default()).err();
+    assert!(
+        matches!(err, Some(ShaderError::Unsupported { what, .. })
+            if what.contains("an image's dwords 6 to 7")),
+        "{err:?}"
+    );
+}
+
 /// A descriptor read only as data takes its dwords from the view addresses (`t1`), which hold a
 /// buffer's address, stride, record count and type word and an image's size fields and give every
 /// other field as 0: a program that can see a bit of those is refused naming the field, and one

@@ -2727,8 +2727,12 @@ are rebuilt from the host view (`Lower::descriptor_data`). Other dwords have no 
 were refused as "a descriptor's address or format read as data". That text is now followed by a
 colon and the dword: "a buffer's base address (dword 0)", "a buffer's dword 1 (address high
 bits, stride, swizzle)", "a buffer's dword 3 (format and type)", "an image's base address (dword
-0)", "an image's dwords 5 to 7" or "a dword outside the descriptor". Nothing is lowered: the
-native Metal host serves view addresses (see "View addresses on the native host") but no formats, and would have to first.
+0)", "an image's dwords 6 to 7" or "a dword outside the descriptor". An image's dword 5
+(ARRAY_PITCH, MAX_MIP, PERF_MOD) is rebuilt from `getDimensions` like dwords 1–4: MAX_MIP is
+the view's mip count − 1 (guess: that matches the resource's), ARRAY_PITCH is 1 only for a 3D
+UAV, PERF_MOD is 4 as Mesa writes. Metadata address and compression bits in dwords 6–7 still
+have no host value. The native Metal host serves view addresses (see "View addresses on the
+native host") but no formats, and would have to first.
 `pipeline::pieces_tests::the_host_refuses_a_descriptor_dword_read_as_data_naming_it`
 (`victory-gpu`) checks the refusal on the native host's own path: the container made from the
 title's pieces, the host's options. The story-load log of issue #110 (Series S) has three
