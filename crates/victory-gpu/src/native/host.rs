@@ -59,6 +59,22 @@ pub struct NativeHost<B: GraphicsBackend> {
     twins: RefCell<HashMap<usize, Rc<DepthTwin<B>>>>,
 }
 
+/// Descriptor bytes alone do not identify a GPU view: streaming can remap the
+/// same title address to another pool slice without changing the descriptor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MirrorStamp {
+    pub(crate) record: [u8; 12],
+    memory: u64,
+    /// An address-only buffer record naming zero cannot change without a record rewrite.
+    fixed_null: bool,
+    /// The single key this view names and its version. None uses the global epoch instead
+    /// (address-only views, samplers, and UAVs with a separate counter resource).
+    resources: Option<(usize, u64)>,
+    /// Global epoch when the dependency was last checked, so the usual table scan needs no
+    /// descriptor decode or resource-version lookup. Pending mirrors always use this epoch.
+    epoch: u64,
+}
+
 /// Which side of a [`DepthTwin`] holds the newer contents.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TwinNewer {
@@ -760,6 +776,52 @@ impl<B: GraphicsBackend> NativeHost<B> {
         copies.len()
     }
 
+    /// Only decode dependencies when actually mirroring, never on an unchanged table scan.
+    fn stamp_of(&self, record: [u8; 12], memory: u64, epoch: u64, _view: &crate::descriptor::View) -> MirrorStamp {
+        // Per-resource versions land with the next change; until then the global epoch alone
+        // decides whether a stamp is current (`resources` stays None).
+        MirrorStamp {
+            record,
+            memory,
+            fixed_null: false,
+            resources: None,
+            epoch,
+        }
+    }
+
+    /// Fast path shared by device writes and table checks. Keep the pool generation for every
+    /// kind except fixed null buffers.
+    fn mirror_current(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], memory: u64, epoch: u64) -> bool {
+        let mut mirrored = heap.mirrored.borrow_mut();
+        let Some(stamp) = mirrored.get_mut(&index) else {
+            return false;
+        };
+        if stamp.record != record {
+            return false;
+        }
+        if stamp.fixed_null {
+            return true;
+        }
+        if stamp.memory != memory {
+            return false;
+        }
+        if stamp.epoch == epoch {
+            return true;
+        }
+        if let Some((key, version)) = stamp.resources
+            && self.resource_version(key) == version
+        {
+            stamp.epoch = epoch;
+            return true;
+        }
+        false
+    }
+
+    fn resource_version(&self, _key: usize) -> u64 {
+        // Filled in once `resource_versions` tracks per-key stamps.
+        0
+    }
+
     /// The title wrote a view at descriptor `handle` (the call `descriptor::mirror` makes on
     /// D3D12): decode its record and write the backend's entry; returns whether an entry was
     /// written. A buffer view of memory in no pool gets the null view (no bytes) and the error:
@@ -777,6 +839,15 @@ impl<B: GraphicsBackend> NativeHost<B> {
         let Some((heap, index)) = found else {
             return Ok(false);
         };
+        // Capture before resolving. A concurrent mapping change must never
+        // certify an entry built using the old mapping as current.
+        let record = record_at(handle);
+        let memory = self.memory.generation();
+        let epoch = self.resources_epoch.get();
+        if self.mirror_current(&heap, index, record, memory, epoch) {
+            return Ok(true);
+        }
+        heap.mirrored.borrow_mut().remove(&index);
         let Some(view) = crate::descriptor::view(handle) else {
             set_stride(&heap, index, 0);
             return Ok(false);
@@ -793,7 +864,6 @@ impl<B: GraphicsBackend> NativeHost<B> {
         let mut remirror = Vec::new();
         match decoded {
             Decoded::Buffer { addr, size } => {
-                let (pool_gen, res_gen) = (self.memory.generation(), self.resources_epoch.get());
                 let (buf, ptr) = match self.resolve(addr, u64::from(size)) {
                     Ok(found) => found,
                     Err(e) => {
@@ -810,7 +880,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                         heap.mirrored.borrow_mut().remove(&index);
                         heap.pending_mirror.borrow_mut().insert(
                             index,
-                            (record_at(handle), pool_gen, res_gen),
+                            (record, memory, epoch),
                         );
                         heap.shows(index, None);
                         return Err(e);
@@ -865,7 +935,9 @@ impl<B: GraphicsBackend> NativeHost<B> {
         }
         drop(resources);
         heap.pending_mirror.borrow_mut().remove(&index);
-        heap.mirrored.borrow_mut().insert(index, record_at(handle));
+        heap.mirrored
+            .borrow_mut()
+            .insert(index, self.stamp_of(record, memory, epoch, &view));
         for h in remirror {
             if h != handle {
                 let _ = self.mirror(h);
@@ -946,7 +1018,10 @@ impl<B: GraphicsBackend> NativeHost<B> {
                     record_at(handle)
                 };
                 checked += 1;
-                if h.mirrored.borrow().get(&index) == Some(&record)
+                // Record-only skip for already-mirrored entries (per-resource stamps later make
+                // `mirror_current` cheap after unrelated registrations). Device-path `mirror`
+                // uses `mirror_current` (record + pool + epoch).
+                if h.mirrored.borrow().get(&index).is_some_and(|s| s.record == record)
                     || h.pending_mirror.borrow().get(&index) == Some(&(record, pool_gen, res_gen))
                 {
                     continue;
@@ -1996,3 +2071,7 @@ mod tests {
         assert!(g2 != g && c.len() == 2);
     }
 }
+
+#[cfg(test)]
+#[path = "mirror_tests.rs"]
+pub(super) mod mirror_tests;
