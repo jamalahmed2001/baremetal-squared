@@ -40,6 +40,59 @@ enum UavTexMode {
     Auto,
 }
 
+/// `--cbv-fill`: what to write into each root CBV's scratch slice (default: leave zeros).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CbvFill {
+    /// Shared-buffer zeros (Metal `newBuffer` default).
+    Zero,
+    /// Every dword = `v` (probe for `do { } while (--n)` / trip-count fields).
+    Dword(u32),
+    /// Dwords 0,1,2,… across the slice.
+    Inc,
+}
+
+impl CbvFill {
+    fn parse(s: &str) -> Option<Self> {
+        if s.eq_ignore_ascii_case("zero") {
+            Some(Self::Zero)
+        } else if s.eq_ignore_ascii_case("inc") {
+            Some(Self::Inc)
+        } else if let Some(rest) = s.strip_prefix("u32:") {
+            rest.parse().ok().map(Self::Dword)
+        } else if let Ok(v) = s.parse::<u32>() {
+            Some(Self::Dword(v))
+        } else {
+            None
+        }
+    }
+
+    fn label(self) -> String {
+        match self {
+            Self::Zero => "zero".into(),
+            Self::Dword(v) => format!("u32:{v}"),
+            Self::Inc => "inc".into(),
+        }
+    }
+
+    /// Fill `bytes` (a CBV view into shared scratch). Counts / pattern only.
+    fn apply(self, bytes: &mut [u8]) {
+        match self {
+            Self::Zero => {}
+            Self::Dword(v) => {
+                let b = v.to_le_bytes();
+                for chunk in bytes.chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&b);
+                }
+            }
+            Self::Inc => {
+                for (i, chunk) in bytes.chunks_exact_mut(4).enumerate() {
+                    chunk.copy_from_slice(&(i as u32).to_le_bytes());
+                }
+            }
+        }
+    }
+}
+
 fn parse_dim3(s: &str) -> Option<[usize; 3]> {
     let mut it = s.split(['x', 'X', ',']).filter(|p| !p.is_empty());
     let a = it.next()?.parse().ok()?;
@@ -320,11 +373,48 @@ fn noop_pso(dev: &Dev) -> Result<Pso, String> {
         .map_err(|e| e.localizedDescription().to_string())
 }
 
+fn wait_completed(
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    timeout_ms: Option<u64>,
+) -> Result<(), String> {
+    let Some(limit) = timeout_ms else {
+        cb.waitUntilCompleted();
+        if let Some(err) = cb.error() {
+            return Err(err.localizedDescription().to_string());
+        }
+        return Ok(());
+    };
+    let start = std::time::Instant::now();
+    loop {
+        match cb.status() {
+            MTLCommandBufferStatus::Completed => {
+                if let Some(err) = cb.error() {
+                    return Err(err.localizedDescription().to_string());
+                }
+                return Ok(());
+            }
+            MTLCommandBufferStatus::Error => {
+                return Err(cb
+                    .error()
+                    .map(|e| e.localizedDescription().to_string())
+                    .unwrap_or_else(|| "command buffer error".into()));
+            }
+            _ => {
+                if start.elapsed().as_millis() as u64 >= limit {
+                    return Err(format!("TIMEOUT after {limit} ms (GPU still running)"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+}
+
 fn time_dispatch(
     q: &Queue,
     pso: &Pso,
     groups: [usize; 3],
     tpg: [usize; 3],
+    timeout_ms: Option<u64>,
     setup: impl FnOnce(&ProtocolObject<dyn MTLComputeCommandEncoder>),
 ) -> Result<f64, String> {
     let cb = q.commandBuffer().ok_or("no command buffer")?;
@@ -345,10 +435,46 @@ fn time_dispatch(
     );
     e.endEncoding();
     cb.commit();
-    cb.waitUntilCompleted();
-    if let Some(err) = cb.error() {
-        return Err(err.localizedDescription().to_string());
+    wait_completed(&cb, timeout_ms)?;
+    Ok((cb.GPUEndTime() - cb.GPUStartTime()) * 1e3)
+}
+
+/// N dispatches in one encoder, optional `memoryBarrierWithScope(Buffers)` between each.
+/// Times dependency serialisation the host inserts around gates (counts / ms only).
+fn time_serial_chain(
+    q: &Queue,
+    pso: &Pso,
+    groups: [usize; 3],
+    tpg: [usize; 3],
+    n: usize,
+    barrier_between: bool,
+    timeout_ms: Option<u64>,
+    setup: impl Fn(&ProtocolObject<dyn MTLComputeCommandEncoder>),
+) -> Result<f64, String> {
+    let cb = q.commandBuffer().ok_or("no command buffer")?;
+    let e = cb.computeCommandEncoder().ok_or("no encoder")?;
+    e.setComputePipelineState(pso);
+    for i in 0..n {
+        if i > 0 && barrier_between {
+            e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        }
+        setup(&e);
+        e.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: groups[0],
+                height: groups[1],
+                depth: groups[2],
+            },
+            MTLSize {
+                width: tpg[0],
+                height: tpg[1],
+                depth: tpg[2],
+            },
+        );
     }
+    e.endEncoding();
+    cb.commit();
+    wait_completed(&cb, timeout_ms)?;
     Ok((cb.GPUEndTime() - cb.GPUStartTime()) * 1e3)
 }
 
@@ -384,6 +510,9 @@ fn probe_one(
     tpg_override: Option<[usize; 3]>,
     iters: usize,
     uav_tex: Option<UavTexMode>,
+    cbv_fill: CbvFill,
+    timeout_ms: Option<u64>,
+    serial_n: Option<(usize, bool)>,
 ) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let hash = hash_prefix(path);
@@ -528,12 +657,19 @@ fn probe_one(
         ));
     }
 
-    // Scratch: large shared buffer for root views + noop counter. Counts only; contents ignored.
+    // Scratch: large shared buffer for root views + noop counter. Counts only unless `--cbv-fill`.
     let scratch_bytes = 256 * 1024 * 1024usize;
     let scratch = dev
         .newBufferWithLength_options(scratch_bytes, MTLResourceOptions::StorageModeShared)
         .ok_or("scratch alloc")?;
     let gpu = scratch.gpuAddress();
+    println!(
+        "  cbv_fill={} timeout_ms={}",
+        cbv_fill.label(),
+        timeout_ms
+            .map(|ms| ms.to_string())
+            .unwrap_or_else(|| "none".into())
+    );
 
     // Optional real-sized texture + buffer traffic (`--uav-tex WxH|auto`).
     // Buffers are sized to threads×16 B (min 64 KiB) per table entry; textures are RGBA16F.
@@ -728,13 +864,24 @@ fn probe_one(
         + shader.root_uavs.len()
         + usize::from(shader.memory)
         + usize::from(shader.view_addresses);
+    // Root CBV handles occupy the first `root_cbvs.len()` view slots (layout_of order).
+    let root_cbv_views = shader.root_cbvs.len();
     for i in 0..view_count {
         while !ab.len().is_multiple_of(8) {
             ab.push(0);
         }
         // Distinct 64 KiB slices so bounds-checked views do not all alias one page.
-        let addr = gpu + ((i * 65536) % (scratch_bytes.saturating_sub(65536))) as u64;
+        let offset = (i * 65536) % scratch_bytes.saturating_sub(65536);
+        let addr = gpu + offset as u64;
         ab.extend(addr.to_le_bytes());
+        if i < root_cbv_views && !matches!(cbv_fill, CbvFill::Zero) {
+            // SAFETY: shared scratch; slice is inside the buffer and exclusive to this view.
+            unsafe {
+                let ptr = scratch.contents().as_ptr().cast::<u8>().add(offset);
+                let slice = std::slice::from_raw_parts_mut(ptr, CBV_BYTES.min(65536));
+                cbv_fill.apply(slice);
+            }
+        }
     }
     if ab.is_empty() {
         ab.resize(8, 0);
@@ -782,12 +929,65 @@ fn probe_one(
     };
 
     // Warmup once per shape so first-compile noise is out of the timings.
+    // Skip real warmup when a timeout is set: a zero-CBV hang would burn the whole budget.
     for &groups in group_shapes {
-        let _ = time_dispatch(&q, &pso, groups, tpg, bind_real);
-        let _ = time_dispatch(&q, &nop, groups, tpg, |e| {
+        if timeout_ms.is_none() || !matches!(cbv_fill, CbvFill::Zero) {
+            let _ = time_dispatch(&q, &pso, groups, tpg, timeout_ms, bind_real);
+        }
+        let _ = time_dispatch(&q, &nop, groups, tpg, timeout_ms, |e| {
             // SAFETY: scratch lives for the dispatch.
             unsafe { e.setBuffer_offset_atIndex(Some(&scratch), 0, 0) };
         });
+    }
+
+    if let Some((n, with_barrier)) = serial_n {
+        let groups = group_shapes.first().copied().unwrap_or([1, 1, 1]);
+        let mut bare = Vec::with_capacity(iters);
+        let mut barred = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            bare.push(time_serial_chain(
+                &q,
+                &nop,
+                groups,
+                tpg,
+                n,
+                false,
+                timeout_ms,
+                |e| {
+                    // SAFETY: scratch lives for the CB.
+                    unsafe { e.setBuffer_offset_atIndex(Some(&scratch), 0, 0) };
+                },
+            )?);
+            if with_barrier {
+                barred.push(time_serial_chain(
+                    &q,
+                    &nop,
+                    groups,
+                    tpg,
+                    n,
+                    true,
+                    timeout_ms,
+                    |e| {
+                        unsafe { e.setBuffer_offset_atIndex(Some(&scratch), 0, 0) };
+                    },
+                )?);
+            }
+        }
+        stats(&format!("serial noop x{n} (no barrier)"), bare.clone());
+        if with_barrier {
+            stats(&format!("serial noop x{n} (+Buffers barrier)"), barred.clone());
+            let p50 = |mut v: Vec<f64>| {
+                v.sort_by(|a, b| a.total_cmp(b));
+                v[v.len() / 2]
+            };
+            let a = p50(bare);
+            let b = p50(barred);
+            println!(
+                "  barrier tax≈{:.3} ms over {n} cmds ({:.3} us/cmd) — host gates use the same scope",
+                b - a,
+                ((b - a) / n.max(1) as f64) * 1000.0
+            );
+        }
     }
 
     for &groups in group_shapes {
@@ -801,7 +1001,7 @@ fn probe_one(
         let mut noop = Vec::with_capacity(iters);
         let mut real_err = None;
         for _ in 0..iters {
-            match time_dispatch(&q, &pso, groups, tpg, bind_real) {
+            match time_dispatch(&q, &pso, groups, tpg, timeout_ms, bind_real) {
                 Ok(ms) => real.push(ms),
                 Err(e) => {
                     real_err = Some(e);
@@ -810,7 +1010,7 @@ fn probe_one(
             }
         }
         for _ in 0..iters {
-            noop.push(time_dispatch(&q, &nop, groups, tpg, |e| {
+            noop.push(time_dispatch(&q, &nop, groups, tpg, timeout_ms, |e| {
                 // SAFETY: scratch lives for the dispatch.
                 unsafe { e.setBuffer_offset_atIndex(Some(&scratch), 0, 0) };
             })?);
@@ -1051,6 +1251,9 @@ pub fn run(args: &[String]) {
     let mut tpg = None;
     let mut iters = 16usize;
     let mut uav_tex = None;
+    let mut cbv_fill = CbvFill::Zero;
+    let mut timeout_ms = None;
+    let mut serial_n = None;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -1112,6 +1315,41 @@ pub fn run(args: &[String]) {
                     uav_tex = Some(UavTexMode::Fixed([w, h]));
                 }
             }
+            "--cbv-fill" => {
+                i += 1;
+                let Some(s) = args.get(i) else {
+                    eprintln!("--cbv-fill needs zero|inc|u32:N");
+                    std::process::exit(2);
+                };
+                cbv_fill = CbvFill::parse(s).unwrap_or_else(|| {
+                    eprintln!("--cbv-fill needs zero|inc|u32:N (got {s})");
+                    std::process::exit(2);
+                });
+            }
+            "--timeout-ms" => {
+                i += 1;
+                timeout_ms = Some(args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+                    eprintln!("--timeout-ms needs N");
+                    std::process::exit(2);
+                }));
+            }
+            "--serial" => {
+                // `--serial N` or `--serial N,barrier`: N no-op dispatches in one encoder.
+                i += 1;
+                let Some(s) = args.get(i) else {
+                    eprintln!("--serial needs N or N,barrier");
+                    std::process::exit(2);
+                };
+                let mut parts = s.split(',');
+                let n: usize = parts.next().and_then(|p| p.parse().ok()).unwrap_or_else(|| {
+                    eprintln!("--serial needs N or N,barrier");
+                    std::process::exit(2);
+                });
+                let barrier = parts
+                    .next()
+                    .is_some_and(|p| p.eq_ignore_ascii_case("barrier"));
+                serial_n = Some((n.max(1), barrier));
+            }
             s if s.starts_with('-') => {
                 eprintln!("unknown flag {s}");
                 std::process::exit(2);
@@ -1122,12 +1360,21 @@ pub fn run(args: &[String]) {
     }
     if paths.is_empty() {
         eprintln!(
-            "usage: victory-metal --cost <container> [--groups WxHxD[,...]] [--tpg XxYxZ] [--uav-tex WxH|auto] [--iters N]"
+            "usage: victory-metal --cost <container> [--groups WxHxD[,...]] [--tpg XxYxZ] [--uav-tex WxH|auto] [--cbv-fill zero|inc|u32:N] [--timeout-ms N] [--serial N[,barrier]] [--iters N]"
         );
         std::process::exit(2);
     }
     for p in &paths {
-        if let Err(e) = probe_one(p, &groups, tpg, iters, uav_tex) {
+        if let Err(e) = probe_one(
+            p,
+            &groups,
+            tpg,
+            iters,
+            uav_tex,
+            cbv_fill,
+            timeout_ms,
+            serial_n,
+        ) {
             println!("hash={}: FAILED {e}", hash_prefix(p));
         }
         println!();
@@ -1207,5 +1454,25 @@ mod tests {
         assert_eq!(tr.n_tex_uav, 2);
         assert_eq!(tr.n_buf_uav, 1);
         assert_eq!(tr.n_tex_srv, 1);
+    }
+
+    #[test]
+    fn cbv_fill_parses_and_writes_dword_patterns() {
+        assert_eq!(CbvFill::parse("zero"), Some(CbvFill::Zero));
+        assert_eq!(CbvFill::parse("inc"), Some(CbvFill::Inc));
+        assert_eq!(CbvFill::parse("u32:7"), Some(CbvFill::Dword(7)));
+        assert_eq!(CbvFill::parse("16"), Some(CbvFill::Dword(16)));
+        assert_eq!(CbvFill::parse("nope"), None);
+
+        let mut buf = [0u8; 16];
+        CbvFill::Dword(0x0102_0304).apply(&mut buf);
+        assert_eq!(&buf[..4], &0x0102_0304u32.to_le_bytes());
+        assert_eq!(&buf[4..8], &0x0102_0304u32.to_le_bytes());
+
+        let mut inc = [0u8; 12];
+        CbvFill::Inc.apply(&mut inc);
+        assert_eq!(&inc[..4], &0u32.to_le_bytes());
+        assert_eq!(&inc[4..8], &1u32.to_le_bytes());
+        assert_eq!(&inc[8..12], &2u32.to_le_bytes());
     }
 }
