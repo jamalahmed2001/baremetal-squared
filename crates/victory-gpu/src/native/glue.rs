@@ -914,6 +914,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     }
     drop(present);
     frame_time::report();
+    victory_metal::gpu_passes::report();
 }
 
 /// Frames presented to the layer so far.

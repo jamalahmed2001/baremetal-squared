@@ -7,6 +7,7 @@
 
 use crate::backend::{ComputeBackend, Heaps, RootArgs};
 use crate::frame_time::{self, Metric, Timer};
+use crate::gpu_passes::{self, PassKind};
 use crate::metal::{Buffer, Metal, Queue};
 use crate::resources::*;
 use objc2::Message;
@@ -36,6 +37,51 @@ struct Order {
 }
 
 type Ordering<'a> = Option<(&'a ProtocolObject<dyn MTLFence>, &'a Cell<bool>)>;
+
+/// Kind and command counts for `VICTORY_TRACE_GPU_PASSES` (no game bytes).
+fn summarize_pass(pass: &Pass<'_, Metal>) -> (PassKind, u32, u32, u32) {
+    match pass {
+        Pass::Compute(dispatches) => {
+            let cmds = dispatches
+                .iter()
+                .filter(|d| d.indirect.is_some() || !d.groups.contains(&0))
+                .count() as u32;
+            let gates = dispatches.iter().filter(|d| d.indirect.is_some()).count() as u32;
+            (PassKind::Compute, cmds, gates, 0)
+        }
+        Pass::Render(rp) => {
+            let mut cmds = 0u32;
+            let mut gates = 0u32;
+            let mut mesh_extra = 0u32;
+            let mut mesh = false;
+            for d in &rp.draws {
+                if d.indirect.is_some() {
+                    gates += 1;
+                }
+                let passes = d.pipeline.mesh_passes().max(1) as u32;
+                if d.pipeline.mesh_passes() > 0 && matches!(d.call, DrawCall::Mesh { .. }) {
+                    mesh = true;
+                    cmds += passes;
+                    mesh_extra += passes.saturating_sub(1);
+                } else {
+                    cmds += 1;
+                }
+            }
+            (
+                if mesh {
+                    PassKind::Mesh
+                } else {
+                    PassKind::Render
+                },
+                cmds,
+                gates,
+                mesh_extra,
+            )
+        }
+        Pass::Blit(ops) => (PassKind::Blit, ops.len() as u32, 0, 0),
+        Pass::ClearColorRects { rects, .. } => (PassKind::Clear, rects.len() as u32, 0, 0),
+    }
+}
 
 /// `IRDescriptorTableEntry`: `{ gpuVA, textureViewID, metadata }`.
 const ENTRY: usize = 24;
@@ -1725,7 +1771,12 @@ impl GraphicsBackend for Metal {
         // next piece, which waits for it; the last piece owes the fence signals and the order
         // event. A piece the GPU fails pays its own share on the CPU, once ([`Owed`]), so the
         // later pieces still run and nothing is paid twice.
-        let per = self.passes_per_buffer;
+        // `VICTORY_TRACE_GPU_PASSES` forces one pass per buffer so each interval is a real GPU time.
+        let per = if gpu_passes::one_pass_per_buffer() {
+            1
+        } else {
+            self.passes_per_buffer
+        };
         let pieces = if per > 0 && work.passes.len() > per {
             Some(track_event(self.dev.newSharedEvent().ok_or_else(|| SubmitFailure::uncommitted("newSharedEvent failed"))?))
         } else {
@@ -1733,7 +1784,18 @@ impl GraphicsBackend for Metal {
         };
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
         let mut first = 0;
+        let mut cb_passes: Vec<u32> = Vec::new();
         for (n, pass) in work.passes.iter().enumerate() {
+            let pass_id = gpu_passes::enabled().then(|| {
+                let (kind, cmds, gates, mesh_extra) = summarize_pass(pass);
+                gpu_passes::open(
+                    kind,
+                    &gpu_passes::label(kind, cmds, gates, mesh_extra),
+                    cmds,
+                    gates,
+                    mesh_extra,
+                )
+            });
             let encoded = match pass {
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
@@ -1753,6 +1815,11 @@ impl GraphicsBackend for Metal {
                     self.encode_color_clear_rects(&cb, target, *color, rects, set_on_queue, order, &mut attached_heaps)
                 }
             };
+            match (&encoded, pass_id) {
+                (Err(_), Some(id)) => gpu_passes::cancel(id),
+                (Ok(()), Some(id)) => cb_passes.push(id),
+                _ => {}
+            }
             if let Err(e) = encoded {
                 // A pass that cannot be encoded (a render target with no attachments, a piece
                 // whose root arguments were never set) is dropped; the passes after it still run,
@@ -1774,7 +1841,8 @@ impl GraphicsBackend for Metal {
                     let enc = std::mem::take(&mut *self.trace_enc.borrow_mut()).join(" | ");
                     (format!("{label} piece {piece} | {enc}"), std::mem::take(&mut *self.trace_args.borrow_mut()))
                 });
-                self.commit_piece(queue, &cb, owed, piece, tinfo);
+                let pass_ids = std::mem::take(&mut cb_passes);
+                self.commit_piece(queue, &cb, owed, piece, tinfo, pass_ids);
                 first = n + 1;
                 cb = match self.next_piece(queue, work.waits, &mut attached_heaps, Some((&**event, piece))) {
                     Ok(cb) => cb,
@@ -1812,6 +1880,7 @@ impl GraphicsBackend for Metal {
         let trace = self.trace_fails;
         let tinfo = trace.then(|| (serial, label.clone(), self.trace_enc.borrow().join(" | ")));
         self.trace_commit(serial, queue_id, &label);
+        gpu_passes::attach(serial, &cb_passes);
         if let Some((s, l, enc)) = &tinfo {
             IN_FLIGHT.lock().unwrap().insert(*s, (std::time::Instant::now(), format!("{l} | {enc}")));
             GATED.lock().unwrap().insert(*s, std::mem::take(&mut *self.trace_args.borrow_mut()));
@@ -1835,6 +1904,7 @@ impl GraphicsBackend for Metal {
                     done.kernelEndTime(),
                 );
             }
+            gpu_passes::completed(serial, done.GPUStartTime(), done.GPUEndTime());
             trace_done(serial, done);
             landed(serial, queue_id, done.error().is_some());
             if let Some((s, l, enc)) = &tinfo {
@@ -2003,6 +2073,7 @@ impl Metal {
         owed: Owed,
         piece: u64,
         tinfo: Option<(String, Vec<(String, usize, usize)>)>,
+        pass_ids: Vec<u32>,
     ) {
         let owed = std::sync::Arc::new(owed);
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2024,6 +2095,7 @@ impl Metal {
         };
         flights().push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone() });
         self.trace_commit(serial, queue_id, &format!("piece {piece}"));
+        gpu_passes::attach(serial, &pass_ids);
         let trace = self.trace_fails;
         let tinfo = tinfo.map(|(d, args)| {
             IN_FLIGHT.lock().unwrap().insert(serial, (std::time::Instant::now(), d.clone()));
@@ -2047,6 +2119,7 @@ impl Metal {
                     done.kernelEndTime(),
                 );
             }
+            gpu_passes::completed(serial, done.GPUStartTime(), done.GPUEndTime());
             trace_done(serial, done);
             let error = done.error();
             landed(serial, queue_id, dropped || error.is_some());
