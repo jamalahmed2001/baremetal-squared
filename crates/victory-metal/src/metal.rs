@@ -78,6 +78,8 @@ pub struct Metal {
     pub(crate) samplers: std::cell::RefCell<
         Vec<(crate::resources::SamplerDesc, Retained<ProtocolObject<dyn MTLSamplerState>>)>,
     >,
+    /// `VICTORY_INDIRECT_COMMANDS=1`: coalesce compatible direct compute runs into one ICB execute.
+    pub(crate) indirect_commands: bool,
 }
 
 /// The most passes of a submission in one command buffer unless `VICTORY_PASSES_PER_BUFFER` says
@@ -356,7 +358,14 @@ impl Metal {
             cb_fills: Default::default(),
             kept_until_done: Default::default(),
             samplers: Default::default(),
+            indirect_commands: crate::icb::env_enabled(),
         })
+    }
+
+    /// Tests: force the ICB compute path on or off regardless of the env switch.
+    pub fn with_indirect_commands(mut self, on: bool) -> Self {
+        self.indirect_commands = on;
+        self
     }
 
     pub(crate) fn msc(&self) -> Result<&Msc, String> {
@@ -521,6 +530,8 @@ impl Compiler {
         let f = l.newFunctionWithName(&name).ok_or("no function")?;
         let d = MTLComputePipelineDescriptor::new();
         d.setComputeFunction(Some(&f));
+        // Needed when `VICTORY_INDIRECT_COMMANDS=1` executes through an ICB; harmless otherwise.
+        d.setSupportIndirectCommandBuffers(true);
         match &self.archive {
             Some(a) => a.compute(&self.dev, &d, &crash_key),
             None => crate::archive::compile_compute(&self.dev, &d, &crash_key),

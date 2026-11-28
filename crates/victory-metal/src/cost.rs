@@ -458,6 +458,165 @@ fn probe_one(
     Ok(())
 }
 
+/// Offline: N separate no-op dispatches vs one ICB execute of N commands (counts/ms only).
+pub fn run_icb(args: &[String]) {
+    let mut n = 256usize;
+    let mut iters = 16usize;
+    let mut groups = [5usize, 5, 33];
+    let mut tpg = [64usize, 1, 1];
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--n" => {
+                i += 1;
+                n = args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+                    eprintln!("--n needs N");
+                    std::process::exit(2);
+                });
+            }
+            "--iters" => {
+                i += 1;
+                iters = args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+                    eprintln!("--iters needs N");
+                    std::process::exit(2);
+                });
+            }
+            "--groups" => {
+                i += 1;
+                groups = args
+                    .get(i)
+                    .and_then(|s| parse_dim3(s))
+                    .unwrap_or_else(|| {
+                        eprintln!("--groups needs WxHxD");
+                        std::process::exit(2);
+                    });
+            }
+            "--tpg" => {
+                i += 1;
+                tpg = args
+                    .get(i)
+                    .and_then(|s| parse_dim3(s))
+                    .unwrap_or_else(|| {
+                        eprintln!("--tpg needs XxYxZ");
+                        std::process::exit(2);
+                    });
+            }
+            s => {
+                eprintln!("unknown flag {s}");
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+    if let Err(e) = probe_icb(n, iters, groups, tpg) {
+        eprintln!("icb-cost FAILED: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn probe_icb(n: usize, iters: usize, groups: [usize; 3], tpg: [usize; 3]) -> Result<(), String> {
+    let dev = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
+    println!(
+        "icb-cost n={n} iters={iters} groups={}x{}x{} tpg={}x{}x{} device={}",
+        groups[0], groups[1], groups[2], tpg[0], tpg[1], tpg[2], dev.name()
+    );
+    let nop = noop_pso_icb(&dev)?;
+    let q = dev.newCommandQueue().ok_or("no queue")?;
+    let scratch = dev
+        .newBufferWithLength_options(64, MTLResourceOptions::StorageModeShared)
+        .ok_or("scratch")?;
+
+    // Match the host's per-record encode: rebind pipeline + buffer each dispatch (the floor the
+    // world pays), vs one bind + one ICB execute.
+    let time_n_separate = || -> Result<f64, String> {
+        let cb = q.commandBuffer().ok_or("no cb")?;
+        let e = cb.computeCommandEncoder().ok_or("no enc")?;
+        for _ in 0..n {
+            e.setComputePipelineState(&nop);
+            // SAFETY: scratch lives for the CB.
+            unsafe { e.setBuffer_offset_atIndex(Some(&scratch), 0, 0) };
+            e.dispatchThreadgroups_threadsPerThreadgroup(
+                MTLSize { width: groups[0], height: groups[1], depth: groups[2] },
+                MTLSize { width: tpg[0], height: tpg[1], depth: tpg[2] },
+            );
+        }
+        e.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        if let Some(err) = cb.error() {
+            return Err(err.localizedDescription().to_string());
+        }
+        Ok((cb.GPUEndTime() - cb.GPUStartTime()) * 1e3)
+    };
+
+    let time_icb = || -> Result<f64, String> {
+        let icb = victory_metal::icb::make_compute_icb(&dev, n)?;
+        let gs = vec![groups; n];
+        victory_metal::icb::encode_direct_dispatches(&icb, &gs, tpg);
+        let cb = q.commandBuffer().ok_or("no cb")?;
+        let e = cb.computeCommandEncoder().ok_or("no enc")?;
+        e.setComputePipelineState(&nop);
+        // SAFETY: scratch lives for the CB.
+        unsafe { e.setBuffer_offset_atIndex(Some(&scratch), 0, 0) };
+        victory_metal::icb::execute(&e, &icb, n);
+        e.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        if let Some(err) = cb.error() {
+            return Err(err.localizedDescription().to_string());
+        }
+        Ok((cb.GPUEndTime() - cb.GPUStartTime()) * 1e3)
+    };
+
+    // Warmup.
+    let _ = time_n_separate()?;
+    let _ = time_icb()?;
+
+    let mut separate = Vec::with_capacity(iters);
+    let mut icb_ms = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        separate.push(time_n_separate()?);
+        icb_ms.push(time_icb()?);
+    }
+    stats(&format!("separate x{n}"), separate.clone());
+    stats(&format!("icb x{n}"), icb_ms.clone());
+    let p50 = |mut v: Vec<f64>| {
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[v.len() / 2]
+    };
+    let s = p50(separate);
+    let i = p50(icb_ms);
+    println!(
+        "  ratio separate/icb={:.2}  saved≈{:.3} ms  per-cmd floor≈{:.3} us",
+        s / i.max(1e-9),
+        s - i,
+        (s / n as f64) * 1000.0
+    );
+    println!(
+        "  predict world: commands_saved × {:.1} us  (use run-348 ceiling from reports/fewer-compute-commands.md)",
+        (s / n as f64) * 1000.0
+    );
+    Ok(())
+}
+
+fn noop_pso_icb(dev: &Dev) -> Result<Pso, String> {
+    let l = dev
+        .newLibraryWithSource_options_error(&NSString::from_str(NOOP_MSL), None)
+        .map_err(|e| e.localizedDescription().to_string())?;
+    let f = l
+        .newFunctionWithName(&NSString::from_str("noop"))
+        .ok_or_else(|| "noop missing".to_string())?;
+    let d = MTLComputePipelineDescriptor::new();
+    d.setComputeFunction(Some(&f));
+    d.setSupportIndirectCommandBuffers(true);
+    dev.newComputePipelineStateWithDescriptor_options_reflection_error(
+        &d,
+        MTLPipelineOption::None,
+        None,
+    )
+    .map_err(|e| e.localizedDescription().to_string())
+}
+
 pub fn run(args: &[String]) {
     let mut paths = Vec::new();
     let mut groups: Vec<[usize; 3]> = vec![
