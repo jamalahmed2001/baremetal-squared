@@ -92,6 +92,16 @@ pub use victory_metal::gfx::stop_gpu;
 /// The window's visibility, for its presents (`victory_metal::present::set_window_hidden`).
 #[cfg(target_os = "macos")]
 pub use victory_metal::present::set_window_hidden;
+
+/// Whether a title thread is held in a Metal pipeline build (`pipeline_hold::held`, #642/#643).
+#[cfg(target_os = "macos")]
+pub use victory_metal::pipeline_hold::held as title_pipeline_held;
+
+/// No Metal pipeline builds on non-macOS hosts.
+#[cfg(not(target_os = "macos"))]
+pub fn title_pipeline_held() -> bool {
+    false
+}
 #[cfg(windows)]
 pub use watch::{
     Writing as KernelWrite, fault_tracking, title_memory_aliased, title_memory_remapped,
