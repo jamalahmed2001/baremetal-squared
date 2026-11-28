@@ -21,15 +21,15 @@ Numbers only: ms, MB/GB, counts, hashes of host state — no game bytes.
 
 ## Ranked by predicted / measured ms saved
 
-| Rank | Lever | Predicted cut | Status on this tip | Picture risk |
-|---:|---|---:|---|---|
-| 1 | Stitch/title pool VM coalesce (#639) | wall / lock thrash from ~80–100k regions; expect untagged regions → run count | **Code landed** (`89825d74`…`ae69f2c7`); world remeasure below | None (alias bytes unchanged) |
-| 2 | Texture sync change-only (L2) | most of **147 ms** when dirty ≪ bound | **Flag off** — store-hook ~3 ns but incomplete instrumentation glitched frames | High without dual-gate + SHOTS |
-| 3 | Persistent / dirty descriptor remirror (L3) | remirror share of **~37 ms** prep (offline checks 532k → ~40k) | **Flag off** (`VICTORY_PERSISTENT_DESC`); same dirty oracle | High (same miss class as L2) |
-| 4 | Follow-changed (L1) | **~60–120 ms** of follow/execute | Already on tip as `VICTORY_FOLLOW_CHANGED` (default on) | Low if fail-open on overflow |
-| 5 | Fat PER-BYTE compute | **0 ms host**; GPU 58 ms is title bandwidth | **No win** without changing work the title asked for | N/A |
-| 6 | Dirty-range O(log) check | ≪1 ms when L2/L3 on | **Landed here** (same semantics) | None |
-| 7 | Frame-time span/sync counters | 0 ms (diagnostics) | **Landed here** | None |
+| Rank | Lever | Predicted / measured | Status on this tip | Picture risk |
+|---:|---|---|---|---|
+| 1 | Title-VA wrap (+ #639 coalesce) | **CONFIRMED:** world live spans = **925 title wraps, 0 Stitch pieces** (was ~80–100k remap regions). Wall still ~450 ms — region thrash cleared; remaining bill is sync/prep/execute | Landed before this audit; harness below | None |
+| 2 | Texture sync change-only (L2) | most of **~195 ms** sync when dirty ≪ bound | **Flag off** — store-hook live but incomplete hooks glitched frames | High |
+| 3 | Persistent / dirty descriptor remirror (L3) | remirror share of **~33 ms** (world median remirror) | **Flag off** | High |
+| 4 | Follow-changed (L1) | follow median **56 ms** still paid | Default on; residual dirty/views | Low if fail-open |
+| 5 | Fat PER-BYTE compute | GPU ~151 ms median; fat class unchanged | **No win** without changing title work | N/A |
+| 6 | Dirty-range O(log) check | ≪1 ms when L2/L3 on | Landed here | None |
+| 7 | Frame-time span/sync counters | 0 ms | Landed here; used for harness | None |
 
 ---
 
@@ -61,8 +61,8 @@ Unified memory, **one owner**: wrap each pool once; buffers bind pool+offset; sp
 
 | | |
 |---|---|
-| Offline | Unit: 4 pages / 2 runs → 2 pieces; 64-page contiguous Stitch → ≤2 VM regions; gapless wrap → `pieces=0` |
-| World | **Remeasure** of untagged region count after coalesce: see §5 / harness section |
+| Offline | Unit: 4 pages / 2 runs → 2 pieces; contiguous Stitch → ≤2 VM regions; gapless wrap → `pieces=0` |
+| World (harness) | **CONFIRMED:** `memory by kind: buffers` → span buffers **925**, **0 stitched / 0 pieces**, **925 title wraps**; frame-time sum `span_wraps=4470`, `span_stitches=0`. Pool wraps: 60 pools / 7767 MiB. Texture copies still **4350 MiB host** over **~3011 MiB distinct** title under them (budget held). |
 
 ---
 
@@ -86,8 +86,10 @@ Dirty oracle (store-hook, ~3 ns when armed) → sync only dirty / unloaded / unw
 
 | | |
 |---|---|
-| This tip | **No default-path win** (L2 off). O(log) dirty-range helper only helps when the flag is on. |
-| Predicted if L2 proven | Most of 147 ms when dirty ≪ bound (offline ceiling ~90% at 1/10 keys dirty) |
+| World median | `sync_prepare` **97** + `hold_sync` **98** ≈ **195 ms** (higher than given 147 on this window) |
+| Unchanged vs changed | median **23** unchanged jobs / **20 MB** vs **42** changed / **219 MB** — most staging bytes are real uploads; ~9% of job bytes are read+hash with no detile |
+| This tip | **No default-path win** (L2 off). Skipping the 20 MB unchanged term is small vs the 219 MB changed term |
+| Predicted if L2 proven | Cuts jobs whose staging pages stay clean; ceiling still bound by changed MiB |
 
 ---
 
@@ -105,9 +107,10 @@ Persistent host IR for the heap lifetime; update only pages the title wrote (`VI
 
 | | |
 |---|---|
-| Default path | Stamp/`mirror_current` + `VICTORY_PREP_REUSE` (default on) already skip many no-ops |
-| L3 | **Flag off** — same dirty-oracle risk as L2; do not enable without SHOTS |
-| Predicted | ~30 ms prep if dirty remirror proven |
+| World median | mirrors **88 909**, `table_entries_skipped` **595 911**, draws **4538**, remirror **33 ms**, mirror **29 ms**, prep **60 ms** |
+| Default path | Stamp/`mirror_current` on; `prep_reuse` stayed **0** on sampled world frames (bindings not identical run-to-run) |
+| L3 | **Flag off** — same dirty-oracle risk as L2 |
+| Predicted | ~30 ms remirror if dirty remirror proven |
 
 ---
 
@@ -123,7 +126,7 @@ Cannot invent bandwidth the title requests. Unified memory already removes host�
 
 ### Measured win
 
-**No win** on this tip without changing the picture or the title's dispatch sizes.
+**No win** on this tip without changing the picture or the title's dispatch sizes. World median `gpu` **151 ms** (given fat class still present).
 
 ---
 
@@ -131,7 +134,7 @@ Cannot invent bandwidth the title requests. Unified memory already removes host�
 
 ### What creates them
 
-Pre-coalesce: `Stitch` one `mach_vm_remap` **per 64 KiB title page** inside multi-run arena spans (`PoolTable::resolve` refuses non-adjacent mappings → Stitch path). ≈73 KB/region.
+Pre-coalesce: `Stitch` one `mach_vm_remap` **per 64 KiB title page** inside multi-run arena spans. ≈73 KB/region.
 
 Also: title pool maps historically one `mach_vm_map` per page (HLE); now adjacent same-pool READ_WRITE extends one region.
 
@@ -139,8 +142,8 @@ Also: title pool maps historically one `mach_vm_map` per page (HLE); now adjacen
 
 | Layer | Rule |
 |---|---|
-| Prefer wrap | Gapless + mapped title VA → `pieces=0` |
-| Stitch | One remap per contiguous same-pool run (`coalesce_span_pieces`) |
+| Prefer wrap | Gapless + mapped title VA → `pieces=0` (even when `resolve_refusal=pool mappings not adjacent`) |
+| Stitch | One remap per contiguous same-pool run (`coalesce_span_pieces`) — unused in this world once wrap works |
 | HLE maps | `extend_adjacent` one `mach_vm_map` |
 | PoolTable | `mapped` joins pred/succ into runs |
 
@@ -150,26 +153,25 @@ Split only the touched subrange (`Inner::cut` / HLE unmap-protect-decommit); lea
 
 ### Measured win
 
-| Phase | Before (372/373) | After coalesce (this tip) |
+| Phase | Before (372/373) | This harness (arm64, tip `cddaa72a`) |
 |---|---|---|
-| World untagged VM_ALLOCATE | 6189–6361 MB / 80–87k regions | **see harness** |
-| Expect | — | `pieces` ≈ run count; regions no longer scale with streamed title pages |
-
-New counters: `span_wraps`, `span_stitches`, `span_pieces` under `VICTORY_TRACE_FRAME_TIME=1`.
+| World Stitch pieces | ~page count per arena view | **0** (all title wraps) |
+| Span buffers | Stitch-dominated | **925 wraps / 0 stitches** |
+| PoolTable mappings | — | **~27.9k** logical mappings over **60** wrapped pools |
+| Untagged VM_ALLOCATE region count | 80–87k | **ASSUMED** much lower (no in-run `vmmap`; Stitch path idle). Residual regions may remain from HLE maps / other anon allocs |
 
 ---
 
-## Harness notes
+## Harness (CONFIRMED)
 
-- Build: arm64 `cargo build --release -j6 -p victory` (no `--target`).
-- Env: source `runs/victory-manual.env`; `VICTORY_METAL_TEXTURE_BUDGET_MB=4348`; `VICTORY_TRACE_FRAME_TIME=1`; `VICTORY_TRACE_MEMORY=10`; no `DROP_TOP_MIP`.
-- Run: `/usr/bin/lockf -k /tmp/victory-game.lock` + headless `--seconds 330` (5.5 min).
-- Compare: world medians for wall/sync/prep/mirrors; `vmmap` untagged region count; new span/sync counters.
+- Outside-repo log: `…/runs/mac-mem-audit-20261128-225740/victory.log` (~339 s wall, last frame ~3655, exit 124 = harness SIGTERM after timeout wrapper; no `0xc000001d`).
+- Env: sourced `runs/victory-manual.env`; `VICTORY_METAL_TEXTURE_BUDGET_MB=4348`; `VICTORY_TRACE_FRAME_TIME=1`; `VICTORY_TRACE_MEMORY=10`; `DROP_TOP_MIP` unset; lock `gta6-as-compat/game.lock`.
+- World medians (`draws≥1500`, n=307): wall **450**, lock_held **338**, execute **143**, prep **60**, remirror **33**, mirror **29**, follow **56**, sync_prepare **97**, hold_sync **98**, gpu **151**, mirrors **88.9k**, skipped **596k**, draws **4538**.
 
 ## Commits on this branch (audit delta)
 
-1. `gpu: frame-time counters for span wraps and sync unchanged` — diagnostics only.
-2. `gpu: O(log) dirty-page range check` — same skip semantics when L2/L3 flags on.
-3. This report.
+1. `gpu: frame-time counters for span wraps and sync unchanged`
+2. `gpu: O(log) dirty-page range check for change-proportional`
+3. `reports: mac memory and compute audit` (+ measured harness update)
 
-Prior #639 coalesce commits are ancestors of `vibe/console-budget-footprint-639` and are prerequisites, not re-done here.
+Prior #639 wrap/coalesce commits are ancestors of `vibe/console-budget-footprint-639`.
