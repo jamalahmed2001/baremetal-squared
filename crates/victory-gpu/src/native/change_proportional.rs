@@ -202,14 +202,13 @@ pub(crate) fn texture_bytes_key_level(
 }
 
 fn range_has_dirty_page(start: usize, end: usize, page: usize, dirty: &[usize]) -> bool {
-    let mut at = start & !(page - 1);
-    while at < end {
-        if dirty.binary_search(&at).is_ok() {
-            return true;
-        }
-        at = at.saturating_add(page);
+    if dirty.is_empty() || end <= start || page == 0 {
+        return false;
     }
-    false
+    // First dirty page base ≥ the range's first page overlaps iff it is still < end.
+    let first = start & !(page - 1);
+    let i = dirty.partition_point(|&p| p < first);
+    i < dirty.len() && dirty[i] < end
 }
 
 /// Whether remirror may skip a record at `handle` because its page is clean.
@@ -436,6 +435,17 @@ mod tests {
             "arm64 16 KiB model: descriptors {} → {}; textures bound {all_b} → key {key_b} → page {page_b}",
             all.records_checked, only.records_checked
         );
+    }
+
+    #[test]
+    fn range_has_dirty_page_finds_overlap_in_log_time() {
+        let page = 4096usize;
+        let dirty: Vec<usize> = (0..200).map(|i| 0x1000_0000 + i * page).collect();
+        assert!(range_has_dirty_page(0x1000_0000 + 50 * page, 0x1000_0000 + 51 * page, page, &dirty));
+        assert!(!range_has_dirty_page(0x1000_0000 + 250 * page, 0x1000_0000 + 251 * page, page, &dirty));
+        assert!(!range_has_dirty_page(0x1000_0000, 0x1000_0000 + page, page, &[]));
+        // Dirty page at the last base still inside [start, end).
+        assert!(range_has_dirty_page(0x1000_0000, 0x1000_0000 + 200 * page, page, &dirty));
     }
 
     #[test]
