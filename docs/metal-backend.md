@@ -250,9 +250,9 @@ narrow waves where those options were on), which is what the host would be given
 
 `victory-metal --cost <container> [--groups WxHxD[,...]] [--tpg XxYxZ] [--iters N]` translates one kept
 console container as the native host does, converts it, and times direct dispatches against a no-op
-kernel of the same shape (`GPUEndTime−GPUStartTime`). Prints sizes, thread counts, flow tallies, PSO
-limits and timings only — no game bytes. Offline RCA of dispatch vs shader cost; see
-`reports/gpu-cost-remaining.md`.
+kernel of the same shape (`GPUEndTime−GPUStartTime`). Prints sizes, thread counts, flow tallies,
+root/table/used-resource counts, PSO limits and timings only — no game bytes. Offline RCA of
+dispatch vs shader cost; see `reports/gpu-cost-remaining.md` and `reports/three-shaders.md`.
 
 Measured on the M5 Pro, native arm64 converter, 8 threads, 522 s for the lot.
 

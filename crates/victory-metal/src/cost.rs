@@ -301,6 +301,10 @@ fn probe_one(
     println!(
         "  flow: branches={branches} back_edges={back_edges} native_s_barrier≈{native_barriers}"
     );
+    let (lds_bytes, user_sgprs, thread_id_vgprs) = match &native.io {
+        StageIo::Cs(cs) => (cs.lds_bytes(), cs.user_sgprs(), cs.thread_id_vgprs()),
+        _ => (0, 0, 0),
+    };
     println!(
         "  host: memory={} heap={} heap_writes={} view_addresses={} view_marks={} root_cbvs={} root_srvs={} root_uavs={} user_data_dwords={} table_slots={}",
         shader.memory,
@@ -314,6 +318,51 @@ fn probe_one(
         shader.user_data_dwords(),
         shader.table_entries.len()
     );
+    println!(
+        "  native_cs: user_sgprs={user_sgprs} thread_id_vgprs={thread_id_vgprs} lds_bytes={lds_bytes}"
+    );
+    if !shader.table_entries.is_empty() {
+        let slots: Vec<String> = shader
+            .table_entries
+            .iter()
+            .map(|(s, n)| format!("slot{s}×{n}"))
+            .collect();
+        println!("  table_entries: {}", slots.join(" "));
+    }
+    if !native.layout.is_empty() {
+        let params: Vec<String> = native
+            .layout
+            .iter()
+            .map(|p| {
+                format!(
+                    "root{}:{:?}:reg{}:sgprs{}:ud{}",
+                    p.slot, p.root, p.base_register, p.sgprs, p.user_data
+                )
+            })
+            .collect();
+        println!("  layout: {}", params.join(" "));
+    }
+    if !native.used.is_empty() {
+        let used: Vec<String> = native
+            .used
+            .iter()
+            .map(|u| {
+                format!(
+                    "{:?}@slot{}:lb{}:str{}:dw{}:{:?}",
+                    u.kind, u.slot, u.lower_bound, u.stride, u.dwords, u.root
+                )
+            })
+            .collect();
+        println!("  used: {}", used.join(" "));
+    }
+    if !shader.user_data.is_empty() {
+        let ud: Vec<String> = shader
+            .user_data
+            .iter()
+            .map(|u| format!("i{}:slot{}:{:?}:d{}", u.index, u.slot, u.root, u.dword))
+            .collect();
+        println!("  user_data: {}", ud.join(" "));
+    }
 
     let msc = victory_metal::msc::Msc::open_default();
     let (stage, lib) = msc
