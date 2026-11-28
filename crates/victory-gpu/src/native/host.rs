@@ -105,6 +105,12 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Heap buffer views one pool run holds are followed when the title's pages under them
     /// change ([`Self::follow_title_pages`]), unless `VICTORY_FOLLOW_POOL_VIEWS=0`.
     follow_pool_views: bool,
+    /// Walk only views overlapping pool-table dirty ranges (`VICTORY_FOLLOW_CHANGED=0`: every view).
+    follow_changed: bool,
+    /// Views whose ranges overlapped dirty (or every view when the dirty log flooded).
+    follow_checked: Cell<u64>,
+    /// Followed views skipped because their range did not overlap a dirty mapping.
+    follow_skipped: Cell<u64>,
     dense_entries: bool,
     /// Read descriptor records with plain loads where the heap's memory is known readable
     /// (`VICTORY_RECORD_LOADS=0`, or `VICTORY_DENSE_ENTRIES=0`: always through the kernel).
@@ -125,6 +131,15 @@ pub struct NativeHost<B: DescriptorBackend> {
     pass_reuse: bool,
     /// Commands that took a `BufRefs::Slice` from the pass arena ([`Self::pass_reused`]).
     pass_reused: Cell<u64>,
+    /// Reuse last execute's pass groups when the cut/same fingerprint matches (`VICTORY_PASS_FINGER=0` off).
+    pass_finger: bool,
+    pass_fingered: Cell<u64>,
+    last_pass_finger: Cell<u64>,
+    last_groups: RefCell<Vec<Group>>,
+    /// Share `RootArgs` allocations when bytes match prior/neighbour (`VICTORY_ROOT_SHARE=0` off).
+    root_share: bool,
+    root_shared: Cell<u64>,
+    last_roots: RefCell<Vec<RootArgs>>,
     clean_tables: table_clean::CleanTables,
     last_pool: PoolHit<B::Buffer>,
     release_generation: Cell<u64>,
@@ -434,6 +449,7 @@ fn indirect_size<B: GraphicsBackend>(cmd: &Cmd<B>) -> u64 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Group {
     Compute(usize, usize),
     Blit(usize, usize),
@@ -547,11 +563,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
             quick_mirrored: Cell::new(0),
             fast_buffers: std::env::var("VICTORY_BUFFER_FAST").as_deref() != Ok("0"),
             follow_pool_views: std::env::var("VICTORY_FOLLOW_POOL_VIEWS").as_deref() != Ok("0"),
+            follow_changed: std::env::var("VICTORY_FOLLOW_CHANGED").as_deref() != Ok("0"),
+            follow_checked: Cell::new(0),
+            follow_skipped: Cell::new(0),
             table_clean: std::env::var("VICTORY_TABLE_CLEAN").as_deref() != Ok("0"),
             prep_reuse: std::env::var("VICTORY_PREP_REUSE").as_deref() != Ok("0"),
             prep_reused: Cell::new(0),
             pass_reuse: std::env::var("VICTORY_PASS_REUSE").as_deref() != Ok("0"),
             pass_reused: Cell::new(0),
+            pass_finger: std::env::var("VICTORY_PASS_FINGER").as_deref() != Ok("0"),
+            pass_fingered: Cell::new(0),
+            last_pass_finger: Cell::new(0),
+            last_groups: RefCell::new(Vec::new()),
+            root_share: std::env::var("VICTORY_ROOT_SHARE").as_deref() != Ok("0"),
+            root_shared: Cell::new(0),
+            last_roots: RefCell::new(Vec::new()),
             clean_tables: Default::default(),
             last_pool: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
@@ -840,6 +866,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.pass_reused.get()
     }
 
+    /// Followed views signature-checked under `VICTORY_FOLLOW_CHANGED` ([`Self::follow_checked`]).
+    pub fn follow_checked(&self) -> u64 {
+        self.follow_checked.get()
+    }
+
+    /// Followed views skipped as outside the dirty ranges ([`Self::follow_skipped`]).
+    pub fn follow_skipped(&self) -> u64 {
+        self.follow_skipped.get()
+    }
+
+    /// Executes whose cut/same fingerprint matched the previous (`VICTORY_PASS_FINGER`).
+    pub fn pass_fingered(&self) -> u64 {
+        self.pass_fingered.get()
+    }
+
+    /// RootArgs that reused a prior allocation (`VICTORY_ROOT_SHARE`).
+    pub fn root_shared(&self) -> u64 {
+        self.root_shared.get()
+    }
+
     /// Buffer heap entries promoted lazily to `texture_buffer` views so far.
     pub fn typed_views(&self) -> u64 {
         self.typed_views.get()
@@ -996,11 +1042,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.note_cache_removal(*record, keep);
             keep
         });
-        // The spans whose range is mapped differently now (their buffers show the old pages).
+        // Peek dirty ranges (follow takes them): spans outside them keep their layout.
+        let dirty = self.memory.dirty();
         let mut stale: Vec<(usize, usize)> = Vec::new();
         let mut versions: HashMap<(usize, usize), u64> = HashMap::new();
         for (&k, s) in self.spans.borrow_mut().iter_mut() {
             if s.generation != generation {
+                if self.follow_changed
+                    && !matches!(dirty, super::memory::DirtyRanges::Full)
+                    && (dirty.is_empty() || !dirty.overlaps(k.0, k.0 + k.1))
+                {
+                    s.generation = generation;
+                    versions.insert(k, s.version);
+                    continue;
+                }
                 if self.memory.covering(k.0, k.0 + k.1) == s.layout {
                     s.generation = generation;
                 } else {
@@ -1402,16 +1457,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// G-buffer culling programs' 174 MB view, #258), so no bound table brings it back to
     /// [`Self::remirror_tables`], and the title writes the entry once, early, while it keeps
     /// mapping pages into the range. Costs one comparison while the pool table is unchanged.
-    // shortcut: every followed view's range is walked at each look (4.7 ms a look with up to
-    // 570,000 views in a 300 s world run); walk only the views over the ranges the pool table
-    // changed since the last look if the looks get slow.
+    /// With `VICTORY_FOLLOW_CHANGED` (default on), only views overlapping
+    /// [`super::memory::PoolTable::take_dirty`] ranges are signature-checked.
     fn follow_title_pages(&self) {
         let generation = self.memory.generation();
         if self.followed.replace(generation) == generation {
             return;
         }
+        let dirty = self.memory.take_dirty();
+        // pool_created alone bumps generation with no mapping change: nothing to re-sign.
+        if self.follow_changed && dirty.is_empty() {
+            return;
+        }
         let heaps: Vec<Rc<NativeHeap<B>>> = self.heaps.borrow().clone();
-        // The 1st, 10th, 100th... look: the large views followed and their signatures now.
         static LOOKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let looks = LOOKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if matches!(looks, 1 | 10 | 100 | 1_000 | 10_000 | 100_000 | 1_000_000) {
@@ -1421,15 +1479,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 .collect();
             tracing::info!(looks, generation, ?large, "following the title's pages under heap buffer views");
         }
-        // The title copies one view into many entries (54 of the 174 MiB one in a world run): each
-        // range's walk is made once a look (about 3 ms a look before, the pool table locked).
         let mut walked: HashMap<(u64, u64), Option<u64>> = HashMap::new();
+        let filter = self.follow_changed && !matches!(dirty, super::memory::DirtyRanges::Full);
         for heap in heaps {
             let moved: Vec<_> = heap
                 .title_views
                 .borrow()
                 .iter()
                 .filter_map(|(index, &(addr, len, was))| {
+                    if filter {
+                        match Self::alias_range(addr, len) {
+                            Some((base, end)) if !dirty.overlaps(base as usize, end as usize) => {
+                                self.follow_skipped.set(self.follow_skipped.get() + 1);
+                                #[cfg(target_os = "macos")]
+                                frame_time::count(Metric::FollowSkip, 1);
+                                return None;
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.follow_checked.set(self.follow_checked.get() + 1);
+                    #[cfg(target_os = "macos")]
+                    frame_time::count(Metric::FollowCheck, 1);
                     let now = match Self::alias_range(addr, len) {
                         Some(range) => *walked.entry(range).or_insert_with(|| self.alias_signature(addr, len)),
                         None => None,
@@ -1441,11 +1512,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let handle = heap.start + index as u64 * Self::step(heap.kind);
                 let result = self.mirror(handle);
                 if let Ok(false) = result {
-                    // No longer a view the host can write (the title put another record there):
-                    // nothing to follow until it is one again.
                     heap.title_views.borrow_mut().remove(&index);
                 }
-                // Large views apart, so the few that matter are not lost among small ones.
                 static LARGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 static SMALL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 let logged = if len >= 16 << 20 { &LARGE } else { &SMALL };
@@ -4104,6 +4172,40 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Whether `a` and `b` share the preparation inputs that `prep` reads for a dispatch or draw
     /// (PSO, binding, root slots, heaps, threads/groups, vertex/index addresses). Indirect and
     /// count addresses may differ: the reuse path re-resolves those.
+    /// Fingerprint of the kept-command cut/same sequence (list structure, not per-command bytes).
+    fn pass_list_fingerprint(cmds: &[&Cmd<B>], cut: &[bool]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        cmds.len().hash(&mut h);
+        for (i, c) in cmds.iter().enumerate() {
+            cut.get(i).copied().unwrap_or(false).hash(&mut h);
+            match c {
+                Cmd::Dispatch { .. } => 0u8.hash(&mut h),
+                Cmd::Draw { targets, .. } => {
+                    1u8.hash(&mut h);
+                    targets.color.len().hash(&mut h);
+                    for t in &targets.color {
+                        Rc::as_ptr(t).hash(&mut h);
+                    }
+                    match &targets.depth {
+                        Some(t) => {
+                            true.hash(&mut h);
+                            Rc::as_ptr(t).hash(&mut h);
+                        }
+                        None => false.hash(&mut h),
+                    }
+                }
+                Cmd::Copy { .. }
+                | Cmd::Fill { .. }
+                | Cmd::CopyTexture { .. }
+                | Cmd::CopyBufferToTexture { .. }
+                | Cmd::CopyTextureToBuffer { .. } => 2u8.hash(&mut h),
+                Cmd::Clear { .. } => 3u8.hash(&mut h),
+            }
+        }
+        h.finish()
+    }
+
     fn same_prep_inputs(a: &Cmd<B>, b: &Cmd<B>) -> bool {
         fn roots_eq<B: GraphicsBackend>(a: &[Option<Root<B>>], b: &[Option<Root<B>>]) -> bool {
             if a.len() != b.len() {
@@ -4694,32 +4796,82 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
         #[cfg(target_os = "macos")]
         let group = Timer::new(Metric::Group);
-        let mut groups = vec![];
-        let mut i = 0;
-        while i < cmds.len() {
-            let mut j = i + 1;
-            while j < cmds.len() && !cut[j] && same(cmds[i], cmds[j]) {
-                j += 1;
-            }
-            groups.push(match cmds[i] {
-                Cmd::Dispatch { .. } => Group::Compute(i, j),
-                Cmd::Copy { .. }
-                | Cmd::Fill { .. }
-                | Cmd::CopyTexture { .. }
-                | Cmd::CopyBufferToTexture { .. }
-                | Cmd::CopyTextureToBuffer { .. } => Group::Blit(i, j),
-                Cmd::Draw { .. } => Group::Render(i, j),
-                Cmd::Clear { .. } => {
-                    j = i + 1;
-                    Group::Clear(i)
+        let finger = Self::pass_list_fingerprint(&cmds, &cut);
+        let mut groups = if self.pass_finger
+            && finger != 0
+            && finger == self.last_pass_finger.get()
+            && !self.last_groups.borrow().is_empty()
+        {
+            self.pass_fingered.set(self.pass_fingered.get() + 1);
+            #[cfg(target_os = "macos")]
+            frame_time::count(Metric::PassFinger, 1);
+            self.last_groups.borrow().clone()
+        } else {
+            let mut groups = Vec::new();
+            let mut i = 0;
+            while i < cmds.len() {
+                let mut j = i + 1;
+                while j < cmds.len() && !cut[j] && same(cmds[i], cmds[j]) {
+                    j += 1;
                 }
-            });
-            i = j;
-        }
+                groups.push(match cmds[i] {
+                    Cmd::Dispatch { .. } => Group::Compute(i, j),
+                    Cmd::Copy { .. }
+                    | Cmd::Fill { .. }
+                    | Cmd::CopyTexture { .. }
+                    | Cmd::CopyBufferToTexture { .. }
+                    | Cmd::CopyTextureToBuffer { .. } => Group::Blit(i, j),
+                    Cmd::Draw { .. } => Group::Render(i, j),
+                    Cmd::Clear { .. } => {
+                        j = i + 1;
+                        Group::Clear(i)
+                    }
+                });
+                i = j;
+            }
+            groups
+        };
+        self.last_pass_finger.set(finger);
+        *self.last_groups.borrow_mut() = groups.clone();
 
         // Move root args out of prep before borrowing prep buffers into passes (no RootArgs clone).
         let mut roots: Vec<RootArgs> = preps.iter_mut().map(|p| std::mem::take(&mut p.root)).collect();
         let mut ps_roots: Vec<Option<RootArgs>> = preps.iter_mut().map(|p| p.ps_root.take()).collect();
+        if self.root_share {
+            let mut last = self.last_roots.borrow_mut();
+            for (k, root) in roots.iter_mut().enumerate() {
+                if let Some(prev) = last.get(k) {
+                    let shared = std::mem::take(root).share_with(prev);
+                    if std::rc::Rc::ptr_eq(&shared.0, &prev.0) {
+                        self.root_shared.set(self.root_shared.get() + 1);
+                        #[cfg(target_os = "macos")]
+                        frame_time::count(Metric::RootShare, 1);
+                    }
+                    *root = shared;
+                }
+            }
+            for k in 1..roots.len() {
+                let shared = roots[k].clone().share_with(&roots[k - 1]);
+                if std::rc::Rc::ptr_eq(&shared.0, &roots[k - 1].0) {
+                    roots[k] = shared;
+                    self.root_shared.set(self.root_shared.get() + 1);
+                    #[cfg(target_os = "macos")]
+                    frame_time::count(Metric::RootShare, 1);
+                }
+            }
+            for k in 1..ps_roots.len() {
+                if let (Some(cur), Some(prev)) = (ps_roots[k].clone(), ps_roots[k - 1].as_ref()) {
+                    let shared = cur.share_with(prev);
+                    if std::rc::Rc::ptr_eq(&shared.0, &prev.0) {
+                        ps_roots[k] = Some(shared);
+                        self.root_shared.set(self.root_shared.get() + 1);
+                        #[cfg(target_os = "macos")]
+                        frame_time::count(Metric::RootShare, 1);
+                    }
+                }
+            }
+            *last = roots.clone();
+        }
         // One arena of buffer refs for every kept command; Dispatch/Draw borrow slices (`VICTORY_PASS_REUSE`).
         let mut res_arena: Vec<&B::Buffer> = Vec::new();
         let mut res_off: Vec<usize> = Vec::with_capacity(preps.len() + 1);

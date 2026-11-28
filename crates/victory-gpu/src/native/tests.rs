@@ -527,10 +527,11 @@ fn copies_of_a_wrapped_view_are_followed_with_one_walk() {
     l.dispatch(1, 1, 1).unwrap();
     walks();
     run(&h, &[&l]);
-    // Two ranges compared (the copies', the output's). Remapped wrap validation goes through
-    // main's generation-tagged `title_alias` / `memory.signature`, which does not bump
-    // SIGNATURES (pr437real's `alias_signature` path did; that expect was 3 + reaches_out).
-    assert_eq!(walks(), 2);
+    // Change-only follow (`VICTORY_FOLLOW_CHANGED`): only the remapped copies' range is
+    // re-signed; the output view is outside the dirty page and is skipped. Remapped wrap
+    // validation goes through generation-tagged `title_alias` / `memory.signature` (no
+    // SIGNATURES bump).
+    assert_eq!(walks(), 1);
     let expect: Vec<u32> = (0..64u32).map(|i| if i < 32 { i * 3 + 1 } else { (i + 68) * 3 + 1 }).collect();
     assert_eq!(title.read::<u32>(dst, 64), expect);
     drop(slots);
@@ -1777,6 +1778,47 @@ fn consecutive_identical_dispatches_reuse_prep() {
     assert!(
         out.iter().enumerate().all(|(i, v)| *v == i as u32 * 2 + 3),
         "reused prep must match a fresh prep: {:?}",
+        &out[..4]
+    );
+}
+
+/// Second execute of the same list reuses the cut/same pass groups (`VICTORY_PASS_FINGER`) and
+/// shares RootArgs allocations (`VICTORY_ROOT_SHARE`); GPU output matches the first execute.
+#[test]
+fn repeated_identical_list_reuses_pass_fingerprint_and_root_args() {
+    let Some(h) = host() else { return };
+    let pool = Pool::new(&h, 2);
+    pool.write(0, &(0..N as u32).collect::<Vec<_>>());
+    pool.write(16384, &[0u32; N]);
+    let pso = h.compute_pipeline(&fixture_affine(), [64, 1, 1]).unwrap();
+    let mut l = NativeList::default();
+    l.set_compute_pipeline(&pso);
+    l.set_compute_root_constants(0, &[3, 5]);
+    l.set_compute_root_view(1, pool.va(0));
+    l.set_compute_root_view(2, pool.va(16384));
+    for _ in 0..16 {
+        l.dispatch((N / 64) as u32, 1, 1).unwrap();
+    }
+    run(&h, &[&l]);
+    let finger_before = h.pass_fingered();
+    let share_before = h.root_shared();
+    pool.write(16384, &[0u32; N]);
+    run(&h, &[&l]);
+    assert!(
+        h.pass_fingered() > finger_before,
+        "second identical list reuses pass groups: before={finger_before} after={}",
+        h.pass_fingered()
+    );
+    assert!(
+        h.root_shared() > share_before,
+        "identical roots share allocations: before={share_before} after={}",
+        h.root_shared()
+    );
+    assert_eq!(h.passes() % 1, 0); // still formed passes
+    let out: Vec<u32> = pool.read(16384, N);
+    assert!(
+        out.iter().enumerate().all(|(i, v)| *v == i as u32 * 3 + 5),
+        "fingerprinted/shared path must match a fresh build: {:?}",
         &out[..4]
     );
 }

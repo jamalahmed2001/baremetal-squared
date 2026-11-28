@@ -1274,7 +1274,7 @@ impl Metal {
         heaps: &Heaps<'_, Metal>,
         statics: Option<&StaticSamplers>,
     ) {
-        let root = StaticSamplers::args(statics, &root.0);
+        let root = StaticSamplers::args(statics, root.as_slice());
         if !root.is_empty() {
             // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
             unsafe {
@@ -1313,9 +1313,9 @@ impl Metal {
         let object = object.unwrap_or(root);
         let (vs, ps, os) = (pipeline.vs_static.as_ref(), pipeline.ps_static.as_ref(), pipeline.object_static.as_ref());
         let (root, fragment, object) = (
-            StaticSamplers::args(vs, &root.0),
-            StaticSamplers::args(ps, &fragment.0),
-            StaticSamplers::args(os, &object.0),
+            StaticSamplers::args(vs, root.as_slice()),
+            StaticSamplers::args(ps, fragment.as_slice()),
+            StaticSamplers::args(os, object.as_slice()),
         );
         // SAFETY: setBytes copies the bytes before returning.
         unsafe {

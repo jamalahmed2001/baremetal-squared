@@ -8,20 +8,56 @@
 
 /// How a dispatch's top-level argument buffer is laid out: root constants inline, root SRV/UAV/CBV
 /// as 64-bit GPU addresses, in root-parameter order (what `IRCompiler` makes of a root signature).
-#[derive(Default, Clone, Debug)]
-pub struct RootArgs(pub Vec<u8>);
+/// Bytes are `Rc`-shared so identical roots across commands (and frames) share one allocation.
+#[derive(Clone, Debug, Default)]
+pub struct RootArgs(pub std::rc::Rc<Vec<u8>>);
 
 impl RootArgs {
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    fn buf(&mut self) -> &mut Vec<u8> {
+        std::rc::Rc::make_mut(&mut self.0)
+    }
+
     pub fn constants(mut self, words: &[u32]) -> Self {
-        words.iter().for_each(|w| self.0.extend(w.to_le_bytes()));
+        let b = self.buf();
+        words.iter().for_each(|w| b.extend(w.to_le_bytes()));
         self
     }
 
     /// A root view (SRV, UAV or CBV): a GPU address, 8-byte aligned.
     pub fn address(mut self, gpu: u64) -> Self {
-        self.0.resize(self.0.len().next_multiple_of(8), 0);
-        self.0.extend(gpu.to_le_bytes());
+        let b = self.buf();
+        b.resize(b.len().next_multiple_of(8), 0);
+        b.extend(gpu.to_le_bytes());
         self
+    }
+
+    /// Reuse `prev`'s allocation when the bytes match (`VICTORY_ROOT_SHARE`).
+    pub fn share_with(self, prev: &RootArgs) -> RootArgs {
+        if self.0 == prev.0 {
+            prev.clone()
+        } else {
+            self
+        }
+    }
+}
+
+impl PartialEq for RootArgs {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for RootArgs {}
+
+impl std::ops::Deref for RootArgs {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
     }
 }
 
