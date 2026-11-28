@@ -774,6 +774,19 @@ fn heap_of(t: &mut MetalTitle, handle: u64) -> Option<(Rc<super::list::NativeHea
 }
 
 /// The title wrote a view at `handle` (the call `descriptor::mirror` is on Windows).
+/// `VICTORY_REALIZE_EAGER=1`: make a host texture for every view the title creates, as before
+/// realise moved to first bind. Off by default.
+fn realize_eager() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_REALIZE_EAGER").is_some_and(|v| !v.is_empty() && v != "0");
+        if on {
+            tracing::info!("VICTORY_REALIZE_EAGER: a host texture for every view the title creates");
+        }
+        on
+    })
+}
+
 pub(crate) fn mirror(handle: u64) {
     with_title(|t| {
         match crate::descriptor::view(handle) {
@@ -787,15 +800,20 @@ pub(crate) fn mirror(handle: u64) {
                     && let Some((pool, _)) = t.host.memory().resolve(address, 1)
                 {
                     t.texture_placed(address, key, pool.id);
+                    // Left pending: sync realizes what a table named (`take_wanted`).
                     t.texture_created(key, info);
-                    t.realize(key);
+                    if realize_eager() {
+                        t.realize(key);
+                    }
                 }
             }
-            // A view of a texture object that no list has used yet.
+            // A view of a texture object that no list has used yet: left pending unless eager.
             Some(
                 crate::descriptor::View::Shader(r, _) | crate::descriptor::View::Unordered(r, ..),
             ) => {
-                t.realize(r);
+                if realize_eager() {
+                    t.realize(r);
+                }
             }
             _ => {}
         }

@@ -253,7 +253,7 @@ fn a_block_compressed_title_texture_is_detiled_as_blocks() {
 }
 
 /// A texture a view names by memory address and description, without a resource object (the
-/// console's `CreateShaderResourceViewPlaced`): the host makes it when the view is written.
+/// console's `CreateShaderResourceViewPlaced`): left pending at the view, made at the next sync.
 #[test]
 fn a_placed_texture_view_makes_and_fills_its_texture() {
     let Some(pool) = pool(9103, 4) else { return };
@@ -267,10 +267,11 @@ fn a_placed_texture_view_makes_and_fills_its_texture() {
     (view[0], view[1], view[5]) = (28, 4, 1);
     (view[10], view[11]) = (pool.va(0) as u32, (pool.va(0) >> 32) as u32);
     crate::descriptor::create_placed_srv(std::ptr::null(), &words, &view, start);
-    // The heap is made (and the view written into it) when a list names it.
+    // The view leaves the texture pending; a bound table (or an explicit realize) makes it.
     let key = crate::native::textures::placed_key(pool.va(0), &words);
     with_title(|t| {
-        assert!(t.host.knows(key), "made when the view was written");
+        assert!(!t.host.knows(key), "not made at the view; deferred until named");
+        assert!(t.realize(key), "pending from the placed view");
         t.sync_textures();
     });
     let out = read_mip(key, 0, 32, 32);
@@ -291,7 +292,9 @@ fn a_placed_texture_goes_when_replaced_and_with_its_pool() {
         (view[0], view[1], view[5]) = (28, 4, 1);
         (view[10], view[11]) = (pool.va(0) as u32, (pool.va(0) >> 32) as u32);
         crate::descriptor::create_placed_srv(std::ptr::null(), &words, &view, start);
-        crate::native::textures::placed_key(pool.va(0), &words)
+        let key = crate::native::textures::placed_key(pool.va(0), &words);
+        with_title(|t| assert!(t.realize(key)));
+        key
     };
     let first = place(32);
     assert!(with_title(|t| t.host.knows(first)).unwrap());
@@ -730,6 +733,7 @@ fn multi_mip_array_and_placed_depth_twins_preserve_all_subresources_and_remirror
         crate::descriptor::create_uav(std::ptr::null(), depth4, std::ptr::null(), &uav, start + u64::from(mip) * 32);
     }
     with_title(|t| {
+        t.sync_dirty();
         assert_eq!(t.host.mirror(start + 24 * 32), Ok(true));
         for mip in 0..4u64 {
             assert_eq!(t.host.mirror(start + mip * 32), Ok(true), "mip {mip}");
@@ -833,6 +837,8 @@ fn multi_mip_array_and_placed_depth_twins_preserve_all_subresources_and_remirror
     let pkey = crate::native::textures::placed_key(placed_va, &res_words);
     with_title(|t| {
         let tex = t.texture_of(pkey).unwrap();
+        assert_eq!(t.host.mirror(start + 29 * 32), Ok(true));
+        assert_eq!(t.host.mirror(start + 28 * 32), Ok(true));
         assert!(t.host.twin_of(&tex).is_some(), "placed UAV created a depth twin");
         assert!(t.host.is_mirrored(start + 28 * 32), "placed SRV was immediately re-mirrored");
     });

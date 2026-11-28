@@ -791,6 +791,10 @@ impl<B: PresentBackend> Title<B> {
     /// found changed since.
     pub fn sync_dirty(&mut self) {
         self.release_placed();
+        // Views left pending at create time: make the ones a table entry asked for.
+        for key in self.host.take_wanted() {
+            self.realize(key);
+        }
         let mut dirty = watch(|w| std::mem::take(&mut w.dirty));
         for key in &dirty {
             // Missed by the sampled probe, so read it whole while it stays hot.
