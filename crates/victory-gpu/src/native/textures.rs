@@ -1270,6 +1270,15 @@ fn probe_read(
 ) {
     if whole || size <= PROBE_PAGES * PROBE_SAMPLE {
         const CHUNK: usize = 1 << 20;
+        if size > CHUNK {
+            // Big whole probe: independent chunks on the rayon pool, then one seen() of the whole.
+            let mut all = vec![0u8; size];
+            all.par_chunks_mut(CHUNK).enumerate().for_each(|(i, chunk)| {
+                let _ = read_bytes(memory, at + i * CHUNK, chunk, known_partial);
+            });
+            seen(&all);
+            return;
+        }
         let cap = size.min(CHUNK);
         if scratch.len() < cap {
             scratch.resize(cap, 0);
@@ -3928,6 +3937,16 @@ mod tests {
         rest.sort_unstable();
         assert!(first.iter().copied().eq(0..20_000));
         assert!(rest.iter().copied().eq(20_000..30_000));
+    }
+
+    #[test]
+    fn probe_hash_whole_matches_content_hash_for_big_buffers() {
+        for len in [(1 << 20) + 1, 3 * (1 << 20) + 7] {
+            let src: Vec<u8> = (0..len).map(|i| (i % 241) as u8).collect();
+            let mut scratch = Vec::new();
+            let h = probe_hash(None, src.as_ptr() as usize, len, None, true, false, &mut scratch);
+            assert_eq!(h, content_hash(&src), "len {len}");
+        }
     }
 
     #[test]
