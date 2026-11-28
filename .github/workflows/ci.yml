@@ -42,6 +42,8 @@ jobs:
         run: /bin/bash tools/macos/tests/run-summary-compare.sh
       - name: Corpus sweep comparison self-test (Bash 3.2)
         run: /bin/bash tools/corpus/compare.sh --self-test
+      - name: Game-data hole check regressions (Bash 3.2)
+        run: /bin/bash tools/macos/tests/check-game-data.sh
 
   check:
     runs-on: windows-latest
