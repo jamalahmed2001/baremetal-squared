@@ -1864,7 +1864,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let ranges = self.host.memory().pool_ranges(placed_mem, placed_size);
             self.track_placed_pools(key, &ranges);
         }
-        if self.covered_evicted.remove(&key) && self.has_live_placed_overlap(key) {
+        let revived = self.covered_evicted.remove(&key) || self.host.is_evicted(key);
+        if revived && self.has_live_placed_overlap(key) {
             let epoch = self.gpu_epoch;
             self.record_epoch(epoch);
             self.covered.entry(key).or_insert(0);
@@ -3025,9 +3026,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let timed = lock_traced();
         let t = std::time::Instant::now();
-        self.keep_to_budget();
-        let t = sync_phase(timed, 1, t);
+        // Covered copies before the byte budget: eviction under budget records `covered_evicted`
+        // so a later re-realize while an overlap is live is covered again (PR #428).
         self.give_up_covered();
+        let t = sync_phase(timed, 1, t);
+        self.keep_to_budget();
         self.trim_heap_reads();
         sync_phase(timed, 2, t);
         self.stale_audit();
