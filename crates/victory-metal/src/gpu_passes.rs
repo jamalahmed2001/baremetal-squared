@@ -8,7 +8,8 @@ use std::fmt::Write as _;
 use std::sync::{Mutex, OnceLock};
 
 const TOP_N: usize = 12;
-const LABEL_CAP: usize = 96;
+/// Enough for a multi-pipe top-3 with `tpg=` / `groups=` (counts/hashes only).
+const LABEL_CAP: usize = 192;
 
 #[inline]
 pub fn enabled() -> bool {
@@ -409,7 +410,23 @@ pub fn compute_label(cmds: u32, gates: u32, pipes: &[ComputePipeShare]) -> Strin
     }
     let _ = write!(&mut s, " pipes={}", ranked.len());
     for p in ranked.iter().take(3) {
-        let _ = write!(&mut s, " {}×{}", short_pipe_name(&p.name), p.cmds);
+        let _ = write!(
+            &mut s,
+            " {}×{} tpg={}x{}x{}",
+            short_pipe_name(&p.name),
+            p.cmds,
+            p.threads_per_group[0],
+            p.threads_per_group[1],
+            p.threads_per_group[2]
+        );
+        match p.groups {
+            Some(g) => {
+                let _ = write!(&mut s, " groups={}x{}x{}", g[0], g[1], g[2]);
+            }
+            None => {
+                let _ = write!(&mut s, " indirect");
+            }
+        }
     }
     if ranked.len() > 3 {
         let _ = write!(&mut s, " …");
@@ -528,9 +545,11 @@ mod tests {
         ];
         let line = compute_label(1060, 3, &pipes);
         assert!(line.starts_with("compute cmds=1060 gates=3 pipes=4"), "{line}");
-        assert!(line.contains("bbbbbbbbbbbbbbbb×900"), "{line}");
-        assert!(line.contains("aaaaaaaaaaaaaaaa×100"), "{line}");
+        assert!(line.contains("bbbbbbbbbbbbbbbb×900 tpg=64x1x1 indirect"), "{line}");
+        assert!(line.contains("aaaaaaaaaaaaaaaa×100 tpg=64x1x1 groups=1x1x1"), "{line}");
+        assert!(line.contains("cccccccccccccccc×50 tpg=8x8x1 groups=4x4x1"), "{line}");
         assert!(line.contains('…'), "{line}");
+        assert!(line.len() <= LABEL_CAP, "{line}");
         assert_eq!(short_pipe_name("compute deadbeefcafef00d by thread counts"), "deadbeefcafef00d");
         assert_eq!(
             short_pipe_name("compute 0123456789abcdef0123456789abcdef"),
