@@ -332,6 +332,12 @@ impl L<'_> {
             M::Cld => {}
             M::Cli | M::Sti => {} // IF not modelled
             M::Clc => self.emit("fl_set_cf(&F, 0);"),
+            // Port I/O: no host port model. In → dest ← 0; Outsb drops.
+            M::In => {
+                let w = self.wr(i, 0, "0")?;
+                self.emit(&w);
+            }
+            M::Outsb => {}
             M::Prefetcht0 | M::Prefetcht1 | M::Prefetcht2 | M::Prefetchnta | M::Prefetchw | M::Clwb | M::Clflush | M::Clflushopt => {}
             M::Cpuid => self.emit("{ u32 a, b, c_, d; rt_cpuid((u32)r0, (u32)r1, &a, &b, &c_, &d); r0 = a; r3 = b; r1 = c_; r2 = d; }"),
             M::Xgetbv => self.emit("{ u64 v = rt_xgetbv((u32)r1); r0 = (u32)v; r2 = v >> 32; }"),

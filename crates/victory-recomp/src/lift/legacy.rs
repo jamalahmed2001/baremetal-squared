@@ -322,6 +322,8 @@ impl L<'_> {
                 self.emit(&format!("st16({a}, 0x37f);"));
             }
             M::Fldcw | M::Wait | M::Fninit | M::Fnclex => {}
+            // x87 not modelled (no ST stack in rt.h); Fbld value unobserved in lifted images — no-op.
+            M::Fbld => {}
             // ---- odd system instructions ----
             M::Int | M::Int1 => {
                 let n = if m == M::Int { i.immediate(0) as u8 } else { 1 };
