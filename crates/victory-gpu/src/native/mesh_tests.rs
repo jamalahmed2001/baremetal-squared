@@ -1,7 +1,7 @@
 //! Mesh-style (NGG) vertex programs of guessed pipelines on the native host: hand-assembled GFX10
 //! translated as mesh shaders, made into Metal mesh pipelines and drawn.
 
-use super::addr_tests::title;
+use super::addr_tests::{title, title_with_gate_batch};
 use crate::native::list::{Binding, NativeList};
 use crate::native::shaders;
 use crate::native::state::Graphics;
@@ -219,6 +219,40 @@ fn batched_indirect_mesh_dispatches_draw_what_one_by_one_ones_do() {
         let want = if matches!(counted, None | Some(2)) { [255, 128, 128, 255] } else { [0; 4] };
         assert!(one_by_one.iter().all(|p| *p == want), "{counted:?}: the per-record path itself");
         assert_eq!(draw(true), one_by_one, "{counted:?}");
+    }
+}
+
+/// Batched gate and per-record gate colour the same for the same mesh records (counted and not).
+#[test]
+fn a_batched_gate_runs_the_same_indirect_mesh_dispatches_as_one_per_record() {
+    let (ms, ps) = (translate(HwStage::Vs, TRIANGLE), translate(HwStage::Ps, RED));
+    if title().is_none() {
+        return;
+    }
+    for counted in [None, Some(0u32), Some(1), Some(2)] {
+        let draw = |batch: bool| {
+            let mut t = title_with_gate_batch(batch).unwrap();
+            let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+            let Pipe::Render(pso, binding) = t.render_pipe(&ms, Some(&ps), &state, "mesh") else {
+                panic!("{:?}", t.shaders);
+            };
+            let pool = super::Pool::new(&t.host, 1);
+            let (records, count) = (0, 64);
+            pool.write(records, &[0u32, 1, 1, 1, 1, 1]);
+            pool.write(count, &[counted.unwrap_or(0)]);
+            let (color, mut list) = list_into(&t, &pso, binding);
+            list.indirect_records(pool.va(records), 12, 2, counted.map(|_| pool.va(count)), |l, r, c| {
+                l.dispatch_mesh_indirect(r, c)
+            })
+            .unwrap();
+            let (gates, pix) = victory_metal::with_gate_count(|| {
+                super::run(&t.host, &[&list]);
+                pixels(&t, &color)
+            });
+            assert_eq!(gates, if batch { 1 } else { 2 }, "batch={batch} {counted:?}");
+            pix
+        };
+        assert_eq!(draw(true), draw(false), "{counted:?}");
     }
 }
 
@@ -758,6 +792,35 @@ fn an_indirect_rectangle_list_draws_its_records_as_a_direct_one() {
         } else {
             assert!(got.iter().all(|p| *p == [0; 4]), "record {record} {counted:?}");
         }
+    }
+}
+
+/// Batched gate and per-record gate leave the same rectangle-list picture for the same records.
+#[test]
+fn a_batched_gate_runs_the_same_indirect_rectangle_lists_as_one_per_record() {
+    if title().is_none() {
+        return;
+    }
+    for counted in [None, Some(1u32), Some(2)] {
+        let draw = |batch: bool| {
+            let mut t = title_with_gate_batch(batch).unwrap();
+            let pool = super::Pool::new(&t.host, 1);
+            let count = 64;
+            pool.write(0, &[0u32, 1, 0, 0, 3, 1, 0, 0]);
+            pool.write(count, &[counted.unwrap_or(0)]);
+            let (color, mut list) = rect_list_into(&mut t);
+            list.indirect_records(pool.va(0), 16, 2, counted.map(|_| pool.va(count)), |l, r, c| {
+                l.draw_rects_indirect(r, c)
+            })
+            .unwrap();
+            let (gates, pix) = victory_metal::with_gate_count(|| {
+                super::run(&t.host, &[&list]);
+                pixels(&t, &color)
+            });
+            assert_eq!(gates, if batch { 1 } else { 2 }, "batch={batch} {counted:?}");
+            pix
+        };
+        assert_eq!(draw(true), draw(false), "{counted:?}");
     }
 }
 

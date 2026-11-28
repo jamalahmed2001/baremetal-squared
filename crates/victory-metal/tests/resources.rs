@@ -768,6 +768,99 @@ fn a_count_buffer_limits_the_indirect_dispatches_that_run() {
     }
 }
 
+/// One gate dispatch per record without batching; one for the whole run with it. Realistic
+/// `MaxCommandCount` (64), with and without a count buffer.
+#[test]
+fn gate_dispatches_for_many_indirect_records() {
+    if backend().is_none() {
+        return;
+    }
+    let n = 64u32;
+    for counted in [false, true] {
+        for batch in [false, true] {
+            let m = Metal::new().unwrap().with_gate_batch(batch);
+            let p = m.create_compute_pipeline(&fixture("heap_rw")).unwrap();
+            let a = Arena::new(&m, INDIRECT_ARENA.div_ceil(page_size()));
+            let (dst, records, counter) = (a.region.len / 2, N * 4, N * 4 + n as usize * 12);
+            a.write(0, &(0..N as u32).collect::<Vec<_>>());
+            let mut words = vec![0u32; n as usize * 3];
+            for i in 0..n as usize {
+                words[i * 3..][..3].copy_from_slice(&[1u32, 1, 1]);
+            }
+            a.write(records, &words);
+            a.write(counter, &[n / 2]);
+            let heap = m.create_heap(HeapKind::Resource, 16).unwrap();
+            m.write_buffer(&heap, 5, &a.buf, a.at(0), (N * 4) as u32);
+            m.write_buffer(&heap, 6, &a.buf, a.at(dst), (N * 4) as u32);
+            let w: Vec<_> = (0..n)
+                .map(|i| Dispatch {
+                    pipeline: &p,
+                    root: RootArgs::default()
+                        .constants(&[5, 7])
+                        .address(m.heap_address(&heap, 5)),
+                    resources: vec![],
+                    heaps: victory_metal::backend::Heaps {
+                        resource: Some(&heap),
+                        sampler: None,
+                    },
+                    groups: [0, 0, 0],
+                    threads_per_group: [64, 1, 1],
+                    indirect: Some((&a.buf, a.at(records + 12 * i as usize) as *const u8)),
+                    count: counted.then_some((&a.buf, a.at(counter) as *const u8, i)),
+                })
+                .collect();
+            let (gates, _) = victory_metal::with_gate_count(|| run(&m, &w));
+            let want = if batch { 1 } else { n as u64 };
+            assert_eq!(gates, want, "batch={batch} counted={counted}");
+        }
+    }
+}
+
+/// Batched gate and per-record gate leave the same destination for the same records (count 2 of
+/// three: 2+4 groups run, 8 do not; and with no count all three).
+#[test]
+fn a_batched_gate_runs_the_same_indirect_dispatches_as_one_per_record() {
+    if backend().is_none() {
+        return;
+    }
+    let p_dxil = fixture("heap_rw");
+    for (count, written) in [(Some(2u32), 256usize), (None, 512)] {
+        let out = |batch: bool| {
+            let m = Metal::new().unwrap().with_gate_batch(batch);
+            let p = m.create_compute_pipeline(&p_dxil).unwrap();
+            let a = Arena::new(&m, INDIRECT_ARENA.div_ceil(page_size()));
+            let (dst, records, counter) = (a.region.len / 2, N * 4, N * 4 + 64);
+            a.write(0, &(0..N as u32).collect::<Vec<_>>());
+            a.write(records, &[2u32, 1, 1, 4, 1, 1, 8, 1, 1]);
+            a.write(counter, &[count.unwrap_or(0)]);
+            let heap = m.create_heap(HeapKind::Resource, 16).unwrap();
+            m.write_buffer(&heap, 5, &a.buf, a.at(0), (N * 4) as u32);
+            m.write_buffer(&heap, 6, &a.buf, a.at(dst), (N * 4) as u32);
+            let w: Vec<_> = (0..3u32)
+                .map(|i| Dispatch {
+                    pipeline: &p,
+                    root: RootArgs::default()
+                        .constants(&[5, 7])
+                        .address(m.heap_address(&heap, 5)),
+                    resources: vec![],
+                    heaps: victory_metal::backend::Heaps {
+                        resource: Some(&heap),
+                        sampler: None,
+                    },
+                    groups: [0, 0, 0],
+                    threads_per_group: [64, 1, 1],
+                    indirect: Some((&a.buf, a.at(records + 12 * i as usize) as *const u8)),
+                    count: count.map(|_| (&a.buf, a.at(counter) as *const u8, i)),
+                })
+                .collect();
+            run(&m, &w);
+            a.read::<u32>(dst, N)
+        };
+        assert_eq!(out(true), out(false), "count {count:?} written {written}");
+        assert_eq!(out(true).iter().filter(|v| **v != 0).count(), written);
+    }
+}
+
 #[test]
 fn zero_sized_dispatch_and_blit_do_not_fail_validation() {
     for m in backends() {

@@ -504,6 +504,105 @@ fn indirect_draws_read_their_records_from_title_memory() {
     assert_eq!(px(&p, 12, 8), [255, 0, 0, 255], "plain record where only it covers");
 }
 
+/// Many same-shape array records: one gate when batching, one per record without.
+#[test]
+fn gate_dispatches_for_many_indirect_draws() {
+    if backend().is_none() {
+        return;
+    }
+    let n = 32u32;
+    for counted in [false, true] {
+        for batch in [false, true] {
+            let m = Metal::new().unwrap().with_gate_batch(batch);
+            let s = Scene::new(&m, None);
+            s.arena.write(512, &[v(-1.0, -1.0, RED), v(3.0, -1.0, RED), v(-1.0, 3.0, RED)]);
+            let mut records = vec![0u32; n as usize * 4];
+            for i in 0..n as usize {
+                records[i * 4..][..4].copy_from_slice(&[3u32, 1, 0, 0]);
+            }
+            s.arena.write(6144, &records);
+            s.arena.write(6144 + n as usize * 16, &[n / 2]);
+            let none = DrawCall::Arrays {
+                vertex_count: 0,
+                instance_count: 0,
+                first_vertex: 0,
+                first_instance: 0,
+            };
+            let draws: Vec<_> = (0..n)
+                .map(|i| {
+                    let mut d = s.draw(0.5, none, 512, false);
+                    d.indirect = Some((&s.arena.buf, s.arena.at(6144 + 16 * i as usize) as *const u8));
+                    if counted {
+                        d.count = Some((&s.arena.buf, s.arena.at(6144 + n as usize * 16) as *const u8, i));
+                    }
+                    d
+                })
+                .collect();
+            let (gates, _) = victory_metal::with_gate_count(|| s.submit(&[s.pass(draws, [0.0, 0.0, 0.0, 1.0])]));
+            assert_eq!(gates, if batch { 1 } else { n as u64 }, "batch={batch} counted={counted}");
+        }
+    }
+}
+
+/// Batched gate and per-record gate draw the same pixels for the same counted records.
+#[test]
+fn a_batched_gate_runs_the_same_indirect_draws_as_one_per_record() {
+    if backend().is_none() {
+        return;
+    }
+    for count in [0u32, 1, 2] {
+        let pixels_for = |batch: bool| {
+            let m = Metal::new().unwrap().with_gate_batch(batch);
+            let s = Scene::new(&m, Some((true, Compare::Less)));
+            s.arena.write(
+                0,
+                &[
+                    v(-1.0, -1.0, GREEN),
+                    v(0.0, -1.0, GREEN),
+                    v(0.0, 1.0, GREEN),
+                    v(-1.0, 1.0, GREEN),
+                ],
+            );
+            s.arena.write(4096, &[0u16, 1, 2, 0, 2, 3]);
+            s.arena.write(
+                512,
+                &[v(-1.0, -1.0, RED), v(3.0, -1.0, RED), v(-1.0, 3.0, RED)],
+            );
+            s.arena.write(6144, &[6u32, 1, 0, 0, 0]);
+            s.arena.write(6164, &[3u32, 1, 0, 0]);
+            s.arena.write(6200, &[count]);
+            let none = DrawCall::Arrays {
+                vertex_count: 0,
+                instance_count: 0,
+                first_vertex: 0,
+                first_instance: 0,
+            };
+            let record = |at: usize| Some((&s.arena.buf, s.arena.at(at) as *const u8));
+            let counted = |i: u32| Some((&s.arena.buf, s.arena.at(6200) as *const u8, i));
+            let indexed = DrawCall::Indexed {
+                index_count: 0,
+                instance_count: 0,
+                first_index: 0,
+                base_vertex: 0,
+                first_instance: 0,
+                wide: false,
+            };
+            let mut quad = s.draw(0.25, indexed, 0, true);
+            (quad.indirect, quad.count) = (record(6144), counted(0));
+            let mut tri = s.draw(0.75, none, 512, false);
+            (tri.indirect, tri.count) = (record(6164), counted(1));
+            let (gates, pixels) = victory_metal::with_gate_count(|| {
+                s.submit(&[s.pass(vec![quad, tri], [0.0, 0.0, 0.0, 1.0])]);
+                s.pixels()
+            });
+            // Two records, different shapes (indexed vs arrays): two gate runs even when batching.
+            assert_eq!(gates, 2, "batch={batch} count={count}");
+            pixels
+        };
+        assert_eq!(pixels_for(true), pixels_for(false), "count {count}");
+    }
+}
+
 /// A draw record that asks for more than 2^20 instances, or 2^26 vertices in all, is what its
 /// writer left unfinished in title memory (stale float bits where the instance count should be):
 /// it draws nothing, where Metal would draw it for as long as it takes. One at the limit draws.

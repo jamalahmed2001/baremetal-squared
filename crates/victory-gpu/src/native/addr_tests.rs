@@ -224,6 +224,10 @@ fn try_translate_native(
 }
 
 pub(super) fn title() -> Option<Title<Metal>> {
+    title_with_gate_batch(true)
+}
+
+pub(super) fn title_with_gate_batch(batch: bool) -> Option<Title<Metal>> {
     if !std::path::Path::new(victory_metal::msc::DEFAULT_DYLIB).exists()
         && std::env::var_os("VICTORY_MSC_DYLIB").is_none()
     {
@@ -231,7 +235,7 @@ pub(super) fn title() -> Option<Title<Metal>> {
         return None;
     }
     Some(Title::new(
-        Metal::new().unwrap(),
+        Metal::new().unwrap().with_gate_batch(batch),
         Arc::new(crate::native::memory::PoolTable::default()),
     ))
 }

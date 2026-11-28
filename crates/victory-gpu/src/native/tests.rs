@@ -44,13 +44,17 @@ mod title_tests;
 mod volume_tests;
 
 fn host() -> Option<Host> {
+    host_with_gate_batch(true)
+}
+
+fn host_with_gate_batch(batch: bool) -> Option<Host> {
     if !std::path::Path::new(victory_metal::msc::DEFAULT_DYLIB).exists()
         && std::env::var_os("VICTORY_MSC_DYLIB").is_none()
     {
         eprintln!("skipped: Metal Shader Converter not installed");
         return None;
     }
-    Some(Host::new(Metal::new().unwrap()))
+    Some(Host::new(Metal::new().unwrap().with_gate_batch(batch)))
 }
 
 #[test]
@@ -1326,6 +1330,51 @@ fn batched_indirect_dispatches_write_what_one_by_one_ones_do() {
             assert_eq!(lit, want, "stride {stride} {counted:?}: the per-record path itself");
             assert_eq!(out(true), one_by_one, "stride {stride} {counted:?}");
         }
+    }
+}
+
+/// Batched gate and per-record gate leave the same values for the same dispatch records (counted
+/// and not).
+#[test]
+fn a_batched_gate_runs_the_same_indirect_dispatches_as_one_per_record() {
+    if host().is_none() {
+        return;
+    }
+    let groups = [[2u32, 1, 1], [0, 1, 1], [8, 1, 1], [4, 1, 1]];
+    for counted in [None, Some(0u32), Some(2), Some(4)] {
+        let out = |batch: bool| {
+            let h = host_with_gate_batch(batch).unwrap();
+            let pool = Pool::new(&h, 4);
+            let (src, dst, records, count) = (0, 16384, 32768, 32912);
+            pool.write(src, &(0..N as u32).collect::<Vec<_>>());
+            pool.write(dst, &[0u32; N]);
+            let mut words = vec![0u32; 16];
+            for (i, g) in groups.iter().enumerate() {
+                words[i * 3..][..3].copy_from_slice(g);
+            }
+            pool.write(records, &words);
+            pool.write(count, &[counted.unwrap_or(0)]);
+            let pso = h.compute_pipeline(&fixture_affine(), [64, 1, 1]).unwrap();
+            let mut l = NativeList::default();
+            l.set_compute_pipeline(&pso);
+            l.set_compute_root_constants(0, &[5, 7]);
+            l.set_compute_root_view(1, pool.va(src));
+            l.set_compute_root_view(2, pool.va(dst));
+            l.indirect_records(pool.va(records), 12, groups.len() as u32, counted.map(|_| pool.va(count)), |l, r, c| {
+                match c {
+                    Some((c, i)) => l.dispatch_indirect_counted(r, c, i),
+                    None => l.dispatch_indirect(r),
+                }
+            })
+            .unwrap();
+            let (gates, out) = victory_metal::with_gate_count(|| {
+                run(&h, &[&l]);
+                pool.read::<u32>(dst, N)
+            });
+            assert_eq!(gates, if batch { 1 } else { groups.len() as u64 }, "batch={batch} {counted:?}");
+            out
+        };
+        assert_eq!(out(true), out(false), "{counted:?}");
     }
 }
 
