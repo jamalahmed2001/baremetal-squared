@@ -248,12 +248,13 @@ from 12 translator builds; GTA VI was not launched). That is every shader the ti
 not necessarily the whole game. Entries are the Wine-flavoured translation (view marks, atomic locks,
 narrow waves where those options were on), which is what the host would be given today.
 
-`victory-metal --cost <container> [--groups WxHxD[,...]] [--tpg XxYxZ] [--uav-tex WxH|auto] [--iters N]`
+`victory-metal --cost <container> [--groups WxHxD[,...]] [--tpg XxYxZ] [--uav-tex WxH|auto]
+[--cbv-fill zero|inc|u32:N] [--timeout-ms N] [--serial N[,barrier]] [--iters N]`
 translates one kept console container as the native host does, converts it, and times direct
 dispatches against a no-op kernel of the same shape (`GPUEndTime−GPUStartTime`). Prints sizes,
 thread counts, flow tallies, root/table/used-resource counts, PSO limits and timings only — no
 game bytes. Offline RCA of dispatch vs shader cost; see `reports/gpu-cost-remaining.md`,
-`reports/three-shaders.md`, and `reports/fat-cb-mem.md`.
+`reports/three-shaders.md`, `reports/fat-cb-mem.md`, and `reports/gpu-stalls.md`.
 
 `--uav-tex WxH` (or `auto`, which derives WxH from `groups×tpg`: 2D tpg → groups×tpg, 1D tpg with
 2D groups → square tiles of side √(tpg product)) binds a real RGBA16F texture into every used
@@ -261,6 +262,12 @@ game bytes. Offline RCA of dispatch vs shader cost; see `reports/gpu-cost-remain
 table entries — enough to exercise memory traffic the scratch path skips. With `--uav-tex` the
 probe also prints an assumed once-through footprint (bytes read/written) and the implied GB/s at
 the real p50. Format is assumed RGBA16F (containers expose descriptor width, not DXGI format).
+
+`--cbv-fill` writes a synthetic pattern into each root CBV's scratch slice (`zero` leaves the
+Metal zero-fill; `u32:N` / `inc` for trip-count probes). `--timeout-ms` polls completion and
+reports `TIMEOUT` instead of blocking forever on a non-terminating kernel. `--serial N,barrier`
+times N no-op dispatches in one encoder with and without `memoryBarrierWithScope(Buffers)`
+between them (the scope the host gate path uses).
 
 Measured on the M5 Pro, native arm64 converter, 8 threads, 522 s for the lot.
 
