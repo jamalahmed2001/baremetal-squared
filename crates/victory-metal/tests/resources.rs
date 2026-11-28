@@ -654,6 +654,116 @@ fn heap_overwrite_detaches_replaced_residency_allocations() {
 /// In bytes, not pages: 4 KiB pages (x86_64 under Rosetta) would leave 3 pages too small.
 const INDIRECT_ARENA: usize = 48 * 1024;
 
+/// ICB path for many direct dispatches matches one-by-one encodes (same writes).
+#[test]
+fn icb_direct_run_writes_what_one_by_one_ones_do() {
+    if backend().is_none() {
+        return;
+    }
+    let n_run = 32usize;
+    let groups_per = 2usize;
+    let threads = groups_per * 64;
+    let pages = (threads * 8).div_ceil(page_size()).max(1);
+    let mut outs = Vec::new();
+    for on in [false, true] {
+        let m = Metal::new().unwrap().with_indirect_commands(on).with_residency_sets(false);
+        let p = m.create_compute_pipeline(&fixture("heap_rw")).unwrap();
+        let a = Arena::new(&m, pages);
+        let dst = a.region.len / 2;
+        a.write(0, &(0..threads as u32).collect::<Vec<_>>());
+        a.write(dst, &vec![0u32; threads]);
+        let heap = m.create_heap(HeapKind::Resource, 16).unwrap();
+        m.write_buffer(&heap, 5, &a.buf, a.at(0), (threads * 4) as u32);
+        m.write_buffer(&heap, 6, &a.buf, a.at(dst), (threads * 4) as u32);
+        let root = RootArgs::default()
+            .constants(&[5, 7])
+            .address(m.heap_address(&heap, 5));
+        let work: Vec<_> = (0..n_run)
+            .map(|_| Dispatch {
+                pipeline: &p,
+                root: root.clone(),
+                resources: vec![],
+                heaps: victory_metal::backend::Heaps {
+                    resource: Some(&heap),
+                    sampler: None,
+                },
+                heap_access: Default::default(),
+                groups: [groups_per, 1, 1],
+                threads_per_group: [64, 1, 1],
+                indirect: None,
+                count: None,
+            })
+            .collect();
+        run(&m, &work);
+        if on {
+            assert_eq!(m.icb_stats(), (1, n_run as u64), "one ICB run of {n_run}");
+        }
+        outs.push(a.read::<u32>(dst, threads));
+    }
+    assert_eq!(outs[0], outs[1], "ICB on/off must write the same");
+    assert!(outs[0].iter().enumerate().all(|(i, v)| *v == i as u32 * 5 + 7));
+}
+
+/// Same pipeline with *different* root constants per dispatch still coalesces under ICB.
+#[test]
+fn icb_direct_run_accepts_per_command_root_bindings() {
+    if backend().is_none() {
+        return;
+    }
+    let n_run = 8usize;
+    let groups_per = 1usize;
+    let threads = groups_per * 64;
+    let pages = (threads * 8 * n_run).div_ceil(page_size()).max(1);
+    let mut outs = Vec::new();
+    for on in [false, true] {
+        let m = Metal::new().unwrap().with_indirect_commands(on).with_residency_sets(false);
+        let p = m.create_compute_pipeline(&fixture("heap_rw")).unwrap();
+        let a = Arena::new(&m, pages);
+        let dst = a.region.len / 2;
+        a.write(0, &(0..threads as u32).collect::<Vec<_>>());
+        a.write(dst, &vec![0u32; threads]);
+        let heap = m.create_heap(HeapKind::Resource, 16).unwrap();
+        m.write_buffer(&heap, 5, &a.buf, a.at(0), (threads * 4) as u32);
+        m.write_buffer(&heap, 6, &a.buf, a.at(dst), (threads * 4) as u32);
+        let work: Vec<_> = (0..n_run)
+            .map(|i| {
+                let mul = 3u32 + i as u32;
+                Dispatch {
+                    pipeline: &p,
+                    root: RootArgs::default()
+                        .constants(&[mul, 1])
+                        .address(m.heap_address(&heap, 5)),
+                    resources: vec![],
+                    heaps: victory_metal::backend::Heaps {
+                        resource: Some(&heap),
+                        sampler: None,
+                    },
+                    heap_access: Default::default(),
+                    groups: [groups_per, 1, 1],
+                    threads_per_group: [64, 1, 1],
+                    indirect: None,
+                    count: None,
+                }
+            })
+            .collect();
+        run(&m, &work);
+        if on {
+            assert_eq!(m.icb_stats(), (1, n_run as u64), "different roots still one ICB run");
+        }
+        outs.push(a.read::<u32>(dst, threads));
+    }
+    assert_eq!(outs[0], outs[1], "ICB on/off must match with per-command roots");
+    let last_mul = 3u32 + (n_run as u32 - 1);
+    assert!(
+        outs[0]
+            .iter()
+            .enumerate()
+            .all(|(i, v)| *v == i as u32 * last_mul + 1),
+        "last distinct root must win: {:?}",
+        &outs[0][..4]
+    );
+}
+
 #[test]
 fn indirect_dispatch_reads_its_group_counts_from_title_memory() {
     for m in backends() {

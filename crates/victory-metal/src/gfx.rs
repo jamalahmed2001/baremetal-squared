@@ -4194,7 +4194,32 @@ impl Metal {
             }
             i = end;
         }
-        for (j, d) in work.iter().enumerate() {
+        let icb_on = self.indirect_commands;
+        let mut j = 0;
+        while j < work.len() {
+            let d = work[j];
+            // Coalesce consecutive compatible *direct* dispatches into one ICB execute.
+            let run_end = if icb_on && d.indirect.is_none() {
+                let mut end = j + 1;
+                while end < work.len() && Self::same_direct_compute_run(d, work[end]) {
+                    end += 1;
+                }
+                end
+            } else {
+                j + 1
+            };
+            if run_end > j + 1 {
+                self.encode_compute_icb_direct(
+                    &e,
+                    cb,
+                    &work[j..run_end],
+                    set_on_queue,
+                    attached_heaps,
+                )
+                .inspect_err(|_| e.endEncoding())?;
+                j = run_end;
+                continue;
+            }
             if self.gate_stats.is_some() {
                 let id = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize as u32;
                 self.cb_pipes.borrow_mut().push((id, if d.indirect.is_some() { [0; 3] } else { d.groups.map(|g| g as u32) }));
@@ -4222,6 +4247,7 @@ impl Metal {
                 None => e.dispatchThreadgroups_threadsPerThreadgroup(size(d.groups), size(d.threads_per_group)),
             }
             frame_time::count(Metric::Dispatches, 1);
+            j += 1;
         }
         if let Some((f, started)) = order {
             e.updateFence(f);
@@ -4251,6 +4277,121 @@ impl Metal {
         }
         e.endEncoding();
         Ok(())
+    }
+
+    /// One ICB execute for a run of same-pipeline direct dispatches (roots/heaps may differ).
+    fn encode_compute_icb_direct(
+        &self,
+        e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        run: &[&crate::backend::Dispatch<'_, Metal>],
+        set_on_queue: bool,
+        attached_heaps: &mut Vec<*const Heap>,
+    ) -> Result<(), String> {
+        let d0 = run[0];
+        let icb = crate::icb::make_compute_icb(&self.dev, run.len())?;
+        // ICB slots cannot `setBytes`; stage each dispatch's root into one shared buffer.
+        let roots: Vec<std::borrow::Cow<'_, [u8]>> = run
+            .iter()
+            .map(|d| StaticSamplers::args(d.pipeline.1.as_ref(), &d.root.0))
+            .collect();
+        let align = 256usize;
+        let mut offsets = Vec::with_capacity(run.len());
+        let mut cursor = 0usize;
+        for r in &roots {
+            offsets.push(cursor);
+            cursor = (cursor + r.len().max(8)).next_multiple_of(align);
+        }
+        let staging = self
+            .dev
+            .newBufferWithLength_options(cursor.max(16), MTLResourceOptions::StorageModeShared)
+            .ok_or("icb root staging alloc")?;
+        // SAFETY: staging is shared CPU-writable; offsets lie inside `cursor`.
+        unsafe {
+            let base = staging.contents().as_ptr().cast::<u8>();
+            for (r, at) in roots.iter().zip(offsets.iter().copied()) {
+                if !r.is_empty() {
+                    std::ptr::copy_nonoverlapping(r.as_ptr(), base.add(at), r.len());
+                }
+            }
+        }
+        let mut bind_bufs: Vec<Vec<(&ProtocolObject<dyn MTLBuffer>, usize, usize)>> =
+            Vec::with_capacity(run.len());
+        for (i, d) in run.iter().enumerate() {
+            let mut v = Vec::with_capacity(3);
+            if let Some(h) = d.heaps.resource {
+                v.push((ProtocolObject::from_ref(&*h.buf), 0usize, HEAP_SLOT[0]));
+            }
+            if let Some(h) = d.heaps.sampler {
+                v.push((ProtocolObject::from_ref(&*h.buf), 0usize, HEAP_SLOT[1]));
+            }
+            if !roots[i].is_empty() || d.pipeline.1.is_some() {
+                v.push((
+                    ProtocolObject::from_ref(&*staging),
+                    offsets[i],
+                    ARGUMENT_BUFFER,
+                ));
+            }
+            bind_bufs.push(v);
+        }
+        let binds: Vec<crate::icb::DirectBind<'_>> = run
+            .iter()
+            .zip(bind_bufs.iter())
+            .map(|(d, bufs)| crate::icb::DirectBind {
+                groups: d.groups,
+                buffers: bufs.as_slice(),
+            })
+            .collect();
+        crate::icb::encode_direct_dispatches_bound(&icb, &binds, d0.threads_per_group);
+        if self.gate_stats.is_some() {
+            let id = Retained::as_ptr(&d0.pipeline.0) as *const u8 as usize as u32;
+            for d in run {
+                self.cb_pipes
+                    .borrow_mut()
+                    .push((id, d.groups.map(|g| g as u32)));
+            }
+        }
+        e.setComputePipelineState(&d0.pipeline.0);
+        for d in run {
+            for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
+                self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
+            }
+            if let Some(t) = StaticSamplers::table(d.pipeline.1.as_ref()) {
+                e.useResource_usage(t, MTLResourceUsage::Read);
+            }
+            for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
+                e.useResource_usage(
+                    ProtocolObject::from_ref(&*b.buf),
+                    MTLResourceUsage::Read | MTLResourceUsage::Write,
+                );
+            }
+        }
+        e.useResource_usage(
+            ProtocolObject::from_ref(&*staging),
+            MTLResourceUsage::Read,
+        );
+        crate::icb::execute(e, &icb, run.len());
+        let n = run.len() as u64;
+        self.icb_runs.set(self.icb_runs.get() + 1);
+        self.icb_cmds.set(self.icb_cmds.get() + n);
+        frame_time::count(Metric::IcbRuns, 1);
+        frame_time::count(Metric::IcbCmds, n);
+        frame_time::count(Metric::Dispatches, 1);
+        Ok(())
+    }
+
+    /// Same pipeline and threadgroup size; both direct. Roots/heaps may differ (bound per ICB slot).
+    fn same_direct_compute_run(
+        a: &crate::backend::Dispatch<'_, Metal>,
+        b: &crate::backend::Dispatch<'_, Metal>,
+    ) -> bool {
+        if a.indirect.is_some() || b.indirect.is_some() {
+            return false;
+        }
+        if !std::ptr::eq(Retained::as_ptr(&a.pipeline.0), Retained::as_ptr(&b.pipeline.0)) {
+            return false;
+        }
+        a.threads_per_group == b.threads_per_group
     }
 
     fn encode_color_clear_rects(

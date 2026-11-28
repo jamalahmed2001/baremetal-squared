@@ -130,6 +130,8 @@ metrics! {
     PassesClear => ("passes_clear", Count),
     Dispatches => ("dispatches", Count),
     Gates => ("gates", Count),
+    IcbRuns => ("icb_runs", Count),
+    IcbCmds => ("icb_cmds", Count),
     Draws => ("draws", Count),
     EncCompute => ("enc_compute", Ms),
     EncRender => ("enc_render", Ms),

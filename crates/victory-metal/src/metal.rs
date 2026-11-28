@@ -81,6 +81,12 @@ pub struct Metal {
     pub(crate) samplers: std::cell::RefCell<
         Vec<(crate::resources::SamplerDesc, Retained<ProtocolObject<dyn MTLSamplerState>>)>,
     >,
+    /// `VICTORY_INDIRECT_COMMANDS=1`: coalesce compatible direct compute runs into one ICB execute.
+    pub(crate) indirect_commands: bool,
+    /// ICB executes formed (`L ≥ 2`); reset only by process lifetime / tests that read then clear.
+    pub(crate) icb_runs: std::cell::Cell<u64>,
+    /// Direct compute commands folded into those ICB executes.
+    pub(crate) icb_cmds: std::cell::Cell<u64>,
 }
 
 /// The most passes of a submission in one command buffer unless `VICTORY_PASSES_PER_BUFFER` says
@@ -523,7 +529,21 @@ impl Metal {
             cb_fills: Default::default(),
             kept_until_done: Default::default(),
             samplers: Default::default(),
+            indirect_commands: crate::icb::env_enabled(),
+            icb_runs: Default::default(),
+            icb_cmds: Default::default(),
         })
+    }
+
+    /// Tests: force the ICB compute path on or off regardless of the env switch.
+    pub fn with_indirect_commands(mut self, on: bool) -> Self {
+        self.indirect_commands = on;
+        self
+    }
+
+    /// `(runs formed with L≥2, commands coalesced into those runs)` since this backend was made.
+    pub fn icb_stats(&self) -> (u64, u64) {
+        (self.icb_runs.get(), self.icb_cmds.get())
     }
 
     pub(crate) fn msc(&self) -> Result<&Msc, String> {
@@ -695,6 +715,8 @@ impl Compiler {
         let f = l.newFunctionWithName(&name).ok_or("no function")?;
         let d = MTLComputePipelineDescriptor::new();
         d.setComputeFunction(Some(&f));
+        // Needed when `VICTORY_INDIRECT_COMMANDS=1` executes through an ICB; harmless otherwise.
+        d.setSupportIndirectCommandBuffers(true);
         match &self.archive {
             Some(a) => a.compute(&self.dev, &d, &crash_key),
             None => crate::archive::compile_compute(&self.dev, &d, &crash_key),

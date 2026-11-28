@@ -22,6 +22,8 @@ pub mod gfx;
 #[cfg(target_os = "macos")]
 pub use gfx::with_gate_count;
 #[cfg(target_os = "macos")]
+pub mod icb;
+#[cfg(target_os = "macos")]
 pub mod mem;
 #[cfg(target_os = "macos")]
 pub mod metal;
