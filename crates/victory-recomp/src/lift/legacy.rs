@@ -349,6 +349,7 @@ impl L<'_> {
                 };
                 self.emit(&format!("{{ r4 -= 8; st64((u8*)r4, r5); u64 ft = r4; {copy}{push_ft}r5 = ft; r4 -= {size}; }}"));
             }
+            M::Leave => self.emit("{ r4 = r5; u64 v = ld64((u8*)r4); r4 += 8; r5 = v; }"),
             _ => return Ok(false),
         }
         Ok(true)

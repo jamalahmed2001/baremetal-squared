@@ -330,6 +330,8 @@ impl L<'_> {
             M::Lahf => self.emit("r0 = (r0 & ~0xff00ull) | (((fl_cf(&F) | 2 | fl_pf(&F) << 2 | fl_zf(&F) << 6 | fl_sf(&F) << 7) & 0xffull) << 8);"),
             M::Sahf => self.emit("{ u64 h = (r0 >> 8) & 0xff; u64 of = fl_of(&F); F.k = FK_RAW; F.c = (h & 1) | (h >> 6 & 1) << 1 | (h >> 7 & 1) << 2 | of << 3 | (h >> 2 & 1) << 4; }"),
             M::Cld => {}
+            M::Cli | M::Sti => {} // IF not modelled
+            M::Clc => self.emit("fl_set_cf(&F, 0);"),
             M::Prefetcht0 | M::Prefetcht1 | M::Prefetcht2 | M::Prefetchnta | M::Prefetchw | M::Clwb | M::Clflush | M::Clflushopt => {}
             M::Cpuid => self.emit("{ u32 a, b, c_, d; rt_cpuid((u32)r0, (u32)r1, &a, &b, &c_, &d); r0 = a; r3 = b; r1 = c_; r2 = d; }"),
             M::Xgetbv => self.emit("{ u64 v = rt_xgetbv((u32)r1); r0 = (u32)v; r2 = v >> 32; }"),

@@ -798,9 +798,11 @@ impl L<'_> {
             // A string instruction on its own (one element, direction flag clear).
             || matches!(
                 i.mnemonic(),
-                M::Scasb | M::Scasw | M::Scasd | M::Scasq | M::Stosb | M::Stosw | M::Stosq | M::Lodsb | M::Lodsw
-                    | M::Lodsd | M::Lodsq | M::Movsb | M::Movsw | M::Movsq | M::Cmpsb | M::Cmpsw | M::Cmpsq
+                M::Scasb | M::Scasw | M::Scasd | M::Scasq | M::Stosb | M::Stosw | M::Stosd | M::Stosq | M::Lodsb
+                    | M::Lodsw | M::Lodsd | M::Lodsq | M::Movsb | M::Movsw | M::Movsq | M::Cmpsb | M::Cmpsw | M::Cmpsq
             )
+            || (matches!(i.mnemonic(), M::Movsd | M::Cmpsd)
+                && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::MemoryESRDI))
         {
             return self.prefixed(i);
         }
@@ -816,10 +818,25 @@ impl L<'_> {
             M::Mfence | M::Sfence | M::Lfence => self.emit("__atomic_thread_fence(__ATOMIC_SEQ_CST);"),
             M::Int3 | M::Ud2 => self.emit("rt_trap(\"int3/ud2\");"),
             M::Mov => {
-                let bits = Self::bits0(i)?;
-                let v = self.rd(i, 1, bits)?;
-                let w = self.wr(i, 0, &v)?;
-                self.emit(&w);
+                // Selector moves are no-ops: flat model; gs_base is host-managed.
+                let seg = |n| {
+                    i.op_kind(n) == OpKind::Register
+                        && matches!(
+                            i.op_register(n),
+                            Register::ES
+                                | Register::CS
+                                | Register::SS
+                                | Register::DS
+                                | Register::FS
+                                | Register::GS
+                        )
+                };
+                if !(0..i.op_count()).any(seg) {
+                    let bits = Self::bits0(i)?;
+                    let v = self.rd(i, 1, bits)?;
+                    let w = self.wr(i, 0, &v)?;
+                    self.emit(&w);
+                }
             }
             M::Movzx | M::Movsx | M::Movsxd => {
                 let sb = if i.op1_kind() == OpKind::Register {
@@ -1023,6 +1040,10 @@ impl L<'_> {
             M::Ret => {
                 let extra = if i.op_count() == 1 { i.immediate(0) } else { 0 };
                 self.emit(&format!("r4 += {}; {}; return;", 8 + extra, self.sp()));
+            }
+            M::Retf => {
+                let extra = if i.op_count() == 1 { i.immediate(0) } else { 0 };
+                self.emit(&format!("r4 += {}; {}; return;", 16 + extra, self.sp()));
             }
             M::Jmp => match i.op0_kind() {
                 OpKind::NearBranch64 => {
