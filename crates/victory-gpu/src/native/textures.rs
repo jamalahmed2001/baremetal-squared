@@ -522,9 +522,9 @@ pub fn read_memory(at: *const u8, len: usize) -> Vec<u8> {
 /// Fills `out` from title memory at `at`, with zeros where it cannot be read; whether some of it
 /// could not be read at once (`VICTORY_TRACE_TEXTURE_SYNC=1` counts those textures).
 fn read_into(memory: Option<&PoolTable>, at: usize, out: &mut [u8], known_partial: bool) -> bool {
-    // Big buffers: independent 1 MiB chunks on the rayon pool (PoolTable lock only walks maps).
+    // Big buffers: 1 MiB chunks on rayon only in `within` mode (no nest under prepare's std workers).
     const CHUNK: usize = 1 << 20;
-    if out.len() > CHUNK {
+    if out.len() > CHUNK && super::parallel_host::within_texture_rayon() {
         let unreadable = std::sync::atomic::AtomicBool::new(false);
         out.par_chunks_mut(CHUNK).enumerate().for_each(|(i, chunk)| {
             if !read_bytes(memory, at + i * CHUNK, chunk, known_partial) {
@@ -567,7 +567,7 @@ struct Level {
 
 fn is_all_zero(bytes: &[u8]) -> bool {
     let (chunks, tail) = bytes.as_chunks::<64>();
-    if bytes.len() >= (1 << 20) {
+    if bytes.len() >= (1 << 20) && super::parallel_host::within_texture_rayon() {
         chunks.par_iter().all(|&c| c == [0u8; 64]) && tail.iter().all(|&b| b == 0)
     } else {
         chunks.iter().all(|&c| c == [0u8; 64]) && tail.iter().all(|&b| b == 0)
@@ -622,7 +622,7 @@ fn detile_changed(
     }
     let slices = if dimension == Dimension::Tex3d { 1 } else { layout.slices };
     let slice_size = layout.slice_size as usize;
-    let big = tiled.len() >= (1 << 20);
+    let rayon = tiled.len() >= (1 << 20) && super::parallel_host::within_texture_rayon();
     let mut work: Vec<(u32, u32)> = Vec::new();
     for mip in skip as u32..layout.mips.len() as u32 {
         let bit = if mip < 32 { 1u32 << mip } else { 0 };
@@ -638,7 +638,7 @@ fn detile_changed(
                 tiled.get(base + mip_start..base + mip_end).is_some_and(is_all_zero)
             };
             let zero_across_slices = mip_start <= mip_end
-                && if big {
+                && if rayon {
                     (0..layout.slices).into_par_iter().all(zero)
                 } else {
                     (0..layout.slices).all(zero)
@@ -651,7 +651,7 @@ fn detile_changed(
             work.push((mip, slice));
         }
     }
-    let results: Vec<Result<Level, String>> = if big && work.len() > 1 {
+    let results: Vec<Result<Level, String>> = if rayon && work.len() > 1 {
         work.par_iter().map(|&(mip, slice)| detile_level(layout, format, tiled, mip, slice, skip)).collect()
     } else {
         work.iter().map(|&(mip, slice)| detile_level(layout, format, tiled, mip, slice, skip)).collect()
@@ -1047,6 +1047,7 @@ fn scan_one(
 }
 
 /// One round of the scanner: hashes watched textures on the rayon pool, then applies under the lock.
+/// Across-texture only here; within-texture rayon in `scan_one` is gated by [`within_texture_rayon`].
 fn scan_round(watched: &Watched, buf: &mut [u8]) {
     let list: Vec<(usize, (usize, usize, bool, u64))> = watch_in(watched, |w| {
         let Watch { entries, pools, seen, partial, epoch, stashed, stashed_bytes, .. } = w;
@@ -1348,8 +1349,7 @@ fn probe_read(
 ) {
     if whole || size <= PROBE_PAGES * PROBE_SAMPLE {
         const CHUNK: usize = 1 << 20;
-        if size > CHUNK {
-            // Big whole probe: independent chunks on the rayon pool, then one seen() of the whole.
+        if size > CHUNK && super::parallel_host::within_texture_rayon() {
             let mut all = vec![0u8; size];
             all.par_chunks_mut(CHUNK).enumerate().for_each(|(i, chunk)| {
                 let _ = read_bytes(memory, at + i * CHUNK, chunk, known_partial);
@@ -3015,7 +3015,10 @@ pub(super) struct ProbeResults {
 #[cfg(target_os = "macos")]
 pub(super) fn read_probes(jobs: ProbeJobs) -> ProbeResults {
     let mut rounds = [Vec::new(), Vec::new()];
-    let parallel = super::parallel_host::enabled();
+    // Probe std fan-out only in across mode; within mode lets probe_read use rayon alone.
+    let parallel = super::parallel_host::enabled()
+        && super::parallel_host::texture_parallel()
+            == super::parallel_host::TextureParallel::AcrossTextures;
     let threads = super::parallel_host::workers();
     for (round, entries) in jobs.rounds.into_iter().enumerate() {
         if entries.is_empty() {
@@ -4044,61 +4047,79 @@ mod tests {
 
     #[test]
     fn probe_hash_whole_matches_content_hash_for_big_buffers() {
-        for len in [(1 << 20) + 1, 3 * (1 << 20) + 7] {
-            let src: Vec<u8> = (0..len).map(|i| (i % 241) as u8).collect();
-            let mut scratch = Vec::new();
-            let h = probe_hash(None, src.as_ptr() as usize, len, None, true, false, &mut scratch);
-            assert_eq!(h, content_hash(&src), "len {len}");
-        }
+        super::super::parallel_host::with_texture_parallel(
+            super::super::parallel_host::TextureParallel::WithinTexture,
+            || {
+                for len in [(1 << 20) + 1, 3 * (1 << 20) + 7] {
+                    let src: Vec<u8> = (0..len).map(|i| (i % 241) as u8).collect();
+                    let mut scratch = Vec::new();
+                    let h =
+                        probe_hash(None, src.as_ptr() as usize, len, None, true, false, &mut scratch);
+                    assert_eq!(h, content_hash(&src), "len {len}");
+                }
+            },
+        );
     }
 
     #[test]
     fn read_into_parallel_chunks_match_the_source_byte_for_byte() {
-        for len in [(1 << 20) + 1, 1 << 20, (1 << 20) - 1, 3 * (1 << 20) + 123] {
-            let src: Vec<u8> = (0..len).map(|i| (i % 253) as u8).collect();
-            let mut out = vec![0xa5u8; len];
-            let unreadable = read_into(None, src.as_ptr() as usize, &mut out, false);
-            assert!(!unreadable, "len {len}");
-            assert_eq!(out, src, "len {len}");
-        }
+        super::super::parallel_host::with_texture_parallel(
+            super::super::parallel_host::TextureParallel::WithinTexture,
+            || {
+                for len in [(1 << 20) + 1, 1 << 20, (1 << 20) - 1, 3 * (1 << 20) + 123] {
+                    let src: Vec<u8> = (0..len).map(|i| (i % 253) as u8).collect();
+                    let mut out = vec![0xa5u8; len];
+                    let unreadable = read_into(None, src.as_ptr() as usize, &mut out, false);
+                    assert!(!unreadable, "len {len}");
+                    assert_eq!(out, src, "len {len}");
+                }
+            },
+        );
     }
 
     #[test]
     fn detile_changed_parallel_path_matches_serial_level_by_level() {
         use victory_formats::texture::{Desc, Swizzle};
-        let desc = Desc {
-            dimension: Dimension::Tex2d,
-            width: 1024,
-            height: 1024,
-            depth: 4,
-            mips: 11,
-            element_bytes: 4,
-            block: 1,
-            samples: 1,
-            swizzle: Swizzle::SW_64KB_S_X,
-        };
-        let layout = Layout::new(&desc).unwrap();
-        assert!(layout.size as usize >= (1 << 20), "the test must take the parallel path");
-        let mut tiled = vec![0u8; layout.size as usize];
-        for (i, b) in tiled.iter_mut().enumerate() {
-            *b = (i % 251) as u8;
-        }
-        let (levels, bits, result) = detile_changed(&layout, Dimension::Tex2d, 0, &tiled, u32::MAX, 0);
-        assert!(result.is_ok());
-        let mut expected = Vec::new();
-        for mip in 0..layout.mips.len() as u32 {
-            for slice in 0..layout.slices {
-                expected.push(detile_level(&layout, 0, &tiled, mip, slice, 0).unwrap());
-            }
-        }
-        assert_eq!(levels.len(), expected.len());
-        for (got, want) in levels.iter().zip(&expected) {
-            assert_eq!((got.mip, got.slice), (want.mip, want.slice));
-            assert_eq!((got.row, got.slice_pitch), (want.row, want.slice_pitch));
-            assert_eq!(got.texels, want.texels);
-        }
-        let all_bits = (0..layout.mips.len()).fold(0u32, |a, m| if m < 32 { a | (1u32 << m) } else { a });
-        assert_eq!(bits, all_bits);
+        super::super::parallel_host::with_texture_parallel(
+            super::super::parallel_host::TextureParallel::WithinTexture,
+            || {
+                let desc = Desc {
+                    dimension: Dimension::Tex2d,
+                    width: 1024,
+                    height: 1024,
+                    depth: 4,
+                    mips: 11,
+                    element_bytes: 4,
+                    block: 1,
+                    samples: 1,
+                    swizzle: Swizzle::SW_64KB_S_X,
+                };
+                let layout = Layout::new(&desc).unwrap();
+                assert!(layout.size as usize >= (1 << 20), "the test must take the parallel path");
+                let mut tiled = vec![0u8; layout.size as usize];
+                for (i, b) in tiled.iter_mut().enumerate() {
+                    *b = (i % 251) as u8;
+                }
+                let (levels, bits, result) =
+                    detile_changed(&layout, Dimension::Tex2d, 0, &tiled, u32::MAX, 0);
+                assert!(result.is_ok());
+                let mut expected = Vec::new();
+                for mip in 0..layout.mips.len() as u32 {
+                    for slice in 0..layout.slices {
+                        expected.push(detile_level(&layout, 0, &tiled, mip, slice, 0).unwrap());
+                    }
+                }
+                assert_eq!(levels.len(), expected.len());
+                for (got, want) in levels.iter().zip(&expected) {
+                    assert_eq!((got.mip, got.slice), (want.mip, want.slice));
+                    assert_eq!((got.row, got.slice_pitch), (want.row, want.slice_pitch));
+                    assert_eq!(got.texels, want.texels);
+                }
+                let all_bits =
+                    (0..layout.mips.len()).fold(0u32, |a, m| if m < 32 { a | (1u32 << m) } else { a });
+                assert_eq!(bits, all_bits);
+            },
+        );
     }
 
     fn watched(entries: impl Into<HashMap<usize, (usize, usize, bool, u64)>>) -> Watched {

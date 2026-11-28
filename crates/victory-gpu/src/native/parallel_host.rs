@@ -1,4 +1,5 @@
 //! `VICTORY_PARALLEL_HOST`: fan out independent host CPU work. Off by default. See `reports/arm-parallel.md`.
+//! Texture fan-out: across-texture std workers vs within-texture rayon — one only (`reports/harvest-conflict.md`).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -8,6 +9,55 @@ use std::time::{Duration, Instant};
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PARALLEL_HOST").is_some())
+}
+
+/// Which scheme fans out texture read/hash/detile. Nesting both oversubscribed (~80× sync_prepare).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextureParallel {
+    AcrossTextures,
+    WithinTexture,
+}
+
+// 0 = unread env, 1 = across, 2 = within. Atomic so tests can force a mode.
+static TEXTURE_PARALLEL: AtomicUsize = AtomicUsize::new(0);
+
+/// `VICTORY_TEXTURE_PARALLEL=within` → rayon owns fan-out; else across-texture workers (default).
+pub(crate) fn texture_parallel() -> TextureParallel {
+    match TEXTURE_PARALLEL.load(Ordering::Relaxed) {
+        2 => TextureParallel::WithinTexture,
+        1 => TextureParallel::AcrossTextures,
+        _ => {
+            let mode = match std::env::var("VICTORY_TEXTURE_PARALLEL").as_deref() {
+                Ok("within") | Ok("rayon") => 2,
+                _ => 1,
+            };
+            let _ = TEXTURE_PARALLEL.compare_exchange(0, mode, Ordering::Relaxed, Ordering::Relaxed);
+            if mode == 2 {
+                TextureParallel::WithinTexture
+            } else {
+                TextureParallel::AcrossTextures
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+static FORCE_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn with_texture_parallel<R>(mode: TextureParallel, f: impl FnOnce() -> R) -> R {
+    let _g = FORCE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = TEXTURE_PARALLEL.load(Ordering::Relaxed);
+    TEXTURE_PARALLEL.store(
+        match mode {
+            TextureParallel::AcrossTextures => 1,
+            TextureParallel::WithinTexture => 2,
+        },
+        Ordering::Relaxed,
+    );
+    let out = f();
+    TEXTURE_PARALLEL.store(prev, Ordering::Relaxed);
+    out
 }
 
 /// Worker threads for one fan-out when [`enabled`]. `VICTORY_PARALLEL_HOST_WORKERS=<n>` caps it;
@@ -28,10 +78,17 @@ pub(crate) fn workers() -> usize {
     })
 }
 
-/// How many workers `prepare` should use. Flag off → historical six; flag on → [`workers`].
+/// Prepare workers: 1 in `within` mode; else six (flag off) or [`workers`] (flag on).
 pub(crate) fn prepare_threads(job_count: usize) -> usize {
+    if texture_parallel() == TextureParallel::WithinTexture {
+        return 1;
+    }
     let cap = if enabled() { workers() } else { 6 };
     cap.min(job_count.max(1)).max(1)
+}
+
+pub(crate) fn within_texture_rayon() -> bool {
+    texture_parallel() == TextureParallel::WithinTexture
 }
 
 /// Run `f(i)` for `i in 0..n`, collect results in index order. `threads` workers share the index
@@ -249,14 +306,146 @@ mod tests {
 
     #[test]
     fn prepare_threads_grandfather_six_when_flag_off() {
-        // Cannot unset env mid-process reliably if another test set it; only check the formula.
-        let n = if enabled() {
-            workers().min(10).max(1)
-        } else {
-            6.min(10).max(1)
+        with_texture_parallel(TextureParallel::AcrossTextures, || {
+            let n = if enabled() {
+                workers().min(10).max(1)
+            } else {
+                6.min(10).max(1)
+            };
+            assert_eq!(prepare_threads(10), n);
+            assert_eq!(prepare_threads(1), 1);
+            assert_eq!(prepare_threads(0), 1);
+        });
+    }
+
+    #[test]
+    fn within_mode_forces_one_prepare_worker() {
+        with_texture_parallel(TextureParallel::WithinTexture, || {
+            assert_eq!(prepare_threads(64), 1);
+            assert!(within_texture_rayon());
+        });
+        with_texture_parallel(TextureParallel::AcrossTextures, || {
+            assert!(!within_texture_rayon());
+            let n = if enabled() { workers() } else { 6 };
+            assert_eq!(prepare_threads(64), n.min(64).max(1));
+        });
+    }
+
+    // Shared map-lock/chunk (PoolTable shape); nested peaks higher; across beats within for many jobs.
+    #[test]
+    fn harvest_nested_fanout_loses_to_one_scheme() {
+        use rayon::prelude::*;
+        const JOBS: usize = 16;
+        const SIZE: usize = 1_500_000;
+        const CHUNK: usize = 1 << 20;
+        let src: Vec<Vec<u8>> = (0..JOBS)
+            .map(|j| (0..SIZE).map(|i| (i.wrapping_add(j * 17)) as u8).collect())
+            .collect();
+        // One lock for all jobs' map walks — same shape as one shared PoolTable.
+        let maps = Mutex::new(0u64);
+        let peak = AtomicUsize::new(0);
+        let live = AtomicUsize::new(0);
+
+        let burn = |buf: &[u8]| {
+            let mut h = 0u64;
+            for chunk in buf.chunks(64) {
+                let mut w = 0u64;
+                for &b in chunk {
+                    w = w.wrapping_mul(131).wrapping_add(b as u64);
+                }
+                h ^= w.rotate_left((h & 31) as u32);
+            }
+            h
         };
-        assert_eq!(prepare_threads(10), n);
-        assert_eq!(prepare_threads(1), 1);
-        assert_eq!(prepare_threads(0), 1);
+        let map_walk = || {
+            // Hold the lock long enough to matter under contention (range walk + generation check).
+            let mut g = maps.lock().unwrap_or_else(|e| e.into_inner());
+            *g = g.wrapping_add(1);
+            for _ in 0..64 {
+                *g = g.wrapping_mul(0x9e37_79b9).wrapping_add(1);
+            }
+        };
+        let copy_serial = |buf: &[u8], out: &mut [u8]| {
+            for (off, chunk) in out.chunks_mut(CHUNK).enumerate() {
+                map_walk();
+                let start = off * CHUNK;
+                chunk.copy_from_slice(&buf[start..start + chunk.len()]);
+            }
+        };
+        let copy_rayon = |buf: &[u8], out: &mut [u8]| {
+            out.par_chunks_mut(CHUNK).enumerate().for_each(|(i, chunk)| {
+                let n = live.fetch_add(1, Ordering::Relaxed) + 1;
+                peak.fetch_max(n, Ordering::Relaxed);
+                map_walk();
+                let start = i * CHUNK;
+                chunk.copy_from_slice(&buf[start..start + chunk.len()]);
+                live.fetch_sub(1, Ordering::Relaxed);
+            });
+        };
+
+        let run = |workers: usize, rayon_within: bool| {
+            peak.store(0, Ordering::Relaxed);
+            live.store(0, Ordering::Relaxed);
+            let next = AtomicUsize::new(0);
+            let done = Mutex::new(Vec::with_capacity(JOBS));
+            let work = || {
+                let mut out = vec![0u8; SIZE];
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= JOBS {
+                        break;
+                    }
+                    if rayon_within {
+                        copy_rayon(&src[i], &mut out);
+                    } else {
+                        copy_serial(&src[i], &mut out);
+                    }
+                    let h = burn(&out);
+                    done.lock().unwrap_or_else(|e| e.into_inner()).push((i, h));
+                }
+            };
+            let started = Instant::now();
+            if workers <= 1 {
+                work();
+            } else {
+                std::thread::scope(|s| {
+                    for _ in 1..workers {
+                        let _ = std::thread::Builder::new().spawn_scoped(s, &work);
+                    }
+                    work();
+                });
+            }
+            let wall = started.elapsed();
+            let mut got = done.into_inner().unwrap_or_else(|e| e.into_inner());
+            got.sort_by_key(|&(i, _)| i);
+            (
+                wall,
+                peak.load(Ordering::Relaxed),
+                got.into_iter().map(|(_, h)| h).collect::<Vec<_>>(),
+            )
+        };
+
+        let (across_wall, across_peak, across_h) = run(6, false);
+        let (within_wall, within_peak, within_h) = run(1, true);
+        let (nested_wall, nested_peak, nested_h) = run(6, true);
+        assert_eq!(across_h, within_h);
+        assert_eq!(across_h, nested_h);
+        // Mechanism: nested std×rayon piles concurrent chunk tasks onto one map lock.
+        assert_eq!(across_peak, 0, "across has no within-rayon tasks");
+        assert!(
+            nested_peak > within_peak,
+            "nested peak {nested_peak} should exceed within peak {within_peak}"
+        );
+        // World-shaped (many mid-size jobs): across-texture workers beat single-worker+rayon.
+        assert!(
+            across_wall < within_wall,
+            "across should win this shape: across={across_wall:?} within={within_wall:?}"
+        );
+        println!(
+            "harvest conflict model: across={across_wall:?} peak={across_peak} within={within_wall:?} peak={within_peak} \
+             nested={nested_wall:?} peak={nested_peak} nested/across peak={nested_peak}× vs across workers; \
+             within/across wall={:.2}×",
+            within_wall.as_secs_f64() / across_wall.as_secs_f64().max(1e-9)
+        );
     }
 }
