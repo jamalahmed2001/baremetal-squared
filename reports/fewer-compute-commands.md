@@ -128,16 +128,49 @@ GPU-encoded) + one execute — which is the point of cutting the floor.
 Flag: `VICTORY_INDIRECT_COMMANDS=1` (default off). Draws/mesh left for a
 follow-up.
 
-## Offline measure and prediction
+## Implementation (landed)
 
-| Probe | Expect |
-|---|---|
-| Modelled run of N identical direct dispatches, switch off | N host dispatches; GPU ≈ N × floor |
-| Same, switch on | 1 execute (+ encode); GPU ≈ 1 × floor (+ tiny encode) |
-| `--cost` ICB vs N separate no-op dispatches | ICB path ≪ N× separate at large N |
-| World predict | `commands_saved × 30 µs` with commands_saved from the ceiling table (~96 ms on a 3798-cmd frame if ~3200 coalesce) |
+- Flag `VICTORY_INDIRECT_COMMANDS=1` (default off); `Metal::with_indirect_commands` for tests.
+- Direct compute runs: CPU-encode ICB with `inheritPipelineState` / `inheritBuffers`, one
+  `executeCommandsInBuffer` (`icb.rs`, `encode_compute`).
+- Gated indirect: unchanged gate + per-record `dispatchThreadgroupsWithIndirectBuffer`
+  (preserves `a_count_buffer_limits_*` / `an_indirect_*_past_the_most_*`).
+- Compute PSOs always set `supportIndirectCommandBuffers`.
+- Offline: `victory-metal --icb-cost --n N [--groups WxHxD] [--tpg XxYxZ]`.
 
-Confirm (warm, not taken in this offline task):
+## Offline measure (M3 Max)
+
+```
+# World-shaped groups, N = one run length from the 1241-cmd pass (983e…×331):
+cargo run --release -p victory-metal -- --icb-cost --n 331 --iters 16
+# separate x331  p50 1.285 ms   icb x331  p50 1.017 ms
+# ratio 1.26  saved≈0.27 ms  per-cmd floor≈3.9 us
+
+# Tiny groups (floor-dominated), N = 549846…×587:
+cargo run --release -p victory-metal -- --icb-cost --n 587 --groups 1x1x1 --tpg 1x1x1
+# separate x587  p50 1.592 ms   icb x587  p50 0.329 ms
+# ratio 4.85  saved≈1.26 ms  per-cmd floor≈2.7 us
+```
+
+Command count before/after for a modelled run of length `L`: **L → 1** host execute
+(plus the same binds once). Equivalence:
+`icb_direct_run_writes_what_one_by_one_ones_do`.
+
+### Predicted GPU drop (world)
+
+Using the pass-trace floor (~30 µs/cmd from run 348 bulk passes) and the ceiling
+(~3,200 cmds coalescable on a ~3798-cmd frame):
+
+```
+~3,200 × 30 µs  ≈  96 ms
+```
+
+Offline microbench on M3 with a no-op in one CB shows a smaller per-cmd floor
+(~2–4 µs once many share an encoder; body at `5x5x33` shrinks the ratio). The
+30 µs figure remains the in-game pass-attribution estimate (real pipelines,
+binds, barriers). **Warm confirm required** for the 96 ms claim.
+
+Confirm:
 
 ```bash
 VICTORY_INDIRECT_COMMANDS=1 VICTORY_TRACE_FRAME_TIME=1 VICTORY_TRACE_GPU_PASSES=1 \
@@ -145,7 +178,25 @@ VICTORY_INDIRECT_COMMANDS=1 VICTORY_TRACE_FRAME_TIME=1 VICTORY_TRACE_GPU_PASSES=
 # Compare compute cmds and compute ms to a switch-off warm window.
 ```
 
+## Tests
+
+```
+cargo test -p victory-metal -p victory-gpu
+# victory-gpu lib:     576 passed; 0 failed; 12 ignored
+# victory-metal lib:    76 passed; 0 failed; 1 ignored
+# victory-metal tests:  resources 22 (incl. icb_direct_*), render 13, mesh 9
+# Named bar: a_count_buffer_limits_the_indirect_{draws,dispatches}_that_run,
+#   an_indirect_dispatch_past_the_most_groups_runs_nothing,
+#   an_indirect_draw_past_the_most_instances_draws_nothing — ok
+```
+
 ## Status
 
-Design and counts above: from run 348 labels + prior `--cost` (no game run
-here). Implementation and offline probe follow on `perf/indirect-commands`.
+- **CONFIRMED (offline):** command breakdown + ceiling from run 348; ICB path cuts
+  modelled command count L→1 and is faster than N separate dispatches (`--icb-cost`
+  output above); gate equivalence tests green with flag default off.
+- **ASSUMED:** world GPU drop ≈ `commands_saved × 30 µs` (~96 ms on a 3798-cmd
+  frame if ~3200 coalesce); fat multi-ms cmds unchanged; gated EI remains a
+  follow-up for GPU-encoded ICB.
+- **BLOCKED:** none for offline. Warm confirm of cmd/ms drop needs the switch-on
+  run above (not taken here).
