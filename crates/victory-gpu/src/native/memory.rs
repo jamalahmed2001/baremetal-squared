@@ -72,6 +72,38 @@ struct Map {
     offset: usize,
 }
 
+/// Lock-free copy of [`PoolTable`]'s title→pool map for parallel signature walks.
+#[derive(Clone, Default)]
+pub struct MapSnap {
+    maps: BTreeMap<usize, Map>,
+}
+
+impl MapSnap {
+    /// Same as [`PoolTable::signature`], over this snapshot (no mutex).
+    pub fn signature(&self, addr: u64, len: u64) -> Option<u64> {
+        signature_over_maps(&self.maps, addr, len)
+    }
+}
+
+fn signature_over_maps(maps: &BTreeMap<usize, Map>, addr: u64, len: u64) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let (addr, len) = (usize::try_from(addr).ok()?, usize::try_from(len.max(1)).ok()?);
+    let end = addr.checked_add(len)?;
+    let (&at, m) = maps.range(..=addr).next_back()?;
+    if addr >= at + m.len {
+        return None;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (at, m.len, m.pool, m.offset).hash(&mut h);
+    let mut title_end = at + m.len;
+    while end > title_end {
+        let next = maps.get(&title_end).filter(|n| n.len > 0)?;
+        (title_end, next.len, next.pool, next.offset).hash(&mut h);
+        title_end += next.len;
+    }
+    Some(h.finish())
+}
+
 #[derive(Default)]
 struct Inner {
     pools: BTreeMap<usize, PoolInfo>,
@@ -253,23 +285,18 @@ impl PoolTable {
     /// it does: a hash of the mappings it crosses (title address, length, pool, offset), which
     /// must follow one another in title addresses. `None` where part of it is not mapped.
     pub fn signature(&self, addr: u64, len: u64) -> Option<u64> {
-        use std::hash::{Hash, Hasher};
-        let (addr, len) = (usize::try_from(addr).ok()?, usize::try_from(len.max(1)).ok()?);
-        let end = addr.checked_add(len)?;
         let g = self.lock();
-        let (&at, m) = g.maps.range(..=addr).next_back()?;
-        if addr >= at + m.len {
-            return None;
+        signature_over_maps(&g.maps, addr, len)
+    }
+
+    /// One lock take: a copy of the title→pool map for lock-free [`MapSnap::signature`] walks
+    /// (parallel follow must not re-enter [`Self::signature`]'s mutex per range —
+    /// `reports/harvest-conflict.md`).
+    pub fn map_snap(&self) -> MapSnap {
+        let g = self.lock();
+        MapSnap {
+            maps: g.maps.iter().map(|(&at, m)| (at, *m)).collect(),
         }
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (at, m.len, m.pool, m.offset).hash(&mut h);
-        let mut title_end = at + m.len;
-        while end > title_end {
-            let next = g.maps.get(&title_end).filter(|n| n.len > 0)?;
-            (title_end, next.len, next.pool, next.offset).hash(&mut h);
-            title_end += next.len;
-        }
-        Some(h.finish())
     }
 
     /// A number that changes whenever a pool or a mapping does: what a table built from
@@ -797,6 +824,29 @@ mod tests {
             Some(ResolvedPrefix::Linear(p, (0x1000_0000 + 0x4_1000) as *const u8))
         );
         assert_eq!(t.resolve_prefix(0x7002_0000, 0x100), None);
+    }
+
+    #[test]
+    fn map_snap_signature_matches_locked_walk() {
+        let t = PoolTable::default();
+        let p = PoolInfo {
+            id: 1,
+            base: 0x1000_0000,
+            len: 0x40_0000,
+            memory_entry: None,
+        };
+        t.pool_created(&p);
+        t.mapped(0x7000_0000, 0x10_0000, &p, 0);
+        t.mapped(0x7010_0000, 0x10_0000, &p, 0x10_0000);
+        let snap = t.map_snap();
+        for &(a, l) in &[
+            (0x7000_0000u64, 0x100u64),
+            (0x7000_0000, 0x20_0000),
+            (0x7008_0000, 0x18_0000),
+            (0x7020_0000, 0x1000),
+        ] {
+            assert_eq!(snap.signature(a, l), t.signature(a, l), "addr={a:#x} len={l:#x}");
+        }
     }
 }
 
