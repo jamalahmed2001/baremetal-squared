@@ -46,9 +46,12 @@ pub struct Metal {
     /// command buffers that use it (`requestResidency` after each commit), instead of being made
     /// resident again for each one.
     pub(crate) request_residency: bool,
-    /// Gate all consecutive records of one `ExecuteIndirect` in a single compute dispatch
+/// Gate all consecutive records of one `ExecuteIndirect` in a single compute dispatch
     /// (`VICTORY_GATE_BATCH`; default on, `0` restores one gate per record).
     pub(crate) gate_batch: bool,
+    /// `VICTORY_PASS_TIMING`: GPU time per pass, sampled at each encoder's stage boundary
+    /// (`pass_timing.rs`); `None` when unset or unsupported.
+    pub(crate) pass_timing: Option<crate::pass_timing::PassTimer>,
     /// Command buffers `submit_passes` committed.
     pub(crate) committed: std::cell::Cell<u64>,
     /// Pipeline state pointer to name, kept only when tracing.
@@ -489,6 +492,7 @@ impl Metal {
                 unsafe { std::ptr::write_bytes(b.contents().as_ptr().cast::<u8>(), 0, 4 * crate::gfx::GATE_STATS_WORDS) };
                 (b, std::cell::Cell::new(0.0))
             });
+        let pass_timing = crate::pass_timing::PassTimer::asked(&dev);
         Ok(Metal {
             dev,
             msc: Msc::try_open_default().map(std::sync::Arc::new),
@@ -512,6 +516,7 @@ impl Metal {
             // Default on: one gate dispatch per run of consecutive records. `VICTORY_GATE_BATCH=0`
             // keeps one gate and one small buffer per record (the pre-batch behaviour).
             gate_batch: std::env::var("VICTORY_GATE_BATCH").map_or(true, |v| v.trim() != "0"),
+            pass_timing,
             committed: Default::default(),
             pipe_names: Default::default(),
             trace_enc: Default::default(),
@@ -576,6 +581,12 @@ impl Metal {
     /// (`false`); overrides `VICTORY_GATE_BATCH`.
     pub fn with_gate_batch(mut self, on: bool) -> Metal {
         self.gate_batch = on;
+        self
+    }
+
+    /// GPU time per pass (`VICTORY_PASS_TIMING`; the tests force it on a device that supports it).
+    pub fn with_pass_timing(mut self, on: bool) -> Metal {
+        self.pass_timing = on.then(|| crate::pass_timing::PassTimer::supported(&self.dev, 10)).flatten();
         self
     }
 
@@ -873,10 +884,9 @@ impl ComputeBackend for Metal {
     }
 
     fn name_pipeline(&self, p: &Pipeline, name: &str) {
-        if self.trace_fails || self.gate_stats.is_some() || crate::gpu_passes::enabled() {
-            let key = Retained::as_ptr(&p.0) as *const u8 as usize;
-            self.pipe_names.borrow_mut().insert(key, name.to_string());
-        }
+        // Kept always, not only when tracing: `VICTORY_PASS_TIMING` logs passes by this name.
+        let key = Retained::as_ptr(&p.0) as *const u8 as usize;
+        self.pipe_names.borrow_mut().insert(key, name.to_string());
     }
 
     fn create_compute_pipeline(&self, dxil: &[u8]) -> Result<Pipeline, String> {
