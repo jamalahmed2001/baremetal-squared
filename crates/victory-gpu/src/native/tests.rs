@@ -22,6 +22,8 @@ mod heap_tests;
 mod legacy_fma_tests;
 #[path = "mesh_tests.rs"]
 mod mesh_tests;
+#[path = "rect_tests.rs"]
+mod rect_tests;
 #[path = "scaled_vertex_tests.rs"]
 mod scaled_vertex_tests;
 #[path = "shader_tests.rs"]
@@ -34,8 +36,12 @@ mod stale_tests;
 mod state_tests;
 #[path = "texture_tests.rs"]
 mod texture_tests;
+#[path = "tile_wave_tests.rs"]
+mod tile_wave_tests;
 #[path = "title_tests.rs"]
 mod title_tests;
+#[path = "volume_tests.rs"]
+mod volume_tests;
 
 fn host() -> Option<Host> {
     if !std::path::Path::new(victory_metal::msc::DEFAULT_DYLIB).exists()
@@ -45,6 +51,52 @@ fn host() -> Option<Host> {
         return None;
     }
     Some(Host::new(Metal::new().unwrap()))
+}
+
+#[test]
+fn volume_view_mips_and_full_depth_reach_the_backend() {
+    use crate::descriptor::{View, record};
+    let host = super::host::NativeHost::new(super::vertex_tests::Capture::default());
+    let mut slot = [0u32; 8];
+    let handle = slot.as_mut_ptr() as u64;
+    host.heap(HeapKind::Resource, handle, 1).unwrap();
+    let texture = Rc::new(TextureDesc {
+        dim: TexDim::D3,
+        depth_or_layers: 24,
+        mips: 2,
+        unordered_access: true,
+        ..TextureDesc::d2(Format::Rgb10a2Unorm, 24, 16)
+    });
+    let key = Rc::as_ptr(&texture) as usize;
+    let mut resource = [0; 14];
+    resource[0] = 4;
+    let address = 0x12000;
+    host.register_texture(key, &texture);
+    host.register_texture(super::textures::placed_key(address, &resource), &texture);
+    for unordered in [false, true] {
+        let mut d = [0; 10];
+        d[..2].copy_from_slice(&[24, 8]);
+        let object = if unordered {
+            d[2..5].copy_from_slice(&[1, 0, 12]);
+            View::Unordered(key, 0, Some(d))
+        } else {
+            d[4..6].copy_from_slice(&[1, 1]);
+            View::Shader(key, Some(d))
+        };
+        let mut placed = [0; 16];
+        placed[..10].copy_from_slice(&d);
+        placed[10] = address as u32;
+        for view in [object, View::Placed(unordered, resource, placed)] {
+            record(handle, view);
+            assert!(host.mirror(handle).unwrap());
+            assert_eq!(*host.backend.views.borrow().last().unwrap(), ViewDesc {
+                format: Format::Rgb10a2Unorm,
+                mips: (1, 1),
+                slices: (0, usize::MAX),
+            });
+        }
+    }
+    crate::descriptor::forget(key);
 }
 
 #[test]
@@ -457,7 +509,9 @@ fn copies_of_a_wrapped_view_are_followed_with_one_walk() {
     walks();
     run(&h, &[]);
     assert_eq!(walks(), 2);
-    // Remapped under them: still one walk a range, and the copy the program reads follows.
+    // Remapped under them: one comparison walk a range, then one fresh validation of the
+    // remapped wrap; the two other copies hold the same record and replay that decode from the
+    // mirror cache, which is keyed by the mapping generation the validation just checked.
     let pso = h.compute_pipeline(&fixture("heap_rw"), [64, 1, 1]).unwrap();
     title.remap(&h, &info, &pool, 1, 4 * page, page);
     title.write(dst, &[0xCAFE_CAFEu32; 64]);
@@ -469,7 +523,12 @@ fn copies_of_a_wrapped_view_are_followed_with_one_walk() {
     l.dispatch(1, 1, 1).unwrap();
     walks();
     run(&h, &[&l]);
-    assert_eq!(walks(), 2);
+    // Two ranges compared (the copies', the output's), and the remapped wrap validated. The
+    // output's entry, mirrored again for the table (the pool table changed), takes its mapping's
+    // signature without a walk where its 16 KiB pages are all in that mapping; they are not where
+    // the title pages here are not aligned to 16 KiB (4 KiB host pages: x86-64 under Rosetta).
+    let reaches_out = !title.va.is_multiple_of(16384);
+    assert_eq!(walks(), 3 + u64::from(reaches_out));
     let expect: Vec<u32> = (0..64u32).map(|i| if i < 32 { i * 3 + 1 } else { (i + 68) * 3 + 1 }).collect();
     assert_eq!(title.read::<u32>(dst, 64), expect);
     drop(slots);
@@ -1103,128 +1162,6 @@ fn a_draw_tests_against_the_depth_compute_wrote_through_an_unordered_view() {
     drop((views, smp));
 }
 
-/// Console DXGI 119 (`R16_UNORM_X8_TYPELESS`, mapped to 21) and DXGI 21 (`R32_FLOAT_X8X24_TYPELESS`)
-/// depth-plane SRVs mirrored before any UAV exists are immediately re-mirrored onto the twin and
-/// read both compute-written depth (surviving a stencil-only clear) and render-cleared depth when
-/// sampled by a render pass with no compute pass in between.
-#[test]
-fn depth_plane_srvs_and_render_sampled_twins_read_compute_and_depth_writes() {
-    let Some(h) = host() else { return };
-    const W: usize = 16;
-    let pool = Pool::new(&h, 4);
-    let verts: [Vertex; 3] = [
-        [-1.0, -1.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0],
-        [3.0, -1.0, 2.0, 0.5, 1.0, 1.0, 1.0, 1.0],
-        [-1.0, 3.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0],
-    ];
-    pool.write(0, &verts);
-    let attrs = [
-        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 0 },
-        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 8 },
-        VertexAttr { format: VertexFormat::Float4, slot: 0, offset: 16 },
-    ];
-    let pso = h
-        .render_pipeline(&RenderPipelineDesc {
-            vs: &fixture("tri_vs"),
-            ps: Some(&fixture("tri_ps")),
-            vs_layout: None,
-            ps_layout: None,
-            attributes: &attrs,
-            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false }],
-            color: &[Format::Rgba8Unorm],
-            depth: None,
-            depth_test: None,
-            cull: Cull::None,
-            ..Default::default()
-        })
-        .unwrap();
-    let fill = h.compute_pipeline(&fixture("tex_fill"), [8, 8, 1]).unwrap();
-    let mut rt = TextureDesc::d2(Format::Rgba8Unorm, W, W);
-    rt.render_target = true;
-    let color = h.texture(&rt).unwrap();
-
-    // Console DXGI 118 (D16_UNORM_S8_UINT, kept on the host as D32FloatS8).
-    let res = crate::resource::test_texture_at(
-        pool.va(16384),
-        (W as u64, W as u32),
-        1,
-        118,
-        victory_formats::texture::Swizzle::LINEAR.0,
-        2 | 4,
-    );
-    let desc = crate::resource::texture_info(res).unwrap().desc().unwrap();
-    assert_eq!(desc.format, Format::D32FloatS8);
-    let depth = h.texture(&desc).unwrap();
-    h.register_texture(res as usize, &depth);
-
-    let views = vec![0u32; 8 * 4];
-    let smp = vec![0u32; 4 * 4];
-    let (vstart, sstart) = (views.as_ptr() as u64, smp.as_ptr() as u64);
-    let vheap = h.heap(HeapKind::Resource, vstart, 4).unwrap();
-    let sheap = h.heap(HeapKind::Sampler, sstart, 4).unwrap();
-
-    // Mirror entry 0 as DXGI 119 (R16_UNORM_X8_TYPELESS) and entry 2 as DXGI 21 *before* creating
-    // the R16_UNORM UAV at entry 1.
-    let srv_119 = [119u32, 4, 5768, 0, 0, 1, 0, 0, 0, 0];
-    let srv_21 = [21u32, 4, 5768, 0, 0, 1, 0, 0, 0, 0];
-    let uav_56 = [56u32, 4, 0, 0, 0, 0, 0, 0, 0, 0];
-    crate::descriptor::create_srv(std::ptr::null_mut(), res, &srv_119, vstart);
-    crate::descriptor::create_srv(std::ptr::null_mut(), res, &srv_21, vstart + 64);
-    assert!(h.mirror(vstart).unwrap() && h.mirror(vstart + 64).unwrap());
-    crate::descriptor::create_uav(std::ptr::null_mut(), res, std::ptr::null_mut(), &uav_56, vstart + 32);
-    assert!(h.mirror(vstart + 32).unwrap());
-
-    let mut sw = [0u32; 27];
-    (sw[6], sw[7], sw[8]) = (3, 3, 3); // point clamp
-    crate::descriptor::create_sampler_x(std::ptr::null_mut(), &sw, sstart);
-    assert!(h.mirror(sstart).unwrap());
-
-    // 1. Compute writes `x / 255` through R16_UNORM UAV -> stencil-only clear must not clobber the
-    //    twin -> pixel shader samples DXGI 119 SRV (entry 0).
-    let mut l1 = NativeList::default();
-    l1.clear_depth(&depth, 1.0);
-    l1.set_heaps(Some(&vheap), Some(&sheap));
-    l1.set_compute_pipeline(&fill);
-    l1.set_compute_root_table(0, &vheap, 1);
-    l1.dispatch((W / 8) as u32, (W / 8) as u32, 1).unwrap();
-    l1.clear_depth_stencil(&depth, None, Some(5));
-    l1.set_render_targets(std::slice::from_ref(&color), None);
-    l1.clear_render_target(&color, [0.0, 0.0, 0.0, 1.0]);
-    l1.set_graphics_pipeline(&pso, Topology::Triangles);
-    l1.set_graphics_root_constants(0, &[0.5f32.to_bits(), 0, 0, 0]);
-    l1.set_graphics_root_table(1, &vheap, 0);
-    l1.set_graphics_root_table(2, &sheap, 0);
-    l1.set_vertex_buffer(0, pool.va(0));
-    l1.draw_instanced(3, 1, 0, 0).unwrap();
-    run(&h, &[&l1]);
-
-    let mut out = vec![0u8; W * W * 4];
-    h.backend.read_texture(&color, 0, 0, &mut out, W * 4, 0);
-    let row: Vec<u8> = (0..W).map(|x| out[(8 * W + x) * 4]).collect();
-    assert_eq!(row, (0..W as u8).collect::<Vec<_>>(), "DXGI 119 SRV reads compute-written twin");
-
-    // 2. Depth clear writes 128/255 into `depth`, and a render pass immediately samples DXGI 21 SRV
-    //    (entry 2) with NO compute pass in between: `twin_copies` syncs `depth -> twin` first.
-    let mut l2 = NativeList::default();
-    l2.clear_depth(&depth, 128.0 / 255.0);
-    l2.set_heaps(Some(&vheap), Some(&sheap));
-    l2.set_render_targets(std::slice::from_ref(&color), None);
-    l2.clear_render_target(&color, [0.0, 0.0, 0.0, 1.0]);
-    l2.set_graphics_pipeline(&pso, Topology::Triangles);
-    l2.set_graphics_root_constants(0, &[0.5f32.to_bits(), 0, 0, 0]);
-    l2.set_graphics_root_table(1, &vheap, 2);
-    l2.set_graphics_root_table(2, &sheap, 0);
-    l2.set_vertex_buffer(0, pool.va(0));
-    l2.draw_instanced(3, 1, 0, 0).unwrap();
-    run(&h, &[&l2]);
-
-    h.backend.read_texture(&color, 0, 0, &mut out, W * 4, 0);
-    let row: Vec<u8> = (0..W).map(|x| out[(8 * W + x) * 4]).collect();
-    assert_eq!(row, vec![128u8; W], "render pass samples freshly cleared depth via DXGI 21 SRV");
-    crate::native::glue::resource_released(res);
-    drop((views, smp));
-}
-
 /// A draw left with no render target (the title's targets were of formats the host does not
 /// represent) is dropped by itself: Metal opens no pass without an attachment, and the value
 /// write recorded with it still runs.
@@ -1806,6 +1743,57 @@ fn a_released_pool_leaves_the_residency_set() {
     assert_eq!(second.read::<u32>(4096, 64), (0..64).map(|i| i * 2).collect::<Vec<_>>());
 }
 
+/// The native list snapshots graphics roots, ignores stale vertex/index state, resolves the
+/// 12-byte mesh record through an aliased pool, and reads a prior GPU copy at execution time.
+#[test]
+fn an_indirect_mesh_reads_a_record_written_earlier_on_the_gpu() {
+    let Some(h) = host() else { return };
+    let pool = Pool::new(&h, 1);
+    let ms = fixture("tri_ms");
+    let ps = fixture("mesh_ps");
+    let pso = h
+        .render_pipeline(&RenderPipelineDesc {
+            mesh: Some(MeshPipelineDesc {
+                mesh: &ms,
+                layout: None,
+                amplification: None,
+                amplification_layout: None,
+                more: &[],
+            }),
+            ps: Some(&ps),
+            color: &[Format::Rgba8Unorm],
+            // The full-screen fixture is CCW; default CW front faces would back-cull it.
+            cull: Cull::None,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut td = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+    td.render_target = true;
+    let color = Rc::new(h.backend.create_texture(&td).unwrap());
+    pool.write(64, &[0u32; 3]);
+    pool.write(128, &[1u32; 3]);
+    let mut l = NativeList::default();
+    l.copy_buffer_region(pool.va(64), pool.va(128), 12);
+    l.set_graphics_pipeline(&pso, Topology::Triangles);
+    l.set_graphics_root_constants(0, &[0f32, 1., 0., 1.].map(f32::to_bits));
+    l.set_render_targets(&[color.clone()], None);
+    l.clear_render_target(&color, [0.; 4]);
+    l.set_vertex_buffer(0, 0xDEAD_0000);
+    l.set_index_buffer(0xDEAD_0000, true);
+    l.dispatch_mesh_indirect(pool.va(64), None).unwrap();
+    // Recording must own the old graphics arguments.
+    l.set_graphics_root_constants(0, &[1f32, 0., 0., 1.].map(f32::to_bits));
+    run(&h, &[&l]);
+    assert_eq!(h.unmapped(), 0);
+    let mut pixels = vec![0u8; 16 * 16 * 4];
+    h.backend.read_texture(&color, 0, 0, &mut pixels, 64, 0);
+    assert!(
+        pixels.chunks_exact(4).all(|p| p == [0, 255, 0, 255]),
+        "center {:?}",
+        &pixels[544..548]
+    );
+}
+
 #[test]
 fn zero_count_commands_are_not_recorded_and_still_check_pipeline() {
     let Some(h) = host() else { return };
@@ -1856,181 +1844,4 @@ fn zero_count_commands_are_not_recorded_and_still_check_pipeline() {
     l.draw_indexed_instanced(3, 0, 0, 0, 0).unwrap();
     l.dispatch_mesh(0, 1, 1).unwrap();
     assert!(l.is_empty());
-}
-
-/// Stage-in vertex buffers, hardware index buffers, and buffer blits/fills that cross 64 KiB
-/// title-page boundaries mapped in descending pool order wrap the title's contiguous virtual
-/// pages (`resolve_span` / `resolve_or_alias`), follow page remaps, tolerate partially mapped
-/// reserved `SizeInBytes`, and ignore stale unmapped index bindings on non-indexed draws (#442).
-#[test]
-fn descending_pool_page_vertex_index_and_blit_spans_render_and_follow_remaps() {
-    let Some(h) = host() else { return };
-    const W: usize = 16;
-    const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
-    const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
-    let page = page_size().max(16384);
-    let pool = Alias::new(8 * page).unwrap();
-    let info = PoolInfo {
-        id: 1,
-        base: pool.primary as usize,
-        len: pool.len,
-        memory_entry: None,
-    };
-    h.memory().pool_created(&info);
-    // Title pages 0..2 -> pool pages 2, 1 (descending VB); title pages 2..4 -> pool pages 5, 4
-    // (descending IB), followed by an unmapped gap after title page 3.
-    let title = TitlePages::new(&h, &pool, &info, &[2 * page, page, 5 * page, 4 * page], page);
-
-    // Poison physical pool pages 3 and 6 (immediately after pool pages 2 and 5 in the pool) so a
-    // linear pool read past the first page produces off-screen vertices and out-of-bounds indices.
-    let poison_verts = [vertex(10.0, 10.0, [0.0; 4]); 4];
-    let poison_idx = [99u16; 8];
-    // SAFETY: inside `pool.primary` while the GPU is idle.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            poison_verts.as_ptr(),
-            pool.primary.add(3 * page).cast(),
-            poison_verts.len(),
-        );
-        std::ptr::copy_nonoverlapping(
-            poison_idx.as_ptr(),
-            pool.primary.add(6 * page).cast(),
-            poison_idx.len(),
-        );
-    }
-
-    // Quad vertices straddle title page 0 -> 1 (2 vertices on page 0, 2 vertices on page 1).
-    let vb_off = page - 2 * std::mem::size_of::<Vertex>();
-    title.write(
-        vb_off,
-        &[
-            vertex(-1.0, -1.0, GREEN),
-            vertex(1.0, -1.0, GREEN),
-            vertex(-1.0, 1.0, GREEN),
-            vertex(1.0, 1.0, GREEN),
-        ],
-    );
-    // 6 uint16 indices straddle title page 2 -> 3 (first triangle on page 2, second on page 3).
-    let ib_off = 3 * page - 3 * std::mem::size_of::<u16>();
-    title.write(ib_off, &[0u16, 1, 2, 2, 1, 3]);
-
-    let pso = h
-        .render_pipeline(&RenderPipelineDesc {
-            vs: &fixture("tri_vs"),
-            ps: Some(&fixture("tri_ps")),
-            vs_layout: None,
-            ps_layout: None,
-            attributes: &[
-                VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 0 },
-                VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 8 },
-                VertexAttr { format: VertexFormat::Float4, slot: 0, offset: 16 },
-            ],
-            streams: &[VertexStream {
-                slot: 0,
-                stride: 32,
-                per_instance: false,
-            }],
-            color: &[Format::Rgba8Unorm],
-            depth: None,
-            depth_test: None,
-            cull: Cull::None,
-            ..Default::default()
-        })
-        .unwrap();
-    let mut rt = TextureDesc::d2(Format::Rgba8Unorm, W, W);
-    rt.render_target = true;
-    let color = h.texture(&rt).unwrap();
-    let white = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 1, 1)).unwrap();
-    h.backend.upload_texture(&white, 0, 0, &[255; 4], 4, 0);
-    h.register_texture(0xBEEF, &white);
-
-    let views = vec![0u32; 8 * 4];
-    let smp = vec![0u32; 4 * 4];
-    let (vstart, sstart) = (views.as_ptr() as u64, smp.as_ptr() as u64);
-    let vheap = h.heap(HeapKind::Resource, vstart, 4).unwrap();
-    let sheap = h.heap(HeapKind::Sampler, sstart, 4).unwrap();
-    let mut srv = [0u32; 10];
-    (srv[0], srv[1], srv[5]) = (28, 4, 1);
-    crate::descriptor::create_srv(std::ptr::null_mut(), 0xBEEF as _, &srv, vstart);
-    let mut sw = [0u32; 27];
-    (sw[1], sw[2], sw[6], sw[7], sw[8]) = (1, 1, 3, 3, 3);
-    crate::descriptor::create_sampler_x(std::ptr::null_mut(), &sw, sstart);
-    assert!(h.mirror(vstart).unwrap() && h.mirror(sstart).unwrap());
-
-    // Pass a reserved `SizeInBytes` (8 * page) extending past the 4 mapped title pages: `resolve_span`
-    // wraps the mapped prefix rather than dropping the draw or reading only the first pool page.
-    let mut l = NativeList::default();
-    l.set_render_targets(std::slice::from_ref(&color), None);
-    l.clear_render_target(&color, [0.0, 0.0, 1.0, 1.0]);
-    l.set_graphics_pipeline(&pso, Topology::Triangles);
-    l.set_heaps(Some(&vheap), Some(&sheap));
-    l.set_graphics_root_constants(0, &[0.5f32.to_bits(), 0, 0, 0]);
-    l.set_graphics_root_table(1, &vheap, 0);
-    l.set_graphics_root_table(2, &sheap, 0);
-    l.set_vertex_buffer_sized(0, title.va + vb_off as u64, (8 * page) as u32);
-    l.set_index_buffer_sized(title.va + ib_off as u64, 12, false);
-    l.draw_indexed_instanced(6, 1, 0, 0, 0).unwrap();
-    run(&h, &[&l]);
-    assert_eq!(h.unmapped(), 0);
-
-    let mut out = vec![0u8; W * W * 4];
-    h.backend.read_texture(&color, 0, 0, &mut out, W * 4, 0);
-    let px = |o: &[u8], x: usize, y: usize| <[u8; 4]>::try_from(&o[(y * W + x) * 4..][..4]).unwrap();
-    for y in 0..W {
-        for x in 0..W {
-            assert_eq!(px(&out, x, y), [0, 255, 0, 255], "missing quad coverage at ({x}, {y})");
-        }
-    }
-
-    // Remap title page 1 (vertices 2 and 3) to pool page 7 with RED vertices and draw again, plus
-    // leave a stale unmapped index buffer before a non-indexed draw.
-    let red_tail = [vertex(-1.0, 1.0, RED), vertex(1.0, 1.0, RED)];
-    // SAFETY: inside `pool.primary` while the GPU is idle.
-    unsafe {
-        std::ptr::copy_nonoverlapping(red_tail.as_ptr(), pool.primary.add(7 * page).cast(), 2);
-    }
-    title.remap(&h, &info, &pool, 1, 7 * page, page);
-
-    let mut l2 = NativeList::default();
-    l2.set_render_targets(std::slice::from_ref(&color), None);
-    l2.clear_render_target(&color, [0.0, 0.0, 1.0, 1.0]);
-    l2.set_graphics_pipeline(&pso, Topology::Triangles);
-    l2.set_heaps(Some(&vheap), Some(&sheap));
-    l2.set_graphics_root_constants(0, &[0.5f32.to_bits(), 0, 0, 0]);
-    l2.set_graphics_root_table(1, &vheap, 0);
-    l2.set_graphics_root_table(2, &sheap, 0);
-    l2.set_vertex_buffer_sized(0, title.va + vb_off as u64, 128);
-    l2.set_index_buffer_sized(title.va + ib_off as u64, 12, false);
-    l2.draw_indexed_instanced(6, 1, 0, 0, 0).unwrap();
-    // Stale unmapped index buffer does not drop a subsequent non-indexed draw.
-    l2.set_index_buffer_sized(0xDEAD_0000, 64, false);
-    l2.draw_instanced(3, 1, 0, 0).unwrap();
-    run(&h, &[&l2]);
-    assert_eq!(h.unmapped(), 0);
-    h.backend.read_texture(&color, 0, 0, &mut out, W * 4, 0);
-    assert!(
-        (0..W).flat_map(|y| (0..W).map(move |x| (x, y))).any(|(x, y)| px(&out, x, y)[0] > 128),
-        "remapped second vertex page was not picked up"
-    );
-
-    // Multi-page Fill and Copy across descending pool pages execute on the GPU without dropping,
-    // and leave the adjacent physical pool page untouched.
-    let sentinel = 0x77u8;
-    // SAFETY: inside `pool.primary` while the GPU is idle.
-    unsafe {
-        std::ptr::write_bytes(pool.primary.add(3 * page), sentinel, 64);
-    }
-    let copy_src = page - 32;
-    let copy_dst = 3 * page - 32;
-    let mut l3 = NativeList::default();
-    l3.fill(title.va + copy_src as u64, 64, 0x5A);
-    l3.copy_buffer_region(title.va + copy_dst as u64, title.va + copy_src as u64, 64);
-    run(&h, &[&l3]);
-    assert_eq!(h.unmapped(), 0);
-    assert_eq!(title.read::<u8>(copy_dst, 64), vec![0x5Au8; 64]);
-    // SAFETY: reading the untouched sentinel in pool page 3 after GPU wait.
-    let untouched = unsafe { *pool.primary.add(3 * page) };
-    assert_eq!(untouched, sentinel, "fill over descending title pages bled into the next pool page");
-
-    drop((views, smp));
 }

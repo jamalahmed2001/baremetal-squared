@@ -12,19 +12,8 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-/// The mapped prefix of `[addr, addr + len)` in [`PoolTable`].
-#[derive(Debug, PartialEq, Eq)]
-pub enum ResolvedPrefix {
-    /// Every mapped byte of `[addr, addr + len)` up to `addr + len` (or the first unmapped gap)
-    /// lies in one contiguous physical run of `PoolInfo`.
-    Linear(PoolInfo, *const u8),
-    /// The mapped prefix `[addr, addr + covered)` crosses non-adjacent pool pages or multiple
-    /// pools without an unmapped gap.
-    Scattered(u64),
-}
-
 /// `xmem_physical::PoolInfo`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct PoolInfo {
     pub id: usize,
     /// The pool's own read-write mapping, 16 KiB aligned, never moved until `pool_released`.
@@ -39,6 +28,30 @@ pub trait PoolObserver: Send + Sync {
     fn pool_released(&self, pool: &PoolInfo);
     fn mapped(&self, at: usize, len: usize, pool: &PoolInfo, offset: usize);
     fn unmapped(&self, at: usize, len: usize);
+}
+
+/// Called with a released pool's id once the GPU work submitted before the host heard of the
+/// release has finished: the runtime then unmaps the pool's own mapping, which it kept until now
+/// (`xmem_physical::let_go_of_pool`). The runtime sets it with the pool observer; without one,
+/// pools are unmapped when the title releases them.
+static POOL_HOOK: std::sync::OnceLock<fn(usize)> = std::sync::OnceLock::new();
+
+pub fn set_pool_release_hook(hook: fn(usize)) {
+    let _ = POOL_HOOK.set(hook);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The pools let go on this thread, for tests.
+    pub(crate) static LET_GO: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn let_go_of_pool(id: usize) {
+    #[cfg(test)]
+    LET_GO.with(|l| l.borrow_mut().push(id));
+    if let Some(hook) = POOL_HOOK.get() {
+        hook(id);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -99,6 +112,7 @@ impl Inner {
 #[derive(Default)]
 pub struct PoolTable {
     inner: Mutex<Inner>,
+    published_generation: std::sync::atomic::AtomicU64,
 }
 
 impl PoolTable {
@@ -139,46 +153,26 @@ impl PoolTable {
         ))
     }
 
-    /// Resolves the contiguous mapped prefix of `[addr, addr + len)`: returns
-    /// [`ResolvedPrefix::Linear`] when all mapped pages up to `addr + len` (or the first unmapped
-    /// gap) follow linearly in one pool, or [`ResolvedPrefix::Scattered`] with the mapped prefix
-    /// byte length when they cross non-adjacent pool offsets or multiple pools without a gap.
-    pub fn resolve_prefix(&self, addr: u64, len: u64) -> Option<ResolvedPrefix> {
-        let (addr, len) = (
-            usize::try_from(addr).ok()?,
-            usize::try_from(len.max(1)).ok()?,
-        );
+    /// The mappings over `[start, end)`, cut to it, in title order: `(title address, length,
+    /// pool id, the address of those bytes in the pool's own mapping)`. Mappings of pools the
+    /// table does not know are left out, as are empty ones.
+    pub fn covering(&self, start: usize, end: usize) -> Vec<(usize, usize, usize, usize)> {
         let g = self.lock();
-        let (&at, m) = g.maps.range(..=addr).next_back()?;
-        if addr >= at + m.len {
-            return None;
-        }
-        let pool = g.pools.get(&m.pool)?;
-        let end = addr.saturating_add(len);
-        let (mut title_end, mut pool_end) = (at + m.len, m.offset + m.len);
-        let mut linear = true;
-        while end > title_end {
-            let Some(next) = g
-                .maps
-                .get(&title_end)
-                .filter(|n| n.len > 0 && g.pools.contains_key(&n.pool))
-            else {
-                break;
-            };
-            if next.pool != m.pool || next.offset != pool_end {
-                linear = false;
-            }
-            title_end += next.len;
-            pool_end = next.offset + next.len;
-        }
-        if linear {
-            Some(ResolvedPrefix::Linear(
-                pool.clone(),
-                (pool.base + m.offset + (addr - at)) as *const u8,
-            ))
-        } else {
-            Some(ResolvedPrefix::Scattered((title_end.min(end) - addr) as u64))
-        }
+        let first = g
+            .maps
+            .range(..start)
+            .next_back()
+            .filter(|&(&at, m)| at + m.len > start)
+            .map(|(&at, _)| at)
+            .unwrap_or(start);
+        g.maps
+            .range(first..end)
+            .filter_map(|(&at, m)| {
+                let pool = g.pools.get(&m.pool)?;
+                let (from, to) = (at.max(start), (at + m.len).min(end));
+                (from < to).then(|| (from, to - from, m.pool, pool.base + m.offset + (from - at)))
+            })
+            .collect()
     }
 
     /// What the title maps at `[addr, addr + len)`, as a number that changes when any mapping in
@@ -207,7 +201,7 @@ impl PoolTable {
     /// A number that changes whenever a pool or a mapping does: what a table built from
     /// [`PoolTable::mappings`] is current for.
     pub fn generation(&self) -> u64 {
-        self.lock().generation
+        self.published_generation.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The mapping containing title address `addr`, if any, without copying the table.
@@ -325,6 +319,7 @@ impl PoolObserver for PoolTable {
         let mut g = self.lock();
         g.generation += 1;
         g.pools.insert(pool.id, pool.clone());
+        self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
 
     fn pool_released(&self, pool: &PoolInfo) {
@@ -333,6 +328,7 @@ impl PoolObserver for PoolTable {
         g.pools.remove(&pool.id);
         g.maps.retain(|_, m| m.pool != pool.id);
         g.released.push(pool.id);
+        self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
 
     fn mapped(&self, at: usize, len: usize, pool: &PoolInfo, offset: usize) {
@@ -347,10 +343,13 @@ impl PoolObserver for PoolTable {
                 offset,
             },
         );
+        self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
 
     fn unmapped(&self, at: usize, len: usize) {
-        self.lock().cut(at, len);
+        let mut g = self.lock();
+        g.cut(at, len);
+        self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -365,6 +364,26 @@ mod tests {
             len: 0x100_0000,
             memory_entry: None,
         }
+    }
+
+    #[test]
+    fn every_observer_mutation_publishes_the_snapshot_generation() {
+        let t = PoolTable::default();
+        let p = pool(1);
+        let check = |previous| {
+            let generation = t.generation();
+            assert!(generation > previous);
+            assert_eq!(generation, t.mappings().0);
+            generation
+        };
+        t.pool_created(&p);
+        let generation = check(0);
+        t.mapped(0x7000_0000, 65536, &p, 0);
+        let generation = check(generation);
+        t.unmapped(0x7000_0000, 32768);
+        let generation = check(generation);
+        t.pool_released(&p);
+        check(generation);
     }
 
     #[test]
@@ -525,44 +544,6 @@ mod tests {
         );
         assert_eq!(spans_seen, vec![(0x9000_0000, 6 * 0x1_0000)]);
         assert!(out.iter().all(|&b| b == 0x5a));
-    }
-
-    #[test]
-    fn resolve_prefix_handles_linear_descending_and_partially_mapped_spans() {
-        let t = PoolTable::default();
-        let (p, q) = (pool(1), pool(2));
-        t.pool_created(&p);
-        t.pool_created(&q);
-
-        // Two contiguous pages in pool 1, then a descending page in pool 1, then a page in pool 2,
-        // followed by an unmapped gap.
-        t.mapped(0x7000_0000, 0x1_0000, &p, 0x4_0000);
-        t.mapped(0x7001_0000, 0x1_0000, &p, 0x5_0000);
-        t.mapped(0x7002_0000, 0x1_0000, &p, 0x2_0000);
-        t.mapped(0x7003_0000, 0x1_0000, &q, 0x1_0000);
-
-        // Linear span inside the first two pages stays on the pool buffer.
-        assert_eq!(
-            t.resolve_prefix(0x7000_8000, 0x1_8000),
-            Some(ResolvedPrefix::Linear(p.clone(), (p.base + 0x4_8000) as *const u8))
-        );
-        // Crossing into the descending page reports Scattered with the requested length.
-        assert_eq!(
-            t.resolve_prefix(0x7001_FFF0, 0x40),
-            Some(ResolvedPrefix::Scattered(0x40))
-        );
-        // Partially mapped reserved range stops cleanly at the unmapped gap (0x7004_0000).
-        assert_eq!(
-            t.resolve_prefix(0x7000_1000, 0x10_0000),
-            Some(ResolvedPrefix::Scattered(0x3_F000))
-        );
-        // Partially mapped range whose mapped prefix is linear stays Linear.
-        t.unmapped(0x7002_0000, 0x2_0000);
-        assert_eq!(
-            t.resolve_prefix(0x7000_1000, 0x10_0000),
-            Some(ResolvedPrefix::Linear(p, (0x1000_0000 + 0x4_1000) as *const u8))
-        );
-        assert_eq!(t.resolve_prefix(0x7002_0000, 0x100), None);
     }
 }
 

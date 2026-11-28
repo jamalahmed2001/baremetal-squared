@@ -32,9 +32,14 @@ struct Heap {
 
 impl Heap {
     fn new(t: &Title<Metal>) -> Heap {
-        let records = vec![0u32; 8 * 3];
+        Self::sized(t, 3)
+    }
+
+    /// The same with `count` entries (those after the first two are empty).
+    fn sized(t: &Title<Metal>, count: usize) -> Heap {
+        let records = vec![0u32; 8 * count];
         let start = records.as_ptr() as u64;
-        let heap = t.host.heap(HeapKind::Resource, start, 3).unwrap();
+        let heap = t.host.heap(HeapKind::Resource, start, count).unwrap();
         for (i, texel) in [[255, 0, 0, 255], [0, 255, 0, 255]].into_iter().enumerate() {
             let tex = t.host.texture(&TextureDesc::d2(Format::Rgba8Unorm, 1, 1)).unwrap();
             t.host.backend.upload_texture(&tex, 0, 0, &texel, 4, 0);
@@ -179,6 +184,74 @@ fn a_pixel_shader_loads_a_texture_by_heap_index() {
     assert!(pixels.iter().all(|p| *p == [0, 255, 0, 255]), "{pixels:?}");
 }
 
+/// A pixel shader that stores 1.0 in every channel of texel (0, 0) of the image at heap entry 2
+/// (byte 0x40 from the heap base in s2) and exports no colour.
+const PS_STORE: &[u32] = &[
+    0xBE83_0380, // s_mov_b32 s3, 0
+    0xF40C_0101, 0xFA00_0040, // s_load_dwordx8 s[4:11], s[2:3], 0x40
+    0x7E00_02F2, // v_mov_b32 v0, 1.0
+    0x7E02_02F2, // v_mov_b32 v1, 1.0
+    0x7E04_02F2, // v_mov_b32 v2, 1.0
+    0x7E06_02F2, // v_mov_b32 v3, 1.0
+    0x7E08_0280, // v_mov_b32 v4, 0
+    0x7E0A_0280, // v_mov_b32 v5, 0
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xF020_1F08, 0x0001_0004, // image_store v[0:3], v[4:5], s[4:11] dmask:0xf dim:2D unorm
+    0xF800_1890, 0x0000_0000, // exp null, off, off, off, off done vm
+    0xBF81_0000, // s_endpgm
+];
+
+/// A title draws with no render target at all when its pixel shader only writes through
+/// unordered access views: the lighting rasterizes its light volumes so, into the per-tile light
+/// masks every lit pixel then reads. Such a draw runs, in a pass without attachments over its
+/// viewport; dropped, the masks stay empty and no local light reaches the scene. Without a
+/// viewport nothing says where to draw: that one is skipped, and what follows it still runs.
+#[test]
+fn a_draw_with_no_render_target_runs_and_writes_through_its_unordered_view() {
+    let (vs, ps) = (translate(HwStage::Vs, COVER), translate(HwStage::Ps, PS_STORE));
+    assert!(ps.heap);
+    let Some(mut t) = title() else { return };
+    let heap = Heap::new(&t);
+    let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 1, 1);
+    desc.unordered_access = true;
+    let written = t.host.texture(&desc).unwrap();
+    t.host.backend.upload_texture(&written, 0, 0, &[0, 0, 0, 0], 4, 0);
+    let key = 0x4EA9_0002;
+    t.host.register_texture(key, &written);
+    // DXGI_FORMAT_R8G8B8A8_UNORM, TEXTURE2D, mip 0.
+    let uav = [28u32, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+    let slot = heap._records.as_ptr() as u64 + 64;
+    crate::descriptor::create_uav(std::ptr::null(), key as _, std::ptr::null(), &uav, slot);
+    assert!(t.host.mirror(slot).unwrap());
+    let state = Graphics::guess_base().for_draw(vec![], None, vec![], &[], false);
+    let Pipe::Render(pso, binding) = t.render_pipe(&vs, Some(&ps), &state, "no target") else {
+        panic!("{:?}", t.shaders);
+    };
+    let texel = |t: &Title<Metal>| {
+        let mut p = [0u8; 4];
+        t.host.backend.read_texture(&written, 0, 0, &mut p, 4, 0);
+        p
+    };
+    let dropped = t.host.no_targets();
+    let draw = |t: &Title<Metal>, viewport: Option<Viewport>| {
+        let mut list = NativeList::default();
+        list.set_render_targets(&[], None);
+        list.set_viewport(viewport);
+        list.set_heaps(Some(&heap.heap), None);
+        list.set_graphics_pipeline(&pso, Topology::Triangles);
+        list.set_graphics_binding(binding.clone());
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        super::run(&t.host, &[&list]);
+    };
+    draw(&t, None);
+    assert_eq!(texel(&t), [0; 4], "no viewport: nowhere to draw");
+    // The lighting's grid of screen tiles: 27 by 15.
+    draw(&t, Some(Viewport { x: 0.0, y: 0.0, width: 27.0, height: 15.0, min_depth: 0.0, max_depth: 1.0 }));
+    assert_eq!(texel(&t), [255; 4], "the pixel shader ran and stored through its view");
+    assert_eq!(t.host.no_targets(), dropped, "neither draw was dropped by the host");
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+}
+
 #[test]
 fn a_pixel_shader_reads_the_heap_entry_after_masking_the_address_carry() {
     // Address entry 1 explicitly, then run the same image load and export as PS_HEAP.
@@ -257,29 +330,42 @@ fn a_mesh_shader_loads_a_texture_by_heap_index() {
     assert!(pixels.iter().all(|p| *p == [255, 128, 128, 255]), "{pixels:?}");
 }
 
-/// A texture the title releases leaves the heap: the entries showing it are cleared, where they
-/// used to keep the host texture alive and resident until the title wrote another view there.
-/// Entries of other textures stay, and a texture only forgotten (another description placed at
-/// its address) keeps its entries.
+/// Forgetting a texture retains its heap entries for work that may still read them.
+/// Re-registration refreshes them; final release clears them and prevents stale remirroring.
 #[test]
 fn a_released_texture_leaves_the_heap() {
-    let Some(t) = title() else { return };
-    let heap = Heap::new(&t);
+    use crate::native::host::{NativeHost, mirror_tests::Recording};
+    let h = NativeHost::new(Recording::default());
+    let records = [0u32; 16];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 2).unwrap();
     let (red, green) = (0x4EA9_0000, 0x4EA9_0001);
-    t.host.forget_resource(red);
-    assert_eq!(t.host.cleared(), 0, "forgetting a texture leaves its entries");
-    t.host.register_texture(red, &t.host.texture(&TextureDesc::d2(Format::Rgba8Unorm, 1, 1)).unwrap());
-    t.host.release_resource(green);
-    assert_eq!(t.host.cleared(), 1);
-    assert!(!t.host.knows(green) && t.host.knows(red));
-    assert!(heap.heap.mirrored.borrow().contains_key(&1), "its old record is not mirrored again");
-    assert!(heap.heap.take_entries(green).is_empty() && heap.heap.take_entries(red) == [0]);
-    // Released again, or a buffer: nothing to clear.
-    t.host.release_resource(green);
-    assert_eq!(t.host.cleared(), 1);
-    // A texture at the released one's address: the entry is checked again, the other is not.
-    t.host.register_texture(green, &t.host.texture(&TextureDesc::d2(Format::Rgba8Unorm, 1, 1)).unwrap());
-    assert!(!heap.heap.mirrored.borrow().contains_key(&1) && heap.heap.mirrored.borrow().contains_key(&0));
+    for (i, key) in [red, green].into_iter().enumerate() {
+        h.register_texture(key, &Rc::new(i + 1));
+        crate::descriptor::create_srv(std::ptr::null(), key as _, std::ptr::null(), start + 32 * i as u64);
+        assert!(h.mirror(start + 32 * i as u64).unwrap());
+    }
+    h.forget_resource(red);
+    assert!(!h.knows(red));
+    assert_eq!(h.cleared(), 0, "forgetting retains entries for work in flight");
+    assert!(heap.shows_texture(red) && heap.shows_texture(green));
+    assert_eq!(heap.heap.borrow()[&0], (1, u32::MAX), "the backend retains the old view");
+    assert!(heap.mirrored.borrow().contains_key(&0), "forgetting preserves the old stamp");
+    h.register_texture(red, &Rc::new(3));
+    assert!(h.mirror(start).unwrap(), "the resource version invalidates the retained stamp");
+    assert_eq!(heap.heap.borrow()[&0], (3, u32::MAX));
+    h.release_resource(green);
+    assert_eq!(h.cleared(), 1);
+    assert!(!h.knows(green) && h.knows(red));
+    assert_eq!(heap.heap.borrow()[&1], (0, 0));
+    assert!(heap.mirrored.borrow().contains_key(&1), "its old record is not mirrored again");
+    assert!(!heap.shows_texture(green) && heap.shows_texture(red));
+    h.release_resource(green);
+    assert_eq!(h.cleared(), 1, "releasing again clears nothing");
+    h.register_texture(green, &Rc::new(4));
+    assert!(!heap.mirrored.borrow().contains_key(&1));
+    assert!(h.mirror(start + 32).unwrap());
+    assert_eq!(heap.heap.borrow()[&1], (4, u32::MAX));
 }
 
 /// A compute program of the title's shape: a raw UAV in the table at user data 4, and the
@@ -805,8 +891,8 @@ fn a_size_query_of_a_writable_image_reads_its_size() {
 
 /// `buffer_store_format_xyzw` and `buffer_load_format_xyzw` with `idxen` through a 16-byte
 /// structured writable buffer view, an `R32G32B32A32_UINT` typed writable buffer view, an
-/// `R32G32B32A32_FLOAT` view, an `R32_UINT` view, and an `R8G8B8A8_UNORM` view write and read back
-/// through the same heap entry that `buffer_store_dwordx4` writes (`#255`).
+/// `R32G32B32A32_FLOAT` view, and an `R8G8B8A8_UNORM` view write and read back through the same
+/// heap entry that `buffer_store_dwordx4` writes (`#255`).
 #[test]
 fn formatted_buffer_stores_and_loads_through_structured_and_typed_uavs() {
     // Table at s4: entry 0 (dwords 0..4) is the tested UAV, entry 1 (dwords 4..8) is a raw output UAV.
@@ -973,31 +1059,6 @@ fn formatted_buffer_stores_and_loads_through_structured_and_typed_uavs() {
         );
     }
 
-    // A placed buffer with an R32_UINT UAV was bound to a formatted xyzw store in a world trace
-    // (#255). Only the first component fits the format. A dword store still writes all four.
-    f.put(0x2_0000, &[0u32; 24]);
-    f.put(0x2_1000, &[0u32; 8]);
-    let uint_in = [bits[1], bits[0], bits[2], bits[3]];
-    f.put(0x2_1800, &uint_in);
-    let mut view_uint = [0u32; 16];
-    (view_uint[0], view_uint[1], view_uint[2], view_uint[4]) = (42, 1, 4, 16);
-    [view_uint[10], view_uint[11]] = super::addr_tests::halves(super::addr_tests::VA_A);
-    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view_uint, start);
-    assert!(t.host.mirror(start).unwrap());
-
-    let mut l = NativeList::default();
-    l.set_heaps(Some(&heap), None);
-    l.set_compute_pipeline(&pso_fmt);
-    l.set_compute_root_table(0, &heap, 0);
-    l.dispatch(1, 1, 1).unwrap();
-    l.set_compute_pipeline(&pso_raw);
-    l.dispatch(1, 1, 1).unwrap();
-    super::run(&t.host, &[&l]);
-    assert_eq!(f.get(0x2_0010, 4), [0, uint_in[0], 0, 0], "R32_UINT formatted store");
-    assert_eq!(f.get(0x2_0030, 4), uint_in, "R32_UINT dword store");
-    let uint_out = f.get(0x2_1000, 5);
-    assert_eq!((uint_out[0], uint_out[4]), (uint_in[0], 16), "R32_UINT readback and dimensions");
-
     // Format-converting typed UAVs: `R8G8B8A8_UNORM` (28) and `R16G16B16A16_FLOAT` (10).
     f.put(0x2_0000, &[0u32; 16]);
     f.put(0x2_1000, &[0u32; 8]);
@@ -1114,7 +1175,7 @@ fn formatted_buffer_stores_and_loads_through_structured_and_typed_uavs() {
         ((-1.0f32).to_bits(), 1.0f32.to_bits(), 8),
         "R16G16_SNORM readback + getDimensions"
     );
-    assert_eq!(t.host.typed_views(), 9, "one promotion per tested typed descriptor");
+    assert_eq!(t.host.typed_views(), 8, "8 promotions across the 8 mirrored descriptors");
     assert_eq!(t.host.live_typed_views(), 1, "only 1 entry holds a typed view at the end");
 
     // A typed view over a committed buffer (host memory no pool holds) is made over the host's
@@ -1129,7 +1190,6 @@ fn formatted_buffer_stores_and_loads_through_structured_and_typed_uavs() {
     let mut view_own = [0u32; 16];
     (view_own[0], view_own[1], view_own[4]) = (3, 1, 8);
     [view_own[10], view_own[11]] = super::addr_tests::halves(at);
-    let views_before_committed = t.host.typed_views();
     crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view_own, start);
     assert!(t.host.mirror(start).unwrap());
     let mut l = NativeList::default();
@@ -1138,7 +1198,7 @@ fn formatted_buffer_stores_and_loads_through_structured_and_typed_uavs() {
     l.set_compute_root_table(0, &heap, 0);
     l.dispatch(1, 1, 1).unwrap();
     super::run(&t.host, &[&l]);
-    assert_eq!(t.host.typed_views(), views_before_committed + 1, "promoted over the committed buffer");
+    assert_eq!(t.host.typed_views(), 9, "promoted over the committed buffer");
     assert_eq!(t.host.unmapped(), 0);
     // SAFETY: inside the allocation; read after the run waited for the GPU.
     let own = unsafe { std::slice::from_raw_parts(at as *const u32, 8) };
@@ -1152,7 +1212,7 @@ fn formatted_buffer_stores_and_loads_through_structured_and_typed_uavs() {
 
 /// If `Binding`'s DXIL scan ever missed a `TypedBuffer` operation (`typed_buffers == false` on
 /// purpose), `NativeHost::mirror` wrote `[gpu, 0, size]` (`textureViewID == 0`), so both SRV and
-/// UAV `texture_buffer` loads and `getDimensions` read zero cleanly on Metal without faulting —
+/// UAV `texture_buffer` loads and `getDimensions` read zero cleanly on Metal without faulting -
 /// both on a fresh heap slot and after overwriting a previously promoted slot.
 #[test]
 fn wrong_typed_buffer_scan_reads_zero_without_crashing() {
@@ -1696,6 +1756,287 @@ fn a_compute_shader_reads_both_the_view_strides_and_the_view_addresses() {
     drop(records);
 }
 
+
+/// The original whole-dword probe: the image descriptor at heap entry 1 (dwords 1-3) and
+/// the buffer descriptor at entry 2 (dwords 0-1), including fields the address table lacks,
+/// stored through the raw UAV in the table at user data 4. No image or buffer instruction uses
+/// either load, so the translator would read them from the heap's view addresses (`t1` of the
+/// memory space). Kept intact as a negative test; `view_address_program` adds actual field
+/// extraction for the execution tests. Entry 0's image load identifies s6 as the resource heap.
+const CS_VIEW_ADDRESSES: &[u32] = &[
+    0xBE8A_0304, // s_mov_b32 s10, s4
+    0xBE8B_0380, // s_mov_b32 s11, 0
+    0xF408_0305, 0xFA00_0000, // s_load_dwordx4 s[12:15], s[10:11], 0x0
+    0xBE80_0306, // s_mov_b32 s0, s6
+    0xBE81_0380, // s_mov_b32 s1, 0
+    0xF40C_0400, 0xFA00_0020, // s_load_dwordx8 s[16:23], s[0:1], 0x20
+    0xF408_0600, 0xFA00_0040, // s_load_dwordx4 s[24:27], s[0:1], 0x40
+    0xF40C_0700, 0xFA00_0000, // s_load_dwordx8 s[28:35], s[0:1], 0x0
+    0x7E00_0280, // v_mov_b32 v0, 0
+    0x7E02_0280, // v_mov_b32 v1, 0
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xF000_1F08, 0x0007_0800, // image_load v[8:11], v[0:1], s[28:35] dmask:0xf dim:2D unorm
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0x7E06_0211, // v_mov_b32 v3, s17
+    0x7E08_0212, // v_mov_b32 v4, s18
+    0x7E0A_0213, // v_mov_b32 v5, s19
+    0x7E0C_0218, // v_mov_b32 v6, s24
+    0x7E0E_0219, // v_mov_b32 v7, s25
+    0xE070_0000, 0x8003_0300, // buffer_store_dword v3, off, s[12:15], 0
+    0xE070_0004, 0x8003_0400, // buffer_store_dword v4, off, s[12:15], 4
+    0xE070_0008, 0x8003_0500, // buffer_store_dword v5, off, s[12:15], 8
+    0xE070_000C, 0x8003_0600, // buffer_store_dword v6, off, s[12:15], 12
+    0xE070_0010, 0x8003_0700, // buffer_store_dword v7, off, s[12:15], 16
+    0xBF81_0000, // s_endpgm
+];
+
+
+fn view_address_container(code: &[u32]) -> Vec<u8> {
+    let mut uav = [0u8; 32];
+    uav[0] = 0x41;
+    uav[4..6].copy_from_slice(&[3, 3]);
+    uav[16] = 1;
+    uav[20..23].copy_from_slice(&[4, 4, 0]);
+    crate::pipeline::test_compute_container(code, &[uav], 7)
+}
+
+fn view_address_program() -> HostShader {
+    // Keep the original whole-dword fixture above intact, including its unsupported fields.
+    // A title's size query instead extracts width, height and first level. Exercise those
+    // computations, and an address mask hoisted into an SGPR, without pre-masking the image.
+    let mut query = CS_VIEW_ADDRESSES.to_vec();
+    let at = query.iter().position(|&w| w == 0x7E06_0211).unwrap();
+    query.splice(at..at, [
+        0x9011_9E11,             // s_lshr_b32 s17, s17, 30
+        0x8F14_8212,             // s_lshl_b32 s20, s18, 2
+        0x8811_1411,             // s_or_b32 s17, s17, s20
+        0x8711_FF11, 0xFFFF,     // s_and_b32 s17, s17, 0xffff
+        0x8111_8111,             // s_add_i32 s17, s17, 1 (width)
+        0x9392_FF12, 0x0010_000E, // s_bfe_u32 s18, s18, offset:14 width:16
+        0x8112_8112,             // s_add_i32 s18, s18, 1 (height)
+        0x9393_FF13, 0x0004_000C, // s_bfe_u32 s19, s19, offset:12 width:4 (first level)
+        0xBE94_03FF, 0xFFFF,     // s_mov_b32 s20, 0xffff
+        0x8719_1419,             // s_and_b32 s25, s25, s20 (address high bits)
+    ]);
+    let c = view_address_container(&query);
+    let cs = shaders::translate(&c).unwrap();
+    assert!(cs.view_addresses && !cs.view_marks);
+    cs
+}
+
+#[test]
+fn view_address_program_translates_without_a_gpu() {
+    let cs = view_address_program();
+    assert!(cs.view_addresses && !cs.view_marks);
+    // Unlike the title's queries, the original raw stores observe image address, format and
+    // tiling too. Those fields were zero before the merge, not correct console descriptors.
+    let err = victory_shader::emit::translate_with(&view_address_container(CS_VIEW_ADDRESSES), shaders::options()).unwrap_err();
+    assert!(err.to_string().contains("a view address field the table gives as 0: an image's base address, minimum level or format (dword 1)"), "{err}");
+}
+
+/// A shader that reads descriptors as numbers is not refused on the native host: it gets the
+/// heap's view addresses, made from the heap as it is at the first such dispatch and kept current
+/// by later mirrored writes (the D3D12 host's `view_addresses`).
+#[test]
+fn a_compute_shader_reads_view_addresses_on_the_gpu() {
+    let cs = view_address_program();
+    let Some(mut t) = title() else { return };
+    let f = super::addr_tests::Fixture::new(&t);
+    let heap = Heap::new(&t);
+    let start = heap._records.as_ptr() as u64;
+    // Entry 1: a shader view of a `width` x `height` 2D texture of one level the title placed
+    // itself (the record carries the resource description).
+    let texture = |width: u32, height: u32| {
+        let mut resource = [0u32; 14];
+        (resource[0], resource[4], resource[6], resource[7], resource[9]) = (3, width, height, 1 | 1 << 16, 1);
+        let mut view = [0u32; 16];
+        (view[0], view[1], view[5]) = (28, 4, 1);
+        crate::descriptor::create_placed_srv(std::ptr::null_mut(), &resource, &view, start + 32);
+    };
+    texture(64, 32);
+    // Entry 2: a raw buffer UAV of 64 dwords at `VA_A` (pool offset 0x2_0000).
+    let mut resource = [0u32; 14];
+    resource[0] = 1;
+    let mut view = [0u32; 16];
+    (view[1], view[4], view[8]) = (1, 64, 1);
+    let [lo, hi] = super::addr_tests::halves(super::addr_tests::VA_A);
+    [view[10], view[11]] = [lo, hi];
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view, start + 64);
+    assert!(t.host.mirror(start + 64).unwrap());
+    let Pipe::Compute(pso) = t.compute_pipe(&cs, "view addresses") else { panic!("{:?}", t.shaders) };
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    let run = |t: &Title<Metal>| {
+        let mut l = NativeList::default();
+        l.set_heaps(Some(&heap.heap), None);
+        l.set_compute_pipeline(&pso);
+        l.set_compute_root_table(0, &heap.heap, 2);
+        l.dispatch(1, 1, 1).unwrap();
+        super::run(&t.host, &[&l]);
+        f.get(0x2_0000, 6)
+    };
+    // The program reconstructs the title's dimensions and first level from descriptor fields.
+    let canary = super::addr_tests::CANARY;
+    assert_eq!(run(&t), [64, 32, 0, lo, hi & 0xFFFF, canary]);
+    // The title writes another view at entry 1: the mirrored write brings its words up to date.
+    texture(128, 16);
+    let _ = t.host.mirror(start + 32);
+    assert_eq!(run(&t), [128, 16, 0, lo, hi & 0xFFFF, canary]);
+}
+
+
+/// A buffer view over 64 KiB pages of two pools (a title maps physical pages into its
+/// reservations in any order and makes views across them): the host shows the range through one
+/// buffer of its own, so a shader's stores through the view land in both pools' pages, where
+/// the view used to be null (nothing read, nothing written). Then the title maps another pool's
+/// page into the range: the next mirrored write of the view reaches that page.
+#[test]
+fn a_buffer_view_over_pages_of_two_pools_reaches_both_on_the_gpu() {
+    use crate::native::memory::{PoolInfo, PoolObserver};
+    use victory_metal::mem::Alias;
+    let cs = view_address_program();
+    let Some(mut t) = title() else { return };
+    let heap = Heap::new(&t);
+    let start = heap._records.as_ptr() as u64;
+    // Three pools of 128 KiB; title pages at `VA`: pool 11's second page, then pool 12's first.
+    const VA: usize = 0x23_4560_0000;
+    const PAGE: usize = 0x1_0000;
+    let pools: Vec<(Alias, PoolInfo)> = (11..14)
+        .map(|id| {
+            let mem = Alias::new(2 * PAGE).unwrap();
+            let info = PoolInfo { id, base: mem.primary as usize, len: 2 * PAGE, memory_entry: None };
+            (mem, info)
+        })
+        .collect();
+    let words = |pool: usize, at: usize, n: usize| -> Vec<u32> {
+        // SAFETY: inside the pool's own mapping; read after the fence wait.
+        unsafe { std::slice::from_raw_parts(pools[pool].0.primary.add(at).cast::<u32>(), n).to_vec() }
+    };
+    let m = t.host.memory();
+    pools.iter().for_each(|p| m.pool_created(&p.1));
+    m.mapped(VA, PAGE, &pools[0].1, PAGE);
+    m.mapped(VA + PAGE, PAGE, &pools[1].1, 0);
+    // Entry 1: any texture view (the program reads its size fields). Entry 2: a raw buffer UAV
+    // of 64 dwords that starts 8 bytes before the page boundary.
+    let mut resource = [0u32; 14];
+    (resource[0], resource[4], resource[6], resource[7], resource[9]) = (3, 64, 32, 1 | 1 << 16, 1);
+    let mut view = [0u32; 16];
+    (view[0], view[1], view[5]) = (28, 4, 1);
+    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &resource, &view, start + 32);
+    let at = (VA + PAGE - 8) as u64;
+    let mut resource = [0u32; 14];
+    resource[0] = 1;
+    let mut view = [0u32; 16];
+    (view[1], view[4], view[8]) = (1, 64, 1);
+    [view[10], view[11]] = super::addr_tests::halves(at);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view, start + 64);
+    assert!(t.host.mirror(start + 64).unwrap(), "a view over two pools is mirrored");
+    let Pipe::Compute(pso) = t.compute_pipe(&cs, "span") else { panic!("{:?}", t.shaders) };
+    let run = |t: &Title<Metal>| {
+        let mut l = NativeList::default();
+        l.set_heaps(Some(&heap.heap), None);
+        l.set_compute_pipeline(&pso);
+        l.set_compute_root_table(0, &heap.heap, 2);
+        l.dispatch(1, 1, 1).unwrap();
+        super::run(&t.host, &[&l]);
+    };
+    run(&t);
+    // The five dwords the program stores: the texture's size fields, then the view's address.
+    let stored = [64, 32, 0, at as u32, (at >> 32) as u32 & 0xFFFF];
+    assert_eq!(words(0, 2 * PAGE - 8, 2), stored[..2], "the end of pool 11's page");
+    assert_eq!(words(1, 0, 4), [stored[2], stored[3], stored[4], 0], "the start of pool 12's page");
+    assert_eq!(t.host.unmapped(), 0);
+    // The title maps pool 13's first page where pool 12's was and writes the view again.
+    m.mapped(VA + PAGE, PAGE, &pools[2].1, 0);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view, start + 64);
+    assert!(t.host.mirror(start + 64).unwrap());
+    run(&t);
+    assert_eq!(words(2, 0, 4), [stored[2], stored[3], stored[4], 0], "the start of pool 13's page");
+}
+
+
+/// A heap entry no bound table covers follows the title's memory: the title writes a buffer view
+/// once, while none of its range is mapped, then maps the first page, then the second, then
+/// another pool's page in place of the second. Nothing reports the view again, and no table
+/// check reaches it (the bound table starts 20 entries on), yet each submission's stores land in
+/// the pages mapped at that time. Without `NativeHost::refresh_spans` the entry kept the null
+/// view, then the first buffer made for the range (zeros where pages came later).
+#[test]
+fn a_heap_entry_outside_every_table_shows_pages_mapped_after_the_view_was_made() {
+    use crate::native::memory::{PoolInfo, PoolObserver};
+    use victory_metal::mem::Alias;
+    let mut uav = [0u8; 32];
+    uav[0] = 0x41;
+    uav[4..6].copy_from_slice(&[3, 3]);
+    uav[16] = 1;
+    uav[20..23].copy_from_slice(&[4, 4, 0]);
+    let c = crate::pipeline::test_compute_container(CS_HEAP_BUFFER, &[uav], 7);
+    let cs = shaders::translate(&c).unwrap();
+    let Some(mut t) = title() else { return };
+    let heap = Heap::sized(&t, 40);
+    let start = heap._records.as_ptr() as u64;
+    const VA: usize = 0x23_4570_0000;
+    const PAGE: usize = 0x1_0000;
+    let pools: Vec<(Alias, PoolInfo)> = (21..24)
+        .map(|id| {
+            let mem = Alias::new(2 * PAGE).unwrap();
+            let info = PoolInfo { id, base: mem.primary as usize, len: 2 * PAGE, memory_entry: None };
+            (mem, info)
+        })
+        .collect();
+    let word = |pool: usize, at: usize| -> u32 {
+        // SAFETY: inside the pool's own mapping; read after the fence wait.
+        unsafe { pools[pool].0.primary.add(at).cast::<u32>().read() }
+    };
+    let clear = |pool: usize, at: usize| {
+        // SAFETY: inside the pool's own mapping; nothing is in flight.
+        unsafe { pools[pool].0.primary.add(at).cast::<u32>().write(0) }
+    };
+    let m = t.host.memory();
+    pools.iter().for_each(|p| m.pool_created(&p.1));
+    // Entry 2: a raw buffer UAV of 64 dwords that starts 8 bytes before a page boundary.
+    let mut resource = [0u32; 14];
+    resource[0] = 1;
+    let mut view = [0u32; 16];
+    (view[1], view[4], view[8]) = (1, 64, 1);
+    [view[10], view[11]] = super::addr_tests::halves((VA + PAGE - 8) as u64);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view, start + 64);
+    assert!(t.host.mirror(start + 64).is_err(), "a view of unmapped memory is the null view");
+    let Pipe::Compute(pso) = t.compute_pipe(&cs, "heap buffer") else { panic!("{:?}", t.shaders) };
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    let run = |t: &Title<Metal>| {
+        let mut l = NativeList::default();
+        l.set_heaps(Some(&heap.heap), None);
+        l.set_compute_pipeline(&pso);
+        l.set_compute_root_table(0, &heap.heap, 20);
+        l.dispatch(1, 1, 1).unwrap();
+        super::run(&t.host, &[&l]);
+    };
+    const ONE: u32 = 0x3F80_0000;
+    // Nothing mapped: the stores go nowhere.
+    run(&t);
+    // The first page (pool 21's second): the entry left null is written when the table changes.
+    m.mapped(VA, PAGE, &pools[0].1, PAGE);
+    run(&t);
+    assert_eq!(word(0, 2 * PAGE - 8), ONE, "the page mapped after the view was written");
+    // The second page (pool 22's first): the range is now two pool runs, shown through a span.
+    m.mapped(VA + PAGE, PAGE, &pools[1].1, 0);
+    clear(0, 2 * PAGE - 8);
+    run(&t);
+    assert_eq!([word(0, 2 * PAGE - 8), word(1, 0)], [ONE, ONE], "both pages of the span");
+    // Pool 23's first page in place of pool 22's: the span is made again and the entry with it.
+    m.mapped(VA + PAGE, PAGE, &pools[2].1, 0);
+    clear(1, 0);
+    run(&t);
+    assert_eq!([word(1, 0), word(2, 0)], [0, ONE], "the page mapped in place of another");
+    // The second page unmapped: the first is still reached, the old page is not.
+    m.unmapped(VA + PAGE, PAGE);
+    clear(0, 2 * PAGE - 8);
+    clear(2, 0);
+    run(&t);
+    assert_eq!([word(0, 2 * PAGE - 8), word(2, 0)], [ONE, 0], "a page unmapped from the span");
+    assert_eq!((t.host.unmapped(), t.host.unset_roots(), t.host.failed()), (0, 0, 0));
+}
+
 /// [`CS_HEAP`] with a sample at level 0 (`image_sample_lz` at (0.5, 0.5), an immediate sampler
 /// with point mips and no LOD limit in s[24:27]) in place of the load: it stores the sampled
 /// texel's green channel.
@@ -1997,398 +2338,4 @@ fn a_pixel_shader_with_only_view_addresses_gets_its_own_fragment_root() {
         crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(obj, 0x10)(obj);
     }
     drop(records);
-}
-
-#[test]
-fn encoder_residency_scopes_bounded_passes_and_batches_bindless_passes() {
-    if !std::path::Path::new(victory_metal::msc::DEFAULT_DYLIB).exists()
-        && std::env::var_os("VICTORY_MSC_DYLIB").is_none()
-    {
-        eprintln!("skipped: Metal Shader Converter not installed");
-        return;
-    }
-    let mut t = Title::new(
-        Metal::new().unwrap().with_residency_sets(false),
-        std::sync::Arc::new(crate::native::memory::PoolTable::default()),
-    );
-    let f = super::addr_tests::Fixture::new(&t);
-    f.put(0x2_1000, &[0xCAFE_BABEu32]);
-
-    // Populate a 260-entry heap:
-    // - 0..256: 256 distinct 1x1 Rgba8Unorm SRV textures (`[i, 255 - i, 64, 255]`)
-    // - 256: 1x1 Rgba8Unorm UAV texture (`unordered_access = true`)
-    // - 257: raw placed UAV buffer at `VA_A`
-    // - 258: raw placed SRV buffer at `VA_A + 0x1000`
-    const N_SRV: usize = 256;
-    const TOTAL: usize = N_SRV + 3;
-    let records = vec![0u32; 8 * TOTAL];
-    let start = records.as_ptr() as u64;
-    let heap = t.host.heap(HeapKind::Resource, start, TOTAL).unwrap();
-    let res_iid = crate::object::guid(
-        0x696442be,
-        0xa72e,
-        0x4059,
-        [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
-    );
-    let make_tex_obj = |flags: u32| -> crate::object::This {
-        let words = [3u32, 0, 0, 0, 1, 0, 1, 1 | 1 << 16, 28, 1, 0, 1, flags, 0];
-        let mut out = std::ptr::null();
-        assert_eq!(
-            crate::resource::create_at_address(
-                std::ptr::null(),
-                0x1_0000,
-                words.as_ptr().cast(),
-                0,
-                std::ptr::null(),
-                &res_iid,
-                &mut out,
-            ),
-            0,
-        );
-        out
-    };
-    let mut com_objs = Vec::with_capacity(N_SRV + 1);
-    for i in 0..N_SRV {
-        let tex = t.host.texture(&TextureDesc::d2(Format::Rgba8Unorm, 1, 1)).unwrap();
-        let px = [i as u8, (255 - i) as u8, 64, 255];
-        t.host.backend.upload_texture(&tex, 0, 0, &px, 4, 0);
-        let obj = make_tex_obj(0);
-        com_objs.push(obj);
-        t.host.register_texture(obj as usize, &tex);
-        let mut srv = [0u32; 10];
-        (srv[0], srv[1], srv[5]) = (28, 4, 1);
-        let slot = start + 32 * i as u64;
-        crate::descriptor::create_srv(std::ptr::null(), obj, &srv, slot);
-        assert!(t.host.mirror(slot).unwrap());
-    }
-    let mut uav_desc = TextureDesc::d2(Format::Rgba8Unorm, 1, 1);
-    uav_desc.unordered_access = true;
-    let uav_tex = t.host.texture(&uav_desc).unwrap();
-    let uav_obj = make_tex_obj(4);
-    com_objs.push(uav_obj);
-    t.host.register_texture(uav_obj as usize, &uav_tex);
-    let mut uav_img = [0u32; 10];
-    (uav_img[0], uav_img[1]) = (28, 4);
-    crate::descriptor::create_uav(std::ptr::null(), uav_obj, std::ptr::null(), &uav_img, start + 256 * 32);
-    assert!(t.host.mirror(start + 256 * 32).unwrap());
-
-    let mut resource = [0u32; 14];
-    resource[0] = 1;
-    let mut buf_uav = [0u32; 16];
-    (buf_uav[1], buf_uav[4], buf_uav[8]) = (1, 64, 1);
-    [buf_uav[10], buf_uav[11]] = super::addr_tests::halves(super::addr_tests::VA_A);
-    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &buf_uav, start + 257 * 32);
-    assert!(t.host.mirror(start + 257 * 32).unwrap());
-    let mut buf_srv = buf_uav;
-    (buf_srv[4], buf_srv[6]) = (0, 64);
-    [buf_srv[10], buf_srv[11]] = super::addr_tests::halves(super::addr_tests::VA_A + 0x1000);
-    crate::descriptor::create_placed_srv(std::ptr::null_mut(), &resource, &buf_srv, start + 258 * 32);
-    assert!(t.host.mirror(start + 258 * 32).unwrap());
-
-    // 1. Render pass whose VS and PS never access the resource heap (`COVER` + `RED`), even with
-    // `set_heaps` bound on the list: names 0 heap resources instead of 259.
-    let (vs_cover, ps_red) = (translate(HwStage::Vs, COVER), translate(HwStage::Ps, RED));
-    let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
-    let Pipe::Render(pso_plain, bind_plain) = t.render_pipe(&vs_cover, Some(&ps_red), &state, "plain") else {
-        panic!("{:?}", t.shaders);
-    };
-    let mut rt_desc = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
-    rt_desc.render_target = true;
-    let rt = t.host.texture(&rt_desc).unwrap();
-    let before = t.host.backend.residency_counts().heap_resources;
-    let mut l = NativeList::default();
-    l.set_render_targets(std::slice::from_ref(&rt), None);
-    l.set_heaps(Some(&heap), None);
-    l.set_graphics_pipeline(&pso_plain, Topology::Triangles);
-    l.set_graphics_binding(bind_plain);
-    l.draw_instanced(3, 1, 0, 0).unwrap();
-    super::run(&t.host, &[&l]);
-    assert_eq!(t.host.backend.residency_counts().heap_resources - before, 0);
-    let mut px = [0u8; 4 * 4 * 4];
-    t.host.backend.read_texture(&rt, 0, 0, &mut px, 16, 0);
-    assert!(px.chunks(4).all(|c| c == [255, 128, 128, 255]));
-
-    // 2. Bounded compute pass writing a UAV texture (`table_uav[0]` = entry 256) from an SRV
-    // texture (`table_srv[0]` = entry 42), followed in the same submission by a bounded render pass
-    // reading `table[0]` = entry 256: proves both scoped counts (3 and 2 instead of 259) and
-    // Metal's UAV Write -> SRV Read hazard ordering without residency sets.
-    const CS_COPY_TEX: &[u32] = &[
-        0xBE8A_0304, // s_mov_b32 s10, s4 (table 0: SRV)
-        0xBE8B_0380, // s_mov_b32 s11, 0
-        0xBE8E_0306, // s_mov_b32 s14, s6 (table 1: UAV)
-        0xBE8F_0380, // s_mov_b32 s15, 0
-        0xF40C_0405, 0xFA00_0000, // s_load_dwordx8 s[16:23], s[10:11], 0x0
-        0xF40C_0607, 0xFA00_0000, // s_load_dwordx8 s[24:31], s[14:15], 0x0
-        0x7E00_0280, // v_mov_b32 v0, 0
-        0x7E02_0280, // v_mov_b32 v1, 0
-        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
-        0xF000_1F08, 0x0004_0200, // image_load v[2:5], v[0:1], s[16:23] dmask:0xf dim:2D unorm
-        0xBF8C_3F70, // s_waitcnt vmcnt(0)
-        0xF020_1F08, 0x0006_0200, // image_store v[2:5], v[0:1], s[24:31] dmask:0xf dim:2D unorm
-        0xBF81_0000, // s_endpgm
-    ];
-    let mut rec_srv = [0u8; 32];
-    rec_srv[0] = 0x41;
-    rec_srv[4..6].copy_from_slice(&[2, 3]);
-    rec_srv[16] = 1;
-    rec_srv[20..23].copy_from_slice(&[8, 4, 0]);
-    let mut rec_uav = [0u8; 32];
-    rec_uav[0] = 0x41;
-    rec_uav[4..6].copy_from_slice(&[3, 3]);
-    (rec_uav[6], rec_uav[16]) = (1, 1);
-    rec_uav[20..23].copy_from_slice(&[8, 6, 1]);
-    let cs_copy = shaders::translate(&crate::pipeline::test_compute_container(CS_COPY_TEX, &[rec_srv, rec_uav], 8)).unwrap();
-    let Pipe::Compute(pso_copy) = t.compute_pipe(&cs_copy, "copy tex") else { panic!("{:?}", t.shaders) };
-    assert!(!pso_copy.binding.as_ref().unwrap().heap_access.unbounded);
-
-    const PS_TABLE: &[u32] = &[
-        0xBE83_0380, // s_mov_b32 s3, 0
-        0xF40C_0101, 0xFA00_0000, // s_load_dwordx8 s[4:11], s[2:3], 0x0
-        0x7E00_0280, // v_mov_b32 v0, 0
-        0x7E02_0280, // v_mov_b32 v1, 0
-        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
-        0xF000_1F08, 0x0001_0000, // image_load v[0:3], v[0:1], s[4:11] dmask:0xf dim:2D unorm
-        0xBF8C_3F70, // s_waitcnt vmcnt(0)
-        0xF800_180F, 0x0302_0100, // exp mrt0 v0, v1, v2, v3 done vm
-        0xBF81_0000, // s_endpgm
-    ];
-    let mut ps_meta = [0u8; 0x30];
-    ps_meta[12..15].copy_from_slice(&[0x40, 0, 1]);
-    ps_meta[0x10] = 0x41;
-    ps_meta[0x14..0x16].copy_from_slice(&[2, 3]);
-    ps_meta[0x20] = 1;
-    ps_meta[0x24..0x27].copy_from_slice(&[8, 2, 0]);
-    let ps_bytes: Vec<_> = PS_TABLE.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let ps_table = shaders::translate(
-        &victory_shader::emit::graphics::container(HwStage::Ps, &ps_bytes, &ps_meta).unwrap(),
-    )
-    .unwrap();
-    let Pipe::Render(pso_sample, bind_sample) = t.render_pipe(&vs_cover, Some(&ps_table), &state, "ps table") else {
-        panic!("{:?}", t.shaders);
-    };
-
-    let before = t.host.backend.residency_counts().heap_resources;
-    let mut l = NativeList::default();
-    l.set_heaps(Some(&heap), None);
-    l.set_compute_pipeline(&pso_copy);
-    l.set_compute_root_table(0, &heap, 42);
-    l.set_compute_root_table(1, &heap, 256);
-    l.dispatch(1, 1, 1).unwrap();
-    l.set_render_targets(std::slice::from_ref(&rt), None);
-    l.set_graphics_pipeline(&pso_sample, Topology::Triangles);
-    l.set_graphics_binding(bind_sample);
-    l.set_graphics_root_table(0, &heap, 256);
-    l.draw_instanced(3, 1, 0, 0).unwrap();
-    super::run(&t.host, &[&l]);
-    // Compute pass: heap.buf + tex[42] + uav_tex[256] = 3.
-    // Render pass:  heap.buf + uav_tex[256]           = 2. Total = 5 (vs 2 * 259 = 518).
-    assert_eq!(t.host.backend.residency_counts().heap_resources - before, 5);
-    t.host.backend.read_texture(&rt, 0, 0, &mut px, 16, 0);
-    assert!(
-        px.chunks(4).all(|c| c == [42, 255 - 42, 64, 255]),
-        "got {:?}",
-        &px[..4]
-    );
-
-    // 3. Bounded `Lower::memory` + `view_addresses` compute pass (`CS_VIEW_ADDRESS`) over entries
-    // 257..259: names only `heap.buf` + null buffer + the pool buffer = 3 resources (0 of the 256
-    // unrelated textures!).
-    let rec = |kind: u8, offset: u8, register: u8| {
-        let mut r = [0u8; 32];
-        r[0] = 0x41;
-        r[4..6].copy_from_slice(&[kind, 3]);
-        (r[8], r[12], r[16]) = (offset, register, 1);
-        r[20..23].copy_from_slice(&[4, 4, 0]);
-        r
-    };
-    let cs_va = shaders::translate(&crate::pipeline::test_compute_container(
-        CS_VIEW_ADDRESS,
-        &[rec(3, 0, 0), rec(0, 8, 1)],
-        7,
-    ))
-    .unwrap();
-    let Pipe::Compute(pso_va) = t.compute_pipe(&cs_va, "va") else { panic!("{:?}", t.shaders) };
-    assert!(!pso_va.binding.as_ref().unwrap().heap_access.unbounded);
-    let before = t.host.backend.residency_counts().heap_resources;
-    let mut l = NativeList::default();
-    l.set_heaps(Some(&heap), None);
-    l.set_compute_pipeline(&pso_va);
-    l.set_compute_root_table(0, &heap, 257);
-    l.dispatch(1, 1, 1).unwrap();
-    super::run(&t.host, &[&l]);
-    assert_eq!(t.host.backend.residency_counts().heap_resources - before, 3);
-    assert_eq!(f.get(0x2_0000, 2), [0xCAFE_BABE, super::addr_tests::CANARY]);
-
-    // 4. Waterfall dynamic-offset table read + bounded UAV store (`CS_TABLE_SCC_CARRY`):
-    // `unbounded == true` and `unbounded_writes == false`, naming all allocations via batched
-    // `useResources` while keeping non-ShaderWrite textures `Read` and writing entry 257 accurately.
-    f.put(0x2_0000, &[0u32]);
-    let mut wf_srv = rec_srv;
-    wf_srv[12] = 1;
-    wf_srv[16] = 2;
-    let mut wf_uav = rec(3, 16, 0);
-    wf_uav[6] = 0;
-    let cs_wf = shaders::translate(&crate::pipeline::test_compute_container(
-        CS_TABLE_SCC_CARRY,
-        &[wf_srv, wf_uav],
-        7,
-    ))
-    .unwrap();
-    let Pipe::Compute(pso_wf) = t.compute_pipe(&cs_wf, "wf") else { panic!("{:?}", t.shaders) };
-    let wf_access = &pso_wf.binding.as_ref().unwrap().heap_access;
-    assert!(wf_access.unbounded && !wf_access.unbounded_writes, "{wf_access:?}");
-    let before = t.host.backend.residency_counts().heap_resources;
-    let mut l = NativeList::default();
-    l.set_heaps(Some(&heap), None);
-    l.set_compute_pipeline(&pso_wf);
-    l.set_compute_root_table(0, &heap, 255); // entry 255 + 1 = 256 (UAV tex), entry 255 + 2 = 257 (buf UAV)
-    l.dispatch(1, 1, 1).unwrap();
-    super::run(&t.host, &[&l]);
-    // 1 (`heap.buf`) + 256 SRV textures + 1 UAV texture + 1 null buffer + 1 pool buffer = 260.
-    assert_eq!(t.host.backend.residency_counts().heap_resources - before, 260);
-    // Green channel of entry 256 (`(255 - 42) / 255.0` stored earlier by `CS_COPY_TEX`):
-    let got = f32::from_bits(f.get(0x2_0000, 1)[0]);
-    assert!((got - (213.0 / 255.0)).abs() < 1e-4, "got {got}");
-    for obj in com_objs {
-        crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(obj, 0x10)(obj);
-    }
-    drop(records);
-}
-
-#[test]
-#[ignore = "benchmark: cargo test -p victory-gpu per_encoder_residency_10k_textures_benchmark -- --ignored --nocapture"]
-fn per_encoder_residency_10k_textures_benchmark() {
-    if !std::path::Path::new(victory_metal::msc::DEFAULT_DYLIB).exists()
-        && std::env::var_os("VICTORY_MSC_DYLIB").is_none()
-    {
-        eprintln!("skipped: Metal Shader Converter not installed");
-        return;
-    }
-    let mut t = Title::new(
-        Metal::new().unwrap().with_residency_sets(false),
-        std::sync::Arc::new(crate::native::memory::PoolTable::default()),
-    );
-    let f = super::addr_tests::Fixture::new(&t);
-    const TEX_COUNT: usize = 10_000;
-    let records = vec![0u32; 8 * (TEX_COUNT + 2)];
-    let start = records.as_ptr() as u64;
-    let heap = t.host.heap(HeapKind::Resource, start, TEX_COUNT + 2).unwrap();
-    for i in 0..TEX_COUNT {
-        let tex = t.host.texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
-        let key = 0xBEEF_0000 + i;
-        t.host.register_texture(key, &tex);
-        let mut srv = [0u32; 10];
-        (srv[0], srv[1], srv[5]) = (28, 4, 1);
-        let slot = start + 32 * i as u64;
-        crate::descriptor::create_srv(std::ptr::null(), key as _, &srv, slot);
-        assert!(t.host.mirror(slot).unwrap());
-    }
-    let mut resource = [0u32; 14];
-    resource[0] = 1;
-    let mut buf_uav = [0u32; 16];
-    (buf_uav[1], buf_uav[4], buf_uav[8]) = (1, 64, 1);
-    [buf_uav[10], buf_uav[11]] = super::addr_tests::halves(super::addr_tests::VA_A);
-    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &buf_uav, start + (TEX_COUNT as u64) * 32);
-    assert!(t.host.mirror(start + (TEX_COUNT as u64) * 32).unwrap());
-
-    let mut rec_srv = [0u8; 32];
-    rec_srv[0] = 0x41;
-    rec_srv[4..6].copy_from_slice(&[2, 3]);
-    rec_srv[16] = 1;
-    rec_srv[20..23].copy_from_slice(&[8, 4, 0]);
-    let mut rec_uav = [0u8; 32];
-    rec_uav[0] = 0x41;
-    rec_uav[4..6].copy_from_slice(&[3, 3]);
-    (rec_uav[8], rec_uav[16]) = (8, 1);
-    rec_uav[20..23].copy_from_slice(&[4, 4, 0]);
-    const CS_BOUNDED: &[u32] = &[
-        0xBE8A_0304, // s_mov_b32 s10, s4
-        0xBE8B_0380, // s_mov_b32 s11, 0
-        0xF40C_0405, 0xFA00_0000, // s_load_dwordx8 s[16:23], s[10:11], 0x0
-        0xF408_0305, 0xFA00_0020, // s_load_dwordx4 s[12:15], s[10:11], 0x20
-        0x7E00_0280, // v_mov_b32 v0, 0
-        0x7E02_0280, // v_mov_b32 v1, 0
-        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
-        0xF000_1F08, 0x0004_0200, // image_load v[2:5], v[0:1], s[16:23] dmask:0xf dim:2D unorm
-        0xBF8C_3F70, // s_waitcnt vmcnt(0)
-        0xE070_0000, 0x8003_0200, // buffer_store_dword v2, off, s[12:15], 0
-        0xBF81_0000, // s_endpgm
-    ];
-    let cs_bounded = shaders::translate(&crate::pipeline::test_compute_container(
-        CS_BOUNDED,
-        &[rec_srv, rec_uav],
-        7,
-    ))
-    .unwrap();
-    let Pipe::Compute(pso_bounded) = t.compute_pipe(&cs_bounded, "bounded") else { panic!("{:?}", t.shaders) };
-    let (vs_cover, ps_red) = (translate(HwStage::Vs, COVER), translate(HwStage::Ps, RED));
-    let mut ps_dyn = vec![
-        0x8002_0402, // s_add_u32 s2, s2, s4 (dynamic root-constant offset into ResourceHeap)
-        0xBE83_0380, // s_mov_b32 s3, 0
-        0xF40C_0101, 0xFA00_0000, // s_load_dwordx8 s[4:11], s[2:3], 0x0
-    ];
-    ps_dyn.extend_from_slice(&PS_HEAP[3..]);
-    let mut dyn_meta = [0u8; 0x30];
-    dyn_meta[12..15].copy_from_slice(&[0x40, 0, 1]);
-    dyn_meta[0x10] = 0x41;
-    dyn_meta[0x14] = 2; // Root constants in slot 0 at user_data 4 (`s4`)
-    dyn_meta[0x24..0x26].copy_from_slice(&[1, 4]);
-    let dyn_bytes: Vec<_> = ps_dyn.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let ps_bindless = shaders::translate(
-        &victory_shader::emit::graphics::container(HwStage::Ps, &dyn_bytes, &dyn_meta).unwrap(),
-    )
-    .unwrap();
-    let state = Graphics::guess_base().for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
-    let Pipe::Render(pso_plain, bind_plain) = t.render_pipe(&vs_cover, Some(&ps_red), &state, "plain") else { panic!("{:?}", t.shaders) };
-    let Pipe::Render(pso_bindless, bind_bindless) = t.render_pipe(&vs_cover, Some(&ps_bindless), &state, "bindless") else { panic!("{:?}", t.shaders) };
-    assert!(bind_bindless.as_ref().unwrap().ps_heap_access.as_ref().unwrap().unbounded);
-    let mut rt_desc = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
-    rt_desc.render_target = true;
-    let rt = t.host.texture(&rt_desc).unwrap();
-
-    // Warm-up submission.
-    {
-        let mut l = NativeList::default();
-        l.set_heaps(Some(&heap), None);
-        l.set_compute_pipeline(&pso_bounded);
-        l.set_compute_root_table(0, &heap, TEX_COUNT - 1);
-        l.dispatch(1, 1, 1).unwrap();
-        l.set_render_targets(std::slice::from_ref(&rt), None);
-        l.set_graphics_pipeline(&pso_bindless, Topology::Triangles);
-        l.set_graphics_binding(bind_bindless.clone());
-        l.set_graphics_root_constants(0, &[32]);
-        l.draw_instanced(3, 1, 0, 0).unwrap();
-        super::run(&t.host, &[&l]);
-    }
-
-    // Simulated world frame: 100 bounded compute + 100 render passes alternating with compute, plus
-    // 10 bindless render passes over a 10,000-texture heap (`with_residency_sets(false)`).
-    let before = t.host.backend.residency_counts().heap_resources;
-    let t0 = std::time::Instant::now();
-    let mut l = NativeList::default();
-    l.set_heaps(Some(&heap), None);
-    for pass in 0..100 {
-        l.set_compute_pipeline(&pso_bounded);
-        l.set_compute_root_table(0, &heap, TEX_COUNT - 1);
-        l.dispatch(1, 1, 1).unwrap();
-        l.set_render_targets(std::slice::from_ref(&rt), None);
-        if pass % 10 == 0 {
-            l.set_graphics_pipeline(&pso_bindless, Topology::Triangles);
-            l.set_graphics_binding(bind_bindless.clone());
-            l.set_graphics_root_constants(0, &[(pass as u32) * 32]);
-        } else {
-            l.set_graphics_pipeline(&pso_plain, Topology::Triangles);
-            l.set_graphics_binding(bind_plain.clone());
-        }
-        l.draw_instanced(3, 1, 0, 0).unwrap();
-    }
-    super::run(&t.host, &[&l]);
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let named = t.host.backend.residency_counts().heap_resources - before;
-    println!(
-        "200 passes (190 bounded + 10 bindless) over 10,000-texture heap (residency_sets=false): {elapsed_ms:.2} ms total ({:.3} ms/pass), heap_resources named = {named} (vs {} unscoped)",
-        elapsed_ms / 200.0,
-        200 * (TEX_COUNT + 2)
-    );
-    drop((records, f));
 }

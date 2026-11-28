@@ -1,8 +1,8 @@
 //! Title memory the title's allocator returned, watched while
 //! `VICTORY_TRACE_FREED` is on: `XMemAllocDefault` notes every range it
 //! hands out, `XMemFreeDefault` the ones it takes back (the header holds
-//! the size), and `Host::resolve` — the way every host and GPU use of
-//! title memory begins — checks the range it is about to map and names
+//! the size), and `Host::resolve` - the way every host and GPU use of
+//! title memory begins - checks the range it is about to map and names
 //! any overlap with freed memory (#339: a host copy or a GPU write into
 //! a range the title has freed is one candidate for the corrupted pool
 //! links).
@@ -71,16 +71,6 @@ fn alloc(spans: &mut Vec<(u64, u64, u64)>, addr: u64, len: u64) {
             at += 1;
         }
     }
-}
-
-/// Whether any freed span overlaps `[addr, addr + len)`: for a write the host
-/// skips when it lands in freed memory, not just logs it.
-pub fn overlaps(addr: u64, len: u64) -> bool {
-    if len == 0 || !tracing_on() {
-        return false;
-    }
-    let spans = FREED.lock().unwrap_or_else(|e| e.into_inner());
-    !overlapping(&spans, addr, len).is_empty()
 }
 
 /// Names every freed span that `[addr, addr + len)` overlaps, with `what`

@@ -444,6 +444,7 @@ mod tests {
         }
     }
 
+
     const S_ENDPGM: u32 = 0xBF81_0000;
     /// s_branch / s_cbranch_scc0 with a dword offset relative to the next instruction.
     const fn sopp(op: u32, simm16: i16) -> u32 {

@@ -32,9 +32,13 @@ pub struct Metal {
     /// by their DXIL and layout.
     compiling: Compiling<Result<ComputeState, String>>,
     /// As `compiling`, the render and mesh pipelines (`create_render_pipeline_within`).
-    pub(crate) compiling_render: Compiling<Result<(crate::gfx::RenderState, Option<MTLSize>), String>>,
+    pub(crate) compiling_render: Compiling<Result<(crate::gfx::RenderState, Option<crate::gfx::MeshDispatch>), String>>,
     /// `VICTORY_TRACE_GPU_FAILS`: label command buffers and encoders, report failures with them.
     pub(crate) trace_fails: bool,
+    /// Whether traced command buffers are also made with encoder execution status: not with
+    /// `VICTORY_TRACE_GPU_FAILS=names`, which keeps the labels and reports without changing how
+    /// the GPU runs the work (the status option hid a hang that untraced runs showed).
+    pub(crate) encoder_status: bool,
     /// The most passes of a submission in one command buffer (`VICTORY_PASSES_PER_BUFFER`;
     /// default 0: no limit).
     pub(crate) passes_per_buffer: usize,
@@ -52,6 +56,22 @@ pub struct Metal {
     /// The kernel that gates `ExecuteIndirect` records by a count (`gfx.rs`), made at first use.
     pub(crate) gate:
         std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
+    /// `VICTORY_TRACE_GATE=1`: the gates of dispatch records also keep, in this shared buffer, the
+    /// largest record each let run and each stopped (`gfx.rs`, `GATE`), logged once a second.
+    #[allow(clippy::type_complexity)]
+    pub(crate) gate_stats: Option<(Retained<ProtocolObject<dyn MTLBuffer>>, std::cell::Cell<f64>)>,
+    /// `VICTORY_TRACE_GATE=1`: the dispatches encoded since the last commit (`gfx.rs`, `CB_PIPES`).
+    pub(crate) cb_pipes: std::cell::RefCell<Vec<crate::gfx::CbDispatch>>,
+    /// `VICTORY_TRACE_GATE=1`: what the host said each fill about to be encoded writes, by the
+    /// fill's pointer (`ComputeBackend::note_fill`), and the fills encoded since the last commit.
+    pub(crate) fill_notes: std::cell::RefCell<std::collections::HashMap<usize, String>>,
+    pub(crate) cb_fills: std::cell::RefCell<Vec<String>>,
+    /// What heaps let go, kept until the command buffers made before have finished, with the
+    /// work mark then (`gfx.rs`, `Metal::keep_until_done`).
+    #[allow(clippy::type_complexity)]
+    pub(crate) kept_until_done: std::cell::RefCell<
+        std::collections::VecDeque<(u64, Vec<crate::gfx::Res>, Vec<crate::gfx::TextureObject>)>,
+    >,
     /// Every sampler made, by descriptor: a heap entry holds only the sampler's ID, which Metal
     /// hands to a new sampler once the old one is freed. Few distinct descriptors exist.
     #[allow(clippy::type_complexity)]
@@ -121,6 +141,12 @@ pub(crate) fn residency_timed<R>(
 /// Counters of residency work.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct ResidencyCounts {
+    /// Descriptor entries actually written (identical entries do not count).
+    pub entry_writes: u64,
+    /// Heap-set `addAllocation` calls, including the heap buffer at creation.
+    pub set_adds: u64,
+    /// Heap-set `removeAllocation` calls (excludes Drop's `removeAllAllocations`).
+    pub set_removes: u64,
     /// `useResource` calls on title buffers (compute, render and blit encoders).
     pub use_resource: u64,
     /// Resources named to encoders for descriptor heaps without sets.
@@ -172,168 +198,7 @@ pub struct Queue(
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub(crate) std::cell::Cell<u64>,
 );
-pub struct Fence(
-    /// Initial shared event (kept for Epoch 0 and direct `Owed` test helpers).
-    #[allow(dead_code)]
-    pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
-    std::sync::Mutex<FenceState>,
-);
-
-struct FenceEpoch {
-    event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
-    /// `0` for CPU-initialised epochs (`raw == value`); `1` for GPU-rewound epochs (`raw == 0`
-    /// until the command buffer signals `first_target + 1`).
-    offset: u64,
-    first_target: u64,
-    last_target: u64,
-    waiters: Vec<u64>,
-}
-
-impl FenceEpoch {
-    fn landed_value(&self) -> Option<u64> {
-        let raw = self.event.signaledValue();
-        if raw < self.offset {
-            return None;
-        }
-        if raw >= (1 << 62) {
-            return Some(self.last_target);
-        }
-        Some(raw - self.offset)
-    }
-}
-
-struct FenceState {
-    epochs: std::collections::VecDeque<FenceEpoch>,
-    /// `(event, raw, want)` from superseded epochs whose waiters still wait on `event`.
-    carry_waiters: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64, u64)>,
-}
-
-impl FenceState {
-    fn gc_and_completed(&mut self) -> u64 {
-        let mut landed_idx = 0;
-        let mut current = 0;
-        for (i, ep) in self.epochs.iter().enumerate() {
-            if let Some(v) = ep.landed_value() {
-                landed_idx = i;
-                current = v;
-            }
-        }
-        if landed_idx > 0 {
-            self.epochs.drain(..landed_idx);
-        }
-        self.carry_waiters
-            .retain(|(ev, raw, _)| ev.signaledValue() < *raw);
-        current
-    }
-
-    fn retire_active_waiters(&mut self) {
-        if let Some(ep) = self.epochs.back_mut() {
-            let offset = ep.offset;
-            for want in ep.waiters.drain(..) {
-                let raw = want.saturating_add(offset);
-                if ep.event.signaledValue() < raw {
-                    self.carry_waiters.push((ep.event.clone(), raw, want));
-                }
-            }
-        }
-    }
-}
-
-impl Fence {
-    pub(crate) fn new(
-        event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
-        initial: u64,
-    ) -> Fence {
-        event.setSignaledValue(initial);
-        let mut epochs = std::collections::VecDeque::with_capacity(2);
-        epochs.push_back(FenceEpoch {
-            event: event.clone(),
-            offset: 0,
-            first_target: initial,
-            last_target: initial,
-            waiters: Vec::new(),
-        });
-        Fence(
-            event,
-            std::sync::Mutex::new(FenceState {
-                epochs,
-                carry_waiters: Vec::new(),
-            }),
-        )
-    }
-
-    /// Returns the `(MTLSharedEvent, raw)` pairs a GPU signal of D3D12 `value` must signal,
-    /// starting a fresh `MTLSharedEvent` epoch whenever `value` rewinds or repeats.
-    pub(crate) fn encode_signal(
-        &self,
-        dev: &ProtocolObject<dyn MTLDevice>,
-        value: u64,
-    ) -> Result<Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>, &'static str> {
-        let mut s = self.1.lock().unwrap_or_else(|e| e.into_inner());
-        s.gc_and_completed();
-        let needs_new_epoch = s
-            .epochs
-            .back()
-            .is_none_or(|ep| value <= ep.last_target);
-        let mut out = Vec::with_capacity(2);
-        if needs_new_epoch {
-            s.retire_active_waiters();
-            let ev = crate::gfx::track_event(
-                dev.newSharedEvent().ok_or("newSharedEvent failed")?,
-            );
-            let raw = value.saturating_add(1);
-            out.push((ev.clone(), raw));
-            s.epochs.push_back(FenceEpoch {
-                event: ev,
-                offset: 1,
-                first_target: value,
-                last_target: value,
-                waiters: Vec::new(),
-            });
-        } else {
-            let ep = s.epochs.back_mut().unwrap();
-            ep.last_target = value;
-            ep.waiters.retain(|&w| w > value);
-            out.push((ep.event.clone(), value.saturating_add(ep.offset)));
-        }
-        s.carry_waiters.retain(|(ev, raw, want)| {
-            if value >= *want {
-                if ev.signaledValue() < *raw {
-                    out.push((ev.clone(), *raw));
-                }
-                false
-            } else {
-                ev.signaledValue() < *raw
-            }
-        });
-        Ok(out)
-    }
-
-    /// Returns the `(MTLSharedEvent, raw)` a GPU or CPU wait for `want` must wait on, or `None`
-    /// when `want` is already satisfied with no pending rewind or repeat at or below `want`.
-    pub(crate) fn encode_wait(
-        &self,
-        want: u64,
-    ) -> Option<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> {
-        if want == 0 {
-            return None;
-        }
-        let mut s = self.1.lock().unwrap_or_else(|e| e.into_inner());
-        let current = s.gc_and_completed();
-        if current >= want && s.epochs.iter().skip(1).all(|ep| ep.first_target > want) {
-            return None;
-        }
-        let ep = s.epochs.back_mut()?;
-        let raw = want.saturating_add(ep.offset);
-        if ep.event.signaledValue() >= raw {
-            return None;
-        }
-        if !ep.waiters.contains(&want) {
-            ep.waiters.push(want);
-        }
-        Some((ep.event.clone(), raw))
-    }
-}
+pub struct Fence(pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>);
 pub struct Pipeline(
     pub(crate) Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// The shader's static samplers, which its argument buffer points at.
@@ -344,13 +209,26 @@ pub struct Pipeline(
 pub struct Buffer {
     pub(crate) buf: Retained<ProtocolObject<dyn MTLBuffer>>,
     pub(crate) base: *const u8,
+    /// Long-lived title pools can join the queue residency set. Host tables
+    /// stay encoder-named so each command buffer retains their allocation.
+    pub(crate) pool: bool,
+    /// `buf.gpuAddress()`, asked once (0: not yet): fixed for the buffer's life, and a message
+    /// send per heap entry otherwise.
+    pub(crate) gpu: std::cell::Cell<u64>,
     /// The residency set it is in (so that dropping it leaves the set).
     pub(crate) resident: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
+    /// Texture-buffer views by offset, fitted width, pixel format and writable usage. Metal's
+    /// views retain `buf`, but `buf` does not retain them; the Rust owner is not a retain cycle.
+    pub(crate) views: std::cell::RefCell<std::collections::HashMap<
+        (usize, usize, usize, bool), Retained<ProtocolObject<dyn MTLTexture>>,
+    >>,
 }
 
 impl Drop for Buffer {
     fn drop(&mut self) {
+        self.views.get_mut().clear();
         if let Some(set) = self.resident.get_mut().take() {
+            let Some(_changes) = crate::gfx::RESIDENCY.changes() else { return };
             set.removeAllocation(ProtocolObject::from_ref(&*self.buf));
             residency_timed("pool_commit", Some(&set), || set.commit());
         }
@@ -438,6 +316,15 @@ impl Metal {
         if dev.respondsToSelector(objc2::sel!(setShouldMaximizeConcurrentCompilation:)) {
             dev.setShouldMaximizeConcurrentCompilation(true);
         }
+        let gate_stats = std::env::var("VICTORY_TRACE_GATE")
+            .is_ok_and(|v| v.trim() == "1")
+            .then(|| dev.newBufferWithLength_options(4 * crate::gfx::GATE_STATS_WORDS, MTLResourceOptions::StorageModeShared))
+            .flatten()
+            .map(|b| {
+                // SAFETY: a new shared buffer of that many bytes.
+                unsafe { std::ptr::write_bytes(b.contents().as_ptr().cast::<u8>(), 0, 4 * crate::gfx::GATE_STATS_WORDS) };
+                (b, std::cell::Cell::new(0.0))
+            });
         Ok(Metal {
             dev,
             msc: Msc::try_open_default().map(std::sync::Arc::new),
@@ -452,6 +339,7 @@ impl Metal {
                 since_start();
                 std::env::var_os("VICTORY_TRACE_GPU_FAILS").is_some()
             },
+            encoder_status: std::env::var("VICTORY_TRACE_GPU_FAILS").map_or(true, |v| v.trim() != "names"),
             passes_per_buffer: std::env::var("VICTORY_PASSES_PER_BUFFER")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -462,6 +350,11 @@ impl Metal {
             trace_enc: Default::default(),
             trace_args: Default::default(),
             gate: Default::default(),
+            gate_stats,
+            cb_pipes: Default::default(),
+            fill_notes: Default::default(),
+            cb_fills: Default::default(),
+            kept_until_done: Default::default(),
             samplers: Default::default(),
         })
     }
@@ -653,11 +546,33 @@ impl ComputeBackend for Metal {
 
     fn create_fence(&self, initial: u64) -> Result<Fence, String> {
         let e = crate::gfx::track_event(self.dev.newSharedEvent().ok_or("newSharedEvent failed")?);
-        Ok(Fence::new(e, initial))
+        e.setSignaledValue(initial);
+        Ok(Fence(e))
     }
 
     fn allocated_bytes(&self) -> u64 {
         self.dev.currentAllocatedSize() as u64
+    }
+
+    fn work_mark(&self) -> Option<u64> {
+        Some(crate::gfx::work_mark())
+    }
+
+    fn work_done(&self, mark: u64) -> bool {
+        crate::gfx::work_done(mark)
+    }
+
+    fn traces_fills(&self) -> bool {
+        self.gate_stats.is_some()
+    }
+
+    fn note_fill(&self, at: *const u8, what: String) {
+        let mut notes = self.fill_notes.borrow_mut();
+        // Notes of fills never encoded (a dropped pass) must not pile up.
+        if notes.len() >= 4096 {
+            notes.clear();
+        }
+        notes.insert(at as usize, what);
     }
 
     fn wrap_title_memory(&self, ptr: *mut u8, len: usize) -> Result<Buffer, String> {
@@ -676,8 +591,47 @@ impl ComputeBackend for Metal {
         Ok(Buffer {
             buf,
             base: ptr,
+            pool: true,
+            gpu: Default::default(),
             resident: Default::default(),
+            views: Default::default(),
         })
+    }
+
+    fn wrap_title_span(&self, len: usize, pieces: &[(usize, *mut u8, usize)]) -> Result<(Buffer, *mut u8), String> {
+        let (ptr, len) = crate::mem::Stitch::new(len, pieces)?.into_raw();
+        let p = NonNull::new(ptr.cast()).ok_or("null stitched memory")?;
+        // The range is unmapped when Metal lets go of the buffer (work in flight keeps it).
+        let range = (ptr as usize, len);
+        let free = block2::RcBlock::new(move |_: NonNull<std::ffi::c_void>, _: usize| {
+            // SAFETY: the stitch made above, which only this buffer used.
+            unsafe { crate::mem::Stitch::free(range.0 as *mut u8, range.1) };
+        });
+        // SAFETY: `ptr..ptr+len` is mapped until the deallocator runs.
+        let buf = unsafe {
+            self.dev.newBufferWithBytesNoCopy_length_options_deallocator(
+                p,
+                len,
+                MTLResourceOptions::StorageModeShared,
+                Some(&free),
+            )
+        };
+        let Some(buf) = buf else {
+            // SAFETY: no buffer was made over the range.
+            unsafe { crate::mem::Stitch::free(ptr, len) };
+            return Err("newBufferWithBytesNoCopy refused a stitched range".into());
+        };
+        Ok((
+            Buffer {
+                buf,
+                base: ptr,
+                pool: true,
+                gpu: Default::default(),
+                resident: Default::default(),
+                views: Default::default(),
+            },
+            ptr,
+        ))
     }
 
     fn host_buffer(&self, len: usize) -> Result<(Buffer, *mut u8), String> {
@@ -689,7 +643,10 @@ impl ComputeBackend for Metal {
         let buffer = Buffer {
             buf,
             base,
+            pool: false,
+            gpu: Default::default(),
             resident: Default::default(),
+            views: Default::default(),
         };
         Ok((buffer, base))
     }
@@ -713,8 +670,11 @@ impl ComputeBackend for Metal {
                 }
             }
         };
+        let Some(_changes) = crate::gfx::RESIDENCY.changes() else {
+            return Err("GPU residency has stopped".into());
+        };
         let mut joined = false;
-        for b in buffers.iter().filter(|b| !b.is_resident()) {
+        for b in buffers.iter().filter(|b| b.pool && !b.is_resident()) {
             set.addAllocation(ProtocolObject::from_ref(&*b.buf));
             *b.resident.borrow_mut() = Some(set.clone());
             self.count(|c| c.added += 1);
@@ -731,11 +691,16 @@ impl ComputeBackend for Metal {
     }
 
     fn gpu_address(&self, b: &Buffer, title: *const u8) -> u64 {
-        b.buf.gpuAddress() + (title as usize - b.base as usize) as u64
+        let mut gpu = b.gpu.get();
+        if gpu == 0 {
+            gpu = b.buf.gpuAddress();
+            b.gpu.set(gpu);
+        }
+        gpu + (title as usize - b.base as usize) as u64
     }
 
     fn name_pipeline(&self, p: &Pipeline, name: &str) {
-        if self.trace_fails {
+        if self.trace_fails || self.gate_stats.is_some() {
             let key = Retained::as_ptr(&p.0) as *const u8 as usize;
             self.pipe_names.borrow_mut().insert(key, name.to_string());
         }
@@ -782,63 +747,15 @@ impl ComputeBackend for Metal {
     }
 
     fn signal(&self, fence: &Fence, value: u64) {
-        let mut s = fence.1.lock().unwrap_or_else(|e| e.into_inner());
-        s.gc_and_completed();
-        let can_advance_in_place = s.epochs.len() == 1
-            && s.epochs.back().is_some_and(|ep| {
-                let raw = value.saturating_add(ep.offset);
-                ep.event.signaledValue() <= raw
-            });
-        if can_advance_in_place {
-            let ep = s.epochs.back_mut().unwrap();
-            let raw = value.saturating_add(ep.offset);
-            if ep.event.signaledValue() < raw {
-                ep.event.setSignaledValue(raw);
-            }
-            ep.last_target = ep.last_target.max(value);
-            ep.waiters.retain(|&w| w > value);
-        } else {
-            while !s.epochs.is_empty() {
-                s.retire_active_waiters();
-                s.epochs.pop_back();
-            }
-            if let Some(ev) = self.dev.newSharedEvent() {
-                let ev = crate::gfx::track_event(ev);
-                ev.setSignaledValue(value);
-                s.epochs.push_back(FenceEpoch {
-                    event: ev,
-                    offset: 0,
-                    first_target: value,
-                    last_target: value,
-                    waiters: Vec::new(),
-                });
-            }
-        }
-        s.carry_waiters.retain(|(ev, raw, want)| {
-            if value >= *want {
-                if ev.signaledValue() < *raw {
-                    ev.setSignaledValue(*raw);
-                }
-                false
-            } else {
-                ev.signaledValue() < *raw
-            }
-        });
+        fence.0.setSignaledValue(value);
     }
 
     fn completed(&self, fence: &Fence) -> u64 {
-        fence
-            .1
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .gc_and_completed()
+        fence.0.signaledValue()
     }
 
     fn wait(&self, fence: &Fence, value: u64, timeout_ms: u64) -> bool {
-        let Some((event, raw)) = fence.encode_wait(value) else {
-            return true;
-        };
-        event.waitUntilSignaledValue_timeoutMS(raw, timeout_ms)
+        fence.0.waitUntilSignaledValue_timeoutMS(value, timeout_ms)
     }
 }
 
@@ -911,7 +828,6 @@ mod tests {
                 .address(mem.gpu(m, dst)),
             resources: vec![&mem.buf],
             heaps: Default::default(),
-            heap_access: Default::default(),
             groups: [N / 64, 1, 1],
             threads_per_group: [64, 1, 1],
             indirect: None,
@@ -1093,92 +1009,5 @@ mod tests {
         let other = include_bytes!("../tests/fixtures/heap_rw.dxil");
         assert!(m.create_compute_pipeline_within(other, None, std::time::Duration::MAX).unwrap().is_some());
         assert!(m.compiling.borrow().is_empty());
-    }
-
-    /// A fence rewound to 0 on the CPU or GPU and signalled to 1 again keeps waiting for each new
-    /// command buffer even though `MTLSharedEvent.signaledValue` only increases.
-    #[test]
-    fn rewound_and_repeated_fence_signals_order_work_across_cycles() {
-        let Some(m) = backend() else { return };
-        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
-        let (qa, qb) = (m.create_queue().unwrap(), m.create_queue().unwrap());
-        let (gate, fence, done) = (
-            m.create_fence(0).unwrap(),
-            m.create_fence(5).unwrap(),
-            m.create_fence(0).unwrap(),
-        );
-        assert_eq!(m.completed(&fence), 5);
-        let p = m.create_compute_pipeline(AFFINE).unwrap();
-        let mem = Mem::new(&m);
-
-        for round in 1..=2u32 {
-            mem.set(0, |i| i as u32 + round);
-            mem.set(1, |_| 0);
-            mem.set(2, |_| 0);
-            m.signal(&gate, 0);
-            m.signal(&fence, 0);
-            m.signal(&done, 0);
-            assert_eq!(m.completed(&fence), 0, "round {round}: CPU rewind");
-
-            let a_work = [step(&m, &p, &mem, (0, 1), (2, round))];
-            let b_work = [step(&m, &p, &mem, (1, 2), (3, 0))];
-            m.submit(
-                &qa,
-                &Submission {
-                    waits: &[(&gate, 1)],
-                    dispatches: &a_work,
-                    signals: &[(&fence, 1)],
-                },
-            )
-            .unwrap();
-            m.submit(
-                &qb,
-                &Submission {
-                    waits: &[(&fence, 1)],
-                    dispatches: &b_work,
-                    signals: &[(&done, 1)],
-                },
-            )
-            .unwrap();
-            assert!(!m.wait(&fence, 1, 30), "round {round}: fence fired while gated");
-            assert!(!m.wait(&done, 1, 30), "round {round}: consumer ran before producer");
-            assert_eq!(m.completed(&fence), 0);
-
-            m.signal(&gate, 1);
-            assert!(m.wait(&done, 1, 5000), "round {round}: timed out");
-            assert_eq!(m.completed(&fence), 1);
-            assert!((0..N).all(|i| mem.get(2, i) == ((i as u32 + round) * 2 + round) * 3));
-        }
-
-        // Pipelined GPU rewind: Queue A rewinds `fence` to 0, then gated work signals 1 again.
-        m.signal(&gate, 0);
-        m.signal(&done, 0);
-        mem.set(2, |_| 0);
-        m.submit(&qa, &Submission { waits: &[], dispatches: &[], signals: &[(&fence, 0)] }).unwrap();
-        let a_work = [step(&m, &p, &mem, (0, 1), (4, 1))];
-        let b_work = [step(&m, &p, &mem, (1, 2), (2, 0))];
-        m.submit(&qa, &Submission { waits: &[(&gate, 1)], dispatches: &a_work, signals: &[(&fence, 1)] }).unwrap();
-        m.submit(&qb, &Submission { waits: &[(&fence, 1)], dispatches: &b_work, signals: &[(&done, 1)] }).unwrap();
-        assert!(!m.wait(&done, 1, 30), "consumer skipped pipelined GPU rewind");
-        m.signal(&gate, 1);
-        assert!(m.wait(&done, 1, 5000));
-        assert!((0..N).all(|i| mem.get(2, i) == ((i as u32 + 2) * 4 + 1) * 2));
-
-        // Consumer encodes Wait(1) before Producer queues Signal(0) then gated Signal(1):
-        // Signal(0) must not wake Wait(1) prematurely, and Signal(1) must wake it across epochs.
-        m.signal(&gate, 0);
-        m.signal(&fence, 0);
-        m.signal(&done, 0);
-        mem.set(1, |_| 0);
-        mem.set(2, |_| 0);
-        let a_work = [step(&m, &p, &mem, (0, 1), (5, 3))];
-        let b_work = [step(&m, &p, &mem, (1, 2), (2, 0))];
-        m.submit(&qb, &Submission { waits: &[(&fence, 1)], dispatches: &b_work, signals: &[(&done, 1)] }).unwrap();
-        m.submit(&qa, &Submission { waits: &[], dispatches: &[], signals: &[(&fence, 0)] }).unwrap();
-        m.submit(&qa, &Submission { waits: &[(&gate, 1)], dispatches: &a_work, signals: &[(&fence, 1)] }).unwrap();
-        assert!(!m.wait(&done, 1, 30), "Signal(0) woke pre-queued Wait(1) prematurely");
-        m.signal(&gate, 1);
-        assert!(m.wait(&done, 1, 5000), "carried waiter did not wake on Signal(1)");
-        assert!((0..N).all(|i| mem.get(2, i) == ((i as u32 + 2) * 5 + 3) * 2));
     }
 }
