@@ -1539,7 +1539,56 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         // The title copies one view into many entries (54 of the 174 MiB one in a world run): each
         // range's walk is made once a look (about 3 ms a look before, the pool table locked).
+        // PARALLEL_HOST: one map_snap + parallel signatures over distinct ranges (no per-range
+        // PoolTable mutex); mirror apply stays serial.
+        #[cfg(target_os = "macos")]
+        let parallel = super::parallel_host::enabled();
+        #[cfg(not(target_os = "macos"))]
+        let parallel = false;
         let mut walked: HashMap<(u64, u64), Option<u64>> = HashMap::new();
+        if parallel {
+            let mut ranges: Vec<(u64, u64)> = Vec::new();
+            let mut range_of: HashMap<(u64, u64), usize> = HashMap::new();
+            let mut views: Vec<(Rc<NativeHeap<B>>, usize, u64, u64, Option<u64>, usize)> = Vec::new();
+            for heap in &heaps {
+                for (index, &(addr, len, was)) in heap.title_views.borrow().iter() {
+                    let Some(range) = Self::alias_range(addr, len) else { continue };
+                    let ri = *range_of.entry(range).or_insert_with(|| {
+                        let i = ranges.len();
+                        ranges.push(range);
+                        i
+                    });
+                    views.push((heap.clone(), index, addr, len, was, ri));
+                }
+            }
+            if !ranges.is_empty() {
+                let snap = self.memory.map_snap();
+                let threads = super::parallel_host::workers();
+                let sigs = super::parallel_host::signatures_over_snap(&snap, &ranges, threads);
+                for (ri, &range) in ranges.iter().enumerate() {
+                    walked.insert(range, sigs[ri]);
+                }
+                for (heap, index, addr, len, was, ri) in views {
+                    let now = sigs[ri];
+                    if now == was {
+                        continue;
+                    }
+                    let handle = heap.start + index as u64 * Self::step(heap.kind);
+                    let result = self.mirror(handle);
+                    if let Ok(false) = result {
+                        heap.title_views.borrow_mut().remove(&index);
+                    }
+                    static LARGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    static SMALL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    let logged = if len >= 16 << 20 { &LARGE } else { &SMALL };
+                    if logged.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                        let sig = |s: Option<u64>| s.map(|s| format!("{s:#x}"));
+                        tracing::info!(index, addr = format!("{addr:#x}"), len, was = ?sig(was), now = ?sig(now), ?result, "a heap buffer view's title pages changed: mirrored again");
+                    }
+                }
+                return;
+            }
+        }
         for heap in heaps {
             let moved: Vec<_> = heap
                 .title_views
@@ -2842,7 +2891,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             table: (u64, usize, usize),
             dependencies: table_clean::Dependencies,
             records: Vec<[u8; 12]>,
-            clean: Vec<usize>,
+            batch: Vec<super::parallel_host::RemirrorRecord>,
             whole: bool,
         }
         let mut works: Vec<Work<B>> = Vec::new();
@@ -2889,14 +2938,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             let classified = self.resources_epoch.get();
             let mut records = Vec::with_capacity(end - *at);
-            let mut clean = Vec::new();
+            let mut batch = Vec::with_capacity(end - *at);
             {
                 let mirrored = h.mirrored.borrow();
                 let pending = h.pending_mirror.borrow();
                 let mut stamps = mirrored.cursor();
                 for index in *at..end {
                     let handle = h.start + (index * step) as u64;
-                    let record = if loads {
+                    let stamp_live = stamps.get(index);
+                    let skip_clean_page = super::change_proportional::skip_clean_record(handle, step)
+                        && stamp_live.is_some();
+                    let record = if skip_clean_page {
+                        stamp_live.map(|s| s.record).unwrap_or([0; 12])
+                    } else if loads {
                         // SAFETY: `records_readable` covers the heap's whole range.
                         unsafe { record_loaded(handle) }
                     } else if whole {
@@ -2907,25 +2961,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
                         record_at(handle)
                     };
-                    let rel = index - *at;
-                    let skip = if super::change_proportional::skip_clean_record(handle, step)
-                        && let Some(stamp) = stamps.get(index)
-                    {
-                        self.stamp_current(stamp, pool_gen, classified)
-                    } else {
-                        match stamps.get(index) {
-                            Some(stamp) => {
-                                same_record(&stamp.record, &record)
-                                    && self.stamp_current(stamp, pool_gen, classified)
-                            }
-                            None => same_record(&record, &[0; 12]),
-                        }
-                    } || pending.get(&index) == Some(&(record, pool_gen, classified))
-                        || (record == [0; 12] && !mirrored.contains_key(&index));
+                    let stamp = stamp_live.map(|s| super::parallel_host::StampSnap {
+                        record: s.record,
+                        memory: s.memory,
+                        fixed_null: s.fixed_null,
+                        epoch: s.epoch.get(),
+                        resource: s.resources,
+                    });
+                    let pending_match = pending.get(&index) == Some(&(record, pool_gen, classified))
+                        || (record == [0; 12] && stamp.is_none());
                     records.push(record);
-                    if skip {
-                        clean.push(rel);
-                    }
+                    batch.push(super::parallel_host::RemirrorRecord {
+                        record,
+                        stamp,
+                        pending_match,
+                        skip_clean_page,
+                    });
                 }
             }
             works.push(Work {
@@ -2935,28 +2986,49 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 table,
                 dependencies,
                 records,
-                clean,
+                batch,
                 whole,
             });
         }
-        if works.len() < 2 {
+        // One table still fans out when it has enough records; two+ always do.
+        let record_n: usize = works.iter().map(|w| w.batch.len()).sum();
+        if works.is_empty() || (works.len() < 2 && record_n < 64) {
             return false;
         }
-        let jobs: Vec<super::parallel_host::HeapClassifyJob> = works
+        let mut resource_versions: Vec<(usize, u64)> = self
+            .resource_versions
+            .borrow()
             .iter()
-            .map(|w| {
-                let mut packed = Vec::with_capacity(w.records.len() * 12);
-                for r in &w.records {
-                    packed.extend_from_slice(r);
-                }
-                super::parallel_host::HeapClassifyJob {
-                    records: packed,
-                    clean: w.clean.clone(),
-                }
-            })
+            .map(|(&k, &v)| (k, v))
             .collect();
+        resource_versions.sort_by_key(|&(k, _)| k);
+        let batches: Vec<Vec<super::parallel_host::RemirrorRecord>> =
+            works.iter().map(|w| w.batch.clone()).collect();
         let threads = super::parallel_host::workers();
-        let changed = super::parallel_host::classify_heaps(&jobs, threads);
+        let classified = self.resources_epoch.get();
+        let changed = super::parallel_host::classify_remirror_batches(
+            &batches,
+            pool_gen,
+            classified,
+            &resource_versions,
+            threads,
+        );
+        // Serial: bump epochs on stamps the workers found current (no Cell on workers).
+        for (work, changed_rel) in works.iter().zip(&changed) {
+            let mut dirty = changed_rel.iter().copied().peekable();
+            let mirrored = work.heap.mirrored.borrow();
+            let mut stamps = mirrored.cursor();
+            for rel in 0..work.batch.len() {
+                if dirty.peek() == Some(&rel) {
+                    dirty.next();
+                    continue;
+                }
+                let index = work.at + rel;
+                if let Some(stamp) = stamps.get(index) {
+                    let _ = self.stamp_current(stamp, pool_gen, classified);
+                }
+            }
+        }
         for (work, changed_rel) in works.into_iter().zip(changed) {
             let h = &work.heap;
             let mut checked = (work.end - work.at) as u64;
