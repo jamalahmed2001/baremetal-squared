@@ -248,6 +248,14 @@ struct Watch {
     /// its baseline, not a change).
     entries: HashMap<usize, (usize, usize, bool)>,
     dirty: std::collections::HashSet<usize>,
+    /// The hash of each texture's memory as last read whole, by the scanner or by a submission.
+    /// What a submission read, the host texture holds: the scanner must not report it again (it
+    /// used to, and each report is the whole texture hashed once more — during a world load that
+    /// was the TRACE's `unchanged` MiB and most of the off-lock hash ms).
+    seen: HashMap<usize, blake3::Hash>,
+    /// Bumped whenever a submission begins or applies a whole read of a watched texture, so an
+    /// in-flight scanner round that started earlier discards its older (possibly torn) hash.
+    epoch: HashMap<usize, u64>,
 }
 
 type Watched = std::sync::Mutex<Option<Watch>>;
@@ -270,21 +278,22 @@ fn watch_in<R>(watched: &Watched, f: impl FnOnce(&mut Watch) -> R) -> R {
 /// watched texture and the loop ran again 5 ms later: on a world run that was the largest single
 /// cost in the frame (BLAKE3 texture hashing ~39% of samples). A full pass now takes
 /// `watched bytes / SCAN_BUDGET` rounds, which is the staleness a texture the probes miss can have.
-fn scan_round(watched: &Watched, seen: &mut HashMap<usize, blake3::Hash>, buf: &mut [u8]) {
-    scan_round_within(watched, seen, buf, SCAN_BUDGET, &SCAN_CURSOR);
+fn scan_round(watched: &Watched, buf: &mut [u8]) {
+    scan_round_within(watched, buf, SCAN_BUDGET, &SCAN_CURSOR);
 }
 
 /// [`scan_round`] with an explicit byte budget and cursor (tests pin a small budget).
 fn scan_round_within(
     watched: &Watched,
-    seen: &mut HashMap<usize, blake3::Hash>,
     buf: &mut [u8],
     budget: usize,
     cursor: &std::sync::atomic::AtomicUsize,
 ) {
-    let mut list: Vec<(usize, (usize, usize, bool))> =
-        watch_in(watched, |w| w.entries.iter().map(|(&k, &v)| (k, v)).collect());
-    seen.retain(|k, _| list.iter().any(|(l, _)| l == k));
+    let mut list: Vec<(usize, (usize, usize, bool))> = watch_in(watched, |w| {
+        w.seen.retain(|k, _| w.entries.contains_key(k));
+        w.epoch.retain(|k, _| w.entries.contains_key(k));
+        w.entries.iter().map(|(&k, &v)| (k, v)).collect()
+    });
     if list.is_empty() {
         cursor.store(0, std::sync::atomic::Ordering::Relaxed);
         return;
@@ -298,9 +307,18 @@ fn scan_round_within(
         if spent >= budget {
             break;
         }
-        let (key, (at, size, target)) = list[(start + i) % list.len()];
+        let (key, entry) = list[(start + i) % list.len()];
+        let (at, size, target) = entry;
         spent += size;
         done += 1;
+        // What it is compared with; `None` (skipped) if it was released since the list.
+        let known = |w: &Watch| {
+            (w.entries.get(&key) == Some(&entry))
+                .then(|| (w.seen.get(&key).copied(), w.epoch.get(&key).copied().unwrap_or(0)))
+        };
+        let Some(state) = watch_in(watched, |w| known(w)) else {
+            continue;
+        };
         let mut h = blake3::Hasher::new();
         for off in (0..size).step_by(buf.len()) {
             let n = buf.len().min(size - off);
@@ -309,12 +327,17 @@ fn scan_round_within(
             h.update(&buf[..n]);
         }
         let h = h.finalize();
-        let before = seen.insert(key, h);
-        if before != Some(h) && !(target && before.is_none()) {
-            watch_in(watched, |w| {
+        watch_in(watched, |w| {
+            // Released, or begun/applied by a submission while it was hashed here: this reading is
+            // the older one, and the next round compares with the submission's.
+            if known(w) != Some(state) {
+                return;
+            }
+            let before = w.seen.insert(key, h);
+            if before != Some(h) && !(target && before.is_none()) {
                 w.dirty.insert(key);
-            });
-        }
+            }
+        });
     }
     cursor.store((start + done) % list.len(), std::sync::atomic::Ordering::Relaxed);
 }
@@ -330,10 +353,9 @@ fn start_scanner() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let _ = std::thread::Builder::new().name("victory texture scan".into()).spawn(|| {
-            let mut seen: HashMap<usize, blake3::Hash> = HashMap::new();
             let mut buf = vec![0u8; 1 << 20];
             loop {
-                scan_round(&WATCH, &mut seen, &mut buf);
+                scan_round(&WATCH, &mut buf);
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         });
@@ -612,6 +634,13 @@ impl<B: PresentBackend> Title<B> {
         unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), at.cast_mut(), tiled.len()) };
         // What the host texture holds, so the scanner's sighting of this write uploads nothing.
         t.last = Some(hash);
+        watch(|w| {
+            if w.entries.contains_key(&key) {
+                *w.epoch.entry(key).or_default() += 1;
+                w.seen.insert(key, hash);
+                w.dirty.remove(&key);
+            }
+        });
         if self.back.logged.insert(key) {
             tracing::info!(texture = key, ?described, layout = ?info.layout.desc, "a GPU-written texture is copied back into title memory");
         }
@@ -740,6 +769,8 @@ impl<B: PresentBackend> Title<B> {
         watch(|w| {
             w.entries.remove(&key);
             w.dirty.remove(&key);
+            w.seen.remove(&key);
+            w.epoch.remove(&key);
         });
     }
 
@@ -844,6 +875,14 @@ impl<B: PresentBackend> Title<B> {
         if jobs.is_empty() {
             return;
         }
+        // In-flight scanner rounds that started before this read discard their older hash.
+        watch(|w| {
+            for j in &jobs {
+                if w.entries.contains_key(&j.key) {
+                    *w.epoch.entry(j.key).or_default() += 1;
+                }
+            }
+        });
         let prepared = prepare(&jobs);
         let Title {
             host,
@@ -859,6 +898,7 @@ impl<B: PresentBackend> Title<B> {
             prepare: prepared.took,
             ..Default::default()
         };
+        let mut read = Vec::new();
         for r in prepared.ready {
             cost.textures += 1;
             cost.bytes += r.tiled.len() as u64;
@@ -869,6 +909,7 @@ impl<B: PresentBackend> Title<B> {
             };
             if t.last == Some(r.hash) {
                 cost.unchanged += 1;
+                read.push((r.key, r.hash));
                 continue;
             }
             cost.first += u64::from(t.last.is_none());
@@ -898,7 +939,19 @@ impl<B: PresentBackend> Title<B> {
                     tracing::warn!(texture = r.key, error = %e, "a title texture was not detiled");
                 }
             }
+            read.push((r.key, r.hash));
         }
+        // What the host texture holds: the scanner does not report this content again.
+        watch(|w| {
+            for (key, hash) in read {
+                if w.entries.contains_key(&key) {
+                    *w.epoch.entry(key).or_default() += 1;
+                    if w.seen.insert(key, hash) == Some(hash) {
+                        w.dirty.remove(&key);
+                    }
+                }
+            }
+        });
         if env_set!("VICTORY_TRACE_TEXTURE_SYNC") {
             cost.upload = started.elapsed();
             cost.log();
@@ -1284,13 +1337,15 @@ mod tests {
         let watched = Watched::new(Some(Watch {
             entries: [(1, entry(&a)), (2, entry(&b)), (3, entry(&c))].into(),
             dirty: Default::default(),
+            seen: Default::default(),
+            epoch: Default::default(),
         }));
-        let mut seen = HashMap::new();
         let mut buf = [0u8; 64];
         let cursor = std::sync::atomic::AtomicUsize::new(0);
         const BUDGET: usize = 8;
 
-        scan_round_within(&watched, &mut seen, &mut buf, BUDGET, &cursor);
+        scan_round_within(&watched, &mut buf, BUDGET, &cursor);
+        let seen = watch_in(&watched, |w| w.seen.clone());
         assert_eq!(seen.len(), 2, "first round hashes two 4-byte textures under an 8-byte budget");
         assert!(seen.contains_key(&1) && seen.contains_key(&2));
         assert!(!seen.contains_key(&3));
@@ -1298,9 +1353,46 @@ mod tests {
         let dirty = watch_in(&watched, |w| std::mem::take(&mut w.dirty));
         assert_eq!(dirty, [1, 2].into());
 
-        scan_round_within(&watched, &mut seen, &mut buf, BUDGET, &cursor);
-        assert!(seen.contains_key(&3), "second round resumes at key 3");
+        scan_round_within(&watched, &mut buf, BUDGET, &cursor);
+        assert!(watch_in(&watched, |w| w.seen.contains_key(&3)), "second round resumes at key 3");
         let dirty = watch_in(&watched, |w| std::mem::take(&mut w.dirty));
         assert_eq!(dirty, [3].into(), "only the new key is dirty; key 1 rehashed unchanged");
+    }
+
+    /// A submission that already hashed a watched texture seeds `Watch::seen`, so the scanner's
+    /// next round does not mark it dirty again (the load's TRACE `unchanged` / off-lock hash).
+    #[test]
+    fn submission_seen_stops_the_scanner_reporting_the_same_content() {
+        let bytes = [9u8; 16];
+        let entry = (bytes.as_ptr() as usize, bytes.len(), false);
+        let hash = blake3::hash(&bytes);
+        let watched = Watched::new(Some(Watch {
+            entries: [(1, entry)].into(),
+            dirty: Default::default(),
+            seen: Default::default(),
+            epoch: Default::default(),
+        }));
+        let mut buf = [0u8; 64];
+        let cursor = std::sync::atomic::AtomicUsize::new(0);
+
+        // What sync_keys writes after prepare: the host texture holds `hash`.
+        watch_in(&watched, |w| {
+            *w.epoch.entry(1).or_default() += 1;
+            w.seen.insert(1, hash);
+        });
+        scan_round_within(&watched, &mut buf, SCAN_BUDGET, &cursor);
+        let dirty = watch_in(&watched, |w| std::mem::take(&mut w.dirty));
+        assert!(dirty.is_empty(), "scanner must not re-report content a submission already held");
+
+        // A real write after that is still reported.
+        let mut rewritten = bytes;
+        rewritten[0] = 0xAB;
+        let entry = (rewritten.as_ptr() as usize, rewritten.len(), false);
+        watch_in(&watched, |w| {
+            w.entries.insert(1, entry);
+        });
+        scan_round_within(&watched, &mut buf, SCAN_BUDGET, &cursor);
+        let dirty = watch_in(&watched, |w| std::mem::take(&mut w.dirty));
+        assert_eq!(dirty, [1].into(), "a write after the submission's sight is dirty");
     }
 }
