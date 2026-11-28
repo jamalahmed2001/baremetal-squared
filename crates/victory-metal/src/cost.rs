@@ -10,7 +10,7 @@ use victory_backend::backend::{RootLayout, RootParam};
 use victory_shader::emit::{
     HostShader, MEMORY_SPACE, Options, ROOT_CBV_SPACE, USER_DATA_SPACE, translate_with,
 };
-use victory_shader::native::{HwStage, StageIo};
+use victory_shader::native::{HwStage, ResourceType, RootType, StageIo, UsedResource};
 use victory_shader::{Container, FourCC};
 
 type Dev = Retained<ProtocolObject<dyn MTLDevice>>;
@@ -26,6 +26,20 @@ kernel void noop(device atomic_uint* counter [[buffer(0)]],
 }
 "#;
 
+/// RGBA16Float bytes/texel (containers name `dw8` texture descriptors, not DXGI format).
+const TEX_BYTES_PER_PIXEL: usize = 8;
+/// Assumed per-thread buffer element when sizing real buffer UAVs/SRVs.
+const BUF_ELEM_BYTES: usize = 16;
+/// Root/table CBV footprint used for traffic accounting (counts only).
+const CBV_BYTES: usize = 64 * 1024;
+
+/// `--uav-tex`: fixed WxH, or `auto` (derive from groups×tpg).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UavTexMode {
+    Fixed([usize; 2]),
+    Auto,
+}
+
 fn parse_dim3(s: &str) -> Option<[usize; 3]> {
     let mut it = s.split(['x', 'X', ',']).filter(|p| !p.is_empty());
     let a = it.next()?.parse().ok()?;
@@ -35,6 +49,130 @@ fn parse_dim3(s: &str) -> Option<[usize; 3]> {
         return None;
     }
     Some([a, b, c])
+}
+
+/// 2D tpg → groups×tpg; landscape 1D-tpg grids → √(tpg) tiles; tall/1D grids → `[1,1]`.
+fn tex_extent_for(groups: [usize; 3], tpg: [usize; 3]) -> [usize; 2] {
+    let product = (tpg[0] * tpg[1] * tpg[2]).max(1);
+    if tpg[1] > 1 || tpg[2] > 1 {
+        [
+            groups[0].max(1) * tpg[0].max(1),
+            groups[1].max(1) * tpg[1].max(1),
+        ]
+    } else if groups[1] > 1 && groups[0] >= groups[1] {
+        let side = ((product as f64).sqrt().round() as usize).max(1);
+        [groups[0].max(1) * side, groups[1].max(1) * side]
+    } else {
+        [1, 1]
+    }
+}
+
+fn buf_bytes_for(threads: usize) -> usize {
+    (threads.max(1) * BUF_ELEM_BYTES).max(64 * 1024)
+}
+
+/// Footprint if each declared table entry is touched once (upper bound, not a counter).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Traffic {
+    bytes_read: usize,
+    bytes_written: usize,
+    tex_w: usize,
+    tex_h: usize,
+    buf_bytes: usize,
+    n_tex_srv: usize,
+    n_tex_uav: usize,
+    n_buf_srv: usize,
+    n_buf_uav: usize,
+    n_cbv: usize,
+}
+
+fn traffic_for(
+    used: &[UsedResource],
+    table_entries: &[(u8, u32)],
+    root_cbvs: usize,
+    groups: [usize; 3],
+    tpg: [usize; 3],
+    tex_override: Option<[usize; 2]>,
+) -> Traffic {
+    let [tex_w, tex_h] = tex_override.unwrap_or_else(|| tex_extent_for(groups, tpg));
+    let threads = groups[0] * groups[1] * groups[2] * tpg[0] * tpg[1] * tpg[2];
+    let buf_bytes = buf_bytes_for(threads);
+    let tex_bytes = tex_w.saturating_mul(tex_h).saturating_mul(TEX_BYTES_PER_PIXEL);
+
+    let mut n_tex_srv = 0usize;
+    let mut n_tex_uav = 0usize;
+    let mut n_buf_srv = 0usize;
+    let mut n_buf_uav = 0usize;
+    let mut n_cbv = root_cbvs;
+    // Per table slot: how many used SRV/UAV rows, and the dominant (last-seen) shape for fill.
+    let mut used_on_slot = [0usize; 16];
+    let mut fill_tex = [false; 16];
+    let mut fill_uav = [false; 16];
+
+    for u in used {
+        match u.kind {
+            ResourceType::Cbv => {
+                // Root CBVs are already in `root_cbvs`; only table CBVs add more.
+                if u.root == RootType::Table {
+                    n_cbv += 1;
+                }
+                continue;
+            }
+            ResourceType::Sampler | ResourceType::Other(_) => continue,
+            ResourceType::Srv | ResourceType::Uav => {}
+        }
+        if u.root != RootType::Table {
+            continue;
+        }
+        let s = u.slot as usize;
+        if s >= used_on_slot.len() {
+            continue;
+        }
+        let is_uav = matches!(u.kind, ResourceType::Uav);
+        let is_tex = u.dwords >= 8;
+        used_on_slot[s] += 1;
+        fill_tex[s] = is_tex;
+        fill_uav[s] = is_uav;
+        match (is_tex, is_uav) {
+            (true, true) => n_tex_uav += 1,
+            (true, false) => n_tex_srv += 1,
+            (false, true) => n_buf_uav += 1,
+            (false, false) => n_buf_srv += 1,
+        }
+    }
+
+    // One used row for a wide table (e.g. slot0×12 UAV) → count the full width as touchable.
+    for &(slot, count) in table_entries {
+        let s = slot as usize;
+        if s >= used_on_slot.len() || used_on_slot[s] != 1 {
+            continue;
+        }
+        let extra = (count as usize).saturating_sub(1);
+        match (fill_tex[s], fill_uav[s]) {
+            (true, true) => n_tex_uav += extra,
+            (true, false) => n_tex_srv += extra,
+            (false, true) => n_buf_uav += extra,
+            (false, false) => n_buf_srv += extra,
+        }
+    }
+
+    let bytes_read = n_tex_srv.saturating_mul(tex_bytes)
+        + n_buf_srv.saturating_mul(buf_bytes)
+        + n_cbv.saturating_mul(CBV_BYTES);
+    let bytes_written =
+        n_tex_uav.saturating_mul(tex_bytes) + n_buf_uav.saturating_mul(buf_bytes);
+    Traffic {
+        bytes_read,
+        bytes_written,
+        tex_w,
+        tex_h,
+        buf_bytes,
+        n_tex_srv,
+        n_tex_uav,
+        n_buf_srv,
+        n_buf_uav,
+        n_cbv,
+    }
 }
 
 fn threads_of(dxil: &[u8]) -> Option<[usize; 3]> {
@@ -245,7 +383,7 @@ fn probe_one(
     group_shapes: &[[usize; 3]],
     tpg_override: Option<[usize; 3]>,
     iters: usize,
-    uav_tex: Option<[usize; 2]>,
+    uav_tex: Option<UavTexMode>,
 ) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let hash = hash_prefix(path);
@@ -391,23 +529,37 @@ fn probe_one(
     }
 
     // Scratch: large shared buffer for root views + noop counter. Counts only; contents ignored.
-    let scratch_bytes = 64 * 1024 * 1024usize;
+    let scratch_bytes = 256 * 1024 * 1024usize;
     let scratch = dev
         .newBufferWithLength_options(scratch_bytes, MTLResourceOptions::StorageModeShared)
         .ok_or("scratch alloc")?;
     let gpu = scratch.gpuAddress();
 
-    // Optional real-sized texture UAV/SRV traffic (`--uav-tex WxH`).
-    let (uav_tex_obj, heap_buf) = if let Some([w, h]) = uav_tex {
+    // Optional real-sized texture + buffer traffic (`--uav-tex WxH|auto`).
+    // Buffers are sized to threads×16 B (min 64 KiB) per table entry; textures are RGBA16F.
+    let first_groups = group_shapes.first().copied().unwrap_or([1, 1, 1]);
+    let (uav_tex_obj, heap_buf, real_bufs) = if let Some(mode) = uav_tex {
+        let [w, h] = match mode {
+            UavTexMode::Fixed(wh) => wh,
+            UavTexMode::Auto => tex_extent_for(first_groups, tpg),
+        };
+        let threads = first_groups[0]
+            * first_groups[1]
+            * first_groups[2]
+            * tpg[0]
+            * tpg[1]
+            * tpg[2];
+        let slice = buf_bytes_for(threads);
+
         let td = MTLTextureDescriptor::new();
         td.setPixelFormat(MTLPixelFormat::RGBA16Float);
         td.setTextureType(MTLTextureType::Type2D);
         td.setStorageMode(MTLStorageMode::Private);
         td.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
-        // SAFETY: nonzero dimensions from the caller.
+        // SAFETY: nonzero dimensions from the caller / auto extent.
         unsafe {
-            td.setWidth(w);
-            td.setHeight(h);
+            td.setWidth(w.max(1));
+            td.setHeight(h.max(1));
         }
         let tex = dev
             .newTextureWithDescriptor(&td)
@@ -417,40 +569,143 @@ fn probe_one(
             // MTLResourceID is a 64-bit handle on Apple Silicon.
             unsafe { std::mem::transmute::<_, u64>(id) }
         };
-        let max_lb = native
+
+        // Heap must cover every table register the shader can index.
+        let mut max_lb = native
             .used
             .iter()
             .map(|u| u.lower_bound as usize)
             .max()
             .unwrap_or(0);
+        for (slot, count) in &shader.table_entries {
+            let base = native
+                .layout
+                .iter()
+                .find(|p| p.slot == *slot && p.root == RootType::Table)
+                .map(|p| p.base_register as usize)
+                .unwrap_or(0);
+            max_lb = max_lb.max(base.saturating_add(*count as usize).saturating_sub(1));
+        }
         let heap_len = (max_lb + 1).max(1) * ENTRY;
         let heap = dev
             .newBufferWithLength_options(heap_len, MTLResourceOptions::StorageModeShared)
             .ok_or("uav-tex heap alloc")?;
-        // SAFETY: shared heap; each entry is three u64 words.
-        unsafe {
-            let base = heap.contents().as_ptr().cast::<u64>();
-            for u in &native.used {
-                let i = u.lower_bound as usize;
-                let p = base.add(i * ENTRY / 8);
-                if u.dwords >= 8 {
-                    // IRDescriptorTableSetTexture: {0, textureViewID, minLOD}.
-                    *p = 0;
-                    *p.add(1) = tex_id;
-                    *p.add(2) = 0;
-                } else {
-                    // Buffer-shaped entry → a scratch slice.
-                    let addr = gpu + ((i * 65536) % (scratch_bytes.saturating_sub(65536))) as u64;
-                    *p = addr;
-                    *p.add(1) = 0;
-                    *p.add(2) = 65536;
+
+        // One real buffer per heap index that is buffer-shaped (kept alive for the probe).
+        let mut real_bufs: Vec<Retained<ProtocolObject<dyn MTLBuffer>>> = Vec::new();
+        let mut buf_gpu: Vec<(usize, u64, usize)> = Vec::new();
+
+        // Classify each used lower_bound, then flood-fill table widths.
+        let mut is_tex = vec![false; max_lb + 1];
+        let mut is_buf = vec![false; max_lb + 1];
+        for u in &native.used {
+            if u.root != RootType::Table {
+                continue;
+            }
+            let i = u.lower_bound as usize;
+            if i > max_lb {
+                continue;
+            }
+            if u.dwords >= 8 {
+                is_tex[i] = true;
+            } else if matches!(u.kind, ResourceType::Srv | ResourceType::Uav | ResourceType::Cbv)
+            {
+                is_buf[i] = true;
+            }
+        }
+        for (slot, count) in &shader.table_entries {
+            let base = native
+                .layout
+                .iter()
+                .find(|p| p.slot == *slot && p.root == RootType::Table)
+                .map(|p| p.base_register as usize)
+                .unwrap_or(0);
+            let range = base..base + *count as usize;
+            let marked = range
+                .clone()
+                .filter(|&i| i < is_tex.len() && (is_tex[i] || is_buf[i]))
+                .count();
+            // Only flood-fill unmarked indices when the slot has a single used shape.
+            if marked != 1 {
+                continue;
+            }
+            let sample = range
+                .clone()
+                .find(|&i| i < is_tex.len() && (is_tex[i] || is_buf[i]))
+                .unwrap();
+            let tex = is_tex[sample];
+            let buf = is_buf[sample];
+            for i in range {
+                if i >= is_tex.len() || is_tex[i] || is_buf[i] {
+                    continue;
+                }
+                if tex {
+                    is_tex[i] = true;
+                }
+                if buf {
+                    is_buf[i] = true;
                 }
             }
         }
-        println!("  uav_tex={}x{} heap_entries≈{}", w, h, max_lb + 1);
-        (Some(tex), Some(heap))
+
+        for i in 0..=max_lb {
+            if is_buf[i] && !is_tex[i] {
+                let b = dev
+                    .newBufferWithLength_options(slice, MTLResourceOptions::StorageModeShared)
+                    .ok_or("real buf alloc")?;
+                buf_gpu.push((i, b.gpuAddress(), slice));
+                real_bufs.push(b);
+            }
+        }
+
+        // SAFETY: shared heap; each entry is three u64 words.
+        unsafe {
+            let base = heap.contents().as_ptr().cast::<u64>();
+            for i in 0..=max_lb {
+                let p = base.add(i * ENTRY / 8);
+                if is_tex[i] {
+                    *p = 0;
+                    *p.add(1) = tex_id;
+                    *p.add(2) = 0;
+                } else if let Some((_, addr, len)) = buf_gpu.iter().find(|(idx, _, _)| *idx == i) {
+                    *p = *addr;
+                    *p.add(1) = 0;
+                    *p.add(2) = *len as u64;
+                } else {
+                    let addr =
+                        gpu + ((i * slice) % scratch_bytes.saturating_sub(slice)) as u64;
+                    *p = addr;
+                    *p.add(1) = 0;
+                    *p.add(2) = slice as u64;
+                }
+            }
+        }
+        let tr = traffic_for(
+            &native.used,
+            &shader.table_entries,
+            shader.root_cbvs.len(),
+            first_groups,
+            tpg,
+            Some([w.max(1), h.max(1)]),
+        );
+        println!(
+            "  uav_tex={}x{} (RGBA16F) buf_slice={}B heap_entries≈{} real_bufs={} traffic: read≈{:.2}MiB write≈{:.2}MiB (tex_srv={} tex_uav={} buf_srv={} buf_uav={} cbv={})",
+            w.max(1),
+            h.max(1),
+            slice,
+            max_lb + 1,
+            real_bufs.len(),
+            tr.bytes_read as f64 / (1024.0 * 1024.0),
+            tr.bytes_written as f64 / (1024.0 * 1024.0),
+            tr.n_tex_srv,
+            tr.n_tex_uav,
+            tr.n_buf_srv,
+            tr.n_buf_uav,
+            tr.n_cbv
+        );
+        (Some(tex), Some(heap), real_bufs)
     } else {
-        (None, None)
+        (None, None, Vec::new())
     };
 
     // Argument buffer: user-data zeros (with table bases when a heap is bound), then root views.
@@ -518,6 +773,12 @@ fn probe_one(
                 MTLResourceUsage::Read | MTLResourceUsage::Write,
             );
         }
+        for b in &real_bufs {
+            e.useResource_usage(
+                ProtocolObject::from_ref(&**b),
+                MTLResourceUsage::Read | MTLResourceUsage::Write,
+            );
+        }
     };
 
     // Warmup once per shape so first-compile noise is out of the timings.
@@ -571,6 +832,34 @@ fn probe_one(
                         "  real per-group≈{:.3} us  per-thread≈{:.3} ns",
                         p50 * 1000.0 / product as f64,
                         p50 * 1e6 / threads as f64
+                    );
+                }
+                if uav_tex.is_some() {
+                    let tex_override = match uav_tex {
+                        Some(UavTexMode::Fixed(wh)) => Some(wh),
+                        Some(UavTexMode::Auto) => Some(tex_extent_for(groups, tpg)),
+                        None => None,
+                    };
+                    let tr = traffic_for(
+                        &native.used,
+                        &shader.table_entries,
+                        shader.root_cbvs.len(),
+                        groups,
+                        tpg,
+                        tex_override,
+                    );
+                    let total = (tr.bytes_read + tr.bytes_written) as f64;
+                    let gbs = if p50 > 0.0 {
+                        total / (p50 * 1e-3) / 1e9
+                    } else {
+                        0.0
+                    };
+                    println!(
+                        "  traffic: read≈{:.2}MiB write≈{:.2}MiB total≈{:.2}MiB  ⇒ {:.1} GB/s @ p50 (footprint once)",
+                        tr.bytes_read as f64 / (1024.0 * 1024.0),
+                        tr.bytes_written as f64 / (1024.0 * 1024.0),
+                        total / (1024.0 * 1024.0),
+                        gbs
                     );
                 }
             }
@@ -803,21 +1092,25 @@ pub fn run(args: &[String]) {
             "--uav-tex" => {
                 i += 1;
                 let Some(s) = args.get(i) else {
-                    eprintln!("--uav-tex needs WxH");
+                    eprintln!("--uav-tex needs WxH or auto");
                     std::process::exit(2);
                 };
-                let parts: Vec<_> = s.split(['x', 'X']).filter(|p| !p.is_empty()).collect();
-                if parts.len() != 2 {
-                    eprintln!("--uav-tex needs WxH");
-                    std::process::exit(2);
+                if s.eq_ignore_ascii_case("auto") {
+                    uav_tex = Some(UavTexMode::Auto);
+                } else {
+                    let parts: Vec<_> = s.split(['x', 'X']).filter(|p| !p.is_empty()).collect();
+                    if parts.len() != 2 {
+                        eprintln!("--uav-tex needs WxH or auto");
+                        std::process::exit(2);
+                    }
+                    let w: usize = parts[0].parse().unwrap_or(0);
+                    let h: usize = parts[1].parse().unwrap_or(0);
+                    if w == 0 || h == 0 {
+                        eprintln!("--uav-tex needs nonzero WxH");
+                        std::process::exit(2);
+                    }
+                    uav_tex = Some(UavTexMode::Fixed([w, h]));
                 }
-                let w: usize = parts[0].parse().unwrap_or(0);
-                let h: usize = parts[1].parse().unwrap_or(0);
-                if w == 0 || h == 0 {
-                    eprintln!("--uav-tex needs nonzero WxH");
-                    std::process::exit(2);
-                }
-                uav_tex = Some([w, h]);
             }
             s if s.starts_with('-') => {
                 eprintln!("unknown flag {s}");
@@ -829,7 +1122,7 @@ pub fn run(args: &[String]) {
     }
     if paths.is_empty() {
         eprintln!(
-            "usage: victory-metal --cost <container> [--groups WxHxD[,...]] [--tpg XxYxZ] [--uav-tex WxH] [--iters N]"
+            "usage: victory-metal --cost <container> [--groups WxHxD[,...]] [--tpg XxYxZ] [--uav-tex WxH|auto] [--iters N]"
         );
         std::process::exit(2);
     }
@@ -838,5 +1131,81 @@ pub fn run(args: &[String]) {
             println!("hash={}: FAILED {e}", hash_prefix(p));
         }
         println!();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use victory_shader::native::{ResourceType, RootType, UsedResource};
+
+    fn used(
+        kind: ResourceType,
+        slot: u8,
+        lb: u32,
+        dwords: u8,
+        root: RootType,
+    ) -> UsedResource {
+        UsedResource {
+            kind,
+            root,
+            table_offset_dwords: 0,
+            lower_bound: lb,
+            stride: 0,
+            dwords,
+            user_data: 0,
+            slot,
+        }
+    }
+
+    #[test]
+    fn tex_extent_covers_2d_tpg_and_1d_tiled_groups() {
+        assert_eq!(tex_extent_for([240, 135, 1], [8, 8, 1]), [1920, 1080]);
+        // √256 = 16 → 120×16 by 68×16 = 1920×1088 (1080p-class; 68 does not divide 1080).
+        assert_eq!(tex_extent_for([120, 68, 1], [256, 1, 1]), [1920, 1088]);
+        assert_eq!(tex_extent_for([60, 34, 1], [256, 1, 1]), [960, 544]);
+        assert_eq!(tex_extent_for([15, 270, 1], [32, 1, 1]), [1, 1]); // buffer-shaped
+    }
+
+    #[test]
+    fn buf_bytes_scales_with_threads_and_floors_at_64kib() {
+        assert_eq!(buf_bytes_for(1), 64 * 1024);
+        assert_eq!(buf_bytes_for(4096), 4096 * 16);
+    }
+
+    #[test]
+    fn traffic_expands_single_used_row_to_table_width() {
+        let u = [used(
+            ResourceType::Uav,
+            0,
+            11,
+            4,
+            RootType::Table,
+        )];
+        let tables = [(0u8, 12u32)];
+        let tr = traffic_for(&u, &tables, 1, [15, 270, 1], [32, 1, 1], None);
+        assert_eq!(tr.n_buf_uav, 12);
+        assert_eq!(tr.n_cbv, 1);
+        assert_eq!(tr.n_tex_uav, 0);
+        let threads = 15 * 270 * 32;
+        assert_eq!(tr.buf_bytes, buf_bytes_for(threads));
+        assert_eq!(tr.bytes_written, 12 * tr.buf_bytes);
+    }
+
+    #[test]
+    fn traffic_counts_mixed_texture_used_rows_without_over_expand() {
+        let u = [
+            used(ResourceType::Uav, 0, 0, 8, RootType::Table),
+            used(ResourceType::Uav, 0, 1, 8, RootType::Table),
+            used(ResourceType::Uav, 0, 2, 4, RootType::Table),
+            used(ResourceType::Srv, 1, 0, 8, RootType::Table),
+        ];
+        let tables = [(0u8, 3u32), (1u8, 1u32)];
+        let tr = traffic_for(&u, &tables, 1, [20, 12, 1], [256, 1, 1], None);
+        assert_eq!(tr.tex_w, 320);
+        assert_eq!(tr.tex_h, 192);
+        assert_eq!(tr.n_tex_uav, 2);
+        assert_eq!(tr.n_buf_uav, 1);
+        assert_eq!(tr.n_tex_srv, 1);
     }
 }
