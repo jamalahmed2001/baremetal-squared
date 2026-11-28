@@ -1,13 +1,15 @@
-//! A write watch for diagnostics (`VICTORY_TRACE_DESCRIPTORS=sites`, #43): which title
-//! instructions store into a set of watched ranges, and how often.
+//! A write watch for diagnostics (`VICTORY_TRACE_DESCRIPTORS=sites`, #43) and for
+//! change-proportional remirror (`VICTORY_CHANGE_PROPORTIONAL`): which title instructions store
+//! into a set of watched ranges, and which pages were written.
 //!
 //! [`watch`] publishes the ranges and makes their pages read-only. The loader's signal handler
 //! hands every write fault to [`on_write_fault`] first, whoever wrote: a fault in a watched page
-//! makes that page writable again, and the store runs again when the handler returns. It is
-//! counted as a site only when the writing instruction lies in the title image ([`set_image`]) and
-//! the address in a watched range itself, so host writes (the device's view calls) and title
-//! stores that only share the page go on unseen. The next [`watch`] closes the pages again, so
-//! what is counted is the first write to each page per interval, not every store.
+//! makes that page writable again, marks it dirty ([`dirty_pages`]), and the store runs again when
+//! the handler returns. It is counted as a site only when the writing instruction lies in the
+//! title image ([`set_image`]) and the address in a watched range itself, so host writes (the
+//! device's view calls) and title stores that only share the page go on unseen as sites (they
+//! still dirty the page). The next [`watch`] closes the pages again, so what is counted is the
+//! first write to each page per interval, not every store.
 //!
 //! Signal safety: the fault path reads atomics, calls `mprotect` and adds to a fixed table
 //! ([`Sites`], open addressing, no allocation or lock); a full table counts the sites it could not
@@ -46,6 +48,8 @@ unsafe fn set(at: usize, len: usize, prot: i32) -> bool {
 pub const RANGES: usize = 64;
 /// The sites the table holds.
 pub const SITES: usize = 4096;
+/// Distinct dirty pages the table holds (more are counted as overflow).
+pub const DIRTY: usize = 4096;
 
 /// Store sites (image offsets, never 0 here: offset 0 is the image header) and their counts.
 pub struct Sites<const N: usize> {
@@ -102,6 +106,32 @@ impl<const N: usize> Sites<N> {
     /// Stores from sites the full table could not hold.
     pub fn overflow(&self) -> u64 {
         self.overflow.load(Ordering::Relaxed)
+    }
+
+    /// Whether `site` is in the table.
+    pub fn contains(&self, site: u64) -> bool {
+        if site == 0 {
+            return false;
+        }
+        let start = (site.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize % N;
+        for i in 0..N {
+            let k = (start + i) % N;
+            match self.keys[k].load(Ordering::Acquire) {
+                0 => return false,
+                other if other == site => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Forget every site (host thread, between arms).
+    pub fn clear(&self) {
+        for k in 0..N {
+            self.keys[k].store(0, Ordering::Relaxed);
+            self.counts[k].store(0, Ordering::Relaxed);
+        }
+        self.overflow.store(0, Ordering::Relaxed);
     }
 }
 
@@ -203,6 +233,10 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static IMAGE: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static PAGE: AtomicUsize = AtomicUsize::new(0);
 static SITES_SEEN: Sites<SITES> = Sites::new();
+/// Page bases opened by a fault since the last [`clear_dirty`] (key 0 unused: page 0 is never watched).
+static DIRTY_PAGES: Sites<DIRTY> = Sites::new();
+/// Set after a non-empty [`watch`]; remirror may trust dirty pages only then.
+static ARMED: AtomicBool = AtomicBool::new(false);
 
 /// The title image, whose instructions count as store sites (from the loader, at the start).
 pub fn set_image(base: usize, len: usize) {
@@ -241,6 +275,10 @@ pub fn on_write_fault(addr: usize, rip: usize) -> bool {
             page
         }
     };
+    // Page bases are never 0 here (__PAGEZERO); Sites treats 0 as empty.
+    if at != 0 {
+        DIRTY_PAGES.add(at as u64);
+    }
     // SAFETY: a page of a range the caller of `watch` owns; it only becomes writable again.
     unsafe { set(at, page, READ_WRITE) }
 }
@@ -261,10 +299,15 @@ pub fn watch(ranges: &[(usize, usize)]) {
     // Only this writer writes the tables, so the one in use reads whole.
     let n = TABLES[current].read(&mut old).unwrap_or(0);
     let old = &old[..n];
+    // New interval: prior faults are spent; the host should have remirrored them already.
+    clear_dirty();
     // The table not in use: its pages are all in the one in use, whose pages the handler sees.
     TABLES[1 - current].write(ranges);
     if !ranges.is_empty() {
         ACTIVE.store(true, Ordering::Release);
+        ARMED.store(true, Ordering::Release);
+    } else {
+        ARMED.store(false, Ordering::Release);
     }
     CURRENT.store(1 - current, Ordering::Release);
     for &r in ranges {
@@ -292,6 +335,39 @@ pub fn sites() -> (Vec<(u64, u64)>, u64) {
     (SITES_SEEN.sorted(), SITES_SEEN.overflow())
 }
 
+/// Page bases that faulted since the last [`clear_dirty`], most first by fault count, and how
+/// many faults the full table could not hold.
+pub fn dirty_pages() -> (Vec<(u64, u64)>, u64) {
+    (DIRTY_PAGES.sorted(), DIRTY_PAGES.overflow())
+}
+
+/// Whether page base `page` has faulted since the last [`clear_dirty`].
+pub fn page_dirty(page: usize) -> bool {
+    DIRTY_PAGES.contains(page as u64)
+}
+
+/// Whether a non-empty [`watch`] has armed pages (dirty skips are safe only then).
+pub fn armed() -> bool {
+    ARMED.load(Ordering::Acquire)
+}
+
+/// Faults that did not fit in the dirty table: the host must scan every bound page.
+pub fn dirty_overflowed() -> bool {
+    DIRTY_PAGES.overflow() != 0
+}
+
+/// Record page base `page` as dirty (tests and host writes that open a page without faulting).
+pub fn mark_dirty(page: usize) {
+    if page != 0 {
+        DIRTY_PAGES.add(page as u64);
+    }
+}
+
+/// Forget every dirty page (after the host has remirrored them, or when re-arming).
+pub fn clear_dirty() {
+    DIRTY_PAGES.clear();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,12 +380,17 @@ mod tests {
         }
         assert_eq!(s.sorted(), [(0x10, 3), (0x20, 2), (0x30, 1), (0x40, 1)]);
         assert_eq!(s.overflow(), 0);
+        assert!(s.contains(0x10) && s.contains(0x40) && !s.contains(0x50));
         // Full: a fifth site is counted as overflow, the four keep counting.
         s.add(0x50);
         s.add(0x50);
         s.add(0x30);
         assert_eq!(s.overflow(), 2);
         assert_eq!(s.sorted()[2], (0x30, 2));
+        s.clear();
+        assert!(s.sorted().is_empty());
+        assert_eq!(s.overflow(), 0);
+        assert!(!s.contains(0x10));
     }
 
     #[test]
@@ -386,5 +467,20 @@ mod tests {
         assert_eq!(t.read(&mut out), None);
         t.seq.fetch_add(1, Ordering::Relaxed);
         assert_eq!(t.read(&mut out), Some(2));
+    }
+
+    #[test]
+    fn dirty_pages_mark_clear_and_overflow_flag() {
+        clear_dirty();
+        assert!(!page_dirty(0x2000));
+        mark_dirty(0x2000);
+        mark_dirty(0x2000);
+        assert!(page_dirty(0x2000));
+        let (pages, overflow) = dirty_pages();
+        assert_eq!(overflow, 0);
+        assert_eq!(pages[0], (0x2000, 2));
+        clear_dirty();
+        assert!(!page_dirty(0x2000));
+        assert!(!dirty_overflowed());
     }
 }
