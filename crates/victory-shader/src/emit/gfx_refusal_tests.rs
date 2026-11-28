@@ -3400,6 +3400,7 @@ fn a_saved_exec_mask_joined_with_data_names_the_host_lanes_case() {
         outputs: vec![],
         prims: vec![],
         mesh_stride: 0,
+        mesh_fit: Default::default(),
         atomic_locks: false,
         bias_as_gradients: false,
         narrow_waves: false,
@@ -3408,6 +3409,7 @@ fn a_saved_exec_mask_joined_with_data_names_the_host_lanes_case() {
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
+        bvh_no_hit: false,
     });
     let Err(ShaderError::Unsupported { what, .. }) = r else {
         panic!("a saved-EXEC mask joined with data translated");
