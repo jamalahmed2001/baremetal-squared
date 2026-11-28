@@ -932,6 +932,24 @@ struct Watch {
     /// Bumped whenever a submission begins or applies a whole read of a watched texture, so an
     /// in-flight scanner round that started earlier discards its older (possibly torn) hash.
     epoch: HashMap<usize, u64>,
+    /// Scanner-read bytes of a changed texture for the submission to detile without re-reading.
+    stashed: HashMap<usize, Stashed>,
+    stashed_bytes: usize,
+}
+
+/// Scanner-read texture memory ([`Watch::stashed`]).
+struct Stashed {
+    bytes: Vec<u8>,
+    hash: ContentHash,
+    unreadable: bool,
+}
+
+fn stash_max_total() -> usize {
+    if cfg!(test) { 4096 } else { 512 << 20 }
+}
+
+fn stash_max_texture() -> usize {
+    if cfg!(test) { 1024 } else { 64 << 20 }
 }
 
 impl Watch {
@@ -945,6 +963,9 @@ impl Watch {
         self.seen.remove(&key);
         self.partial.remove(&key);
         self.epoch.remove(&key);
+        if let Some(s) = self.stashed.remove(&key) {
+            self.stashed_bytes -= s.bytes.len();
+        }
     }
 }
 
@@ -968,6 +989,8 @@ struct Scanned {
     unreadable: bool,
     target: bool,
     state: (Option<ContentHash>, u64),
+    /// Bytes to stash when this scan marks the texture dirty (size ≤ [`stash_max_texture`]).
+    keep: Option<Vec<u8>>,
 }
 
 thread_local! {
@@ -989,12 +1012,15 @@ fn scan_one(
     let (state, was_partial, pool) = watch_in(watched, |w| {
         known(w).map(|s| (s, w.partial.contains(&key), w.pools.get(&key).cloned()))
     })?;
+    let keep = size > 0 && size <= stash_max_texture();
     // Big: chunk-parallel read_into + hash_of; small: stream through a thread-local scratch.
-    let (hash, unreadable) = if size >= buf_len && size > (1 << 20) {
+    let (hash, unreadable, keep) = if size >= buf_len && size > (1 << 20) {
         let mut whole = vec![0u8; size];
         let unreadable = read_into(pool.as_deref(), at, &mut whole, was_partial);
         scan_pace(size);
-        (hash_of(&whole), unreadable)
+        let hash = hash_of(&whole);
+        let keep = keep.then_some(whole);
+        (hash, unreadable, keep)
     } else {
         SCAN_BUF.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
@@ -1004,26 +1030,32 @@ fn scan_one(
             let buf = &mut scratch[..buf_len];
             let mut h = ContentHasher::new();
             let mut unreadable = false;
+            let mut kept = keep.then(|| Vec::with_capacity(size));
             for off in (0..size).step_by(buf.len()) {
                 let n = buf.len().min(size - off);
                 unreadable |= !read_bytes(pool.as_deref(), at + off, &mut buf[..n], was_partial);
                 h.update(&buf[..n]);
+                if let Some(k) = kept.as_mut() {
+                    k.extend_from_slice(&buf[..n]);
+                }
                 scan_pace(n);
             }
-            (h.finalize(), unreadable)
+            (h.finalize(), unreadable, kept)
         })
     };
-    Some(Scanned { key, entry, hash, unreadable, target, state })
+    Some(Scanned { key, entry, hash, unreadable, target, state, keep })
 }
 
 /// One round of the scanner: hashes watched textures on the rayon pool, then applies under the lock.
 fn scan_round(watched: &Watched, buf: &mut [u8]) {
     let list: Vec<(usize, (usize, usize, bool, u64))> = watch_in(watched, |w| {
-        let Watch { entries, pools, seen, partial, epoch, .. } = w;
+        let Watch { entries, pools, seen, partial, epoch, stashed, stashed_bytes, .. } = w;
         pools.retain(|k, _| entries.contains_key(k));
         seen.retain(|k, _| entries.contains_key(k));
         partial.retain(|k| entries.contains_key(k));
         epoch.retain(|k, _| entries.contains_key(k));
+        stashed.retain(|k, _| entries.contains_key(k));
+        *stashed_bytes = stashed.values().map(|s| s.bytes.len()).sum();
         entries.iter().map(|(&k, &v)| (k, v)).collect()
     });
     let scanned: Vec<Option<Scanned>> = list
@@ -1046,6 +1078,20 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
             let (before, _) = s.state;
             if before != Some(s.hash) && !(s.target && before.is_none()) {
                 w.dirty.insert(s.key);
+                if let Some(whole) = s.keep {
+                    let size = whole.len();
+                    if let Some(old) = w.stashed.remove(&s.key) {
+                        w.stashed_bytes -= old.bytes.len();
+                    }
+                    while w.stashed_bytes + size > stash_max_total() && !w.stashed.is_empty() {
+                        let victim = *w.stashed.keys().next().expect("non-empty");
+                        if let Some(old) = w.stashed.remove(&victim) {
+                            w.stashed_bytes -= old.bytes.len();
+                        }
+                    }
+                    w.stashed_bytes += size;
+                    w.stashed.insert(s.key, Stashed { bytes: whole, hash: s.hash, unreadable: s.unreadable });
+                }
             }
         }
     });
@@ -2762,6 +2808,19 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     pub(super) fn jobs(&self, keys: Vec<usize>) -> Vec<Job> {
         let pools = self.host.memory();
+        let mut stashed: HashMap<usize, Stashed> = HashMap::new();
+        watch(|w| {
+            for &key in &keys {
+                let Some(t) = self.textures.get(&key) else { continue };
+                let entry = (t.info.memory as usize, t.info.size, t.info.render_target(), t.serial);
+                if w.entries.get(&key) == Some(&entry)
+                    && let Some(s) = w.stashed.remove(&key)
+                {
+                    w.stashed_bytes -= s.bytes.len();
+                    stashed.insert(key, s);
+                }
+            }
+        });
         let job = |key| {
             let t = self.textures.get(&key)?;
             // Depth-stencil memory is not laid out as the host's texels are (`realize`).
@@ -2781,6 +2840,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 uploaded_mips: t.uploaded_mips,
                 partial: t.partial,
                 skip: self.host.dropped_count(key),
+                stashed: stashed.remove(&key),
             })
         };
         let out: Vec<Job> = keys.into_iter().filter_map(job).collect();
@@ -3062,6 +3122,8 @@ pub(super) struct Job {
     partial: bool,
     /// Top levels the host texture was made without ([`TextureInfo::dropped_levels`]).
     skip: usize,
+    /// Scanner-read bytes for this change, when kept; else the job reads memory whole.
+    stashed: Option<Stashed>,
 }
 
 /// What a [`Job`]'s memory held when [`prepare`] read it.
@@ -3127,9 +3189,18 @@ impl Job {
             tiled.resize(self.size, 0);
         }
         let tiled = &mut tiled[..self.size];
-        let unreadable = read_into(Some(&self.pools), self.memory, tiled, self.partial);
-        let read = started.elapsed();
-        let hash = hash_of(tiled);
+        let from_stash = self
+            .stashed
+            .as_ref()
+            .filter(|s| s.bytes.len() == self.size && !s.unreadable);
+        let (unreadable, read) = if let Some(s) = from_stash {
+            tiled.copy_from_slice(&s.bytes);
+            (false, started.elapsed())
+        } else {
+            let unreadable = read_into(Some(&self.pools), self.memory, tiled, self.partial);
+            (unreadable, started.elapsed())
+        };
+        let hash = from_stash.map_or_else(|| hash_of(tiled), |s| s.hash);
         let hashed = started.elapsed();
         let changed = self.last != Some(hash);
         let addressable = self.layout.addressable();
@@ -4742,6 +4813,121 @@ mod tests {
             post_cool_ms / (SUBMISSIONS - u64::from(HOT)) as f64,
         );
         assert_eq!(keys.len(), 0);
+    }
+
+    #[test]
+    fn scanner_stashes_what_it_read_of_a_changed_texture_for_the_submission() {
+        let bytes = [7u8, 1, 2, 3, 4, 5, 6, 8];
+        let entry = (bytes.as_ptr() as usize, bytes.len(), false, 0);
+        let w = watched([(1, entry)]);
+        assert_eq!(dirty_this_round(&w), [1].into());
+        let (bytes_out, hash, unreadable) = watch_in(&w, |w| {
+            let s = w.stashed.remove(&1).expect("stashed");
+            w.stashed_bytes -= s.bytes.len();
+            (s.bytes, s.hash, s.unreadable)
+        });
+        assert_eq!(bytes_out, bytes);
+        assert_eq!(hash, content_hash(&bytes));
+        assert!(!unreadable);
+        assert_eq!(watch_in(&w, |w| w.stashed_bytes), 0);
+        assert!(dirty_this_round(&w).is_empty());
+        assert!(watch_in(&w, |w| w.stashed.is_empty()));
+    }
+
+    #[test]
+    fn scanner_evicts_the_stash_past_its_cap() {
+        let bufs: Vec<Vec<u8>> = (0..5).map(|i| vec![i as u8 + 1; 1024]).collect();
+        let w = watched(
+            bufs.iter()
+                .enumerate()
+                .map(|(i, b)| (i + 1, (b.as_ptr() as usize, b.len(), false, 0)))
+                .collect::<HashMap<_, _>>(),
+        );
+        assert_eq!(dirty_this_round(&w).len(), 5);
+        let (keys, total) = watch_in(&w, |w| (w.stashed.len(), w.stashed_bytes));
+        assert_eq!(keys, 4, "one had to go");
+        assert_eq!(total, 4096, "at the cap, not over it");
+    }
+
+    #[test]
+    fn scanner_keeps_nothing_of_a_texture_larger_than_the_per_texture_cap() {
+        let bytes = vec![9u8; 2000];
+        let w = watched([(1, (bytes.as_ptr() as usize, bytes.len(), false, 0))]);
+        assert_eq!(dirty_this_round(&w), [1].into());
+        assert!(watch_in(&w, |w| w.stashed.is_empty()));
+    }
+
+    fn linear_layout() -> Layout {
+        use victory_formats::texture::{Desc, Swizzle};
+        Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 4,
+            height: 4,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap()
+    }
+
+    fn job_with(memory: usize, size: usize, last: Option<ContentHash>, stashed: Option<Stashed>) -> Job {
+        Job {
+            key: 1,
+            serial: 0,
+            pools: std::sync::Arc::new(PoolTable::default()),
+            memory,
+            size,
+            format: 28,
+            dimension: Dimension::Tex2d,
+            layout: linear_layout(),
+            last,
+            uploaded_mips: 0,
+            partial: false,
+            skip: 0,
+            stashed,
+        }
+    }
+
+    #[test]
+    fn a_job_with_stashed_bytes_detiles_them_without_reading_memory() {
+        let bytes = vec![0xABu8; 64];
+        let hash = content_hash(&bytes);
+        let job = job_with(0xdead_beef, bytes.len(), None, Some(Stashed { bytes, hash, unreadable: false }));
+        let mut tiled = Vec::new();
+        let r = job.read(&mut tiled);
+        assert_eq!(r.hash, hash);
+        assert!(!r.unreadable);
+        assert_eq!(tiled[..r.bytes], [0xABu8; 64][..]);
+        assert!(r.levels.is_some());
+    }
+
+    #[test]
+    fn a_job_with_unreadable_stash_reads_memory_instead() {
+        let bytes = vec![1u8; 64];
+        let job = job_with(
+            0xdead_beef,
+            bytes.len(),
+            None,
+            Some(Stashed { bytes, hash: content_hash(&[1u8; 64]), unreadable: true }),
+        );
+        let mut tiled = Vec::new();
+        let r = job.read(&mut tiled);
+        assert!(r.unreadable);
+    }
+
+    #[test]
+    fn a_blank_stashed_texture_needs_no_detile() {
+        let bytes = vec![0u8; 64];
+        let hash = content_hash(&bytes);
+        let job = job_with(0xdead_beef, bytes.len(), None, Some(Stashed { bytes, hash, unreadable: false }));
+        let mut tiled = Vec::new();
+        let r = job.read(&mut tiled);
+        assert!(r.blank);
+        let (levels, mips, result) = r.levels.expect("detiled");
+        assert!(levels.is_empty() && mips == 0 && result.is_ok());
     }
 }
 

@@ -20,10 +20,11 @@ pub(crate) fn workers() -> usize {
                 return n.max(1);
             }
         }
+        // Leave a couple of cores for the title's own threads (#595).
         std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .max(1)
+            .map_or(4, |n| n.get())
+            .saturating_sub(2)
+            .clamp(2, 16)
     })
 }
 
