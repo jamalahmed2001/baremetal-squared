@@ -960,36 +960,48 @@ fn watch_in<R>(watched: &Watched, f: impl FnOnce(&mut Watch) -> R) -> R {
     f(watched.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
 }
 
-/// One round of the scanner: hashes the memory of each texture `watched` lists, without holding
-/// it, and marks those that changed since they were last read whole.
-fn scan_round(watched: &Watched, buf: &mut [u8]) {
-    let list: Vec<(usize, (usize, usize, bool, u64))> = watch_in(watched, |w| {
-        let Watch { entries, pools, seen, partial, epoch, .. } = w;
-        pools.retain(|k, _| entries.contains_key(k));
-        seen.retain(|k, _| entries.contains_key(k));
-        partial.retain(|k| entries.contains_key(k));
-        epoch.retain(|k, _| entries.contains_key(k));
-        entries.iter().map(|(&k, &v)| (k, v)).collect()
-    });
-    for &(key, entry) in &list {
-        let (at, size, target, _) = entry;
-        // What it is compared with; `None` (skipped) if it was released since the list.
-        let known = |w: &Watch| {
-            (w.entries.get(&key) == Some(&entry))
-                .then(|| (w.seen.get(&key).copied(), w.epoch.get(&key).copied().unwrap_or(0)))
-        };
-        let Some((state @ (before, _), was_partial, pool)) = watch_in(watched, |w| {
-            known(w).map(|s| (s, w.partial.contains(&key), w.pools.get(&key).cloned()))
-        }) else {
-            continue;
-        };
-        // Big: one chunk-parallel read_into + hash_of; small: stream through buf.
-        let (h, unreadable) = if size >= buf.len() && size > (1 << 20) {
-            let mut whole = vec![0u8; size];
-            let unreadable = read_into(pool.as_deref(), at, &mut whole, was_partial);
-            scan_pace(size);
-            (hash_of(&whole), unreadable)
-        } else {
+/// What one scanned texture produced: its hash, and the state it was compared with.
+struct Scanned {
+    key: usize,
+    entry: (usize, usize, bool, u64),
+    hash: ContentHash,
+    unreadable: bool,
+    target: bool,
+    state: (Option<ContentHash>, u64),
+}
+
+thread_local! {
+    static SCAN_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Reads and hashes one watched texture without holding `watched`.
+fn scan_one(
+    watched: &Watched,
+    key: usize,
+    entry: (usize, usize, bool, u64),
+    buf_len: usize,
+) -> Option<Scanned> {
+    let (at, size, target, _) = entry;
+    let known = |w: &Watch| {
+        (w.entries.get(&key) == Some(&entry))
+            .then(|| (w.seen.get(&key).copied(), w.epoch.get(&key).copied().unwrap_or(0)))
+    };
+    let (state, was_partial, pool) = watch_in(watched, |w| {
+        known(w).map(|s| (s, w.partial.contains(&key), w.pools.get(&key).cloned()))
+    })?;
+    // Big: chunk-parallel read_into + hash_of; small: stream through a thread-local scratch.
+    let (hash, unreadable) = if size >= buf_len && size > (1 << 20) {
+        let mut whole = vec![0u8; size];
+        let unreadable = read_into(pool.as_deref(), at, &mut whole, was_partial);
+        scan_pace(size);
+        (hash_of(&whole), unreadable)
+    } else {
+        SCAN_BUF.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            if scratch.len() < buf_len {
+                scratch.resize(buf_len, 0);
+            }
+            let buf = &mut scratch[..buf_len];
             let mut h = ContentHasher::new();
             let mut unreadable = false;
             for off in (0..size).step_by(buf.len()) {
@@ -999,24 +1011,44 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
                 scan_pace(n);
             }
             (h.finalize(), unreadable)
-        };
-        watch_in(watched, |w| {
-            // Released, or begun/applied by a submission while it was hashed here: this reading is
-            // the older one, and the next round compares with the submission's.
-            if known(w) != Some(state) {
-                return;
+        })
+    };
+    Some(Scanned { key, entry, hash, unreadable, target, state })
+}
+
+/// One round of the scanner: hashes watched textures on the rayon pool, then applies under the lock.
+fn scan_round(watched: &Watched, buf: &mut [u8]) {
+    let list: Vec<(usize, (usize, usize, bool, u64))> = watch_in(watched, |w| {
+        let Watch { entries, pools, seen, partial, epoch, .. } = w;
+        pools.retain(|k, _| entries.contains_key(k));
+        seen.retain(|k, _| entries.contains_key(k));
+        partial.retain(|k| entries.contains_key(k));
+        epoch.retain(|k, _| entries.contains_key(k));
+        entries.iter().map(|(&k, &v)| (k, v)).collect()
+    });
+    let scanned: Vec<Option<Scanned>> = list
+        .par_iter()
+        .map(|&(key, entry)| scan_one(watched, key, entry, buf.len()))
+        .collect();
+    watch_in(watched, |w| {
+        for s in scanned.into_iter().flatten() {
+            let known = (w.entries.get(&s.key) == Some(&s.entry))
+                .then(|| (w.seen.get(&s.key).copied(), w.epoch.get(&s.key).copied().unwrap_or(0)));
+            if known != Some(s.state) {
+                continue;
             }
-            if unreadable {
-                w.partial.insert(key);
+            if s.unreadable {
+                w.partial.insert(s.key);
             } else {
-                w.partial.remove(&key);
+                w.partial.remove(&s.key);
             }
-            w.seen.insert(key, h);
-            if before != Some(h) && !(target && before.is_none()) {
-                w.dirty.insert(key);
+            w.seen.insert(s.key, s.hash);
+            let (before, _) = s.state;
+            if before != Some(s.hash) && !(s.target && before.is_none()) {
+                w.dirty.insert(s.key);
             }
-        });
-    }
+        }
+    });
 }
 
 /// `VICTORY_TEXTURE_SCAN_MBPS=<n>`: the scanner reads at most `n` MiB of title memory a second
