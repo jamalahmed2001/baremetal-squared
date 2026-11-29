@@ -3111,11 +3111,56 @@ impl<'a> Lower<'a> {
     /// that writes it applied to its operands' numbers, as the console does;
     /// with host lanes (`MaskData::Host`), only wave-size-safe bitwise ops
     /// and selects on host ballots.
+    /// Why an unwritten mask value cannot be a number: spilled to a VGPR lane
+    /// and read back into a join, a join with no spill, or a live-in.
+    fn unwritten_mask(&self, lo: Value) -> Why {
+        const SPILL: Why = "a lane mask holding lanes elsewhere read as data: a mask spilled to a \
+                            VGPR lane and read back, at a join with no writing instruction";
+        const JOIN: Why = "a lane mask holding lanes elsewhere read as data: a join with no \
+                           writing instruction";
+        const INPUT: Why = "a lane mask holding lanes elsewhere read as data: a program input";
+        let Some(&(b, i)) = self.phi_at.get(&lo) else {
+            return INPUT;
+        };
+        let spilled = self.x.p.blocks[b].phis[i]
+            .args
+            .iter()
+            .any(|a| self.x.st.restored.contains_key(a));
+        if spilled { SPILL } else { JOIN }
+    }
+
+    /// Both dwords of a mask that is only a join of other masks: each edge's
+    /// mask number, so inactive-lane bits a ballot at the join would drop stay.
+    fn mask_number_join(&mut self, b: usize, i: usize, lo: Value) -> Result<(V, V), Why> {
+        const JOIN: Why = "a lane mask holding lanes elsewhere read as data: a join with no \
+                           writing instruction";
+        if let Some(&xy) = self.ballots.get(&lo) {
+            return Ok(xy);
+        }
+        let at = self.block[b].ok_or(JOIN)?;
+        let (plo, phi_) = (self.s.m.phi(at, self.s.t.i32), self.s.m.phi(at, self.s.t.i32));
+        self.ballots.insert(lo, (plo, phi_));
+        let p = self.x.p;
+        let phi = &p.blocks[b].phis[i];
+        let mut incoming_lo = Vec::with_capacity(phi.args.len());
+        let mut incoming_hi = Vec::with_capacity(phi.args.len());
+        for (n, &arg) in phi.args.iter().enumerate() {
+            let pred = p.blocks[b].preds.get(n).copied().ok_or(JOIN)?;
+            let qb = self.tail[pred].ok_or(JOIN)?;
+            let qb = self.edges.get(&(pred, b)).copied().unwrap_or(qb);
+            let (al, ah) = self.mask_number(arg)?;
+            incoming_lo.push((al, qb));
+            incoming_hi.push((ah, qb));
+        }
+        self.s.m.set_phi(plo, incoming_lo);
+        self.s.m.set_phi(phi_, incoming_hi);
+        Ok((plo, phi_))
+    }
+
     fn mask_number(&mut self, lo: Value) -> Result<(V, V), Why> {
         // Each way out names where the mask comes from, so a refusal log says which is missing.
         const STAGE: Why = "a lane mask holding lanes elsewhere read as data: in a mesh, hull or \
                             geometry program";
-        const INPUT: Why = "a lane mask holding lanes elsewhere read as data: a program input";
         const VECTOR: Why = "a lane mask holding lanes elsewhere read as data: not written by a \
                              scalar ALU instruction";
         const WIDTH: Why = "a lane mask holding lanes elsewhere read as data: written by a scalar \
@@ -3132,6 +3177,10 @@ impl<'a> Lower<'a> {
             return Err(STAGE);
         }
         let p = self.x.p;
+        // A mask spilled to a VGPR lane and read back: the spilled SGPR's number.
+        if let Some(&src) = self.x.st.restored.get(&lo) {
+            return self.mask_number(src);
+        }
         // A register the compiler reuses: a mask on one path, data on another.
         if let Some(&(b, i)) = self.phi_at.get(&lo)
             && p.blocks[b].phis[i]
@@ -3141,18 +3190,31 @@ impl<'a> Lower<'a> {
         {
             return Err("a register joining a lane mask and data, read as data");
         }
-        let &b = self.def_block.get(&lo).ok_or(INPUT)?;
+        // A join of masks only: join their numbers (inactive bits a ballot drops).
+        if let Some(&(b, i)) = self.phi_at.get(&lo)
+            && p.blocks[b].phis[i]
+                .args
+                .iter()
+                .all(|a| self.x.st.masks.contains_key(a))
+        {
+            return self.mask_number_join(b, i, lo);
+        }
+        if self.phi_at.contains_key(&lo) || !self.def_block.contains_key(&lo) {
+            return Err(self.unwritten_mask(lo));
+        }
+        let &b = self.def_block.get(&lo).unwrap();
         let inst = p.blocks[b]
             .insts
             .iter()
             .find(|i| i.writes.iter().any(|w| w.1 == lo))
-            .ok_or(INPUT)?;
+            .ok_or_else(|| self.unwritten_mask(lo))?;
         let Fields::Sop {
             dst: Some(Operand::Scalar { code, .. }),
             src,
             ..
         } = &inst.fields
         else {
+            // A VALU write (readlane of a spill) that structure did not restore.
             return Err(VECTOR);
         };
         let wave64 = self.x.native.wave64;

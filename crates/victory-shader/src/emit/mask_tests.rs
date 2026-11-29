@@ -1013,6 +1013,64 @@ fn a_merge_of_another_mask_is_no_merge_of_the_old_one() {
 }
 
 
+/// A mask spilled to a VGPR lane, read back, and joined where no instruction writes it: the
+/// join's number is the spill's (not a ballot that drops inactive lanes). Shape of #574.
+#[test]
+fn a_mask_spilled_to_a_vgpr_lane_and_read_back_at_a_join_has_a_number() {
+    // Branch on whether the compare mask is empty: path_a spills it to v1 lane 3 and
+    // reads it back into s[2:3]; path_b copies EXEC. The join of s2 is then read as data.
+    let body: &[u32] = &[
+        0x7D82_0085, // v_cmp_lt_u32 vcc, 5, v0
+        0x8784_7E6A, // s_and_b64 s[4:5], vcc, exec
+        0xBF07_8004, // s_cmp_lg_u32 s4, 0
+        0xBF85_0008, // s_cbranch_scc1 path_b
+        // path_a (s4 == 0): still spill/restore a defined mask (EXEC)
+        0xBE82_047E, // s_mov_b64 s[2:3], exec
+        0xD761_0001, // v_writelane_b32 v1, s2, 3
+        0x0001_0602,
+        0xD760_0002, // v_readlane_b32 s2, v1, 3
+        0x0001_0701,
+        0xBF82_0001, // s_branch join
+        // path_b:
+        0xBE82_0404, // s_mov_b64 s[2:3], s[4:5]
+        // join:
+        0x7E02_0202, // v_mov_b32 v1, s2
+    ];
+    for (lanes, host32) in [(64, false), (64, true), (32, true)] {
+        let r = lowered(body, lanes, host32);
+        assert!(r.is_ok(), "{lanes} host32={host32}: {:?}", r.err());
+    }
+}
+
+/// A look-alike join of two compare masks (no spill): if refused, the message names the join,
+/// not "a program input".
+#[test]
+fn a_join_of_two_compares_is_no_spilled_mask() {
+    let body: &[u32] = &[
+        0x7D82_0085, // v_cmp_lt_u32 vcc, 5, v0
+        0xBF07_806A, // s_cmp_lg_u32 vcc_lo, 0
+        0xBF85_0003, // s_cbranch_scc1 path_b
+        0xBE82_046A, // s_mov_b64 s[2:3], vcc
+        0xBF82_0002, // s_branch join
+        0x7D84_008A, // path_b: v_cmp_gt_u32 vcc, 10, v0
+        0xBE82_046A, // s_mov_b64 s[2:3], vcc
+        // join
+        0x7E02_0202, // v_mov_b32 v1, s2
+    ];
+    for (lanes, host32) in [(64, false), (64, true)] {
+        match lowered(body, lanes, host32) {
+            Ok(_) => {}
+            Err(e) => {
+                let s = e.to_string();
+                assert!(
+                    !s.contains("a program input"),
+                    "{lanes} host32={host32}: still says program input: {s}"
+                );
+            }
+        }
+    }
+}
+
 /// A mesh program (the NGG stage) gets eight system SGPRs and at most 32 user SGPRs from s8,
 /// so an SGPR from s40 up that it reads before writing holds what the last wave left: zero, as
 /// in compute. The world's mesh programs read such registers on paths only an empty EXEC
