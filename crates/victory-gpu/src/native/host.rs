@@ -114,6 +114,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// 4 KiB title pages covered by at least one [`NativeHeap::title_views`] entry (refcount).
     /// `follow_title_pages` uses this to skip the full view walk when dirty ranges miss every view.
     title_view_pages: RefCell<HashMap<u32, u32>>,
+    /// Dirty-page → followed views: `(heap.start, view index)` covering that 4 KiB page.
+    /// Change-only follow checks only these candidates (O(dirty×views/page)), not every title_view.
+    title_view_owners: RefCell<HashMap<u32, Vec<(u64, usize)>>>,
     /// Number of title_views currently tracked in [`Self::title_view_pages`].
     title_view_n: Cell<u64>,
     /// Cross-execute prep replay when the command stream matches and pool dirty is empty
@@ -650,6 +653,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             follow_checked: Cell::new(0),
             follow_skipped: Cell::new(0),
             title_view_pages: RefCell::new(HashMap::new()),
+            title_view_owners: RefCell::new(HashMap::new()),
             title_view_n: Cell::new(0),
             encode_replay: std::env::var("VICTORY_ENCODE_REPLAY").as_deref() != Ok("0"),
             encode_replayed: Cell::new(0),
@@ -1573,37 +1577,50 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// G-buffer culling programs' 174 MB view, #258), so no bound table brings it back to
     /// [`Self::remirror_tables`], and the title writes the entry once, early, while it keeps
     /// mapping pages into the range. Costs one comparison while the pool table is unchanged.
-    /// Cover or uncover 4 KiB pages under a title buffer view (refcount in [`Self::title_view_pages`]).
-    fn cover_title_view_pages(&self, addr: u64, len: u64, add: bool) {
+    /// Cover or uncover 4 KiB pages under a title buffer view (refcount + owner list).
+    fn cover_title_view_pages(&self, heap_start: u64, index: usize, addr: u64, len: u64, add: bool) {
         let Some((base, end)) = Self::alias_range(addr, len) else {
             return;
         };
         let start = (base as usize) & !0xfff;
         let stop = ((end as usize) + 0xfff) & !0xfff;
         let mut pages = self.title_view_pages.borrow_mut();
+        let mut owners = self.title_view_owners.borrow_mut();
+        let owner = (heap_start, index);
         for at in (start..stop).step_by(0x1000) {
             let key = (at >> 12) as u32;
             if add {
                 *pages.entry(key).or_insert(0) += 1;
-            } else if let Some(n) = pages.get_mut(&key) {
-                *n -= 1;
-                if *n == 0 {
-                    pages.remove(&key);
+                owners.entry(key).or_default().push(owner);
+            } else {
+                if let Some(n) = pages.get_mut(&key) {
+                    *n -= 1;
+                    if *n == 0 {
+                        pages.remove(&key);
+                    }
+                }
+                if let Some(list) = owners.get_mut(&key) {
+                    if let Some(i) = list.iter().position(|&o| o == owner) {
+                        list.swap_remove(i);
+                    }
+                    if list.is_empty() {
+                        owners.remove(&key);
+                    }
                 }
             }
         }
     }
 
-    /// Insert, replace, or clear one heap's followed title view; keeps [`Self::title_view_pages`].
+    /// Insert, replace, or clear one heap's followed title view; keeps page cover + owners.
     fn set_title_view(&self, heap: &NativeHeap<B>, index: usize, view: Option<super::list::TitleView>) {
         let mut tv = heap.title_views.borrow_mut();
         if let Some((a, l, _)) = tv.get(&index).copied() {
-            self.cover_title_view_pages(a, l, false);
+            self.cover_title_view_pages(heap.start, index, a, l, false);
             self.title_view_n.set(self.title_view_n.get().saturating_sub(1));
         }
         match view {
             Some(v) => {
-                self.cover_title_view_pages(v.0, v.1, true);
+                self.cover_title_view_pages(heap.start, index, v.0, v.1, true);
                 self.title_view_n.set(self.title_view_n.get() + 1);
                 tv.insert(index, v);
             }
@@ -1639,6 +1656,29 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
+    /// Views covering any page of `dirty` (unique by heap.start + index). Empty when miss-all.
+    fn dirty_title_view_candidates(&self, dirty: &super::memory::DirtyRanges) -> Vec<(u64, usize)> {
+        let super::memory::DirtyRanges::Ranges(r) = dirty else {
+            return Vec::new();
+        };
+        let owners = self.title_view_owners.borrow();
+        let mut out: Vec<(u64, usize)> = Vec::new();
+        for &(a, e) in r {
+            let start = a & !0xfff;
+            let stop = (e + 0xfff) & !0xfff;
+            let mut at = start;
+            while at < stop {
+                if let Some(list) = owners.get(&((at >> 12) as u32)) {
+                    out.extend_from_slice(list);
+                }
+                at += 0x1000;
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// With `VICTORY_FOLLOW_CHANGED` (default on), only views overlapping
     /// [`super::memory::PoolTable::take_dirty`] ranges are signature-checked.
     fn follow_title_pages(&self) {
@@ -1652,17 +1692,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return;
         }
         let filter = self.follow_changed && !matches!(dirty, super::memory::DirtyRanges::Full);
-        // Dirty pages that no followed view covers: skip the O(views) walk (run 994: follow_skip
-        // ~678k with follow_check=0 still cost ~55 ms under TITLE).
-        if filter && !self.dirty_hits_title_views(&dirty) {
-            let n = self.title_view_n.get();
-            if n > 0 {
-                self.follow_skipped.set(self.follow_skipped.get() + n);
-                #[cfg(target_os = "macos")]
-                frame_time::count(Metric::FollowSkip, n);
-            }
-            return;
-        }
         let heaps: Vec<Rc<NativeHeap<B>>> = self.heaps.borrow().clone();
         static LOOKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let looks = LOOKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -1673,52 +1702,87 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 .collect();
             tracing::info!(looks, generation, ?large, "following the title's pages under heap buffer views");
         }
-        let mut walked: HashMap<(u64, u64), Option<u64>> = HashMap::new();
-        let mut skipped = 0u64;
-        for heap in heaps {
-            let moved: Vec<_> = heap
-                .title_views
-                .borrow()
-                .iter()
-                .filter_map(|(index, &(addr, len, was))| {
-                    if filter {
-                        match Self::alias_range(addr, len) {
-                            Some((base, end)) if !dirty.overlaps(base as usize, end as usize) => {
-                                skipped += 1;
-                                return None;
-                            }
-                            _ => {}
-                        }
-                    }
-                    self.follow_checked.set(self.follow_checked.get() + 1);
+
+        // Change-only: visit only views that own a dirty page (no O(title_views) scan).
+        let candidates: Option<Vec<(u64, usize)>> = if filter {
+            if !self.dirty_hits_title_views(&dirty) {
+                let n = self.title_view_n.get();
+                if n > 0 {
+                    self.follow_skipped.set(self.follow_skipped.get() + n);
                     #[cfg(target_os = "macos")]
-                    frame_time::count(Metric::FollowCheck, 1);
-                    let now = match Self::alias_range(addr, len) {
-                        Some(range) => *walked.entry(range).or_insert_with(|| self.alias_signature(addr, len)),
-                        None => None,
-                    };
-                    (now != was).then_some((index, addr, len, was, now))
-                })
-                .collect();
-            for (index, addr, len, was, now) in moved {
-                let handle = heap.start + index as u64 * Self::step(heap.kind);
-                let result = self.mirror(handle);
-                if let Ok(false) = result {
-                    self.set_title_view(&heap, index, None);
+                    frame_time::count(Metric::FollowSkip, n);
                 }
-                static LARGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                static SMALL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                let logged = if len >= 16 << 20 { &LARGE } else { &SMALL };
-                if logged.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
-                    let sig = |s: Option<u64>| s.map(|s| format!("{s:#x}"));
-                    tracing::info!(index, addr = format!("{addr:#x}"), len, was = ?sig(was), now = ?sig(now), ?result, "a heap buffer view's title pages changed: mirrored again");
-                }
+                return;
             }
-        }
-        if skipped > 0 {
-            self.follow_skipped.set(self.follow_skipped.get() + skipped);
+            let c = self.dirty_title_view_candidates(&dirty);
+            let n = self.title_view_n.get();
+            let checked = c.len() as u64;
+            let skipped = n.saturating_sub(checked);
+            if skipped > 0 {
+                self.follow_skipped.set(self.follow_skipped.get() + skipped);
+                #[cfg(target_os = "macos")]
+                frame_time::count(Metric::FollowSkip, skipped);
+            }
+            Some(c)
+        } else {
+            None
+        };
+
+        let mut walked: HashMap<(u64, u64), Option<u64>> = HashMap::new();
+        let by_start: HashMap<u64, Rc<NativeHeap<B>>> =
+            heaps.iter().map(|h| (h.start, h.clone())).collect();
+
+        let check_one = |host: &Self,
+                         heap: &Rc<NativeHeap<B>>,
+                         index: usize,
+                         addr: u64,
+                         len: u64,
+                         was: Option<u64>,
+                         walked: &mut HashMap<(u64, u64), Option<u64>>| {
+            host.follow_checked.set(host.follow_checked.get() + 1);
             #[cfg(target_os = "macos")]
-            frame_time::count(Metric::FollowSkip, skipped);
+            frame_time::count(Metric::FollowCheck, 1);
+            let now = match Self::alias_range(addr, len) {
+                Some(range) => *walked
+                    .entry(range)
+                    .or_insert_with(|| host.alias_signature(addr, len)),
+                None => None,
+            };
+            if now == was {
+                return;
+            }
+            let handle = heap.start + index as u64 * Self::step(heap.kind);
+            let result = host.mirror(handle);
+            if let Ok(false) = result {
+                host.set_title_view(heap, index, None);
+            }
+            static LARGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            static SMALL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let logged = if len >= 16 << 20 { &LARGE } else { &SMALL };
+            if logged.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                let sig = |s: Option<u64>| s.map(|s| format!("{s:#x}"));
+                tracing::info!(index, addr = format!("{addr:#x}"), len, was = ?sig(was), now = ?sig(now), ?result, "a heap buffer view's title pages changed: mirrored again");
+            }
+        };
+
+        if let Some(cands) = candidates {
+            for (heap_start, index) in cands {
+                let Some(heap) = by_start.get(&heap_start) else {
+                    continue;
+                };
+                let Some(&(addr, len, was)) = heap.title_views.borrow().get(&index) else {
+                    continue;
+                };
+                check_one(self, heap, index, addr, len, was, &mut walked);
+            }
+            return;
+        }
+
+        for heap in &heaps {
+            let views: Vec<_> = heap.title_views.borrow().iter().map(|(i, v)| (i, *v)).collect();
+            for (index, (addr, len, was)) in views {
+                check_one(self, heap, index, addr, len, was, &mut walked);
+            }
         }
     }
 
@@ -2140,8 +2204,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.heaps.borrow_mut().retain(|h| {
             if h.start == start {
                 h.records.set(super::list::Records::Released);
-                for (_, &(a, l, _)) in h.title_views.borrow().iter() {
-                    self.cover_title_view_pages(a, l, false);
+                for (i, &(a, l, _)) in h.title_views.borrow().iter() {
+                    self.cover_title_view_pages(h.start, i, a, l, false);
                     self.title_view_n.set(self.title_view_n.get().saturating_sub(1));
                 }
             }
