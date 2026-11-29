@@ -39,6 +39,8 @@ pub mod freed;
 mod entries;
 #[cfg(target_os = "macos")]
 pub(crate) mod glue;
+#[cfg(target_os = "macos")]
+pub(crate) mod quality_dial;
 pub mod host;
 pub mod list;
 pub mod memory;

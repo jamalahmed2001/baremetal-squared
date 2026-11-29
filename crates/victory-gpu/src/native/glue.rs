@@ -3363,28 +3363,14 @@ fn stage_hashes(pipeline: usize) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// `VICTORY_SKIP_PIPELINES=<hash>[,<hash>...]` (debugging): whether title pipeline `pipeline`
-/// has a shader of one of the listed 16-digit hashes, so that its draws and dispatches are
-/// dropped (to see which work makes a fault in the picture). Read once; off when unset.
-fn skipped_pipeline(pipeline: usize) -> bool {
-    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
-        crate::pipeline::parse_skip_hashes(&std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default())
-    });
-    !hashes.is_empty()
-        && crate::pipeline::native_stages(pipeline as This)
-            .is_some_and(|(stages, _)| stages.iter().any(|(_, sh)| hashes.contains(&sh.hash)))
-}
-
-/// A dispatch of a pipeline `VICTORY_SKIP_PIPELINES` lists: counted as dropped and noted in the
-/// pass trace. Returns whether it was skipped.
+/// A dispatch skipped by `VICTORY_SKIP_PIPELINES` or a quality dial. Returns whether it was skipped.
 fn skipped_dispatch(t: &MetalTitle, l: &mut MetalList, how: &str) -> bool {
-    if !skipped_pipeline(l.pipeline) {
+    let Some(why) = super::quality_dial::pipeline_skip_reason(l.pipeline) else {
         return false;
-    }
-    dropped("a dispatch skipped by VICTORY_SKIP_PIPELINES");
+    };
+    dropped(super::quality_dial::dispatch_drop_why(why));
     if pass_on() {
-        pass_note(t, l, &format!("dispatch {how}"), "skipped by VICTORY_SKIP_PIPELINES", true, 1);
+        pass_note(t, l, &format!("dispatch {how}"), &format!("skipped by {why}"), true, 1);
     }
     true
 }
@@ -3585,8 +3571,8 @@ fn graphics(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<bool> {
 }
 
 fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<bool> {
-    if skipped_pipeline(l.pipeline) {
-        dropped("a draw skipped by VICTORY_SKIP_PIPELINES");
+    if let Some(why) = super::quality_dial::pipeline_skip_reason(l.pipeline) {
+        dropped(super::quality_dial::draw_drop_why(why));
         trace_drop(l);
         return None;
     }
