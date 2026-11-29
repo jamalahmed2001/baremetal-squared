@@ -5094,6 +5094,18 @@ mod lock_batch_tests {
         crate::native::BLOCK_TITLE_PUMP.store(false, Ordering::Release);
     }
 
+    /// Pump-block does not lock out TITLE takes — execute prep cannot offlock like texture prepare.
+    #[test]
+    fn block_title_pump_still_allows_title_takes() {
+        let _serial = serial();
+        let Ok(_) = victory_metal::metal::Metal::new() else { return; };
+        let _ = with_title(|_| ());
+        crate::native::BLOCK_TITLE_PUMP.store(true, Ordering::Release);
+        let took = with_title(|t| t.holds());
+        crate::native::BLOCK_TITLE_PUMP.store(false, Ordering::Release);
+        assert!(took.is_some(), "TITLE remains usable while pump is blocked");
+    }
+
     #[test]
     fn mirror_ranges_plans_outside_title_still_one_take() {
         let _serial = serial();

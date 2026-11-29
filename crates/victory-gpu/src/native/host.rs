@@ -5429,6 +5429,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// `ExecuteCommandLists` plus the queue's waits and signals: resolve every title address, group
     /// the commands into compute, render and blit passes in order, and queue them. Never waits.
+    /// Follow/prep/remirror mutate host heaps — TITLE only; see `reports/gpu-clock-span.md`.
     pub fn execute(
         &self,
         queue: &B::Queue,
