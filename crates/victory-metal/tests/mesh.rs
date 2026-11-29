@@ -94,6 +94,7 @@ fn triangle_direct_and_indirect(amplified: bool) {
                 color: vec![ColorTarget {
                     texture: &color,
                     clear: Some([0.; 4]),
+                    store: true,
                 }],
                 depth: None,
                 draws: vec![draw],
@@ -172,6 +173,7 @@ fn submit_mesh<'a>(
         color: vec![ColorTarget {
             texture: color,
             clear: Some([0., 0., 1., 1.]),
+            store: true,
         }],
         depth: None,
         draws: vec![draw],

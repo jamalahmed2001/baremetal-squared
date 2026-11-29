@@ -4492,7 +4492,7 @@ impl Metal {
         self.encode_render(
             cb,
             &RenderPass {
-                color: vec![ColorTarget { texture: &scratch, clear: Some(color) }],
+                color: vec![ColorTarget { texture: &scratch, clear: Some(color), store: true }],
                 depth: None,
                 draws: vec![],
             },
@@ -4590,7 +4590,11 @@ impl Metal {
             // SAFETY: colour attachment index below 8.
             let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
             a.setTexture(Some(&c.texture.tex));
-            a.setStoreAction(MTLStoreAction::Store);
+            a.setStoreAction(if c.store {
+                MTLStoreAction::Store
+            } else {
+                MTLStoreAction::DontCare
+            });
             match c.clear {
                 Some(v) => {
                     a.setLoadAction(MTLLoadAction::Clear);
@@ -4659,7 +4663,12 @@ impl Metal {
         if let Some(dp) = &rp.depth {
             let a = desc.depthAttachment();
             a.setTexture(Some(&dp.texture.tex));
-            a.setStoreAction(MTLStoreAction::Store);
+            let store = if dp.store {
+                MTLStoreAction::Store
+            } else {
+                MTLStoreAction::DontCare
+            };
+            a.setStoreAction(store);
             match dp.clear {
                 Some(v) => {
                     a.setLoadAction(MTLLoadAction::Clear);
@@ -4671,7 +4680,7 @@ impl Metal {
             if dp.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8 {
                 let a = desc.stencilAttachment();
                 a.setTexture(Some(&dp.texture.tex));
-                a.setStoreAction(MTLStoreAction::Store);
+                a.setStoreAction(store);
                 match dp.clear_stencil {
                     Some(v) => {
                         a.setLoadAction(MTLLoadAction::Clear);
@@ -5403,7 +5412,7 @@ mod render_target_tests {
         let queue = metal.create_queue().unwrap();
         let fence = metal.create_fence(0).unwrap();
         let passes = [Pass::Render(RenderPass {
-            color: vec![ColorTarget { texture: target, clear }],
+            color: vec![ColorTarget { texture: target, clear, store: true }],
             depth: None,
             draws: viewports.iter().map(|&viewport| Draw {
                 pipeline: &pipeline,

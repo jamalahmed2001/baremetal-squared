@@ -1907,6 +1907,8 @@ A render target view whose host texture cannot be made keeps its attachment slot
 
 A render target view's format says how its writes are stored, so a view that names the other format of its texture's sRGB pair (R8G8B8A8 or B8G8R8A8, UNORM against UNORM_SRGB) is drawn and cleared through a host view of the texture in that format (`Title::target_of`). The title draws its boot movie through a plain view (28) of an sRGB texture (29): drawn into the texture itself, the picture was encoded a second time and shown too bright. A described single-sampled 1D or 2D view selects one mip and one array slice. Both the draw binding and the clear use a cached Metal view narrowed to that subresource, so the render pass uses the selected mip's size and distinct attachments do not merge into one pass. Invalid ranges, nonzero planes, and unsupported explicit layered 1D/2D or multisampled views are refused. A null description or a 3D view based at mip 0 and W slice 0 keeps the existing base attachment. Rectangles in a clear remain unsupported.
 
+Full attachment clears that immediately precede draws into the same colour/depth `Rc`s fold into that draw pass's Metal load action (`NativeHost::execute`), so Apple Silicon pays one tile round-trip instead of two. A twin depth blit before the draw, or a rectangle clear, keeps the clear as its own pass. When the next pass that names an attachment clears it, the earlier pass stores with `DontCare`. See `reports/gpu-pass-overhead.md`.
+
 ### Scaled byte vertex fetches
 
 The shared shader translator supports GFX10 `8`, `8_8`, and `8_8_8_8` USCALED/SSCALED

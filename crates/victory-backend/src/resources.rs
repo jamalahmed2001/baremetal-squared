@@ -604,6 +604,8 @@ pub struct ColorTarget<'a, B: GraphicsBackend + ?Sized> {
     pub texture: &'a B::Texture,
     /// `None` loads the previous contents.
     pub clear: Option<[f32; 4]>,
+    /// When false, the encoder uses `DontCare` store (next use clears, or nothing reads).
+    pub store: bool,
 }
 
 pub struct DepthTarget<'a, B: GraphicsBackend + ?Sized> {
@@ -611,6 +613,8 @@ pub struct DepthTarget<'a, B: GraphicsBackend + ?Sized> {
     pub clear: Option<f32>,
     /// Independent stencil load action; `None` preserves the existing plane.
     pub clear_stencil: Option<u8>,
+    /// When false, depth/stencil use `DontCare` store.
+    pub store: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

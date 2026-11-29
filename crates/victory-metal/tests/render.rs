@@ -146,11 +146,13 @@ impl<'a> Scene<'a> {
             color: vec![ColorTarget {
                 texture: &self.color,
                 clear: Some(clear),
+                store: true,
             }],
             depth: Some(DepthTarget {
                 texture: &self.depth,
                 clear: Some(1.0),
                 clear_stencil: Some(0),
+                store: true,
             }),
             draws,
         })
@@ -768,11 +770,13 @@ fn a_target_drawn_in_one_pass_is_sampled_by_the_next() {
             color: vec![ColorTarget {
                 texture: &out,
                 clear: Some([0.0, 0.0, 1.0, 1.0]),
+                store: true,
             }],
             depth: Some(DepthTarget {
                 texture: &s.depth,
                 clear: Some(1.0),
                 clear_stencil: Some(0),
+                store: true,
             }),
             draws: vec![present],
         });
@@ -887,11 +891,13 @@ fn heap_sampled(m: &Metal, ps: &str, index: usize, sampler: [u32; 10]) -> [u8; 4
         color: vec![ColorTarget {
             texture: &out,
             clear: Some([0.0, 0.0, 1.0, 1.0]),
+            store: true,
         }],
         depth: Some(DepthTarget {
             texture: &s.depth,
             clear: Some(1.0),
             clear_stencil: Some(0),
+            store: true,
         }),
         draws: vec![present],
     });

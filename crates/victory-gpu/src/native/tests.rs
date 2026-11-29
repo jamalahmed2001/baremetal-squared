@@ -1834,12 +1834,69 @@ fn a_dropped_dispatch_between_two_draws_keeps_them_in_two_passes() {
     run(&h, &[&l]);
 
     assert_eq!(h.unset_roots(), 1);
-    assert_eq!(h.passes(), 3, "the clear, and a pass for each draw");
+    assert_eq!(h.passes(), 2, "clear folds into the first draw; second draw stays separate");
     let mut out = vec![0u8; W * W * 4];
     h.backend.read_texture(&color, 0, 0, &mut out, W * 4, 0);
     let px = |x: usize, y: usize| <[u8; 4]>::try_from(&out[(y * W + x) * 4..][..4]).unwrap();
     assert_eq!(px(4, 8), [255, 0, 0, 255], "the first draw");
     assert_eq!(px(11, 8), [0, 255, 0, 255], "the second draw");
+    assert_eq!(px(0, 0), [0, 0, 255, 255], "cleared corner");
+    drop((views, smp));
+}
+
+/// A full clear immediately before draws into the same targets is one Metal render pass: the clear
+/// becomes the load action, not a second encoder.
+#[test]
+fn a_clear_before_draws_folds_into_one_pass() {
+    let Some(h) = host() else { return };
+    const W: usize = 16;
+    let pool = Pool::new(&h, 2);
+    pool.write(
+        0,
+        &[
+            vertex(-0.5, -0.5, [1.0, 0.0, 0.0, 1.0]),
+            vertex(0.5, -0.5, [1.0, 0.0, 0.0, 1.0]),
+            vertex(0.0, 0.5, [1.0, 0.0, 0.0, 1.0]),
+        ],
+    );
+    let tri = triangle_pipeline(&h);
+    let mut rt = TextureDesc::d2(Format::Rgba8Unorm, W, W);
+    rt.render_target = true;
+    let color = h.texture(&rt).unwrap();
+    let white = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 1, 1)).unwrap();
+    h.backend.upload_texture(&white, 0, 0, &[255; 4], 4, 0);
+    h.register_texture(0xA11D0, &white);
+
+    let views = vec![0u32; 8 * 4];
+    let smp = vec![0u32; 4 * 4];
+    let (vstart, sstart) = (views.as_ptr() as u64, smp.as_ptr() as u64);
+    let vheap = h.heap(HeapKind::Resource, vstart, 4).unwrap();
+    let sheap = h.heap(HeapKind::Sampler, sstart, 4).unwrap();
+    let mut srv = [0u32; 10];
+    (srv[0], srv[1], srv[5]) = (28, 4, 1);
+    crate::descriptor::create_srv(std::ptr::null_mut(), 0xA11D0 as _, &srv, vstart);
+    let mut sw = [0u32; 27];
+    (sw[1], sw[2], sw[6], sw[7], sw[8]) = (1, 1, 3, 3, 3);
+    crate::descriptor::create_sampler_x(std::ptr::null_mut(), &sw, sstart);
+    assert!(h.mirror(vstart).unwrap() && h.mirror(sstart).unwrap());
+
+    let mut l = NativeList::default();
+    l.set_render_targets(std::slice::from_ref(&color), None);
+    l.clear_render_target(&color, [0.0, 0.0, 1.0, 1.0]);
+    l.set_graphics_pipeline(&tri, Topology::Triangles);
+    l.set_heaps(Some(&vheap), Some(&sheap));
+    l.set_graphics_root_constants(0, &[0.5f32.to_bits(), 0, 0, 0]);
+    l.set_graphics_root_table(1, &vheap, 0);
+    l.set_graphics_root_table(2, &sheap, 0);
+    l.set_vertex_buffer(0, pool.va(0));
+    l.draw_instanced(3, 1, 0, 0).unwrap();
+    let before = h.passes();
+    run(&h, &[&l]);
+    assert_eq!(h.passes(), before + 1, "clear + draw share one pass");
+    let mut out = vec![0u8; W * W * 4];
+    h.backend.read_texture(&color, 0, 0, &mut out, W * 4, 0);
+    let px = |x: usize, y: usize| <[u8; 4]>::try_from(&out[(y * W + x) * 4..][..4]).unwrap();
+    assert_eq!(px(8, 8), [255, 0, 0, 255], "inside the triangle");
     assert_eq!(px(0, 0), [0, 0, 255, 255], "cleared corner");
     drop((views, smp));
 }

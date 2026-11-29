@@ -1930,8 +1930,8 @@ impl<B: GraphicsBackend> NativeList<B> {
         &self.state.targets.color
     }
 
-    /// `ClearRenderTargetView`. shortcut: each clear is a render pass of its own (load action
-    /// clear); folding it into the following draws' pass saves one pass per clear.
+    /// `ClearRenderTargetView`. Full clears fold into the next same-attachment draw pass in
+    /// `NativeHost::execute` (one Metal encoder); rectangle clears stay their own pass.
     pub fn clear_render_target(&mut self, target: &Rc<B::Texture>, color: [f32; 4]) {
         self.cmds.push(Cmd::Clear {
             color: Some((target.clone(), color)),

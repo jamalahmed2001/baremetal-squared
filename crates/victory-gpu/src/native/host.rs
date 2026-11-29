@@ -513,11 +513,71 @@ fn indirect_size<B: GraphicsBackend>(cmd: &Cmd<B>) -> u64 {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Group {
     Compute(usize, usize),
     Blit(usize, usize),
     Render(usize, usize),
     Clear(usize),
+}
+
+/// True when the next pass that names `tex` as a colour/depth target clears it (so this pass
+/// need not store). Compute/blit in between may sample it — keep the store then.
+fn next_pass_clears<B: GraphicsBackend>(later: &[Pass<'_, B>], tex: &B::Texture) -> bool {
+    for p in later {
+        match p {
+            Pass::Render(rp) => {
+                for c in &rp.color {
+                    if std::ptr::eq(c.texture, tex) {
+                        return c.clear.is_some();
+                    }
+                }
+                if let Some(d) = &rp.depth
+                    && std::ptr::eq(d.texture, tex)
+                {
+                    return d.clear.is_some() || d.clear_stencil.is_some();
+                }
+            }
+            // Rectangle clears keep non-rect pixels; a prior store is still required.
+            Pass::ClearColorRects { .. } | Pass::Compute(_) | Pass::Blit(_) => return false,
+        }
+    }
+    false
+}
+
+/// Whether a full-attachment clear can become the load action of the next draw pass: same
+/// colour/depth `Rc`s, no rectangle list, and no twin blit before that draw (a twin would sit
+/// between the clear pass and the draws today; folding would clear after the copy).
+fn clear_folds_into_draw<B: GraphicsBackend>(clear: &Cmd<B>, draw: &Cmd<B>, twin: bool) -> bool {
+    if twin {
+        return false;
+    }
+    let (
+        Cmd::Clear {
+            color,
+            depth,
+            rects: None,
+        },
+        Cmd::Draw { targets, .. },
+    ) = (clear, draw)
+    else {
+        return false;
+    };
+    if color.is_none() && depth.is_none() {
+        return false;
+    }
+    if let Some((t, _)) = color
+        && !targets.color.iter().any(|c| Rc::ptr_eq(c, t))
+    {
+        return false;
+    }
+    if let Some((t, _, _)) = depth {
+        match &targets.depth {
+            Some(d) if Rc::ptr_eq(d, t) => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 type HeapPair<B> = (Option<Rc<NativeHeap<B>>>, Option<Rc<NativeHeap<B>>>);
@@ -5043,6 +5103,44 @@ impl<B: DescriptorBackend> NativeHost<B> {
             i = j;
         }
 
+        // Fold full clears into the next same-attachment draw pass (one Metal encoder / tile
+        // round-trip instead of two). `folded_clears[draw_cmd]` holds the clear command indices.
+        let mut folded_clears: HashMap<usize, Vec<usize>> = HashMap::new();
+        {
+            let mut folded = Vec::with_capacity(groups.len());
+            let mut gi = 0;
+            while gi < groups.len() {
+                if matches!(groups[gi], Group::Clear(_)) {
+                    let mut clears = Vec::new();
+                    while gi < groups.len() {
+                        match groups[gi] {
+                            Group::Clear(k) => {
+                                clears.push(k);
+                                gi += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if let Some(Group::Render(a, b)) = groups.get(gi).copied() {
+                        let twin = pre.get(a).is_some_and(|c| !c.is_empty());
+                        if clears.iter().all(|&k| clear_folds_into_draw(cmds[k], cmds[a], twin)) {
+                            folded_clears.insert(a, clears);
+                            folded.push(Group::Render(a, b));
+                            gi += 1;
+                            continue;
+                        }
+                    }
+                    for k in clears {
+                        folded.push(Group::Clear(k));
+                    }
+                    continue;
+                }
+                folded.push(groups[gi]);
+                gi += 1;
+            }
+            groups = folded;
+        }
+
         // Move root args out of prep before borrowing prep buffers into passes (no RootArgs clone).
         let mut roots: Vec<RootArgs> = preps.iter_mut().map(|p| std::mem::take(&mut p.root)).collect();
         let mut ps_roots: Vec<Option<RootArgs>> = preps.iter_mut().map(|p| p.ps_root.take()).collect();
@@ -5207,12 +5305,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             .map(|(t, c)| ColorTarget {
                                 texture: &**t,
                                 clear: Some(*c),
+                                store: true,
                             })
                             .collect(),
                         depth: depth.as_ref().map(|(t, d, s)| DepthTarget {
                             texture: &**t,
                             clear: *d,
                             clear_stencil: *s,
+                            store: true,
                         }),
                         draws: vec![],
                     }),
@@ -5226,6 +5326,48 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     else {
                         unreachable!()
                     };
+                    let mut color_clear: Vec<Option<[f32; 4]>> = vec![None; color.len()];
+                    let mut depth_clear: Option<f32> = None;
+                    let mut stencil_clear: Option<u8> = None;
+                    if let Some(clears) = folded_clears.get(a) {
+                        for &k in clears {
+                            match cmds[k] {
+                                Cmd::Clear {
+                                    color: Some((t, c)),
+                                    depth: None,
+                                    ..
+                                } => {
+                                    if let Some(i) = color.iter().position(|x| Rc::ptr_eq(x, t)) {
+                                        color_clear[i] = Some(*c);
+                                    }
+                                }
+                                Cmd::Clear {
+                                    color: None,
+                                    depth: Some((t, d, s)),
+                                    ..
+                                } => {
+                                    if depth.as_ref().is_some_and(|x| Rc::ptr_eq(x, t)) {
+                                        depth_clear = *d;
+                                        stencil_clear = *s;
+                                    }
+                                }
+                                Cmd::Clear {
+                                    color: Some((t, c)),
+                                    depth: Some((dt, d, s)),
+                                    ..
+                                } => {
+                                    if let Some(i) = color.iter().position(|x| Rc::ptr_eq(x, t)) {
+                                        color_clear[i] = Some(*c);
+                                    }
+                                    if depth.as_ref().is_some_and(|x| Rc::ptr_eq(x, dt)) {
+                                        depth_clear = *d;
+                                        stencil_clear = *s;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     let mut draws = Vec::with_capacity(b - a);
                     for k in *a..*b {
                         let Cmd::Draw {
@@ -5273,20 +5415,53 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Pass::Render(RenderPass {
                         color: color
                             .iter()
-                            .map(|t| ColorTarget {
+                            .zip(color_clear)
+                            .map(|(t, clear)| ColorTarget {
                                 texture: &**t,
-                                clear: None,
+                                clear,
+                                store: true,
                             })
                             .collect(),
                         depth: depth.as_ref().map(|t| DepthTarget {
                             texture: &**t,
-                            clear: None,
-                            clear_stencil: None,
+                            clear: depth_clear,
+                            clear_stencil: stencil_clear,
+                            store: true,
                         }),
                         draws,
                     })
                 }
             });
+        }
+        // TBDR: skip storing an attachment when the next pass that names it clears it.
+        for i in 0..passes.len() {
+            let discard_color;
+            let discard_depth;
+            {
+                let Pass::Render(rp) = &passes[i] else {
+                    continue;
+                };
+                discard_color = rp
+                    .color
+                    .iter()
+                    .map(|c| next_pass_clears(&passes[i + 1..], c.texture))
+                    .collect::<Vec<_>>();
+                discard_depth = rp
+                    .depth
+                    .as_ref()
+                    .is_some_and(|d| next_pass_clears(&passes[i + 1..], d.texture));
+            }
+            let Pass::Render(rp) = &mut passes[i] else {
+                unreachable!()
+            };
+            for (c, discard) in rp.color.iter_mut().zip(discard_color) {
+                if discard {
+                    c.store = false;
+                }
+            }
+            if discard_depth && let Some(d) = &mut rp.depth {
+                d.store = false;
+            }
         }
         #[cfg(target_os = "macos")]
         drop(group);
