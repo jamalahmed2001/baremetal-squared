@@ -905,9 +905,9 @@ fn descriptor_dwords_read_as_data_say_which() {
 }
 
 /// An image descriptor's dword 5 (MAX_MIP / ARRAY_PITCH) is rebuilt from
-/// `getDimensions`; dwords 6–7 (metadata) stay refused.
+/// `getDimensions`; dwords 6–7 read as 0 (host has no DCC metadata).
 #[test]
-fn image_descriptor_dword_5_reads_as_data_and_6_to_7_stay_refused() {
+fn image_descriptor_dwords_5_to_7_read_as_data() {
     use crate::native::tests::{fspx, fspx_resource};
     // Table: raw UAV at dword 0 (s[8:11]), 2D SRV at dword 8 loaded to s[12:19].
     // image_load uses the SRV; then `read` copies one dword into s20 for the store.
@@ -942,14 +942,12 @@ fn image_descriptor_dword_5_reads_as_data_and_6_to_7_stay_refused() {
     // s_bfe_u32 s20, s17, 0x00040004: dword 5 bits 4–7 (MAX_MIP).
     let max_mip = [0x9314_FF11, 0x0004_0004];
     translate_with(&program(&max_mip), Options::default()).unwrap_or_else(|e| panic!("{e}"));
-    // s_mov_b32 s20, s18: dword 6 — metadata, still refused.
+    // s_mov_b32 s20, s18: dword 6 — host compression/metadata word, 0.
     let dword6 = [0xBE94_0312u32];
-    let err = translate_with(&program(&dword6), Options::default()).err();
-    assert!(
-        matches!(err, Some(ShaderError::Unsupported { what, .. })
-            if what.contains("an image's dwords 6 to 7")),
-        "{err:?}"
-    );
+    translate_with(&program(&dword6), Options::default()).unwrap_or_else(|e| panic!("{e}"));
+    // s_mov_b32 s20, s19: dword 7 — likewise 0.
+    let dword7 = [0xBE94_0313u32];
+    translate_with(&program(&dword7), Options::default()).unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// A descriptor read only as data takes its dwords from the view addresses (`t1`), which hold a

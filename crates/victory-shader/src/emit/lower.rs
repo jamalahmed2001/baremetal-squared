@@ -6994,8 +6994,9 @@ impl<'a> Lower<'a> {
     /// 28, dword 4 depth or layers - 1; buffer dword 2 the record count).
     // shortcut: the base level reads 0 (the host view starts at its own
     // level 0, so sizes the code shifts by it come out right); dword 5's
-    // MAX_MIP follows the view's mip count; addresses, formats, tiling and
-    // metadata (dwords 6–7) have no host value: reading them stops the program.
+    // MAX_MIP follows the view's mip count; dwords 6–7 are 0 (the host has
+    // no DCC / compression metadata, as Mesa leaves them before filling
+    // DCC); addresses, formats and tiling still have no host value.
     fn descriptor_data(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         // What the host has no value for, by dword, so a refusal log says which is read.
         const BUFFER_ADDRESS: Why =
@@ -7006,10 +7007,7 @@ impl<'a> Lower<'a> {
             "a descriptor's address or format read as data: a buffer's dword 3 (format and type)";
         const IMAGE_ADDRESS: Why =
             "a descriptor's address or format read as data: an image's base address (dword 0)";
-        // Dword 5's MAX_MIP / ARRAY_PITCH come from getDimensions below; 6-7 are
-        // the metadata address and compression state, which the host has no value for.
-        const IMAGE_META: Why =
-            "a descriptor's address or format read as data: an image's dwords 6 to 7";
+        // Dwords 5–7 come from getDimensions / host compression state below.
         const OUTSIDE: Why =
             "a descriptor's address or format read as data: a dword outside the descriptor";
         let Fields::Smem {
@@ -7199,7 +7197,20 @@ impl<'a> Lower<'a> {
                 let pitch = k(self, u32::from(uav && kind == 4));
                 let d5 = self.s.m.bin(c, Bin::Or, pitch, max_mip);
                 let d5 = self.s.m.bin(c, Bin::Or, d5, perf);
-                vec![(1, d1), (2, d2), (3, d3), (4, depth), (5, d5)]
+                // WORD6–7: compression / DCC metadata. The host has none
+                // (Metal serves no DCC), so both read 0 — as Mesa writes
+                // before it fills a DCC address. Programs that need a real
+                // metadata pointer cannot be served on this host.
+                let zero = k(self, 0);
+                vec![
+                    (1, d1),
+                    (2, d2),
+                    (3, d3),
+                    (4, depth),
+                    (5, d5),
+                    (6, zero),
+                    (7, zero),
+                ]
             }
             None => vec![(2, field(self, 0))],
         };
@@ -7213,7 +7224,6 @@ impl<'a> Lower<'a> {
                         (false, 1) => BUFFER_DWORD1,
                         (false, 3) => BUFFER_FORMAT,
                         (true, 0) => IMAGE_ADDRESS,
-                        (true, 6..=7) => IMAGE_META,
                         _ => OUTSIDE,
                     };
                     if let Some(v) = inst.write(Reg::S(code + k as u8)) {
