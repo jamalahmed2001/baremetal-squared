@@ -42,6 +42,8 @@ pub(crate) mod frame_trace;
 #[cfg(target_os = "macos")]
 pub(crate) mod glue;
 pub mod host;
+#[cfg(target_os = "macos")]
+pub mod host_replay;
 pub mod list;
 pub mod memory;
 pub use memory::set_pool_release_hook;

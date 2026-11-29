@@ -91,6 +91,13 @@ struct FrameAccum {
     bytes_referenced: u64,
     /// Coalesced dirty title-page ranges `(base, len_bytes)` at present.
     dirty_ranges: Vec<(u64, u64)>,
+    /// Follow looks this frame: unique view ranges + union of PoolTable dirty.
+    follow_views: Option<Vec<(u64, u64, u32)>>,
+    follow_dirty: Vec<(u64, u64)>,
+    follow_dirty_full: bool,
+    follow_looks: u64,
+    /// Texture sync job sizes (bytes) observed under prepare this frame.
+    sync_sizes: Vec<u64>,
 }
 
 struct Trace {
@@ -408,17 +415,86 @@ fn coalesce_dirty(pages: &[usize], page: usize) -> Vec<(u64, u64)> {
 }
 
 /// Snapshot dirty title pages into the open frame (call after PresentX bumps `presented`).
+/// Prefers PoolTable dirty accumulated via [`note_follow`]; falls back to change-proportional pages.
 pub fn snapshot_dirty(frame: u64) {
     let _ = with_trace(|t| {
         if frame < t.cfg.start || frame >= t.cfg.start + t.cfg.count {
             return;
         }
         ensure_open(t, frame);
+        let acc = t.open.as_mut().unwrap();
+        if !acc.follow_dirty.is_empty() || acc.follow_dirty_full {
+            acc.dirty_ranges = if acc.follow_dirty_full {
+                vec![(0, u64::MAX)]
+            } else {
+                coalesce_len_ranges(&acc.follow_dirty)
+            };
+            return;
+        }
         let pages = super::change_proportional::sorted_dirty_pages();
         let page = victory_platform::mem::page_size().max(4096);
-        let acc = t.open.as_mut().unwrap();
         acc.dirty_ranges = coalesce_dirty(&pages, page);
     });
+}
+
+/// Record one `follow_title_pages` look: view census (once per frame) + dirty ranges.
+pub fn note_follow(dirty: &super::memory::DirtyRanges, views: impl FnOnce() -> Vec<(u64, u64, u32)>) {
+    let _ = with_trace(|t| {
+        let Some(acc) = t.open.as_mut() else {
+            return;
+        };
+        acc.follow_looks += 1;
+        if acc.follow_views.is_none() {
+            acc.follow_views = Some(views());
+        }
+        match dirty {
+            super::memory::DirtyRanges::Full => acc.follow_dirty_full = true,
+            super::memory::DirtyRanges::Ranges(r) => {
+                for &(a, e) in r {
+                    if e > a {
+                        acc.follow_dirty.push((a as u64, (e - a) as u64));
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Record texture-sync job sizes prepared this frame (no texel bytes).
+pub fn note_sync_sizes(sizes: &[u64]) {
+    let _ = with_trace(|t| {
+        let Some(acc) = t.open.as_mut() else {
+            return;
+        };
+        acc.sync_sizes.extend_from_slice(sizes);
+    });
+}
+
+fn coalesce_len_ranges(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    let mut v: Vec<(u64, u64)> = ranges.to_vec();
+    v.sort_by_key(|&(b, _)| b);
+    let mut out = Vec::new();
+    let (mut start, mut len) = v[0];
+    for &(b, l) in &v[1..] {
+        if b <= start.saturating_add(len) {
+            let end = start.saturating_add(len).max(b.saturating_add(l));
+            len = end.saturating_sub(start);
+        } else {
+            out.push((start, len));
+            if out.len() >= DIRTY_RANGE_CAP {
+                return out;
+            }
+            start = b;
+            len = l;
+        }
+    }
+    if out.len() < DIRTY_RANGE_CAP {
+        out.push((start, len));
+    }
+    out
 }
 
 /// Store a presented-frame pixel dump for offline pixel-identical checks.
@@ -490,6 +566,10 @@ pub struct Timings {
     pub guest_host_ms: f64,
     pub mirror_ms: f64,
     pub prep_ms: f64,
+    pub follow_ms: f64,
+    pub sync_prepare_ms: f64,
+    pub hold_sync_ms: f64,
+    pub backend_ms: f64,
     pub cmds: u64,
     pub draws: u64,
     pub dispatches: u64,
@@ -509,6 +589,7 @@ fn ensure_files(t: &mut Trace) -> std::io::Result<()> {
     fs::File::create(t.cfg.dir.join("commands.jsonl"))?;
     fs::File::create(t.cfg.dir.join("frames.jsonl"))?;
     fs::File::create(t.cfg.dir.join("dirty.jsonl"))?;
+    fs::File::create(t.cfg.dir.join("host.jsonl"))?;
     t.files_ready = true;
     Ok(())
 }
@@ -696,12 +777,42 @@ fn append_frame(
         acc.dirty_ranges.len(),
         timings_json(timings)
     )?;
+
+    let mut host = fs::OpenOptions::new()
+        .append(true)
+        .open(t.cfg.dir.join("host.jsonl"))?;
+    let views = acc.follow_views.as_deref().unwrap_or(&[]);
+    let view_entries: u64 = views.iter().map(|(_, _, n)| u64::from(*n)).sum();
+    let view_json: Vec<String> = views
+        .iter()
+        .map(|(a, l, n)| format!("{{\"addr\":\"{a:#x}\",\"len\":{l},\"n\":{n}}}"))
+        .collect();
+    let dirty_json: Vec<String> = acc
+        .follow_dirty
+        .iter()
+        .map(|(b, l)| format!("{{\"base\":\"{b:#x}\",\"len\":{l}}}"))
+        .collect();
+    let sync_json: Vec<String> = acc.sync_sizes.iter().map(|s| s.to_string()).collect();
+    writeln!(
+        host,
+        "{{\"frame\":{frame},\"dirty_full\":{},\"dirty\":[{}],\"views\":[{}],\"view_entries\":{view_entries},\"sync_sizes\":[{}],\"follow_looks\":{},\"follow_ms\":{},\"prep_ms\":{},\"sync_ms\":{},\"backend_ms\":{},\"host_ms\":{}}}",
+        acc.follow_dirty_full,
+        dirty_json.join(","),
+        view_json.join(","),
+        sync_json.join(","),
+        acc.follow_looks,
+        timings.follow_ms,
+        timings.prep_ms,
+        timings.sync_prepare_ms,
+        timings.backend_ms,
+        timings.host_ms
+    )?;
     Ok(())
 }
 
 fn timings_json(t: &Timings) -> String {
     format!(
-        "{{\"wall_ms\":{},\"execute_ms\":{},\"gpu_ms\":{},\"host_ms\":{},\"lock_held_ms\":{},\"lock_wait_ms\":{},\"lock_takes\":{},\"lock_max_hold_ms\":{},\"guest_ms\":{},\"guest_host_ms\":{},\"mirror_ms\":{},\"prep_ms\":{},\"cmds\":{},\"draws\":{},\"dispatches\":{},\"passes_compute\":{},\"passes_render\":{},\"passes_blit\":{},\"passes_clear\":{}}}",
+        "{{\"wall_ms\":{},\"execute_ms\":{},\"gpu_ms\":{},\"host_ms\":{},\"lock_held_ms\":{},\"lock_wait_ms\":{},\"lock_takes\":{},\"lock_max_hold_ms\":{},\"guest_ms\":{},\"guest_host_ms\":{},\"mirror_ms\":{},\"prep_ms\":{},\"follow_ms\":{},\"sync_prepare_ms\":{},\"hold_sync_ms\":{},\"backend_ms\":{},\"cmds\":{},\"draws\":{},\"dispatches\":{},\"passes_compute\":{},\"passes_render\":{},\"passes_blit\":{},\"passes_clear\":{}}}",
         t.wall_ms,
         t.execute_ms,
         t.gpu_ms,
@@ -714,6 +825,10 @@ fn timings_json(t: &Timings) -> String {
         t.guest_host_ms,
         t.mirror_ms,
         t.prep_ms,
+        t.follow_ms,
+        t.sync_prepare_ms,
+        t.hold_sync_ms,
+        t.backend_ms,
         t.cmds,
         t.draws,
         t.dispatches,
@@ -1020,6 +1135,7 @@ mod tests {
                 },
                 bytes_referenced: 64,
                 dirty_ranges: vec![(0x1000, 4096)],
+                ..FrameAccum::default()
             };
             append_frame(
                 &t,

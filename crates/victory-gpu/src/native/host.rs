@@ -106,7 +106,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// change ([`Self::follow_title_pages`]), unless `VICTORY_FOLLOW_POOL_VIEWS=0`.
     follow_pool_views: bool,
     /// Walk only views overlapping pool-table dirty ranges (`VICTORY_FOLLOW_CHANGED=0`: every view).
-    follow_changed: bool,
+    pub(crate) follow_changed: bool,
     /// Views whose ranges overlapped dirty (or every view when the dirty log flooded).
     follow_checked: Cell<u64>,
     /// Followed views skipped because their range did not overlap a dirty mapping.
@@ -1546,12 +1546,32 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.follow_skipped.get()
     }
 
+    /// Unique followed view ranges with multiplicity (mapping metadata only; no title bytes).
+    pub fn follow_view_census(&self) -> Vec<(u64, u64, u32)> {
+        let mut counts: HashMap<(u64, u64), u32> = HashMap::new();
+        for heap in self.heaps.borrow().iter() {
+            for (_i, &(addr, len, _)) in heap.title_views.borrow().iter() {
+                *counts.entry((addr, len)).or_default() += 1;
+            }
+        }
+        let mut out: Vec<_> = counts.into_iter().map(|((a, l), n)| (a, l, n)).collect();
+        out.sort_by_key(|&(a, l, _)| (a, l));
+        out
+    }
+
+    /// Same [`Self::follow_title_pages`] the game calls — for offline host replay.
+    pub fn replay_follow(&self) {
+        self.follow_title_pages();
+    }
+
     fn follow_title_pages(&self) {
         let generation = self.memory.generation();
         if self.followed.replace(generation) == generation {
             return;
         }
         let dirty = self.memory.take_dirty();
+        #[cfg(target_os = "macos")]
+        super::frame_trace::note_follow(&dirty, || self.follow_view_census());
         // pool_created alone bumps generation with no mapping change: nothing to re-sign.
         if self.follow_changed && dirty.is_empty() {
             return;
