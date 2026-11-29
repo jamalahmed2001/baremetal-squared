@@ -23,10 +23,11 @@ walkdir.workspace = true
 tracing.workspace = true
 
 # The window of the native macOS host (AppKit through the Objective-C runtime; the crates are
-# already built for victory-metal).
+# already built for victory-metal). victory-metal: MSC convert worker entry for isolated converts.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = "0.3"
+victory-metal = { path = "../../crates/victory-metal" }
 
 # The arm64 host runs the title recompiled, through the runtime.
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]

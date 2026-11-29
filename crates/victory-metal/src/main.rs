@@ -20,6 +20,9 @@ mod probe;
 fn main() {
     #[cfg(target_os = "macos")]
     {
+        if victory_metal::msc::run_worker_if_requested() {
+            return;
+        }
         let files: Vec<String> = std::env::args().skip(1).collect();
         if files.first().map(String::as_str) == Some("--corpus") {
             corpus::run(&files[1..]);

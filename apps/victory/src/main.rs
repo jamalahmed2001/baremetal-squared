@@ -220,6 +220,11 @@ fn stop_gpu_on_signals() {
 static ALLOC: victory_gpu::CountingAlloc = victory_gpu::CountingAlloc;
 
 fn main() -> Result<()> {
+    // MSC convert worker: parent isolates Apple's converter so a SIGSEGV is a refusal, not a kill.
+    #[cfg(target_os = "macos")]
+    if victory_metal::msc::run_worker_if_requested() {
+        return Ok(());
+    }
     victory_core::logging::init("info");
     #[cfg(target_os = "macos")]
     stop_gpu_on_signals();

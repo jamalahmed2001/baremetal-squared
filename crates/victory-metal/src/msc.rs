@@ -208,10 +208,218 @@ pub struct ConvError {
     pub msg: String,
 }
 
+/// Distinctive message when the converter SIGSEGVs (SimplifyCFG on some paired DXIL).
+pub const MSC_CRASH_MSG: &str = "Metal Shader Converter crashed converting this DXIL";
+
 impl std::fmt::Display for ConvError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "IRError code {}: {}", self.code, self.msg)
     }
+}
+
+impl ConvError {
+    pub fn is_crash(&self) -> bool {
+        self.msg.contains(MSC_CRASH_MSG) || self.msg.contains("crashed converting")
+    }
+
+    fn crash() -> Self {
+        Self {
+            code: u32::MAX,
+            msg: MSC_CRASH_MSG.into(),
+        }
+    }
+}
+
+/// Argv marker: `victory` / `victory-metal` convert one DXIL in-process and exit (parent isolates).
+pub const WORKER_ARG: &str = "--victory-msc-worker";
+
+/// If argv is `--victory-msc-worker <dxil> <out> [--layout <path>] [--entry <name>] [--dual-source]`,
+/// convert and exit. Returns true when this process was the worker (caller should return from main).
+pub fn run_worker_if_requested() -> bool {
+    let mut args = std::env::args();
+    let _ = args.next();
+    if args.next().as_deref() != Some(WORKER_ARG) {
+        return false;
+    }
+    let code = match worker_from_args(args.collect()) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("victory-msc-worker: {e}");
+            1
+        }
+    };
+    std::process::exit(code);
+}
+
+fn worker_from_args(args: Vec<String>) -> Result<(), String> {
+    let mut dxil_path = None;
+    let mut out_path = None;
+    let mut layout_path = None;
+    let mut entry = None;
+    let mut dual_source = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--layout" => {
+                i += 1;
+                layout_path = Some(args.get(i).ok_or("--layout needs a path")?.clone());
+            }
+            "--entry" => {
+                i += 1;
+                entry = Some(args.get(i).ok_or("--entry needs a name")?.clone());
+            }
+            "--dual-source" => dual_source = true,
+            a if dxil_path.is_none() => dxil_path = Some(a.to_owned()),
+            a if out_path.is_none() => out_path = Some(a.to_owned()),
+            a => return Err(format!("unexpected argument {a}")),
+        }
+        i += 1;
+    }
+    let dxil_path = dxil_path.ok_or("dxil path")?;
+    let out_path = out_path.ok_or("out path")?;
+    let dxil = std::fs::read(&dxil_path).map_err(|e| format!("read {dxil_path}: {e}"))?;
+    let layout = match layout_path {
+        Some(p) => Some(decode_layout(
+            &std::fs::read(&p).map_err(|e| format!("read layout {p}: {e}"))?,
+        )?),
+        None => None,
+    };
+    // Child converts in-process; parent set VICTORY_MSC_WORKER_CHILD so convert_with does not re-spawn.
+    let msc = Msc::try_open_default()?;
+    let (stage, lib) =
+        msc.convert_uncached(&dxil, entry.as_deref(), layout.as_ref(), dual_source, None)
+            .map_err(|e| e.to_string())?;
+    let bytes = [&stage.to_le_bytes()[..], &lib[..]].concat();
+    std::fs::write(&out_path, bytes).map_err(|e| format!("write {out_path}: {e}"))?;
+    Ok(())
+}
+
+/// Whether converting `dxil` crashes MSC (remembered, or probed in a subprocess). Soft convert
+/// errors are not crashes. No converter / no worker → false (cannot probe without risking a kill).
+pub fn dxil_crashes_converter(dxil: &[u8]) -> bool {
+    if crate::disk::msc_crashed(dxil) {
+        return true;
+    }
+    if !isolate_enabled() {
+        return false;
+    }
+    let Ok(msc) = Msc::try_open_default() else {
+        return false;
+    };
+    match msc.convert_with(dxil, None, None, false) {
+        Err(e) if e.is_crash() => true,
+        _ => false,
+    }
+}
+
+fn isolate_enabled() -> bool {
+    if std::env::var_os("VICTORY_MSC_WORKER_CHILD").is_some() {
+        return false;
+    }
+    if std::env::var_os("VICTORY_MSC_NO_ISOLATE").is_some_and(|v| v == "1") {
+        return false;
+    }
+    worker_exe().is_some()
+}
+
+fn worker_exe() -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("VICTORY_MSC_WORKER") {
+        let p = std::path::PathBuf::from(p);
+        return p.is_file().then_some(p);
+    }
+    let exe = std::env::current_exe().ok()?;
+    let name = exe.file_name()?.to_string_lossy();
+    // Game / metal binary handle WORKER_ARG in main.
+    if name == "victory" || name == "victory-metal" || name.starts_with("victory-metal-") {
+        return Some(exe);
+    }
+    if let Some(dir) = exe.parent() {
+        for rel in ["victory-metal", "../victory-metal"] {
+            let p = dir.join(rel);
+            if p.is_file() {
+                return p.canonicalize().ok().or(Some(p));
+            }
+        }
+    }
+    None
+}
+
+fn encode_layout(l: &RootLayout) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend((l.params.len() as u32).to_le_bytes());
+    for p in &l.params {
+        let (kind, register, space, extra) = match *p {
+            RootParam::Constants {
+                register,
+                space,
+                dwords,
+            } => (1u32, register, space, dwords),
+            RootParam::Cbv { register, space } => (2, register, space, 0),
+            RootParam::Srv { register, space } => (3, register, space, 0),
+            RootParam::Uav { register, space } => (4, register, space, 0),
+        };
+        for w in [kind, register, space, extra] {
+            v.extend(w.to_le_bytes());
+        }
+    }
+    v.push(u8::from(l.bounds_checked));
+    v.extend((l.static_samplers.len() as u32).to_le_bytes());
+    for s in &l.static_samplers {
+        for w in s {
+            v.extend(w.to_le_bytes());
+        }
+    }
+    v
+}
+
+fn decode_layout(bytes: &[u8]) -> Result<RootLayout, String> {
+    let mut i = 0;
+    let take = |i: &mut usize, n: usize| -> Result<&[u8], String> {
+        let end = i.checked_add(n).ok_or("layout truncated")?;
+        let s = bytes.get(*i..end).ok_or("layout truncated")?;
+        *i = end;
+        Ok(s)
+    };
+    let u32_at = |i: &mut usize| -> Result<u32, String> {
+        Ok(u32::from_le_bytes(take(i, 4)?.try_into().unwrap()))
+    };
+    let n = u32_at(&mut i)? as usize;
+    let mut params = Vec::with_capacity(n);
+    for _ in 0..n {
+        let kind = u32_at(&mut i)?;
+        let register = u32_at(&mut i)?;
+        let space = u32_at(&mut i)?;
+        let extra = u32_at(&mut i)?;
+        params.push(match kind {
+            1 => RootParam::Constants {
+                register,
+                space,
+                dwords: extra,
+            },
+            2 => RootParam::Cbv { register, space },
+            3 => RootParam::Srv { register, space },
+            4 => RootParam::Uav { register, space },
+            k => return Err(format!("bad root param kind {k}")),
+        });
+    }
+    let bounds_checked = *take(&mut i, 1)?.first().unwrap() != 0;
+    let ns = u32_at(&mut i)? as usize;
+    let mut static_samplers = Vec::with_capacity(ns);
+    for _ in 0..ns {
+        let mut s = [0u32; 10];
+        for w in &mut s {
+            *w = u32_at(&mut i)?;
+        }
+        static_samplers.push(s);
+    }
+    if i != bytes.len() {
+        return Err("layout has trailing bytes".into());
+    }
+    Ok(RootLayout {
+        params,
+        bounds_checked,
+        static_samplers,
+    })
 }
 
 fn sym<T: Copy>(h: *mut c_void, name: &str) -> T {
@@ -370,6 +578,10 @@ impl Msc {
     /// that carries no root signature), and out-of-range raw buffer accesses made safe if it asks.
     /// `dual_source`: the pixel shader's second output is target 0's second blend source, which
     /// the converter only emits as `[[color(0) index(1)]]` when told.
+    ///
+    /// Uncached converts run in a subprocess when a worker binary is available, so an MSC SIGSEGV
+    /// becomes [`ConvError::is_crash`] instead of killing the process. Remembered crashes refuse
+    /// at once ([`crate::disk::msc_crashed`]).
     pub fn convert_with(
         &self,
         dxil: &[u8],
@@ -377,8 +589,11 @@ impl Msc {
         layout: Option<&RootLayout>,
         dual_source: bool,
     ) -> Result<(i32, Vec<u8>), ConvError> {
+        if crate::disk::msc_crashed(dxil) {
+            return Err(ConvError::crash());
+        }
         let Some(dir) = crate::disk::dir() else {
-            return self.convert_uncached(dxil, entry, layout, dual_source, None);
+            return self.convert_safe(dxil, entry, layout, dual_source);
         };
         let started = std::time::Instant::now();
         let layout_text = format!("{layout:?}");
@@ -404,10 +619,113 @@ impl Msc {
             note(started, dxil.len(), true);
             return Ok((stage, lib));
         }
-        let (stage, lib) = self.convert_uncached(dxil, entry, layout, dual_source, None)?;
+        let (stage, lib) = self.convert_safe(dxil, entry, layout, dual_source)?;
         crate::disk::write(dir, &key, &[&stage.to_le_bytes()[..], &lib].concat());
         note(started, dxil.len(), false);
         Ok((stage, lib))
+    }
+
+    fn convert_safe(
+        &self,
+        dxil: &[u8],
+        entry: Option<&str>,
+        layout: Option<&RootLayout>,
+        dual_source: bool,
+    ) -> Result<(i32, Vec<u8>), ConvError> {
+        if isolate_enabled() {
+            self.convert_isolated(dxil, entry, layout, dual_source)
+        } else {
+            self.convert_uncached(dxil, entry, layout, dual_source, None)
+        }
+    }
+
+    /// Convert in a fresh process so an MSC SIGSEGV is a signal status, not ours.
+    fn convert_isolated(
+        &self,
+        dxil: &[u8],
+        entry: Option<&str>,
+        layout: Option<&RootLayout>,
+        dual_source: bool,
+    ) -> Result<(i32, Vec<u8>), ConvError> {
+        use std::os::unix::process::ExitStatusExt;
+        let exe = worker_exe().ok_or_else(|| ConvError {
+            code: u32::MAX,
+            msg: "no MSC worker binary".into(),
+        })?;
+        let tag = format!(
+            "victory-msc-{}-{}",
+            std::process::id(),
+            &crate::disk::key(&[dxil])[..16]
+        );
+        let dir = std::env::temp_dir().join(&tag);
+        std::fs::create_dir_all(&dir).map_err(|e| ConvError {
+            code: u32::MAX,
+            msg: format!("temp dir: {e}"),
+        })?;
+        let dxil_path = dir.join("in.dxil");
+        let out_path = dir.join("out.bin");
+        let write = |path: &std::path::Path, bytes: &[u8]| {
+            std::fs::write(path, bytes).map_err(|e| ConvError {
+                code: u32::MAX,
+                msg: format!("write {}: {e}", path.display()),
+            })
+        };
+        write(&dxil_path, dxil)?;
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.env("VICTORY_MSC_WORKER_CHILD", "1")
+            .arg(WORKER_ARG)
+            .arg(&dxil_path)
+            .arg(&out_path);
+        if let Ok(dylib) = std::env::var("VICTORY_MSC_DYLIB") {
+            cmd.env("VICTORY_MSC_DYLIB", dylib);
+        }
+        if let Some(l) = layout {
+            let layout_path = dir.join("layout.bin");
+            write(&layout_path, &encode_layout(l))?;
+            cmd.arg("--layout").arg(&layout_path);
+        }
+        if let Some(e) = entry {
+            cmd.arg("--entry").arg(e);
+        }
+        if dual_source {
+            cmd.arg("--dual-source");
+        }
+        let status = cmd.status().map_err(|e| ConvError {
+            code: u32::MAX,
+            msg: format!("spawn MSC worker: {e}"),
+        })?;
+        let cleanup = || {
+            let _ = std::fs::remove_dir_all(&dir);
+        };
+        if let Some(sig) = status.signal() {
+            crate::disk::remember_msc_crash(dxil);
+            eprintln!("metal: {MSC_CRASH_MSG} (signal {sig})");
+            cleanup();
+            return Err(ConvError::crash());
+        }
+        if !status.success() {
+            cleanup();
+            return Err(ConvError {
+                code: u32::MAX,
+                msg: format!("MSC worker exited {}", status.code().unwrap_or(-1)),
+            });
+        }
+        let bytes = std::fs::read(&out_path).map_err(|e| {
+            cleanup();
+            ConvError {
+                code: u32::MAX,
+                msg: format!("read worker out: {e}"),
+            }
+        })?;
+        cleanup();
+        let (stage, lib) = bytes.split_at_checked(4).ok_or_else(|| ConvError {
+            code: u32::MAX,
+            msg: "worker out too short".into(),
+        })?;
+        Ok((
+            i32::from_le_bytes(stage.try_into().unwrap()),
+            lib.to_vec(),
+        ))
     }
 
     /// Converts a mesh (stage 5) or amplification (6) shader, preserving its reflection.
@@ -743,5 +1061,33 @@ mod tests {
         assert!(e.contains("/ue/libmetalirconverter.dylib"), "{e}");
         assert!(e.contains("older than 3.0") && e.contains("3.0 or newer"), "{e}");
         assert_eq!(too_old(DEFAULT_DYLIB, from_3), None);
+    }
+
+    #[test]
+    fn root_layout_round_trips_for_the_msc_worker() {
+        let l = RootLayout {
+            params: vec![
+                RootParam::Constants {
+                    register: 0,
+                    space: 0,
+                    dwords: 4,
+                },
+                RootParam::Srv { register: 1, space: 0 },
+                RootParam::Uav { register: 2, space: 1 },
+            ],
+            bounds_checked: true,
+            static_samplers: vec![[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]],
+        };
+        assert_eq!(decode_layout(&encode_layout(&l)).unwrap(), l);
+    }
+
+    #[test]
+    fn a_crash_error_is_recognised() {
+        assert!(ConvError::crash().is_crash());
+        assert!(!ConvError {
+            code: 1,
+            msg: "UnsupportedWaveSize".into()
+        }
+        .is_crash());
     }
 }

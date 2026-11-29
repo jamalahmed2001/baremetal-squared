@@ -87,6 +87,25 @@ fn crash_name(k: &[u8]) -> String {
     format!("crash-{}", &key(&[b"compiler crash", os_build().as_bytes(), k])[..32])
 }
 
+/// Whether converting `dxil` crashed the Metal Shader Converter on an earlier run on this OS
+/// build ([`remember_msc_crash`]). Keyed by the DXIL alone: the SimplifyCFG SIGSEGV is on the
+/// module, not the root layout.
+pub fn msc_crashed(dxil: &[u8]) -> bool {
+    dir().is_some_and(|d| d.join(msc_crash_name(dxil)).exists())
+}
+
+/// Remembers that converting `dxil` SIGSEGV'd the Metal Shader Converter, so later runs refuse
+/// it at once (and the native host falls back to unpaired halves for paired programs).
+pub fn remember_msc_crash(dxil: &[u8]) {
+    if let Some(d) = dir() {
+        write(d, &msc_crash_name(dxil), b"");
+    }
+}
+
+fn msc_crash_name(dxil: &[u8]) -> String {
+    format!("msc-crash-{}", &key(&[b"msc crash", os_build().as_bytes(), dxil])[..32])
+}
+
 /// The OS build (`kern.osversion`), empty if it cannot be read.
 #[cfg(not(target_os = "macos"))]
 fn os_build() -> String {
@@ -120,6 +139,11 @@ mod tests {
         remember_crash(b"pipeline a");
         assert!(crashed(b"pipeline a"));
         assert!(!crashed(b"pipeline b"));
+        assert!(!msc_crashed(b"pipeline a"));
+        remember_msc_crash(b"paired dxil");
+        assert!(msc_crashed(b"paired dxil"));
+        assert!(!msc_crashed(b"other dxil"));
+        assert!(!crashed(b"paired dxil"));
     }
 
     #[test]
