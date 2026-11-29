@@ -105,6 +105,12 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Heap buffer views one pool run holds are followed when the title's pages under them
     /// change ([`Self::follow_title_pages`]), unless `VICTORY_FOLLOW_POOL_VIEWS=0`.
     follow_pool_views: bool,
+    /// Walk only views overlapping pool-table dirty ranges (`VICTORY_FOLLOW_CHANGED=0`: every view).
+    follow_changed: bool,
+    /// Views whose ranges overlapped dirty (or every view when the dirty log flooded).
+    follow_checked: Cell<u64>,
+    /// Followed views skipped because their range did not overlap a dirty mapping.
+    follow_skipped: Cell<u64>,
     dense_entries: bool,
     /// Read descriptor records with plain loads where the heap's memory is known readable
     /// (`VICTORY_RECORD_LOADS=0`, or `VICTORY_DENSE_ENTRIES=0`: always through the kernel).
@@ -626,6 +632,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             quick_mirrored: Cell::new(0),
             fast_buffers: std::env::var("VICTORY_BUFFER_FAST").as_deref() != Ok("0"),
             follow_pool_views: std::env::var("VICTORY_FOLLOW_POOL_VIEWS").as_deref() != Ok("0"),
+            follow_changed: std::env::var("VICTORY_FOLLOW_CHANGED").as_deref() != Ok("0"),
+            follow_checked: Cell::new(0),
+            follow_skipped: Cell::new(0),
             table_clean: std::env::var("VICTORY_TABLE_CLEAN").as_deref() != Ok("0"),
             prep_reuse: std::env::var("VICTORY_PREP_REUSE").as_deref() != Ok("0"),
             prep_reused: Cell::new(0),
@@ -1069,11 +1078,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.note_cache_removal(*record, keep);
             keep
         });
-        // The spans whose range is mapped differently now (their buffers show the old pages).
+        // Peek dirty ranges (follow takes them): spans outside them keep their layout.
+        let dirty = self.memory.dirty();
         let mut stale: Vec<(usize, usize)> = Vec::new();
         let mut versions: HashMap<(usize, usize), u64> = HashMap::new();
         for (&k, s) in self.spans.borrow_mut().iter_mut() {
             if s.generation != generation {
+                if self.follow_changed
+                    && !matches!(dirty, super::memory::DirtyRanges::Full)
+                    && (dirty.is_empty() || !dirty.overlaps(k.0, k.0 + k.1))
+                {
+                    s.generation = generation;
+                    versions.insert(k, s.version);
+                    continue;
+                }
                 if self.memory.covering(k.0, k.0 + k.1) == s.layout {
                     s.generation = generation;
                 } else {
@@ -1518,16 +1536,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// G-buffer culling programs' 174 MB view, #258), so no bound table brings it back to
     /// [`Self::remirror_tables`], and the title writes the entry once, early, while it keeps
     /// mapping pages into the range. Costs one comparison while the pool table is unchanged.
-    // shortcut: every followed view's range is walked at each look (4.7 ms a look with up to
-    // 570,000 views in a 300 s world run); walk only the views over the ranges the pool table
-    // changed since the last look if the looks get slow.
+    /// Followed views signature-checked under `VICTORY_FOLLOW_CHANGED`.
+    pub fn follow_checked(&self) -> u64 {
+        self.follow_checked.get()
+    }
+
+    /// Followed views skipped as outside the dirty ranges.
+    pub fn follow_skipped(&self) -> u64 {
+        self.follow_skipped.get()
+    }
+
     fn follow_title_pages(&self) {
         let generation = self.memory.generation();
         if self.followed.replace(generation) == generation {
             return;
         }
+        let dirty = self.memory.take_dirty();
+        // pool_created alone bumps generation with no mapping change: nothing to re-sign.
+        if self.follow_changed && dirty.is_empty() {
+            return;
+        }
         let heaps: Vec<Rc<NativeHeap<B>>> = self.heaps.borrow().clone();
-        // The 1st, 10th, 100th... look: the large views followed and their signatures now.
         static LOOKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let looks = LOOKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if matches!(looks, 1 | 10 | 100 | 1_000 | 10_000 | 100_000 | 1_000_000) {
@@ -1537,15 +1566,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 .collect();
             tracing::info!(looks, generation, ?large, "following the title's pages under heap buffer views");
         }
-        // The title copies one view into many entries (54 of the 174 MiB one in a world run): each
-        // range's walk is made once a look (about 3 ms a look before, the pool table locked).
         let mut walked: HashMap<(u64, u64), Option<u64>> = HashMap::new();
+        let filter = self.follow_changed && !matches!(dirty, super::memory::DirtyRanges::Full);
         for heap in heaps {
             let moved: Vec<_> = heap
                 .title_views
                 .borrow()
                 .iter()
                 .filter_map(|(index, &(addr, len, was))| {
+                    if filter {
+                        match Self::alias_range(addr, len) {
+                            Some((base, end)) if !dirty.overlaps(base as usize, end as usize) => {
+                                self.follow_skipped.set(self.follow_skipped.get() + 1);
+                                #[cfg(target_os = "macos")]
+                                frame_time::count(Metric::FollowSkip, 1);
+                                return None;
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.follow_checked.set(self.follow_checked.get() + 1);
+                    #[cfg(target_os = "macos")]
+                    frame_time::count(Metric::FollowCheck, 1);
                     let now = match Self::alias_range(addr, len) {
                         Some(range) => *walked.entry(range).or_insert_with(|| self.alias_signature(addr, len)),
                         None => None,
@@ -1557,11 +1599,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let handle = heap.start + index as u64 * Self::step(heap.kind);
                 let result = self.mirror(handle);
                 if let Ok(false) = result {
-                    // No longer a view the host can write (the title put another record there):
-                    // nothing to follow until it is one again.
                     heap.title_views.borrow_mut().remove(&index);
                 }
-                // Large views apart, so the few that matter are not lost among small ones.
                 static LARGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 static SMALL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 let logged = if len >= 16 << 20 { &LARGE } else { &SMALL };
