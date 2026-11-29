@@ -16,12 +16,12 @@ Guest scale quoted in the task: **1.7 ms**. Bar: **host &lt; 33**.
 
 ## Why follow/prep still paid (994 / 1300 class)
 
-| term | ms (994 prove) | What the log showed | Why the skip rule missed |
+| term | ms (994 prove / heavy median) | What the log showed | Why the skip rule missed |
 |---|---:|---|---|
-| **follow** | 55.0 | `follow_check=0`, `follow_skip≈678k–1.4M` on some frames; median heavy still `follow≈37` with `check≪skip` | `VICTORY_FOLLOW_CHANGED` skipped signature work but still **walked every title_view** to classify; miss-all page-cover early-out (`329c100a`) helps only when dirty hits nothing; when dirty hits a few pages, classify stayed O(views) |
-| **prep** | 42.1 | `encode_replay=0` on heavy world frames | `VICTORY_ENCODE_REPLAY` required `dirty().is_empty()`; any unrelated pool map missed the Prep cache even when no followed buffer view covered dirty |
+| **follow** | **55.0** prove; heavy median **37.2** (n=77, hold_submit&gt;40) | `follow_check=0` with `follow_skip≈0.96M` on 58 frames (median follow **17.4**); heavy median `check=94` / `skip=620k` | `VICTORY_FOLLOW_CHANGED` skipped signature work but still **walked every title_view** to classify; miss-all page-cover (`329c100a`) helps only when dirty hits nothing; when dirty hits a few pages, classify stayed O(views) |
+| **prep** | **42.1** prove; heavy median **11.1** | `encode_replay=0` on heavy world frames; `remirror` median only **0.8** inside prep | `VICTORY_ENCODE_REPLAY` required `dirty().is_empty()`; any unrelated pool map missed the Prep cache even when no followed buffer view covered dirty |
 
-Frame lock waits (1300 quiet / setup): per-callsite lines under `frame lock waits:` — world window for 1400 fills the table below.
+Frame lock waits: per-callsite `frame lock waits:` lines in the trace; world window for 1400 fills counts below.
 
 ## Skip rules (exact dirty ranges, not a heuristic)
 
