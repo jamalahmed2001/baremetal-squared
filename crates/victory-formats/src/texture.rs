@@ -822,6 +822,30 @@ impl Layout {
         )
     }
 
+    /// Contiguous (tiled_offset, linear_offset, length) runs for one mip/slice: what a GPU
+    /// detile copies from a wrapped pool buffer into linear texels without the CPU staging
+    /// the bytes. `linear_len` is the destination byte count (as for [`Self::detile`]).
+    pub fn runs(
+        &self,
+        mip: u32,
+        slice: u32,
+        linear_len: usize,
+        row_pitch: usize,
+        depth_pitch: usize,
+    ) -> Result<Vec<(usize, usize, usize)>, Error> {
+        let mut runs = Vec::new();
+        self.walk(
+            self.size as usize,
+            mip,
+            slice,
+            linear_len,
+            row_pitch,
+            depth_pitch,
+            |t, l, len| runs.push((t, l, len)),
+        )?;
+        Ok(runs)
+    }
+
     /// The reverse of [`Layout::detile`]: linear rows into tiled memory.
     pub fn tile(
         &self,
@@ -1256,6 +1280,40 @@ mod tests {
         let l = Layout::new(&desc(64, 64, 1, 16, Swizzle::SW_64KB_D)).unwrap();
         assert_eq!(l.block, [64, 64, 1]);
         assert_eq!((l.size, l.alignment), (65536, 65536));
+    }
+
+    /// [`Layout::runs`] lists the same copies [`Layout::detile`] performs.
+    #[test]
+    fn runs_match_detile() {
+        let cases = [
+            desc(40, 9, 3, 2, Swizzle::SW_64KB_S),
+            desc(30, 20, 5, 4, Swizzle::LINEAR),
+            desc(33, 17, 6, 1, Swizzle::SW_4KB_D),
+        ];
+        for d in cases {
+            let l = Layout::new(&d).unwrap();
+            let tiled: Vec<u8> = (0..l.size as usize).map(|i| (i % 251) as u8).collect();
+            for mip in 0..l.mips.len() as u32 {
+                let m = &l.mips[mip as usize];
+                let n = d.element_bytes as usize;
+                let row = m.width as usize * n;
+                let depth = l.subresource_depth(mip).max(1) as usize;
+                let slices = if d.dimension == Dimension::Tex3d { 1 } else { l.slices };
+                for slice in 0..slices {
+                    let mut from_detile = vec![0u8; row * m.height as usize * depth];
+                    l.detile(&tiled, mip, slice, &mut from_detile, row, row * m.height as usize)
+                        .unwrap();
+                    let mut from_runs = vec![0u8; from_detile.len()];
+                    for (t, lin, len) in l
+                        .runs(mip, slice, from_runs.len(), row, row * m.height as usize)
+                        .unwrap()
+                    {
+                        from_runs[lin..][..len].copy_from_slice(&tiled[t..][..len]);
+                    }
+                    assert_eq!(from_runs, from_detile, "{d:?} mip {mip} slice {slice}");
+                }
+            }
+        }
     }
 
     /// Every element of every mip and slice lands on its own address, inside
