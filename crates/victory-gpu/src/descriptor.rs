@@ -999,9 +999,9 @@ static FUNCTIONS: Table<24> = {
 /// 30-31, dword 2 bits 0-13 and 14-29), dword 3 an identity swizzle, the
 /// view's first and last level (bits 12-15, 16-19) and the image type (bits
 /// 28-31). `None` for buffers and samplers.
-// shortcut: the address, format and tiling fields read 0 (no translated
-// shader reads them: the shader refuses such reads where it can tell),
-// and the swizzle is the identity whatever the view's component mapping.
+// shortcut: dword 0 (and dword 1 bits 0-15) stay 0 here; the native host's
+// `address_words` fills them with the host GPU address of the wrapped
+// backing. Format and tiling stay 0; the swizzle is the identity.
 pub(crate) fn texture_words(view: &View) -> Option<[u32; 4]> {
     let (resource, desc, unordered) = match view {
         View::Shader(r, desc) => (crate::resource::texture_desc(*r as crate::object::This)?, *desc, false),

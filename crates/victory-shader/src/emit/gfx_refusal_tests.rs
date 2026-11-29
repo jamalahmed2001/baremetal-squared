@@ -939,6 +939,10 @@ fn image_descriptor_dwords_5_to_7_read_as_data() {
         let part = fspx(&bytes_of(&code), 5 << 1, [1, 1, 1], true, &resources);
         crate::dxbc::build(&[(FourCC::ACCC, &part)])
     };
+    // s_mov_b32 s20, s12: dword 0 — host GPU address of the wrapped image backing.
+    let dword0 = [0xBE94_030Cu32];
+    let s = translate_with(&program(&dword0), Options::default()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(s.view_addresses, "image dword 0 is loaded from the view-address table");
     // s_bfe_u32 s20, s17, 0x00040004: dword 5 bits 4–7 (MAX_MIP).
     let max_mip = [0x9314_FF11, 0x0004_0004];
     translate_with(&program(&max_mip), Options::default()).unwrap_or_else(|e| panic!("{e}"));
@@ -1021,12 +1025,23 @@ fn view_address_fields_the_table_gives_as_0_are_refused() {
     }
     let prefix = "a view address field the table gives as 0: ";
     let dword_1 = "an image's base address, minimum level or format (dword 1)";
+    // Image dword 0 and dword 1 bits 0-15 are held (host GPU address); format / min-LOD bits are not.
+    let accepted_address = [
+        (true, mov(12)),       // image base address low
+        (true, and(13, 0xFF)), // address high bits
+    ];
+    for (image, read) in accepted_address {
+        let shader = translate_with(&program(image, &read), Options::default());
+        assert!(
+            shader.as_ref().is_ok_and(|s| s.view_addresses),
+            "{read:x?}: {:?}",
+            shader.err()
+        );
+    }
     let refused = [
         (false, mov(13), "a buffer's swizzle (or a texture's dword 1, #407)"),
         (false, and(13, 0xC000_FFFF), "a buffer's swizzle (or a texture's dword 1, #407)"),
 
-        (true, mov(12), "an image's base address"),
-        (true, and(13, 0xFF), dword_1),
         (true, and(13, 0x1FF0_0000), dword_1),
         (true, vec![0x9014_9D0D], dword_1), // one bit beyond width
         (true, mov(14), "an image's dword 2"),

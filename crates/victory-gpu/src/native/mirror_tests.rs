@@ -1234,6 +1234,8 @@ fn view_addresses_bind_and_refresh_nonzero_buffer_high_words() {
     (texture[0], texture[4], texture[6], texture[7], texture[9]) = (3, 64, 32, 1 | 1 << 16, 1);
     let mut image = [0u32; 16];
     (image[0], image[1], image[5]) = (28, 4, 1);
+    // No title address in d[10..12]: dword 0 stays 0 (unmapped). Mapped placements fill it
+    // with the host gpuAddress (`image_gpu_address_fills_view_address_dword_0`).
     crate::descriptor::create_placed_srv(std::ptr::null(), &texture, &image, start);
     let mut buffer = [0u32; 14];
     buffer[0] = 1;
@@ -1267,6 +1269,43 @@ fn view_addresses_bind_and_refresh_nonzero_buffer_high_words() {
     crate::descriptor::create_cbv(std::ptr::null(), &[0, 0, 256, 0], start + 32);
     assert!(h.mirror(start + 32).unwrap());
     assert_eq!(&words()[4..], [0, 0, 256, raw]);
+}
+
+/// A placed image at a mapped title address fills dword 0 (and dword 1 bits 0-15) with the
+/// host GPU address of the wrapped pool pages — not the title VA, and not zero.
+#[test]
+fn image_gpu_address_fills_view_address_dword_0() {
+    let h = NativeHost::new(Recording::default());
+    let records = [0u32; 8];
+    let start = records.as_ptr() as u64;
+    let _heap = h.heap(HeapKind::Resource, start, 1).unwrap();
+    const VA: u64 = 0x23_4560_0000;
+    const PAGE: usize = 0x1_0000;
+    let mut pages = vec![0u8; PAGE];
+    let base = pages.as_mut_ptr() as usize;
+    let pool = PoolInfo { id: 1, base, len: PAGE, memory_entry: None };
+    h.memory.pool_created(&pool);
+    h.memory.mapped(VA as usize, PAGE, &pool, 0);
+    let mut texture = [0u32; 14];
+    (texture[0], texture[4], texture[6], texture[7], texture[9]) = (3, 64, 32, 1 | 1 << 16, 1);
+    let mut image = [0u32; 16];
+    (image[0], image[1], image[5]) = (28, 4, 1);
+    [image[10], image[11]] = [VA as u32, (VA >> 32) as u32];
+    crate::descriptor::create_placed_srv(std::ptr::null(), &texture, &image, start);
+    let words = h.address_words(crate::descriptor::view(start).as_ref());
+    let (buf, ptr) = h.resolve(VA, 1).unwrap();
+    let gpu = h.backend.gpu_address(&buf, ptr);
+    assert_ne!(gpu, 0);
+    assert_ne!(gpu, VA, "host address, not the title VA");
+    assert_eq!(words[0], gpu as u32, "dword 0 is the host gpuAddress low half");
+    assert_eq!(
+        words[1] & 0xFFFF,
+        (gpu >> 32) as u32 & 0xFFFF,
+        "dword 1 bits 0-15 are the host gpuAddress high half"
+    );
+    assert_eq!(words[1] & 0xC000_0000, 0xC000_0000, "width bits stay");
+    assert_eq!(&words[2..], &[0x0007_C00F, 0x9000_0FAC]);
+    let _keep = pages;
 }
 
 /// Native registrations accept opaque keys, including placed hashes, not just Resource objects.

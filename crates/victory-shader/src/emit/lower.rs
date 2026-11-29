@@ -7058,7 +7058,9 @@ impl<'a> Lower<'a> {
     // level 0, so sizes the code shifts by it come out right); dword 5's
     // MAX_MIP follows the view's mip count; dwords 6–7 are 0 (the host has
     // no DCC / compression metadata, as Mesa leaves them before filling
-    // DCC); addresses, formats and tiling still have no host value.
+    // DCC); an image's base address (dword 0, and dword 1 bits 0-15) comes
+    // from the view addresses (the host GPU address of the wrapped backing);
+    // formats and tiling still have no host value.
     fn descriptor_data(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         // What the host has no value for, by dword, so a refusal log says which is read.
         const BUFFER_ADDRESS: Why =
@@ -7067,9 +7069,8 @@ impl<'a> Lower<'a> {
                                     dword 1 (address high bits, stride, swizzle)";
         const BUFFER_FORMAT: Why =
             "a descriptor's address or format read as data: a buffer's dword 3 (format and type)";
-        const IMAGE_ADDRESS: Why =
-            "a descriptor's address or format read as data: an image's base address (dword 0)";
-        // Dwords 5–7 come from getDimensions / host compression state below.
+        // Dwords 5–7 come from getDimensions / host compression state below; image dword 0
+        // from the view addresses.
         const OUTSIDE: Why =
             "a descriptor's address or format read as data: a dword outside the descriptor";
         let Fields::Smem {
@@ -7264,7 +7265,21 @@ impl<'a> Lower<'a> {
                 // before it fills a DCC address. Programs that need a real
                 // metadata pointer cannot be served on this host.
                 let zero = k(self, 0);
+                // Image dword 0 (and dword 1 bits 0-15): host GPU address from the
+                // view-address table. Mac has no title GPU VA; the host wraps the
+                // image's pages and puts that buffer's `gpuAddress` there.
+                let views = self.s.view_addresses_handle();
+                let index = self.heap_index(site, first, false)?;
+                let four = self.s.m.i32(4);
+                let at = self.s.m.bin(c, Bin::Shl, index, four);
+                let addr_lo = self.raw_dword(views, at);
+                let at1 = self.s.m.bin(c, Bin::Add, at, four);
+                let addr_d1 = self.raw_dword(views, at1);
+                let hi_mask = k(self, 0xFFFF);
+                let addr_hi = self.s.m.bin(c, Bin::And, addr_d1, hi_mask);
+                let d1 = self.s.m.bin(c, Bin::Or, d1, addr_hi);
                 vec![
+                    (0, addr_lo),
                     (1, d1),
                     (2, d2),
                     (3, d3),
@@ -7285,7 +7300,6 @@ impl<'a> Lower<'a> {
                         (false, 0) => BUFFER_ADDRESS,
                         (false, 1) => BUFFER_DWORD1,
                         (false, 3) => BUFFER_FORMAT,
-                        (true, 0) => IMAGE_ADDRESS,
                         _ => OUTSIDE,
                     };
                     if let Some(v) = inst.write(Reg::S(code + k as u8)) {
@@ -7878,8 +7892,9 @@ impl<'a> Lower<'a> {
     /// by clearing the stride and setting OOB_SELECT in dword 3). The table
     /// gives every other field as 0, so a program that can see one of their
     /// bits (`seen_bits`) is refused: a buffer's swizzle (dword 1 bits 30-31), an image's
-    /// base address, minimum level and format (dword 0, dword 1 bits 0-29),
-    /// dword 2 bits 30-31, tiling (dword 3 bits 20-27) and dwords 4-7.
+    /// minimum level and format (dword 1 bits 16-29; dword 0 and dword 1 bits 0-15
+    /// hold the host GPU address of the image's wrapped backing), dword 2 bits 30-31,
+    /// tiling (dword 3 bits 20-27) and dwords 4-7.
     // shortcut: the swizzle reads as the identity; the kind of view is the
     // load's (eight dwords at a whole descriptor: an image) and the table
     // offset's computed part is taken as whole descriptors (32-byte
@@ -7904,13 +7919,12 @@ impl<'a> Lower<'a> {
         ];
         const BUFFER_REST: Why =
             "a view address field the table gives as 0: a dword past a buffer's descriptor";
+        // Dword 0 and dword 1 bits 0-15: host GPU address of the wrapped image backing.
+        // Bits 30-31 of dword 1: width. Min-LOD / format (bits 16-29) stay refused.
         const IMAGE: [(u32, Why); 4] = [
+            (!0, ""),
             (
-                0,
-                "a view address field the table gives as 0: an image's base address",
-            ),
-            (
-                0xC000_0000,
+                0xC000_FFFF,
                 "a view address field the table gives as 0: an image's base address, minimum \
                  level or format (dword 1)",
             ),

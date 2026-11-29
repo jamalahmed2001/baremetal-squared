@@ -3646,7 +3646,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// The four dwords of a heap entry in the view addresses: a buffer view's title address
     /// (dword 0, and dword 1 bits 0-15), stride (dword 1 bits 16-29) and record count (dword 2)
     /// ([`super::descriptors::buffer_words`]), a texture view's size fields
-    /// ([`crate::descriptor::texture_words`]), zeros for anything else.
+    /// ([`crate::descriptor::texture_words`]) with dword 0 (and dword 1 bits 0-15) the host
+    /// GPU address of the image's wrapped backing when that memory is mapped, zeros for
+    /// anything else.
     fn address_words(&self, view: Option<&crate::descriptor::View>) -> [u32; 4] {
         use crate::descriptor::View;
         let Some(view) = view else { return [0; 4] };
@@ -3660,10 +3662,36 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             _ => true, // Placed views carry their own description, not an object pointer.
         };
-        if texture && let Some(words) = crate::descriptor::texture_words(view) {
+        if texture && let Some(mut words) = crate::descriptor::texture_words(view) {
+            // The Mac has no title GPU VA: put the host `gpuAddress` of the wrapped pool
+            // pages so bindless loads through dword 0 resolve to the right bytes. Tiled
+            // layout is still the console's — a load through this address sees tiled
+            // bytes, not Metal's linear texels (GPU detile is the other half).
+            if let Some(gpu) = self.image_gpu_address(view) {
+                words[0] = gpu as u32;
+                words[1] = (words[1] & 0xC000_0000) | ((gpu >> 32) as u32 & 0xFFFF);
+            }
             return words;
         }
         super::descriptors::buffer_words(view, &resources).unwrap_or([0; 4])
+    }
+
+    /// Host GPU address of the title memory an image view names, when that range is wrapped.
+    fn image_gpu_address(&self, view: &crate::descriptor::View) -> Option<u64> {
+        use crate::descriptor::View;
+        let title = match view {
+            View::Shader(r, _) | View::Unordered(r, _, _) => {
+                let (ptr, _) = crate::resource::texture_memory(*r as crate::object::This)?;
+                ptr as u64
+            }
+            View::Placed(_, res, d) if res[0] != 1 => u64::from(d[10]) | u64::from(d[11]) << 32,
+            _ => return None,
+        };
+        if title == 0 {
+            return None;
+        }
+        let (buf, ptr) = self.resolve(title, 1).ok()?;
+        Some(self.backend.gpu_address(&buf, ptr))
     }
 
     /// The view addresses of `heap` (the translator's root SRV `t1` of the memory space,
