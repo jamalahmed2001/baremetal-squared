@@ -2491,7 +2491,6 @@ fn a_whole_wave_prefix_sum_behind_a_branch_on_a_mask_anded_with_exec_in_four_wav
     assert_eq!(got[128..], [CANARY; 128], "waves 2 and 3 skip");
 }
 
-
 /// A per-wave loop of 16 or 17 trips (by console wave), each reading lane 35: across the two host
 /// waves of a console wave in a group of one (two group barriers a trip), within one host wave in
 /// the paired form (assembled with llvm-mc; branch distances filled in).
@@ -2640,3 +2639,87 @@ fn a_mask_anded_with_exec_into_vcc_under_an_exec_skip_skips_only_waves_without_a
     assert_eq!(got[64..128], [99; 64], "wave 1: its lane 35 (thread 99)");
     assert_eq!(got[128..], [CANARY; 128], "waves 2 and 3 skip");
 }
+
+/// Shape of `CS_VisHair` (`b6df66af105d8b2d`): early exit for lanes ≥ 40, then a loop whose
+/// exit is `v_cmpx_ge_f32 0, v15` counting passes in `v6`. On Wine predicated halves those
+/// lanes spun to `LOOP_LIMIT` (~0.3 s/frame). Here: paired on/off, timed over many groups.
+/// Console: lanes < 40 store `(l & 7) + 1` passes; lanes ≥ 40 store 0.
+fn vis_hair_shape() -> Vec<u32> {
+    let mut w = vec![
+        V_LSHLREV_V1_2_V0,
+        0x7E0C_0280, // v_mov_b32 v6, 0
+        0x360A_0087, // v_and_b32 v5, 7, v0
+        0x4A0A_0A81, // v_add_nc_u32 v5, 1, v5
+        0x7E1E_0D05, // v_cvt_f32_u32 v15, v5
+        0x7DA8_00A8, // v_cmpx_gt_u32 exec, 40, v0
+    ];
+    let execz = w.len();
+    w.push(0); // s_cbranch_execz end (patched)
+    w.extend([
+        0x7E18_0500, // v_readfirstlane_b32 s12, v0
+        0xBE98_047E, // s_mov_b64 s[24:25], exec
+        0xBE94_047E, // s_mov_b64 s[20:21], exec
+        0xBF82_0001, // s_branch body
+    ]);
+    let latch = w.len();
+    w.extend([
+        0x87FE_1416, // latch: s_and_b64 exec, s[22:23], s[20:21]
+        0xBE96_047E, // body: s_mov_b64 s[22:23], exec
+        0x4A0C_0C81, // v_add_nc_u32 v6, 1, v6
+        0x061E_1EF3, // v_add_f32 v15, -1.0, v15
+        0x7C2C_1E80, // v_cmpx_ge_f32 exec, 0, v15
+        0x8A94_7E14, // s_andn2_b64 s[20:21], s[20:21], exec
+    ]);
+    let back = latch as i32 - (w.len() as i32 + 1);
+    w.push(0xBF85_0000 | (back as u32 & 0xFFFF)); // s_cbranch_scc1 latch
+    w.push(0xBEFE_0418); // s_mov_b64 exec, s[24:25]
+    w.extend([
+        0x7E04_0206, // v_mov_b32 v2, v6
+        GLOBAL_STORE_V2_AT_V1[0],
+        GLOBAL_STORE_V2_AT_V1[1],
+    ]);
+    let end = w.len();
+    w[execz] = 0xBF88_0000 | ((end - execz - 1) as u32 & 0xFFFF);
+    w.push(S_ENDPGM);
+    w
+}
+
+fn vis_hair_timed(paired: bool, groups: u32) -> Option<(std::time::Duration, Vec<u32>)> {
+    let mut t = title()?;
+    let f = Fixture::new(&t);
+    let options = victory_shader::emit::Options { paired_waves: paired, ..shaders::options() };
+    let cs = translate_io(&vis_hair_shape(), 5, 0, 64, options);
+    let Pipe::Compute(pso) = t.compute_pipe(&cs, if paired { "vis_hair_paired" } else { "vis_hair_halves" }) else {
+        panic!("not made: {:?}", t.shaders)
+    };
+    let [c, d] = halves(VA_A + 0x4_0000);
+    let mut l = NativeList::default();
+    l.set_compute_pipeline(&pso);
+    l.set_compute_root_constants(0, &[0, 0, c, d, 0]);
+    l.dispatch(groups, 1, 1).unwrap();
+    let start = std::time::Instant::now();
+    super::run(&t.host, &[&l]);
+    let took = start.elapsed();
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    Some((took, f.get(DST, 64)))
+}
+
+/// Wine `VICTORY_LOOP_ENTRY_EXIT`: early-exited lanes spun a later loop to `LOOP_LIMIT` (~120 ms
+/// for 32k groups). Our paired/console-flow path must not: finish fast; lanes ≥ 40 leave no store.
+#[test]
+fn vis_hair_early_exit_loop_does_not_spin() {
+    for paired in [true, false] {
+        let Some((took, got)) = vis_hair_timed(paired, 32_768) else { return };
+        eprintln!("VisHair shape paired={paired}: {took:?}");
+        assert!(
+            took.as_millis() < 50,
+            "paired={paired}: early-exited lanes spun ({took:?})"
+        );
+        assert!(
+            got[40..].iter().all(|&v| v == CANARY),
+            "paired={paired}: early-exited lanes stored {:?}",
+            &got[40..44]
+        );
+    }
+}
+
