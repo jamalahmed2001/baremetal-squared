@@ -48,7 +48,24 @@ pub(super) fn eligible(x: &Parts) -> bool {
 
 /// Lane reads/writes ignore EXEC and must see registers of lanes that do
 /// not take the branch. Per-lane control flow cannot represent that.
+/// LDS-free v_cndmask-of-mask also: fast-path pairing fails mask-joins; console_cf pairs.
 pub(super) fn preferred(x: &Parts) -> bool {
+    let StageIo::Cs(cs) = x.native.io else {
+        return lane_access_preferred(x);
+    };
+    // Only v_cndmask / carry-in VALU (not s_bcnt ballot-as-number): those stay on halves.
+    if cs.lds_bytes() == 0
+        && x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            (matches!(i.name(), "v_cndmask_b32") || i.name().contains("_co_ci_"))
+                && reads_mask_as_data_with(x.st, i, true)
+        })
+    {
+        return true;
+    }
+    lane_access_preferred(x)
+}
+
+fn lane_access_preferred(x: &Parts) -> bool {
     x.p.blocks.iter().enumerate().any(|(b, block)| {
         let sections: Vec<_> = super::super::wave::section_ranges(x.p, b).collect();
         block.insts.iter().enumerate().any(|(i, inst)| {
@@ -60,19 +77,6 @@ pub(super) fn preferred(x: &Parts) -> bool {
                 .any(|range| range.contains(&i))
         })
     })
-}
-
-/// LDS-free v_cndmask-of-mask: fast-path pairing fails mask-joins; console_cf can pair.
-/// Used as a post-success retry so shaders console_cf refuses keep the fast path.
-pub(super) fn cndmask_pair_candidate(x: &Parts) -> bool {
-    let StageIo::Cs(cs) = x.native.io else {
-        return false;
-    };
-    cs.lds_bytes() == 0
-        && x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-            (matches!(i.name(), "v_cndmask_b32") || i.name().contains("_co_ci_"))
-                && reads_mask_as_data_with(x.st, i, true)
-        })
 }
 
 impl Lower<'_> {

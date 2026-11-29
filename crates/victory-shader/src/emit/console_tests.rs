@@ -340,16 +340,16 @@ fn lds_free_exec_bounds_without_cross_lane_ops_pair() {
     assert!(!h.paired && h.threads == Some([64, 1, 1]));
 }
 
-/// LDS-free v_cndmask of a lane-mask: console-flow retry pairs (fast-path alu_free still excludes it).
+/// LDS-free v_cndmask of a lane-mask prefers console flow and pairs (not alu_free).
 #[test]
-fn lds_free_cndmask_of_mask_console_flow_retry_pairs() {
+fn lds_free_cndmask_of_mask_prefers_console_flow_and_pairs() {
     let body = [
         0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
         0xD501_0002, 0x01A9_0280, // v_cndmask_b32 v2, 0, 1, vcc
     ];
     let on = super::Options { paired_waves: true, ..Default::default() };
     let l = lower_body_options(&body, 64, 0, on).unwrap();
-    assert!(l.console_flow, "cndmask-of-mask takes console-flow retry");
+    assert!(l.console_flow, "cndmask-of-mask prefers console flow");
     assert!(l.paired && !l.exchanges);
     assert_eq!(l.threads, Some([32, 1, 1]));
 }

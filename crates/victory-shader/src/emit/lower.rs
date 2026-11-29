@@ -124,6 +124,7 @@ pub(crate) struct Lowered {
     #[cfg(test)]
     pub exchanges: bool,
     /// Lockstep's paired form: two console lanes a host thread (`lower/paired.rs`).
+    #[cfg(test)]
     pub paired: bool,
     /// Thread-group size declared for the host (`host_threads`, else console threads).
     #[cfg(test)]
@@ -273,44 +274,6 @@ pub(crate) fn lower_graphics_pruned(parts: &Parts, guessed: bool, keep: Option<&
                 // If-conversion retains its established refusal. A scheduled
                 // candidate reports the precise failed uniformity/phase proof.
                 return if predicate::scheduled(parts.p) { result } else { result.or(Err(original)) };
-            }
-            Ok(fast)
-                if parts.paired_waves
-                    && eligible
-                    && console::cndmask_pair_candidate(parts)
-                    && !fast.paired =>
-            {
-                // Fast path left the pipe at 2.00×; console flow can pair LDS-free
-                // v_cndmask-of-mask. Keep the fast path if console flow refuses.
-                why = "cndmask-of-mask pair retry";
-                match crate::structure::structure_console(parts.p).and_then(|st| {
-                    let mut converted = parts.clone();
-                    converted.st = &st;
-                    lower_program(&converted, guessed, true, keep)
-                }) {
-                    Ok(cf) if cf.paired => {
-                        if trace {
-                            eprintln!(
-                                "console flow: {} bytes of code, {why}: paired",
-                                parts.native.code.len()
-                            );
-                        }
-                        return Ok(cf);
-                    }
-                    other => {
-                        if trace {
-                            eprintln!(
-                                "console flow: {} bytes of code, {why}: {}",
-                                parts.native.code.len(),
-                                match &other {
-                                    Ok(_) => "translated unpaired".to_string(),
-                                    Err(e) => format!("refused: {e}"),
-                                }
-                            );
-                        }
-                        return Ok(fast);
-                    }
-                }
             }
             result => return result,
         }
@@ -2290,6 +2253,7 @@ impl<'a> Lower<'a> {
             barriers: self.s.m.written_calls("dx.op.barrier"),
             #[cfg(test)]
             exchanges: self.s.xchg_used(),
+            #[cfg(test)]
             paired: self.paired,
             #[cfg(test)]
             threads: self.s.host_threads.or(self.s.threads),
