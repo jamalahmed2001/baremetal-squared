@@ -245,11 +245,16 @@ const PENDING_MIRROR_FLUSH: usize = 64;
 /// Soft flush size for Create*Resource / release ops queued the same way (prologue buffer storm).
 const PENDING_RESOURCE_FLUSH: usize = 64;
 
+/// Soft flush size for draw/dispatch list COM calls (take-storm frames: one TITLE take per call).
+const PENDING_LIST_FLUSH: usize = 64;
+
 thread_local! {
     static TITLE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static LOCK_BATCH_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static HELD_RUN: std::cell::RefCell<Option<HeldRun>> = const { std::cell::RefCell::new(None) };
     static HELD_TITLE: std::cell::Cell<*mut MetalTitle> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+    /// True while [`flush_pending_list_ops`] applies a batch — re-entrant COM helpers must not re-queue.
+    static FLUSHING_LIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 static PENDING_MIRRORS: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
@@ -275,6 +280,59 @@ enum PendingResource {
 }
 
 static PENDING_RESOURCES: Mutex<Vec<PendingResource>> = Mutex::new(Vec::new());
+
+/// List COM shapes that storm TITLE takes on draw-heavy frames (run 1250). Queued under
+/// `VICTORY_LOCK_BATCH` like Create*Resource — flush every [`PENDING_LIST_FLUSH`] or on the next
+/// non-queued list/submit/mirror take. Never parks TITLE across a COM return (runs 389–393).
+enum PendingListOp {
+    Dispatch {
+        list: usize,
+        x: u32,
+        y: u32,
+        z: u32,
+    },
+    DispatchThreads {
+        list: usize,
+        threads: [u32; 3],
+    },
+    DispatchMesh {
+        list: usize,
+        groups: [u32; 3],
+        record: Option<u64>,
+        count: Option<u64>,
+        stride: u32,
+        n: u32,
+    },
+    ExecuteIndirect {
+        list: usize,
+        command: crate::signature::Command,
+        stride: u32,
+        max: u32,
+        records: u64,
+        count: Option<u64>,
+    },
+    Draw {
+        list: usize,
+        vertices: u32,
+        instances: u32,
+        first: u32,
+        first_instance: u32,
+    },
+    DrawIndexed {
+        list: usize,
+        indices: u32,
+        instances: u32,
+        first: u32,
+        base: i32,
+        first_instance: u32,
+    },
+    SetHeaps {
+        list: usize,
+        heaps: Vec<usize>,
+    },
+}
+
+static PENDING_LIST: Mutex<Vec<PendingListOp>> = Mutex::new(Vec::new());
 
 fn ensure_title(guard: &mut TitleGuard) -> bool {
     if guard.is_some() {
@@ -326,6 +384,10 @@ fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) ->
     if !matches!(kind, Metric::HoldMirror | Metric::HoldResource) {
         flush_pending_mirrors();
     }
+    // Queued draw/dispatch land before submit / fence / sync takes.
+    if !matches!(kind, Metric::HoldMirror | Metric::HoldResource | Metric::HoldList) {
+        flush_pending_list_ops();
+    }
     let live = HELD_TITLE.get();
     if !live.is_null() {
         TITLE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
@@ -365,6 +427,7 @@ pub(crate) fn with_lock_batch<R>(on: bool, f: impl FnOnce() -> R) -> R {
     end_held_run();
     flush_pending_resources();
     flush_pending_mirrors();
+    flush_pending_list_ops();
     r
 }
 
@@ -410,6 +473,12 @@ fn with_run_title<R>(kind: RunKind, metric: Metric, f: impl FnOnce(&mut MetalTit
     flush_pending_resources();
     if !matches!(kind, RunKind::Mirror) {
         flush_pending_mirrors();
+    }
+    // Non-list takes (and list takes that are not applying a pending batch) drain queued COM ops.
+    if !matches!(kind, RunKind::List(_)) || !FLUSHING_LIST.get() {
+        if !matches!(kind, RunKind::Mirror) {
+            flush_pending_list_ops();
+        }
     }
     let live = HELD_TITLE.get();
     if !live.is_null() {
@@ -490,6 +559,7 @@ fn with_held_run<R>(kind: RunKind, metric: Metric, f: impl FnOnce() -> R) -> Opt
         *cell.borrow_mut() = Some(HeldRun { guard, kind, ops: 0 });
         let r = f();
         flush_pending_mirrors();
+        flush_pending_list_ops();
         *cell.borrow_mut() = None;
         if site {
             let wait = got - asked;
@@ -686,6 +756,7 @@ pub(crate) fn finish_list(this: This) {
     if this.is_null() {
         return;
     }
+    flush_pending_list_ops();
     end_held_run_if(RunKind::List(this as usize));
 }
 
@@ -721,8 +792,9 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     if env_set!("VICTORY_TRACE_WRITES") {
         tracing::warn!("submit to queue {queue:p}: lists {lists:?}");
     }
-    // Apply queued Create*View mirrors first (reuses a held run if this thread still has one).
+    // Apply queued Create*View mirrors and draw/dispatch COM batches first.
     flush_pending_mirrors();
+    flush_pending_list_ops();
     // Ops already applied under held runs; release this thread's hold before submit takes TITLE.
     end_held_run();
     // One submission at a time, in the order they came: the lock below is let go while the
@@ -1895,6 +1967,132 @@ fn flush_pending_mirrors() {
     let _ = run_with_guard(&mut guard, |t| apply_mirror_batch(t, batch));
 }
 
+fn apply_pending_list_op(t: &mut MetalTitle, op: PendingListOp) {
+    let list_ptr = match &op {
+        PendingListOp::Dispatch { list, .. }
+        | PendingListOp::DispatchThreads { list, .. }
+        | PendingListOp::DispatchMesh { list, .. }
+        | PendingListOp::ExecuteIndirect { list, .. }
+        | PendingListOp::Draw { list, .. }
+        | PendingListOp::DrawIndexed { list, .. }
+        | PendingListOp::SetHeaps { list, .. } => *list as This,
+    };
+    if list_ptr.is_null() {
+        return;
+    }
+    let mut list = crate::list::native(list_ptr)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    resolve_pending_roots(t, &mut list);
+    match op {
+        PendingListOp::Dispatch { x, y, z, .. } => dispatch_in(t, &mut list, x, y, z),
+        PendingListOp::DispatchThreads { threads, .. } => dispatch_threads_in(t, &mut list, threads),
+        PendingListOp::DispatchMesh {
+            groups,
+            record,
+            count,
+            stride,
+            n,
+            ..
+        } => dispatch_mesh_in(t, &mut list, groups, record, count, (stride, n)),
+        PendingListOp::ExecuteIndirect {
+            command,
+            stride,
+            max,
+            records,
+            count,
+            ..
+        } => {
+            // Drop the list lock before re-entering execute_indirect (it takes the list itself).
+            drop(list);
+            let _ = execute_indirect(list_ptr, command, stride, max, records, count);
+            return;
+        }
+        PendingListOp::Draw {
+            vertices,
+            instances,
+            first,
+            first_instance,
+            ..
+        } => draw_in(t, &mut list, vertices, instances, first, first_instance),
+        PendingListOp::DrawIndexed {
+            indices,
+            instances,
+            first,
+            base,
+            first_instance,
+            ..
+        } => draw_indexed_in(t, &mut list, indices, instances, first, base, first_instance),
+        PendingListOp::SetHeaps { heaps, .. } => {
+            let heaps: Vec<This> = heaps.into_iter().map(|h| h as This).collect();
+            set_heaps_in(t, &mut list, &heaps);
+        }
+    }
+}
+
+fn flush_pending_list_ops() {
+    if FLUSHING_LIST.get() {
+        return;
+    }
+    let batch = std::mem::take(&mut *PENDING_LIST.lock().unwrap_or_else(|e| e.into_inner()));
+    if batch.is_empty() {
+        return;
+    }
+    flush_pending_mirrors();
+    FLUSHING_LIST.set(true);
+    let live = HELD_TITLE.get();
+    if !live.is_null() {
+        // SAFETY: pointer set only for the duration of run_with_guard on this thread.
+        for op in batch {
+            apply_pending_list_op(unsafe { &mut *live }, op);
+        }
+        FLUSHING_LIST.set(false);
+        return;
+    }
+    if let Some(mut held) = HELD_RUN.with(|cell| cell.borrow_mut().take()) {
+        held.guard.kind = Metric::HoldList;
+        let _ = run_with_guard(&mut held.guard, |t| {
+            for op in batch {
+                apply_pending_list_op(t, op);
+            }
+        });
+        HELD_RUN.with(|cell| *cell.borrow_mut() = Some(held));
+        FLUSHING_LIST.set(false);
+        return;
+    }
+    let mut guard = lock().kind(Metric::HoldList);
+    if !ensure_title(&mut guard) {
+        FLUSHING_LIST.set(false);
+        return;
+    }
+    let _ = run_with_guard(&mut guard, |t| {
+        for op in batch {
+            apply_pending_list_op(t, op);
+        }
+    });
+    FLUSHING_LIST.set(false);
+}
+
+fn queue_pending_list_op(op: PendingListOp) {
+    let flush = {
+        let mut p = PENDING_LIST.lock().unwrap_or_else(|e| e.into_inner());
+        p.push(op);
+        p.len() >= PENDING_LIST_FLUSH
+    };
+    if flush {
+        flush_pending_list_ops();
+    }
+}
+
+fn list_batch_queue(op: PendingListOp) -> bool {
+    lock_batch_on() && !FLUSHING_LIST.get() && HELD_TITLE.get().is_null()
+        && HELD_RUN.with(|c| c.borrow().is_none())
+        && {
+            queue_pending_list_op(op);
+            true
+        }
+}
+
 /// The title created a view (`placement`) or copied an existing descriptor to `handle`.
 /// With `VICTORY_LOCK_BATCH`, Create*View mirrors queue and flush in batches of
 /// [`PENDING_MIRROR_FLUSH`] (or sooner on list/submit TITLE takes) — one acquire per batch.
@@ -2808,6 +3006,17 @@ fn dispatch_in(t: &mut MetalTitle, l: &mut MetalList, x: u32, y: u32, z: u32) {
 }
 
 pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
+    if this.is_null() {
+        return;
+    }
+    if list_batch_queue(PendingListOp::Dispatch {
+        list: this as usize,
+        x,
+        y,
+        z,
+    }) {
+        return;
+    }
     with_run_list(this, Metric::HoldList, |t, l| dispatch_in(t, l, x, y, z));
 }
 
@@ -2885,6 +3094,82 @@ fn trace_mesh_counts(groups: [u32; 3], record: Option<u64>, count: Option<(u64, 
 /// that title address on, `stride` bytes apart (`count`: its count buffer); a single indirect
 /// record is `(0, 1)`. The pipeline is found once and the records are one command
 /// (`NativeList::indirect_records`); every record is counted as its own dispatch.
+fn dispatch_mesh_in(
+    t: &mut MetalTitle,
+    l: &mut MetalList,
+    groups: [u32; 3],
+    record: Option<u64>,
+    count: Option<u64>,
+    (stride, n): (u32, u32),
+) {
+    use super::title::MeshRefusal;
+    let records = u64::from(n);
+    let start = std::time::Instant::now();
+    let targets = l.targets.clone();
+    let made = match pipe(t, l.pipeline, &targets, false) {
+        Pipe::Guess(g) if l.targets_ready => guess(t, l, &g, false),
+        p => p,
+    };
+    let failure = match made {
+        Pipe::Render(pso, binding) if l.targets_ready && pso.mesh_threads().is_some() => {
+            let split = pso.mesh_passes() > 1;
+            l.list
+                .set_graphics_pipeline(&pso, victory_backend::resources::Topology::Triangles);
+            l.list.set_graphics_binding(binding);
+            let found = std::time::Instant::now();
+            let _timed = Defer(|| {
+                if record.is_some() {
+                    note_indirect(n, start, found)
+                }
+            });
+            if pass_on() {
+                pass_note(
+                    t,
+                    l,
+                    &format!("mesh{groups:?} record={record:?}"),
+                    "ran",
+                    false,
+                    n,
+                );
+            }
+            let [x, y, z] = groups;
+            let result = match record {
+                Some(record) => l
+                    .list
+                    .indirect_records(record, stride, n, count, |l, r, c| l.dispatch_mesh_indirect(r, c)),
+                None => l.list.dispatch_mesh(x, y, z),
+            };
+            match result {
+                Ok(()) => {
+                    ENCODED.fetch_add(records, Ordering::Relaxed);
+                    MESH_COUNTS[0].fetch_add(records, Ordering::Relaxed);
+                    MESH_SPLIT_DRAWN.fetch_add(u64::from(split) * records, Ordering::Relaxed);
+                    l.target_keys
+                        .iter()
+                        .for_each(|&k| (0..n).for_each(|_| trace_bump(k, 0)));
+                    trace_present_draw(t, l);
+                    return;
+                }
+                Err(e) => tracing::warn!(error = %e, "mesh dispatch"),
+            }
+            MeshRefusal::NoPipeline
+        }
+        Pipe::MeshRefused(r) => r,
+        Pipe::Skipped => {
+            warn_once("a mesh dispatch whose guessed 0x1c8 stage registers are undecoded");
+            MeshRefusal::NoPipeline
+        }
+        _ => MeshRefusal::NoPipeline,
+    };
+    if pass_on() {
+        pass_note(t, l, "mesh", &format!("refused {failure:?}"), false, n);
+    }
+    for _ in 0..n {
+        trace_drop(l);
+        refuse_mesh(failure, record.is_some());
+    }
+}
+
 fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: Option<u64>, (stride, n): (u32, u32)) {
     if n == 0 {
         return;
@@ -2894,62 +3179,20 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
     for i in 0..n {
         trace_mesh_counts(groups, record.map(|r| r + u64::from(i) * u64::from(stride)), count.map(|c| (c, i)));
     }
-    with_list(this, |t, l| {
-        use super::title::MeshRefusal;
-        let start = std::time::Instant::now();
-        let targets = l.targets.clone();
-        // A described mesh stage (a stream pipeline) is made by `pipe`; a guessed pipeline whose
-        // vertex program exports primitives is made for this dispatch's targets by `guess`.
-        // Both are mesh pipelines of the host: `Pipe::Render` with a mesh thread-group size.
-        let made = match pipe(t, l.pipeline, &targets, false) {
-            Pipe::Guess(g) if l.targets_ready => guess(t, l, &g, false),
-            p => p,
-        };
-        let failure = match made {
-            Pipe::Render(pso, binding) if l.targets_ready && pso.mesh_threads().is_some() => {
-                // A mesh shader declares its own topology and ignores the list's.
-                let split = pso.mesh_passes() > 1;
-                l.list.set_graphics_pipeline(&pso, victory_backend::resources::Topology::Triangles);
-                l.list.set_graphics_binding(binding);
-                let found = std::time::Instant::now();
-                let _timed = Defer(|| if record.is_some() { note_indirect(n, start, found) });
-                if pass_on() {
-                    pass_note(t, l, &format!("mesh{groups:?} record={record:?}"), "ran", false, n);
-                }
-                let [x, y, z] = groups;
-                let result = match record {
-                    Some(record) => l.list.indirect_records(record, stride, n, count, |l, r, c| l.dispatch_mesh_indirect(r, c)),
-                    None => l.list.dispatch_mesh(x, y, z),
-                };
-                match result {
-                    Ok(()) => {
-                        ENCODED.fetch_add(records, Ordering::Relaxed);
-                        MESH_COUNTS[0].fetch_add(records, Ordering::Relaxed);
-                        MESH_SPLIT_DRAWN.fetch_add(u64::from(split) * records, Ordering::Relaxed);
-                        l.target_keys.iter().for_each(|&k| (0..n).for_each(|_| trace_bump(k, 0)));
-                        trace_present_draw(t, l);
-                        return;
-                    }
-                    Err(e) => tracing::warn!(error = %e, "mesh dispatch"),
-                }
-                MeshRefusal::NoPipeline
-            }
-            Pipe::MeshRefused(r) => r,
-            Pipe::Skipped => {
-                warn_once("a mesh dispatch whose guessed 0x1c8 stage registers are undecoded");
-                MeshRefusal::NoPipeline
-            }
-            _ => MeshRefusal::NoPipeline,
-        };
-        // The frame trace's "dropped" of the targets this dispatch would have drawn into.
-        if pass_on() {
-            pass_note(t, l, "mesh", &format!("refused {failure:?}"), false, n);
-        }
-        for _ in 0..n {
-            trace_drop(l);
-            refuse_mesh(failure, record.is_some());
-        }
-    });
+    if this.is_null() {
+        return;
+    }
+    if list_batch_queue(PendingListOp::DispatchMesh {
+        list: this as usize,
+        groups,
+        record,
+        count,
+        stride,
+        n,
+    }) {
+        return;
+    }
+    with_list(this, |t, l| dispatch_mesh_in(t, l, groups, record, count, (stride, n)));
 }
 
 /// `VICTORY_TRACE_FLOW=<seconds>[,<frames>]`: every compute dispatch and indirect mesh execution
@@ -3877,33 +4120,64 @@ fn skipped_dispatch(t: &MetalTitle, l: &mut MetalList, how: &str) -> bool {
 /// `DispatchX` with thread counts (`crate::list::dispatch_x`). Without the translation for
 /// them it is dropped: run as group counts, its lanes past the counts would write over memory
 /// that is not theirs.
+fn dispatch_threads_in(t: &mut MetalTitle, l: &mut MetalList, threads: [u32; 3]) {
+    if skip_builder_dispatches(l.pipeline, 1) {
+        flow_snap_compute_missed(l, "dropped (builder policy)");
+        return;
+    }
+    match thread_pipe(t, l.pipeline) {
+        _ if skipped_dispatch(t, l, &format!("threads {threads:?}")) => {}
+        Pipe::Compute(pso) => {
+            if pass_on() {
+                pass_note(t, l, &format!("dispatch-threads{threads:?}"), "ran", true, 1);
+            }
+            trace_flow_compute(
+                t,
+                l,
+                pso.binding.as_ref().map(|b| b.table_entries.as_slice()),
+                "encoded",
+                &format!("threads {threads:?}"),
+                None,
+            );
+            l.list.set_compute_pipeline(&pso);
+            if let Err(e) = flow_snap_compute(
+                t,
+                l,
+                pso.binding.as_ref().map(|b| b.table_entries.as_slice()),
+                !threads.contains(&0),
+                |l| l.list.dispatch_threads(threads),
+            ) {
+                tracing::warn!(error = %e, "dispatch of thread counts");
+            }
+        }
+        p => {
+            dropped("a dispatch of thread counts without a host compute pipeline");
+            if pass_on() {
+                pass_note(
+                    t,
+                    l,
+                    &format!("dispatch-threads{threads:?}"),
+                    "a dispatch of thread counts without a host compute pipeline",
+                    true,
+                    1,
+                );
+            }
+            flow_snap_compute_missed(l, if matches!(p, Pipe::Refused) { "refused" } else { "dropped" });
+        }
+    }
+}
+
 pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
-    with_list(this, |t, l| {
-        if skip_builder_dispatches(l.pipeline, 1) {
-            flow_snap_compute_missed(l, "dropped (builder policy)");
-            return;
-        }
-        match thread_pipe(t, l.pipeline) {
-            _ if skipped_dispatch(t, l, &format!("threads {threads:?}")) => {}
-            Pipe::Compute(pso) => {
-                if pass_on() {
-                    pass_note(t, l, &format!("dispatch-threads{threads:?}"), "ran", true, 1);
-                }
-                trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", &format!("threads {threads:?}"), None);
-                l.list.set_compute_pipeline(&pso);
-                if let Err(e) = flow_snap_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), !threads.contains(&0), |l| l.list.dispatch_threads(threads)) {
-                    tracing::warn!(error = %e, "dispatch of thread counts");
-                }
-            }
-            p => {
-                dropped("a dispatch of thread counts without a host compute pipeline");
-                if pass_on() {
-                    pass_note(t, l, &format!("dispatch-threads{threads:?}"), "a dispatch of thread counts without a host compute pipeline", true, 1);
-                }
-                flow_snap_compute_missed(l, if matches!(p, Pipe::Refused) { "refused" } else { "dropped" });
-            }
-        }
-    });
+    if this.is_null() {
+        return;
+    }
+    if list_batch_queue(PendingListOp::DispatchThreads {
+        list: this as usize,
+        threads,
+    }) {
+        return;
+    }
+    with_list(this, |t, l| dispatch_threads_in(t, l, threads));
 }
 
 /// `IASetPrimitiveTopology`.
@@ -4154,8 +4428,61 @@ fn heap_draw_sources(t: &mut MetalTitle, l: &MetalList) {
     super::textures::bake::BAKE_NS.fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
+fn draw_in(
+    t: &mut MetalTitle,
+    l: &mut MetalList,
+    vertices: u32,
+    instances: u32,
+    first: u32,
+    first_instance: u32,
+) {
+    let made = graphics(t, l, false);
+    trace_flow_draw(
+        t,
+        l,
+        if made.is_some() { "encoded" } else { "dropped" },
+        &format!("draw vertices {vertices} instances {instances} first {first} first_instance {first_instance}"),
+    );
+    if let Some(rect) = made {
+        if rect && env_set!("VICTORY_TRACE_RECTS") {
+            static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap();
+            if seen.iter().filter(|&&p| p == l.pipeline as usize).count() < 3 {
+                seen.push(l.pipeline as usize);
+                let stride = l.strides.first().copied().unwrap_or(0) as usize;
+                let mut head = vec![0u8; (stride * 3).clamp(12, 192)];
+                let at = l
+                    .list
+                    .vertex_buffer_address(0)
+                    .map(|a| a + (first as u64) * stride as u64);
+                let ok = at.is_some_and(|a| super::safe_read(a as *const u8, &mut head));
+                let floats: Vec<f32> = head
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                tracing::info!(pipeline = ?l.pipeline, vertices, first, strides = ?l.strides, ok, ?floats, "rect draw");
+            }
+        }
+        let call = if rect {
+            l.list.draw_instanced(4, vertices / 3, 0, first / 3)
+        } else {
+            l.list.draw_instanced(vertices, instances, first, first_instance)
+        };
+        match call {
+            Ok(()) => {
+                ENCODED.fetch_add(1, Ordering::Relaxed);
+                trace_present_draw(t, l);
+                l.target_keys.iter().for_each(|&k| trace_bump(k, 0));
+            }
+            Err(e) => tracing::warn!(error = %e, "draw"),
+        }
+    }
+}
+
 pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
-    RECORDED.fetch_add(1, Ordering::Relaxed);
+    if !FLUSHING_LIST.get() {
+        RECORDED.fetch_add(1, Ordering::Relaxed);
+    }
     if tracing_targets() {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         static START: OnceLock<std::time::Instant> = OnceLock::new();
@@ -4170,42 +4497,22 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
             });
         }
     }
-    // Debugging: only indexed draws (the content), not the boot passes.
     if env_set!("VICTORY_DEBUG_ONLY_INDEXED") {
         return;
     }
-    with_list(this, |t, l| {
-        let made = graphics(t, l, false);
-        trace_flow_draw(t, l, if made.is_some() { "encoded" } else { "dropped" }, &format!("draw vertices {vertices} instances {instances} first {first} first_instance {first_instance}"));
-        if let Some(rect) = made {
-            if rect && env_set!("VICTORY_TRACE_RECTS") {
-                static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-                let mut seen = SEEN.lock().unwrap();
-                if seen.iter().filter(|&&p| p == l.pipeline as usize).count() < 3 {
-                    seen.push(l.pipeline as usize);
-                    let stride = l.strides.first().copied().unwrap_or(0) as usize;
-                    let mut head = vec![0u8; (stride * 3).clamp(12, 192)];
-                    let at = l.list.vertex_buffer_address(0).map(|a| a + (first as u64) * stride as u64);
-                    let ok = at.is_some_and(|a| super::safe_read(a as *const u8, &mut head));
-                    let floats: Vec<f32> = head.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
-                    tracing::info!(pipeline = ?l.pipeline, vertices, first, strides = ?l.strides, ok, ?floats, "rect draw");
-                }
-            }
-            let call = if rect {
-                l.list.draw_instanced(4, vertices / 3, 0, first / 3)
-            } else {
-                l.list.draw_instanced(vertices, instances, first, first_instance)
-            };
-            match call {
-                Ok(()) => {
-                    ENCODED.fetch_add(1, Ordering::Relaxed);
-                    trace_present_draw(t, l);
-                    l.target_keys.iter().for_each(|&k| trace_bump(k, 0));
-                }
-                Err(e) => tracing::warn!(error = %e, "draw"),
-            }
-        }
-    });
+    if this.is_null() {
+        return;
+    }
+    if list_batch_queue(PendingListOp::Draw {
+        list: this as usize,
+        vertices,
+        instances,
+        first,
+        first_instance,
+    }) {
+        return;
+    }
+    with_list(this, |t, l| draw_in(t, l, vertices, instances, first, first_instance));
 }
 
 /// A direct mesh dispatch (`DispatchMesh`, or `DispatchMeshX` without an argument address): the
@@ -4213,30 +4520,71 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
 /// no mesh pipeline it is dropped for the reason `graphics` gives, and counted in the frame line's
 /// `mesh=` as before.
 
-pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
-    RECORDED.fetch_add(1, Ordering::Relaxed);
-    with_list(this, |t, l| {
-        let made = graphics(t, l, false);
-        trace_flow_draw(t, l, if made.is_some() { "encoded" } else { "dropped" }, &format!("indexed indices {indices} instances {instances} first {first} base {base}"));
-        if let Some(rect) = made {
-            if rect || l.topology == 17 {
-                // Indexed expansion also needs the other two indices, not just a vertex ID.
-                dropped("an indexed rectangle-list draw");
-                if pass_on() {
-                    pass_note_op(l, "DROPPED-indexed-rect-list", None, None);
-                }
-                trace_drop(l);
-                return;
+fn draw_indexed_in(
+    t: &mut MetalTitle,
+    l: &mut MetalList,
+    indices: u32,
+    instances: u32,
+    first: u32,
+    base: i32,
+    first_instance: u32,
+) {
+    let made = graphics(t, l, false);
+    trace_flow_draw(
+        t,
+        l,
+        if made.is_some() { "encoded" } else { "dropped" },
+        &format!("indexed indices {indices} instances {instances} first {first} base {base}"),
+    );
+    if let Some(rect) = made {
+        if rect || l.topology == 17 {
+            dropped("an indexed rectangle-list draw");
+            if pass_on() {
+                pass_note_op(l, "DROPPED-indexed-rect-list", None, None);
             }
-            match l.list.draw_indexed_instanced(indices, instances, first, base, first_instance) {
-                Ok(()) => {
-                    ENCODED.fetch_add(1, Ordering::Relaxed);
-                    trace_present_draw(t, l);
-                    l.target_keys.iter().for_each(|&k| trace_bump(k, 0));
-                }
-                Err(e) => tracing::warn!(error = %e, "indexed draw"),
-            }
+            trace_drop(l);
+            return;
         }
+        match l
+            .list
+            .draw_indexed_instanced(indices, instances, first, base, first_instance)
+        {
+            Ok(()) => {
+                ENCODED.fetch_add(1, Ordering::Relaxed);
+                trace_present_draw(t, l);
+                l.target_keys.iter().for_each(|&k| trace_bump(k, 0));
+            }
+            Err(e) => tracing::warn!(error = %e, "indexed draw"),
+        }
+    }
+}
+
+pub(crate) fn draw_indexed(
+    this: This,
+    indices: u32,
+    instances: u32,
+    first: u32,
+    base: i32,
+    first_instance: u32,
+) {
+    if !FLUSHING_LIST.get() {
+        RECORDED.fetch_add(1, Ordering::Relaxed);
+    }
+    if this.is_null() {
+        return;
+    }
+    if list_batch_queue(PendingListOp::DrawIndexed {
+        list: this as usize,
+        indices,
+        instances,
+        first,
+        base,
+        first_instance,
+    }) {
+        return;
+    }
+    with_list(this, |t, l| {
+        draw_indexed_in(t, l, indices, instances, first, base, first_instance)
     });
 }
 
@@ -4271,6 +4619,16 @@ pub(crate) fn execute_indirect(
             true
         },
         Command::Dispatch => {
+            if list_batch_queue(PendingListOp::ExecuteIndirect {
+                list: this as usize,
+                command,
+                stride,
+                max,
+                records,
+                count,
+            }) {
+                return true;
+            }
             with_list(this, |t, l| {
                 let start = std::time::Instant::now();
                 if skip_builder_dispatches(l.pipeline, max) {
@@ -4350,7 +4708,19 @@ pub(crate) fn execute_indirect(
             true
         }
         Command::Draw | Command::DrawIndexed => {
-            RECORDED.fetch_add(u64::from(max), Ordering::Relaxed);
+            if !FLUSHING_LIST.get() {
+                RECORDED.fetch_add(u64::from(max), Ordering::Relaxed);
+            }
+            if list_batch_queue(PendingListOp::ExecuteIndirect {
+                list: this as usize,
+                command,
+                stride,
+                max,
+                records,
+                count,
+            }) {
+                return true;
+            }
             let mut start = std::time::Instant::now();
             with_list(this, |t, l| match (start = std::time::Instant::now(), graphics(t, l, false)).1 {
                 // shortcut: an indexed rectangle list is not drawn, as directly.
@@ -4468,25 +4838,36 @@ pub(crate) fn root_table(this: This, compute: bool, slot: u32, handle: u64) {
     });
 }
 
+fn set_heaps_in(t: &mut MetalTitle, l: &mut MetalList, heaps: &[This]) {
+    let (mut views, mut samplers) = (None, None);
+    for &h in heaps {
+        let Some((start, sampler, _)) = crate::descriptor::span(h) else {
+            continue;
+        };
+        let Some((heap, _)) = heap_of(t, start) else {
+            continue;
+        };
+        if sampler {
+            samplers = Some(heap);
+        } else {
+            views = Some(heap);
+        }
+    }
+    l.list.set_heaps(views.as_ref(), samplers.as_ref());
+}
+
 /// `SetDescriptorHeaps`: the title's heap objects.
 pub(crate) fn set_heaps(this: This, heaps: &[This]) {
-    with_list(this, |t, l| {
-        let (mut views, mut samplers) = (None, None);
-        for &h in heaps {
-            let Some((start, sampler, _)) = crate::descriptor::span(h) else {
-                continue;
-            };
-            let Some((heap, _)) = heap_of(t, start) else {
-                continue;
-            };
-            if sampler {
-                samplers = Some(heap);
-            } else {
-                views = Some(heap);
-            }
-        }
-        l.list.set_heaps(views.as_ref(), samplers.as_ref());
-    });
+    if this.is_null() {
+        return;
+    }
+    if list_batch_queue(PendingListOp::SetHeaps {
+        list: this as usize,
+        heaps: heaps.iter().map(|&h| h as usize).collect(),
+    }) {
+        return;
+    }
+    with_list(this, |t, l| set_heaps_in(t, l, heaps));
 }
 
 /// `CopyBufferRegion` between title buffers.
@@ -4957,6 +5338,7 @@ pub(crate) fn wait_value(this: This, w: Wait) {
 
 /// `Reset`: forgets what was recorded (the host objects it named go with it, under the lock).
 pub(crate) fn reset_list(this: This) {
+    flush_pending_list_ops();
     with_list(this, |_, l| l.reset());
 }
 
@@ -5181,14 +5563,37 @@ mod lock_batch_tests {
         let Ok(_) = victory_metal::metal::Metal::new() else { return; };
         let _ = with_title(|_| ());
         let list = crate::list::test_list(true, std::ptr::null());
-        with_lock_batch(true, || {
+        // LOCK_BATCH off: one TITLE take per COM call; never park across returns.
+        with_lock_batch(false, || {
             let before = title_lock_takes();
             for _ in 0..8u32 {
-                // Null compute PSO → dispatch drops, but each call still takes TITLE.
                 dispatch(list, 1, 1, 1);
             }
             let takes = title_lock_takes() - before;
             assert!(takes >= 8, "takes={takes}");
+            assert!(
+                HELD_RUN.with(|c| c.borrow().is_none()),
+                "TITLE must not stay parked across COM returns"
+            );
+        });
+    }
+
+    #[test]
+    fn pending_list_ops_flush_one_title_take_per_batch() {
+        let _serial = serial();
+        let Ok(_) = victory_metal::metal::Metal::new() else {
+            return;
+        };
+        let _ = with_title(|_| ());
+        let list = crate::list::test_list(true, std::ptr::null());
+        with_lock_batch(true, || {
+            end_held_run();
+            flush_pending_list_ops();
+            let before = title_lock_takes();
+            for _ in 0..PENDING_LIST_FLUSH {
+                dispatch(list, 1, 1, 1);
+            }
+            one_run(title_lock_takes() - before);
         });
     }
 
