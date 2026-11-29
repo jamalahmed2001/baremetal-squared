@@ -105,7 +105,18 @@ pub(crate) fn initial(this: This) -> u64 {
 /// the title lock, so CPU `Signal`s and GPU completions apply in order, including rewinds).
 #[cfg(target_os = "macos")]
 pub(crate) fn sync_host(this: This, value: u64) {
-    set_if(this, |now| now != value, value);
+    let _ = sync_host_changed(this, value);
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn sync_host_changed(this: This, value: u64) -> bool {
+    let fence = fence(this);
+    let now = fence.value.load(Ordering::Acquire);
+    if now == value {
+        return false;
+    }
+    set_if(this, |_| true, value);
+    true
 }
 
 extern "system" fn completed(this: This) -> u64 {

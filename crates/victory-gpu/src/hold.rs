@@ -88,6 +88,7 @@ pub(crate) struct Pumped {
     pub(crate) retired_waits: Vec<usize>,
     /// Waits with a comparison we do not know (taken as holding).
     pub(crate) unknown: u32,
+    pub(crate) advanced: bool,
 }
 
 /// Every queue's held work.
@@ -199,6 +200,7 @@ impl<S> Held<S> {
             if !moved {
                 break;
             }
+            done.advanced = true;
         }
         self.queues.retain(|(_, items)| !items.is_empty());
         done
@@ -427,6 +429,7 @@ mod tests {
             signal: &mut signal,
         });
         assert_eq!((p.pieces, p.segments, p.unknown), (0, 0, 0));
+        assert!(!p.advanced);
         assert!(ran.is_empty());
         assert!(held.holds_work(2));
         let blocked = held.blocked(&read);
@@ -449,6 +452,7 @@ mod tests {
         let p = pump(&mut held, &fake);
         assert_eq!(fake.borrow().log, ["q1: draw", "q2: depth"]);
         assert_eq!((p.pieces, p.segments, p.waited.len()), (2, 2, 1));
+        assert!(p.advanced);
         assert_eq!(p.waited[0].0, 2);
         assert!(!held.holds_work(2));
     }

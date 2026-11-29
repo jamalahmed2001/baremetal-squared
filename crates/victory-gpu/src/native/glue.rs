@@ -111,6 +111,14 @@ fn lock() -> TitleGuard {
     TitleGuard { guard, held, kind: Metric::HoldOther }
 }
 
+fn try_lock() -> Option<TitleGuard> {
+    let waiting = frame_time::start();
+    let guard = TITLE.try_lock().ok()?;
+    TITLE_TAKES.fetch_add(1, Ordering::Relaxed);
+    let held = waiting.map(frame_time::lock_acquired);
+    Some(TitleGuard { guard, held, kind: Metric::HoldOther })
+}
+
 #[cfg(test)]
 pub(crate) fn title_lock_takes() -> u64 {
     TITLE_TAKES.load(Ordering::Relaxed)
@@ -428,26 +436,33 @@ fn with_run_list<R>(
     })
 }
 
-/// Moves held work along and raises the title's copies of fence values as the GPU signals them
-/// (titles read a fence's value from memory), without a call of the title's to drive it.
+/// Moves held work and fence values along. try_lock (no TITLE wait); idle ticks back off to 8 ms.
 fn start_timer() {
     let _ = std::thread::Builder::new()
         .name("victory native host".into())
         .spawn(|| {
             let idle_check = std::env::var("VICTORY_TIMER_IDLE").as_deref() != Ok("0");
+            let mut sleep_ms = 1u64;
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
                 if idle_check && !TIMER_PENDING.load(Ordering::Acquire) {
                     frame_time::count(Metric::TimerSkipped, 1);
+                    sleep_ms = 1;
                     continue;
                 }
                 let asked = std::time::Instant::now();
-                let mut guard = lock().kind(Metric::HoldTimer);
+                let Some(mut guard) = try_lock() else {
+                    frame_time::count(Metric::TimerBusy, 1);
+                    sleep_ms = 1;
+                    continue;
+                };
+                guard = guard.kind(Metric::HoldTimer);
                 let got = std::time::Instant::now();
+                let mut progressed = false;
                 if let Some(t) = guard.as_mut() {
                     frame_time::count(Metric::TimerTicks, 1);
                     TITLE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
-                    refresh(&mut t.0);
+                    progressed = refresh(&mut t.0);
                     TITLE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
                 }
                 drop(guard);
@@ -459,15 +474,25 @@ fn start_timer() {
                 if lock_traced() {
                     note_lock(("timer refresh", 0), wait, hold);
                 }
+                if progressed {
+                    sleep_ms = 1;
+                } else {
+                    frame_time::count(Metric::TimerIdle, 1);
+                    sleep_ms = timer_backoff_ms(sleep_ms);
+                }
             }
         });
 }
 
-fn refresh(t: &mut MetalTitle) {
-    {
+pub(super) fn timer_backoff_ms(prev: u64) -> u64 {
+    (prev.saturating_mul(2)).clamp(1, 8)
+}
+
+fn refresh(t: &mut MetalTitle) -> bool {
+    let pumped = {
         let _pump = Timer::new(Metric::TimerPump);
-        t.pump();
-    }
+        t.pump()
+    };
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -500,10 +525,14 @@ fn refresh(t: &mut MetalTitle) {
             }
         }
     }
-    let _fences = Timer::new(Metric::TimerFences);
-    for (fence, value) in t.completed() {
-        crate::fence::sync_host(fence as This, value);
+    let mut fences_moved = false;
+    {
+        let _fences = Timer::new(Metric::TimerFences);
+        for (fence, value) in t.completed() {
+            fences_moved |= crate::fence::sync_host_changed(fence as This, value);
+        }
     }
+    pumped || fences_moved
 }
 
 /// End of list recording (`Close`): release a held TITLE run for this list.
@@ -4675,6 +4704,15 @@ mod lock_batch_tests {
         assert!(unbatched >= u64::from(n), "unbatched={unbatched}");
         one_run(batched);
         assert!(batched < unbatched);
+    }
+
+    #[test]
+    fn timer_backoff_doubles_until_eight_ms() {
+        assert_eq!(super::timer_backoff_ms(1), 2);
+        assert_eq!(super::timer_backoff_ms(2), 4);
+        assert_eq!(super::timer_backoff_ms(4), 8);
+        assert_eq!(super::timer_backoff_ms(8), 8);
+        assert_eq!(super::timer_backoff_ms(0), 1);
     }
 
     #[test]

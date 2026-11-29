@@ -157,6 +157,8 @@ metrics! {
     FencePolls => ("fence_polls", Count),
     TimerSkipped => ("timer_skipped", Count),
     TimerTicks => ("timer_ticks", Count),
+    TimerBusy => ("timer_busy", Count),
+    TimerIdle => ("timer_idle", Count),
 }
 
 const N: usize = FIELDS.len();

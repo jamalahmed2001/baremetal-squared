@@ -551,11 +551,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     /// Runs the heads of held queues that may run, until none can.
-    pub fn pump(&mut self) {
+    /// Returns whether any piece ran or fence-wait retired (for the timer's backoff).
+    pub fn pump(&mut self) -> bool {
         #[cfg(target_os = "macos")]
         let _pump = Timer::counted(Metric::Pump, Metric::Pumps);
         if self.held.is_empty() {
-            return;
+            return false;
         }
         let Title {
             host,
@@ -649,6 +650,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         for token in done.retired_waits {
             waiting.remove(&token);
         }
+        done.advanced
     }
 
     /// The backend queue of each title queue made so far.
@@ -890,7 +892,9 @@ mod timer_cpu_tests {
         assert!(!t.timer_needed());
         t.wait_queue(1, 2, 0, 4);
         assert!(t.timer_needed(), "memory/fence waits must keep polling");
-        t.signal_cpu(2, 0, 4);
+        assert!(!t.pump(), "fence wait still blocks");
+        t.host.backend.signal(&f, 4);
+        assert!(t.pump(), "GPU/CPU completion unblocks the wait");
         t.completed();
         assert!(!t.timer_needed());
         t.signal_queue(1, 3, 0, 1);
