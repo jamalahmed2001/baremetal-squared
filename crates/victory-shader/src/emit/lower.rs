@@ -1204,11 +1204,12 @@ impl<'a> Lower<'a> {
                 // Paired form (`lower/paired.rs`): one host wave per console wave, two console
                 // lanes a thread. Lockstep; LDS-free console flow; and LDS-free EXEC+ALU with
                 // no console-lane ops, no mask-as-lane-data, and no atomics (any wave count /
-                // group shape; host_threads flatten to [lanes/2,1,1]). LDS-free v_cndmask-of-mask
-                // prefers console flow so it pairs via console_cf&&lds_free (alu_free still
-                // excludes it: fast-path pairing fails three split_wave mask-joins). Floors:
-                // buffer/LDS atomics (append counts halve); LDS without lockstep (tile_wave).
-                // Ballot-as-number (`s_bcnt`) → halves. Descriptor gaps fall back in `emit_kept`.
+                // group shape; host_threads flatten to [lanes/2,1,1]). Floors: `v_cndmask_b32`
+                // of a lane-mask SGPR (three split_wave mask-join failures); buffer/LDS
+                // atomics in multi-wave groups (heap append counts halved when paired).
+                // Ballot-as-number (`s_bcnt`) sets `console_lanes` → halves. LDS /
+                // synchronized / communicating stay on halves. Descriptor gaps fall back in
+                // `emit_kept`.
                 let lds_free = s.lds_dwords == 0;
                 let mask_lane_data = insts().any(|i| reads_mask_as_data_with(x.st, i, true));
                 let atomics = insts().any(|i| {

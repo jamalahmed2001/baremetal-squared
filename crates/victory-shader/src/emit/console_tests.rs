@@ -340,20 +340,6 @@ fn lds_free_exec_bounds_without_cross_lane_ops_pair() {
     assert!(!h.paired && h.threads == Some([64, 1, 1]));
 }
 
-/// LDS-free v_cndmask of a lane-mask prefers console flow and pairs (not alu_free).
-#[test]
-fn lds_free_cndmask_of_mask_prefers_console_flow_and_pairs() {
-    let body = [
-        0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
-        0xD501_0002, 0x01A9_0280, // v_cndmask_b32 v2, 0, 1, vcc
-    ];
-    let on = super::Options { paired_waves: true, ..Default::default() };
-    let l = lower_body_options(&body, 64, 0, on).unwrap();
-    assert!(l.console_flow, "cndmask-of-mask prefers console flow");
-    assert!(l.paired && !l.exchanges);
-    assert_eq!(l.threads, Some([32, 1, 1]));
-}
-
 /// Ballot-as-number without console_cf keeps halves under paired_waves (not froxel clause).
 #[test]
 fn lds_free_ballot_without_console_cf_stays_on_halves_when_paired() {
@@ -443,11 +429,11 @@ fn froxel_corpus_containers_pair_host_threads() {
     let hs = super::translate_with(&bytes, on).unwrap();
     // LDS → not the one-wave-ALU clause (console threads stay [4,64,1], not flattened halves).
     assert_eq!(psv0_threads(&hs.dxil), [4, 64, 1]);
-    // v_cndmask of a mask SGPR: prefers console flow → pairs (fast-path alu_free still excludes it).
+    // v_cndmask of a mask SGPR: named floor (split_wave mask-join failures when paired).
     let path = dir.join("compute_5a9b8ff14bb89281.bin");
     if path.is_file() {
         let hs = super::translate_with(&std::fs::read(&path).unwrap(), on).unwrap();
-        assert_eq!(psv0_threads(&hs.dxil), [32, 1, 1], "LDS-free cndmask pairs via console_cf");
+        assert_eq!(psv0_threads(&hs.dxil), [8, 8, 1], "cndmask blocks ALU-free pair");
     }
     // Multi-wave LDS-free ALU (no cross-lane / cndmask): pairs to half flat host threads.
     let path = dir.join("compute_9b7421243fe7a738.bin");
