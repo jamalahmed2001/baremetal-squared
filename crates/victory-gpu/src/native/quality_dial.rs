@@ -32,11 +32,23 @@ pub const FAT_CB: &[&str] = &[
 /// Env name for [`FAT_CB`].
 pub const FAT_CB_ENV: &str = "VICTORY_SKIP_FAT_CB";
 
+/// Froxel / clustered volume buffer writes (~36 ms); `983e…` first-hash bucket + companions.
+pub const FROXEL: &[&str] = &[
+    "983e955837be6c7b",
+    "c6f6953bcc9ee1e0",
+    "9708d4b79d6c030e",
+];
+
+pub const FROXEL_ENV: &str = "VICTORY_SKIP_FROXEL";
+
 /// Drop-counter label (`'static`) when `hash` is skipped by a dial or `VICTORY_SKIP_PIPELINES`.
 pub(crate) fn skip_reason(hash: &str) -> Option<&'static str> {
     let hash = hash.to_ascii_lowercase();
     if fat_cb_on() && FAT_CB.iter().any(|h| *h == hash) {
         return Some("VICTORY_SKIP_FAT_CB");
+    }
+    if froxel_on() && FROXEL.iter().any(|h| *h == hash) {
+        return Some("VICTORY_SKIP_FROXEL");
     }
     if skip_pipelines().contains(&hash) {
         return Some("VICTORY_SKIP_PIPELINES");
@@ -60,6 +72,7 @@ pub(crate) fn pipeline_skip_reason(pipeline: usize) -> Option<&'static str> {
 pub(crate) fn dispatch_drop_why(why: &'static str) -> &'static str {
     match why {
         "VICTORY_SKIP_FAT_CB" => "a dispatch skipped by VICTORY_SKIP_FAT_CB",
+        "VICTORY_SKIP_FROXEL" => "a dispatch skipped by VICTORY_SKIP_FROXEL",
         "VICTORY_SKIP_PIPELINES" => "a dispatch skipped by VICTORY_SKIP_PIPELINES",
         _ => "a dispatch skipped by a quality dial",
     }
@@ -68,6 +81,7 @@ pub(crate) fn dispatch_drop_why(why: &'static str) -> &'static str {
 pub(crate) fn draw_drop_why(why: &'static str) -> &'static str {
     match why {
         "VICTORY_SKIP_FAT_CB" => "a draw skipped by VICTORY_SKIP_FAT_CB",
+        "VICTORY_SKIP_FROXEL" => "a draw skipped by VICTORY_SKIP_FROXEL",
         "VICTORY_SKIP_PIPELINES" => "a draw skipped by VICTORY_SKIP_PIPELINES",
         _ => "a draw skipped by a quality dial",
     }
@@ -76,6 +90,11 @@ pub(crate) fn draw_drop_why(why: &'static str) -> &'static str {
 fn fat_cb_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on(FAT_CB_ENV))
+}
+
+fn froxel_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on(FROXEL_ENV))
 }
 
 fn skip_pipelines() -> &'static HashSet<String> {
@@ -116,6 +135,19 @@ mod tests {
     fn skip_reason_off_by_default() {
         // Dial env unset in unit tests → only SKIP_PIPELINES could match, and it is unset.
         assert!(skip_reason("08aeb5e5c0096fb6").is_none());
+        assert!(skip_reason("983e955837be6c7b").is_none());
         assert!(skip_reason("deadbeefdeadbeef").is_none());
+    }
+
+    #[test]
+    fn froxel_hashes_are_distinct_16_digit() {
+        assert_eq!(FROXEL.len(), 3);
+        let mut set = HashSet::new();
+        for h in FROXEL {
+            assert_eq!(h.len(), 16, "{h}");
+            assert!(h.bytes().all(|b| b.is_ascii_hexdigit()), "{h}");
+            assert!(set.insert(*h), "duplicate {h}");
+            assert!(!FAT_CB.contains(h), "froxel overlaps fat CB: {h}");
+        }
     }
 }
