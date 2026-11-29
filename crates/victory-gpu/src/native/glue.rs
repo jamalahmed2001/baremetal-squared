@@ -102,11 +102,16 @@ impl Drop for TitleGuard {
 }
 
 static TITLE_TAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Set while a thread is blocked in [`lock`]: a parked mirror run on another thread drops at its
+/// next COM entry so submit is not stuck behind a Create*View storm (see `with_run_title`).
+static RELEASE_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 fn lock() -> TitleGuard {
     TITLE_TAKES.fetch_add(1, Ordering::Relaxed);
     let waiting = frame_time::start();
+    RELEASE_REQUESTED.store(true, Ordering::Release);
     let guard = TITLE.lock().unwrap_or_else(|e| e.into_inner());
+    RELEASE_REQUESTED.store(false, Ordering::Release);
     let held = waiting.map(frame_time::lock_acquired);
     TitleGuard { guard, held, kind: Metric::HoldOther }
 }
@@ -354,9 +359,9 @@ fn run_with_guard<R>(guard: &mut TitleGuard, f: impl FnOnce(&mut MetalTitle) -> 
     })
 }
 
-/// Apply `f` under TITLE. Reuses a held run of the same `kind` when one is open on this thread
-/// (explicit `with_held_run` / nested); otherwise one take for this call — never parks TITLE
-/// across a COM return (that idled the GPU: runs 389–393).
+/// Apply `f` under TITLE. Mirror COM calls park across returns (one take per Create*View burst);
+/// [`RELEASE_REQUESTED`] drops the park when another thread blocks in [`lock`]. List ops stay
+/// take-per-call (parking draws idled the GPU: runs 389–393).
 fn with_run_title<R>(kind: RunKind, metric: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
     if !lock_batch_on() {
         return with_title_kind(metric, f);
@@ -373,6 +378,9 @@ fn with_run_title<R>(kind: RunKind, metric: Metric, f: impl FnOnce(&mut MetalTit
         return Some(r);
     }
     HELD_RUN.with(|cell| {
+        if RELEASE_REQUESTED.load(Ordering::Acquire) {
+            *cell.borrow_mut() = None;
+        }
         let reuse = matches!(
             cell.borrow().as_ref(),
             Some(h) if h.kind == kind && h.ops < RUN_OP_LIMIT
@@ -382,10 +390,18 @@ fn with_run_title<R>(kind: RunKind, metric: Metric, f: impl FnOnce(&mut MetalTit
             held.guard.kind = metric;
             let r = run_with_guard(&mut held.guard, f);
             held.ops = held.ops.saturating_add(1);
-            *cell.borrow_mut() = Some(held);
+            // Mirror parks yield when someone blocks in lock(); list runs stay open until
+            // with_held_run / finish_list / submit ends them.
+            let keep = match kind {
+                RunKind::Mirror => !RELEASE_REQUESTED.load(Ordering::Acquire),
+                RunKind::List(_) => true,
+            };
+            if keep {
+                *cell.borrow_mut() = Some(held);
+            }
             return r;
         }
-        // Singular call: take, apply, release. No cross-COM hold.
+        *cell.borrow_mut() = None;
         let mut guard = lock().kind(metric);
         if !ensure_title(&mut guard) {
             return None;
@@ -393,7 +409,13 @@ fn with_run_title<R>(kind: RunKind, metric: Metric, f: impl FnOnce(&mut MetalTit
         if matches!(kind, RunKind::Mirror) {
             frame_time::count(Metric::MirrorBatches, 1);
         }
-        run_with_guard(&mut guard, f)
+        let r = run_with_guard(&mut guard, f);
+        // Park only Mirror: Create*View storms are tight COM loops. List recording can Sleep
+        // between draws; holding TITLE across that idles submit (run 393).
+        if matches!(kind, RunKind::Mirror) && !RELEASE_REQUESTED.load(Ordering::Acquire) {
+            *cell.borrow_mut() = Some(HeldRun { guard, kind, ops: 1 });
+        }
+        r
     })
 }
 
@@ -3532,7 +3554,7 @@ pub(crate) fn stencil_ref(this: This, reference: u32) {
 
 /// `IASetIndexBuffer`: the buffer's address, byte size, and whether its indices are 32 bits.
 pub(crate) fn index_buffer(this: This, view: Option<(u64, u32, bool)>) {
-    with_list(this, |_, l| match view {
+    with_plain_list(this, |l| match view {
         Some((address, size, wide)) => l.list.set_index_buffer_sized(address, size, wide),
         None => l.list.clear_index_buffer(),
     });
@@ -4023,6 +4045,38 @@ pub(crate) fn root_view(this: This, compute: bool, slot: u32, address: u64) {
 }
 
 pub(crate) fn root_table(this: This, compute: bool, slot: u32, handle: u64) {
+    // Bound heaps already hold the Rc: resolve the index without TITLE.
+    let local = with_plain_list(this, |l| {
+        let try_heap = |heap: &Rc<super::list::NativeHeap<Metal>>, step: u64| {
+            let end = heap.start.saturating_add(heap.count as u64 * step);
+            (heap.start..end).contains(&handle).then(|| ((handle - heap.start) / step) as usize)
+        };
+        if let Some(heap) = l.list.resource_heap().cloned()
+            && let Some(index) = try_heap(&heap, 32)
+        {
+            if compute {
+                l.list.set_compute_root_table(slot as usize, &heap, index);
+            } else {
+                l.list.set_graphics_root_table(slot as usize, &heap, index);
+            }
+            return true;
+        }
+        if let Some(heap) = l.list.sampler_heap().cloned()
+            && let Some(index) = try_heap(&heap, 16)
+        {
+            if compute {
+                l.list.set_compute_root_table(slot as usize, &heap, index);
+            } else {
+                l.list.set_graphics_root_table(slot as usize, &heap, index);
+            }
+            return true;
+        }
+        false
+    });
+    if local == Some(true) {
+        return;
+    }
+    frame_time::count(Metric::ListFallback, 1);
     with_run_list(this, Metric::HoldList, |t, l| {
         let Some((heap, index)) = heap_of(t, handle) else {
             return;
@@ -4716,18 +4770,37 @@ mod lock_batch_tests {
     }
 
     #[test]
-    fn singular_ops_do_not_park_title_across_calls() {
+    fn mirror_com_calls_park_title_across_a_burst() {
+        let _serial = serial();
+        let Ok(_) = victory_metal::metal::Metal::new() else { return; };
+        let _ = with_title(|_| ());
+        let (_keep, handles) = recorded_handles(32);
+        with_lock_batch(true, || {
+            end_held_run();
+            let before = title_lock_takes();
+            for &h in &handles {
+                mirror(h, true);
+            }
+            let takes = title_lock_takes() - before;
+            one_run(takes);
+            end_held_run();
+        });
+    }
+
+    #[test]
+    fn list_ops_do_not_park_title_across_calls() {
         let _serial = serial();
         let Ok(_) = victory_metal::metal::Metal::new() else { return; };
         let _ = with_title(|_| ());
         let list = crate::list::test_list(true, std::ptr::null());
         with_lock_batch(true, || {
+            end_held_run();
             let before = title_lock_takes();
             for i in 0..8u32 {
+                // No heaps bound → TITLE fallback path (not list-local).
                 root_table(list, false, 0, 0xB200_0000 + u64::from(i) * 32);
             }
             let takes = title_lock_takes() - before;
-            // One take per COM-style call: no cross-call hold.
             assert!(takes >= 8, "takes={takes}");
         });
     }

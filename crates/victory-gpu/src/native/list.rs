@@ -1667,6 +1667,12 @@ impl<B: GraphicsBackend> NativeList<B> {
         self.state.heaps.0.as_ref()
     }
 
+    /// The sampler heap `SetDescriptorHeaps` bound last.
+    #[cfg(target_os = "macos")]
+    pub(super) fn sampler_heap(&self) -> Option<&Rc<NativeHeap<B>>> {
+        self.state.heaps.1.as_ref()
+    }
+
     /// The compute root parameters the next dispatch takes (for traces).
     #[cfg(target_os = "macos")]
     pub(super) fn compute_args(&self) -> &[Option<Root<B>>] {
