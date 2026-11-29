@@ -3846,3 +3846,33 @@ fn in_flight_upload_stays_on_same_texture_at_depth_one() {
         assert!(t.textures[&key].ring.is_empty());
     });
 }
+
+/// A named GPU epoch that has not retired: depth 2 rotates even when no extra Rust `Rc` is held
+/// (Metal retains the MTLTexture after encode).
+#[test]
+fn unretired_epoch_upload_rotates_host_texture_at_depth_two() {
+    let Some(pool) = pool(9403, 8) else { return };
+    let res = crate::resource::test_texture_at(pool.va(0), (64, 64), 1, 28, Swizzle::LINEAR.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    let key = res as usize;
+    pool.write(0, &vec![5u8; info.size]);
+    with_title(|t| {
+        assert!(t.realize(key));
+        t.sync_dirty();
+        assert_eq!(t.uploads_of(key), 1);
+        let before = std::rc::Rc::as_ptr(&t.textures[&key].texture) as usize;
+        t.gpu_epoch = 3;
+        t.textures.get_mut(&key).unwrap().last_named_epoch = 3;
+        t.retired_epoch = 1;
+        assert!(std::rc::Rc::strong_count(&t.textures[&key].texture) <= 2);
+        pool.write(0, &vec![6u8; info.size]);
+        let _depth = crate::native::textures::force_host_texture_depth(2);
+        let jobs = t.jobs(vec![key]);
+        assert_eq!(jobs.len(), 1);
+        t.sync_apply(crate::native::textures::prepare(&jobs));
+        assert_eq!(t.uploads_of(key), 2);
+        let after = std::rc::Rc::as_ptr(&t.textures[&key].texture) as usize;
+        assert_ne!(before, after, "unretired epoch rotates at depth 2");
+        assert_eq!(t.textures[&key].ring.len(), 1);
+    });
+}

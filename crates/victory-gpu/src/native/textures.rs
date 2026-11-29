@@ -3240,20 +3240,31 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
     }
 
-    /// When the current host texture is still retained by in-flight GPU work and depth ≥ 2,
-    /// allocate a fresh copy for this upload so `replaceRegion` does not wait on the GPU.
+    /// In-flight if encode still holds an `Rc`, or a named GPU epoch has not retired (Metal keeps
+    /// the `MTLTexture` after encode drops the `Rc` — `strong_count` alone misses that stall).
+    fn host_texture_in_flight(&mut self, key: usize) -> bool {
+        self.retire_gpu_epochs();
+        let Some(t) = self.textures.get(&key) else {
+            return false;
+        };
+        Rc::strong_count(&t.texture) > 2 || t.last_named_epoch > self.retired_epoch
+    }
+
+    /// Depth ≥ 2: fresh host copy when the current one is in flight, so `replaceRegion` need not wait.
     fn rotate_for_upload(&mut self, key: usize) -> bool {
         let depth = host_texture_depth();
         if depth <= 1 {
+            return false;
+        }
+        if !self.host_texture_in_flight(key) {
             return false;
         }
         let (desc, dropped) = {
             let Some(t) = self.textures.get_mut(&key) else {
                 return false;
             };
-            // Idle copies are held by Tracked + host registry only (strong_count ≤ 2).
             t.ring.retain(|tex| Rc::strong_count(tex) > 1);
-            if Rc::strong_count(&t.texture) <= 2 || t.ring.len() + 1 >= depth {
+            if t.ring.len() + 1 >= depth {
                 return false;
             }
             let Some(desc) = t.info.host_desc_with(t.dropped) else {
@@ -3269,6 +3280,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 return false;
             };
             t.ring.push_back(std::mem::replace(&mut t.texture, new_tex.clone()));
+            t.last_named_epoch = self.retired_epoch;
             #[cfg(target_os = "macos")]
             t.target_views.clear();
         }
@@ -3351,13 +3363,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if super::pass_on() && (t.info.render_target() || t.info.flags & UNORDERED_ACCESS != 0) {
                 eprintln!("PASSUPLOAD key={key:#x} fmt={} {}x{} at={:#x} rt={} uav={} uploads={} blank={} unreadable={}", t.info.format, t.info.width, t.info.height, t.info.memory as usize, t.info.render_target(), t.info.flags & UNORDERED_ACCESS != 0, t.uploads, r.blank, r.unreadable);
             }
-            let in_flight = Rc::strong_count(&t.texture) > 2;
+            let in_flight = self.host_texture_in_flight(key);
             self.rotate_for_upload(key);
             let Some(t) = self.textures.get_mut(&key).filter(|t| t.serial == r.serial && !t.kept_from_memory()) else {
                 continue;
             };
             #[cfg(target_os = "macos")]
-            let stall = in_flight && Rc::strong_count(&t.texture) > 2;
+            let stall = in_flight && host_texture_depth() <= 1;
             #[cfg(target_os = "macos")]
             let _upload = stall.then(|| {
                 victory_metal::frame_time::Timer::counted(
