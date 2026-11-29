@@ -16744,20 +16744,36 @@ impl<'a> Lower<'a> {
                     // Guess: the mask was dead where the compiler reused its register, so what the
                     // other edges' lanes read from it (their mask here; on the console, where the
                     // region's write is the whole wave's, the data's bits) changes no result.
+                    // Wave64: both halves of the pair must be mask-free data on this edge (a high
+                    // leftover mask dword is not "pure data"); was wave32-only and left the
+                    // prologue's "several edges" class refused.
                     (None, v)
                         if self.mask_data == MaskData::Console
-                            && !self.x.native.wave64
                             && !uniform
                             && self.made_without_masks(arg, 8)
-                            && !self.dominates_join(arg, b, &mut idom) =>
+                            && !self.dominates_join(arg, b, &mut idom)
+                            && (!self.x.native.wave64
+                                || high.is_some_and(|h| {
+                                    self.made_without_masks(h.args[n], 8)
+                                        && !self.dominates_join(h.args[n], b, &mut idom)
+                                })) =>
                     {
                         match v {
                             Some(&Val::I32(word)) if self.console_lanes => {
-                                self.lane_bit(qb, word, None)
+                                let hi = if self.x.native.wave64 {
+                                    match high.and_then(|h| self.vals.get(&h.args[n])) {
+                                        Some(&Val::I32(hi)) => Some(hi),
+                                        _ => return Err(unsupported(offset, HIGH)),
+                                    }
+                                } else {
+                                    None
+                                };
+                                self.lane_bit(qb, word, hi)
                             }
                             _ => self.s.m.bool(false),
                         }
                     }
+
                     // Data that is all lanes or none (`s_mov_b64 s, -1`) is that bit on any lanes.
                     (None, Some(&Val::I32(word)))
                         if !self.console_lanes
@@ -17378,6 +17394,70 @@ mod tests {
         // another pair) too: `victory-gpu`'s
         // `a_mask_swapped_into_a_pair_by_64_bit_xors_in_a_32_lane_wave_is_that_mask_at_a_join`.
     }
+
+    /// Wave64 form of [`a_mask_register_reused_for_data_a_region_loads_is_no_mask_for_its_lanes`]:
+    /// both halves of `s[20:21]` are loaded as data in the region, so the join is each lane's bit
+    /// of those numbers (was refused "data, at a join of several edges" while wave32 translated).
+    #[test]
+    fn a_wave64_mask_register_reused_for_a_loaded_pair_is_no_mask_for_its_lanes() {
+        let body = |load: [u32; 2]| {
+            let mut w = vec![
+                0xD4C4_0014,
+                0x0202_0280, // v_cmp_ne_u32_e64 s[20:21], 0, v1
+                0x7D8A_0480, // v_cmp_ne_u32 vcc, 0, v2
+                0xBE96_246A, // s_and_saveexec_b64 s[22:23], vcc
+                0xBF88_0003, // s_cbranch_execz JOIN
+            ];
+            w.extend(load);
+            w.extend([
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0xBEFE_0416, // JOIN: s_mov_b64 exec, s[22:23]
+                0xD501_0000,
+                0x0051_0280, // v_cndmask_b32_e64 v0, 0, 1, s20
+            ]);
+            w
+        };
+        // s_buffer_load_dwordx2 / s_load_dwordx2 into the mask pair.
+        let buffer = [0xF424_0504, 0xFA00_0010]; // s_buffer_load_dwordx2 s[20:21], s[8:11], 0x10
+        let table = [0xF404_0502, 0xFA00_0010]; // s_load_dwordx2 s[20:21], s[4:5], 0x10
+        let lowers = |load: [u32; 2]| {
+            let mut words = vec![
+                0xBE85_0380,
+                0xF408_0202,
+                0xFA00_0000,
+            ];
+            words.extend((0..4u32).map(|i| 0x7E00_0200 | (i + 1) << 17 | i));
+            words.extend(body(load));
+            words.extend([0xE070_0000, 0x8002_0000, S_ENDPGM]);
+            let constants = RootParam {
+                sgprs: 4,
+                ..root(RootType::Constants, 0, 0)
+            };
+            let uav = UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            };
+            lower_wave(
+                &words,
+                vec![constants, root(RootType::Table, 4, 1)],
+                vec![uav],
+                true,
+            )
+            .map(|_| ())
+        };
+        for load in [buffer, table] {
+            assert_eq!(refusal(lowers(load)), None, "{load:x?}");
+        }
+    }
+
+    #[test]
+
 
     #[test]
     fn a_loops_mask_its_back_edge_brings_as_a_join_of_masks_lowers() {
