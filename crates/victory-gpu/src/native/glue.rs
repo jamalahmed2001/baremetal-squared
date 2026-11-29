@@ -1441,8 +1441,8 @@ pub(crate) fn present(queue: This, planes: &[This]) {
         // Window uses the just-completed present index (FRAMES already bumped in PresentX).
         crate::native::frame_trace::snapshot_dirty(presented);
         if crate::native::frame_trace::dump_present() {
-            // Source BB texels: drawable `last_frame` can still be the previous present.
-            if let Some((w, h, bgra)) = present_source_bgra(resource).or_else(last_frame) {
+            // Drawable first (blit-synced BGRA8); source BB if the layer format is unreadable.
+            if let Some((w, h, bgra)) = last_frame().or_else(|| present_source_bgra(resource)) {
                 crate::native::frame_trace::record_present_pixels(presented, w, h, &bgra);
             }
         }

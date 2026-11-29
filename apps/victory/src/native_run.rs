@@ -442,6 +442,8 @@ pub fn run(
                 out.extend(bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]));
                 let _ = std::fs::write(&path, out);
                 tracing::warn!(w, h, path, frames, "frame saved");
+            } else {
+                tracing::warn!(frames, path, "frame dump: no present readback");
             }
         });
     }

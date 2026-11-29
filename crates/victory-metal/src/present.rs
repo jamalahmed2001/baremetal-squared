@@ -192,36 +192,10 @@ impl Surface {
         self.frames.get()
     }
 
-    /// The pixels of the last presented drawable (width, height, BGRA rows), read back from its
-    /// texture: complete once the GPU has drawn the frame (a fence signalled after the present).
-    /// HDR drawables return None; this diagnostic has no HDR-to-SDR tone mapper.
+    /// Last drawable as BGRA8 (blit-synced); sRGB/10-bit converted, unknown formats None.
     pub fn read_last(&self) -> Option<(usize, usize, Vec<u8>)> {
         let t = self.last.borrow().clone()?;
-        // This diagnostic promises SDR BGRA8. HDR needs a tone-mapped readback,
-        // not packed 10-bit words misreported as 8-bit pixels.
-        if t.pixelFormat() != MTLPixelFormat::BGRA8Unorm {
-            return None;
-        }
-        let (w, h) = (t.width(), t.height());
-        let mut out = vec![0u8; w * h * 4];
-        let region = MTLRegion {
-            origin: MTLOrigin { x: 0, y: 0, z: 0 },
-            size: MTLSize {
-                width: w,
-                height: h,
-                depth: 1,
-            },
-        };
-        // SAFETY: `out` holds `h` rows of `w * 4` bytes, the region's size.
-        unsafe {
-            t.getBytes_bytesPerRow_fromRegion_mipmapLevel(
-                std::ptr::NonNull::new(out.as_mut_ptr().cast())?,
-                w * 4,
-                region,
-                0,
-            )
-        };
-        Some((w, h, out))
+        read_drawable_bgra8(&t)
     }
 
     /// The last presented drawable's texture, with its size.
@@ -445,6 +419,104 @@ impl PresentBackend for Metal {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadbackKind {
+    Bgra8,
+    Rgba8,
+    Bgr10A2,
+    Rgb10A2,
+}
+
+fn readback_kind(format: MTLPixelFormat) -> Option<ReadbackKind> {
+    match format {
+        MTLPixelFormat::BGRA8Unorm | MTLPixelFormat::BGRA8Unorm_sRGB => Some(ReadbackKind::Bgra8),
+        MTLPixelFormat::RGBA8Unorm | MTLPixelFormat::RGBA8Unorm_sRGB => Some(ReadbackKind::Rgba8),
+        MTLPixelFormat::BGR10A2Unorm => Some(ReadbackKind::Bgr10A2),
+        MTLPixelFormat::RGB10A2Unorm => Some(ReadbackKind::Rgb10A2),
+        _ => None,
+    }
+}
+
+pub(crate) fn tone_map_10(v: u32) -> u8 {
+    let x = (v & 0x3ff) as f32 / 1023.0;
+    ((x / (1.0 + x)).sqrt() * 255.0) as u8
+}
+
+pub(crate) fn unpack_10a2_bgra(word: u32, bgr: bool) -> [u8; 4] {
+    let (c0, c1, c2) = (word & 0x3ff, (word >> 10) & 0x3ff, (word >> 20) & 0x3ff);
+    let a = (((word >> 30) & 0x3) * 85) as u8; // 0,1,2,3 → 0,85,170,255
+    let (b, g, r) = if bgr {
+        (tone_map_10(c0), tone_map_10(c1), tone_map_10(c2))
+    } else {
+        (tone_map_10(c2), tone_map_10(c1), tone_map_10(c0))
+    };
+    [b, g, r, a]
+}
+
+fn convert_raw_to_bgra8(raw: &[u8], kind: ReadbackKind) -> Vec<u8> {
+    match kind {
+        ReadbackKind::Bgra8 => raw.to_vec(),
+        ReadbackKind::Rgba8 => raw
+            .chunks_exact(4)
+            .flat_map(|p| [p[2], p[1], p[0], p[3]])
+            .collect(),
+        ReadbackKind::Bgr10A2 | ReadbackKind::Rgb10A2 => {
+            let bgr = kind == ReadbackKind::Bgr10A2;
+            raw.chunks_exact(4)
+                .flat_map(|p| unpack_10a2_bgra(u32::from_le_bytes([p[0], p[1], p[2], p[3]]), bgr))
+                .collect()
+        }
+    }
+}
+
+fn read_drawable_bgra8(t: &ProtocolObject<dyn MTLTexture>) -> Option<(usize, usize, Vec<u8>)> {
+    let format = t.pixelFormat();
+    let Some(kind) = readback_kind(format) else {
+        static REFUSED: std::sync::OnceLock<std::sync::atomic::AtomicUsize> =
+            std::sync::OnceLock::new();
+        let prev = REFUSED
+            .get_or_init(|| std::sync::atomic::AtomicUsize::new(usize::MAX))
+            .swap(format.0, std::sync::atomic::Ordering::Relaxed);
+        if prev != format.0 {
+            tracing::warn!(
+                format = format.0,
+                "present readback: unsupported drawable format (need 8-bit BGRA/RGBA or 10-bit A2)"
+            );
+        }
+        return None;
+    };
+    let (w, h) = (t.width(), t.height());
+    if w == 0 || h == 0 || w.saturating_mul(h) > 16 << 20 {
+        return None;
+    }
+    let bytes = w * h * 4;
+    let device = t.device();
+    let buf = device.newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared)?;
+    let queue = device.newCommandQueue()?;
+    let cb = queue.commandBuffer()?;
+    let blit = cb.blitCommandEncoder()?;
+    // SAFETY: whole level-0 into `bytes` of shared storage, row pitch w*4.
+    unsafe {
+        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+            t,
+            0,
+            0,
+            MTLOrigin { x: 0, y: 0, z: 0 },
+            MTLSize { width: w, height: h, depth: 1 },
+            &buf,
+            0,
+            w * 4,
+            bytes,
+        );
+    }
+    blit.endEncoding();
+    cb.commit();
+    cb.waitUntilCompleted();
+    // SAFETY: shared buffer of `bytes` the blit filled.
+    let raw = unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>(), bytes) };
+    Some((w, h, convert_raw_to_bgra8(raw, kind)))
+}
+
 /// Copies the nine probe pixels of `src` (8-bit RGBA or BGRA) into a new shared buffer, in `cb`.
 fn probe_pixels(
     m: &Metal,
@@ -497,6 +569,74 @@ mod tests {
             CGColorSpace::name(Some(&colorspace)),
             CGColorSpace::name(Some(&expected))
         );
+    }
+
+    #[test]
+    fn ten_bit_unpack_maps_full_scale_near_white() {
+        assert_eq!(tone_map_10(0), 0);
+        assert!(tone_map_10(1023) > 170); // Reinhard+sqrt of 1.0
+        // BGR10A2 full white, opaque: B=G=R=1023, A=3
+        let word = 0x3ff | (0x3ff << 10) | (0x3ff << 20) | (0x3 << 30);
+        let px = unpack_10a2_bgra(word, true);
+        assert_eq!(px[0], px[1]);
+        assert_eq!(px[1], px[2]);
+        assert_eq!(px[3], 255);
+        assert!(px[0] > 170);
+        // RGB10A2 pure red (R=1023 in low bits) → BGRA with high R
+        let red = unpack_10a2_bgra(0x3ff | (0x3 << 30), false);
+        assert!(red[2] > 170 && red[0] == 0 && red[1] == 0);
+    }
+
+    #[test]
+    fn readback_accepts_srgb_and_ten_bit_kinds() {
+        assert_eq!(readback_kind(MTLPixelFormat::BGRA8Unorm), Some(ReadbackKind::Bgra8));
+        assert_eq!(readback_kind(MTLPixelFormat::BGRA8Unorm_sRGB), Some(ReadbackKind::Bgra8));
+        assert_eq!(readback_kind(MTLPixelFormat::RGBA8Unorm_sRGB), Some(ReadbackKind::Rgba8));
+        assert_eq!(readback_kind(MTLPixelFormat::BGR10A2Unorm), Some(ReadbackKind::Bgr10A2));
+        assert_eq!(readback_kind(MTLPixelFormat::RGB10A2Unorm), Some(ReadbackKind::Rgb10A2));
+        assert_eq!(readback_kind(MTLPixelFormat::RGBA16Float), None);
+    }
+
+    #[test]
+    fn srgb_layer_solid_red_readback() {
+        let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::backend::Submission;
+        let Ok(metal) = Metal::new() else { return };
+        let layer = metal.create_layer(4, 4);
+        layer.0.setPixelFormat(MTLPixelFormat::BGRA8Unorm_sRGB);
+        let surface = metal.create_surface(layer.as_ptr()).unwrap();
+        let queue = metal.create_queue().unwrap();
+        let picture = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
+        metal.upload_texture(&picture, 0, 0, &[255, 0, 0, 255].repeat(16), 16, 64);
+        metal.present(&queue, &surface, &[&picture]).unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        metal.submit(&queue, &Submission { waits: &[], dispatches: &[], signals: &[(&fence, 1)] }).unwrap();
+        assert!(metal.wait(&fence, 1, 5000));
+        let (w, h, bgra) = surface.read_last().unwrap();
+        assert_eq!((w, h), (4, 4));
+        assert_eq!(&bgra[..4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn ten_bit_layer_solid_blue_readback() {
+        let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::backend::Submission;
+        let Ok(metal) = Metal::new() else { return };
+        let layer = metal.create_layer(4, 4);
+        layer.0.setPixelFormat(MTLPixelFormat::BGR10A2Unorm);
+        let surface = metal.create_surface(layer.as_ptr()).unwrap();
+        let queue = metal.create_queue().unwrap();
+        let picture = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
+        metal.upload_texture(&picture, 0, 0, &[0, 0, 255, 255].repeat(16), 16, 64);
+        metal.present(&queue, &surface, &[&picture]).unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        metal.submit(&queue, &Submission { waits: &[], dispatches: &[], signals: &[(&fence, 1)] }).unwrap();
+        assert!(metal.wait(&fence, 1, 5000));
+        let (w, h, bgra) = surface.read_last().unwrap();
+        assert_eq!((w, h), (4, 4));
+        let px = &bgra[..4];
+        assert!(px[0] > 100, "blue channel after tone-map, got {px:?}");
+        assert!(px[1] < 40 && px[2] < 40, "G/R should stay low, got {px:?}");
     }
 
     #[test]
