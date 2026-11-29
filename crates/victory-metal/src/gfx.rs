@@ -3266,6 +3266,8 @@ impl Metal {
         while kept.front().is_some_and(|(mark, ..)| work_done(*mark)) {
             kept.pop_front();
         }
+        drop(kept);
+        self.icb_pool.reclaim(work_done);
     }
 }
 
@@ -4617,7 +4619,7 @@ impl Metal {
         attached_heaps: &mut Vec<*const Heap>,
     ) -> Result<(), String> {
         let d0 = run[0];
-        let icb = crate::icb::make_compute_icb(&self.dev, run.len())?;
+        let icb = self.icb_pool.take(&self.dev, run.len())?;
         // ICB slots cannot `setBytes`; stage each dispatch's root into one shared buffer.
         let roots: Vec<std::borrow::Cow<'_, [u8]>> = run
             .iter()
@@ -4699,6 +4701,8 @@ impl Metal {
             MTLResourceUsage::Read,
         );
         crate::icb::execute(e, &icb, run.len());
+        // Keep until this CB finishes — resetting an in-flight ICB is undefined.
+        self.icb_pool.hold(work_mark(), icb);
         let n = run.len() as u64;
         self.icb_runs.set(self.icb_runs.get() + 1);
         self.icb_cmds.set(self.icb_cmds.get() + n);

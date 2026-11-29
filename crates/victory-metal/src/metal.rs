@@ -94,6 +94,8 @@ pub struct Metal {
     >,
     /// `VICTORY_INDIRECT_COMMANDS=1`: coalesce compatible direct compute runs into one ICB execute.
     pub(crate) indirect_commands: bool,
+    /// Reused compute ICBs (`icb::IcbPool`) — avoid `newIndirectCommandBuffer` every run.
+    pub(crate) icb_pool: crate::icb::IcbPool,
     /// ICB executes formed (`L ≥ 2`); reset only by process lifetime / tests that read then clear.
     pub(crate) icb_runs: std::cell::Cell<u64>,
     /// Direct compute commands folded into those ICB executes.
@@ -561,6 +563,7 @@ impl Metal {
             kept_until_done: Default::default(),
             samplers: Default::default(),
             indirect_commands: crate::icb::env_enabled(),
+            icb_pool: Default::default(),
             icb_runs: Default::default(),
             icb_cmds: Default::default(),
             blit_q: Default::default(),
