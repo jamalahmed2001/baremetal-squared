@@ -1455,7 +1455,28 @@ fn emit_scoped_ranges(
 }
 
 impl Metal {
+    fn blit_encoder(
+        &self,
+    ) -> Option<(
+        Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+        Retained<ProtocolObject<dyn MTLBlitCommandEncoder>>,
+    )> {
+        if let Some((cb, e)) = self.blit_cb.borrow().as_ref() {
+            return Some((cb.clone(), e.clone()));
+        }
+        if self.blit_q.get().is_none() {
+            let q = self.dev.newCommandQueue()?;
+            let _ = self.blit_q.set(q);
+        }
+        let q = self.blit_q.get()?;
+        let cb = q.commandBuffer()?;
+        let e = cb.blitCommandEncoder()?;
+        *self.blit_cb.borrow_mut() = Some((cb.clone(), e.clone()));
+        Some((cb, e))
+    }
+
     /// Wrap title tiled pages and blit `Layout::runs` into `tex`. False: caller gathers on the CPU.
+    /// Encodes into one open command buffer; [`Self::flush_texture_uploads`] waits once.
     fn gpu_detile(
         &self,
         t: &Texture,
@@ -1491,21 +1512,14 @@ impl Metal {
         if wrap_len == 0 {
             return false;
         }
-        if self.blit_q.get().is_none() {
-            let Some(q) = self.dev.newCommandQueue() else {
-                return false;
-            };
-            let _ = self.blit_q.set(q);
-        }
-        let Some(q) = self.blit_q.get() else {
+        let Some((_, e)) = self.blit_encoder() else {
             return false;
         };
         let p = NonNull::new(start as *mut std::ffi::c_void);
         let Some(p) = p else {
             return false;
         };
-        // SAFETY: title texture memory stays mapped while the blit command buffer runs (sync_apply
-        // before execute; waitUntilCompleted below).
+        // SAFETY: title texture memory stays mapped until flush_texture_uploads waits.
         let src = unsafe {
             self.dev.newBufferWithBytesNoCopy_length_options_deallocator(
                 p,
@@ -1523,15 +1537,8 @@ impl Metal {
         else {
             return false;
         };
-        let Some(cb) = q.commandBuffer() else {
-            return false;
-        };
-        let Some(e) = cb.blitCommandEncoder() else {
-            return false;
-        };
         for &(t_off, l_off, n) in runs {
             if n == 0 || t_off.saturating_add(n) > tiled_len || l_off.saturating_add(n) > linear_len {
-                e.endEncoding();
                 return false;
             }
             // SAFETY: run offsets lie inside the wrapped tiled range and the linear buffer.
@@ -1560,9 +1567,8 @@ impl Metal {
                 MTLBlitOption::empty(),
             );
         }
-        e.endEncoding();
-        cb.commit();
-        cb.waitUntilCompleted();
+        self.blit_keep.borrow_mut().push(src);
+        self.blit_keep.borrow_mut().push(linear);
         true
     }
 }
@@ -2018,6 +2024,16 @@ impl ResourceBackend for Metal {
             }
         }
         self.upload_texture(t, mip, slice, &linear, row_pitch, slice_pitch);
+    }
+
+    fn flush_texture_uploads(&self) {
+        let Some((cb, e)) = self.blit_cb.borrow_mut().take() else {
+            return;
+        };
+        e.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        self.blit_keep.borrow_mut().clear();
     }
 
     fn read_texture(

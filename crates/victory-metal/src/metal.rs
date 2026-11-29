@@ -89,6 +89,10 @@ pub struct Metal {
     pub(crate) icb_cmds: std::cell::Cell<u64>,
     /// Queue for GPU detile blits (`upload_texture_runs`).
     pub(crate) blit_q: std::cell::OnceCell<Retained<ProtocolObject<dyn MTLCommandQueue>>>,
+    /// Open detile command buffer: encode many uploads, wait once in `flush_texture_uploads`.
+    pub(crate) blit_cb: std::cell::RefCell<Option<(Retained<ProtocolObject<dyn MTLCommandBuffer>>, Retained<ProtocolObject<dyn MTLBlitCommandEncoder>>)>>,
+    /// Wrappers kept until the open blit CB completes.
+    pub(crate) blit_keep: std::cell::RefCell<Vec<Retained<ProtocolObject<dyn MTLBuffer>>>>,
 }
 
 /// The most passes of a submission in one command buffer unless `VICTORY_PASSES_PER_BUFFER` says
@@ -535,6 +539,8 @@ impl Metal {
             icb_runs: Default::default(),
             icb_cmds: Default::default(),
             blit_q: Default::default(),
+            blit_cb: Default::default(),
+            blit_keep: Default::default(),
         })
     }
 

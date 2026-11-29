@@ -346,6 +346,8 @@ pub trait ResourceBackend: ComputeBackend {
         }
         self.upload_texture(tex, mip, slice, &linear, row_pitch, slice_pitch);
     }
+    /// Finish GPU texture uploads queued by [`Self::upload_texture_runs`] (no-op default).
+    fn flush_texture_uploads(&self) {}
     fn read_texture(
         &self,
         tex: &Self::Texture,

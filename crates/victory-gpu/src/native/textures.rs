@@ -3420,6 +3420,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 }
             }
         });
+        host.backend.flush_texture_uploads();
         if env_set!("VICTORY_TRACE_TEXTURE_SYNC") {
             cost.upload = started.elapsed();
             cost.log(self.shared.len());
