@@ -299,6 +299,15 @@ impl PoolTable {
         }
     }
 
+    /// All signatures under **one** mutex take (no per-range re-lock, no map copy).
+    pub fn signatures(&self, ranges: &[(u64, u64)]) -> Vec<Option<u64>> {
+        let g = self.lock();
+        ranges
+            .iter()
+            .map(|&(addr, len)| signature_over_maps(&g.maps, addr, len))
+            .collect()
+    }
+
     /// A number that changes whenever a pool or a mapping does: what a table built from
     /// [`PoolTable::mappings`] is current for.
     pub fn generation(&self) -> u64 {
@@ -839,13 +848,16 @@ mod tests {
         t.mapped(0x7000_0000, 0x10_0000, &p, 0);
         t.mapped(0x7010_0000, 0x10_0000, &p, 0x10_0000);
         let snap = t.map_snap();
-        for &(a, l) in &[
+        let ranges = [
             (0x7000_0000u64, 0x100u64),
             (0x7000_0000, 0x20_0000),
             (0x7008_0000, 0x18_0000),
             (0x7020_0000, 0x1000),
-        ] {
+        ];
+        let batched = t.signatures(&ranges);
+        for (i, &(a, l)) in ranges.iter().enumerate() {
             assert_eq!(snap.signature(a, l), t.signature(a, l), "addr={a:#x} len={l:#x}");
+            assert_eq!(batched[i], t.signature(a, l), "batched addr={a:#x}");
         }
     }
 }

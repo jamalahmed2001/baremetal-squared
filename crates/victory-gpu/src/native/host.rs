@@ -1539,8 +1539,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         // The title copies one view into many entries (54 of the 174 MiB one in a world run): each
         // range's walk is made once a look (about 3 ms a look before, the pool table locked).
-        // PARALLEL_HOST: one map_snap + parallel signatures over distinct ranges (no per-range
-        // PoolTable mutex); mirror apply stays serial.
+        // PARALLEL_HOST: one PoolTable lock for all distinct-range signatures (no per-range
+        // re-lock, no full map copy); fan-out only when many ranges and a map_snap pays.
+        // Mirror apply stays serial.
         #[cfg(target_os = "macos")]
         let parallel = super::parallel_host::enabled();
         #[cfg(not(target_os = "macos"))]
@@ -1562,12 +1563,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
             if !ranges.is_empty() {
-                let snap = self.memory.map_snap();
-                let threads = super::parallel_host::workers();
-                let sigs = super::parallel_host::signatures_over_snap(&snap, &ranges, threads);
-                for (ri, &range) in ranges.iter().enumerate() {
-                    walked.insert(range, sigs[ri]);
-                }
+                // Fan-out only when enough distinct ranges; otherwise one locked batch (cheaper
+                // than cloning the whole map or spawning for a handful of walks).
+                let sigs = if ranges.len() >= 64 {
+                    let snap = self.memory.map_snap();
+                    let threads = super::parallel_host::workers();
+                    super::parallel_host::signatures_over_snap(&snap, &ranges, threads)
+                } else {
+                    self.memory.signatures(&ranges)
+                };
                 for (heap, index, addr, len, was, ri) in views {
                     let now = sigs[ri];
                     if now == was {
@@ -2990,9 +2994,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 whole,
             });
         }
-        // One table still fans out when it has enough records; two+ always do.
+        // Remirror runs once per draw under TITLE: spawning workers for small spans
+        // (run 392: prep 51→973) costs more than the classify. Need ≥2 tables and enough
+        // records that the fan-out pays; else keep the serial path.
         let record_n: usize = works.iter().map(|w| w.batch.len()).sum();
-        if works.is_empty() || (works.len() < 2 && record_n < 64) {
+        if works.len() < 2 || record_n < 2048 {
             return false;
         }
         let mut resource_versions: Vec<(usize, u64)> = self
@@ -3002,33 +3008,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
             .map(|(&k, &v)| (k, v))
             .collect();
         resource_versions.sort_by_key(|&(k, _)| k);
-        let batches: Vec<Vec<super::parallel_host::RemirrorRecord>> =
-            works.iter().map(|w| w.batch.clone()).collect();
+        let batches: Vec<&[super::parallel_host::RemirrorRecord]> =
+            works.iter().map(|w| w.batch.as_slice()).collect();
         let threads = super::parallel_host::workers();
         let classified = self.resources_epoch.get();
-        let changed = super::parallel_host::classify_remirror_batches(
+        let changed = super::parallel_host::classify_remirror_slices(
             &batches,
             pool_gen,
             classified,
             &resource_versions,
             threads,
         );
-        // Serial: bump epochs on stamps the workers found current (no Cell on workers).
-        for (work, changed_rel) in works.iter().zip(&changed) {
-            let mut dirty = changed_rel.iter().copied().peekable();
-            let mirrored = work.heap.mirrored.borrow();
-            let mut stamps = mirrored.cursor();
-            for rel in 0..work.batch.len() {
-                if dirty.peek() == Some(&rel) {
-                    dirty.next();
-                    continue;
-                }
-                let index = work.at + rel;
-                if let Some(stamp) = stamps.get(index) {
-                    let _ = self.stamp_current(stamp, pool_gen, classified);
-                }
-            }
-        }
+        // Epoch bumps on clean stamps are skipped here (next scan re-checks resource
+        // versions); workers never mutate Cells.
         for (work, changed_rel) in works.into_iter().zip(changed) {
             let h = &work.heap;
             let mut checked = (work.end - work.at) as u64;

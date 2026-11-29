@@ -156,6 +156,18 @@ pub(crate) fn classify_remirror_batches(
     resource_versions: &[(usize, u64)],
     threads: usize,
 ) -> Vec<Vec<usize>> {
+    let refs: Vec<&[RemirrorRecord]> = batches.iter().map(|b| b.as_slice()).collect();
+    classify_remirror_slices(&refs, pool_gen, epoch, resource_versions, threads)
+}
+
+/// Like [`classify_remirror_batches`] without cloning the record vecs.
+pub(crate) fn classify_remirror_slices(
+    batches: &[&[RemirrorRecord]],
+    pool_gen: u64,
+    epoch: u64,
+    resource_versions: &[(usize, u64)],
+    threads: usize,
+) -> Vec<Vec<usize>> {
     let lookup = |key: usize| -> u64 {
         resource_versions
             .binary_search_by_key(&key, |&(k, _)| k)
@@ -163,7 +175,7 @@ pub(crate) fn classify_remirror_batches(
             .unwrap_or(0)
     };
     map_collect(batches.len(), threads, |i| {
-        classify_remirror_records(&batches[i], pool_gen, epoch, &lookup)
+        classify_remirror_records(batches[i], pool_gen, epoch, &lookup)
     })
 }
 
