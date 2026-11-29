@@ -5662,6 +5662,7 @@ mod lock_batch_tests {
         one_run(title_lock_takes() - before);
     }
 
+
     #[test]
     fn singular_ops_do_not_park_title_across_calls() {
         let _serial = serial();
