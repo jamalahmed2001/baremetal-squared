@@ -11,6 +11,8 @@ mod convert;
 #[cfg(target_os = "macos")]
 mod corpus;
 #[cfg(target_os = "macos")]
+mod cost;
+#[cfg(target_os = "macos")]
 mod demo;
 #[cfg(target_os = "macos")]
 mod dxc;
@@ -23,6 +25,10 @@ fn main() {
         let files: Vec<String> = std::env::args().skip(1).collect();
         if files.first().map(String::as_str) == Some("--corpus") {
             corpus::run(&files[1..]);
+        } else if files.first().map(String::as_str) == Some("--cost") {
+            cost::run(&files[1..]);
+        } else if files.first().map(String::as_str) == Some("--icb-cost") {
+            cost::run_icb(&files[1..]);
         } else if files.first().map(String::as_str) == Some("--dxc") {
             // --dxc <in.hlsl> <out.dxil> <profile>: an x86_64 build under Rosetta, VICTORY_DXC_DYLIB set.
             let dylib = std::env::var("VICTORY_DXC_DYLIB").expect("set VICTORY_DXC_DYLIB");
