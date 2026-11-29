@@ -1539,53 +1539,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         // The title copies one view into many entries (54 of the 174 MiB one in a world run): each
         // range's walk is made once a look (about 3 ms a look before, the pool table locked).
-        // PARALLEL_HOST: one PoolTable lock for all distinct-range signatures (no per-range
-        // re-lock, no full map copy); fan-out only when many ranges and a map_snap pays.
-        // Mirror apply stays serial.
-        #[cfg(target_os = "macos")]
-        let parallel = super::parallel_host::enabled();
-        #[cfg(not(target_os = "macos"))]
-        let parallel = false;
+        // PARALLEL_HOST: one PoolTable::signatures take for all distinct ranges (no per-range
+        // re-lock). Mirror apply stays on the serial loop below — building a parallel view Vec
+        // of every title_view (runs 394/396) raised follow 85→170+.
         let mut walked: HashMap<(u64, u64), Option<u64>> = HashMap::new();
-        if parallel {
+        #[cfg(target_os = "macos")]
+        if super::parallel_host::enabled() {
             let mut ranges: Vec<(u64, u64)> = Vec::new();
-            let mut range_of: HashMap<(u64, u64), usize> = HashMap::new();
-            let mut views: Vec<(Rc<NativeHeap<B>>, usize, u64, u64, Option<u64>, usize)> = Vec::new();
+            let mut seen: HashMap<(u64, u64), ()> = HashMap::new();
             for heap in &heaps {
-                for (index, &(addr, len, was)) in heap.title_views.borrow().iter() {
+                for (_, &(addr, len, _)) in heap.title_views.borrow().iter() {
                     let Some(range) = Self::alias_range(addr, len) else { continue };
-                    let ri = *range_of.entry(range).or_insert_with(|| {
-                        let i = ranges.len();
+                    if seen.insert(range, ()).is_none() {
                         ranges.push(range);
-                        i
-                    });
-                    views.push((heap.clone(), index, addr, len, was, ri));
+                    }
                 }
             }
             if !ranges.is_empty() {
-                // One PoolTable lock for every distinct range (no per-range re-lock). Do not
-                // map_snap here: cloning the live map each execute cost follow 85→182 ms
-                // (run 394). Parallel hash walks stay in the offline model / unit tests.
-                let sigs = self.memory.signatures(&ranges);
-                for (heap, index, addr, len, was, ri) in views {
-                    let now = sigs[ri];
-                    if now == was {
-                        continue;
-                    }
-                    let handle = heap.start + index as u64 * Self::step(heap.kind);
-                    let result = self.mirror(handle);
-                    if let Ok(false) = result {
-                        heap.title_views.borrow_mut().remove(&index);
-                    }
-                    static LARGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                    static SMALL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                    let logged = if len >= 16 << 20 { &LARGE } else { &SMALL };
-                    if logged.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
-                        let sig = |s: Option<u64>| s.map(|s| format!("{s:#x}"));
-                        tracing::info!(index, addr = format!("{addr:#x}"), len, was = ?sig(was), now = ?sig(now), ?result, "a heap buffer view's title pages changed: mirrored again");
-                    }
+                for (range, sig) in ranges.iter().copied().zip(self.memory.signatures(&ranges)) {
+                    walked.insert(range, sig);
                 }
-                return;
             }
         }
         for heap in heaps {
