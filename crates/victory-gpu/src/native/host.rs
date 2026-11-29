@@ -1539,28 +1539,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         // The title copies one view into many entries (54 of the 174 MiB one in a world run): each
         // range's walk is made once a look (about 3 ms a look before, the pool table locked).
-        // PARALLEL_HOST: one PoolTable::signatures take for all distinct ranges (no per-range
-        // re-lock). Mirror apply stays on the serial loop below — building a parallel view Vec
-        // of every title_view (runs 394/396) raised follow 85→170+.
+        // A second pre-pass over every title_view to batch signatures (PARALLEL_HOST) cost
+        // follow 85→170+ ms (runs 394–398): iteration dominates; keep one pass.
         let mut walked: HashMap<(u64, u64), Option<u64>> = HashMap::new();
-        #[cfg(target_os = "macos")]
-        if super::parallel_host::enabled() {
-            let mut ranges: Vec<(u64, u64)> = Vec::new();
-            let mut seen: HashMap<(u64, u64), ()> = HashMap::new();
-            for heap in &heaps {
-                for (_, &(addr, len, _)) in heap.title_views.borrow().iter() {
-                    let Some(range) = Self::alias_range(addr, len) else { continue };
-                    if seen.insert(range, ()).is_none() {
-                        ranges.push(range);
-                    }
-                }
-            }
-            if !ranges.is_empty() {
-                for (range, sig) in ranges.iter().copied().zip(self.memory.signatures(&ranges)) {
-                    walked.insert(range, sig);
-                }
-            }
-        }
         for heap in heaps {
             let moved: Vec<_> = heap
                 .title_views
