@@ -1188,7 +1188,30 @@ pub(crate) fn present(queue: This, planes: &[This]) {
         _ => {}
     }
     drop(present);
-    frame_time::report();
+    let timing = frame_time::report();
+    if let Some(snap) = timing {
+        crate::native::frame_trace::on_present(
+            crate::queue::presented(),
+            &crate::native::frame_trace::Timings {
+                wall_ms: snap.wall_ms,
+                execute_ms: snap.execute_ms,
+                gpu_ms: snap.gpu_ms,
+                cmds: snap.cmds,
+                draws: snap.draws,
+                dispatches: snap.dispatches,
+                passes_compute: snap.passes_compute,
+                passes_render: snap.passes_render,
+                passes_blit: snap.passes_blit,
+                passes_clear: snap.passes_clear,
+            },
+        );
+    } else if crate::native::frame_trace::configured() {
+        // Trace still flushes counts without FRAME_TIME; timings stay zero.
+        crate::native::frame_trace::on_present(
+            crate::queue::presented(),
+            &crate::native::frame_trace::Timings::default(),
+        );
+    }
     victory_metal::gpu_passes::report();
 }
 

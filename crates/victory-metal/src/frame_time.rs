@@ -453,10 +453,26 @@ pub fn completed(
     }
 }
 
+/// Selected frame-time fields for `VICTORY_TRACE_FRAME` (ms / counts).
+#[derive(Clone, Debug, Default)]
+pub struct FrameTimingSnap {
+    pub wall_ms: f64,
+    pub execute_ms: f64,
+    pub gpu_ms: f64,
+    pub cmds: u64,
+    pub draws: u64,
+    pub dispatches: u64,
+    pub passes_compute: u64,
+    pub passes_render: u64,
+    pub passes_blit: u64,
+    pub passes_clear: u64,
+}
+
 /// One line at the end of every glue::present, after its TITLE guard and present timer drop.
-pub fn report() {
+/// Returns the interval snapshot when the switch is on (for frame-trace flush).
+pub fn report() -> Option<FrameTimingSnap> {
     if !enabled() {
-        return;
+        return None;
     }
     // Serialize reports only; writers keep using relaxed atomics without taking this mutex.
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
@@ -489,6 +505,18 @@ pub fn report() {
          upload_rotate={upload_rotate} present={present:.1} drawable={drawable:.1} gpu={gpu:.1} \
          cpu_guest_plus_held={cpu:.1} residual_wall_minus_cpu={residual:.1}"
     );
+    Some(FrameTimingSnap {
+        wall_ms,
+        execute_ms: snapshot.values[Metric::Execute as usize] as f64 / 1e6,
+        gpu_ms: gpu,
+        cmds: snapshot.values[Metric::Cmds as usize],
+        draws: snapshot.values[Metric::Draws as usize],
+        dispatches: snapshot.values[Metric::Dispatches as usize],
+        passes_compute: snapshot.values[Metric::PassesCompute as usize],
+        passes_render: snapshot.values[Metric::PassesRender as usize],
+        passes_blit: snapshot.values[Metric::PassesBlit as usize],
+        passes_clear: snapshot.values[Metric::PassesClear as usize],
+    })
 }
 
 #[cfg(test)]

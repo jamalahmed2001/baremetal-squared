@@ -4582,6 +4582,98 @@ impl<B: DescriptorBackend> NativeHost<B> {
             .collect()
     }
 
+    /// Record one prepared command into `VICTORY_TRACE_FRAME` when that window is open.
+    #[cfg(target_os = "macos")]
+    fn frame_trace_cmd(&self, cmd: &Cmd<B>, prep: &Prep<B>) {
+        if !super::frame_trace::capturing() {
+            return;
+        }
+        match cmd {
+            Cmd::Dispatch {
+                pso,
+                root,
+                groups,
+                indirect,
+                ..
+            } => {
+                let pipe = pso
+                    .binding
+                    .as_ref()
+                    .map(|b| b.name.as_ref().to_owned())
+                    .unwrap_or_else(|| "compute".into());
+                let heap = pso.binding.as_ref().is_some_and(|b| b.heap);
+                let mut views = Vec::new();
+                if let Some(b) = pso.binding.as_ref() {
+                    for &(slot, kind) in &b.views {
+                        if slot == victory_shader::emit::VIEW_STRIDES {
+                            continue;
+                        }
+                        let Some(Some(Root::View(va))) = root.get(usize::from(slot)) else {
+                            continue;
+                        };
+                        let vk = super::frame_trace::view_kind_from_binding(kind);
+                        let bytes = super::frame_trace::dump_title_bytes(
+                            &self.memory,
+                            *va,
+                            vk.cap(),
+                        );
+                        let gpu_va = self
+                            .resolve(*va, 1)
+                            .ok()
+                            .map(|(buf, ptr)| self.backend.gpu_address(&buf, ptr))
+                            .unwrap_or(0);
+                        views.push(super::frame_trace::RootViewBlob {
+                            title_va: *va,
+                            kind: vk,
+                            bytes,
+                            gpu_va,
+                        });
+                    }
+                } else {
+                    for r in root.iter().flatten() {
+                        if let Root::View(va) = r {
+                            let bytes = super::frame_trace::dump_title_bytes(
+                                &self.memory,
+                                *va,
+                                super::frame_trace::ViewKind::Cbv.cap(),
+                            );
+                            views.push(super::frame_trace::RootViewBlob {
+                                title_va: *va,
+                                kind: super::frame_trace::ViewKind::Cbv,
+                                bytes,
+                                gpu_va: 0,
+                            });
+                        }
+                    }
+                }
+                super::frame_trace::record_dispatch(super::frame_trace::DispatchRec {
+                    pipe,
+                    groups: *groups,
+                    tpg: pso.threads,
+                    root_args: prep.root.0.clone(),
+                    views,
+                    heap,
+                    indirect: indirect.is_some(),
+                });
+            }
+            Cmd::Draw { binding, .. } => {
+                let pipe = binding
+                    .as_ref()
+                    .map(|b| b.name.as_ref())
+                    .unwrap_or("draw");
+                super::frame_trace::record_draw(pipe);
+            }
+            Cmd::Copy { .. }
+            | Cmd::CopyTexture { .. }
+            | Cmd::CopyBufferToTexture { .. }
+            | Cmd::CopyTextureToBuffer { .. } => {
+                super::frame_trace::record_blit("copy");
+            }
+            Cmd::Fill { .. } => super::frame_trace::record_blit("fill"),
+            Cmd::Clear { .. } => super::frame_trace::record_clear(),
+        }
+    }
+
     fn prep(&self, cmd: &Cmd<B>, ranges: &mut Vec<HeapRange>) -> Result<Prep<B>, String> {
         let range_start = ranges.len();
         let mut p = Prep {
@@ -4922,6 +5014,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if let Cmd::Dispatch { root, pso, .. } = c {
                         self.note_written(root, pso.binding.as_ref());
                     }
+                    #[cfg(target_os = "macos")]
+                    self.frame_trace_cmd(c, &p);
                     cut.push(dropped.drain(..).any(|d| !same(d, c)));
                     // The other records of an `ExecuteIndirect`: the same preparation, each with
                     // its own record (and count index), as if recorded one by one.
@@ -4933,6 +5027,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     for q in more {
                         match q {
                             Ok(q) => {
+                                #[cfg(target_os = "macos")]
+                                self.frame_trace_cmd(c, &q);
                                 cut.push(false);
                                 let idx = preps.len();
                                 cmds.push(c);
@@ -5098,8 +5194,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 passes.push(Pass::Blit(copies.iter().flat_map(|(t, to_depth)| t.copy(*to_depth)).collect()));
             }
             passes.push(match g {
-                Group::Compute(..) => Pass::Compute(&compute[n]),
-                Group::Blit(a, b) => Pass::Blit(
+                Group::Compute(..) => {
+                    #[cfg(target_os = "macos")]
+                    if super::frame_trace::capturing() {
+                        super::frame_trace::note_pass_kind("compute");
+                    }
+                    Pass::Compute(&compute[n])
+                }
+                Group::Blit(a, b) => {
+                    #[cfg(target_os = "macos")]
+                    if super::frame_trace::capturing() {
+                        super::frame_trace::note_pass_kind("blit");
+                    }
+                    Pass::Blit(
                     (*a..*b)
                         .map(|k| match cmds[k] {
                             Cmd::Copy { len, .. } => {
@@ -5190,8 +5297,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             _ => unreachable!(),
                         })
                         .collect(),
-                ),
-                Group::Clear(k) => match cmds[*k] {
+                    )
+                }
+                Group::Clear(k) => {
+                    #[cfg(target_os = "macos")]
+                    if super::frame_trace::capturing() {
+                        super::frame_trace::note_pass_kind("clear");
+                    }
+                    match cmds[*k] {
                     Cmd::Clear {
                         color: Some((target, color)),
                         rects: Some(rects),
@@ -5217,8 +5330,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         draws: vec![],
                     }),
                     _ => unreachable!(),
-                },
+                    }
+                }
                 Group::Render(a, b) => {
+                    #[cfg(target_os = "macos")]
+                    if super::frame_trace::capturing() {
+                        super::frame_trace::note_pass_kind("render");
+                    }
                     let Cmd::Draw {
                         targets: Targets { color, depth },
                         ..

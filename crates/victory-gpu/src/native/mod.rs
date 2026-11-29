@@ -38,6 +38,8 @@ pub mod descriptors;
 pub mod freed;
 mod entries;
 #[cfg(target_os = "macos")]
+pub(crate) mod frame_trace;
+#[cfg(target_os = "macos")]
 pub(crate) mod glue;
 pub mod host;
 pub mod list;
