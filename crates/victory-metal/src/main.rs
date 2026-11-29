@@ -32,6 +32,8 @@ fn main() {
             println!("{} -> {}: {} B", files[1], files[2], dxil.len());
         } else if files.first().map(String::as_str) == Some("--demo") {
             demo::run();
+        } else if files.first().map(String::as_str) == Some("--replay") {
+            victory_metal::frame_replay::run(&files[1..]);
         } else if files.is_empty() {
             probe::run();
         } else {
