@@ -6,7 +6,6 @@ use crate::msc::Msc;
 use crate::resources::GraphicsBackend;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-use objc2_foundation::{NSString, NSURL};
 use objc2_metal::*;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -156,9 +155,6 @@ impl Metal {
         self.counts.set(c);
     }
 }
-
-/// Library file names are unique per process, not per backend: Metal keeps libraries by URL.
-static LIBRARIES: AtomicU64 = AtomicU64::new(0);
 
 pub struct Queue(
     pub(crate) Retained<ProtocolObject<dyn MTLCommandQueue>>,
@@ -519,20 +515,11 @@ impl Metal {
     }
 }
 
-/// A metallib image to a library. shortcut: it goes through a file (no dispatch_data here); one
-/// name per library, because Metal keeps libraries by URL. Use `newLibraryWithData` once dispatch2
-/// is a dependency.
+/// Load an owned copy of the metallib bytes directly into Metal.
 pub(crate) fn load_library(dev: &Dev, lib: &[u8]) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, String> {
-    {
-        let n = LIBRARIES.fetch_add(1, Ordering::Relaxed);
-        let file =
-            std::env::temp_dir().join(format!("victory-metal-{}-{n}.metallib", std::process::id()));
-        std::fs::write(&file, lib).map_err(|e| e.to_string())?;
-        let url = NSURL::fileURLWithPath(&NSString::from_str(file.to_str().unwrap()));
-        let l = dev.newLibraryWithURL_error(&url);
-        let _ = std::fs::remove_file(&file);
-        l.map_err(|e| e.localizedDescription().to_string())
-    }
+    let data = dispatch2::DispatchData::from_bytes(lib);
+    dev.newLibraryWithData_error(&data)
+        .map_err(|e| e.localizedDescription().to_string())
 }
 
 type Job = Box<dyn FnOnce() + Send>;
