@@ -3405,7 +3405,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let started = std::time::Instant::now();
         let mut cost = SyncCost { batches: 1, prepare: prepared.took, ..Default::default() };
         let mut read = Vec::new();
-        let mut pending = PendingUploads { items: Vec::new() };
+        let mut pending = PendingUploads { items: Vec::new(), gpu: Vec::new() };
         for r in prepared.ready {
             cost.textures += 1;
             cost.bytes += r.bytes as u64;
@@ -3437,21 +3437,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     }
                     Some((bits, result))
                 }
+                // Queue GPU plans for offlock (same build-under / do-after as CPU levels);
+                // encode stays out of HoldSync.
                 (_, Some((plan, bits, result))) => {
-                    if result.is_ok() {
-                        for l in &plan {
-                            host.backend.upload_texture_runs(
-                                &t.texture,
-                                l.mip,
-                                l.slice,
-                                r.memory as *const u8,
-                                r.bytes,
-                                &l.runs,
-                                l.row,
-                                l.slice_pitch,
-                                l.linear_len,
-                            );
-                        }
+                    if result.is_ok() && !plan.is_empty() {
+                        pending.gpu.push((Rc::clone(&t.texture), r.memory, r.bytes, plan));
                     }
                     Some((bits, result))
                 }
@@ -3513,7 +3503,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 read.push((key, entry, r.hash, r.unreadable));
             }
         }
-        host.backend.flush_texture_uploads();
         let pools = host.memory();
         watch(|w| {
             for (key, entry, hash, unreadable) in read {
@@ -3547,43 +3536,63 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// Bookkeep then upload under the caller's TITLE hold (tests / `sync_dirty`).
     pub(super) fn sync_apply(&mut self, prepared: Prepared) {
         let pending = self.sync_apply_bookkeep(prepared);
+        pending.run(&self.host.backend);
         // Tests / locked sync path: CPU-wait GPU detile (title submit folds the wait instead).
         self.host.backend.finish_texture_uploads();
-        pending.run(&self.host.backend);
     }
 }
 
-/// Detiled levels claimed under TITLE; [`Self::run`] / [`Self::run_offlock`] write them.
-/// GPU detile runs under TITLE in [`Title::sync_apply_bookkeep`] (one flush per apply).
+/// Detiled levels / GPU run plans claimed under TITLE; [`Self::run`] / [`Self::run_offlock`]
+/// write them after the HoldSync bookkeep take (build-under / do-after).
 pub(super) struct PendingUploads<B: ResourceBackend> {
     items: Vec<(Rc<B::Texture>, Vec<Level>)>,
+    gpu: Vec<(Rc<B::Texture>, usize, usize, Vec<GpuLevel>)>,
 }
 
 impl<B: ResourceBackend> PendingUploads<B> {
     pub(super) fn empty() -> Self {
-        Self { items: Vec::new() }
+        Self { items: Vec::new(), gpu: Vec::new() }
     }
 
     pub(super) fn run(&self, backend: &B) {
+        self.run_uploads(backend);
+    }
+
+    fn run_uploads(&self, backend: &B) {
+        for (tex, memory, bytes, plan) in &self.gpu {
+            for l in plan {
+                backend.upload_texture_runs(
+                    tex,
+                    l.mip,
+                    l.slice,
+                    *memory as *const u8,
+                    *bytes,
+                    &l.runs,
+                    l.row,
+                    l.slice_pitch,
+                    l.linear_len,
+                );
+            }
+        }
+        if !self.gpu.is_empty() {
+            backend.flush_texture_uploads();
+        }
         for (tex, levels) in &self.items {
             upload_levels(backend, tex, levels);
         }
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.items.is_empty() && self.gpu.is_empty()
     }
 }
 
 #[cfg(target_os = "macos")]
 impl PendingUploads<victory_metal::metal::Metal> {
-    /// `replaceRegion` without TITLE; caller must set `BLOCK_TITLE_PUMP` for the window.
-    pub(super) fn run_offlock(&self) {
-        for (tex, levels) in &self.items {
-            for l in levels {
-                tex.write_level(l.mip, l.slice, &l.texels, l.row, l.slice_pitch);
-            }
-        }
+    /// Uploads without TITLE; caller sets `BLOCK_TITLE_PUMP`. `backend` is the title Metal
+    /// (submit `ORDER` held; blit_* only on this path).
+    pub(super) fn run_offlock(&self, backend: &victory_metal::metal::Metal) {
+        self.run_uploads(backend);
     }
 }
 

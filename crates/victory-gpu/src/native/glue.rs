@@ -879,12 +879,23 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             let prepare = Timer::new(Metric::SyncPrepare);
             let prepared = super::textures::prepare(&batch);
             drop(prepare);
-            // Bookkeep under TITLE; replaceRegion outside with pump blocked (timer exclusion).
-            let pending = with_title_kind(Metric::HoldSync, |t| t.sync_apply_bookkeep(prepared))
-                .unwrap_or_else(super::textures::PendingUploads::empty);
+            // Bookkeep under TITLE; uploads outside with pump blocked (timer exclusion).
+            // Backend pointer: ORDER holds across offlock; blit_* is submit-path only.
+            let (pending, backend) = with_title_kind(Metric::HoldSync, |t| {
+                let pending = t.sync_apply_bookkeep(prepared);
+                let backend = &raw const t.host.backend;
+                (pending, backend)
+            })
+            .map_or_else(
+                || (super::textures::PendingUploads::empty(), std::ptr::null()),
+                |(p, b)| (p, b),
+            );
             if !pending.is_empty() {
                 super::BLOCK_TITLE_PUMP.store(true, Ordering::Release);
-                pending.run_offlock();
+                // SAFETY: TITLE mutex released but Metal lives in TITLE for the process;
+                // ORDER serializes this window; blit_* is only touched on the submit path.
+                let backend = unsafe { &*backend };
+                pending.run_offlock(backend);
                 super::BLOCK_TITLE_PUMP.store(false, Ordering::Release);
             }
         }
