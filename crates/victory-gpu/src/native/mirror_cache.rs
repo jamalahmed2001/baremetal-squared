@@ -112,12 +112,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Self::write_stride_words(pages, index, c.stride, c.min_lod);
         }
         if let Some(span) = c.span { heap.spanned.borrow_mut().insert(index, span); }
-        if let Some(title) = c.title {
-            heap.title_views.borrow_mut().insert(index, title);
-        } else {
-            let mut title = heap.title_views.borrow_mut();
-            if !title.is_empty() { title.remove(&index); }
-        }
+        self.set_title_view(heap, index, c.title);
         if let Some(key) = c.twin_uav { heap.twin_uavs.borrow_mut().insert(index, key); }
         if let Some(key) = c.twin_srv { heap.twin_srvs.borrow_mut().insert(index, key); }
         if let Some(key) = c.depth_srv { heap.depth_srvs.borrow_mut().insert(index, key); }

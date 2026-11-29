@@ -1007,6 +1007,44 @@ fn follow_changed_only_resigns_views_over_dirty_ranges() {
     assert_ne!(on.5, 0);
 }
 
+/// Dirty pages that no followed view covers must not walk title_views (page-cover early-out).
+#[test]
+fn follow_skips_walk_when_dirty_misses_every_title_view() {
+    const PAGE: usize = 16384;
+    const VIEW_VA: usize = 0x7500_0000;
+    const OTHER: usize = 0x7600_0000;
+    let pool = PoolInfo {
+        id: 1,
+        base: 0x1000_0000,
+        len: 8 * PAGE,
+        memory_entry: None,
+    };
+    let mut h = NativeHost::new(Recording::default());
+    h.follow_changed = true;
+    h.memory.mapped(VIEW_VA, PAGE, &pool, 0);
+    h.memory.mapped(OTHER, PAGE, &pool, PAGE);
+    let records = [0u32; 8];
+    let start = records.as_ptr() as u64;
+    let _heap = h.heap(HeapKind::Resource, start, 1).unwrap();
+    let mut resource = [0u32; 14];
+    resource[0] = 1;
+    let mut view = [0u32; 16];
+    (view[1], view[6], view[8], view[10]) = (1, 64, 1, (VIEW_VA + 64) as u32);
+    crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &view, start);
+    assert!(h.mirror(start).unwrap());
+    h.follow_title_pages();
+    let skipped = h.follow_skipped();
+    let checked = h.follow_checked();
+    let walks = || SIGNATURES.with(|n| n.replace(0));
+    walks();
+    // Remap a page no title_view covers: early-out counts a bulk skip, zero signature walks.
+    h.memory.mapped(OTHER, PAGE, &pool, 2 * PAGE);
+    h.follow_title_pages();
+    assert_eq!(walks(), 0, "no signature walk when dirty misses every title view");
+    assert_eq!(h.follow_checked() - checked, 0);
+    assert_eq!(h.follow_skipped() - skipped, 1);
+}
+
 /// A view one pool run holds is followed on both mirror paths (the quick one takes its mapping's
 /// signature, the general one walks), with the same signature, and is mirrored again when the
 /// title maps another pool page under it; `VICTORY_FOLLOW_POOL_VIEWS=0` follows none.
