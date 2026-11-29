@@ -89,6 +89,6 @@ If host stays ≫ 33 after 1400, name the dominant residual as the floor — fol
 
 ## Status
 
-- **CONFIRMED:** 994/1300 follow+prep diagnosis; commits `01d8a087` / `581a8c74`; unit tests green.
-- **ASSUMED:** world `follow` falls when dirty≪views; `encode_replay` nonzero when dirty misses title views; host/wall fall with counts stable and f250 pixel-identical.
-- **BLOCKED:** after numbers + f250 — run **1400** waiting on quiet box + lockf.
+- **CONFIRMED:** 994/1300 follow+prep diagnosis (heavy median follow 37.2 / prep 11.1 / encode_replay 0; check=0 frames still paid follow classify); commits `01d8a087` / `581a8c74` / report; unit tests green; arm64 `victory` sha16 `1ac3b32cbcca9e47`.
+- **ASSUMED:** world `follow` falls when dirty≪views; `encode_replay` nonzero when dirty misses title views; host/wall fall with counts stable and f250 pixel-identical to 1300 (`a8aaf2a0a91b2ff2`).
+- **BLOCKED:** after wall/host/follow/prep + f250 — run **1400** queued (`runs/1400/queue.sh`, lockf on shared `game.lock`); shared machine load1m was **20–55** with other agents' `cargo`/`victory` (2026-11-29T21:59Z). Queue still polling for load&lt;5 and no cargo/victory.
