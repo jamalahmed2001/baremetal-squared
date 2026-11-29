@@ -7265,21 +7265,10 @@ impl<'a> Lower<'a> {
                 // before it fills a DCC address. Programs that need a real
                 // metadata pointer cannot be served on this host.
                 let zero = k(self, 0);
-                // Image dword 0 (and dword 1 bits 0-15): host GPU address from the
-                // view-address table. Mac has no title GPU VA; the host wraps the
-                // image's pages and puts that buffer's `gpuAddress` there.
-                let views = self.s.view_addresses_handle();
-                let index = self.heap_index(site, first, false)?;
-                let four = self.s.m.i32(4);
-                let at = self.s.m.bin(c, Bin::Shl, index, four);
-                let addr_lo = self.raw_dword(views, at);
-                let at1 = self.s.m.bin(c, Bin::Add, at, four);
-                let addr_d1 = self.raw_dword(views, at1);
-                let hi_mask = k(self, 0xFFFF);
-                let addr_hi = self.s.m.bin(c, Bin::And, addr_d1, hi_mask);
-                let d1 = self.s.m.bin(c, Bin::Or, d1, addr_hi);
-                vec![
-                    (0, addr_lo),
+                // Image dword 0 / dword 1 bits 0-15 only when this load reads them:
+                // otherwise leave size fields alone (forcing view-addresses on every
+                // size query regressed unrelated lane-mask programs).
+                let mut words = vec![
                     (1, d1),
                     (2, d2),
                     (3, d3),
@@ -7287,7 +7276,26 @@ impl<'a> Lower<'a> {
                     (5, d5),
                     (6, zero),
                     (7, zero),
-                ]
+                ];
+                let reads_addr = (0..count).any(|k| {
+                    let rel = k.wrapping_sub(u32::from(first));
+                    rel == 0 || rel == 1
+                });
+                if reads_addr {
+                    let views = self.s.view_addresses_handle();
+                    let index = self.heap_index(site, first, false)?;
+                    let four = self.s.m.i32(4);
+                    let at = self.s.m.bin(c, Bin::Shl, index, four);
+                    let addr_lo = self.raw_dword(views, at);
+                    let at1 = self.s.m.bin(c, Bin::Add, at, four);
+                    let addr_d1 = self.raw_dword(views, at1);
+                    let hi_mask = k(self, 0xFFFF);
+                    let addr_hi = self.s.m.bin(c, Bin::And, addr_d1, hi_mask);
+                    let d1 = self.s.m.bin(c, Bin::Or, d1, addr_hi);
+                    words[0] = (1, d1);
+                    words.insert(0, (0, addr_lo));
+                }
+                words
             }
             None => vec![(2, field(self, 0))],
         };
