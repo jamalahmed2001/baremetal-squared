@@ -25,6 +25,7 @@ pub mod gfx;
 pub use gfx::with_gate_count;
 #[cfg(target_os = "macos")]
 pub mod icb;
+pub mod wave_gap;
 #[cfg(target_os = "macos")]
 pub mod mem;
 #[cfg(target_os = "macos")]
