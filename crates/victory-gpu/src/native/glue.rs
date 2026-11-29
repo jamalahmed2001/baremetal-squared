@@ -260,8 +260,10 @@ fn ensure_title(guard: &mut TitleGuard) -> bool {
         Ok(metal) => {
             let console = crate::console::current();
             let (gpu_optimal, standard) = console.title_memory();
-            let budget =
-                super::textures::texture_budget(std::env::var("VICTORY_METAL_TEXTURE_BUDGET_MB").ok().as_deref());
+            let (budget, budget_kind) = super::textures::resolve_host_budget(
+                std::env::var("VICTORY_GPU_BUDGET_MB").ok().as_deref(),
+                std::env::var("VICTORY_METAL_TEXTURE_BUDGET_MB").ok().as_deref(),
+            );
             let suggested = super::textures::suggested_texture_budget(
                 metal.recommended_working_set(),
                 (gpu_optimal + standard) as u64,
@@ -271,11 +273,17 @@ fn ensure_title(guard: &mut TitleGuard) -> bool {
                 title_memory_mib = (gpu_optimal + standard) / (1 << 20),
                 recommended_working_set_mib = metal.recommended_working_set() / (1 << 20),
                 texture_budget_mib = budget >> 20,
+                gpu_budget_mib = if matches!(budget_kind, super::textures::BudgetKind::Gpu) {
+                    budget >> 20
+                } else {
+                    0
+                },
+                budget_kind = ?budget_kind,
                 suggested_texture_budget_mib = suggested >> 20,
                 "native host: Metal"
             );
             let mut title = Title::new(metal, pools().clone());
-            title.set_texture_budget(budget);
+            title.set_host_budget(budget, budget_kind);
             **guard = Some(Shared(title));
             start_timer();
             true

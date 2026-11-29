@@ -2948,6 +2948,35 @@ fn the_texture_budget_is_off_unless_set() {
     assert_eq!(suggested_texture_budget(12124 * MIB, 13824 * MIB), MIN_TEXTURE_BUDGET);
 }
 
+/// `VICTORY_GPU_BUDGET_MB` arms a whole-GPU budget; it wins over the texture-only switch.
+#[test]
+fn the_gpu_budget_wins_over_the_texture_budget() {
+    use crate::native::textures::{BudgetKind, gpu_budget, resolve_host_budget};
+    const MIB: u64 = 1 << 20;
+    assert_eq!(gpu_budget(None), 0, "off by default");
+    assert_eq!(gpu_budget(Some("4096")), 4096 * MIB);
+    assert_eq!(gpu_budget(Some("0")), 0);
+    assert_eq!(gpu_budget(Some("nope")), 0);
+    assert_eq!(
+        resolve_host_budget(None, None),
+        (0, BudgetKind::Off),
+        "both unset: off"
+    );
+    assert_eq!(
+        resolve_host_budget(None, Some("4348")),
+        (4348 * MIB, BudgetKind::Texture)
+    );
+    assert_eq!(
+        resolve_host_budget(Some("4096"), Some("4348")),
+        (4096 * MIB, BudgetKind::Gpu),
+        "GPU switch wins"
+    );
+    assert_eq!(
+        resolve_host_budget(Some("4096"), None),
+        (4096 * MIB, BudgetKind::Gpu)
+    );
+}
+
 /// A title host of its own over a pool of its own, and a 16x16 RGBA8 texture of `flags` at `at`
 /// in it, filled with `byte` and made.
 fn budget_title() -> Option<(Title<victory_metal::metal::Metal>, Pool)> {

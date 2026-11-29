@@ -3810,6 +3810,19 @@ fn sync_phase(timed: bool, i: usize, since: std::time::Instant) -> std::time::In
 /// Covered copies a sync checks at most ([`Title::give_up_covered`]).
 pub(super) const COVERED_CHECKS: usize = 512;
 
+/// Which env switch armed the host budget ([`resolve_host_budget`]).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BudgetKind {
+    /// No budget.
+    #[default]
+    Off,
+    /// `VICTORY_METAL_TEXTURE_BUDGET_MB`: host texture copies only.
+    Texture,
+    /// `VICTORY_GPU_BUDGET_MB`: whole-GPU (Metal `currentAllocatedSize`), still freed by giving up
+    /// host texture copies — Halfwave's card-budget idea on the native path.
+    Gpu,
+}
+
 /// The texture budget: how many bytes of sampled host texture copies the host keeps before it
 /// gives up the least recently used of those it may ([`Title::keep_to_budget`]).
 #[derive(Default)]
@@ -3818,6 +3831,8 @@ pub struct Budget {
     pub limit: u64,
     /// Bytes of every host texture copy made from a title texture (its size in title memory).
     pub live: u64,
+    /// When [`BudgetKind::Gpu`]: compare Metal's whole allocated size against [`Self::limit`].
+    pub whole_gpu: bool,
     /// Submissions so far: the clock [`Tracked::used`] is read on.
     serial: u64,
     /// The next submission a check over budget looks for textures to give up (a check that found
@@ -3849,7 +3864,32 @@ pub const MIN_TEXTURE_BUDGET: u64 = 1536 << 20;
 /// Bytes of host texture copies to allow: `VICTORY_METAL_TEXTURE_BUDGET_MB` MiB. Off (0) unless
 /// that is set to a number, until there are runs on more machines.
 pub fn texture_budget(var: Option<&str>) -> u64 {
-    var.and_then(|v| v.trim().parse::<u64>().ok()).map_or(0, |mb| mb << 20)
+    parse_budget_mb(var)
+}
+
+/// Whole-GPU budget in bytes: `VICTORY_GPU_BUDGET_MB` MiB. Off (0) unless set to a number above
+/// zero. When armed, [`Title::keep_to_budget`] treats Metal's `currentAllocatedSize` as the live
+/// figure and still frees by giving up host texture copies (they leave residency sets with their
+/// last reference). Mirrors Halfwave's card-budget switch on the native path.
+pub fn gpu_budget(var: Option<&str>) -> u64 {
+    parse_budget_mb(var)
+}
+
+/// `VICTORY_GPU_BUDGET_MB` wins when set; else `VICTORY_METAL_TEXTURE_BUDGET_MB`; else off.
+pub fn resolve_host_budget(gpu: Option<&str>, texture: Option<&str>) -> (u64, BudgetKind) {
+    let gpu_bytes = gpu_budget(gpu);
+    if gpu_bytes > 0 {
+        return (gpu_bytes, BudgetKind::Gpu);
+    }
+    let texture_bytes = texture_budget(texture);
+    if texture_bytes > 0 {
+        return (texture_bytes, BudgetKind::Texture);
+    }
+    (0, BudgetKind::Off)
+}
+
+fn parse_budget_mb(var: Option<&str>) -> u64 {
+    var.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&mb| mb > 0).map_or(0, |mb| mb << 20)
 }
 
 /// The budget to try on this Mac, logged at startup: what Metal's recommended working set leaves
@@ -3899,9 +3939,19 @@ static OVERLAP_TRACE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::at
 static SHARED_TRACE: [std::sync::atomic::AtomicU64; 1] = [const { std::sync::atomic::AtomicU64::new(0) }; 1];
 
 impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
-    /// Sets the texture budget in bytes (0: none).
+    /// Sets the texture budget in bytes (0: none). Texture-copy accounting only.
     pub fn set_texture_budget(&mut self, bytes: u64) {
-        self.budget.limit = bytes;
+        self.set_host_budget(bytes, BudgetKind::Texture);
+    }
+
+    /// Arms the host budget: [`BudgetKind::Gpu`] compares Metal's whole allocated size;
+    /// [`BudgetKind::Texture`] compares host texture-copy bytes; [`BudgetKind::Off`] clears it.
+    pub fn set_host_budget(&mut self, bytes: u64, kind: BudgetKind) {
+        self.budget.limit = match kind {
+            BudgetKind::Off => 0,
+            _ => bytes,
+        };
+        self.budget.whole_gpu = matches!(kind, BudgetKind::Gpu) && self.budget.limit > 0;
     }
 
     /// Whether `t` (title texture `key`) may be given up: a sampled texture filled only from title
@@ -4076,7 +4126,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// Whether [`Self::keep_named`] has anything to do: over budget, a texture given up, or the
     /// trace due, or covered entries that may be cleared. Checked before the lists' snapshots.
     pub(super) fn names_wanted(&self) -> bool {
-        let over = self.budget.limit > 0 && self.budget.live > self.budget.limit;
+        let over = self.budget.limit > 0 && self.budget_live_bytes() > self.budget.limit;
         over || self.host.any_evicted() || self.budget.trace_due()
             || (self.covered_clear && !self.covered.is_empty())
     }
@@ -4145,13 +4195,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// Past the budget, gives up the least recently used textures that may be given up
     /// ([`Self::evictable`]) until under it. One a view names again is made and uploaded again.
     /// Textures an entry shows, or the submission's tables name ([`Self::keep_named`]), are
-    /// stamped used now.
+    /// stamped used now. With [`Budget::whole_gpu`], the live figure is Metal's whole allocated
+    /// size (at least the texture-copy total); eviction is still of host texture copies.
     pub(super) fn keep_to_budget(&mut self) {
         self.trace_memory();
         self.budget.serial += 1;
         let serial = self.budget.serial;
         let trace = self.budget.trace_due();
-        let over = self.budget.live.saturating_sub(self.budget.limit);
+        let live = self.budget_live_bytes();
+        let over = live.saturating_sub(self.budget.limit);
         let check = self.budget.limit > 0 && over > 0 && serial >= self.budget.next_check;
         if !check && !trace {
             return;
@@ -4183,7 +4235,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let evictable: u64 = candidates.iter().map(|c| c.1).sum();
         if check {
             let mut to_evict = choose_evictions(candidates, over);
-            let remaining = self.budget.live.saturating_sub(self.budget.limit);
+            let remaining = self.budget_live_bytes().saturating_sub(self.budget.limit);
             let freed_unshown: u64 = to_evict
                 .iter()
                 .filter_map(|k| self.textures.get(k).map(|t| t.host_bytes))
@@ -4202,7 +4254,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 BUDGET_TRACE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 BUDGET_TRACE[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
             }
-            if self.budget.live > self.budget.limit {
+            if self.budget_live_bytes() > self.budget.limit {
                 self.budget.next_check = serial + RECHECK;
             }
         }
@@ -4210,9 +4262,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.budget.logged = Some(std::time::Instant::now());
             let take = |a: &std::sync::atomic::AtomicU64| a.swap(0, std::sync::atomic::Ordering::Relaxed);
             let (distinct, outside) = self.memory_under_copies();
+            let gpu = self.host.backend.allocated_bytes();
             tracing::info!(
-                "host texture copies: {} MiB, budget {} MiB; {} MiB shown by heap entries, named by the submission's tables or viewed for unordered access, {} MiB could be given up; given up in the last second {} ({} MiB), made again {}; {} MiB of distinct title memory under the copies, {} MiB of copies outside the title's pools; in the last second {} textures shared an identical copy ({} share one now), {} placed copies another placement covered were given up ({} MiB), {} covered still in use; {} covered copies given up by clearing entries ({} MiB), {} covered ping-pong pairs detected ({} pairs exempt now); in the last second {} given-up copies were made again for a descriptor copy and {} covered ones kept for a placement or copy of their own, {} pairs exempt that way so far",
-                self.budget.live >> 20, self.budget.limit >> 20, shown >> 20, evictable >> 20,
+                "host texture copies: {} MiB, budget {} MiB{}; metal allocated {} MiB; {} MiB shown by heap entries, named by the submission's tables or viewed for unordered access, {} MiB could be given up; given up in the last second {} ({} MiB), made again {}; {} MiB of distinct title memory under the copies, {} MiB of copies outside the title's pools; in the last second {} textures shared an identical copy ({} share one now), {} placed copies another placement covered were given up ({} MiB), {} covered still in use; {} covered copies given up by clearing entries ({} MiB), {} covered ping-pong pairs detected ({} pairs exempt now); in the last second {} given-up copies were made again for a descriptor copy and {} covered ones kept for a placement or copy of their own, {} pairs exempt that way so far",
+                self.budget.live >> 20, self.budget.limit >> 20,
+                if self.budget.whole_gpu { " (whole-GPU)" } else { "" },
+                gpu >> 20, shown >> 20, evictable >> 20,
                 take(&BUDGET_TRACE[0]), take(&BUDGET_TRACE[1]) >> 20, take(&BUDGET_TRACE[2]),
                 distinct >> 20, outside >> 20,
                 take(&SHARED_TRACE[0]), self.copies_of.len(), take(&OVERLAP_TRACE[0]), take(&OVERLAP_TRACE[1]) >> 20, self.covered.len(),
@@ -4220,6 +4275,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 self.covered_history.ping_pong, self.covered_history.exemptions(),
                 take(&OVERLAP_TRACE[4]), take(&OVERLAP_TRACE[5]), self.covered_history.copied,
             );
+        }
+    }
+
+    /// Live bytes the budget compares against its limit: texture copies, or Metal's whole
+    /// allocated size when [`Budget::whole_gpu`] (at least the texture-copy total).
+    fn budget_live_bytes(&self) -> u64 {
+        if self.budget.whole_gpu {
+            self.host.backend.allocated_bytes().max(self.budget.live)
+        } else {
+            self.budget.live
         }
     }
 }
