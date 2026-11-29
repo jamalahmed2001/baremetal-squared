@@ -242,6 +242,9 @@ struct HeldRun {
 /// Soft flush size for Create*View mirrors queued without holding TITLE between COM returns.
 const PENDING_MIRROR_FLUSH: usize = 64;
 
+/// Soft flush size for Create*Resource / release ops queued the same way (prologue buffer storm).
+const PENDING_RESOURCE_FLUSH: usize = 64;
+
 thread_local! {
     static TITLE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static LOCK_BATCH_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -250,6 +253,28 @@ thread_local! {
 }
 
 static PENDING_MIRRORS: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
+
+/// Create/release of title resources queued under `VICTORY_LOCK_BATCH` (FIFO; flush before mirrors).
+/// Pointers are title COM object addresses (usize); applied under TITLE only.
+enum PendingResource {
+    Buffer {
+        res: usize,
+        addr: u64,
+        len: u64,
+        own: bool,
+    },
+    Texture {
+        res: usize,
+    },
+    Released {
+        res: usize,
+    },
+    PipelineReleased {
+        pipeline: usize,
+    },
+}
+
+static PENDING_RESOURCES: Mutex<Vec<PendingResource>> = Mutex::new(Vec::new());
 
 fn ensure_title(guard: &mut TitleGuard) -> bool {
     if guard.is_some() {
@@ -294,7 +319,11 @@ fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) ->
     if FAILED.load(Ordering::Relaxed) {
         return None;
     }
-    if !matches!(kind, Metric::HoldMirror) {
+    // Resource registrations must land before mirrors that realize them.
+    if !matches!(kind, Metric::HoldResource) {
+        flush_pending_resources();
+    }
+    if !matches!(kind, Metric::HoldMirror | Metric::HoldResource) {
         flush_pending_mirrors();
     }
     let live = HELD_TITLE.get();
@@ -334,6 +363,8 @@ pub(crate) fn with_lock_batch<R>(on: bool, f: impl FnOnce() -> R) -> R {
     let r = f();
     LOCK_BATCH_OVERRIDE.set(prev);
     end_held_run();
+    flush_pending_resources();
+    flush_pending_mirrors();
     r
 }
 
@@ -366,8 +397,8 @@ fn run_with_guard<R>(guard: &mut TitleGuard, f: impl FnOnce(&mut MetalTitle) -> 
 
 /// Apply `f` under TITLE. Reuses a held run of the same `kind` when one is open on this thread
 /// (explicit `with_held_run` / nested); otherwise one take for this call — never parks TITLE
-/// across a COM return (that idled the GPU: runs 389–393). Pending Create*View mirrors flush
-/// first so a later list/submit take sees them without a per-view acquire.
+/// across a COM return (that idled the GPU: runs 389–393). Pending resource registrations and
+/// Create*View mirrors flush first so a later list/submit take sees them without a per-op acquire.
 #[track_caller]
 fn with_run_title<R>(kind: RunKind, metric: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
     if !lock_batch_on() {
@@ -376,6 +407,7 @@ fn with_run_title<R>(kind: RunKind, metric: Metric, f: impl FnOnce(&mut MetalTit
     if FAILED.load(Ordering::Relaxed) {
         return None;
     }
+    flush_pending_resources();
     if !matches!(kind, RunKind::Mirror) {
         flush_pending_mirrors();
     }
@@ -1499,10 +1531,21 @@ pub fn last_frame() -> Option<(usize, usize, Vec<u8>)> {
 
 /// A buffer resource object `res` of `len` bytes at title address `addr`.
 /// `own`: its memory is the host's (committed, or in a heap), not title memory a pool holds.
+/// With `VICTORY_LOCK_BATCH`, queues and flushes in batches of [`PENDING_RESOURCE_FLUSH`] (or on
+/// the next list/submit/mirror take) — no TITLE park across Create* COM returns.
 pub(crate) fn buffer_created(res: This, addr: u64, len: u64, own: bool) {
-    with_title_kind(Metric::HoldResource, |t| match own {
-        true => t.host.register_own_buffer(res as usize, addr, len),
-        false => t.host.register_buffer(res as usize, addr, len),
+    if !lock_batch_on() {
+        with_title_kind(Metric::HoldResource, |t| match own {
+            true => t.host.register_own_buffer(res as usize, addr, len),
+            false => t.host.register_buffer(res as usize, addr, len),
+        });
+        return;
+    }
+    queue_pending_resource(PendingResource::Buffer {
+        res: res as usize,
+        addr,
+        len,
+        own,
     });
 }
 
@@ -1510,28 +1553,42 @@ pub(crate) fn buffer_created(res: This, addr: u64, len: u64, own: bool) {
 /// title makes thousands of variants (device slot 0x1b8) a minute and a new one often gets a freed
 /// one's address (which drew text with the old variant's blend state: glyphs as boxes).
 pub(crate) fn pipeline_released(pipeline: This) {
-    let key = pipeline as usize;
-    with_title_kind(Metric::HoldResource, |t| {
-        t.pipelines.remove(&key);
-        t.rect_pipes.retain(|(k, _), _| *k != key);
-        t.console_pipes.retain(|(k, _), _| *k != key);
-        t.thread_pipes.remove(&key);
+    if !lock_batch_on() {
+        let key = pipeline as usize;
+        with_title_kind(Metric::HoldResource, |t| {
+            t.pipelines.remove(&key);
+            t.rect_pipes.retain(|(k, _), _| *k != key);
+            t.console_pipes.retain(|(k, _), _| *k != key);
+            t.thread_pipes.remove(&key);
+        });
+        return;
+    }
+    queue_pending_resource(PendingResource::PipelineReleased {
+        pipeline: pipeline as usize,
     });
 }
 
 pub(crate) fn resource_released(res: This) {
-    with_title_kind(Metric::HoldResource, |t| {
-        t.host.release_resource(res as usize);
-        t.texture_released(res as usize);
-    });
+    if !lock_batch_on() {
+        with_title_kind(Metric::HoldResource, |t| {
+            t.host.release_resource(res as usize);
+            t.texture_released(res as usize);
+        });
+        return;
+    }
+    queue_pending_resource(PendingResource::Released { res: res as usize });
 }
 
 /// A title texture object: its host texture is made, and filled from title memory when work is
 /// next submitted.
 pub(crate) fn texture_created(res: This) {
-    if let Some(info) = crate::resource::texture_info(res) {
-        with_title_kind(Metric::HoldResource, |t| t.texture_created(res as usize, info));
+    if !lock_batch_on() {
+        if let Some(info) = crate::resource::texture_info(res) {
+            with_title_kind(Metric::HoldResource, |t| t.texture_created(res as usize, info));
+        }
+        return;
     }
+    queue_pending_resource(PendingResource::Texture { res: res as usize });
 }
 
 /// `OMSetRenderTargets`: the host textures of the views' resources, in the views' formats.
@@ -1739,6 +1796,67 @@ fn heap_of(t: &mut MetalTitle, handle: u64) -> Option<(Rc<super::list::NativeHea
     }
 }
 
+fn apply_resource_batch(t: &mut MetalTitle, batch: Vec<PendingResource>) {
+    for op in batch {
+        match op {
+            PendingResource::Buffer { res, addr, len, own } => match own {
+                true => t.host.register_own_buffer(res, addr, len),
+                false => t.host.register_buffer(res, addr, len),
+            },
+            PendingResource::Texture { res } => {
+                if let Some(info) = crate::resource::texture_info(res as This) {
+                    t.texture_created(res, info);
+                }
+            }
+            PendingResource::Released { res } => {
+                t.host.release_resource(res);
+                t.texture_released(res);
+            }
+            PendingResource::PipelineReleased { pipeline } => {
+                t.pipelines.remove(&pipeline);
+                t.rect_pipes.retain(|(k, _), _| *k != pipeline);
+                t.console_pipes.retain(|(k, _), _| *k != pipeline);
+                t.thread_pipes.remove(&pipeline);
+            }
+        }
+    }
+}
+
+fn flush_pending_resources() {
+    let batch = std::mem::take(&mut *PENDING_RESOURCES.lock().unwrap_or_else(|e| e.into_inner()));
+    if batch.is_empty() {
+        return;
+    }
+    let live = HELD_TITLE.get();
+    if !live.is_null() {
+        // SAFETY: pointer set only for the duration of run_with_guard on this thread.
+        apply_resource_batch(unsafe { &mut *live }, batch);
+        return;
+    }
+    if let Some(mut held) = HELD_RUN.with(|cell| cell.borrow_mut().take()) {
+        held.guard.kind = Metric::HoldResource;
+        let _ = run_with_guard(&mut held.guard, |t| apply_resource_batch(t, batch));
+        HELD_RUN.with(|cell| *cell.borrow_mut() = Some(held));
+        return;
+    }
+    let mut guard = lock().kind(Metric::HoldResource);
+    if !ensure_title(&mut guard) {
+        return;
+    }
+    let _ = run_with_guard(&mut guard, |t| apply_resource_batch(t, batch));
+}
+
+fn queue_pending_resource(op: PendingResource) {
+    let flush = {
+        let mut p = PENDING_RESOURCES.lock().unwrap_or_else(|e| e.into_inner());
+        p.push(op);
+        p.len() >= PENDING_RESOURCE_FLUSH
+    };
+    if flush {
+        flush_pending_resources();
+    }
+}
+
 /// Apply queued Create*View mirrors under one TITLE take. Does not hold TITLE between COM calls
 /// (unlike parking, which blocked boot when Create*View was followed by Sleep).
 fn apply_mirror_batch(t: &mut MetalTitle, batch: Vec<MirrorPlan>) {
@@ -1748,6 +1866,7 @@ fn apply_mirror_batch(t: &mut MetalTitle, batch: Vec<MirrorPlan>) {
 }
 
 fn flush_pending_mirrors() {
+    flush_pending_resources();
     let raw = std::mem::take(&mut *PENDING_MIRRORS.lock().unwrap_or_else(|e| e.into_inner()));
     if raw.is_empty() {
         return;
@@ -1796,10 +1915,20 @@ pub(crate) fn mirror(handle: u64, placement: bool) {
     }
 }
 
-/// One acquisition for every destination of one CopyDescriptors call. Byte copies themselves
-/// need no host state; mirrors cannot be deferred because heap-indexing shaders can observe them.
+/// Destinations of one CopyDescriptors call. Small copies queue like Create*View under
+/// `VICTORY_LOCK_BATCH` (prologue 1-wide bursts share flushes); a large single call still takes
+/// TITLE once. Flush before list/submit so heap-indexing shaders see the mirrors.
 pub(crate) fn mirror_ranges(ranges: &[(u64, u32, u64)]) {
     if ranges.iter().all(|r| r.1 == 0) { return; }
+    let total: usize = ranges.iter().map(|r| r.1 as usize).sum();
+    if lock_batch_on() && total <= PENDING_MIRROR_FLUSH {
+        for &(start, count, step) in ranges {
+            for i in 0..u64::from(count) {
+                mirror(start + i * step, false);
+            }
+        }
+        return;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var("VICTORY_MIRROR_BATCH").as_deref() != Ok("0")) {
         let _ = with_held_run(RunKind::Mirror, Metric::HoldMirror, || {
@@ -5099,11 +5228,65 @@ mod lock_batch_tests {
         let _serial = serial();
         let Ok(_) = victory_metal::metal::Metal::new() else { return; };
         let _ = with_title(|_| ());
-        let (_keep, handles) = recorded_handles(16);
+        // total > PENDING_MIRROR_FLUSH → one-shot plan/apply (not the small-copy queue).
+        let (_keep, handles) = recorded_handles(PENDING_MIRROR_FLUSH + 1);
         let ranges: Vec<(u64, u32, u64)> = handles.iter().map(|&h| (h, 1, 32)).collect();
-        let before = title_lock_takes();
-        mirror_ranges(&ranges);
-        one_run(title_lock_takes() - before);
+        with_lock_batch(true, || {
+            flush_pending_mirrors();
+            let before = title_lock_takes();
+            mirror_ranges(&ranges);
+            one_run(title_lock_takes() - before);
+        });
+    }
+
+    #[test]
+    fn pending_resources_flush_one_title_take_per_batch() {
+        let _serial = serial();
+        let Ok(_) = victory_metal::metal::Metal::new() else { return; };
+        let _ = with_title(|_| ());
+        with_lock_batch(true, || {
+            end_held_run();
+            flush_pending_resources();
+            let before = title_lock_takes();
+            for i in 0..PENDING_RESOURCE_FLUSH {
+                buffer_created(std::ptr::null_mut(), 0xA000_0000 + (i as u64) * 256, 256, false);
+            }
+            // Exact flush size triggers one take inside queue; no cross-COM TITLE park.
+            one_run(title_lock_takes() - before);
+        });
+    }
+
+    #[test]
+    fn small_mirror_ranges_queue_like_create_view() {
+        let _serial = serial();
+        let Ok(_) = victory_metal::metal::Metal::new() else { return; };
+        let _ = with_title(|_| ());
+        let (_keep, handles) = recorded_handles(PENDING_MIRROR_FLUSH);
+        with_lock_batch(true, || {
+            end_held_run();
+            flush_pending_mirrors();
+            let before = title_lock_takes();
+            for &h in &handles {
+                mirror_ranges(&[(h, 1, 32)]);
+            }
+            // Each 1-wide CopyDescriptors queues; flush at PENDING_MIRROR_FLUSH → one take.
+            one_run(title_lock_takes() - before);
+        });
+    }
+
+    #[test]
+    fn singular_buffer_created_does_not_park_across_calls() {
+        let _serial = serial();
+        let Ok(_) = victory_metal::metal::Metal::new() else { return; };
+        let _ = with_title(|_| ());
+        with_lock_batch(false, || {
+            let before = title_lock_takes();
+            for i in 0..8u64 {
+                buffer_created(std::ptr::null_mut(), 0xB000_0000 + i * 64, 64, false);
+            }
+            let takes = title_lock_takes() - before;
+            assert!(takes >= 8, "takes={takes}");
+        });
     }
 }
 
