@@ -41,6 +41,11 @@ pub const FROXEL: &[&str] = &[
 
 pub const FROXEL_ENV: &str = "VICTORY_SKIP_FROXEL";
 
+/// Tiled/clustered lighting texture UAV write (~14 ms); `603fc8be…` first-hash bucket.
+pub const CLUSTER_LIGHT: &[&str] = &["603fc8be4bf3c3ca"];
+
+pub const CLUSTER_LIGHT_ENV: &str = "VICTORY_SKIP_CLUSTER_LIGHT";
+
 /// Drop-counter label (`'static`) when `hash` is skipped by a dial or `VICTORY_SKIP_PIPELINES`.
 pub(crate) fn skip_reason(hash: &str) -> Option<&'static str> {
     let hash = hash.to_ascii_lowercase();
@@ -49,6 +54,9 @@ pub(crate) fn skip_reason(hash: &str) -> Option<&'static str> {
     }
     if froxel_on() && FROXEL.iter().any(|h| *h == hash) {
         return Some("VICTORY_SKIP_FROXEL");
+    }
+    if cluster_light_on() && CLUSTER_LIGHT.iter().any(|h| *h == hash) {
+        return Some("VICTORY_SKIP_CLUSTER_LIGHT");
     }
     if skip_pipelines().contains(&hash) {
         return Some("VICTORY_SKIP_PIPELINES");
@@ -73,6 +81,7 @@ pub(crate) fn dispatch_drop_why(why: &'static str) -> &'static str {
     match why {
         "VICTORY_SKIP_FAT_CB" => "a dispatch skipped by VICTORY_SKIP_FAT_CB",
         "VICTORY_SKIP_FROXEL" => "a dispatch skipped by VICTORY_SKIP_FROXEL",
+        "VICTORY_SKIP_CLUSTER_LIGHT" => "a dispatch skipped by VICTORY_SKIP_CLUSTER_LIGHT",
         "VICTORY_SKIP_PIPELINES" => "a dispatch skipped by VICTORY_SKIP_PIPELINES",
         _ => "a dispatch skipped by a quality dial",
     }
@@ -82,6 +91,7 @@ pub(crate) fn draw_drop_why(why: &'static str) -> &'static str {
     match why {
         "VICTORY_SKIP_FAT_CB" => "a draw skipped by VICTORY_SKIP_FAT_CB",
         "VICTORY_SKIP_FROXEL" => "a draw skipped by VICTORY_SKIP_FROXEL",
+        "VICTORY_SKIP_CLUSTER_LIGHT" => "a draw skipped by VICTORY_SKIP_CLUSTER_LIGHT",
         "VICTORY_SKIP_PIPELINES" => "a draw skipped by VICTORY_SKIP_PIPELINES",
         _ => "a draw skipped by a quality dial",
     }
@@ -95,6 +105,11 @@ fn fat_cb_on() -> bool {
 fn froxel_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on(FROXEL_ENV))
+}
+
+fn cluster_light_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on(CLUSTER_LIGHT_ENV))
 }
 
 fn skip_pipelines() -> &'static HashSet<String> {
@@ -136,6 +151,7 @@ mod tests {
         // Dial env unset in unit tests → only SKIP_PIPELINES could match, and it is unset.
         assert!(skip_reason("08aeb5e5c0096fb6").is_none());
         assert!(skip_reason("983e955837be6c7b").is_none());
+        assert!(skip_reason("603fc8be4bf3c3ca").is_none());
         assert!(skip_reason("deadbeefdeadbeef").is_none());
     }
 
@@ -149,5 +165,12 @@ mod tests {
             assert!(set.insert(*h), "duplicate {h}");
             assert!(!FAT_CB.contains(h), "froxel overlaps fat CB: {h}");
         }
+    }
+
+    #[test]
+    fn cluster_light_is_one_hash_outside_fat_and_froxel() {
+        assert_eq!(CLUSTER_LIGHT, &["603fc8be4bf3c3ca"]);
+        assert!(!FAT_CB.contains(&CLUSTER_LIGHT[0]));
+        assert!(!FROXEL.contains(&CLUSTER_LIGHT[0]));
     }
 }
