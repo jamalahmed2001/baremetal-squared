@@ -1045,6 +1045,50 @@ fn follow_skips_walk_when_dirty_misses_every_title_view() {
     assert_eq!(h.follow_skipped() - skipped, 1);
 }
 
+/// Dirty under one of many followed views checks only that owner (inverted page→view index).
+#[test]
+fn follow_checks_only_owners_of_dirty_pages() {
+    const PAGE: usize = 16384;
+    const NEAR: usize = 0x7700_0000;
+    const FAR: usize = 0x7800_0000;
+    let pool = PoolInfo {
+        id: 1,
+        base: 0x1000_0000,
+        len: 8 * PAGE,
+        memory_entry: None,
+    };
+    let mut h = NativeHost::new(Recording::default());
+    h.follow_changed = true;
+    h.memory.mapped(NEAR, PAGE, &pool, 0);
+    h.memory.mapped(FAR, PAGE, &pool, PAGE);
+    let records = [0u32; 16];
+    let start = records.as_ptr() as u64;
+    let _heap = h.heap(HeapKind::Resource, start, 2).unwrap();
+    let mut resource = [0u32; 14];
+    resource[0] = 1;
+    for (i, va) in [NEAR + 64, FAR + 64].into_iter().enumerate() {
+        let mut view = [0u32; 16];
+        (view[1], view[6], view[8], view[10]) = (1, 64, 1, va as u32);
+        crate::descriptor::create_placed_srv(
+            std::ptr::null(),
+            &resource,
+            &view,
+            start + 32 * i as u64,
+        );
+        assert!(h.mirror(start + 32 * i as u64).unwrap());
+    }
+    h.follow_title_pages();
+    let skipped = h.follow_skipped();
+    let checked = h.follow_checked();
+    let walks = || SIGNATURES.with(|n| n.replace(0));
+    walks();
+    h.memory.mapped(NEAR, PAGE, &pool, 2 * PAGE);
+    h.follow_title_pages();
+    assert_eq!(walks(), 1, "only the dirty near view is signature-checked");
+    assert_eq!(h.follow_checked() - checked, 1);
+    assert_eq!(h.follow_skipped() - skipped, 1, "far view bulk-skipped via owner index");
+}
+
 /// A view one pool run holds is followed on both mirror paths (the quick one takes its mapping's
 /// signature, the general one walks), with the same signature, and is mirrored again when the
 /// title maps another pool page under it; `VICTORY_FOLLOW_POOL_VIEWS=0` follows none.
