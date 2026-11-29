@@ -24,7 +24,7 @@ use super::host::NativeHost;
 use super::memory::PoolTable;
 use super::list::NativeList;
 use super::title::Title;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use victory_backend::resources::*;
@@ -1183,9 +1183,44 @@ fn start_scanner() {
     });
 }
 
+thread_local! {
+    static FORCE_HOST_TEXTURE_DEPTH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Host copies per title texture (`VICTORY_HOST_TEXTURE_DEPTH`, 1..=3, default 1).
+/// Depth 1 uploads in place; 2/3 rotate so CPU of N+1 need not wait on GPU of N's MTLTexture.
+pub(super) fn host_texture_depth() -> usize {
+    if let Some(d) = FORCE_HOST_TEXTURE_DEPTH.with(|c| c.get()) {
+        return d;
+    }
+    static DEPTH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *DEPTH.get_or_init(|| {
+        std::env::var("VICTORY_HOST_TEXTURE_DEPTH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
+            .clamp(1, 3)
+    })
+}
+
+/// Test-only: pin [`host_texture_depth`] for this thread until the guard drops.
+#[cfg(test)]
+pub(super) fn force_host_texture_depth(depth: usize) -> impl Drop {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            FORCE_HOST_TEXTURE_DEPTH.with(|c| c.set(None));
+        }
+    }
+    FORCE_HOST_TEXTURE_DEPTH.with(|c| c.set(Some(depth.clamp(1, 3))));
+    Guard
+}
+
 /// A texture the host keeps for a title texture.
 pub struct Tracked<B: ResourceBackend> {
     pub texture: Rc<B::Texture>,
+    /// Prior host copies still possibly retained by in-flight command buffers (ring depth − 1).
+    pub(super) ring: VecDeque<Rc<B::Texture>>,
     pub(super) info: TextureInfo,
     /// Which texture this is: its key (an object's address, a placement) names another one later.
     serial: u64,
@@ -1841,6 +1876,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             key,
             Tracked {
                 texture: tex,
+                ring: VecDeque::new(),
                 info,
                 serial,
                 last: None,
@@ -3204,17 +3240,55 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
     }
 
+    /// When the current host texture is still retained by in-flight GPU work and depth ≥ 2,
+    /// allocate a fresh copy for this upload so `replaceRegion` does not wait on the GPU.
+    fn rotate_for_upload(&mut self, key: usize) -> bool {
+        let depth = host_texture_depth();
+        if depth <= 1 {
+            return false;
+        }
+        let (desc, dropped) = {
+            let Some(t) = self.textures.get_mut(&key) else {
+                return false;
+            };
+            // Idle copies are held by Tracked + host registry only (strong_count ≤ 2).
+            t.ring.retain(|tex| Rc::strong_count(tex) > 1);
+            if Rc::strong_count(&t.texture) <= 2 || t.ring.len() + 1 >= depth {
+                return false;
+            }
+            let Some(desc) = t.info.host_desc_with(t.dropped) else {
+                return false;
+            };
+            (desc, t.dropped)
+        };
+        let Ok(new_tex) = self.host.texture(&desc) else {
+            return false;
+        };
+        {
+            let Some(t) = self.textures.get_mut(&key) else {
+                return false;
+            };
+            t.ring.push_back(std::mem::replace(&mut t.texture, new_tex.clone()));
+            #[cfg(target_os = "macos")]
+            t.target_views.clear();
+        }
+        self.host.upgrade_texture(key, &new_tex, dropped, desc.mips);
+        let sharers: Vec<usize> = self
+            .copies_of
+            .iter()
+            .filter(|(_, (o, _))| *o == key)
+            .map(|(&s, _)| s)
+            .collect();
+        for sharer in sharers {
+            self.host.upgrade_texture(sharer, &new_tex, dropped, desc.mips);
+        }
+        #[cfg(target_os = "macos")]
+        victory_metal::frame_time::count(victory_metal::frame_time::Metric::UploadRotate, 1);
+        true
+    }
+
     /// Uploads what [`prepare`] detiled, into the textures that are still the ones it read.
     pub(super) fn sync_apply(&mut self, prepared: Prepared) {
-        let Title {
-            host,
-            textures,
-            sync_serial,
-            hot_keys,
-            blank_keys,
-            stats,
-            ..
-        } = self;
         let started = std::time::Instant::now();
         let mut cost = SyncCost { batches: 1, prepare: prepared.took, ..Default::default() };
         let mut read = Vec::new();
@@ -3227,7 +3301,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             cost.unreadable += u64::from(r.unreadable);
             // Released while it was read (its key may name another texture by now).
             // Or a copy into it was recorded while it was read: the GPU's from now on.
-            let Some(t) = textures.get_mut(&r.key).filter(|t| t.serial == r.serial && !t.kept_from_memory()) else {
+            let Some(t) = self.textures.get_mut(&r.key).filter(|t| t.serial == r.serial && !t.kept_from_memory()) else {
                 continue;
             };
             let key = r.key;
@@ -3263,13 +3337,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             cost.blank += u64::from(r.blank);
             if !t.info.render_target() {
                 if r.blank && !t.blank {
-                    blank_keys.push(key);
+                    self.blank_keys.push(key);
                 } else if !r.blank && t.uploads > 0 {
                     // Written again after its first upload: hot for the next `HOT` submissions.
                     if t.hot_until == 0 {
-                        hot_keys.push(key);
+                        self.hot_keys.push(key);
                     }
-                    t.hot_until = sync_serial.wrapping_add(u64::from(HOT));
+                    t.hot_until = self.sync_serial.wrapping_add(u64::from(HOT));
                 }
                 t.blank = r.blank;
             }
@@ -3277,18 +3351,34 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if super::pass_on() && (t.info.render_target() || t.info.flags & UNORDERED_ACCESS != 0) {
                 eprintln!("PASSUPLOAD key={key:#x} fmt={} {}x{} at={:#x} rt={} uav={} uploads={} blank={} unreadable={}", t.info.format, t.info.width, t.info.height, t.info.memory as usize, t.info.render_target(), t.info.flags & UNORDERED_ACCESS != 0, t.uploads, r.blank, r.unreadable);
             }
-            upload_levels(&host.backend, &t.texture, &levels);
+            let in_flight = Rc::strong_count(&t.texture) > 2;
+            self.rotate_for_upload(key);
+            let Some(t) = self.textures.get_mut(&key).filter(|t| t.serial == r.serial && !t.kept_from_memory()) else {
+                continue;
+            };
+            #[cfg(target_os = "macos")]
+            let stall = in_flight && Rc::strong_count(&t.texture) > 2;
+            #[cfg(target_os = "macos")]
+            let _upload = stall.then(|| {
+                victory_metal::frame_time::Timer::counted(
+                    victory_metal::frame_time::Metric::UploadStall,
+                    victory_metal::frame_time::Metric::UploadStalls,
+                )
+            });
+            #[cfg(not(target_os = "macos"))]
+            let _ = in_flight;
+            upload_levels(&self.host.backend, &t.texture, &levels);
             t.last = Some(r.hash);
             match detiled {
                 Ok(()) => {
                     t.uploads += 1;
-                    stats.detiles += 1;
+                    self.stats.detiles += 1;
                     if !t.info.render_target() && t.info.flags & UNORDERED_ACCESS == 0 {
                         t.uploaded_mips = if r.blank { 0 } else { t.uploaded_mips | detiled_mips };
                     }
                 }
                 Err(e) => {
-                    stats.undetilable += 1;
+                    self.stats.undetilable += 1;
                     tracing::warn!(texture = key, error = %e, "a title texture was not detiled");
                 }
             }
@@ -3296,7 +3386,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 read.push((key, entry, r.hash, r.unreadable));
             }
         }
-        let pools = host.memory();
+        let pools = self.host.memory();
         watch(|w| {
             for (key, entry, hash, unreadable) in read {
                 let (_, _, target, serial) = entry;
@@ -4929,6 +5019,7 @@ mod tests {
 
         let make_tracked = |hot_until: u64| Tracked::<Capture> {
             texture: Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 4, 4)),
+            ring: VecDeque::new(),
             used: 0,
             info: TextureInfo {
                 dimension: Dimension::Tex2d,
@@ -5090,6 +5181,7 @@ mod tests {
                     i,
                     Tracked {
                         texture: Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 128, 128)),
+                        ring: VecDeque::new(),
                         used: 0,
                         info: TextureInfo {
                             dimension: Dimension::Tex2d,
@@ -5346,7 +5438,9 @@ mod offlock_probe_tests {
             element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::LINEAR,
         }).unwrap();
         Tracked {
-            texture: Rc::new(key), info: TextureInfo {
+            texture: Rc::new(key),
+            ring: VecDeque::new(),
+            info: TextureInfo {
                 dimension: Dimension::Tex2d, format: 28, width: 4, height: 4, depth_or_layers: 1,
                 flags: 0, layout, memory: memory.as_ptr(), size: memory.len(),
             },

@@ -3794,3 +3794,55 @@ fn cold_retired_heap_shown_texture_is_evicted_under_budget_and_realized_again() 
 
     assert!(t.realize(cold), "evicted cold texture can be realized again");
 }
+
+/// An in-flight retain on the host texture: with depth ≥ 2 the next upload rotates to a fresh
+/// copy so Metal need not delay `replaceRegion` on the GPU's current use.
+#[test]
+fn in_flight_upload_rotates_host_texture_at_depth_two() {
+    let Some(pool) = pool(9401, 8) else { return };
+    let res = crate::resource::test_texture_at(pool.va(0), (64, 64), 1, 28, Swizzle::LINEAR.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    let key = res as usize;
+    pool.write(0, &vec![1u8; info.size]);
+    with_title(|t| {
+        assert!(t.realize(key));
+        t.sync_dirty();
+        assert_eq!(t.uploads_of(key), 1);
+        let before = std::rc::Rc::as_ptr(&t.textures[&key].texture) as usize;
+        let _flying = t.textures[&key].texture.clone();
+        assert!(std::rc::Rc::strong_count(&t.textures[&key].texture) > 2);
+        pool.write(0, &vec![2u8; info.size]);
+        let _depth = crate::native::textures::force_host_texture_depth(2);
+        let jobs = t.jobs(vec![key]);
+        assert_eq!(jobs.len(), 1);
+        let prepared = crate::native::textures::prepare(&jobs);
+        t.sync_apply(prepared);
+        assert_eq!(t.uploads_of(key), 2);
+        let after = std::rc::Rc::as_ptr(&t.textures[&key].texture) as usize;
+        assert_ne!(before, after, "depth 2 rotates away from the in-flight copy");
+        assert_eq!(t.textures[&key].ring.len(), 1, "retired copy stays in the ring");
+    });
+}
+
+#[test]
+fn in_flight_upload_stays_on_same_texture_at_depth_one() {
+    let Some(pool) = pool(9402, 8) else { return };
+    let res = crate::resource::test_texture_at(pool.va(0), (64, 64), 1, 28, Swizzle::LINEAR.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    let key = res as usize;
+    pool.write(0, &vec![3u8; info.size]);
+    with_title(|t| {
+        assert!(t.realize(key));
+        t.sync_dirty();
+        let before = std::rc::Rc::as_ptr(&t.textures[&key].texture) as usize;
+        let _flying = t.textures[&key].texture.clone();
+        pool.write(0, &vec![4u8; info.size]);
+        let _depth = crate::native::textures::force_host_texture_depth(1);
+        let jobs = t.jobs(vec![key]);
+        assert_eq!(jobs.len(), 1);
+        t.sync_apply(crate::native::textures::prepare(&jobs));
+        let after = std::rc::Rc::as_ptr(&t.textures[&key].texture) as usize;
+        assert_eq!(before, after, "depth 1 uploads in place");
+        assert!(t.textures[&key].ring.is_empty());
+    });
+}

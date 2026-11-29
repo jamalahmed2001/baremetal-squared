@@ -157,6 +157,10 @@ metrics! {
     FencePolls => ("fence_polls", Count),
     TimerSkipped => ("timer_skipped", Count),
     TimerTicks => ("timer_ticks", Count),
+    // Upload into a texture still retained by in-flight GPU work (Metal may delay the CPU).
+    UploadStall => ("upload_stall", Ms),
+    UploadStalls => ("upload_stalls", Count),
+    UploadRotate => ("upload_rotate", Count),
 }
 
 const N: usize = FIELDS.len();
@@ -470,6 +474,9 @@ pub fn report() {
     let lock_held = snapshot.values[Metric::LockHeld as usize] as f64 / 1e6;
     let lock_wait = snapshot.values[Metric::LockWait as usize] as f64 / 1e6;
     let fence_wait = snapshot.values[Metric::FenceWait as usize] as f64 / 1e6;
+    let upload_stall = snapshot.values[Metric::UploadStall as usize] as f64 / 1e6;
+    let upload_stalls = snapshot.values[Metric::UploadStalls as usize];
+    let upload_rotate = snapshot.values[Metric::UploadRotate as usize];
     let present = snapshot.values[Metric::Present as usize] as f64 / 1e6;
     let drawable = snapshot.values[Metric::Drawable as usize] as f64 / 1e6;
     let gpu = snapshot.values[Metric::Gpu as usize] as f64 / 1e6;
@@ -478,7 +485,8 @@ pub fn report() {
     let residual = wall_ms - cpu;
     tracing::warn!(
         "frame account: guest={guest:.1} guest_host={guest_host:.1} lock_held={lock_held:.1} lock_wait={lock_wait:.1} \
-         fence_wait={fence_wait:.1} present={present:.1} drawable={drawable:.1} gpu={gpu:.1} \
+         fence_wait={fence_wait:.1} upload_stall={upload_stall:.1} upload_stalls={upload_stalls} \
+         upload_rotate={upload_rotate} present={present:.1} drawable={drawable:.1} gpu={gpu:.1} \
          cpu_guest_plus_held={cpu:.1} residual_wall_minus_cpu={residual:.1}"
     );
 }
