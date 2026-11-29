@@ -59,10 +59,15 @@ pub fn translate(container: &[u8]) -> Result<HostShader, String> {
     translate_cached(container, options())
 }
 
+/// Cache-key text for native translations of `o` (includes the MSC halves-fallback probe mark).
+fn settings_key(o: &Options) -> String {
+    format!("{o:?} msc-isolate-halves")
+}
+
 /// Whether [`translate`]'s translation is in the disk cache already.
 pub fn cached(container: &[u8]) -> bool {
     #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{:?}", options()));
+    return crate::shader_cache::native_present(container, &settings_key(&options()));
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = container;
@@ -92,14 +97,39 @@ pub fn read_kept(file: &std::path::Path) -> Option<Vec<u8>> {
 }
 
 /// [`victory_shader::emit::translate_with`] through the on-disk cache (`shader_cache::native_shader`):
-/// `o` is part of the key.
+/// `o` is part of the key ([`settings_key`]).
 fn translate_cached(container: &[u8], o: Options) -> Result<HostShader, String> {
     #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_shader(container, &format!("{o:?}"), |c| {
-        victory_shader::emit::translate_with(c, o).map_err(|e| e.to_string())
+    return crate::shader_cache::native_shader(container, &settings_key(&o), |c| {
+        translate_maybe_halves(c, o)
     });
     #[cfg(not(any(windows, target_os = "macos")))]
-    return victory_shader::emit::translate_with(container, o).map_err(|e| e.to_string());
+    return translate_maybe_halves(container, o);
+}
+
+/// Paired compute DXIL that SIGSEGVs MSC falls back to unpaired halves (correct, two simdgroups).
+fn translate_maybe_halves(container: &[u8], o: Options) -> Result<HostShader, String> {
+    let made = victory_shader::emit::translate_with(container, o).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    {
+        if o.paired_waves
+            && made.stage == victory_shader::HwStage::Cs
+            && victory_metal::msc::dxil_crashes_converter(&made.dxil)
+        {
+            tracing::warn!(
+                "paired DXIL crashes Metal Shader Converter; falling back to unpaired halves"
+            );
+            return victory_shader::emit::translate_with(
+                container,
+                Options {
+                    paired_waves: false,
+                    ..o
+                },
+            )
+            .map_err(|e| e.to_string());
+        }
+    }
+    Ok(made)
 }
 
 /// A compute shader's container translated for dispatches of thread counts
@@ -123,7 +153,7 @@ pub fn translate_extra(container: &[u8], rect: bool, extra: u32, copy_params: [u
 pub fn extra_cached(container: &[u8], rect: bool, extra: u32, copy_params: [u8; 32]) -> bool {
     let o = Options { rect_list: rect, extra_params: extra, copy_params, ..options() };
     #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{o:?}"));
+    return crate::shader_cache::native_present(container, &settings_key(&o));
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (container, rect, extra, copy_params, o);
@@ -140,7 +170,7 @@ pub fn translate_targets(container: &[u8], integer: u8) -> Result<HostShader, St
 pub fn targets_cached(container: &[u8], integer: u8) -> bool {
     let o = Options { integer_targets: integer, ..options() };
     #[cfg(any(windows, target_os = "macos"))]
-    return crate::shader_cache::native_present(container, &format!("{o:?}"));
+    return crate::shader_cache::native_present(container, &settings_key(&o));
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (container, o);

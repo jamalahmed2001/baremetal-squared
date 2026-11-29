@@ -505,7 +505,8 @@ pub struct Options {
     /// LDS-free console flow, LDS-free EXEC+ALU without atomics (any wave count / group shape), and
     /// one-wave acyclic `v_cndmask` of a lane-mask SGPR via if-conversion joins. Native host
     /// default on; `VICTORY_NO_PAIRED_WAVES=1` restores the split-half model. A twin-lane
-    /// descriptor-as-data refusal retries once with this off (`emit_kept`).
+    /// descriptor-as-data refusal retries once with this off (`emit_kept`). The native host also
+    /// retries with this off when the paired DXIL SIGSEGVs MSC (`translate_maybe_halves`).
     pub paired_waves: bool,
     /// The host's title memory is the memory the GPU reads and writes (the native Metal
     /// host: one buffer per pool, no copies): accesses at computed addresses still go through
