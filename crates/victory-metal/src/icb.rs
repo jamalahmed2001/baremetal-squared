@@ -81,7 +81,7 @@ pub fn make_compute_icb(dev: &Dev, max_commands: usize) -> Result<Icb, String> {
     // Different root bytes per dispatch (bulk hash×N) still coalesce when each slot binds itself.
     d.setInheritBuffers(false);
     d.setMaxKernelBufferBindCount(31);
-    // SAFETY: descriptor is configured for ConcurrentDispatch only; max_commands > 0.
+    // SAFETY: ConcurrentDispatch only; max_commands > 0. Private: GPU command storage, no CPU map.
     unsafe {
         dev.newIndirectCommandBufferWithDescriptor_maxCommandCount_options(
             &d,
