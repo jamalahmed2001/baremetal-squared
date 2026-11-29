@@ -51,8 +51,9 @@ fn packed_fmac_takes_constant_operands() {
 
 /// Joins of values with no DXIL form are all found by one lowering pass, however many there are:
 /// a pass for each made pixel shaders with some hundreds of them take 40 s instead of 0.2 s.
-/// Here a branch's arm copies a descriptor's dword (nothing the host has) to 32 SGPRs, each
-/// joined after it with what it held on entry and copied to a VGPR nothing reads.
+/// Here a branch's arm copies a hardware SGPR input (nothing the host has) to 32 SGPRs, each
+/// joined after it with what it held on entry and copied to a VGPR nothing reads. (Used to copy
+/// a used buffer's dword 0; the host now serves that from view addresses.)
 #[test]
 fn joins_without_a_value_are_found_in_one_pass() {
     use crate::native::tests::{fspx, fspx_resource};
@@ -65,7 +66,8 @@ fn joins_without_a_value_are_found_in_one_pass() {
             0xBF06_800C, // s_cmp_eq_u32 s12, 0
             0xBF85_0000 | joins, // s_cbranch_scc1 past the arm
         ];
-        code.extend((0..joins).map(|k| 0xBE80_0308 | (20 + k) << 16)); // s_mov_b32 s(20 + k), s8
+        // s16 is a live-in below the user-SGPR count but not filled by the layout.
+        code.extend((0..joins).map(|k| 0xBE80_0310 | (20 + k) << 16)); // s_mov_b32 s(20 + k), s16
         code.extend((0..joins).map(|k| 0x7E00_0200 | (1 + k) << 17 | (20 + k))); // v_mov_b32 v(1 + k), s(20 + k)
         code.extend([
             0xE070_0000,
@@ -73,7 +75,7 @@ fn joins_without_a_value_are_found_in_one_pass() {
             0xBF81_0000, // s_endpgm
         ]);
         let table = [fspx_resource(3, 3, 0, 0, 4, 0)];
-        let part = fspx(&bytes_of(&code), 5 << 1, [1, 1, 1], true, &table);
+        let part = fspx(&bytes_of(&code), 17 << 1, [1, 1, 1], true, &table);
         crate::dxbc::build(&[(FourCC::ACCC, &part)])
     };
     for joins in [1, 32] {
@@ -868,8 +870,9 @@ fn refusal1_console_layout_dependent_masks_remain_refused() {
 // Refusal #2: "a pixel system input the signature lacks"
 // =========================================================================
 
-/// A buffer descriptor's dword that is no size, read as data, is refused naming it: the host
-/// has no value for the base address, the high address bits and stride, or the format.
+/// A used buffer descriptor's address / stride / type words read as data come from the
+/// view-address table. The buffer use proves the view's kind, so dword 1 (including
+/// swizzle) is served — unlike a data-only four-dword load (#407).
 #[test]
 fn descriptor_dwords_read_as_data_say_which() {
     use crate::native::tests::{fspx, fspx_resource};
@@ -890,23 +893,17 @@ fn descriptor_dwords_read_as_data_say_which() {
             0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
             0xBF81_0000, // s_endpgm
         ];
-        // A raw UAV at table dword 0, the buffer read at dword 8.
         let resources = [fspx_resource(3, 3, 0, 0, 4, 0), fspx_resource(0, 3, 8, 0, 4, 0)];
         let part = fspx(&bytes_of(&code), 5 << 1, [32, 1, 1], true, &resources);
         crate::dxbc::build(&[(FourCC::ACCC, &part)])
     };
-    let prefix = "a descriptor's address or format read as data: ";
-    for (read, why) in [
-        (0x7E04_020C, "a buffer's base address (dword 0)"),
-        (0x7E04_020D, "a buffer's dword 1 (address high bits, stride, swizzle)"),
-        (0x7E04_020F, "a buffer's dword 3 (format and type)"),
+    for read in [
+        0x7E04_020Cu32, // v_mov_b32 v2, s12 — dword 0
+        0x7E04_020D,    // v_mov_b32 v2, s13 — dword 1
+        0x7E04_020F,    // v_mov_b32 v2, s15 — dword 3
     ] {
-        let err = translate_with(&program(read), Options::default()).err();
-        assert!(
-            matches!(err, Some(ShaderError::Unsupported { what, .. })
-                if what.strip_prefix(prefix) == Some(why)),
-            "{err:?}"
-        );
+        let s = translate_with(&program(read), Options::default()).unwrap_or_else(|e| panic!("{e}"));
+        assert!(s.view_addresses, "{read:x?}");
     }
 }
 
