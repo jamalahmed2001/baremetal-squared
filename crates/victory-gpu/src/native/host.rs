@@ -121,11 +121,12 @@ pub struct NativeHost<B: DescriptorBackend> {
     title_view_n: Cell<u64>,
     /// Cross-execute prep replay when the command stream fingerprint matches (`VICTORY_ENCODE_REPLAY=0` off).
     encode_replay: bool,
-    /// Executes that reused the previous prep set under encode-replay.
+    /// Executes that reused a cached prep set under encode-replay.
     encode_replayed: Cell<u64>,
-    last_encode_finger: Cell<u64>,
-    last_encode_preps: RefCell<Vec<Prep<B>>>,
-    last_encode_heap_ranges: RefCell<Vec<HeapRange>>,
+    /// Finger → (primary preps, heap ranges). World frames have ~38 executes; a single slot
+    /// is thrashed before any stream can repeat (`VICTORY_ENCODE_REPLAY_SLOTS`, default 32).
+    encode_replay_slots: RefCell<Vec<(u64, Vec<Prep<B>>, Vec<HeapRange>)>>,
+    encode_replay_slot_limit: usize,
     dense_entries: bool,
     /// Read descriptor records with plain loads where the heap's memory is known readable
     /// (`VICTORY_RECORD_LOADS=0`, or `VICTORY_DENSE_ENTRIES=0`: always through the kernel).
@@ -656,9 +657,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             title_view_n: Cell::new(0),
             encode_replay: std::env::var("VICTORY_ENCODE_REPLAY").as_deref() != Ok("0"),
             encode_replayed: Cell::new(0),
-            last_encode_finger: Cell::new(0),
-            last_encode_preps: RefCell::new(Vec::new()),
-            last_encode_heap_ranges: RefCell::new(Vec::new()),
+            encode_replay_slots: RefCell::new(Vec::new()),
+            encode_replay_slot_limit: std::env::var("VICTORY_ENCODE_REPLAY_SLOTS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(32)
+                .clamp(1, 256),
             table_clean: std::env::var("VICTORY_TABLE_CLEAN").as_deref() != Ok("0"),
             prep_reuse: std::env::var("VICTORY_PREP_REUSE").as_deref() != Ok("0"),
             prep_reused: Cell::new(0),
@@ -5526,17 +5530,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let stream_finger = Self::encode_stream_fingerprint(lists);
         let mut encode_cache: Option<(Vec<Prep<B>>, usize)> = None;
         let mut encode_ranges: Option<Vec<HeapRange>> = None;
-        if self.encode_replay
-            && pool_views_clean
-            && !lists.is_empty()
-            && stream_finger != 0
-            && stream_finger == self.last_encode_finger.get()
-        {
-            let preps = std::mem::take(&mut *self.last_encode_preps.borrow_mut());
-            let ranges = std::mem::take(&mut *self.last_encode_heap_ranges.borrow_mut());
-            if !preps.is_empty() {
-                encode_cache = Some((preps, 0));
-                encode_ranges = Some(ranges);
+        if self.encode_replay && pool_views_clean && !lists.is_empty() && stream_finger != 0 {
+            let mut slots = self.encode_replay_slots.borrow_mut();
+            if let Some(i) = slots.iter().position(|(f, _, _)| *f == stream_finger) {
+                let (_, preps, ranges) = slots.remove(i);
+                if !preps.is_empty() {
+                    encode_cache = Some((preps, 0));
+                    encode_ranges = Some(ranges);
+                }
             }
         }
         #[cfg(target_os = "macos")]
@@ -5843,13 +5844,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
             i = j;
         }
 
-        // Record primary prep for the next identical stream while roots are still filled.
+        // Record primary prep for this stream while roots are still filled.
         // Store even when this execute saw pool dirty (so the next clean frame can hit).
         // Primary-only: EI expansions are rebuilt by more_records on replay.
+        // Multi-slot LRU: world ~38 executes/frame thrash a single last-finger slot.
         if self.encode_replay && !encode_store.is_empty() && stream_finger != 0 {
-            *self.last_encode_preps.borrow_mut() = encode_store;
-            *self.last_encode_heap_ranges.borrow_mut() = heap_ranges.clone();
-            self.last_encode_finger.set(stream_finger);
+            let mut slots = self.encode_replay_slots.borrow_mut();
+            slots.retain(|(f, _, _)| *f != stream_finger);
+            slots.push((stream_finger, encode_store, heap_ranges.clone()));
+            let lim = self.encode_replay_slot_limit.max(1);
+            while slots.len() > lim {
+                slots.remove(0);
+            }
         }
         // Move root args out of prep before borrowing prep buffers into passes (no RootArgs clone).
         let mut roots: Vec<RootArgs> = preps.iter_mut().map(|p| std::mem::take(&mut p.root)).collect();
