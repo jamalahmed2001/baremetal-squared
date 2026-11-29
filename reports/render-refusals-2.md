@@ -127,12 +127,34 @@ world boot in this session.
 Baseline ranking (`next-000376`, texvis report): **52** program-input + **52**
 image dwords 5–7 among 355 dropped draws.
 
-World binary: arm64 build of texvis tree + the three shader commits above
-(`target-refusals2/release/victory`), harness
-`/var/folders/.../T/opencode/arm-fast.sh`, budget
-`VICTORY_METAL_TEXTURE_BUDGET_MB=4348`. Quarantine: build finished before run.
+World binary: arm64 build of the texvis tree + the three shader commits
+(`wt-texvis/target-refusals2/release/victory`, sha `4ec102a93fc73425…`),
+harness `…/T/opencode/arm-fast.sh` n=421, budget
+`VICTORY_METAL_TEXTURE_BUDGET_MB=4348` + `VICTORY_TEXTURE_DROP_TOP_MIP=1`.
+Quarantine: build finished before run. Log:
+`Native-Victory-arm64-recomp/runs/next-000421.log` (329 s, frame 3480, rc 143
+TERM).
 
-*(World log / drop table filled after the quarantined run completes.)*
+`run-summary.sh --compare next-000376 next-000421` (unique reason+shader):
+
+| before | after | change | reason |
+|------:|------:|-------:|---|
+| 52 | 0 | **−52 gone** | image dwords N to N |
+| 52 | 0 | **−52 gone** | program input |
+| 1 | 78 | **+77** | image base address (dword 0) |
+| 9 | 30 | +21 | lane mask … other width |
+| 0 | 5 | +5 | not written by a scalar ALU |
+| 253 | 251 | −2 | all refused lines |
+
+Both target **reason strings** stop dropping draws. Most of those programs
+still refuse under the next wall (especially image dword 0), so **net unique
+refused shaders only fall by 2**. Corpus newly translated (+36) are mostly
+pixel containers not bound in this world window.
+
+**CONFIRMED recovered as named classes: 52 + 52 = 104 draw-slots cleared.**
+**CONFIRMED net newly translating in this world log: ~2 unique refused
+shaders.** Remaining drop mass sits on image dword 0 / other-width / buffer
+fields.
 
 ## What remains refused (and why)
 
