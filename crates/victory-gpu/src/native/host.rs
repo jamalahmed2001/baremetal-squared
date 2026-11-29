@@ -5493,6 +5493,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// `ExecuteCommandLists` plus the queue's waits and signals: resolve every title address, group
     /// the commands into compute, render and blit passes in order, and queue them. Never waits.
+    /// Follow/remirror/prep stay under TITLE (not offlockable); see `reports/pipeline.md`.
     pub fn execute(
         &self,
         queue: &B::Queue,
