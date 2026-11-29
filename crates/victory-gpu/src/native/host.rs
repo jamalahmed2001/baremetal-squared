@@ -1563,15 +1563,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
             if !ranges.is_empty() {
-                // Fan-out only when enough distinct ranges; otherwise one locked batch (cheaper
-                // than cloning the whole map or spawning for a handful of walks).
-                let sigs = if ranges.len() >= 64 {
-                    let snap = self.memory.map_snap();
-                    let threads = super::parallel_host::workers();
-                    super::parallel_host::signatures_over_snap(&snap, &ranges, threads)
-                } else {
-                    self.memory.signatures(&ranges)
-                };
+                // One PoolTable lock for every distinct range (no per-range re-lock). Do not
+                // map_snap here: cloning the live map each execute cost follow 85→182 ms
+                // (run 394). Parallel hash walks stay in the offline model / unit tests.
+                let sigs = self.memory.signatures(&ranges);
                 for (heap, index, addr, len, was, ri) in views {
                     let now = sigs[ri];
                     if now == was {
