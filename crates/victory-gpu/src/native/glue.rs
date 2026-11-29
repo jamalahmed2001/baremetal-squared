@@ -102,16 +102,11 @@ impl Drop for TitleGuard {
 }
 
 static TITLE_TAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Set while a thread is blocked in [`lock`]: a parked mirror run on another thread drops at its
-/// next COM entry so submit is not stuck behind a Create*View storm (see `with_run_title`).
-static RELEASE_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 fn lock() -> TitleGuard {
     TITLE_TAKES.fetch_add(1, Ordering::Relaxed);
     let waiting = frame_time::start();
-    RELEASE_REQUESTED.store(true, Ordering::Release);
     let guard = TITLE.lock().unwrap_or_else(|e| e.into_inner());
-    RELEASE_REQUESTED.store(false, Ordering::Release);
     let held = waiting.map(frame_time::lock_acquired);
     TitleGuard { guard, held, kind: Metric::HoldOther }
 }
@@ -308,6 +303,9 @@ fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) ->
         HELD_RUN.with(|cell| *cell.borrow_mut() = Some(held));
         return r;
     }
+    if !matches!(kind, Metric::HoldMirror) {
+        flush_pending_mirrors();
+    }
     let mut guard = lock().kind(kind);
     if !ensure_title(&mut guard) {
         return None;
@@ -359,15 +357,19 @@ fn run_with_guard<R>(guard: &mut TitleGuard, f: impl FnOnce(&mut MetalTitle) -> 
     })
 }
 
-/// Apply `f` under TITLE. Mirror COM calls park across returns (one take per Create*View burst);
-/// [`RELEASE_REQUESTED`] drops the park when another thread blocks in [`lock`]. List ops stay
-/// take-per-call (parking draws idled the GPU: runs 389–393).
+/// Apply `f` under TITLE. Reuses a held run of the same `kind` when one is open on this thread
+/// (explicit `with_held_run` / nested); otherwise one take for this call — never parks TITLE
+/// across a COM return (that idled the GPU: runs 389–393). Pending Create*View mirrors flush
+/// first so a later list/submit take sees them without a per-view acquire.
 fn with_run_title<R>(kind: RunKind, metric: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
     if !lock_batch_on() {
         return with_title_kind(metric, f);
     }
     if FAILED.load(Ordering::Relaxed) {
         return None;
+    }
+    if !matches!(kind, RunKind::Mirror) {
+        flush_pending_mirrors();
     }
     let live = HELD_TITLE.get();
     if !live.is_null() {
@@ -378,9 +380,6 @@ fn with_run_title<R>(kind: RunKind, metric: Metric, f: impl FnOnce(&mut MetalTit
         return Some(r);
     }
     HELD_RUN.with(|cell| {
-        if RELEASE_REQUESTED.load(Ordering::Acquire) {
-            *cell.borrow_mut() = None;
-        }
         let reuse = matches!(
             cell.borrow().as_ref(),
             Some(h) if h.kind == kind && h.ops < RUN_OP_LIMIT
@@ -390,18 +389,9 @@ fn with_run_title<R>(kind: RunKind, metric: Metric, f: impl FnOnce(&mut MetalTit
             held.guard.kind = metric;
             let r = run_with_guard(&mut held.guard, f);
             held.ops = held.ops.saturating_add(1);
-            // Mirror parks yield when someone blocks in lock(); list runs stay open until
-            // with_held_run / finish_list / submit ends them.
-            let keep = match kind {
-                RunKind::Mirror => !RELEASE_REQUESTED.load(Ordering::Acquire),
-                RunKind::List(_) => true,
-            };
-            if keep {
-                *cell.borrow_mut() = Some(held);
-            }
+            *cell.borrow_mut() = Some(held);
             return r;
         }
-        *cell.borrow_mut() = None;
         let mut guard = lock().kind(metric);
         if !ensure_title(&mut guard) {
             return None;
@@ -409,13 +399,7 @@ fn with_run_title<R>(kind: RunKind, metric: Metric, f: impl FnOnce(&mut MetalTit
         if matches!(kind, RunKind::Mirror) {
             frame_time::count(Metric::MirrorBatches, 1);
         }
-        let r = run_with_guard(&mut guard, f);
-        // Park only Mirror: Create*View storms are tight COM loops. List recording can Sleep
-        // between draws; holding TITLE across that idles submit (run 393).
-        if matches!(kind, RunKind::Mirror) && !RELEASE_REQUESTED.load(Ordering::Acquire) {
-            *cell.borrow_mut() = Some(HeldRun { guard, kind, ops: 1 });
-        }
-        r
+        run_with_guard(&mut guard, f)
     })
 }
 
@@ -599,6 +583,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     }
     // Ops already applied under held runs; release this thread's hold before submit takes TITLE.
     end_held_run();
+    flush_pending_mirrors();
     // One submission at a time, in the order they came: the lock below is let go while the
     // textures are read, and the next submission must not overtake this one meanwhile.
     static ORDER: Mutex<()> = Mutex::new(());
@@ -1554,11 +1539,69 @@ fn heap_of(t: &mut MetalTitle, handle: u64) -> Option<(Rc<super::list::NativeHea
     }
 }
 
+/// Soft flush size for Create*View mirrors queued without holding TITLE between COM returns.
+const PENDING_MIRROR_FLUSH: usize = 64;
+
+thread_local! {
+    static PENDING_MIRRORS: std::cell::RefCell<Vec<(u64, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Apply queued Create*View mirrors under one TITLE take. Does not hold TITLE between COM calls
+/// (unlike parking, which blocked boot when Create*View was followed by Sleep).
+fn flush_pending_mirrors() {
+    let batch = PENDING_MIRRORS.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    if batch.is_empty() {
+        return;
+    }
+    frame_time::count(Metric::MirrorBatches, 1);
+    let apply = |t: &mut MetalTitle| {
+        for (handle, placement) in &batch {
+            mirror_in(t, *handle, *placement);
+        }
+    };
+    let live = HELD_TITLE.get();
+    if !live.is_null() {
+        // SAFETY: pointer set only for the duration of run_with_guard on this thread.
+        apply(unsafe { &mut *live });
+        return;
+    }
+    // Same-thread held run already owns TITLE — must not lock() again (deadlock).
+    let reused = HELD_RUN.with(|cell| {
+        let Some(mut held) = cell.borrow_mut().take() else {
+            return false;
+        };
+        held.guard.kind = Metric::HoldMirror;
+        let _ = run_with_guard(&mut held.guard, apply);
+        *cell.borrow_mut() = Some(held);
+        true
+    });
+    if reused {
+        return;
+    }
+    // lock() directly — not with_title_kind — so callers that flush before taking TITLE cannot recurse.
+    let mut guard = lock().kind(Metric::HoldMirror);
+    if !ensure_title(&mut guard) {
+        return;
+    }
+    let _ = run_with_guard(&mut guard, apply);
+}
+
 /// The title created a view (`placement`) or copied an existing descriptor to `handle`.
-/// `VICTORY_LOCK_BATCH` (default on) holds TITLE across consecutive mirrors and applies each immediately.
+/// With `VICTORY_LOCK_BATCH`, Create*View mirrors queue and flush in batches of
+/// [`PENDING_MIRROR_FLUSH`] (or sooner on list/submit TITLE takes) — one acquire per batch.
 pub(crate) fn mirror(handle: u64, placement: bool) {
     let _mirror = Timer::counted(Metric::DeviceMirror, Metric::DeviceMirrors);
-    with_run_title(RunKind::Mirror, Metric::HoldMirror, |t| mirror_in(t, handle, placement));
+    if !lock_batch_on() {
+        with_run_title(RunKind::Mirror, Metric::HoldMirror, |t| mirror_in(t, handle, placement));
+        return;
+    }
+    let flush = PENDING_MIRRORS.with(|p| {
+        p.borrow_mut().push((handle, placement));
+        p.borrow().len() >= PENDING_MIRROR_FLUSH
+    });
+    if flush {
+        flush_pending_mirrors();
+    }
 }
 
 /// One acquisition for every destination of one CopyDescriptors call. Byte copies themselves
@@ -4779,20 +4822,20 @@ mod lock_batch_tests {
     }
 
     #[test]
-    fn mirror_com_calls_park_title_across_a_burst() {
+    fn pending_mirrors_flush_one_title_take_per_batch() {
         let _serial = serial();
         let Ok(_) = victory_metal::metal::Metal::new() else { return; };
         let _ = with_title(|_| ());
-        let (_keep, handles) = recorded_handles(32);
+        let (_keep, handles) = recorded_handles(PENDING_MIRROR_FLUSH);
         with_lock_batch(true, || {
             end_held_run();
+            flush_pending_mirrors();
             let before = title_lock_takes();
             for &h in &handles {
                 mirror(h, true);
             }
-            let takes = title_lock_takes() - before;
-            one_run(takes);
-            end_held_run();
+            // Exact flush size triggers one take inside mirror(); no cross-COM TITLE park.
+            one_run(title_lock_takes() - before);
         });
     }
 
