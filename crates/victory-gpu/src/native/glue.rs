@@ -623,16 +623,25 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     if unlocked {
         static OFFLOCK_PROBES: OnceLock<bool> = OnceLock::new();
         let offlock_probes = *OFFLOCK_PROBES.get_or_init(|| std::env::var("VICTORY_SYNC_PROBES_OFFLOCK").as_deref() != Ok("0"));
+        // keep_named before begin_sync/eviction; separate take from probe snapshot so waiters
+        // can run between them (same shape as sync probe offlock).
+        named = with_title_kind(Metric::HoldSync, |t| {
+            if t.names_wanted() {
+                t.keep_named(segments(t).iter().map(|(l, _)| l))
+            } else {
+                Default::default()
+            }
+        })
+        .unwrap_or_default();
         let mut probes = None;
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
-            if t.names_wanted() {
-                named = t.keep_named(segments(t).iter().map(|(l, _)| l));
-            }
             if offlock_probes {
                 let (jobs, snapshot) = t.probe_jobs();
                 probes = Some(snapshot);
                 jobs
-            } else { t.sync_jobs() }
+            } else {
+                t.sync_jobs()
+            }
         })
         .unwrap_or_default();
         if let Some(probes) = probes {
