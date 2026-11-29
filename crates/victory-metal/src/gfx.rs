@@ -1454,6 +1454,119 @@ fn emit_scoped_ranges(
     distinct
 }
 
+impl Metal {
+    /// Wrap title tiled pages and blit `Layout::runs` into `tex`. False: caller gathers on the CPU.
+    fn gpu_detile(
+        &self,
+        t: &Texture,
+        mip: usize,
+        slice: usize,
+        tiled: *const u8,
+        tiled_len: usize,
+        runs: &[(usize, usize, usize)],
+        row_pitch: usize,
+        slice_pitch: usize,
+        linear_len: usize,
+    ) -> bool {
+        const PAGE: usize = 16384;
+        if tiled.is_null() || tiled_len == 0 || linear_len == 0 || runs.is_empty() || runs.len() > 16_384 {
+            return false;
+        }
+        let (w, h, d) = (
+            (t.tex.width() >> mip).max(1),
+            (t.tex.height() >> mip).max(1),
+            (t.tex.depth() >> mip).max(1),
+        );
+        if !transfer_fits("upload_texture_runs", t, mip, [w, h, d], row_pitch, slice_pitch, linear_len) {
+            return false;
+        }
+        let ptr = tiled as usize;
+        let start = ptr & !(PAGE - 1);
+        let Some(end) = ptr.checked_add(tiled_len) else {
+            return false;
+        };
+        let end_al = end.saturating_add(PAGE - 1) & !(PAGE - 1);
+        let wrap_len = end_al.saturating_sub(start);
+        let tiled_off = ptr - start;
+        if wrap_len == 0 {
+            return false;
+        }
+        if self.blit_q.get().is_none() {
+            let Some(q) = self.dev.newCommandQueue() else {
+                return false;
+            };
+            let _ = self.blit_q.set(q);
+        }
+        let Some(q) = self.blit_q.get() else {
+            return false;
+        };
+        let p = NonNull::new(start as *mut std::ffi::c_void);
+        let Some(p) = p else {
+            return false;
+        };
+        // SAFETY: title texture memory stays mapped while the blit command buffer runs (sync_apply
+        // before execute; waitUntilCompleted below).
+        let src = unsafe {
+            self.dev.newBufferWithBytesNoCopy_length_options_deallocator(
+                p,
+                wrap_len,
+                MTLResourceOptions::StorageModeShared,
+                None,
+            )
+        };
+        let Some(src) = src else {
+            return false;
+        };
+        let Some(linear) = self
+            .dev
+            .newBufferWithLength_options(linear_len.max(16), MTLResourceOptions::StorageModeShared)
+        else {
+            return false;
+        };
+        let Some(cb) = q.commandBuffer() else {
+            return false;
+        };
+        let Some(e) = cb.blitCommandEncoder() else {
+            return false;
+        };
+        for &(t_off, l_off, n) in runs {
+            if n == 0 || t_off.saturating_add(n) > tiled_len || l_off.saturating_add(n) > linear_len {
+                e.endEncoding();
+                return false;
+            }
+            // SAFETY: run offsets lie inside the wrapped tiled range and the linear buffer.
+            unsafe {
+                e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                    &src,
+                    tiled_off + t_off,
+                    &linear,
+                    l_off,
+                    n,
+                );
+            }
+        }
+        let bytes_per_image = if d > 1 { slice_pitch } else { 0 };
+        unsafe {
+            e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
+                &linear,
+                0,
+                row_pitch,
+                bytes_per_image,
+                size([w, h, d]),
+                &t.tex,
+                slice,
+                mip,
+                MTLOrigin { x: 0, y: 0, z: 0 },
+                MTLBlitOption::empty(),
+            );
+        }
+        e.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        true
+    }
+}
+
 impl ResourceBackend for Metal {
     type Texture = Texture;
     type Sampler = Sampler;
@@ -1877,6 +1990,34 @@ impl ResourceBackend for Metal {
                     slice_pitch,
                 )
         };
+    }
+
+    fn upload_texture_runs(
+        &self,
+        t: &Texture,
+        mip: usize,
+        slice: usize,
+        tiled: *const u8,
+        tiled_len: usize,
+        runs: &[(usize, usize, usize)],
+        row_pitch: usize,
+        slice_pitch: usize,
+        linear_len: usize,
+    ) {
+        if self.gpu_detile(t, mip, slice, tiled, tiled_len, runs, row_pitch, slice_pitch, linear_len) {
+            return;
+        }
+        let mut linear = vec![0u8; linear_len];
+        for &(src, dst, n) in runs {
+            if src.saturating_add(n) > tiled_len || dst.saturating_add(n) > linear_len || n == 0 {
+                continue;
+            }
+            // SAFETY: tiled covers each run; linear is freshly allocated.
+            unsafe {
+                std::ptr::copy_nonoverlapping(tiled.add(src), linear.as_mut_ptr().add(dst), n);
+            }
+        }
+        self.upload_texture(t, mip, slice, &linear, row_pitch, slice_pitch);
     }
 
     fn read_texture(
@@ -4236,6 +4377,8 @@ impl Metal {
             i = end;
         }
         let icb_on = self.indirect_commands;
+        let replay = std::env::var("VICTORY_ENCODE_REPLAY").as_deref() != Ok("0");
+        let mut last_pso = None;
         let mut j = 0;
         while j < work.len() {
             let d = work[j];
@@ -4265,7 +4408,11 @@ impl Metal {
                 let id = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize as u32;
                 self.cb_pipes.borrow_mut().push((id, if d.indirect.is_some() { [0; 3] } else { d.groups.map(|g| g as u32) }));
             }
-            e.setComputePipelineState(&d.pipeline.0);
+            let pso = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
+            if !replay || last_pso != Some(pso) {
+                e.setComputePipelineState(&d.pipeline.0);
+                last_pso = Some(pso);
+            }
             for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
                 self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
             }
@@ -4744,6 +4891,8 @@ impl Metal {
         );
         let mut depth_set = false;
         let mut default_depth = None;
+        let replay = std::env::var("VICTORY_ENCODE_REPLAY").as_deref() != Ok("0");
+        let mut last_pso = None;
         for (k, d) in rp.draws.iter().enumerate() {
             // The stage that reads the draw's buffers before the pixel shader.
             let first = match (d.pipeline.mesh.is_some(), d.call) {
@@ -4772,7 +4921,11 @@ impl Metal {
                 e.endEncoding();
                 return Err("rectangle output expansion requires a non-indexed draw".into());
             }
-            e.setRenderPipelineState(&d.pipeline.pso);
+            let pso = Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize;
+            if !replay || last_pso != Some(pso) {
+                e.setRenderPipelineState(&d.pipeline.pso);
+                last_pso = Some(pso);
+            }
             e.setCullMode(d.pipeline.cull);
             let r = &d.pipeline.raster;
             e.setFrontFacingWinding(if r.front_ccw {

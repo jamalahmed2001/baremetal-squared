@@ -682,6 +682,80 @@ fn is_all_zero(bytes: &[u8]) -> bool {
 /// allocation, CPU detile, and `upload_texture`.
 /// `skip`: top levels the host texture was made without ([`TextureInfo::dropped_levels`]); title
 /// level `m` becomes host level `m - skip` and the skipped ones are not detiled.
+/// `VICTORY_GPU_DETILE=0`: CPU `Layout::detile` + `replaceRegion`. Default on: plan
+/// [`Layout::runs`] and let the backend copy from wrapped title pages.
+fn gpu_detile_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_GPU_DETILE").as_deref() != Ok("0"))
+}
+
+/// One mip/slice to copy from a wrapped tiled buffer (`Layout::runs`).
+struct GpuLevel {
+    mip: usize,
+    slice: usize,
+    runs: Vec<(usize, usize, usize)>,
+    row: usize,
+    slice_pitch: usize,
+    linear_len: usize,
+}
+
+fn detile_gpu_plan(
+    layout: &Layout,
+    dimension: Dimension,
+    tiled_len: usize,
+    _uploaded_mips: u32,
+    skip: usize,
+) -> (Vec<GpuLevel>, u32, Result<(), String>) {
+    if !layout.addressable() {
+        return (
+            Vec::new(),
+            0,
+            Err(format!(
+                "detile mip 0 slice 0: {:?}",
+                victory_formats::texture::Error::Unsupported
+            )),
+        );
+    }
+    let slices = if dimension == Dimension::Tex3d { 1 } else { layout.slices };
+    let n = layout.desc.element_bytes as usize;
+    let mut levels = Vec::new();
+    let mut detiled_mips = 0u32;
+    for mip in skip as u32..layout.mips.len() as u32 {
+        let bit = if mip < 32 { 1u32 << mip } else { 0 };
+        let m = &layout.mips[mip as usize];
+        let row = m.width as usize * n;
+        let slice_pitch = row * m.height as usize;
+        let depth = layout.subresource_depth(mip).max(1) as usize;
+        let linear_len = slice_pitch * depth;
+        for slice in 0..slices {
+            match layout.runs(mip, slice, linear_len, row, slice_pitch) {
+                Ok(runs) => {
+                    if runs.iter().any(|&(t, _, len)| t.saturating_add(len) > tiled_len) {
+                        return (
+                            levels,
+                            detiled_mips,
+                            Err(format!("detile mip {mip} slice {slice}: tiled run past size")),
+                        );
+                    }
+                    levels.push(GpuLevel {
+                        mip: mip as usize - skip,
+                        slice: slice as usize,
+                        runs,
+                        row,
+                        slice_pitch,
+                        linear_len,
+                    });
+                }
+                Err(e) => {
+                    return (levels, detiled_mips, Err(format!("detile mip {mip} slice {slice}: {e:?}")));
+                }
+            }
+        }
+        detiled_mips |= bit;
+    }
+    (levels, detiled_mips, Ok(()))
+}
+
 fn detile_changed(
     layout: &Layout,
     dimension: Dimension,
@@ -3239,7 +3313,35 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             // content again (a texture's first probe used to, and that was a whole read wasted).
             let sampled = t.probe.replace(r.probe);
             // `last` again: a copy back into title memory may have moved it meanwhile.
-            let Some((levels, detiled_mips, detiled)) = r.levels.filter(|_| t.last != Some(r.hash)) else {
+            let changed = t.last != Some(r.hash);
+            let cpu = r.levels.filter(|_| changed);
+            let gpu = r.gpu.filter(|_| changed);
+            let applied = match (cpu, gpu) {
+                (Some((levels, bits, result)), _) => {
+                    upload_levels(&host.backend, &t.texture, &levels);
+                    Some((bits, result))
+                }
+                (_, Some((plan, bits, result))) => {
+                    if result.is_ok() {
+                        for l in &plan {
+                            host.backend.upload_texture_runs(
+                                &t.texture,
+                                l.mip,
+                                l.slice,
+                                r.memory as *const u8,
+                                r.bytes,
+                                &l.runs,
+                                l.row,
+                                l.slice_pitch,
+                                l.linear_len,
+                            );
+                        }
+                    }
+                    Some((bits, result))
+                }
+                _ => None,
+            };
+            let Some((detiled_mips, detiled)) = applied else {
                 // Nothing changed since the last upload: if its previous write missed the samples,
                 // this follow-up whole read has checked for an immediate next write, and further
                 // checks return to `WHOLE_EVERY` within `WHOLE_SPARE` with backoff.
@@ -3277,7 +3379,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if super::pass_on() && (t.info.render_target() || t.info.flags & UNORDERED_ACCESS != 0) {
                 eprintln!("PASSUPLOAD key={key:#x} fmt={} {}x{} at={:#x} rt={} uav={} uploads={} blank={} unreadable={}", t.info.format, t.info.width, t.info.height, t.info.memory as usize, t.info.render_target(), t.info.flags & UNORDERED_ACCESS != 0, t.uploads, r.blank, r.unreadable);
             }
-            upload_levels(&host.backend, &t.texture, &levels);
             t.last = Some(r.hash);
             match detiled {
                 Ok(()) => {
@@ -3477,6 +3578,8 @@ struct Ready {
     serial: u64,
     bytes: usize,
     hash: ContentHash,
+    /// Title address of the tiled bytes ([`Job::memory`]): GPU detile wraps this range.
+    memory: usize,
     /// What a sampled probe of that memory hashes to ([`probe_hash`]).
     probe: ContentHash,
     /// Some of it could not be read (and counts as zeros).
@@ -3486,6 +3589,8 @@ struct Ready {
     /// Detiled levels, bitmask of mips detiled, and how that went; `None` when the host texture
     /// holds this content already.
     levels: Option<(Vec<Level>, u32, Result<(), String>)>,
+    /// [`Layout::runs`] per mip/slice when `VICTORY_GPU_DETILE` (default on) skipped CPU staging.
+    gpu: Option<(Vec<GpuLevel>, u32, Result<(), String>)>,
     /// Time reading, hashing and detiling.
     cost: [std::time::Duration; 3],
 }
@@ -3541,25 +3646,49 @@ impl Job {
         let changed = self.last != Some(hash);
         let addressable = self.layout.addressable();
         let blank = changed && addressable && is_all_zero(tiled);
-        let levels = changed.then(|| {
-            if blank && self.uploaded_mips == 0 {
-                // Guess: fresh host textures start zeroed (`MTLStorageMode::Shared`; Metal does not
-                // document it, see docs/native-host.md), so a never-uploaded
-                // all-zero texture needs neither staging allocation, CPU detile, nor `replaceRegion`.
-                (Vec::new(), 0, Ok(()))
-            } else {
-                detile_changed(&self.layout, self.dimension, self.format, tiled, self.uploaded_mips, self.skip)
-            }
-        });
+        let wrap = self
+            .pools
+            .resolve(self.memory as u64, self.size as u64)
+            .map(|(_, ptr)| ptr as usize);
+        let (levels, gpu) = if !changed {
+            (None, None)
+        } else if blank && self.uploaded_mips == 0 {
+            (Some((Vec::new(), 0, Ok(()))), None)
+        } else if gpu_detile_on() && self.format != 115 && wrap.is_some() {
+            (
+                None,
+                Some(detile_gpu_plan(
+                    &self.layout,
+                    self.dimension,
+                    tiled.len(),
+                    self.uploaded_mips,
+                    self.skip,
+                )),
+            )
+        } else {
+            (
+                Some(detile_changed(
+                    &self.layout,
+                    self.dimension,
+                    self.format,
+                    tiled,
+                    self.uploaded_mips,
+                    self.skip,
+                )),
+                None,
+            )
+        };
         Ready {
             key: self.key,
             serial: self.serial,
             bytes: self.size,
             hash,
+            memory: wrap.unwrap_or(self.memory),
             probe,
             unreadable,
             blank,
             levels,
+            gpu,
             cost: [read, hashed - read, started.elapsed() - hashed],
         }
     }
@@ -4344,7 +4473,38 @@ pub type Textures<B> = HashMap<usize, Tracked<B>>;
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    use victory_formats::texture::{Desc, Swizzle};
 
+    #[test]
+    fn gpu_detile_runs_match_cpu_detile() {
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 40,
+            height: 9,
+            depth: 1,
+            mips: 3,
+            element_bytes: 2,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .unwrap();
+        let tiled: Vec<u8> = (0..layout.size as usize).map(|i| (i % 251) as u8).collect();
+        let (cpu, cpu_bits, cpu_ok) = detile_changed(&layout, Dimension::Tex2d, 56, &tiled, 0, 0);
+        cpu_ok.unwrap();
+        let (gpu, gpu_bits, gpu_ok) = detile_gpu_plan(&layout, Dimension::Tex2d, tiled.len(), 0, 0);
+        gpu_ok.unwrap();
+        assert_eq!(cpu_bits, gpu_bits);
+        assert_eq!(cpu.len(), gpu.len());
+        for (c, g) in cpu.iter().zip(gpu.iter()) {
+            assert_eq!((c.mip, c.slice, c.row, c.slice_pitch), (g.mip, g.slice, g.row, g.slice_pitch));
+            let mut from_runs = vec![0u8; g.linear_len];
+            for &(t, l, n) in &g.runs {
+                from_runs[l..l + n].copy_from_slice(&tiled[t..t + n]);
+            }
+            assert_eq!(from_runs, c.texels);
+        }
+    }
 
     #[test]
     fn covered_clear_history_is_bounded_and_keeps_exemptions() {

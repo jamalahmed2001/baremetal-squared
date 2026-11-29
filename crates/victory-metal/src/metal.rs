@@ -87,6 +87,8 @@ pub struct Metal {
     pub(crate) icb_runs: std::cell::Cell<u64>,
     /// Direct compute commands folded into those ICB executes.
     pub(crate) icb_cmds: std::cell::Cell<u64>,
+    /// Queue for GPU detile blits (`upload_texture_runs`).
+    pub(crate) blit_q: std::cell::OnceCell<Retained<ProtocolObject<dyn MTLCommandQueue>>>,
 }
 
 /// The most passes of a submission in one command buffer unless `VICTORY_PASSES_PER_BUFFER` says
@@ -532,6 +534,7 @@ impl Metal {
             indirect_commands: crate::icb::env_enabled(),
             icb_runs: Default::default(),
             icb_cmds: Default::default(),
+            blit_q: Default::default(),
         })
     }
 
