@@ -51,8 +51,9 @@ fn packed_fmac_takes_constant_operands() {
 
 /// Joins of values with no DXIL form are all found by one lowering pass, however many there are:
 /// a pass for each made pixel shaders with some hundreds of them take 40 s instead of 0.2 s.
-/// Here a branch's arm copies a descriptor's dword (nothing the host has) to 32 SGPRs, each
-/// joined after it with what it held on entry and copied to a VGPR nothing reads.
+/// Here a branch's arm copies a hardware SGPR input (nothing the host has) to 32 SGPRs, each
+/// joined after it with what it held on entry and copied to a VGPR nothing reads. (Used to copy
+/// a used buffer's dword 0; the host now serves that from view addresses.)
 #[test]
 fn joins_without_a_value_are_found_in_one_pass() {
     use crate::native::tests::{fspx, fspx_resource};
@@ -65,7 +66,8 @@ fn joins_without_a_value_are_found_in_one_pass() {
             0xBF06_800C, // s_cmp_eq_u32 s12, 0
             0xBF85_0000 | joins, // s_cbranch_scc1 past the arm
         ];
-        code.extend((0..joins).map(|k| 0xBE80_0308 | (20 + k) << 16)); // s_mov_b32 s(20 + k), s8
+        // s16 is a live-in below the user-SGPR count but not filled by the layout.
+        code.extend((0..joins).map(|k| 0xBE80_0310 | (20 + k) << 16)); // s_mov_b32 s(20 + k), s16
         code.extend((0..joins).map(|k| 0x7E00_0200 | (1 + k) << 17 | (20 + k))); // v_mov_b32 v(1 + k), s(20 + k)
         code.extend([
             0xE070_0000,
@@ -73,7 +75,7 @@ fn joins_without_a_value_are_found_in_one_pass() {
             0xBF81_0000, // s_endpgm
         ]);
         let table = [fspx_resource(3, 3, 0, 0, 4, 0)];
-        let part = fspx(&bytes_of(&code), 5 << 1, [1, 1, 1], true, &table);
+        let part = fspx(&bytes_of(&code), 17 << 1, [1, 1, 1], true, &table);
         crate::dxbc::build(&[(FourCC::ACCC, &part)])
     };
     for joins in [1, 32] {

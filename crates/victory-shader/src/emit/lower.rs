@@ -17457,9 +17457,6 @@ mod tests {
     }
 
     #[test]
-
-
-    #[test]
     fn a_loops_mask_its_back_edge_brings_as_a_join_of_masks_lowers() {
         // s20 is a compare's mask on entry to a loop and is read as a mask in it; the back edge
         // brings what an inner region left there: its own compare's mask for the lanes that ran
