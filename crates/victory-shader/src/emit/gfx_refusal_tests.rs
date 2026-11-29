@@ -868,8 +868,9 @@ fn refusal1_console_layout_dependent_masks_remain_refused() {
 // Refusal #2: "a pixel system input the signature lacks"
 // =========================================================================
 
-/// A buffer descriptor's dword that is no size, read as data, is refused naming it: the host
-/// has no value for the base address, the high address bits and stride, or the format.
+/// A used buffer descriptor's address / stride / type words read as data come from the
+/// view-address table. The buffer use proves the view's kind, so dword 1 (including
+/// swizzle) is served — unlike a data-only four-dword load (#407).
 #[test]
 fn descriptor_dwords_read_as_data_say_which() {
     use crate::native::tests::{fspx, fspx_resource};
@@ -890,23 +891,17 @@ fn descriptor_dwords_read_as_data_say_which() {
             0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
             0xBF81_0000, // s_endpgm
         ];
-        // A raw UAV at table dword 0, the buffer read at dword 8.
         let resources = [fspx_resource(3, 3, 0, 0, 4, 0), fspx_resource(0, 3, 8, 0, 4, 0)];
         let part = fspx(&bytes_of(&code), 5 << 1, [32, 1, 1], true, &resources);
         crate::dxbc::build(&[(FourCC::ACCC, &part)])
     };
-    let prefix = "a descriptor's address or format read as data: ";
-    for (read, why) in [
-        (0x7E04_020C, "a buffer's base address (dword 0)"),
-        (0x7E04_020D, "a buffer's dword 1 (address high bits, stride, swizzle)"),
-        (0x7E04_020F, "a buffer's dword 3 (format and type)"),
+    for read in [
+        0x7E04_020Cu32, // v_mov_b32 v2, s12 — dword 0
+        0x7E04_020D,    // v_mov_b32 v2, s13 — dword 1
+        0x7E04_020F,    // v_mov_b32 v2, s15 — dword 3
     ] {
-        let err = translate_with(&program(read), Options::default()).err();
-        assert!(
-            matches!(err, Some(ShaderError::Unsupported { what, .. })
-                if what.strip_prefix(prefix) == Some(why)),
-            "{err:?}"
-        );
+        let s = translate_with(&program(read), Options::default()).unwrap_or_else(|e| panic!("{e}"));
+        assert!(s.view_addresses, "{read:x?}");
     }
 }
 

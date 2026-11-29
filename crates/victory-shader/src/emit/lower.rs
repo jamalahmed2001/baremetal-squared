@@ -7458,7 +7458,33 @@ impl<'a> Lower<'a> {
                 }
                 words
             }
-            None => vec![(2, field(self, 0))],
+            // Size (dword 2) from getDimensions. Address, stride/swizzle and type
+            // word (dwords 0, 1, 3) from the view-address table — same host words
+            // as a data-only load (#387). The use proves the view is a buffer, so
+            // dword 1's swizzle bits are safe (identity in `buffer_words`); the
+            // #407 "could be a texture" refusal applies only to data-only loads.
+            None => {
+                let mut words = vec![(2, field(self, 0))];
+                let needs_view = (0..count).any(|k| {
+                    matches!(k.wrapping_sub(u32::from(first)), 0 | 1 | 3)
+                });
+                if needs_view {
+                    let views = self.s.view_addresses_handle();
+                    let index = self.heap_index(site, first, false)?;
+                    let c = self.cur;
+                    let four = self.s.m.i32(4);
+                    let at0 = self.s.m.bin(c, Bin::Shl, index, four);
+                    for rel in [0u32, 1, 3] {
+                        if !(0..count).any(|k| k.wrapping_sub(u32::from(first)) == rel) {
+                            continue;
+                        }
+                        let w = self.s.m.i32(4 * rel);
+                        let at = self.s.m.bin(c, Bin::Add, at0, w);
+                        words.push((rel, self.raw_dword(views, at)));
+                    }
+                }
+                words
+            }
         };
         for k in 0..count {
             let rel = k.wrapping_sub(u32::from(first));

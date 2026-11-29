@@ -1898,9 +1898,8 @@ mod pieces_tests {
         assert!(unsafe { compute_container(Some(&root), record.as_ptr()) }.is_none());
     }
 
-    /// On the native host's path (the container made from the title's pieces, translated with
-    /// the host's options), a buffer descriptor's dword that is no size, read as data, is refused
-    /// naming the dword; that text is what the refusal log line shows.
+    /// On the native host's path, a used buffer's address / stride / type words read as data
+    /// translate through the view-address table (the use proves the view is a buffer).
     #[test]
     fn the_host_refuses_a_descriptor_dword_read_as_data_naming_it() {
         // A table at user data 4 (`s4`): a raw UAV at dword 0, the buffer read at dword 8.
@@ -1932,14 +1931,9 @@ mod pieces_tests {
             ];
             container_of(&code, &[table(3, 0), table(0, 8)])
         };
-        let prefix = "a descriptor's address or format read as data: ";
-        for (read, why) in [
-            (0x7E04_020C, "a buffer's base address (dword 0)"),
-            (0x7E04_020D, "a buffer's dword 1 (address high bits, stride, swizzle)"),
-            (0x7E04_020F, "a buffer's dword 3 (format and type)"),
-        ] {
-            let err = crate::native::shaders::translate(&program(read)).err().expect("refused");
-            assert!(err.ends_with(&format!("{prefix}{why} is not supported")), "{err}");
+        for read in [0x7E04_020Cu32, 0x7E04_020D, 0x7E04_020F] {
+            crate::native::shaders::translate(&program(read))
+                .expect("used buffer descriptor dwords translate");
         }
     }
 
