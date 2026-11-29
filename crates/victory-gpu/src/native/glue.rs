@@ -1188,14 +1188,33 @@ pub(crate) fn present(queue: This, planes: &[This]) {
         _ => {}
     }
     drop(present);
+    let presented = crate::queue::presented();
+    if crate::native::frame_trace::configured() {
+        // Window uses the just-completed present index (FRAMES already bumped in PresentX).
+        crate::native::frame_trace::snapshot_dirty(presented);
+        if crate::native::frame_trace::dump_present() {
+            if let Some((w, h, bgra)) = last_frame() {
+                crate::native::frame_trace::record_present_pixels(presented, w, h, &bgra);
+            }
+        }
+    }
     let timing = frame_time::report();
     if let Some(snap) = timing {
         crate::native::frame_trace::on_present(
-            crate::queue::presented(),
+            presented,
             &crate::native::frame_trace::Timings {
                 wall_ms: snap.wall_ms,
                 execute_ms: snap.execute_ms,
                 gpu_ms: snap.gpu_ms,
+                host_ms: snap.host_ms,
+                lock_held_ms: snap.lock_held_ms,
+                lock_wait_ms: snap.lock_wait_ms,
+                lock_takes: snap.lock_takes,
+                lock_max_hold_ms: snap.lock_max_hold_ms,
+                guest_ms: snap.guest_ms,
+                guest_host_ms: snap.guest_host_ms,
+                mirror_ms: snap.mirror_ms,
+                prep_ms: snap.prep_ms,
                 cmds: snap.cmds,
                 draws: snap.draws,
                 dispatches: snap.dispatches,
@@ -1208,7 +1227,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     } else if crate::native::frame_trace::configured() {
         // Trace still flushes counts without FRAME_TIME; timings stay zero.
         crate::native::frame_trace::on_present(
-            crate::queue::presented(),
+            presented,
             &crate::native::frame_trace::Timings::default(),
         );
     }

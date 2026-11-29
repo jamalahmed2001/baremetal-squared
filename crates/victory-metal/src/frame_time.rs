@@ -453,12 +453,22 @@ pub fn completed(
     }
 }
 
-/// Selected frame-time fields for `VICTORY_TRACE_FRAME` (ms / counts).
+/// Selected frame-time fields for `VICTORY_TRACE_FRAME` / `VICTORY_TRACE_RUN` (ms / counts).
 #[derive(Clone, Debug, Default)]
 pub struct FrameTimingSnap {
     pub wall_ms: f64,
     pub execute_ms: f64,
     pub gpu_ms: f64,
+    /// TITLE hold (`lock_held`) — host substrate reference for offline CPU replay.
+    pub host_ms: f64,
+    pub lock_held_ms: f64,
+    pub lock_wait_ms: f64,
+    pub lock_takes: u64,
+    pub lock_max_hold_ms: f64,
+    pub guest_ms: f64,
+    pub guest_host_ms: f64,
+    pub mirror_ms: f64,
+    pub prep_ms: f64,
     pub cmds: u64,
     pub draws: u64,
     pub dispatches: u64,
@@ -509,6 +519,15 @@ pub fn report() -> Option<FrameTimingSnap> {
         wall_ms,
         execute_ms: snapshot.values[Metric::Execute as usize] as f64 / 1e6,
         gpu_ms: gpu,
+        host_ms: lock_held,
+        lock_held_ms: lock_held,
+        lock_wait_ms: lock_wait,
+        lock_takes: snapshot.values[Metric::LockTakes as usize],
+        lock_max_hold_ms: snapshot.values[Metric::LockMaxHold as usize] as f64 / 1e6,
+        guest_ms: guest,
+        guest_host_ms: guest_host,
+        mirror_ms: snapshot.values[Metric::Mirror as usize] as f64 / 1e6,
+        prep_ms: snapshot.values[Metric::Prep as usize] as f64 / 1e6,
         cmds: snapshot.values[Metric::Cmds as usize],
         draws: snapshot.values[Metric::Draws as usize],
         dispatches: snapshot.values[Metric::Dispatches as usize],
