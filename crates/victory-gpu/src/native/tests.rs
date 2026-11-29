@@ -1782,6 +1782,48 @@ fn identical_list_replays_encode_prep_across_executes() {
     );
 }
 
+/// Dirty pool pages that no followed heap buffer view covers must not miss encode-replay
+/// (same oracle as change-only follow).
+#[test]
+fn encode_replay_survives_dirty_that_misses_title_views() {
+    let Some(h) = host() else { return };
+    let pool = Pool::new(&h, 2);
+    pool.write(0, &(0..N as u32).collect::<Vec<_>>());
+    pool.write(16384, &[0u32; N]);
+    let pso = h.compute_pipeline(&fixture_affine(), [64, 1, 1]).unwrap();
+    let mut l = NativeList::default();
+    l.set_compute_pipeline(&pso);
+    l.set_compute_root_constants(0, &[3, 5]);
+    l.set_compute_root_view(1, pool.va(0));
+    l.set_compute_root_view(2, pool.va(16384));
+    l.dispatch((N / 64) as u32, 1, 1).unwrap();
+    run(&h, &[&l]);
+    let before = h.encode_replayed();
+    // Unrelated mapping: dirties the pool table but covers no title_views entry.
+    let other = PoolInfo {
+        id: 99,
+        base: 0x2000_0000,
+        len: 0x1000,
+        memory_entry: None,
+    };
+    h.memory().pool_created(&other);
+    h.memory().mapped(0x7900_0000, 0x1000, &other, 0);
+    assert!(!h.memory().dirty().is_empty(), "setup must leave pool dirty");
+    pool.write(16384, &[0u32; N]);
+    run(&h, &[&l]);
+    assert!(
+        h.encode_replayed() > before,
+        "dirty miss-title-views still replays prep: before={before} after={}",
+        h.encode_replayed()
+    );
+    let out: Vec<u32> = pool.read(16384, N);
+    assert!(
+        out.iter().enumerate().all(|(i, v)| *v == i as u32 * 3 + 5),
+        "replayed prep must match a fresh prep: {:?}",
+        &out[..4]
+    );
+}
+
 /// Consecutive identical dispatches reuse the first's preparation (`VICTORY_PREP_REUSE`, default
 /// on): same GPU result as preparing each, and `prep_reused` counts the replays.
 #[test]

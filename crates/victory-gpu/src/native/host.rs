@@ -5341,8 +5341,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // encode+commit (#461).
         let timing = env_set!("VICTORY_SUBMIT_TIMING");
         let t0 = timing.then(std::time::Instant::now);
-        // Peek before follow takes dirty: encode-replay only when the pool table is unchanged.
-        let pool_clean = self.memory.dirty().is_empty();
+        // Peek before follow takes dirty: encode-replay when no followed buffer view covers a
+        // dirty page (same oracle as change-only follow). Descriptor remirror still runs.
+        let dirty_peek = self.memory.dirty();
+        let pool_views_clean = dirty_peek.is_empty()
+            || (self.follow_changed
+                && !matches!(dirty_peek, super::memory::DirtyRanges::Full)
+                && !self.dirty_hits_title_views(&dirty_peek));
         let stream_finger = Self::encode_stream_fingerprint(lists);
         let mut encode_cache: Option<(Vec<Prep<B>>, usize)> = None;
         let mut encode_ranges: Option<Vec<HeapRange>> = None;
@@ -5359,7 +5364,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             )
         });
         if self.encode_replay
-            && pool_clean
+            && pool_views_clean
             && stream_direct
             && !lists.is_empty()
             && stream_finger != 0
