@@ -1,4 +1,4 @@
-//! `VICTORY_INDIRECT_COMMANDS=1`: coalesce direct compute runs into one `executeCommandsInBuffer`.
+//! Coalesce direct compute runs into one ICB execute (`VICTORY_INDIRECT_COMMANDS=0` off; default on).
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -8,9 +8,13 @@ use objc2_metal::*;
 type Dev = Retained<ProtocolObject<dyn MTLDevice>>;
 type Icb = Retained<ProtocolObject<dyn MTLIndirectCommandBuffer>>;
 
-/// Whether `VICTORY_INDIRECT_COMMANDS=1` (default off).
+/// `VICTORY_INDIRECT_COMMANDS=0` off; unset / any other value → on.
 pub fn env_enabled() -> bool {
-    std::env::var("VICTORY_INDIRECT_COMMANDS").is_ok_and(|v| v.trim() == "1")
+    parse_env(std::env::var("VICTORY_INDIRECT_COMMANDS").ok().as_deref())
+}
+
+fn parse_env(v: Option<&str>) -> bool {
+    v != Some("0")
 }
 
 /// Compute ICB: inherit pipeline; each slot binds its own buffers (`inheritBuffers = false`).
@@ -139,5 +143,13 @@ mod tests {
         let compat = |i, j| pipe[i] == pipe[j];
         let (runs, cmds) = count_runs(pipe.len(), compat);
         assert_eq!((runs, cmds), (2, 7)); // [0×3] and [1×4]
+    }
+
+    #[test]
+    fn parse_env_defaults_on_unless_exact_zero() {
+        assert!(parse_env(None));
+        assert!(parse_env(Some("")));
+        assert!(parse_env(Some("1")));
+        assert!(!parse_env(Some("0")));
     }
 }

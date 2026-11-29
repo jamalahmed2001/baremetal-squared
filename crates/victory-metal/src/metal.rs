@@ -80,7 +80,7 @@ pub struct Metal {
     pub(crate) samplers: std::cell::RefCell<
         Vec<(crate::resources::SamplerDesc, Retained<ProtocolObject<dyn MTLSamplerState>>)>,
     >,
-    /// `VICTORY_INDIRECT_COMMANDS=1`: coalesce compatible direct compute runs into one ICB execute.
+    /// Coalesce compatible direct compute runs into one ICB execute (default on; `=0` off).
     pub(crate) indirect_commands: bool,
     /// ICB executes formed (`L ≥ 2`); reset only by process lifetime / tests that read then clear.
     pub(crate) icb_runs: std::cell::Cell<u64>,
@@ -706,7 +706,7 @@ impl Compiler {
         let f = l.newFunctionWithName(&name).ok_or("no function")?;
         let d = MTLComputePipelineDescriptor::new();
         d.setComputeFunction(Some(&f));
-        // Needed when `VICTORY_INDIRECT_COMMANDS=1` executes through an ICB; harmless otherwise.
+        // Needed when ICB coalesce executes through an ICB; harmless otherwise.
         d.setSupportIndirectCommandBuffers(true);
         match &self.archive {
             Some(a) => a.compute(&self.dev, &d, &crash_key),
