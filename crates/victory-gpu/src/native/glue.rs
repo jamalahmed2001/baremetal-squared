@@ -404,6 +404,9 @@ fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) ->
         HELD_RUN.with(|cell| *cell.borrow_mut() = Some(held));
         return r;
     }
+    if !matches!(kind, Metric::HoldMirror) {
+        flush_pending_mirrors();
+    }
     let mut guard = lock().kind(kind);
     if !ensure_title(&mut guard) {
         return None;
