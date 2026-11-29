@@ -1332,4 +1332,87 @@ mod tests {
         assert!(m.wait(&done, 1, 5000), "carried waiter did not wake on Signal(1)");
         assert!((0..N).all(|i| mem.get(2, i) == ((i as u32 + 2) * 5 + 3) * 2));
     }
+
+    /// Per-call Metal encode cost vs out-of-tree Wine/D3DMetal PE spike.
+    #[test]
+    #[ignore = "benchmark: cargo test -p victory-metal encode_cost_benchmark -- --ignored --nocapture"]
+    fn encode_cost_benchmark() {
+        let Some(m) = backend() else { return };
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let q = m.create_queue().unwrap();
+        let fence = m.create_fence(0).unwrap();
+        let p = m.create_compute_pipeline(AFFINE).unwrap();
+        let mem = Mem::new(&m);
+        mem.set(0, |i| i as u32);
+        let work = [step(&m, &p, &mem, (0, 1), (2, 1))];
+
+        const WARM: usize = 64;
+        const N_ITERS: usize = 2048;
+        let mut signal = 0u64;
+        for _ in 0..WARM {
+            signal += 1;
+            m.submit(
+                &q,
+                &Submission {
+                    waits: &[],
+                    dispatches: &work,
+                    signals: &[(&fence, signal)],
+                },
+            )
+            .unwrap();
+            assert!(m.wait(&fence, signal, 5000));
+        }
+
+        let mut sum_one = 0.0f64;
+        for _ in 0..N_ITERS {
+            signal += 1;
+            let t0 = std::time::Instant::now();
+            m.submit(
+                &q,
+                &Submission {
+                    waits: &[],
+                    dispatches: &work,
+                    signals: &[(&fence, signal)],
+                },
+            )
+            .unwrap();
+            sum_one += t0.elapsed().as_secs_f64() * 1e3;
+            assert!(m.wait(&fence, signal, 5000));
+        }
+
+        const CMDS: usize = 256;
+        let dense: Vec<_> = (0..CMDS)
+            .map(|_| step(&m, &p, &mem, (0, 1), (2, 1)))
+            .collect();
+        let multi_iters = N_ITERS / 8;
+        let mut sum_multi = 0.0f64;
+        for _ in 0..multi_iters {
+            signal += 1;
+            let t0 = std::time::Instant::now();
+            m.submit(
+                &q,
+                &Submission {
+                    waits: &[],
+                    dispatches: &dense,
+                    signals: &[(&fence, signal)],
+                },
+            )
+            .unwrap();
+            sum_multi += t0.elapsed().as_secs_f64() * 1e3;
+            assert!(m.wait(&fence, signal, 5000));
+        }
+
+        let one_us = sum_one * 1e3 / N_ITERS as f64;
+        let multi_us = sum_multi * 1e3 / multi_iters as f64;
+        let per_disp_us = sum_multi * 1e3 / (multi_iters * CMDS) as f64;
+        println!("ours_one_dispatch_encode_us={one_us:.3} n={N_ITERS}");
+        println!(
+            "ours_multi{CMDS}_encode_us={multi_us:.3} per_dispatch_us={per_disp_us:.3} iters={multi_iters}"
+        );
+        println!(
+            "ours_scale_dense_ms_at_9000={:.3}",
+            per_disp_us * 9000.0 / 1000.0
+        );
+        assert!(one_us > 0.0 && per_disp_us > 0.0);
+    }
 }
