@@ -64,7 +64,7 @@ pub(crate) struct Shader {
     size: usize,
     /// Classified before prewarming can release the container.
     #[cfg(target_os = "macos")]
-    builder: bool,
+    pub(crate) builder: bool,
     /// Shared source container. Native graphics retains it for rectangle-list translation
     /// and mesh/pixel linking; other stages release it after translation.
     #[cfg(any(windows, test, target_os = "macos"))]
@@ -109,12 +109,25 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             crate::ray_skip::note_program(stage, &s.hash, bytes);
             // Tests that read containers back would race the translation, which lets them go.
             #[cfg(target_os = "macos")]
-            if !cfg!(test) || stage == "prewarm-test" {
+            if (!cfg!(test) || stage == "prewarm-test") && !omit_prewarm(&s) {
                 prewarm(&s);
             }
             s
         })
         .clone()
+}
+
+/// Skip prewarm for builder / ray-skip shaders while BVH builder is off (#926).
+#[cfg(target_os = "macos")]
+fn omit_prewarm(shader: &Shader) -> bool {
+    let ray = crate::ray_skip::kind(std::iter::once(shader.hash.as_str()));
+    match crate::native::shaders::compile_omission(shader.builder, ray) {
+        Some(omission) => {
+            crate::native::shaders::note_compile_omission(omission);
+            true
+        }
+        None => false,
+    }
 }
 
 /// Translate `shader` ahead on a host worker, so the title's thread finds it done when it first

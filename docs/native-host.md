@@ -2880,6 +2880,13 @@ so far` line adds `bvh_builder_skipped`: one per direct request, or the maximum
 record count for an indirect request. This is a count of suppressed requests, not
 GPU-executed work; the CPU does not read the indirect count buffer.
 
+When the builder is not requested, builder-origin pipelines and ray passes selected
+by `VICTORY_RAY_SKIP` are also omitted before shader prewarm or first-use can
+translate them or ask Metal to compile them (sibling #926). The same frame line
+adds `compile_omissions` for those skips. `VICTORY_BVH_BUILDER=1` keeps those
+pipelines available to prewarm and compile as before. Offline `translate` / warm /
+prebuild paths are unchanged.
+
 While off, native translation sets `Options::bvh_no_hit`. Both BVH node-test
 instructions emit the console miss encoding without forming or reading a node
 address: `(+infinity, 1.0, 0, 0)` for triangle types and four `0xffffffff` children
