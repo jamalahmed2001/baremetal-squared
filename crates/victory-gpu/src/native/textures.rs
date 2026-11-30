@@ -1748,13 +1748,14 @@ fn apply_probe<B: ResourceBackend>(
         }
         t.hot_until == 0
     } else {
+        // Keep blank until sync_apply uploads non-zeros; clearing here dropped planes that
+        // probed dirty but still hashed empty off blank_keys with no hot entry (green).
         let ProbeSample::Blank(written) = sample else { return false };
         if written {
             dirty.insert(key);
             confirmed.insert(key);
-            t.blank = false;
         }
-        written
+        false
     }
 }
 
@@ -3472,8 +3473,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if !t.info.render_target() {
                 if r.blank && !t.blank {
                     blank_keys.push(key);
-                } else if !r.blank && t.uploads > 0 {
-                    // Written again after its first upload: hot for the next `HOT` submissions.
+                } else if !r.blank {
+                    // First contentful upload too: deferred planes skip blank_keys and used to
+                    // stay cold when `uploads > 0` was required (green until the scanner).
+                    if t.blank {
+                        blank_keys.retain(|&k| k != key);
+                    }
                     if t.hot_until == 0 {
                         hot_keys.push(key);
                     }
@@ -3498,6 +3503,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     stats.undetilable += 1;
                     tracing::warn!(texture = key, error = %e, "a title texture was not detiled");
                 }
+            }
+            if env_set!("VICTORY_TRACE_TEXTURE_PROBE") && !t.info.render_target() {
+                eprintln!(
+                    "texture sync key={key:#x} fmt={} {}x{} size={} uploads={} blank={} hot_until={} skipped={}",
+                    t.info.format, t.info.width, t.info.height, t.info.size, t.uploads, t.blank, t.hot_until, t.skipped
+                );
             }
             if !t.kept_from_memory() {
                 read.push((key, entry, r.hash, r.unreadable));
