@@ -778,6 +778,25 @@ field the table gives as 0: a buffer's stride or swizzle" (290), "a descriptor's
 format read as data" (14) and "a register joining a lane mask and data, read as data" (1). Test:
 `resource::tests::a_descriptor_spilled_again_in_a_loop_is_still_the_load`.
 
+**Descriptors spilled on several paths.** The console compiler spills descriptor dwords to lanes
+of a VGPR (`v_writelane_b32`) and reads them back (`v_readlane_b32`) after joins where the arms
+spilled different descriptors to the same lanes (a register allocator's spill slots: one VGPR
+holds hundreds). `restored` takes a read-back only when every edge brings one SGPR value, so
+these were "a descriptor neither loaded nor built" (305 compute programs, 111 of the world's,
+210 dispatches a frame). `Tracer::phi` now takes a read-back whose VGPR, past writes to other
+lanes, is a phi (`spill_phi`) as a phi of that block too: on each edge the dword is the SGPR
+written to that lane on the edge's path (`slot`; a further join must agree on it, else "a
+spilled descriptor joined twice"), and the descriptor is classified per edge as for SGPR phis,
+which lowering then joins as a heap index at the join. Not a guess: `v_writelane_b32` writes the
+lane whatever EXEC is and `v_readlane_b32` reads it, so the dword read back is the SGPR the path
+taken spilled there, as for SGPR joins. Tests:
+`lower::tests::a_descriptor_spilled_on_two_paths_is_the_one_of_the_path_taken` (refused without
+the rule) and `a_descriptor_spilled_on_only_one_path_stays_refused`. Corpus against the
+shifted-index commit: 4 vertex programs newly translated, 0 regressed, 0 outputs changed, and
+the 305 compute programs now stop later: 123 "an image's dwords N to N", 114 "a lane mask
+holding lanes elsewhere read as data: a program input", 65 "a buffer's dword 1", 3 "a register
+joining a lane mask and data".
+
 Three more forms of a per-lane join, ported from VIctory-macOS 6f8fe556 (the ray-traced shadow
 traces' BVH walks, `CS_RTShadowTrace32*`):
 - An edge that brings a join of masks (a loop's back edge carrying what an inner region left in
