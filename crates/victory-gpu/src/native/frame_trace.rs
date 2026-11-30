@@ -1,6 +1,10 @@
 //! `VICTORY_TRACE_FRAME` / `VICTORY_TRACE_RUN`: capture a present window's command stream,
 //! consumed root-view bytes, dirty page ranges, pass counts, and frame_time timings — outside
 //! the repo — so CPU / GPU / memory can be replayed offline without the game.
+//!
+//! `VICTORY_TRACE_HOST=1` (off by default) also dumps the descriptor-mirror inputs remirror
+//! consumes: root table spans, record bytes, dirty pages at remirror time, and store-site marks
+//! (`host.jsonl` + shared `resources/`), for `victory replay-host`.
 
 use std::collections::HashMap;
 use std::fs;
@@ -17,6 +21,10 @@ const VIEW_CAP: usize = 256 * 1024;
 const TRACE_BLOB_CAP: u64 = 4 << 30;
 /// Cap coalesced dirty ranges recorded per frame (bounds on-disk size).
 const DIRTY_RANGE_CAP: usize = 50_000;
+
+static HOST_ON: OnceLock<bool> = OnceLock::new();
+static HEAP_IDS: Mutex<Option<HashMap<u64, u32>>> = Mutex::new(None);
+static NEXT_HEAP_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewKind {
@@ -84,6 +92,25 @@ struct Config {
     dump_present: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct HostTableRec {
+    pub heap_id: u32,
+    pub start: u64,
+    pub kind: u8, // 0 = resource, 1 = sampler
+    pub count: usize,
+    pub at: usize,
+    pub end: usize,
+    pub bytes: Vec<u8>,
+    pub marks: Vec<(usize, usize)>,
+}
+
+#[derive(Clone, Debug)]
+struct HostRemirrorRec {
+    tables: Vec<HostTableRec>,
+    /// Dirty page bases observed for this remirror (empty when not dirty-only).
+    dirty_pages: Vec<usize>,
+}
+
 #[derive(Default, Debug)]
 struct FrameAccum {
     cmds: Vec<CmdRec>,
@@ -91,6 +118,9 @@ struct FrameAccum {
     bytes_referenced: u64,
     /// Coalesced dirty title-page ranges `(base, len_bytes)` at present.
     dirty_ranges: Vec<(u64, u64)>,
+    /// Page bases remirror consumed this frame (`VICTORY_TRACE_HOST`).
+    host_dirty_pages: Vec<usize>,
+    host_remirrors: Vec<HostRemirrorRec>,
 }
 
 struct Trace {
@@ -189,6 +219,13 @@ pub fn configured() -> bool {
     config().is_some()
 }
 
+/// `VICTORY_TRACE_HOST=1`: also dump remirror table/record/dirty/marks inputs.
+pub fn host_wanted() -> bool {
+    *HOST_ON.get_or_init(|| {
+        std::env::var_os("VICTORY_TRACE_HOST").is_some_and(|v| v != "0")
+    })
+}
+
 /// True while the host is recording a frame inside the capture window.
 pub fn capturing() -> bool {
     let Some(cfg) = config() else {
@@ -199,6 +236,18 @@ pub fn capturing() -> bool {
     }
     let next = crate::queue::presented() + 1;
     next >= cfg.start && next < cfg.start + cfg.count
+}
+
+/// Host-mirror capture is active for the open frame.
+pub fn host_capturing() -> bool {
+    host_wanted() && capturing()
+}
+
+/// Stable per-run id for a heap at title `start`.
+pub fn heap_id(start: u64) -> u32 {
+    let mut guard = HEAP_IDS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    *map.entry(start).or_insert_with(|| NEXT_HEAP_ID.fetch_add(1, Ordering::Relaxed))
 }
 
 /// Whether the capture wants a presented-frame pixel dump at the end of each traced present.
@@ -408,16 +457,71 @@ fn coalesce_dirty(pages: &[usize], page: usize) -> Vec<(u64, u64)> {
 }
 
 /// Snapshot dirty title pages into the open frame (call after PresentX bumps `presented`).
+/// With `VICTORY_TRACE_HOST`, prefer pages remirror already accumulated (present-time watch
+/// is often empty after re-arm).
 pub fn snapshot_dirty(frame: u64) {
     let _ = with_trace(|t| {
         if frame < t.cfg.start || frame >= t.cfg.start + t.cfg.count {
             return;
         }
         ensure_open(t, frame);
-        let pages = super::change_proportional::sorted_dirty_pages();
         let page = victory_platform::mem::page_size().max(4096);
         let acc = t.open.as_mut().unwrap();
+        if host_wanted() && !acc.host_dirty_pages.is_empty() {
+            let mut pages = acc.host_dirty_pages.clone();
+            pages.sort_unstable();
+            pages.dedup();
+            acc.dirty_ranges = coalesce_dirty(&pages, page);
+            return;
+        }
+        let pages = super::change_proportional::sorted_dirty_pages();
         acc.dirty_ranges = coalesce_dirty(&pages, page);
+    });
+}
+
+/// Union dirty page bases remirror just read into the open frame.
+pub fn note_host_dirty_pages(pages: &[usize]) {
+    if !host_capturing() || pages.is_empty() {
+        return;
+    }
+    let _ = with_trace(|t| {
+        let frame = crate::queue::presented() + 1;
+        ensure_open(t, frame);
+        let acc = t.open.as_mut().unwrap();
+        acc.host_dirty_pages.extend_from_slice(pages);
+    });
+}
+
+/// Record one `remirror_tables` call's table spans, record bytes, marks, and dirty pages.
+pub fn record_host_remirror(tables: Vec<HostTableRec>, dirty_pages: Vec<usize>) {
+    if !host_capturing() || tables.is_empty() {
+        return;
+    }
+    let _ = with_trace(|t| {
+        let frame = crate::queue::presented() + 1;
+        ensure_open(t, frame);
+        let mut ref_bytes = 0u64;
+        for table in &tables {
+            ref_bytes += table.bytes.len() as u64;
+            t.bytes_referenced += table.bytes.len() as u64;
+            if table.bytes.is_empty() || t.bytes_dumped >= TRACE_BLOB_CAP {
+                continue;
+            }
+            let id = blob_id(&table.bytes);
+            t.blobs.entry(id).or_insert_with(|| {
+                t.bytes_dumped += table.bytes.len() as u64;
+                table.bytes.clone()
+            });
+        }
+        let acc = t.open.as_mut().unwrap();
+        acc.bytes_referenced += ref_bytes;
+        if !dirty_pages.is_empty() {
+            acc.host_dirty_pages.extend_from_slice(&dirty_pages);
+        }
+        acc.host_remirrors.push(HostRemirrorRec {
+            tables,
+            dirty_pages,
+        });
     });
 }
 
@@ -509,6 +613,9 @@ fn ensure_files(t: &mut Trace) -> std::io::Result<()> {
     fs::File::create(t.cfg.dir.join("commands.jsonl"))?;
     fs::File::create(t.cfg.dir.join("frames.jsonl"))?;
     fs::File::create(t.cfg.dir.join("dirty.jsonl"))?;
+    if host_wanted() {
+        fs::File::create(t.cfg.dir.join("host.jsonl"))?;
+    }
     t.files_ready = true;
     Ok(())
 }
@@ -653,6 +760,51 @@ fn append_frame(
         acc.dirty_ranges.iter().map(|(_, l)| *l).sum::<u64>()
     )?;
 
+    if host_wanted() && !acc.host_remirrors.is_empty() {
+        let mut host = fs::OpenOptions::new()
+            .append(true)
+            .open(t.cfg.dir.join("host.jsonl"))?;
+        for (seq, hr) in acc.host_remirrors.iter().enumerate() {
+            let tables: Vec<String> = hr
+                .tables
+                .iter()
+                .map(|tb| {
+                    let id = if tb.bytes.is_empty() {
+                        String::new()
+                    } else {
+                        hex32(&blob_id(&tb.bytes))
+                    };
+                    let marks: Vec<String> = tb
+                        .marks
+                        .iter()
+                        .map(|(a, b)| format!("[{a},{b}]"))
+                        .collect();
+                    let kind = if tb.kind == 1 { "sampler" } else { "resource" };
+                    format!(
+                        "{{\"heap\":{},\"start\":\"{:#x}\",\"heap_kind\":\"{kind}\",\"count\":{},\"at\":{},\"end\":{},\"blob\":\"{id}\",\"marks\":[{}]}}",
+                        tb.heap_id,
+                        tb.start,
+                        tb.count,
+                        tb.at,
+                        tb.end,
+                        marks.join(",")
+                    )
+                })
+                .collect();
+            let dirty_pages: Vec<String> = hr
+                .dirty_pages
+                .iter()
+                .map(|p| format!("\"{p:#x}\""))
+                .collect();
+            writeln!(
+                host,
+                "{{\"frame\":{frame},\"seq\":{seq},\"kind\":\"remirror\",\"tables\":[{}],\"dirty_pages\":[{}]}}",
+                tables.join(","),
+                dirty_pages.join(",")
+            )?;
+        }
+    }
+
     let dumped_frame: u64 = {
         // Approximate: unique blobs referenced this frame that exist in the shared set.
         let mut n = 0u64;
@@ -795,13 +947,15 @@ fn write_manifest(t: &Trace) -> std::io::Result<()> {
     writeln!(man, "  \"bytes_dumped\": {},", t.bytes_dumped)?;
     writeln!(man, "  \"blob_count\": {},", t.blobs.len())?;
     writeln!(man, "  \"dump_fraction\": {fraction:.6},")?;
+    let substrates = if host_wanted() {
+        "[\"cpu\",\"gpu\",\"memory\",\"host\"]"
+    } else {
+        "[\"cpu\",\"gpu\",\"memory\"]"
+    };
+    writeln!(man, "  \"substrates\": {substrates},")?;
     writeln!(
         man,
-        "  \"substrates\": [\"cpu\",\"gpu\",\"memory\"],"
-    )?;
-    writeln!(
-        man,
-        "  \"note\": \"windowed run: cmds+passes (CPU/GPU), consumed root-view blobs + dirty page ranges (memory); textures/bindless heap not fully dumped; present dumps optional via VICTORY_TRACE_RUN_PRESENT\""
+        "  \"note\": \"windowed run: cmds+passes (CPU/GPU), consumed root-view blobs + dirty page ranges (memory); VICTORY_TRACE_HOST adds remirror table/record/marks (host.jsonl); textures/bindless heap not fully dumped; present dumps optional via VICTORY_TRACE_RUN_PRESENT\""
     )?;
     writeln!(man, "}}")?;
     let _ = Path::new(&t.cfg.dir);

@@ -3106,6 +3106,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !super::parallel_host::enabled() {
             return false;
         }
+        // Host-mirror capture records the serial visit path only.
+        if super::frame_trace::host_capturing() {
+            return false;
+        }
         // Slot marks are serial (one take per remirror).
         if super::store_sites::use_marks() {
             return false;
@@ -3375,7 +3379,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// they were last mirrored. The title copies records into its shader-visible heaps with plain
     /// stores (the content draws' constant buffers, from frame ~700), which no device call reports,
     /// so their host entries stayed empty and the shaders read zeros.
-    fn remirror_tables(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
+    /// Begin a clean-table preparation scope (as `execute` does). Hold the guard across remirrors.
+    pub(crate) fn begin_clean_tables(&self) -> table_clean::Preparation<'_> {
+        self.clean_tables.begin(self.table_clean)
+    }
+
+    pub(crate) fn remirror_tables(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
         // Inclusive of mirror() calls; report separately so they are not added twice to mirror.
         #[cfg(target_os = "macos")]
         let _remirror = Timer::counted(Metric::Remirror, Metric::Remirrors);
@@ -3385,6 +3394,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let pool_gen = self.memory.generation();
         #[cfg(target_os = "macos")]
         let use_store_marks = super::store_sites::use_marks();
+        #[cfg(target_os = "macos")]
+        let host_cap = super::frame_trace::host_capturing();
+        #[cfg(target_os = "macos")]
+        let mut host_tables: Vec<super::frame_trace::HostTableRec> = Vec::new();
+        #[cfg(target_os = "macos")]
+        let mut host_dirty: Vec<usize> = Vec::new();
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             let (mut checked, mut changed) = (0, 0);
@@ -3411,18 +3426,45 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 continue;
             }
             #[cfg(target_os = "macos")]
-            let (visit, dirty_only) = if use_store_marks {
+            let (visit, dirty_only, marks) = if use_store_marks {
                 let runs = super::store_sites::take_span(h.start, *at, end);
                 if runs.is_empty() {
-                    self.remirror_visit_ranges(table, dependencies, h.start, step)
+                    let (v, d) = self.remirror_visit_ranges(table, dependencies, h.start, step);
+                    (v, d, Vec::new())
                 } else {
-                    (runs, true)
+                    (runs.clone(), true, runs)
                 }
             } else {
-                self.remirror_visit_ranges(table, dependencies, h.start, step)
+                let (v, d) = self.remirror_visit_ranges(table, dependencies, h.start, step);
+                (v, d, Vec::new())
             };
             #[cfg(not(target_os = "macos"))]
             let (visit, dirty_only) = self.remirror_visit_ranges(table, dependencies, h.start, step);
+            #[cfg(target_os = "macos")]
+            if host_cap {
+                if dirty_only {
+                    let pages = super::change_proportional::sorted_dirty_pages();
+                    host_dirty.extend_from_slice(&pages);
+                    super::frame_trace::note_host_dirty_pages(&pages);
+                }
+                let dump_len = (end.saturating_sub(*at) * step).min(super::frame_trace::ViewKind::Srv.cap());
+                let bytes = super::frame_trace::dump_title_bytes(
+                    &self.memory,
+                    h.start + (*at * step) as u64,
+                    dump_len,
+                );
+                let kind = u8::from(h.kind == HeapKind::Sampler);
+                host_tables.push(super::frame_trace::HostTableRec {
+                    heap_id: super::frame_trace::heap_id(h.start),
+                    start: h.start,
+                    kind,
+                    count: h.count,
+                    at: *at,
+                    end,
+                    bytes,
+                    marks,
+                });
+            }
             #[cfg(target_os = "macos")]
             if self.trace_mirrors { frame_time::count(Metric::TableScan, 1); }
             let mut complete = true;
@@ -3596,6 +3638,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.persistent_tables.mark(table, dependencies);
             }
             super::descriptor_trace::record(h.start, checked, changed);
+        }
+        #[cfg(target_os = "macos")]
+        if host_cap && !host_tables.is_empty() {
+            host_dirty.sort_unstable();
+            host_dirty.dedup();
+            super::frame_trace::record_host_remirror(host_tables, host_dirty);
         }
     }
 
