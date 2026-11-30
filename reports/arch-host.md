@@ -14,58 +14,51 @@ Baseline quoted from run **2801** (world-survives, `draws≥3000`): first-world 
 gpu **97** / prep **242** / remirror **208**; held-band after GPU timeout med wall **7158** / remirror
 **6234**. Remirror ≈ prep ≈ execute (nested, not additive).
 
-## 1. Store-sites A/B (runs 2200 / 2201)
+## 1. Store-sites A/B (runs 2200 / 2201) — verdict
 
-Binary: `wt-integ/target-integ/release/victory` sha `c69c1b093f09e566` (integ + world-survives +
-`perf/descriptor-store-sites`). `VICTORY_PASSES_PER_BUFFER=8`.
+Binary: `wt-integ/target-integ/release/victory` sha `c69c1b093f09e566`.
+`VICTORY_PASSES_PER_BUFFER=8`. Same binary; one variable `VICTORY_STORE_SITES`.
 
-| run | flag | status |
-|---|---|---|
-| **2200** | STORE_SITES unset (off) | Partial — foreign TERM at ~7 min (frame ~2685); n=32 world |
-| **2201** | STORE_SITES=1 | **Not yet** — A/B parent killed; durable waiter queued under `.arch-host-queue/` |
+| run | flag | n world | wall | lock_held | prep | remirror | execute | gpu | draws |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **2200** | off | 32 | 4669 | 3903 | 3388 | **3330** | 3564 | 38 | 3975 |
+| **2201** | on | 27 | 5607 | 4690 | 3200 | **3094** | 3508 | 82 | 3519 |
 
-### 2200 partial band (`draws>3000`, n=32)
+Quiet slice `wall<2000`:
 
-| metric | all med | wall&lt;2000 (n=4) |
-|---|---:|---:|
-| wall | 4669 | 1558 |
-| lock_held | 3903 | 1409 |
-| prep | 3388 | 978 |
-| remirror | 3330 | 953 |
-| execute | 3564 | 1087 |
-| gpu | 38 | 24 |
+| run | n | wall | remirror | prep |
+|---|---:|---:|---:|---:|
+| 2200 | 4 | 1558 | **953** | 978 |
+| 2201 | 4 | 1764 | **983** | 1003 |
 
-First world row: wall **940** / remirror **184** / draws **3308**.
+Notes: 2200 was foreign-TERM'd early (~7 min) then 2201 completed a full 900 s TERM (rc=143,
+frame 3290). Launch load for 2201 was high (~19, mds); both bands are storm-dominated.
 
-### Shipping context (run **2300**, not store-sites)
+### Verdict
 
-`perf/wall` shipping sha `42017b5609482b47`, draws 3–6k n=1113: wall **519** prep **311** remirror **284**.
-Elevated vs run **1030** remirror **27**, but ~10× below integ tip 2200. Remirror regression bisect and
-restore agents currently own `game.lock` (runs 2900/2901/3100…).
-
-### Verdict (so far)
-
-- **BLOCKED** on on/off remirror cut: 2201 absent. Cannot default `VICTORY_STORE_SITES` on yet.
-- **CONFIRMED**: 2200 off-path still remirror-dominated when it reaches the world.
-- Durable waiter: `wt-arch/.arch-host-queue/run-2201.sh` (respawn watch) — finishes 2201 when lock frees.
+- **CONFIRMED:** `VICTORY_STORE_SITES=1` does **not** cut `remirror` / `prep` / `wall` on this world
+  band (quiet remirror 953 → 983; all-band 3330 → 3094 is noise inside a multi-second storm).
+- **Do not default it on.** Flag stays off; full-scan fallback path remains for `=1` experiments.
+- **ASSUMED why:** marks empty or sparse → fallback full scan; and/or remirror ms here is dominated by
+  post-timeout poison (same class as 2801 held-band), not by the bound-table scan the hook targets.
+  Shipping **2300** remirror **284** on `perf/wall` shows the integ tip's multi-second remirror is a
+  separate regression from STORE_SITES.
 
 ## 2. prep_reuse
 
-**CONFIRMED** on branch as `1e6432d7` (from `2ea2036b`, no AI attribution):
-`same_prep_inputs` treats `Root::Constants` by length; `reuse_prep` rebuilds RootArgs.
-Encode-replay remains void on world (`finger_slot_hit=0`). World-band measure **BLOCKED** on lock.
+**CONFIRMED** code on branch as `1e6432d7` (from `2ea2036b`): Constants-by-length + RootArgs rebuild.
+Encode-replay void on world. World-band measure: in progress.
 
 ## 3. Frame = max(host, gpu)
 
-`VICTORY_FRAME_DEPTH≥2` alone left wall flat (gpu 102→226, wall 309→312) because prep stays under
-TITLE. Architecture change deferred until host cuts (#1/#2) land and are measured. Will report
-`wall / max(host,gpu)` explicitly on the measured band.
+Deferred until host cuts measured. `VICTORY_FRAME_DEPTH≥2` alone left wall flat because prep stays
+under TITLE.
 
 ## Status
 
 | Class | State |
 |---|---|
-| Store-sites A/B → default-on | **BLOCKED** (2201 pending lock) |
-| prep_reuse merge | **CONFIRMED** code on `perf/arch-host` |
-| prep_reuse world measure | **BLOCKED** on lock |
-| max(host,gpu) architecture | **ASSUMED** after host cuts; not started |
+| Store-sites → default-on | **CONFIRMED no** — leave off |
+| prep_reuse merge | **CONFIRMED** |
+| prep_reuse world measure | in progress |
+| max(host,gpu) architecture | pending after prep_reuse band |
