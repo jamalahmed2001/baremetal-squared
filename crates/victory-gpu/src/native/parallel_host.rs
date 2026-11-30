@@ -10,8 +10,8 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PARALLEL_HOST").is_some())
 }
 
-/// Worker threads for one fan-out when [`enabled`]. `VICTORY_PARALLEL_HOST_WORKERS=<n>` caps it;
-/// otherwise `available_parallelism − 2` (leave cores for the title), clamped 2..=16.
+/// Worker threads for one fan-out when [`enabled`]. `VICTORY_PARALLEL_HOST_WORKERS=<n>` overrides;
+/// otherwise **6** (offline model wall flattens after 4–6; `reports/cpu-parallel.md`).
 pub(crate) fn workers() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
@@ -20,10 +20,7 @@ pub(crate) fn workers() -> usize {
                 return n.max(1);
             }
         }
-        std::thread::available_parallelism()
-            .map_or(4, |n| n.get())
-            .saturating_sub(2)
-            .clamp(2, 16)
+        6
     })
 }
 
