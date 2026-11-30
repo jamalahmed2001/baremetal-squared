@@ -3708,220 +3708,307 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if self.try_remirror_parallel(root, binding) {
             return;
         }
-        let pool_gen = self.memory.generation();
-        #[cfg(target_os = "macos")]
-        let use_store_marks = super::store_sites::use_marks();
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
-            let (mut checked, mut changed) = (0, 0);
-            let step = Self::step(h.kind) as usize;
             let end = Self::table_span(h, slot, *at, binding).end;
-            if heap_set_trace().is_some() {
-                let frame = (crate::frame::current() as u32).saturating_add(1);
-                let mut used = h.used.borrow_mut();
-                if used.len() < end {
-                    used.resize(h.count.max(end), 0);
-                }
-                used[*at..end].fill(frame);
-            }
-            let table = (h.start, *at, end);
-            let dependencies = table_clean::Dependencies {
-                memory: pool_gen, resources: self.resources_epoch.get(), spans: self.spans_made.get(),
+            self.remirror_table(h, *at, end);
+        }
+    }
+
+    /// `VICTORY_SLOT_GROUP=1`: union every draw/dispatch table span per heap, remirror once, mark
+    /// each original window clean so per-command [`Self::remirror_tables`] hits.
+    fn remirror_lists_grouped(&self, lists: &[&NativeList<B>]) {
+        if !super::slot_group::enabled() {
+            return;
+        }
+        self.remirror_lists_grouped_run(lists);
+    }
+
+    fn remirror_lists_grouped_run(&self, lists: &[&NativeList<B>]) {
+        #[cfg(target_os = "macos")]
+        let _remirror = Timer::counted(Metric::Remirror, Metric::Remirrors);
+        struct Group<B: GraphicsBackend> {
+            heap: Rc<NativeHeap<B>>,
+            ranges: Vec<(usize, usize)>,
+            marks: Vec<(usize, usize)>,
+        }
+        let mut by_heap: std::collections::HashMap<u64, Group<B>> = std::collections::HashMap::new();
+        for cmd in lists.iter().flat_map(|l| l.cmds.iter()) {
+            let (root, binding) = match cmd {
+                Cmd::Dispatch { root, pso, .. } => (root.as_slice(), pso.binding.as_ref()),
+                Cmd::Draw { root, binding, .. } => (root.as_slice(), binding.as_deref()),
+                _ => continue,
             };
-            if self.clean_tables.contains(table, dependencies) {
-                #[cfg(target_os = "macos")]
-                if self.trace_mirrors {
-                    frame_time::count(Metric::TableClean, 1);
-                    frame_time::count(Metric::TableEntriesSkipped, end.saturating_sub(*at) as u64);
+            for (slot, r) in root.iter().enumerate() {
+                let Some(Root::Table(h, at)) = r else { continue };
+                let end = Self::table_span(h, slot, *at, binding).end;
+                if end <= *at {
+                    continue;
                 }
+                let g = by_heap.entry(h.start).or_insert_with(|| Group {
+                    heap: h.clone(),
+                    ranges: Vec::new(),
+                    marks: Vec::new(),
+                });
+                g.ranges.push((*at, end));
+                g.marks.push((*at, end));
+            }
+        }
+        if by_heap.is_empty() {
+            return;
+        }
+        let mut windows = 0usize;
+        let mut merged_n = 0usize;
+        let heaps = by_heap.len();
+        for g in by_heap.into_values() {
+            windows += g.marks.len();
+            let merged = super::slot_group::merge_ranges(g.ranges);
+            merged_n += merged.len();
+            let before = table_clean::Dependencies {
+                memory: self.memory.generation(),
+                resources: self.resources_epoch.get(),
+                spans: self.spans_made.get(),
+            };
+            let mut ok = true;
+            for &(at, end) in &merged {
+                if !self.remirror_table(&g.heap, at, end) {
+                    ok = false;
+                }
+            }
+            let dependencies = table_clean::Dependencies {
+                memory: self.memory.generation(),
+                resources: self.resources_epoch.get(),
+                spans: self.spans_made.get(),
+            };
+            if !ok || dependencies != before {
                 continue;
             }
-            #[cfg(target_os = "macos")]
-            let (visit, dirty_only) = if use_store_marks {
-                let runs = super::store_sites::take_span(h.start, *at, end);
-                if runs.is_empty() {
-                    self.remirror_visit_ranges(table, dependencies, h.start, step)
-                } else {
-                    (runs, true)
-                }
-            } else {
-                self.remirror_visit_ranges(table, dependencies, h.start, step)
-            };
-            #[cfg(not(target_os = "macos"))]
-            let (visit, dirty_only) = self.remirror_visit_ranges(table, dependencies, h.start, step);
-            #[cfg(target_os = "macos")]
-            if self.trace_mirrors { frame_time::count(Metric::TableScan, 1); }
-            let mut complete = true;
-            // Plain loads where the heap's memory is known readable; otherwise the whole span in
-            // one read (a system call each), entry by entry only if part of it cannot be read.
-            // Dirty-only skips the whole-span read (clean pages stay untouched).
-            let loads = self.records_readable(h);
-            let mut span = Vec::new();
-            let whole = !dirty_only
-                && (loads || {
-                    span.resize(end.saturating_sub(*at) * step, 0u8);
-                    #[cfg(target_os = "macos")]
-                    let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
-                    super::safe_read((h.start + (*at * step) as u64) as *const u8, &mut span)
-                });
-            #[cfg(target_os = "macos")]
-            if loads && self.trace_mirrors { frame_time::count(Metric::RecordLoads, 1); }
-            let record_of = |index: usize| -> [u8; 12] {
-                let handle = h.start + (index * step) as u64;
-                if loads {
-                    // SAFETY: `records_readable` covers the heap's whole range, which the span is in.
-                    unsafe { record_loaded(handle) }
-                } else if whole {
-                    span[(index - *at) * step..][..12].try_into().expect("12 bytes")
-                } else {
-                    #[cfg(target_os = "macos")]
-                    let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
-                    record_at(handle)
-                }
-            };
-            // One entry that needs it, mirrored: the quick path if it was classified for it.
-            let mut mirror_entry = |index: usize, record: [u8; 12], kind: Quick, res_gen: u64| {
-                let handle = h.start + (index * step) as u64;
-                changed += 1;
-                let quick_done = self.mirror_quick(h, index, record, kind, pool_gen, res_gen);
-                #[cfg(target_os = "macos")]
-                if quick_done.is_some() && self.trace_mirrors { frame_time::count(Metric::Mirrors, 1); }
-                // shortcut: views of resources the host has not realized yet are not made here
-                // (`glue::mirror` does that for device writes); such an entry stays as it was.
-                let result = if let Some(done) = quick_done {
-                    done
-                } else if self.cache_mirrors {
-                    #[cfg(target_os = "macos")]
-                    let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
-                    self.mirror_record(h, index, record, pool_gen, res_gen)
-                } else {
-                    self.mirror(handle)
-                };
-                match result {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        h.pending_mirror
-                            .borrow_mut()
-                            .insert(index, (record, pool_gen, res_gen));
-                    }
-                    Err(e) => {
-                        complete = false;
-                        tracing::debug!(error = %e, handle = format!("{handle:#x}"), "a table entry was not mirrored at submission");
-                    }
-                }
-                // Only mirror() records success. In particular a null view
-                // after an unmapped-buffer failure must be retried once mapped.
-            };
-            // Visit ranges: full span, or dirty pages only under VICTORY_PERSISTENT_DESC.
-            // Epoch bump mid-table fails the remainder toward a full exact loop.
-            let mut exact_from = *at;
-            let mut epoch_broke = false;
-            if (whole || dirty_only) && self.quick_mirrors(h) {
-                // Classify buffer is local — stamps / Metal / epoch still cross passes.
-                let mut quick: Vec<(usize, [u8; 12], Quick)> = Vec::new();
-                let classified = self.resources_epoch.get();
-                {
-                    let mirrored = h.mirrored.borrow();
-                    let pending = h.pending_mirror.borrow();
-                    let resources = self.resources.borrow();
-                    let mut views = None;
-                    let mut stamps = mirrored.cursor();
-                    for &(va, ve) in &visit {
-                        for index in va..ve {
-                            let handle = h.start + (index * step) as u64;
-                            if !dirty_only
-                                && super::change_proportional::skip_clean_record(handle, step)
-                                && let Some(stamp) = stamps.get(index)
-                            {
-                                if self.stamp_current(stamp, pool_gen, classified) {
-                                    continue;
-                                }
-                                let views = views.get_or_insert_with(crate::descriptor::view_records);
-                                quick.push((
-                                    index,
-                                    stamp.record,
-                                    Self::classify(views.get(stamp.record), &resources),
-                                ));
-                                continue;
-                            }
-                            let record = record_of(index);
-                            let current = match stamps.get(index) {
-                                Some(stamp) => same_record(&stamp.record, &record) && self.stamp_current(stamp, pool_gen, classified),
-                                None => same_record(&record, &[0; 12]),
-                            };
-                            if current || pending.get(&index) == Some(&(record, pool_gen, classified)) {
-                                continue;
-                            }
-                            let views = views.get_or_insert_with(crate::descriptor::view_records);
-                            quick.push((index, record, Self::classify(views.get(record), &resources)));
-                        }
-                    }
-                }
-                exact_from = end;
-                for &(index, record, kind) in &quick {
-                    mirror_entry(index, record, kind, classified);
-                    if self.resources_epoch.get() != classified {
-                        exact_from = index + 1;
-                        epoch_broke = true;
-                        break;
-                    }
-                }
-                if dirty_only {
-                    checked += visit.iter().map(|&(a, b)| b.saturating_sub(a) as u64).sum::<u64>();
-                } else {
-                    checked += (exact_from - *at) as u64;
-                }
-            }
-            let exact_end = end;
-            let exact_start = if epoch_broke { exact_from } else if !((whole || dirty_only) && self.quick_mirrors(h)) {
-                *at
-            } else {
-                end
-            };
-            if exact_start < exact_end {
-                let exact_visit: Vec<(usize, usize)> = if epoch_broke {
-                    vec![(exact_start, exact_end)]
-                } else {
-                    visit.clone()
-                };
-                for &(va, ve) in &exact_visit {
-                    for index in va..ve {
-                        if epoch_broke && index < exact_start {
-                            continue;
-                        }
-                        let handle = h.start + (index * step) as u64;
-                        if !dirty_only && !epoch_broke && super::change_proportional::skip_clean_record(handle, step) {
-                            let res_gen = self.resources_epoch.get();
-                            if let Some(stamp) = h.mirrored.borrow().get(&index).cloned() {
-                                if self.stamp_current(&stamp, pool_gen, res_gen) {
-                                    continue;
-                                }
-                                checked += 1;
-                                mirror_entry(index, stamp.record, Quick::General, res_gen);
-                                continue;
-                            }
-                        }
-                        let record = record_of(index);
-                        checked += 1;
-                        let res_gen = self.resources_epoch.get();
-                        if (record == [0; 12] && !h.mirrored.borrow().contains_key(&index))
-                            || self.mirror_current(h, index, record, pool_gen, res_gen)
-                            || h.pending_mirror.borrow().get(&index) == Some(&(record, pool_gen, res_gen))
-                        {
-                            continue;
-                        }
-                        mirror_entry(index, record, Quick::General, res_gen);
-                    }
-                }
-            }
-            if complete && (whole || dirty_only) && !epoch_broke && dependencies == (table_clean::Dependencies {
-                memory: self.memory.generation(), resources: self.resources_epoch.get(), spans: self.spans_made.get(),
-            }) {
+            for &(at, end) in &g.marks {
+                let table = (g.heap.start, at, end);
                 self.clean_tables.mark(table, dependencies);
                 self.persistent_tables.mark(table, dependencies);
             }
-            super::descriptor_trace::record(h.start, checked, changed);
         }
+        super::slot_group::took(heaps, windows, merged_n);
+    }
+
+    /// Remirror entries `[at, end)` of `h`. Returns whether the span was marked clean.
+    fn remirror_table(&self, h: &Rc<NativeHeap<B>>, at: usize, end: usize) -> bool {
+        if end <= at {
+            return true;
+        }
+        let pool_gen = self.memory.generation();
+        #[cfg(target_os = "macos")]
+        let use_store_marks = super::store_sites::use_marks();
+        let (mut checked, mut changed) = (0, 0);
+        let step = Self::step(h.kind) as usize;
+        if heap_set_trace().is_some() {
+            let frame = (crate::frame::current() as u32).saturating_add(1);
+            let mut used = h.used.borrow_mut();
+            if used.len() < end {
+                used.resize(h.count.max(end), 0);
+            }
+            used[at..end].fill(frame);
+        }
+        let table = (h.start, at, end);
+        let dependencies = table_clean::Dependencies {
+            memory: pool_gen, resources: self.resources_epoch.get(), spans: self.spans_made.get(),
+        };
+        if self.clean_tables.contains(table, dependencies) {
+            #[cfg(target_os = "macos")]
+            if self.trace_mirrors {
+                frame_time::count(Metric::TableClean, 1);
+                frame_time::count(Metric::TableEntriesSkipped, end.saturating_sub(at) as u64);
+            }
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        let (visit, dirty_only) = if use_store_marks {
+            let runs = super::store_sites::take_span(h.start, at, end);
+            if runs.is_empty() {
+                self.remirror_visit_ranges(table, dependencies, h.start, step)
+            } else {
+                (runs, true)
+            }
+        } else {
+            self.remirror_visit_ranges(table, dependencies, h.start, step)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (visit, dirty_only) = self.remirror_visit_ranges(table, dependencies, h.start, step);
+        #[cfg(target_os = "macos")]
+        if self.trace_mirrors { frame_time::count(Metric::TableScan, 1); }
+        let mut complete = true;
+        // Plain loads where the heap's memory is known readable; otherwise the whole span in
+        // one read (a system call each), entry by entry only if part of it cannot be read.
+        // Dirty-only skips the whole-span read (clean pages stay untouched).
+        let loads = self.records_readable(h);
+        let mut span = Vec::new();
+        let whole = !dirty_only
+            && (loads || {
+                span.resize(end.saturating_sub(at) * step, 0u8);
+                #[cfg(target_os = "macos")]
+                let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
+                super::safe_read((h.start + (at * step) as u64) as *const u8, &mut span)
+            });
+        #[cfg(target_os = "macos")]
+        if loads && self.trace_mirrors { frame_time::count(Metric::RecordLoads, 1); }
+        let record_of = |index: usize| -> [u8; 12] {
+            let handle = h.start + (index * step) as u64;
+            if loads {
+                // SAFETY: `records_readable` covers the heap's whole range, which the span is in.
+                unsafe { record_loaded(handle) }
+            } else if whole {
+                span[(index - at) * step..][..12].try_into().expect("12 bytes")
+            } else {
+                #[cfg(target_os = "macos")]
+                let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
+                record_at(handle)
+            }
+        };
+        // One entry that needs it, mirrored: the quick path if it was classified for it.
+        let mut mirror_entry = |index: usize, record: [u8; 12], kind: Quick, res_gen: u64| {
+            let handle = h.start + (index * step) as u64;
+            changed += 1;
+            let quick_done = self.mirror_quick(h, index, record, kind, pool_gen, res_gen);
+            #[cfg(target_os = "macos")]
+            if quick_done.is_some() && self.trace_mirrors { frame_time::count(Metric::Mirrors, 1); }
+            // shortcut: views of resources the host has not realized yet are not made here
+            // (`glue::mirror` does that for device writes); such an entry stays as it was.
+            let result = if let Some(done) = quick_done {
+                done
+            } else if self.cache_mirrors {
+                #[cfg(target_os = "macos")]
+                let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
+                self.mirror_record(h, index, record, pool_gen, res_gen)
+            } else {
+                self.mirror(handle)
+            };
+            match result {
+                Ok(true) => {}
+                Ok(false) => {
+                    h.pending_mirror
+                        .borrow_mut()
+                        .insert(index, (record, pool_gen, res_gen));
+                }
+                Err(e) => {
+                    complete = false;
+                    tracing::debug!(error = %e, handle = format!("{handle:#x}"), "a table entry was not mirrored at submission");
+                }
+            }
+            // Only mirror() records success. In particular a null view
+            // after an unmapped-buffer failure must be retried once mapped.
+        };
+        // Visit ranges: full span, or dirty pages only under VICTORY_PERSISTENT_DESC.
+        // Epoch bump mid-table fails the remainder toward a full exact loop.
+        let mut exact_from = at;
+        let mut epoch_broke = false;
+        if (whole || dirty_only) && self.quick_mirrors(h) {
+            // Classify buffer is local — stamps / Metal / epoch still cross passes.
+            let mut quick: Vec<(usize, [u8; 12], Quick)> = Vec::new();
+            let classified = self.resources_epoch.get();
+            {
+                let mirrored = h.mirrored.borrow();
+                let pending = h.pending_mirror.borrow();
+                let resources = self.resources.borrow();
+                let mut views = None;
+                let mut stamps = mirrored.cursor();
+                for &(va, ve) in &visit {
+                    for index in va..ve {
+                        let handle = h.start + (index * step) as u64;
+                        if !dirty_only
+                            && super::change_proportional::skip_clean_record(handle, step)
+                            && let Some(stamp) = stamps.get(index)
+                        {
+                            if self.stamp_current(stamp, pool_gen, classified) {
+                                continue;
+                            }
+                            let views = views.get_or_insert_with(crate::descriptor::view_records);
+                            quick.push((
+                                index,
+                                stamp.record,
+                                Self::classify(views.get(stamp.record), &resources),
+                            ));
+                            continue;
+                        }
+                        let record = record_of(index);
+                        let current = match stamps.get(index) {
+                            Some(stamp) => same_record(&stamp.record, &record) && self.stamp_current(stamp, pool_gen, classified),
+                            None => same_record(&record, &[0; 12]),
+                        };
+                        if current || pending.get(&index) == Some(&(record, pool_gen, classified)) {
+                            continue;
+                        }
+                        let views = views.get_or_insert_with(crate::descriptor::view_records);
+                        quick.push((index, record, Self::classify(views.get(record), &resources)));
+                    }
+                }
+            }
+            exact_from = end;
+            for &(index, record, kind) in &quick {
+                mirror_entry(index, record, kind, classified);
+                if self.resources_epoch.get() != classified {
+                    exact_from = index + 1;
+                    epoch_broke = true;
+                    break;
+                }
+            }
+            if dirty_only {
+                checked += visit.iter().map(|&(a, b)| b.saturating_sub(a) as u64).sum::<u64>();
+            } else {
+                checked += (exact_from - at) as u64;
+            }
+        }
+        let exact_end = end;
+        let exact_start = if epoch_broke { exact_from } else if !((whole || dirty_only) && self.quick_mirrors(h)) {
+            at
+        } else {
+            end
+        };
+        if exact_start < exact_end {
+            let exact_visit: Vec<(usize, usize)> = if epoch_broke {
+                vec![(exact_start, exact_end)]
+            } else {
+                visit.clone()
+            };
+            for &(va, ve) in &exact_visit {
+                for index in va..ve {
+                    if epoch_broke && index < exact_start {
+                        continue;
+                    }
+                    let handle = h.start + (index * step) as u64;
+                    if !dirty_only && !epoch_broke && super::change_proportional::skip_clean_record(handle, step) {
+                        let res_gen = self.resources_epoch.get();
+                        if let Some(stamp) = h.mirrored.borrow().get(&index).cloned() {
+                            if self.stamp_current(&stamp, pool_gen, res_gen) {
+                                continue;
+                            }
+                            checked += 1;
+                            mirror_entry(index, stamp.record, Quick::General, res_gen);
+                            continue;
+                        }
+                    }
+                    let record = record_of(index);
+                    checked += 1;
+                    let res_gen = self.resources_epoch.get();
+                    if (record == [0; 12] && !h.mirrored.borrow().contains_key(&index))
+                        || self.mirror_current(h, index, record, pool_gen, res_gen)
+                        || h.pending_mirror.borrow().get(&index) == Some(&(record, pool_gen, res_gen))
+                    {
+                        continue;
+                    }
+                    mirror_entry(index, record, Quick::General, res_gen);
+                }
+            }
+        }
+        let marked = complete && (whole || dirty_only) && !epoch_broke && dependencies == (table_clean::Dependencies {
+            memory: self.memory.generation(), resources: self.resources_epoch.get(), spans: self.spans_made.get(),
+        });
+        if marked {
+            self.clean_tables.mark(table, dependencies);
+            self.persistent_tables.mark(table, dependencies);
+        }
+        super::descriptor_trace::record(h.start, checked, changed);
+        marked
     }
 
     /// Promotes unmaterialized buffer entries to `texture_buffer` views lazily when the bound
@@ -6111,6 +6198,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         drop(follow);
         let _tables = self.clean_tables.begin(self.table_clean);
+        self.remirror_lists_grouped(lists);
         self.prep_scope.set(self.prep_scope.get() + 1);
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
         // refusing the whole piece for it also dropped the piece's value writes, and a queue that

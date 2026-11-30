@@ -52,6 +52,7 @@ pub(crate) mod descriptor_trace;
 pub mod store_sites;
 pub(crate) mod parallel_host;
 pub(crate) mod offlock_prep;
+pub(crate) mod slot_group;
 pub mod descriptors;
 pub mod freed;
 mod entries;

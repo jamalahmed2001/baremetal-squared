@@ -200,6 +200,45 @@ impl PresentBackend for Recording {
     fn present(&self, _: &(), _: &(), _: &[&usize]) -> Result<(), String> { Ok(()) }
 }
 
+/// Adjacent table windows on one heap: one union remirror marks both clean for the per-command path.
+#[test]
+fn slot_group_union_marks_each_window_clean() {
+    let h = NativeHost::new(Recording::default());
+    let mut records = vec![0u32; 32 * 8];
+    let start = records.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 32).unwrap();
+    for i in 0..32 {
+        crate::descriptor::record(
+            start + (i * 32) as u64,
+            crate::descriptor::View::Constant(0, 256),
+        );
+    }
+    let pso = Rc::new(ComputePso {
+        pso: (),
+        threads: [1; 3],
+        binding: None,
+    });
+    let mut list = NativeList::default();
+    list.set_compute_pipeline(&pso);
+    list.set_compute_root_table(0, &heap, 0);
+    list.set_compute_root_table(1, &heap, 16);
+    list.dispatch(1, 1, 1).unwrap();
+    let _scope = h.clean_tables.begin(true);
+    h.remirror_lists_grouped_run(&[&list]);
+    let writes = h.backend.writes.get();
+    assert!(writes > 0, "union remirror writes the entries");
+    let roots = [
+        Some(Root::Table(heap.clone(), 0)),
+        Some(Root::Table(heap.clone(), 16)),
+    ];
+    h.remirror_tables(&roots, None);
+    assert_eq!(
+        h.backend.writes.get(),
+        writes,
+        "per-command remirror hits the grouped clean marks"
+    );
+}
+
 /// Fresh descriptor slots, repeated view identities: the world's ring-heap workload.
 #[test]
 #[ignore = "CPU benchmark: run --release --ignored --nocapture"]
