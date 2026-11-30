@@ -42,10 +42,11 @@ fragment float4 present_fragment(Out in [[stage_in]], texture2d<float> source [[
 
 type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 
-/// Whether the window showing the surfaces is minimised or wholly covered (its event loop says,
+/// Whether the window showing the surfaces is miniaturised (its event loop says,
 /// [`set_window_hidden`]). macOS then hands out few drawables or none, and a present that waited
 /// for one held the title's presents back until the title stopped (#333). A hidden window's
-/// presents count as shown with nothing drawn, as a headless run's do.
+/// presents count as shown with nothing drawn, as a headless run's do. Occlusion alone is not
+/// used: AppKit can clear the Visible bit while the window is still on screen.
 static HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the presents whether their window can be seen (see [`HIDDEN`]).
@@ -365,8 +366,19 @@ impl PresentBackend for Metal {
 
     fn try_present(&self, queue: &Queue, surface: &Surface, sources: &[&Texture]) -> Result<bool, String> {
         let Some(first) = sources.first() else { return Err("nothing to present".into()) };
-        // A hidden window shows nothing; a drawable asked for already is still taken below.
-        if HIDDEN.load(std::sync::atomic::Ordering::Relaxed) && !surface.acquiring.get() {
+        // Miniaturised: count as shown with nothing drawn. Drain a pending drawable if it has
+        // arrived; never wait on one (#333 held the title when nextDrawable stalled).
+        if HIDDEN.load(std::sync::atomic::Ordering::Relaxed) {
+            if surface.acquiring.get() {
+                match surface.drawables.try_recv() {
+                    Ok(result) => {
+                        surface.acquiring.set(false);
+                        let _ = result;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(_) => return Err("drawable worker stopped".into()),
+                }
+            }
             surface.frames.set(surface.frames.get() + 1);
             self.present_frames.set(self.present_frames.get() + 1);
             self.flush_deferred_residency(false);
@@ -754,6 +766,27 @@ mod tests {
         // Seen again: the present waits for a drawable as before.
         assert_eq!(metal.try_present(&queue, &surface, &[&source]), Ok(false));
         assert_eq!(surface.frames(), 3);
+    }
+
+    #[test]
+    fn a_hidden_window_does_not_wait_on_a_pending_drawable() {
+        let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(metal) = Metal::new() else { return };
+        let layer = metal.create_layer(4, 4);
+        let mut surface = metal.create_surface(layer.as_ptr()).unwrap();
+        let queue = metal.create_queue().unwrap();
+        let source = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
+        let (requests, _requests_rx) = std::sync::mpsc::channel();
+        let (_results, drawables) = std::sync::mpsc::channel();
+        surface.acquisition = requests;
+        surface.drawables = drawables;
+        // Mid-acquire when the window becomes hidden: must not hold the title.
+        surface.acquiring.set(true);
+        set_window_hidden(true);
+        assert_eq!(metal.try_present(&queue, &surface, &[&source]), Ok(true));
+        assert!(surface.acquiring.get(), "still waiting to drain the late drawable");
+        assert_eq!(surface.frames(), 1);
+        set_window_hidden(false);
     }
 
     #[test]

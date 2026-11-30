@@ -400,6 +400,13 @@ unsafe fn poll_controller() {
     }
 }
 
+/// Skip drawables only when miniaturised (#333). `occlusion` is unused: AppKit's Visible bit
+/// can be 0 while the window is still on screen (focus / Space), which froze presents.
+pub(crate) fn presents_hidden(minimized: bool, occlusion: usize) -> bool {
+    let _ = occlusion;
+    minimized
+}
+
 /// Runs the loop until `finished`, or the window is gone.
 unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
     let mode = NSString::from_str("kCFRunLoopDefaultMode"); // NSDefaultRunLoopMode
@@ -427,9 +434,9 @@ unsafe fn event_loop(window: &AnyObject, finished: impl Fn() -> bool) {
                 let _: () = msg_send![app, updateWindows];
                 let shown: Bool = msg_send![window, isVisible];
                 let minimized: Bool = msg_send![window, isMiniaturized];
-                // NSWindowOcclusionStateVisible (1 << 1): some of the window can be seen.
+                // Occlusion read for the state-machine helper; only minimise hides presents.
                 let occlusion: usize = msg_send![window, occlusionState];
-                victory_gpu::set_window_hidden(minimized.as_bool() || occlusion & 2 == 0);
+                victory_gpu::set_window_hidden(presents_hidden(minimized.as_bool(), occlusion));
                 (shown.as_bool() || minimized.as_bool()) && !finished()
             }
         });
@@ -536,6 +543,17 @@ fn shot() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// NSWindowOcclusionStateVisible.
+    const OCCLUSION_VISIBLE: usize = 1 << 1;
+
+    #[test]
+    fn presents_hidden_only_when_miniaturised() {
+        assert!(!presents_hidden(false, 0), "occlusion 0 alone must not hide (pre-show / Space)");
+        assert!(!presents_hidden(false, OCCLUSION_VISIBLE), "visible + not minimised");
+        assert!(presents_hidden(true, 0), "miniaturised stays hidden");
+        assert!(presents_hidden(true, OCCLUSION_VISIBLE), "miniaturised even if Visible bit set");
+    }
 
     #[test]
     fn keys_map_to_the_pad_keys() {
