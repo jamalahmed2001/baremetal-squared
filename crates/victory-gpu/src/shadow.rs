@@ -17,9 +17,17 @@
 //! (`crate::bindless`).
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+/// `VICTORY_PENDING_FAST=1`: AtomicBool mirror of `!pending.is_empty()` so
+/// empty shadows skip the mutex (Hydra lock-free pending check).
+fn pending_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PENDING_FAST").is_some_and(|v| v == "1"))
+}
 
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
@@ -38,6 +46,8 @@ pub(crate) struct Shadow {
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<std::collections::HashSet<(usize, usize)>>,
+    /// Lock-free mirror of `!pending.is_empty()` when `VICTORY_PENDING_FAST=1`.
+    pending_nonempty: AtomicBool,
     /// The copy's bytes before the submission ran where its shaders write:
     /// what the GPU wrote differs. Disjoint segments (offset, bytes) in
     /// order, and the 64 KiB pieces (by title address) already compared.
@@ -243,6 +253,7 @@ impl Shadow {
             len,
             tracked,
             pending: Mutex::default(),
+            pending_nonempty: AtomicBool::new(false),
             before: Mutex::default(),
             marks,
             base: slice.map_or(0, |s| s.offset),
@@ -314,6 +325,9 @@ impl Shadow {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert((address, address + len));
+        if pending_fast() {
+            self.pending_nonempty.store(true, Ordering::Release);
+        }
         if marked && let Some(t) = &self.tracked {
             t.arm(address, address + len);
             return;
@@ -461,6 +475,9 @@ impl Shadow {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.remove(&(address, address + len));
         if pending.is_empty() {
+            if pending_fast() {
+                self.pending_nonempty.store(false, Ordering::Release);
+            }
             compared.clear();
             for (_, bytes) in segments.drain(..) {
                 give_back(bytes);
@@ -627,14 +644,19 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let mut busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .filter(|&(a, e)| a < to && e > from)
-            .collect();
+        let mut busy: Vec<(usize, usize)> = if pending_fast()
+            && !self.pending_nonempty.load(Ordering::Acquire)
+        {
+            Vec::new()
+        } else {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .filter(|&(a, e)| a < to && e > from)
+                .collect()
+        };
         if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
