@@ -1863,6 +1863,95 @@ fn identical_indirect_list_replays_encode_prep_across_executes() {
     );
 }
 
+/// A stream still hits after an intervening distinct execute (world has ~38 executes/frame;
+/// a single last-finger slot was thrashed before any stream could repeat).
+#[test]
+fn encode_replay_survives_an_intervening_distinct_stream() {
+    let Some(h) = host() else { return };
+    let pool = Pool::new(&h, 4);
+    pool.write(0, &(0..N as u32).collect::<Vec<_>>());
+    pool.write(16384, &[0u32; N]);
+    pool.write(32768, &[0u32; N]);
+    let pso = h.compute_pipeline(&fixture_affine(), [64, 1, 1]).unwrap();
+    let mut a = NativeList::default();
+    a.set_compute_pipeline(&pso);
+    a.set_compute_root_constants(0, &[4, 6]);
+    a.set_compute_root_view(1, pool.va(0));
+    a.set_compute_root_view(2, pool.va(16384));
+    a.dispatch((N / 64) as u32, 1, 1).unwrap();
+    let mut b = NativeList::default();
+    b.set_compute_pipeline(&pso);
+    b.set_compute_root_constants(0, &[1, 2]);
+    b.set_compute_root_view(1, pool.va(0));
+    b.set_compute_root_view(2, pool.va(32768));
+    b.dispatch((N / 64) as u32, 1, 1).unwrap();
+    let q = h.backend.create_queue().unwrap();
+    h.execute(&q, &[&a], &[], &[]).unwrap();
+    h.execute(&q, &[&b], &[], &[]).unwrap();
+    let before = h.encode_replayed();
+    pool.write(16384, &[0u32; N]);
+    h.execute(&q, &[&a], &[], &[]).unwrap();
+    assert!(
+        h.encode_replayed() > before,
+        "A after intervening B must still hit: before={before} after={}",
+        h.encode_replayed()
+    );
+    let done = h.backend.create_fence(0).unwrap();
+    h.execute(&q, &[], &[], &[(&done, 1)]).unwrap();
+    assert!(h.backend.wait(&done, 1, 10_000), "GPU did not finish");
+    let out: Vec<u32> = pool.read(16384, N);
+    assert!(
+        out.iter().enumerate().all(|(i, v)| *v == i as u32 * 4 + 6),
+        "replayed A must match a fresh prep: {:?}",
+        &out[..4]
+    );
+}
+
+/// Full stream fingerprints differ when only Root::Constants values change; the no-constants
+/// and shape ablations still match — names the field that blocks encode-replay identity.
+#[test]
+fn fingerprint_identity_names_root_constants_as_differing_field() {
+    let Some(h) = host() else { return };
+    let pool = Pool::new(&h, 4);
+    pool.write(0, &(0..N as u32).collect::<Vec<_>>());
+    pool.write(16384, &[0u32; N]);
+    let pso = h.compute_pipeline(&fixture_affine(), [64, 1, 1]).unwrap();
+    let mut a = NativeList::default();
+    a.set_compute_pipeline(&pso);
+    a.set_compute_root_constants(0, &[4, 6]);
+    a.set_compute_root_view(1, pool.va(0));
+    a.set_compute_root_view(2, pool.va(16384));
+    a.dispatch((N / 64) as u32, 1, 1).unwrap();
+    let mut ap = NativeList::default();
+    ap.set_compute_pipeline(&pso);
+    ap.set_compute_root_constants(0, &[1, 2]);
+    ap.set_compute_root_view(1, pool.va(0));
+    ap.set_compute_root_view(2, pool.va(16384));
+    ap.dispatch((N / 64) as u32, 1, 1).unwrap();
+    let q = h.backend.create_queue().unwrap();
+    h.execute(&q, &[&a], &[], &[]).unwrap();
+    let (fd0, fr0, fc0, _, _, fs0) = h.finger_dups();
+    h.execute(&q, &[&ap], &[], &[]).unwrap();
+    let (fd1, fr1, fc1, _, _, fs1) = h.finger_dups();
+    assert_eq!(fd1, fd0, "full finger must differ when only constants change");
+    assert_eq!(fr1, fr0, "full recent must not hit when only constants change");
+    assert!(
+        fc1 > fc0,
+        "no-constants finger must match: before={fc0} after={fc1}"
+    );
+    assert!(
+        fs1 > fs0,
+        "shape finger must match: before={fs0} after={fs1}"
+    );
+    pool.write(16384, &[0u32; N]);
+    h.execute(&q, &[&a], &[], &[]).unwrap();
+    let (fd2, fr2, _, _, _, _) = h.finger_dups();
+    assert!(
+        fd2 > fd1 || fr2 > fr1,
+        "identical stream must register as a dup: frame {fd1}->{fd2} recent {fr1}->{fr2}"
+    );
+}
+
 /// Distinct copy addresses must not share an encode-replay prep cache entry (fingerprint covers
 /// src/dst/len; a discriminant-only hash reused the wrong blit Prep).
 #[test]

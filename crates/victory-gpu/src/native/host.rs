@@ -12,7 +12,7 @@ use super::list::{
 };
 use super::memory::PoolTable;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use victory_backend::backend::{
@@ -55,6 +55,24 @@ impl<Buf> Default for PoolHits<Buf> {
     }
 }
 type PoolHit<Buf> = RefCell<PoolHits<Buf>>;
+
+/// How many prior executes' full fingerprints are checked for cross-frame identity.
+const FINGER_RECENT_N: usize = 64;
+
+/// Ablation of [`NativeHost::encode_stream_fingerprint`] to name which field blocks reuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum FingerKind {
+    /// Every field `prep` reads (the live encode-replay key).
+    Full,
+    /// Like Full but `Root::Constants` contribute only their length (not word values).
+    NoConstants,
+    /// Like Full but root views hash as tag only (addresses ignored).
+    NoRootViews,
+    /// Like Full but copy/fill/indirect/vertex/index addresses ignored.
+    NoAddresses,
+    /// Cmd tag + PSO/binding ptrs + lengths only (no roots, addresses, draw state, targets).
+    Shape,
+}
 
 /// What a table scan found a record to be before mirroring it, decoded under one lock of the
 /// view table for the whole table ([`NativeHost::classify`]).
@@ -121,11 +139,27 @@ pub struct NativeHost<B: DescriptorBackend> {
     title_view_n: Cell<u64>,
     /// Cross-execute prep replay when the command stream fingerprint matches (`VICTORY_ENCODE_REPLAY=0` off).
     encode_replay: bool,
-    /// Executes that reused the previous prep set under encode-replay.
+    /// Executes that reused a cached prep set under encode-replay.
     encode_replayed: Cell<u64>,
-    last_encode_finger: Cell<u64>,
-    last_encode_preps: RefCell<Vec<Prep<B>>>,
-    last_encode_heap_ranges: RefCell<Vec<HeapRange>>,
+    /// Finger → (primary preps, heap ranges). World frames have ~38 executes; a single slot
+    /// is thrashed before any stream can repeat (`VICTORY_ENCODE_REPLAY_SLOTS`, default 32).
+    encode_replay_slots: RefCell<Vec<(u64, Vec<Prep<B>>, Vec<HeapRange>)>>,
+    encode_replay_slot_limit: usize,
+    /// Recent full stream fingerprints (cross-frame identity; last [`FINGER_RECENT_N`]).
+    finger_recent: RefCell<VecDeque<u64>>,
+    /// `(interval_id, set)` of full / no-constants / shape fingers seen this frame interval.
+    finger_frame: RefCell<(u64, HashSet<u64>)>,
+    finger_const_frame: RefCell<(u64, HashSet<u64>)>,
+    finger_view_frame: RefCell<(u64, HashSet<u64>)>,
+    finger_addr_frame: RefCell<(u64, HashSet<u64>)>,
+    finger_shape_frame: RefCell<(u64, HashSet<u64>)>,
+    /// Lifetime counts for unit tests ([`Self::finger_dups`]).
+    finger_dup_total: Cell<u64>,
+    finger_const_dup_total: Cell<u64>,
+    finger_view_dup_total: Cell<u64>,
+    finger_addr_dup_total: Cell<u64>,
+    finger_shape_dup_total: Cell<u64>,
+    finger_recent_dup_total: Cell<u64>,
     dense_entries: bool,
     /// Read descriptor records with plain loads where the heap's memory is known readable
     /// (`VICTORY_RECORD_LOADS=0`, or `VICTORY_DENSE_ENTRIES=0`: always through the kernel).
@@ -656,9 +690,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
             title_view_n: Cell::new(0),
             encode_replay: std::env::var("VICTORY_ENCODE_REPLAY").as_deref() != Ok("0"),
             encode_replayed: Cell::new(0),
-            last_encode_finger: Cell::new(0),
-            last_encode_preps: RefCell::new(Vec::new()),
-            last_encode_heap_ranges: RefCell::new(Vec::new()),
+            encode_replay_slots: RefCell::new(Vec::new()),
+            encode_replay_slot_limit: std::env::var("VICTORY_ENCODE_REPLAY_SLOTS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(32)
+                .clamp(1, 256),
+            finger_recent: RefCell::new(VecDeque::with_capacity(FINGER_RECENT_N)),
+            finger_frame: RefCell::new((0, HashSet::new())),
+            finger_const_frame: RefCell::new((0, HashSet::new())),
+            finger_view_frame: RefCell::new((0, HashSet::new())),
+            finger_addr_frame: RefCell::new((0, HashSet::new())),
+            finger_shape_frame: RefCell::new((0, HashSet::new())),
+            finger_dup_total: Cell::new(0),
+            finger_const_dup_total: Cell::new(0),
+            finger_view_dup_total: Cell::new(0),
+            finger_addr_dup_total: Cell::new(0),
+            finger_shape_dup_total: Cell::new(0),
+            finger_recent_dup_total: Cell::new(0),
             table_clean: std::env::var("VICTORY_TABLE_CLEAN").as_deref() != Ok("0"),
             prep_reuse: std::env::var("VICTORY_PREP_REUSE").as_deref() != Ok("0"),
             prep_reused: Cell::new(0),
@@ -959,6 +1008,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Executes that reused a previous prep set (`VICTORY_ENCODE_REPLAY`).
     pub fn encode_replayed(&self) -> u64 {
         self.encode_replayed.get()
+    }
+
+    /// Lifetime fingerprint-identity hits: `(full, recent, no_constants, no_views, no_addrs, shape)`.
+    pub fn finger_dups(&self) -> (u64, u64, u64, u64, u64, u64) {
+        (
+            self.finger_dup_total.get(),
+            self.finger_recent_dup_total.get(),
+            self.finger_const_dup_total.get(),
+            self.finger_view_dup_total.get(),
+            self.finger_addr_dup_total.get(),
+            self.finger_shape_dup_total.get(),
+        )
     }
 
     /// Buffer heap entries promoted lazily to `texture_buffer` views so far.
@@ -4706,8 +4767,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Covers every field `prep` reads so a false match cannot reuse blit/draw Prep for different
     /// addresses, roots, or targets (that left memory waits unmet and Signals stuck in the FIFO).
     fn encode_stream_fingerprint(lists: &[&NativeList<B>]) -> u64 {
+        Self::encode_stream_fingerprint_kind(lists, FingerKind::Full)
+    }
+
+    fn encode_stream_fingerprint_kind(lists: &[&NativeList<B>], kind: FingerKind) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        kind.hash(&mut h);
         lists.len().hash(&mut h);
         for l in lists {
             l.cmds.len().hash(&mut h);
@@ -4727,11 +4793,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         Rc::as_ptr(pso).hash(&mut h);
                         groups.hash(&mut h);
                         threads.hash(&mut h);
-                        indirect.hash(&mut h);
-                        count.hash(&mut h);
-                        records.hash(&mut h);
-                        Self::hash_heaps(&mut h, heaps);
-                        Self::hash_roots(&mut h, root);
+                        if kind != FingerKind::Shape {
+                            if kind != FingerKind::NoAddresses {
+                                indirect.hash(&mut h);
+                                count.hash(&mut h);
+                                records.hash(&mut h);
+                            }
+                            Self::hash_heaps(&mut h, heaps);
+                            Self::hash_roots(&mut h, root, kind);
+                        }
                     }
                     Cmd::Draw {
                         pso,
@@ -4754,16 +4824,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             Some(b) => Rc::as_ptr(b).hash(&mut h),
                             None => 0usize.hash(&mut h),
                         }
+                        if kind == FingerKind::Shape {
+                            continue;
+                        }
                         core::mem::discriminant(topology).hash(&mut h);
                         Self::hash_draw_state(&mut h, state);
                         Self::hash_draw_call(&mut h, call);
-                        vertex.hash(&mut h);
-                        index.hash(&mut h);
-                        indirect.hash(&mut h);
-                        count.hash(&mut h);
-                        records.hash(&mut h);
+                        if kind != FingerKind::NoAddresses {
+                            vertex.hash(&mut h);
+                            index.hash(&mut h);
+                            indirect.hash(&mut h);
+                            count.hash(&mut h);
+                            records.hash(&mut h);
+                        }
                         Self::hash_heaps(&mut h, heaps);
-                        Self::hash_roots(&mut h, root);
+                        Self::hash_roots(&mut h, root, kind);
                         targets.color.len().hash(&mut h);
                         for t in &targets.color {
                             Rc::as_ptr(t).hash(&mut h);
@@ -4778,15 +4853,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     Cmd::Copy { dst, src, len } => {
                         2u8.hash(&mut h);
-                        dst.hash(&mut h);
-                        src.hash(&mut h);
-                        len.hash(&mut h);
+                        if kind != FingerKind::Shape && kind != FingerKind::NoAddresses {
+                            dst.hash(&mut h);
+                            src.hash(&mut h);
+                            len.hash(&mut h);
+                        }
                     }
                     Cmd::Fill { dst, len, value } => {
                         3u8.hash(&mut h);
-                        dst.hash(&mut h);
-                        len.hash(&mut h);
-                        value.hash(&mut h);
+                        if kind != FingerKind::Shape && kind != FingerKind::NoAddresses {
+                            dst.hash(&mut h);
+                            len.hash(&mut h);
+                            value.hash(&mut h);
+                        }
                     }
                     Cmd::CopyTexture {
                         src,
@@ -4800,15 +4879,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         dst_origin,
                     } => {
                         4u8.hash(&mut h);
-                        Rc::as_ptr(src).hash(&mut h);
-                        src_mip.hash(&mut h);
-                        src_slice.hash(&mut h);
-                        src_origin.hash(&mut h);
-                        size.hash(&mut h);
-                        Rc::as_ptr(dst).hash(&mut h);
-                        dst_mip.hash(&mut h);
-                        dst_slice.hash(&mut h);
-                        dst_origin.hash(&mut h);
+                        if kind != FingerKind::Shape && kind != FingerKind::NoAddresses {
+                            Rc::as_ptr(src).hash(&mut h);
+                            src_mip.hash(&mut h);
+                            src_slice.hash(&mut h);
+                            src_origin.hash(&mut h);
+                            size.hash(&mut h);
+                            Rc::as_ptr(dst).hash(&mut h);
+                            dst_mip.hash(&mut h);
+                            dst_slice.hash(&mut h);
+                            dst_origin.hash(&mut h);
+                        }
                     }
                     Cmd::CopyBufferToTexture {
                         src,
@@ -4822,15 +4903,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         dst_origin,
                     } => {
                         5u8.hash(&mut h);
-                        src.hash(&mut h);
-                        len.hash(&mut h);
-                        row_pitch.hash(&mut h);
-                        slice_pitch.hash(&mut h);
-                        size.hash(&mut h);
-                        Rc::as_ptr(dst).hash(&mut h);
-                        dst_mip.hash(&mut h);
-                        dst_slice.hash(&mut h);
-                        dst_origin.hash(&mut h);
+                        if kind != FingerKind::Shape && kind != FingerKind::NoAddresses {
+                            src.hash(&mut h);
+                            len.hash(&mut h);
+                            row_pitch.hash(&mut h);
+                            slice_pitch.hash(&mut h);
+                            size.hash(&mut h);
+                            Rc::as_ptr(dst).hash(&mut h);
+                            dst_mip.hash(&mut h);
+                            dst_slice.hash(&mut h);
+                            dst_origin.hash(&mut h);
+                        }
                     }
                     Cmd::CopyTextureToBuffer {
                         src,
@@ -4844,15 +4927,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         slice_pitch,
                     } => {
                         6u8.hash(&mut h);
-                        Rc::as_ptr(src).hash(&mut h);
-                        src_mip.hash(&mut h);
-                        src_slice.hash(&mut h);
-                        src_origin.hash(&mut h);
-                        size.hash(&mut h);
-                        dst.hash(&mut h);
-                        len.hash(&mut h);
-                        row_pitch.hash(&mut h);
-                        slice_pitch.hash(&mut h);
+                        if kind != FingerKind::Shape && kind != FingerKind::NoAddresses {
+                            Rc::as_ptr(src).hash(&mut h);
+                            src_mip.hash(&mut h);
+                            src_slice.hash(&mut h);
+                            src_origin.hash(&mut h);
+                            size.hash(&mut h);
+                            dst.hash(&mut h);
+                            len.hash(&mut h);
+                            row_pitch.hash(&mut h);
+                            slice_pitch.hash(&mut h);
+                        }
                     }
                     Cmd::Clear {
                         color,
@@ -4860,6 +4945,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         rects,
                     } => {
                         7u8.hash(&mut h);
+                        if kind == FingerKind::Shape {
+                            continue;
+                        }
                         match color {
                             Some((t, c)) => {
                                 true.hash(&mut h);
@@ -4916,6 +5004,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         auto_exposure,
                     } => {
                         8u8.hash(&mut h);
+                        if kind == FingerKind::Shape {
+                            continue;
+                        }
                         scaler.hash(&mut h);
                         Rc::as_ptr(color).hash(&mut h);
                         Rc::as_ptr(depth).hash(&mut h);
@@ -4947,6 +5038,80 @@ impl<B: DescriptorBackend> NativeHost<B> {
         h.finish()
     }
 
+    /// Record whether this stream's fingerprint (full / no-constants / shape) matched an earlier
+    /// execute this frame or in the last [`FINGER_RECENT_N`] executes. Cheap; answers whether
+    /// encode-replay can ever hit on this workload.
+    fn note_stream_fingerprint(&self, lists: &[&NativeList<B>], full: u64) {
+        if lists.is_empty() || full == 0 {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        let interval = if frame_time::enabled() {
+            frame_time::interval_id()
+        } else {
+            0
+        };
+        #[cfg(not(target_os = "macos"))]
+        let interval = 0u64;
+
+        let mut recent = self.finger_recent.borrow_mut();
+        if recent.iter().any(|f| *f == full) {
+            self.finger_recent_dup_total
+                .set(self.finger_recent_dup_total.get() + 1);
+            #[cfg(target_os = "macos")]
+            frame_time::count(Metric::FingerRecent, 1);
+        }
+        recent.push_back(full);
+        while recent.len() > FINGER_RECENT_N {
+            recent.pop_front();
+        }
+        drop(recent);
+
+        let track = |slot: &RefCell<(u64, HashSet<u64>)>, finger: u64, on_dup: &dyn Fn()| {
+            let mut g = slot.borrow_mut();
+            if g.0 != interval {
+                g.0 = interval;
+                g.1.clear();
+            }
+            if !g.1.insert(finger) {
+                on_dup();
+            }
+        };
+        track(&self.finger_frame, full, &|| {
+            self.finger_dup_total.set(self.finger_dup_total.get() + 1);
+            #[cfg(target_os = "macos")]
+            frame_time::count(Metric::FingerDup, 1);
+        });
+        let no_const = Self::encode_stream_fingerprint_kind(lists, FingerKind::NoConstants);
+        track(&self.finger_const_frame, no_const, &|| {
+            self.finger_const_dup_total
+                .set(self.finger_const_dup_total.get() + 1);
+            #[cfg(target_os = "macos")]
+            frame_time::count(Metric::FingerConstDup, 1);
+        });
+        let no_views = Self::encode_stream_fingerprint_kind(lists, FingerKind::NoRootViews);
+        track(&self.finger_view_frame, no_views, &|| {
+            self.finger_view_dup_total
+                .set(self.finger_view_dup_total.get() + 1);
+            #[cfg(target_os = "macos")]
+            frame_time::count(Metric::FingerViewDup, 1);
+        });
+        let no_addrs = Self::encode_stream_fingerprint_kind(lists, FingerKind::NoAddresses);
+        track(&self.finger_addr_frame, no_addrs, &|| {
+            self.finger_addr_dup_total
+                .set(self.finger_addr_dup_total.get() + 1);
+            #[cfg(target_os = "macos")]
+            frame_time::count(Metric::FingerAddrDup, 1);
+        });
+        let shape = Self::encode_stream_fingerprint_kind(lists, FingerKind::Shape);
+        track(&self.finger_shape_frame, shape, &|| {
+            self.finger_shape_dup_total
+                .set(self.finger_shape_dup_total.get() + 1);
+            #[cfg(target_os = "macos")]
+            frame_time::count(Metric::FingerShapeDup, 1);
+        });
+    }
+
     fn hash_heaps(h: &mut impl std::hash::Hasher, heaps: &(Option<Rc<NativeHeap<B>>>, Option<Rc<NativeHeap<B>>>)) {
         use std::hash::Hash;
         match &heaps.0 {
@@ -4959,7 +5124,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
-    fn hash_roots(h: &mut impl std::hash::Hasher, root: &[Option<Root<B>>]) {
+    fn hash_roots(h: &mut impl std::hash::Hasher, root: &[Option<Root<B>>], kind: FingerKind) {
         use std::hash::Hash;
         root.len().hash(h);
         for r in root {
@@ -4967,11 +5132,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 None => 0u8.hash(h),
                 Some(Root::View(v)) => {
                     1u8.hash(h);
-                    v.hash(h);
+                    if kind != FingerKind::NoRootViews {
+                        v.hash(h);
+                    }
                 }
                 Some(Root::Constants(c)) => {
                     2u8.hash(h);
-                    c.hash(h);
+                    c.len().hash(h);
+                    // Full and address/view ablations still hash constant words; only NoConstants skips them.
+                    if kind != FingerKind::NoConstants {
+                        c.hash(h);
+                    }
                 }
                 Some(Root::Table(heap, i)) => {
                     3u8.hash(h);
@@ -5547,19 +5718,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 && !matches!(dirty_peek, super::memory::DirtyRanges::Full)
                 && !self.dirty_hits_title_views(&dirty_peek));
         let stream_finger = Self::encode_stream_fingerprint(lists);
+        self.note_stream_fingerprint(lists, stream_finger);
         let mut encode_cache: Option<(Vec<Prep<B>>, usize)> = None;
         let mut encode_ranges: Option<Vec<HeapRange>> = None;
-        if self.encode_replay
-            && pool_views_clean
-            && !lists.is_empty()
-            && stream_finger != 0
-            && stream_finger == self.last_encode_finger.get()
-        {
-            let preps = std::mem::take(&mut *self.last_encode_preps.borrow_mut());
-            let ranges = std::mem::take(&mut *self.last_encode_heap_ranges.borrow_mut());
-            if !preps.is_empty() {
-                encode_cache = Some((preps, 0));
-                encode_ranges = Some(ranges);
+        if self.encode_replay && pool_views_clean && !lists.is_empty() && stream_finger != 0 {
+            let mut slots = self.encode_replay_slots.borrow_mut();
+            if let Some(i) = slots.iter().position(|(f, _, _)| *f == stream_finger) {
+                let (_, preps, ranges) = slots.remove(i);
+                if !preps.is_empty() {
+                    encode_cache = Some((preps, 0));
+                    encode_ranges = Some(ranges);
+                }
             }
         }
         #[cfg(target_os = "macos")]
@@ -5866,13 +6035,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
             i = j;
         }
 
-        // Record primary prep for the next identical stream while roots are still filled.
+        // Record primary prep for this stream while roots are still filled.
         // Store even when this execute saw pool dirty (so the next clean frame can hit).
         // Primary-only: EI expansions are rebuilt by more_records on replay.
+        // Multi-slot LRU: world ~38 executes/frame thrash a single last-finger slot.
         if self.encode_replay && !encode_store.is_empty() && stream_finger != 0 {
-            *self.last_encode_preps.borrow_mut() = encode_store;
-            *self.last_encode_heap_ranges.borrow_mut() = heap_ranges.clone();
-            self.last_encode_finger.set(stream_finger);
+            let mut slots = self.encode_replay_slots.borrow_mut();
+            slots.retain(|(f, _, _)| *f != stream_finger);
+            slots.push((stream_finger, encode_store, heap_ranges.clone()));
+            let lim = self.encode_replay_slot_limit.max(1);
+            while slots.len() > lim {
+                slots.remove(0);
+            }
         }
         // Move root args out of prep before borrowing prep buffers into passes (no RootArgs clone).
         let mut roots: Vec<RootArgs> = preps.iter_mut().map(|p| std::mem::take(&mut p.root)).collect();
