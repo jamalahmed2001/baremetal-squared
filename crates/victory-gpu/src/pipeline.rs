@@ -200,6 +200,8 @@ impl Shader {
         let hash = blake3::hash(bytes).to_hex()[..16].to_owned();
         #[cfg(any(windows, test, target_os = "macos"))]
         crate::ray_skip::note_program(stage, &hash, bytes);
+        #[cfg(any(windows, test, target_os = "macos"))]
+        crate::ambient::note_program(stage, &hash, bytes);
         Shader {
             stage,
             hash,

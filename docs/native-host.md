@@ -2853,6 +2853,17 @@ a real metadata pointer cannot be served on Metal. Format and tiling fields stay
 title's pieces, the host's options. The story-load log of issue #110 (Series S) has three
 compute programs refused with the old message.
 
+## `VICTORY_AMBIENT` / `=estimate` (ray-traced indirect light stand-in)
+
+Unset / `0` / `off` leaves the title's probe resolve. `=1` is a constant ambient
+stand-in after `CS_ScreenProbes_TemporalResolve_*` (Belobug); `=estimate` or
+`estimate:<share>` estimates light from on-screen radiance (avatarmanz). Policy
+and program classification are ported; **native Metal inject of the passes is not
+yet wired** (fork uses D3D12), so the picture is unchanged until that lands.
+Sibling knobs (`VICTORY_AMBIENT_FLOOR`, `_LEFT`, `_SKY`, …) apply only when the
+parent is on. Hand-port of pragyaangaur/VIctory-macOS `ambient_set.rs` /
+`ambient_estimate_set.rs`.
+
 ## `VICTORY_RAY_SKIP` (white ray flashes / probe noise)
 
 While the BVH builder is held back (the default unless `VICTORY_BVH_BUILDER=1`),

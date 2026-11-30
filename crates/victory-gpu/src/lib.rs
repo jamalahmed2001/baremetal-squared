@@ -54,6 +54,15 @@ mod placement;
 mod primitive;
 pub mod query;
 pub mod queue;
+// Plain std + env wiring; Metal inject of the passes is not ported yet.
+#[cfg(any(windows, test, target_os = "macos"))]
+mod ambient;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test, target_os = "macos"))]
+mod ambient_estimate_set;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, test, target_os = "macos"))]
+mod ambient_set;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test, target_os = "macos"))]
 mod ray_skip;
