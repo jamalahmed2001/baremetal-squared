@@ -106,6 +106,33 @@ fn msc_crash_name(dxil: &[u8]) -> String {
     format!("msc-crash-{}", &key(&[b"msc crash", os_build().as_bytes(), dxil])[..32])
 }
 
+/// Whether converting `dxil` returned a soft IRError on an earlier run on this OS build
+/// ([`remember_msc_refusal`]). Keyed by the DXIL alone, same as crashes.
+pub fn msc_refused(dxil: &[u8]) -> Option<(u32, String)> {
+    let d = dir()?;
+    let bytes = read(d, &msc_refusal_name(dxil))?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let (code, msg) = text.split_once('\n')?;
+    Some((code.parse().ok()?, msg.to_owned()))
+}
+
+/// Remembers that converting `dxil` failed with a soft IRError, so later runs refuse it at once
+/// without spawning a worker or printing again.
+pub fn remember_msc_refusal(dxil: &[u8], code: u32, msg: &str) {
+    if let Some(d) = dir() {
+        write(d, &msc_refusal_name(dxil), format!("{code}\n{msg}").as_bytes());
+    }
+}
+
+fn msc_refusal_name(dxil: &[u8]) -> String {
+    format!("msc-refuse-{}", &key(&[b"msc refuse", os_build().as_bytes(), dxil])[..32])
+}
+
+/// Short hex of a DXIL blob for refusal log lines (stable across runs).
+pub fn dxil_hash_short(dxil: &[u8]) -> String {
+    key(&[dxil])[..16].to_string()
+}
+
 /// The OS build (`kern.osversion`), empty if it cannot be read.
 #[cfg(not(target_os = "macos"))]
 fn os_build() -> String {
@@ -144,6 +171,14 @@ mod tests {
         assert!(msc_crashed(b"paired dxil"));
         assert!(!msc_crashed(b"other dxil"));
         assert!(!crashed(b"paired dxil"));
+        assert!(msc_refused(b"paired dxil").is_none());
+        remember_msc_refusal(b"bad dxil", 4, "Resource SRV not in root signature");
+        assert_eq!(
+            msc_refused(b"bad dxil"),
+            Some((4, "Resource SRV not in root signature".into()))
+        );
+        assert!(msc_refused(b"other dxil").is_none());
+        assert!(!msc_crashed(b"bad dxil"));
     }
 
     #[test]
