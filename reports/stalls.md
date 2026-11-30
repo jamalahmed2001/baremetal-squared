@@ -3,7 +3,8 @@
 Date: 2026-11-30  
 Branch: `fix/title-wait-stalls`  
 Worktree: `upstream/wt-stalls`  
-Baseline log: `Native-Victory-arm64-recomp/runs/next-004016.log` (intro-fix + green pair)
+Commits: `d87b797a` (counter), `f80a5128` (report)  
+Binary: `target-stalls-arm/aarch64-apple-darwin/release/victory` sha16=`2de5486389484e64`
 
 ## Symptom (CONFIRMED, 4016)
 
@@ -13,65 +14,68 @@ First 2000 `frame time` lines:
 |---|---|
 | frames >60 ms | **50 (2.5%)** |
 | worst wall | **2808 ms** |
-| hitch `import` median / max | **7017 / 128309 ms** (summed over threads) |
+| hitch `import` median / max | **7017 / 128309 ms** |
 | hitch `import_max` median / max | **223 / 2808 ms** |
 | hitch guest / gpu / lock_held med | **89 / 1.1 / 21 ms** |
 | hitch `present` / `drawable` | **0** |
 | hitch `fence_polls` | **0** on 49/50 |
 
-Hottest import on hitch frames: `KERNEL32.dll!WaitForSingleObject` (then `Sleep`). `import_max` matches `wall` on the worst frames → one wait call spans the hitch. GPU is idle (`gpu ~1 ms`); the crash-shaped `kIOGPUCommandBufferCallbackErrorTimeout` is the same starvation (no CBs while blocked).
+Hottest import: `KERNEL32.dll!WaitForSingleObject`. GPU idle while blocked → same shape as later `kIOGPUCommandBufferCallbackErrorTimeout`.
 
-## What it is not (CONFIRMED from 4016 + code)
+## Counter (CONFIRMED `d87b797a`)
 
-| suspect | evidence |
+`VICTORY_TRACE_FRAME_TIME=1` emits `frame waits:` ranking `kind/timeout/{got|to}` for every finished `WaitForSingleObject`.  
+`fence_event` = handle currently registered with `SetEventOnCompletion`.  
+Test: `frame_time::tests::wait_sites_rank_by_elapsed`.
+
+## Hitch kind (CONFIRMED, run 4025 partial — killed ~8 s / 79 frames)
+
+On hitch frames (`wall>60`):
+
+| bucket | role on worst hitch (wall 2761) |
 |---|---|
-| Drawable / present | `present=0 drawable=0` on hitches |
-| `fence_wait` / `fence_poll` TITLE path | `fence_waits=0`, `fence_polls≈0`; timer_fences ~0 |
-| `Event::wait` 1 ms poll | parks on Condvar (`victory-platform` macOS Event) |
-| TITLE held for seconds | hitch `lock_held` median 21 ms |
+| **`event/tinf/got`** | **n=5293 ms=15295 max=1524** — dominant |
+| **`sem/tinf/got`** | n=7098 ms=1755 max=1124 |
+| `sem/t1/to` | n=93 — 1 ms poll timeouts (background) |
+| **`fence_event/*`** | **0 / 2 hitch lines** |
 
-## Counter (landed `d87b797a`)
+So the title is blocked on ordinary `CreateEventW` / `CreateSemaphoreW` objects with `INFINITE` (and some 1 ms semaphore polls), **not** on fence `SetEventOnCompletion` waiters, and not on a polled `Event::wait` implementation (Condvar park).
 
-Under `VICTORY_TRACE_FRAME_TIME=1`, each present emits `frame waits:` ranking up to eight
-`WaitForSingleObject` buckets: `kind/timeout/{got|to}` with `n=`, `ms=`, `max=`.
+Also ruled out from 4016: present/drawable, `fence_wait`/`fence_poll` TITLE path, multi-second `lock_held`.
 
-Kinds: `fence_event` (handle registered with `SetEventOnCompletion`), `event`, `sem`,
-`thread`, `mutex`, `timer`, `other`. Timeouts: `t0`, `t1`, `t2_16`, `t17_100`, `t101_1k`,
-`t1k_plus`, `tinf`.
+## What we still need
 
-Unit test: `frame_time::tests::wait_sites_rank_by_elapsed`.
+1. **Which** event/semaphore (create site / owner). Arm64 `caller_chain` is empty in this host; next counter should tag handles without guest frames (create seq + long-wait log, or host backtrace under a `VICTORY_*` switch).
+2. Full quiet 240 s intro (4025/4026 were SIGKILL’d mid-run; no DONE; no new `.ips` — likely external `pkill -x victory` / fleet). Bar needs hitch rate + `import_max` after a fix.
+3. World run for IOGPU timeout — only after intro hitch rate moves.
 
-## Working hypothesis (ASSUMED until 4025 `frame waits:`)
+## Working hypothesis (ASSUMED)
 
-Title blocked on a sync object our HLE signals late. Leading candidates after the counter:
+Something signals job-pool events / semaphores late (or many waiters unblock in one burst, charging open `import_max` to that present). Not the Metal completed-value cell / timer fence poll path.
 
-1. **`fence_event`**: GPU `publish_cells` raises the completed-value cell, but
-   `SetEventOnCompletion` waiters only wake on `fence::set` / `sync_host_changed`
-   (timer refresh or `GetCompletedValue`). `timer_needed` ignores outstanding completion
-   waiters (`held` / `requested` / `back` only).
-2. **`sem` / job-pool events**: workers delayed; not a fence.
-3. Short `t1` timeouts × high `n` (poll loop) vs one `tinf/got` spanning seconds.
+## Measure table
 
-## Measure (run 4025)
-
-Queued on shared `game.lock` with load1 `< 8` then lockf. Env: `VICTORY_TRACE_FRAME_TIME=1`,
-`VICTORY_PASSES_PER_BUFFER=8`, 240 s TERM. Binary:
-`wt-stalls/target-stalls-arm/aarch64-apple-darwin/release/victory` @ `d87b797a`.
-Log: `runs/next-004025.log`.
-
-| | before (4016) | after (4025 counter-only) |
+| | before (4016) | after (4025 counter-only, partial) |
 |---|---|---|
-| intro >60 ms / 2000 | **50 (2.5%)** | *queued* |
-| hitch `import_max` med/max | **223 / 2808** | *queued* |
-| `frame waits:` on hitch | (none) | *queued* |
-| IOGPU CB timeout (world) | (same bug shape) | not yet |
+| intro >60 ms / frames | **50 / 2000 (2.5%)** | 2 / 79 (same shape; run killed) |
+| hitch `import_max` med/max | **223 / 2808** | 1006 / 1660 (n=2) |
+| hitch `frame waits:` top | (none) | **`event/tinf/got`, `sem/tinf/got`** |
+| `fence_event` on hitch | — | **absent** |
+| IOGPU CB timeout | same bug shape | not measured |
 
-## Verdict so far
+## Verdict
 
 | item | status |
 |---|---|
-| Hitch = host-import wait, not GPU/present | **CONFIRMED** (4016) |
-| Wait attribution counter | **CONFIRMED** (`d87b797a`) |
-| Named object kind on hitch | **BLOCKED** (4025 not GO yet) |
-| Fix + hitch rate / import_max down | pending kind |
-| IOGPU timeout gone | pending world prove after fix |
+| Hitch = host-import wait, not GPU/present | **CONFIRMED** |
+| Wait kind on hitch = event/sem INFINITE, not fence_event | **CONFIRMED** (4025) |
+| Attribution counter | **CONFIRMED** |
+| Named create-site / late signaler | **BLOCKED** (need handle tag; arm64 no guest chain) |
+| Fix + hitch rate / import_max down | pending |
+| IOGPU timeout gone | pending |
+
+## Runs
+
+- 4016 baseline: `Native-Victory-arm64-recomp/runs/next-004016.log`
+- 4025 counter prove (killed): `.../next-004025.log` — use for kind, not rate
+- 4026 retry (killed): `.../next-004026.log`
