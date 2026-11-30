@@ -1,4 +1,4 @@
-//! `VICTORY_FRAME_DEPTH` (1..=3, default 1): promote CPU-held queue/memory waits to GPU
+//! `VICTORY_FRAME_DEPTH` (1..=3, default 2): promote CPU-held queue/memory waits to GPU
 //! event waits once their producer is in flight, so host prep of frame N+1 can overlap GPU of N.
 
 use std::cell::Cell;
@@ -7,7 +7,7 @@ thread_local! {
     static FORCE: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
-/// Pipeline depth from `VICTORY_FRAME_DEPTH` (1..=3, default 1).
+/// Pipeline depth from `VICTORY_FRAME_DEPTH` (1..=3, default 2).
 pub fn frame_depth() -> usize {
     if let Some(d) = FORCE.with(|c| c.get()) {
         return d;
@@ -17,7 +17,7 @@ pub fn frame_depth() -> usize {
         std::env::var("VICTORY_FRAME_DEPTH")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(1)
+            .unwrap_or(2)
             .clamp(1, 3)
     })
 }
