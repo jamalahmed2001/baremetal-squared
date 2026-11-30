@@ -3702,3 +3702,20 @@ Whether this was the bunk bed's shards is not proven: two headless runs with the
 pass trace at the 9th world present, one with `VICTORY_DEBUG_PS=id`) showed no shards in their
 G-buffer, and no "with a gap" view, but each run's camera showed another scene (a character close
 up, a garden wall), not the cell.
+
+## The descriptor remirror must not maintain a per-page index on its hot path
+
+`329c100a` added a page-keyed index (`title_view_pages`, then `title_view_owners`) so that
+`follow_title_pages` could bulk-skip when dirty pages miss every followed view. `set_title_view`
+maintains that index, and `set_title_view` runs **once per remirror** (from `mirror_record` /
+`mirror_quick`); its `cover_title_view_pages` walked `len / 4 KiB` pages per call, so the large
+#258 G-buffer views cost thousands of map operations per mirror. World `remirror` went 32 -> 312 ms
+(~10x) with every work count unchanged (`remirrors`, `device_mirrors`, `mirror_batches`,
+`table_scan`, `table_entries_skipped`), which is the signature of a per-operation cost.
+
+The fix (`1bdfb0dc`, `host.rs`) keeps `set_title_view` O(1) and answers the dirty-overlap question
+by scanning the (few) followed views' 16 KiB ranges, once per follow / submit. World `remirror`
+returned to 14 ms and `wall` to 205 ms (4.87 fps), below the pre-regression 32 ms because the old
+code still paid part of the maintenance. Rule: nothing keyed per page goes on the mirror path.
+
+Details and the bisect table: `reports/world-host-regression.md`.
