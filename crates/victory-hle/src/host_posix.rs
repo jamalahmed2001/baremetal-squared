@@ -121,7 +121,12 @@ pub extern "system" fn Sleep(ms: u32) {
         std::thread::yield_now();
         return;
     }
+    let started = std::time::Instant::now();
     thread::sleep(Duration::from_millis(u64::from(ms)));
+    if victory_gpu::frame_time::enabled() && ms >= 50 {
+        // seq carries the asked-for ms so hitch frames name long Sleep calls.
+        victory_gpu::frame_time::note_long_wait("sleep", ms, started.elapsed(), true);
+    }
 }
 
 // Memory.
@@ -532,7 +537,17 @@ pub extern "system" fn CreateEventW(
     _name: *const u16,
 ) -> *mut c_void {
     match Event::new(manual_reset != 0, initial != 0) {
-        Ok(e) => new_handle(Object::Event(Arc::new(e))),
+        Ok(e) => {
+            let h = new_handle(Object::Event(Arc::new(e)));
+            if std::env::var_os("VICTORY_TRACE_HANDLES").is_some() {
+                tracing::warn!(
+                    "event {h:?} manual={} initial={}",
+                    manual_reset != 0,
+                    initial != 0
+                );
+            }
+            h
+        }
         Err(_) => {
             set_error(ERROR_NOT_ENOUGH_MEMORY);
             std::ptr::null_mut()
@@ -547,6 +562,20 @@ fn event_of(handle: *mut c_void) -> Option<Arc<Event>> {
     }
 }
 
+fn trace_signal(kind: &str, handle: *mut c_void) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TRACE_SIGNALS").is_some()) {
+        return;
+    }
+    let seq = lock(&HANDLE_SEQ)
+        .get(&(handle as usize))
+        .copied()
+        .unwrap_or(0);
+    let thread = std::thread::current();
+    let name = thread.name().unwrap_or("?");
+    tracing::warn!("{kind} seq={seq} handle={handle:?} host_thread={name}");
+}
+
 pub extern "system" fn SetEvent(handle: *mut c_void) -> i32 {
     let Some(e) = event_of(handle) else {
         set_error(ERROR_INVALID_HANDLE);
@@ -554,6 +583,7 @@ pub extern "system" fn SetEvent(handle: *mut c_void) -> i32 {
     };
     e.set();
     sync::signalled();
+    trace_signal("SetEvent", handle);
     1
 }
 
@@ -613,6 +643,7 @@ pub extern "system" fn ReleaseSemaphore(
     match s.release(count as u32) {
         Some(before) => {
             sync::signalled();
+            trace_signal("ReleaseSemaphore", handle);
             if !previous.is_null() {
                 // SAFETY: the title passes a valid pointer or null.
                 unsafe { previous.write(before as i32) };

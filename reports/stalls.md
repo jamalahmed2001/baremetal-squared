@@ -3,8 +3,8 @@
 Date: 2026-11-30  
 Branch: `fix/title-wait-stalls`  
 Worktree: `upstream/wt-stalls`  
-Commits: `d87b797a` (counter), `f80a5128` (report)  
-Binary: `target-stalls-arm/aarch64-apple-darwin/release/victory` sha16=`2de5486389484e64`
+Commits: `d87b797a` (kind counter), `607a68f8` (create-seq), plus got|to / signals (pending)  
+Binary (4028): `target-stalls-arm/.../victory-stalls` sha16=`9268da4977da3f62`
 
 ## Symptom (CONFIRMED, 4016)
 
@@ -22,60 +22,92 @@ First 2000 `frame time` lines:
 
 Hottest import: `KERNEL32.dll!WaitForSingleObject`. GPU idle while blocked → same shape as later `kIOGPUCommandBufferCallbackErrorTimeout`.
 
-## Counter (CONFIRMED `d87b797a`)
+## Counter (CONFIRMED)
 
-`VICTORY_TRACE_FRAME_TIME=1` emits `frame waits:` ranking `kind/timeout/{got|to}` for every finished `WaitForSingleObject`.  
-`fence_event` = handle currently registered with `SetEventOnCompletion`.  
-Test: `frame_time::tests::wait_sites_rank_by_elapsed`.
+`VICTORY_TRACE_FRAME_TIME=1` emits:
 
-## Hitch kind (CONFIRMED, run 4025 partial — killed ~8 s / 79 frames)
+- `frame waits:` — `kind/timeout/{got|to}` for every finished `WaitForSingleObject` (`fence_event` = `SetEventOnCompletion` waiter).
+- `frame long waits:` — waits ≥50 ms named by create-seq (`kind#seqN[/got|/to]`).
+
+`VICTORY_TRACE_HANDLES=1` logs `handle … seq=N (kind) made at …` (arm64 guest chain empty).  
+`VICTORY_TRACE_SIGNALS=1` logs `SetEvent` / `ReleaseSemaphore` with seq + host thread name (lighter than full handle flood).
+
+## Hitch kind (CONFIRMED, 4025 / 4028)
 
 On hitch frames (`wall>60`):
 
-| bucket | role on worst hitch (wall 2761) |
+| bucket | role |
 |---|---|
-| **`event/tinf/got`** | **n=5293 ms=15295 max=1524** — dominant |
-| **`sem/tinf/got`** | n=7098 ms=1755 max=1124 |
-| `sem/t1/to` | n=93 — 1 ms poll timeouts (background) |
-| **`fence_event/*`** | **0 / 2 hitch lines** |
+| **`event/tinf/got`** | **dominant** — INFINITE waits that eventually signal |
+| **`sem/t101_1k/to`**, **`sem/t1k_plus/to`** | title 1 s-class timeout polls (often empty) |
+| `sem/t1/to` | 1 ms semaphore polls (background CPU) |
+| **`fence_event/*`** | **absent** on hitch lines |
 
-So the title is blocked on ordinary `CreateEventW` / `CreateSemaphoreW` objects with `INFINITE` (and some 1 ms semaphore polls), **not** on fence `SetEventOnCompletion` waiters, and not on a polled `Event::wait` implementation (Condvar park).
+Ruled out: present/drawable, TITLE multi-second `lock_held`, polled `Event::wait` (Condvar park), fence completed-value cell path.
 
-Also ruled out from 4016: present/drawable, `fence_wait`/`fence_poll` TITLE path, multi-second `lock_held`.
+## Named handles (CONFIRMED, 4028 + TRACE_HANDLES)
 
-## What we still need
+Create burst at boot (~T+1.5 s), same millisecond:
 
-1. **Which** event/semaphore (create site / owner). Arm64 `caller_chain` is empty in this host; next counter should tag handles without guest frames (create seq + long-wait log, or host backtrace under a `VICTORY_*` switch).
-2. Full quiet 240 s intro (4025/4026 were SIGKILL’d mid-run; no DONE; no new `.ips` — likely external `pkill -x victory` / fleet). Bar needs hitch rate + `import_max` after a fix.
-3. World run for IOGPU timeout — only after intro hitch rate moves.
+| seq | kind | role on hitch |
+|---|---|---|
+| **287–294** | event | pool-adjacent; long INFINITE `got` |
+| **295–302** | thread | workers created with those events |
+| **303–307** | event | **worst first hitch** (~2.7–3.1 s `got`) |
+| **308+** | thread | more workers |
+| **675** | sem `initial=0 max=32767` | appears on many hitches with **max≈1005 ms** |
+| **970–977** | sem + thread pairs | later pool; short timeout polls |
+
+**sem#seq675:** ledger stayed at `released 1, taken 1` for ~3 minutes then `2/2` — successful takes are rare. The hundreds of `long waits` lines are almost all **timeouts** (title `WaitForSingleObject(sem, ~1000)` retry), not late INFINITE signals. Still burns import time on hitch frames.
+
+**event#seq303–307:** INFINITE `got` after seconds — true late `SetEvent` from the worker side (create sits next to `CreateThread` handles).
+
+4028 hitch wait ms (all hitch frames, aggregated): `event/tinf/got` ≫ sem timeout buckets.
+
+## Quiet intro rate (4028, CAUTION)
+
+240 s headless, `VICTORY_PASSES_PER_BUFFER=8`, DONE rc=143 (TERM).
+
+| | 4016 first 2000 | 4028 first 2000 | 4028 all 3615 |
+|---|---|---|---|
+| >60 ms | **50 (2.5%)** | 10 (0.50%) | 139 (3.85%) |
+| hitch `import_max` med/max | **223 / 2808** | 315 / 4516 | 393 / 10165 |
+
+**Do not treat 4028 as a rate win:** `VICTORY_TRACE_HANDLES=1` flooded create/ledger lines (I/O), and later walls hit 10 s. Use 4028 for **attribution only**. Clean rate prove = TRACE_FRAME_TIME only (no TRACE_HANDLES).
 
 ## Working hypothesis (ASSUMED)
 
-Something signals job-pool events / semaphores late (or many waiters unblock in one burst, charging open `import_max` to that present). Not the Metal completed-value cell / timer fence poll path.
+Title thread-pool completion **events** (seq 303–307 / 287–294) are `SetEvent`’d late because the workers that should signal them are themselves stuck in short semaphore polls / CondVar sleeps / other guest work — not because our Event Condvar fails to wake. Secondary cost: near-idle work semaphores polled at ~1 s (`sem#seq675`).
+
+Next prove: `VICTORY_TRACE_SIGNALS=1` on a short run to name the host thread that `SetEvent`s 303–307; clean 240 s rate without handle flood; then one fix that does not drop work.
+
+Also noted (not yet proved on hitch path): HLE `SubmitThreadpoolWork` does `std::thread::spawn` per submission (`system.rs`) instead of a bounded pool — worth a spawn-rate counter.
 
 ## Measure table
 
-| | before (4016) | after (4025 counter-only, partial) |
-|---|---|---|
-| intro >60 ms / frames | **50 / 2000 (2.5%)** | 2 / 79 (same shape; run killed) |
-| hitch `import_max` med/max | **223 / 2808** | 1006 / 1660 (n=2) |
-| hitch `frame waits:` top | (none) | **`event/tinf/got`, `sem/tinf/got`** |
-| `fence_event` on hitch | — | **absent** |
-| IOGPU CB timeout | same bug shape | not measured |
+| | before (4016) | 4028 (handles, attribution) | after fix |
+|---|---|---|---|
+| intro >60 ms / frames | **50 / 2000 (2.5%)** | 10 / 2000 (noisy) | pending |
+| hitch `import_max` med/max | **223 / 2808** | 315 / 4516 | pending |
+| hitch `frame waits:` top | (none) | **`event/tinf/got`** | |
+| named create-seq | — | **303–307 event + threads** | |
+| IOGPU CB timeout | same bug shape | intro only; 102 IOGPU log hits (not scored as world) | pending |
 
 ## Verdict
 
 | item | status |
 |---|---|
 | Hitch = host-import wait, not GPU/present | **CONFIRMED** |
-| Wait kind on hitch = event/sem INFINITE, not fence_event | **CONFIRMED** (4025) |
-| Attribution counter | **CONFIRMED** |
-| Named create-site / late signaler | **BLOCKED** (need handle tag; arm64 no guest chain) |
+| Wait kind = event/sem, not fence_event | **CONFIRMED** |
+| Create-seq of worst events = boot thread-pool burst | **CONFIRMED** (4028) |
+| sem#seq675 = ~1 s timeout poll, rarely signalled | **CONFIRMED** (ledger + max≈1005) |
+| Signaler thread / why workers late | **BLOCKED** → TRACE_SIGNALS |
 | Fix + hitch rate / import_max down | pending |
-| IOGPU timeout gone | pending |
+| IOGPU timeout gone on world | pending |
 
 ## Runs
 
 - 4016 baseline: `Native-Victory-arm64-recomp/runs/next-004016.log`
-- 4025 counter prove (killed): `.../next-004025.log` — use for kind, not rate
-- 4026 retry (killed): `.../next-004026.log`
+- 4025/4026: killed mid-run (foreign `pkill` / shell SIGHUP)
+- 4027: partial ~131 frames (SIGHUP); first create-seq hitch sample
+- 4028: full 240 s with TRACE_HANDLES — attribution; not rate

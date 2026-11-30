@@ -691,7 +691,8 @@ fn take_import_site_lines() -> Option<String> {
 type WaitSiteKey = (u8, u8, bool); // kind, timeout bucket, got
 type WaitSiteStats = [u64; 3]; // n, sum_ns, max_ns
 
-const WAIT_KINDS: &[&str] = &["fence_event", "event", "sem", "thread", "mutex", "timer", "other"];
+const WAIT_KINDS: &[&str] =
+    &["fence_event", "event", "sem", "thread", "mutex", "timer", "sleep", "other"];
 const WAIT_BUCKETS: &[&str] = &["t0", "t1", "t2_16", "t17_100", "t101_1k", "t1k_plus", "tinf"];
 
 fn wait_sites() -> &'static Mutex<std::collections::HashMap<WaitSiteKey, WaitSiteStats>> {
@@ -759,7 +760,7 @@ fn take_wait_site_lines() -> Option<String> {
     )
 }
 
-type LongWaitKey = (u8, u32); // kind id, create seq
+type LongWaitKey = (u8, u32, bool); // kind id, create seq, got
 type LongWaitStats = [u64; 3]; // n, sum_ns, max_ns
 
 fn long_waits() -> &'static Mutex<std::collections::HashMap<LongWaitKey, LongWaitStats>> {
@@ -769,11 +770,11 @@ fn long_waits() -> &'static Mutex<std::collections::HashMap<LongWaitKey, LongWai
 }
 
 /// One `WaitForSingleObject` that ran ≥50 ms (`seq` = create order of the handle).
-pub fn note_long_wait(kind: &'static str, seq: u32, elapsed: Duration, _got: bool) {
+pub fn note_long_wait(kind: &'static str, seq: u32, elapsed: Duration, got: bool) {
     if !enabled() || seq == 0 {
         return;
     }
-    let key = (wait_kind_id(kind), seq);
+    let key = (wait_kind_id(kind), seq, got);
     let ns = nanos(elapsed);
     let mut sites = long_waits().lock().unwrap_or_else(|e| e.into_inner());
     let s = sites.entry(key).or_insert([0; 3]);
@@ -792,10 +793,11 @@ fn take_long_wait_lines() -> Option<String> {
     rows.truncate(8);
     Some(
         rows.iter()
-            .map(|((kind, seq), s)| {
+            .map(|((kind, seq, got), s)| {
                 let kind = WAIT_KINDS.get(*kind as usize).copied().unwrap_or("other");
+                let end = if *got { "got" } else { "to" };
                 format!(
-                    "{kind}#seq{seq} n={} ms={:.1} max={:.1}",
+                    "{kind}#seq{seq}/{end} n={} ms={:.1} max={:.1}",
                     s[0],
                     s[1] as f64 / 1e6,
                     s[2] as f64 / 1e6
@@ -1279,5 +1281,16 @@ mod tests {
         );
         assert!(line.contains("sem/t1/to "), "{line}");
         assert!(line.contains("event/t1/to "), "{line}");
+    }
+
+    #[test]
+    fn long_waits_name_got_or_timeout() {
+        force_frame_time_on();
+        let _ = take_long_wait_lines();
+        note_long_wait("event", 303, Duration::from_millis(100), true);
+        note_long_wait("sem", 675, Duration::from_millis(1000), false);
+        let line = take_long_wait_lines().expect("long");
+        assert!(line.contains("sem#seq675/to "), "{line}");
+        assert!(line.contains("event#seq303/got "), "{line}");
     }
 }
