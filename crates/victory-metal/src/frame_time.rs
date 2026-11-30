@@ -859,6 +859,68 @@ pub struct FrameTimingSnap {
     pub passes_clear: u64,
 }
 
+/// Exclusive wall partition (`frame budget:`): hold_* + guest_max + residual = wall.
+pub fn format_frame_budget(wall_ms: f64, values: &[u64; N]) -> String {
+    let ms = |m: Metric| values[m as usize] as f64 / 1e6;
+    let guest_max = ms(Metric::GuestMax);
+    let hold_submit = ms(Metric::HoldSubmit);
+    let hold_fence = ms(Metric::HoldFence);
+    let hold_mirror = ms(Metric::HoldMirror);
+    let hold_list = ms(Metric::HoldList);
+    let hold_sync = ms(Metric::HoldSync);
+    let hold_timer = ms(Metric::HoldTimer);
+    let hold_resource = ms(Metric::HoldResource);
+    let hold_other = ms(Metric::HoldOther);
+    let lock_held = ms(Metric::LockHeld);
+    let guest_host = ms(Metric::GuestHost);
+    let device_mirror = ms(Metric::DeviceMirror);
+    let sync_prepare = ms(Metric::SyncPrepare);
+    let execute = ms(Metric::Execute);
+    let prep = ms(Metric::Prep);
+    let gpu = ms(Metric::Gpu);
+    let holds = hold_submit
+        + hold_fence
+        + hold_mirror
+        + hold_list
+        + hold_sync
+        + hold_timer
+        + hold_resource
+        + hold_other;
+    let residual = wall_ms - guest_max - lock_held;
+    // DeviceMirror wraps offlock plan + HoldMirror apply; offlock ≈ total − hold_mirror.
+    let offlock_mirror = (device_mirror - hold_mirror).max(0.0);
+    let residual_named = offlock_mirror + sync_prepare;
+    let residual_other = residual - residual_named;
+    let sum = guest_max + holds + residual;
+    // Top exclusive terms (hold kinds + offlock residual pieces).
+    let mut top = [
+        ("offlock_mirror", offlock_mirror),
+        ("hold_submit", hold_submit),
+        ("hold_fence", hold_fence),
+        ("sync_prepare", sync_prepare),
+        ("hold_mirror", hold_mirror),
+        ("hold_list", hold_list),
+        ("hold_sync", hold_sync),
+        ("hold_timer", hold_timer),
+        ("guest_max", guest_max),
+        ("residual_other", residual_other),
+    ];
+    top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let top3 = format!("{},{},{}", top[0].0, top[1].0, top[2].0);
+    format!(
+        "frame budget: wall={wall_ms:.1} guest_max={guest_max:.1} \
+         hold_submit={hold_submit:.1} hold_fence={hold_fence:.1} hold_mirror={hold_mirror:.1} \
+         hold_list={hold_list:.1} hold_sync={hold_sync:.1} hold_timer={hold_timer:.1} \
+         hold_resource={hold_resource:.1} hold_other={hold_other:.1} \
+         residual={residual:.1} sum={sum:.1} \
+         offlock_mirror={offlock_mirror:.1} sync_prepare={sync_prepare:.1} \
+         residual_named={residual_named:.1} residual_other={residual_other:.1} \
+         lock_held={lock_held:.1} guest_host={guest_host:.1} \
+         execute={execute:.1} prep={prep:.1} device_mirror={device_mirror:.1} gpu={gpu:.1} \
+         top={top3}"
+    )
+}
+
 /// One line at the end of every glue::present, after its TITLE guard and present timer drop.
 /// Returns the interval snapshot when the switch is on (for frame-trace flush).
 pub fn report() -> Option<FrameTimingSnap> {
@@ -908,6 +970,7 @@ pub fn report() -> Option<FrameTimingSnap> {
          import={import:.1} import_max={import_max:.1} import_wait={import_wait:.1} \
          cpu_guest_plus_held={cpu:.1} residual_wall_minus_cpu={residual:.1}"
     );
+    tracing::warn!("{}", format_frame_budget(wall_ms, &snapshot.values));
     Some(FrameTimingSnap {
         wall_ms,
         execute_ms: snapshot.values[Metric::Execute as usize] as f64 / 1e6,
@@ -1036,6 +1099,30 @@ mod tests {
         GUEST_DEPTH.set(0);
         GUEST_HOST_DEPTH.set(0);
         GUEST_IMPORT_DEPTH.set(0);
+    }
+
+    #[test]
+    fn frame_budget_parts_sum_to_wall() {
+        let mut values = [0u64; N];
+        values[Metric::GuestMax as usize] = 1_000_000; // 1 ms
+        values[Metric::HoldSubmit as usize] = 65_000_000;
+        values[Metric::HoldFence as usize] = 26_000_000;
+        values[Metric::HoldMirror as usize] = 9_000_000;
+        values[Metric::HoldList as usize] = 8_000_000;
+        values[Metric::HoldSync as usize] = 7_000_000;
+        values[Metric::HoldTimer as usize] = 2_000_000;
+        values[Metric::LockHeld as usize] = 117_000_000; // sum of holds
+        values[Metric::DeviceMirror as usize] = 79_000_000;
+        values[Metric::SyncPrepare as usize] = 15_000_000;
+        values[Metric::GuestHost as usize] = 115_000_000;
+        values[Metric::Execute as usize] = 89_000_000;
+        let wall = 205.0;
+        let line = format_frame_budget(wall, &values);
+        assert!(line.starts_with("frame budget: wall=205.0"), "{line}");
+        assert!(line.contains("sum=205.0"), "exclusive parts must add to wall: {line}");
+        assert!(line.contains("offlock_mirror=70.0"), "{line}");
+        assert!(line.contains("residual_named=85.0"), "{line}");
+        assert!(line.contains("top=offlock_mirror,hold_submit,hold_fence"), "{line}");
     }
 
     #[test]
