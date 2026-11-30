@@ -84,3 +84,4 @@ HANDOFF.md
 
 # Per-prove build dirs (target-iter, target-perf, ...)
 /target-*/
+.arch-host-queue/
