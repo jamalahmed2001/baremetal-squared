@@ -874,6 +874,8 @@ pub struct FrameTimingSnap {
     pub passes_render: u64,
     pub passes_blit: u64,
     pub passes_clear: u64,
+    pub cbs: u64,
+    pub submits: u64,
 }
 
 /// One line at the end of every glue::present, after its TITLE guard and present timer drop.
@@ -950,6 +952,8 @@ pub fn report() -> Option<FrameTimingSnap> {
         passes_render: snapshot.values[Metric::PassesRender as usize],
         passes_blit: snapshot.values[Metric::PassesBlit as usize],
         passes_clear: snapshot.values[Metric::PassesClear as usize],
+        cbs: snapshot.values[Metric::Cbs as usize],
+        submits: snapshot.values[Metric::Submits as usize],
     })
 }
 

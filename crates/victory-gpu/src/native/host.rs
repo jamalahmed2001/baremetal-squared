@@ -6481,6 +6481,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
         #[cfg(target_os = "macos")]
         let group = Timer::new(Metric::Group);
+        #[cfg(target_os = "macos")]
+        let enum_t0 = super::frame_trace::capturing().then(std::time::Instant::now);
         // Depth textures with a writable twin: before each command, the copies that bring the
         // side it uses up to date (`super::twin`), in a pass of their own.
         let pre = self.twin_copies_before(&cmds, &mut cut);
@@ -6832,6 +6834,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         #[cfg(target_os = "macos")]
         drop(group);
+        #[cfg(target_os = "macos")]
+        let enum_ms = enum_t0
+            .map(|t| t.elapsed().as_secs_f64() * 1e3)
+            .unwrap_or(0.0);
         // Every pool buffer the work reaches is resident for the queue's work from now on (once).
         #[cfg(target_os = "macos")]
         let resident = Timer::new(Metric::Resident);
@@ -6853,6 +6859,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let _backend = Timer::new(Metric::Backend);
         let t_encode = t0.map(|_| std::time::Instant::now());
+        #[cfg(target_os = "macos")]
+        let commit_t0 = super::frame_trace::capturing().then(std::time::Instant::now);
         let submitted = self.backend.submit_passes(
             queue,
             &PassSubmission {
@@ -6861,6 +6869,31 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 signals,
             },
         );
+        #[cfg(target_os = "macos")]
+        if super::frame_trace::capturing() {
+            let commit_ms = commit_t0
+                .map(|t| t.elapsed().as_secs_f64() * 1e3)
+                .unwrap_or(0.0);
+            let per = super::frame_trace::passes_per_buffer();
+            let pieces = super::frame_trace::piece_pass_counts(passes.len(), per);
+            // Fence-only executes still commit one CB when waits/signals are present.
+            let pieces = if pieces.is_empty() && (!waits.is_empty() || !signals.is_empty()) {
+                vec![0]
+            } else {
+                pieces
+            };
+            super::frame_trace::note_submit(super::frame_trace::SubmitRec {
+                queue: queue as *const B::Queue as usize as u64,
+                lists: lists.len() as u32,
+                cmds: cmds.len() as u32,
+                passes: passes.len() as u32,
+                pieces,
+                enum_ms,
+                // Prep already ran above; replay attributes a cmd-scaled piece_prep kernel.
+                piece_prep_ms: 0.0,
+                commit_ms,
+            });
+        }
         if let Some(t0) = t0 {
             let total = t0.elapsed();
             let submit = t_encode.map(|t| t.elapsed()).unwrap_or_default();

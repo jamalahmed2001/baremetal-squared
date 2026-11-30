@@ -86,6 +86,23 @@ struct Config {
     world_at: Option<u64>,
 }
 
+/// One `NativeHost::execute` / `submit_passes` while the capture window is open.
+#[derive(Clone, Debug, Default)]
+pub struct SubmitRec {
+    pub queue: u64,
+    pub lists: u32,
+    pub cmds: u32,
+    pub passes: u32,
+    /// Passes per committed command buffer (commit boundaries).
+    pub pieces: Vec<u32>,
+    /// Grouping cmds → passes (host enumeration).
+    pub enum_ms: f64,
+    /// Per-piece host prep attributed to this submit (encode-side stand-in on replay).
+    pub piece_prep_ms: f64,
+    /// `submit_passes` wall (encode + commit) for this execute.
+    pub commit_ms: f64,
+}
+
 #[derive(Default, Debug)]
 struct FrameAccum {
     cmds: Vec<CmdRec>,
@@ -100,6 +117,8 @@ struct FrameAccum {
     follow_looks: u64,
     /// Texture sync job sizes (bytes) observed under prepare this frame.
     sync_sizes: Vec<u64>,
+    /// Submits recorded this frame (`note_submit`).
+    submits: Vec<SubmitRec>,
 }
 
 struct Trace {
@@ -442,6 +461,41 @@ pub fn note_pass_kind(kind: &str) {
     });
 }
 
+/// Passes per command buffer from `VICTORY_PASSES_PER_BUFFER` (0 = whole submit in one CB).
+pub fn passes_per_buffer() -> usize {
+    std::env::var("VICTORY_PASSES_PER_BUFFER")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Split `n_passes` into piece sizes the Metal submit path would commit.
+pub fn piece_pass_counts(n_passes: usize, per: usize) -> Vec<u32> {
+    if n_passes == 0 {
+        return Vec::new();
+    }
+    if per == 0 || n_passes <= per {
+        return vec![n_passes as u32];
+    }
+    let mut out = Vec::with_capacity(n_passes.div_ceil(per));
+    let mut left = n_passes;
+    while left > 0 {
+        let n = left.min(per);
+        out.push(n as u32);
+        left -= n;
+    }
+    out
+}
+
+/// Record one execute's submission structure + host times (enumeration / piece prep / commit).
+pub fn note_submit(rec: SubmitRec) {
+    let _ = with_trace(|t| {
+        let frame = crate::queue::presented() + 1;
+        ensure_open(t, frame);
+        t.open.as_mut().unwrap().submits.push(rec);
+    });
+}
+
 /// Coalesce sorted page bases into `(base, len_bytes)` ranges; cap count.
 fn coalesce_dirty(pages: &[usize], page: usize) -> Vec<(u64, u64)> {
     if pages.is_empty() || page == 0 {
@@ -639,6 +693,10 @@ pub struct Timings {
     pub passes_render: u64,
     pub passes_blit: u64,
     pub passes_clear: u64,
+    /// Command buffers committed this frame (`cbs` in frame time).
+    pub cbs: u64,
+    /// `ExecuteCommandLists` / host executes this frame (`submits` in frame time).
+    pub submits: u64,
 }
 
 fn ensure_files(t: &mut Trace) -> std::io::Result<()> {
@@ -855,9 +913,43 @@ fn append_frame(
         .map(|(b, l)| format!("{{\"base\":\"{b:#x}\",\"len\":{l}}}"))
         .collect();
     let sync_json: Vec<String> = acc.sync_sizes.iter().map(|s| s.to_string()).collect();
+    let cb_count: u64 = acc
+        .submits
+        .iter()
+        .map(|s| s.pieces.len() as u64)
+        .sum();
+    let submits_n = acc.submits.len() as u64;
+    // Prefer live cbs/submits from frame time when present; else census from recorded pieces.
+    let cbs = if timings.cbs > 0 {
+        timings.cbs
+    } else {
+        cb_count
+    };
+    let submits_out = if timings.submits > 0 {
+        timings.submits
+    } else {
+        submits_n
+    };
+    for (seq, s) in acc.submits.iter().enumerate() {
+        let pieces: Vec<String> = s.pieces.iter().map(|n| n.to_string()).collect();
+        let submit_ms = s.enum_ms + s.piece_prep_ms + s.commit_ms;
+        writeln!(
+            host,
+            "{{\"frame\":{frame},\"kind\":\"submit\",\"seq\":{seq},\"queue\":\"{:#x}\",\"lists\":{},\"cmds\":{},\"passes\":{},\"pieces\":[{}],\"enum_ms\":{},\"piece_prep_ms\":{},\"commit_ms\":{},\"submit_ms\":{}}}",
+            s.queue,
+            s.lists,
+            s.cmds,
+            s.passes,
+            pieces.join(","),
+            s.enum_ms,
+            s.piece_prep_ms,
+            s.commit_ms,
+            submit_ms
+        )?;
+    }
     writeln!(
         host,
-        "{{\"frame\":{frame},\"kind\":\"census\",\"dirty_full\":{},\"dirty\":[{}],\"views\":[{}],\"view_entries\":{view_entries},\"sync_sizes\":[{}],\"follow_looks\":{},\"follow_ms\":{},\"prep_ms\":{},\"sync_ms\":{},\"mirror_ms\":{},\"hold_submit_ms\":{},\"backend_ms\":{},\"execute_ms\":{},\"host_ms\":{},\"lock_held_ms\":{}}}",
+        "{{\"frame\":{frame},\"kind\":\"census\",\"dirty_full\":{},\"dirty\":[{}],\"views\":[{}],\"view_entries\":{view_entries},\"sync_sizes\":[{}],\"follow_looks\":{},\"follow_ms\":{},\"prep_ms\":{},\"sync_ms\":{},\"mirror_ms\":{},\"hold_submit_ms\":{},\"backend_ms\":{},\"execute_ms\":{},\"host_ms\":{},\"lock_held_ms\":{},\"submits\":{submits_out},\"cb_count\":{cbs}}}",
         acc.follow_dirty_full,
         dirty_json.join(","),
         view_json.join(","),
@@ -878,7 +970,7 @@ fn append_frame(
 
 fn timings_json(t: &Timings) -> String {
     format!(
-        "{{\"wall_ms\":{},\"execute_ms\":{},\"gpu_ms\":{},\"host_ms\":{},\"lock_held_ms\":{},\"lock_wait_ms\":{},\"lock_takes\":{},\"lock_max_hold_ms\":{},\"guest_ms\":{},\"guest_host_ms\":{},\"mirror_ms\":{},\"prep_ms\":{},\"follow_ms\":{},\"sync_prepare_ms\":{},\"hold_sync_ms\":{},\"hold_submit_ms\":{},\"backend_ms\":{},\"cmds\":{},\"draws\":{},\"dispatches\":{},\"passes_compute\":{},\"passes_render\":{},\"passes_blit\":{},\"passes_clear\":{}}}",
+        "{{\"wall_ms\":{},\"execute_ms\":{},\"gpu_ms\":{},\"host_ms\":{},\"lock_held_ms\":{},\"lock_wait_ms\":{},\"lock_takes\":{},\"lock_max_hold_ms\":{},\"guest_ms\":{},\"guest_host_ms\":{},\"mirror_ms\":{},\"prep_ms\":{},\"follow_ms\":{},\"sync_prepare_ms\":{},\"hold_sync_ms\":{},\"hold_submit_ms\":{},\"backend_ms\":{},\"cmds\":{},\"draws\":{},\"dispatches\":{},\"passes_compute\":{},\"passes_render\":{},\"passes_blit\":{},\"passes_clear\":{},\"cbs\":{},\"submits\":{}}}",
         t.wall_ms,
         t.execute_ms,
         t.gpu_ms,
@@ -902,7 +994,9 @@ fn timings_json(t: &Timings) -> String {
         t.passes_compute,
         t.passes_render,
         t.passes_blit,
-        t.passes_clear
+        t.passes_clear,
+        t.cbs,
+        t.submits
     )
 }
 

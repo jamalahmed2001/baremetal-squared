@@ -1849,6 +1849,8 @@ pub(crate) fn present(queue: This, planes: &[This]) {
                 passes_render: snap.passes_render,
                 passes_blit: snap.passes_blit,
                 passes_clear: snap.passes_clear,
+                cbs: snap.cbs,
+                submits: snap.submits,
             },
         );
     } else if crate::native::frame_trace::configured() {
