@@ -41,6 +41,12 @@ metrics! {
     LockWait => ("lock_wait", Ms),
     LockTakes => ("lock_takes", Count),
     LockMaxHold => ("lock_max_hold", Ms),
+    // HLE HANDLES table (host_posix): sum wait/hold over threads; max is hottest take.
+    HandlesWait => ("handles_wait", Ms),
+    HandlesHold => ("handles_hold", Ms),
+    HandlesTakes => ("handles_takes", Count),
+    HandlesMaxWait => ("handles_max_wait", Ms),
+    HandlesMaxHold => ("handles_max_hold", Ms),
     HoldSubmit => ("hold_submit", Ms),
     HoldSync => ("hold_sync", Ms),
     HoldTimer => ("hold_timer", Ms),
@@ -376,6 +382,23 @@ pub fn lock_released(held: Instant, kind: Metric) {
     TOTAL.add(kind, ns);
     TOTAL.max(Metric::LockMaxHold, ns);
     guest_host_leave(ns);
+}
+
+/// Called just after the HLE HANDLES mutex is taken (when frame-time is on).
+pub fn handles_acquired(waiting: Instant) -> Instant {
+    let held = Instant::now();
+    let wait = nanos(held.duration_since(waiting));
+    TOTAL.add(Metric::HandlesWait, wait);
+    TOTAL.max(Metric::HandlesMaxWait, wait);
+    TOTAL.add(Metric::HandlesTakes, 1);
+    held
+}
+
+/// Called when the HLE HANDLES guard drops (when frame-time is on).
+pub fn handles_released(held: Instant) {
+    let ns = nanos(held.elapsed());
+    TOTAL.add(Metric::HandlesHold, ns);
+    TOTAL.max(Metric::HandlesMaxHold, ns);
 }
 
 thread_local! {
@@ -890,6 +913,9 @@ pub fn report() -> Option<FrameTimingSnap> {
     let guest_host = snapshot.values[Metric::GuestHost as usize] as f64 / 1e6;
     let lock_held = snapshot.values[Metric::LockHeld as usize] as f64 / 1e6;
     let lock_wait = snapshot.values[Metric::LockWait as usize] as f64 / 1e6;
+    let handles_wait = snapshot.values[Metric::HandlesWait as usize] as f64 / 1e6;
+    let handles_hold = snapshot.values[Metric::HandlesHold as usize] as f64 / 1e6;
+    let handles_takes = snapshot.values[Metric::HandlesTakes as usize];
     let fence_wait = snapshot.values[Metric::FenceWait as usize] as f64 / 1e6;
     let present = snapshot.values[Metric::Present as usize] as f64 / 1e6;
     let drawable = snapshot.values[Metric::Drawable as usize] as f64 / 1e6;
@@ -898,13 +924,14 @@ pub fn report() -> Option<FrameTimingSnap> {
     let import_max = snapshot.values[Metric::ImportMax as usize] as f64 / 1e6;
     let import_wait = snapshot.values[Metric::ImportWait as usize] as f64 / 1e6;
     // guest = sum of pure guest CPU across threads (can exceed wall); guest_max = hottest thread.
-    // guest_host overlaps lock_held. lock_wait is summed over threads.
+    // guest_host overlaps lock_held. lock_wait / handles_wait are summed over threads.
     // import/import_wait are summed over threads (can exceed residual); import_max is hottest.
     let cpu = guest_max + lock_held;
     let residual = wall_ms - cpu;
     tracing::warn!(
         "frame account: guest={guest:.1} guest_max={guest_max:.1} guest_host={guest_host:.1} lock_held={lock_held:.1} \
-         lock_wait={lock_wait:.1} fence_wait={fence_wait:.1} present={present:.1} drawable={drawable:.1} gpu={gpu:.1} \
+         lock_wait={lock_wait:.1} handles_wait={handles_wait:.1} handles_hold={handles_hold:.1} handles_takes={handles_takes} \
+         fence_wait={fence_wait:.1} present={present:.1} drawable={drawable:.1} gpu={gpu:.1} \
          import={import:.1} import_max={import_max:.1} import_wait={import_wait:.1} \
          cpu_guest_plus_held={cpu:.1} residual_wall_minus_cpu={residual:.1}"
     );

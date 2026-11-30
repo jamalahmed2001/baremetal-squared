@@ -13,9 +13,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::modules::xmem_physical::{self, Held, Owner, enter, tracing_owners};
 use victory_gpu::clock;
@@ -71,6 +72,48 @@ const GRANULARITY: usize = 64 << 10;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// HANDLES mutex guard; when frame-time is on, charges wait/hold.
+struct HandlesGuard {
+    guard: MutexGuard<'static, HashMap<usize, Object>>,
+    held: Option<Instant>,
+}
+
+impl Drop for HandlesGuard {
+    fn drop(&mut self) {
+        if let Some(held) = self.held.take() {
+            victory_gpu::frame_time::handles_released(held);
+        }
+    }
+}
+
+impl Deref for HandlesGuard {
+    type Target = HashMap<usize, Object>;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for HandlesGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+pub(crate) fn handles() -> HandlesGuard {
+    if !victory_gpu::frame_time::enabled() {
+        return HandlesGuard {
+            guard: lock(&HANDLES),
+            held: None,
+        };
+    }
+    let waiting = Instant::now();
+    let guard = lock(&HANDLES);
+    HandlesGuard {
+        guard,
+        held: Some(victory_gpu::frame_time::handles_acquired(waiting)),
+    }
 }
 
 fn set_error(code: u32) {
@@ -516,7 +559,7 @@ fn new_handle(object: Object) -> *mut c_void {
         }
         tracing::warn!("handle {handle:#x} ({kind}) made at image+ {chain:x?}");
     }
-    lock(&HANDLES).insert(handle, object);
+    handles().insert(handle, object);
     handle as *mut c_void
 }
 
@@ -536,7 +579,7 @@ pub extern "system" fn CreateEventW(
 }
 
 fn event_of(handle: *mut c_void) -> Option<Arc<Event>> {
-    match lock(&HANDLES).get(&(handle as usize)) {
+    match handles().get(&(handle as usize)) {
         Some(Object::Event(e)) => Some(e.clone()),
         _ => None,
     }
@@ -592,7 +635,7 @@ pub extern "system" fn ReleaseSemaphore(
     previous: *mut i32,
 ) -> i32 {
     watched(handle as usize, "release", count as u32);
-    let semaphore = match lock(&HANDLES).get(&(handle as usize)) {
+    let semaphore = match handles().get(&(handle as usize)) {
         Some(Object::Semaphore(s)) => Some(s.clone()),
         _ => None,
     };
@@ -633,7 +676,7 @@ pub(crate) enum Waitable {
 
 impl Waitable {
     fn of(handle: *mut c_void) -> Option<Waitable> {
-        match lock(&HANDLES).get(&(handle as usize)) {
+        match handles().get(&(handle as usize)) {
             Some(Object::Event(e)) => Some(Waitable::Event(e.clone())),
             Some(Object::Thread(t)) => Some(Waitable::Event(t.done.clone())),
             Some(Object::Semaphore(s)) => Some(Waitable::Semaphore(s.clone())),
@@ -768,7 +811,7 @@ pub extern "system" fn WaitForMultipleObjectsEx(
 }
 
 pub extern "system" fn CloseHandle(handle: *mut c_void) -> i32 {
-    if lock(&HANDLES).remove(&(handle as usize)).is_none() {
+    if handles().remove(&(handle as usize)).is_none() {
         set_error(ERROR_INVALID_HANDLE);
         return 0;
     }
@@ -852,7 +895,7 @@ pub extern "system" fn CreateThread(
 }
 
 fn thread_of(handle: *mut c_void) -> Option<Arc<ThreadObject>> {
-    match lock(&HANDLES).get(&(handle as usize)) {
+    match handles().get(&(handle as usize)) {
         Some(Object::Thread(t)) => Some(t.clone()),
         _ => None,
     }

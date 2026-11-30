@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
-use super::{HANDLES, Object, lock, new_handle, set_error};
+use super::{Object, handles, lock, new_handle, set_error};
 
 const INVALID_HANDLE_VALUE: usize = usize::MAX;
 const INVALID_FILE_SIZE: u32 = 0xFFFF_FFFF;
@@ -174,7 +174,7 @@ pub(crate) fn metadata_of(handle: *mut c_void) -> Option<std::fs::Metadata> {
 }
 
 fn file_of(handle: *mut c_void) -> Option<Arc<FileObject>> {
-    match lock(&HANDLES).get(&(handle as usize)) {
+    match handles().get(&(handle as usize)) {
         Some(Object::File(f)) => Some(f.clone()),
         _ => None,
     }
@@ -283,7 +283,7 @@ impl Overlapped {
             self.0.cast::<usize>().write(0);
             self.0.add(8).cast::<usize>().write(bytes);
             let event = self.0.add(24).cast::<usize>().read() & !1;
-            if let Some(Object::Event(e)) = lock(&HANDLES).get(&event) {
+            if let Some(Object::Event(e)) = handles().get(&event) {
                 e.set();
                 super::sync::signalled();
             }
@@ -751,7 +751,7 @@ pub extern "system" fn FindFirstFileExW(
 }
 
 pub extern "system" fn FindNextFileW(handle: *mut c_void, data: *mut u8) -> i32 {
-    let find = match lock(&HANDLES).get(&(handle as usize)) {
+    let find = match handles().get(&(handle as usize)) {
         Some(Object::Find(f)) => Some(f.clone()),
         _ => None,
     };
@@ -770,9 +770,9 @@ pub extern "system" fn FindNextFileW(handle: *mut c_void, data: *mut u8) -> i32 
 }
 
 pub extern "system" fn FindClose(handle: *mut c_void) -> i32 {
-    let mut handles = lock(&HANDLES);
-    if matches!(handles.get(&(handle as usize)), Some(Object::Find(_))) {
-        handles.remove(&(handle as usize));
+    let mut table = handles();
+    if matches!(table.get(&(handle as usize)), Some(Object::Find(_))) {
+        table.remove(&(handle as usize));
         1
     } else {
         set_error(ERROR_INVALID_HANDLE);
