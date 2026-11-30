@@ -2915,7 +2915,20 @@ no-gain on a native band.
 
 Their M5 Pro claim for the three heap-sync switches together: −5.4 % frame
 (297.6/292.5 → 281.9/276.5 ms), shorter heap sync noting/loop. See
-`reports/harvest-multipliers.md`.
+`reports/harvest-multipliers.md`. Settled-cell re-measure on this tree:
+`reports/bench.md` (`VICTORY_BENCH_*`, `VICTORY_INPUT_REPLAY`,
+`tools/perf/world-report.sh` with `MIN=4700`).
+
+## Settled-cell world bench (sibling method)
+
+Off unless `VICTORY_BENCH_OUT` or `VICTORY_BENCH_EXIT_FRAMES` is set. Warm-up
+counts world frames only (≥500 draws, or `VICTORY_BENCH_WARM_DRAWS`); default
+warm-up is 450. After measuring N exit frames the process writes JSON outside
+the repo and exits. `VICTORY_INPUT_REPLAY=tools/macos/bench/stand-still.json`
+holds sticks at rest by world frame while `VICTORY_KEYS` still drives menus
+(`world_frame == 0`). `tools/perf/world-report.sh` medians frame-rate /
+`frame time:` lines with ≥`MIN` draws (default 1000; 4700 for the prologue
+cell), skipping the first 60 s after the world appears.
 
 
 #### November 26 story-load corruption investigation (offline)
