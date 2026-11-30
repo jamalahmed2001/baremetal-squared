@@ -1,11 +1,16 @@
-//! `VICTORY_OFFLOCK_PREP=1`: snapshot under TITLE, yield for classify/decode/args on
-//! `parallel_encode` workers, re-take and apply. Off by default. `reports/offlock-prep.md`.
+//! `VICTORY_OFFLOCK_PREP`: snapshot under TITLE, yield for classify/decode/args on
+//! `parallel_encode` workers, re-take and apply. Default **on** on macOS (`=0` opt-out).
+//! `reports/offlock-prep.md`, `reports/arch-host-model.md`.
 
 use std::sync::OnceLock;
 
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_OFFLOCK_PREP").as_deref() == Ok("1"))
+    *ON.get_or_init(|| match std::env::var("VICTORY_OFFLOCK_PREP") {
+        Ok(v) if v.trim() == "0" => false,
+        Ok(_) => true,
+        Err(_) => cfg!(target_os = "macos"),
+    })
 }
 
 #[cfg(target_os = "macos")]

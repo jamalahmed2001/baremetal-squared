@@ -24,6 +24,8 @@ pub mod gpu_passes;
 #[cfg(target_os = "macos")]
 pub mod wave_gap;
 #[cfg(target_os = "macos")]
+pub mod pass_group;
+#[cfg(target_os = "macos")]
 pub mod gfx;
 #[cfg(target_os = "macos")]
 pub use gfx::{device_failed, note_command_buffer_failed, with_gate_count};

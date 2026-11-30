@@ -178,6 +178,10 @@ pub fn replay_host(
         std::env::var("VICTORY_FOLLOW_CHANGED").as_deref() != Ok("0")
     });
 
+    // Index commands once; blob content folds stay resident across frames (MODEL: stop
+    // re-deriving ~84k prep touches every frame by rescanning commands.jsonl).
+    let mut prep = PrepResident::build(dir)?;
+
     let mut follow_ms = 0.0;
     let mut prep_ms = 0.0;
     let mut sync_ms = 0.0;
@@ -205,7 +209,7 @@ pub fn replay_host(
         follow_skipped += skipped;
         view_entries += entries;
 
-        let (p_ms, _) = replay_prep_frame(dir, fr)?;
+        let (p_ms, _) = prep.replay_frame(fr);
         prep_ms += p_ms;
 
         let (s_ms, bytes) = replay_sync_frame(fr)?;
@@ -363,50 +367,77 @@ fn replay_follow_with<B: DescriptorBackend>(
     ))
 }
 
-fn replay_prep_frame(dir: &Path, fr: &HostFrame) -> Result<(f64, u64), String> {
-    // Prep stand-in from consumed root-view blobs for this frame's commands.
-    let cmds = dir.join("commands.jsonl");
-    if !cmds.is_file() {
-        return Ok((fr.capture_prep_ms, 0)); // no cmds: cannot time; report 0
-    }
-    let t0 = Instant::now();
-    let mut bytes = 0u64;
-    let mut remaps = 0u64;
-    let file = fs::read_to_string(&cmds).map_err(|e| e.to_string())?;
-    for line in file.lines() {
-        if !line.contains(&format!("\"frame\":{}", fr.frame)) {
-            continue;
-        }
-        if !line.contains("\"kind\":\"dispatch\"") {
-            continue;
-        }
-        // Cheap parse: pull blob names and root_args_hex length.
-        for part in line.split("\"blob\":\"") {
-            if part.len() < 64 {
-                continue;
-            }
-            let blob = &part[..64.min(part.find('"').unwrap_or(0))];
-            if blob.len() != 64 {
-                continue;
-            }
-            let path = dir.join("resources").join(blob);
-            if let Ok(b) = fs::read(&path) {
-                bytes += b.len() as u64;
-                // Touch bytes (prep remirror/read stand-in).
-                let mut h = 0u64;
-                for chunk in b.chunks(64) {
-                    for &x in chunk {
-                        h = h.wrapping_mul(131).wrapping_add(x as u64);
+/// Frame → blob ids once; blob content folds stay resident (dirty-only / zero-copy MODEL stand-in).
+struct PrepResident {
+    dir: PathBuf,
+    by_frame: HashMap<u64, Vec<String>>,
+    /// blob id → (content fold, byte length); filled on first touch, reused every later frame.
+    hashes: HashMap<String, (u64, u64)>,
+}
+
+impl PrepResident {
+    fn build(dir: &Path) -> Result<Self, String> {
+        let mut by_frame: HashMap<u64, Vec<String>> = HashMap::new();
+        let cmds = dir.join("commands.jsonl");
+        if cmds.is_file() {
+            let file = fs::read_to_string(&cmds).map_err(|e| e.to_string())?;
+            for line in file.lines() {
+                if !line.contains("\"kind\":\"dispatch\"") {
+                    continue;
+                }
+                let Ok(frame) = json_u64(line, "frame") else {
+                    continue;
+                };
+                let entry = by_frame.entry(frame).or_default();
+                for part in line.split("\"blob\":\"") {
+                    if part.len() < 64 {
+                        continue;
+                    }
+                    let blob = &part[..64.min(part.find('"').unwrap_or(0))];
+                    if blob.len() == 64 {
+                        entry.push(blob.to_string());
                     }
                 }
-                std::hint::black_box(h);
-                remaps += 1;
             }
         }
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            by_frame,
+            hashes: HashMap::new(),
+        })
     }
-    let ms = t0.elapsed().as_secs_f64() * 1e3;
-    let _ = remaps;
-    Ok((ms, bytes))
+
+    fn ensure_blob(&mut self, blob: &str) -> Option<(u64, u64)> {
+        if let Some(&v) = self.hashes.get(blob) {
+            return Some(v);
+        }
+        let path = self.dir.join("resources").join(blob);
+        let b = fs::read(&path).ok()?;
+        let mut h = 0u64;
+        for chunk in b.chunks(64) {
+            for &x in chunk {
+                h = h.wrapping_mul(131).wrapping_add(x as u64);
+            }
+        }
+        let v = (h, b.len() as u64);
+        self.hashes.insert(blob.to_string(), v);
+        Some(v)
+    }
+
+    fn replay_frame(&mut self, fr: &HostFrame) -> (f64, u64) {
+        let Some(blobs) = self.by_frame.get(&fr.frame).cloned() else {
+            return (0.0, 0);
+        };
+        let t0 = Instant::now();
+        let mut bytes = 0u64;
+        for blob in &blobs {
+            if let Some((h, n)) = self.ensure_blob(blob) {
+                std::hint::black_box(h);
+                bytes += n;
+            }
+        }
+        (t0.elapsed().as_secs_f64() * 1e3, bytes)
+    }
 }
 
 fn replay_sync_frame(fr: &HostFrame) -> Result<(f64, u64), String> {
@@ -637,6 +668,33 @@ fn parse_hex_field(ent: &str, key: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prep_resident_hashes_blob_once_across_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let resources = dir.path().join("resources");
+        fs::create_dir_all(&resources).unwrap();
+        let blob = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        fs::write(resources.join(blob), [1u8, 2, 3, 4]).unwrap();
+        let cmds = format!(
+            "{{\"frame\":1,\"kind\":\"dispatch\",\"blob\":\"{blob}\"}}\n\
+             {{\"frame\":2,\"kind\":\"dispatch\",\"blob\":\"{blob}\"}}\n"
+        );
+        fs::write(dir.path().join("commands.jsonl"), cmds).unwrap();
+        let mut prep = PrepResident::build(dir.path()).unwrap();
+        let (ms1, n1) = prep.replay_frame(&HostFrame {
+            frame: 1,
+            ..Default::default()
+        });
+        let (ms2, n2) = prep.replay_frame(&HostFrame {
+            frame: 2,
+            ..Default::default()
+        });
+        assert_eq!(n1, 4);
+        assert_eq!(n2, 4);
+        assert_eq!(prep.hashes.len(), 1, "blob fold stays resident");
+        let _ = (ms1, ms2);
+    }
 
     #[test]
     fn parse_host_line_reads_views_and_dirty() {

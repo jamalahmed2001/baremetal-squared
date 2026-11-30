@@ -571,10 +571,12 @@ impl Metal {
                 std::env::var_os("VICTORY_TRACE_GPU_FAILS").is_some()
             },
             encoder_status: std::env::var("VICTORY_TRACE_GPU_FAILS").map_or(true, |v| v.trim() != "names"),
-            passes_per_buffer: std::env::var("VICTORY_PASSES_PER_BUFFER")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(PASSES_PER_BUFFER),
+            passes_per_buffer: crate::pass_group::passes_per_buffer(
+                std::env::var("VICTORY_PASSES_PER_BUFFER")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(PASSES_PER_BUFFER),
+            ),
             request_residency: std::env::var("VICTORY_METAL_REQUEST_RESIDENCY").is_ok_and(|v| v.trim() == "1"),
             // Default on: one gate dispatch per run of consecutive records. `VICTORY_GATE_BATCH=0`
             // keeps one gate and one small buffer per record (the pre-batch behaviour).

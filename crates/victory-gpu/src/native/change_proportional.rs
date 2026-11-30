@@ -1,6 +1,7 @@
 //! `VICTORY_CHANGE_PROPORTIONAL` / `VICTORY_PERSISTENT_DESC`: remirror scaled to pages the title
-//! wrote. Both off by default. See `reports/change-proportional.md`, `reports/arm-store-hook.md`,
-//! `reports/persistent-desc.md`.
+//! wrote. CHANGE_PROPORTIONAL off by default; PERSISTENT_DESC default **on** on macOS (`=0` opt-out).
+//! See `reports/change-proportional.md`, `reports/arm-store-hook.md`, `reports/persistent-desc.md`,
+//! `reports/arch-host-model.md`.
 
 use std::cell::RefCell;
 use std::sync::{Mutex, OnceLock};
@@ -25,10 +26,15 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CHANGE_PROPORTIONAL").is_some())
 }
 
-/// Whether `VICTORY_PERSISTENT_DESC` is set: keep host heap entries and remirror dirty ranges only.
+/// Keep host heap entries and remirror dirty ranges only.
+/// Default on on macOS (`VICTORY_PERSISTENT_DESC=0` opt-out). Elsewhere: any value except `0`.
 pub(crate) fn persistent_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PERSISTENT_DESC").is_some())
+    *ON.get_or_init(|| match std::env::var("VICTORY_PERSISTENT_DESC") {
+        Ok(v) if v.trim() == "0" => false,
+        Ok(_) => true,
+        Err(_) => cfg!(target_os = "macos"),
+    })
 }
 
 /// Heap dirty tracking / arming for either descriptor flag.

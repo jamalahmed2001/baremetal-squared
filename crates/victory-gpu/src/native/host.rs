@@ -6160,7 +6160,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// `ExecuteCommandLists` plus the queue's waits and signals: resolve every title address, group
     /// the commands into compute, render and blit passes in order, and queue them. Never waits.
-    /// With `VICTORY_OFFLOCK_PREP=1`, remirror classify and args packing yield TITLE (apply stays locked).
+    /// With `VICTORY_OFFLOCK_PREP` (default on macOS), remirror classify and args packing yield TITLE (apply stays locked).
     pub fn execute(
         &self,
         queue: &B::Queue,
