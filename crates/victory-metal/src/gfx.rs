@@ -3004,7 +3004,8 @@ impl Metal {
                 if let Some(event) = &pieces_event {
                     let piece = (i + 1) as u64;
                     cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), piece);
-                    let owed = Owed::of(vec![(event.clone(), piece)], &work.passes[start..end], 0);
+                    let owed =
+                        Owed::of(vec![(event.clone(), piece)], Vec::new(), &work.passes[start..end], 0);
                     let _piece_owed = self.commit_piece(queue, cb, owed, piece, None, vec![]);
                 }
             } else {
@@ -3033,8 +3034,17 @@ impl Metal {
                         }
                     }
                 }
-                let owed =
-                    std::sync::Arc::new(Owed::of(events, &work.passes[start..end], work.signals.len()));
+                let cells: Vec<_> = work
+                    .signals
+                    .iter()
+                    .map(|(f, v)| (f.completed_cell(), *v))
+                    .collect();
+                let owed = std::sync::Arc::new(Owed::of(
+                    events,
+                    cells,
+                    &work.passes[start..end],
+                    work.signals.len(),
+                ));
                 flights().push_back(Flight {
                     serial,
                     queue: queue_id,
