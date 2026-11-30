@@ -101,15 +101,22 @@ pub struct Surface {
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
     /// The copy pipeline for each drawable format seen, and whether it blends.
     pipelines: RefCell<HashMap<(usize, bool), Pipeline>>,
-    /// The texture of the last drawable presented, readable when the layer is not frame-buffer
-    /// only (the tests read their pixels from it).
+    /// Drawable texture of the last present (invalid for CPU after `presentDrawable`).
     last: RefCell<Option<Retained<ProtocolObject<dyn MTLTexture>>>>,
-    /// Present command buffer for `last` (wait before readback; other queues do not sync).
-    last_cb: RefCell<Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>>,
+    /// Shared-buffer copy of that drawable, filled in the present CB before `presentDrawable`.
+    last_readback: RefCell<Option<StagedReadback>>,
     /// Frames presented.
     frames: std::cell::Cell<u64>,
     /// `VICTORY_COUNT_GREEN` state: pixel probes of frames the GPU has not finished, and pacing.
     green: RefCell<GreenCount>,
+}
+
+struct StagedReadback {
+    width: usize,
+    height: usize,
+    format: MTLPixelFormat,
+    buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+    cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
 }
 
 /// `VICTORY_COUNT_GREEN=1`: each presented frame has nine pixels (a 3 by 3 grid at a quarter, a
@@ -194,16 +201,19 @@ impl Surface {
         self.frames.get()
     }
 
-    /// Last drawable as BGRA8 (wait present CB, blit); sRGB/10-bit converted, else None.
+    /// Last present as BGRA8 from the staged shared copy (sRGB/10-bit converted).
     pub fn read_last(&self) -> Option<(usize, usize, Vec<u8>)> {
-        let t = self.last.borrow().clone()?;
-        if let Some(cb) = self.last_cb.borrow().clone() {
-            cb.waitUntilCompleted();
-        }
-        read_drawable_bgra8(&t)
+        let staged = self.last_readback.borrow();
+        let s = staged.as_ref()?;
+        s.cb.waitUntilCompleted();
+        let kind = readback_kind(s.format)?;
+        let bytes = s.width * s.height * 4;
+        // SAFETY: shared buffer of `bytes` filled by the present CB blit.
+        let raw = unsafe { std::slice::from_raw_parts(s.buf.contents().as_ptr().cast::<u8>(), bytes) };
+        Some((s.width, s.height, convert_raw_to_bgra8(raw, kind)))
     }
 
-    /// The last presented drawable's texture, with its size.
+    /// The last presented drawable's texture (not for CPU read after present).
     pub fn last_texture(&self) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
         self.last.borrow().clone()
     }
@@ -327,7 +337,7 @@ impl PresentBackend for Metal {
             library,
             pipelines: RefCell::default(),
             last: RefCell::default(),
-            last_cb: RefCell::default(),
+            last_readback: RefCell::default(),
             frames: Default::default(),
             green: Default::default(),
         })
@@ -409,6 +419,9 @@ impl PresentBackend for Metal {
             }
             e.endEncoding();
             let probe = if counting_green() { probe_pixels(self, &cb, &src) } else { None };
+            // Stage before presentDrawable: Core Animation owns the drawable afterward.
+            let (rw, rh, rfmt) = (target.width(), target.height(), target.pixelFormat());
+            let staged = stage_drawable(self, &cb, &target);
             cb.presentDrawable(ProtocolObject::from_ref(&*drawable));
             cb.commit();
             if counting_green() {
@@ -418,8 +431,14 @@ impl PresentBackend for Metal {
                 }
                 g.presented();
             }
+            *surface.last_readback.borrow_mut() = staged.map(|buf| StagedReadback {
+                width: rw,
+                height: rh,
+                format: rfmt,
+                buf,
+                cb: cb.clone(),
+            });
             *surface.last.borrow_mut() = Some(target);
-            *surface.last_cb.borrow_mut() = Some(cb);
             surface.frames.set(surface.frames.get() + 1);
             Ok(true)
         })
@@ -476,7 +495,12 @@ fn convert_raw_to_bgra8(raw: &[u8], kind: ReadbackKind) -> Vec<u8> {
     }
 }
 
-fn read_drawable_bgra8(t: &ProtocolObject<dyn MTLTexture>) -> Option<(usize, usize, Vec<u8>)> {
+/// Blit drawable → shared buffer in `cb` (call before `presentDrawable`).
+fn stage_drawable(
+    m: &Metal,
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    t: &ProtocolObject<dyn MTLTexture>,
+) -> Option<Retained<ProtocolObject<dyn MTLBuffer>>> {
     let format = t.pixelFormat();
     static SEEN: std::sync::OnceLock<std::sync::atomic::AtomicUsize> = std::sync::OnceLock::new();
     let seen = SEEN.get_or_init(|| std::sync::atomic::AtomicUsize::new(usize::MAX));
@@ -484,7 +508,7 @@ fn read_drawable_bgra8(t: &ProtocolObject<dyn MTLTexture>) -> Option<(usize, usi
     if prev != format.0 {
         tracing::info!(format = format.0, "present readback: drawable format");
     }
-    let Some(kind) = readback_kind(format) else {
+    if readback_kind(format).is_none() {
         if prev != format.0 {
             tracing::warn!(
                 format = format.0,
@@ -492,16 +516,13 @@ fn read_drawable_bgra8(t: &ProtocolObject<dyn MTLTexture>) -> Option<(usize, usi
             );
         }
         return None;
-    };
+    }
     let (w, h) = (t.width(), t.height());
     if w == 0 || h == 0 || w.saturating_mul(h) > 16 << 20 {
         return None;
     }
     let bytes = w * h * 4;
-    let device = t.device();
-    let buf = device.newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared)?;
-    let queue = device.newCommandQueue()?;
-    let cb = queue.commandBuffer()?;
+    let buf = m.dev.newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared)?;
     let blit = cb.blitCommandEncoder()?;
     // SAFETY: whole level-0 into `bytes` of shared storage, row pitch w*4.
     unsafe {
@@ -518,11 +539,7 @@ fn read_drawable_bgra8(t: &ProtocolObject<dyn MTLTexture>) -> Option<(usize, usi
         );
     }
     blit.endEncoding();
-    cb.commit();
-    cb.waitUntilCompleted();
-    // SAFETY: shared buffer of `bytes` the blit filled.
-    let raw = unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>(), bytes) };
-    Some((w, h, convert_raw_to_bgra8(raw, kind)))
+    Some(buf)
 }
 
 /// Copies the nine probe pixels of `src` (8-bit RGBA or BGRA) into a new shared buffer, in `cb`.
