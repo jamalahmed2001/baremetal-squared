@@ -104,6 +104,8 @@ pub struct Surface {
     /// The texture of the last drawable presented, readable when the layer is not frame-buffer
     /// only (the tests read their pixels from it).
     last: RefCell<Option<Retained<ProtocolObject<dyn MTLTexture>>>>,
+    /// Present command buffer for `last` (wait before readback; other queues do not sync).
+    last_cb: RefCell<Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>>,
     /// Frames presented.
     frames: std::cell::Cell<u64>,
     /// `VICTORY_COUNT_GREEN` state: pixel probes of frames the GPU has not finished, and pacing.
@@ -192,9 +194,12 @@ impl Surface {
         self.frames.get()
     }
 
-    /// Last drawable as BGRA8 (blit-synced); sRGB/10-bit converted, unknown formats None.
+    /// Last drawable as BGRA8 (wait present CB, blit); sRGB/10-bit converted, else None.
     pub fn read_last(&self) -> Option<(usize, usize, Vec<u8>)> {
         let t = self.last.borrow().clone()?;
+        if let Some(cb) = self.last_cb.borrow().clone() {
+            cb.waitUntilCompleted();
+        }
         read_drawable_bgra8(&t)
     }
 
@@ -322,6 +327,7 @@ impl PresentBackend for Metal {
             library,
             pipelines: RefCell::default(),
             last: RefCell::default(),
+            last_cb: RefCell::default(),
             frames: Default::default(),
             green: Default::default(),
         })
@@ -413,6 +419,7 @@ impl PresentBackend for Metal {
                 g.presented();
             }
             *surface.last.borrow_mut() = Some(target);
+            *surface.last_cb.borrow_mut() = Some(cb);
             surface.frames.set(surface.frames.get() + 1);
             Ok(true)
         })
@@ -471,12 +478,13 @@ fn convert_raw_to_bgra8(raw: &[u8], kind: ReadbackKind) -> Vec<u8> {
 
 fn read_drawable_bgra8(t: &ProtocolObject<dyn MTLTexture>) -> Option<(usize, usize, Vec<u8>)> {
     let format = t.pixelFormat();
+    static SEEN: std::sync::OnceLock<std::sync::atomic::AtomicUsize> = std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(|| std::sync::atomic::AtomicUsize::new(usize::MAX));
+    let prev = seen.swap(format.0, std::sync::atomic::Ordering::Relaxed);
+    if prev != format.0 {
+        tracing::info!(format = format.0, "present readback: drawable format");
+    }
     let Some(kind) = readback_kind(format) else {
-        static REFUSED: std::sync::OnceLock<std::sync::atomic::AtomicUsize> =
-            std::sync::OnceLock::new();
-        let prev = REFUSED
-            .get_or_init(|| std::sync::atomic::AtomicUsize::new(usize::MAX))
-            .swap(format.0, std::sync::atomic::Ordering::Relaxed);
         if prev != format.0 {
             tracing::warn!(
                 format = format.0,
