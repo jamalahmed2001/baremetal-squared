@@ -228,4 +228,13 @@ pub trait ComputeBackend {
     fn completed(&self, fence: &Self::Fence) -> u64;
     /// Block until the fence reaches `value`; false on timeout.
     fn wait(&self, fence: &Self::Fence, value: u64, timeout_ms: u64) -> bool;
+    /// Cell the backend raises as the fence completes; hosts may load it without their title lock.
+    /// `None` when the backend has no shared cell (pollers must use `completed` under the lock).
+    /// Rewinds store the new value (not `fetch_max`): the cell tracks the logical completed value.
+    fn fence_completed_cell(
+        &self,
+        _fence: &Self::Fence,
+    ) -> Option<std::sync::Arc<std::sync::atomic::AtomicU64>> {
+        None
+    }
 }

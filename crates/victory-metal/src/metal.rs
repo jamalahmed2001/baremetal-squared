@@ -8,6 +8,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2_metal::*;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 type Dev = Retained<ProtocolObject<dyn MTLDevice>>;
 
 pub struct Metal {
@@ -236,11 +238,15 @@ pub struct Queue(
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub(crate) std::cell::Cell<u64>,
 );
+/// An `MTLSharedEvent` epoch chain plus a cell the host updates as the logical value moves:
+/// pollers read the cell without the title lock (see `victory-gpu` native glue / `VICTORY_FENCE_OFFLOCK`).
 pub struct Fence(
     /// Initial shared event (kept for Epoch 0 and direct `Owed` test helpers).
     #[allow(dead_code)]
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
     std::sync::Mutex<FenceState>,
+    /// Logical D3D12 completed value; `store` (not `fetch_max`) so rewinds are visible.
+    pub(crate) Arc<AtomicU64>,
 );
 
 struct FenceEpoch {
@@ -323,7 +329,18 @@ impl Fence {
                 epochs,
                 carry_waiters: Vec::new(),
             }),
+            Arc::new(AtomicU64::new(initial)),
         )
+    }
+
+    /// The completed-value cell; the title may hold this Arc and load it without its lock.
+    pub fn completed_cell(&self) -> Arc<AtomicU64> {
+        self.2.clone()
+    }
+
+    /// Publishes the logical completed value (rewinds allowed).
+    pub(crate) fn publish(&self, value: u64) {
+        self.2.store(value, Ordering::Release);
     }
 
     /// Returns the `(MTLSharedEvent, raw)` pairs a GPU signal of D3D12 `value` must signal,
@@ -1021,21 +1038,36 @@ impl ComputeBackend for Metal {
                 ev.signaledValue() < *raw
             }
         });
+        // CPU Signal sets the logical value now (may rewind).
+        drop(s);
+        fence.publish(value);
     }
 
     fn completed(&self, fence: &Fence) -> u64 {
-        fence
+        let v = fence
             .1
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .gc_and_completed()
+            .gc_and_completed();
+        // Keep the cell in step so lock-free readers see the same value as a locked poll.
+        fence.publish(v);
+        v
     }
 
     fn wait(&self, fence: &Fence, value: u64, timeout_ms: u64) -> bool {
         let Some((event, raw)) = fence.encode_wait(value) else {
             return true;
         };
-        event.waitUntilSignaledValue_timeoutMS(raw, timeout_ms)
+        let reached = event.waitUntilSignaledValue_timeoutMS(raw, timeout_ms);
+        if reached {
+            let now = self.completed(fence);
+            fence.publish(value.max(now));
+        }
+        reached
+    }
+
+    fn fence_completed_cell(&self, fence: &Fence) -> Option<Arc<AtomicU64>> {
+        Some(fence.completed_cell())
     }
 }
 

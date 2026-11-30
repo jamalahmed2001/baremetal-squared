@@ -2426,7 +2426,7 @@ impl GraphicsBackend for Metal {
                     refused_fills.clear();
                 }
                 cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), piece);
-                let owed = Owed::of(vec![(event.clone(), piece)], &work.passes[first..=n], 0);
+                let owed = Owed::of(vec![(event.clone(), piece)], Vec::new(), &work.passes[first..=n], 0);
                 // The trace names what this piece holds, not the whole submission.
                 let tinfo = self.trace_fails.then(|| {
                     let enc = std::mem::take(&mut *self.trace_enc.borrow_mut()).join(" | ");
@@ -2473,6 +2473,7 @@ impl GraphicsBackend for Metal {
             let _ = self.encode_blit(&cb, &refused_fills, order);
         }
         let mut events = Vec::with_capacity(work.signals.len() + 1);
+        let mut cells = Vec::with_capacity(work.signals.len());
         if set_on_queue {
             events.push((queue.2.clone(), queue.3.get()));
         }
@@ -2484,13 +2485,19 @@ impl GraphicsBackend for Metal {
                         cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*ev), raw);
                         events.push((ev, raw));
                     }
+                    cells.push((f.completed_cell(), *v));
                 }
                 Err(e) => {
                     first_error.get_or_insert_with(|| e.to_string());
                 }
             }
         }
-        let owed = std::sync::Arc::new(Owed::of(events, &work.passes[first..], work.signals.len()));
+        let owed = std::sync::Arc::new(Owed::of(
+            events,
+            cells,
+            &work.passes[first..],
+            work.signals.len(),
+        ));
         flights().push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone() });
         // A command buffer the GPU fails is logged (the first few), not silently dropped.
         let trace = self.trace_fails;
@@ -2548,6 +2555,8 @@ impl GraphicsBackend for Metal {
                     }
                 }
                 owed.recover();
+            } else {
+                owed.publish_cells();
             }
             // The fills of passes a piece boundary stopped from encoding: paid once this
             // command buffer's passes have run (completion), failed or not (#80).
@@ -2768,6 +2777,8 @@ impl Metal {
             }
             if dropped || error.is_some() {
                 owed_done.recover();
+            } else {
+                owed_done.publish_cells();
             }
             owed_done.completed.store(true, std::sync::atomic::Ordering::Release);
             owed_done.pay_refund();
@@ -3104,6 +3115,8 @@ impl crate::metal::Compiler {
 pub(crate) struct Owed {
     recovery: std::sync::Once,
     events: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
+    /// Title-fence cells and the logical D3D12 value this submission signals (rewinds use store).
+    cells: Vec<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
     /// Buffer, offset, length, byte.
     #[allow(clippy::type_complexity)]
     fills: Vec<(Retained<ProtocolObject<dyn MTLBuffer>>, usize, usize, u8)>,
@@ -3127,7 +3140,12 @@ impl Owed {
             events.push((queue.2.clone(), queue.3.get()));
         }
         events.extend(work.signals.iter().map(|(f, v)| (f.0.clone(), *v)));
-        Owed::of(events, work.passes, work.signals.len())
+        let cells = work
+            .signals
+            .iter()
+            .map(|(f, v)| (f.completed_cell(), *v))
+            .collect();
+        Owed::of(events, cells, work.passes, work.signals.len())
     }
 
     /// What `passes` owe if they fail: their value writes, then `events` raised (`signals` of them
@@ -3135,6 +3153,7 @@ impl Owed {
     #[allow(clippy::type_complexity)]
     pub(crate) fn of(
         events: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
+        cells: Vec<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
         passes: &[Pass<'_, Metal>],
         signals: usize,
     ) -> Owed {
@@ -3154,10 +3173,18 @@ impl Owed {
         Owed {
             recovery: std::sync::Once::new(),
             events,
+            cells,
             fills,
             signals,
             refund: std::sync::Mutex::default(),
             completed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Publishes each title-fence cell to the logical value this submission signals.
+    pub(crate) fn publish_cells(&self) {
+        for (cell, v) in &self.cells {
+            cell.store(*v, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -3227,6 +3254,7 @@ impl Owed {
                     e.setSignaledValue(*v);
                 }
             }
+            self.publish_cells();
             if WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
                 tracing::warn!(
                     "metal: a command buffer failed, was lost or was left at a stop; paid {} fence signals and {} value writes on the CPU",
@@ -6438,7 +6466,7 @@ mod heap_set_tests {
         m.use_heap_cb(&heap, &mut Vec::new(), |_| {});
         // A command buffer that may read the entry is committed and not yet done.
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let owed = std::sync::Arc::new(Owed::of(Vec::new(), &[], 0));
+        let owed = std::sync::Arc::new(Owed::of(Vec::new(), Vec::new(), &[], 0));
         flights().push_back(Flight { serial, queue: 0, since: std::time::Instant::now(), owed });
         drop(texture);
         m.clear_entry(&heap, 0);
