@@ -59,6 +59,30 @@ fn format_integer_and_depth_flags() {
     }
 }
 
+#[test]
+fn dual_source_factors_demote_to_first_source() {
+    let b = Blend {
+        src: BlendFactor::Src1Color,
+        dst: BlendFactor::InvSrc1Color,
+        op: BlendOp::Add,
+        src_alpha: BlendFactor::Src1Alpha,
+        dst_alpha: BlendFactor::InvSrc1Alpha,
+        op_alpha: BlendOp::Add,
+    };
+    assert!(b.second_source());
+    let d = b.without_second_source();
+    assert!(!d.second_source());
+    assert_eq!(
+        (d.src, d.dst, d.src_alpha, d.dst_alpha),
+        (
+            BlendFactor::SrcColor,
+            BlendFactor::InvSrcColor,
+            BlendFactor::SrcAlpha,
+            BlendFactor::InvSrcAlpha
+        )
+    );
+}
+
 /// Shared-exponent targets only accept Metal All/None. A D3D RGB mask (0x7 → Metal 0xe) must
 /// become All so pipeline creation does not assert; RGBA8 keeps the partial mask; None stays.
 #[test]
