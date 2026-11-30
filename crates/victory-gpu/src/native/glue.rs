@@ -2782,6 +2782,7 @@ pub(crate) fn log_draw_counts(frame: u64) {
     #[cfg(not(target_os = "macos"))]
     let footprint_mb = 0usize;
     tracing::info!(frame, recorded, encoded, no_pipeline, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, copies_recorded, mesh_drawn, mesh_split_drawn, mesh_refused_over_limit, mesh_refused_conversion, mesh_refused_no_pipeline, bvh_builder_skipped, twin_copies, use_resource = r.use_resource, heap_resources = r.heap_resources, heap_entries = r.heap_entries, heap_allocations = r.heap_allocations, heap_set_mb = r.heap_set_bytes >> 20, metal_mb, footprint_mb, heap_cleared, dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps, "native draws so far");
+    crate::ray_skip::log(1.0);
     if let Some(n) = super::host::heap_set_trace()
         && let Some([all, idle, never]) = with_title(|t| t.host.heap_set_report(n)).flatten()
     {
@@ -2996,6 +2997,19 @@ fn skip_builder_dispatches(pipeline: usize, count: u32) -> bool {
     false
 }
 
+/// Ray passes left out while the BVH builder is held back (`VICTORY_RAY_SKIP`).
+fn skip_ray_dispatches(pipeline: usize) -> bool {
+    if super::shaders::builder_runs() {
+        return false;
+    }
+    let kind = crate::pipeline::ray_skip_kind(pipeline as This);
+    if kind == 0 {
+        return false;
+    }
+    crate::ray_skip::left_out(kind);
+    true
+}
+
 
 /// Debugging, `VICTORY_DEBUG_FILL_INPUT=<shader hash>:<root slot>.<entry>:<byte>`: each time a
 /// compute shader with that hash is dispatched, level 0 of the texture its table at that root
@@ -3043,6 +3057,10 @@ pub(crate) fn install_test_render_pipeline(
 fn dispatch_in(t: &mut MetalTitle, l: &mut MetalList, x: u32, y: u32, z: u32) {
     if skip_builder_dispatches(l.pipeline, 1) {
         flow_snap_compute_missed(l, "dropped (builder policy)");
+        return;
+    }
+    if skip_ray_dispatches(l.pipeline) {
+        flow_snap_compute_missed(l, "left out (VICTORY_RAY_SKIP)");
         return;
     }
     match pipe(t, l.pipeline, &TargetFormats::default(), false) {
@@ -4186,6 +4204,10 @@ fn dispatch_threads_in(t: &mut MetalTitle, l: &mut MetalList, threads: [u32; 3])
         flow_snap_compute_missed(l, "dropped (builder policy)");
         return;
     }
+    if skip_ray_dispatches(l.pipeline) {
+        flow_snap_compute_missed(l, "left out (VICTORY_RAY_SKIP)");
+        return;
+    }
     match thread_pipe(t, l.pipeline) {
         _ if skipped_dispatch(t, l, &format!("threads {threads:?}")) => {}
         Pipe::Compute(pso) => {
@@ -4702,6 +4724,12 @@ pub(crate) fn execute_indirect(
                 if skip_builder_dispatches(l.pipeline, max) {
                     if max > 0 {
                         flow_snap_compute_missed(l, "dropped (builder policy)");
+                    }
+                    return;
+                }
+                if skip_ray_dispatches(l.pipeline) {
+                    if max > 0 {
+                        flow_snap_compute_missed(l, "left out (VICTORY_RAY_SKIP)");
                     }
                     return;
                 }

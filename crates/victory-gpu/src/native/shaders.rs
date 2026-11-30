@@ -30,6 +30,8 @@ pub(crate) fn builder_runs() -> bool {
         if !runs {
             tracing::info!("ray-tracing structure builder off (VICTORY_BVH_BUILDER=1 runs it)");
         }
+        // Same moment: say which ray passes VICTORY_RAY_SKIP leaves out while the builder is held.
+        crate::ray_skip::announce();
         runs
     })
 }

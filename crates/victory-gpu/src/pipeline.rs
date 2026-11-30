@@ -106,6 +106,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .entry((stage, *full.as_bytes()))
         .or_insert_with(|| {
             let s = Arc::new(Shader::new(stage, bytes));
+            crate::ray_skip::note_program(stage, &s.hash, bytes);
             // Tests that read containers back would race the translation, which lets them go.
             #[cfg(target_os = "macos")]
             if !cfg!(test) || stage == "prewarm-test" {
@@ -528,6 +529,16 @@ const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 #[cfg(target_os = "macos")]
 pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
+}
+
+/// Which ray passes `VICTORY_RAY_SKIP` leaves out this pipeline is, by bits
+/// (`crate::ray_skip`), or 0 while the switch leaves nothing out.
+#[cfg(target_os = "macos")]
+pub(crate) fn ray_skip_kind(this: This) -> u8 {
+    if this.is_null() {
+        return 0;
+    }
+    crate::ray_skip::kind(pipeline(this).shaders.iter().map(|s| s.hash.as_str()))
 }
 
 /// A title pipeline's stages (name, shader) and graphics state, for the native host.
