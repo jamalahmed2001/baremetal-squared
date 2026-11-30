@@ -1930,9 +1930,9 @@ fn fingerprint_identity_names_root_constants_as_differing_field() {
     ap.dispatch((N / 64) as u32, 1, 1).unwrap();
     let q = h.backend.create_queue().unwrap();
     h.execute(&q, &[&a], &[], &[]).unwrap();
-    let (fd0, fr0, fc0, fs0) = h.finger_dups();
+    let (fd0, fr0, fc0, _, _, fs0) = h.finger_dups();
     h.execute(&q, &[&ap], &[], &[]).unwrap();
-    let (fd1, fr1, fc1, fs1) = h.finger_dups();
+    let (fd1, fr1, fc1, _, _, fs1) = h.finger_dups();
     assert_eq!(fd1, fd0, "full finger must differ when only constants change");
     assert_eq!(fr1, fr0, "full recent must not hit when only constants change");
     assert!(
@@ -1945,7 +1945,7 @@ fn fingerprint_identity_names_root_constants_as_differing_field() {
     );
     pool.write(16384, &[0u32; N]);
     h.execute(&q, &[&a], &[], &[]).unwrap();
-    let (fd2, fr2, _, _) = h.finger_dups();
+    let (fd2, fr2, _, _, _, _) = h.finger_dups();
     assert!(
         fd2 > fd1 || fr2 > fr1,
         "identical stream must register as a dup: frame {fd1}->{fd2} recent {fr1}->{fr2}"

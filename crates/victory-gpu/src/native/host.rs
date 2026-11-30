@@ -66,6 +66,10 @@ enum FingerKind {
     Full,
     /// Like Full but `Root::Constants` contribute only their length (not word values).
     NoConstants,
+    /// Like Full but root views hash as tag only (addresses ignored).
+    NoRootViews,
+    /// Like Full but copy/fill/indirect/vertex/index addresses ignored.
+    NoAddresses,
     /// Cmd tag + PSO/binding ptrs + lengths only (no roots, addresses, draw state, targets).
     Shape,
 }
@@ -146,10 +150,14 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// `(interval_id, set)` of full / no-constants / shape fingers seen this frame interval.
     finger_frame: RefCell<(u64, HashSet<u64>)>,
     finger_const_frame: RefCell<(u64, HashSet<u64>)>,
+    finger_view_frame: RefCell<(u64, HashSet<u64>)>,
+    finger_addr_frame: RefCell<(u64, HashSet<u64>)>,
     finger_shape_frame: RefCell<(u64, HashSet<u64>)>,
     /// Lifetime counts for unit tests ([`Self::finger_dups`]).
     finger_dup_total: Cell<u64>,
     finger_const_dup_total: Cell<u64>,
+    finger_view_dup_total: Cell<u64>,
+    finger_addr_dup_total: Cell<u64>,
     finger_shape_dup_total: Cell<u64>,
     finger_recent_dup_total: Cell<u64>,
     dense_entries: bool,
@@ -691,9 +699,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             finger_recent: RefCell::new(VecDeque::with_capacity(FINGER_RECENT_N)),
             finger_frame: RefCell::new((0, HashSet::new())),
             finger_const_frame: RefCell::new((0, HashSet::new())),
+            finger_view_frame: RefCell::new((0, HashSet::new())),
+            finger_addr_frame: RefCell::new((0, HashSet::new())),
             finger_shape_frame: RefCell::new((0, HashSet::new())),
             finger_dup_total: Cell::new(0),
             finger_const_dup_total: Cell::new(0),
+            finger_view_dup_total: Cell::new(0),
+            finger_addr_dup_total: Cell::new(0),
             finger_shape_dup_total: Cell::new(0),
             finger_recent_dup_total: Cell::new(0),
             table_clean: std::env::var("VICTORY_TABLE_CLEAN").as_deref() != Ok("0"),
@@ -998,12 +1010,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.encode_replayed.get()
     }
 
-    /// Lifetime fingerprint-identity hits: `(full_frame, recent, no_constants, shape)`.
-    pub fn finger_dups(&self) -> (u64, u64, u64, u64) {
+    /// Lifetime fingerprint-identity hits: `(full, recent, no_constants, no_views, no_addrs, shape)`.
+    pub fn finger_dups(&self) -> (u64, u64, u64, u64, u64, u64) {
         (
             self.finger_dup_total.get(),
             self.finger_recent_dup_total.get(),
             self.finger_const_dup_total.get(),
+            self.finger_view_dup_total.get(),
+            self.finger_addr_dup_total.get(),
             self.finger_shape_dup_total.get(),
         )
     }
@@ -4758,9 +4772,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         groups.hash(&mut h);
                         threads.hash(&mut h);
                         if kind != FingerKind::Shape {
-                            indirect.hash(&mut h);
-                            count.hash(&mut h);
-                            records.hash(&mut h);
+                            if kind != FingerKind::NoAddresses {
+                                indirect.hash(&mut h);
+                                count.hash(&mut h);
+                                records.hash(&mut h);
+                            }
                             Self::hash_heaps(&mut h, heaps);
                             Self::hash_roots(&mut h, root, kind);
                         }
@@ -4792,11 +4808,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         core::mem::discriminant(topology).hash(&mut h);
                         Self::hash_draw_state(&mut h, state);
                         Self::hash_draw_call(&mut h, call);
-                        vertex.hash(&mut h);
-                        index.hash(&mut h);
-                        indirect.hash(&mut h);
-                        count.hash(&mut h);
-                        records.hash(&mut h);
+                        if kind != FingerKind::NoAddresses {
+                            vertex.hash(&mut h);
+                            index.hash(&mut h);
+                            indirect.hash(&mut h);
+                            count.hash(&mut h);
+                            records.hash(&mut h);
+                        }
                         Self::hash_heaps(&mut h, heaps);
                         Self::hash_roots(&mut h, root, kind);
                         targets.color.len().hash(&mut h);
@@ -4813,7 +4831,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     Cmd::Copy { dst, src, len } => {
                         2u8.hash(&mut h);
-                        if kind != FingerKind::Shape {
+                        if kind != FingerKind::Shape && kind != FingerKind::NoAddresses {
                             dst.hash(&mut h);
                             src.hash(&mut h);
                             len.hash(&mut h);
@@ -4821,7 +4839,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     Cmd::Fill { dst, len, value } => {
                         3u8.hash(&mut h);
-                        if kind != FingerKind::Shape {
+                        if kind != FingerKind::Shape && kind != FingerKind::NoAddresses {
                             dst.hash(&mut h);
                             len.hash(&mut h);
                             value.hash(&mut h);
@@ -4839,7 +4857,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         dst_origin,
                     } => {
                         4u8.hash(&mut h);
-                        if kind != FingerKind::Shape {
+                        if kind != FingerKind::Shape && kind != FingerKind::NoAddresses {
                             Rc::as_ptr(src).hash(&mut h);
                             src_mip.hash(&mut h);
                             src_slice.hash(&mut h);
@@ -4863,7 +4881,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         dst_origin,
                     } => {
                         5u8.hash(&mut h);
-                        if kind != FingerKind::Shape {
+                        if kind != FingerKind::Shape && kind != FingerKind::NoAddresses {
                             src.hash(&mut h);
                             len.hash(&mut h);
                             row_pitch.hash(&mut h);
@@ -4887,7 +4905,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         slice_pitch,
                     } => {
                         6u8.hash(&mut h);
-                        if kind != FingerKind::Shape {
+                        if kind != FingerKind::Shape && kind != FingerKind::NoAddresses {
                             Rc::as_ptr(src).hash(&mut h);
                             src_mip.hash(&mut h);
                             src_slice.hash(&mut h);
@@ -5049,6 +5067,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
             #[cfg(target_os = "macos")]
             frame_time::count(Metric::FingerConstDup, 1);
         });
+        let no_views = Self::encode_stream_fingerprint_kind(lists, FingerKind::NoRootViews);
+        track(&self.finger_view_frame, no_views, &|| {
+            self.finger_view_dup_total
+                .set(self.finger_view_dup_total.get() + 1);
+            #[cfg(target_os = "macos")]
+            frame_time::count(Metric::FingerViewDup, 1);
+        });
+        let no_addrs = Self::encode_stream_fingerprint_kind(lists, FingerKind::NoAddresses);
+        track(&self.finger_addr_frame, no_addrs, &|| {
+            self.finger_addr_dup_total
+                .set(self.finger_addr_dup_total.get() + 1);
+            #[cfg(target_os = "macos")]
+            frame_time::count(Metric::FingerAddrDup, 1);
+        });
         let shape = Self::encode_stream_fingerprint_kind(lists, FingerKind::Shape);
         track(&self.finger_shape_frame, shape, &|| {
             self.finger_shape_dup_total
@@ -5078,12 +5110,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 None => 0u8.hash(h),
                 Some(Root::View(v)) => {
                     1u8.hash(h);
-                    v.hash(h);
+                    if kind != FingerKind::NoRootViews {
+                        v.hash(h);
+                    }
                 }
                 Some(Root::Constants(c)) => {
                     2u8.hash(h);
                     c.len().hash(h);
-                    if kind == FingerKind::Full {
+                    // Full and address/view ablations still hash constant words; only NoConstants skips them.
+                    if kind != FingerKind::NoConstants {
                         c.hash(h);
                     }
                 }

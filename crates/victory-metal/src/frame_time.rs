@@ -142,6 +142,8 @@ metrics! {
     FingerDup => ("finger_dup", Count),
     FingerRecent => ("finger_recent", Count),
     FingerConstDup => ("finger_const_dup", Count),
+    FingerViewDup => ("finger_view_dup", Count),
+    FingerAddrDup => ("finger_addr_dup", Count),
     FingerShapeDup => ("finger_shape_dup", Count),
     Backend => ("backend", Ms),
     Cbs => ("cbs", Count),
