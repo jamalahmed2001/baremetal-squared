@@ -775,6 +775,12 @@ pub(crate) fn with_list<R>(
 /// before acquiring TITLE. Root-table replacement and list reset therefore stay on with_list.
 fn with_plain_list<R>(this: This, f: impl FnOnce(&mut MetalList) -> R) -> Option<R> {
     if this.is_null() { return None; }
+    // A queued draw (`97623091` LOCK_BATCH) reads this list's state when it flushes, so a state op
+    // applied here must stay in order with it: flush the pending draws first. Without this the
+    // state was applied immediately while the draws waited, so a `DrawIndexed` flushed after its
+    // index buffer had already been changed or cleared and was dropped as "indexed draw without an
+    // index buffer" - the intro's guessed-pipeline background drew black (#regression).
+    flush_pending_list_ops();
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var("VICTORY_LIST_LOCAL").as_deref() != Ok("0")) {
         return with_list(this, |_, l| f(l));
