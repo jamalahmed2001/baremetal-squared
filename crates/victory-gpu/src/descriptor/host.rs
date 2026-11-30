@@ -678,6 +678,22 @@ impl HostHeap {
                 .map(|(i, _)| i)
                 .collect()
         };
+        // `VICTORY_QUICK_SYNC=views`: warm host copies for stale slots before
+        // taking each slot's lock in `mirror` (class from pragyaangaur/VIctory-macOS
+        // `descriptor/host/quick.rs` / #689; full per-page dedupe of Create*View
+        // is not ported — HostHeap here has no StagingHeap batch path yet).
+        if crate::census_maps::quick_views() && !self.sampler {
+            for &i in &stale {
+                let handle = at(i);
+                // SAFETY: record in title heap memory the caller found mapped.
+                let [tag, idx, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                if tag == VIEW_TAG
+                    && let Some(view) = view_at(idx, generation)
+                {
+                    prepare(&view);
+                }
+            }
+        }
         for i in stale {
             self.mirror(i, at(i), false);
         }

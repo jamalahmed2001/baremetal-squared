@@ -18,6 +18,14 @@
 
 #[cfg(windows)]
 mod bindless;
+/// Opt-in fast bindless maps / per-page view resolve (`VICTORY_QUICK_SYNC`).
+#[cfg(any(windows, test))]
+mod census_maps;
+/// Opt-in UAV range snapshot cache (`VICTORY_CENSUS_FAST`).
+#[cfg(any(windows, test))]
+mod census_fast;
+/// Ray passes left out while the BVH builder is held back (`VICTORY_RAY_SKIP`).
+mod ray_skip;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 pub mod clock;
