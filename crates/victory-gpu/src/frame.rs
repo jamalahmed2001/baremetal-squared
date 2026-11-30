@@ -138,6 +138,11 @@ pub(crate) extern "system" fn wait(
     // The tick is only logged (diagnostics); taking it is what counts.
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (tick, wait) = next_tick(kind, limit);
+    #[cfg(target_os = "macos")]
+    victory_metal::frame_time::waited(
+        victory_metal::frame_time::Wait::Origin,
+        wait.min(limit),
+    );
     let hr = if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT
