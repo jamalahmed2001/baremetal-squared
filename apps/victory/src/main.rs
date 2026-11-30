@@ -154,6 +154,12 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
+    /// Offline host-mirror replay of a `VICTORY_TRACE_HOST` capture (no game).
+    #[cfg(target_os = "macos")]
+    ReplayHost {
+        /// Capture directory written by `VICTORY_TRACE_RUN` + `VICTORY_TRACE_HOST=1`.
+        dir: PathBuf,
+    },
     /// Show the resolved configuration and check it.
     Config,
 }
@@ -338,6 +344,10 @@ fn main() -> Result<()> {
                 std::process::exit(code as i32);
             }
             Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        Command::ReplayHost { dir } => {
+            victory_gpu::native::host_replay::run(&dir).map_err(anyhow::Error::msg)
         }
         Command::Config => show_config(),
     }
