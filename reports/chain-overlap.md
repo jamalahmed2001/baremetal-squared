@@ -28,7 +28,20 @@ feed_gap=240.0  submits=17  executes=35  cbs=125  cb_latency=132.3
 
 **CONFIRMED:** prepare does **not** wait on the previous submission's landing. `order_wait` is identically zero across 2380 world frames; `dep_stall` ≪ 1 ms; `submit` drops `SUBMIT_ORDER` when `pump` returns, while `Flight` entries can still be in flight (`cb_latency` 132 ms ≫ per-CB GPU work). Unit: `submit_order_is_independent_of_flights`.
 
-New meters (this branch, under `VICTORY_TRACE_FRAME_TIME=1`): `order_hold`, `prep_flying` (prep began with `flying_count()>0`).
+New meters (this branch @ `dbf11581`, under `VICTORY_TRACE_FRAME_TIME=1`): `order_hold`, `prep_flying`.
+
+### Meter prove (run **4710**, 180 s TERM, arm64 sha this branch)
+
+Loading-shaped frames (n=2237, draws med 4, submits med 2):
+
+| meter | median | note |
+|---|---:|---|
+| order_wait | **0.0** | 0 nonzero frames |
+| order_hold | 0.8 | short holds on load |
+| prep_flying | **2.0** | ≈ submits |
+| prep_flying / submits (sums) | **0.872** | 4217 / 4835 |
+
+**CONFIRMED:** 87% of `ExecuteCommandLists` begin prepare while a prior Metal CB is still in `Flight`.
 
 ## 2. Split prepare from commit?
 
@@ -61,6 +74,6 @@ GPU still idles ~85%. Counts/pixel: unchanged (no behavioural change beyond mete
 ## 4. Status
 
 - **CONFIRMED:** exact wait is **not** `SUBMIT_ORDER` landing, **not** `Flight`/`Owed` land in `submit`, **not** `hold_segments`/`pump` dep stall. Serial GPU-idle driver is **`host.execute` under `HoldSubmit`** (`glue.rs` HoldSubmit + `title.rs` pump → execute) with `feed_gap≈wall`. World output above from run **4071**.  
+- **CONFIRMED:** `prep_flying/submits = 0.872` on run **4710** (prepare already overlaps prior Flight); `order_wait` still 0.  
 - **CONFIRMED:** unit tests `present_waits_behind_submit_order`, `submit_order_is_independent_of_flights`; `frame_time` lib tests green.  
-- **ASSUMED:** `prep_flying` will be ≫ 0 on world frames once this binary is measured (follows from `cb_latency` and multi-submit frames).  
-- **BLOCKED:** wall↓ / gpu_idle↓ via chain ORDER split — wrong lever. Next lever remains host prep cost / true prep-ahead of execute (offlock-prep owns TITLE yield for classify/args; deeper owned-CB prep-ahead still open).
+- **BLOCKED:** wall↓ / gpu_idle↓ via chain ORDER split — wrong lever. GPU still idles ~85% on world **4071**. Next lever remains host prep cost / true prep-ahead of execute (offlock-prep owns TITLE yield for classify/args; deeper owned-CB prep-ahead still open).
