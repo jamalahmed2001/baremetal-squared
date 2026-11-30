@@ -111,10 +111,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     follow_checked: Cell<u64>,
     /// Followed views skipped because their range did not overlap a dirty mapping.
     follow_skipped: Cell<u64>,
-    /// 4 KiB title pages covered by at least one [`NativeHeap::title_views`] entry (refcount).
-    /// `follow_title_pages` uses this to skip the full view walk when dirty ranges miss every view.
-    title_view_pages: RefCell<HashMap<u32, u32>>,
-    /// Number of title_views currently tracked in [`Self::title_view_pages`].
+    /// Number of followed [`NativeHeap::title_views`] entries. The dirty-overlap test scans the
+    /// views themselves, so nothing here is indexed per page on the mirror's hot path.
     title_view_n: Cell<u64>,
     /// Cross-execute prep replay when the command stream matches and pool dirty is empty
     /// (`VICTORY_ENCODE_REPLAY=0` off).
@@ -649,7 +647,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             follow_changed: std::env::var("VICTORY_FOLLOW_CHANGED").as_deref() != Ok("0"),
             follow_checked: Cell::new(0),
             follow_skipped: Cell::new(0),
-            title_view_pages: RefCell::new(HashMap::new()),
             title_view_n: Cell::new(0),
             encode_replay: std::env::var("VICTORY_ENCODE_REPLAY").as_deref() != Ok("0"),
             encode_replayed: Cell::new(0),
@@ -1573,65 +1570,49 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// G-buffer culling programs' 174 MB view, #258), so no bound table brings it back to
     /// [`Self::remirror_tables`], and the title writes the entry once, early, while it keeps
     /// mapping pages into the range. Costs one comparison while the pool table is unchanged.
-    /// Cover or uncover 4 KiB pages under a title buffer view (refcount in [`Self::title_view_pages`]).
-    fn cover_title_view_pages(&self, addr: u64, len: u64, add: bool) {
-        let Some((base, end)) = Self::alias_range(addr, len) else {
-            return;
-        };
-        let start = (base as usize) & !0xfff;
-        let stop = ((end as usize) + 0xfff) & !0xfff;
-        let mut pages = self.title_view_pages.borrow_mut();
-        for at in (start..stop).step_by(0x1000) {
-            let key = (at >> 12) as u32;
-            if add {
-                *pages.entry(key).or_insert(0) += 1;
-            } else if let Some(n) = pages.get_mut(&key) {
-                *n -= 1;
-                if *n == 0 {
-                    pages.remove(&key);
+    /// Insert, replace, or clear one heap's followed title view; keeps [`Self::title_view_n`].
+    /// O(1): no per-page index is maintained here — the dirty-overlap test scans the views.
+    fn set_title_view(&self, heap: &NativeHeap<B>, index: usize, view: Option<super::list::TitleView>) {
+        let mut tv = heap.title_views.borrow_mut();
+        let had = tv.get(&index).is_some();
+        match view {
+            Some(v) => {
+                tv.insert(index, v);
+                if !had {
+                    self.title_view_n.set(self.title_view_n.get() + 1);
+                }
+            }
+            None => {
+                tv.remove(&index);
+                if had {
+                    self.title_view_n.set(self.title_view_n.get().saturating_sub(1));
                 }
             }
         }
     }
 
-    /// Insert, replace, or clear one heap's followed title view; keeps [`Self::title_view_pages`].
-    fn set_title_view(&self, heap: &NativeHeap<B>, index: usize, view: Option<super::list::TitleView>) {
-        let mut tv = heap.title_views.borrow_mut();
-        if let Some((a, l, _)) = tv.get(&index).copied() {
-            self.cover_title_view_pages(a, l, false);
-            self.title_view_n.set(self.title_view_n.get().saturating_sub(1));
-        }
-        match view {
-            Some(v) => {
-                self.cover_title_view_pages(v.0, v.1, true);
-                self.title_view_n.set(self.title_view_n.get() + 1);
-                tv.insert(index, v);
-            }
-            None => {
-                tv.remove(&index);
-            }
-        }
-    }
-
-    /// True when any dirty title page is covered by a followed buffer view.
+    /// True when a dirty title page is covered by a followed buffer view. Scans the (few) followed
+    /// views' ranges rather than maintaining a page→view index on the mirror hot path: that index
+    /// was built per remirror and walked `len / 4 KiB` pages each time (#regression: 10x the mirror).
     fn dirty_hits_title_views(&self, dirty: &super::memory::DirtyRanges) -> bool {
         match dirty {
             super::memory::DirtyRanges::Full => true,
             super::memory::DirtyRanges::Ranges(r) if r.is_empty() => false,
             super::memory::DirtyRanges::Ranges(r) => {
-                let pages = self.title_view_pages.borrow();
-                if pages.is_empty() {
-                    return false;
-                }
-                for &(a, e) in r {
-                    let start = a & !0xfff;
-                    let stop = (e + 0xfff) & !0xfff;
-                    let mut at = start;
-                    while at < stop {
-                        if pages.contains_key(&((at >> 12) as u32)) {
+                let heaps: Vec<Rc<NativeHeap<B>>> = self.heaps.borrow().clone();
+                for h in &heaps {
+                    for (_, &(addr, len, _)) in h.title_views.borrow().iter() {
+                        let Some((base, end)) = Self::alias_range(addr, len) else {
+                            continue;
+                        };
+                        let hit = r.iter().any(|&(a, e)| {
+                            let ds = (a & !0xfff) as u64;
+                            let de = ((e + 0xfff) & !0xfff) as u64;
+                            ds < end && base < de
+                        });
+                        if hit {
                             return true;
                         }
-                        at += 0x1000;
                     }
                 }
                 false
@@ -2140,10 +2121,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.heaps.borrow_mut().retain(|h| {
             if h.start == start {
                 h.records.set(super::list::Records::Released);
-                for (_, &(a, l, _)) in h.title_views.borrow().iter() {
-                    self.cover_title_view_pages(a, l, false);
-                    self.title_view_n.set(self.title_view_n.get().saturating_sub(1));
-                }
+                let n = h.title_views.borrow().iter().count() as u64;
+                self.title_view_n.set(self.title_view_n.get().saturating_sub(n));
             }
             h.start != start
         });
