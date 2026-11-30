@@ -1,11 +1,70 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use anyhow::{Context, Result};
 
 use crate::Converter;
+
+/// `VICTORY_FLIGHT_DEDUP=1`: concurrent same-key misses share one conversion.
+fn flight_dedup() -> bool {
+    std::env::var_os("VICTORY_FLIGHT_DEDUP").is_some_and(|v| v == "1")
+}
+
+// Only in-flight keys occupy the registry. A hit never takes this lock.
+type Gate = Mutex<()>;
+type Gates = HashMap<PathBuf, Weak<Gate>>;
+
+fn gates() -> &'static Mutex<Gates> {
+    static GATES: OnceLock<Mutex<Gates>> = OnceLock::new();
+    GATES.get_or_init(Mutex::default)
+}
+
+/// A lease keeps the per-output gate alive while the caller is working or
+/// waiting. The registry lock is never held during conversion or file I/O.
+struct Flight {
+    path: PathBuf,
+    gate: Option<Arc<Gate>>,
+}
+
+impl Flight {
+    fn acquire(path: &Path) -> Self {
+        let mut entries = gates().lock().unwrap_or_else(|e| e.into_inner());
+        let gate = entries.get(path).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let gate = Arc::new(Mutex::new(()));
+            entries.insert(path.to_owned(), Arc::downgrade(&gate));
+            gate
+        });
+        Self {
+            path: path.to_owned(),
+            gate: Some(gate),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.gate
+            .as_ref()
+            .expect("live lease")
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        let mut entries = gates().lock().unwrap_or_else(|e| e.into_inner());
+        drop(self.gate.take());
+        if entries
+            .get(&self.path)
+            .is_some_and(|gate| gate.strong_count() == 0)
+        {
+            entries.remove(&self.path);
+        }
+    }
+}
 
 /// Identifies one conversion result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -58,6 +117,25 @@ impl Cache {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
             return Ok(path);
         }
+        if flight_dedup() {
+            // Prefer a stable absolute key so two workers agree on the gate.
+            let gate_path = match std::fs::canonicalize(&self.root) {
+                Ok(root) => root.join(path.strip_prefix(&self.root).expect("cache key is under root")),
+                Err(_) => path.clone(),
+            };
+            let flight = Flight::acquire(&gate_path);
+            let _guard = flight.lock();
+            if published(&path) {
+                return Ok(path);
+            }
+            Self::publish(&path, converter, input)?;
+            return Ok(path);
+        }
+        Self::publish(&path, converter, input)?;
+        Ok(path)
+    }
+
+    fn publish(path: &Path, converter: &dyn Converter, input: &[u8]) -> Result<()> {
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
@@ -67,13 +145,30 @@ impl Cache {
         let (tmp, mut file) = tempfile_in(dir)?;
         let written = file.write_all(&output);
         drop(file);
-        let published = written.and_then(|()| std::fs::rename(&tmp, &path));
-        if published.is_err() {
+        if let Err(error) = written {
             let _ = std::fs::remove_file(&tmp);
+            return Err(error.into());
         }
-        published?;
-        Ok(path)
+        publish_staging(&tmp, path, |staging, destination| {
+            std::fs::rename(staging, destination)
+        })?;
+        Ok(())
     }
+}
+
+fn publish_staging(
+    staging: &Path,
+    destination: &Path,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    if let Err(error) = rename(staging, destination) {
+        let _ = std::fs::remove_file(staging);
+        if published(destination) {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Whether `path` holds an entry. On Windows the file is opened instead of
@@ -161,6 +256,33 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(std::fs::read(&a).unwrap(), b"ABC");
         assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn flight_dedup_shares_one_conversion_across_threads() {
+        // SAFETY: test process; restore so other tests stay unaffected.
+        unsafe { std::env::set_var("VICTORY_FLIGHT_DEDUP", "1") };
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = Arc::new(Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        });
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let cache = cache.clone();
+            let conv = Arc::clone(&conv);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                cache.get_or_convert(conv.as_ref(), b"shared").unwrap()
+            }));
+        }
+        let paths: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(paths.iter().all(|p| p == &paths[0]));
+        assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
+        unsafe { std::env::remove_var("VICTORY_FLIGHT_DEDUP") };
     }
 
     #[test]

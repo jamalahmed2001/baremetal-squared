@@ -10,8 +10,27 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PARALLEL_HOST").is_some())
 }
 
+/// `VICTORY_AUTOTUNE=1`: fill worker counts from host cores (Hydra autotune /
+/// 6-core thread balance), when the explicit overrides are unset.
+fn autotune() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AUTOTUNE").is_some_and(|v| v == "1"))
+}
+
+/// Hydra-style logical-core tiers → fan-out width (thin/view/pipe midpoints).
+fn autotune_workers(logical: usize) -> usize {
+    match logical {
+        n if n >= 20 => 6,
+        n if n >= 16 => 5,
+        n if n >= 12 => 4,
+        n if n >= 8 => 3,
+        _ => 2,
+    }
+}
+
 /// Worker threads for one fan-out when [`enabled`]. `VICTORY_PARALLEL_HOST_WORKERS=<n>` overrides;
-/// otherwise **6** (offline model wall flattens after 4–6; `reports/cpu-parallel.md`).
+/// else with `VICTORY_AUTOTUNE=1` a core-tier width; else **6** (offline model wall flattens after
+/// 4–6; `reports/cpu-parallel.md`).
 pub(crate) fn workers() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
@@ -20,26 +39,44 @@ pub(crate) fn workers() -> usize {
                 return n.max(1);
             }
         }
+        if autotune() {
+            let logical = std::thread::available_parallelism().map_or(8, |c| c.get());
+            let n = autotune_workers(logical);
+            tracing::info!(logical, n, "host workers from core tier (VICTORY_AUTOTUNE)");
+            return n;
+        }
         6
     })
 }
 
 /// `VICTORY_SYNC_THREADS=1`: texture `prepare` uses host cores−2 (clamp 2..=16) instead of six
-/// (sibling pr/595). Ignored when [`enabled`] (then [`workers`] wins).
+/// (sibling pr/595). `VICTORY_AUTOTUNE=1` implies the same when SYNC_THREADS is unset. Ignored when
+/// [`enabled`] (then [`workers`] wins).
 fn sync_threads() -> Option<usize> {
     static N: OnceLock<Option<usize>> = OnceLock::new();
     *N.get_or_init(|| {
-        match std::env::var("VICTORY_SYNC_THREADS").as_deref() {
-            Ok("1") | Ok("true") => {
-                let n = std::thread::available_parallelism()
-                    .map_or(4, |c| c.get())
-                    .saturating_sub(2)
-                    .clamp(2, 16);
-                tracing::info!(n, "texture sync threads = host cores − 2 (VICTORY_SYNC_THREADS)");
-                Some(n)
-            }
-            _ => None,
+        let on = match std::env::var("VICTORY_SYNC_THREADS").as_deref() {
+            Ok("1") | Ok("true") => true,
+            Ok("0") | Ok("false") => false,
+            _ => autotune(),
+        };
+        if !on {
+            return None;
         }
+        let n = std::thread::available_parallelism()
+            .map_or(4, |c| c.get())
+            .saturating_sub(2)
+            .clamp(2, 16);
+        tracing::info!(
+            n,
+            "texture sync threads = host cores − 2 ({})",
+            if autotune() && std::env::var_os("VICTORY_SYNC_THREADS").is_none() {
+                "VICTORY_AUTOTUNE"
+            } else {
+                "VICTORY_SYNC_THREADS"
+            }
+        );
+        Some(n)
     })
 }
 
@@ -191,6 +228,15 @@ pub(crate) fn model_frame_wall(threads: usize) -> (Duration, (Vec<u64>, Vec<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autotune_workers_follow_hydra_core_tiers() {
+        assert_eq!(autotune_workers(4), 2);
+        assert_eq!(autotune_workers(8), 3);
+        assert_eq!(autotune_workers(12), 4);
+        assert_eq!(autotune_workers(16), 5);
+        assert_eq!(autotune_workers(20), 6);
+    }
 
     #[test]
     fn classify_heap_skips_clean_indices() {
