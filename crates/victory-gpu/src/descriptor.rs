@@ -512,13 +512,94 @@ struct Views {
     free: Vec<u32>,
 }
 
+const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+
+/// Empty view table (shared by the slow and fast backends).
+fn empty_views() -> Views {
+    Views {
+        list: Vec::new(),
+        index: std::collections::BTreeMap::new(),
+        by_resource: std::collections::BTreeMap::new(),
+        free: Vec::new(),
+    }
+}
+
+/// `VICTORY_LIST_FAST=1`: title threads recording at once take fewer shared
+/// locks for the same answers. On native that is the view table
+/// ([`read_views`] / [`write_views`] via `ReadMostly` instead of one Mutex
+/// word every reader writes) and a thread-local memo of decoded views while
+/// their generation stands. Off by default. Wine's TEXTURES_AT / list host
+/// copies do not apply here (`#[cfg(windows)]`).
+#[cfg(target_os = "macos")]
+pub(crate) fn list_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_LIST_FAST");
+        if on {
+            tracing::info!("title threads record with fewer shared locks (VICTORY_LIST_FAST=1)");
+        }
+        on
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn list_fast() -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+enum ViewsTable {
+    Slow(std::sync::Mutex<Views>),
+    Fast(crate::read_mostly::ReadMostly<Views>),
+}
+
+#[cfg(target_os = "macos")]
+fn views_table() -> &'static ViewsTable {
+    static TABLE: std::sync::OnceLock<ViewsTable> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        if list_fast() {
+            ViewsTable::Fast(crate::read_mostly::ReadMostly::new(empty_views()))
+        } else {
+            ViewsTable::Slow(std::sync::Mutex::new(empty_views()))
+        }
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
 });
-const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+
+fn write_views<R>(f: impl FnOnce(&mut Views) -> R) -> R {
+    #[cfg(target_os = "macos")]
+    {
+        match views_table() {
+            ViewsTable::Slow(m) => f(&mut *m.lock().unwrap_or_else(|e| e.into_inner())),
+            ViewsTable::Fast(m) => f(&mut *m.write().unwrap_or_else(|e| e.into_inner())),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        f(&mut *VIEWS.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+fn read_views<R>(f: impl FnOnce(&Views) -> R) -> R {
+    #[cfg(target_os = "macos")]
+    {
+        match views_table() {
+            ViewsTable::Slow(m) => f(&*m.lock().unwrap_or_else(|e| e.into_inner())),
+            ViewsTable::Fast(m) => f(&*m.read().unwrap_or_else(|e| e.into_inner())),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        f(&*VIEWS.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
 
 impl View {
     /// The resource objects the view names.
@@ -535,31 +616,31 @@ pub(crate) fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let i = match views.index.get(&view) {
-        Some(&i) => i,
-        None => {
-            let i = match views.free.pop() {
-                Some(i) => {
-                    views.list[i as usize].0 = view.clone();
-                    i
+    write_views(|views| {
+        let i = match views.index.get(&view) {
+            Some(&i) => i,
+            None => {
+                let i = match views.free.pop() {
+                    Some(i) => {
+                        views.list[i as usize].0 = view.clone();
+                        i
+                    }
+                    None => {
+                        views.list.push((view.clone(), 1));
+                        views.list.len() as u32 - 1
+                    }
+                };
+                for r in view.resources().into_iter().filter(|&r| r != 0) {
+                    views.by_resource.entry(r).or_default().push(i);
                 }
-                None => {
-                    views.list.push((view.clone(), 1));
-                    views.list.len() as u32 - 1
-                }
-            };
-            for r in view.resources().into_iter().filter(|&r| r != 0) {
-                views.by_resource.entry(r).or_default().push(i);
+                views.index.insert(view, i);
+                i
             }
-            views.index.insert(view, i);
-            i
-        }
-    };
-    let generation = views.list[i as usize].1;
-    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-    unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
-    drop(views);
+        };
+        let generation = views.list[i as usize].1;
+        // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+        unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    });
     #[cfg(windows)]
     mirror(handle);
     #[cfg(target_os = "macos")]
@@ -576,56 +657,64 @@ pub(crate) fn span(this: This) -> Option<(u64, bool, usize)> {
 
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(entries) = views.by_resource.remove(&resource) else {
-        return;
-    };
-    for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
-        // Entries freed through a view's other resource may hold another
-        // view by now.
-        if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
-            continue;
+    write_views(|views| {
+        let Some(entries) = views.by_resource.remove(&resource) else {
+            return;
+        };
+        for i in entries {
+            let (view, generation) = views.list[i as usize].clone();
+            // Entries freed through a view's other resource may hold another
+            // view by now.
+            if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
+                continue;
+            }
+            views.index.remove(&view);
+            views.list[i as usize].1 = generation.wrapping_add(1).max(1);
+            // The view's other resource (a counter) keeps a stale entry, which
+            // `forget` of that resource skips.
+            views.free.push(i);
         }
-        views.index.remove(&view);
-        views.list[i as usize].1 = generation.wrapping_add(1).max(1);
-        // The view's other resource (a counter) keeps a stale entry, which
-        // `forget` of that resource skips.
-        views.free.push(i);
-    }
+    });
 }
 
 /// The view of entry `i` if `generation` is still its own.
 #[cfg(windows)]
 fn view_at(i: u32, generation: u32) -> Option<View> {
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let (view, current) = views.list.get(i as usize)?;
-    (*current == generation).then(|| view.clone())
+    read_views(|views| {
+        let (view, current) = views.list.get(i as usize)?;
+        (*current == generation).then(|| view.clone())
+    })
 }
 
 /// For each record (tag, index, generation): whether it names a view that
 /// is current, as [`view_at`] would find it (one lock for them all).
 fn views_current(records: &[[u32; 3]]) -> Vec<bool> {
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    records
-        .iter()
-        .map(|&[tag, i, generation]| {
-            tag == VIEW_TAG && views.list.get(i as usize).is_some_and(|(_, current)| *current == generation)
-        })
-        .collect()
+    read_views(|views| {
+        records
+            .iter()
+            .map(|&[tag, i, generation]| {
+                tag == VIEW_TAG
+                    && views
+                        .list
+                        .get(i as usize)
+                        .is_some_and(|(_, current)| *current == generation)
+            })
+            .collect()
+    })
 }
 
 /// For each record (tag, index, generation): the view it names if that is current, as [`view`]
 /// would find it at the record's slot (one lock for them all).
 pub(crate) fn views_of(records: &[[u32; 3]]) -> Vec<Option<View>> {
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    records
-        .iter()
-        .map(|&[tag, i, generation]| {
-            let (view, current) = views.list.get(i as usize)?;
-            (tag == VIEW_TAG && *current == generation).then(|| view.clone())
-        })
-        .collect()
+    read_views(|views| {
+        records
+            .iter()
+            .map(|&[tag, i, generation]| {
+                let (view, current) = views.list.get(i as usize)?;
+                (tag == VIEW_TAG && *current == generation).then(|| view.clone())
+            })
+            .collect()
+    })
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
@@ -638,6 +727,15 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     view_record(record)
 }
 
+/// Thread-local memo of decoded views while their generation stands
+/// (`VICTORY_LIST_FAST`): Create*View mirror plans ask the same records
+/// again without the shared table.
+#[cfg(target_os = "macos")]
+thread_local! {
+    static VIEW_MEMO: std::cell::RefCell<std::collections::HashMap<[u32; 3], Option<View>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 /// [`view`] without a copy of the view: `f` reads it in place, under the view table's lock, so
 /// it must not record, forget or look up views itself.
 #[cfg(target_os = "macos")]
@@ -647,12 +745,28 @@ pub(crate) fn with_view<R>(handle: u64, f: impl FnOnce(Option<&View>) -> R) -> R
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
     let record = unsafe { (handle as *const [u8; 12]).read_unaligned() };
-    f(view_records().get(record).ok())
+    if !list_fast() {
+        return f(view_records().get(record).ok());
+    }
+    let key = std::array::from_fn(|n| {
+        u32::from_le_bytes(record[n * 4..][..4].try_into().expect("record word"))
+    });
+    VIEW_MEMO.with(|memo| {
+        {
+            let map = memo.borrow();
+            if let Some(v) = map.get(&key) {
+                return f(v.as_ref());
+            }
+        }
+        let found = view_from(&record).ok();
+        let mut map = memo.borrow_mut();
+        if map.len() >= 4096 {
+            map.clear();
+        }
+        let entry = map.entry(key).or_insert(found);
+        f(entry.as_ref())
+    })
 }
-
-/// The view table, locked: the views of many records (a bound table's) are read in place under
-/// one lock. Held only to decode: dropped before anything that can record or forget a view.
-pub(crate) struct ViewRecords(std::sync::MutexGuard<'static, Views>);
 
 /// Why a record names no view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -665,8 +779,50 @@ pub(crate) enum RecordError {
     Stale,
 }
 
+fn view_from(record: &[u8; 12]) -> Result<View, RecordError> {
+    view_records().get(*record).cloned()
+}
+
+/// The view table, locked: the views of many records (a bound table's) are read in place under
+/// one lock. Held only to decode: dropped before anything that can record or forget a view.
+pub(crate) enum ViewRecords {
+    #[cfg(target_os = "macos")]
+    Slow(std::sync::MutexGuard<'static, Views>),
+    #[cfg(target_os = "macos")]
+    Fast(crate::read_mostly::ReadGuard<'static, Views>),
+    #[cfg(not(target_os = "macos"))]
+    Lock(std::sync::MutexGuard<'static, Views>),
+}
+
+impl ViewRecords {
+    fn views(&self) -> &Views {
+        match self {
+            #[cfg(target_os = "macos")]
+            ViewRecords::Slow(g) => g,
+            #[cfg(target_os = "macos")]
+            ViewRecords::Fast(g) => g,
+            #[cfg(not(target_os = "macos"))]
+            ViewRecords::Lock(g) => g,
+        }
+    }
+}
+
 pub(crate) fn view_records() -> ViewRecords {
-    ViewRecords(VIEWS.lock().unwrap_or_else(|e| e.into_inner()))
+    #[cfg(target_os = "macos")]
+    {
+        match views_table() {
+            ViewsTable::Slow(m) => {
+                ViewRecords::Slow(m.lock().unwrap_or_else(|e| e.into_inner()))
+            }
+            ViewsTable::Fast(m) => {
+                ViewRecords::Fast(m.read().unwrap_or_else(|e| e.into_inner()))
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        ViewRecords::Lock(VIEWS.lock().unwrap_or_else(|e| e.into_inner()))
+    }
 }
 
 impl ViewRecords {
@@ -676,9 +832,13 @@ impl ViewRecords {
             u32::from_le_bytes(record[n * 4..][..4].try_into().expect("record word"))
         });
         if tag != VIEW_TAG {
-            return Err(if record == [0; 12] { RecordError::Empty } else { RecordError::Foreign });
+            return Err(if record == [0; 12] {
+                RecordError::Empty
+            } else {
+                RecordError::Foreign
+            });
         }
-        let (view, current) = self.0.list.get(i as usize).ok_or(RecordError::Stale)?;
+        let (view, current) = self.views().list.get(i as usize).ok_or(RecordError::Stale)?;
         if *current != generation {
             return Err(RecordError::Stale);
         }
