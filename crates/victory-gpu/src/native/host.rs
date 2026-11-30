@@ -1742,6 +1742,88 @@ impl<B: DescriptorBackend> NativeHost<B> {
             None
         };
 
+        // Offlock: hash signatures without TITLE; mirror apply stays locked.
+        if super::offlock_prep::enabled() {
+            let jobs: Vec<(u64, usize, u64, u64, Option<u64>)> = if let Some(cands) = &candidates {
+                let by_start: HashMap<u64, Rc<NativeHeap<B>>> =
+                    heaps.iter().map(|h| (h.start, h.clone())).collect();
+                cands
+                    .iter()
+                    .filter_map(|(hs, index)| {
+                        let heap = by_start.get(hs)?;
+                        let &(addr, len, was) = heap.title_views.borrow().get(index)?;
+                        Some((*hs, *index, addr, len, was))
+                    })
+                    .collect()
+            } else {
+                heaps
+                    .iter()
+                    .flat_map(|h| {
+                        h.title_views
+                            .borrow()
+                            .iter()
+                            .map(|(i, &(a, l, w))| (h.start, i, a, l, w))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect()
+            };
+            if !jobs.is_empty() {
+                let memory = Arc::clone(&self.memory);
+                let threads = super::offlock_prep::workers();
+                let sigs = match super::with_title_yielded(|| {
+                    super::parallel_host::map_collect(jobs.len(), threads, |i| {
+                        let (_, _, addr, len, was) = jobs[i];
+                        let now = {
+                            let (base, end) = match Self::alias_range(addr, len) {
+                                Some(r) => r,
+                                None => return (i, was, None),
+                            };
+                            memory.signature(base, end - base)
+                        };
+                        (i, was, now)
+                    })
+                }) {
+                    Some(s) => s,
+                    None => super::parallel_host::map_collect(jobs.len(), threads, |i| {
+                        let (_, _, addr, len, was) = jobs[i];
+                        let now = {
+                            let (base, end) = match Self::alias_range(addr, len) {
+                                Some(r) => r,
+                                None => return (i, was, None),
+                            };
+                            memory.signature(base, end - base)
+                        };
+                        (i, was, now)
+                    }),
+                };
+                let by_start: HashMap<u64, Rc<NativeHeap<B>>> =
+                    heaps.iter().map(|h| (h.start, h.clone())).collect();
+                for (i, was, now) in sigs {
+                    self.follow_checked.set(self.follow_checked.get() + 1);
+                    #[cfg(target_os = "macos")]
+                    frame_time::count(Metric::FollowCheck, 1);
+                    if now == was {
+                        continue;
+                    }
+                    let (heap_start, index, addr, len, _) = jobs[i];
+                    let Some(heap) = by_start.get(&heap_start) else { continue };
+                    let handle = heap.start + index as u64 * Self::step(heap.kind);
+                    let result = self.mirror(handle);
+                    if let Ok(false) = result {
+                        self.set_title_view(heap, index, None);
+                    }
+                    static LARGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    static SMALL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    let logged = if len >= 16 << 20 { &LARGE } else { &SMALL };
+                    if logged.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                        let sig = |s: Option<u64>| s.map(|s| format!("{s:#x}"));
+                        tracing::info!(index, addr = format!("{addr:#x}"), len, was = ?sig(was), now = ?sig(now), ?result, "a heap buffer view's title pages changed: mirrored again");
+                    }
+                }
+                return;
+            }
+        }
+
         let mut walked: HashMap<(u64, u64), Option<u64>> = HashMap::new();
         let by_start: HashMap<u64, Rc<NativeHeap<B>>> =
             heaps.iter().map(|h| (h.start, h.clone())).collect();
