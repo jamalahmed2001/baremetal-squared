@@ -2955,6 +2955,7 @@ pub(crate) fn log_draw_counts(frame: u64) {
         tracing::info!(frame, typed_views, typed_views_live, "native typed buffer views");
     }
     super::descriptor_trace::log(frame);
+    super::slot_group::log(64.0);
 }
 
 /// `VICTORY_DEBUG_DEPTH_ALWAYS=<hash>[+w],...`: pipelines with a stage of one of these hashes

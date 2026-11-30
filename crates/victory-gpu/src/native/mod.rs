@@ -40,6 +40,7 @@ pub(crate) mod descriptor_trace;
 #[cfg(target_os = "macos")]
 pub mod store_sites;
 pub(crate) mod parallel_host;
+pub(crate) mod slot_group;
 pub mod descriptors;
 pub mod freed;
 mod entries;
