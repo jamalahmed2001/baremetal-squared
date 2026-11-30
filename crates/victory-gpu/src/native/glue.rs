@@ -973,6 +973,12 @@ fn with_plain_list<R>(this: This, f: impl FnOnce(&mut MetalList) -> R) -> Option
 /// Shared by `submit` and `present`: PresentX must not run in submit's unlocked prepare window.
 static SUBMIT_ORDER: Mutex<()> = Mutex::new(());
 
+/// `VICTORY_NATIVE_CENSUS_ONCE=1` (#128 / BareMetalVI #454): the descriptor census (`keep_named`)
+/// runs at one submission a frame instead of at each ([`super::census`]).
+fn census_once() -> bool {
+    crate::switch::on("VICTORY_NATIVE_CENSUS_ONCE")
+}
+
 /// `ExecuteCommandLists`.
 pub(crate) fn submit(queue: This, lists: &[This]) {
     frame_time::count(Metric::Submits, 1);
@@ -1016,15 +1022,31 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         let offlock_probes = *OFFLOCK_PROBES.get_or_init(|| std::env::var("VICTORY_SYNC_PROBES_OFFLOCK").as_deref() != Ok("0"));
         let mut probes = None;
         // names_wanted: snapshot under TITLE, resources_named (safe_read) outside, stamp under TITLE.
+        // `VICTORY_NATIVE_CENSUS_ONCE`: one submission a frame takes the census; its names stay kept.
         let mut held_for_named = None;
+        let mut census_take = false;
         let want_named = with_title_kind(Metric::HoldSync, |t| {
             resolve_lists(t);
             if t.names_wanted() {
-                let snap = segments(t);
-                held_for_named = Some(t.held_named_lists());
-                segs = Some(snap);
-                true
+                if census_once() {
+                    if let Some(old) = t.census_due(crate::queue::presented()) {
+                        t.let_named_go(old);
+                        held_for_named = Some(t.held_named_lists());
+                        segs = Some(segments(t));
+                        census_take = true;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    held_for_named = Some(t.held_named_lists());
+                    segs = Some(segments(t));
+                    true
+                }
             } else {
+                if census_once() {
+                    t.census_release();
+                }
                 false
             }
         })
@@ -1041,7 +1063,16 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             if lock_traced() {
                 SYNC_PHASES[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
-            named = with_title_kind(Metric::HoldSync, |t| t.keep_named_keys(keys)).unwrap_or_default();
+            named = with_title_kind(Metric::HoldSync, |t| {
+                let kept = t.keep_named_keys(keys);
+                if census_take {
+                    t.census_keep(kept);
+                    Default::default()
+                } else {
+                    kept
+                }
+            })
+            .unwrap_or_default();
         }
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
             if offlock_probes {

@@ -304,6 +304,9 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// Submission sync serial advanced by `Title::sync_jobs_within`, used to expire `hot_keys`
     /// after `HOT` submissions even when a round-robin probe budget cannot visit all of them.
     pub(super) sync_serial: u64,
+    /// `VICTORY_NATIVE_CENSUS_ONCE`: the frame's one descriptor census (`census.rs`).
+    #[cfg(target_os = "macos")]
+    pub(super) census: super::census::Census,
     /// Keys of textures currently in the fast per-submission probe set (`hot_until > 0`).
     pub(super) hot_keys: Vec<usize>,
     /// Round-robin cursor into `hot_keys` when the time budget ends before all are probed.
@@ -423,6 +426,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             back: Default::default(),
             unloaded: std::collections::HashSet::new(),
             sync_serial: 0,
+            #[cfg(target_os = "macos")]
+            census: Default::default(),
             hot_keys: Vec::new(),
             hot_cursor: 0,
             blank_keys: Vec::new(),
