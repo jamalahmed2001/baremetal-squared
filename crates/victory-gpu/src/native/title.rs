@@ -401,6 +401,12 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     requested: HashMap<usize, FenceRequest>,
     /// Unique wait tokens retain fence instances independently of title address reuse.
     waiting: HashMap<usize, Rc<B::Fence>>,
+    /// Own fence per queue for [`Title::retire`], and the last value asked of it.
+    retire_fences: HashMap<usize, (Rc<B::Fence>, u64)>,
+    /// Upload (and similar) memory kept until those fences complete.
+    retired: Vec<(Vec<(Rc<B::Fence>, u64)>, Box<dyn std::any::Any>)>,
+    /// Marks on queues the title released, until the GPU is past them.
+    draining: Vec<(Rc<B::Fence>, u64)>,
     pub stats: Stats,
 }
 
@@ -463,6 +469,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             fences: HashMap::new(),
             requested: HashMap::new(),
             waiting: HashMap::new(),
+            retire_fences: HashMap::new(),
+            retired: Vec::new(),
+            draining: Vec::new(),
             held: Held::new(),
             actions: HashMap::new(),
             next_action: 0,
@@ -501,7 +510,61 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// The title released queue `key`; held work stays held (the title does not do it).
     pub fn forget_queue(&mut self, key: usize) {
-        self.queues.remove(&key);
+        // What it already sent may still run: retired uploads wait for it too.
+        if let Some(q) = self.queues.remove(&key) {
+            match self.retire_mark(key, q) {
+                Ok(m) => self.draining.push(m),
+                Err(e) => tracing::warn!(error = %e, "a released queue's work is not waited for"),
+            }
+        }
+        self.retire_fences.remove(&key);
+    }
+
+    /// Keeps `what` until the GPU is past all work every queue was given so far, held work
+    /// included, then drops it (list upload arena blocks under `VICTORY_UPLOAD_ARENA`).
+    pub fn retire(&mut self, what: Box<dyn std::any::Any>) {
+        let backend = &self.host.backend;
+        self.draining.retain(|(f, v)| backend.completed(f) < *v);
+        let mut marks = self.draining.clone();
+        let queues: Vec<(usize, Rc<B::Queue>)> =
+            self.queues.iter().map(|(k, q)| (*k, q.clone())).collect();
+        for (key, q) in queues {
+            match self.retire_mark(key, q) {
+                Ok(m) => marks.push(m),
+                Err(e) => {
+                    tracing::warn!(error = %e, "retired memory kept: no fence");
+                    std::mem::forget(what);
+                    return;
+                }
+            }
+        }
+        self.retired.push((marks, what));
+        self.drop_retired();
+    }
+
+    fn retire_mark(&mut self, key: usize, q: Rc<B::Queue>) -> Result<(Rc<B::Fence>, u64), String> {
+        let (f, value) = match self.retire_fences.get(&key) {
+            Some((f, v)) => (f.clone(), v + 1),
+            None => (Rc::new(self.host.backend.create_fence(0)?), 1),
+        };
+        self.retire_fences.insert(key, (f.clone(), value));
+        if self.held.holds_work(key) {
+            let n = self.next_action;
+            self.next_action += 1;
+            self.actions
+                .insert(n, QueuedAction::Signal(q, f.clone(), value));
+            self.held.push(key, Item::Signal(n, 0));
+        } else {
+            self.host.execute(&q, &[], &[], &[(&*f, value)])?;
+        }
+        Ok((f, value))
+    }
+
+    /// Drops what [`Title::retire`] kept that the GPU is past.
+    pub fn drop_retired(&mut self) {
+        let backend = &self.host.backend;
+        self.retired
+            .retain(|(marks, _)| marks.iter().any(|(f, v)| backend.completed(f) < *v));
     }
 
     /// Every title fence with a backend fence and the value it has completed: what the title's own

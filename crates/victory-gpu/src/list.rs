@@ -497,9 +497,17 @@ extern "system" fn list_release(this: This) -> u32 {
             leave(held, uploads, state);
         }
     }
-    // Its recording holds `Rc`s of the native host: dropped under the host's lock.
+    // Its recording holds `Rc`s of the native host: dropped under the host's lock. Upload arena
+    // blocks may still be read by queued work: retired by the last release only.
     #[cfg(target_os = "macos")]
-    return crate::native::glue::locked(|| object::release_boxed::<List>(this));
+    return crate::native::glue::locked(|t| {
+        object::release_boxed_before::<List>(this, |list| {
+            let uploads = std::mem::take(list.uploads.get_mut().unwrap_or_else(|e| e.into_inner()));
+            if let (Some(t), true) = (t, uploads.iter().any(|u| u.from_arena)) {
+                t.retire(Box::new(uploads));
+            }
+        })
+    });
     #[cfg(not(target_os = "macos"))]
     return object::release_boxed::<List>(this);
 }
@@ -534,7 +542,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         drop(state);
         leave(held, uploads, old);
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    retire_uploads(uploads);
+    #[cfg(not(any(windows, target_os = "macos")))]
     drop(uploads);
     crate::pipeline::bound(pipeline);
     #[cfg(target_os = "macos")]
@@ -1480,14 +1490,27 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
 /// reset. On Windows it lies in [4 GiB, 2^40), where translated shaders
 /// find title memory by address (`crate::memory`; the console's GPU
 /// addresses have 40 bits), and is a buffer of its own to the host copies
-/// (`crate::shadow`), so its copy is exactly it.
+/// (`crate::shadow`), so its copy is exactly it. On macOS with
+/// `VICTORY_UPLOAD_ARENA=1` it is carved from `native::arena` pools there too.
 struct Upload {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     at: usize,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     len: usize,
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    from_arena: bool,
+    #[cfg(not(any(windows, target_os = "macos")))]
     block: Vec<u8>,
+    #[cfg(target_os = "macos")]
+    block: Option<Vec<u8>>,
+}
+
+/// Upload blocks a list gave back, kept until the GPU is past queued work when the arena is on.
+#[cfg(target_os = "macos")]
+fn retire_uploads(uploads: Vec<Upload>) {
+    if !uploads.is_empty() && uploads.iter().any(|u| u.from_arena) {
+        crate::native::glue::retire(Box::new(uploads));
+    }
 }
 
 impl Upload {
@@ -1529,7 +1552,30 @@ impl Upload {
         Some(Upload { at, len })
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    fn new(len: usize) -> Option<Upload> {
+        if upload_arena() {
+            let (at, len) = crate::native::arena::arena()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .alloc(len)?;
+            Some(Upload {
+                at,
+                len,
+                from_arena: true,
+                block: None,
+            })
+        } else {
+            Some(Upload {
+                at: 0,
+                len: 0,
+                from_arena: false,
+                block: Some(vec![0; len]),
+            })
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn new(len: usize) -> Option<Upload> {
         Some(Upload {
             block: vec![0; len],
@@ -1539,8 +1585,34 @@ impl Upload {
     fn start(&self) -> *mut u8 {
         #[cfg(windows)]
         return self.at as *mut u8;
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            if self.from_arena {
+                return self.at as *mut u8;
+            }
+            return self.block.as_ref().map(|b| b.as_ptr().cast_mut()).unwrap_or(std::ptr::null_mut());
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         return self.block.as_ptr().cast_mut();
+    }
+}
+
+/// `VICTORY_UPLOAD_ARENA=1`: carve list uploads from title-memory pools (off = heap `Vec`).
+#[cfg(target_os = "macos")]
+fn upload_arena() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("VICTORY_UPLOAD_ARENA").as_deref(), Ok("1")))
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Upload {
+    fn drop(&mut self) {
+        if self.from_arena {
+            crate::native::arena::arena()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .free(self.at, self.len);
+        }
     }
 }
 
@@ -2575,10 +2647,18 @@ mod tests {
         // shaders find title memory), gone at reset.
         let p = allocate_upload(list, 40, 0x100);
         assert!(!p.is_null() && (p as usize).is_multiple_of(0x100));
-        #[cfg(windows)]
-        assert!((1 << 32..1 << 40).contains(&(p as usize)), "{p:p}");
+        #[cfg(any(windows, target_os = "macos"))]
+        if cfg!(windows) || super::upload_arena() {
+            assert!((1 << 32..1 << 40).contains(&(p as usize)), "{p:p}");
+        }
         // SAFETY: 40 bytes were handed out.
         unsafe { p.write_bytes(0xab, 40) };
+        #[cfg(target_os = "macos")]
+        if super::upload_arena() {
+            let pools = crate::native::glue::pools();
+            let (_, at) = pools.resolve(p as u64, 40).expect("a pool");
+            assert_eq!(at, p.cast_const());
+        }
         assert!(
             allocate_upload(list, 8, 0x30).is_null(),
             "not a power of two"

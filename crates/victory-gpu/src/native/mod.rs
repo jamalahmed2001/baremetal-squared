@@ -45,6 +45,8 @@ pub(crate) fn with_title_yielded<R>(f: impl FnOnce() -> R) -> Option<R> {
 }
 
 pub mod addr;
+#[cfg(target_os = "macos")]
+pub(crate) mod arena;
 pub(crate) mod change_proportional;
 pub mod console_state;
 pub(crate) mod descriptor_trace;
