@@ -884,7 +884,8 @@ fn with_plain_list<R>(this: This, f: impl FnOnce(&mut MetalList) -> R) -> Option
 
 // --- queues and fences ---
 
-/// Shared by `submit` and `present`: PresentX must not run in submit's unlocked prepare window.
+/// Shared by `submit` and `present`: PresentX must not sample mid-prepare. Held for
+/// prepare+commit; released after `pump`, not after GPU landing (`reports/chain-overlap.md`).
 static SUBMIT_ORDER: Mutex<()> = Mutex::new(());
 
 /// `ExecuteCommandLists`.
@@ -899,6 +900,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     // Ops already applied under held runs; release this thread's hold before submit takes TITLE.
     end_held_run();
     // One submission at a time; PresentX shares SUBMIT_ORDER so it cannot show a buffer mid-prepare.
+    let _order_hold = Timer::new(Metric::OrderHold);
     let order_wait = Timer::new(Metric::OrderWait);
     let _order = SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
     drop(order_wait);
@@ -906,6 +908,10 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     // test's submission with textures read but not yet uploaded would upset: there the lock is
     // kept from the probes to the uploads (`Title::submit`).
     let unlocked = !cfg!(test);
+    // Prep with a prior CB still in Flight ⇒ prepare does not wait for landing.
+    if unlocked && victory_metal::flying_count() > 0 {
+        frame_time::count(Metric::PrepFlying, 1);
+    }
     // The lists' snapshots hold `Rc`s the recording threads share: they are taken and dropped
     // under the title lock, once here and once for the submission below.
     let resolve_lists = |t: &mut MetalTitle| {
@@ -5886,6 +5892,20 @@ mod lock_batch_tests {
         assert!(took.is_some(), "TITLE remains usable while pump is blocked");
     }
 
+
+    /// ORDER is a Present/prepare mutex, not a Flight-landing gate.
+    #[test]
+    fn submit_order_is_independent_of_flights() {
+        let _serial = serial();
+        let Ok(_) = victory_metal::metal::Metal::new() else { return; };
+        let before = victory_metal::flying_count();
+        let _order = super::SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            victory_metal::flying_count(),
+            before,
+            "taking SUBMIT_ORDER must not wait on or clear Flight"
+        );
+    }
 
     /// Present shares submit's order lock: a thread holding it blocks PresentX from queueing.
     #[test]

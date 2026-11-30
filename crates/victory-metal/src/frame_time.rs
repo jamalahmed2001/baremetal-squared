@@ -62,6 +62,8 @@ metrics! {
     TimerFences => ("timer_fences", Ms),
     Submits => ("submits", Count),
     OrderWait => ("order_wait", Ms),
+    OrderHold => ("order_hold", Ms),
+    PrepFlying => ("prep_flying", Count),
     SyncProbe => ("sync_probe", Ms),
     ProbeReads => ("probe_reads", Count),
     ProbeStale => ("probe_stale", Count),

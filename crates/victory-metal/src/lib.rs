@@ -26,7 +26,7 @@ pub mod wave_gap;
 #[cfg(target_os = "macos")]
 pub mod gfx;
 #[cfg(target_os = "macos")]
-pub use gfx::with_gate_count;
+pub use gfx::{flying_count, with_gate_count};
 #[cfg(target_os = "macos")]
 pub mod icb;
 #[cfg(target_os = "macos")]

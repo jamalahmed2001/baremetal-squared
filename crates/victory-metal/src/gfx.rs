@@ -3737,6 +3737,11 @@ pub(crate) fn work_mark() -> u64 {
     SERIAL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Committed Metal CBs not yet reported on (`Flight`); chain-overlap prep-vs-landing proof.
+pub fn flying_count() -> usize {
+    flights().len()
+}
+
 /// Whether Metal has reported on every committed command buffer with a serial below `mark`
 /// (completed, failed, or paid as lost). A command buffer is made and committed on the thread
 /// that asks, so none below `mark` is still being encoded.
