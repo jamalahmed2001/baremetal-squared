@@ -773,6 +773,12 @@ extern "system" fn present(
             planes_shown(want, found.len()).into_iter().filter_map(|i| found[i].first().copied()).collect();
         crate::native::glue::present(this, &shown);
     }
+    #[cfg(windows)]
+    {
+        let drawn = crate::draw::drawn();
+        // `shown` above is the plane index; black detection lives in blinks.
+        crate::bench::on_present(drawn, false);
+    }
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (planes, plane_parameters);
     S_OK

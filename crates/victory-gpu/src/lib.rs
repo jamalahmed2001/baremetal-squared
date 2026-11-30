@@ -16,6 +16,8 @@
 //! libraries recording into title lists. Planned:
 //! `present` (swap chain).
 
+/// Opt-in world-frame benchmark (`VICTORY_BENCH_OUT` / `VICTORY_BENCH_EXIT_FRAMES`).
+pub mod bench;
 #[cfg(windows)]
 mod bindless;
 /// Opt-in fast bindless maps / per-page view resolve (`VICTORY_QUICK_SYNC`).

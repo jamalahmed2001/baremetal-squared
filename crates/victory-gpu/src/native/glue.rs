@@ -1587,7 +1587,17 @@ pub(crate) fn present(queue: This, planes: &[This]) {
         );
     }
     let timing = frame_time::report();
-    if let Some(snap) = timing {
+    let account = timing.as_ref().map(|snap| crate::bench::AccountSample {
+        wall_ms: snap.wall_ms,
+        execute_ms: snap.execute_ms,
+        gpu_ms: snap.gpu_ms,
+        host_ms: snap.host_ms,
+        prep_ms: snap.prep_ms,
+        mirror_ms: snap.mirror_ms,
+        guest_ms: snap.guest_ms,
+        lock_held_ms: snap.lock_held_ms,
+    });
+    if let Some(snap) = timing.as_ref() {
         crate::native::frame_trace::on_present(
             presented,
             &crate::native::frame_trace::Timings {
@@ -1619,6 +1629,8 @@ pub(crate) fn present(queue: This, planes: &[This]) {
             &crate::native::frame_trace::Timings::default(),
         );
     }
+    let (recorded, _, _, _) = draw_counts();
+    crate::bench::on_present_accounted(recorded, false, account);
     victory_metal::gpu_passes::report();
 }
 
