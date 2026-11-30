@@ -5695,17 +5695,31 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 && !matches!(dirty_peek, super::memory::DirtyRanges::Full)
                 && !self.dirty_hits_title_views(&dirty_peek));
         let stream_finger = Self::encode_stream_fingerprint(lists);
-        self.note_stream_fingerprint(lists, stream_finger);
+        let finger_was_dup = {
+            let before = self.finger_dup_total.get();
+            self.note_stream_fingerprint(lists, stream_finger);
+            self.finger_dup_total.get() > before
+        };
         let mut encode_cache: Option<(Vec<Prep<B>>, usize)> = None;
         let mut encode_ranges: Option<Vec<HeapRange>> = None;
-        if self.encode_replay && pool_views_clean && !lists.is_empty() && stream_finger != 0 {
-            let mut slots = self.encode_replay_slots.borrow_mut();
-            if let Some(i) = slots.iter().position(|(f, _, _)| *f == stream_finger) {
-                let (_, preps, ranges) = slots.remove(i);
-                if !preps.is_empty() {
-                    encode_cache = Some((preps, 0));
-                    encode_ranges = Some(ranges);
+        if self.encode_replay && !lists.is_empty() && stream_finger != 0 {
+            if pool_views_clean {
+                let mut slots = self.encode_replay_slots.borrow_mut();
+                if let Some(i) = slots.iter().position(|(f, _, _)| *f == stream_finger) {
+                    let (_, preps, ranges) = slots.remove(i);
+                    #[cfg(target_os = "macos")]
+                    frame_time::count(Metric::FingerSlotHit, 1);
+                    if !preps.is_empty() {
+                        encode_cache = Some((preps, 0));
+                        encode_ranges = Some(ranges);
+                    }
+                } else {
+                    #[cfg(target_os = "macos")]
+                    frame_time::count(Metric::FingerSlotMiss, 1);
                 }
+            } else if finger_was_dup {
+                #[cfg(target_os = "macos")]
+                frame_time::count(Metric::FingerDupGated, 1);
             }
         }
         #[cfg(target_os = "macos")]
@@ -5840,8 +5854,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             Ok(p)
                         }
                         Err(e) => {
+                            // Leave encode_hit true so the fallback below fresh-preps this command
+                            // instead of dropping it (clearing encode_hit here made Err(_) if encode_hit
+                            // unreachable and left the slot empty for later same-finger executes).
                             encode_cache = None;
-                            encode_hit = false;
                             heap_ranges.clear();
                             Err(e)
                         }

@@ -1907,6 +1907,33 @@ fn encode_replay_survives_an_intervening_distinct_stream() {
     );
 }
 
+/// Identical blit streams encode-replay (regression: reuse Err cleared encode_hit before the
+/// fresh-prep fallback, so a shape mismatch dropped the command and left the slot empty).
+#[test]
+fn encode_replay_fallback_fresh_preps_after_reuse_err() {
+    let Some(h) = host() else { return };
+    let pool = Pool::new(&h, 4);
+    pool.write(0, &(0..N as u32).collect::<Vec<_>>());
+    pool.write(16384, &[0u32; N]);
+    let q = h.backend.create_queue().unwrap();
+    let mut a = NativeList::default();
+    a.copy_buffer_region(pool.va(16384), pool.va(0), N * 4);
+    h.execute(&q, &[&a], &[], &[]).unwrap();
+    let before = h.encode_replayed();
+    pool.write(16384, &[0u32; N]);
+    h.execute(&q, &[&a], &[], &[]).unwrap();
+    assert!(
+        h.encode_replayed() > before,
+        "identical blit stream must encode-replay: before={before} after={}",
+        h.encode_replayed()
+    );
+    let done = h.backend.create_fence(0).unwrap();
+    h.execute(&q, &[], &[], &[(&done, 1)]).unwrap();
+    assert!(h.backend.wait(&done, 1, 10_000), "GPU did not finish");
+    let out: Vec<u32> = pool.read(16384, N);
+    assert_eq!(out, (0..N as u32).collect::<Vec<_>>());
+}
+
 /// Full stream fingerprints differ when only Root::Constants values change; the no-constants
 /// and shape ablations still match — names the field that blocks encode-replay identity.
 #[test]
