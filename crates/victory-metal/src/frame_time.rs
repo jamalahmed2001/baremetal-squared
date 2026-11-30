@@ -300,6 +300,16 @@ pub fn count(metric: Metric, n: u64) {
     }
 }
 
+/// Current accumulated value for `metric` in this interval (does not clear).
+#[inline]
+pub fn value(metric: Metric) -> u64 {
+    if enabled() {
+        TOTAL.values[metric as usize].load(Relaxed)
+    } else {
+        0
+    }
+}
+
 /// Largest observed value in the current frame interval (diagnostics only).
 #[inline]
 pub fn maximum(metric: Metric, n: u64) {
