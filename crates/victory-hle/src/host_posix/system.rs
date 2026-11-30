@@ -11,6 +11,7 @@
 //!
 //! The C runtime (`api-ms-win-crt-*`) is not here.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
@@ -1714,13 +1715,105 @@ pub extern "system" fn FlsSetValue(index: u32, value: usize) -> i32 {
     1
 }
 
-// One worker per submission or timer arm. Callbacks use the Windows ABI
-// (instance, context, object).
+// Immediate `SubmitThreadpoolWork` shares a bounded host pool (Windows reuses
+// workers). Delayed timer arms still spawn one waiter thread each.
 pub(crate) struct PoolObject {
     callback: usize,
     context: usize,
     state: Mutex<PoolState>,
     changed: Condvar,
+}
+
+struct PoolJob {
+    work: *const PoolObject,
+    ticket: u64,
+}
+
+// SAFETY: `PoolObject` is process-lived (`Box::into_raw`); workers only touch it
+// through its interior mutex.
+unsafe impl Send for PoolJob {}
+
+struct WorkPool {
+    queue: Mutex<VecDeque<PoolJob>>,
+    cv: Condvar,
+}
+
+static WORK_POOL: LazyLock<WorkPool> = LazyLock::new(|| WorkPool {
+    queue: Mutex::new(VecDeque::new()),
+    cv: Condvar::new(),
+});
+static WORK_POOL_STARTED: AtomicU32 = AtomicU32::new(0);
+/// Submissions that used the shared pool (vs a spawn for a delayed timer).
+static WORK_POOL_JOBS: AtomicU64 = AtomicU64::new(0);
+
+fn work_pool_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(4, 16))
+        .unwrap_or(8)
+}
+
+fn ensure_work_pool() {
+    if WORK_POOL_STARTED.swap(1, Ordering::AcqRel) != 0 {
+        return;
+    }
+    let n = work_pool_workers();
+    for i in 0..n {
+        std::thread::Builder::new()
+            .name(format!("tp-work-{i}"))
+            .spawn(|| work_pool_loop())
+            .expect("threadpool worker");
+    }
+}
+
+fn work_pool_loop() {
+    let pool = &*WORK_POOL;
+    loop {
+        let job = {
+            let mut q = lock(&pool.queue);
+            loop {
+                if let Some(job) = q.pop_front() {
+                    break job;
+                }
+                q = pool
+                    .cv
+                    .wait(q)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        // SAFETY: `SubmitThreadpoolWork` only enqueues live pool objects.
+        let work = unsafe { &*job.work };
+        let mut state = lock(&work.state);
+        if !state.take_queued(job.ticket) {
+            continue;
+        }
+        state.running += 1;
+        drop(state);
+        // SAFETY: the title's TP_WORK_CALLBACK.
+        unsafe {
+            crate::title::call_win64(
+                work.callback,
+                &[
+                    &raw const INSTANCE as u64,
+                    work.context as u64,
+                    work as *const PoolObject as u64,
+                ],
+            )
+        };
+        let mut state = lock(&work.state);
+        state.running -= 1;
+        work.changed.notify_all();
+    }
+}
+
+fn enqueue_work(work: &'static PoolObject, ticket: u64) {
+    ensure_work_pool();
+    WORK_POOL_JOBS.fetch_add(1, Ordering::Relaxed);
+    let mut q = lock(&WORK_POOL.queue);
+    q.push_back(PoolJob {
+        work: work as *const PoolObject,
+        ticket,
+    });
+    WORK_POOL.cv.notify_one();
 }
 
 #[derive(Default)]
@@ -1762,9 +1855,15 @@ fn new_pool_object(callback: usize, context: usize) -> *mut PoolObject {
 
 impl PoolObject {
     fn submit(&'static self, state: &mut PoolState, delay: Duration, period: Duration) {
+        // Immediate one-shot work: shared pool (no spawn-per-submit).
+        if delay.is_zero() && period.is_zero() {
+            let ticket = state.queue_callback();
+            enqueue_work(self, ticket);
+            return;
+        }
         let generation = state.timer_generation;
         let armed = Instant::now();
-        // An immediately due callback is queued before the submitting call returns.
+        // An immediately due periodic tick is queued before the submitting call returns.
         let mut ticket = delay.is_zero().then(|| state.queue_callback());
         std::thread::spawn(move || {
             let mut state = lock(&self.state);
@@ -1786,7 +1885,7 @@ impl PoolObject {
                 if run {
                     state.running += 1;
                     drop(state);
-                    // SAFETY: the title's TP_WORK_CALLBACK or TP_TIMER_CALLBACK.
+                    // SAFETY: the title's TP_TIMER_CALLBACK.
                     unsafe {
                         crate::title::call_win64(
                             self.callback,
