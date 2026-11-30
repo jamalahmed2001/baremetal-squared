@@ -228,6 +228,57 @@ impl ConvError {
             msg: MSC_CRASH_MSG.into(),
         }
     }
+
+    fn from_stored(code: u32, msg: String) -> Self {
+        Self { code, msg }
+    }
+}
+
+fn refusal_map() -> std::sync::MutexGuard<'static, Option<std::collections::HashMap<String, (u32, String)>>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static REFUSED: OnceLock<Mutex<Option<HashMap<String, (u32, String)>>>> = OnceLock::new();
+    REFUSED
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Soft IRError for this DXIL, from this process or disk. Logs once per hash.
+fn refuse_remembered(dxil: &[u8]) -> Option<ConvError> {
+    let k = crate::disk::key(&[dxil]);
+    let mut guard = refusal_map();
+    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+    if let Some((code, msg)) = map.get(&k) {
+        return Some(ConvError::from_stored(*code, msg.clone()));
+    }
+    let (code, msg) = crate::disk::msc_refused(dxil)?;
+    map.insert(k.clone(), (code, msg.clone()));
+    let err = ConvError::from_stored(code, msg);
+    eprintln!(
+        "metal: MSC refused dxil {}: {err}",
+        crate::disk::dxil_hash_short(dxil)
+    );
+    Some(err)
+}
+
+fn remember_soft_refusal(dxil: &[u8], err: &ConvError) {
+    if err.is_crash() {
+        return;
+    }
+    let k = crate::disk::key(&[dxil]);
+    let mut guard = refusal_map();
+    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+    let first = !map.contains_key(&k);
+    map.insert(k, (err.code, err.msg.clone()));
+    drop(guard);
+    crate::disk::remember_msc_refusal(dxil, err.code, &err.msg);
+    if first {
+        eprintln!(
+            "metal: MSC refused dxil {}: {err}",
+            crate::disk::dxil_hash_short(dxil)
+        );
+    }
 }
 
 /// Argv marker: `victory` / `victory-metal` convert one DXIL in-process and exit (parent isolates).
@@ -241,12 +292,10 @@ pub fn run_worker_if_requested() -> bool {
     if args.next().as_deref() != Some(WORKER_ARG) {
         return false;
     }
+    // Soft failures write `{out}.err` for the parent; no stderr spam (parent reports once).
     let code = match worker_from_args(args.collect()) {
         Ok(()) => 0,
-        Err(e) => {
-            eprintln!("victory-msc-worker: {e}");
-            1
-        }
+        Err(_) => 1,
     };
     std::process::exit(code);
 }
@@ -287,8 +336,15 @@ fn worker_from_args(args: Vec<String>) -> Result<(), String> {
     // Child converts in-process; parent set VICTORY_MSC_WORKER_CHILD so convert_with does not re-spawn.
     let msc = Msc::try_open_default()?;
     let (stage, lib) =
-        msc.convert_uncached(&dxil, entry.as_deref(), layout.as_ref(), dual_source, None)
-            .map_err(|e| e.to_string())?;
+        match msc.convert_uncached(&dxil, entry.as_deref(), layout.as_ref(), dual_source, None) {
+            Ok(v) => v,
+            Err(e) => {
+                // Parent reads this; keep stderr quiet so a re-attempt does not flood the log.
+                let err_path = format!("{out_path}.err");
+                let _ = std::fs::write(&err_path, format!("{}\n{}", e.code, e.msg));
+                return Err(e.to_string());
+            }
+        };
     let bytes = [&stage.to_le_bytes()[..], &lib[..]].concat();
     std::fs::write(&out_path, bytes).map_err(|e| format!("write {out_path}: {e}"))?;
     Ok(())
@@ -580,8 +636,8 @@ impl Msc {
     /// the converter only emits as `[[color(0) index(1)]]` when told.
     ///
     /// Uncached converts run in a subprocess when a worker binary is available, so an MSC SIGSEGV
-    /// becomes [`ConvError::is_crash`] instead of killing the process. Remembered crashes refuse
-    /// at once ([`crate::disk::msc_crashed`]).
+    /// becomes [`ConvError::is_crash`] instead of killing the process. Remembered crashes and soft
+    /// IRErrors refuse at once ([`crate::disk::msc_crashed`], [`crate::disk::msc_refused`]).
     pub fn convert_with(
         &self,
         dxil: &[u8],
@@ -593,7 +649,16 @@ impl Msc {
             return Err(ConvError::crash());
         }
         let Some(dir) = crate::disk::dir() else {
-            return self.convert_safe(dxil, entry, layout, dual_source);
+            if let Some(e) = refuse_remembered(dxil) {
+                return Err(e);
+            }
+            return match self.convert_safe(dxil, entry, layout, dual_source) {
+                Ok(v) => Ok(v),
+                Err(e) => {
+                    remember_soft_refusal(dxil, &e);
+                    Err(e)
+                }
+            };
         };
         let started = std::time::Instant::now();
         let layout_text = format!("{layout:?}");
@@ -619,7 +684,16 @@ impl Msc {
             note(started, dxil.len(), true);
             return Ok((stage, lib));
         }
-        let (stage, lib) = self.convert_safe(dxil, entry, layout, dual_source)?;
+        if let Some(e) = refuse_remembered(dxil) {
+            return Err(e);
+        }
+        let (stage, lib) = match self.convert_safe(dxil, entry, layout, dual_source) {
+            Ok(v) => v,
+            Err(e) => {
+                remember_soft_refusal(dxil, &e);
+                return Err(e);
+            }
+        };
         crate::disk::write(dir, &key, &[&stage.to_le_bytes()[..], &lib].concat());
         note(started, dxil.len(), false);
         Ok((stage, lib))
@@ -704,11 +778,22 @@ impl Msc {
             return Err(ConvError::crash());
         }
         if !status.success() {
-            cleanup();
-            return Err(ConvError {
+            // Worker writes `{out}.err` next to `out.bin`.
+            let soft = std::fs::read_to_string(dir.join("out.bin.err"))
+                .ok()
+                .and_then(|t| {
+                    let (code, msg) = t.split_once('\n')?;
+                    Some(ConvError {
+                        code: code.parse().ok()?,
+                        msg: msg.to_owned(),
+                    })
+                });
+            let err = soft.unwrap_or_else(|| ConvError {
                 code: u32::MAX,
                 msg: format!("MSC worker exited {}", status.code().unwrap_or(-1)),
             });
+            cleanup();
+            return Err(err);
         }
         let bytes = std::fs::read(&out_path).map_err(|e| {
             cleanup();
@@ -752,8 +837,18 @@ impl Msc {
         {
             return Ok((lib, stage));
         }
+        if let Some(e) = refuse_remembered(dxil) {
+            return Err(e);
+        }
         let mut reflection = None;
-        let (stage, lib) = self.convert_uncached(dxil, None, layout, false, Some(&mut reflection))?;
+        let (stage, lib) = match self.convert_uncached(dxil, None, layout, false, Some(&mut reflection))
+        {
+            Ok(v) => v,
+            Err(e) => {
+                remember_soft_refusal(dxil, &e);
+                return Err(e);
+            }
+        };
         if stage != wanted {
             return Err(ConvError {
                 code: u32::MAX,
