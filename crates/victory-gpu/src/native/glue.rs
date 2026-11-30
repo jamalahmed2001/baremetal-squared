@@ -1827,6 +1827,10 @@ fn trace_present_draw(t: &MetalTitle, l: &MetalList) {
 /// `PresentX` on title queue `queue`: title textures `planes` over the layer, the first under the
 /// others (`Title::present`). The traces name the first.
 pub(crate) fn present(queue: This, planes: &[This]) {
+    // `VICTORY_NATIVE_HOST_PRESENT`: posted in order with the submissions instead.
+    if host_thread::post_present(queue, planes) {
+        return;
+    }
     // `VICTORY_NATIVE_HOST_THREAD`: the frame's posted submissions run first.
     host_thread::drain();
     let Some(&resource) = planes.first() else { return };

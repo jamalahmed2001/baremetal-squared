@@ -126,6 +126,47 @@ pub(super) fn post_queue_op(op: impl FnOnce() + Send + 'static) -> bool {
     true
 }
 
+/// `VICTORY_NATIVE_HOST_PRESENT=1` (with `VICTORY_NATIVE_HOST_THREAD=1`): `PresentX` is posted
+/// to the host thread in order with the submissions instead of draining it.
+fn host_present() -> bool {
+    on() && crate::switch::on("VICTORY_NATIVE_HOST_PRESENT")
+}
+
+static PRESENTS_POSTED: Mutex<usize> = Mutex::new(0);
+static PRESENT_RAN: std::sync::Condvar = std::sync::Condvar::new();
+
+/// `PresentX` with [`host_present`]: waits until the previous posted present ran, then posts
+/// this one. False when the caller presents itself (after draining the host thread).
+pub(super) fn post_present(queue: This, planes: &[This]) -> bool {
+    if !host_present() || on_host_thread() {
+        return false;
+    }
+    {
+        let mut posted = PRESENTS_POSTED.lock().unwrap_or_else(|e| e.into_inner());
+        while *posted >= 1 {
+            posted = PRESENT_RAN.wait(posted).unwrap_or_else(|e| e.into_inner());
+        }
+        *posted += 1;
+    }
+    let (queue, planes) = (
+        queue as usize,
+        planes.iter().map(|&p| p as usize).collect::<Vec<_>>(),
+    );
+    post(move || {
+        struct Ran;
+        impl Drop for Ran {
+            fn drop(&mut self) {
+                *PRESENTS_POSTED.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+                PRESENT_RAN.notify_all();
+            }
+        }
+        let _ran = Ran;
+        let planes: Vec<This> = planes.iter().map(|&p| p as This).collect();
+        present(queue as This, &planes);
+    });
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
