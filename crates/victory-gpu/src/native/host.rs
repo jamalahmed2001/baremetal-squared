@@ -810,7 +810,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     texture
                 } else {
                     let own = info_format(resource)?;
-                    Rc::new(self.backend.create_texture_view(&texture, &ViewDesc { format: own, mips: (mip, 1), slices: (0, usize::MAX) }).ok()?)
+                    Rc::new(self.backend.create_texture_view(&texture, &ViewDesc { format: own, mips: (mip, 1), slices: (0, usize::MAX), swizzle: ViewDesc::IDENTITY, }).ok()?)
                 };
                 Some((ClearTarget::Texture(target), format!("texture of format {format} level {mip}"), size))
             }
@@ -2851,6 +2851,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 slices,
                 format,
                 min_lod,
+                swizzle,
             } => {
                 let Some(Res::Texture(tex)) = resources.get(&resource) else {
                     if self.is_covered(resource) {
@@ -2884,10 +2885,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     self.unordered.borrow_mut().insert(resource);
                 }
                 // Twin plane views use the view's mip/slice range on the twin, not hardcoded mip0/slice0.
-                let (tex, format) = match &plane {
-                    Some((t, f)) => (t, Some(*f)),
-                    None => (tex, format),
+                // shortcut: depth/twin planes stay unswizzled (which plane a mapping names is not modelled).
+                let (tex, format, swizzle) = match &plane {
+                    Some((t, f)) => (t, Some(*f), ViewDesc::IDENTITY),
+                    None => (tex, format, swizzle),
                 };
+                // A view with a component mapping but no mip range is the whole texture, mapped.
+                let mips = mips.or((swizzle != ViewDesc::IDENTITY).then_some((0, u32::MAX)));
                 match (mips, format) {
                     (Some((first, count)), Some(format)) if count > 0 => {
                         let (dropped, host_mips) = self.dropped.borrow().get(&resource).copied().unwrap_or((0, 0));
@@ -2900,6 +2904,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 slices: slices.map_or((0, usize::MAX), |(first, count)| {
                                     (first as usize, count as usize)
                                 }),
+                                swizzle,
                             },
                         )?;
                         self.backend.write_texture(&heap.heap, index, &v, min_lod);
@@ -4325,7 +4330,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             None => format!("{r:#x}:buf"),
         };
         // A shader-resource view's minimum LOD clamp (in the resource's mips), and its component
-        // mapping when not the default (the host does not apply one).
+        // mapping when not the default.
         let clamp = |v: &[u32; 10]| {
             let map = if v[2] == 0x1688 { String::new() } else { format!(":map{:#x}", v[2]) };
             match super::descriptors::min_lod(v, 0) {

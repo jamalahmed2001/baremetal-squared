@@ -24,7 +24,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 #[cfg(windows)]
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use victory_formats::bcpack::{self, Tables};
@@ -1183,6 +1183,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     };
     into_destination(request, size, |out| match tables {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
+            .inspect(|()| dump_bcpack(bc, &source, out))
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
@@ -1205,6 +1206,27 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
             tracing::debug!(?status, "dstorage: zlib stream");
             INVALID_DATA
         })
+}
+
+
+/// `VICTORY_DUMP_BCPACK=<dir>` (diagnostics, off by default): the first 400 BCPack chunks of
+/// BC1, BC3, BC4 and BC5 as `<n>.bc<k>` (packed, after zlib) and `<n>.out` (this decoder's
+/// output), the layout `bcpack::reference_chunks` reads. Game data: keep `<dir>` outside the
+/// repository.
+fn dump_bcpack(bc: u8, packed: &[u8], out: &[u8]) {
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let Some(dir) = DIR.get_or_init(|| std::env::var_os("VICTORY_DUMP_BCPACK").map(Into::into)) else {
+        return;
+    };
+    if !matches!(bc, 1 | 3 | 4 | 5) {
+        return;
+    }
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    if n < 400 {
+        let _ = std::fs::write(dir.join(format!("{n}.bc{bc}")), packed);
+        let _ = std::fs::write(dir.join(format!("{n}.out")), out);
+    }
 }
 
 /// The BCPack format's constant tables, parsed once for the process. If

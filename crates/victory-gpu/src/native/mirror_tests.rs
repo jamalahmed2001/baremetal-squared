@@ -2087,7 +2087,7 @@ fn cached_depth_reads_follow_first_twin_and_changed_mip_policy() {
     h.set_dropped_levels(key, 2, 3);
     write(5, image);
     assert_eq!(h.backend.capture_descriptor(&heap.heap, 5).2.as_deref(),
-        Some(&EntryDetail::Image(Some(ViewDesc { format: Format::Rgba8Unorm, mips: (0, 3), slices: (0, usize::MAX) }), 0)));
+        Some(&EntryDetail::Image(Some(ViewDesc { format: Format::Rgba8Unorm, mips: (0, 3), slices: (0, usize::MAX), swizzle: ViewDesc::IDENTITY, }), 0)));
     crate::descriptor::forget(key);
 }
 
