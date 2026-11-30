@@ -42,24 +42,30 @@ are the `Mip0` variants: the copies write level 0.
   cannot tell which entries it reads, and covered-clear (`VICTORY_COVERED_CLEAR`, default on) or
   the texture budget may have left those entries null (exact black in O1).
 
-## The switches (each `=1`; read once; logged as "texture switches on")
+## The switches (read once; logged as "texture switches on")
+
+These are host-texture *identity* / mip-chain switches, not Metal `StorageMode` switches.
+`VICTORY_COPY_FULL` is on unless `=0`; the others need `=1`. See also `docs/native-host.md`
+(Bring-up diagnostics) and `reports/unified-memory.md`.
 
 * `VICTORY_COPY_FULL` (ON by default since run T1, 2026-11-27: faces with eyes and hair; `=0`
   turns it off): a GPU copy to or from a level its host texture was made without gives
   that texture every level (`Title::full_levels`): a new host texture under every key that
   showed the old one, entries written again, filled from title memory at the next submission,
   before the copy runs. Not for a texture the GPU wrote already (its levels are not in title
-  memory): that copy is still skipped and logged.
-* `VICTORY_PLACED_SHARE`: a placed view over the memory of a texture the GPU writes shows that
-  texture when one host texture can show both (same format or its sRGB partner; Metal aborts on
-  a block-compressed view of another compression, as pragya's #499 found on D3DMetal), whichever
-  of the two the host met first. A block-compressed view of plain texels of the block's size
-  (RGBA32_UINT under BC7, the D3D12 path's `resource::alias_source` case) cannot share: the
-  object's texture is copied into the view's, level by level while their sizes in blocks agree,
-  in a list of the host's own run after the lists of each submission within three of a write to
-  the object (`Title::alias_copy_list`); the view is not filled from title memory after its first
-  upload. Logged: "a placed view shares the texture the GPU writes at its memory", "a placed
-  block-compressed view over plain texels the GPU writes".
+  memory): that copy is still skipped and logged. Keep on: picture correctness, not a copy-volume knob.
+* `VICTORY_PLACED_SHARE` (off unless `=1`): a placed view over the memory of a texture the GPU
+  writes shows that texture when one host texture can show both (same format or its sRGB partner;
+  Metal aborts on a block-compressed view of another compression, as pragya's #499 found on
+  D3DMetal), whichever of the two the host met first. Off by default: run T2 (2026-11-27) crashed
+  the title with it. A block-compressed view of plain texels of the block's size (RGBA32_UINT
+  under BC7, the D3D12 path's `resource::alias_source` case) cannot share: the object's texture is
+  copied into the view's, level by level while their sizes in blocks agree, in a list of the
+  host's own run after the lists of each submission within three of a write to the object
+  (`Title::alias_copy_list`); the view is not filled from title memory after its first upload.
+  Logged: "a placed view shares the texture the GPU writes at its memory", "a placed
+  block-compressed view over plain texels the GPU writes". Do not flip on without a crash-free
+  prove; when safe it would cut duplicate host textures over the same GPU-written memory.
 * `VICTORY_BAKE_SOURCES`: before a draw whose shaders take views from the heap at indices they
   compute (`HostShader::heap`), every word of its root constants and of the first 4 KiB of each
   root constant buffer that is an index of a texture record in the bound heap is made sure of:

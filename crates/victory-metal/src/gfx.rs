@@ -3873,7 +3873,8 @@ impl Metal {
                         if !fits_region(&dst.tex, *dst_mip, *dst_slice, *dst_origin, d) {
                             continue;
                         }
-                        let Some(scratch) = self.dev.newBufferWithLength_options((row * rows * sz[2]).max(16), MTLResourceOptions::StorageModePrivate) else {
+                        // Shared: unified-memory default (CPU never maps; Private bought nothing).
+                        let Some(scratch) = self.dev.newBufferWithLength_options((row * rows * sz[2]).max(16), MTLResourceOptions::StorageModeShared) else {
                             continue;
                         };
                         let pitch = if sz[2] > 1 { row * rows } else { 0 };
@@ -4392,10 +4393,9 @@ impl Metal {
         let out = self
             .dev
             .newBufferWithLength_options(
-                // Per record: the words it runs, then the words the record asked for.
+                // Per record: words it runs, then words asked for. Shared so fails-trace can read back.
                 words as usize * 8 * n as usize,
-                // Tracing reads the record the GPU used back (`GATED`).
-                if self.trace_fails { MTLResourceOptions::StorageModeShared } else { MTLResourceOptions::StorageModePrivate },
+                MTLResourceOptions::StorageModeShared,
             )
             .ok_or("no buffer for a gated indirect record")?;
         let counted = u32::from(count.is_some());
@@ -4807,8 +4807,7 @@ impl Metal {
             return Err("rectangular color clear requires a renderable color format".into());
         }
 
-        // Use Metal's clear conversion in the view format, including sRGB and integer targets.
-        // A retained command buffer keeps this private scratch alive until the blits finish.
+        // Private RT scratch (no CPU map); retained CB keeps it alive until blits finish.
         let (max_width, max_height) = regions.iter().fold((0, 0), |(w, h), (_, size)| {
             (w.max(size[0]), h.max(size[1]))
         });
@@ -6149,7 +6148,7 @@ mod owed_tests {
             return;
         }
         let set = track_residency_set(m.dev.newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new()).unwrap());
-        let buf = m.dev.newBufferWithLength_options(1 << 20, MTLResourceOptions::StorageModePrivate).unwrap();
+        let buf = m.dev.newBufferWithLength_options(1 << 20, MTLResourceOptions::StorageModeShared).unwrap();
         set.addAllocation(ProtocolObject::from_ref(&*buf));
         set.commit();
         assert_eq!(set.allocationCount(), 1);
