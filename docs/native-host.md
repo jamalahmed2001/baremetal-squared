@@ -2864,6 +2864,16 @@ Sibling knobs (`VICTORY_AMBIENT_FLOOR`, `_LEFT`, `_SKY`, …) apply only when th
 parent is on. Hand-port of pragyaangaur/VIctory-macOS `ambient_set.rs` /
 `ambient_estimate_set.rs`.
 
+## `VICTORY_CAP_BARRIERS` / `VICTORY_BARRIER_AFTER_CAP`
+
+`VICTORY_CAP_BARRIERS=1` is hang-hunting: refuse shaders with an `s_barrier` a lane
+may miss at a capped loop's iteration limit. **Off by default.** That refusal left
+TAA / lighting / tile-list out and drew the world black (#497). The older name
+`VICTORY_BARRIER_AFTER_CAP=1` meant the opposite (keep those barriers). Our
+translator already keeps `s_barrier` after capped loops (measurement: tip world
+load had 0 refusals of the cap-barrier string). Cache-keyed via
+`TRANSLATION_SWITCHES`. Attribution: pragyaangaur/VIctory-macOS.
+
 ## `VICTORY_RAY_SKIP` (white ray flashes / probe noise)
 
 While the BVH builder is held back (the default unless `VICTORY_BVH_BUILDER=1`),

@@ -332,7 +332,18 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_NO_LOCKSTEP",
     "VICTORY_NO_CONSOLE_FLOW",
     "VICTORY_EXPORT_INTERLEAVED",
+    "VICTORY_CAP_BARRIERS",
 ];
+
+/// `VICTORY_CAP_BARRIERS=1`: refuse an `s_barrier` a lane may miss at a capped
+/// loop's iteration limit (hang hunting). Off by default — that refusal blacked
+/// the world (TAA / lighting / tile-list, #497). `VICTORY_BARRIER_AFTER_CAP=1`
+/// was the inverted older name for keeping those barriers (our default).
+/// Attribution: pragyaangaur/VIctory-macOS `emit::cap_barriers_refused`.
+pub fn cap_barriers_refused() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_CAP_BARRIERS").ok().as_deref() == Some("1"))
+}
 
 /// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the
 /// list's order; empty when none is. Read once per process.
