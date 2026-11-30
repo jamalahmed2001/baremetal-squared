@@ -235,19 +235,174 @@ pub(crate) fn branches(p: &Program) -> Program {
     q
 }
 
+/// `VICTORY_LDS_DISJOINT=1`: coalesce lockstep barriers across consecutive
+/// writes to disjoint constant dword slots (Hydra `DisjointConst` elision,
+/// adapted onto `lds_barriers` — this tree has no `split_lds` meeting path).
+fn lds_disjoint() -> bool {
+    std::env::var_os("VICTORY_LDS_DISJOINT").is_some_and(|v| v == "1")
+}
+
+/// Dword mask for a constant-base LDS write/atomic (`DisjointConst`), or `None`
+/// if the address is not a known constant or the op is not a plain write/atomic.
+fn disjoint_const_mask(block: &crate::ir::Block, i: usize) -> Option<u128> {
+    let inst = &block.insts[i];
+    let Fields::Ds {
+        addr,
+        offset0,
+        offset1,
+        gds: false,
+        ..
+    } = &inst.fields
+    else {
+        return None;
+    };
+    let ranges = write_ranges(inst.name(), *offset0, *offset1)?;
+    let base = match addr {
+        Some(crate::gfx10::Operand::Vector { reg, .. }) => {
+            const_vgpr(block, i, *reg)?
+        }
+        None => 0,
+        _ => return None,
+    };
+    let mut mask = 0u128;
+    for (off, w) in ranges {
+        for k in 0..w {
+            let byte = base.checked_add(off)?.checked_add(4 * k)?;
+            if !byte.is_multiple_of(4) || (byte / 4) >= 128 {
+                return None;
+            }
+            mask |= 1u128 << (byte / 4);
+        }
+    }
+    (mask != 0).then_some(mask)
+}
+
+fn write_ranges(name: &str, offset0: u8, offset1: u8) -> Option<[(u32, u32); 2]> {
+    let off = u32::from(offset0) | (u32::from(offset1) << 8);
+    if let Some(rest) = name.strip_prefix("ds_write") {
+        let w = match name.rsplit('_').next() {
+            Some("b64") => 2,
+            Some("b96") => 3,
+            Some("b128") => 4,
+            Some("b32") => 1,
+            _ => return None,
+        };
+        if rest.starts_with('2') {
+            let scale = 4 * w * if name.contains("st64") { 64 } else { 1 };
+            return Some([
+                (u32::from(offset0) * scale, w),
+                (u32::from(offset1) * scale, w),
+            ]);
+        }
+        if matches!(rest, "_b32" | "_b64" | "_b96" | "_b128") {
+            return Some([(off, w), (0, 0)]);
+        }
+        return None;
+    }
+    if matches!(
+        name,
+        "ds_add_u32"
+            | "ds_sub_u32"
+            | "ds_and_b32"
+            | "ds_or_b32"
+            | "ds_xor_b32"
+            | "ds_min_i32"
+            | "ds_max_i32"
+            | "ds_min_u32"
+            | "ds_max_u32"
+            | "ds_min_f32"
+            | "ds_max_f32"
+            | "ds_wrxchg_b32"
+            | "ds_cmpst_b32"
+    ) {
+        return Some([(off, 1), (0, 0)]);
+    }
+    None
+}
+
+fn inline_const(op: &crate::gfx10::Operand) -> Option<u32> {
+    match *op {
+        crate::gfx10::Operand::Const(c) if (128..=192).contains(&c) => Some(u32::from(c - 128)),
+        crate::gfx10::Operand::Const(c) if (193..=208).contains(&c) => {
+            Some((192i32 - i32::from(c)) as u32)
+        }
+        crate::gfx10::Operand::Literal(v) => Some(v),
+        _ => None,
+    }
+}
+
+/// Last `v_mov_b32 vN, imm` before `i` in the same block, if any.
+fn const_vgpr(block: &crate::ir::Block, before: usize, reg: u8) -> Option<u32> {
+    for j in (0..before).rev() {
+        let inst = &block.insts[j];
+        if inst.name() != "v_mov_b32" {
+            continue;
+        }
+        if !inst.writes.iter().any(|(r, _)| *r == Reg::V(reg)) {
+            continue;
+        }
+        let Fields::Valu(f) = &inst.fields else {
+            return None;
+        };
+        return f.src.first().and_then(inline_const);
+    }
+    None
+}
+
 /// Where lockstep LDS takes group barriers, by block and instruction (a barrier goes before the
 /// instruction; at the block's length, after its last): around each LDS write, so what one host
 /// wave writes is seen by the other's next read, and neither writes over what the other has yet to
 /// read. Every thread reaches each one, so they sit outside the guards.
+///
+/// With `VICTORY_LDS_DISJOINT=1`, consecutive writes to disjoint constant dword
+/// slots share one barrier pair (before the first, after the last).
 pub(crate) fn lds_barriers(p: &Program) -> crate::structure::Set<(usize, usize)> {
     let mut at = crate::structure::Set::default();
+    let disjoint = lds_disjoint();
     for (b, block) in p.blocks.iter().enumerate() {
-        for (i, inst) in block.insts.iter().enumerate() {
-            let n = inst.name();
-            let reads = n.starts_with("ds_read") || n.starts_with("ds_swizzle") || n.contains("permute");
-            if matches!(inst.fields, Fields::Ds { .. }) && !reads {
-                at.extend([(b, i), (b, i + 1)]);
+        let mut i = 0;
+        while i < block.insts.len() {
+            let n = block.insts[i].name();
+            let reads =
+                n.starts_with("ds_read") || n.starts_with("ds_swizzle") || n.contains("permute");
+            if !(matches!(block.insts[i].fields, Fields::Ds { .. }) && !reads) {
+                i += 1;
+                continue;
             }
+            if !disjoint {
+                at.extend([(b, i), (b, i + 1)]);
+                i += 1;
+                continue;
+            }
+            // Grow a run of consecutive disjoint-const writes.
+            let Some(mut mask) = disjoint_const_mask(block, i) else {
+                at.extend([(b, i), (b, i + 1)]);
+                i += 1;
+                continue;
+            };
+            let start = i;
+            let mut end = i;
+            i += 1;
+            while i < block.insts.len() {
+                let n = block.insts[i].name();
+                let reads = n.starts_with("ds_read")
+                    || n.starts_with("ds_swizzle")
+                    || n.contains("permute");
+                if !(matches!(block.insts[i].fields, Fields::Ds { .. }) && !reads) {
+                    break;
+                }
+                let Some(next) = disjoint_const_mask(block, i) else {
+                    break;
+                };
+                if (mask & next) != 0 {
+                    break;
+                }
+                mask |= next;
+                end = i;
+                i += 1;
+            }
+            at.insert((b, start));
+            at.insert((b, end + 1));
         }
     }
     at
