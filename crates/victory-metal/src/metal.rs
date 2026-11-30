@@ -957,6 +957,7 @@ impl ComputeBackend for Metal {
         layout: Option<&RootLayout>,
         wait: std::time::Duration,
     ) -> Result<Option<Pipeline>, String> {
+        let _hold = crate::pipeline_hold::Guard::enter(crate::pipeline_hold::Kind::Compute);
         let made = within(&self.compiling, compile_key(dxil, layout), wait, || {
             let (compiler, dxil, layout) = (self.compiler()?, dxil.to_vec(), layout.cloned());
             Ok(move || compiler.compute(&dxil, layout.as_ref()))

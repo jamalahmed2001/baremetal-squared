@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use crate::modules::xmem_physical::{self, Held, Owner, enter, tracing_owners};
@@ -115,13 +115,82 @@ pub extern "system" fn GetTickCount() -> u32 {
     GetTickCount64() as u32
 }
 
+/// `VICTORY_SLEEP_HOLD=<ms>` threshold (default 100; 0 disables stepped hold).
+fn sleep_hold_threshold_ms() -> u32 {
+    static THRESHOLD: OnceLock<u32> = OnceLock::new();
+    *THRESHOLD.get_or_init(|| match std::env::var("VICTORY_SLEEP_HOLD") {
+        Ok(v) => v.parse().unwrap_or(100),
+        Err(_) => 100,
+    })
+}
+
+/// Title Sleep remaining after one step; held time is not subtracted (#642).
+pub(crate) fn sleep_remaining_after_step(
+    remaining: Duration,
+    step: Duration,
+    held: bool,
+) -> Duration {
+    if held {
+        remaining
+    } else {
+        remaining.saturating_sub(step)
+    }
+}
+
 pub extern "system" fn Sleep(ms: u32) {
     // Win32 Sleep(0) yields the time slice; std::thread::sleep(0) may return without yielding.
     if ms == 0 {
         std::thread::yield_now();
         return;
     }
-    thread::sleep(Duration::from_millis(u64::from(ms)));
+    // #642: a long Sleep must not burn time while a Metal pipeline build holds this title thread,
+    // or the title over-waits (the residual). Step in 20 ms and skip held steps.
+    let threshold = sleep_hold_threshold_ms();
+    if threshold == 0 || ms < threshold {
+        thread::sleep(Duration::from_millis(u64::from(ms)));
+        return;
+    }
+    let step = Duration::from_millis(20);
+    let mut remaining = Duration::from_millis(u64::from(ms));
+    while !remaining.is_zero() {
+        let chunk = remaining.min(step);
+        thread::sleep(chunk);
+        remaining = sleep_remaining_after_step(remaining, chunk, victory_gpu::title_pipeline_held());
+    }
+}
+
+#[cfg(test)]
+mod sleep_hold_tests {
+    use super::sleep_remaining_after_step;
+    use std::time::Duration;
+
+    #[test]
+    fn held_time_is_not_subtracted_from_sleep() {
+        let step = Duration::from_millis(20);
+        let start = Duration::from_millis(100);
+        assert_eq!(sleep_remaining_after_step(start, step, true), start);
+        assert_eq!(
+            sleep_remaining_after_step(start, step, false),
+            Duration::from_millis(80)
+        );
+    }
+
+    #[test]
+    fn a_full_sleep_skips_held_steps() {
+        let step = Duration::from_millis(20);
+        let held_flags = [false, true, false, true, false];
+        let mut remaining = Duration::from_millis(100);
+        let mut counted = Duration::ZERO;
+        for held in held_flags {
+            let before = remaining;
+            remaining = sleep_remaining_after_step(remaining, step, held);
+            if !held {
+                counted += before - remaining;
+            }
+        }
+        assert_eq!(remaining, Duration::from_millis(40));
+        assert_eq!(counted, Duration::from_millis(60));
+    }
 }
 
 // Memory.

@@ -2242,6 +2242,12 @@ impl GraphicsBackend for Metal {
         d: &RenderPipelineDesc<'_>,
         wait: std::time::Duration,
     ) -> Result<Option<RenderPipeline>, String> {
+        let kind = if d.mesh.is_some() {
+            crate::pipeline_hold::Kind::Mesh
+        } else {
+            crate::pipeline_hold::Kind::Render
+        };
+        let _hold = crate::pipeline_hold::Guard::enter(kind);
         let key = render_key(d);
         let made = crate::metal::within(&self.compiling_render, key, wait, || {
             let (compiler, owned) = (self.compiler()?, OwnedDesc::of(d));

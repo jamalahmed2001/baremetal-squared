@@ -93,6 +93,16 @@ pub use victory_metal::gfx::stop_gpu;
 #[cfg(target_os = "macos")]
 pub use victory_metal::present::set_window_hidden;
 
+/// Whether a title thread is held in a Metal pipeline build (`pipeline_hold::held`, #642/#643).
+#[cfg(target_os = "macos")]
+pub use victory_metal::pipeline_hold::held as title_pipeline_held;
+
+/// No Metal pipeline builds on non-macOS hosts.
+#[cfg(not(target_os = "macos"))]
+pub fn title_pipeline_held() -> bool {
+    false
+}
+
 /// Frame-time guest/host accounting (`VICTORY_TRACE_FRAME_TIME`).
 #[cfg(target_os = "macos")]
 pub use victory_metal::frame_time;
