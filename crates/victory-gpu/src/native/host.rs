@@ -5500,12 +5500,110 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     indirect: indirect.is_some(),
                 });
             }
-            Cmd::Draw { binding, .. } => {
+            Cmd::Draw {
+                binding,
+                topology,
+                root,
+                targets,
+                vertex,
+                index,
+                state,
+                call,
+                indirect,
+                ..
+            } => {
                 let pipe = binding
                     .as_ref()
-                    .map(|b| b.name.as_ref())
-                    .unwrap_or("draw");
-                super::frame_trace::record_draw(pipe);
+                    .map(|b| b.name.as_ref().to_owned())
+                    .unwrap_or_else(|| "draw".into());
+                if !super::frame_trace::picture_wanted() {
+                    super::frame_trace::record_draw(&pipe);
+                    return;
+                }
+                let heap = binding.as_ref().is_some_and(|b| b.heap)
+                    || binding
+                        .as_ref()
+                        .and_then(|b| b.ps.as_ref())
+                        .is_some_and(|ps| ps.heap);
+                let mut views = Vec::new();
+                if let Some(b) = binding.as_ref() {
+                    for &(slot, kind) in &b.views {
+                        if slot == victory_shader::emit::VIEW_STRIDES {
+                            continue;
+                        }
+                        let Some(Some(Root::View(va))) = root.get(usize::from(slot)) else {
+                            continue;
+                        };
+                        let vk = super::frame_trace::view_kind_from_binding(kind);
+                        let bytes = super::frame_trace::dump_title_bytes(
+                            &self.memory,
+                            *va,
+                            vk.cap(),
+                        );
+                        let gpu_va = self
+                            .resolve(*va, 1)
+                            .ok()
+                            .map(|(buf, ptr)| self.backend.gpu_address(&buf, ptr))
+                            .unwrap_or(0);
+                        views.push(super::frame_trace::RootViewBlob {
+                            title_va: *va,
+                            kind: vk,
+                            bytes,
+                            gpu_va,
+                        });
+                    }
+                }
+                let cap = super::frame_trace::picture_buf_cap();
+                let mut colors = Vec::new();
+                for tex in &targets.color {
+                    if let Some(rt) = self.dump_picture_rt(tex.as_ref(), cap) {
+                        colors.push(rt);
+                    }
+                }
+                let depth = targets
+                    .depth
+                    .as_ref()
+                    .and_then(|tex| self.dump_picture_rt(tex.as_ref(), cap));
+                let mut vblobs = Vec::new();
+                for &(slot, address, size) in vertex {
+                    let n = (size as usize).min(cap);
+                    if n == 0 {
+                        continue;
+                    }
+                    let bytes = super::frame_trace::dump_title_bytes(&self.memory, address, n);
+                    vblobs.push(super::frame_trace::VertexBlob { slot, bytes });
+                }
+                let (index_bytes, index_wide) = match (call, index) {
+                    (DrawCall::Indexed { wide, .. }, Some((addr, size, _))) => {
+                        let n = (*size as usize).min(cap);
+                        (
+                            Some(super::frame_trace::dump_title_bytes(&self.memory, *addr, n)),
+                            *wide,
+                        )
+                    }
+                    _ => (None, false),
+                };
+                super::frame_trace::record_draw_rec(super::frame_trace::DrawRec {
+                    pipe,
+                    topology: format!("{topology:?}"),
+                    call: Self::format_draw_call(call),
+                    viewport: state.viewport.map(|v| {
+                        [v.x, v.y, v.width, v.height, v.min_depth, v.max_depth]
+                    }),
+                    scissor: state.scissor,
+                    stencil_ref: state.stencil_ref,
+                    blend_factor: state.blend_factor,
+                    root_args: prep.root.0.clone(),
+                    fragment_root: prep.ps_root.as_ref().map(|r| r.0.clone()),
+                    views,
+                    colors,
+                    depth,
+                    vertex: vblobs,
+                    index: index_bytes,
+                    index_wide,
+                    heap,
+                    indirect: indirect.is_some(),
+                });
             }
             Cmd::Copy { .. }
             | Cmd::CopyTexture { .. }
@@ -5517,6 +5615,60 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Cmd::Clear { .. } => super::frame_trace::record_clear(),
             Cmd::Upscale { .. } => super::frame_trace::note_pass_kind("upscale"),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn format_draw_call(call: &DrawCall) -> String {
+        match call {
+            DrawCall::Arrays {
+                vertex_count,
+                instance_count,
+                first_vertex,
+                first_instance,
+            } => format!(
+                "arrays:{vertex_count}:{instance_count}:{first_vertex}:{first_instance}"
+            ),
+            DrawCall::Indexed {
+                index_count,
+                instance_count,
+                first_index,
+                base_vertex,
+                first_instance,
+                wide,
+            } => format!(
+                "indexed:{index_count}:{instance_count}:{first_index}:{base_vertex}:{first_instance}:{wide}"
+            ),
+            DrawCall::Mesh { groups } => format!("mesh:{}:{}:{}", groups[0], groups[1], groups[2]),
+            DrawCall::Rects => "rects".into(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn dump_picture_rt(&self, tex: &B::Texture, cap: usize) -> Option<super::frame_trace::RtBlob> {
+        let (format, w, h) = self.backend.texture_picture_meta(tex)?;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let row = format.row_bytes(w);
+        let need = row.saturating_mul(h);
+        if need == 0 || need > cap {
+            return Some(super::frame_trace::RtBlob {
+                id: super::frame_trace::texture_id(tex as *const _ as usize),
+                format: super::frame_trace::format_name(format),
+                width: w,
+                height: h,
+                bytes: Vec::new(),
+            });
+        }
+        let mut bytes = vec![0u8; need];
+        self.backend.read_texture(tex, 0, 0, &mut bytes, row, need);
+        Some(super::frame_trace::RtBlob {
+            id: super::frame_trace::texture_id(tex as *const _ as usize),
+            format: super::frame_trace::format_name(format),
+            width: w,
+            height: h,
+            bytes,
+        })
     }
 
     fn prep(&self, cmd: &Cmd<B>, ranges: &mut Vec<HeapRange>) -> Result<Prep<B>, String> {

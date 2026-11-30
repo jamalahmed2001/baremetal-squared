@@ -5,6 +5,11 @@
 //! `VICTORY_TRACE_HOST=1` (off by default) also dumps the descriptor-mirror inputs remirror
 //! consumes: root table spans, record bytes, dirty pages at remirror time, and store-site marks
 //! (`host.jsonl` + shared `resources/`), for `victory replay-host`.
+//!
+//! `VICTORY_TRACE_PICTURE=1` (off by default) dumps draw/RT state for offline picture replay
+//! (`victory-metal --replay <dir> --picture`): call/topology/state, root args + views, colour
+//! target meta + capped texel dumps, vertex/index buffer bytes. Bindless-heap draws are marked
+//! `heap=true` and stay unrenderable offline without a full heap dump.
 
 use std::collections::HashMap;
 use std::fs;
@@ -12,19 +17,25 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+use victory_backend::resources::Format;
 
 /// Cap for one root CBV dump (matches the offline `--cost` CBV footprint assumption).
 const CBV_CAP: usize = 64 * 1024;
 /// Cap for one root SRV/UAV dump (dirty/consumed subset; not whole textures).
 const VIEW_CAP: usize = 256 * 1024;
+/// Cap for one colour RT / vertex / index dump under `VICTORY_TRACE_PICTURE`.
+const PICTURE_BUF_CAP: usize = 8 << 20;
 /// Soft cap on unique blob bytes written for the whole run window.
 const TRACE_BLOB_CAP: u64 = 4 << 30;
 /// Cap coalesced dirty ranges recorded per frame (bounds on-disk size).
 const DIRTY_RANGE_CAP: usize = 50_000;
 
 static HOST_ON: OnceLock<bool> = OnceLock::new();
+static PICTURE_ON: OnceLock<bool> = OnceLock::new();
 static HEAP_IDS: Mutex<Option<HashMap<u64, u32>>> = Mutex::new(None);
 static NEXT_HEAP_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+static TEX_IDS: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
+static NEXT_TEX_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewKind {
@@ -149,10 +160,47 @@ struct Trace {
     finished: bool,
 }
 
+/// Colour / depth target snapshot for picture replay.
+#[derive(Clone, Debug)]
+pub struct RtBlob {
+    pub id: u32,
+    pub format: String,
+    pub width: usize,
+    pub height: usize,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct VertexBlob {
+    pub slot: usize,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DrawRec {
+    pub pipe: String,
+    pub topology: String,
+    pub call: String,
+    pub viewport: Option<[f32; 6]>,
+    pub scissor: Option<[i32; 4]>,
+    pub stencil_ref: u32,
+    pub blend_factor: [f32; 4],
+    pub root_args: Vec<u8>,
+    pub fragment_root: Option<Vec<u8>>,
+    pub views: Vec<RootViewBlob>,
+    pub colors: Vec<RtBlob>,
+    pub depth: Option<RtBlob>,
+    pub vertex: Vec<VertexBlob>,
+    pub index: Option<Vec<u8>>,
+    pub index_wide: bool,
+    pub heap: bool,
+    pub indirect: bool,
+}
+
 #[derive(Clone, Debug)]
 enum CmdRec {
     Dispatch(DispatchRec),
-    Draw { pipe: String },
+    Draw(DrawRec),
     Blit { kind: &'static str },
     Clear,
     Pass { kind: &'static str },
@@ -234,6 +282,29 @@ pub fn host_wanted() -> bool {
     *HOST_ON.get_or_init(|| {
         std::env::var_os("VICTORY_TRACE_HOST").is_some_and(|v| v != "0")
     })
+}
+
+/// `VICTORY_TRACE_PICTURE=1`: dump draw/RT/vertex state for offline picture replay.
+pub fn picture_wanted() -> bool {
+    *PICTURE_ON.get_or_init(|| {
+        std::env::var_os("VICTORY_TRACE_PICTURE").is_some_and(|v| v != "0")
+    })
+}
+
+/// Stable id for a host texture pointer within one capture process.
+pub fn texture_id(ptr: usize) -> u32 {
+    let mut guard = TEX_IDS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    *map.entry(ptr).or_insert_with(|| NEXT_TEX_ID.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Cap used for picture buffer / RT dumps.
+pub fn picture_buf_cap() -> usize {
+    PICTURE_BUF_CAP
+}
+
+pub fn format_name(f: Format) -> String {
+    format!("{f:?}")
 }
 
 /// True while the host is recording a frame inside the capture window.
@@ -380,14 +451,68 @@ pub fn record_dispatch(rec: DispatchRec) {
 }
 
 pub fn record_draw(pipe: &str) {
+    record_draw_rec(DrawRec {
+        pipe: pipe.to_owned(),
+        topology: String::new(),
+        call: String::new(),
+        viewport: None,
+        scissor: None,
+        stencil_ref: 0,
+        blend_factor: [0.0; 4],
+        root_args: Vec::new(),
+        fragment_root: None,
+        views: Vec::new(),
+        colors: Vec::new(),
+        depth: None,
+        vertex: Vec::new(),
+        index: None,
+        index_wide: false,
+        heap: false,
+        indirect: false,
+    });
+}
+
+pub fn record_draw_rec(rec: DrawRec) {
     let _ = with_trace(|t| {
         let frame = crate::queue::presented() + 1;
         ensure_open(t, frame);
+        let mut ref_bytes = 0u64;
+        ingest_view_bytes(t, &mut ref_bytes, &rec.views);
+        for c in &rec.colors {
+            ref_bytes += c.bytes.len() as u64;
+            t.bytes_referenced += c.bytes.len() as u64;
+            ingest_blob(t, &c.bytes);
+        }
+        if let Some(d) = &rec.depth {
+            ref_bytes += d.bytes.len() as u64;
+            t.bytes_referenced += d.bytes.len() as u64;
+            ingest_blob(t, &d.bytes);
+        }
+        for v in &rec.vertex {
+            ref_bytes += v.bytes.len() as u64;
+            t.bytes_referenced += v.bytes.len() as u64;
+            ingest_blob(t, &v.bytes);
+        }
+        if let Some(ix) = &rec.index {
+            ref_bytes += ix.len() as u64;
+            t.bytes_referenced += ix.len() as u64;
+            ingest_blob(t, ix);
+        }
         let acc = t.open.as_mut().unwrap();
+        acc.bytes_referenced += ref_bytes;
         acc.counts.draws += 1;
-        acc.cmds.push(CmdRec::Draw {
-            pipe: pipe.to_owned(),
-        });
+        acc.cmds.push(CmdRec::Draw(rec));
+    });
+}
+
+fn ingest_blob(t: &mut Trace, bytes: &[u8]) {
+    if bytes.is_empty() || t.bytes_dumped >= TRACE_BLOB_CAP {
+        return;
+    }
+    let id = blob_id(bytes);
+    t.blobs.entry(id).or_insert_with(|| {
+        t.bytes_dumped += bytes.len() as u64;
+        bytes.to_vec()
     });
 }
 
@@ -726,11 +851,130 @@ fn append_frame(
                     views.join(",")
                 )?;
             }
-            CmdRec::Draw { pipe } => {
+            CmdRec::Draw(d) => {
+                let views: Vec<String> = d
+                    .views
+                    .iter()
+                    .map(|v| {
+                        let id = if v.bytes.is_empty() {
+                            String::new()
+                        } else {
+                            hex32(&blob_id(&v.bytes))
+                        };
+                        format!(
+                            "{{\"va\":\"{:#x}\",\"kind\":\"{}\",\"len\":{},\"gpu\":\"{:#x}\",\"blob\":\"{id}\"}}",
+                            v.title_va,
+                            v.kind.as_str(),
+                            v.bytes.len(),
+                            v.gpu_va
+                        )
+                    })
+                    .collect();
+                let colors: Vec<String> = d
+                    .colors
+                    .iter()
+                    .map(|c| {
+                        let id = if c.bytes.is_empty() {
+                            String::new()
+                        } else {
+                            hex32(&blob_id(&c.bytes))
+                        };
+                        format!(
+                            "{{\"id\":{},\"format\":{},\"w\":{},\"h\":{},\"len\":{},\"blob\":\"{id}\"}}",
+                            c.id,
+                            json_str(&c.format),
+                            c.width,
+                            c.height,
+                            c.bytes.len()
+                        )
+                    })
+                    .collect();
+                let depth = d
+                    .depth
+                    .as_ref()
+                    .map(|c| {
+                        let id = if c.bytes.is_empty() {
+                            String::new()
+                        } else {
+                            hex32(&blob_id(&c.bytes))
+                        };
+                        format!(
+                            "{{\"id\":{},\"format\":{},\"w\":{},\"h\":{},\"len\":{},\"blob\":\"{id}\"}}",
+                            c.id,
+                            json_str(&c.format),
+                            c.width,
+                            c.height,
+                            c.bytes.len()
+                        )
+                    })
+                    .unwrap_or_else(|| "null".into());
+                let vertex: Vec<String> = d
+                    .vertex
+                    .iter()
+                    .map(|v| {
+                        let id = if v.bytes.is_empty() {
+                            String::new()
+                        } else {
+                            hex32(&blob_id(&v.bytes))
+                        };
+                        format!(
+                            "{{\"slot\":{},\"len\":{},\"blob\":\"{id}\"}}",
+                            v.slot,
+                            v.bytes.len()
+                        )
+                    })
+                    .collect();
+                let index = d
+                    .index
+                    .as_ref()
+                    .map(|ix| {
+                        let id = if ix.is_empty() {
+                            String::new()
+                        } else {
+                            hex32(&blob_id(ix))
+                        };
+                        format!(
+                            "{{\"len\":{},\"wide\":{},\"blob\":\"{id}\"}}",
+                            ix.len(),
+                            d.index_wide
+                        )
+                    })
+                    .unwrap_or_else(|| "null".into());
+                let vp = d
+                    .viewport
+                    .map(|v| {
+                        format!(
+                            "[{},{},{},{},{},{}]",
+                            v[0], v[1], v[2], v[3], v[4], v[5]
+                        )
+                    })
+                    .unwrap_or_else(|| "null".into());
+                let sc = d
+                    .scissor
+                    .map(|s| format!("[{},{},{},{}]", s[0], s[1], s[2], s[3]))
+                    .unwrap_or_else(|| "null".into());
+                let frag = d
+                    .fragment_root
+                    .as_ref()
+                    .map(|b| json_str(&hex_bytes(b)))
+                    .unwrap_or_else(|| "null".into());
                 writeln!(
                     cmds,
-                    "{{\"frame\":{frame},\"i\":{i},\"kind\":\"draw\",\"pipe\":{}}}",
-                    json_str(pipe)
+                    "{{\"frame\":{frame},\"i\":{i},\"kind\":\"draw\",\"pipe\":{},\"topology\":{},\"call\":{},\"viewport\":{vp},\"scissor\":{sc},\"stencil_ref\":{},\"blend_factor\":[{},{},{},{}],\"root_args_hex\":{},\"fragment_root_hex\":{frag},\"views\":[{}],\"colors\":[{}],\"depth\":{depth},\"vertex\":[{}],\"index\":{index},\"heap\":{},\"indirect\":{}}}",
+                    json_str(&d.pipe),
+                    json_str(&d.topology),
+                    json_str(&d.call),
+                    d.stencil_ref,
+                    d.blend_factor[0],
+                    d.blend_factor[1],
+                    d.blend_factor[2],
+                    d.blend_factor[3],
+                    json_str(&hex_bytes(&d.root_args)),
+                    views.join(","),
+                    colors.join(","),
+                    vertex.join(","),
+                    d.heap,
+                    d.indirect
                 )?;
             }
             CmdRec::Blit { kind } => {
@@ -830,12 +1074,32 @@ fn append_frame(
         // Approximate: unique blobs referenced this frame that exist in the shared set.
         let mut n = 0u64;
         for c in &acc.cmds {
-            if let CmdRec::Dispatch(d) = c {
-                for v in &d.views {
-                    if !v.bytes.is_empty() {
-                        n += v.bytes.len() as u64;
+            match c {
+                CmdRec::Dispatch(d) => {
+                    for v in &d.views {
+                        if !v.bytes.is_empty() {
+                            n += v.bytes.len() as u64;
+                        }
                     }
                 }
+                CmdRec::Draw(d) => {
+                    for v in &d.views {
+                        n += v.bytes.len() as u64;
+                    }
+                    for c in &d.colors {
+                        n += c.bytes.len() as u64;
+                    }
+                    if let Some(depth) = &d.depth {
+                        n += depth.bytes.len() as u64;
+                    }
+                    for v in &d.vertex {
+                        n += v.bytes.len() as u64;
+                    }
+                    if let Some(ix) = &d.index {
+                        n += ix.len() as u64;
+                    }
+                }
+                _ => {}
             }
         }
         n
@@ -968,15 +1232,16 @@ fn write_manifest(t: &Trace) -> std::io::Result<()> {
     writeln!(man, "  \"bytes_dumped\": {},", t.bytes_dumped)?;
     writeln!(man, "  \"blob_count\": {},", t.blobs.len())?;
     writeln!(man, "  \"dump_fraction\": {fraction:.6},")?;
-    let substrates = if host_wanted() {
-        "[\"cpu\",\"gpu\",\"memory\",\"host\"]"
-    } else {
-        "[\"cpu\",\"gpu\",\"memory\"]"
+    let substrates = match (host_wanted(), picture_wanted()) {
+        (true, true) => "[\"cpu\",\"gpu\",\"memory\",\"host\",\"picture\"]",
+        (true, false) => "[\"cpu\",\"gpu\",\"memory\",\"host\"]",
+        (false, true) => "[\"cpu\",\"gpu\",\"memory\",\"picture\"]",
+        (false, false) => "[\"cpu\",\"gpu\",\"memory\"]",
     };
     writeln!(man, "  \"substrates\": {substrates},")?;
     writeln!(
         man,
-        "  \"note\": \"windowed run: cmds+passes (CPU/GPU), consumed root-view blobs + dirty page ranges (memory); VICTORY_TRACE_HOST adds remirror table/record/marks (host.jsonl); textures/bindless heap not fully dumped; present dumps optional via VICTORY_TRACE_RUN_PRESENT\""
+        "  \"note\": \"windowed run: cmds+passes (CPU/GPU), consumed root-view blobs + dirty page ranges (memory); VICTORY_TRACE_HOST adds remirror table/record/marks (host.jsonl); VICTORY_TRACE_PICTURE dumps draw/RT/vertex blobs for offline --picture; bindless heap still not fully dumped; present dumps optional via VICTORY_TRACE_RUN_PRESENT\""
     )?;
     writeln!(man, "}}")?;
     let _ = Path::new(&t.cfg.dir);
@@ -1240,6 +1505,80 @@ mod tests {
         let dirty = fs::read_to_string(dir.join("dirty.jsonl")).unwrap();
         assert!(dirty.contains("0x1000"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn picture_draw_line_includes_rt_blob() {
+        let dir = std::env::temp_dir().join(format!(
+            "victory-picture-draw-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut t = Trace {
+            cfg: Config {
+                start: 7,
+                count: 1,
+                dir: dir.clone(),
+                dump_present: false,
+            },
+            open: None,
+            open_frame: 0,
+            blobs: HashMap::new(),
+            bytes_referenced: 0,
+            bytes_dumped: 0,
+            frames_flushed: 0,
+            total_counts: Counts::default(),
+            files_ready: false,
+            finished: false,
+        };
+        ensure_files(&mut t).unwrap();
+        let rt_bytes = vec![9u8; 16];
+        let id = blob_id(&rt_bytes);
+        t.blobs.insert(id, rt_bytes.clone());
+        t.bytes_dumped += 16;
+        t.bytes_referenced += 16;
+        let acc = FrameAccum {
+            cmds: vec![CmdRec::Draw(DrawRec {
+                pipe: "picture:solid-green".into(),
+                topology: "Triangles".into(),
+                call: "arrays:3:1:0:0".into(),
+                viewport: None,
+                scissor: None,
+                stencil_ref: 0,
+                blend_factor: [0.0; 4],
+                root_args: vec![],
+                fragment_root: None,
+                views: vec![],
+                colors: vec![RtBlob {
+                    id: 1,
+                    format: "Rgba8Unorm".into(),
+                    width: 2,
+                    height: 2,
+                    bytes: rt_bytes,
+                }],
+                depth: None,
+                vertex: vec![],
+                index: None,
+                index_wide: false,
+                heap: false,
+                indirect: false,
+            })],
+            counts: Counts {
+                draws: 1,
+                ..Counts::default()
+            },
+            bytes_referenced: 16,
+            dirty_ranges: Vec::new(),
+            host_dirty_pages: Vec::new(),
+            host_remirrors: Vec::new(),
+        };
+        append_frame(&t, 7, &acc, &Timings::default()).unwrap();
+        let cmds = fs::read_to_string(dir.join("commands.jsonl")).unwrap();
+        assert!(cmds.contains("\"kind\":\"draw\""));
+        assert!(cmds.contains("\"colors\":["));
+        assert!(cmds.contains("Rgba8Unorm"));
+        assert!(cmds.contains(&hex32(&id)));
         let _ = fs::remove_dir_all(&dir);
     }
 
