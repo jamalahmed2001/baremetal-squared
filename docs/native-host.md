@@ -2895,6 +2895,26 @@ for all eight node types with and without no-hit lowering. The switch/translatio
 agreement test runs in separate processes with the environment unset and set to `1`.
 No GPU or game was run for this change.
 
+## Heap-sync and ray-skip switches (harvest from pragyaangaur/VIctory-macOS)
+
+Classes from that sibling's GPL-3.0 tree (`census_maps.rs`, `census_fast.rs`,
+`ranges.rs` coalesce, `descriptor/host/quick.rs`, `ray_skip.rs`; composed in
+their #689). Off by default for the three heap-sync switches until measured here.
+The Wine/D3DMetal path owns bindless heap sync; the native Metal path's
+`hold_sync` / `sync_prepare` are texture sync, so the heap-sync trio may show as
+no-gain on a native band.
+
+| Switch | Default | What |
+|---|---|---|
+| `VICTORY_QUICK_SYNC` | off | `1`/`maps`/`views`: fold-hashed bindless maps and/or prepare-ahead of stale heap slots before each `mirror` lock. |
+| `VICTORY_DISJOINT_SPANS=1` | off | Refresh spans keep >256 KiB gaps disjoint (cap 16 intervals per copy) instead of one min..max envelope. |
+| `VICTORY_CENSUS_FAST=1` | off | Secondary UAV range index + generation-stamped snapshot for barrier widening queries. |
+| `VICTORY_RAY_SKIP` | activate+shadow when unset | While the BVH builder is held back, leave out named ray passes (white flash fix + speed dial). `0`/`off` runs them; `1` is resolve+activate. |
+
+Their M5 Pro claim for the three heap-sync switches together: −5.4 % frame
+(297.6/292.5 → 281.9/276.5 ms), shorter heap sync noting/loop. See
+`reports/harvest-multipliers.md`.
+
 
 #### November 26 story-load corruption investigation (offline)
 
