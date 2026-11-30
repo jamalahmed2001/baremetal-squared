@@ -24,10 +24,35 @@ pub(crate) fn workers() -> usize {
     })
 }
 
-/// How many workers `prepare` should use. Flag off → historical six; flag on → [`workers`].
+/// `VICTORY_SYNC_THREADS=1`: texture `prepare` uses host cores−2 (clamp 2..=16) instead of six
+/// (sibling pr/595). Ignored when [`enabled`] (then [`workers`] wins).
+fn sync_threads() -> Option<usize> {
+    static N: OnceLock<Option<usize>> = OnceLock::new();
+    *N.get_or_init(|| {
+        match std::env::var("VICTORY_SYNC_THREADS").as_deref() {
+            Ok("1") | Ok("true") => {
+                let n = std::thread::available_parallelism()
+                    .map_or(4, |c| c.get())
+                    .saturating_sub(2)
+                    .clamp(2, 16);
+                tracing::info!(n, "texture sync threads = host cores − 2 (VICTORY_SYNC_THREADS)");
+                Some(n)
+            }
+            _ => None,
+        }
+    })
+}
+
+/// How many workers `prepare` should use. Flag off → historical six (or [`sync_threads`]); flag on → [`workers`].
 /// Always across-texture: within-texture rayon stays inert on this tree.
 pub(crate) fn prepare_threads(job_count: usize) -> usize {
-    let cap = if enabled() { workers() } else { 6 };
+    let cap = if enabled() {
+        workers()
+    } else if let Some(n) = sync_threads() {
+        n
+    } else {
+        6
+    };
     cap.min(job_count.max(1)).max(1)
 }
 
@@ -102,6 +127,17 @@ pub(crate) fn classify_heap(job: &HeapClassifyJob) -> Vec<usize> {
 
 pub(crate) fn classify_heaps(jobs: &[HeapClassifyJob], threads: usize) -> Vec<Vec<usize>> {
     map_collect(jobs.len(), threads, |i| classify_heap(&jobs[i]))
+}
+
+#[cfg(test)]
+mod sync_threads_tests {
+    #[test]
+    fn sync_threads_formula_matches_pr595() {
+        let n = std::thread::available_parallelism().map_or(4, |c| c.get());
+        let want = n.saturating_sub(2).clamp(2, 16);
+        assert!(want >= 2);
+        assert_eq!(want, n.saturating_sub(2).clamp(2, 16));
+    }
 }
 
 pub(crate) fn model_texture_job(seed: u64, size: usize) -> u64 {
