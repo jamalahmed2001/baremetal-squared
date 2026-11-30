@@ -4,7 +4,7 @@
 
 use crate::mem::Region;
 use crate::metal::{Buffer, Metal, Pipeline};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -13,7 +13,7 @@ use victory_backend::backend::{
 };
 use victory_backend::resources::{GraphicsBackend, Pass, PassSubmission};
 use victory_shader::emit::{
-    HostShader, Options, ROOT_CBV_SPACE, USER_DATA_SPACE, translate_with,
+    HostShader, MEMORY_SPACE, Options, ROOT_CBV_SPACE, USER_DATA_SPACE, translate_with,
 };
 
 #[derive(Clone, Debug)]
@@ -403,6 +403,10 @@ fn replay(
     crate::frame_time::enable_for_replay();
     let _ = crate::frame_time::take_gpu_ms();
 
+    // Persist MSC libraries and soft refusals across offline replay runs (same role as
+    // victory_gpu::shader_cache::use_native_cache for the game).
+    crate::disk::use_dir(dirs_cache().join("victory").join("cache").join("offline-replay-msc"));
+
     let metal = Metal::new().map_err(|e| e.to_string())?;
     let queue = metal.create_queue().map_err(|e| e.to_string())?;
     let fence = metal.create_fence(0).map_err(|e| e.to_string())?;
@@ -420,6 +424,7 @@ fn replay(
 
     let mut regions: Vec<Region> = Vec::new();
     let mut pso_cache: HashMap<String, Pipeline> = HashMap::new();
+    let mut pso_failed: HashSet<String> = HashSet::new();
     let page = crate::mem::page_size();
     let cpu_only = mode == Mode::Cpu;
 
@@ -494,14 +499,20 @@ fn replay(
                     round_skip_s += 1;
                     continue;
                 };
+                if pso_failed.contains(&hash) {
+                    round_skip_s += 1;
+                    continue;
+                }
                 if pso_cache.get(&hash).is_none() {
                     let Some(path) = find_container(containers, &hash) else {
+                        pso_failed.insert(hash);
                         round_skip_s += 1;
                         continue;
                     };
                     let bytes = match fs::read(&path) {
                         Ok(b) => b,
                         Err(_) => {
+                            pso_failed.insert(hash);
                             round_skip_s += 1;
                             continue;
                         }
@@ -509,6 +520,7 @@ fn replay(
                     let shader = match translate_container(&bytes) {
                         Ok(s) => s,
                         Err(_) => {
+                            pso_failed.insert(hash);
                             round_skip_s += 1;
                             continue;
                         }
@@ -519,6 +531,7 @@ fn replay(
                         None => metal.create_compute_pipeline(&shader.dxil),
                     };
                     let Ok(pso) = made else {
+                        pso_failed.insert(hash);
                         round_skip_s += 1;
                         continue;
                     };
@@ -893,6 +906,8 @@ fn translate_container(bytes: &[u8]) -> Result<HostShader, String> {
     translate_with(bytes, options).map_err(|e| e.to_string())
 }
 
+/// Same shape as `victory_gpu::native::list` host layout: root_* in [`ROOT_CBV_SPACE`],
+/// title-memory page table and view-addresses in [`MEMORY_SPACE`].
 fn layout_of(shader: &HostShader) -> Option<RootLayout> {
     let mut params = Vec::new();
     let dwords = shader.user_data_dwords();
@@ -912,24 +927,51 @@ fn layout_of(shader: &HostShader) -> Option<RootLayout> {
     for &r in &shader.root_srvs {
         params.push(RootParam::Srv {
             register: u32::from(r),
-            space: 0,
+            space: ROOT_CBV_SPACE,
         });
     }
     for &r in &shader.root_uavs {
         params.push(RootParam::Uav {
             register: u32::from(r),
-            space: 0,
+            space: ROOT_CBV_SPACE,
         });
     }
-    if params.is_empty() {
-        None
-    } else {
-        Some(RootLayout {
-            params,
-            bounds_checked: true,
-            static_samplers: Vec::new(),
-        })
+    if shader.memory {
+        params.push(RootParam::Srv {
+            register: 0,
+            space: MEMORY_SPACE,
+        });
     }
+    if shader.view_addresses {
+        params.push(RootParam::Srv {
+            register: 1,
+            space: MEMORY_SPACE,
+        });
+    }
+    let static_samplers: Vec<[u32; 10]> = shader
+        .static_samplers
+        .iter()
+        .map(|s| {
+            let [u, v, w] = s.address;
+            [
+                s.filter_for_host(false),
+                u,
+                v,
+                w,
+                s.mip_lod_bias.to_bits(),
+                s.max_anisotropy,
+                s.comparison,
+                s.border,
+                s.min_lod.to_bits(),
+                s.max_lod.to_bits(),
+            ]
+        })
+        .collect();
+    (!params.is_empty() || !static_samplers.is_empty()).then(|| RootLayout {
+        params,
+        bounds_checked: true,
+        static_samplers,
+    })
 }
 
 fn remap_root_args(args: &mut [u8], remap: &[(u64, u64)]) {
