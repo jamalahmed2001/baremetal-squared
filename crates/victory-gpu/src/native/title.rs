@@ -670,12 +670,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if self.held.is_empty() {
             return false;
         }
-        // Feed-ahead: re-promote between piece encodes under TITLE so the next
-        // CB can queue while the producer's GPU still runs. Segment-per-execute
-        // flush is separate (`VICTORY_FEED_FLUSH_SEGMENTS`) — default off so
-        // pieces stay fat enough for the GPU to hold its clock.
-        // Prep-ahead (`VICTORY_PREP_AHEAD`): commit the first ready piece so the GPU
-        // starts, defer the rest, then burst-flush so the queue does not gap.
+        // Feed-ahead re-promotes between encodes; honour `max_pieces` so TITLE can
+        // yield between pieces while prep-ahead still lead+bursts (`reports/feed-overlap.md`).
         if !super::feed_ahead::feed_ahead() {
             self.promote_waits();
             let flush = super::frame_depth::frame_depth() >= 2;
@@ -687,19 +683,26 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.host.backend.begin_commit_burst();
         }
         let mut any = false;
+        let mut ran = 0u32;
+        let limit = max_pieces.unwrap_or(u32::MAX);
         loop {
+            if ran >= limit {
+                break;
+            }
             let stall = std::time::Instant::now();
             self.promote_waits();
             if self.pump_held(Some(1), flush) {
                 any = true;
+                ran += 1;
                 continue;
             }
             // Stalled on a CPU-polled wait: flush deferred CBs so the GPU can
             // produce the bottom-of-pipe write, then promote and retry once.
             if burst && self.host.backend.flush_commit_burst() {
                 self.promote_waits();
-                if self.pump_held(Some(1), flush) {
+                if ran < limit && self.pump_held(Some(1), flush) {
                     any = true;
+                    ran += 1;
                     self.host.backend.begin_commit_burst();
                     continue;
                 }

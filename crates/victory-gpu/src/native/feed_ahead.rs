@@ -1,5 +1,5 @@
-//! Feed-ahead (`VICTORY_FEED_AHEAD`, default on), optional segment flush, and prep-ahead
-//! burst commit (`VICTORY_PREP_AHEAD`, default on).
+//! Feed-ahead (`VICTORY_FEED_AHEAD`, default on): re-promote + prep-ahead burst inside each
+//! one-piece pump. TITLE yield between pieces is owned by `VICTORY_FRAME_DEPTH` ≥ 2.
 
 use std::sync::OnceLock;
 
