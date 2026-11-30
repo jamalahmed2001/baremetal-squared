@@ -2729,6 +2729,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     pub fn mirror(&self, handle: u64) -> Result<bool, String> {
         #[cfg(target_os = "macos")]
+        if victory_metal::gfx::device_failed() {
+            return Ok(false);
+        }
+        #[cfg(target_os = "macos")]
         let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
         let Some((heap, index)) = self.heap_at(handle) else { return Ok(false) };
         self.clean_tables.invalidate(heap.start, index, index + 1);
