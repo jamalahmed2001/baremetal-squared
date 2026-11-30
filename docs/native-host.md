@@ -2874,6 +2874,14 @@ translator already keeps `s_barrier` after capped loops (measurement: tip world
 load had 0 refusals of the cap-barrier string). Cache-keyed via
 `TRANSLATION_SWITCHES`. Attribution: pragyaangaur/VIctory-macOS.
 
+## `VICTORY_HALVES_FIRST_MEET`
+
+`VICTORY_HALVES_FIRST_MEET=0` would keep the refusal "a first-lane read of a value
+that may differ between 32-lane halves" when that path is active; unset allows the
+meet form. Tip world measurement: **0** such refusals (we do not emit that string
+today — lockstep / mesh_first_lane / per-half `waveReadLaneFirst` cover the cases).
+Cache-keyed. Attribution: pragyaangaur/VIctory-macOS `halves_first_meet`.
+
 ## `VICTORY_RAY_SKIP` (white ray flashes / probe noise)
 
 While the BVH builder is held back (the default unless `VICTORY_BVH_BUILDER=1`),

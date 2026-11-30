@@ -333,6 +333,7 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_NO_CONSOLE_FLOW",
     "VICTORY_EXPORT_INTERLEAVED",
     "VICTORY_CAP_BARRIERS",
+    "VICTORY_HALVES_FIRST_MEET",
 ];
 
 /// `VICTORY_CAP_BARRIERS=1`: refuse an `s_barrier` a lane may miss at a capped
@@ -343,6 +344,14 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
 pub fn cap_barriers_refused() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_CAP_BARRIERS").ok().as_deref() == Some("1"))
+}
+
+/// `VICTORY_HALVES_FIRST_MEET=0` keeps a first-lane read that may differ
+/// between 32-lane halves refused (when that refusal path is active). Unset
+/// allows the meet form. Cache-keyed. Attribution: VIctory-macOS `halves_first_meet`.
+pub fn halves_first_meet() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_HALVES_FIRST_MEET").as_deref() != Ok("0"))
 }
 
 /// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the
