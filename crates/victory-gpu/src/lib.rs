@@ -80,6 +80,8 @@ mod shadow;
 pub mod signature;
 mod switch;
 #[cfg(target_os = "macos")]
+mod read_mostly;
+#[cfg(target_os = "macos")]
 mod variant;
 pub mod native;
 #[cfg(windows)]
