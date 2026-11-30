@@ -979,6 +979,10 @@ fn census_once() -> bool {
     crate::switch::on("VICTORY_NATIVE_CENSUS_ONCE")
 }
 
+#[path = "glue_host.rs"]
+mod host_thread;
+pub(crate) use host_thread::drain as drain_host;
+
 /// `ExecuteCommandLists`.
 pub(crate) fn submit(queue: This, lists: &[This]) {
     frame_time::count(Metric::Submits, 1);
@@ -990,6 +994,20 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     flush_pending_list_ops();
     // Ops already applied under held runs; release this thread's hold before submit takes TITLE.
     end_held_run();
+    // `VICTORY_NATIVE_HOST_THREAD`: the segments are copied now and the rest is posted.
+    if host_thread::on() && host_thread::post_submit(queue, lists) {
+        return;
+    }
+    submit_from(queue, lists, None);
+}
+
+/// [`submit`] of `lists`, or of segments already copied from them (`copied`, on the host thread
+/// of `VICTORY_NATIVE_HOST_THREAD`, with `lists` empty): the same steps in the same order.
+fn submit_from(
+    queue: This,
+    lists: &[This],
+    mut copied: Option<host_thread::UnderTitle<host_thread::Segments>>,
+) {
     // One submission at a time; PresentX shares SUBMIT_ORDER so it cannot show a buffer mid-prepare.
     let order_wait = Timer::new(Metric::OrderWait);
     let _order = SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -1016,6 +1034,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     };
     let mut named = Default::default();
     // Closed-list snapshots reused from keep_named → submit (one TITLE Rc clone when names_wanted).
+    // Host-thread posts hand segments in `copied`; they are not re-snapshotted from `lists`.
     let mut segs = None;
     if unlocked {
         static OFFLOCK_PROBES: OnceLock<bool> = OnceLock::new();
@@ -1032,7 +1051,9 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                     if let Some(old) = t.census_due(crate::queue::presented()) {
                         t.let_named_go(old);
                         held_for_named = Some(t.held_named_lists());
-                        segs = Some(segments(t));
+                        if copied.is_none() {
+                            segs = Some(segments(t));
+                        }
                         census_take = true;
                         true
                     } else {
@@ -1040,7 +1061,9 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                     }
                 } else {
                     held_for_named = Some(t.held_named_lists());
-                    segs = Some(segments(t));
+                    if copied.is_none() {
+                        segs = Some(segments(t));
+                    }
                     true
                 }
             } else {
@@ -1055,8 +1078,12 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             let held = held_for_named.take().unwrap_or_default();
             let since = std::time::Instant::now();
             let keys = {
-                let submit_lists = segs.as_ref().map(|s| s.iter().map(|(l, _)| l).collect::<Vec<_>>()).unwrap_or_default();
-                let mut all: Vec<&super::list::NativeList<Metal>> = submit_lists;
+                let submit_lists: Vec<&super::list::NativeList<Metal>> = match (&copied, &segs) {
+                    (Some(c), _) => c.0.iter().map(|(l, _)| l).collect(),
+                    (_, Some(s)) => s.iter().map(|(l, _)| l).collect(),
+                    _ => Vec::new(),
+                };
+                let mut all = submit_lists;
                 all.extend(held.iter().map(|l| &**l));
                 super::host::NativeHost::<Metal>::resources_named(all.into_iter())
             };
@@ -1132,7 +1159,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     let mut arm_textures = None;
     let mut arm_sites = false;
     let mut arm_clear = false;
-    let segs_ready = segs.is_some();
+    let segs_ready = segs.is_some() || copied.is_some();
     // Depth ≥ 2: one segment per piece. Feed-ahead (default) keeps TITLE and re-promotes
     // between commits; `VICTORY_FEED_AHEAD=0` yields TITLE between pieces (overlap-3).
     let depth2 = unlocked && super::frame_depth::frame_depth() >= 2;
@@ -1145,6 +1172,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             t.gpu_written(key);
         }
         if t.ensure_queue(queue as usize).is_err() {
+            drop(copied.take());
             if let Some(n) = named.take() {
                 t.let_named_go(n);
             }
@@ -1155,7 +1183,10 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         if !segs_ready {
             resolve_lists(t);
         }
-        let segments = segs.take().unwrap_or_else(|| segments(t));
+        let segments = match copied.take() {
+            Some(c) => c.0,
+            None => segs.take().unwrap_or_else(|| segments(t)),
+        };
         if feed || yield_pieces {
             t.hold_segments(queue as usize, segments);
             if feed {
@@ -1198,6 +1229,10 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             }
         });
     }
+    // Not submitted (no title): copied segments still go under the lock.
+    if let Some(c) = copied.take() {
+        let _ = with_title(move |_| drop(c));
+    }
     if let (Some(heaps), Some(textures)) = (arm_heaps.as_ref(), arm_textures.as_ref()) {
         super::change_proportional::arm(heaps, textures);
     } else if arm_sites {
@@ -1222,6 +1257,10 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
 /// Queue Signal/Wait push onto the held FIFO and `pump` → `host.execute`; those mutate shared
 /// `Title` / `NativeHost` state, so they stay under TITLE (not a fence-cell offlock candidate).
 pub(crate) fn queue_signal(queue: This, fence: This, value: u64) {
+    let (q, f) = (queue as usize, fence as usize);
+    if host_thread::post_queue_op(move || queue_signal(q as This, f as This, value)) {
+        return;
+    }
     let initial = crate::fence::initial(fence);
     with_title_kind(Metric::HoldFence, |t| {
         let _ = t.ensure_queue(queue as usize);
@@ -1230,6 +1269,10 @@ pub(crate) fn queue_signal(queue: This, fence: This, value: u64) {
 }
 
 pub(crate) fn queue_wait(queue: This, fence: This, value: u64) {
+    let (q, f) = (queue as usize, fence as usize);
+    if host_thread::post_queue_op(move || queue_wait(q as This, f as This, value)) {
+        return;
+    }
     let initial = crate::fence::initial(fence);
     with_title_kind(Metric::HoldFence, |t| {
         let _ = t.ensure_queue(queue as usize);
@@ -1238,6 +1281,7 @@ pub(crate) fn queue_wait(queue: This, fence: This, value: u64) {
 }
 
 pub(crate) fn queue_released(queue: This) {
+    host_thread::drain();
     with_title_kind(Metric::HoldResource, |t| t.forget_queue(queue as usize));
 }
 
@@ -1783,6 +1827,8 @@ fn trace_present_draw(t: &MetalTitle, l: &MetalList) {
 /// `PresentX` on title queue `queue`: title textures `planes` over the layer, the first under the
 /// others (`Title::present`). The traces name the first.
 pub(crate) fn present(queue: This, planes: &[This]) {
+    // `VICTORY_NATIVE_HOST_THREAD`: the frame's posted submissions run first.
+    host_thread::drain();
     let Some(&resource) = planes.first() else { return };
     let _order = SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
     let present = Timer::new(Metric::Present);
