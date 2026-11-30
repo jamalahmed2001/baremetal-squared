@@ -5,6 +5,11 @@
 //! `VICTORY_TRACE_HOST=1` (off by default) also dumps the descriptor-mirror inputs remirror
 //! consumes: root table spans, record bytes, dirty pages at remirror time, and store-site marks
 //! (`host.jsonl` + shared `resources/`), for `victory replay-host`.
+//!
+//! Bindless (`heap`) and `ExecuteIndirect` dispatches also dump what they read — bound heap
+//! records (same content-addressed shape as host table records, capped at [`ViewKind::cap`]) and
+//! the EI argument/count bytes — onto each `commands.jsonl` dispatch line so
+//! `victory-metal --replay` can encode them instead of skipping.
 
 use std::collections::HashMap;
 use std::fs;
@@ -59,6 +64,17 @@ pub struct RootViewBlob {
     pub gpu_va: u64,
 }
 
+/// `ExecuteIndirect` argument + count bytes one prepared dispatch read (usually one 12-byte
+/// dispatch record; stride/n describe the title's EI batch this record came from).
+#[derive(Clone, Debug, Default)]
+pub struct IndirectDump {
+    pub stride: u32,
+    pub n: u32,
+    pub index: u32,
+    pub arg_bytes: Vec<u8>,
+    pub count_bytes: Option<Vec<u8>>,
+}
+
 #[derive(Clone, Debug)]
 pub struct DispatchRec {
     pub pipe: String,
@@ -68,6 +84,11 @@ pub struct DispatchRec {
     pub views: Vec<RootViewBlob>,
     pub heap: bool,
     pub indirect: bool,
+    /// Bound descriptor heaps this dispatch may index (SetDescriptorHeaps / contract), same
+    /// record-blob shape as [`HostTableRec`] (capped). Empty on older captures / when unbound.
+    pub heaps: Vec<HostTableRec>,
+    /// EI argument/count dump when `indirect`; `None` when direct or undumped.
+    pub ei: Option<IndirectDump>,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -350,18 +371,34 @@ pub fn dump_title_bytes(
     }
 }
 
+fn ingest_blob_bytes(t: &mut Trace, bytes_referenced: &mut u64, bytes: &[u8]) {
+    *bytes_referenced += bytes.len() as u64;
+    t.bytes_referenced += bytes.len() as u64;
+    if bytes.is_empty() || t.bytes_dumped >= TRACE_BLOB_CAP {
+        return;
+    }
+    let id = blob_id(bytes);
+    t.blobs.entry(id).or_insert_with(|| {
+        t.bytes_dumped += bytes.len() as u64;
+        bytes.to_vec()
+    });
+}
+
 fn ingest_view_bytes(t: &mut Trace, bytes_referenced: &mut u64, views: &[RootViewBlob]) {
     for v in views {
-        *bytes_referenced += v.bytes.len() as u64;
-        t.bytes_referenced += v.bytes.len() as u64;
-        if v.bytes.is_empty() || t.bytes_dumped >= TRACE_BLOB_CAP {
-            continue;
+        ingest_blob_bytes(t, bytes_referenced, &v.bytes);
+    }
+}
+
+fn ingest_dispatch_extras(t: &mut Trace, bytes_referenced: &mut u64, rec: &DispatchRec) {
+    for h in &rec.heaps {
+        ingest_blob_bytes(t, bytes_referenced, &h.bytes);
+    }
+    if let Some(ei) = &rec.ei {
+        ingest_blob_bytes(t, bytes_referenced, &ei.arg_bytes);
+        if let Some(c) = &ei.count_bytes {
+            ingest_blob_bytes(t, bytes_referenced, c);
         }
-        let id = blob_id(&v.bytes);
-        t.blobs.entry(id).or_insert_with(|| {
-            t.bytes_dumped += v.bytes.len() as u64;
-            v.bytes.clone()
-        });
     }
 }
 
@@ -372,6 +409,7 @@ pub fn record_dispatch(rec: DispatchRec) {
         ensure_open(t, frame);
         let mut ref_bytes = 0u64;
         ingest_view_bytes(t, &mut ref_bytes, &rec.views);
+        ingest_dispatch_extras(t, &mut ref_bytes, &rec);
         let acc = t.open.as_mut().unwrap();
         acc.bytes_referenced += ref_bytes;
         acc.counts.dispatches += 1;
@@ -710,9 +748,58 @@ fn append_frame(
                         )
                     })
                     .collect();
+                let heaps: Vec<String> = d
+                    .heaps
+                    .iter()
+                    .map(|tb| {
+                        let id = if tb.bytes.is_empty() {
+                            String::new()
+                        } else {
+                            hex32(&blob_id(&tb.bytes))
+                        };
+                        let kind = if tb.kind == 0 { "resource" } else { "sampler" };
+                        format!(
+                            "{{\"heap\":{},\"start\":\"{:#x}\",\"heap_kind\":\"{kind}\",\"count\":{},\"at\":{},\"end\":{},\"blob\":\"{id}\"}}",
+                            tb.heap_id, tb.start, tb.count, tb.at, tb.end
+                        )
+                    })
+                    .collect();
+                let ei = match &d.ei {
+                    Some(e) => {
+                        let id = if e.arg_bytes.is_empty() {
+                            String::new()
+                        } else {
+                            hex32(&blob_id(&e.arg_bytes))
+                        };
+                        let count_blob = e
+                            .count_bytes
+                            .as_ref()
+                            .map(|b| {
+                                if b.is_empty() {
+                                    String::new()
+                                } else {
+                                    hex32(&blob_id(b))
+                                }
+                            })
+                            .unwrap_or_default();
+                        format!(
+                            "{{\"stride\":{},\"n\":{},\"index\":{},\"len\":{},\"blob\":\"{id}\",\"count_blob\":\"{count_blob}\"}}",
+                            e.stride,
+                            e.n,
+                            e.index,
+                            e.arg_bytes.len()
+                        )
+                    }
+                    None => String::new(),
+                };
+                let ei_field = if ei.is_empty() {
+                    String::new()
+                } else {
+                    format!(",\"ei\":{ei}")
+                };
                 writeln!(
                     cmds,
-                    "{{\"frame\":{frame},\"i\":{i},\"kind\":\"dispatch\",\"pipe\":{},\"groups\":[{},{},{}],\"tpg\":[{},{},{}],\"heap\":{},\"indirect\":{},\"root_args_hex\":{},\"views\":[{}]}}",
+                    "{{\"frame\":{frame},\"i\":{i},\"kind\":\"dispatch\",\"pipe\":{},\"groups\":[{},{},{}],\"tpg\":[{},{},{}],\"heap\":{},\"indirect\":{},\"root_args_hex\":{},\"views\":[{}],\"heaps\":[{}]{ei_field}}}",
                     json_str(&d.pipe),
                     d.groups[0],
                     d.groups[1],
@@ -723,7 +810,8 @@ fn append_frame(
                     d.heap,
                     d.indirect,
                     json_str(&hex_bytes(&d.root_args)),
-                    views.join(",")
+                    views.join(","),
+                    heaps.join(",")
                 )?;
             }
             CmdRec::Draw { pipe } => {
@@ -976,7 +1064,7 @@ fn write_manifest(t: &Trace) -> std::io::Result<()> {
     writeln!(man, "  \"substrates\": {substrates},")?;
     writeln!(
         man,
-        "  \"note\": \"windowed run: cmds+passes (CPU/GPU), consumed root-view blobs + dirty page ranges (memory); VICTORY_TRACE_HOST adds remirror table/record/marks (host.jsonl); textures/bindless heap not fully dumped; present dumps optional via VICTORY_TRACE_RUN_PRESENT\""
+        "  \"note\": \"windowed run: cmds+passes (CPU/GPU), consumed root-view blobs + dirty page ranges (memory); VICTORY_TRACE_HOST adds remirror table/record/marks (host.jsonl); bindless heap records + ExecuteIndirect args dump onto dispatch lines (heaps[]/ei) for offline encode replay; textures not fully dumped; present dumps optional via VICTORY_TRACE_RUN_PRESENT\""
     )?;
     writeln!(man, "}}")?;
     let _ = Path::new(&t.cfg.dir);
@@ -1186,6 +1274,8 @@ mod tests {
                         }],
                         heap: false,
                         indirect: false,
+                        heaps: Vec::new(),
+                        ei: None,
                     }),
                 ],
                 counts: Counts {
@@ -1240,6 +1330,83 @@ mod tests {
         let dirty = fs::read_to_string(dir.join("dirty.jsonl")).unwrap();
         assert!(dirty.contains("0x1000"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dispatch_line_includes_heaps_and_ei_blobs() {
+        let dir = std::env::temp_dir().join(format!(
+            "victory-run-trace-heap-ei-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut t = Trace {
+            cfg: Config {
+                start: 1,
+                count: 1,
+                dir: dir.clone(),
+                dump_present: false,
+            },
+            open: None,
+            open_frame: 0,
+            blobs: HashMap::new(),
+            bytes_referenced: 0,
+            bytes_dumped: 0,
+            frames_flushed: 0,
+            total_counts: Counts::default(),
+            files_ready: false,
+            finished: false,
+        };
+        ensure_files(&mut t).unwrap();
+        let heap_bytes = vec![0x11u8; 32];
+        let arg_bytes = vec![1u8, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0];
+        t.blobs.insert(blob_id(&heap_bytes), heap_bytes.clone());
+        t.blobs.insert(blob_id(&arg_bytes), arg_bytes.clone());
+        t.bytes_dumped += (heap_bytes.len() + arg_bytes.len()) as u64;
+        let acc = FrameAccum {
+            cmds: vec![CmdRec::Dispatch(DispatchRec {
+                pipe: "compute aabb".into(),
+                groups: [0, 0, 0],
+                tpg: [64, 1, 1],
+                root_args: vec![],
+                views: vec![],
+                heap: true,
+                indirect: true,
+                heaps: vec![HostTableRec {
+                    heap_id: 3,
+                    start: 0x2000,
+                    kind: 0,
+                    count: 64,
+                    at: 0,
+                    end: 1,
+                    bytes: heap_bytes,
+                    marks: Vec::new(),
+                    buffers: Vec::new(),
+                }],
+                ei: Some(IndirectDump {
+                    stride: 12,
+                    n: 1,
+                    index: 0,
+                    arg_bytes,
+                    count_bytes: None,
+                }),
+            })],
+            counts: Counts {
+                dispatches: 1,
+                ..Counts::default()
+            },
+            bytes_referenced: 0,
+            dirty_ranges: Vec::new(),
+            host_dirty_pages: Vec::new(),
+            host_remirrors: Vec::new(),
+        };
+        append_frame(&t, 1, &acc, &Timings::default()).unwrap();
+        let cmds = fs::read_to_string(dir.join("commands.jsonl")).unwrap();
+        let line = cmds.lines().next().unwrap();
+        assert!(line.contains("\"heaps\":[{"));
+        assert!(line.contains("\"heap\":3"));
+        assert!(line.contains("\"ei\":{"));
+        assert!(line.contains("\"stride\":12"));
         let _ = fs::remove_dir_all(&dir);
     }
 

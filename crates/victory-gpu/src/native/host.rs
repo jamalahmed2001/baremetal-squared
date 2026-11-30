@@ -5426,6 +5426,88 @@ impl<B: DescriptorBackend> NativeHost<B> {
             .collect()
     }
 
+    /// Bound descriptor heaps for offline encode replay (same record-blob shape as TRACE_HOST).
+    #[cfg(target_os = "macos")]
+    fn frame_trace_heaps(
+        &self,
+        heaps: &(Option<Rc<NativeHeap<B>>>, Option<Rc<NativeHeap<B>>>),
+        prep_heap: Option<&Rc<NativeHeap<B>>>,
+    ) -> Vec<super::frame_trace::HostTableRec> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut push = |h: &Rc<NativeHeap<B>>| {
+            if !seen.insert(h.start) {
+                return;
+            }
+            let step = Self::step(h.kind) as usize;
+            let end = h.count;
+            let dump_len = (end.saturating_mul(step)).min(super::frame_trace::ViewKind::Srv.cap());
+            let bytes = super::frame_trace::dump_title_bytes(&self.memory, h.start, dump_len);
+            let dumped = if step == 0 { 0 } else { bytes.len() / step };
+            out.push(super::frame_trace::HostTableRec {
+                heap_id: super::frame_trace::heap_id(h.start),
+                start: h.start,
+                kind: u8::from(h.kind == HeapKind::Sampler),
+                count: h.count,
+                at: 0,
+                end: dumped.min(end).max(if bytes.is_empty() { 0 } else { 1 }),
+                bytes,
+                marks: Vec::new(),
+                buffers: Vec::new(),
+            });
+        };
+        if let Some(h) = &heaps.0 {
+            push(h);
+        }
+        if let Some(h) = &heaps.1 {
+            push(h);
+        }
+        if let Some(h) = prep_heap {
+            push(h);
+        }
+        out
+    }
+
+    /// EI argument/count bytes this prep resolved (one record; stride/n from the title command).
+    #[cfg(target_os = "macos")]
+    fn frame_trace_ei(cmd: &Cmd<B>, prep: &Prep<B>) -> Option<super::frame_trace::IndirectDump> {
+        let (_, ptr) = prep.indirect.as_ref()?;
+        let (stride, n) = match cmd {
+            Cmd::Dispatch {
+                records: (stride, n),
+                ..
+            }
+            | Cmd::Draw {
+                records: (stride, n),
+                ..
+            } => (*stride, *n),
+            _ => (12, 1),
+        };
+        let record_len = match cmd {
+            Cmd::Dispatch { .. } => 12usize,
+            _ => 12,
+        };
+        let mut arg_bytes = vec![0u8; record_len];
+        if !super::safe_read(*ptr, &mut arg_bytes) {
+            arg_bytes.clear();
+        }
+        let (count_bytes, index) = match &prep.count {
+            Some((_, cptr, idx)) => {
+                let mut b = [0u8; 4];
+                let ok = super::safe_read(*cptr, &mut b);
+                (ok.then(|| b.to_vec()), *idx)
+            }
+            None => (None, 0),
+        };
+        Some(super::frame_trace::IndirectDump {
+            stride: stride.max(12),
+            n: n.max(1),
+            index,
+            arg_bytes,
+            count_bytes,
+        })
+    }
+
     /// Record one prepared command into `VICTORY_TRACE_FRAME` when that window is open.
     #[cfg(target_os = "macos")]
     fn frame_trace_cmd(&self, cmd: &Cmd<B>, prep: &Prep<B>) {
@@ -5436,6 +5518,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Cmd::Dispatch {
                 pso,
                 root,
+                heaps,
                 groups,
                 indirect,
                 ..
@@ -5490,6 +5573,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                     }
                 }
+                let bound = self.frame_trace_heaps(heaps, prep.heap.as_ref());
+                let ei = indirect
+                    .as_ref()
+                    .and_then(|_| Self::frame_trace_ei(cmd, prep));
                 super::frame_trace::record_dispatch(super::frame_trace::DispatchRec {
                     pipe,
                     groups: *groups,
@@ -5498,6 +5585,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     views,
                     heap,
                     indirect: indirect.is_some(),
+                    heaps: bound,
+                    ei,
                 });
             }
             Cmd::Draw { binding, .. } => {
