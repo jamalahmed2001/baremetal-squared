@@ -676,13 +676,35 @@ impl Waitable {
     }
 }
 
+fn wait_object_kind(handle: *mut c_void) -> &'static str {
+    match lock(&HANDLES).get(&(handle as usize)) {
+        Some(Object::Event(_)) => {
+            if crate::fence_completion_event(handle as usize) {
+                "fence_event"
+            } else {
+                "event"
+            }
+        }
+        Some(Object::Semaphore(_)) => "sem",
+        Some(Object::Thread(_)) => "thread",
+        Some(Object::Mutex(_)) => "mutex",
+        Some(Object::Timer(_)) => "timer",
+        _ => "other",
+    }
+}
+
 pub extern "system" fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32 {
     let timeout = (ms != INFINITE).then(|| Duration::from_millis(u64::from(ms)));
+    let kind = wait_object_kind(handle);
     let Some(object) = Waitable::of(handle) else {
         set_error(ERROR_INVALID_HANDLE);
         return WAIT_FAILED;
     };
+    let started = std::time::Instant::now();
     let got = object.wait(timeout);
+    if victory_gpu::frame_time::enabled() {
+        victory_gpu::frame_time::note_wait(kind, ms, started.elapsed(), got);
+    }
     watched(handle as usize, if got { "wait got it" } else { "wait timed out" }, ms);
     if got {
         WAIT_OBJECT_0

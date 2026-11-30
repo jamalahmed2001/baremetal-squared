@@ -688,6 +688,77 @@ fn take_import_site_lines() -> Option<String> {
     Some(format_import_sites(&rows))
 }
 
+type WaitSiteKey = (u8, u8, bool); // kind, timeout bucket, got
+type WaitSiteStats = [u64; 3]; // n, sum_ns, max_ns
+
+const WAIT_KINDS: &[&str] = &["fence_event", "event", "sem", "thread", "mutex", "timer", "other"];
+const WAIT_BUCKETS: &[&str] = &["t0", "t1", "t2_16", "t17_100", "t101_1k", "t1k_plus", "tinf"];
+
+fn wait_sites() -> &'static Mutex<std::collections::HashMap<WaitSiteKey, WaitSiteStats>> {
+    static SITES: OnceLock<Mutex<std::collections::HashMap<WaitSiteKey, WaitSiteStats>>> =
+        OnceLock::new();
+    SITES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn wait_kind_id(kind: &str) -> u8 {
+    WAIT_KINDS
+        .iter()
+        .position(|&k| k == kind)
+        .unwrap_or(WAIT_KINDS.len() - 1) as u8
+}
+
+fn wait_timeout_bucket(ms: u32) -> u8 {
+    match ms {
+        0 => 0,
+        1 => 1,
+        2..=16 => 2,
+        17..=100 => 3,
+        101..=1_000 => 4,
+        0xFFFF_FFFF => 6,
+        _ => 5,
+    }
+}
+
+/// One finished `WaitForSingleObject` (kind: fence_event / event / sem / thread / …).
+pub fn note_wait(kind: &'static str, timeout_ms: u32, elapsed: Duration, got: bool) {
+    if !enabled() {
+        return;
+    }
+    let key = (wait_kind_id(kind), wait_timeout_bucket(timeout_ms), got);
+    let ns = nanos(elapsed);
+    let mut sites = wait_sites().lock().unwrap_or_else(|e| e.into_inner());
+    let s = sites.entry(key).or_insert([0; 3]);
+    s[0] = s[0].saturating_add(1);
+    s[1] = s[1].saturating_add(ns);
+    s[2] = s[2].max(ns);
+}
+
+fn take_wait_site_lines() -> Option<String> {
+    let mut sites = wait_sites().lock().unwrap_or_else(|e| e.into_inner());
+    if sites.is_empty() {
+        return None;
+    }
+    let mut rows: Vec<_> = sites.drain().collect();
+    rows.sort_by_key(|(_, s)| std::cmp::Reverse(s[1]));
+    rows.truncate(8);
+    Some(
+        rows.iter()
+            .map(|((kind, bucket, got), s)| {
+                let kind = WAIT_KINDS.get(*kind as usize).copied().unwrap_or("other");
+                let bucket = WAIT_BUCKETS.get(*bucket as usize).copied().unwrap_or("t?");
+                let end = if *got { "got" } else { "to" };
+                format!(
+                    "{kind}/{bucket}/{end} n={} ms={:.1} max={:.1}",
+                    s[0],
+                    s[1] as f64 / 1e6,
+                    s[2] as f64 / 1e6
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}
+
 /// Lifted code entered a host import (`import_call`).
 pub fn guest_import_enter(name: &'static str) {
     if !enabled() || GUEST_DEPTH.get() == 0 {
@@ -884,6 +955,9 @@ pub fn report() -> Option<FrameTimingSnap> {
     }
     if let Some(imports) = take_import_site_lines() {
         tracing::warn!("frame imports: {imports}");
+    }
+    if let Some(waits) = take_wait_site_lines() {
+        tracing::warn!("frame waits: {waits}");
     }
     let guest = snapshot.values[Metric::Guest as usize] as f64 / 1e6;
     let guest_max = snapshot.values[Metric::GuestMax as usize] as f64 / 1e6;
@@ -1139,5 +1213,21 @@ mod tests {
         guest_leave();
         clear_open_slot();
         reset_guest_metrics();
+    }
+
+    #[test]
+    fn wait_sites_rank_by_elapsed() {
+        force_frame_time_on();
+        let _ = take_wait_site_lines();
+        note_wait("sem", 1, Duration::from_millis(2), false);
+        note_wait("fence_event", 0xFFFF_FFFF, Duration::from_millis(40), true);
+        note_wait("event", 1, Duration::from_millis(1), false);
+        let line = take_wait_site_lines().expect("waits");
+        assert!(
+            line.starts_with("fence_event/tinf/got "),
+            "hottest wait first: {line}"
+        );
+        assert!(line.contains("sem/t1/to "), "{line}");
+        assert!(line.contains("event/t1/to "), "{line}");
     }
 }

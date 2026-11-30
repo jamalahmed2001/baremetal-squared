@@ -2,8 +2,9 @@
 //! title's Signals and its queues' (once the work before them has run).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::HashSet;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
@@ -68,6 +69,7 @@ pub(crate) extern "system" fn create(
 }
 
 fn set_event(event: usize) {
+    forget_completion_event(event);
     #[cfg(windows)]
     // SAFETY: the title passed an event handle.
     unsafe {
@@ -77,6 +79,43 @@ fn set_event(event: usize) {
     crate::native::glue::signal_event(event);
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = event;
+}
+
+fn completion_events() -> &'static Mutex<HashSet<usize>> {
+    static EVENTS: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
+    EVENTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn remember_completion_event(event: usize) {
+    if event != 0 {
+        completion_events()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(event);
+    }
+}
+
+fn forget_completion_event(event: usize) {
+    completion_events()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&event);
+}
+
+/// Whether `handle` is waiting on a fence via `SetEventOnCompletion`.
+pub fn is_completion_event(handle: usize) -> bool {
+    completion_events()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&handle)
+}
+
+/// How many fence completion events are still outstanding.
+pub fn completion_events_pending() -> usize {
+    completion_events()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len()
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -154,6 +193,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         tracing::warn!(value, "blocking fence wait not implemented");
         return E_NOTIMPL;
     }
+    remember_completion_event(event as usize);
     waiters.push((value, event as usize, std::time::Instant::now()));
     S_OK
 }

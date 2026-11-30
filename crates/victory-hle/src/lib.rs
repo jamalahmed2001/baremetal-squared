@@ -31,6 +31,17 @@ pub mod posix {
         crate::host_posix::SetEvent(handle as *mut std::ffi::c_void);
     }
 }
+
+/// Whether `handle` is registered with a fence `SetEventOnCompletion` waiter.
+#[cfg(target_os = "macos")]
+pub(crate) fn fence_completion_event(handle: usize) -> bool {
+    victory_gpu::fence::is_completion_event(handle)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn fence_completion_event(_handle: usize) -> bool {
+    false
+}
 mod registry;
 pub mod runtime;
 // shortcut: macOS x86_64 only while `host_posix` is its one user; dstorage's own table (#130)
