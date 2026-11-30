@@ -24,6 +24,65 @@ use victory_backend::resources::{Format, GraphicsBackend, PresentBackend};
 #[cfg(target_os = "macos")]
 use victory_metal::frame_time::{Metric, Timer};
 
+/// How far PresentX lets the title run ahead of held presents (`VICTORY_ASYNC_PRESENT` /
+/// `VICTORY_PRESENT_QUEUED`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ahead {
+    /// Wait for the present before to be shown (`VICTORY_PRESENT_QUEUED=1`).
+    Shown,
+    /// At most this many presents queued and not yet run (`VICTORY_ASYNC_PRESENT=<n>`).
+    Prepared(u32),
+}
+
+const MOST_AHEAD: u32 = 8;
+
+/// `VICTORY_ASYNC_PRESENT=<n>` (1..=8) or `VICTORY_PRESENT_QUEUED=1`; unset drains as before.
+fn present_ahead() -> Option<Ahead> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        static AHEAD: std::sync::OnceLock<Option<Ahead>> = std::sync::OnceLock::new();
+        *AHEAD.get_or_init(|| {
+            let raw = std::env::var("VICTORY_ASYNC_PRESENT").ok();
+            let ahead = match raw.as_deref() {
+                Some("0") => None,
+                Some(v) => match v.parse::<u32>() {
+                    Ok(0) => None,
+                    Ok(n) if (1..=MOST_AHEAD).contains(&n) => Some(Ahead::Prepared(n)),
+                    Ok(n) => {
+                        tracing::warn!(
+                            n,
+                            "VICTORY_ASYNC_PRESENT lets the title run at most {MOST_AHEAD} frames ahead"
+                        );
+                        Some(Ahead::Prepared(n.clamp(1, MOST_AHEAD)))
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            value = v,
+                            "VICTORY_ASYNC_PRESENT is a number of frames: presents drain as before"
+                        );
+                        None
+                    }
+                },
+                None => crate::switch::on("VICTORY_PRESENT_QUEUED").then_some(Ahead::Shown),
+            };
+            match ahead {
+                Some(Ahead::Prepared(n)) => tracing::info!(
+                    "presents queued behind their frame's work (VICTORY_ASYNC_PRESENT={n}): PresentX returns once at most {n} are waiting"
+                ),
+                Some(Ahead::Shown) => tracing::info!(
+                    "presents queued behind their frame's work (VICTORY_PRESENT_QUEUED=1): PresentX returns once the present before is shown"
+                ),
+                None => {}
+            }
+            ahead
+        })
+    }
+}
+
 /// A wait for a memory value (`Wait32BitValueX`, `Wait64BitValueX`): the value at `address`
 /// (`bytes` 4 or 8, masked) compared with `reference` by a D3D12 comparison function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -944,8 +1003,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// work: the first under the others, each later one blended over by its alpha.
     /// `Ok(true)` means accepted (possibly deferred); deferred errors are logged by pump.
     /// `Ok(false)` when there is no surface or the title has none of these textures.
+    ///
+    /// With `VICTORY_ASYNC_PRESENT=<n>` (1..=8) or `VICTORY_PRESENT_QUEUED=1`, the present is
+    /// queued and this returns without draining held work (the timer / next submit pumps it),
+    /// waiting only for the frame-latency bound. Unset keeps today's drain.
     pub fn present(&mut self, queue: usize, keys: &[usize]) -> Result<bool, String> {
-        self.pump();
+        let ahead = present_ahead();
+        if ahead.is_none() {
+            self.pump();
+        }
         if self.surface.is_none() {
             return Ok(false);
         }
@@ -960,8 +1026,43 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.actions.insert(n, QueuedAction::Present(q, surface.clone(), tex));
             self.held.push(queue, Item::Signal(n, 0));
         }
-        self.pump();
+        match ahead {
+            None => {
+                self.pump();
+            }
+            Some(Ahead::Shown) => {
+                // At most one present waiting (the one just queued): drain until the prior runs.
+                self.wait_presents_at_most(1);
+            }
+            Some(Ahead::Prepared(n)) => {
+                self.wait_presents_at_most(n);
+            }
+        }
         Ok(true)
+    }
+
+    /// Pump held work until at most `n` Present actions remain, or the worker is idle.
+    fn wait_presents_at_most(&mut self, n: u32) {
+        let mut idle = 0u32;
+        while self.pending_presents() > n {
+            if !self.pump_budget(Some(1)) {
+                idle += 1;
+                if idle >= 3 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            } else {
+                idle = 0;
+            }
+        }
+    }
+
+    /// How many Present actions are still waiting in `actions` (queued, not yet run).
+    fn pending_presents(&self) -> u32 {
+        self.actions
+            .values()
+            .filter(|a| matches!(a, QueuedAction::Present(..)))
+            .count() as u32
     }
 
     /// The surface presented to (to read the frame counter, say).
