@@ -786,6 +786,9 @@ fn with_plain_list<R>(this: This, f: impl FnOnce(&mut MetalList) -> R) -> Option
 
 // --- queues and fences ---
 
+/// Shared by `submit` and `present`: PresentX must not run in submit's unlocked prepare window.
+static SUBMIT_ORDER: Mutex<()> = Mutex::new(());
+
 /// `ExecuteCommandLists`.
 pub(crate) fn submit(queue: This, lists: &[This]) {
     frame_time::count(Metric::Submits, 1);
@@ -797,11 +800,9 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     flush_pending_list_ops();
     // Ops already applied under held runs; release this thread's hold before submit takes TITLE.
     end_held_run();
-    // One submission at a time, in the order they came: the lock below is let go while the
-    // textures are read, and the next submission must not overtake this one meanwhile.
-    static ORDER: Mutex<()> = Mutex::new(());
+    // One submission at a time; PresentX shares SUBMIT_ORDER so it cannot show a buffer mid-prepare.
     let order_wait = Timer::new(Metric::OrderWait);
-    let _order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let _order = SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
     drop(order_wait);
     // Tests share one title and count the uploads of their own `sync_dirty` calls, which another
     // test's submission with textures read but not yet uploaded would upset: there the lock is
@@ -874,6 +875,8 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             let mut keys: std::collections::HashSet<_> = jobs.iter().map(|j| j.key).collect();
             jobs.extend(extra.into_iter().filter(|j| keys.insert(j.key)));
         }
+        // Hold BLOCK across all offlock batches so a deferred Present cannot sample between uploads.
+        let mut offlock = false;
         for batch in super::textures::batches(jobs) {
             // Without the lock: the title's other threads go on recording.
             let prepare = Timer::new(Metric::SyncPrepare);
@@ -891,13 +894,20 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                 |(p, b)| (p, b),
             );
             if !pending.is_empty() {
-                super::BLOCK_TITLE_PUMP.store(true, Ordering::Release);
+                // Hold BLOCK across ALL offlock batches (present-flicker) so a deferred Present
+                // cannot sample between uploads; GPU blit kept off-lock via the backend (stalls Shape 2).
+                if !offlock {
+                    super::BLOCK_TITLE_PUMP.store(true, Ordering::Release);
+                    offlock = true;
+                }
                 // SAFETY: TITLE mutex released but Metal lives in TITLE for the process;
                 // ORDER serializes this window; blit_* is only touched on the submit path.
                 let backend = unsafe { &*backend };
                 pending.run_offlock(backend);
-                super::BLOCK_TITLE_PUMP.store(false, Ordering::Release);
             }
+        }
+        if offlock {
+            super::BLOCK_TITLE_PUMP.store(false, Ordering::Release);
         }
     }
     // DREW is its own mutex: take it before TITLE so HoldSubmit does not nest the two.
@@ -1513,6 +1523,7 @@ fn trace_present_draw(t: &MetalTitle, l: &MetalList) {
 /// others (`Title::present`). The traces name the first.
 pub(crate) fn present(queue: This, planes: &[This]) {
     let Some(&resource) = planes.first() else { return };
+    let _order = SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
     let present = Timer::new(Metric::Present);
     if present_every().is_some() {
         let mut shown = PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1557,7 +1568,8 @@ pub(crate) fn present(queue: This, planes: &[This]) {
         // Window uses the just-completed present index (FRAMES already bumped in PresentX).
         crate::native::frame_trace::snapshot_dirty(presented);
         if crate::native::frame_trace::dump_present() {
-            if let Some((w, h, bgra)) = last_frame() {
+            // Source BB texels: drawable `last_frame` can still be the previous present.
+            if let Some((w, h, bgra)) = present_source_bgra(resource).or_else(last_frame) {
                 crate::native::frame_trace::record_present_pixels(presented, w, h, &bgra);
             }
         }
@@ -1618,6 +1630,28 @@ pub fn frames_presented() -> u64 {
 /// The pixels (BGRA) of the last frame presented, once the GPU has drawn it; for tests.
 pub fn last_frame() -> Option<(usize, usize, Vec<u8>)> {
     with_title(|t| t.surface().and_then(|s| s.read_last())).flatten()
+}
+
+/// Host texels of title texture `resource` as BGRA8 (for TRACE_RUN_PRESENT).
+fn present_source_bgra(resource: This) -> Option<(usize, usize, Vec<u8>)> {
+    with_title(|t| {
+        let info = crate::resource::texture_info(resource)?;
+        let tex = t.texture_of(resource as usize)?;
+        let (w, h) = (info.width as usize, info.height as usize);
+        if w == 0 || h == 0 || w.saturating_mul(h) > 16 << 20 {
+            return None;
+        }
+        let mut rgba = vec![0u8; w * h * 4];
+        victory_backend::resources::ResourceBackend::read_texture(
+            &t.host.backend, &tex, 0, 0, &mut rgba, w * 4, w * h * 4,
+        );
+        // Host colour targets are RGBA; present dumps and `read_last` use BGRA rows.
+        for px in rgba.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        Some((w, h, rgba))
+    })
+    .flatten()
 }
 
 // --- resources and descriptors ---
@@ -5659,6 +5693,36 @@ mod lock_batch_tests {
         let took = with_title(|t| t.holds());
         crate::native::BLOCK_TITLE_PUMP.store(false, Ordering::Release);
         assert!(took.is_some(), "TITLE remains usable while pump is blocked");
+    }
+
+
+    /// Present shares submit's order lock: a thread holding it blocks PresentX from queueing.
+    #[test]
+    fn present_waits_behind_submit_order() {
+        let _serial = serial();
+        let Ok(_) = victory_metal::metal::Metal::new() else { return; };
+        let _ = with_title(|_| ());
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (ready, started) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _order = super::SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+            ready.send(()).ok();
+            wait.recv().ok();
+        });
+        started.recv().expect("holder took SUBMIT_ORDER");
+        let before = std::time::Instant::now();
+        let probe = std::thread::spawn(move || {
+            let _order = super::SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+            before.elapsed()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        go.send(()).ok();
+        let waited = probe.join().expect("probe");
+        holder.join().ok();
+        assert!(
+            waited >= std::time::Duration::from_millis(20),
+            "present/submit order lock did not block: waited {waited:?}"
+        );
     }
 
     #[test]
