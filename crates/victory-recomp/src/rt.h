@@ -122,7 +122,17 @@ int rt_store_hook_arm(const u64 *starts, const u64 *ends, unsigned n, u64 page);
 void rt_store_hook_clear(void);
 int rt_store_hook_armed(void);
 int rt_store_hook_overflowed(void);
+/* Disarmed sst*: inline load+cbz on this flag (not a far bl into librt). */
+extern volatile int rt_store_hook_on;
+void rt_note_store_n_slow(u8 *p, u64 n);
+#ifdef RT_NOTE_STORE_NO_INLINE
 void rt_note_store_n(u8 *p, u64 n);
+#else
+static inline void rt_note_store_n(u8 *p, u64 n) {
+  if (__builtin_expect(!rt_store_hook_on, 1)) return;
+  rt_note_store_n_slow(p, n);
+}
+#endif
 static inline void rt_note_store(u8 *p) { rt_note_store_n(p, 1); }
 /* Per-thread guest state: the TEB `gs:` addresses and the guest stack [lo, hi). A thread that never calls this
  * gets a zeroed TEB and a 1 MiB stack on first use. */
@@ -212,7 +222,7 @@ static inline X128 o_ldx64(const u8 *p) { X128 r; r.q[0] = o_ld64(p); r.q[1] = 0
 #define RT_RAW_SSTF stf
 #define RT_RAW_SSTG stg
 #endif
-/* Shared stores: note then store. When the store hook is disarmed, rt_note_store_n is a single NT branch. */
+/* Shared stores: note then store. Disarmed ⇒ inline NT branch on rt_store_hook_on (see above). */
 static inline void sst8(u8 *p, u64 v) { rt_note_store_n(p, 1); RT_RAW_SST8(p, v); }
 static inline void sst16(u8 *p, u64 v) { rt_note_store_n(p, 2); RT_RAW_SST16(p, v); }
 static inline void sst32(u8 *p, u64 v) { rt_note_store_n(p, 4); RT_RAW_SST32(p, v); }

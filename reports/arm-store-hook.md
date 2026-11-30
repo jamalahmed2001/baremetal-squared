@@ -40,7 +40,8 @@ these is the silent-skip failure mode — tests cover scalar, unaligned, and SIM
 
 Armed only while change-proportional has published ranges (`rt_store_hook_arm`). When the flag is
 off / never armed, every `sst*` is today's store plus **one predicted-not-taken branch** on a
-process-global `armed` flag (load + `cbz`).
+process-global `rt_store_hook_on` flag (load + `cbz`), inlined from `rt.h` (see `reports/recomp-audit.md`).
+Older `.o` still `bl` a thin exported `rt_note_store_n` that does the same check.
 
 When armed:
 

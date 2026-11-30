@@ -1,6 +1,7 @@
 /* Runtime for lifted code: dispatch, imports, callbacks, CPUID. See docs/recompiler.md ("Runtime").
  * Prototype host and the real one share this file; the pluggable parts are rt_set_fallback (unresolved
  * targets) and the imports the host binds. */
+#define RT_NOTE_STORE_NO_INLINE
 #include "rt.h"
 #include <pthread.h>
 #include <sys/mman.h>
@@ -448,7 +449,7 @@ void rt_watch_install(RtWatchHook hook) { watch_hook = hook; }
 enum { RT_STORE_RANGES = 64, RT_STORE_OPEN = 4096 };
 static RtDirtyFn store_dirty_fn;
 static RtSlotFn store_slot_fn;
-static volatile int store_hook_on;
+volatile int rt_store_hook_on;
 static u64 store_page, store_page_mask;
 static unsigned store_n;
 static u64 store_lo[RT_STORE_RANGES], store_hi[RT_STORE_RANGES];
@@ -466,14 +467,14 @@ void rt_store_hook_install(RtDirtyFn dirty) { store_dirty_fn = dirty; }
 void rt_store_hook_install_slot(RtSlotFn slot) { store_slot_fn = slot; }
 
 void rt_store_hook_clear(void) {
-  store_hook_on = 0;
+  rt_store_hook_on = 0;
   store_n = 0;
   store_open_overflow = 0;
   memset(store_opened, 0, sizeof store_opened);
   store_gen++;
 }
 
-int rt_store_hook_armed(void) { return store_hook_on; }
+int rt_store_hook_armed(void) { return rt_store_hook_on; }
 int rt_store_hook_overflowed(void) { return store_open_overflow; }
 
 /* 1 ⇒ caller should mark dirty (first sight or open-table overflow). */
@@ -527,12 +528,17 @@ int rt_store_hook_arm(const u64 *starts, const u64 *ends, unsigned n, u64 page) 
     store_lo[j] = lo;
     store_hi[j] = hi;
   }
-  store_hook_on = store_n > 0;
-  return store_hook_on;
+  rt_store_hook_on = store_n > 0;
+  return rt_store_hook_on;
 }
 
+/* Thin export for older lifted .o that still bl here; new units inline the flag in rt.h. */
 void rt_note_store_n(u8 *p, u64 n) {
-  if (!store_hook_on) return;
+  if (!rt_store_hook_on) return;
+  rt_note_store_n_slow(p, n);
+}
+
+void rt_note_store_n_slow(u8 *p, u64 n) {
   if (tls_store_gen != store_gen) {
     tls_store_gen = store_gen;
     tls_last_page = ~(u64)0;
