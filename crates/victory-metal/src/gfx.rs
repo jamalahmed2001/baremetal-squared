@@ -521,6 +521,57 @@ pub struct RenderPipeline {
     ps_static: Option<StaticSamplers>,
 }
 
+impl Metal {
+    /// Fullscreen green triangle (`vertex_id`) for offline picture-arbiter fixtures.
+    pub(crate) fn picture_solid_green_pipeline(&self) -> Result<RenderPipeline, String> {
+        use objc2_foundation::NSString;
+        let library = self
+            .dev
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(
+                    r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            vertex float4 picture_vs(uint i [[vertex_id]]) {
+                return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0.0, 1.0);
+            }
+            fragment float4 picture_fs() { return float4(0.0, 1.0, 0.0, 1.0); }
+        "#,
+                ),
+                None,
+            )
+            .map_err(|e| format!("picture solid-green metal: {e:?}"))?;
+        let pipeline_desc = MTLRenderPipelineDescriptor::new();
+        let vertex = library
+            .newFunctionWithName(&NSString::from_str("picture_vs"))
+            .ok_or_else(|| "picture_vs missing".to_string())?;
+        let fragment = library
+            .newFunctionWithName(&NSString::from_str("picture_fs"))
+            .ok_or_else(|| "picture_fs missing".to_string())?;
+        pipeline_desc.setVertexFunction(Some(&vertex));
+        pipeline_desc.setFragmentFunction(Some(&fragment));
+        // SAFETY: colour attachment 0 exists on a fresh descriptor.
+        unsafe { pipeline_desc.colorAttachments().objectAtIndexedSubscript(0) }
+            .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        let pso = self
+            .dev
+            .newRenderPipelineStateWithDescriptor_error(&pipeline_desc)
+            .map_err(|e| format!("picture solid-green pso: {e:?}"))?;
+        Ok(RenderPipeline {
+            pso,
+            depth: None,
+            cull: MTLCullMode::None,
+            raster: Raster::default(),
+            stencil: false,
+            targetless: false,
+            mesh: None,
+            object_static: None,
+            vs_static: None,
+            ps_static: None,
+        })
+    }
+}
+
 /// One shader stage's static samplers, as Apple's converter reads them: not built into the
 /// shader, but one table of `IRDescriptorTableEntry` (sampler, 0, LOD bias), `s0` first, whose
 /// address the stage's top-level argument buffer holds at `offset`, right after the root
@@ -2132,6 +2183,10 @@ impl ResourceBackend for Metal {
                     slice,
                 )
         };
+    }
+
+    fn texture_picture_meta(&self, t: &Texture) -> Option<(Format, usize, usize)> {
+        Some((t.format, t.tex.width() as usize, t.tex.height() as usize))
     }
 
     fn create_sampler(&self, d: &SamplerDesc) -> Result<Sampler, String> {
@@ -5717,38 +5772,9 @@ mod transfer_tests {
 #[cfg(test)]
 mod render_target_tests {
     use super::*;
-    use objc2_foundation::NSString;
-
     fn draw_green_triangles(metal: &Metal, target: &Texture, clear: Option<[f32; 4]>, viewports: &[Option<Viewport>]) {
         let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
-        let library = metal.dev.newLibraryWithSource_options_error(&NSString::from_str(r#"
-            #include <metal_stdlib>
-            using namespace metal;
-            vertex float4 test_vertex(uint i [[vertex_id]]) {
-                return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0.0, 1.0);
-            }
-            fragment float4 test_fragment() { return float4(0.0, 1.0, 0.0, 1.0); }
-        "#), None).expect("compile generated Metal shaders");
-        let pipeline_desc = MTLRenderPipelineDescriptor::new();
-        let vertex = library.newFunctionWithName(&NSString::from_str("test_vertex")).unwrap();
-        let fragment = library.newFunctionWithName(&NSString::from_str("test_fragment")).unwrap();
-        pipeline_desc.setVertexFunction(Some(&vertex));
-        pipeline_desc.setFragmentFunction(Some(&fragment));
-        // SAFETY: the descriptor has a color attachment at index 0.
-        unsafe { pipeline_desc.colorAttachments().objectAtIndexedSubscript(0) }
-            .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
-        let pipeline = RenderPipeline {
-            pso: metal.dev.newRenderPipelineStateWithDescriptor_error(&pipeline_desc).unwrap(),
-            depth: None,
-            cull: MTLCullMode::None,
-            raster: Raster::default(),
-            stencil: false,
-            targetless: false,
-            mesh: None,
-            object_static: None,
-            vs_static: None,
-            ps_static: None,
-        };
+        let pipeline = metal.picture_solid_green_pipeline().expect("solid green");
         let queue = metal.create_queue().unwrap();
         let fence = metal.create_fence(0).unwrap();
         let passes = [Pass::Render(RenderPass {

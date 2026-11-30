@@ -381,6 +381,11 @@ pub trait ResourceBackend: ComputeBackend {
         row_pitch: usize,
         slice_pitch: usize,
     );
+    /// Format and mip0 extent for offline picture capture (`VICTORY_TRACE_PICTURE`). `None` if
+    /// the backend cannot say (tests / non-Metal).
+    fn texture_picture_meta(&self, _tex: &Self::Texture) -> Option<(Format, usize, usize)> {
+        None
+    }
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<Self::Sampler, String>;
 }
 
