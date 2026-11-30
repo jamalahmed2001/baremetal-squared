@@ -195,6 +195,13 @@ impl PresentBackend for Recording {
 }
 
 #[derive(Clone, Debug)]
+struct HostBufferView {
+    index: usize,
+    addr: u64,
+    size: u32,
+}
+
+#[derive(Clone, Debug)]
 struct HostTable {
     heap_id: u32,
     /// Title heap base from the live capture (for dirty-page remapping).
@@ -205,6 +212,7 @@ struct HostTable {
     end: usize,
     blob: String,
     marks: Vec<(usize, usize)>,
+    buffers: Vec<HostBufferView>,
 }
 
 #[derive(Clone, Debug)]
@@ -230,6 +238,15 @@ pub fn run(dir: &Path) -> Result<(), String> {
     }
     if std::env::var_os("VICTORY_CHANGE_PROPORTIONAL").is_none() {
         unsafe { std::env::set_var("VICTORY_CHANGE_PROPORTIONAL", "1") };
+    }
+    // Offline A/B of remirror cost needs every captured remirror to run; live table_clean
+    // would mark the first complete and skip the rest (no pool/resource churn here).
+    if std::env::var_os("VICTORY_TABLE_CLEAN").is_none() {
+        unsafe { std::env::set_var("VICTORY_TABLE_CLEAN", "0") };
+    }
+    // Snapshot cache would skip set_title_view on repeated identical records.
+    if std::env::var_os("VICTORY_MIRROR_CACHE").is_none() {
+        unsafe { std::env::set_var("VICTORY_MIRROR_CACHE", "0") };
     }
 
     let host_path = dir.join("host.jsonl");
@@ -258,7 +275,6 @@ pub fn run(dir: &Path) -> Result<(), String> {
     }
 
     let host = NativeHost::new(Recording::default());
-    let _clean = host.begin_clean_tables();
     let mut heaps: HashMap<u32, HeapMem> = HashMap::new();
 
     for c in &cmds {
@@ -297,8 +313,10 @@ pub fn run(dir: &Path) -> Result<(), String> {
 
     for c in &cmds {
         // Captured dirty bases are live title addresses; remap into this replay's heap mapping.
+        // Empty → None so dirty_only_ok stays false (a Some([]) would mark persistent then visit
+        // nothing on the next remirror).
         let dirty = remap_dirty(&c.dirty_pages, &heaps);
-        change_proportional::set_replay_dirty(Some(dirty));
+        change_proportional::set_replay_dirty((!dirty.is_empty()).then_some(dirty));
         let mut roots: Vec<Option<Root<Recording>>> = Vec::new();
         let mut table_entries: Vec<(u8, usize)> = Vec::new();
         for (slot, t) in c.tables.iter().enumerate() {
@@ -313,6 +331,14 @@ pub fn run(dir: &Path) -> Result<(), String> {
                     hm.bytes[off..off + n].copy_from_slice(&blob[..n]);
                 }
             }
+            // Re-register decoded buffer views into this process's VIEW_TAG table.
+            for b in &t.buffers {
+                let handle = hm.heap.start + (b.index * step) as u64;
+                crate::descriptor::record(
+                    handle,
+                    crate::descriptor::View::Constant(b.addr, b.size),
+                );
+            }
             if !t.marks.is_empty() {
                 super::store_sites::adopt(hm.heap.start, t.count, t.kind == HeapKind::Resource);
                 for &(lo, hi) in &t.marks {
@@ -321,6 +347,12 @@ pub fn run(dir: &Path) -> Result<(), String> {
                     super::store_sites::note_store(addr, n);
                 }
             }
+            // Force a full remirror each command: pending_mirror / mirrored would otherwise
+            // skip re-entry into set_title_view and hide the page-index tax.
+            let count = hm.heap.count;
+            *hm.heap.mirrored.borrow_mut() = super::entries::Entries::new(count, true);
+            *hm.heap.pending_mirror.borrow_mut() = super::entries::Entries::new(count, true);
+            *hm.heap.title_views.borrow_mut() = super::entries::Entries::new(count, true);
             while roots.len() <= slot {
                 roots.push(None);
             }
@@ -353,6 +385,7 @@ pub fn run(dir: &Path) -> Result<(), String> {
     change_proportional::set_replay_dirty(None);
 
     let remirror_ms = frame_time::value(Metric::Remirror) as f64 / 1e6;
+    let remirrors = frame_time::value(Metric::Remirrors);
     let mirrors = frame_time::value(Metric::Mirrors);
     let mirror_batches = frame_time::value(Metric::MirrorBatches);
     let table_entries_skipped = frame_time::value(Metric::TableEntriesSkipped);
@@ -361,11 +394,12 @@ pub fn run(dir: &Path) -> Result<(), String> {
     let hash = hasher.finalize();
 
     println!(
-        "host-replay: dir={} cmds={} remirror_calls={} remirror={:.3} mirrors={} mirror_batches={} table_entries_skipped={} table_scan={} table_clean={} mirrored_hash={}",
+        "host-replay: dir={} cmds={} remirror_calls={} remirror={:.3} remirrors={} mirrors={} mirror_batches={} table_entries_skipped={} table_scan={} table_clean={} mirrored_hash={}",
         dir.display(),
         cmds.len(),
         remirror_calls,
         remirror_ms,
+        remirrors,
         mirrors,
         mirror_batches,
         table_entries_skipped,
@@ -446,6 +480,7 @@ fn parse_tables(line: &str) -> Option<Vec<HostTable>> {
         let end_i = json_u64(obj, "end").unwrap_or(at as u64) as usize;
         let blob = json_str(obj, "blob").unwrap_or_default();
         let marks = parse_mark_pairs(obj).unwrap_or_default();
+        let buffers = parse_buffers(obj).unwrap_or_default();
         tables.push(HostTable {
             heap_id,
             captured_start,
@@ -455,9 +490,30 @@ fn parse_tables(line: &str) -> Option<Vec<HostTable>> {
             end: end_i,
             blob,
             marks,
+            buffers,
         });
     }
     Some(tables)
+}
+
+fn parse_buffers(obj: &str) -> Option<Vec<HostBufferView>> {
+    let start = obj.find("\"buffers\":[")?;
+    let rest = &obj[start + 11..];
+    let end = find_matching_bracket(rest)?;
+    let body = &rest[..end];
+    if body.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in split_objects(body) {
+        let index = json_u64(part, "index").unwrap_or(0) as usize;
+        let addr = parse_hex_field(part, "addr").unwrap_or(0);
+        let size = json_u64(part, "size").unwrap_or(0) as u32;
+        if addr != 0 && size != 0 {
+            out.push(HostBufferView { index, addr, size });
+        }
+    }
+    Some(out)
 }
 
 fn parse_mark_pairs(obj: &str) -> Option<Vec<(usize, usize)>> {
@@ -581,4 +637,40 @@ fn json_u64(s: &str, key: &str) -> Option<u64> {
     }
     let n: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     n.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// HOST_STRESS_DIR=<outside-repo> cargo test -p victory-gpu write_large_view_stress -- --ignored
+    #[test]
+    #[ignore = "writes a capture outside the repo when HOST_STRESS_DIR is set"]
+    fn write_large_view_stress_capture() {
+        let dir = PathBuf::from(std::env::var("HOST_STRESS_DIR").expect("HOST_STRESS_DIR"));
+        fs::create_dir_all(dir.join("resources")).unwrap();
+        const N: usize = 8;
+        const LARGE: u32 = 174 << 20; // ~174 MiB, the #258 G-buffer class
+        let records = vec![0u8; N * 32];
+        let start = 0x7000_0000u64;
+        let id = blake3::hash(&records);
+        let hex = id.to_hex().to_string();
+        fs::write(dir.join("resources").join(&hex), &records).unwrap();
+        let buffers: String = (0..N)
+            .map(|i| {
+                let addr = 0x6000_0000u64 + (i as u64) * 0x0100_0000;
+                format!("{{\"index\":{i},\"addr\":\"{addr:#x}\",\"size\":{LARGE}}}")
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let line = format!(
+            "{{\"frame\":1,\"seq\":0,\"kind\":\"remirror\",\"tables\":[{{\"heap\":1,\"start\":\"{start:#x}\",\"heap_kind\":\"resource\",\"count\":{N},\"at\":0,\"end\":{N},\"blob\":\"{hex}\",\"marks\":[],\"buffers\":[{buffers}]}}],\"dirty_pages\":[]}}\n"
+        );
+        let mut out = String::new();
+        for seq in 0..64 {
+            out.push_str(&line.replace("\"seq\":0", &format!("\"seq\":{seq}")));
+        }
+        fs::write(dir.join("host.jsonl"), out).unwrap();
+        println!("wrote {} remirrors to {}", 64, dir.display());
+    }
 }
