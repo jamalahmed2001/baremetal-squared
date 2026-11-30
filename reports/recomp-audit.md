@@ -37,7 +37,21 @@ Ignoring waits (`__psynch*`, `__semwait*`, …), the hottest **leaves** in the l
 
 ### After fix (run 4090 world window, new `librt` + `tu_00090` only)
 
-World samples still showed `rt_note_store_n` / `DYLD-STUB$$rt_note_store_n` as leaves because **only one TU** had been rebuilt with the inline check; the other ~264 units still `bl` the (now thin) export. Full title recompile against the new `rt.h` was started to clear those stubs process-wide.
+World samples still showed `rt_note_store_n` / `DYLD-STUB$$rt_note_store_n` as leaves because **only one TU** had been rebuilt with the inline check at sample time.
+
+### After full title rebuild (offline, 18:12Z)
+
+All 279 `tu_*.o` recompiled against the new `rt.h`, dylib relinked (795 MB). Undefineds are only `_rt_store_hook_on` and `_rt_note_store_n_slow` — **no** `_rt_note_store_n` import. Spot-check:
+
+| Symbol | `bl rt_note_store_n` | `bl …_slow` (cold) |
+|---|---:|---:|
+| `f_2215ea0` | **0** | 1 |
+| `f_221c1f0` | **0** | 4 |
+| `f_10a0c0` | **0** | 8 |
+| `f_6d8da0` | **0** | 6 |
+| `f_4d9f6c0` | **0** | 0 |
+
+**CONFIRMED:** process-wide hot path no longer stubs into `rt_note_store_n`. A world `sample` on a process that *loaded* this dylib was not taken (another agent held the lock on an older mapping).
 
 ## 2. Build flags the game actually runs
 
@@ -133,7 +147,7 @@ bench ns/store plain=0.280 disarmed=0.354 armed_miss=6.041 armed_hit=5.782
 | Lifted title is compiled `-O2` per TU, no LTO | **CONFIRMED** |
 | Hottest inclusive symbol `f_2215ea0` is a call wrapper; leaf tax includes `rt_note_store_n` stubs | **CONFIRMED** |
 | Disarmed store-hook was not the designed cheap branch | **CONFIRMED** (fixed) |
-| Full-process stub samples cleared | **BLOCKED** until all-TU recompile finishes + a world sample on that dylib |
+| Full-process `_rt_note_store_n` import/stubs cleared | **CONFIRMED** offline (nm/dyld + hot-symbol asm); live world sample on that mapping **BLOCKED** (lock held) |
 | World wall win from this fix alone | **ASSUMED** / not isolated |
 
 ## Follow-ups (not this commit)
