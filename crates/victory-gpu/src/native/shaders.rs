@@ -40,6 +40,59 @@ fn builder_requested(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| v == "1")
 }
 
+/// Why a title pipeline is permanently left uncompiled while the builder is off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompileOmission {
+    BuilderDisabled,
+    RayPassSkipped,
+}
+
+impl CompileOmission {
+    fn label(self) -> &'static str {
+        match self {
+            Self::BuilderDisabled => "BVH builder disabled",
+            Self::RayPassSkipped => "selected ray pass skipped while BVH builder disabled",
+        }
+    }
+}
+
+static LOGGED_COMPILE_OMISSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COMPILE_OMISSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn log_compile_omission(omission: CompileOmission) {
+    let bit = match omission {
+        CompileOmission::BuilderDisabled => 1,
+        CompileOmission::RayPassSkipped => 2,
+    };
+    if LOGGED_COMPILE_OMISSION.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit == 0 {
+        tracing::info!(reason = omission.label(), "runtime pipeline compile omission enabled");
+    }
+}
+
+/// Sibling #926: omit builder / selected ray pipelines while BVH builder is off.
+pub(crate) fn compile_omission(builder_pipeline: bool, ray_pass: u8) -> Option<CompileOmission> {
+    if builder_runs() {
+        None
+    } else if builder_pipeline {
+        Some(CompileOmission::BuilderDisabled)
+    } else if ray_pass != 0 {
+        Some(CompileOmission::RayPassSkipped)
+    } else {
+        None
+    }
+}
+
+/// Counts a permanent compile omission (prewarm skip or first-use short-circuit).
+pub(crate) fn note_compile_omission(omission: CompileOmission) {
+    log_compile_omission(omission);
+    COMPILE_OMISSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Pipelines / prewarms left uncompiled because the builder is off (for the frame line / A/B).
+pub(crate) fn compile_omissions() -> u64 {
+    COMPILE_OMISSIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The translation settings of the native host.
 pub fn options() -> Options {
     Options {
@@ -632,5 +685,20 @@ mod builder_tests {
         let runs = builder_requested(std::env::var_os("VICTORY_BVH_BUILDER").as_deref());
         assert_eq!(builder_runs(), runs);
         assert_eq!(options().bvh_no_hit, !runs);
+    }
+
+    #[test]
+    fn compile_omission_requires_builder_to_be_permanently_disabled() {
+        use CompileOmission::*;
+        // Agree with the process-immutable builder switch: when it already runs, omit nothing.
+        if builder_runs() {
+            assert_eq!(compile_omission(true, 0), None);
+            assert_eq!(compile_omission(false, 1), None);
+            return;
+        }
+        assert_eq!(compile_omission(true, 0), Some(BuilderDisabled));
+        assert_eq!(compile_omission(false, 1), Some(RayPassSkipped));
+        assert_eq!(compile_omission(false, 0), None);
+        assert_eq!(compile_omission(true, 1), Some(BuilderDisabled));
     }
 }
