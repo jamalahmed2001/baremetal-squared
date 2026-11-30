@@ -30,6 +30,7 @@ fn lower_native(native: &NativeProgram) -> Result<Lowered, crate::ShaderError> {
             bias_as_gradients: false,
             narrow_waves: false,
             wave32_host: true,
+            paired_waves: false,
             zero_copy_memory: true,
             rect_list: false,
             copy_params: [0; 32],
