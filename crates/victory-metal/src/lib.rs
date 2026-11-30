@@ -39,5 +39,6 @@ pub mod metalfx;
 pub mod msc;
 #[cfg(target_os = "macos")]
 pub mod pipeline_hold;
+pub mod parallel_encode;
 #[cfg(target_os = "macos")]
 pub mod present;
