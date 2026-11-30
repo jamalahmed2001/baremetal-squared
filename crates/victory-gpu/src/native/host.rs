@@ -119,8 +119,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     title_view_owners: RefCell<HashMap<u32, Vec<(u64, usize)>>>,
     /// Number of title_views currently tracked in [`Self::title_view_pages`].
     title_view_n: Cell<u64>,
-    /// Cross-execute prep replay when the command stream matches and pool dirty is empty
-    /// (`VICTORY_ENCODE_REPLAY=0` off).
+    /// Cross-execute prep replay when the command stream fingerprint matches (`VICTORY_ENCODE_REPLAY=0` off).
     encode_replay: bool,
     /// Executes that reused the previous prep set under encode-replay.
     encode_replayed: Cell<u64>,
@@ -5515,33 +5514,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let t0 = timing.then(std::time::Instant::now);
         // Peek before follow takes dirty: encode-replay when no followed buffer view covers a
         // dirty page (same oracle as change-only follow). Descriptor remirror still runs.
-        // Waits/signals are side effects the title depends on — never reuse prep across them
-        // (a skipped signal left the held FIFO stalled; run 960 incomplete-fence crash).
+        // Waits/signals still reach submit_passes — prep reuse only skips CPU prep. The fingerprint
+        // covers every field prep reads (including EI addresses), so a matching stream is safe
+        // even when the submit carries waits/signals or ExecuteIndirect commands (run 960 crashed
+        // on a discriminant-only finger that reused the wrong blit Prep).
         let dirty_peek = self.memory.dirty();
         let pool_views_clean = dirty_peek.is_empty()
             || (self.follow_changed
                 && !matches!(dirty_peek, super::memory::DirtyRanges::Full)
                 && !self.dirty_hits_title_views(&dirty_peek));
-        let side_effect_free = waits.is_empty() && signals.is_empty();
         let stream_finger = Self::encode_stream_fingerprint(lists);
         let mut encode_cache: Option<(Vec<Prep<B>>, usize)> = None;
         let mut encode_ranges: Option<Vec<HeapRange>> = None;
-        let stream_direct = !lists.iter().flat_map(|l| &l.cmds).any(|c| {
-            matches!(
-                c,
-                Cmd::Dispatch {
-                    indirect: Some(_),
-                    ..
-                } | Cmd::Draw {
-                    indirect: Some(_),
-                    ..
-                }
-            )
-        });
         if self.encode_replay
             && pool_views_clean
-            && stream_direct
-            && side_effect_free
             && !lists.is_empty()
             && stream_finger != 0
             && stream_finger == self.last_encode_finger.get()
@@ -5594,6 +5580,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut preps = Vec::new();
         let mut heap_ranges: Vec<HeapRange> = encode_ranges.unwrap_or_default();
         let mut encode_hit = encode_cache.is_some();
+        // One prep per input command (before ExecuteIndirect record expansion). The cache must
+        // match input cmds 1:1 so replay can re-run `more_records` the same way as a fresh prep.
+        let mut encode_store: Vec<Prep<B>> = Vec::new();
         // Whether a pass ends before the kept command of that index, and the commands dropped since
         // the last kept one.
         let mut cut: Vec<bool> = Vec::new();
@@ -5730,6 +5719,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let idx = preps.len();
                     cmds.push(c);
                     preps.push(p);
+                    if self.encode_replay {
+                        encode_store.push(preps[idx].clone());
+                    }
                     last_kept = Some((c, idx));
                     for q in more {
                         match q {
@@ -5851,10 +5843,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             i = j;
         }
 
-        // Record prep for the next identical stream while roots are still filled.
+        // Record primary prep for the next identical stream while roots are still filled.
         // Store even when this execute saw pool dirty (so the next clean frame can hit).
-        if self.encode_replay && stream_direct && !preps.is_empty() && stream_finger != 0 {
-            *self.last_encode_preps.borrow_mut() = preps.clone();
+        // Primary-only: EI expansions are rebuilt by more_records on replay.
+        if self.encode_replay && !encode_store.is_empty() && stream_finger != 0 {
+            *self.last_encode_preps.borrow_mut() = encode_store;
             *self.last_encode_heap_ranges.borrow_mut() = heap_ranges.clone();
             self.last_encode_finger.set(stream_finger);
         }
