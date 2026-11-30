@@ -28,16 +28,22 @@ Timer warned `pending queue work or incomplete fence: fence … signal of 24 req
 | Commit theme | Switch | What is skipped / replayed | Forced full prep / still re-done |
 |---|---|---|---|
 | Pool dirty oracle | `VICTORY_FOLLOW_CHANGED` | Views over dirty ranges only | Full follow when `Full` |
-| Cross-execute prep replay | `VICTORY_ENCODE_REPLAY` | Clean pool + **empty waits/signals** + matching direct fingerprint → remirror + reuse `Prep` | Any wait/signal; EI; Metal CB encode; residency; texture sync |
-| Fingerprint completeness | same | Full prep-facing fields | — |
+| Cross-execute prep replay | `VICTORY_ENCODE_REPLAY` | Matching fingerprint + clean followed views → remirror + reuse **primary** `Prep` (waits/signals/EI OK) | Fingerprint miss; Metal CB encode; residency; texture sync |
+| World-stream gate lift | same (`perf/pipeline`) | Primary-only cache; EI via `more_records`; signal still submitted | — |
+| Multi-slot LRU | `VICTORY_ENCODE_REPLAY_SLOTS` | Finger → primary Prep (default 64) | Evicted slots |
+| Constant-shape finger | same (`perf/pipeline`) | Constants hashed/compared by **length**; `reuse_prep` rebuilds `RootArgs` | Value mismatch was STEADY miss |
+| Fingerprint completeness | same | Full prep-facing fields (constants = shape) | — |
 | Same-PSO Metal binds | same | Redundant `set*PipelineState` | Binds / draw encode |
 
 ## Offline proof
 
 | Test | Result |
 |---|---|
-| `identical_list_replays_encode_prep_across_executes` | ok (signal-free; `encode_replayed` rises; GPU words match) |
-| `encode_replay_never_skips_a_submission_with_a_signal` | ok (`encode_replayed` unchanged; fence 7 completes) |
+| `identical_list_replays_encode_prep_across_executes` | ok (`encode_replayed` rises; GPU words match) |
+| `encode_replay_with_a_signal_still_signals` | ok (hit **and** fence 7 completes) |
+| `identical_indirect_list_replays_encode_prep_across_executes` | ok (EI hit; GPU words match) |
+| `encode_replay_survives_an_intervening_distinct_stream` | ok |
+| `encode_replay_hits_when_only_root_constants_change` | ok (hit + GPU words = new constants) |
 | `distinct_copies_do_not_encode_replay_across_each_other` | ok |
 
 ## Whole-frame measure (run 980)

@@ -1748,8 +1748,9 @@ fn a_dropped_command_between_two_dispatches_keeps_them_in_two_passes() {
     assert!(out.iter().enumerate().all(|(i, v)| *v == (i as u32 * 5 + 7) * 2), "{:?}", &out[..4]);
 }
 
-/// A second identical direct list reuses the previous execute's prep set when the pool table
-/// is clean and the submit carries no wait/signal (`VICTORY_ENCODE_REPLAY`, default on).
+/// A second identical list reuses the previous execute's prep set when the pool table is clean
+/// (`VICTORY_ENCODE_REPLAY`, default on). Waits/signals do not block the hit — submit still
+/// applies them; the fingerprint covers every prep-facing field.
 #[test]
 fn identical_list_replays_encode_prep_across_executes() {
     let Some(h) = host() else { return };
@@ -1766,7 +1767,6 @@ fn identical_list_replays_encode_prep_across_executes() {
         l.dispatch((N / 64) as u32, 1, 1).unwrap();
     }
     let q = h.backend.create_queue().unwrap();
-    // Side-effect-free submits: prep replay is gated off when waits/signals are present.
     h.execute(&q, &[&l], &[], &[]).unwrap();
     let before = h.encode_replayed();
     pool.write(16384, &[0u32; N]);
@@ -1787,10 +1787,10 @@ fn identical_list_replays_encode_prep_across_executes() {
     );
 }
 
-/// A submit that carries a fence signal must not take the encode-replay prep cache: the signal
-/// is a side effect the title waits on (run 960 left one unsignaled after a false replay).
+/// A submit that carries a fence signal still takes encode-replay when the stream matches, and
+/// the signal still completes (run 960 was a false blit fingerprint, not signal gating).
 #[test]
-fn encode_replay_never_skips_a_submission_with_a_signal() {
+fn encode_replay_with_a_signal_still_signals() {
     let Some(h) = host() else { return };
     let pool = Pool::new(&h, 2);
     pool.write(0, &(0..N as u32).collect::<Vec<_>>());
@@ -1803,25 +1803,157 @@ fn encode_replay_never_skips_a_submission_with_a_signal() {
     l.set_compute_root_view(2, pool.va(16384));
     l.dispatch((N / 64) as u32, 1, 1).unwrap();
     let q = h.backend.create_queue().unwrap();
-    // Warm the prep cache with a side-effect-free execute.
-    h.execute(&q, &[&l], &[], &[]).unwrap();
+    let warm = h.backend.create_fence(0).unwrap();
+    h.execute(&q, &[&l], &[], &[(&warm, 1)]).unwrap();
+    assert!(h.backend.wait(&warm, 1, 10_000), "warm signal must complete");
     let before = h.encode_replayed();
     pool.write(16384, &[0u32; N]);
     let f = h.backend.create_fence(0).unwrap();
     h.execute(&q, &[&l], &[], &[(&f, 7)]).unwrap();
-    assert_eq!(
-        h.encode_replayed(),
-        before,
-        "signal-bearing submit must not replay prep (before={before})"
+    assert!(
+        h.encode_replayed() > before,
+        "signal-bearing identical stream must replay prep: before={before} after={}",
+        h.encode_replayed()
     );
     assert!(
         h.backend.wait(&f, 7, 10_000),
-        "fence signal on a non-replayed submit must complete"
+        "fence signal on a replayed submit must complete"
     );
     let out: Vec<u32> = pool.read(16384, N);
     assert!(
         out.iter().enumerate().all(|(i, v)| *v == i as u32 * 2 + 3),
-        "signaled submit still runs the list: {:?}",
+        "signaled replayed submit still runs the list: {:?}",
+        &out[..4]
+    );
+}
+
+/// ExecuteIndirect streams replay primary prep across executes; `more_records` re-expands.
+#[test]
+fn identical_indirect_list_replays_encode_prep_across_executes() {
+    let Some(h) = host() else { return };
+    let pool = Pool::new(&h, 4);
+    let (src, dst, record) = (0, 16384, 32768);
+    pool.write(src, &(0..N as u32).collect::<Vec<_>>());
+    pool.write(dst, &[0u32; N]);
+    // Two EI records (stride 12); both cover the full buffer so the second overwrite matches.
+    pool.write(
+        record,
+        &[(N / 64) as u32, 1, 1, (N / 64) as u32, 1, 1],
+    );
+    let pso = h.compute_pipeline(&fixture_affine(), [64, 1, 1]).unwrap();
+    let mut l = NativeList::default();
+    l.set_compute_pipeline(&pso);
+    l.set_compute_root_constants(0, &[5, 7]);
+    l.set_compute_root_view(1, pool.va(src));
+    l.set_compute_root_view(2, pool.va(dst));
+    l.indirect_records(pool.va(record), 12, 2, None, |l, r, _| l.dispatch_indirect(r))
+        .unwrap();
+    let q = h.backend.create_queue().unwrap();
+    let warm = h.backend.create_fence(0).unwrap();
+    h.execute(&q, &[&l], &[], &[(&warm, 1)]).unwrap();
+    assert!(h.backend.wait(&warm, 1, 10_000), "warm must complete");
+    let before = h.encode_replayed();
+    pool.write(dst, &[0u32; N]);
+    let done = h.backend.create_fence(0).unwrap();
+    h.execute(&q, &[&l], &[], &[(&done, 1)]).unwrap();
+    assert!(
+        h.encode_replayed() > before,
+        "identical EI stream must replay prep: before={before} after={}",
+        h.encode_replayed()
+    );
+    assert!(h.backend.wait(&done, 1, 10_000), "GPU did not finish");
+    let out: Vec<u32> = pool.read(dst, N);
+    // Two identical records both cover the full buffer (N/64 groups × 64 threads).
+    assert!(
+        out.iter().enumerate().all(|(i, v)| *v == i as u32 * 5 + 7),
+        "EI encode-replay must match a fresh prep: {:?}",
+        &out[..4]
+    );
+}
+
+/// A stream still hits after an intervening distinct execute (world has ~38 executes/frame;
+/// a single last-finger slot was thrashed before any stream could repeat).
+#[test]
+fn encode_replay_survives_an_intervening_distinct_stream() {
+    let Some(h) = host() else { return };
+    let pool = Pool::new(&h, 4);
+    pool.write(0, &(0..N as u32).collect::<Vec<_>>());
+    pool.write(16384, &[0u32; N]);
+    pool.write(32768, &[0u32; N]);
+    let pso = h.compute_pipeline(&fixture_affine(), [64, 1, 1]).unwrap();
+    let mut a = NativeList::default();
+    a.set_compute_pipeline(&pso);
+    a.set_compute_root_constants(0, &[4, 6]);
+    a.set_compute_root_view(1, pool.va(0));
+    a.set_compute_root_view(2, pool.va(16384));
+    a.dispatch((N / 64) as u32, 1, 1).unwrap();
+    let mut b = NativeList::default();
+    b.set_compute_pipeline(&pso);
+    b.set_compute_root_constants(0, &[1, 2]);
+    b.set_compute_root_view(1, pool.va(0));
+    b.set_compute_root_view(2, pool.va(32768));
+    b.dispatch((N / 64) as u32, 1, 1).unwrap();
+    let q = h.backend.create_queue().unwrap();
+    h.execute(&q, &[&a], &[], &[]).unwrap();
+    h.execute(&q, &[&b], &[], &[]).unwrap();
+    let before = h.encode_replayed();
+    pool.write(16384, &[0u32; N]);
+    h.execute(&q, &[&a], &[], &[]).unwrap();
+    assert!(
+        h.encode_replayed() > before,
+        "A after intervening B must still hit: before={before} after={}",
+        h.encode_replayed()
+    );
+    let done = h.backend.create_fence(0).unwrap();
+    h.execute(&q, &[], &[], &[(&done, 1)]).unwrap();
+    assert!(h.backend.wait(&done, 1, 10_000), "GPU did not finish");
+    let out: Vec<u32> = pool.read(16384, N);
+    assert!(
+        out.iter().enumerate().all(|(i, v)| *v == i as u32 * 4 + 6),
+        "replayed A must match a fresh prep: {:?}",
+        &out[..4]
+    );
+}
+
+/// Lists that differ only in root-constant *values* (same length) still hit encode-replay; the
+/// reused prep rebuilds RootArgs so GPU words match the *new* constants (STEADY world changes
+/// constants every command while views/PSO stay fixed — value hashing made prep_reuse=0).
+#[test]
+fn encode_replay_hits_when_only_root_constants_change() {
+    let Some(h) = host() else { return };
+    let pool = Pool::new(&h, 2);
+    pool.write(0, &(0..N as u32).collect::<Vec<_>>());
+    pool.write(16384, &[0u32; N]);
+    let pso = h.compute_pipeline(&fixture_affine(), [64, 1, 1]).unwrap();
+    let mut warm = NativeList::default();
+    warm.set_compute_pipeline(&pso);
+    warm.set_compute_root_constants(0, &[2, 3]);
+    warm.set_compute_root_view(1, pool.va(0));
+    warm.set_compute_root_view(2, pool.va(16384));
+    warm.dispatch((N / 64) as u32, 1, 1).unwrap();
+    let q = h.backend.create_queue().unwrap();
+    h.execute(&q, &[&warm], &[], &[]).unwrap();
+    let before = h.encode_replayed();
+    pool.write(16384, &[0u32; N]);
+    let mut next = NativeList::default();
+    next.set_compute_pipeline(&pso);
+    next.set_compute_root_constants(0, &[4, 6]);
+    next.set_compute_root_view(1, pool.va(0));
+    next.set_compute_root_view(2, pool.va(16384));
+    next.dispatch((N / 64) as u32, 1, 1).unwrap();
+    h.execute(&q, &[&next], &[], &[]).unwrap();
+    assert!(
+        h.encode_replayed() > before,
+        "same-shape constants must hit encode-replay: before={before} after={}",
+        h.encode_replayed()
+    );
+    let done = h.backend.create_fence(0).unwrap();
+    h.execute(&q, &[], &[], &[(&done, 1)]).unwrap();
+    assert!(h.backend.wait(&done, 1, 10_000), "GPU did not finish");
+    let out: Vec<u32> = pool.read(16384, N);
+    assert!(
+        out.iter().enumerate().all(|(i, v)| *v == i as u32 * 4 + 6),
+        "replayed prep must use the *new* constants: {:?}",
         &out[..4]
     );
 }

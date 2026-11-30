@@ -122,11 +122,12 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Cross-execute prep replay when the command stream matches and pool dirty is empty
     /// (`VICTORY_ENCODE_REPLAY=0` off).
     encode_replay: bool,
-    /// Executes that reused the previous prep set under encode-replay.
+    /// Executes that reused a cached prep set under encode-replay.
     encode_replayed: Cell<u64>,
-    last_encode_finger: Cell<u64>,
-    last_encode_preps: RefCell<Vec<Prep<B>>>,
-    last_encode_heap_ranges: RefCell<Vec<HeapRange>>,
+    /// Finger → (primary preps, heap ranges). World frames have ~38 executes; a single slot
+    /// is thrashed before any stream can repeat (`VICTORY_ENCODE_REPLAY_SLOTS`, default 64).
+    encode_replay_slots: RefCell<Vec<(u64, Vec<Prep<B>>, Vec<HeapRange>)>>,
+    encode_replay_slot_limit: usize,
     dense_entries: bool,
     /// Read descriptor records with plain loads where the heap's memory is known readable
     /// (`VICTORY_RECORD_LOADS=0`, or `VICTORY_DENSE_ENTRIES=0`: always through the kernel).
@@ -657,9 +658,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             title_view_n: Cell::new(0),
             encode_replay: std::env::var("VICTORY_ENCODE_REPLAY").as_deref() != Ok("0"),
             encode_replayed: Cell::new(0),
-            last_encode_finger: Cell::new(0),
-            last_encode_preps: RefCell::new(Vec::new()),
-            last_encode_heap_ranges: RefCell::new(Vec::new()),
+            encode_replay_slots: RefCell::new(Vec::new()),
+            encode_replay_slot_limit: std::env::var("VICTORY_ENCODE_REPLAY_SLOTS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(64),
             table_clean: std::env::var("VICTORY_TABLE_CLEAN").as_deref() != Ok("0"),
             prep_reuse: std::env::var("VICTORY_PREP_REUSE").as_deref() != Ok("0"),
             prep_reused: Cell::new(0),
@@ -4949,8 +4952,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     v.hash(h);
                 }
                 Some(Root::Constants(c)) => {
+                    // Shape only: world streams change constant *values* every command while
+                    // slot length stays fixed. Values are rebuilt into RootArgs on reuse.
                     2u8.hash(h);
-                    c.hash(h);
+                    c.len().hash(h);
                 }
                 Some(Root::Table(heap, i)) => {
                     3u8.hash(h);
@@ -5045,7 +5050,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Whether `a` and `b` share the preparation inputs that `prep` reads for a dispatch or draw
-    /// (PSO, binding, root slots, heaps, threads/groups, vertex/index addresses). Indirect and
+    /// (PSO, binding, root slot *shape*, heaps, threads/groups, vertex/index addresses). Root
+    /// constant *values* may differ (same length): `reuse_prep` rebuilds `RootArgs`. Indirect and
     /// count addresses may differ: the reuse path re-resolves those.
     fn same_prep_inputs(a: &Cmd<B>, b: &Cmd<B>) -> bool {
         fn roots_eq<B: GraphicsBackend>(a: &[Option<Root<B>>], b: &[Option<Root<B>>]) -> bool {
@@ -5055,7 +5061,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             a.iter().zip(b).all(|(a, b)| match (a, b) {
                 (None, None) => true,
                 (Some(Root::View(x)), Some(Root::View(y))) => x == y,
-                (Some(Root::Constants(x)), Some(Root::Constants(y))) => x == y,
+                (Some(Root::Constants(x)), Some(Root::Constants(y))) => x.len() == y.len(),
                 (Some(Root::Table(h, i)), Some(Root::Table(g, j))) => Rc::ptr_eq(h, g) && i == j,
                 _ => false,
             })
@@ -5153,26 +5159,96 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
-    /// Replay `prev` for `cmd` when only the indirect/count record differs (or nothing does).
+    /// Replay `prev` for `cmd`: re-resolve indirect/count, rebuild `RootArgs` from the current
+    /// root (constant values may have changed under a shape-only match). Keep `heap` /
+    /// `heap_ranges` / vertex / index / blit; clear and refill `root`/`bufs`.
     fn reuse_prep(&self, cmd: &Cmd<B>, prev: &Prep<B>) -> Result<Prep<B>, String> {
         let mut p = prev.clone();
+        let resolve_indirect_count = |p: &mut Prep<B>,
+                                      indirect: &Option<u64>,
+                                      count: &Option<(u64, u32)>|
+         -> Result<(), String> {
+            if let Some(a) = indirect {
+                p.indirect = Some(self.resolve_or_alias(*a, indirect_size(cmd))?);
+            } else {
+                p.indirect = None;
+            }
+            if let Some((a, index)) = count {
+                let (b, at) = self.resolve_or_alias(*a, 4)?;
+                p.count = Some((b, at, *index));
+            } else {
+                p.count = None;
+            }
+            Ok(())
+        };
         match cmd {
             Cmd::Dispatch {
-                indirect, count, ..
-            }
-            | Cmd::Draw {
-                indirect, count, ..
+                root,
+                pso,
+                heaps,
+                threads,
+                indirect,
+                count,
+                ..
             } => {
-                if let Some(a) = indirect {
-                    p.indirect = Some(self.resolve_or_alias(*a, indirect_size(cmd))?);
-                } else {
-                    p.indirect = None;
+                resolve_indirect_count(&mut p, indirect, count)?;
+                p.root = RootArgs::default();
+                p.bufs.clear();
+                match &pso.binding {
+                    Some(b) => {
+                        self.translated_args(root, b, heaps.0.as_ref(), *threads, &mut p)?;
+                        if b.memory {
+                            self.memory_args(heaps.0.as_ref(), &mut p)?;
+                        } else if let Some(h) = p.heap.clone() {
+                            self.write_pairs(&h)?;
+                        }
+                        if b.view_addresses {
+                            self.view_address_args(heaps.0.as_ref(), &mut p)?;
+                        }
+                    }
+                    None => self.root_args(root, &mut p)?,
                 }
-                if let Some((a, index)) = count {
-                    let (b, at) = self.resolve_or_alias(*a, 4)?;
-                    p.count = Some((b, at, *index));
-                } else {
-                    p.count = None;
+            }
+            Cmd::Draw {
+                root,
+                binding,
+                heaps,
+                indirect,
+                count,
+                ..
+            } => {
+                resolve_indirect_count(&mut p, indirect, count)?;
+                p.root = RootArgs::default();
+                p.ps_root = None;
+                p.bufs.clear();
+                match binding {
+                    Some(b) => {
+                        self.translated_args(root, b, heaps.0.as_ref(), [u32::MAX; 3], &mut p)?;
+                        if b.memory {
+                            self.memory_args(heaps.0.as_ref(), &mut p)?;
+                        }
+                        if b.view_addresses {
+                            self.view_address_args(heaps.0.as_ref(), &mut p)?;
+                        }
+                        if let Some(ps) = &b.ps {
+                            let vs_args = std::mem::take(&mut p.root);
+                            self.translated_args(root, ps, heaps.0.as_ref(), [u32::MAX; 3], &mut p)?;
+                            if ps.memory {
+                                self.memory_args(heaps.0.as_ref(), &mut p)?;
+                            }
+                            if ps.view_addresses {
+                                self.view_address_args(heaps.0.as_ref(), &mut p)?;
+                            }
+                            p.ps_root = Some(std::mem::replace(&mut p.root, vs_args));
+                        }
+                        if !b.memory
+                            && !b.ps.as_ref().is_some_and(|ps| ps.memory)
+                            && let Some(h) = p.heap.clone()
+                        {
+                            self.write_pairs(&h)?;
+                        }
+                    }
+                    None => self.root_args(root, &mut p)?,
                 }
             }
             _ => {}
@@ -5516,42 +5592,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let t0 = timing.then(std::time::Instant::now);
         // Peek before follow takes dirty: encode-replay when no followed buffer view covers a
         // dirty page (same oracle as change-only follow). Descriptor remirror still runs.
-        // Waits/signals are side effects the title depends on — never reuse prep across them
-        // (a skipped signal left the held FIFO stalled; run 960 incomplete-fence crash).
+        // Waits/signals and ExecuteIndirect are fine: submit still applies them, fingerprint
+        // covers every prep-facing field (run 960 was a discriminant-only blit finger), and
+        // the cache stores one primary Prep per recorded command (more_records re-expands).
         let dirty_peek = self.memory.dirty();
         let pool_views_clean = dirty_peek.is_empty()
             || (self.follow_changed
                 && !matches!(dirty_peek, super::memory::DirtyRanges::Full)
                 && !self.dirty_hits_title_views(&dirty_peek));
-        let side_effect_free = waits.is_empty() && signals.is_empty();
         let stream_finger = Self::encode_stream_fingerprint(lists);
         let mut encode_cache: Option<(Vec<Prep<B>>, usize)> = None;
         let mut encode_ranges: Option<Vec<HeapRange>> = None;
-        let stream_direct = !lists.iter().flat_map(|l| &l.cmds).any(|c| {
-            matches!(
-                c,
-                Cmd::Dispatch {
-                    indirect: Some(_),
-                    ..
-                } | Cmd::Draw {
-                    indirect: Some(_),
-                    ..
+        // Indices into `preps` of the first Prep for each kept recorded command (not EI
+        // expansions from `more_records`); the cache must stay 1:1 with the command loop.
+        let mut encode_primary: Vec<usize> = Vec::new();
+        if self.encode_replay && pool_views_clean && !lists.is_empty() && stream_finger != 0 {
+            let mut slots = self.encode_replay_slots.borrow_mut();
+            if let Some(i) = slots.iter().position(|(f, _, _)| *f == stream_finger) {
+                let (_, preps, ranges) = slots.remove(i);
+                if !preps.is_empty() {
+                    encode_cache = Some((preps, 0));
+                    encode_ranges = Some(ranges);
                 }
-            )
-        });
-        if self.encode_replay
-            && pool_views_clean
-            && stream_direct
-            && side_effect_free
-            && !lists.is_empty()
-            && stream_finger != 0
-            && stream_finger == self.last_encode_finger.get()
-        {
-            let preps = std::mem::take(&mut *self.last_encode_preps.borrow_mut());
-            let ranges = std::mem::take(&mut *self.last_encode_heap_ranges.borrow_mut());
-            if !preps.is_empty() {
-                encode_cache = Some((preps, 0));
-                encode_ranges = Some(ranges);
             }
         }
         #[cfg(target_os = "macos")]
@@ -5682,11 +5744,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             frame_time::count(Metric::EncodeReplay, 1);
                             Ok(p)
                         }
-                        Err(e) => {
+                        Err(_) => {
+                            // Keep heap_ranges: earlier replayed preps still index into it.
                             encode_cache = None;
                             encode_hit = false;
-                            heap_ranges.clear();
-                            Err(e)
+                            self.prep(c, &mut heap_ranges)
                         }
                     }
                 }
@@ -5701,13 +5763,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     self.reuse_prep(c, &preps[pi])
                 }
                 _ => self.prep(c, &mut heap_ranges),
-            };
-            let prepared = match prepared {
-                Err(_) if encode_hit => {
-                    encode_hit = false;
-                    self.prep(c, &mut heap_ranges)
-                }
-                other => other,
             };
             #[cfg(target_os = "macos")]
             if noted {
@@ -5731,6 +5786,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let idx = preps.len();
                     cmds.push(c);
                     preps.push(p);
+                    // Cache the primary only; expansions are rebuilt by `more_records` on replay.
+                    encode_primary.push(idx);
                     last_kept = Some((c, idx));
                     for q in more {
                         match q {
@@ -5852,12 +5909,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
             i = j;
         }
 
-        // Record prep for the next identical stream while roots are still filled.
-        // Store even when this execute saw pool dirty (so the next clean frame can hit).
-        if self.encode_replay && stream_direct && !preps.is_empty() && stream_finger != 0 {
-            *self.last_encode_preps.borrow_mut() = preps.clone();
-            *self.last_encode_heap_ranges.borrow_mut() = heap_ranges.clone();
-            self.last_encode_finger.set(stream_finger);
+        // Record primary prep while roots are still filled (even if this execute saw dirty,
+        // so a later clean frame can hit). Primary-only: EI expansions via more_records.
+        if self.encode_replay && !encode_primary.is_empty() && stream_finger != 0 {
+            let primary: Vec<Prep<B>> = encode_primary.iter().map(|&i| preps[i].clone()).collect();
+            let mut slots = self.encode_replay_slots.borrow_mut();
+            slots.retain(|(f, _, _)| *f != stream_finger);
+            slots.push((stream_finger, primary, heap_ranges.clone()));
+            let lim = self.encode_replay_slot_limit.max(1);
+            while slots.len() > lim {
+                slots.remove(0);
+            }
         }
         // Move root args out of prep before borrowing prep buffers into passes (no RootArgs clone).
         let mut roots: Vec<RootArgs> = preps.iter_mut().map(|p| std::mem::take(&mut p.root)).collect();
