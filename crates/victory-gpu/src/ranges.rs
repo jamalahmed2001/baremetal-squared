@@ -1,5 +1,82 @@
 //! Sets of byte ranges, for the memory a submission has brought up to date
 //! and what it still has to (`crate::host`'s batch of refreshes).
+//!
+//! Also: opt-in disjoint refresh sub-intervals for bindless heap buffer views
+//! (`VICTORY_DISJOINT_SPANS=1`, off by default). From pragyaangaur/VIctory-macOS
+//! #689 (`ranges.rs` coalesce + switch); measured with QUICK_SYNC + CENSUS_FAST
+//! as −5.4 % frame on an M5 Pro (`docs/m5-pro.md` there).
+
+/// Maximum gap between adjacent heap buffer views of the same host copy that
+/// are coalesced into one refresh sub-interval (256 KiB, 4 × 64 KiB pages).
+/// Larger gaps stay disjoint so sparse endpoint views on large buffers never
+/// flatten into one envelope across untouched holes.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) const MERGE_GAP_BYTES: u64 = 256 * 1024;
+
+/// Maximum number of disjoint sub-intervals kept per `(host copy, uav)` pair.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) const MAX_INTERVALS_PER_COPY: usize = 16;
+
+/// Parses `VICTORY_DISJOINT_SPANS` (opt-in, off by default; `"1"` keeps >256 KiB
+/// gaps disjoint instead of collapsing to a single `(min, max)` envelope).
+pub(crate) fn disjoint_spans_value(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
+/// Whether disjoint heap buffer refresh sub-intervals are enabled
+/// (`VICTORY_DISJOINT_SPANS=1`, off by default).
+#[cfg(windows)]
+pub(crate) fn disjoint_spans_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = disjoint_spans_value(std::env::var_os("VICTORY_DISJOINT_SPANS").as_deref());
+        if on {
+            tracing::info!(
+                "disjoint heap buffer refresh spans enabled (VICTORY_DISJOINT_SPANS=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Coalesces an ascending sequence of half-open `[from, to)` intervals whose
+/// gaps are within `gap_threshold`, capping the output to `max_intervals` by
+/// merging the smallest adjacent gaps first.
+pub(crate) fn coalesce_intervals(
+    sorted: impl Iterator<Item = (u64, u64)>,
+    gap_threshold: u64,
+    max_intervals: usize,
+) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (from, to) in sorted {
+        if from >= to {
+            continue;
+        }
+        if let Some(last) = out.last_mut()
+            && from <= last.1.saturating_add(gap_threshold)
+        {
+            last.1 = last.1.max(to);
+            continue;
+        }
+        out.push((from, to));
+    }
+    let cap = max_intervals.max(1);
+    while out.len() > cap {
+        let mut best_i = 0usize;
+        let mut best_gap = u64::MAX;
+        for i in 0..out.len() - 1 {
+            let gap = out[i + 1].0.saturating_sub(out[i].1);
+            if gap < best_gap {
+                best_gap = gap;
+                best_i = i;
+            }
+        }
+        let next_to = out[best_i + 1].1;
+        out[best_i].1 = out[best_i].1.max(next_to);
+        out.remove(best_i + 1);
+    }
+    out
+}
 
 /// Byte ranges `[from, to)`, in order and apart: ranges that touch or
 /// overlap are one. A few per host copy, so a vector is the cheapest set.
@@ -70,7 +147,7 @@ impl Ranges {
 
 #[cfg(test)]
 mod tests {
-    use super::Ranges;
+    use super::*;
 
     fn set(ranges: &[(usize, usize)]) -> Ranges {
         let mut r = Ranges::default();
@@ -151,6 +228,33 @@ mod tests {
     }
 
     /// Every operation against a bitmap, on a long run of random ones.
+    #[test]
+    fn disjoint_spans_switch_is_off_unless_exact_one() {
+        use std::ffi::OsStr;
+        assert!(!disjoint_spans_value(None));
+        assert!(!disjoint_spans_value(Some(OsStr::new("0"))));
+        assert!(!disjoint_spans_value(Some(OsStr::new("true"))));
+        assert!(disjoint_spans_value(Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn coalesce_keeps_wide_gaps_and_caps_interval_count() {
+        let far = MERGE_GAP_BYTES + 1_000;
+        let out = coalesce_intervals(
+            [(0, 10), (20, 30), (far, far + 10)].into_iter(),
+            MERGE_GAP_BYTES,
+            MAX_INTERVALS_PER_COPY,
+        );
+        assert_eq!(
+            out,
+            [(0, 30), (far, far + 10)],
+            "20-byte gap joins; gap past MERGE_GAP_BYTES stays"
+        );
+        let many = (0..32u64).map(|i| (i * 1_000_000, i * 1_000_000 + 10));
+        let capped = coalesce_intervals(many, 0, 4);
+        assert_eq!(capped.len(), 4);
+    }
+
     #[test]
     fn ranges_match_a_bitmap() {
         const N: usize = 200;
