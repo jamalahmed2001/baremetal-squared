@@ -480,6 +480,9 @@ struct ThreadState {
 
 static HANDLES: LazyLock<Mutex<HashMap<usize, Object>>> = LazyLock::new(Default::default);
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
+/// Create order of event/semaphore/thread/mutex/timer handles (1-based); for long-wait logs.
+static HANDLE_SEQ: LazyLock<Mutex<HashMap<usize, u32>>> = LazyLock::new(Default::default);
+static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// The title return addresses on the calling thread's stack (image offsets), for the handle traces.
 /// On the arm64 host the lifted code keeps no x86 frames to walk: nothing.
@@ -492,6 +495,8 @@ fn caller_chain() -> Vec<usize> {
 
 fn new_handle(object: Object) -> *mut c_void {
     let handle = (NEXT_HANDLE.fetch_add(1, Ordering::Relaxed) as usize) << 2;
+    let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed) as u32;
+    lock(&HANDLE_SEQ).insert(handle, seq);
     if std::env::var_os("VICTORY_TRACE_HANDLES").is_some() {
         let kind = match &object {
             Object::Event(_) => "event",
@@ -514,7 +519,7 @@ fn new_handle(object: Object) -> *mut c_void {
                 });
             });
         }
-        tracing::warn!("handle {handle:#x} ({kind}) made at image+ {chain:x?}");
+        tracing::warn!("handle {handle:#x} seq={seq} ({kind}) made at image+ {chain:x?}");
     }
     lock(&HANDLES).insert(handle, object);
     handle as *mut c_void
@@ -702,8 +707,14 @@ pub extern "system" fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32 
     };
     let started = std::time::Instant::now();
     let got = object.wait(timeout);
+    let elapsed = started.elapsed();
     if victory_gpu::frame_time::enabled() {
-        victory_gpu::frame_time::note_wait(kind, ms, started.elapsed(), got);
+        victory_gpu::frame_time::note_wait(kind, ms, elapsed, got);
+        // Long waits: name the create-seq so a hitch can be tied to a handle without guest frames.
+        if elapsed.as_millis() >= 50 {
+            let seq = lock(&HANDLE_SEQ).get(&(handle as usize)).copied().unwrap_or(0);
+            victory_gpu::frame_time::note_long_wait(kind, seq, elapsed, got);
+        }
     }
     watched(handle as usize, if got { "wait got it" } else { "wait timed out" }, ms);
     if got {
@@ -794,6 +805,7 @@ pub extern "system" fn CloseHandle(handle: *mut c_void) -> i32 {
         set_error(ERROR_INVALID_HANDLE);
         return 0;
     }
+    lock(&HANDLE_SEQ).remove(&(handle as usize));
     1
 }
 

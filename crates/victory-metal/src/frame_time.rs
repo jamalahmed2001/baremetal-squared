@@ -759,6 +759,53 @@ fn take_wait_site_lines() -> Option<String> {
     )
 }
 
+type LongWaitKey = (u8, u32); // kind id, create seq
+type LongWaitStats = [u64; 3]; // n, sum_ns, max_ns
+
+fn long_waits() -> &'static Mutex<std::collections::HashMap<LongWaitKey, LongWaitStats>> {
+    static SITES: OnceLock<Mutex<std::collections::HashMap<LongWaitKey, LongWaitStats>>> =
+        OnceLock::new();
+    SITES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// One `WaitForSingleObject` that ran ≥50 ms (`seq` = create order of the handle).
+pub fn note_long_wait(kind: &'static str, seq: u32, elapsed: Duration, _got: bool) {
+    if !enabled() || seq == 0 {
+        return;
+    }
+    let key = (wait_kind_id(kind), seq);
+    let ns = nanos(elapsed);
+    let mut sites = long_waits().lock().unwrap_or_else(|e| e.into_inner());
+    let s = sites.entry(key).or_insert([0; 3]);
+    s[0] = s[0].saturating_add(1);
+    s[1] = s[1].saturating_add(ns);
+    s[2] = s[2].max(ns);
+}
+
+fn take_long_wait_lines() -> Option<String> {
+    let mut sites = long_waits().lock().unwrap_or_else(|e| e.into_inner());
+    if sites.is_empty() {
+        return None;
+    }
+    let mut rows: Vec<_> = sites.drain().collect();
+    rows.sort_by_key(|(_, s)| std::cmp::Reverse(s[1]));
+    rows.truncate(8);
+    Some(
+        rows.iter()
+            .map(|((kind, seq), s)| {
+                let kind = WAIT_KINDS.get(*kind as usize).copied().unwrap_or("other");
+                format!(
+                    "{kind}#seq{seq} n={} ms={:.1} max={:.1}",
+                    s[0],
+                    s[1] as f64 / 1e6,
+                    s[2] as f64 / 1e6
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}
+
 /// Lifted code entered a host import (`import_call`).
 pub fn guest_import_enter(name: &'static str) {
     if !enabled() || GUEST_DEPTH.get() == 0 {
@@ -958,6 +1005,9 @@ pub fn report() -> Option<FrameTimingSnap> {
     }
     if let Some(waits) = take_wait_site_lines() {
         tracing::warn!("frame waits: {waits}");
+    }
+    if let Some(long) = take_long_wait_lines() {
+        tracing::warn!("frame long waits: {long}");
     }
     let guest = snapshot.values[Metric::Guest as usize] as f64 / 1e6;
     let guest_max = snapshot.values[Metric::GuestMax as usize] as f64 / 1e6;
