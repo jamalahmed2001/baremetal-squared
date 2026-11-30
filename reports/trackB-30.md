@@ -59,8 +59,8 @@ lock_held = Σ hold_*     (hold kinds are mutually exclusive on TITLE)
 
 ### Residual named (closes the old “116 ms” hole)
 
-`glue::mirror`’s `device_mirror` timer wraps **offlock plan + HoldMirror apply**.
-`sync_prepare` is offlock texture hash/read between HoldSync takes.
+On **4008**, `device_mirror` still nested TITLE wait/apply inside the timer (flush ran under
+the Create*View `DeviceMirror` scope). Estimated offlock as `device_mirror − hold_mirror`:
 
 | Residual piece | 4008 med (ms) |
 |---|---:|
@@ -70,9 +70,16 @@ lock_held = Σ hold_*     (hold kinds are mutually exclusive on TITLE)
 | residual_other (slop / waits / snap noise) | **~4** |
 | residual | **88.3** |
 
-So the “unexplained” band after `execute+gpu` was almost entirely **offlock descriptor
-mirroring + offlock texture prepare** on the calling thread(s), plus a few ms of other
-residual — not a missing third subsystem.
+**ASSUMED (pre-split):** that 69.8 mixes **plan CPU + TITLE wait-to-apply**. A flush that
+blocks on `HoldSubmit` would inflate `device_mirror` without being offlock CPU.
+
+**Instrumentation fix (this branch):** `device_mirror` times **offlock `mirror_plan` only**;
+TITLE wait stays on `lock_wait`, apply on `hold_mirror`. Re-measure before cutting “parallel
+plan” — if plan-only `device_mirror` collapses and `residual_other` rises, the top term is
+**waiter blocked on hold_submit**, not plan CPU.
+
+So the old “unexplained” band after `execute+gpu` is residual = offlock host work and/or
+TITLE wait on the critical path — not a missing third subsystem.
 
 ### Nested counters (do **not** add into wall)
 
@@ -106,20 +113,18 @@ Wait sum (`lock_wait` med **228**) is multi-thread and **must not** be added int
 | pure guest (`guest_max`) | 1.0 | not the floor |
 | import_max | **205.2** (= wall) | some thread has an outermost import open all interval (wait-class); does not by itself name the residual CPU |
 
-### Top three exclusive terms
+### Top three exclusive terms (4008, pre-split meter)
 
-1. **offlock_mirror ≈ 70 ms** — `glue::mirror` descriptor plan/apply outside TITLE  
+1. **offlock_mirror ≈ 70 ms** — may include TITLE wait (see ASSUMED above)  
 2. **hold_submit ≈ 65 ms** — execute / prep / follow / backend under TITLE  
 3. **hold_fence ≈ 26 ms** — fence/queue path under TITLE  
 
-(Runner-up inside residual: **sync_prepare ≈ 15 ms**.)
+(Runner-up: **sync_prepare ≈ 15 ms**.)
 
-### Instrumentation commit
+### Instrumentation
 
-`frame budget:` line under `VICTORY_TRACE_FRAME_TIME=1` prints the exclusive partition,
-`offlock_mirror` / `sync_prepare` residual split, and `top=a,b,c`. Unit test
-`frame_budget_parts_sum_to_wall`. Nested fields (`execute`, `prep`, `device_mirror`, `gpu`)
-are printed for context only.
+- `frame budget:` exclusive partition + `top=a,b,c` (`frame_budget_parts_sum_to_wall`).
+- `device_mirror` = offlock plan only (no TITLE wait nested).
 
 Pasted identity check (4008 band script):
 
@@ -144,13 +149,16 @@ hold_sum − lock_held med= 0.0
 
 ## Step 2 — attack top terms
 
-Not started until Step 1 lands. Planned order from the budget:
+**BLOCKED** on a quiet re-measure with plan-only `device_mirror` (game.lock busy / load ≫ 20
+at write time). Decision gate after that band:
 
-1. **Parallelise / cut offlock_mirror** (~70 ms) — largest exclusive term; prior art
-   `perf/lock-shard`, `perf/lock-architecture`; offline A/B via `victory replay-host`.
-2. **hold_submit** (~65 ms) — prep/follow/backend under TITLE; overlap alone already
-   measured flat (`reports/track-30.md` FRAME_DEPTH=2).
-3. **hold_fence** (~26 ms) — third exclusive.
+| If plan-only `device_mirror` … | Then attack |
+|---|---|
+| stays ≫ 30 ms | parallelise `mirror_plan` (prior art lock-shard / arm-parallel); offline first |
+| collapses, residual stays ~88 | TITLE wait / **hold_submit** — cut execute prep under TITLE |
+| collapses with residual | re-rank from new `frame budget: top=` |
+
+Do not parallelise plan until the split meter names plan CPU as the top term.
 
 ## Band before any cut (STEADY 4008)
 

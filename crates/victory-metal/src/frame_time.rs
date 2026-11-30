@@ -887,8 +887,7 @@ pub fn format_frame_budget(wall_ms: f64, values: &[u64; N]) -> String {
         + hold_resource
         + hold_other;
     let residual = wall_ms - guest_max - lock_held;
-    // DeviceMirror wraps offlock plan + HoldMirror apply; offlock ≈ total − hold_mirror.
-    let offlock_mirror = (device_mirror - hold_mirror).max(0.0);
+    let offlock_mirror = device_mirror; // plan CPU only
     let residual_named = offlock_mirror + sync_prepare;
     let residual_other = residual - residual_named;
     let sum = guest_max + holds + residual;
@@ -1112,7 +1111,7 @@ mod tests {
         values[Metric::HoldSync as usize] = 7_000_000;
         values[Metric::HoldTimer as usize] = 2_000_000;
         values[Metric::LockHeld as usize] = 117_000_000; // sum of holds
-        values[Metric::DeviceMirror as usize] = 79_000_000;
+        values[Metric::DeviceMirror as usize] = 70_000_000; // plan-only
         values[Metric::SyncPrepare as usize] = 15_000_000;
         values[Metric::GuestHost as usize] = 115_000_000;
         values[Metric::Execute as usize] = 89_000_000;

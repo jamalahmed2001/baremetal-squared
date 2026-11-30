@@ -2004,8 +2004,11 @@ fn flush_pending_mirrors() {
     if raw.is_empty() {
         return;
     }
-    // Plan offlock (descriptor / placed_info); apply needs TITLE.
-    let batch: Vec<MirrorPlan> = raw.into_iter().map(|(h, p)| mirror_plan(h, p)).collect();
+    // DeviceMirror = offlock plan only; TITLE wait/hold stay on lock_wait / hold_mirror.
+    let batch: Vec<MirrorPlan> = {
+        let _plan = Timer::new(Metric::DeviceMirror);
+        raw.into_iter().map(|(h, p)| mirror_plan(h, p)).collect()
+    };
     frame_time::count(Metric::MirrorBatches, 1);
     let live = HELD_TITLE.get();
     if !live.is_null() {
@@ -2158,9 +2161,12 @@ fn list_batch_queue(op: PendingListOp) -> bool {
 /// With `VICTORY_LOCK_BATCH`, Create*View mirrors queue and flush in batches of
 /// [`PENDING_MIRROR_FLUSH`] (or sooner on list/submit TITLE takes) — one acquire per batch.
 pub(crate) fn mirror(handle: u64, placement: bool) {
-    let _mirror = Timer::counted(Metric::DeviceMirror, Metric::DeviceMirrors);
+    frame_time::count(Metric::DeviceMirrors, 1);
     if !lock_batch_on() {
-        let plan = mirror_plan(handle, placement);
+        let plan = {
+            let _plan = Timer::new(Metric::DeviceMirror);
+            mirror_plan(handle, placement)
+        };
         with_run_title(RunKind::Mirror, Metric::HoldMirror, |t| mirror_apply(t, plan));
         return;
     }
@@ -2199,16 +2205,17 @@ pub(crate) fn mirror_ranges(ranges: &[(u64, u32, u64)]) {
         });
         return;
     }
-    let _mirror = Timer::new(Metric::DeviceMirror);
     frame_time::count(Metric::DeviceMirrors, ranges.iter().map(|r| u64::from(r.1)).sum());
     frame_time::count(Metric::MirrorBatches, 1);
-    // Descriptor reads + placed_info outside TITLE; apply (realize / host.mirror) under one hold.
-    let plans: Vec<MirrorPlan> = ranges
-        .iter()
-        .flat_map(|&(start, count, step)| {
-            (0..u64::from(count)).map(move |i| mirror_plan(start + i * step, false))
-        })
-        .collect();
+    let plans: Vec<MirrorPlan> = {
+        let _plan = Timer::new(Metric::DeviceMirror);
+        ranges
+            .iter()
+            .flat_map(|&(start, count, step)| {
+                (0..u64::from(count)).map(move |i| mirror_plan(start + i * step, false))
+            })
+            .collect()
+    };
     with_title_kind(Metric::HoldMirror, |t| {
         for plan in plans {
             mirror_apply(t, plan);
