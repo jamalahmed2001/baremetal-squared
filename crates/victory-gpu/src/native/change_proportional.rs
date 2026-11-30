@@ -1,6 +1,6 @@
 //! `VICTORY_CHANGE_PROPORTIONAL` / `VICTORY_PERSISTENT_DESC`: remirror scaled to pages the title
 //! wrote. Both off by default. See `reports/change-proportional.md`, `reports/arm-store-hook.md`,
-//! `reports/persistent-desc.md`.
+//! `reports/persistent-desc.md`, `reports/trackB-30.md`.
 
 use std::sync::{Mutex, OnceLock};
 

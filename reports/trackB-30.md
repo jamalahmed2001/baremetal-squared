@@ -147,33 +147,90 @@ execute          med=    88.8
 hold_sum − lock_held med= 0.0
 ```
 
-## Step 2 — attack top terms
+## Step 2 — plan-only re-measure + gate (CONFIRMED)
 
-**BLOCKED** on a quiet re-measure with plan-only `device_mirror` (game.lock busy / load ≫ 20
-at write time). Decision gate after that band:
+Source: run **4032** (`target-trackb-arm` sha16 `1b8bbc708a36747a` @ `23cbcd8f`, arm64,
+`VICTORY_PASSES_PER_BUFFER=8`, load1 at GO **6.88**). STEADY mid-run score at frame≈2880
+(**n=226**); run later Abort@4096 (rc=134). Shared `next-004032.log` was truncated by a
+colliding stalls waiter reclaiming the same path — band below is from the live score before
+wipe (saved `runs/trackb-4032-remeasure/score-mid-n226.txt`).
 
-| If plan-only `device_mirror` … | Then attack |
-|---|---|
-| stays ≫ 30 ms | parallelise `mirror_plan` (prior art lock-shard / arm-parallel); offline first |
-| collapses, residual stays ~88 | TITLE wait / **hold_submit** — cut execute prep under TITLE |
-| collapses with residual | re-rank from new `frame budget: top=` |
+### Gate
 
-Do not parallelise plan until the split meter names plan CPU as the top term.
+| Meter | 4008 (pre-split) | 4032 (plan-only) |
+|---|---:|---:|
+| device_mirror | 79.1 | **16.3** |
+| hold_mirror | 9.2 | 18.3 |
+| residual | 88.3 | **≈117** |
+| hold_submit | 64.6 | **96.7** |
+| hold_fence | 25.6 | 16.8 |
 
-## Band before any cut (STEADY 4008)
+**CONFIRMED:** plan-only `device_mirror` **collapsed** (16.3 ≪ 30). Residual stayed high.
+Do **not** parallelise `mirror_plan`. Attack **hold_submit** (execute prep under TITLE).
 
-| wall | host (`execute`) | lock_held | gpu | device_mirror | prep | remirror | host vs 33 |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| 205.2 | 88.8 | 114.5 | 27.0 | 79.1 | 35.7 | 14.3 | **2.7×** |
+`frame budget: top=` modes (n=226): `hold_submit,residual_other,*` dominate. The old
+~70 ms “offlock_mirror” was mostly TITLE wait nested in the pre-split timer (**ASSUMED**
+in Step 1) — now `residual_other` (~60–70) + larger `hold_submit`.
 
-`wall/max(execute,gpu) = 2.31` (additive frame). **30 fps not claimed.**
+Pasted (4032 mid-run):
+
+```
+file=next-004032.log n=226 budget_n=226
+wall=285.9 host(execute)=115.7 gpu=26.2 lock_held=167.6
+hold_submit=96.7 hold_fence=16.8 hold_mirror=18.3 hold_list=21.4 hold_sync=8.4 hold_timer=1.8
+device_mirror=16.3 guest_max=1.3 residual≈117.0 sync_prepare=17.1
+prep=51.9 remirror=28.6 follow=15.1 backend=14.5 guest_host=165.1
+max(host,gpu)=115.7 wall/max=2.47 host_vs_33=3.50x
+GATE: device_mirror collapsed (16.3); residual≈117.0 → attack hold_submit
+```
+
+### Offline arbiter (before host-mirror cut)
+
+Capture landed: `captures/world-host-141833` (TRACE_HOST, frames 2400–2666).
+
+```
+host-replay: ... cmds=279541 remirror=2252.069 remirrors=279541 mirrors=10476334
+  mirror_batches=355545 table_entries_skipped=0 table_scan=406707 table_clean=0
+  mirrored_hash=3888ef159c346adde3026f692c1d3c64b0fe98bf50cc3b9f8512f586e3c9d690
+```
+
+Same capture with `VICTORY_CHANGE_PROPORTIONAL=1 VICTORY_PERSISTENT_DESC=1`: **identical**
+`mirrored_hash` and remirror≈2258 (replay does not re-arm dirty between remirrors —
+`table_entries_skipped=0`). Correctness OK; remirror wall win is a **game** band, not
+offline. Stress fixture still: remirror 0.365 ms, same hash as prior good tree.
+
+### Cut attempt — BLOCKED on quiet STEADY prove
+
+Prep under HoldSubmit is remirror-heavy (4032: prep 51.9 / remirror 28.6). Prior art:
+`VICTORY_PERSISTENT_DESC` / `VICTORY_CHANGE_PROPORTIONAL`.
+
+| Run | Flags | Result |
+|---|---|---|
+| **4045** | CP=1 + PERSISTENT=1 | **CONFIRMED negative** — load stall draws≈4, wall≈4.5–6.5 s, `sync_prepare`≈300–775 ms (aarch64 texture arm). |
+| **4046** | CP=0 + PERSISTENT=1 | **BLOCKED** — 900 s ended frame=640, never STEADY (draws≤256); late frames wall≈4.7 s / `sync_prepare`≈320 under load1≈31 at GO. Not a usable band. |
+
+Do **not** default either flag on without a quiet STEADY before/after. Next hold_submit cut
+candidates (prior art, still unproved here): remirror classify via `VICTORY_PARALLEL_HOST`
+(arm-parallel); warm list-local dispatch (`perf/lock-shard` uncommitted); offlock prep
+split (larger).
+
+## Band before any cut
+
+| run | wall | host | lock_held | hold_submit | hold_fence | device_mirror | host vs 33 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 4008 (pre-split mirror) | 205.2 | 88.8 | 114.5 | 64.6 | 25.6 | 79.1 | 2.7× |
+| 4032 (plan-only, n=226) | 285.9 | 115.7 | 167.6 | 96.7 | 16.8 | **16.3** | 3.5× |
+
+`wall/max(execute,gpu)`: 4008 = 2.31; 4032 = 2.47. **30 fps not claimed.**
 
 ## Status
 
 | Item | State |
 |---|---|
 | Step-1 exclusive budget (sums to wall) | **CONFIRMED** on 4008 |
-| Top 3 named | **CONFIRMED** offlock_mirror, hold_submit, hold_fence |
-| `guest_host` second pile | **CONFIRMED no** — overlaps lock_held |
-| Step-2 cuts | **pending** |
+| Step-2 plan-only gate | **CONFIRMED** collapse → hold_submit |
+| Parallel `mirror_plan` | **not** this cut |
+| CP default-on | **CONFIRMED no** (4045) |
+| PERSISTENT STEADY prove | **BLOCKED** (4046, no world band) |
+| hold_submit cut landed | **no** — need quiet prove |
 | 30 fps | **not claimed** |
