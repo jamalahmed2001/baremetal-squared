@@ -161,8 +161,6 @@ pub struct NativeHost<B: DescriptorBackend> {
     record_loads: bool,
     /// Counts submission preparations: what a title-placed heap's readability is asked once for.
     prep_scope: Cell<u64>,
-    /// Scratch of [`Self::remirror_tables`]: each record of the table being scanned and its kind.
-    quick: RefCell<Vec<(usize, [u8; 12], Quick)>>,
     /// Entries [`Self::mirror_quick`] wrote or settled, for tests.
     #[cfg(test)]
     quick_mirrored: Cell<u64>,
@@ -672,7 +670,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             dense_entries: std::env::var("VICTORY_DENSE_ENTRIES").as_deref() != Ok("0"),
             record_loads: std::env::var("VICTORY_RECORD_LOADS").as_deref() != Ok("0"),
             prep_scope: Cell::new(0),
-            quick: RefCell::default(),
             #[cfg(test)]
             quick_mirrored: Cell::new(0),
             fast_buffers: std::env::var("VICTORY_BUFFER_FAST").as_deref() != Ok("0"),
@@ -3463,8 +3460,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut exact_from = *at;
             let mut epoch_broke = false;
             if (whole || dirty_only) && self.quick_mirrors(h) {
-                let mut quick = self.quick.take();
-                quick.clear();
+                // Classify buffer is local — stamps / Metal / epoch still cross passes.
+                let mut quick: Vec<(usize, [u8; 12], Quick)> = Vec::new();
                 let classified = self.resources_epoch.get();
                 {
                     let mirrored = h.mirrored.borrow();
@@ -3517,7 +3514,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 } else {
                     checked += (exact_from - *at) as u64;
                 }
-                self.quick.replace(quick);
             }
             let exact_end = end;
             let exact_start = if epoch_broke { exact_from } else if !((whole || dirty_only) && self.quick_mirrors(h)) {
