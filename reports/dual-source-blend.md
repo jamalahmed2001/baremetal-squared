@@ -53,11 +53,11 @@ CARGO_TARGET_DIR=target-dualsource nice -n 15 cargo build --release -j6 -p victo
 | sibling run | **2702** (`wt-writemask` binary `36e3048e1317a5f0` with the same demotion commit) |
 | sibling result | **frame=2414**, rc=143 (900 s TERM), **zero** `Source1` / `Dual source blending` / `writeMask(0xe)` / `validateWithDevice` hits |
 | own binary | `target-dualsource/release/victory` @ `6a777662` sha `d3a81eb5432a05be` |
-| own run | 2705 queued behind fingerprint's lock (`perf/fingerprint-identity`) |
+| own run | 2707 queued behind fingerprint (`perf/fingerprint-identity` on 2706) |
 | unit tests | `victory-backend` lib: 13/13 ok including demote test; `victory-gpu` `dual_source` filters ok |
 
 ## Status
 
 - CONFIRMED: illegal factors are `Src1Color`/`Src1Alpha` from `CB_BLEND` word `f1010f01` DESTBLEND fields; remap + single-attachment `needs_dual_source` gate; unit test; release binary built; sibling prove with the same demotion cleared frame 2220 and reached 2414 with no Metal blend assertion.
-- ASSUMED: remapping SRC1→SRC on multi-target (rather than disabling blend) matches title intent when independent blend copied a dual-source word onto non-dual MRTs; present-pixel A/B not paired on this branch; own-tree 2705 will match sibling once the lock frees.
-- BLOCKED: own arm-capture 2705 waiting on shared `game.lock` (fingerprint agent; do not kill). Short aborted launches 2703/2704 (frame ≤128, no assertion) were process-group kills before settle — not Metal regressions.
+- ASSUMED: remapping SRC1→SRC on multi-target (rather than disabling blend) matches title intent when independent blend copied a dual-source word onto non-dual MRTs; present-pixel A/B not paired on this branch; own-tree 2707 will match sibling once the lock frees.
+- BLOCKED: own arm-capture 2707 waiting on shared `game.lock` (fingerprint agent; do not kill).
