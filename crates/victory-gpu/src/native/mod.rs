@@ -41,6 +41,7 @@ pub(crate) mod descriptor_trace;
 pub mod store_sites;
 pub(crate) mod parallel_host;
 pub(crate) mod slot_group;
+pub(crate) mod table_reuse;
 pub mod descriptors;
 pub mod freed;
 mod entries;

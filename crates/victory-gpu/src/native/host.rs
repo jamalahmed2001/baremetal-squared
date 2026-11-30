@@ -170,6 +170,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Preparations reused so far ([`Self::prep_reused`]).
     prep_reused: Cell<u64>,
     clean_tables: table_clean::CleanTables,
+    /// Spans remirrored this execute (`VICTORY_TABLE_REUSE=1`).
+    table_reuse: super::table_reuse::Seen,
     persistent_tables: table_clean::PersistentTables,
     last_pool: PoolHit<B::Buffer>,
     release_generation: Cell<u64>,
@@ -702,6 +704,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             prep_reuse: std::env::var("VICTORY_PREP_REUSE").as_deref() != Ok("0"),
             prep_reused: Cell::new(0),
             clean_tables: Default::default(),
+            table_reuse: Default::default(),
             persistent_tables: Default::default(),
             last_pool: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
@@ -3440,6 +3443,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if end <= at {
             return true;
         }
+        if super::table_reuse::enabled() && self.table_reuse.covers(h.start, at, end) {
+            #[cfg(target_os = "macos")]
+            if self.trace_mirrors {
+                frame_time::count(Metric::TableClean, 1);
+                frame_time::count(Metric::TableEntriesSkipped, end.saturating_sub(at) as u64);
+            }
+            return true;
+        }
         let pool_gen = self.memory.generation();
         #[cfg(target_os = "macos")]
         let use_store_marks = super::store_sites::use_marks();
@@ -3458,6 +3469,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             memory: pool_gen, resources: self.resources_epoch.get(), spans: self.spans_made.get(),
         };
         if self.clean_tables.contains(table, dependencies) {
+            if super::table_reuse::enabled() {
+                self.table_reuse.mark(h.start, at, end);
+            }
             #[cfg(target_os = "macos")]
             if self.trace_mirrors {
                 frame_time::count(Metric::TableClean, 1);
@@ -3649,6 +3663,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if marked {
             self.clean_tables.mark(table, dependencies);
             self.persistent_tables.mark(table, dependencies);
+        }
+        if complete && super::table_reuse::enabled() {
+            self.table_reuse.mark(h.start, at, end);
         }
         super::descriptor_trace::record(h.start, checked, changed);
         marked
@@ -5795,6 +5812,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         drop(follow);
         let _tables = self.clean_tables.begin(self.table_clean);
+        self.table_reuse.clear();
         self.remirror_lists_grouped(lists);
         self.prep_scope.set(self.prep_scope.get() + 1);
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
