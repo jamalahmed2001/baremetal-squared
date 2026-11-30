@@ -60,18 +60,23 @@ From `reports/lock-architecture.md` (pre-change world medians): lock_held 222.2,
 |---|---|---|
 | Unit / build | **CONFIRMED** | `cargo build --release -p victory` (native, `target-locksplit`); census (2), host_thread order (1), idle_split (1) tests pass |
 | TITLE wait 8× | **ASSUMED** | BareMetalVI #457 measured 1311→161 ms; port mirrors their switch-gated code paths |
-| World band wall / `idle_starved` | **BLOCKED** | No world prove completed in this session (game at `…/gta6-as-compat/bin`; prove not started under the game lock) |
-| Present pixel-identical / timeout CB | **BLOCKED** | Needs paired A/B with switches off vs `HOST_THREAD=1 LOCK_SPLIT=1 HOST_PRESENT=1 CENSUS_ONCE=1` + `TRACE_FRAME_TIME=1 TRACE_GPU_IDLE=1` |
-| Offline `host_ms` for #457 | **BLOCKED** | Same — show from prove / host replay when run |
+| World band wall / `idle_starved` | **BLOCKED** | Game lock held by `wt-ambient` (`gtimeout`/`victory` pid 54944/54945). Early native launch without `VICTORY_LIFT_DIR` failed: `Error: VICTORY_LIFT_DIR names the folder…` (log `upstream/runs/locksplit-on-20261130-234819/victory.log`) |
+| Present pixel-identical / timeout CB | **BLOCKED** | Needs paired A/B once the game lock is free |
+| Offline `host_ms` for #457 | **BLOCKED** | Same |
 
 ### Suggested prove env (off → on)
 
 ```bash
+export VICTORY_LIFT_DIR=/Users/jamalahmed/Desktop/Projects/gta6-as-compat/lift-arm64
+GAME=/Users/jamalahmed/Desktop/Projects/gta6-as-compat/game/drop-in
+BIN=target-locksplit/release/victory   # native arm64 from this worktree
 # meter
 VICTORY_TRACE_FRAME_TIME=1 VICTORY_TRACE_GPU_IDLE=1
 # stack
 VICTORY_NATIVE_HOST_THREAD=1 VICTORY_NATIVE_HOST_PRESENT=1 \
 VICTORY_NATIVE_LOCK_SPLIT=1 VICTORY_NATIVE_CENSUS_ONCE=1
+/usr/bin/lockf -k /tmp/victory-game.lock timeout 150 nice "$BIN" run --execute --headless \
+  --console series-s --unimplemented zero "$GAME/game_scarlett_master.exe"
 ```
 
 Bar when green: `lock_wait` / TITLE wait down (~8×), world `wall` down, `gpu_idle` / `idle_starved` down, present pixel-identical, counts unchanged, no new `kIOGPUCommandBufferCallbackErrorTimeout`.
