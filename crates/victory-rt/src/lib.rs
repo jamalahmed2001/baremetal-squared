@@ -125,6 +125,7 @@ struct Rt {
     fault_install: FaultInstall,
     watch_install: WatchInstall,
     store_hook_install: StoreHookInstall,
+    store_hook_install_slot: Option<StoreHookInstallSlot>,
     store_hook_arm: StoreHookArm,
     store_hook_clear: StoreHookClear,
     store_hook_armed: StoreHookArmed,
@@ -139,6 +140,7 @@ type ImageOfPc = unsafe extern "C" fn(u64) -> u64;
 type FaultInstall = unsafe extern "C" fn(unsafe extern "C" fn(*const Fault));
 type WatchInstall = unsafe extern "C" fn(unsafe extern "C" fn(u64, u64) -> i32);
 type StoreHookInstall = unsafe extern "C" fn(unsafe extern "C" fn(u64));
+type StoreHookInstallSlot = unsafe extern "C" fn(unsafe extern "C" fn(u64, u64));
 type StoreHookArm = unsafe extern "C" fn(*const u64, *const u64, u32, u64) -> i32;
 type StoreHookClear = unsafe extern "C" fn();
 type StoreHookArmed = unsafe extern "C" fn() -> i32;
@@ -302,6 +304,15 @@ pub fn open(dylib: &Path) -> Result<()> {
             store_hook_install: std::mem::transmute::<*mut c_void, StoreHookInstall>(sym(
                 "rt_store_hook_install",
             )?),
+            store_hook_install_slot: {
+                let c = CString::new("rt_store_hook_install_slot")?;
+                let p = dlsym(lib, c.as_ptr());
+                if p.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*mut c_void, StoreHookInstallSlot>(p))
+                }
+            },
             store_hook_arm: std::mem::transmute::<*mut c_void, StoreHookArm>(sym("rt_store_hook_arm")?),
             store_hook_clear: std::mem::transmute::<*mut c_void, StoreHookClear>(sym(
                 "rt_store_hook_clear",
@@ -399,6 +410,23 @@ pub fn install_store_hook(dirty: unsafe extern "C" fn(u64)) {
     let rt = RT.get().expect("no host loaded");
     // SAFETY: forwarded.
     unsafe { (rt.store_hook_install)(dirty) };
+}
+
+/// Installs the per-store slot note (`addr`, byte count) for descriptor store-site marks (#43).
+/// No-op when the loaded `librt` lacks `rt_store_hook_install_slot`.
+pub fn install_store_hook_slot(slot: unsafe extern "C" fn(u64, u64)) {
+    let Some(rt) = RT.get() else {
+        return;
+    };
+    if let Some(install) = rt.store_hook_install_slot {
+        // SAFETY: forwarded; optional symbol from a rebuilt librt.
+        unsafe { install(slot) };
+    }
+}
+
+/// Whether the loaded runtime exposes per-store slot notes.
+pub fn store_hook_slot_ready() -> bool {
+    RT.get().is_some_and(|rt| rt.store_hook_install_slot.is_some())
 }
 
 /// Pauses the host pure-guest frame-time clock around each `import_call`. Needs a loaded host.

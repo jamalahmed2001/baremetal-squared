@@ -110,10 +110,14 @@ void rt_fault_install(RtFaultHook hook);
 typedef int (*RtWatchHook)(u64 addr, u64 pc);
 void rt_watch_install(RtWatchHook hook);
 /* Store hook (reports/arm-store-hook.md): mark dirty pages on shared stores without mprotect.
- * `dirty` is called at most once per page per arm (open-once). Arm with the watched [start,end) ranges
- * and the OS page size; empty n or clear() disarms. Returns 0 if the range table could not hold them. */
+ * `dirty` is called at most once per page per arm (open-once). Optional `slot` is called on every
+ * store that hits a watched range (addr, byte count) so descriptor remirror can mark slots (#43).
+ * Arm with the watched [start,end) ranges and the OS page size; empty n or clear() disarms.
+ * Returns 0 if the range table could not hold them. */
 typedef void (*RtDirtyFn)(u64 page);
+typedef void (*RtSlotFn)(u64 addr, u64 n);
 void rt_store_hook_install(RtDirtyFn dirty);
+void rt_store_hook_install_slot(RtSlotFn slot);
 int rt_store_hook_arm(const u64 *starts, const u64 *ends, unsigned n, u64 page);
 void rt_store_hook_clear(void);
 int rt_store_hook_armed(void);

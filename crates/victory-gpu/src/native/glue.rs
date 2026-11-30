@@ -948,7 +948,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             if super::change_proportional::descriptor_signal() {
                 arm_heaps = Some(t.host.heap_ranges());
                 arm_textures = Some(t.texture_watch_ranges());
-            } else if super::descriptor_trace::sites() {
+            } else if super::store_sites::wanted() || super::descriptor_trace::sites() {
                 arm_heaps = Some(t.host.heap_ranges());
                 arm_sites = true;
             } else if victory_platform::watch::active() {
@@ -965,7 +965,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             if super::change_proportional::descriptor_signal() {
                 arm_heaps = Some(t.host.heap_ranges());
                 arm_textures = Some(t.texture_watch_ranges());
-            } else if super::descriptor_trace::sites() {
+            } else if super::store_sites::wanted() || super::descriptor_trace::sites() {
                 arm_heaps = Some(t.host.heap_ranges());
                 arm_sites = true;
             } else if victory_platform::watch::active() {
@@ -977,6 +977,16 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         super::change_proportional::arm(heaps, textures);
     } else if arm_sites {
         if let Some(heaps) = arm_heaps.as_ref() {
+            if super::store_sites::wanted() {
+                #[cfg(target_arch = "aarch64")]
+                victory_platform::watch::prefer_store_hook(
+                    victory_platform::watch::store_hook_available(),
+                );
+                #[cfg(not(target_arch = "aarch64"))]
+                victory_platform::watch::prefer_store_hook(false);
+            } else {
+                victory_platform::watch::prefer_store_hook(false);
+            }
             victory_platform::watch::watch(heaps);
         }
     } else if arm_clear {

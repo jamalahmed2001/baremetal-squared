@@ -447,6 +447,7 @@ void rt_watch_install(RtWatchHook hook) { watch_hook = hook; }
 /* ---- store hook: watched ranges without mprotect (reports/arm-store-hook.md) ---- */
 enum { RT_STORE_RANGES = 64, RT_STORE_OPEN = 4096 };
 static RtDirtyFn store_dirty_fn;
+static RtSlotFn store_slot_fn;
 static volatile int store_hook_on;
 static u64 store_page, store_page_mask;
 static unsigned store_n;
@@ -462,6 +463,7 @@ static __thread int tls_last_hit;
 static __thread u64 tls_added_page;
 
 void rt_store_hook_install(RtDirtyFn dirty) { store_dirty_fn = dirty; }
+void rt_store_hook_install_slot(RtSlotFn slot) { store_slot_fn = slot; }
 
 void rt_store_hook_clear(void) {
   store_hook_on = 0;
@@ -542,8 +544,12 @@ void rt_note_store_n(u8 *p, u64 n) {
   u64 end = addr + n;
   u64 page = addr & ~store_page_mask;
   u64 last = (end - 1) & ~store_page_mask;
-  /* Already opened this generation: page is in the table; no open-add / dirty. */
-  if (page == last && page == tls_added_page) return;
+  /* Already opened this generation: still note every store for slot marks (#43). */
+  if (page == last && page == tls_added_page) {
+    if (store_slot_fn) store_slot_fn(addr, n);
+    return;
+  }
+  int any_hit = 0;
   for (;;) {
     int hit;
     if (page == tls_last_page) hit = tls_last_hit;
@@ -552,13 +558,17 @@ void rt_note_store_n(u8 *p, u64 n) {
       tls_last_page = page;
       tls_last_hit = hit;
     }
-    if (hit && page != tls_added_page) {
-      if (store_open_add(page) && store_dirty_fn) store_dirty_fn(page);
-      tls_added_page = page;
+    if (hit) {
+      any_hit = 1;
+      if (page != tls_added_page) {
+        if (store_open_add(page) && store_dirty_fn) store_dirty_fn(page);
+        tls_added_page = page;
+      }
     }
     if (page == last) break;
     page += store_page;
   }
+  if (any_hit && store_slot_fn) store_slot_fn(addr, n);
 }
 
 /* Runs on the faulting thread after the signal handler returned into it: the stack is the thread's own, below the

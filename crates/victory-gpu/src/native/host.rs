@@ -2132,6 +2132,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             records: Cell::new(super::list::Records::Title(None)),
         });
         self.heaps.borrow_mut().push(heap.clone());
+        #[cfg(target_os = "macos")]
+        super::store_sites::adopt(start, count, kind == HeapKind::Resource);
         Ok(heap)
     }
 
@@ -2197,6 +2199,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// The title released the heap whose descriptors start at `start`.
     pub fn drop_heap(&self, start: u64) {
+        #[cfg(target_os = "macos")]
+        super::store_sites::let_go(start);
         self.clean_tables.invalidate(start, 0, usize::MAX);
         self.persistent_tables.invalidate(start, 0, usize::MAX);
         // Lists recorded earlier may still bind it: its memory is the title's to free now.
@@ -3041,6 +3045,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !super::parallel_host::enabled() {
             return false;
         }
+        // Slot marks are serial (one take per remirror).
+        if super::store_sites::use_marks() {
+            return false;
+        }
         let pool_gen = self.memory.generation();
         // Sparse dirty-only visits stay on the serial remirror path.
         if super::change_proportional::dirty_only_ok() {
@@ -3277,7 +3285,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         false
     }
 
-    /// Dirty-page index ranges when `VICTORY_PERSISTENT_DESC` deps still match; else the full span.
+    /// Marked-slot or dirty-page index ranges when those switches apply; else the full span.
     fn remirror_visit_ranges(
         &self,
         table: (u64, usize, usize),
@@ -3314,6 +3322,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return;
         }
         let pool_gen = self.memory.generation();
+        #[cfg(target_os = "macos")]
+        let use_store_marks = super::store_sites::use_marks();
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             let (mut checked, mut changed) = (0, 0);
@@ -3339,6 +3349,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 continue;
             }
+            #[cfg(target_os = "macos")]
+            let (visit, dirty_only) = if use_store_marks {
+                let runs = super::store_sites::take_span(h.start, *at, end);
+                if runs.is_empty() {
+                    self.remirror_visit_ranges(table, dependencies, h.start, step)
+                } else {
+                    (runs, true)
+                }
+            } else {
+                self.remirror_visit_ranges(table, dependencies, h.start, step)
+            };
+            #[cfg(not(target_os = "macos"))]
             let (visit, dirty_only) = self.remirror_visit_ranges(table, dependencies, h.start, step);
             #[cfg(target_os = "macos")]
             if self.trace_mirrors { frame_time::count(Metric::TableScan, 1); }

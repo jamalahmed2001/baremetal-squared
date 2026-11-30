@@ -37,6 +37,8 @@ pub mod addr;
 pub(crate) mod change_proportional;
 pub mod console_state;
 pub(crate) mod descriptor_trace;
+#[cfg(target_os = "macos")]
+pub mod store_sites;
 pub(crate) mod parallel_host;
 pub mod descriptors;
 pub mod freed;

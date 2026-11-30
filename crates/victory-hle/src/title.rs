@@ -149,6 +149,8 @@ pub mod arm64 {
         victory_rt::install_fault_hook(on_fault);
         victory_rt::install_watch_hook(on_watch_fault);
         victory_rt::install_store_hook(on_store_dirty);
+        victory_rt::install_store_hook_slot(on_store_slot);
+        victory_gpu::native::store_sites::set_slot_ready(victory_rt::store_hook_slot_ready());
         victory_gpu::frame_time::set_import_name_fn(victory_rt::current_import_ptr);
 
         victory_rt::install_guest_import_hooks(
@@ -172,6 +174,10 @@ pub mod arm64 {
 
     unsafe extern "C" fn on_store_dirty(page: u64) {
         victory_platform::watch::mark_dirty(page as usize);
+    }
+
+    unsafe extern "C" fn on_store_slot(addr: u64, n: u64) {
+        victory_gpu::native::store_sites::note_store(addr, n);
     }
 
     fn store_hook_arm(ranges: &[(usize, usize)], page: usize) -> bool {
