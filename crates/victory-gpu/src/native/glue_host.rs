@@ -96,6 +96,20 @@ pub(super) fn post_submit(queue: This, lists: &[This]) -> bool {
     if on_host_thread() {
         return false;
     }
+    // `VICTORY_NATIVE_LOCK_SPLIT`: every list split — copy ops under the list mutex and replay on
+    // the host thread without the submitting thread taking TITLE.
+    if let Some(ops) = split::all_ops(lists) {
+        let queue = queue as usize;
+        post(move || {
+            let Some(copied) =
+                with_title_kind(Metric::HoldSubmit, |t| UnderTitle(split::replay_all(t, &ops)))
+            else {
+                return;
+            };
+            submit_from(queue as This, &[], Some(copied));
+        });
+        return true;
+    }
     let Some(copied) = with_title_kind(Metric::HoldSubmit, |t| UnderTitle(copy_segments(t, lists)))
     else {
         return false;

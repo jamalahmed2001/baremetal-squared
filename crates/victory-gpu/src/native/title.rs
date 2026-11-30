@@ -129,7 +129,21 @@ pub struct TitleList<B: GraphicsBackend> {
     /// its draw, and the title resources bound as targets (for the target trace).
     pub strides: Vec<u32>,
     pub target_keys: Vec<usize>,
+    /// `VICTORY_NATIVE_LOCK_SPLIT`: whether this recording keeps its calls as [`Op`]s (chosen at
+    /// the first call after `Reset` or creation; `None` until then), and those calls in order.
+    pub split: Option<bool>,
+    pub ops: Vec<Op>,
 }
+
+/// One recorded call of a list in split mode (`VICTORY_NATIVE_LOCK_SPLIT`): a `glue` entry
+/// point with its arguments, made again by `TITLE`'s holder at submission (`glue_split.rs`).
+#[derive(Clone)]
+pub struct Op(pub Arc<dyn Fn(crate::object::This)>);
+// SAFETY: an op captures only plain data (title object addresses used as keys, title addresses,
+// descriptor records, values), never a host object or an `Rc`; it runs under `TITLE` only.
+unsafe impl Send for Op {}
+// SAFETY: TITLE serializes calls to the op, which holds no thread-affine values.
+unsafe impl Sync for Op {}
 
 /// The formats of a draw's bound colour and depth targets.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -151,6 +165,8 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
             targets_ready: true,
             strides: Vec::new(),
             target_keys: Vec::new(),
+            split: None,
+            ops: Vec::new(),
         }
     }
 }
@@ -159,6 +175,11 @@ impl<B: GraphicsBackend> TitleList<B> {
     /// `Reset`.
     pub fn reset(&mut self) {
         *self = TitleList::default();
+    }
+
+    /// Nothing recorded directly (a split recording keeps its calls in `ops` only).
+    pub fn is_pristine(&self) -> bool {
+        self.done.is_empty() && self.waits.is_empty() && self.list.is_empty()
     }
 
     /// A wait recorded at the current position: at the start of the segment if it has no commands
