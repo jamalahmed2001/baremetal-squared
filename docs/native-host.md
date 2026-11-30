@@ -778,6 +778,17 @@ field the table gives as 0: a buffer's stride or swizzle" (290), "a descriptor's
 format read as data" (14) and "a register joining a lane mask and data, read as data" (1). Test:
 `resource::tests::a_descriptor_spilled_again_in_a_loop_is_still_the_load`.
 
+**What the host reports as a null image's size.** A texture entry of a resource heap that no
+view was written to is the zeroed entry the backend made the heap with (`create_heap`), as is
+one whose texture was released or evicted (`clear_entry`); a size query of it reads 0 by 0 on
+Metal, which is what the null test above takes for a null view. A view of no resource
+(`create_srv` with a null resource, D3D12's null descriptor) used to leave the entry as it was,
+so a size query read the size of the texture shown there before; `NativeHost::mirror` now clears
+the entry for it. Test (Metal): `heap_tests::a_texture_entry_never_written_or_null_has_size_0`
+(0 by 0 never written, 5 by 8 for a view, 0 by 0 again after a null view; the last refused to
+mirror before). Still not 0: a record the title zeroes with plain stores keeps its old entry
+(as for buffers, see the stride table), so a size query there reads the old view's size.
+
 **Descriptors spilled on several paths.** The console compiler spills descriptor dwords to lanes
 of a VGPR (`v_writelane_b32`) and reads them back (`v_readlane_b32`) after joins where the arms
 spilled different descriptors to the same lanes (a register allocator's spill slots: one VGPR
