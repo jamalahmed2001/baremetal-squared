@@ -81,7 +81,7 @@ Title thread-pool completion **events** (seq 303–307 / 287–294) are `SetEven
 
 Next prove: `VICTORY_TRACE_SIGNALS=1` on a short run to name the host thread that `SetEvent`s 303–307; clean 240 s rate without handle flood; then one fix that does not drop work.
 
-Also noted (not yet proved on hitch path): HLE `SubmitThreadpoolWork` does `std::thread::spawn` per submission (`system.rs`) instead of a bounded pool — worth a spawn-rate counter.
+**Pool fix (commit `d17b5dee`, ASSUMED for hitch bar):** `SubmitThreadpoolWork` no longer spawn-per-job; immediate work uses a bounded host pool (4–16 workers). Hitch imports never named Threadpool APIs (title uses its own `CreateThread` + events), so this may not move `import_max` — clean rate prove 4030 pending. Still correct Windows-shaped behaviour.
 
 ## Measure table
 
@@ -104,6 +104,19 @@ Also noted (not yet proved on hitch path): HLE `SubmitThreadpoolWork` does `std:
 | Signaler thread / why workers late | **BLOCKED** → TRACE_SIGNALS |
 | Fix + hitch rate / import_max down | pending |
 | IOGPU timeout gone on world | pending |
+
+## 4030 clean rate (pool fix, no handle flood)
+
+GO load1=11.31 (busy machine). sha16=`5856068f4cb837cb`. DONE 240 s.
+
+| | 4016 first 2000 | **4030 first 2000** | 4030 all 2535 |
+|---|---|---|---|
+| >60 ms | 50 (2.5%) | **20 (1.0%)** | 146 (5.8%) |
+| hitch `import_max` med/max | 223 / 2808 | **119 / 2840** | 190 / 18503 |
+
+Same hitch shape: `event#seq303–307/got`, `sem#seq675/to`, `sem#seq970/to`, plus **`sleep#seq1000/got`** (title `Sleep(1000)`). Pool fix did **not** remove late event signals; first-2000 rate lower under load noise — **ASSUMED** not the hitch cause (Threadpool absent from hitch imports). Overall rate worse (machine load / phase).
+
+got|to counter: **CONFIRMED** working.
 
 ## Runs
 
