@@ -2576,6 +2576,9 @@ fn color_attachments(arr: &MTLRenderPipelineColorAttachmentDescriptorArray, d: &
         let a = unsafe { arr.objectAtIndexedSubscript(i) };
         a.setPixelFormat(pixel_format(*f));
         let state = d.color_state.get(i).copied().unwrap_or_default();
+        // `CB_TARGET_MASK` / D3D write mask may be RGB-only (0x7 → Metal 0xe). Shared-exponent
+        // targets only accept All or None; clamp there, keep a real mask elsewhere.
+        let write = f.metal_color_write_mask(state.write_mask);
         let mut mask = MTLColorWriteMask::empty();
         for (bit, channel) in [
             MTLColorWriteMask::Red,
@@ -2586,7 +2589,7 @@ fn color_attachments(arr: &MTLRenderPipelineColorAttachmentDescriptorArray, d: &
         .into_iter()
         .enumerate()
         {
-            if state.write_mask >> bit & 1 != 0 {
+            if write >> bit & 1 != 0 {
                 mask |= channel;
             }
         }

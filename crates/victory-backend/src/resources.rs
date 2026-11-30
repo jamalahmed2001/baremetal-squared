@@ -118,6 +118,25 @@ impl Format {
         matches!(self, D32Float | D32FloatS8 | D16Unorm)
     }
 
+    /// Metal rejects per-channel colour write masks for this format: only All or None are valid
+    /// (`MTLPixelFormatRGB9E5Float`, shared exponent). Other colour formats keep a real mask.
+    pub fn color_write_mask_all_or_none(self) -> bool {
+        matches!(self, Format::Rgb9e5Float)
+    }
+
+    /// Channels written for a Metal colour attachment from a D3D-style mask (bit 0 red .. bit 3
+    /// alpha). Formats with no per-channel write mask clamp a non-zero partial mask to All so a
+    /// meaningful write (for example RGB `0x7` → Metal `0xe` on `RGB9E5Float`) still lands; None
+    /// stays None. Formats that support per-channel masks keep `mask` as-is.
+    pub fn metal_color_write_mask(self, mask: u8) -> u8 {
+        let mask = mask & 0xf;
+        if self.color_write_mask_all_or_none() && mask != 0 && mask != 0xf {
+            0xf
+        } else {
+            mask
+        }
+    }
+
     /// Uncompressed colour formats that can view the same texels without copying or conversion.
     /// Depth and block formats are outside this rule, even when their element sizes match.
     pub fn color_castable(self, to: Format) -> bool {

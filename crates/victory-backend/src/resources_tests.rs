@@ -59,6 +59,22 @@ fn format_integer_and_depth_flags() {
     }
 }
 
+/// Shared-exponent targets only accept Metal All/None. A D3D RGB mask (0x7 → Metal 0xe) must
+/// become All so pipeline creation does not assert; RGBA8 keeps the partial mask; None stays.
+#[test]
+fn rgb9e5_write_mask_clamps_partial_to_all() {
+    assert!(Format::Rgb9e5Float.color_write_mask_all_or_none());
+    assert!(!Format::Rgba8Unorm.color_write_mask_all_or_none());
+    assert!(!Format::Rg11b10Float.color_write_mask_all_or_none());
+    // Run 2000 crash: CB_TARGET_MASK nibble 0x7 → Metal writeMask(0xe) on RGB9E5Float.
+    assert_eq!(Format::Rgb9e5Float.metal_color_write_mask(0x7), 0xf);
+    assert_eq!(Format::Rgb9e5Float.metal_color_write_mask(0xe), 0xf);
+    assert_eq!(Format::Rgb9e5Float.metal_color_write_mask(0), 0);
+    assert_eq!(Format::Rgb9e5Float.metal_color_write_mask(0xf), 0xf);
+    assert_eq!(Format::Rgba8Unorm.metal_color_write_mask(0x7), 0x7);
+    assert_eq!(Format::Rgba8Unorm.metal_color_write_mask(0xe), 0xe);
+}
+
 #[test]
 fn format_row_bytes_counts_whole_blocks() {
     assert_eq!(Format::Rgba8Unorm.row_bytes(3), 12);
