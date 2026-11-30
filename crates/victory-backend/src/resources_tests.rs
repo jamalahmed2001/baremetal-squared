@@ -143,6 +143,32 @@ fn vertex_format_byte_size_matches_the_d3d12_element_sizes() {
     assert_eq!(VertexFormat::Uint4.byte_size(), 16);
 }
 
+/// Run 2100: guessed `CB_BLEND` word `f1010f01` puts Src1Color/Src1Alpha on every MRT.
+/// Metal rejects Source1* on target 1+ (and with multiple attachments); remap keeps the blend.
+#[test]
+fn dual_source_factors_demote_to_first_source() {
+    let b = Blend {
+        src: BlendFactor::Src1Color,
+        dst: BlendFactor::InvSrc1Color,
+        op: BlendOp::Add,
+        src_alpha: BlendFactor::Src1Alpha,
+        dst_alpha: BlendFactor::InvSrc1Alpha,
+        op_alpha: BlendOp::Add,
+    };
+    assert!(b.second_source());
+    let d = b.without_second_source();
+    assert!(!d.second_source());
+    assert_eq!(
+        (d.src, d.dst, d.src_alpha, d.dst_alpha),
+        (
+            BlendFactor::SrcColor,
+            BlendFactor::InvSrcColor,
+            BlendFactor::SrcAlpha,
+            BlendFactor::InvSrcAlpha
+        )
+    );
+}
+
 #[test]
 fn blend_second_source_reads_only_the_src1_factors() {
     let plain = Blend {
