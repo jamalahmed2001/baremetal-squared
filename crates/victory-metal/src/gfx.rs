@@ -35,9 +35,20 @@ fn sync_model_fence() -> bool {
 
 // Non-timeout CB errors (SubmissionsIgnored/Internal/PageFault) can leave heap.buf wild; mirrors fail closed.
 static DEVICE_FAILED: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static DEVICE_FAIL_TEST_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+#[cfg(test)]
+std::thread_local! {
+    static OWNS_FAIL_GATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 #[inline]
 pub fn device_failed() -> bool {
+    #[cfg(test)]
+    if !OWNS_FAIL_GATE.with(std::cell::Cell::get) {
+        let _gate = DEVICE_FAIL_TEST_GATE.read().unwrap_or_else(|e| e.into_inner());
+        return DEVICE_FAILED.load(AtomicOrdering::Acquire);
+    }
     DEVICE_FAILED.load(AtomicOrdering::Acquire)
 }
 
@@ -7085,12 +7096,14 @@ mod heap_set_tests {
     /// After a non-timeout CB failure, heap writes must not call into Metal (wild `heap.buf`).
     #[test]
     fn heap_entry_fails_closed_after_device_error() {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Exclusive write gate: other tests block in device_failed()'s read lock until we clear.
+        OWNS_FAIL_GATE.with(|c| c.set(true));
+        let _gate = DEVICE_FAIL_TEST_GATE.write().unwrap_or_else(|e| e.into_inner());
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
                 set_device_failed_for_test(false);
+                OWNS_FAIL_GATE.with(|c| c.set(false));
             }
         }
         let _reset = Reset;
