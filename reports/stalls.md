@@ -118,6 +118,18 @@ Same hitch shape: `event#seq303–307/got`, `sem#seq675/to`, `sem#seq970/to`, pl
 
 got|to counter: **CONFIRMED** working.
 
+## Signaler (CONFIRMED, 4031 TRACE_SIGNALS)
+
+90 s run. `SetEvent` on hitch events is **guest** code:
+
+| seq | SetEvent count | host_thread |
+|---|---|---|
+| 303 | 42694 | `title-thread` (most), `title-main` |
+| 304–307 | thousands each | `title-thread` |
+| 675 ReleaseSemaphore | **2** in 90 s | `title-thread` |
+
+Not host fence / DStorage / `tp-work-*`. Late `event#seq303–307/got` means title workers pause for seconds between pulses (they still pulse ~500/s average — long waits are gaps). `sem#seq675` almost never released.
+
 ## Runs
 
 - 4016 baseline: `Native-Victory-arm64-recomp/runs/next-004016.log`

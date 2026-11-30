@@ -712,27 +712,34 @@ impl Waitable {
     }
 }
 
-fn wait_object_kind(handle: *mut c_void) -> &'static str {
-    match lock(&HANDLES).get(&(handle as usize)) {
-        Some(Object::Event(_)) => {
-            if crate::fence_completion_event(handle as usize) {
-                "fence_event"
-            } else {
-                "event"
+/// One HANDLES take for kind + waitable; create-seq read separately (no nested locks).
+fn waitable_kind_seq(handle: *mut c_void) -> Option<(Waitable, &'static str, u32)> {
+    let key = handle as usize;
+    let (waitable, kind) = {
+        let handles = lock(&HANDLES);
+        match handles.get(&key) {
+            Some(Object::Event(e)) => {
+                let kind = if crate::fence_completion_event(key) {
+                    "fence_event"
+                } else {
+                    "event"
+                };
+                (Waitable::Event(e.clone()), kind)
             }
+            Some(Object::Thread(t)) => (Waitable::Event(t.done.clone()), "thread"),
+            Some(Object::Semaphore(s)) => (Waitable::Semaphore(s.clone()), "sem"),
+            Some(Object::Mutex(m)) => (Waitable::Mutex(m.clone()), "mutex"),
+            Some(Object::Timer(t)) => (Waitable::Event(t.event.clone()), "timer"),
+            _ => return None,
         }
-        Some(Object::Semaphore(_)) => "sem",
-        Some(Object::Thread(_)) => "thread",
-        Some(Object::Mutex(_)) => "mutex",
-        Some(Object::Timer(_)) => "timer",
-        _ => "other",
-    }
+    };
+    let seq = lock(&HANDLE_SEQ).get(&key).copied().unwrap_or(0);
+    Some((waitable, kind, seq))
 }
 
 pub extern "system" fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32 {
     let timeout = (ms != INFINITE).then(|| Duration::from_millis(u64::from(ms)));
-    let kind = wait_object_kind(handle);
-    let Some(object) = Waitable::of(handle) else {
+    let Some((object, kind, seq)) = waitable_kind_seq(handle) else {
         set_error(ERROR_INVALID_HANDLE);
         return WAIT_FAILED;
     };
@@ -741,9 +748,7 @@ pub extern "system" fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32 
     let elapsed = started.elapsed();
     if victory_gpu::frame_time::enabled() {
         victory_gpu::frame_time::note_wait(kind, ms, elapsed, got);
-        // Long waits: name the create-seq so a hitch can be tied to a handle without guest frames.
         if elapsed.as_millis() >= 50 {
-            let seq = lock(&HANDLE_SEQ).get(&(handle as usize)).copied().unwrap_or(0);
             victory_gpu::frame_time::note_long_wait(kind, seq, elapsed, got);
         }
     }
