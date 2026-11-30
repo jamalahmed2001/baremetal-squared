@@ -419,9 +419,13 @@ impl PresentBackend for Metal {
             }
             e.endEncoding();
             let probe = if counting_green() { probe_pixels(self, &cb, &src) } else { None };
-            // Stage before presentDrawable: Core Animation owns the drawable afterward.
+            // Stage before presentDrawable when a dump may read it (CA owns the drawable after).
             let (rw, rh, rfmt) = (target.width(), target.height(), target.pixelFormat());
-            let staged = stage_drawable(self, &cb, &target);
+            let staged = if staging_readback() {
+                stage_drawable(self, &cb, &target)
+            } else {
+                None
+            };
             cb.presentDrawable(ProtocolObject::from_ref(&*drawable));
             cb.commit();
             if counting_green() {
@@ -441,6 +445,22 @@ impl PresentBackend for Metal {
             *surface.last.borrow_mut() = Some(target);
             surface.frames.set(surface.frames.get() + 1);
             Ok(true)
+        })
+    }
+}
+
+/// Full-frame staging blit: on for FRAME_DUMP / TRACE_RUN_PRESENT, or always in tests (cfg).
+fn staging_readback() -> bool {
+    #[cfg(test)]
+    {
+        return true;
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("VICTORY_FRAME_DUMP").is_some()
+                || std::env::var_os("VICTORY_TRACE_RUN_PRESENT").is_some()
         })
     }
 }
