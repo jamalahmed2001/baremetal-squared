@@ -139,6 +139,10 @@ metrics! {
     Resident => ("resident", Ms),
     PrepReuse => ("prep_reuse", Count),
     EncodeReplay => ("encode_replay", Count),
+    FingerDup => ("finger_dup", Count),
+    FingerRecent => ("finger_recent", Count),
+    FingerConstDup => ("finger_const_dup", Count),
+    FingerShapeDup => ("finger_shape_dup", Count),
     Backend => ("backend", Ms),
     Cbs => ("cbs", Count),
     PassesCompute => ("passes_compute", Count),
@@ -261,6 +265,14 @@ fn gpu_idle_from_intervals(intervals: &[(u64, u64)]) -> (u64, u64) {
 }
 
 static TOTAL: Counters = Counters::new();
+
+/// Bumped each [`report`] so hosts can reset per-frame identity sets with the interval.
+static INTERVAL: AtomicU64 = AtomicU64::new(1);
+
+/// Current frame-time interval id (changes each present when the switch is on).
+pub fn interval_id() -> u64 {
+    INTERVAL.load(Relaxed)
+}
 
 struct Snapshot {
     values: [u64; N],
@@ -861,6 +873,7 @@ pub fn report() -> Option<FrameTimingSnap> {
     // Same for outermost imports that span presents (long Wait/Sleep).
     charge_open_imports(wall);
     let snapshot = TOTAL.snapshot();
+    INTERVAL.fetch_add(1, Relaxed);
     let wall_ms = wall.as_secs_f64() * 1e3;
     tracing::warn!("frame time: wall={wall_ms:.1}{snapshot}");
     if let Some((waits, takes)) = take_lock_site_lines() {
