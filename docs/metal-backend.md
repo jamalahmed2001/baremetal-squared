@@ -710,7 +710,10 @@ and raises fence values.
   (`CreateShaderResourceViewPlaced`) are made by the view; layouts the host cannot address are counted.
 - **Present**: `native::set_layer(CAMetalLayer*)` (the app's, or `native::create_layer` for one without a
   window) and `PresentX` draws the first resource of the largest plane over the next drawable with a
-  full-screen triangle, after the queue's earlier work (`PresentBackend`).
+  full-screen triangle, after the queue's earlier work (`PresentBackend`). A miniaturised window's
+  presents count as shown with nothing drawn (`set_window_hidden`, #333); occlusion alone does not
+  hide — AppKit can clear `NSWindowOcclusionStateVisible` while the window is still on screen
+  (`reports/present-hidden.md`).
 - **Residency**: with `VICTORY_METAL_RESIDENCY_SETS=1`, pool buffers join one `MTLResidencySet` when first
   used by a submission, the set is added to each queue once, and encoders skip `useResource` for them; a
   buffer leaves the set when dropped. By default they are named by the encoders (see "Residency (what a
