@@ -2087,6 +2087,38 @@ fn consecutive_identical_dispatches_reuse_prep() {
     );
 }
 
+/// Within one execute, consecutive dispatches that differ only in Root::Constants values still
+/// prep_reuse (length match) and the rebuilt RootArgs carry the *new* constants.
+#[test]
+fn prep_reuse_rebuilds_root_args_when_only_constants_change() {
+    let Some(h) = host() else { return };
+    let pool = Pool::new(&h, 2);
+    pool.write(0, &(0..N as u32).collect::<Vec<_>>());
+    pool.write(16384, &[0u32; N]);
+    let pso = h.compute_pipeline(&fixture_affine(), [64, 1, 1]).unwrap();
+    let mut l = NativeList::default();
+    l.set_compute_pipeline(&pso);
+    l.set_compute_root_constants(0, &[2, 3]);
+    l.set_compute_root_view(1, pool.va(0));
+    l.set_compute_root_view(2, pool.va(16384));
+    l.dispatch((N / 64) as u32, 1, 1).unwrap();
+    l.set_compute_root_constants(0, &[4, 6]);
+    l.dispatch((N / 64) as u32, 1, 1).unwrap();
+    let before = h.prep_reused();
+    run(&h, &[&l]);
+    assert!(
+        h.prep_reused() > before,
+        "constants-only change must prep_reuse: before={before} after={}",
+        h.prep_reused()
+    );
+    let out: Vec<u32> = pool.read(16384, N);
+    assert!(
+        out.iter().enumerate().all(|(i, v)| *v == i as u32 * 4 + 6),
+        "reused prep must apply the *new* constants: {:?}",
+        &out[..4]
+    );
+}
+
 /// Two draws into the same target with a dispatch between them are two render passes, and stay two
 /// when the dispatch is dropped (it reads a root parameter nothing was set in): one encoder for
 /// both would lose the ordering of their pool-buffer accesses the backend keeps between passes.

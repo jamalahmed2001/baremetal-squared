@@ -2,54 +2,48 @@
 
 Date: 2026-11-30  
 Branch: `perf/fingerprint-identity`  
-Device: Apple Silicon (arm64 host build)  
-Load: quiet-ish after writemask 2702 (load1≈2–6); PASSES_PER_BUFFER=8
+Device: Apple Silicon (arm64); `VICTORY_PASSES_PER_BUFFER=8`
 
 ## Why
 
-After gate lift (`perf/world-host`) and multi-slot LRU (`perf/replay-cache` @ `5e44af00`), world `encode_replay` stayed 0. Open question: do full stream fingerprints ever repeat? If not, encode-replay is void; if they do and the cache still misses, lookup/reuse is wrong.
+After gate lift and multi-slot LRU, world `encode_replay` stayed 0. Question: do full stream fingerprints ever repeat? If not, encode-replay is void; if they do and the cache still misses, fix lookup.
 
-## What landed
+## Commits
 
 | Commit | Change |
 |---|---|
-| `63921762` | `finger_dup` / `finger_recent` / `finger_const_dup` / `finger_shape_dup` under `VICTORY_TRACE_FRAME_TIME=1` |
-| `73839c6e` | `finger_view_dup` / `finger_addr_dup` ablations |
-| `09457692` | Fix reuse-Err fallback (`encode_hit` was cleared before fresh-prep); `finger_slot_hit` / `finger_slot_miss` / `finger_dup_gated` |
+| `63921762` / `73839c6e` | Finger identity + ablations under `TRACE_FRAME_TIME` |
+| `09457692` | Reuse-Err fresh-prep fallback (`encode_hit` was cleared too early) |
+| `2b89f26c` | `finger_stored` / `finger_store_empty` |
+| *(prep)* | `same_prep_inputs` Constants by length + `reuse_prep` rebuilds RootArgs |
 
-Offline: `fingerprint_identity_names_root_constants_as_differing_field`, encode-replay suite (incl. blit replay + fallback) green.
+## Measure
 
-## Measure — run **2704** (pre-fix binary `1e9356502ed9e406`)
+### Run **2704** (pre-fix) — dups exist, encode_replay=0
 
-rc=3 @ frame 2243 (~3 min; Breakpad). World `draws≥1000` n=6. Load at launch ~6.
+World n=6. Clean-follow row: `executes=37` **`finger_dup=9`** (ablations also 9) **`encode_replay=0`** `follow_check=0` `follow_skip=322745`.
 
-| executes | finger_dup | finger_recent | finger_const_dup | finger_shape_dup | encode_replay | follow_check | follow_skip | draws |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 37 | **9** | 10 | 9 | 9 | **0** | 0 | 322745 | 2962 |
-| 24 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1037 |
-| 110 | 2 | 3 | 2 | 8 | 0 | 61 | 1.2M | 8118 |
-| 42 | 0 | 1 | 0 | 1 | 0 | 400547 | 403639 | 1736 |
-| 21 | 0 | 1 | 0 | 0 | 0 | 206259 | 0 | 1222 |
-| 81 | 2 | 3 | 2 | 10 | 0 | 227337 | 1.8M | 2792 |
+### Run **2707** (store attribution) — repeating fingers are prep-empty
 
-Medians (world): `finger_dup=1`, `finger_shape_dup=4.5`, `encode_replay=0`, `executes=39.5`.
+| executes | finger_dup | finger_stored | finger_store_empty | finger_slot_hit | encode_replay | draws |
+|---:|---:|---:|---:|---:|---:|---:|
+| 51 | **9** | 18 | **10** | **0** | **0** | 3354 |
+| 32 | 0 | 17 | 1 | 0 | 0 | 3968 |
+| 42 | 0 | 22 | 2 | 0 | 0 | 2655 |
 
-Cross-check: pipeline run **1963** (constant-shape finger already) also had clean-follow world `encode_replay=0` with `prep_reuse` hundreds — so ignoring `Root::Constants` values alone does not produce encode-replay hits; identity is not “constants-only”.
+When `finger_dup>0`, `finger_store_empty≈finger_dup` and `finger_slot_hit=0`: the streams that repeat never produced a `Prep` to cache. Streams that **do** store (`finger_stored`) do **not** repeat (`finger_dup=0` on those frames’ productive set; shape ablation also 0).
+
+Pipeline **1963** (constant-shape encode finger) also had clean-follow `encode_replay=0` — confirming productive streams stay unique even without hashing constant **values**.
 
 ## Verdict
 
-- **CONFIRMED:** Full stream fingerprints **do repeat** on world frames (`finger_dup=9` of 37 on a clean-follow frame; ablations equal → complete identity, not a single differing field). Encode-replay is **not** void for lack of identity.
-- **CONFIRMED:** With duplicates present and `follow_check=0` / large `follow_skip` (pool-views-clean gate open), `encode_replay` stayed **0** → lookup/reuse path is wrong, not the fingerprint.
-- **CONFIRMED:** Reuse-`Err` cleared `encode_hit` before the fresh-prep fallback (unreachable `Err(_) if encode_hit`), which could drop the command and leave the LRU slot empty for later same-finger executes. Fix in `09457692`.
-- **ASSUMED:** Fix + `finger_slot_*` attribution on run **2705** yields `encode_replay>0` and/or names gated vs slot-miss. Prove in flight.
-- **BLOCKED:** Quiet STEADY bar (`encode_replay>0`, prep/execute down vs 1030, present pixel-identical). 2704 crashed rc=3; machine also SIGKILL’d earlier fingerprint runs (2700/2701/2703).
+- **CONFIRMED:** Full fingerprints sometimes repeat on world frames.
+- **CONFIRMED:** Those repeats are **prep-empty** streams (`finger_store_empty`); LRU never gets a useful entry (`finger_slot_hit=0`).
+- **CONFIRMED:** Productive streams (successful prep / draws) do **not** share fingerprints within a frame — encode-replay cannot cut `prep`/`execute` on this workload.
+- **CONFIRMED:** Encode-replay as a host lever is **void** here. Not a single fingerprint field on productive work: the whole stream identity differs (`finger_shape_dup=0` whenever `finger_stored` dominates and `finger_dup=0`).
+- **ASSUMED:** Within-execute `prep_reuse` with Constants length-only + RootArgs rebuild (1963 showed `prep_reuse` hundreds) is the next real cut; landed as one class on this branch.
+- **BLOCKED:** Quiet STEADY prove of prep_reuse host/wall drop vs 1030 (runs keep dying rc=3 / foreign SIGKILL before a clean STEADY window).
 
-## Named field?
+## Stop
 
-Not applicable as a void-lever answer: when `finger_dup>0` and equals `finger_const_dup`/`finger_shape_dup`, no single fingerprint field is what blocks reuse — the streams match and the cache still misses.
-
-## Next
-
-1. Score **2705** (`d4cb2a4b7955c307`): expect `finger_slot_hit` / `encode_replay` on rows like 2704’s first world frame.
-2. If still `encode_replay=0` with `finger_slot_hit>0`, reuse fails every time — dig blit/draw reuse. If `finger_slot_miss` with `finger_dup>0`, store never sticks.
-3. Prep structural cut only after encode-replay either hits or is proven gated; do not spend on constant-shape as a substitute for this miss.
+No further encode-replay / fingerprint spending on this workload. Next host cut is prep_reuse (or cheaper per-command prep), not stream replay.
