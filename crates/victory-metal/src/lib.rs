@@ -20,6 +20,8 @@ pub mod efficiency;
 #[cfg(target_os = "macos")]
 pub mod frame_replay;
 #[cfg(target_os = "macos")]
+pub mod picture_replay;
+#[cfg(target_os = "macos")]
 pub mod gpu_passes;
 #[cfg(target_os = "macos")]
 pub mod wave_gap;

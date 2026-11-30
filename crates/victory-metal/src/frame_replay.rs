@@ -164,6 +164,11 @@ pub fn run(args: &[String]) {
             "--cpu" => mode = Mode::Cpu,
             "--gpu" => mode = Mode::Gpu,
             "--memory" => mode = Mode::Memory,
+            "--picture" => {
+                // Re-pass the whole argv so `<dir>` before `--picture` is kept.
+                crate::picture_replay::run(args);
+                return;
+            }
             "--no-reuse-blobs" => reuse_blobs = false,
             "--frames" => {
                 i += 1;
@@ -188,8 +193,8 @@ pub fn run(args: &[String]) {
     let Some(dir) = dir else {
         eprintln!(
             "usage: victory-metal --replay <trace-dir> [--iters N] [--fat] [--pipe substr] \
-             [--exclude-pipe substr] [--containers dir] [--cpu|--gpu|--memory] [--frames A-B] \
-             [--no-reuse-blobs]"
+             [--exclude-pipe substr] [--containers dir] [--cpu|--gpu|--memory|--picture] [--frames A-B] \
+             [--no-reuse-blobs] [--compare-presents other] [--no-encode-draws]"
         );
         std::process::exit(2);
     };
