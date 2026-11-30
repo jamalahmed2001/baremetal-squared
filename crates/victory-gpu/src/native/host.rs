@@ -6032,13 +6032,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // Store even when this execute saw pool dirty (so the next clean frame can hit).
         // Primary-only: EI expansions are rebuilt by more_records on replay.
         // Multi-slot LRU: world ~38 executes/frame thrash a single last-finger slot.
-        if self.encode_replay && !encode_store.is_empty() && stream_finger != 0 {
-            let mut slots = self.encode_replay_slots.borrow_mut();
-            slots.retain(|(f, _, _)| *f != stream_finger);
-            slots.push((stream_finger, encode_store, heap_ranges.clone()));
-            let lim = self.encode_replay_slot_limit.max(1);
-            while slots.len() > lim {
-                slots.remove(0);
+        if self.encode_replay && stream_finger != 0 && !lists.is_empty() {
+            if encode_store.is_empty() {
+                #[cfg(target_os = "macos")]
+                frame_time::count(Metric::FingerStoreEmpty, 1);
+            } else {
+                let mut slots = self.encode_replay_slots.borrow_mut();
+                slots.retain(|(f, _, _)| *f != stream_finger);
+                slots.push((stream_finger, encode_store, heap_ranges.clone()));
+                let lim = self.encode_replay_slot_limit.max(1);
+                while slots.len() > lim {
+                    slots.remove(0);
+                }
+                #[cfg(target_os = "macos")]
+                frame_time::count(Metric::FingerStored, 1);
             }
         }
         // Move root args out of prep before borrowing prep buffers into passes (no RootArgs clone).

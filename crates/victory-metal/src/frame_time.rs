@@ -148,6 +148,8 @@ metrics! {
     FingerSlotHit => ("finger_slot_hit", Count),
     FingerSlotMiss => ("finger_slot_miss", Count),
     FingerDupGated => ("finger_dup_gated", Count),
+    FingerStored => ("finger_stored", Count),
+    FingerStoreEmpty => ("finger_store_empty", Count),
     Backend => ("backend", Ms),
     Cbs => ("cbs", Count),
     PassesCompute => ("passes_compute", Count),
