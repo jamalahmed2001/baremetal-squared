@@ -5247,7 +5247,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             a.iter().zip(b).all(|(a, b)| match (a, b) {
                 (None, None) => true,
                 (Some(Root::View(x)), Some(Root::View(y))) => x == y,
-                (Some(Root::Constants(x)), Some(Root::Constants(y))) => x == y,
+                // Length only: world cmds often share PSO/views and only change constant words;
+                // value equality made prep_reuse=0. reuse_prep rebuilds RootArgs from the new root.
+                (Some(Root::Constants(x)), Some(Root::Constants(y))) => x.len() == y.len(),
                 (Some(Root::Table(h, i)), Some(Root::Table(g, j))) => Rc::ptr_eq(h, g) && i == j,
                 _ => false,
             })
@@ -5345,26 +5347,96 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
-    /// Replay `prev` for `cmd` when only the indirect/count record differs (or nothing does).
+    /// Replay `prev` for `cmd`: re-resolve indirect/count, rebuild `RootArgs` from the current
+    /// root (constant values may differ under a length-only match). Keep `heap` / ranges /
+    /// vertex / index / blit; clear and refill `root`/`bufs`.
     fn reuse_prep(&self, cmd: &Cmd<B>, prev: &Prep<B>) -> Result<Prep<B>, String> {
         let mut p = prev.clone();
+        let resolve_indirect_count = |p: &mut Prep<B>,
+                                      indirect: &Option<u64>,
+                                      count: &Option<(u64, u32)>|
+         -> Result<(), String> {
+            if let Some(a) = indirect {
+                p.indirect = Some(self.resolve_or_alias(*a, indirect_size(cmd))?);
+            } else {
+                p.indirect = None;
+            }
+            if let Some((a, index)) = count {
+                let (b, at) = self.resolve_or_alias(*a, 4)?;
+                p.count = Some((b, at, *index));
+            } else {
+                p.count = None;
+            }
+            Ok(())
+        };
         match cmd {
             Cmd::Dispatch {
-                indirect, count, ..
-            }
-            | Cmd::Draw {
-                indirect, count, ..
+                root,
+                pso,
+                heaps,
+                threads,
+                indirect,
+                count,
+                ..
             } => {
-                if let Some(a) = indirect {
-                    p.indirect = Some(self.resolve_or_alias(*a, indirect_size(cmd))?);
-                } else {
-                    p.indirect = None;
+                resolve_indirect_count(&mut p, indirect, count)?;
+                p.root = RootArgs::default();
+                p.bufs.clear();
+                match &pso.binding {
+                    Some(b) => {
+                        self.translated_args(root, b, heaps.0.as_ref(), *threads, &mut p)?;
+                        if b.memory {
+                            self.memory_args(heaps.0.as_ref(), &mut p)?;
+                        } else if let Some(h) = p.heap.clone() {
+                            self.write_pairs(&h)?;
+                        }
+                        if b.view_addresses {
+                            self.view_address_args(heaps.0.as_ref(), &mut p)?;
+                        }
+                    }
+                    None => self.root_args(root, &mut p)?,
                 }
-                if let Some((a, index)) = count {
-                    let (b, at) = self.resolve_or_alias(*a, 4)?;
-                    p.count = Some((b, at, *index));
-                } else {
-                    p.count = None;
+            }
+            Cmd::Draw {
+                root,
+                binding,
+                heaps,
+                indirect,
+                count,
+                ..
+            } => {
+                resolve_indirect_count(&mut p, indirect, count)?;
+                p.root = RootArgs::default();
+                p.ps_root = None;
+                p.bufs.clear();
+                match binding {
+                    Some(b) => {
+                        self.translated_args(root, b, heaps.0.as_ref(), [u32::MAX; 3], &mut p)?;
+                        if b.memory {
+                            self.memory_args(heaps.0.as_ref(), &mut p)?;
+                        }
+                        if b.view_addresses {
+                            self.view_address_args(heaps.0.as_ref(), &mut p)?;
+                        }
+                        if let Some(ps) = &b.ps {
+                            let vs_args = std::mem::take(&mut p.root);
+                            self.translated_args(root, ps, heaps.0.as_ref(), [u32::MAX; 3], &mut p)?;
+                            if ps.memory {
+                                self.memory_args(heaps.0.as_ref(), &mut p)?;
+                            }
+                            if ps.view_addresses {
+                                self.view_address_args(heaps.0.as_ref(), &mut p)?;
+                            }
+                            p.ps_root = Some(std::mem::replace(&mut p.root, vs_args));
+                        }
+                        if !b.memory
+                            && !b.ps.as_ref().is_some_and(|ps| ps.memory)
+                            && let Some(h) = p.heap.clone()
+                        {
+                            self.write_pairs(&h)?;
+                        }
+                    }
+                    None => self.root_args(root, &mut p)?,
                 }
             }
             _ => {}
