@@ -2921,7 +2921,11 @@ impl<'a> Lower<'a> {
         if let Some(val @ (Val::I32(_) | Val::Bit(_))) = found {
             return Ok(val);
         }
-        if self.mask_ok && (self.x.st.masks.contains_key(&v) || self.x.st.highs.contains_key(&v)) {
+        // Ballot a tracked mask even when the reader is not a mask op (`v_mov` of a mask used
+        // to keep sop's Missing and refuse as LANE_MASK). Mesh stays gated by `mask_ok`.
+        if (self.mask_ok || self.mask_data != MaskData::None)
+            && (self.x.st.masks.contains_key(&v) || self.x.st.highs.contains_key(&v))
+        {
             return self.mask_dword(v).map(Val::I32);
         }
         if found.is_none() && self.predication.is_some() && self.phi_at.contains_key(&v) {

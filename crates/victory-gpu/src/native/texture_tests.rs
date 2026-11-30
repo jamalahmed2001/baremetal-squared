@@ -844,10 +844,11 @@ fn a_placed_texture_view_makes_and_fills_its_texture() {
     (view[0], view[1], view[5]) = (28, 4, 1);
     (view[10], view[11]) = (pool.va(0) as u32, (pool.va(0) >> 32) as u32);
     crate::descriptor::create_placed_srv(std::ptr::null(), &words, &view, start);
-    // The heap is made (and the view written into it) when a list names it.
+    // The view leaves the texture pending; a bound table (or an explicit realize) makes it.
     let key = crate::native::textures::placed_key(pool.va(0), &words);
     with_title(|t| {
-        assert!(t.host.knows(key), "made when the view was written");
+        assert!(!t.host.knows(key), "not made at the view; deferred until named");
+        assert!(t.realize(key), "pending from the placed view");
         t.sync_textures();
     });
     let out = read_mip(key, 0, 32, 32);
@@ -868,7 +869,9 @@ fn a_placed_texture_goes_when_replaced_and_with_its_pool() {
         (view[0], view[1], view[5]) = (28, 4, 1);
         (view[10], view[11]) = (pool.va(0) as u32, (pool.va(0) >> 32) as u32);
         crate::descriptor::create_placed_srv(std::ptr::null(), &words, &view, start);
-        crate::native::textures::placed_key(pool.va(0), &words)
+        let key = crate::native::textures::placed_key(pool.va(0), &words);
+        with_title(|t| assert!(t.realize(key)));
+        key
     };
     let first = place(32);
     assert!(with_title(|t| t.host.knows(first)).unwrap());
