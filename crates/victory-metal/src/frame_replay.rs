@@ -32,6 +32,7 @@ struct HeapBind {
     kind: u8,
     count: usize,
     end: usize,
+    #[allow(dead_code)]
     blob: String,
 }
 
@@ -1055,6 +1056,8 @@ fn translate_container(bytes: &[u8]) -> Result<HostShader, String> {
 }
 
 fn layout_of(shader: &HostShader) -> Option<RootLayout> {
+    // Same shape as `Binding::layout` so MSC accepts VIEW_STRIDES / memory / view-address SRVs.
+    use victory_shader::emit::MEMORY_SPACE;
     let mut params = Vec::new();
     let dwords = shader.user_data_dwords();
     if dwords > 0 {
@@ -1073,13 +1076,25 @@ fn layout_of(shader: &HostShader) -> Option<RootLayout> {
     for &r in &shader.root_srvs {
         params.push(RootParam::Srv {
             register: u32::from(r),
-            space: 0,
+            space: ROOT_CBV_SPACE,
         });
     }
     for &r in &shader.root_uavs {
         params.push(RootParam::Uav {
             register: u32::from(r),
-            space: 0,
+            space: ROOT_CBV_SPACE,
+        });
+    }
+    if shader.memory {
+        params.push(RootParam::Srv {
+            register: 0,
+            space: MEMORY_SPACE,
+        });
+    }
+    if shader.view_addresses {
+        params.push(RootParam::Srv {
+            register: 1,
+            space: MEMORY_SPACE,
         });
     }
     if params.is_empty() {
