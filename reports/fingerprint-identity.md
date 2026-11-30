@@ -15,7 +15,7 @@ After gate lift and multi-slot LRU, world `encode_replay` stayed 0. Question: do
 | `63921762` / `73839c6e` | Finger identity + ablations under `TRACE_FRAME_TIME` |
 | `09457692` | Reuse-Err fresh-prep fallback (`encode_hit` was cleared too early) |
 | `2b89f26c` | `finger_stored` / `finger_store_empty` |
-| *(prep)* | `same_prep_inputs` Constants by length + `reuse_prep` rebuilds RootArgs |
+| `2ea2036b` | `same_prep_inputs` Constants by length + `reuse_prep` rebuilds RootArgs |
 
 ## Measure
 
