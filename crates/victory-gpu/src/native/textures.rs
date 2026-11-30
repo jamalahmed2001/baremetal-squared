@@ -3930,6 +3930,11 @@ impl Job {
 /// sync and needs nothing of the host, so it runs without the host's lock, on a few threads.
 pub(super) fn prepare(jobs: &[Job]) -> Prepared {
     let started = std::time::Instant::now();
+    #[cfg(target_os = "macos")]
+    {
+        let sizes: Vec<u64> = jobs.iter().map(|j| j.size as u64).collect();
+        super::frame_trace::note_sync_sizes(&sizes);
+    }
     // Each worker keeps its own scratch; map_collect would share one `f` without per-thread state.
     let threads = super::parallel_host::prepare_threads(jobs.len());
     let next = std::sync::atomic::AtomicUsize::new(0);

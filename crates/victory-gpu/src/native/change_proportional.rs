@@ -2,7 +2,22 @@
 //! wrote. Both off by default. See `reports/change-proportional.md`, `reports/arm-store-hook.md`,
 //! `reports/persistent-desc.md`.
 
+use std::cell::RefCell;
 use std::sync::{Mutex, OnceLock};
+
+thread_local! {
+    /// Offline host-replay injects captured dirty page bases here (see `host_replay_remirror`).
+    static REPLAY_DIRTY: RefCell<Option<Vec<usize>>> = const { RefCell::new(None) };
+}
+
+/// Inject (or clear) dirty page bases for offline host-mirror replay.
+pub(crate) fn set_replay_dirty(pages: Option<Vec<usize>>) {
+    REPLAY_DIRTY.with(|c| *c.borrow_mut() = pages);
+}
+
+fn replay_dirty() -> Option<Vec<usize>> {
+    REPLAY_DIRTY.with(|c| c.borrow().clone())
+}
 
 /// Whether `VICTORY_CHANGE_PROPORTIONAL` is set (any value).
 pub(crate) fn enabled() -> bool {
@@ -124,6 +139,12 @@ pub(crate) fn dirty_index_ranges(
 /// Sorted unique page bases from the platform dirty table (most-first order → address order).
 #[cfg(target_os = "macos")]
 pub(crate) fn sorted_dirty_pages() -> Vec<usize> {
+    if let Some(pages) = replay_dirty() {
+        let mut out = pages;
+        out.sort_unstable();
+        out.dedup();
+        return out;
+    }
     let (pages, _) = victory_platform::watch::dirty_pages();
     let mut out: Vec<usize> = pages.into_iter().map(|(p, _)| p as usize).collect();
     out.sort_unstable();
@@ -134,6 +155,9 @@ pub(crate) fn sorted_dirty_pages() -> Vec<usize> {
 /// Whether remirror may visit only dirty index ranges for a table whose persistent deps still match.
 #[cfg(target_os = "macos")]
 pub(crate) fn dirty_only_ok() -> bool {
+    if replay_dirty().is_some() {
+        return persistent_enabled();
+    }
     persistent_enabled()
         && victory_platform::watch::armed()
         && !victory_platform::watch::dirty_overflowed()

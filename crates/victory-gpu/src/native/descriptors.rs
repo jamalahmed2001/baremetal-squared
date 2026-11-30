@@ -326,7 +326,7 @@ fn texture_view(resource: usize, unordered: bool, d: &[u32; 10]) -> Option<Decod
     })
 }
 
-pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Option<Decoded> {
+pub(crate) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Option<Decoded> {
     let buffer_base = |r: &usize| match resources.get(r)? {
         Res::Buffer(addr, _) => Some(*addr),
         Res::Texture(_) => None,

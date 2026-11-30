@@ -82,6 +82,8 @@ struct Config {
     count: u64,
     dir: PathBuf,
     dump_present: bool,
+    /// When set (`VICTORY_RECORD_AT=w<n>`), the window is on `bench::world_frame()` not present index.
+    world_at: Option<u64>,
 }
 
 #[derive(Default, Debug)]
@@ -91,6 +93,13 @@ struct FrameAccum {
     bytes_referenced: u64,
     /// Coalesced dirty title-page ranges `(base, len_bytes)` at present.
     dirty_ranges: Vec<(u64, u64)>,
+    /// Follow looks this frame: unique view ranges + union of PoolTable dirty.
+    follow_views: Option<Vec<(u64, u64, u32)>>,
+    follow_dirty: Vec<(u64, u64)>,
+    follow_dirty_full: bool,
+    follow_looks: u64,
+    /// Texture sync job sizes (bytes) observed under prepare this frame.
+    sync_sizes: Vec<u64>,
 }
 
 struct Trace {
@@ -125,11 +134,14 @@ static DONE: AtomicBool = AtomicBool::new(false);
 fn config() -> Option<&'static Config> {
     CONFIG
         .get_or_init(|| {
-            // Prefer the run window; fall back to a single-frame capture.
+            // Prefer the run window; then single-frame; then VICTORY_RECORD (sibling semantics).
             if let Some(c) = parse_run_env() {
                 return Some(c);
             }
-            parse_frame_env()
+            if let Some(c) = parse_frame_env() {
+                return Some(c);
+            }
+            parse_record_env()
         })
         .as_ref()
 }
@@ -159,6 +171,7 @@ fn parse_run_env() -> Option<Config> {
         count,
         dir,
         dump_present,
+        world_at: None,
     })
 }
 
@@ -181,7 +194,56 @@ fn parse_frame_env() -> Option<Config> {
         dir,
         dump_present: std::env::var_os("VICTORY_TRACE_RUN_PRESENT")
             .is_some_and(|v| v != "0"),
+        world_at: None,
     })
+}
+
+/// Sibling-style one-frame record: `VICTORY_RECORD=<dir>` + optional `VICTORY_RECORD_AT`.
+/// `w<n>` uses `bench::world_frame()`; `f<n>` / bare uses present index. Writes `<dir>/capture-0`.
+fn parse_record_env() -> Option<Config> {
+    let folder = std::env::var("VICTORY_RECORD").ok()?;
+    if folder.is_empty() {
+        return None;
+    }
+    let frames = std::env::var("VICTORY_RECORD_FRAMES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1u64)
+        .max(1);
+    let at = std::env::var("VICTORY_RECORD_AT").unwrap_or_default();
+    let (start, world_at) = if let Some(rest) = at.strip_prefix('w').or_else(|| at.strip_prefix('W')) {
+        let n: u64 = rest.trim().parse().ok()?;
+        if n == 0 {
+            return None;
+        }
+        (n, Some(n))
+    } else if let Some(rest) = at.strip_prefix('f').or_else(|| at.strip_prefix('F')) {
+        (rest.trim().parse().ok()?, None)
+    } else if at.trim().is_empty() {
+        (1, None)
+    } else {
+        (at.trim().parse().ok()?, None)
+    };
+    if start == 0 {
+        return None;
+    }
+    let dir = PathBuf::from(folder).join("capture-0");
+    Some(Config {
+        start,
+        count: frames,
+        dir,
+        dump_present: true,
+        world_at,
+    })
+}
+
+fn in_window(cfg: &Config, present: u64) -> bool {
+    if let Some(w0) = cfg.world_at {
+        let wf = crate::bench::world_frame();
+        wf >= w0 && wf < w0.saturating_add(cfg.count)
+    } else {
+        present >= cfg.start && present < cfg.start.saturating_add(cfg.count)
+    }
 }
 
 /// Whether any capture switch is set.
@@ -198,7 +260,7 @@ pub fn capturing() -> bool {
         return false;
     }
     let next = crate::queue::presented() + 1;
-    next >= cfg.start && next < cfg.start + cfg.count
+    in_window(cfg, next)
 }
 
 /// Whether the capture wants a presented-frame pixel dump at the end of each traced present.
@@ -408,18 +470,88 @@ fn coalesce_dirty(pages: &[usize], page: usize) -> Vec<(u64, u64)> {
 }
 
 /// Snapshot dirty title pages into the open frame (call after PresentX bumps `presented`).
+/// Prefers PoolTable dirty accumulated via [`note_follow`]; falls back to change-proportional pages.
 pub fn snapshot_dirty(frame: u64) {
     let _ = with_trace(|t| {
-        if frame < t.cfg.start || frame >= t.cfg.start + t.cfg.count {
+        if !in_window(&t.cfg, frame) {
             return;
         }
         ensure_open(t, frame);
+        let acc = t.open.as_mut().unwrap();
+        if !acc.follow_dirty.is_empty() || acc.follow_dirty_full {
+            acc.dirty_ranges = if acc.follow_dirty_full {
+                vec![(0, u64::MAX)]
+            } else {
+                coalesce_len_ranges(&acc.follow_dirty)
+            };
+            return;
+        }
         let pages = super::change_proportional::sorted_dirty_pages();
         let page = victory_platform::mem::page_size().max(4096);
-        let acc = t.open.as_mut().unwrap();
         acc.dirty_ranges = coalesce_dirty(&pages, page);
     });
 }
+
+/// Record one `follow_title_pages` look: view census (once per frame) + dirty ranges.
+pub fn note_follow(dirty: &super::memory::DirtyRanges, views: impl FnOnce() -> Vec<(u64, u64, u32)>) {
+    let _ = with_trace(|t| {
+        let Some(acc) = t.open.as_mut() else {
+            return;
+        };
+        acc.follow_looks += 1;
+        if acc.follow_views.is_none() {
+            acc.follow_views = Some(views());
+        }
+        match dirty {
+            super::memory::DirtyRanges::Full => acc.follow_dirty_full = true,
+            super::memory::DirtyRanges::Ranges(r) => {
+                for &(a, e) in r {
+                    if e > a {
+                        acc.follow_dirty.push((a as u64, (e - a) as u64));
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Record texture-sync job sizes prepared this frame (no texel bytes).
+pub fn note_sync_sizes(sizes: &[u64]) {
+    let _ = with_trace(|t| {
+        let Some(acc) = t.open.as_mut() else {
+            return;
+        };
+        acc.sync_sizes.extend_from_slice(sizes);
+    });
+}
+
+fn coalesce_len_ranges(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    let mut v: Vec<(u64, u64)> = ranges.to_vec();
+    v.sort_by_key(|&(b, _)| b);
+    let mut out = Vec::new();
+    let (mut start, mut len) = v[0];
+    for &(b, l) in &v[1..] {
+        if b <= start.saturating_add(len) {
+            let end = start.saturating_add(len).max(b.saturating_add(l));
+            len = end.saturating_sub(start);
+        } else {
+            out.push((start, len));
+            if out.len() >= DIRTY_RANGE_CAP {
+                return out;
+            }
+            start = b;
+            len = l;
+        }
+    }
+    if out.len() < DIRTY_RANGE_CAP {
+        out.push((start, len));
+    }
+    out
+}
+
 
 /// Store a presented-frame pixel dump for offline pixel-identical checks.
 pub fn record_present_pixels(frame: u64, width: usize, height: usize, bgra: &[u8]) {
@@ -427,7 +559,7 @@ pub fn record_present_pixels(frame: u64, width: usize, height: usize, bgra: &[u8
         if !t.cfg.dump_present {
             return;
         }
-        if frame < t.cfg.start || frame >= t.cfg.start + t.cfg.count {
+        if !in_window(&t.cfg, frame) {
             return;
         }
         if let Err(e) = write_present_dump(&t.cfg.dir, frame, width, height, bgra) {
@@ -464,11 +596,16 @@ pub fn on_present(frame: u64, timings: &Timings) {
     if DONE.load(Ordering::Relaxed) {
         return;
     }
-    if frame < cfg.start || frame >= cfg.start + cfg.count {
+    if !in_window(cfg, frame) {
         return;
     }
     let _ = with_trace(|t| flush_frame(t, frame, timings));
-    if frame + 1 >= cfg.start + cfg.count {
+    let done = if let Some(w0) = cfg.world_at {
+        crate::bench::world_frame() + 1 >= w0.saturating_add(cfg.count)
+    } else {
+        frame + 1 >= cfg.start.saturating_add(cfg.count)
+    };
+    if done {
         let _ = with_trace(finish_run);
         DONE.store(true, Ordering::Relaxed);
     }
@@ -490,6 +627,11 @@ pub struct Timings {
     pub guest_host_ms: f64,
     pub mirror_ms: f64,
     pub prep_ms: f64,
+    pub follow_ms: f64,
+    pub sync_prepare_ms: f64,
+    pub hold_sync_ms: f64,
+    pub hold_submit_ms: f64,
+    pub backend_ms: f64,
     pub cmds: u64,
     pub draws: u64,
     pub dispatches: u64,
@@ -509,6 +651,7 @@ fn ensure_files(t: &mut Trace) -> std::io::Result<()> {
     fs::File::create(t.cfg.dir.join("commands.jsonl"))?;
     fs::File::create(t.cfg.dir.join("frames.jsonl"))?;
     fs::File::create(t.cfg.dir.join("dirty.jsonl"))?;
+    fs::File::create(t.cfg.dir.join("host.jsonl"))?;
     t.files_ready = true;
     Ok(())
 }
@@ -696,12 +839,46 @@ fn append_frame(
         acc.dirty_ranges.len(),
         timings_json(timings)
     )?;
+
+    let mut host = fs::OpenOptions::new()
+        .append(true)
+        .open(t.cfg.dir.join("host.jsonl"))?;
+    let views = acc.follow_views.as_deref().unwrap_or(&[]);
+    let view_entries: u64 = views.iter().map(|(_, _, n)| u64::from(*n)).sum();
+    let view_json: Vec<String> = views
+        .iter()
+        .map(|(a, l, n)| format!("{{\"addr\":\"{a:#x}\",\"len\":{l},\"n\":{n}}}"))
+        .collect();
+    let dirty_json: Vec<String> = acc
+        .follow_dirty
+        .iter()
+        .map(|(b, l)| format!("{{\"base\":\"{b:#x}\",\"len\":{l}}}"))
+        .collect();
+    let sync_json: Vec<String> = acc.sync_sizes.iter().map(|s| s.to_string()).collect();
+    writeln!(
+        host,
+        "{{\"frame\":{frame},\"kind\":\"census\",\"dirty_full\":{},\"dirty\":[{}],\"views\":[{}],\"view_entries\":{view_entries},\"sync_sizes\":[{}],\"follow_looks\":{},\"follow_ms\":{},\"prep_ms\":{},\"sync_ms\":{},\"mirror_ms\":{},\"hold_submit_ms\":{},\"backend_ms\":{},\"execute_ms\":{},\"host_ms\":{},\"lock_held_ms\":{}}}",
+        acc.follow_dirty_full,
+        dirty_json.join(","),
+        view_json.join(","),
+        sync_json.join(","),
+        acc.follow_looks,
+        timings.follow_ms,
+        timings.prep_ms,
+        timings.sync_prepare_ms,
+        timings.mirror_ms,
+        timings.hold_submit_ms,
+        timings.backend_ms,
+        timings.execute_ms,
+        timings.host_ms,
+        timings.lock_held_ms
+    )?;
     Ok(())
 }
 
 fn timings_json(t: &Timings) -> String {
     format!(
-        "{{\"wall_ms\":{},\"execute_ms\":{},\"gpu_ms\":{},\"host_ms\":{},\"lock_held_ms\":{},\"lock_wait_ms\":{},\"lock_takes\":{},\"lock_max_hold_ms\":{},\"guest_ms\":{},\"guest_host_ms\":{},\"mirror_ms\":{},\"prep_ms\":{},\"cmds\":{},\"draws\":{},\"dispatches\":{},\"passes_compute\":{},\"passes_render\":{},\"passes_blit\":{},\"passes_clear\":{}}}",
+        "{{\"wall_ms\":{},\"execute_ms\":{},\"gpu_ms\":{},\"host_ms\":{},\"lock_held_ms\":{},\"lock_wait_ms\":{},\"lock_takes\":{},\"lock_max_hold_ms\":{},\"guest_ms\":{},\"guest_host_ms\":{},\"mirror_ms\":{},\"prep_ms\":{},\"follow_ms\":{},\"sync_prepare_ms\":{},\"hold_sync_ms\":{},\"hold_submit_ms\":{},\"backend_ms\":{},\"cmds\":{},\"draws\":{},\"dispatches\":{},\"passes_compute\":{},\"passes_render\":{},\"passes_blit\":{},\"passes_clear\":{}}}",
         t.wall_ms,
         t.execute_ms,
         t.gpu_ms,
@@ -714,6 +891,11 @@ fn timings_json(t: &Timings) -> String {
         t.guest_host_ms,
         t.mirror_ms,
         t.prep_ms,
+        t.follow_ms,
+        t.sync_prepare_ms,
+        t.hold_sync_ms,
+        t.hold_submit_ms,
+        t.backend_ms,
         t.cmds,
         t.draws,
         t.dispatches,
@@ -976,6 +1158,7 @@ mod tests {
                 count: 2,
                 dir: dir.clone(),
                 dump_present: false,
+                world_at: None,
             },
             open: None,
             open_frame: 0,
@@ -1020,6 +1203,7 @@ mod tests {
                 },
                 bytes_referenced: 64,
                 dirty_ranges: vec![(0x1000, 4096)],
+                ..FrameAccum::default()
             };
             append_frame(
                 &t,

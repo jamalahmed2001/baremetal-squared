@@ -302,6 +302,16 @@ pub fn count(metric: Metric, n: u64) {
     }
 }
 
+/// Current accumulated value for `metric` in this interval (does not clear).
+#[inline]
+pub fn value(metric: Metric) -> u64 {
+    if enabled() {
+        TOTAL.values[metric as usize].load(Relaxed)
+    } else {
+        0
+    }
+}
+
 /// Largest observed value in the current frame interval (diagnostics only).
 #[inline]
 pub fn maximum(metric: Metric, n: u64) {
@@ -852,6 +862,11 @@ pub struct FrameTimingSnap {
     pub guest_host_ms: f64,
     pub mirror_ms: f64,
     pub prep_ms: f64,
+    pub follow_ms: f64,
+    pub sync_prepare_ms: f64,
+    pub hold_sync_ms: f64,
+    pub hold_submit_ms: f64,
+    pub backend_ms: f64,
     pub cmds: u64,
     pub draws: u64,
     pub dispatches: u64,
@@ -923,6 +938,11 @@ pub fn report() -> Option<FrameTimingSnap> {
         guest_host_ms: guest_host,
         mirror_ms: snapshot.values[Metric::Mirror as usize] as f64 / 1e6,
         prep_ms: snapshot.values[Metric::Prep as usize] as f64 / 1e6,
+        follow_ms: snapshot.values[Metric::Follow as usize] as f64 / 1e6,
+        sync_prepare_ms: snapshot.values[Metric::SyncPrepare as usize] as f64 / 1e6,
+        hold_sync_ms: snapshot.values[Metric::HoldSync as usize] as f64 / 1e6,
+        hold_submit_ms: snapshot.values[Metric::HoldSubmit as usize] as f64 / 1e6,
+        backend_ms: snapshot.values[Metric::Backend as usize] as f64 / 1e6,
         cmds: snapshot.values[Metric::Cmds as usize],
         draws: snapshot.values[Metric::Draws as usize],
         dispatches: snapshot.values[Metric::Dispatches as usize],

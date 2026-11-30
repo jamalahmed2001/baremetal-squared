@@ -126,6 +126,7 @@ enum Mode {
     Gpu,
     Cpu,
     Memory,
+    Host,
 }
 
 pub fn run(args: &[String]) {
@@ -164,6 +165,7 @@ pub fn run(args: &[String]) {
             "--cpu" => mode = Mode::Cpu,
             "--gpu" => mode = Mode::Gpu,
             "--memory" => mode = Mode::Memory,
+            "--host" => mode = Mode::Host,
             "--no-reuse-blobs" => reuse_blobs = false,
             "--frames" => {
                 i += 1;
@@ -188,11 +190,40 @@ pub fn run(args: &[String]) {
     let Some(dir) = dir else {
         eprintln!(
             "usage: victory-metal --replay <trace-dir> [--iters N] [--fat] [--pipe substr] \
-             [--exclude-pipe substr] [--containers dir] [--cpu|--gpu|--memory] [--frames A-B] \
-             [--no-reuse-blobs]"
+             [--exclude-pipe substr] [--containers dir] [--cpu|--gpu|--memory|--host] [--frames A-B] \
+             [--no-reuse-blobs]\n  --host forwards to victory-host-replay (HOST cost: follow/prep/sync or remirror)"
         );
         std::process::exit(2);
     };
+    if mode == Mode::Host {
+        let mut forwarded = vec![dir.display().to_string()];
+        if let (Some(lo), Some(hi)) = (frame_lo, frame_hi) {
+            forwarded.push("--frames".into());
+            forwarded.push(if lo == hi {
+                format!("{lo}")
+            } else {
+                format!("{lo}-{hi}")
+            });
+        }
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("victory-host-replay")))
+            .unwrap_or_else(|| PathBuf::from("victory-host-replay"));
+        match std::process::Command::new(&exe).args(&forwarded).status() {
+            Ok(s) if s.success() => return,
+            Ok(s) => {
+                eprintln!("victory-host-replay exited {s}; tried {}", exe.display());
+                std::process::exit(s.code().unwrap_or(1));
+            }
+            Err(e) => {
+                eprintln!(
+                    "host path needs victory-host-replay next to this binary (or on PATH): {e}\n\
+                     build: cargo build --release -p victory-gpu --bin victory-host-replay"
+                );
+                std::process::exit(2);
+            }
+        }
+    }
     match replay(
         &dir,
         &containers,
