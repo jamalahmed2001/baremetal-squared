@@ -3331,6 +3331,7 @@ fn dispatch_in(t: &mut MetalTitle, l: &mut MetalList, x: u32, y: u32, z: u32) {
     match pipe(t, l.pipeline, &TargetFormats::default(), false) {
         _ if skipped_dispatch(t, l, &format!("groups [{x}, {y}, {z}]")) => {}
         Pipe::Compute(pso) => {
+            let previous_len = l.list.cmds_len();
             trace_record_dispatch(t, l, "ran");
             if pass_on() {
                 pass_note(t, l, &format!("dispatch[{x},{y},{z}]"), "ran", true, 1);
@@ -3341,6 +3342,7 @@ fn dispatch_in(t: &mut MetalTitle, l: &mut MetalList, x: u32, y: u32, z: u32) {
             if let Err(e) = flow_snap_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), ![x, y, z].contains(&0), |l| l.list.dispatch(x, y, z)) {
                 tracing::warn!(error = %e, "dispatch");
             }
+            super::ambient::after(l, previous_len, Some(&pso), [x, y, z].contains(&0));
         }
         p => {
             flow_snap_compute_missed(l, if matches!(p, Pipe::Refused) { "refused" } else { "dropped" });
@@ -4476,6 +4478,7 @@ fn dispatch_threads_in(t: &mut MetalTitle, l: &mut MetalList, threads: [u32; 3])
     match thread_pipe(t, l.pipeline) {
         _ if skipped_dispatch(t, l, &format!("threads {threads:?}")) => {}
         Pipe::Compute(pso) => {
+            let previous_len = l.list.cmds_len();
             if pass_on() {
                 pass_note(t, l, &format!("dispatch-threads{threads:?}"), "ran", true, 1);
             }
@@ -4497,6 +4500,7 @@ fn dispatch_threads_in(t: &mut MetalTitle, l: &mut MetalList, threads: [u32; 3])
             ) {
                 tracing::warn!(error = %e, "dispatch of thread counts");
             }
+            super::ambient::after(l, previous_len, Some(&pso), threads.contains(&0));
         }
         p => {
             dropped("a dispatch of thread counts without a host compute pipeline");
@@ -4791,6 +4795,7 @@ fn draw_in(
     first: u32,
     first_instance: u32,
 ) {
+    let previous_len = l.list.cmds_len();
     let made = graphics(t, l, false);
     trace_flow_draw(
         t,
@@ -4827,6 +4832,7 @@ fn draw_in(
             Ok(()) => {
                 ENCODED.fetch_add(1, Ordering::Relaxed);
                 trace_present_draw(t, l);
+                super::ambient::after(l, previous_len, None, false);
                 l.target_keys.iter().for_each(|&k| trace_bump(k, 0));
             }
             Err(e) => tracing::warn!(error = %e, "draw"),
@@ -4884,6 +4890,7 @@ fn draw_indexed_in(
     base: i32,
     first_instance: u32,
 ) {
+    let previous_len = l.list.cmds_len();
     let made = graphics(t, l, false);
     trace_flow_draw(
         t,
@@ -4907,6 +4914,7 @@ fn draw_indexed_in(
             Ok(()) => {
                 ENCODED.fetch_add(1, Ordering::Relaxed);
                 trace_present_draw(t, l);
+                super::ambient::after(l, previous_len, None, false);
                 l.target_keys.iter().for_each(|&k| trace_bump(k, 0));
             }
             Err(e) => tracing::warn!(error = %e, "indexed draw"),
@@ -5003,6 +5011,7 @@ pub(crate) fn execute_indirect(
                 }
                 match pipe(t, l.pipeline, &TargetFormats::default(), false) {
                     Pipe::Compute(pso) => {
+                        let previous_len = l.list.cmds_len();
                         let found = std::time::Instant::now();
                         let _timed = Defer(|| note_indirect(max, start, found));
                         trace_record_dispatch(t, l, "ran");
@@ -5056,6 +5065,7 @@ pub(crate) fn execute_indirect(
                                 tracing::warn!(error = %e, "indirect dispatch");
                             }
                         }
+                        super::ambient::after(l, previous_len, Some(&pso), false);
                     }
                     p => {
                         // A zero maximum records no dispatch, so it cannot consume the hash's snapshot.

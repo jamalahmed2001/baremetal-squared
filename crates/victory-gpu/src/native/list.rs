@@ -1437,6 +1437,12 @@ pub enum Cmd<B: GraphicsBackend> {
         depth_reversed: bool,
         auto_exposure: bool,
     },
+    #[cfg(target_os = "macos")]
+    Ambient {
+        request: super::ambient::Request,
+        root: Vec<Option<Root<B>>>,
+        sky: Option<Rc<B::Texture>>,
+    },
 }
 
 impl<B: GraphicsBackend> Clone for Cmd<B> {
@@ -1599,6 +1605,12 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 depth_reversed: *depth_reversed,
                 auto_exposure: *auto_exposure,
             },
+            #[cfg(target_os = "macos")]
+            Cmd::Ambient { request, root, sky } => Cmd::Ambient {
+                request: *request,
+                root: root.clone(),
+                sky: sky.clone(),
+            },
         }
     }
 }
@@ -1661,6 +1673,33 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
 }
 
 impl<B: GraphicsBackend> NativeList<B> {
+    /// Append an ambient pass only when the corresponding draw or dispatch was recorded.
+    #[cfg(target_os = "macos")]
+    pub(super) fn ambient_after(
+        &mut self, request: super::ambient::Request, previous_len: usize, empty_dispatch: bool,
+    ) {
+        let added = &self.cmds[previous_len..];
+        let command = if request.stage.is_sky() {
+            let Some(Cmd::Draw { targets, .. }) = added.last() else { return };
+            let Some(sky) = targets.color.first() else { return };
+            Cmd::Ambient { request, root: Vec::new(), sky: Some(sky.clone()) }
+        } else {
+            let root = added.iter().rev().find_map(|command| match command {
+                Cmd::Dispatch { root, .. } => Some(root),
+                _ => None,
+            }).or_else(|| empty_dispatch.then_some(&self.state.compute_root));
+            let Some(root) = root else { return };
+            Cmd::Ambient { request, root: root.clone(), sky: None }
+        };
+        self.cmds.push(command);
+    }
+
+    /// Command count before the next recording (for ambient hooks).
+    #[cfg(target_os = "macos")]
+    pub(super) fn cmds_len(&self) -> usize {
+        self.cmds.len()
+    }
+
     /// The graphics root parameters and binding the next draw takes (for traces).
     #[cfg(target_os = "macos")]
     pub(super) fn graphics_args(&self) -> (&[Option<Root<B>>], Option<&Binding>) {
