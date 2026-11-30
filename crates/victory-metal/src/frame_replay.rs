@@ -2,6 +2,7 @@
 //! `Metal::submit_passes` (GPU) and host remap/prep timing (CPU), with optional
 //! present-hash checks (memory/correctness).
 
+use crate::gfx::Heap;
 use crate::mem::Region;
 use crate::metal::{Buffer, Metal, Pipeline};
 use std::collections::HashMap;
@@ -9,9 +10,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use victory_backend::backend::{
-    ComputeBackend, Dispatch, HeapAccess, Heaps, RootArgs, RootLayout, RootParam,
+    ComputeBackend, Dispatch, HeapAccess, Heaps, RootArgs, RootLayout, RootParam, STAGE_FIRST,
 };
-use victory_backend::resources::{GraphicsBackend, Pass, PassSubmission};
+use victory_backend::resources::{
+    GraphicsBackend, HeapKind, Pass, PassSubmission, ResourceBackend,
+};
 use victory_shader::emit::{
     HostShader, Options, ROOT_CBV_SPACE, USER_DATA_SPACE, translate_with,
 };
@@ -24,6 +27,25 @@ struct ViewBind {
 }
 
 #[derive(Clone, Debug)]
+struct HeapBind {
+    heap_id: u32,
+    kind: u8,
+    count: usize,
+    end: usize,
+    blob: String,
+}
+
+#[derive(Clone, Debug)]
+struct EiBind {
+    #[allow(dead_code)]
+    stride: u32,
+    index: u32,
+    blob: String,
+    len: usize,
+    count_blob: String,
+}
+
+#[derive(Clone, Debug)]
 struct DispatchCmd {
     frame: u64,
     pipe: String,
@@ -33,6 +55,19 @@ struct DispatchCmd {
     indirect: bool,
     root_args: Vec<u8>,
     views: Vec<ViewBind>,
+    heaps: Vec<HeapBind>,
+    ei: Option<EiBind>,
+}
+
+/// Whether a captured dispatch can run offline (has the dumps heap/EI need).
+fn dispatch_runnable(d: &DispatchCmd) -> Result<(), &'static str> {
+    if d.heap && d.heaps.is_empty() {
+        return Err("heap");
+    }
+    if d.indirect && d.ei.as_ref().is_none_or(|e| e.blob.is_empty() && e.len == 0) {
+        return Err("indirect");
+    }
+    Ok(())
 }
 
 /// One line of `commands.jsonl` (guest cmds + pass markers).
@@ -430,6 +465,18 @@ fn replay(
         idxs: Vec<usize>,
         groups: [usize; 3],
         tpg: [usize; 3],
+        /// Indices into round `owned_heaps` (resource, then optional sampler).
+        heap_idxs: Vec<usize>,
+        /// Index into round `owned` for the EI argument buffer (title pointer = contents).
+        indirect_idx: Option<usize>,
+        count_idx: Option<(usize, u32)>,
+        bindless: bool,
+    }
+
+    fn heap_create_count(h: &HeapBind) -> usize {
+        // Full title heaps can be HEAP_VIEWS (2M); size offline heaps to the dumped span.
+        let n = h.end.max(1).min(h.count.max(1));
+        n.min(1 << 16).max(16)
     }
 
     // Warm Metal PSOs / first-use compile out of the timed window (iters still apply after).
@@ -446,7 +493,10 @@ fn replay(
         }
         let mut signal = 1u64;
         let mut blob_idx: HashMap<String, usize> = HashMap::new();
-        let mut owned: Vec<(Buffer, u64)> = Vec::new();
+        // (buffer, gpu_va, host contents ptr for EI / remap)
+        let mut owned: Vec<(Buffer, u64, *const u8)> = Vec::new();
+        let mut heap_by_id: HashMap<u32, usize> = HashMap::new();
+        let mut owned_heaps: Vec<(Heap, u8)> = Vec::new();
         let mut round_host = 0.0f64;
         let mut round_ran = 0u64;
         let mut round_submits = 0u64;
@@ -480,14 +530,17 @@ fn replay(
                     }
                     continue;
                 };
-                if d.heap {
-                    round_skip_h += 1;
-                    // Keep the compute pass open: host still groups around these; we just omit them.
-                    continue;
-                }
-                if d.indirect {
-                    round_skip_i += 1;
-                    continue;
+                match dispatch_runnable(d) {
+                    Err("heap") => {
+                        round_skip_h += 1;
+                        continue;
+                    }
+                    Err("indirect") => {
+                        round_skip_i += 1;
+                        continue;
+                    }
+                    Err(_) => unreachable!(),
+                    Ok(()) => {}
                 }
                 let host_t0 = Instant::now();
                 let Some(hash) = pipe_hash(&d.pipe) else {
@@ -538,9 +591,9 @@ fn replay(
                             i
                         } else {
                             match load_blob_buf(&metal, dir, &v.blob, page, &mut regions) {
-                                Ok((buf, new_gpu)) => {
+                                Ok((buf, new_gpu, ptr)) => {
                                     let i = owned.len();
-                                    owned.push((buf, new_gpu));
+                                    owned.push((buf, new_gpu, ptr));
                                     blob_idx.insert(v.blob.clone(), i);
                                     i
                                 }
@@ -549,9 +602,9 @@ fn replay(
                         }
                     } else {
                         match load_blob_buf(&metal, dir, &v.blob, page, &mut regions) {
-                            Ok((buf, new_gpu)) => {
+                            Ok((buf, new_gpu, ptr)) => {
                                 let i = owned.len();
-                                owned.push((buf, new_gpu));
+                                owned.push((buf, new_gpu, ptr));
                                 i
                             }
                             Err(_) => continue,
@@ -562,6 +615,86 @@ fn replay(
                     }
                     idxs.push(idx);
                 }
+                let mut heap_idxs = Vec::new();
+                for h in &d.heaps {
+                    let idx = if let Some(&i) = heap_by_id.get(&h.heap_id) {
+                        i
+                    } else {
+                        let kind = if h.kind == 0 {
+                            HeapKind::Resource
+                        } else {
+                            HeapKind::Sampler
+                        };
+                        let n = heap_create_count(h);
+                        match metal.create_heap(kind, n) {
+                            Ok(heap) => {
+                                let i = owned_heaps.len();
+                                owned_heaps.push((heap, h.kind));
+                                heap_by_id.insert(h.heap_id, i);
+                                i
+                            }
+                            Err(_) => continue,
+                        }
+                    };
+                    heap_idxs.push(idx);
+                }
+                let mut indirect_idx = None;
+                let mut count_idx = None;
+                if let Some(ei) = &d.ei {
+                    if !ei.blob.is_empty() {
+                        let key = format!("ei:{}", ei.blob);
+                        let idx = if reuse_blobs {
+                            if let Some(&i) = blob_idx.get(&key) {
+                                round_reuse += 1;
+                                i
+                            } else {
+                                match load_blob_buf(&metal, dir, &ei.blob, page, &mut regions) {
+                                    Ok((buf, new_gpu, ptr)) => {
+                                        let i = owned.len();
+                                        owned.push((buf, new_gpu, ptr));
+                                        blob_idx.insert(key, i);
+                                        i
+                                    }
+                                    Err(_) => {
+                                        round_skip_i += 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                        } else {
+                            match load_blob_buf(&metal, dir, &ei.blob, page, &mut regions) {
+                                Ok((buf, new_gpu, ptr)) => {
+                                    let i = owned.len();
+                                    owned.push((buf, new_gpu, ptr));
+                                    i
+                                }
+                                Err(_) => {
+                                    round_skip_i += 1;
+                                    continue;
+                                }
+                            }
+                        };
+                        indirect_idx = Some(idx);
+                    }
+                    if !ei.count_blob.is_empty() {
+                        let key = format!("eic:{}", ei.count_blob);
+                        let idx = if let Some(&i) = blob_idx.get(&key) {
+                            round_reuse += 1;
+                            i
+                        } else {
+                            match load_blob_buf(&metal, dir, &ei.count_blob, page, &mut regions) {
+                                Ok((buf, new_gpu, ptr)) => {
+                                    let i = owned.len();
+                                    owned.push((buf, new_gpu, ptr));
+                                    blob_idx.insert(key, i);
+                                    i
+                                }
+                                Err(_) => continue,
+                            }
+                        };
+                        count_idx = Some((idx, ei.index));
+                    }
+                }
                 let mut root = RootArgs(d.root_args.clone());
                 remap_root_args(&mut root.0, &remap);
                 round_host += host_t0.elapsed().as_secs_f64() * 1e3;
@@ -571,6 +704,10 @@ fn replay(
                     idxs,
                     groups: d.groups,
                     tpg: d.tpg,
+                    heap_idxs,
+                    indirect_idx,
+                    count_idx,
+                    bindless: d.heap,
                 });
             }
             if !cur.is_empty() {
@@ -593,20 +730,43 @@ fn replay(
                 for p in batch {
                     let pso = pso_cache.get(&p.hash).unwrap();
                     let resources: Vec<&Buffer> = p.idxs.iter().map(|&i| &owned[i].0).collect();
+                    let resource_heap = p
+                        .heap_idxs
+                        .iter()
+                        .find(|&&i| owned_heaps[i].1 == 0)
+                        .map(|&i| &owned_heaps[i].0);
+                    let sampler_heap = p
+                        .heap_idxs
+                        .iter()
+                        .find(|&&i| owned_heaps[i].1 != 0)
+                        .map(|&i| &owned_heaps[i].0);
+                    let heaps = Heaps {
+                        resource: resource_heap
+                            .or_else(|| p.heap_idxs.first().map(|&i| &owned_heaps[i].0)),
+                        sampler: sampler_heap,
+                    };
+                    let indirect = p.indirect_idx.map(|i| {
+                        let (buf, _, ptr) = &owned[i];
+                        (buf, *ptr)
+                    });
+                    let count = p.count_idx.map(|(i, idx)| {
+                        let (buf, _, ptr) = &owned[i];
+                        (buf, *ptr, idx)
+                    });
                     dispatches.push(Dispatch {
                         pipeline: pso,
                         root: RootArgs(p.root.0.clone()),
                         resources,
-                        heaps: Heaps::default(),
+                        heaps,
                         heap_access: HeapAccess {
-                            all_stages: 0,
-                            all_writes: false,
+                            all_stages: if p.bindless { STAGE_FIRST } else { 0 },
+                            all_writes: p.bindless,
                             ranges: &[],
                         },
                         groups: p.groups,
                         threads_per_group: p.tpg,
-                        indirect: None,
-                        count: None,
+                        indirect,
+                        count,
                     });
                 }
                 dispatch_stores.push(dispatches);
@@ -737,7 +897,7 @@ fn load_blob_buf(
     blob: &str,
     page: usize,
     regions: &mut Vec<Region>,
-) -> Result<(Buffer, u64), String> {
+) -> Result<(Buffer, u64, *const u8), String> {
     let path = dir.join("resources").join(blob);
     let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let len = bytes.len().next_multiple_of(page).max(page);
@@ -745,12 +905,13 @@ fn load_blob_buf(
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), region.ptr, bytes.len());
     }
+    let ptr = region.ptr as *const u8;
     let buf = metal
         .wrap_title_memory(region.ptr, region.len)
         .map_err(|e| e.to_string())?;
     let new_gpu = metal.gpu_address(&buf, region.ptr);
     regions.push(region);
-    Ok((buf, new_gpu))
+    Ok((buf, new_gpu, ptr))
 }
 
 fn frames_in_span<'a>(
@@ -1056,6 +1217,39 @@ fn parse_dispatch(line: &str) -> Option<DispatchCmd> {
             });
         }
     }
+    let mut heaps = Vec::new();
+    if let Some(start) = line.find("\"heaps\":[") {
+        let rest = &line[start + 9..];
+        let end = rest.find(']')?;
+        for obj in rest[..end].split("},{").filter(|s| !s.is_empty()) {
+            let o = obj.trim_start_matches('{').trim_end_matches('}');
+            let kind = match json_str(o, "heap_kind").as_deref() {
+                Some("sampler") => 1u8,
+                _ => 0u8,
+            };
+            heaps.push(HeapBind {
+                heap_id: json_usize(o, "heap").unwrap_or(0) as u32,
+                kind,
+                count: json_usize(o, "count").unwrap_or(0),
+                end: json_usize(o, "end").unwrap_or(0),
+                blob: json_str(o, "blob").unwrap_or_default(),
+            });
+        }
+    }
+    let ei = if let Some(start) = line.find("\"ei\":{") {
+        let rest = &line[start + 5..];
+        let end = rest.find('}')?;
+        let o = &rest[1..end];
+        Some(EiBind {
+            stride: json_usize(o, "stride").unwrap_or(12) as u32,
+            index: json_usize(o, "index").unwrap_or(0) as u32,
+            blob: json_str(o, "blob").unwrap_or_default(),
+            len: json_usize(o, "len").unwrap_or(0),
+            count_blob: json_str(o, "count_blob").unwrap_or_default(),
+        })
+    } else {
+        None
+    };
     Some(DispatchCmd {
         frame,
         pipe,
@@ -1065,6 +1259,8 @@ fn parse_dispatch(line: &str) -> Option<DispatchCmd> {
         indirect,
         root_args,
         views,
+        heaps,
+        ei,
     })
 }
 
@@ -1183,6 +1379,53 @@ mod tests {
         assert_eq!(d.groups, [15, 270, 1]);
         assert_eq!(d.views[0].old_gpu, 0x2000);
         assert_eq!(d.views[0].blob, "aa");
+        assert!(d.heaps.is_empty());
+        assert!(d.ei.is_none());
+    }
+
+    #[test]
+    fn heap_indirect_run_when_dumps_present() {
+        let mut d = DispatchCmd {
+            frame: 1,
+            pipe: "compute aabb".into(),
+            groups: [0, 0, 0],
+            tpg: [64, 1, 1],
+            heap: true,
+            indirect: true,
+            root_args: vec![],
+            views: vec![],
+            heaps: vec![],
+            ei: None,
+        };
+        assert_eq!(dispatch_runnable(&d), Err("heap"));
+        d.heaps.push(HeapBind {
+            heap_id: 1,
+            kind: 0,
+            count: 16,
+            end: 16,
+            blob: "dead".into(),
+        });
+        assert_eq!(dispatch_runnable(&d), Err("indirect"));
+        d.ei = Some(EiBind {
+            stride: 12,
+            index: 0,
+            blob: "beef".into(),
+            len: 12,
+            count_blob: String::new(),
+        });
+        assert_eq!(dispatch_runnable(&d), Ok(()));
+    }
+
+    #[test]
+    fn parse_dispatch_heaps_and_ei() {
+        let line = r#"{"frame":1,"i":0,"kind":"dispatch","pipe":"compute aabb","groups":[0,0,0],"tpg":[8,1,1],"heap":true,"indirect":true,"root_args_hex":"","views":[],"heaps":[{"heap":2,"start":"0x1000","heap_kind":"resource","count":64,"at":0,"end":8,"blob":"abc"}],"ei":{"stride":12,"n":1,"index":0,"len":12,"blob":"def","count_blob":""}}"#;
+        let d = parse_dispatch(line).unwrap();
+        assert!(d.heap && d.indirect);
+        assert_eq!(d.heaps.len(), 1);
+        assert_eq!(d.heaps[0].heap_id, 2);
+        assert_eq!(d.heaps[0].end, 8);
+        assert_eq!(d.ei.as_ref().unwrap().blob, "def");
+        assert_eq!(dispatch_runnable(&d), Ok(()));
     }
 
     #[test]
@@ -1205,6 +1448,8 @@ mod tests {
                 indirect: false,
                 root_args: vec![],
                 views: vec![],
+                heaps: vec![],
+                ei: None,
             }),
             TraceCmd::Draw { frame: 1 },
             TraceCmd::Pass {
@@ -1224,6 +1469,8 @@ mod tests {
                 indirect: false,
                 root_args: vec![],
                 views: vec![],
+                heaps: vec![],
+                ei: None,
             }),
             TraceCmd::Pass {
                 frame: 1,
