@@ -524,26 +524,6 @@ impl Blend {
             .into_iter()
             .any(|f| matches!(f, Src1Color | InvSrc1Color | Src1Alpha | InvSrc1Alpha))
     }
-
-    /// Metal allows `SRC1_*` only on colour target 0 of a single-target pipeline. Remap those
-    /// factors to the matching first-source ones so a multi-target (or target>0) descriptor stays
-    /// legal; a real single-target dual-source blend is left alone by the caller.
-    pub fn without_second_source(self) -> Blend {
-        let map = |f: BlendFactor| match f {
-            BlendFactor::Src1Color => BlendFactor::SrcColor,
-            BlendFactor::InvSrc1Color => BlendFactor::InvSrcColor,
-            BlendFactor::Src1Alpha => BlendFactor::SrcAlpha,
-            BlendFactor::InvSrc1Alpha => BlendFactor::InvSrcAlpha,
-            other => other,
-        };
-        Blend {
-            src: map(self.src),
-            dst: map(self.dst),
-            src_alpha: map(self.src_alpha),
-            dst_alpha: map(self.dst_alpha),
-            ..self
-        }
-    }
 }
 
 /// One colour target's output state.
@@ -653,12 +633,9 @@ pub struct RenderPipelineDesc<'a> {
 
 impl RenderPipelineDesc<'_> {
     /// Every pipeline entry path must request the converter's second colour output when its
-    /// blend state reads it, including callers that do not supply the explicit hint. Metal
-    /// rejects dual-source with more than one colour attachment, so those stay ordinary.
+    /// blend state reads it, including callers that do not supply the explicit hint.
     pub fn needs_dual_source(&self) -> bool {
-        self.color.len() <= 1
-            && (self.dual_source
-                || self.color_state.iter().any(|s| s.blend.is_some_and(|b| b.second_source())))
+        self.dual_source || self.color_state.iter().any(|s| s.blend.is_some_and(|b| b.second_source()))
     }
 }
 

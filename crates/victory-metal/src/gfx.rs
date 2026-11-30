@@ -2595,9 +2595,6 @@ fn color_attachments(arr: &MTLRenderPipelineColorAttachmentDescriptorArray, d: &
         }
         a.setWriteMask(mask);
         if let Some(b) = state.blend.filter(|_| !f.is_integer()) {
-            // Metal: Source1* only on target 0 of a single colour attachment. Guessed independent
-            // blend can put SRC1 on several MRTs (`f1010f01`); demote those factors.
-            let b = if i > 0 || d.color.len() > 1 { b.without_second_source() } else { b };
             a.setBlendingEnabled(true);
             a.setSourceRGBBlendFactor(blend_factor(b.src));
             a.setDestinationRGBBlendFactor(blend_factor(b.dst));
