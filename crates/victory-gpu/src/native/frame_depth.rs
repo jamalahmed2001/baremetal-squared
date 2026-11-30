@@ -1,4 +1,5 @@
-//! `VICTORY_FRAME_DEPTH` (1..=3, default 2): promote waits to GPU events; depth ≥2 yields TITLE between pieces.
+//! `VICTORY_FRAME_DEPTH` (1..=3, default 1): promote waits to GPU events; depth ≥2 yields TITLE between pieces.
+//! Default stays 1: depth≥2+offlock cut gpu_idle/span but raised wall (`reports/feed-overlap.md`).
 
 use std::cell::Cell;
 
@@ -6,7 +7,7 @@ thread_local! {
     static FORCE: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
-/// Pipeline depth from `VICTORY_FRAME_DEPTH` (1..=3, default 2).
+/// Pipeline depth from `VICTORY_FRAME_DEPTH` (1..=3, default 1).
 pub fn frame_depth() -> usize {
     if let Some(d) = FORCE.with(|c| c.get()) {
         return d;
@@ -16,7 +17,7 @@ pub fn frame_depth() -> usize {
         std::env::var("VICTORY_FRAME_DEPTH")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(2)
+            .unwrap_or(1)
             .clamp(1, 3)
     })
 }
@@ -39,7 +40,7 @@ mod tests {
     use super::*;
 
     fn parse_depth(v: Option<&str>) -> usize {
-        v.and_then(|s| s.parse().ok()).unwrap_or(2).clamp(1, 3)
+        v.and_then(|s| s.parse().ok()).unwrap_or(1).clamp(1, 3)
     }
 
     #[test]
@@ -52,12 +53,13 @@ mod tests {
     }
 
     #[test]
-    fn parse_defaults_to_two() {
-        assert_eq!(parse_depth(None), 2);
+    fn parse_defaults_to_one() {
+        assert_eq!(parse_depth(None), 1);
         assert_eq!(parse_depth(Some("1")), 1);
+        assert_eq!(parse_depth(Some("2")), 2);
         assert_eq!(parse_depth(Some("3")), 3);
         assert_eq!(parse_depth(Some("9")), 3);
         assert_eq!(parse_depth(Some("0")), 1);
-        assert_eq!(parse_depth(Some("nope")), 2);
+        assert_eq!(parse_depth(Some("nope")), 1);
     }
 }
