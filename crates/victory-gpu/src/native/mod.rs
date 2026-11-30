@@ -44,6 +44,7 @@ pub mod descriptors;
 pub mod freed;
 mod entries;
 pub(crate) mod feed_ahead;
+pub(crate) mod fence_cells;
 pub(crate) mod frame_depth;
 #[cfg(target_os = "macos")]
 pub(crate) mod frame_trace;

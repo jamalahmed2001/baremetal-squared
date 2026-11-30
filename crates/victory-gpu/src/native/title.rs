@@ -426,6 +426,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             return Ok(f.clone());
         }
         let f = Rc::new(self.host.backend.create_fence(initial)?);
+        if let Some(cell) = self.host.backend.fence_completed_cell(&f) {
+            super::fence_cells::remember(key, cell);
+        }
         self.fences.insert(key, f.clone());
         Ok(f)
     }
@@ -434,6 +437,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn forget_fence(&mut self, key: usize) {
         self.fences.remove(&key);
         self.requested.remove(&key);
+        super::fence_cells::forget(key);
     }
 
     /// The title released queue `key`; held work stays held (the title does not do it).
@@ -455,20 +459,27 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
         }
         // After the values are read: the work they cover is done, so what it wrote is in title
-        // memory before the title sees them.
+        // memory before the title sees them. Offlock cell loads skip this; pump/refresh cover them.
         self.copy_back();
+        self.note_poll_flags();
         values
     }
 
     /// Fence `key`'s completed value (made with `initial` if it has no backend fence yet).
     pub fn fence_value(&mut self, key: usize, initial: u64) -> u64 {
         let value = match self.fence(key, initial) {
-            Ok(f) => self.host.backend.completed(&f),
+            Ok(f) => self.host.backend.completed(&f).max(initial),
             Err(_) => initial,
         };
-        // As in `completed`: read first, then copy back.
         self.copy_back();
+        self.note_poll_flags();
         value
+    }
+
+    /// Notes held-work / pending copy-back for offlock pollers (TITLE only when one is true).
+    fn note_poll_flags(&self) {
+        super::fence_cells::set_held(!self.held.is_empty());
+        super::fence_cells::set_back_pending(self.back.has_pending());
     }
 
     /// `ID3D12Fence::Signal`: the value is reached now; queues waiting for it go on.
@@ -663,11 +674,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn pump_budget(&mut self, max_pieces: Option<u32>) -> bool {
         #[cfg(target_os = "macos")]
         if super::BLOCK_TITLE_PUMP.load(std::sync::atomic::Ordering::Acquire) {
+            self.note_poll_flags();
             return false;
         }
         #[cfg(target_os = "macos")]
         let _pump = Timer::counted(Metric::Pump, Metric::Pumps);
         if self.held.is_empty() {
+            // Offlock pollers may take TITLE only for copy-back when nothing is held.
+            self.copy_back();
+            self.note_poll_flags();
             return false;
         }
         // Feed-ahead: re-promote between piece encodes under TITLE so the next
@@ -679,7 +694,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if !super::feed_ahead::feed_ahead() {
             self.promote_waits();
             let flush = super::frame_depth::frame_depth() >= 2;
-            return self.pump_held(max_pieces, flush);
+            let advanced = self.pump_held(max_pieces, flush);
+            self.copy_back();
+            self.note_poll_flags();
+            return advanced;
         }
         let flush = super::feed_ahead::flush_each_segment();
         let burst = super::feed_ahead::prep_ahead();
@@ -716,6 +734,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if burst {
             self.host.backend.end_commit_burst();
         }
+        self.copy_back();
+        self.note_poll_flags();
         any
     }
 
@@ -1138,6 +1158,63 @@ mod scheduling_tests {
         assert!(fence.contains("still held"), "{fence}");
         let queue = lines.iter().find(|l| l.contains("queue 0x2:")).expect("{lines:?}");
         assert!(queue.contains("head fence_wait"), "{queue}");
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod fence_offlock_tests {
+    use super::*;
+    use crate::native::glue::{self, with_title};
+    use crate::object::{S_OK, This};
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+    use victory_metal::metal::Metal;
+
+    /// GPU-signalled fence visible to `fence_wait` while another thread holds TITLE:
+    /// the completed value lives on the backend cell (`VICTORY_FENCE_OFFLOCK`).
+    #[test]
+    fn fence_wait_sees_gpu_completion_while_title_lock_is_held() {
+        let Ok(_) = Metal::new() else {
+            eprintln!("skipping fence offlock test: no Metal device");
+            return;
+        };
+        glue::FORCE_FENCE_OFFLOCK.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(with_title(|_| ()).is_some(), "native host");
+
+        let mut raw: This = std::ptr::null_mut();
+        assert_eq!(
+            crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut raw),
+            S_OK
+        );
+        let key = raw as usize;
+        with_title(|t| {
+            let f = t.fence(key, 0).unwrap();
+            let q = t.queue(0x10c_ffee).unwrap();
+            t.host.execute(&q, &[], &[], &[(&*f, 1)]).unwrap();
+        })
+        .unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let holder = {
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                with_title(|_| {
+                    barrier.wait();
+                    std::thread::sleep(Duration::from_millis(250));
+                });
+            })
+        };
+        barrier.wait();
+        assert!(
+            glue::fence_wait(raw, 1, Duration::from_secs(3)),
+            "fence_wait must see the GPU signal while the title lock is held"
+        );
+        holder.join().unwrap();
+        assert_eq!(
+            crate::object::slot::<extern "system" fn(This) -> u32>(raw, 0x10)(raw),
+            0
+        );
+        glue::FORCE_FENCE_OFFLOCK.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

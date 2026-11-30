@@ -95,13 +95,34 @@ impl std::ops::DerefMut for TitleGuard {
 
 impl Drop for TitleGuard {
     fn drop(&mut self) {
-        TIMER_PENDING.store(self.guard.as_ref().is_some_and(|t| t.0.timer_needed()), Ordering::Release);
+        if let Some(t) = self.guard.as_ref() {
+            super::fence_cells::set_held(t.0.holds());
+            super::fence_cells::set_back_pending(t.0.back.has_pending());
+            TIMER_PENDING.store(t.0.timer_needed(), Ordering::Release);
+        } else {
+            TIMER_PENDING.store(false, Ordering::Release);
+        }
         if let Some(held) = self.held {
             frame_time::lock_released(held, self.kind);
         }
         // The original mutex guard unlocks after this accounting, at the same scope boundary.
     }
 }
+
+/// `VICTORY_FENCE_OFFLOCK=1`: fence_wait / fence_poll / refresh read completed values from backend
+/// cells without taking TITLE (pump still takes it when held work or copy-backs need it).
+fn fence_offlock() -> bool {
+    #[cfg(test)]
+    if FORCE_FENCE_OFFLOCK.load(Ordering::Relaxed) {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FENCE_OFFLOCK").as_deref() == Ok("1"))
+}
+
+#[cfg(test)]
+pub(crate) static FORCE_FENCE_OFFLOCK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 static TITLE_TAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -639,13 +660,31 @@ fn start_timer() {
         .name("victory native host".into())
         .spawn(|| {
             let idle_check = std::env::var("VICTORY_TIMER_IDLE").as_deref() != Ok("0");
+            let offlock = fence_offlock();
             let mut sleep_ms = 1u64;
             loop {
                 // Depth ≥ 2 drains with TITLE released between pieces: skip sleep while work advances.
                 if sleep_ms > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
                 }
-                if idle_check && !TIMER_PENDING.load(Ordering::Acquire) {
+                if offlock {
+                    // Raise title fence memory from cells without TITLE (wakes SetEvent waiters).
+                    let fences_moved = raise_fences_from_cells();
+                    let need_title = super::fence_cells::held()
+                        || super::fence_cells::back_pending()
+                        || refresh_stuck_due();
+                    if !need_title {
+                        if idle_check && !TIMER_PENDING.load(Ordering::Acquire) && !fences_moved {
+                            frame_time::count(Metric::TimerSkipped, 1);
+                        }
+                        sleep_ms = if fences_moved {
+                            1
+                        } else {
+                            timer_backoff_ms(sleep_ms.max(1))
+                        };
+                        continue;
+                    }
+                } else if idle_check && !TIMER_PENDING.load(Ordering::Acquire) {
                     frame_time::count(Metric::TimerSkipped, 1);
                     sleep_ms = 1;
                     continue;
@@ -662,11 +701,20 @@ fn start_timer() {
                 if let Some(t) = guard.as_mut() {
                     frame_time::count(Metric::TimerTicks, 1);
                     TITLE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
-                    progressed = refresh(&mut t.0);
+                    progressed = if offlock {
+                        refresh_offlock_locked(&mut t.0)
+                    } else {
+                        refresh(&mut t.0)
+                    };
                     TITLE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
                 }
                 let more_pieces = TIMER_MORE_PIECES.swap(false, Ordering::AcqRel);
                 drop(guard);
+                // Offlock: cell raises already ran (or run again after pump so a just-completed
+                // signal is not missed while we held TITLE).
+                if offlock {
+                    let _ = raise_fences_from_cells();
+                }
                 let wait = got - asked;
                 let hold = got.elapsed();
                 if frame_time::enabled() {
@@ -690,6 +738,42 @@ pub(super) fn timer_backoff_ms(prev: u64) -> u64 {
     (prev.saturating_mul(2)).clamp(1, 8)
 }
 
+/// Raise title fence memory from backend cells without TITLE. True if any value changed.
+fn raise_fences_from_cells() -> bool {
+    let _fences = Timer::new(Metric::TimerFences);
+    let mut moved = false;
+    for (fence, cell) in super::fence_cells::all() {
+        // Title object addresses only: unit-test integer keys must not cast to This.
+        if fence < 0x1000 || fence % 8 != 0 {
+            continue;
+        }
+        let value = cell.load(Ordering::Acquire);
+        moved |= crate::fence::sync_host_changed(fence as This, value);
+    }
+    moved
+}
+
+/// Offlock path under TITLE: pump / copy-back / stuck only (cell raises run outside the lock).
+fn refresh_offlock_locked(t: &mut MetalTitle) -> bool {
+    let need_pump = t.holds() || t.back.has_pending();
+    let pumped = if need_pump {
+        let _pump = Timer::new(Metric::TimerPump);
+        if super::frame_depth::frame_depth() >= 2 && !super::feed_ahead::feed_ahead() {
+            t.pump_budget(Some(1))
+        } else {
+            t.pump()
+        }
+    } else {
+        false
+    };
+    refresh_stuck(t);
+    TIMER_MORE_PIECES.store(
+        pumped && super::frame_depth::frame_depth() >= 2 && t.holds(),
+        Ordering::Release,
+    );
+    pumped
+}
+
 fn refresh(t: &mut MetalTitle) -> bool {
     // Fences first; TimerPump/host.execute only when a queue still holds work.
     let mut fences_moved = false;
@@ -710,38 +794,7 @@ fn refresh(t: &mut MetalTitle) -> bool {
     } else {
         false
     };
-    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_none_or(|l| l.elapsed().as_secs() >= 5) {
-            let stuck = t.stuck(std::time::Duration::from_secs(2));
-            if !stuck.is_empty() {
-                *last = Some(std::time::Instant::now());
-                tracing::warn!("pending queue work or incomplete fence: {stuck:?}");
-                // What a held queue or a fence waits for may be owed by a command buffer the GPU
-                // lost (out of memory): those are paid from the CPU so the title goes on.
-                let lost = victory_metal::gfx::recover_lost();
-                if lost > 0 {
-                    tracing::warn!("recovered {lost} command buffers the GPU never reported on");
-                }
-                // Nothing is submitted while every queue is held, so the per-submission report
-                // of command buffers the GPU has not finished would stay silent.
-                if env_set!("VICTORY_TRACE_GPU_FAILS") {
-                    let flying = victory_metal::gfx::report_in_flight();
-                    let order: Vec<String> = t
-                        .backend_queues()
-                        .map(|(k, q)| (k, q.order_state()))
-                        .filter(|(_, (done, made))| done != made)
-                        .map(|(k, (done, made))| format!("queue {k:#x} at {done} of {made}"))
-                        .collect();
-                    tracing::warn!(
-                        "command buffers in flight while work is held: {flying}; order events behind: {order:?}; commands dropped at unmapped memory so far: {}",
-                        t.host.unmapped()
-                    );
-                }
-            }
-        }
-    }
+    refresh_stuck(t);
     // Stash whether another piece is ready so the timer can skip sleep (not fence-only wakes).
     TIMER_MORE_PIECES.store(
         pumped && super::frame_depth::frame_depth() >= 2 && t.holds(),
@@ -749,6 +802,45 @@ fn refresh(t: &mut MetalTitle) -> bool {
     );
     // Fence-only wakes must not keep the 1 ms poll; hold_timer is host.execute under TITLE.
     pumped || (fences_moved && t.holds())
+}
+
+fn stuck_last() -> std::sync::MutexGuard<'static, Option<std::time::Instant>> {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    LAST.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn refresh_stuck_due() -> bool {
+    let last = stuck_last();
+    last.is_none_or(|l| l.elapsed().as_secs() >= 5)
+}
+
+fn refresh_stuck(t: &mut MetalTitle) {
+    let mut last = stuck_last();
+    if last.is_none_or(|l| l.elapsed().as_secs() >= 5) {
+        let stuck = t.stuck(std::time::Duration::from_secs(2));
+        *last = Some(std::time::Instant::now());
+        if stuck.is_empty() {
+            return;
+        }
+        tracing::warn!("pending queue work or incomplete fence: {stuck:?}");
+        let lost = victory_metal::gfx::recover_lost();
+        if lost > 0 {
+            tracing::warn!("recovered {lost} command buffers the GPU never reported on");
+        }
+        if env_set!("VICTORY_TRACE_GPU_FAILS") {
+            let flying = victory_metal::gfx::report_in_flight();
+            let order: Vec<String> = t
+                .backend_queues()
+                .map(|(k, q)| (k, q.order_state()))
+                .filter(|(_, (done, made))| done != made)
+                .map(|(k, (done, made))| format!("queue {k:#x} at {done} of {made}"))
+                .collect();
+            tracing::warn!(
+                "command buffers in flight while work is held: {flying}; order events behind: {order:?}; commands dropped at unmapped memory so far: {}",
+                t.host.unmapped()
+            );
+        }
+    }
 }
 
 /// End of list recording (`Close`): release a held TITLE run for this list.
@@ -1010,6 +1102,8 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     }
 }
 
+/// Queue Signal/Wait push onto the held FIFO and `pump` → `host.execute`; those mutate shared
+/// `Title` / `NativeHost` state, so they stay under TITLE (not a fence-cell offlock candidate).
 pub(crate) fn queue_signal(queue: This, fence: This, value: u64) {
     let initial = crate::fence::initial(fence);
     with_title_kind(Metric::HoldFence, |t| {
@@ -1044,9 +1138,23 @@ pub(crate) fn fence_signal(fence: This, value: u64) -> bool {
 pub(crate) fn fence_poll(fence: This) {
     frame_time::count(Metric::FencePolls, 1);
     let initial = crate::fence::initial(fence);
+    let key = fence as usize;
+    if fence_offlock() {
+        if let Some(cell) = super::fence_cells::get(key) {
+            // Pump outside HoldFence: timer already pumps; only take TITLE when work needs it.
+            if super::fence_cells::held() || super::fence_cells::back_pending() {
+                with_title_kind(Metric::HoldOther, |t| {
+                    t.pump();
+                });
+            }
+            let value = cell.load(Ordering::Acquire).max(initial);
+            crate::fence::sync_host(fence, value);
+            return;
+        }
+    }
     with_title_kind(Metric::HoldFence, |t| {
         t.pump();
-        let value = t.fence_value(fence as usize, initial);
+        let value = t.fence_value(key, initial);
         crate::fence::sync_host(fence, value);
     });
 }
@@ -1058,15 +1166,45 @@ pub(crate) fn fence_released(fence: This) {
 
 /// Blocks until fence `fence` reaches `value` (the title's `SetEventOnCompletion` with no event):
 /// held work keeps moving while it waits. False after `timeout`.
+///
+/// With `VICTORY_FENCE_OFFLOCK=1`, the completed value is read from the backend cell without TITLE;
+/// the lock is taken only to `pump` when queues hold work (or to create the host fence the first time).
 pub(crate) fn fence_wait(fence: This, value: u64, timeout: std::time::Duration) -> bool {
     let _wait = Timer::counted(Metric::FenceWait, Metric::FenceWaits);
     let initial = crate::fence::initial(fence);
+    let key = fence as usize;
     let start = std::time::Instant::now();
     loop {
-        match with_title_kind(Metric::HoldFence, |t| t.try_wait(fence as usize, initial, value)) {
-            Some(true) => return true,
-            None => return false,
-            Some(false) => {}
+        if fence_offlock() {
+            if let Some(cell) = super::fence_cells::get(key) {
+                if cell.load(Ordering::Acquire).max(initial) >= value {
+                    return true;
+                }
+                if super::fence_cells::held() {
+                    match with_title_kind(Metric::HoldOther, |t| {
+                        t.pump();
+                    }) {
+                        None => return false,
+                        Some(()) => {}
+                    }
+                    if cell.load(Ordering::Acquire).max(initial) >= value {
+                        return true;
+                    }
+                }
+            } else {
+                // No host fence yet: create it under the lock, then poll the cell.
+                match with_title_kind(Metric::HoldFence, |t| t.try_wait(key, initial, value)) {
+                    Some(true) => return true,
+                    None => return false,
+                    Some(false) => {}
+                }
+            }
+        } else {
+            match with_title_kind(Metric::HoldFence, |t| t.try_wait(key, initial, value)) {
+                Some(true) => return true,
+                None => return false,
+                Some(false) => {}
+            }
         }
         if start.elapsed() >= timeout {
             return false;
