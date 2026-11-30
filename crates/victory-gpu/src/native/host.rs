@@ -3453,6 +3453,36 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     h.start + (*at * step) as u64,
                     dump_len,
                 );
+                // VIEW_TAG indices are process-local; dump decoded buffer views so replay can
+                // re-register them and remirror still hits set_title_view.
+                let mut buffers = Vec::new();
+                {
+                    let resources = self.resources.borrow();
+                    let n = (dump_len / step).min(end.saturating_sub(*at));
+                    for i in 0..n {
+                        let off = i * step;
+                        if off + 12 > bytes.len() {
+                            break;
+                        }
+                        let mut rec = [0u8; 12];
+                        rec.copy_from_slice(&bytes[off..off + 12]);
+                        let Some(view) = crate::descriptor::view_record(rec) else {
+                            continue;
+                        };
+                        let Some(super::descriptors::Decoded::Buffer { addr, size }) =
+                            super::descriptors::decode(&view, &resources)
+                        else {
+                            continue;
+                        };
+                        if addr != 0 && size != 0 {
+                            buffers.push(super::frame_trace::HostBufferView {
+                                index: *at + i,
+                                addr,
+                                size,
+                            });
+                        }
+                    }
+                }
                 let kind = u8::from(h.kind == HeapKind::Sampler);
                 host_tables.push(super::frame_trace::HostTableRec {
                     heap_id: super::frame_trace::heap_id(h.start),
@@ -3463,6 +3493,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     end,
                     bytes,
                     marks,
+                    buffers,
                 });
             }
             #[cfg(target_os = "macos")]

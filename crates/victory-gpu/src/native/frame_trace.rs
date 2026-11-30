@@ -92,6 +92,15 @@ struct Config {
     dump_present: bool,
 }
 
+/// Decoded buffer view the live remirror saw (VIEW_TAG indices are process-local; replay
+/// re-registers these via `descriptor::record`).
+#[derive(Clone, Debug)]
+pub struct HostBufferView {
+    pub index: usize,
+    pub addr: u64,
+    pub size: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct HostTableRec {
     pub heap_id: u32,
@@ -102,6 +111,7 @@ pub struct HostTableRec {
     pub end: usize,
     pub bytes: Vec<u8>,
     pub marks: Vec<(usize, usize)>,
+    pub buffers: Vec<HostBufferView>,
 }
 
 #[derive(Clone, Debug)]
@@ -779,15 +789,26 @@ fn append_frame(
                         .iter()
                         .map(|(a, b)| format!("[{a},{b}]"))
                         .collect();
+                    let buffers: Vec<String> = tb
+                        .buffers
+                        .iter()
+                        .map(|b| {
+                            format!(
+                                "{{\"index\":{},\"addr\":\"{:#x}\",\"size\":{}}}",
+                                b.index, b.addr, b.size
+                            )
+                        })
+                        .collect();
                     let kind = if tb.kind == 1 { "sampler" } else { "resource" };
                     format!(
-                        "{{\"heap\":{},\"start\":\"{:#x}\",\"heap_kind\":\"{kind}\",\"count\":{},\"at\":{},\"end\":{},\"blob\":\"{id}\",\"marks\":[{}]}}",
+                        "{{\"heap\":{},\"start\":\"{:#x}\",\"heap_kind\":\"{kind}\",\"count\":{},\"at\":{},\"end\":{},\"blob\":\"{id}\",\"marks\":[{}],\"buffers\":[{}]}}",
                         tb.heap_id,
                         tb.start,
                         tb.count,
                         tb.at,
                         tb.end,
-                        marks.join(",")
+                        marks.join(","),
+                        buffers.join(",")
                     )
                 })
                 .collect();
