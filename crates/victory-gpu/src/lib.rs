@@ -55,6 +55,9 @@ mod primitive;
 pub mod query;
 pub mod queue;
 // Plain std, so its tests run everywhere.
+#[cfg(any(windows, test, target_os = "macos"))]
+mod ray_skip;
+// Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod ranges;
 pub mod resource;

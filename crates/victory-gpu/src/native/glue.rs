@@ -2782,6 +2782,7 @@ pub(crate) fn log_draw_counts(frame: u64) {
     #[cfg(not(target_os = "macos"))]
     let footprint_mb = 0usize;
     tracing::info!(frame, recorded, encoded, no_pipeline, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, copies_recorded, mesh_drawn, mesh_split_drawn, mesh_refused_over_limit, mesh_refused_conversion, mesh_refused_no_pipeline, bvh_builder_skipped, twin_copies, use_resource = r.use_resource, heap_resources = r.heap_resources, heap_entries = r.heap_entries, heap_allocations = r.heap_allocations, heap_set_mb = r.heap_set_bytes >> 20, metal_mb, footprint_mb, heap_cleared, dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps, "native draws so far");
+    crate::ray_skip::log(64.0);
     if let Some(n) = super::host::heap_set_trace()
         && let Some([all, idle, never]) = with_title(|t| t.host.heap_set_report(n)).flatten()
     {
@@ -2996,6 +2997,25 @@ fn skip_builder_dispatches(pipeline: usize, count: u32) -> bool {
     false
 }
 
+/// `VICTORY_RAY_SKIP`: leave named ray passes out while the BVH builder is held back.
+fn skip_ray_dispatches(pipeline: usize, count: u32) -> bool {
+    if super::shaders::builder_runs() || crate::ray_skip::on() == 0 {
+        return false;
+    }
+    let kind = crate::pipeline::ray_skip_kind(pipeline as This);
+    if kind == 0 {
+        return false;
+    }
+    for _ in 0..count.max(1) {
+        crate::ray_skip::left_out(kind);
+    }
+    true
+}
+
+fn skip_held_ray_or_builder(pipeline: usize, count: u32) -> bool {
+    skip_builder_dispatches(pipeline, count) || skip_ray_dispatches(pipeline, count)
+}
+
 
 /// Debugging, `VICTORY_DEBUG_FILL_INPUT=<shader hash>:<root slot>.<entry>:<byte>`: each time a
 /// compute shader with that hash is dispatched, level 0 of the texture its table at that root
@@ -3041,7 +3061,7 @@ pub(crate) fn install_test_render_pipeline(
 }
 
 fn dispatch_in(t: &mut MetalTitle, l: &mut MetalList, x: u32, y: u32, z: u32) {
-    if skip_builder_dispatches(l.pipeline, 1) {
+    if skip_held_ray_or_builder(l.pipeline, 1) {
         flow_snap_compute_missed(l, "dropped (builder policy)");
         return;
     }
@@ -4182,7 +4202,7 @@ fn skipped_dispatch(t: &MetalTitle, l: &mut MetalList, how: &str) -> bool {
 /// them it is dropped: run as group counts, its lanes past the counts would write over memory
 /// that is not theirs.
 fn dispatch_threads_in(t: &mut MetalTitle, l: &mut MetalList, threads: [u32; 3]) {
-    if skip_builder_dispatches(l.pipeline, 1) {
+    if skip_held_ray_or_builder(l.pipeline, 1) {
         flow_snap_compute_missed(l, "dropped (builder policy)");
         return;
     }
@@ -4699,7 +4719,7 @@ pub(crate) fn execute_indirect(
             }
             with_list(this, |t, l| {
                 let start = std::time::Instant::now();
-                if skip_builder_dispatches(l.pipeline, max) {
+                if skip_held_ray_or_builder(l.pipeline, max) {
                     if max > 0 {
                         flow_snap_compute_missed(l, "dropped (builder policy)");
                     }

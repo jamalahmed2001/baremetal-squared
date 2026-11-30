@@ -2853,6 +2853,19 @@ a real metadata pointer cannot be served on Metal. Format and tiling fields stay
 title's pieces, the host's options. The story-load log of issue #110 (Series S) has three
 compute programs refused with the old message.
 
+## `VICTORY_RAY_SKIP` (white ray flashes / probe noise)
+
+While the BVH builder is held back (the default unless `VICTORY_BVH_BUILDER=1`),
+named ray passes can still dispatch against structures that were never built:
+screen-probe activation reads uninitialised voxels (noise), and local-light shadow
+rays flash white tiles. `VICTORY_RAY_SKIP` leaves those dispatches out (pipelines
+are still made). **Unset, empty, `0`, and `off` change nothing** (measured default;
+differs from the macOS fork's activate+shadow default). `1` / `on` / `all` leave out
+`CS_RaytracingResolve` and `CS_ScreenProbes_ActivateRays`; `activate`, `shadow`,
+`resolve` name parts (commas combine). Counts appear with the `native draws so far`
+line when the switch is on. Hand-port of pragyaangaur/VIctory-macOS `ray_skip.rs`
+(cool_fox `8cc31ab3`).
+
 ## Ray-tracing structure builder defaults off
 
 The native host suppresses the title's BVH builder unless `VICTORY_BVH_BUILDER=1`.

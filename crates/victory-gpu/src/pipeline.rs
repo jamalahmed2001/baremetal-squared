@@ -197,9 +197,12 @@ fn with_first_binds<R>(f: impl FnOnce(&mut crate::prewarm::FirstBinds) -> R) -> 
 
 impl Shader {
     fn new(stage: &'static str, bytes: &[u8]) -> Shader {
+        let hash = blake3::hash(bytes).to_hex()[..16].to_owned();
+        #[cfg(any(windows, test, target_os = "macos"))]
+        crate::ray_skip::note_program(stage, &hash, bytes);
         Shader {
             stage,
-            hash: blake3::hash(bytes).to_hex()[..16].to_owned(),
+            hash,
             size: bytes.len(),
             #[cfg(target_os = "macos")]
             builder: stage == "compute" && is_builder_container(bytes),
@@ -528,6 +531,15 @@ const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 #[cfg(target_os = "macos")]
 pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
+}
+
+/// `VICTORY_RAY_SKIP` kind bits for this compute pipeline (0 if none / switch off).
+#[cfg(any(windows, test, target_os = "macos"))]
+pub(crate) fn ray_skip_kind(this: This) -> u8 {
+    if this.is_null() {
+        return 0;
+    }
+    crate::ray_skip::kind(pipeline(this).shaders.iter().map(|s| s.hash.as_str()))
 }
 
 /// A title pipeline's stages (name, shader) and graphics state, for the native host.
