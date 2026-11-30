@@ -44,7 +44,7 @@ impl PersistentTables {
     }
 }
 
-pub(super) struct Preparation<'a>(&'a CleanTables);
+pub(crate) struct Preparation<'a>(pub(super) &'a CleanTables);
 
 impl Drop for Preparation<'_> {
     fn drop(&mut self) {
