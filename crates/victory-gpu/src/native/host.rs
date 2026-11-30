@@ -3486,8 +3486,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 // Only mirror() records success. In particular a null view
                 // after an unmapped-buffer failure must be retried once mapped.
             };
-            // Visit ranges: full span, or dirty pages only under VICTORY_PERSISTENT_DESC.
-            // Epoch bump mid-table fails the remainder toward a full exact loop.
+            // Visit ranges: full span, or dirty pages only under CHANGE_PROPORTIONAL /
+            // PERSISTENT_DESC once deps are stamped. Epoch bump mid-table fails the remainder
+            // toward a full exact loop.
             let mut exact_from = *at;
             let mut epoch_broke = false;
             if (whole || dirty_only) && self.quick_mirrors(h) {

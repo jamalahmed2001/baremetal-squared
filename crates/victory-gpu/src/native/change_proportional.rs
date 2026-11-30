@@ -79,8 +79,8 @@ fn record_dirty(handle: usize, step: usize, page: usize, dirty: &[usize]) -> boo
 
 /// Inclusive-exclusive index ranges in `at..end` whose records overlap `dirty` page bases.
 ///
-/// `dirty` must be sorted ascending. Empty `dirty` → no ranges (visit nothing). Used by
-/// `VICTORY_PERSISTENT_DESC` so remirror does not walk clean pages when deps still match.
+/// `dirty` must be sorted ascending. Empty `dirty` → no ranges (visit nothing). Used when
+/// [`dirty_only_ok`] so remirror does not walk clean pages once table deps still match.
 pub(crate) fn dirty_index_ranges(
     at: usize,
     end: usize,
@@ -131,10 +131,13 @@ pub(crate) fn sorted_dirty_pages() -> Vec<usize> {
     out
 }
 
-/// Whether remirror may visit only dirty index ranges for a table whose persistent deps still match.
+/// Whether remirror may visit only dirty index ranges for a table whose deps still match.
+///
+/// True under `VICTORY_CHANGE_PROPORTIONAL` or `VICTORY_PERSISTENT_DESC` once the watch is armed
+/// and the dirty table has not overflowed. First interval / unarmed / overflow → full span.
 #[cfg(target_os = "macos")]
 pub(crate) fn dirty_only_ok() -> bool {
-    persistent_enabled()
+    descriptor_signal()
         && victory_platform::watch::armed()
         && !victory_platform::watch::dirty_overflowed()
 }
