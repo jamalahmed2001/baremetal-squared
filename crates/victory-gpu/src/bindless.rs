@@ -13,6 +13,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
+use crate::census_fast::{SnapshotCache, UnorderedIndex};
+use crate::census_maps::{Hashing, RangesMap};
 use crate::descriptor::View;
 use crate::host::HostList;
 use crate::object::This;
@@ -37,33 +39,52 @@ const KINDS: [&str; 4] = ["buffer", "unordered buffer", "placed texture", "other
 
 /// A heap's slots that view title memory, and the distinct buffer ranges
 /// and textures among them (with how many slots view each).
-#[derive(Default)]
 pub(crate) struct Viewed {
     inner: Mutex<Inner>,
+    /// Generation-cached widening snapshot when `VICTORY_CENSUS_FAST=1`.
+    fast: Option<SnapshotCache<Shadow>>,
+}
+
+impl Default for Viewed {
+    fn default() -> Self {
+        Self::with_options(
+            crate::census_fast::on(),
+            crate::census_maps::quick_maps(),
+            crate::ranges::disjoint_spans_enabled(),
+        )
+    }
+}
+
+impl Viewed {
+    /// Explicit switch selection for tests and offline A/B.
+    pub(crate) fn with_options(fast: bool, quick_maps: bool, disjoint_spans: bool) -> Self {
+        Self {
+            inner: Mutex::new(Inner::new(fast, quick_maps, disjoint_spans)),
+            fast: fast.then(SnapshotCache::default),
+        }
+    }
 }
 
 type Range = (usize, u64, u64, bool);
 
-/// A merged range: copy, start, bytes, unordered access, the copy's bit in
+/// One refresh span: copy, start, bytes, unordered access, the copy's bit in
 /// the change tracker (`crate::watch::clean_bit`).
 type Hull = (Arc<Shadow>, u64, u64, bool, Option<u32>);
 
-#[derive(Default)]
 struct Inner {
-    slots: HashMap<u32, Seen>,
-    ranges: BTreeMap<Range, (u32, Arc<Shadow>)>,
+    slots: HashMap<u32, Seen, Hashing>,
+    ranges: RangesMap<Range, (u32, Arc<Shadow>)>,
     textures: BTreeMap<usize, u32>,
-    /// `ranges` merged per copy and kind ([`Viewed::ranges`]), kept current
-    /// as ranges come and go (each list running heap shaders asks for all
-    /// of them; rebuilt whole after every change, they cost 13-27 ms a frame,
-    /// run perf4).
-    hulls: HashMap<(usize, bool), Hull>,
-    /// Per copy and kind (unordered access): the copy, and how many ranges
-    /// start and end at each offset, so that the hulls are made from the
-    /// copies, not from every range (the title rewrites slots between most
-    /// lists, and remerging the world's 130,000 ranges each time cost 0.15
-    /// s per frame).
-    ends: HashMap<(usize, bool), Ends>,
+    /// Refresh spans per copy and kind. Off: one envelope (min start..max end).
+    /// `VICTORY_DISJOINT_SPANS=1`: coalesced sub-intervals (holes left out).
+    hulls: HashMap<(usize, bool), Vec<Hull>, Hashing>,
+    /// Per copy and kind: the copy, and how many ranges start and end at each
+    /// offset (envelope path). Unused when `disjoint_spans` (spans rebuilt
+    /// from `ranges` then).
+    ends: HashMap<(usize, bool), Ends, Hashing>,
+    /// Secondary index of active UAV ranges only (`VICTORY_CENSUS_FAST=1`).
+    unordered: Option<UnorderedIndex<Shadow>>,
+    disjoint_spans: bool,
 }
 
 /// A copy, and the counts of its ranges' starts and ends.
@@ -79,40 +100,116 @@ fn tally(counts: &mut BTreeMap<u64, u32>, at: u64, add: bool) {
 }
 
 impl Inner {
-    fn count(&mut self, seen: &Seen, add: bool) {
+    fn new(fast: bool, quick_maps: bool, disjoint_spans: bool) -> Self {
+        Self {
+            slots: HashMap::with_hasher(Hashing::new(quick_maps)),
+            ranges: RangesMap::new(quick_maps),
+            textures: BTreeMap::new(),
+            hulls: HashMap::with_hasher(Hashing::new(quick_maps)),
+            ends: HashMap::with_hasher(Hashing::new(quick_maps)),
+            unordered: fast.then(UnorderedIndex::new),
+            disjoint_spans,
+        }
+    }
+
+    /// Rebuilds coalesced refresh spans for `(copy, uav)` from live `ranges`.
+    fn recompute_spans(&mut self, copy: usize, uav: bool, shadow: &Arc<Shadow>) {
+        let key = (copy, uav);
+        let mut intervals: Vec<(u64, u64)> = self
+            .ranges
+            .iter()
+            .filter_map(|(&(c, from, to, u), &(n, _))| {
+                (c == copy && u == uav && n > 0 && from < to).then_some((from, to))
+            })
+            .collect();
+        if intervals.is_empty() {
+            self.hulls.remove(&key);
+            self.ends.remove(&key);
+            return;
+        }
+        intervals.sort_unstable();
+        let coalesced = if self.disjoint_spans {
+            crate::ranges::coalesce_intervals(
+                intervals.into_iter(),
+                crate::ranges::MERGE_GAP_BYTES,
+                crate::ranges::MAX_INTERVALS_PER_COPY,
+            )
+        } else {
+            let from = intervals.iter().map(|&(a, _)| a).min().unwrap();
+            let to = intervals.iter().map(|&(_, b)| b).max().unwrap();
+            vec![(from, to)]
+        };
+        let bit = shadow.dirty_bit();
+        let spans: Vec<Hull> = coalesced
+            .into_iter()
+            .filter(|&(a, b)| a < b)
+            .map(|(a, b)| (shadow.clone(), a, b - a, uav, bit))
+            .collect();
+        if spans.is_empty() {
+            self.hulls.remove(&key);
+        } else {
+            self.hulls.insert(key, spans);
+        }
+    }
+
+    /// Returns whether a UAV range entered or left the secondary index.
+    fn count(&mut self, seen: &Seen, add: bool) -> bool {
         let step = |n: &mut u32| if add { *n += 1 } else { *n = n.saturating_sub(1) };
         match seen {
             Seen::Buffer(shadow, address, len, uav) => {
                 let key = (Arc::as_ptr(shadow) as usize, *address, address + len, *uav);
-                let e = self.ranges.entry(key).or_insert_with(|| (0, shadow.clone()));
+                let e = self.ranges.entry_or(key, || (0, shadow.clone()));
                 let was = e.0;
                 step(&mut e.0);
                 let now = e.0;
                 if now == 0 {
                     self.ranges.remove(&key);
                 }
-                // A range came or went: its copy's hull may change.
+                let mut unordered_changed = false;
                 if (was == 0) != (now == 0) {
-                    let ends = self
-                        .ends
-                        .entry((key.0, key.3))
-                        .or_insert_with(|| (shadow.clone(), BTreeMap::new(), BTreeMap::new()));
-                    tally(&mut ends.1, key.1, now > 0);
-                    tally(&mut ends.2, key.2, now > 0);
-                    let hull = match (ends.1.keys().next(), ends.2.keys().next_back()) {
-                        (Some(&from), Some(&to)) => Some((shadow.clone(), from, to - from, key.3, shadow.dirty_bit())),
-                        _ => None,
-                    };
-                    match hull {
-                        Some(hull) => {
-                            self.hulls.insert((key.0, key.3), hull);
+                    if *uav
+                        && let Some(unordered) = &mut self.unordered
+                    {
+                        if now > 0 {
+                            unordered.insert(key, shadow);
+                        } else {
+                            unordered.remove(&key);
                         }
-                        None => {
-                            self.ends.remove(&(key.0, key.3));
-                            self.hulls.remove(&(key.0, key.3));
+                        unordered_changed = true;
+                    }
+                    if self.disjoint_spans {
+                        self.recompute_spans(key.0, key.3, shadow);
+                    } else {
+                        let ends = self
+                            .ends
+                            .entry((key.0, key.3))
+                            .or_insert_with(|| (shadow.clone(), BTreeMap::new(), BTreeMap::new()));
+                        tally(&mut ends.1, key.1, now > 0);
+                        tally(&mut ends.2, key.2, now > 0);
+                        let hull = match (ends.1.keys().next(), ends.2.keys().next_back()) {
+                            (Some(&from), Some(&to)) if from < to => {
+                                Some(vec![(
+                                    shadow.clone(),
+                                    from,
+                                    to - from,
+                                    key.3,
+                                    shadow.dirty_bit(),
+                                )])
+                            }
+                            _ => None,
+                        };
+                        match hull {
+                            Some(hull) => {
+                                self.hulls.insert((key.0, key.3), hull);
+                            }
+                            None => {
+                                self.ends.remove(&(key.0, key.3));
+                                self.hulls.remove(&(key.0, key.3));
+                            }
                         }
                     }
                 }
+                unordered_changed
             }
             Seen::Texture(r) => {
                 let n = self.textures.entry(*r).or_insert(0);
@@ -120,8 +217,9 @@ impl Inner {
                 if *n == 0 {
                     self.textures.remove(r);
                 }
+                false
             }
-            Seen::Left(_) => {}
+            Seen::Left(_) => false,
         }
     }
 }
@@ -132,12 +230,19 @@ impl Viewed {
     pub(crate) fn set(&self, index: u32, view: Option<&View>, made: bool) {
         let seen = view.and_then(|v| if made { seen(v) } else { Some(Seen::Left(left_kind(v))) });
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut unordered_changed = false;
         if let Some(old) = inner.slots.remove(&index) {
-            inner.count(&old, false);
+            unordered_changed |= inner.count(&old, false);
         }
         if let Some(seen) = seen {
-            inner.count(&seen, true);
+            unordered_changed |= inner.count(&seen, true);
             inner.slots.insert(index, seen);
+        }
+        drop(inner);
+        if unordered_changed
+            && let Some(fast) = &self.fast
+        {
+            fast.invalidate();
         }
     }
 
@@ -145,7 +250,13 @@ impl Viewed {
     /// (shader resource, unordered access): copy, start, bytes.
     #[cfg(any(test, feature = "diagnostics"))]
     fn ranges(&self) -> Vec<Hull> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).hulls.values().cloned().collect()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .hulls
+            .values()
+            .flat_map(|v| v.iter().cloned())
+            .collect()
     }
 }
 
@@ -315,11 +426,39 @@ impl Uploads {
 /// world submission's heaps reach ~9,000 copies, a few of them written.
 pub(crate) fn refresh(viewed: &Viewed, mut add: impl FnMut(&Arc<Shadow>, usize, usize)) {
     let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-    for (shadow, address, len, _, bit) in inner.hulls.values() {
-        if !crate::watch::clean_bit(*bit) {
-            add(shadow, *address as usize, *len as usize);
+    for spans in inner.hulls.values() {
+        for (shadow, address, len, _, bit) in spans {
+            if !crate::watch::clean_bit(*bit) {
+                add(shadow, *address as usize, *len as usize);
+            }
         }
     }
+}
+
+/// Active unordered-access buffer ranges for three-channel SRV widening after
+/// a UAV barrier. With `VICTORY_CENSUS_FAST=1`, reuses a generation-stamped
+/// snapshot when the UAV index is unchanged (pragyaangaur/VIctory-macOS
+/// `census_fast.rs` / #689).
+pub(crate) fn widened_writes_into(viewed: &Viewed, out: &mut Vec<(Arc<Shadow>, usize, usize)>) {
+    if let Some(fast) = &viewed.fast
+        && let Some(snap) = fast.get_cached()
+    {
+        out.extend(snap.iter().cloned());
+        return;
+    }
+    let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let snap = if let (Some(fast), Some(index)) = (&viewed.fast, &inner.unordered) {
+        fast.get_or_build(index)
+    } else {
+        inner
+            .ranges
+            .iter()
+            .filter(|(&(_, a, b, uav), &(n, _))| uav && n > 0 && a < b)
+            .map(|(&(_, a, b, _), (_, copy))| (copy.clone(), a as usize, (b - a) as usize))
+            .collect::<Vec<_>>()
+            .into()
+    };
+    out.extend(snap.iter().cloned());
 }
 
 /// Draws and dispatches run with heap-indexing shaders, those of them
@@ -386,6 +525,7 @@ pub(crate) fn log(frames: f64) {
         }
         let placed_mb = placed.values().sum::<u64>() as f64 / 1e6;
         let bytes: u64 = inner.ranges.keys().map(|&(_, a, b, _)| b - a).sum();
+        let range_count = inner.ranges.len();
         drop(inner);
         let hulls = viewed.ranges();
         let uav_hulls: u64 = hulls.iter().filter(|r| r.3).map(|r| r.2).sum();
@@ -393,6 +533,7 @@ pub(crate) fn log(frames: f64) {
         let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
         let copies = {
             let mut c: Vec<usize> = inner.ranges.keys().map(|k| k.0).collect();
+            c.sort_unstable();
             c.dedup();
             c.len()
         };
@@ -405,7 +546,7 @@ pub(crate) fn log(frames: f64) {
              {:.1} MB, {copies} copies), {textures} title-written textures ({} distinct); \
              left null: {} (placed textures at {} addresses, {placed_mb:.0} MB); \
              host copies of title memory: {} ({:.1} MB); hulls {:.1} MB, unordered {:.1} MB",
-            inner.ranges.len(),
+            range_count,
             bytes as f64 / 1e6,
             inner.textures.len(),
             left.join(", "),
@@ -515,7 +656,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             crate::shadow::unregister(at as usize, at);
             return; // no host GPU here
         };
-        let viewed = Viewed::default();
+        let viewed = Viewed::with_options(false, false, false);
         let set = |slot: u32, range: Option<(u64, u64)>| {
             let mut inner = viewed.inner.lock().unwrap();
             if let Some(old) = inner.slots.remove(&slot) {
@@ -538,6 +679,34 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert_eq!(hull(), [(0x100, 0x100)], "one slot still views it");
         set(2, None);
         assert!(hull().is_empty());
+        crate::shadow::unregister(at as usize, at);
+    }
+
+    /// With `VICTORY_DISJOINT_SPANS`, a wide gap between ranges stays as two
+    /// refresh spans instead of one envelope across the hole.
+    #[test]
+    fn disjoint_spans_leave_wide_gaps_out() {
+        let memory = vec![0u8; 0x20_0000];
+        let at = memory.as_ptr() as u64;
+        crate::shadow::register(at as usize, at, 0x20_0000);
+        let Some(copy) = crate::shadow::find(at, 0x20_0000) else {
+            crate::shadow::unregister(at as usize, at);
+            return;
+        };
+        let viewed = Viewed::with_options(false, false, true);
+        let set = |slot: u32, from: u64, len: u64| {
+            let mut inner = viewed.inner.lock().unwrap();
+            if let Some(old) = inner.slots.remove(&slot) {
+                inner.count(&old, false);
+            }
+            let seen = Seen::Buffer(copy.clone(), at + from, len, false);
+            inner.count(&seen, true);
+            inner.slots.insert(slot, seen);
+        };
+        set(0, 0, 0x100);
+        set(1, 0x10_0000, 0x100); // 1 MiB gap > MERGE_GAP_BYTES
+        let spans: Vec<_> = viewed.ranges().iter().map(|h| (h.1 - at, h.2)).collect();
+        assert_eq!(spans, [(0, 0x100), (0x10_0000, 0x100)]);
         crate::shadow::unregister(at as usize, at);
     }
 
