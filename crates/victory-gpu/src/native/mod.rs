@@ -33,6 +33,17 @@ pub(crate) fn pass_on() -> bool {
 pub(crate) static BLOCK_TITLE_PUMP: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Release TITLE while `f` runs (outermost hold only). macOS glue; elsewhere a no-op that runs `f`.
+#[cfg(target_os = "macos")]
+pub(crate) fn with_title_yielded<R>(f: impl FnOnce() -> R) -> Option<R> {
+    glue::with_title_yielded(f)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn with_title_yielded<R>(f: impl FnOnce() -> R) -> Option<R> {
+    Some(f())
+}
+
 pub mod addr;
 pub(crate) mod change_proportional;
 pub mod console_state;
@@ -40,6 +51,7 @@ pub(crate) mod descriptor_trace;
 #[cfg(target_os = "macos")]
 pub mod store_sites;
 pub(crate) mod parallel_host;
+pub(crate) mod offlock_prep;
 pub mod descriptors;
 pub mod freed;
 mod entries;

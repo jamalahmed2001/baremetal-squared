@@ -67,7 +67,8 @@ pub(crate) fn signal_event(event: usize) {
 }
 
 struct TitleGuard {
-    guard: std::sync::MutexGuard<'static, Option<Shared>>,
+    /// `None` while [`Self::unlock`]ed for offlock CPU work ([`with_title_yielded`]).
+    guard: Option<std::sync::MutexGuard<'static, Option<Shared>>>,
     held: Option<std::time::Instant>,
     kind: Metric,
 }
@@ -77,29 +78,54 @@ impl TitleGuard {
         self.kind = kind;
         self
     }
+
+    fn unlock(&mut self) {
+        if let Some(held) = self.held.take() {
+            frame_time::lock_released(held, self.kind);
+        }
+        if let Some(g) = self.guard.take() {
+            TIMER_PENDING.store(g.as_ref().is_some_and(|t| t.0.timer_needed()), Ordering::Release);
+            drop(g);
+        }
+    }
+
+    fn relock(&mut self) {
+        assert!(self.guard.is_none(), "TITLE still held");
+        TITLE_TAKES.fetch_add(1, Ordering::Relaxed);
+        let waiting = frame_time::start();
+        let guard = TITLE.lock().unwrap_or_else(|e| e.into_inner());
+        self.held = waiting.map(frame_time::lock_acquired);
+        self.guard = Some(guard);
+    }
+
+    fn title_mut(&mut self) -> Option<&mut MetalTitle> {
+        self.guard.as_mut()?.as_mut().map(|s| &mut s.0)
+    }
 }
 
 impl std::ops::Deref for TitleGuard {
     type Target = Option<Shared>;
 
     fn deref(&self) -> &Self::Target {
-        &self.guard
+        self.guard.as_ref().expect("TITLE unlocked")
     }
 }
 
 impl std::ops::DerefMut for TitleGuard {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.guard
+        self.guard.as_mut().expect("TITLE unlocked")
     }
 }
 
 impl Drop for TitleGuard {
     fn drop(&mut self) {
-        TIMER_PENDING.store(self.guard.as_ref().is_some_and(|t| t.0.timer_needed()), Ordering::Release);
-        if let Some(held) = self.held {
+        if let Some(g) = self.guard.take() {
+            TIMER_PENDING.store(g.as_ref().is_some_and(|t| t.0.timer_needed()), Ordering::Release);
+            drop(g);
+        }
+        if let Some(held) = self.held.take() {
             frame_time::lock_released(held, self.kind);
         }
-        // The original mutex guard unlocks after this accounting, at the same scope boundary.
     }
 }
 
@@ -110,7 +136,7 @@ fn lock() -> TitleGuard {
     let waiting = frame_time::start();
     let guard = TITLE.lock().unwrap_or_else(|e| e.into_inner());
     let held = waiting.map(frame_time::lock_acquired);
-    TitleGuard { guard, held, kind: Metric::HoldOther }
+    TitleGuard { guard: Some(guard), held, kind: Metric::HoldOther }
 }
 
 fn try_lock() -> Option<TitleGuard> {
@@ -118,7 +144,7 @@ fn try_lock() -> Option<TitleGuard> {
     let guard = TITLE.try_lock().ok()?;
     TITLE_TAKES.fetch_add(1, Ordering::Relaxed);
     let held = waiting.map(frame_time::lock_acquired);
-    Some(TitleGuard { guard, held, kind: Metric::HoldOther })
+    Some(TitleGuard { guard: Some(guard), held, kind: Metric::HoldOther })
 }
 
 #[cfg(test)]
@@ -253,6 +279,8 @@ thread_local! {
     static LOCK_BATCH_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static HELD_RUN: std::cell::RefCell<Option<HeldRun>> = const { std::cell::RefCell::new(None) };
     static HELD_TITLE: std::cell::Cell<*mut MetalTitle> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+    /// Outermost `TitleGuard` for [`with_title_yielded`] (null when nested or unlocked).
+    static OWNED_TITLE: std::cell::Cell<*mut TitleGuard> = const { std::cell::Cell::new(std::ptr::null_mut()) };
     /// True while [`flush_pending_list_ops`] applies a batch — re-entrant COM helpers must not re-queue.
     static FLUSHING_LIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -448,14 +476,65 @@ fn end_held_run_if(kind: RunKind) {
 }
 
 fn run_with_guard<R>(guard: &mut TitleGuard, f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
-    guard.as_mut().map(|t| {
-        TITLE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
-        HELD_TITLE.set(&mut t.0 as *mut MetalTitle);
-        let r = f(&mut t.0);
+    let depth = TITLE_DEPTH.with(|d| {
+        let n = d.get().saturating_add(1);
+        d.set(n);
+        n
+    });
+    // Only the outermost take may yield; nested reuses HELD_TITLE without owning the guard.
+    let own = depth == 1;
+    if own {
+        OWNED_TITLE.set(guard as *mut TitleGuard);
+    }
+    let r = guard.title_mut().map(|t| {
+        HELD_TITLE.set(t as *mut MetalTitle);
+        let r = f(t);
         HELD_TITLE.set(std::ptr::null_mut());
-        TITLE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
         r
-    })
+    });
+    if own {
+        OWNED_TITLE.set(std::ptr::null_mut());
+    }
+    TITLE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    r
+}
+
+/// Release TITLE while `f` runs (guest threads proceed), then re-take. Only from the outermost
+/// hold (`TITLE_DEPTH == 1`). Sets `BLOCK_TITLE_PUMP` so the timer cannot encode mid-yield.
+pub(crate) fn with_title_yielded<R>(f: impl FnOnce() -> R) -> Option<R> {
+    let depth = TITLE_DEPTH.with(|d| d.get());
+    if depth != 1 {
+        return None;
+    }
+    let ptr = OWNED_TITLE.get();
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: OWNED_TITLE is set only for run_with_guard on this thread while depth == 1.
+    let guard = unsafe { &mut *ptr };
+    HELD_TITLE.set(std::ptr::null_mut());
+    OWNED_TITLE.set(std::ptr::null_mut());
+    guard.unlock();
+    let was_blocked = super::BLOCK_TITLE_PUMP.swap(true, Ordering::AcqRel);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    if !was_blocked {
+        super::BLOCK_TITLE_PUMP.store(false, Ordering::Release);
+    }
+    guard.relock();
+    if !ensure_title(guard) {
+        return match r {
+            Ok(_) => None,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+    }
+    OWNED_TITLE.set(ptr);
+    if let Some(t) = guard.title_mut() {
+        HELD_TITLE.set(t as *mut MetalTitle);
+    }
+    match r {
+        Ok(v) => Some(v),
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
 }
 
 /// Apply `f` under TITLE. Reuses a held run of the same `kind` when one is open on this thread
@@ -5696,7 +5775,7 @@ mod lock_batch_tests {
         crate::native::BLOCK_TITLE_PUMP.store(false, Ordering::Release);
     }
 
-    /// `BLOCK_TITLE_PUMP` skips pump only — TITLE stays usable (prep cannot offlock; `reports/pipeline.md`).
+    /// `BLOCK_TITLE_PUMP` skips pump only — TITLE stays usable (offlock prep yields via unlock/relock).
     #[test]
     fn block_title_pump_still_allows_title_takes() {
         let _serial = serial();
@@ -5706,6 +5785,21 @@ mod lock_batch_tests {
         let took = with_title(|t| t.holds());
         crate::native::BLOCK_TITLE_PUMP.store(false, Ordering::Release);
         assert!(took.is_some(), "TITLE remains usable while pump is blocked");
+    }
+
+    #[test]
+    fn with_title_yielded_releases_and_retakes() {
+        let _serial = serial();
+        let Ok(_) = victory_metal::metal::Metal::new() else { return; };
+        let before = title_lock_takes();
+        let saw = with_title(|_| {
+            with_title_yielded(|| {
+                // TITLE free: another take must succeed without nesting the outer guard.
+                with_title(|t| t.holds()).is_some()
+            })
+        });
+        assert_eq!(saw, Some(Some(true)));
+        assert!(title_lock_takes() > before + 1, "yield re-takes TITLE");
     }
 
 

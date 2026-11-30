@@ -3065,6 +3065,254 @@ impl<B: DescriptorBackend> NativeHost<B> {
         !self.evicted.borrow().is_empty()
     }
 
+    /// `VICTORY_OFFLOCK_PREP`: snapshot table records under TITLE, yield for classify on
+    /// `parallel_encode` workers, re-take and mirror serially (twin/epoch stay on apply).
+    #[cfg(target_os = "macos")]
+    fn try_remirror_offlock(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) -> bool {
+        if !super::offlock_prep::enabled() {
+            return false;
+        }
+        if super::store_sites::use_marks() {
+            return false;
+        }
+        let pool_gen = self.memory.generation();
+        if super::change_proportional::dirty_only_ok() {
+            let deps = table_clean::Dependencies {
+                memory: pool_gen,
+                resources: self.resources_epoch.get(),
+                spans: self.spans_made.get(),
+            };
+            for (slot, r) in root.iter().enumerate() {
+                let Some(Root::Table(h, at)) = r else { continue };
+                let end = Self::table_span(h, slot, *at, binding).end;
+                if self.persistent_tables.contains((h.start, *at, end), deps) {
+                    return false;
+                }
+            }
+        }
+        struct Work<B: GraphicsBackend> {
+            heap: Rc<NativeHeap<B>>,
+            at: usize,
+            end: usize,
+            table: (u64, usize, usize),
+            dependencies: table_clean::Dependencies,
+            records: Vec<[u8; 12]>,
+            clean: Vec<usize>,
+            whole: bool,
+        }
+        let mut works: Vec<Work<B>> = Vec::new();
+        for (slot, r) in root.iter().enumerate() {
+            let Some(Root::Table(h, at)) = r else { continue };
+            let end = Self::table_span(h, slot, *at, binding).end;
+            if heap_set_trace().is_some() {
+                let frame = (crate::frame::current() as u32).saturating_add(1);
+                let mut used = h.used.borrow_mut();
+                if used.len() < end {
+                    used.resize(h.count.max(end), 0);
+                }
+                used[*at..end].fill(frame);
+            }
+            let table = (h.start, *at, end);
+            let dependencies = table_clean::Dependencies {
+                memory: pool_gen,
+                resources: self.resources_epoch.get(),
+                spans: self.spans_made.get(),
+            };
+            if self.clean_tables.contains(table, dependencies) {
+                if self.trace_mirrors {
+                    frame_time::count(Metric::TableClean, 1);
+                    frame_time::count(Metric::TableEntriesSkipped, end.saturating_sub(*at) as u64);
+                }
+                continue;
+            }
+            if !self.quick_mirrors(h) {
+                return false;
+            }
+            let step = Self::step(h.kind) as usize;
+            let loads = self.records_readable(h);
+            let mut span = Vec::new();
+            let whole = loads || {
+                span.resize(end.saturating_sub(*at) * step, 0u8);
+                let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
+                super::safe_read((h.start + (*at * step) as u64) as *const u8, &mut span)
+            };
+            if loads && self.trace_mirrors {
+                frame_time::count(Metric::RecordLoads, 1);
+            }
+            if self.trace_mirrors {
+                frame_time::count(Metric::TableScan, 1);
+            }
+            let classified = self.resources_epoch.get();
+            let mut records = Vec::with_capacity(end - *at);
+            let mut clean = Vec::new();
+            {
+                let mirrored = h.mirrored.borrow();
+                let pending = h.pending_mirror.borrow();
+                let mut stamps = mirrored.cursor();
+                for index in *at..end {
+                    let handle = h.start + (index * step) as u64;
+                    let record = if loads {
+                        // SAFETY: `records_readable` covers the heap's whole range.
+                        unsafe { record_loaded(handle) }
+                    } else if whole {
+                        span[(index - *at) * step..][..12]
+                            .try_into()
+                            .expect("12 bytes")
+                    } else {
+                        let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
+                        record_at(handle)
+                    };
+                    let rel = index - *at;
+                    let skip = if super::change_proportional::skip_clean_record(handle, step)
+                        && let Some(stamp) = stamps.get(index)
+                    {
+                        self.stamp_current(stamp, pool_gen, classified)
+                    } else {
+                        match stamps.get(index) {
+                            Some(stamp) => {
+                                same_record(&stamp.record, &record)
+                                    && self.stamp_current(stamp, pool_gen, classified)
+                            }
+                            None => same_record(&record, &[0; 12]),
+                        }
+                    } || pending.get(&index) == Some(&(record, pool_gen, classified))
+                        || (record == [0; 12] && !mirrored.contains_key(&index));
+                    records.push(record);
+                    if skip {
+                        clean.push(rel);
+                    }
+                }
+            }
+            works.push(Work {
+                heap: h.clone(),
+                at: *at,
+                end,
+                table,
+                dependencies,
+                records,
+                clean,
+                whole,
+            });
+        }
+        if works.is_empty() {
+            return true;
+        }
+        let snaps: Vec<super::offlock_prep::TableSnap> = works
+            .iter()
+            .map(|w| super::offlock_prep::TableSnap {
+                records: w.records.clone(),
+                clean: w.clean.clone(),
+            })
+            .collect();
+        let threads = super::offlock_prep::workers();
+        let planned = match super::with_title_yielded(|| {
+            super::offlock_prep::classify_tables(&snaps, threads)
+        }) {
+            Some(p) => p,
+            None => {
+                // No outermost TITLE yield (tests / nested): classify without releasing.
+                super::offlock_prep::classify_tables(&snaps, threads)
+            }
+        };
+        for (work, planned_rel) in works.into_iter().zip(planned) {
+            let h = &work.heap;
+            let mut checked = (work.end - work.at) as u64;
+            let mut changed_n = 0u64;
+            let mut complete = work.whole;
+            let mut exact_from = work.end;
+            let classified = self.resources_epoch.get();
+            for entry in &planned_rel {
+                let rel = entry.rel;
+                let index = work.at + rel;
+                let record = work.records[rel];
+                changed_n += 1;
+                let kind = {
+                    let resources = self.resources.borrow();
+                    let views = crate::descriptor::view_records();
+                    Self::classify(views.get(record), &resources)
+                };
+                let quick_done = self.mirror_quick(h, index, record, kind, pool_gen, classified);
+                if quick_done.is_some() && self.trace_mirrors {
+                    frame_time::count(Metric::Mirrors, 1);
+                }
+                let result = if let Some(done) = quick_done {
+                    done
+                } else if self.cache_mirrors {
+                    let _mirror = self
+                        .trace_mirrors
+                        .then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
+                    self.mirror_record(h, index, record, pool_gen, classified)
+                } else {
+                    self.mirror(h.start + (index * Self::step(h.kind) as usize) as u64)
+                };
+                match result {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        h.pending_mirror
+                            .borrow_mut()
+                            .insert(index, (record, pool_gen, classified));
+                    }
+                    Err(_) => complete = false,
+                }
+                if self.resources_epoch.get() != classified {
+                    exact_from = index + 1;
+                    break;
+                }
+            }
+            for index in exact_from..work.end {
+                let step = Self::step(h.kind) as usize;
+                let handle = h.start + (index * step) as u64;
+                let record = work.records[index - work.at];
+                let res_gen = self.resources_epoch.get();
+                if (record == [0; 12] && !h.mirrored.borrow().contains_key(&index))
+                    || self.mirror_current(h, index, record, pool_gen, res_gen)
+                    || h.pending_mirror.borrow().get(&index) == Some(&(record, pool_gen, res_gen))
+                {
+                    continue;
+                }
+                checked += 1;
+                changed_n += 1;
+                let kind = Quick::General;
+                let quick_done = self.mirror_quick(h, index, record, kind, pool_gen, res_gen);
+                let result = if let Some(done) = quick_done {
+                    done
+                } else if self.cache_mirrors {
+                    self.mirror_record(h, index, record, pool_gen, res_gen)
+                } else {
+                    self.mirror(handle)
+                };
+                match result {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        h.pending_mirror
+                            .borrow_mut()
+                            .insert(index, (record, pool_gen, res_gen));
+                    }
+                    Err(_) => complete = false,
+                }
+            }
+            if complete
+                && work.whole
+                && work.dependencies
+                    == (table_clean::Dependencies {
+                        memory: self.memory.generation(),
+                        resources: self.resources_epoch.get(),
+                        spans: self.spans_made.get(),
+                    })
+            {
+                self.clean_tables.mark(work.table, work.dependencies);
+                self.persistent_tables.mark(work.table, work.dependencies);
+            }
+            super::descriptor_trace::record(h.start, checked, changed_n);
+        }
+        true
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn try_remirror_offlock(&self, _root: &[Option<Root<B>>], _binding: Option<&Binding>) -> bool {
+        false
+    }
+
     /// When `VICTORY_PARALLEL_HOST` is on and at least two bound tables need a scan, copy each
     /// span's records, classify dirty indices across heaps in parallel, then mirror serially
     /// (twin epoch bumps stay single-threaded). Returns false to use the serial path.
@@ -3346,6 +3594,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // Inclusive of mirror() calls; report separately so they are not added twice to mirror.
         #[cfg(target_os = "macos")]
         let _remirror = Timer::counted(Metric::Remirror, Metric::Remirrors);
+        if self.try_remirror_offlock(root, binding) {
+            return;
+        }
         if self.try_remirror_parallel(root, binding) {
             return;
         }
@@ -3662,10 +3913,56 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let mut args = std::mem::take(&mut p.root);
         if b.dwords > 0 {
-            let mut values = vec![0u32; b.dwords];
+            // Offlock: pack Constants/Table/low View dwords without TITLE; pair slots stay here.
+            let offlock_values = if super::offlock_prep::enabled() && !b.user_data.is_empty() {
+                let mut snaps = Vec::with_capacity(b.user_data.len());
+                let mut ok = true;
+                for u in &b.user_data {
+                    if u.slot == DISPATCH_THREADS {
+                        continue;
+                    }
+                    let snap = match set(u.slot) {
+                        Ok(Root::Constants(c)) => {
+                            super::offlock_prep::RootSnap::Constants(c.clone())
+                        }
+                        Ok(Root::Table(h, at)) => super::offlock_prep::RootSnap::Table {
+                            byte_offset: (*at as u64 * Self::step(h.kind)) as u32,
+                        },
+                        Ok(Root::View(a)) => super::offlock_prep::RootSnap::View(*a),
+                        Ok(_) | Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    };
+                    if !snaps.iter().any(|(s, _)| *s == u.slot) {
+                        snaps.push((u.slot, snap));
+                    }
+                }
+                if ok {
+                    let user = b.user_data.clone();
+                    let dwords = b.dwords;
+                    match super::with_title_yielded(|| {
+                        super::offlock_prep::pack_user_dwords(&user, dwords, threads, &snaps)
+                    }) {
+                        Some(Ok(v)) => Some(v),
+                        Some(Err(_)) | None => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let had_offlock = offlock_values.is_some();
+            let mut values = offlock_values.unwrap_or_else(|| vec![0u32; b.dwords]);
             for u in &b.user_data {
                 if u.slot == DISPATCH_THREADS {
                     values[u.index as usize] = threads.get(u.dword as usize).copied().unwrap_or(u32::MAX);
+                    continue;
+                }
+                // Offlock left u32::MAX for pair/view slots that need live host.
+                let need_live = !had_offlock || values.get(u.index as usize) == Some(&u32::MAX);
+                if !need_live {
                     continue;
                 }
                 values[u.index as usize] = match (u.root, set(u.slot)?) {
@@ -5651,7 +5948,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// `ExecuteCommandLists` plus the queue's waits and signals: resolve every title address, group
     /// the commands into compute, render and blit passes in order, and queue them. Never waits.
-    /// Follow/remirror/prep stay under TITLE (not offlockable); see `reports/pipeline.md`.
+    /// With `VICTORY_OFFLOCK_PREP=1`, remirror classify and args packing yield TITLE (apply stays locked).
     pub fn execute(
         &self,
         queue: &B::Queue,
