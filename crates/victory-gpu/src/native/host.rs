@@ -129,8 +129,13 @@ pub struct NativeHost<B: DescriptorBackend> {
     follow_checked: Cell<u64>,
     /// Followed views skipped because their range did not overlap a dirty mapping.
     follow_skipped: Cell<u64>,
-    /// Number of followed [`NativeHeap::title_views`] entries. The dirty-overlap test scans the
-    /// views themselves, so nothing here is indexed per page on the mirror's hot path.
+    /// 4 KiB title pages covered by at least one [`NativeHeap::title_views`] entry (refcount).
+    /// `follow_title_pages` uses this to skip the full view walk when dirty ranges miss every view.
+    title_view_pages: RefCell<HashMap<u32, u32>>,
+    /// Dirty-page → followed views: `(heap.start, view index)` covering that 4 KiB page.
+    /// Change-only follow checks only these candidates (O(dirty×views/page)), not every title_view.
+    title_view_owners: RefCell<HashMap<u32, Vec<(u64, usize)>>>,
+    /// Number of title_views currently tracked in [`Self::title_view_pages`].
     title_view_n: Cell<u64>,
     /// Cross-execute prep replay when the command stream fingerprint matches (`VICTORY_ENCODE_REPLAY=0` off).
     encode_replay: bool,
@@ -680,6 +685,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             follow_changed: std::env::var("VICTORY_FOLLOW_CHANGED").as_deref() != Ok("0"),
             follow_checked: Cell::new(0),
             follow_skipped: Cell::new(0),
+            title_view_pages: RefCell::new(HashMap::new()),
+            title_view_owners: RefCell::new(HashMap::new()),
             title_view_n: Cell::new(0),
             encode_replay: std::env::var("VICTORY_ENCODE_REPLAY").as_deref() != Ok("0"),
             encode_replayed: Cell::new(0),
@@ -1630,61 +1637,57 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// G-buffer culling programs' 174 MB view, #258), so no bound table brings it back to
     /// [`Self::remirror_tables`], and the title writes the entry once, early, while it keeps
     /// mapping pages into the range. Costs one comparison while the pool table is unchanged.
-    /// Insert, replace, or clear one heap's followed title view; keeps [`Self::title_view_n`].
-    /// O(1): no per-page index is maintained here — the dirty-overlap test scans the views.
-    fn set_title_view(&self, heap: &NativeHeap<B>, index: usize, view: Option<super::list::TitleView>) {
-        let mut tv = heap.title_views.borrow_mut();
-        let had = tv.get(&index).is_some();
-        match view {
-            Some(v) => {
-                tv.insert(index, v);
-                if !had {
-                    self.title_view_n.set(self.title_view_n.get() + 1);
+    /// Cover or uncover 4 KiB pages under a title buffer view (refcount + owner list).
+    fn cover_title_view_pages(&self, heap_start: u64, index: usize, addr: u64, len: u64, add: bool) {
+        let Some((base, end)) = Self::alias_range(addr, len) else {
+            return;
+        };
+        let start = (base as usize) & !0xfff;
+        let stop = ((end as usize) + 0xfff) & !0xfff;
+        let mut pages = self.title_view_pages.borrow_mut();
+        let mut owners = self.title_view_owners.borrow_mut();
+        let owner = (heap_start, index);
+        for at in (start..stop).step_by(0x1000) {
+            let key = (at >> 12) as u32;
+            if add {
+                *pages.entry(key).or_insert(0) += 1;
+                owners.entry(key).or_default().push(owner);
+            } else {
+                if let Some(n) = pages.get_mut(&key) {
+                    *n -= 1;
+                    if *n == 0 {
+                        pages.remove(&key);
+                    }
                 }
-            }
-            None => {
-                tv.remove(&index);
-                if had {
-                    self.title_view_n.set(self.title_view_n.get().saturating_sub(1));
+                if let Some(list) = owners.get_mut(&key) {
+                    if let Some(i) = list.iter().position(|&o| o == owner) {
+                        list.swap_remove(i);
+                    }
+                    if list.is_empty() {
+                        owners.remove(&key);
+                    }
                 }
             }
         }
     }
 
-    /// Views whose 16 KiB-aligned range overlaps any 4 KiB page of `dirty`, unique by
-    /// `(heap.start, index)`. Empty when dirty misses every view.
-    ///
-    /// Scans the followed views themselves rather than a page→owner index: the index was built on
-    /// the mirror hot path (a `set_title_view` per remirror) and walked `len / 4 KiB` pages each
-    /// time, so a large buffer view cost ~10x the whole mirror (#regression). This runs once per
-    /// follow / submit, not per mirror.
-    fn dirty_title_view_candidates(&self, dirty: &super::memory::DirtyRanges) -> Vec<(u64, usize)> {
-        let super::memory::DirtyRanges::Ranges(r) = dirty else {
-            return Vec::new();
-        };
-        if r.is_empty() {
-            return Vec::new();
+    /// Insert, replace, or clear one heap's followed title view; keeps page cover + owners.
+    fn set_title_view(&self, heap: &NativeHeap<B>, index: usize, view: Option<super::list::TitleView>) {
+        let mut tv = heap.title_views.borrow_mut();
+        if let Some((a, l, _)) = tv.get(&index).copied() {
+            self.cover_title_view_pages(heap.start, index, a, l, false);
+            self.title_view_n.set(self.title_view_n.get().saturating_sub(1));
         }
-        let heaps: Vec<Rc<NativeHeap<B>>> = self.heaps.borrow().clone();
-        let mut out: Vec<(u64, usize)> = Vec::new();
-        for h in &heaps {
-            for (index, &(addr, len, _)) in h.title_views.borrow().iter() {
-                let Some((base, end)) = Self::alias_range(addr, len) else {
-                    continue;
-                };
-                let hit = r.iter().any(|&(a, e)| {
-                    let ds = (a & !0xfff) as u64;
-                    let de = ((e + 0xfff) & !0xfff) as u64;
-                    ds < end && base < de
-                });
-                if hit {
-                    out.push((h.start, index));
-                }
+        match view {
+            Some(v) => {
+                self.cover_title_view_pages(heap.start, index, v.0, v.1, true);
+                self.title_view_n.set(self.title_view_n.get() + 1);
+                tv.insert(index, v);
+            }
+            None => {
+                tv.remove(&index);
             }
         }
-        out.sort_unstable();
-        out.dedup();
-        out
     }
 
     /// True when any dirty title page is covered by a followed buffer view.
@@ -1692,8 +1695,48 @@ impl<B: DescriptorBackend> NativeHost<B> {
         match dirty {
             super::memory::DirtyRanges::Full => true,
             super::memory::DirtyRanges::Ranges(r) if r.is_empty() => false,
-            _ => !self.dirty_title_view_candidates(dirty).is_empty(),
+            super::memory::DirtyRanges::Ranges(r) => {
+                let pages = self.title_view_pages.borrow();
+                if pages.is_empty() {
+                    return false;
+                }
+                for &(a, e) in r {
+                    let start = a & !0xfff;
+                    let stop = (e + 0xfff) & !0xfff;
+                    let mut at = start;
+                    while at < stop {
+                        if pages.contains_key(&((at >> 12) as u32)) {
+                            return true;
+                        }
+                        at += 0x1000;
+                    }
+                }
+                false
+            }
         }
+    }
+
+    /// Views covering any page of `dirty` (unique by heap.start + index). Empty when miss-all.
+    fn dirty_title_view_candidates(&self, dirty: &super::memory::DirtyRanges) -> Vec<(u64, usize)> {
+        let super::memory::DirtyRanges::Ranges(r) = dirty else {
+            return Vec::new();
+        };
+        let owners = self.title_view_owners.borrow();
+        let mut out: Vec<(u64, usize)> = Vec::new();
+        for &(a, e) in r {
+            let start = a & !0xfff;
+            let stop = (e + 0xfff) & !0xfff;
+            let mut at = start;
+            while at < stop {
+                if let Some(list) = owners.get(&((at >> 12) as u32)) {
+                    out.extend_from_slice(list);
+                }
+                at += 0x1000;
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     /// With `VICTORY_FOLLOW_CHANGED` (default on), only views overlapping
@@ -2225,8 +2268,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.heaps.borrow_mut().retain(|h| {
             if h.start == start {
                 h.records.set(super::list::Records::Released);
-                let n = h.title_views.borrow().iter().count() as u64;
-                self.title_view_n.set(self.title_view_n.get().saturating_sub(n));
+                for (i, &(a, l, _)) in h.title_views.borrow().iter() {
+                    self.cover_title_view_pages(h.start, i, a, l, false);
+                    self.title_view_n.set(self.title_view_n.get().saturating_sub(1));
+                }
             }
             h.start != start
         });
