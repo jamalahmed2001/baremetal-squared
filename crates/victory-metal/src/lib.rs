@@ -38,4 +38,6 @@ pub mod metalfx;
 #[cfg(target_os = "macos")]
 pub mod msc;
 #[cfg(target_os = "macos")]
+pub mod parallel_encode;
+#[cfg(target_os = "macos")]
 pub mod present;

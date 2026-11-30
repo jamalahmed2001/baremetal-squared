@@ -100,6 +100,10 @@ pub struct Metal {
     pub(crate) icb_runs: std::cell::Cell<u64>,
     /// Direct compute commands folded into those ICB executes.
     pub(crate) icb_cmds: std::cell::Cell<u64>,
+    /// `VICTORY_PARALLEL_ENCODE=1`: encode submission pieces on worker threads (commit stays ordered).
+    pub(crate) parallel_encode: bool,
+    /// Serialises `counts` / ICB tallies while parallel encode workers run.
+    pub(crate) encode_meta: std::sync::Mutex<()>,
     /// Queue for GPU detile blits (`upload_texture_runs`).
     pub(crate) blit_q: std::cell::OnceCell<Retained<ProtocolObject<dyn MTLCommandQueue>>>,
     /// Open detile command buffer: encode many uploads; `flush_texture_uploads` commits (no CPU wait).
@@ -218,9 +222,20 @@ impl Metal {
     }
 
     pub(crate) fn count(&self, f: impl FnOnce(&mut ResidencyCounts)) {
+        let _meta = self
+            .parallel_encode
+            .then(|| self.encode_meta.lock().unwrap_or_else(|e| e.into_inner()));
         let mut c = self.counts.get();
         f(&mut c);
         self.counts.set(c);
+    }
+
+    pub(crate) fn note_icb(&self, runs: u64, cmds: u64) {
+        let _meta = self
+            .parallel_encode
+            .then(|| self.encode_meta.lock().unwrap_or_else(|e| e.into_inner()));
+        self.icb_runs.set(self.icb_runs.get() + runs);
+        self.icb_cmds.set(self.icb_cmds.get() + cmds);
     }
 }
 
@@ -566,6 +581,8 @@ impl Metal {
             icb_pool: Default::default(),
             icb_runs: Default::default(),
             icb_cmds: Default::default(),
+            parallel_encode: crate::parallel_encode::enabled(),
+            encode_meta: std::sync::Mutex::new(()),
             blit_q: Default::default(),
             blit_cb: Default::default(),
             blit_keep: Default::default(),
@@ -579,6 +596,12 @@ impl Metal {
     /// Tests: force the ICB compute path on or off regardless of the env switch.
     pub fn with_indirect_commands(mut self, on: bool) -> Self {
         self.indirect_commands = on;
+        self
+    }
+
+    /// Tests / probes: force parallel piece encode on or off.
+    pub fn with_parallel_encode(mut self, on: bool) -> Self {
+        self.parallel_encode = on;
         self
     }
 
