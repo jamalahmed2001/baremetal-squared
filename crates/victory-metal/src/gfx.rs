@@ -13,12 +13,60 @@ use crate::resources::*;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::{NSObjectProtocol, NSRange};
+use objc2_foundation::{NSError, NSObjectProtocol, NSRange};
 use objc2_metal::*;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+// Non-timeout CB errors (SubmissionsIgnored/Internal/PageFault) can leave heap.buf wild; mirrors fail closed.
+static DEVICE_FAILED: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static DEVICE_FAIL_TEST_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+#[cfg(test)]
+std::thread_local! {
+    static OWNS_FAIL_GATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[inline]
+pub fn device_failed() -> bool {
+    #[cfg(test)]
+    if !OWNS_FAIL_GATE.with(std::cell::Cell::get) {
+        let _gate = DEVICE_FAIL_TEST_GATE.read().unwrap_or_else(|e| e.into_inner());
+        return DEVICE_FAILED.load(AtomicOrdering::Acquire);
+    }
+    DEVICE_FAILED.load(AtomicOrdering::Acquire)
+}
+
+const CB_ERROR_TIMEOUT: isize = 2;
+
+pub fn note_command_buffer_failed(error: &NSError) {
+    if error.code() == CB_ERROR_TIMEOUT {
+        return;
+    }
+    if DEVICE_FAILED.swap(true, AtomicOrdering::AcqRel) {
+        return;
+    }
+    if std::env::var_os("VICTORY_TRACE_GPU_FAILS").is_some() {
+        tracing::warn!(
+            code = error.code(),
+            desc = %error.localizedDescription(),
+            "metal: device marked failed after command buffer error; descriptor mirrors fail closed"
+        );
+    } else {
+        eprintln!(
+            "metal: device marked failed after command buffer error (code {}); descriptor mirrors fail closed",
+            error.code()
+        );
+    }
+}
+
+#[cfg(test)]
+pub fn set_device_failed_for_test(failed: bool) {
+    DEVICE_FAILED.store(failed, AtomicOrdering::Release);
+}
 
 pub(crate) type Res = Retained<ProtocolObject<dyn MTLResource>>;
 pub(crate) type TextureObject = Retained<ProtocolObject<dyn MTLTexture>>;
@@ -912,6 +960,9 @@ impl Metal {
         keep: Option<Rc<HeapRef>>,
         kind: Metric,
     ) {
+        if device_failed() {
+            return;
+        }
         assert!(index < heap.count, "descriptor index {index} out of {}", heap.count);
         // SAFETY: index is inside the shared heap. The title must not change an entry while
         // the GPU reads it (D3D12 has the same rule).
@@ -1646,6 +1697,9 @@ impl ResourceBackend for Metal {
         title: *const u8,
         size: u32,
     ) {
+        if device_failed() {
+            return;
+        }
         debug_assert_eq!(heap.kind, HeapKind::Resource);
         let gpu = self.gpu_address(buffer, title);
         let kind = if size == 0 { Metric::MirrorNull } else { Metric::MirrorBuffer };
@@ -1734,6 +1788,9 @@ impl ResourceBackend for Metal {
         format: Format,
         writable: bool,
     ) -> bool {
+        if device_failed() {
+            return false;
+        }
         debug_assert_eq!(heap.kind, HeapKind::Resource);
         let (bw, elem_bytes) = format.block();
         if bw != 1 || format.is_depth() || size == 0 {
@@ -1823,6 +1880,9 @@ impl ResourceBackend for Metal {
     }
 
     fn write_texture(&self, heap: &Heap, index: usize, t: &Texture, min_lod: f32) {
+        if device_failed() {
+            return;
+        }
         debug_assert_eq!(heap.kind, HeapKind::Resource);
         let id = resource_id(t.tex.gpuResourceID());
         let keep: Res = ProtocolObject::from_ref(&*t.tex).retain();
@@ -1831,6 +1891,9 @@ impl ResourceBackend for Metal {
     }
 
     fn write_sampler(&self, heap: &Heap, index: usize, s: &Sampler, lod_bias: f32) {
+        if device_failed() {
+            return;
+        }
         debug_assert_eq!(heap.kind, HeapKind::Sampler);
         let id = resource_id(s.0.gpuResourceID());
         // IRDescriptorTableSetSampler(entry, sampler, lodBias): samplers need no residency.
@@ -2550,6 +2613,7 @@ impl GraphicsBackend for Metal {
                 }
             }
             if let Some(e) = done.error() {
+                note_command_buffer_failed(&e);
                 if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < if trace { 200 } else { 20 } {
                     if trace {
                         trace_failure(done, &e);
@@ -3168,13 +3232,14 @@ impl Metal {
                     );
                 }
             }
-            if let Some(e) = &error
-                && N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < if trace { 200 } else { 20 }
-            {
-                if trace {
-                    trace_failure(done, e);
-                } else {
-                    eprintln!("metal: command buffer failed: {e:?} ({})", e.localizedDescription());
+            if let Some(e) = &error {
+                note_command_buffer_failed(e);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < if trace { 200 } else { 20 } {
+                    if trace {
+                        trace_failure(done, e);
+                    } else {
+                        eprintln!("metal: command buffer failed: {e:?} ({})", e.localizedDescription());
+                    }
                 }
             }
             if dropped || error.is_some() {
@@ -7454,6 +7519,36 @@ mod heap_set_tests {
             assert_eq!(m.residency_counts().requests, 2 * made, "on={on}: again after the one commit");
             drop(heap); // ends the residency it asked for
         }
+    }
+
+    /// After a non-timeout CB failure, heap writes must not call into Metal (wild `heap.buf`).
+    #[test]
+    fn heap_entry_fails_closed_after_device_error() {
+        // Exclusive write gate: other tests block in device_failed()'s read lock until we clear.
+        OWNS_FAIL_GATE.with(|c| c.set(true));
+        let _gate = DEVICE_FAIL_TEST_GATE.write().unwrap_or_else(|e| e.into_inner());
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_device_failed_for_test(false);
+                OWNS_FAIL_GATE.with(|c| c.set(false));
+            }
+        }
+        let _reset = Reset;
+        set_device_failed_for_test(false);
+        let m = Metal::new().unwrap();
+        let heap = m.create_heap(HeapKind::Resource, 4).unwrap();
+        let tex = m.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 2, 2)).unwrap();
+        m.write_texture(&heap, 0, &tex, 0.0);
+        let before = unsafe { heap.buf.contents().as_ptr().cast::<[u64; 3]>().read_unaligned() };
+        assert_ne!(before[1], 0, "texture entry has a resource id");
+        set_device_failed_for_test(true);
+        m.clear_entry(&heap, 0);
+        m.write_texture(&heap, 1, &tex, 0.0);
+        let after = unsafe { heap.buf.contents().as_ptr().cast::<[u64; 3]>().read_unaligned() };
+        assert_eq!(after, before, "fail-closed leaves the slot untouched");
+        let slot1 = unsafe { heap.buf.contents().as_ptr().cast::<[u64; 3]>().add(1).read_unaligned() };
+        assert_eq!(slot1, [0; 3], "fail-closed skips the new write too");
     }
 
     /// A heap's residency set holds the heap buffer and each allocation its entries name, once,
