@@ -1563,7 +1563,12 @@ impl<'a> Tracer<'a> {
         let [Operand::Vector { reg, .. }, lane] = f.src[..] else { return None };
         let lane = lane_of(lane)?;
         let mut x = read.read(Reg::V(reg))?;
+        let mut seen = Vec::new();
         loop {
+            if seen.contains(&x) {
+                return None;
+            }
+            seen.push(x);
             if let Some((b, i)) = self.phis[x.0 as usize] {
                 return Some((b, i, lane));
             }

@@ -797,6 +797,17 @@ the 305 compute programs now stop later: 123 "an image's dwords N to N", 114 "a 
 holding lanes elsewhere read as data: a program input", 65 "a buffer's dword 1", 3 "a register
 joining a lane mask and data".
 
+**Spilled dwords the host has no value for.** World compute programs that size an image from its
+descriptor also spill the whole descriptor to VGPR lanes and reload it before use. Dwords the
+host does not hold (a size-only view-address load's dwords 4-7; a buffer's address when unread
+as such) made `v_writelane_b32` fail and took the whole spill VGPR with it. The lane now keeps
+its old value when nothing reads it but `v_readlane_b32` that the structure pass restores to the
+spilled SGPR (`Lower::spill_of_missing`: through joins and writes of other lanes; any other read
+of the VGPR, a per-lane copy say, keeps the refusal), and such a reload is that SGPR, still with
+no value, so reading it as data stays refused. Tests:
+`lower::tests::a_descriptor_dword_with_no_host_value_spilled_and_restored_is_no_data_read`
+(refused without the rule) and `a_descriptor_dword_with_no_host_value_spilled_and_read_per_lane_stays_refused`.
+
 Three more forms of a per-lane join, ported from VIctory-macOS 6f8fe556 (the ray-traced shadow
 traces' BVH walks, `CS_RTShadowTrace32*`):
 - An edge that brings a join of masks (a loop's back edge carrying what an inner region left in
