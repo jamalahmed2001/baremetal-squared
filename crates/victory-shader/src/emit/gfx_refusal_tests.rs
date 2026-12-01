@@ -3381,6 +3381,30 @@ fn a_pair_swap_of_a_mask_and_data_gives_the_data_back_as_a_number() {
     }
 }
 
+/// Wave32 `s_xor_b64` swap mask half, OR-not'd with EXEC and read as data: was other-width.
+#[test]
+fn wave32_xor_b64_swapped_mask_holding_lanes_elsewhere_lowers_as_data() {
+    let body = [
+        0xD4C4_000A,
+        0x0002_0090, // v_cmp_gt_u32 s10, 16, v0
+        0xBE8B_0387, // s_mov_b32 s11, 7
+        0xBE94_0385, // s_mov_b32 s20, 5
+        0xBE95_0389, // s_mov_b32 s21, 9
+        0x898A_140A, // s_xor_b64 s[10:11], s[10:11], s[20:21]
+        0x8994_140A, // s_xor_b64 s[20:21], s[10:11], s[20:21]
+        0x898A_140A, // s_xor_b64 s[10:11], s[10:11], s[20:21]
+        0x8C08_7E14, // s_orn2_b32 s8, s20, exec_lo
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x7E04_0208, // v_mov_b32 v2, s8
+        0xDC70_8000,
+        0x0002_0201, // global_store_dword v1, v2, s[2:3]
+        0xBF81_0000, // s_endpgm
+    ];
+    if let Err(e) = emit_cs(&body, false, 32, false) {
+        panic!("{e}");
+    }
+}
+
 /// Lockstep prefix-sum shape: EXEC from `s_bitreplicate_b64_b32` of a constant, then a store.
 const LOCKSTEP_REPLICATED_EXEC: &[u32] = &[
     0x3402_0082, // v_lshlrev_b32 v1, 2, v0

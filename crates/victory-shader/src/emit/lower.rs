@@ -3639,20 +3639,28 @@ impl<'a> Lower<'a> {
         let wave64 = self.x.native.wave64;
         let width = if wave64 { "_b64" } else { "_b32" };
         let named = |suf: &str| inst.name().strip_prefix("s_").and_then(|n| n.strip_suffix(suf));
+        // Wave32 `_b64` bitwise on a mask dword (swaps/copies): same op on that dword only (BareMetal 44400a0b).
+        let pair = !wave64
+            && self.mask_data == MaskData::Console
+            && matches!(
+                named("_b64"),
+                Some("mov" | "not" | "and" | "or" | "xor" | "andn2" | "orn2" | "nand" | "nor" | "xnor")
+            );
+        let half = u8::from(pair && inst.write(Reg::S(*code + 1)) == Some(lo));
         // Wave64 lighting: s_bitreplicate_b64_b32 ends in _b32 so the width strip alone refuses WIDTH.
         let replicate =
             inst.name() == "s_bitreplicate_b64_b32" && wave64 && self.mask_data == MaskData::Console;
         let op = if replicate {
             "bitreplicate"
         } else {
-            named(width).ok_or(WIDTH)?
+            named(if pair { "_b64" } else { width }).ok_or(WIDTH)?
         };
         let (save, f_op) = match (op.strip_suffix("_saveexec"), op.strip_suffix("_wrexec")) {
             (Some(f), _) => (Some(true), f),
             (_, Some(f)) => (Some(false), f),
             _ => (None, op),
         };
-        let writes_dst = inst.write(Reg::S(*code)) == Some(lo);
+        let writes_dst = inst.write(Reg::S(*code + half)) == Some(lo);
         let writes_exec = inst.write(Reg::S(EXEC)) == Some(lo);
         // (EXEC written besides the destination: a saveexec's new mask, modelled on console lanes.)
         if !writes_dst && !writes_exec
@@ -3830,10 +3838,10 @@ impl<'a> Lower<'a> {
                 return Ok((self.s.m.bin(at, Bin::Or, low, high), self.s.m.i32(0)));
             }
             let mut out = [self.s.m.i32(0); 2];
-            for h in 0..1 + u8::from(wave64) {
+            for h in half..=half.max(u8::from(wave64)) {
                 let a = word(self, 0, h)?;
                 let ones = self.s.m.i32(u32::MAX);
-                out[usize::from(h)] = match f_op {
+                out[usize::from(h - half)] = match f_op {
                     "mov" if save.is_none() => a,
                     "not" if save.is_none() => self.s.m.bin(at, Bin::Xor, a, ones),
                     "wqm" if save.is_none() => self.wqm_word(at, a),
