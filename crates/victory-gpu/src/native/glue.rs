@@ -1099,26 +1099,29 @@ fn packet_heap_starts(segments: &[(super::list::NativeList<Metal>, Vec<super::ti
     starts
 }
 
-/// Packet worker: prepare+encode without taking the TITLE mutex (G4 class 3).
+/// Packet worker: install owned segments, then pump one piece per TITLE hold under SUBMIT.
+///
+/// TITLE-free encode via `PACKET_TITLE` (raw) hit boot GPU timeouts; piece TITLE under SUBMIT
+/// still posts without guest wait and keeps lock_max_hold to one piece (G4 class 3 ship path).
 pub(crate) fn packet_worker_run(packet: super::packet::FramePacket) {
     flush_pending_mirrors();
-    let ptr = PACKET_TITLE.load(Ordering::Acquire);
-    if ptr.is_null() {
-        return;
-    }
-    // SAFETY: ENCODING + SUBMIT held; guest with_title waits via wait_if_encoding, so this
-    // exclusive &mut does not race the TITLE mutex holders.
-    let t = unsafe { &mut *ptr };
-    let _ = t.ensure_queue(packet.queue);
-    t.hold_segments(packet.queue, packet.segments);
-    while t.pump_budget(Some(1)) {}
+    let queue = packet.queue;
+    let segments = packet.segments;
+    let named = packet.named;
+    let _ = packet.heap_starts;
+    let _ = with_title_kind(Metric::HoldSubmit, |t| {
+        let _ = t.ensure_queue(queue);
+        t.hold_segments(queue, segments);
+    });
+    while with_title_kind(Metric::HoldSubmit, |t| t.pump_budget(Some(1))).unwrap_or(false) {}
     if super::heap_mirror::ahead_on() {
         let budget = super::heap_mirror::pause().unwrap_or(std::time::Duration::from_millis(8));
         let started = std::time::Instant::now();
-        t.host.sync_heaps_ahead(&|| started.elapsed() >= budget);
+        let _ = with_title_kind(Metric::HoldSync, |t| {
+            t.host.sync_heaps_ahead(&|| started.elapsed() >= budget);
+        });
     }
-    t.let_named_go(packet.named);
-    let _ = packet.heap_starts;
+    let _ = with_title_kind(Metric::HoldSubmit, |t| t.let_named_go(named));
 }
 
 pub(crate) fn queue_signal(queue: This, fence: This, value: u64) {
