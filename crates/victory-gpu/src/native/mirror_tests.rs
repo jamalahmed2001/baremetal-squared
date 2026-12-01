@@ -2587,3 +2587,54 @@ fn heap_mirror_index_noops_when_stamp_current() {
     assert!(h.mirror_index(&heap, 0), "current stamp must early-out as done");
     assert_eq!(h.backend.writes.get(), writes, "ahead/sync must not remirror a current stamp");
 }
+
+#[test]
+fn idle_span_buffers_prune_oldest_unreferenced_and_leave_mirror_cache() {
+    let mut h = NativeHost::new(Recording::default());
+    h.cache_mirrors = true;
+    let pool_a = PoolInfo { id: 1, base: 0x1000_0000, len: 0x1_0000, memory_entry: None };
+    let pool_b = PoolInfo { id: 2, base: 0x2000_0000, len: 0x1_0000, memory_entry: None };
+    const STRIDE: u64 = 0x2_0000;
+    const TOTAL: usize = super::IDLE_SPANS + 4;
+    for i in 0..TOTAL {
+        let va = 0x5_0000_0000usize + i * STRIDE as usize;
+        h.memory.mapped(va, 0x1_0000, &pool_a, 0);
+        h.memory.mapped(va + 0x1_0000, 0x1_0000, &pool_b, 0);
+    }
+
+    let mut records = vec![0u32; 8 * 2];
+    let start = records.as_mut_ptr() as u64;
+    let _heap = h.heap(HeapKind::Resource, start, 2).unwrap();
+
+    // Slot 0 keeps span 0 referenced in the heap; slot 1 caches span 1 in mirror_cache then overwrites it.
+    crate::descriptor::record(start, crate::descriptor::View::Constant(0x5_0000_0000, 0x2_0000));
+    assert!(h.mirror(start).unwrap());
+    crate::descriptor::record(start + 32, crate::descriptor::View::Constant(0x5_0000_0000 + STRIDE, 0x2_0000));
+    assert!(h.mirror(start + 32).unwrap());
+    let span1_weak = Rc::downgrade(&h.spans.borrow()[&((0x5_0000_0000 + STRIDE) as usize, 0x2_0000)].buf);
+    crate::descriptor::record(start + 32, crate::descriptor::View::Constant(0x5_0000_0000, 0x1_0000));
+    assert!(h.mirror(start + 32).unwrap());
+
+    h.submissions.set(1);
+    for i in 2..TOTAL - 1 {
+        h.resolve(0x5_0000_0000 + i as u64 * STRIDE, 0x2_0000).unwrap();
+    }
+    // Span TOTAL - 1 is touched in the current submission (now == 2), so it is not idle yet.
+    h.submissions.set(2);
+    h.resolve(0x5_0000_0000 + (TOTAL - 1) as u64 * STRIDE, 0x2_0000).unwrap();
+    h.backend.work.set(Some((1, 0)));
+
+    h.refresh_spans();
+    let spans = h.spans.borrow();
+    assert_eq!(spans.len(), super::IDLE_SPANS);
+    assert!(spans.contains_key(&(0x5_0000_0000, 0x2_0000)), "heap-shown span 0 is kept");
+    assert!(!spans.contains_key(&((0x5_0000_0000 + STRIDE) as usize, 0x2_0000)), "oldest unreferenced span 1 is pruned");
+    assert!(spans.contains_key(&((0x5_0000_0000 + (TOTAL - 1) as u64 * STRIDE) as usize, 0x2_0000)), "current-submission span is kept");
+    drop(spans);
+    assert!(span1_weak.upgrade().is_some(), "pruned span waits in retired_spans until GPU work completes");
+
+    h.backend.work.set(Some((1, 1)));
+    h.submissions.set(3);
+    h.refresh_spans();
+    assert!(span1_weak.upgrade().is_none(), "retired span and mirror_cache entry are released after work completes");
+}

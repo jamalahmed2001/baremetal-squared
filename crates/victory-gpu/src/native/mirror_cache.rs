@@ -97,6 +97,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         });
     }
 
+    pub(super) fn forget_stale_spans(&self) {
+        let spans = self.spans.borrow();
+        self.mirror_cache.borrow_mut().retain(|record, c| {
+            let keep = !c.span.is_some_and(|(key, version)| {
+                spans.get(&key).is_none_or(|s| s.version != version)
+            });
+            self.note_cache_removal(*record, keep);
+            keep
+        });
+    }
+
     pub(super) fn cached_mirror(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], memory: u64, epoch: u64) -> Result<(), Miss> {
         if !self.cache_mirrors { return Err(Miss::Disabled); }
         let mut cache = self.mirror_cache.borrow_mut();
