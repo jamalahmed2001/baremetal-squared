@@ -78,11 +78,8 @@ fn landing_pads(img: &Image, f: &Func) -> Vec<u64> {
     img.landing_pads(f).iter().map(|&r| img.info.image_base + r as u64).collect()
 }
 
-/// The direct call, jump and branch targets (and executable `lea [rip + x]` addresses) in each function that land
-/// inside another one, not at its start: hand-written CRT routines share their tails, and a jump into the middle of
-/// one went to the dispatcher, which has no function there. Keyed by the begin of the function they are in (VAs),
-/// for those of its instructions; not for functions with landing pads.
-pub fn inner_entries(img: &Image, groups: &[(Func, Vec<Func>)]) -> HashMap<u32, Vec<u64>> {
+/// Mid-function jump targets (and `extra` runtime seeds) become secondary entries; keyed by function begin.
+pub fn inner_entries(img: &Image, groups: &[(Func, Vec<Func>)], extra: &[u32]) -> HashMap<u32, Vec<u64>> {
     let base = img.info.image_base;
     // Every extent (a function and its chained parts) with the group it belongs to, by begin.
     let mut extents: Vec<(u32, u32, usize)> = groups
@@ -110,6 +107,12 @@ pub fn inner_entries(img: &Image, groups: &[(Func, Vec<Func>)]) -> HashMap<u32, 
                     _ => {}
                 }
             }
+        }
+    }
+    // Runtime seeds mid-body (discover_with skips them as covering).
+    for &t in extra.iter().filter(|t| !starts.contains(t)) {
+        if let Some(g) = group_of(t) {
+            wanted.entry(g).or_default().insert(t);
         }
     }
     let mut out = HashMap::new();
@@ -209,7 +212,7 @@ pub fn lift_image_split(
         group_chained(img, discover::discover(img)?).iter().map(|(f, _)| f.begin).collect()
     };
     let base = img.info.image_base;
-    let entries = inner_entries(img, &funcs);
+    let entries = inner_entries(img, &funcs, extra);
     eprintln!(
         "{} entries inside {} functions (jumps into the middle of them)",
         entries.values().map(Vec::len).sum::<usize>(),
