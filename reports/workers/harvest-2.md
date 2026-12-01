@@ -7,11 +7,12 @@ No game run. No pushes. Local commits only.
 
 | | |
 |---|---|
-| tip | `2deb99955d6bd53f17339cdcc3c9eb05603126c8` |
-| sha16 | `2deb99955d6bd53f` |
+| tip | `5e835878beea3a7d8da50ee4cef3939b1e42898b` |
+| sha16 | `5e835878beea3a7d` |
 | base before harvest | `4f139695d` (consol-all + steal3-driver merge) |
 
 ```
+5e835878b reports: harvest-2 fold table, packet-split default, build/test
 2deb99955 hle: restore closing braces on tests preceding #718 inserts
 592c89645 gpu: close johnny_pure_read test brace after #612 note
 c7faedc14 frame_time: test submission prep timers stay zero with tracing off (#644)
