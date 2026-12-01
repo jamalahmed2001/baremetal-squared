@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -538,6 +538,9 @@ pub(crate) struct ThreadObject {
     state: Mutex<ThreadState>,
     start: usize,
     param: usize,
+    priority: AtomicI32,
+    affinity: AtomicU64,
+    tid: AtomicU32,
 }
 
 struct ThreadState {
@@ -910,6 +913,9 @@ pub extern "system" fn CreateThread(
         }),
         start,
         param: param as usize,
+        priority: AtomicI32::new(0),
+        affinity: AtomicU64::new(0),
+        tid: AtomicU32::new(0),
     });
     let (me, finished) = (object.clone(), object.clone());
     // SAFETY: `start` is the title's own thread routine.
@@ -921,6 +927,7 @@ pub extern "system" fn CreateThread(
             param as usize,
             // Before anything of the title's runs: park if suspended.
             move || {
+                me.tid.store(thread::current_id(), Ordering::Relaxed);
                 lock(&me.state).port = Some(native::threadctl::ThreadPort::current());
                 // A suspension that came in before the thread was up. The count is read and
                 // `running` set under one lock: a `SuspendThread` in between saw the thread not
@@ -952,6 +959,15 @@ pub extern "system" fn CreateThread(
             if !thread_id.is_null() {
                 // SAFETY: the title passes a valid pointer or null.
                 unsafe { thread_id.write(t.id()) };
+            }
+            if std::env::var_os("VICTORY_TRACE_THREADS").is_some() {
+                tracing::warn!(
+                    tid = t.id(),
+                    start = format_args!("{start:#x}"),
+                    stack = if stack_size == 0 { DEFAULT_STACK } else { stack_size }.max(MIN_STACK),
+                    suspended,
+                    "CreateThread"
+                );
             }
             // The thread detaches: its end is seen through `done`.
             new_handle(Object::Thread(object))
