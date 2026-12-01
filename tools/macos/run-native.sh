@@ -3,7 +3,8 @@
 # Usage: tools/macos/run-native.sh [--headless] [--seconds N] [--console series-x|series-s] <game folder or .exe>
 #   --headless            no window; frames go to an offscreen layer
 #   --seconds N, --seconds=N stop the run after N decimal seconds (default: run until you close it)
-#   --console MODEL       console model reported to the game (default: series-s on <=24 GB Macs, else series-x)
+#   --console MODEL       console model reported to the game (default: series-s on <=24 GB Macs, else series-x;
+#                         explicit series-x is forced to series-s below 24 GiB unless VICTORY_ALLOW_SERIES_X_LOW_MEMORY=1)
 # Extra VICTORY_* variables in your environment are passed through
 # (see docs/native-host.md, "Bring-up diagnostics").
 set -uo pipefail
@@ -33,7 +34,9 @@ decimal_seconds=$((10#$seconds))
 [[ "$seconds" =~ ^0*$decimal_seconds$ ]] || { echo "--seconds exceeds the timer range" >&2; exit 2; }
 [[ $# -eq 1 ]] || { sed -n 2,9p "$0"; exit 2; }
 
-ram_gb=$(( $(sysctl -n hw.memsize) / 1073741824 ))
+ram_bytes=$(sysctl -n hw.memsize 2>/dev/null) || ram_bytes=0
+[[ "$ram_bytes" =~ ^[0-9]+$ ]] || ram_bytes=0
+ram_gb=$((ram_bytes / 1073741824))
 
 target="$1"
 if [[ -d "$target" ]]; then
@@ -49,6 +52,16 @@ cd "$(dirname "$0")/../.."
 
 source tools/macos/native-binary.sh
 [[ -n "$console" ]] || console=$(default_console "$ram_gb")
+forced_console=""
+# Match the runtime's explicit Series X policy (#772 / #770): refuse Series X below 24 GiB.
+if [[ "$console" == series-x && "${VICTORY_ALLOW_SERIES_X_LOW_MEMORY:-0}" != 1 ]] &&
+    (( ram_bytes < 24 * 1073741824 )); then
+  console=series-s
+  forced_console="console=series-s (forced: ${ram_gb} GB)"
+  if (( ram_bytes == 0 )); then
+    forced_console="console=series-s (forced: physical memory unavailable)"
+  fi
+fi
 bin=$(native_binary) || exit 2
 [[ -x "$bin" ]] || { echo "victory is not executable at $bin: run tools/macos/native-setup.sh first"; exit 2; }
 
@@ -57,6 +70,7 @@ run_dir=$(mktemp -d "runs/$(date +%Y%m%d-%H%M%S)-XXXXXX") || exit 1
 log="$run_dir/victory.log"
 {
   echo "# $(sw_vers -productName) $(sw_vers -productVersion), $(sysctl -n machdep.cpu.brand_string), ${ram_gb} GB, console=${console}"
+  [[ -z "$forced_console" ]] || echo "# $forced_console"
   echo "# commit $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 } > "$log"
 

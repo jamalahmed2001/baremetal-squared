@@ -26,6 +26,15 @@ prepare() {
   export PATH="$root/$1/bin:$sysroot/bin:/usr/bin:/bin:/usr/sbin:/sbin"
   export RECORD="$root/$1/invocation"
   bin_dir="$root/$1/bin"
+  cat > "$bin_dir/sysctl" <<'FIXTURE'
+#!/bin/bash
+if [[ "$*" == "-n hw.memsize" ]]; then
+  printf '%s\n' "${LAUNCH_TEST_RAM_BYTES:-34359738368}"
+else
+  exec /usr/sbin/sysctl "$@"
+fi
+FIXTURE
+  chmod +x "$bin_dir/sysctl"
   default="$repo/target"
   shared="$root/$1/shared \"quoted\" target"
   input="$root/$1/harmless input.txt"
@@ -264,13 +273,42 @@ test_launch_without_cargo() {
   contains 'https://rustup.rs'
 }
 
+test_low_memory_console() {
+  local log
+  fixture "$default"
+  export LAUNCH_TEST_RAM_BYTES=17179869184
+
+  run_script run-native.sh --console series-x "$input"
+  [[ "$rc" == 0 ]] || fail "low-memory launch with explicit Series X failed"
+  grep -Fx -- series-s "$RECORD" >/dev/null || fail "explicit Series X was used on 16 GB"
+  log=$(sed -n 's/^Log: //p' "$root/output" | head -n 1)
+  grep -Fx '# console=series-s (forced: 16 GB)' "$repo/$log" >/dev/null ||
+    fail "the log did not explain the fallback"
+
+  VICTORY_ALLOW_SERIES_X_LOW_MEMORY=true run_script run-native.sh --console series-x "$input"
+  [[ "$rc" == 0 ]] || fail "low-memory launch with a non-1 override failed"
+  grep -Fx -- series-s "$RECORD" >/dev/null || fail "a non-1 override bypassed the limit"
+
+  VICTORY_ALLOW_SERIES_X_LOW_MEMORY=1 run_script run-native.sh --console series-x "$input"
+  [[ "$rc" == 0 ]] || fail "developer override launch failed"
+  grep -Fx -- series-x "$RECORD" >/dev/null || fail "developer override was ignored"
+
+  LAUNCH_TEST_RAM_BYTES=25769803775 run_script run-native.sh --console series-x "$input"
+  [[ "$rc" == 0 ]] || fail "launch just below 24 GiB failed"
+  grep -Fx -- series-s "$RECORD" >/dev/null || fail "Series X was used below 24 GiB"
+
+  LAUNCH_TEST_RAM_BYTES=25769803776 run_script run-native.sh --console series-x "$input"
+  [[ "$rc" == 0 ]] || fail "launch at exactly 24 GiB failed"
+  grep -Fx -- series-x "$RECORD" >/dev/null || fail "Series X was blocked at 24 GiB"
+}
+
 # Optional names allow the central regression to be checked against old scripts.
 if [[ $# == 0 ]]; then
   set -- default invalid_run_options decimal_seconds same_second_logs global home_global global_without_default environment \
     build_environment relative_environment project missing not_executable invalid_config \
     bad_metadata setup setup_sysroot_failure setup_metadata_failure setup_build_failure \
     setup_rustup_in_cargo_home setup_rustup_in_homebrew setup_without_rustup \
-    launch_rustup_in_cargo_home launch_without_cargo
+    launch_rustup_in_cargo_home launch_without_cargo low_memory_console
 fi
 for test in "$@"; do
   (prepare "$test"; "test_$test")
