@@ -2,7 +2,7 @@
 //! and `os_sync` (macOS 14.4 and later) for wait-on-address.
 
 use std::io;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -38,10 +38,12 @@ fn wait_until<T>(
 }
 
 /// A Win32-style event: signalled or not, manual or auto reset.
+/// `signalled` is the lock-free try path; `gate` serialises waiters with `cv`.
 #[derive(Debug)]
 pub struct Event {
     manual: bool,
-    state: Mutex<bool>,
+    signalled: AtomicBool,
+    gate: Mutex<()>,
     cv: Condvar,
 }
 
@@ -49,7 +51,8 @@ impl Event {
     pub fn new(manual_reset: bool, initial: bool) -> io::Result<Event> {
         Ok(Event {
             manual: manual_reset,
-            state: Mutex::new(initial),
+            signalled: AtomicBool::new(initial),
+            gate: Mutex::new(()),
             cv: Condvar::new(),
         })
     }
@@ -58,10 +61,21 @@ impl Event {
         self.manual
     }
 
+    /// Lock-free take when already signalled (or observe a clear timeout=0 miss).
+    pub fn try_wait(&self) -> bool {
+        if self.manual {
+            return self.signalled.load(Ordering::Acquire);
+        }
+        self.signalled
+            .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
     /// Signals the event. A manual-reset event releases every waiter and
     /// stays set; an auto-reset one releases one and resets.
     pub fn set(&self) {
-        *lock(&self.state) = true;
+        self.signalled.store(true, Ordering::Release);
+        let _g = lock(&self.gate);
         if self.manual {
             self.cv.notify_all();
         } else {
@@ -70,19 +84,36 @@ impl Event {
     }
 
     pub fn reset(&self) {
-        *lock(&self.state) = false;
+        self.signalled.store(false, Ordering::Release);
     }
 
     /// Waits until signalled; `false` if `timeout` passes first.
     pub fn wait(&self, timeout: Option<Duration>) -> bool {
-        let manual = self.manual;
-        wait_until(&self.state, &self.cv, timeout, |set| {
-            let was = *set;
-            if was && !manual {
-                *set = false;
+        if timeout == Some(Duration::ZERO) {
+            return self.try_wait();
+        }
+        if self.try_wait() {
+            return true;
+        }
+        let deadline = timeout.map(|t| Instant::now() + t);
+        let mut gate = lock(&self.gate);
+        loop {
+            if self.try_wait() {
+                return true;
             }
-            was
-        })
+            gate = match deadline {
+                None => self.cv.wait(gate).unwrap_or_else(|e| e.into_inner()),
+                Some(deadline) => {
+                    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                        return false;
+                    };
+                    self.cv
+                        .wait_timeout(gate, left)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+            };
+        }
     }
 }
 

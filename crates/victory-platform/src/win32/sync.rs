@@ -64,6 +64,10 @@ impl Event {
         unsafe { ResetEvent(self.0) };
     }
 
+    pub fn try_wait(&self) -> bool {
+        wait_handle(self.0, Some(Duration::ZERO))
+    }
+
     /// Waits until signalled; `false` if `timeout` passes first.
     pub fn wait(&self, timeout: Option<Duration>) -> bool {
         wait_handle(self.0, timeout)

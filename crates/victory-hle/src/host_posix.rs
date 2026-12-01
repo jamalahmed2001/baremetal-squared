@@ -712,6 +712,27 @@ impl Waitable {
         }
     }
 
+    /// TLS last-handle cache: world frames repeat WFSO on the same few objects.
+    fn of_cached(handle: *mut c_void) -> Option<Waitable> {
+        thread_local! {
+            static LAST: std::cell::Cell<(usize, Option<Waitable>)> =
+                const { std::cell::Cell::new((0, None)) };
+        }
+        let key = handle as usize;
+        LAST.with(|cell| {
+            let (prev, cached) = cell.replace((0, None));
+            if prev == key {
+                if let Some(w) = cached {
+                    cell.set((key, Some(w.clone())));
+                    return Some(w);
+                }
+            }
+            let w = Waitable::of(handle);
+            cell.set((key, w.clone()));
+            w
+        })
+    }
+
     fn wait(&self, timeout: Option<Duration>) -> bool {
         match self {
             Waitable::Event(e) => e.wait(timeout),
@@ -722,7 +743,11 @@ impl Waitable {
 
     /// Takes the object if it is signalled now.
     fn try_take(&self) -> bool {
-        self.wait(Some(Duration::ZERO))
+        match self {
+            Waitable::Event(e) => e.try_wait(),
+            Waitable::Semaphore(s) => s.wait(Some(Duration::ZERO)),
+            Waitable::Mutex(m) => m.acquire(Some(Duration::ZERO)),
+        }
     }
 
     /// Undoes a take (a wait-all that could not take every object), returning
@@ -745,13 +770,30 @@ impl Waitable {
     }
 }
 
+fn wfso_fast_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_WFSO_FAST") {
+        Ok(v) => v != "0",
+        Err(_) => false,
+    })
+}
+
 pub extern "system" fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32 {
-    let timeout = (ms != INFINITE).then(|| Duration::from_millis(u64::from(ms)));
-    let Some(object) = Waitable::of(handle) else {
+    let resolve = if wfso_fast_on() {
+        Waitable::of_cached
+    } else {
+        Waitable::of
+    };
+    let Some(object) = resolve(handle) else {
         set_error(ERROR_INVALID_HANDLE);
         return WAIT_FAILED;
     };
-    let got = object.wait(timeout);
+    let got = if ms == 0 {
+        object.try_take()
+    } else {
+        let timeout = (ms != INFINITE).then(|| Duration::from_millis(u64::from(ms)));
+        object.wait(timeout)
+    };
     watched(handle as usize, if got { "wait got it" } else { "wait timed out" }, ms);
     if got {
         WAIT_OBJECT_0
