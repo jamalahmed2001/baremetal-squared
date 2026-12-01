@@ -335,6 +335,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     queues: HashMap<usize, Rc<B::Queue>>,
     fences: HashMap<usize, Rc<B::Fence>>,
     pub(super) held: Held<Rc<NativeList<B>>>,
+    #[cfg(target_os = "macos")]
+    timer_pump_handoff: super::timer_coalesce::PumpHandoff,
     /// Operations held behind work, indexed by the token in a FIFO Signal item.
     actions: HashMap<usize, QueuedAction<B>>,
     next_action: usize,
@@ -405,6 +407,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             requested: HashMap::new(),
             waiting: HashMap::new(),
             held: Held::new(),
+            #[cfg(target_os = "macos")]
+            timer_pump_handoff: Default::default(),
             actions: HashMap::new(),
             next_action: 0,
             stats: Stats::default(),
@@ -563,6 +567,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         !self.held.is_empty() || !self.requested.is_empty() || self.back.has_pending()
     }
 
+    /// A timer pass may publish fences without running a queue pump. Give an
+    /// imminent submit one tick when coalesce is on (BareMetalVI #721).
+    #[cfg(target_os = "macos")]
+    pub(super) fn timer_should_pump(&mut self, submit_imminent: bool) -> bool {
+        !self.held.is_empty() && self.timer_pump_handoff.should_run(submit_imminent)
+    }
+
     /// Drop completed value-write records so promotions do not wait on retired fences.
     fn prune_pending_writes(&mut self) {
         self.pending_writes.retain(|_, entries| {
@@ -665,6 +676,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if super::BLOCK_TITLE_PUMP.load(std::sync::atomic::Ordering::Acquire) {
             return false;
         }
+        #[cfg(target_os = "macos")]
+        self.timer_pump_handoff.pumped();
         #[cfg(target_os = "macos")]
         let _pump = Timer::counted(Metric::Pump, Metric::Pumps);
         if self.held.is_empty() {
@@ -1170,5 +1183,26 @@ mod timer_cpu_tests {
         assert!(t.timer_needed());
         t.forget_fence(3);
         assert!(!t.timer_needed());
+    }
+
+    #[test]
+    fn an_imminent_submit_only_defers_one_timer_pump() {
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        let fence = t.fence(2, 0).unwrap();
+        t.wait_queue(1, 2, 0, 1);
+        t.host.backend.signal(&fence, 1);
+        assert!(!t.timer_should_pump(true), "give the approaching submit one tick");
+        assert_eq!(t.completed(), vec![(2, 1)], "still publish completed fences");
+        assert!(t.holds());
+        assert!(t.timer_should_pump(true), "the submit may be blocked on TITLE");
+        t.pump();
+        assert!(!t.holds());
+        assert!(!t.timer_should_pump(false), "nothing to pump");
+
+        t.wait_queue(1, 2, 0, 2);
+        assert!(!t.timer_should_pump(true));
+        t.submit_synced(1, Vec::new());
+        assert!(!t.timer_should_pump(true), "the submit pump resets the allowance");
+        assert!(t.timer_should_pump(false), "no reason to defer after the submit");
     }
 }
