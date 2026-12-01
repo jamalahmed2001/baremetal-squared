@@ -1765,8 +1765,10 @@ pub(crate) fn texture_created(res: This) {
 pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
     with_list(this, |t, l| {
         let views: Vec<_> = color.iter().map(|&h| crate::descriptor::rtv_record(h)).collect();
-        let depth_key = crate::descriptor::dsv_record(depth).map(|r| r.resource as usize);
-        let depth = depth_key.and_then(|k| t.texture_of(k));
+        let depth_view = crate::descriptor::dsv_record(depth);
+        let depth_key = depth_view.map(|r| r.resource as usize);
+        // BareMetal DSV_SUBRESOURCES: always on (no Victory switches table).
+        let depth = depth_view.and_then(|record| t.depth_target_of(record));
         l.target_keys = views.iter().flatten().map(|r| r.resource as usize).chain(depth_key).collect();
         // A view the host cannot make keeps its slot: binding the rest would move every later
         // target down one, and `SV_TargetN` would write a surface this pass does not own.
@@ -1774,7 +1776,7 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
             .iter()
             .map(|slot| slot.and_then(|r| t.target_of(r)))
             .collect();
-        let Some(made) = made else {
+        let Some(made) = made.filter(|_| depth_view.is_none() || depth.is_some()) else {
             l.targets_ready = false;
             l.targets = TargetFormats::default();
             l.target_keys.clear();
@@ -1785,7 +1787,7 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
         l.targets_ready = true;
         l.targets = TargetFormats {
             color: made.iter().map(|(_, format)| *format).collect(),
-            depth: depth_key.and_then(|k| t.format_of(k)),
+            depth: depth.as_ref().map(|(_, format)| *format),
         };
         let color: Vec<_> = made.into_iter().map(|(texture, _)| texture).collect();
         // Debugging: no depth attachment at all.
@@ -1793,6 +1795,7 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
         if drop_depth {
             l.targets.depth = None;
         }
+        let depth = depth.map(|(texture, _)| texture);
         l.list.set_render_targets(&color, depth.as_ref().filter(|_| !drop_depth));
     });
 }
@@ -1911,19 +1914,20 @@ pub(crate) fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil
     if tracing_targets() {
         trace_clear_dsv(flags, depth);
     }
-    // Neither rectangle bounds nor attachment mip/layer selection are represented by
-    // NativeList's clear command. Do not widen an unsupported clear to the base texture.
+    // Rectangle depth clears remain unsupported.
     if count != 0 || flags & 3 == 0 {
         return;
     }
-    let Some(record) = crate::descriptor::dsv_record(handle).filter(|r| r.native_dsv_base_view()) else {
+    let Some(record) = crate::descriptor::dsv_record(handle) else {
         return;
     };
-    if !crate::resource::native_dsv_clear_supported(record.resource) {
+    // BareMetal DSV_SUBRESOURCES: always on. Plane write-mask from the DSV flags word.
+    let flags = flags & record.writable_dsv_planes();
+    if flags & 3 == 0 {
         return;
     }
     with_list(this, |t, l| {
-        if let Some(tex) = t.texture_of(record.resource as usize) {
+        if let Some((tex, _)) = t.depth_target_of(record) {
             trace_bump(record.resource as usize, 1);
             if pass_on() {
                 pass_note_op(l, &format!("clear-dsv flags={flags} depth={depth}"), None, Some(record.resource as usize));

@@ -1819,7 +1819,7 @@ fn a_render_target_view_selects_its_mip_and_slice() {
                 [28, 5, 2, 0, 1, 0], // Out-of-range mip.
                 [28, 5, 0, 2, 1, 0], // Out-of-range slice.
                 [28, 5, 0, 0, 0, 0], // Empty array view.
-                [28, 5, 0, 0, 2, 0], // Unsupported layered view.
+                [28, 5, 0, 0, 3, 0], // Layer count past the resource.
                 [28, 5, 0, 0, 1, 1], // Unsupported plane.
                 [28, 2, 0, 0, 0, 0], // 1D view of a 2D resource.
                 [28, 6, 0, 0, 0, 0], // Multisampled view of a single-sampled resource.
@@ -2515,6 +2515,47 @@ fn run_title_list(list: This) {
     slot::<extern "system" fn(This, u32, *const This)>(q, 0x50)(q, 1, &list);
     slot::<extern "system" fn(This, This, u64) -> i32>(q, 0x70)(q, f, 1);
     assert_eq!(slot::<extern "system" fn(This, u64, *mut std::ffi::c_void) -> i32>(f, 0x48)(f, 1, std::ptr::null_mut()), 0);
+}
+
+#[test]
+fn depth_clear_and_draw_binding_share_the_dsv_mip_and_slice() {
+    let pool = pool(9595, 16).expect("Metal device and generated texture pool");
+    let mut slots = [[0u64; 16]; 4];
+    let resource = crate::resource::test_texture_array_at(
+        pool.va(0), (8, 8), 2, 2, 20, Swizzle::LINEAR.0, 2,
+    );
+    let list = crate::list::test_list(false, std::ptr::null());
+    let mut views = Vec::new();
+    for (index, slot) in slots.iter_mut().enumerate() {
+        let (mip, slice) = ((index / 2) as u32, (index % 2) as u32);
+        let desc = [20, 4, 0, mip, slice, 1];
+        let handle = slot.as_mut_ptr() as u64;
+        crate::descriptor::create_dsv(std::ptr::null(), resource, &desc, handle);
+        views.push((handle, (mip, slice)));
+        glue::clear_dsv(list, handle, 3, 0.125 * (index + 1) as f32, index as u8, 0);
+    }
+    let (selected, _) = views[3];
+    glue::targets(list, &[], selected);
+    glue::clear_dsv(list, selected, 1, 0.875, 0, 0);
+    with_list(list, |_, l| {
+        assert!(l.targets_ready);
+        assert_eq!(l.targets.depth, Some(Format::D32FloatS8));
+        let [.., super::super::list::Cmd::Clear { depth: Some((cleared, _, _)), .. }] = l.list.cmds.as_slice() else {
+            panic!("the non-base DSV needs a clear");
+        };
+        assert!(std::rc::Rc::ptr_eq(cleared, l.list.depth_target().unwrap()));
+    }).unwrap();
+    run_title_list(list);
+    with_title(|title| {
+        for (index, (handle, (mip, _))) in views.into_iter().enumerate() {
+            let (texture, _) = title.depth_target_of(crate::descriptor::dsv_record(handle).unwrap()).unwrap();
+            let w = 8 >> mip;
+            let mut readback = vec![0; w * w * 4];
+            assert!(title.host.backend.debug_read_depth(&texture, &mut readback));
+            let expected = if index == 3 { 0.875 } else { 0.125 * (index + 1) as f32 };
+            assert!(readback.as_chunks::<4>().0.iter().all(|p| f32::from_ne_bytes(*p) == expected));
+        }
+    }).unwrap();
 }
 
 type CopyRegion = extern "system" fn(This, *const crate::list::CopyLocation, u32, u32, u32, *const crate::list::CopyLocation, *const [u32; 6]);

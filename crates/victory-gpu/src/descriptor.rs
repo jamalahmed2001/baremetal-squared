@@ -351,14 +351,52 @@ impl RtvRecord {
         self.described == 0 || (matches!(self.desc[1], 1 | 3) && self.desc[3] == 0)
     }
 
+    /// Depth-stencil mip/slice range a native attachment can represent (BareMetal #690).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn native_dsv_subresource(
+        &self,
+        dimension: victory_formats::texture::Dimension,
+        layers: u32,
+        mips: usize,
+        samples: u32,
+    ) -> Option<(usize, usize, usize)> {
+        use victory_formats::texture::Dimension::{Tex1d, Tex2d};
+        if samples != 1 || !matches!(dimension, Tex1d | Tex2d) {
+            return None;
+        }
+        if self.described == 0 {
+            return Some((0, 0, 1));
+        }
+        let (mip, first, count) = match (dimension, self.desc) {
+            (Tex1d, [_, 1, _, mip, ..]) | (Tex2d, [_, 3, _, mip, ..]) => (mip, 0, 1),
+            (Tex1d, [_, 2, _, mip, first, count]) | (Tex2d, [_, 4, _, mip, first, count]) => {
+                (mip, first, count)
+            }
+            _ => return None,
+        };
+        let available = layers.checked_sub(first)?;
+        let count = if count == u32::MAX { available } else { count };
+        (count > 0 && count <= available && (mip as usize) < mips)
+            .then_some((mip as usize, first as usize, count as usize))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn writable_dsv_planes(&self) -> u32 {
+        if self.described == 0 {
+            3
+        } else {
+            !self.desc[2] & 3
+        }
+    }
+
     /// The format the view names (0: the resource's own).
     #[cfg(target_os = "macos")]
     pub(crate) fn format(&self) -> u32 {
         if self.described == 0 { 0 } else { self.desc[0] }
     }
 
-    /// The mip and slice a native color attachment can represent. A null description keeps
-    /// the existing base attachment. Explicit views must select a single supported subresource.
+    /// The mip and slice range a native color attachment can represent. A null description keeps
+    /// the existing base attachment. Explicit views must select supported subresources.
     #[cfg(target_os = "macos")]
     pub(crate) fn native_rtv_subresource(
         &self,
@@ -366,31 +404,41 @@ impl RtvRecord {
         layers: u32,
         mips: usize,
         samples: u32,
-    ) -> Option<(usize, usize)> {
+    ) -> Option<(usize, usize, usize)> {
         use victory_formats::texture::Dimension::{Tex1d, Tex2d, Tex3d};
 
         if self.described == 0 {
-            return Some((0, 0));
+            return Some((0, 0, 1));
         }
         if samples != 1 {
             return None;
         }
-        let (mip, slice) = match self.desc {
+        let (mip, slice, count) = match self.desc {
             // D3D12_RTV_DIMENSION_TEXTURE1D / TEXTURE1DARRAY.
-            [_, 2, mip, ..] if dimension == Tex1d => (mip, 0),
-            [_, 3, mip, slice, 1, _] if dimension == Tex1d => (mip, slice),
+            [_, 2, mip, ..] if dimension == Tex1d => (mip, 0, 1),
+            [_, 3, mip, slice, 1, _] if dimension == Tex1d => (mip, slice, 1),
             // TEXTURE2D / TEXTURE2DARRAY. The native attachment uses plane zero.
-            [_, 4, mip, 0, ..] if dimension == Tex2d => (mip, 0),
-            [_, 5, mip, slice, 1, 0] if dimension == Tex2d => (mip, slice),
+            [_, 4, mip, 0, ..] if dimension == Tex2d => (mip, 0, 1),
+            [_, 5, mip, slice, 1, 0] if dimension == Tex2d => (mip, slice, 1),
+            // Layered TEXTURE2DARRAY (BareMetal RTV_VIEWS, always on here).
+            [_, 5, mip, slice, count, 0] if dimension == Tex2d => {
+                let available = layers.checked_sub(slice)?;
+                let count = if count == u32::MAX { available } else { count };
+                if count == 0 || count > available {
+                    return None;
+                }
+                (mip, slice, count)
+            }
             // A 3D RTV based at mip 0 and W slice 0 keeps the existing base-plane attachment.
             [_, 8, 0, 0, size, _]
                 if dimension == Tex3d && (size == u32::MAX || (1..=layers).contains(&size)) =>
             {
-                (0, 0)
+                (0, 0, 1)
             }
             _ => return None,
         };
-        (slice < layers && (mip as usize) < mips).then_some((mip as usize, slice as usize))
+        (slice < layers && (mip as usize) < mips)
+            .then_some((mip as usize, slice as usize, count as usize))
     }
 
     /// The view description in the host's type (the same layout).
@@ -1061,18 +1109,21 @@ pub(crate) mod tests {
             desc,
         };
         let whole_volume = explicit([28, 8, 0, 0, u32::MAX, 0]);
-        assert_eq!(whole_volume.native_rtv_subresource(Tex3d, 4, 2, 1), Some((0, 0)));
+        assert_eq!(whole_volume.native_rtv_subresource(Tex3d, 4, 2, 1), Some((0, 0, 1)));
         let base_volume = explicit([28, 8, 0, 0, 4, 0]);
-        assert_eq!(base_volume.native_rtv_subresource(Tex3d, 4, 2, 1), Some((0, 0)));
+        assert_eq!(base_volume.native_rtv_subresource(Tex3d, 4, 2, 1), Some((0, 0, 1)));
         assert_eq!(base_volume.native_rtv_subresource(Tex3d, 3, 2, 1), None);
         let nonbase_volume = explicit([28, 8, 0, 1, 1, 0]);
         assert_eq!(nonbase_volume.native_rtv_subresource(Tex3d, 4, 2, 1), None);
         let array_1d = explicit([28, 3, 1, 1, 1, 0]);
-        assert_eq!(array_1d.native_rtv_subresource(Tex1d, 2, 2, 1), Some((1, 1)));
+        assert_eq!(array_1d.native_rtv_subresource(Tex1d, 2, 2, 1), Some((1, 1, 1)));
         assert_eq!(array_1d.native_rtv_subresource(Tex2d, 2, 2, 1), None);
         let texture_2d = explicit([28, 4, 1, 0, 0, 0]);
         assert_eq!(texture_2d.native_rtv_subresource(Tex2d, 1, 2, 4), None);
-        assert_eq!(texture_2d.native_rtv_subresource(Tex2d, 2, 2, 1), Some((1, 0)));
+        assert_eq!(texture_2d.native_rtv_subresource(Tex2d, 2, 2, 1), Some((1, 0, 1)));
+        let layered = explicit([28, 5, 0, 0, 2, 0]);
+        assert_eq!(layered.native_rtv_subresource(Tex2d, 2, 2, 1), Some((0, 0, 2)));
+        assert_eq!(layered.native_rtv_subresource(Tex2d, 1, 2, 1), None);
     }
 
     /// Work to run while `make_read` makes the textures of a read slot (the
