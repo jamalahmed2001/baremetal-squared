@@ -86,3 +86,9 @@ pub fn sleep(time: Duration) {
     // SAFETY: no preconditions.
     unsafe { Sleep(time.as_millis().min(u128::from(u32::MAX - 1)) as u32) };
 }
+
+pub fn apply_win_priority(_priority: i32) -> bool {
+    false
+}
+
+pub fn apply_host_role(_role: crate::qos::HostQosRole) {}

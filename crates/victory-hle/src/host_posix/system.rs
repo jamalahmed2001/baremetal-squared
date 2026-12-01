@@ -11,6 +11,7 @@
 //!
 //! The C runtime (`api-ms-win-crt-*`) is not here.
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
@@ -22,7 +23,25 @@ use victory_platform::mem::{self, Protect};
 use victory_platform::sync::{Event, Semaphore};
 use victory_platform::thread;
 
-use super::{Object, files, lock, new_handle, set_error};
+use super::{Object, ThreadObject, files, lock, new_handle, set_error};
+
+thread_local! {
+    static CURRENT_PRIORITY: Cell<i32> = const { Cell::new(0) };
+}
+
+fn is_current_thread(thread: *mut c_void) -> bool {
+    thread as isize == -2
+}
+
+fn thread_object(thread: *mut c_void) -> Option<Arc<ThreadObject>> {
+    if is_current_thread(thread) {
+        return None;
+    }
+    match lock(&super::HANDLES).get(&(thread as usize)) {
+        Some(Object::Thread(t)) => Some(t.clone()),
+        _ => None,
+    }
+}
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_ACCESS_DENIED: u32 = 5;
@@ -942,11 +961,58 @@ pub extern "system" fn OpenThread(_access: u32, _inherit: i32, _id: u32) -> *mut
     std::ptr::null_mut()
 }
 
-pub extern "system" fn GetThreadPriority(_thread: *mut c_void) -> i32 {
-    0
+pub extern "system" fn GetThreadPriority(thread: *mut c_void) -> i32 {
+    match thread_object(thread) {
+        Some(t) => t.priority.load(Ordering::Relaxed),
+        None if is_current_thread(thread) => CURRENT_PRIORITY.with(|p| p.get()),
+        None => {
+            set_error(ERROR_INVALID_HANDLE);
+            i32::MAX
+        }
+    }
 }
 
-pub extern "system" fn SetThreadPriority(_thread: *mut c_void, _priority: i32) -> i32 {
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    let current = is_current_thread(thread);
+    let obj = thread_object(thread);
+    if let Some(t) = obj.as_ref() {
+        t.priority.store(priority, Ordering::Relaxed);
+    } else if current {
+        CURRENT_PRIORITY.with(|p| p.set(priority));
+    } else {
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if current {
+        CURRENT_PRIORITY.with(|p| p.set(priority));
+    }
+    let self_tid = thread::current_id();
+    let apply = current
+        || obj
+            .as_ref()
+            .is_some_and(|t| t.tid.load(Ordering::Relaxed) == self_tid);
+    if apply {
+        thread::apply_win_priority(priority);
+    }
+    if std::env::var_os("VICTORY_TRACE_THREADS").is_some() {
+        let tid = if current {
+            self_tid
+        } else {
+            obj.as_ref()
+                .map(|t| t.tid.load(Ordering::Relaxed))
+                .unwrap_or(0)
+        };
+        let qos = victory_platform::qos::qos_for_win_priority(priority);
+        tracing::warn!(
+            tid,
+            priority,
+            qos = format_args!("{:#x}", qos.class),
+            rel = qos.relative,
+            current,
+            apply,
+            "SetThreadPriority"
+        );
+    }
     1
 }
 
@@ -979,18 +1045,47 @@ pub extern "system" fn GetThreadGroupAffinity(_thread: *mut c_void, out: *mut u8
 }
 
 pub extern "system" fn SetThreadGroupAffinity(
-    _thread: *mut c_void,
-    _affinity: *const u8,
+    thread: *mut c_void,
+    affinity: *const u8,
     previous: *mut u8,
 ) -> i32 {
     if !previous.is_null() {
-        GetThreadGroupAffinity(_thread, previous);
+        GetThreadGroupAffinity(thread, previous);
+    }
+    let mask = if affinity.is_null() {
+        0
+    } else {
+        // SAFETY: GROUP_AFFINITY starts with Mask u64.
+        unsafe { affinity.cast::<u64>().read_unaligned() }
+    };
+    if let Some(t) = thread_object(thread) {
+        t.affinity.store(mask, Ordering::Relaxed);
+    }
+    if std::env::var_os("VICTORY_TRACE_THREADS").is_some() {
+        tracing::warn!(
+            tid = thread::current_id(),
+            mask = format_args!("{mask:#x}"),
+            current = is_current_thread(thread),
+            "SetThreadGroupAffinity"
+        );
     }
     1
 }
 
-pub extern "system" fn SetThreadAffinityMask(_thread: *mut c_void, _mask: usize) -> usize {
-    usize::MAX >> (64 - cpus().min(64))
+pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
+    let previous = usize::MAX >> (64 - cpus().min(64));
+    if let Some(t) = thread_object(thread) {
+        t.affinity.store(mask as u64, Ordering::Relaxed);
+    }
+    if std::env::var_os("VICTORY_TRACE_THREADS").is_some() {
+        tracing::warn!(
+            tid = thread::current_id(),
+            mask = format_args!("{mask:#x}"),
+            current = is_current_thread(thread),
+            "SetThreadAffinityMask"
+        );
+    }
+    previous
 }
 
 pub extern "system" fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize) {

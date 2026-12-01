@@ -3,10 +3,16 @@
 
 use std::io;
 use std::os::unix::thread::JoinHandleExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+use crate::qos::{self, HostQosRole, QosClass, ThreadQosMode};
 
 unsafe extern "C" {
     fn pthread_threadid_np(thread: usize, id: *mut u64) -> i32;
+    fn pthread_self() -> usize;
+    fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
+    fn pthread_get_qos_class_np(thread: usize, qos: *mut u32, relative_priority: *mut i32) -> i32;
 }
 
 /// A thread started by [`spawn`].
@@ -58,4 +64,75 @@ pub fn current_id() -> u32 {
 
 pub fn sleep(time: Duration) {
     std::thread::sleep(time);
+}
+
+/// The calling thread's macOS QoS class and relative priority.
+pub fn current_qos() -> (u32, i32) {
+    let (mut qos, mut rel) = (0u32, 0i32);
+    // SAFETY: `pthread_self()` names the calling thread; local out-pointers.
+    unsafe {
+        pthread_get_qos_class_np(pthread_self(), &mut qos, &mut rel);
+    }
+    (qos, rel)
+}
+
+fn set_self_qos(qos: QosClass) -> i32 {
+    // SAFETY: libSystem call for the calling thread only.
+    unsafe { pthread_set_qos_class_self_np(qos.class, qos.relative) }
+}
+
+/// Apply `want` on this thread. In `check` mode, revert to default on mismatch.
+pub fn apply_self_qos(want: QosClass, mode: ThreadQosMode) -> bool {
+    if !mode.applies() {
+        return false;
+    }
+    let rc = set_self_qos(want);
+    if rc != 0 {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "victory: pthread_set_qos_class_self_np({:#x}, {}) returned {rc}",
+                want.class, want.relative
+            );
+        }
+        return false;
+    }
+    if mode != ThreadQosMode::Check {
+        return true;
+    }
+    let (got, _) = current_qos();
+    if got == want.class {
+        return true;
+    }
+    let _ = set_self_qos(QosClass::new(qos::QOS_CLASS_DEFAULT, 0));
+    static CHECK_WARNED: AtomicBool = AtomicBool::new(false);
+    if !CHECK_WARNED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "victory: VICTORY_THREAD_QOS=check mismatch want={:#x} got={got:#x}; reverted",
+            want.class
+        );
+    }
+    false
+}
+
+/// Apply a Win32 priority mapping on the calling thread when the switch is on.
+pub fn apply_win_priority(priority: i32) -> bool {
+    let mode = ThreadQosMode::configured();
+    apply_self_qos(qos::qos_for_win_priority(priority), mode)
+}
+
+/// Apply a host role mapping once per calling thread when the switch is on.
+pub fn apply_host_role(role: HostQosRole) {
+    thread_local! {
+        static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    let mode = ThreadQosMode::configured();
+    if !mode.applies() {
+        return;
+    }
+    DONE.with(|done| {
+        if !done.replace(true) {
+            apply_self_qos(qos::qos_for_host_role(role), mode);
+        }
+    });
 }
