@@ -370,3 +370,111 @@ fn a_wave64_mesh_programs_first_lane_read_is_its_console_waves() {
     let narrow = lowered_waves(HwStage::Ms, io(32), &words, outputs(), vec![], false).unwrap();
     assert!(!narrow.exchanges, "one host wave per console wave reads its own");
 }
+
+fn lowered_ps(
+    words: &[u32],
+    inputs: Vec<SigElement>,
+    outputs: Vec<SigElement>,
+    guessed: bool,
+) -> Result<Lowered, ShaderError> {
+    use crate::native::{PsInput, RootParam, RootType};
+    let ps_inputs = inputs
+        .iter()
+        .filter(|e| e.kind == 0)
+        .map(|e| PsInput {
+            usage: Usage::Generic,
+            row: e.row.unwrap_or(0) as u8,
+            mask: (1 << e.cols) - 1,
+            attr: e.index as u8,
+            flat: false,
+            fp16: e.half,
+            pack2: false,
+            row2: 0,
+        })
+        .collect();
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: ps_inputs,
+            input_addr: 1 << 1,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs)?;
+    let st = structure::structure(&p)?;
+    let res = if guessed {
+        resource::track_graphics(&p, &native.layout, native.stage, Some(&st), true)?
+    } else {
+        resource::track(&p, &native.layout, native.stage, Some(&st))?
+    };
+    let io = if guessed {
+        io::raise_graphics(&p, &native, true)?
+    } else {
+        io::raise(&p, &native)?
+    };
+    lower::lower_graphics(
+        &Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs,
+            outputs,
+            prims: vec![],
+            mesh_stride: 32,
+            mesh_fit: Default::default(),
+            atomic_locks: false,
+            bvh_no_hit: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            wave32_host: false,
+            paired_waves: false,
+            zero_copy_memory: false,
+            view_marks: false,
+            rect_list: false,
+            copy_params: [0; 32],
+        },
+        guessed,
+    )
+}
+
+/// `v_fma_mixhi_f16` writes the high half of `v2`, which held a first interpolation half, and a
+/// compressed colour export sends both halves: the low half is part of a partial interpolation
+/// and exports as 0. It was refused as "the first half of an interpolation".
+#[test]
+fn compressed_export_of_a_half_left_from_a_first_interpolation_half() {
+    let mut attr0 = element("TEXCOORD", 0, 0, 0, 4, true);
+    attr0.interp = 2;
+    let words = [
+        0xD742_0002u32,
+        0x0202_0000, // v_interp_p1ll_f16 v2, v0, attr0.x
+        0xD75A_0003,
+        0x040A_0200, // v_interp_p2_f16 v3, v1, attr0.x, v2
+        0xCC22_0002,
+        0x0201_E0F0, // v_fma_mixhi_f16 v2, 0.5, 0.5, 0
+        0xF800_1C0C,
+        0x0000_0200, // exp mrt0 off, off, v2, v2 done compr vm
+        0xBF81_0000,
+    ];
+    lowered_ps(
+        &words,
+        vec![attr0],
+        vec![element("SV_Target", 0, 16, 0, 4, false)],
+        false,
+    )
+    .unwrap();
+}

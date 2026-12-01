@@ -3052,6 +3052,20 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// One half of `v` for a compressed export: the full dword, or the kept half in `low16`/`high16`.
+    fn value_half(&mut self, v: Value, high: bool) -> Result<V, Why> {
+        match self.i32_of(v) {
+            Ok(x) => Ok(x),
+            Err(why) => if high {
+                self.high16.get(&v)
+            } else {
+                self.low16.get(&v)
+            }
+            .copied()
+            .ok_or(why),
+        }
+    }
+
     /// A user-data dword: a root parameter's value.
     fn user(&mut self, param: usize, dword: u32) -> Val {
         let rp = self.x.native.layout[param];
@@ -15494,7 +15508,35 @@ impl<'a> Lower<'a> {
         // programs whose outputs a pixel stage reads.
         let mut ready: Vec<(usize, u8, &'static str, V)> = Vec::with_capacity(stores.len());
         for (id, col, value, half) in stores {
-            let mut x = self.i32_of(value)?;
+            let cols = elements(self, primitive)[id].cols;
+            let mut x = match half {
+                Some(high) => match self.value_half(value, high) {
+                    Ok(x) => x,
+                    // Guess: compr enables register pairs; trailing high half unused on a guessed
+                    // 1- or 3-channel colour when mixlo only wrote the low half.
+                    Err(_)
+                        if high
+                            && self.guessed
+                            && e.compressed
+                            && matches!(e.target, Target::Color(_))
+                            && col + 1 == cols
+                            && self.low16.contains_key(&value) =>
+                    {
+                        self.s.m.i32(0)
+                    }
+                    // Guess: mix wrote the other half of a first-interp-half register; this half
+                    // is partial f32 the host never forms — export 0 (BareMetal ac0e9478a).
+                    Err("the first half of an interpolation")
+                        if e.compressed
+                            && matches!(e.target, Target::Color(_))
+                            && (if high { &self.low16 } else { &self.high16 }).contains_key(&value) =>
+                    {
+                        self.s.m.i32(0)
+                    }
+                    Err(why) => return Err(why),
+                },
+                None => self.i32_of(value)?,
+            };
             if let Some(high) = half {
                 // An f16 half, declared a 32-bit float on the host.
                 let c = self.cur;

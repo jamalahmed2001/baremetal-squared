@@ -525,6 +525,17 @@ Each of the 91 has `mix` pairs. `mesh_tests::a_half_kept_by_mixlo_and_replaced_b
 (`victory-gpu`) draws the shape on Metal in both orders: a pixel program that interpolates with
 `v0`/`v1` and then packs (1.0, 0.5) into `v1` draws (1.0, 0.5, 1.0, 1.0).
 
+## A half left from a first interpolation half
+
+Guess (`emit/lower.rs`, half colour export): a pixel program interpolates an f16 attribute
+(`v_interp_p1ll_f16` into a register, `v_interp_p2_f16` reading it), then writes one half of that
+register with `v_fma_mixlo_f16` or `v_fma_mixhi_f16`, and a compressed colour export (`exp ... compr`)
+sends both halves. The other half still holds part of the first half's partial f32 result, which
+the host never forms (it interpolates in one step), so these programs were refused as "the first
+half of an interpolation". That half is exported as 0: it is the low or high bits of a partial
+interpolation, no colour a program means, so the channel is one the target ignores or the title
+does not read. Programs that carry such a register through a join still refuse.
+
 ## Barycentrics read as data
 
 A pixel program's barycentric input VGPRs (`i` and `j` of each enabled pair) were usable only
