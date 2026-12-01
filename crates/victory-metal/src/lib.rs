@@ -26,7 +26,13 @@ pub mod wave_gap;
 #[cfg(target_os = "macos")]
 pub mod gfx;
 #[cfg(target_os = "macos")]
+pub mod order_wait;
+#[cfg(target_os = "macos")]
 pub use gfx::{device_failed, note_command_buffer_failed, with_gate_count};
+#[cfg(target_os = "macos")]
+pub use order_wait::{
+    HeldMemWait, OrderWaitCb, TitleOrderState, format_order_wait_join, order_wait_traced,
+};
 #[cfg(target_os = "macos")]
 pub mod icb;
 #[cfg(target_os = "macos")]
