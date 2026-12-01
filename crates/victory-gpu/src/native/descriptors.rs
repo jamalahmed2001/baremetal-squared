@@ -145,7 +145,29 @@ pub(super) fn buffer_words<T>(view: &View, resources: &HashMap<usize, Res<T>>) -
 
 /// The DXGI formats of textures the native host knows.
 pub fn format(dxgi: u32) -> Option<Format> {
-    Some(match crate::resource::pc_format(dxgi) {
+    let pc = crate::resource::pc_format(dxgi);
+    // Always on: Victory has no switches table for a VICTORY_IMAGE_FORMATS kill-switch.
+    match pc {
+        4 => return Some(Format::Rgba32Sint),
+        12 => return Some(Format::Rgba16Uint),
+        14 => return Some(Format::Rgba16Sint),
+        18 => return Some(Format::Rg32Sint),
+        25 => return Some(Format::Rgb10a2Uint),
+        31 => return Some(Format::Rgba8Snorm),
+        32 => return Some(Format::Rgba8Sint),
+        37 => return Some(Format::Rg16Snorm),
+        38 => return Some(Format::Rg16Sint),
+        43 => return Some(Format::R32Sint),
+        52 => return Some(Format::Rg8Sint),
+        58 => return Some(Format::R16Snorm),
+        59 => return Some(Format::R16Sint),
+        63 => return Some(Format::R8Snorm),
+        64 => return Some(Format::R8Sint),
+        81 => return Some(Format::Bc4Snorm),
+        84 => return Some(Format::Bc5Snorm),
+        _ => {}
+    }
+    Some(match pc {
         28 | 27 => Format::Rgba8Unorm,
         39 => Format::R32Float,
         29 => Format::Rgba8UnormSrgb,
@@ -507,6 +529,8 @@ pub(super) fn typed_buffer<T>(
         43 => Format::R32Uint,
         58 => Format::R16Snorm,
         63 => Format::R8Snorm,
+        // Sub-32-bit SINT and signed BC stay out of typed buffers (Sint→Uint remaps above unchanged).
+        14 | 32 | 38 | 52 | 59 | 64 | 81 | 84 => return None,
         _ => format(dxgi)?,
     };
     Some((fmt, writable, true))
@@ -563,6 +587,34 @@ mod tests {
             assert_eq!(f.block(), (block as usize, bytes as usize), "DXGI {dxgi}");
         }
         assert!(super::format(42).unwrap().is_integer() && !super::format(26).unwrap().is_integer());
+    }
+
+    #[test]
+    fn native_image_formats_match_layout_and_descriptor_types() {
+        use super::{Decoded, TEXTURE_2D, texture_view};
+        for dxgi in [4, 12, 14, 18, 25, 31, 32, 37, 38, 43, 52, 58, 59, 63, 64, 81, 84] {
+            let f = super::format(dxgi).expect("a Metal image format");
+            let (bytes, block) = crate::resource::element(dxgi).expect("a title layout");
+            assert_eq!(f.block(), (block as usize, bytes as usize), "DXGI {dxgi}");
+            assert_eq!(
+                f.is_integer(),
+                matches!(dxgi, 4 | 12 | 14 | 18 | 25 | 32 | 38 | 43 | 52 | 59 | 64)
+            );
+            let mut d = [0; 10];
+            (d[0], d[1], d[5]) = (dxgi, TEXTURE_2D, 1);
+            assert!(matches!(
+                texture_view(1, false, &d),
+                Some(Decoded::Image { format: Some(view_format), .. }) if view_format == f
+            ));
+            if block == 1 {
+                assert!(matches!(
+                    texture_view(1, true, &d),
+                    Some(Decoded::Image { format: Some(view_format), .. }) if view_format == f
+                ));
+            }
+        }
+        // Metal has no three-channel, 96-bit integer texture format.
+        assert_eq!(super::format(8), None);
     }
 
     /// Both BC6H formats, apart: the unsigned one (95) and the signed one (96), 16-byte blocks of
@@ -1036,8 +1088,6 @@ mod tests {
         assert_eq!(super::typed_buffer(&uav(0, 12, 0), &resources), None);
         assert_eq!(super::typed_buffer(&uav(41, 0, FLAG_RAW), &resources), None);
         assert_eq!(super::typed_buffer(&View::Constant(0x1000, 256), &resources), None);
-        // Typed-buffer-only DXGI formats decode on buffers without turning into texture formats.
-        assert_eq!(super::format(12), None);
         assert_eq!(
             super::typed_buffer(&uav(12, 0, 0), &resources),
             Some((Format::Rgba16Uint, true, true))

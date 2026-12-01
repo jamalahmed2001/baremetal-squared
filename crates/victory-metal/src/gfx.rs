@@ -690,6 +690,17 @@ fn pixel_format(f: Format) -> MTLPixelFormat {
         Format::R16Snorm => MTLPixelFormat::R16Snorm,
         Format::R8Snorm => MTLPixelFormat::R8Snorm,
         Format::Rgb10a2Uint => MTLPixelFormat::RGB10A2Uint,
+        Format::Rgba32Sint => MTLPixelFormat::RGBA32Sint,
+        Format::Rgba16Sint => MTLPixelFormat::RGBA16Sint,
+        Format::Rg32Sint => MTLPixelFormat::RG32Sint,
+        Format::Rgba8Sint => MTLPixelFormat::RGBA8Sint,
+        Format::Rg16Sint => MTLPixelFormat::RG16Sint,
+        Format::R32Sint => MTLPixelFormat::R32Sint,
+        Format::Rg8Sint => MTLPixelFormat::RG8Sint,
+        Format::R16Sint => MTLPixelFormat::R16Sint,
+        Format::R8Sint => MTLPixelFormat::R8Sint,
+        Format::Bc4Snorm => MTLPixelFormat::BC4_RSnorm,
+        Format::Bc5Snorm => MTLPixelFormat::BC5_RGSnorm,
     }
 }
 

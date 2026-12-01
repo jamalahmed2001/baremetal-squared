@@ -324,53 +324,9 @@ impl TextureInfo {
 
 /// Approximate Metal allocation size in bytes for `desc` across all mip levels and slices.
 pub(super) fn host_texture_bytes(desc: &TextureDesc) -> u64 {
-    let (block_w, block_h, block_bytes) = match desc.format {
-        Format::Bc1 | Format::Bc1Srgb | Format::Bc4 => (4usize, 4usize, 8u64),
-        Format::Bc2
-        | Format::Bc3
-        | Format::Bc3Srgb
-        | Format::Bc5
-        | Format::Bc6h
-        | Format::Bc6hSigned
-        | Format::Bc7
-        | Format::Bc7Srgb => (4, 4, 16),
-        Format::R8Unorm | Format::A8Unorm | Format::R8Uint | Format::R8Snorm => (1, 1, 1),
-        Format::R16Unorm
-        | Format::D16Unorm
-        | Format::Rg8Unorm
-        | Format::Rg8Uint
-        | Format::Rg8Snorm
-        | Format::R16Float
-        | Format::R16Uint
-        | Format::R16Snorm
-        | Format::Bgr5a1Unorm
-        | Format::Abgr4Unorm => (1, 1, 2),
-        Format::Rgba8Unorm
-        | Format::Rgba8UnormSrgb
-        | Format::Bgra8Unorm
-        | Format::Bgra8UnormSrgb
-        | Format::R32Float
-        | Format::D32Float
-        | Format::Rgb10a2Unorm
-        | Format::Rgb10a2Uint
-        | Format::Rg11b10Float
-        | Format::Rgba8Uint
-        | Format::Rgba8Snorm
-        | Format::Rg16Float
-        | Format::Rg16Unorm
-        | Format::Rg16Uint
-        | Format::Rg16Snorm
-        | Format::R32Uint
-        | Format::Rgb9e5Float => (1, 1, 4),
-        Format::D32FloatS8 => (1, 1, 5),
-        Format::Rgba16Float
-        | Format::Rg32Float
-        | Format::Rg32Uint
-        | Format::Rgba16Unorm
-        | Format::Rgba16Snorm
-        | Format::Rgba16Uint => (1, 1, 8),
-        Format::Rgba32Float | Format::Rgba32Uint => (1, 1, 16),
-    };
+    let (block, bytes) = desc.format.block();
+    // Depth+stencil's host footprint is the depth plane only (stencil is separate).
+    let block_bytes = if matches!(desc.format, Format::D32FloatS8) { 5 } else { bytes as u64 };
     let mips = desc.mips.max(1);
     let (slices, depth_base) = match desc.dim {
         TexDim::D3 => (1usize, desc.depth_or_layers.max(1)),
@@ -382,8 +338,8 @@ pub(super) fn host_texture_bytes(desc: &TextureDesc) -> u64 {
         let w = (desc.width >> mip).max(1);
         let h = (desc.height >> mip).max(1);
         let d = (depth_base >> mip).max(1) as u64;
-        let bw = w.div_ceil(block_w) as u64;
-        let bh = h.div_ceil(block_h) as u64;
+        let bw = w.div_ceil(block) as u64;
+        let bh = h.div_ceil(block) as u64;
         per_slice = per_slice.saturating_add(bw * bh * block_bytes * d);
     }
     per_slice.saturating_mul(slices as u64)
