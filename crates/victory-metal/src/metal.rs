@@ -4,6 +4,7 @@
 use crate::backend::{ComputeBackend, RootLayout, Submission};
 use crate::msc::Msc;
 use crate::resources::GraphicsBackend;
+use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2_metal::*;
@@ -119,6 +120,20 @@ pub struct Metal {
     pub(crate) blit_signal: std::cell::Cell<u64>,
     /// Value the next title CB must wait for (0 = none).
     pub(crate) blit_wait: std::cell::Cell<u64>,
+    /// Removal-only residency commits deferred to present (Johnny 87102a0 mid-frame stall cut).
+    #[allow(clippy::type_complexity)]
+    pub(crate) pending_residency_removes: std::cell::RefCell<
+        std::collections::HashMap<
+            usize,
+            (
+                Retained<ProtocolObject<dyn MTLResidencySet>>,
+                u64,
+                *const std::cell::Cell<u64>,
+            ),
+        >,
+    >,
+    pub(crate) deferred_residency_removes: std::cell::Cell<u64>,
+    pub(crate) present_frames: std::cell::Cell<u64>,
 }
 
 /// The most passes of a submission in one command buffer unless `VICTORY_PASSES_PER_BUFFER` says
@@ -573,7 +588,58 @@ impl Metal {
             blit_event: Default::default(),
             blit_signal: Default::default(),
             blit_wait: Default::default(),
+            pending_residency_removes: Default::default(),
+            deferred_residency_removes: Default::default(),
+            present_frames: Default::default(),
         })
+    }
+
+    /// Queue a removal-only residency `commit`; `commits` is the heap's set-commit counter.
+    pub(crate) fn defer_residency_remove(
+        &self,
+        set: &ProtocolObject<dyn MTLResidencySet>,
+        removes: u64,
+        commits: &std::cell::Cell<u64>,
+    ) {
+        if removes == 0 {
+            return;
+        }
+        let id = set as *const ProtocolObject<dyn MTLResidencySet> as usize;
+        let mut pending = self.pending_residency_removes.borrow_mut();
+        pending
+            .entry(id)
+            .and_modify(|(_, n, _)| *n += removes)
+            .or_insert_with(|| (set.retain(), removes, commits as *const _));
+        self.deferred_residency_removes
+            .set(self.deferred_residency_removes.get() + removes);
+    }
+
+    pub(crate) fn clear_deferred_residency(&self, set: &ProtocolObject<dyn MTLResidencySet>) {
+        let id = set as *const ProtocolObject<dyn MTLResidencySet> as usize;
+        if let Some((_, n, _)) = self.pending_residency_removes.borrow_mut().remove(&id) {
+            self.deferred_residency_removes
+                .set(self.deferred_residency_removes.get().saturating_sub(n));
+        }
+    }
+
+    /// Commit deferred removals at present (≥64 removes, or every 32 frames). `force` for tests.
+    pub fn flush_deferred_residency(&self, force: bool) {
+        let n = self.deferred_residency_removes.get();
+        let frame = self.present_frames.get();
+        if !force && n < 64 && !(n > 0 && frame.is_multiple_of(32)) {
+            return;
+        }
+        if n == 0 && self.pending_residency_removes.borrow().is_empty() {
+            return;
+        }
+        for (_, (set, _, commits)) in self.pending_residency_removes.borrow_mut().drain() {
+            residency_timed("heap_commit_deferred", Some(&set), || set.commit());
+            // SAFETY: `commits` is Heap::set_commits; Metal residency is single-threaded here.
+            unsafe {
+                (*commits).set((*commits).get() + 1);
+            }
+        }
+        self.deferred_residency_removes.set(0);
     }
 
     /// Tests: force the ICB compute path on or off regardless of the env switch.
