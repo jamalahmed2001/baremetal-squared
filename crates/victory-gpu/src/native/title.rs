@@ -70,6 +70,9 @@ pub struct TitleList<B: GraphicsBackend> {
     /// its draw, and the title resources bound as targets (for the target trace).
     pub strides: Vec<u32>,
     pub target_keys: Vec<usize>,
+    /// The recording was moved to the submit thread (`VICTORY_SUBMIT_THREAD`); until `Reset`,
+    /// another submission of the list reuses the kept recording.
+    pub taken: bool,
 }
 
 /// The formats of a draw's bound colour and depth targets.
@@ -92,6 +95,7 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
             targets_ready: true,
             strides: Vec::new(),
             target_keys: Vec::new(),
+            taken: false,
         }
     }
 }
