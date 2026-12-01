@@ -849,6 +849,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             max_pieces,
         });
         stats.waited += done.waited.len() as u64;
+        #[cfg(target_os = "macos")]
+        for (_, held_for) in &done.waited {
+            victory_metal::frame_time::waited(
+                victory_metal::frame_time::Wait::HeldValue,
+                *held_for,
+            );
+        }
         let retired = done.retired_waits.len();
         for token in done.retired_waits {
             waiting.remove(&token);

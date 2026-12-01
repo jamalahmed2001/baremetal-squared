@@ -14,11 +14,21 @@ static ORIGIN: OnceLock<Instant> = OnceLock::new();
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_TRACE_FRAME_TIME").is_some_and(|v| v == "1");
+        let on = std::env::var_os("VICTORY_TRACE_FRAME_TIME")
+            .is_some_and(|v| v == "1" || v == "2");
         if on {
             let _ = ORIGIN.set(Instant::now());
         }
         on
+    })
+}
+
+/// `VICTORY_TRACE_FRAME_TIME=2`: GPU idle split by cause on the frame line (#625).
+pub fn idle_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        enabled()
+            && std::env::var_os("VICTORY_TRACE_FRAME_TIME").is_some_and(|v| v == "2")
     })
 }
 
@@ -323,6 +333,80 @@ pub fn start() -> Option<Instant> {
 
 fn nanos(time: Duration) -> u64 {
     time.as_nanos().min(u128::from(u64::MAX)) as u64
+}
+
+/// Commit-to-completion stamp: host Instant for CB latency, and `CACurrentMediaTime` for idle split.
+#[derive(Clone, Copy, Debug)]
+pub struct LatencyStamp {
+    pub started: Instant,
+    /// [`commit_host_time`] (0 with the idle trace off).
+    pub commit: f64,
+}
+
+/// `VICTORY_TRACE_FRAME_TIME=2`: where the GPU's idle time between command buffers goes (#625).
+static CBS: Mutex<Vec<[f64; 3]>> = Mutex::new(Vec::new());
+static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+static IN_FLIGHT_MAX: AtomicU64 = AtomicU64::new(0);
+/// Nanoseconds this frame: queue heads held on a memory value, on a fence, on an action;
+/// title fence events from SetEventOnCompletion to set; frame-thread sleep to the next origin tick.
+static WAITS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+#[derive(Clone, Copy)]
+pub enum Wait {
+    HeldValue,
+    HeldFence,
+    HeldAction,
+    Event,
+    Origin,
+}
+
+pub fn waited(kind: Wait, time: Duration) {
+    if idle_enabled() {
+        WAITS[kind as usize].fetch_add(nanos(time), Relaxed);
+    }
+}
+
+/// Host time (`CACurrentMediaTime`, the clock of `GPUStartTime`) of a commit about to happen,
+/// 0 with the idle trace off. Counts the command buffer in flight.
+pub fn commit_host_time() -> f64 {
+    if !idle_enabled() {
+        return 0.0;
+    }
+    let n = IN_FLIGHT.fetch_add(1, Relaxed) + 1;
+    IN_FLIGHT_MAX.fetch_max(n, Relaxed);
+    objc2_quartz_core::CACurrentMediaTime()
+}
+
+/// GPU idle split by cause over command buffers `[commit, start, end]` (seconds), in ms:
+/// `(busy, idle_starved, idle_sched, sched_lat)`. A gap before a CB committed after the GPU
+/// last went idle is starved (host prep) up to that commit; the rest is the GPU's own wait.
+fn idle_split(cbs: &mut [[f64; 3]]) -> [f64; 4] {
+    cbs.sort_by(|a, b| a[1].total_cmp(&b[1]));
+    let (mut busy, mut starved, mut sched, mut lat) = (0.0, 0.0, 0.0, 0.0);
+    let mut end = cbs.first().map_or(0.0, |c| c[1]);
+    for &[commit, start, stop] in cbs.iter() {
+        if start > end {
+            let gap = start - end;
+            let s = (commit - end).clamp(0.0, gap);
+            starved += s;
+            sched += gap - s;
+        }
+        busy += (stop - start.max(end)).max(0.0);
+        end = end.max(stop);
+        lat += (start - commit).max(0.0);
+    }
+    [busy * 1e3, starved * 1e3, sched * 1e3, lat * 1e3]
+}
+
+fn idle_report() -> String {
+    let mut cbs = std::mem::take(&mut *CBS.lock().unwrap_or_else(|e| e.into_inner()));
+    let [busy, starved, sched, lat] = idle_split(&mut cbs);
+    let w: Vec<f64> = WAITS.iter().map(|w| w.swap(0, Relaxed) as f64 / 1e6).collect();
+    let max = IN_FLIGHT_MAX.swap(IN_FLIGHT.load(Relaxed), Relaxed);
+    format!(
+        " gpu_busy={busy:.1} idle_starved={starved:.1} idle_sched={sched:.1} sched_lat={lat:.1} in_flight_max={max} held_value={:.1} held_fence={:.1} held_action={:.1} event_wait={:.1} origin_wait={:.1}",
+        w[0], w[1], w[2], w[3], w[4]
+    )
 }
 
 /// A disabled timer neither reads the clock nor updates counters. Counted scopes record
@@ -797,14 +881,23 @@ fn take_lock_site_lines() -> Option<(String, String)> {
 /// Only called by an enabled completion handler. Metal timestamps are seconds in one
 /// monotonic clock domain; failed buffers may report zero or unavailable intervals.
 pub fn completed(
-    latency: Duration,
+    stamp: &LatencyStamp,
     gpu_start: f64,
     gpu_end: f64,
     kernel_start: f64,
     kernel_end: f64,
 ) {
     TOTAL.add(Metric::CbsDone, 1);
-    let latency = nanos(latency);
+    let commit = stamp.commit;
+    if commit > 0.0 {
+        IN_FLIGHT.fetch_sub(1, Relaxed);
+        if gpu_start > 0.0 && gpu_end >= gpu_start {
+            CBS.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push([commit, gpu_start, gpu_end]);
+        }
+    }
+    let latency = nanos(stamp.started.elapsed());
     TOTAL.add(Metric::CbLatency, latency);
     TOTAL.max(Metric::CbLatencyMax, latency);
     let valid = |first: f64, last: f64| {
@@ -887,7 +980,12 @@ pub fn report() -> Option<FrameTimingSnap> {
     let snapshot = TOTAL.snapshot();
     INTERVAL.fetch_add(1, Relaxed);
     let wall_ms = wall.as_secs_f64() * 1e3;
-    tracing::warn!("frame time: wall={wall_ms:.1}{snapshot}");
+    let idle = if idle_enabled() {
+        idle_report()
+    } else {
+        String::new()
+    };
+    tracing::warn!("frame time: wall={wall_ms:.1}{snapshot}{idle}");
     if let Some((waits, takes)) = take_lock_site_lines() {
         tracing::warn!("frame lock waits: {waits}");
         tracing::warn!("frame lock takes: {takes}");
@@ -992,6 +1090,25 @@ mod tests {
         assert_eq!(snap.values[Metric::GpuIdle as usize], 15_000_000);
         assert_eq!(snap.values[Metric::GpuIdleGaps as usize], 1);
         assert_eq!(snap.gpu_span, 30_000_000);
+    }
+
+    #[test]
+    fn idle_gaps_are_split_into_waiting_for_the_cpu_and_the_gpus_own() {
+        // [commit, start, end] in seconds, out of order as completion handlers report them.
+        let mut cbs = [
+            [0.009, 0.010, 0.012], // committed while the GPU was busy: 1 ms of its own wait
+            [0.000, 0.001, 0.005],
+            [0.004, 0.005, 0.009], // back to back with the first
+            [0.020, 0.021, 0.022], // committed 8 ms after the GPU went idle: 8 starved, 1 own
+            [0.020, 0.021, 0.0215], // overlaps the one before (another queue)
+        ];
+        let [busy, starved, sched, lat] = idle_split(&mut cbs);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(near(busy, 11.0), "{busy}");
+        assert!(near(starved, 8.0), "{starved}");
+        assert!(near(sched, 2.0), "{sched}");
+        assert!(near(lat, 5.0), "{lat}");
+        assert_eq!(idle_split(&mut []), [0.0; 4]);
     }
 
     #[test]
