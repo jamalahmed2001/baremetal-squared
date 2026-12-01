@@ -1,4 +1,8 @@
-//! Compiled pipeline states in sharded `MTLBinaryArchive` files (`disk::use_dir`).
+//! Compiled pipeline states in sharded `MTLBinaryArchive` files.
+//!
+//! Default: same folder as the Metal library cache (`disk::use_dir`). Opt-in dedicated folder:
+//! `VICTORY_PIPELINE_ARCHIVE=<dir>` (per GPU name + `kern.osversion`). `=check` tries the archive
+//! then still compiles and fails closed if the archive hit disagrees with a successful compile.
 //! Johnny 87102a0: immutable `list` of read archives (no lock on lookup) plus a background
 //! write archive capped at 32 MiB per shard. A miss compiles then queues an add; serialize
 //! runs on the archive worker.
@@ -7,14 +11,17 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSCopying, NSString, NSURL};
 use objc2_metal::*;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const SAVE_EVERY: Duration = Duration::from_secs(5);
 const SHARD_MAX_BYTES: u64 = 32 << 20;
 const MAX_SHARDS: u32 = 31;
+/// Below this, a shard file is treated as truncated / corrupt without asking Metal.
+const MIN_ARCHIVE_BYTES: u64 = 32;
 
 enum Job {
     Add {
@@ -24,6 +31,105 @@ enum Job {
     /// Drain prior adds, write the file if needed, then signal (tests / drop).
     Flush(mpsc::Sender<()>),
     Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// Legacy: archive under `disk::dir()` when the shader cache is on.
+    Legacy,
+    /// Dedicated folder from `VICTORY_PIPELINE_ARCHIVE=<dir>`.
+    Use,
+    /// Archive lookup + always compile; refuse an archive hit if compile fails.
+    Check,
+}
+
+/// Where archives live and whether check mode is on. `VICTORY_PIPELINE_ARCHIVE` unset keeps the
+/// legacy cache-folder path; set to a directory for the dedicated archive; `check` for check mode.
+pub(crate) fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_PIPELINE_ARCHIVE") {
+        Ok(v) if v.trim().eq_ignore_ascii_case("check") => Mode::Check,
+        Ok(v) if v.trim().is_empty() || v.trim() == "0" => Mode::Legacy,
+        Ok(_) => Mode::Use,
+        Err(_) => Mode::Legacy,
+    })
+}
+
+/// Dedicated archive folder when `VICTORY_PIPELINE_ARCHIVE` names a path.
+pub(crate) fn dedicated_dir() -> Option<&'static Path> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let Ok(v) = std::env::var("VICTORY_PIPELINE_ARCHIVE") else {
+            return None;
+        };
+        let v = v.trim();
+        if v.is_empty() || v == "0" || v.eq_ignore_ascii_case("check") {
+            return None;
+        }
+        let dir = PathBuf::from(v);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("metal: no pipeline archive at {}: {e}", dir.display());
+            return None;
+        }
+        Some(dir)
+    })
+    .as_deref()
+}
+
+/// Whether the process asked for the dedicated archive (Use or Check with a path / cache).
+pub(crate) fn load_at_start() -> bool {
+    matches!(mode(), Mode::Use | Mode::Check) || std::env::var_os("VICTORY_TRACE_PIPELINE_ARCHIVE").is_some()
+}
+
+static HITS: AtomicU64 = AtomicU64::new(0);
+static MISSES: AtomicU64 = AtomicU64::new(0);
+static HIT_NS: AtomicU64 = AtomicU64::new(0);
+static MISS_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Archive hits and cold compiles since start, with total nanoseconds in each path.
+pub fn counts() -> (u64, u64, u64, u64) {
+    (
+        HITS.load(Ordering::Relaxed),
+        MISSES.load(Ordering::Relaxed),
+        HIT_NS.load(Ordering::Relaxed),
+        MISS_NS.load(Ordering::Relaxed),
+    )
+}
+
+fn trace_counts() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(mode(), Mode::Use | Mode::Check)
+            || std::env::var("VICTORY_TRACE_PIPELINE_ARCHIVE").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
+fn note_hit(started: Instant) {
+    let ns = started.elapsed().as_nanos() as u64;
+    let n = HITS.fetch_add(1, Ordering::Relaxed) + 1;
+    HIT_NS.fetch_add(ns, Ordering::Relaxed);
+    if trace_counts() && n.is_power_of_two() {
+        let (h, m, hn, mn) = counts();
+        eprintln!(
+            "metal: pipeline archive so far hits={h} misses={m} hit_ms={} miss_ms={}",
+            hn / 1_000_000,
+            mn / 1_000_000
+        );
+    }
+}
+
+fn note_miss(started: Instant) {
+    let ns = started.elapsed().as_nanos() as u64;
+    let n = MISSES.fetch_add(1, Ordering::Relaxed) + 1;
+    MISS_NS.fetch_add(ns, Ordering::Relaxed);
+    if trace_counts() && n.is_power_of_two() {
+        let (h, m, hn, mn) = counts();
+        eprintln!(
+            "metal: pipeline archive so far hits={h} misses={m} hit_ms={} miss_ms={}",
+            hn / 1_000_000,
+            mn / 1_000_000
+        );
+    }
 }
 
 pub(crate) struct Archive {
@@ -37,6 +143,7 @@ pub(crate) struct Archive {
     jobs: Mutex<Vec<Job>>,
     wake: Condvar,
     write_lock: Mutex<()>,
+    check: bool,
 }
 
 // SAFETY: read `list` is immutable; writes are serialized on `write_lock` / the worker.
@@ -47,19 +154,31 @@ type Dev = Retained<ProtocolObject<dyn MTLDevice>>;
 
 impl Archive {
     pub(crate) fn open(dev: &Dev) -> Option<Arc<Archive>> {
-        Self::open_in(dev, crate::disk::dir()?)
+        let dir = dedicated_dir()
+            .map(Path::to_path_buf)
+            .or_else(|| crate::disk::dir().map(Path::to_path_buf))?;
+        Self::open_in(dev, &dir)
     }
 
-    fn open_in(dev: &Dev, dir: &std::path::Path) -> Option<Arc<Archive>> {
+    fn open_in(dev: &Dev, dir: &Path) -> Option<Arc<Archive>> {
         let gpu = blake3::hash(dev.name().to_string().as_bytes()).to_hex();
+        // Dedicated folder: pin the file to this GPU + OS build. Legacy cache folder keeps the
+        // old `pipelines-<gpu8>.metalarchive` name so warm runs stay warm.
+        let tag = if dedicated_dir().is_some() {
+            let os = crate::disk::os_build();
+            let os = if os.is_empty() { "unknown".into() } else { os };
+            format!("{}-{}", &gpu[..8], os)
+        } else {
+            gpu[..8].to_string()
+        };
         let shard_path = |idx: u32| {
             if idx == 0 {
-                dir.join(format!("pipelines-{}.metalarchive", &gpu[..8]))
+                dir.join(format!("pipelines-{tag}.metalarchive"))
             } else {
-                dir.join(format!("pipelines-{}-{idx:02}.metalarchive", &gpu[..8]))
+                dir.join(format!("pipelines-{tag}-{idx:02}.metalarchive"))
             }
         };
-        let make = |path: Option<&std::path::Path>| {
+        let make = |path: Option<&Path>| {
             let d = MTLBinaryArchiveDescriptor::new();
             if let Some(path) = path {
                 d.setUrl(Some(&url(path)));
@@ -69,10 +188,16 @@ impl Archive {
         let mut loaded = Vec::new();
         let mut last_existing = None::<u32>;
         let mut last_size = 0u64;
+        let mut rejected = 0u32;
         for idx in 0..=MAX_SHARDS {
             let path = shard_path(idx);
             let sz = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             if sz == 0 {
+                continue;
+            }
+            if sz < MIN_ARCHIVE_BYTES {
+                let _ = std::fs::remove_file(&path);
+                rejected += 1;
                 continue;
             }
             match make(Some(&path)) {
@@ -83,6 +208,7 @@ impl Archive {
                 }
                 Err(_) => {
                     let _ = std::fs::remove_file(&path);
+                    rejected += 1;
                 }
             }
         }
@@ -94,22 +220,39 @@ impl Archive {
         };
         let path = shard_path(write_idx);
         let write_sz = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let archive = if write_sz > 0 && write_sz < SHARD_MAX_BYTES {
-            make(Some(&path)).or_else(|_| make(None)).ok()?
+        let archive = if write_sz >= MIN_ARCHIVE_BYTES && write_sz < SHARD_MAX_BYTES {
+            make(Some(&path)).or_else(|_| {
+                let _ = std::fs::remove_file(&path);
+                make(None)
+            }).ok()?
         } else {
+            if write_sz > 0 && write_sz < MIN_ARCHIVE_BYTES {
+                let _ = std::fs::remove_file(&path);
+                rejected += 1;
+            }
             make(None).ok()?
         };
+        let shards = loaded.len();
         let list = NSArray::from_retained_slice(&loaded);
+        let check = mode() == Mode::Check;
         let archive = Arc::new(Archive {
             archive,
             list,
-            path,
+            path: path.clone(),
             shard_idx: write_idx,
             added: AtomicU32::new(0),
             jobs: Mutex::new(Vec::new()),
             wake: Condvar::new(),
             write_lock: Mutex::new(()),
+            check,
         });
+        tracing::info!(
+            shards,
+            rejected,
+            check,
+            path = %path.display(),
+            "metal: pipeline archive loaded"
+        );
         let weak = Arc::downgrade(&archive);
         let _ = std::thread::Builder::new()
             .name("pipeline-archive".into())
@@ -217,19 +360,33 @@ impl Archive {
         crash_key: &str,
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, String> {
         let started = Instant::now();
-        if self.list.count() > 0 {
+        let hit = if self.list.count() > 0 {
             d.setBinaryArchives(Some(&self.list));
-            if let Ok(p) = dev.newRenderPipelineStateWithDescriptor_options_reflection_error(
+            dev.newRenderPipelineStateWithDescriptor_options_reflection_error(
                 d,
                 MTLPipelineOption::FailOnBinaryArchiveMiss,
                 None,
-            ) {
-                note(started, "render pipeline from the archive");
-                return Ok(p);
+            )
+            .ok()
+        } else {
+            None
+        };
+        if let Some(p) = hit {
+            if self.check {
+                d.setBinaryArchives(None);
+                if let Err(e) = compile_render(dev, d, crash_key) {
+                    return Err(format!(
+                        "pipeline archive check failed (archive hit, compile refused): {e}"
+                    ));
+                }
             }
+            note_hit(started);
+            note(started, "render pipeline from the archive");
+            return Ok(p);
         }
         d.setBinaryArchives(None);
         let p = compile_render(dev, d, crash_key)?;
+        note_miss(started);
         let desc = Sendable(d.copy());
         self.add("render pipeline added to the archive", move |a| {
             let desc = desc;
@@ -248,11 +405,21 @@ impl Archive {
     ) -> Result<RenderPso, String> {
         let started = Instant::now();
         if let Some(p) = self.archived_mesh(dev, d) {
+            if self.check {
+                d.setBinaryArchives(None);
+                if let Err(e) = compile_mesh(dev, d, crash_key) {
+                    return Err(format!(
+                        "pipeline archive check failed (archive hit, compile refused): {e}"
+                    ));
+                }
+            }
+            note_hit(started);
             note(started, "mesh pipeline from the archive");
             return Ok(p);
         }
         d.setBinaryArchives(None);
         let p = compile_mesh(dev, d, crash_key)?;
+        note_miss(started);
         let desc = Sendable(d.copy());
         self.add("mesh pipeline added to the archive", move |a| {
             let desc = desc;
@@ -283,19 +450,33 @@ impl Archive {
         crash_key: &str,
     ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String> {
         let started = Instant::now();
-        if self.list.count() > 0 {
+        let hit = if self.list.count() > 0 {
             d.setBinaryArchives(Some(&self.list));
-            if let Ok(p) = dev.newComputePipelineStateWithDescriptor_options_reflection_error(
+            dev.newComputePipelineStateWithDescriptor_options_reflection_error(
                 d,
                 MTLPipelineOption::FailOnBinaryArchiveMiss,
                 None,
-            ) {
-                note(started, "compute pipeline from the archive");
-                return Ok(p);
+            )
+            .ok()
+        } else {
+            None
+        };
+        if let Some(p) = hit {
+            if self.check {
+                d.setBinaryArchives(None);
+                if let Err(e) = compile_compute(dev, d, crash_key) {
+                    return Err(format!(
+                        "pipeline archive check failed (archive hit, compile refused): {e}"
+                    ));
+                }
             }
+            note_hit(started);
+            note(started, "compute pipeline from the archive");
+            return Ok(p);
         }
         d.setBinaryArchives(None);
         let p = compile_compute(dev, d, crash_key)?;
+        note_miss(started);
         let desc = Sendable(d.copy());
         self.add("compute pipeline added to the archive", move |a| {
             let desc = desc;
@@ -567,10 +748,13 @@ mod tests {
         d1.setComputeFunction(Some(&f1));
 
         let a1 = Archive::open_in(&m.dev, dir.path()).unwrap();
+        let before = counts();
         a1.compute(&m.dev, &d1, "affine").unwrap();
         a1.save();
         assert_eq!(a1.added.load(Ordering::Relaxed), 0);
         assert!(a1.path.exists());
+        let after_miss = counts();
+        assert!(after_miss.1 > before.1, "first create is a miss/compile");
 
         let l2 = crate::metal::load_library(&m.dev, &lib).unwrap();
         let name2 = l2.functionNames().iter().next().unwrap();
@@ -578,13 +762,37 @@ mod tests {
         let d2 = MTLComputePipelineDescriptor::new();
         d2.setComputeFunction(Some(&f2));
         let a2 = Archive::open_in(&m.dev, dir.path()).unwrap();
-        d2.setBinaryArchives(Some(&a2.list));
-        m.dev
-            .newComputePipelineStateWithDescriptor_options_reflection_error(
-                &d2,
-                MTLPipelineOption::FailOnBinaryArchiveMiss,
-                None,
-            )
-            .expect("archive hit after flush");
+        a2.compute(&m.dev, &d2, "affine")
+            .expect("second create served from the archive");
+        let after_hit = counts();
+        assert!(after_hit.0 > after_miss.0, "second create is an archive hit");
+    }
+
+    #[test]
+    fn a_truncated_archive_file_is_rejected_and_rebuilt() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let gpu = blake3::hash(dev.name().to_string().as_bytes()).to_hex();
+        let path = dir
+            .path()
+            .join(format!("pipelines-{}.metalarchive", &gpu[..8]));
+        std::fs::write(&path, [0u8; 8]).unwrap();
+        let a = Archive::open_in(&dev, dir.path()).expect("open after truncated reject");
+        assert_eq!(a.list.count(), 0, "truncated shard must not be trusted");
+        assert!(
+            !path.exists() || std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) == 0,
+            "truncated file removed or emptied"
+        );
+        assert!(a.archived_mesh(&dev, &mesh_descriptor(&dev)).is_none());
+        a.mesh(&dev, &mesh_descriptor(&dev), "mesh").unwrap();
+        a.save();
+        drop(a);
+        let again = Archive::open_in(&dev, dir.path()).unwrap();
+        assert!(
+            again.archived_mesh(&dev, &mesh_descriptor(&dev)).is_some(),
+            "rebuilt archive serves the pipeline"
+        );
     }
 }

@@ -539,7 +539,7 @@ impl Metal {
                 unsafe { std::ptr::write_bytes(b.contents().as_ptr().cast::<u8>(), 0, 4 * crate::gfx::GATE_STATS_WORDS) };
                 (b, std::cell::Cell::new(0.0))
             });
-        Ok(Metal {
+        let metal = Metal {
             dev,
             msc: Msc::try_open_default().map(std::sync::Arc::new),
             residency_sets,
@@ -591,7 +591,12 @@ impl Metal {
             pending_residency_removes: Default::default(),
             deferred_residency_removes: Default::default(),
             present_frames: Default::default(),
-        })
+        };
+        // Dedicated/traced: open archive at device init so shard load is off the first-create path.
+        if crate::archive::load_at_start() {
+            let _ = metal.archive();
+        }
+        Ok(metal)
     }
 
     /// Queue a removal-only residency `commit`; `commits` is the heap's set-commit counter.

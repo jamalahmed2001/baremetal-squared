@@ -108,13 +108,13 @@ fn msc_crash_name(dxil: &[u8]) -> String {
 
 /// The OS build (`kern.osversion`), empty if it cannot be read.
 #[cfg(not(target_os = "macos"))]
-fn os_build() -> String {
+pub(crate) fn os_build() -> String {
     String::new()
 }
 
 /// The OS build (`kern.osversion`), empty if it cannot be read.
 #[cfg(target_os = "macos")]
-fn os_build() -> String {
+pub(crate) fn os_build() -> String {
     let mut buf = [0u8; 64];
     let mut len = buf.len();
     // SAFETY: the name is NUL-terminated and `buf` holds `len` bytes.
