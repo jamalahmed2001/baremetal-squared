@@ -110,24 +110,15 @@ pub(super) fn post_submit(queue: This, lists: &[This]) -> bool {
         });
         return true;
     }
-    let Some(copied) = with_title_kind(Metric::HoldSubmit, |t| UnderTitle(copy_segments(t, lists)))
+    // Mixed split/direct: `lists_segments` (copying segments alone drops split `ops`).
+    let Some(copied) =
+        with_title_kind(Metric::HoldSubmit, |t| UnderTitle(split::lists_segments(t, lists)))
     else {
         return false;
     };
     let queue = queue as usize;
     post(move || submit_from(queue as This, &[], Some(copied)));
     true
-}
-
-/// The segments of `lists`, in order, under `TITLE`.
-pub(super) fn copy_segments(t: &mut MetalTitle, lists: &[This]) -> Segments {
-    let mut segments = Vec::new();
-    for &l in lists.iter().filter(|l| !l.is_null()) {
-        let mut list = crate::list::native(l).lock().unwrap_or_else(|e| e.into_inner());
-        resolve_pending_roots(t, &mut list);
-        segments.extend(list.segments(t));
-    }
-    segments
 }
 
 /// A queue signal or wait with the host thread: posted in order with the submissions. False
