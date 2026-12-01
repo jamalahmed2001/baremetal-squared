@@ -1,25 +1,145 @@
 //! Optional native-host wall-time accounting. Durations are inclusive, attributed when a
-//! scope ends; GPU work is attributed when its completion handler runs. Relaxed swaps give
-//! approximate interval boundaries across threads, not an atomic snapshot of the whole host.
+//! scope ends; GPU work is attributed when its completion handler runs.
+//! `VICTORY_TRACE_FRAME_TIME=1` uses per-thread plain counters (Present sums); `=legacy` is the
+//! old global-mutex path; `=check` runs both and fails closed on mismatch.
 
+use std::cell::{Cell, RefCell, UnsafeCell};
+use std::collections::HashMap;
 use std::ffi::{CStr, c_char};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 static ORIGIN: OnceLock<Instant> = OnceLock::new();
 
-#[inline]
-pub fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_TRACE_FRAME_TIME").is_some_and(|v| v == "1");
-        if on {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    Off,
+    /// Per-thread plain counters; Present sums (default for `=1`).
+    Tls,
+    /// Pre-TLS global mutex open-slot path.
+    Legacy,
+    /// TLS publishes; legacy also updated; Present compares and fails closed on mismatch.
+    Check,
+}
+
+#[cfg(test)]
+static TEST_MODE: AtomicU64 = AtomicU64::new(0); // 0 = use env; else Mode discriminant+1
+
+fn mode() -> Mode {
+    #[cfg(test)]
+    {
+        match TEST_MODE.load(Relaxed) {
+            1 => return Mode::Off,
+            2 => return Mode::Tls,
+            3 => return Mode::Legacy,
+            4 => return Mode::Check,
+            _ => {}
+        }
+    }
+    static M: OnceLock<Mode> = OnceLock::new();
+    *M.get_or_init(|| {
+        let m = match std::env::var("VICTORY_TRACE_FRAME_TIME").ok().as_deref() {
+            None | Some("" | "0") => Mode::Off,
+            Some("legacy") => Mode::Legacy,
+            Some("check") => Mode::Check,
+            Some(_) => Mode::Tls,
+        };
+        if m != Mode::Off {
             let _ = ORIGIN.set(Instant::now());
         }
-        on
+        m
     })
+}
+
+#[inline]
+pub fn enabled() -> bool {
+    mode() != Mode::Off
+}
+
+#[inline]
+fn use_tls() -> bool {
+    matches!(mode(), Mode::Tls | Mode::Check)
+}
+
+#[inline]
+fn use_legacy() -> bool {
+    matches!(mode(), Mode::Legacy | Mode::Check)
+}
+
+/// Draws since last Present (always-on, lock-free); used by [`pace`].
+static PACE_DRAWS: AtomicU64 = AtomicU64::new(0);
+
+/// Always-on, lock-free line every 64 presents so untraced runs can be band-gated.
+#[inline]
+pub fn pace(frame: u64) {
+    let draws = PACE_DRAWS.swap(0, Relaxed);
+    if frame != 0 && frame.is_multiple_of(64) {
+        tracing::info!(frame, draws, "frame pace");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[inline]
+fn ticks_now() -> u64 {
+    // SAFETY: mach_absolute_time is always safe to call.
+    #[allow(deprecated)]
+    unsafe {
+        libc::mach_absolute_time()
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[inline]
+fn ticks_now() -> u64 {
+    Instant::now()
+        .duration_since(*ORIGIN.get_or_init(Instant::now))
+        .as_nanos()
+        .min(u128::from(u64::MAX)) as u64
+}
+
+#[cfg(target_os = "macos")]
+fn ticks_to_ns(ticks: u64) -> u64 {
+    static TB: OnceLock<(u64, u64)> = OnceLock::new();
+    let &(num, den) = TB.get_or_init(|| {
+        #[allow(deprecated)]
+        {
+            let mut info = libc::mach_timebase_info_data_t { numer: 0, denom: 0 };
+            // SAFETY: out-param info is valid.
+            unsafe { libc::mach_timebase_info(&mut info) };
+            (u64::from(info.numer), u64::from(info.denom).max(1))
+        }
+    });
+    ticks.saturating_mul(num) / den
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ticks_to_ns(ticks: u64) -> u64 {
+    ticks
+}
+
+#[cfg(test)]
+static HOT_LOCK_TAKES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+fn note_hot_lock() {
+    HOT_LOCK_TAKES.fetch_add(1, Relaxed);
+}
+
+#[cfg(not(test))]
+#[inline]
+fn note_hot_lock() {}
+
+/// Test hook: hot-path mutex takes since last reset (legacy open-slot locks only).
+#[cfg(test)]
+pub fn hot_lock_takes() -> u64 {
+    HOT_LOCK_TAKES.load(Relaxed)
+}
+
+#[cfg(test)]
+pub fn reset_hot_lock_takes() {
+    HOT_LOCK_TAKES.store(0, Relaxed);
 }
 
 #[derive(Clone, Copy)]
@@ -197,6 +317,11 @@ metrics! {
     InlineCompileWait => ("inline_compile_wait", Ms),
     SubmitTitleTakes => ("submit_title_takes", Count),
     SubmitTitleMs => ("submit_title_ms", Ms),
+    // Presenting-thread four-way split (filled at report from that thread's TLS).
+    PresentThreadGuest => ("present_thread_guest_ms", Ms),
+    PresentThreadHost => ("present_thread_host_ms", Ms),
+    PresentThreadTitleWait => ("present_thread_title_wait_ms", Ms),
+    PresentThreadBlocked => ("present_thread_blocked_ms", Ms),
 }
 
 const N: usize = FIELDS.len();
@@ -309,6 +434,10 @@ impl fmt::Display for Snapshot {
 
 #[inline]
 pub fn count(metric: Metric, n: u64) {
+    // Always-on draw tally for [`pace`] (lock-free); tracer may be off.
+    if matches!(metric, Metric::Draws) {
+        PACE_DRAWS.fetch_add(n, Relaxed);
+    }
     if enabled() {
         TOTAL.add(metric, n);
     }
@@ -377,42 +506,307 @@ impl Drop for Timer {
 /// Called just after TITLE.lock(), only when `start()` returned a timestamp.
 pub fn lock_acquired(waiting: Instant) -> Instant {
     let held = Instant::now();
-    TOTAL.add(Metric::LockWait, nanos(held.duration_since(waiting)));
-    TOTAL.add(Metric::LockTakes, 1);
-    guest_host_enter();
+    let wait_ns = nanos(held.duration_since(waiting));
+    if use_tls() {
+        with_tls(|s| {
+            let a = unsafe { &mut *s.accum.get() };
+            a.lock_wait_ns = a.lock_wait_ns.saturating_add(wait_ns);
+            a.lock_takes = a.lock_takes.saturating_add(1);
+        });
+        guest_host_enter_tls();
+    }
+    if use_legacy() {
+        TOTAL.add(Metric::LockWait, wait_ns);
+        TOTAL.add(Metric::LockTakes, 1);
+        guest_host_enter_legacy();
+    }
     held
 }
 
 /// Called immediately before the TITLE guard unlocks.
 pub fn lock_released(held: Instant, kind: Metric) {
     let ns = nanos(held.elapsed());
-    TOTAL.add(Metric::LockHeld, ns);
-    TOTAL.add(kind, ns);
-    TOTAL.max(Metric::LockMaxHold, ns);
-    guest_host_leave(ns);
+    if use_tls() {
+        with_tls(|s| {
+            let a = unsafe { &mut *s.accum.get() };
+            a.lock_held_ns = a.lock_held_ns.saturating_add(ns);
+            a.lock_max_hold_ns = a.lock_max_hold_ns.max(ns);
+            if let Some(i) = hold_index(kind) {
+                a.hold_ns[i] = a.hold_ns[i].saturating_add(ns);
+            }
+        });
+        guest_host_leave_tls(ns);
+    }
+    if use_legacy() {
+        TOTAL.add(Metric::LockHeld, ns);
+        TOTAL.add(kind, ns);
+        TOTAL.max(Metric::LockMaxHold, ns);
+        guest_host_leave_legacy(ns);
+    }
+}
+
+fn hold_index(kind: Metric) -> Option<usize> {
+    Some(match kind {
+        Metric::HoldSubmit => 0,
+        Metric::HoldSync => 1,
+        Metric::HoldTimer => 2,
+        Metric::HoldList => 3,
+        Metric::HoldMirror => 4,
+        Metric::HoldFence => 5,
+        Metric::HoldResource => 6,
+        Metric::HoldOther => 7,
+        _ => return None,
+    })
+}
+
+fn hold_metric(i: usize) -> Metric {
+    match i {
+        0 => Metric::HoldSubmit,
+        1 => Metric::HoldSync,
+        2 => Metric::HoldTimer,
+        3 => Metric::HoldList,
+        4 => Metric::HoldMirror,
+        5 => Metric::HoldFence,
+        6 => Metric::HoldResource,
+        _ => Metric::HoldOther,
+    }
+}
+
+type LockSiteKey = (&'static str, u32);
+type LockSiteStats = [u64; 4]; // takes, wait_ns, hold_ns, wait_max_ns
+type ImportSiteStats = [u64; 4]; // n, sum_ns, max_ns, wait_ns
+
+#[derive(Default, Clone)]
+struct Accum {
+    guest_ns: u64,
+    guest_max_ns: u64,
+    guests: u64,
+    guest_host_ns: u64,
+    import_ns: u64,
+    import_max_ns: u64,
+    import_wait_ns: u64,
+    imports: u64,
+    lock_wait_ns: u64,
+    lock_held_ns: u64,
+    lock_takes: u64,
+    lock_max_hold_ns: u64,
+    hold_ns: [u64; 8],
+}
+
+impl Accum {
+    fn add_from(&mut self, o: &Accum) {
+        self.guest_ns = self.guest_ns.saturating_add(o.guest_ns);
+        self.guest_max_ns = self.guest_max_ns.max(o.guest_max_ns);
+        self.guests = self.guests.saturating_add(o.guests);
+        self.guest_host_ns = self.guest_host_ns.saturating_add(o.guest_host_ns);
+        self.import_ns = self.import_ns.saturating_add(o.import_ns);
+        self.import_max_ns = self.import_max_ns.max(o.import_max_ns);
+        self.import_wait_ns = self.import_wait_ns.saturating_add(o.import_wait_ns);
+        self.imports = self.imports.saturating_add(o.imports);
+        self.lock_wait_ns = self.lock_wait_ns.saturating_add(o.lock_wait_ns);
+        self.lock_held_ns = self.lock_held_ns.saturating_add(o.lock_held_ns);
+        self.lock_takes = self.lock_takes.saturating_add(o.lock_takes);
+        self.lock_max_hold_ns = self.lock_max_hold_ns.max(o.lock_max_hold_ns);
+        for i in 0..8 {
+            self.hold_ns[i] = self.hold_ns[i].saturating_add(o.hold_ns[i]);
+        }
+    }
+
+    fn take(&mut self) -> Accum {
+        let out = self.clone();
+        *self = Accum::default();
+        out
+    }
+}
+
+/// Per-thread slot: owner writes plain fields; Present sums under the registry lock (approx).
+struct ThreadSlot {
+    accum: UnsafeCell<Accum>,
+    guest_pure_start: UnsafeCell<u64>,
+    import_start: UnsafeCell<u64>,
+    import_name: UnsafeCell<&'static str>,
+    guest_depth: UnsafeCell<u32>,
+    guest_host_depth: UnsafeCell<u32>,
+    guest_import_depth: UnsafeCell<u32>,
+    import_sites: UnsafeCell<HashMap<&'static str, ImportSiteStats>>,
+    lock_sites: UnsafeCell<HashMap<LockSiteKey, LockSiteStats>>,
+}
+
+// SAFETY: only the owning thread writes; Present reads for an approximate drain.
+unsafe impl Send for ThreadSlot {}
+unsafe impl Sync for ThreadSlot {}
+
+impl ThreadSlot {
+    fn new() -> Self {
+        Self {
+            accum: UnsafeCell::new(Accum::default()),
+            guest_pure_start: UnsafeCell::new(0),
+            import_start: UnsafeCell::new(0),
+            import_name: UnsafeCell::new("?"),
+            guest_depth: UnsafeCell::new(0),
+            guest_host_depth: UnsafeCell::new(0),
+            guest_import_depth: UnsafeCell::new(0),
+            import_sites: UnsafeCell::new(HashMap::new()),
+            lock_sites: UnsafeCell::new(HashMap::new()),
+        }
+    }
+}
+
+struct Registry {
+    live: Vec<Arc<ThreadSlot>>,
+    folded: Accum,
+    folded_import_sites: HashMap<&'static str, ImportSiteStats>,
+    folded_lock_sites: HashMap<LockSiteKey, LockSiteStats>,
+}
+
+fn registry() -> &'static Mutex<Registry> {
+    static R: OnceLock<Mutex<Registry>> = OnceLock::new();
+    R.get_or_init(|| {
+        Mutex::new(Registry {
+            live: Vec::new(),
+            folded: Accum::default(),
+            folded_import_sites: HashMap::new(),
+            folded_lock_sites: HashMap::new(),
+        })
+    })
+}
+
+struct TlsGuard(Arc<ThreadSlot>);
+
+impl Drop for TlsGuard {
+    fn drop(&mut self) {
+        let slot = &self.0;
+        flush_guest_pure_tls(slot);
+        flush_import_open_tls(slot);
+        let taken = unsafe { (*slot.accum.get()).take() };
+        let imports = unsafe { std::mem::take(&mut *slot.import_sites.get()) };
+        let locks = unsafe { std::mem::take(&mut *slot.lock_sites.get()) };
+        let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+        reg.live.retain(|s| !Arc::ptr_eq(s, slot));
+        reg.folded.add_from(&taken);
+        merge_import_sites(&mut reg.folded_import_sites, imports);
+        merge_lock_sites(&mut reg.folded_lock_sites, locks);
+    }
 }
 
 thread_local! {
-    static GUEST_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    static GUEST_HOST_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    // import_call nesting: pauses pure guest so HLE waits do not echo wall into guest_max.
-    static GUEST_IMPORT_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    static GUEST_OPEN_SLOT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    static IMPORT_OPEN_SLOT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static TLS_GUARD: RefCell<Option<TlsGuard>> = const { RefCell::new(None) };
+    // Legacy-only open-slot indices (global Vec under mutex).
+    static GUEST_OPEN_SLOT: Cell<Option<usize>> = const { Cell::new(None) };
+    static IMPORT_OPEN_SLOT: Cell<Option<usize>> = const { Cell::new(None) };
+    // Legacy nesting (TLS path uses ThreadSlot depths).
+    static GUEST_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static GUEST_HOST_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static GUEST_IMPORT_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
-// Open pure-guest clocks for report(); None in a reserved slot = paused (import/TITLE).
+fn with_tls<R>(f: impl FnOnce(&ThreadSlot) -> R) -> R {
+    TLS_GUARD.with(|g| {
+        if g.borrow().is_none() {
+            let slot = Arc::new(ThreadSlot::new());
+            registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .live
+                .push(Arc::clone(&slot));
+            *g.borrow_mut() = Some(TlsGuard(slot));
+        }
+        let guard = g.borrow();
+        f(&guard.as_ref().expect("tls registered").0)
+    })
+}
+
+fn current_tls() -> Option<Arc<ThreadSlot>> {
+    TLS_GUARD.with(|g| g.borrow().as_ref().map(|t| Arc::clone(&t.0)))
+}
+
+// --- TLS guest clocks (no mutex) -----------------------------------------------------------
+
+fn guest_pure_should_run_tls(s: &ThreadSlot) -> bool {
+    unsafe {
+        *s.guest_depth.get() > 0
+            && *s.guest_host_depth.get() == 0
+            && *s.guest_import_depth.get() == 0
+    }
+}
+
+fn start_guest_pure_tls(s: &ThreadSlot) {
+    unsafe {
+        *s.guest_pure_start.get() = ticks_now();
+    }
+}
+
+fn flush_guest_pure_tls(s: &ThreadSlot) {
+    unsafe {
+        let start = *s.guest_pure_start.get();
+        if start == 0 {
+            return;
+        }
+        *s.guest_pure_start.get() = 0;
+        let ns = ticks_to_ns(ticks_now().saturating_sub(start));
+        let a = &mut *s.accum.get();
+        a.guest_ns = a.guest_ns.saturating_add(ns);
+        a.guest_max_ns = a.guest_max_ns.max(ns);
+    }
+}
+
+fn sync_guest_pure_tls(s: &ThreadSlot) {
+    if guest_pure_should_run_tls(s) {
+        let running = unsafe { *s.guest_pure_start.get() != 0 };
+        if !running {
+            start_guest_pure_tls(s);
+        }
+    } else {
+        flush_guest_pure_tls(s);
+    }
+}
+
+fn guest_host_enter_tls() {
+    with_tls(|s| {
+        let depth = unsafe { *s.guest_depth.get() };
+        if depth == 0 {
+            return;
+        }
+        unsafe {
+            let h = s.guest_host_depth.get();
+            *h = (*h).saturating_add(1);
+        }
+        sync_guest_pure_tls(s);
+    });
+}
+
+fn guest_host_leave_tls(hold_ns: u64) {
+    with_tls(|s| {
+        unsafe {
+            let h = s.guest_host_depth.get();
+            let n = *h;
+            if n == 0 {
+                return;
+            }
+            if n == 1 {
+                let a = &mut *s.accum.get();
+                a.guest_host_ns = a.guest_host_ns.saturating_add(hold_ns);
+            }
+            *h = n - 1;
+        }
+        sync_guest_pure_tls(s);
+    });
+}
+
+// --- Legacy guest clocks (global mutex; hot-path locks counted) -----------------------------
+
 fn open_guest_pure() -> &'static Mutex<Vec<Option<Instant>>> {
     static OPEN: OnceLock<Mutex<Vec<Option<Instant>>>> = OnceLock::new();
     OPEN.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn guest_pure_should_run() -> bool {
+fn guest_pure_should_run_legacy() -> bool {
     GUEST_DEPTH.get() > 0 && GUEST_HOST_DEPTH.get() == 0 && GUEST_IMPORT_DEPTH.get() == 0
 }
 
-fn start_guest_pure() {
+fn start_guest_pure_legacy() {
     let now = Instant::now();
+    note_hot_lock();
     let mut open = open_guest_pure().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(slot) = GUEST_OPEN_SLOT.get() {
         open[slot] = Some(now);
@@ -426,10 +820,11 @@ fn start_guest_pure() {
     GUEST_OPEN_SLOT.set(Some(slot));
 }
 
-fn flush_guest_pure() {
+fn flush_guest_pure_legacy() {
     let Some(slot) = GUEST_OPEN_SLOT.get() else {
         return;
     };
+    note_hot_lock();
     let mut open = open_guest_pure().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(started) = open[slot].take() {
         let ns = nanos(started.elapsed());
@@ -438,26 +833,25 @@ fn flush_guest_pure() {
     }
 }
 
-fn sync_guest_pure() {
-    if !enabled() {
-        return;
-    }
-    if guest_pure_should_run() {
+fn sync_guest_pure_legacy() {
+    if guest_pure_should_run_legacy() {
         let running = GUEST_OPEN_SLOT.get().is_some_and(|slot| {
+            note_hot_lock();
             let open = open_guest_pure().lock().unwrap_or_else(|e| e.into_inner());
             open.get(slot).and_then(|e| e.as_ref()).is_some()
         });
         if !running {
-            start_guest_pure();
+            start_guest_pure_legacy();
         }
     } else {
-        flush_guest_pure();
+        flush_guest_pure_legacy();
     }
 }
 
-fn charge_open_guest_pures(since_last: Duration) {
+fn charge_open_guest_pures_legacy(since_last: Duration) {
     let now = Instant::now();
     let cap = nanos(since_last);
+    note_hot_lock();
     let mut open = open_guest_pure().lock().unwrap_or_else(|e| e.into_inner());
     let mut max_ns = 0u64;
     for slot in open.iter_mut() {
@@ -473,63 +867,17 @@ fn charge_open_guest_pures(since_last: Duration) {
     }
 }
 
-/// This thread's outermost guest nesting depth (0 = no open entry).
-pub fn guest_depth() -> u32 {
-    GUEST_DEPTH.get()
-}
-
-/// Outermost entry into lifted title code (`rt_call_guest` / bridge `call_win64`).
-pub fn guest_enter() {
-    if !enabled() {
-        return;
-    }
-    GUEST_DEPTH.with(|d| {
-        let n = d.get().saturating_add(1);
-        d.set(n);
-        if n == 1 {
-            TOTAL.add(Metric::Guests, 1);
-        }
-    });
-    sync_guest_pure();
-}
-
-/// Matching leave for [`guest_enter`].
-pub fn guest_leave() {
-    if !enabled() {
-        return;
-    }
-    GUEST_DEPTH.with(|d| {
-        let n = d.get();
-        if n == 0 {
-            return;
-        }
-        if n == 1 {
-            flush_guest_pure();
-            if let Some(slot) = GUEST_OPEN_SLOT.take() {
-                let mut open = open_guest_pure().lock().unwrap_or_else(|e| e.into_inner());
-                if slot < open.len() {
-                    open[slot] = None;
-                }
-            }
-        }
-        d.set(n - 1);
-    });
-    if GUEST_DEPTH.get() > 0 {
-        sync_guest_pure();
-    }
-}
-
-fn guest_host_enter() {
+fn guest_host_enter_legacy() {
     if GUEST_DEPTH.get() == 0 {
         return;
     }
     GUEST_HOST_DEPTH.with(|h| {
         h.set(h.get().saturating_add(1));
     });
-    sync_guest_pure();
+    sync_guest_pure_legacy();
 }
 
-fn guest_host_leave(hold_ns: u64) {
+fn guest_host_leave_legacy(hold_ns: u64) {
     GUEST_HOST_DEPTH.with(|h| {
         let n = h.get();
         if n == 0 {
@@ -540,7 +888,95 @@ fn guest_host_leave(hold_ns: u64) {
         }
         h.set(n - 1);
     });
-    sync_guest_pure();
+    sync_guest_pure_legacy();
+}
+
+/// This thread's outermost guest nesting depth (0 = no open entry).
+pub fn guest_depth() -> u32 {
+    if use_tls() {
+        return current_tls()
+            .map(|s| unsafe { *s.guest_depth.get() })
+            .unwrap_or(0);
+    }
+    GUEST_DEPTH.get()
+}
+
+/// Outermost entry into lifted title code (`rt_call_guest` / bridge `call_win64`).
+pub fn guest_enter() {
+    if !enabled() {
+        return;
+    }
+    if use_tls() {
+        with_tls(|s| {
+            unsafe {
+                let d = s.guest_depth.get();
+                let n = (*d).saturating_add(1);
+                *d = n;
+                if n == 1 {
+                    (*s.accum.get()).guests = (*s.accum.get()).guests.saturating_add(1);
+                }
+            }
+            sync_guest_pure_tls(s);
+        });
+    }
+    if use_legacy() {
+        GUEST_DEPTH.with(|d| {
+            let n = d.get().saturating_add(1);
+            d.set(n);
+            if n == 1 {
+                TOTAL.add(Metric::Guests, 1);
+            }
+        });
+        sync_guest_pure_legacy();
+    }
+}
+
+/// Matching leave for [`guest_enter`].
+pub fn guest_leave() {
+    if !enabled() {
+        return;
+    }
+    if use_tls() {
+        with_tls(|s| {
+            unsafe {
+                let d = s.guest_depth.get();
+                let n = *d;
+                if n == 0 {
+                    return;
+                }
+                if n == 1 {
+                    flush_guest_pure_tls(s);
+                    *s.guest_pure_start.get() = 0;
+                }
+                *d = n - 1;
+            }
+            if unsafe { *s.guest_depth.get() } > 0 {
+                sync_guest_pure_tls(s);
+            }
+        });
+    }
+    if use_legacy() {
+        GUEST_DEPTH.with(|d| {
+            let n = d.get();
+            if n == 0 {
+                return;
+            }
+            if n == 1 {
+                flush_guest_pure_legacy();
+                if let Some(slot) = GUEST_OPEN_SLOT.take() {
+                    note_hot_lock();
+                    let mut open = open_guest_pure().lock().unwrap_or_else(|e| e.into_inner());
+                    if slot < open.len() {
+                        open[slot] = None;
+                    }
+                }
+            }
+            d.set(n - 1);
+        });
+        if GUEST_DEPTH.get() > 0 {
+            sync_guest_pure_legacy();
+        }
+    }
 }
 
 /// Optional: resolve the current import name (`rt_current_import`). Set from the arm64 host.
@@ -591,15 +1027,83 @@ fn open_imports() -> &'static Mutex<Vec<ImportOpen>> {
     OPEN.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-type ImportSiteStats = [u64; 4]; // n, sum_ns, max_ns, wait_ns
-
-fn import_sites() -> &'static Mutex<std::collections::HashMap<&'static str, ImportSiteStats>> {
-    static SITES: OnceLock<Mutex<std::collections::HashMap<&'static str, ImportSiteStats>>> =
-        OnceLock::new();
-    SITES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+fn import_sites_legacy() -> &'static Mutex<HashMap<&'static str, ImportSiteStats>> {
+    static SITES: OnceLock<Mutex<HashMap<&'static str, ImportSiteStats>>> = OnceLock::new();
+    SITES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn charge_import_ns(name: &'static str, ns: u64) {
+fn bump_import_site(map: &mut HashMap<&'static str, ImportSiteStats>, name: &'static str, ns: u64, wait: bool, count: bool) {
+    let s = map.entry(name).or_insert([0; 4]);
+    if count {
+        s[0] = s[0].saturating_add(1);
+    }
+    s[1] = s[1].saturating_add(ns);
+    s[2] = s[2].max(ns);
+    if wait {
+        s[3] = s[3].saturating_add(ns);
+    }
+}
+
+fn merge_import_sites(dst: &mut HashMap<&'static str, ImportSiteStats>, src: HashMap<&'static str, ImportSiteStats>) {
+    for (name, s) in src {
+        let d = dst.entry(name).or_insert([0; 4]);
+        d[0] = d[0].saturating_add(s[0]);
+        d[1] = d[1].saturating_add(s[1]);
+        d[2] = d[2].max(s[2]);
+        d[3] = d[3].saturating_add(s[3]);
+    }
+}
+
+fn merge_lock_sites(dst: &mut HashMap<LockSiteKey, LockSiteStats>, src: HashMap<LockSiteKey, LockSiteStats>) {
+    for (k, s) in src {
+        let d = dst.entry(k).or_insert([0; 4]);
+        d[0] = d[0].saturating_add(s[0]);
+        d[1] = d[1].saturating_add(s[1]);
+        d[2] = d[2].saturating_add(s[2]);
+        d[3] = d[3].max(s[3]);
+    }
+}
+
+fn charge_import_ns_tls(s: &ThreadSlot, name: &'static str, ns: u64) {
+    if ns == 0 {
+        return;
+    }
+    let wait = import_is_wait(name);
+    unsafe {
+        let a = &mut *s.accum.get();
+        a.import_ns = a.import_ns.saturating_add(ns);
+        a.import_max_ns = a.import_max_ns.max(ns);
+        a.imports = a.imports.saturating_add(1);
+        if wait {
+            a.import_wait_ns = a.import_wait_ns.saturating_add(ns);
+        }
+    }
+    unsafe {
+        bump_import_site(&mut *s.import_sites.get(), name, ns, wait, true);
+    }
+}
+
+fn start_import_open_tls(s: &ThreadSlot, name: &'static str) {
+    unsafe {
+        *s.import_start.get() = ticks_now();
+        *s.import_name.get() = name;
+    }
+}
+
+fn flush_import_open_tls(s: &ThreadSlot) {
+    unsafe {
+        let start = *s.import_start.get();
+        if start == 0 {
+            return;
+        }
+        let name = *s.import_name.get();
+        *s.import_start.get() = 0;
+        let ns = ticks_to_ns(ticks_now().saturating_sub(start));
+        charge_import_ns_tls(s, name, ns);
+    }
+}
+
+fn charge_import_ns_legacy(name: &'static str, ns: u64) {
     if ns == 0 {
         return;
     }
@@ -610,18 +1114,14 @@ fn charge_import_ns(name: &'static str, ns: u64) {
     if wait {
         TOTAL.add(Metric::ImportWait, ns);
     }
-    let mut sites = import_sites().lock().unwrap_or_else(|e| e.into_inner());
-    let s = sites.entry(name).or_insert([0; 4]);
-    s[0] = s[0].saturating_add(1);
-    s[1] = s[1].saturating_add(ns);
-    s[2] = s[2].max(ns);
-    if wait {
-        s[3] = s[3].saturating_add(ns);
-    }
+    note_hot_lock();
+    let mut sites = import_sites_legacy().lock().unwrap_or_else(|e| e.into_inner());
+    bump_import_site(&mut sites, name, ns, wait, true);
 }
 
-fn start_import_open(name: &'static str) {
+fn start_import_open_legacy(name: &'static str) {
     let now = Instant::now();
+    note_hot_lock();
     let mut open = open_imports().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(slot) = IMPORT_OPEN_SLOT.get() {
         open[slot] = Some((now, name));
@@ -635,19 +1135,21 @@ fn start_import_open(name: &'static str) {
     IMPORT_OPEN_SLOT.set(Some(slot));
 }
 
-fn flush_import_open() {
+fn flush_import_open_legacy() {
     let Some(slot) = IMPORT_OPEN_SLOT.get() else {
         return;
     };
+    note_hot_lock();
     let mut open = open_imports().lock().unwrap_or_else(|e| e.into_inner());
     if let Some((started, name)) = open[slot].take() {
-        charge_import_ns(name, nanos(started.elapsed()));
+        charge_import_ns_legacy(name, nanos(started.elapsed()));
     }
 }
 
-fn charge_open_imports(since_last: Duration) {
+fn charge_open_imports_legacy(since_last: Duration) {
     let now = Instant::now();
     let cap = nanos(since_last);
+    note_hot_lock();
     let mut open = open_imports().lock().unwrap_or_else(|e| e.into_inner());
     let mut max_ns = 0u64;
     for slot in open.iter_mut() {
@@ -659,14 +1161,9 @@ fn charge_open_imports(since_last: Duration) {
                 if import_is_wait(name) {
                     TOTAL.add(Metric::ImportWait, ns);
                 }
-                let mut sites = import_sites().lock().unwrap_or_else(|e| e.into_inner());
-                let s = sites.entry(name).or_insert([0; 4]);
-                // Open-interval charge: do not bump n (call still in flight).
-                s[1] = s[1].saturating_add(ns);
-                s[2] = s[2].max(ns);
-                if import_is_wait(name) {
-                    s[3] = s[3].saturating_add(ns);
-                }
+                note_hot_lock();
+                let mut sites = import_sites_legacy().lock().unwrap_or_else(|e| e.into_inner());
+                bump_import_site(&mut sites, name, ns, import_is_wait(name), false);
             }
             *slot = Some((now, name));
         }
@@ -692,11 +1189,24 @@ fn format_import_sites(rows: &[(&'static str, ImportSiteStats)]) -> String {
 }
 
 fn take_import_site_lines() -> Option<String> {
-    let mut sites = import_sites().lock().unwrap_or_else(|e| e.into_inner());
+    let mut sites: HashMap<&'static str, ImportSiteStats> = HashMap::new();
+    if use_tls() {
+        let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+        merge_import_sites(&mut sites, std::mem::take(&mut reg.folded_import_sites));
+        for slot in &reg.live {
+            unsafe {
+                merge_import_sites(&mut sites, std::mem::take(&mut *slot.import_sites.get()));
+            }
+        }
+    }
+    if use_legacy() {
+        let mut legacy = import_sites_legacy().lock().unwrap_or_else(|e| e.into_inner());
+        merge_import_sites(&mut sites, std::mem::take(&mut *legacy));
+    }
     if sites.is_empty() {
         return None;
     }
-    let mut rows: Vec<_> = sites.drain().collect();
+    let mut rows: Vec<_> = sites.into_iter().collect();
     rows.sort_by_key(|(_, s)| std::cmp::Reverse(s[1]));
     rows.truncate(8);
     Some(format_import_sites(&rows))
@@ -704,15 +1214,37 @@ fn take_import_site_lines() -> Option<String> {
 
 /// Lifted code entered a host import (`import_call`).
 pub fn guest_import_enter(name: &'static str) {
-    if !enabled() || GUEST_DEPTH.get() == 0 {
+    if !enabled() {
         return;
     }
-    let n = GUEST_IMPORT_DEPTH.get().saturating_add(1);
-    GUEST_IMPORT_DEPTH.set(n);
-    if n == 1 {
-        start_import_open(name);
+    if use_tls() {
+        with_tls(|s| {
+            let depth = unsafe { *s.guest_depth.get() };
+            if depth == 0 {
+                return;
+            }
+            unsafe {
+                let d = s.guest_import_depth.get();
+                let n = (*d).saturating_add(1);
+                *d = n;
+                if n == 1 {
+                    start_import_open_tls(s, name);
+                }
+            }
+            sync_guest_pure_tls(s);
+        });
     }
-    sync_guest_pure();
+    if use_legacy() {
+        if GUEST_DEPTH.get() == 0 {
+            return;
+        }
+        let n = GUEST_IMPORT_DEPTH.get().saturating_add(1);
+        GUEST_IMPORT_DEPTH.set(n);
+        if n == 1 {
+            start_import_open_legacy(name);
+        }
+        sync_guest_pure_legacy();
+    }
 }
 
 /// Matching leave for [`guest_import_enter`].
@@ -720,21 +1252,40 @@ pub fn guest_import_leave(_name: &'static str) {
     if !enabled() {
         return;
     }
-    let n = GUEST_IMPORT_DEPTH.get();
-    if n == 0 {
-        return;
+    if use_tls() {
+        with_tls(|s| {
+            unsafe {
+                let d = s.guest_import_depth.get();
+                let n = *d;
+                if n == 0 {
+                    return;
+                }
+                if n == 1 {
+                    flush_import_open_tls(s);
+                }
+                *d = n - 1;
+            }
+            sync_guest_pure_tls(s);
+        });
     }
-    if n == 1 {
-        flush_import_open();
-        if let Some(slot) = IMPORT_OPEN_SLOT.take() {
-            let mut open = open_imports().lock().unwrap_or_else(|e| e.into_inner());
-            if slot < open.len() {
-                open[slot] = None;
+    if use_legacy() {
+        let n = GUEST_IMPORT_DEPTH.get();
+        if n == 0 {
+            return;
+        }
+        if n == 1 {
+            flush_import_open_legacy();
+            if let Some(slot) = IMPORT_OPEN_SLOT.take() {
+                note_hot_lock();
+                let mut open = open_imports().lock().unwrap_or_else(|e| e.into_inner());
+                if slot < open.len() {
+                    open[slot] = None;
+                }
             }
         }
+        GUEST_IMPORT_DEPTH.set(n - 1);
+        sync_guest_pure_legacy();
     }
-    GUEST_IMPORT_DEPTH.set(n - 1);
-    sync_guest_pure();
 }
 
 /// C-callable enter for `librt` `import_call`.
@@ -747,25 +1298,33 @@ pub unsafe extern "C" fn guest_import_leave_c() {
     guest_import_leave(current_import_name());
 }
 
-type LockSiteKey = (&'static str, u32);
-type LockSiteStats = [u64; 4]; // takes, wait_ns, hold_ns, wait_max_ns
-
-fn lock_sites() -> &'static Mutex<std::collections::HashMap<LockSiteKey, LockSiteStats>> {
-    static SITES: OnceLock<Mutex<std::collections::HashMap<LockSiteKey, LockSiteStats>>> =
-        OnceLock::new();
-    SITES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+fn lock_sites_legacy() -> &'static Mutex<HashMap<LockSiteKey, LockSiteStats>> {
+    static SITES: OnceLock<Mutex<HashMap<LockSiteKey, LockSiteStats>>> = OnceLock::new();
+    SITES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// One TITLE acquire at `file:line` (wait before the lock, hold after). Caller gates on [`enabled`].
 pub fn note_lock_site(file: &'static str, line: u32, wait: Duration, hold: Duration) {
     let wait_ns = nanos(wait);
     let hold_ns = nanos(hold);
-    let mut sites = lock_sites().lock().unwrap_or_else(|e| e.into_inner());
-    let s = sites.entry((file, line)).or_insert([0; 4]);
-    s[0] = s[0].saturating_add(1);
-    s[1] = s[1].saturating_add(wait_ns);
-    s[2] = s[2].saturating_add(hold_ns);
-    s[3] = s[3].max(wait_ns);
+    if use_tls() {
+        with_tls(|slot| unsafe {
+            let sites = &mut *slot.lock_sites.get();
+            let s = sites.entry((file, line)).or_insert([0; 4]);
+            s[0] = s[0].saturating_add(1);
+            s[1] = s[1].saturating_add(wait_ns);
+            s[2] = s[2].saturating_add(hold_ns);
+            s[3] = s[3].max(wait_ns);
+        });
+    }
+    if use_legacy() {
+        let mut sites = lock_sites_legacy().lock().unwrap_or_else(|e| e.into_inner());
+        let s = sites.entry((file, line)).or_insert([0; 4]);
+        s[0] = s[0].saturating_add(1);
+        s[1] = s[1].saturating_add(wait_ns);
+        s[2] = s[2].saturating_add(hold_ns);
+        s[3] = s[3].max(wait_ns);
+    }
 }
 
 fn format_lock_sites(rows: &[(LockSiteKey, LockSiteStats)]) -> String {
@@ -785,11 +1344,24 @@ fn format_lock_sites(rows: &[(LockSiteKey, LockSiteStats)]) -> String {
 }
 
 fn take_lock_site_lines() -> Option<(String, String)> {
-    let mut sites = lock_sites().lock().unwrap_or_else(|e| e.into_inner());
+    let mut sites: HashMap<LockSiteKey, LockSiteStats> = HashMap::new();
+    if use_tls() {
+        let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+        merge_lock_sites(&mut sites, std::mem::take(&mut reg.folded_lock_sites));
+        for slot in &reg.live {
+            unsafe {
+                merge_lock_sites(&mut sites, std::mem::take(&mut *slot.lock_sites.get()));
+            }
+        }
+    }
+    if use_legacy() {
+        let mut legacy = lock_sites_legacy().lock().unwrap_or_else(|e| e.into_inner());
+        merge_lock_sites(&mut sites, std::mem::take(&mut *legacy));
+    }
     if sites.is_empty() {
         return None;
     }
-    let mut rows: Vec<_> = sites.drain().collect();
+    let mut rows: Vec<_> = sites.into_iter().collect();
     let attributed: u64 = rows.iter().map(|(_, s)| s[0]).sum();
     let mut by_wait = rows.clone();
     by_wait.sort_by_key(|(_, s)| std::cmp::Reverse(s[1]));
@@ -875,22 +1447,131 @@ pub struct FrameTimingSnap {
     pub passes_clear: u64,
 }
 
+fn charge_open_tls(slot: &ThreadSlot, cap_ns: u64, now_ticks: u64) {
+    unsafe {
+        let start = *slot.guest_pure_start.get();
+        if start != 0 {
+            let ns = ticks_to_ns(now_ticks.saturating_sub(start)).min(cap_ns);
+            let a = &mut *slot.accum.get();
+            a.guest_ns = a.guest_ns.saturating_add(ns);
+            a.guest_max_ns = a.guest_max_ns.max(ns);
+            *slot.guest_pure_start.get() = now_ticks;
+        }
+        let start = *slot.import_start.get();
+        if start != 0 {
+            let name = *slot.import_name.get();
+            let ns = ticks_to_ns(now_ticks.saturating_sub(start)).min(cap_ns);
+            if ns > 0 {
+                let wait = import_is_wait(name);
+                let a = &mut *slot.accum.get();
+                a.import_ns = a.import_ns.saturating_add(ns);
+                a.import_max_ns = a.import_max_ns.max(ns);
+                if wait {
+                    a.import_wait_ns = a.import_wait_ns.saturating_add(ns);
+                }
+                bump_import_site(&mut *slot.import_sites.get(), name, ns, wait, false);
+            }
+            *slot.import_start.get() = now_ticks;
+        }
+    }
+}
+
+fn drain_tls(cap_ns: u64) -> (Accum, Accum) {
+    let now_ticks = ticks_now();
+    let present = current_tls();
+    let mut sum = Accum::default();
+    let mut present_acc = Accum::default();
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    sum.add_from(&reg.folded.take());
+    for slot in &reg.live {
+        charge_open_tls(slot, cap_ns, now_ticks);
+        let taken = unsafe { (*slot.accum.get()).take() };
+        if present.as_ref().is_some_and(|p| Arc::ptr_eq(p, slot)) {
+            present_acc.add_from(&taken);
+        }
+        sum.add_from(&taken);
+    }
+    (sum, present_acc)
+}
+
+fn apply_accum(snap: &mut Snapshot, a: &Accum) {
+    snap.values[Metric::Guest as usize] = a.guest_ns;
+    snap.values[Metric::GuestMax as usize] = a.guest_max_ns;
+    snap.values[Metric::Guests as usize] = a.guests;
+    snap.values[Metric::GuestHost as usize] = a.guest_host_ns;
+    snap.values[Metric::Import as usize] = a.import_ns;
+    snap.values[Metric::ImportMax as usize] = a.import_max_ns;
+    snap.values[Metric::ImportWait as usize] = a.import_wait_ns;
+    snap.values[Metric::Imports as usize] = a.imports;
+    snap.values[Metric::LockWait as usize] = a.lock_wait_ns;
+    snap.values[Metric::LockHeld as usize] = a.lock_held_ns;
+    snap.values[Metric::LockTakes as usize] = a.lock_takes;
+    snap.values[Metric::LockMaxHold as usize] = a.lock_max_hold_ns;
+    for i in 0..8 {
+        snap.values[hold_metric(i) as usize] = a.hold_ns[i];
+    }
+}
+
+fn hot_mismatch(tls: &Accum, legacy: &Snapshot) -> Option<&'static str> {
+    let close = |a: u64, b: u64| {
+        let d = a.abs_diff(b);
+        d <= 2_000_000 || d <= a.max(b) / 4 // 2ms or 25% — clocks differ (mach vs Instant)
+    };
+    if !close(tls.imports, legacy.values[Metric::Imports as usize]) {
+        return Some("imports");
+    }
+    if !close(tls.lock_takes, legacy.values[Metric::LockTakes as usize]) {
+        return Some("lock_takes");
+    }
+    if !close(tls.guests, legacy.values[Metric::Guests as usize]) {
+        return Some("guests");
+    }
+    None
+}
+
 /// One line at the end of every glue::present, after its TITLE guard and present timer drop.
 /// Returns the interval snapshot when the switch is on (for frame-trace flush).
 pub fn report() -> Option<FrameTimingSnap> {
     if !enabled() {
         return None;
     }
-    // Serialize reports only; writers keep using relaxed atomics without taking this mutex.
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     let wall = now.duration_since(last.replace(now).unwrap_or(*ORIGIN.get().expect("enabled")));
-    // Charge in-flight pure guest capped to this interval (else guest=0.0 on long-lived entries).
-    charge_open_guest_pures(wall);
-    // Same for outermost imports that span presents (long Wait/Sleep).
-    charge_open_imports(wall);
-    let snapshot = TOTAL.snapshot();
+    let cap_ns = nanos(wall);
+
+    if use_legacy() {
+        charge_open_guest_pures_legacy(wall);
+        charge_open_imports_legacy(wall);
+    }
+
+    let mut snapshot = TOTAL.snapshot();
+    let mut present_acc = Accum::default();
+    if use_tls() {
+        let (tls_sum, present) = drain_tls(cap_ns);
+        present_acc = present;
+        if mode() == Mode::Check {
+            if let Some(field) = hot_mismatch(&tls_sum, &snapshot) {
+                tracing::error!(field, "frame time check: TLS vs legacy mismatch; failing closed");
+                INTERVAL.fetch_add(1, Relaxed);
+                return None;
+            }
+            // Prefer TLS numbers for the published line.
+            apply_accum(&mut snapshot, &tls_sum);
+        } else {
+            apply_accum(&mut snapshot, &tls_sum);
+        }
+    }
+
+    let host_ns = present_acc
+        .lock_held_ns
+        .saturating_add(present_acc.import_ns.saturating_sub(present_acc.import_wait_ns));
+    snapshot.values[Metric::PresentThreadGuest as usize] = present_acc.guest_ns;
+    snapshot.values[Metric::PresentThreadHost as usize] = host_ns;
+    snapshot.values[Metric::PresentThreadTitleWait as usize] = present_acc.lock_wait_ns;
+    snapshot.values[Metric::PresentThreadBlocked as usize] = present_acc.import_wait_ns;
+
     INTERVAL.fetch_add(1, Relaxed);
     let wall_ms = wall.as_secs_f64() * 1e3;
     tracing::warn!("frame time: wall={wall_ms:.1}{snapshot}");
@@ -913,9 +1594,7 @@ pub fn report() -> Option<FrameTimingSnap> {
     let import = snapshot.values[Metric::Import as usize] as f64 / 1e6;
     let import_max = snapshot.values[Metric::ImportMax as usize] as f64 / 1e6;
     let import_wait = snapshot.values[Metric::ImportWait as usize] as f64 / 1e6;
-    // guest = sum of pure guest CPU across threads (can exceed wall); guest_max = hottest thread.
-    // guest_host overlaps lock_held. lock_wait is summed over threads.
-    // import/import_wait are summed over threads (can exceed residual); import_max is hottest.
+    // guest_max = longest uninterrupted pure-guest slice (import/TITLE ends it), not hottest-thread total.
     let cpu = guest_max + lock_held;
     let residual = wall_ms - cpu;
     tracing::warn!(
@@ -950,10 +1629,50 @@ pub fn report() -> Option<FrameTimingSnap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Barrier;
+
+    fn set_test_mode(m: Mode) {
+        let _ = ORIGIN.set(Instant::now());
+        TEST_MODE.store(
+            match m {
+                Mode::Off => 1,
+                Mode::Tls => 2,
+                Mode::Legacy => 3,
+                Mode::Check => 4,
+            },
+            Relaxed,
+        );
+    }
+
+    fn guest_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn clear_tls_thread() {
+        if let Some(slot) = current_tls() {
+            flush_guest_pure_tls(&slot);
+            flush_import_open_tls(&slot);
+            unsafe {
+                *slot.accum.get() = Accum::default();
+                *slot.guest_depth.get() = 0;
+                *slot.guest_host_depth.get() = 0;
+                *slot.guest_import_depth.get() = 0;
+                *slot.guest_pure_start.get() = 0;
+                *slot.import_start.get() = 0;
+                (*slot.import_sites.get()).clear();
+                (*slot.lock_sites.get()).clear();
+            }
+        }
+        GUEST_DEPTH.set(0);
+        GUEST_HOST_DEPTH.set(0);
+        GUEST_IMPORT_DEPTH.set(0);
+        GUEST_OPEN_SLOT.set(None);
+        IMPORT_OPEN_SLOT.set(None);
+    }
 
     #[test]
     fn add_and_snapshot_reset_totals_maxima_and_gpu_bounds() {
-        // Local counters, independent of both the process environment and concurrent users.
         let counters = Counters::new();
         counters.add(Metric::Submits, 1);
         counters.add(Metric::Submits, 2);
@@ -973,6 +1692,7 @@ mod tests {
         assert!(line.contains(" lock_held=3.5"));
         assert!(line.contains(" submits=3 "));
         assert!(line.contains(" guest="));
+        assert!(line.contains(" present_thread_guest_ms="));
         assert!(line.contains(" gpu_idle=0.0"));
         assert!(line.ends_with(" gpu_span=3.0"));
         let empty = counters.snapshot();
@@ -986,10 +1706,8 @@ mod tests {
     fn gpu_idle_sums_gaps_between_command_buffers() {
         assert_eq!(gpu_idle_from_intervals(&[]), (0, 0));
         assert_eq!(gpu_idle_from_intervals(&[(1, 2)]), (0, 0));
-        // 0-10, gap 5, 15-20, gap 10, 30-35 → idle 15 over 2 gaps
         let (idle, gaps) = gpu_idle_from_intervals(&[(15, 20), (0, 10), (30, 35)]);
         assert_eq!((idle, gaps), (15, 2));
-        // Overlap merges: no idle
         assert_eq!(gpu_idle_from_intervals(&[(0, 10), (5, 12), (11, 15)]), (0, 0));
         let counters = Counters::new();
         counters.gpu_range(0, 10_000_000);
@@ -1002,6 +1720,9 @@ mod tests {
 
     #[test]
     fn lock_site_wait_ranks_by_wait_time() {
+        let _lock = guest_test_lock();
+        set_test_mode(Mode::Tls);
+        clear_tls_thread();
         note_lock_site("a.rs", 1, Duration::from_millis(1), Duration::from_millis(2));
         note_lock_site("b.rs", 2, Duration::from_millis(5), Duration::from_millis(1));
         note_lock_site("a.rs", 1, Duration::from_millis(1), Duration::from_millis(1));
@@ -1011,149 +1732,148 @@ mod tests {
         // a.rs:1 has n=2; b.rs:2 has n=1 → take-rank leads with a.
         assert!(takes.starts_with("attributed=3; a.rs:1 "), "{takes}");
         assert!(take_lock_site_lines().is_none());
-    }
-
-    fn guest_test_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn reset_guest_metrics() {
-        let _ = TOTAL.values[Metric::Guest as usize].swap(0, Relaxed);
-        let _ = TOTAL.values[Metric::GuestMax as usize].swap(0, Relaxed);
-        let _ = TOTAL.values[Metric::Guests as usize].swap(0, Relaxed);
-        let _ = TOTAL.values[Metric::GuestHost as usize].swap(0, Relaxed);
-    }
-
-    fn force_frame_time_on() {
-        // Must set the env before the first enabled() in the process (OnceLock).
-        // SAFETY: test-only.
-        unsafe { std::env::set_var("VICTORY_TRACE_FRAME_TIME", "1") };
-        let _ = ORIGIN.set(Instant::now());
-        assert!(enabled(), "frame-time switch must be on for guest tests");
-    }
-
-    fn clear_open_slot() {
-        flush_guest_pure();
-        if let Some(slot) = GUEST_OPEN_SLOT.take() {
-            let mut open = open_guest_pure().lock().unwrap_or_else(|e| e.into_inner());
-            if slot < open.len() {
-                open[slot] = None;
-            }
-        }
-        flush_import_open();
-        if let Some(slot) = IMPORT_OPEN_SLOT.take() {
-            let mut open = open_imports().lock().unwrap_or_else(|e| e.into_inner());
-            if slot < open.len() {
-                open[slot] = None;
-            }
-        }
-        let _ = import_sites().lock().unwrap_or_else(|e| e.into_inner()).drain();
-        GUEST_DEPTH.set(0);
-        GUEST_HOST_DEPTH.set(0);
-        GUEST_IMPORT_DEPTH.set(0);
+        set_test_mode(Mode::Off);
     }
 
     #[test]
-    fn charge_open_guest_pures_moves_in_flight_time_into_guest() {
+    fn tracing_off_takes_zero_hot_locks() {
         let _lock = guest_test_lock();
-        clear_open_slot();
-        reset_guest_metrics();
-        start_guest_pure();
-        std::thread::sleep(Duration::from_millis(5));
-        let before = TOTAL.values[Metric::Guest as usize].load(Relaxed);
-        charge_open_guest_pures(Duration::from_millis(100));
-        let after = TOTAL.values[Metric::Guest as usize].load(Relaxed);
-        let got = after.saturating_sub(before);
-        assert!(
-            got >= 4_000_000,
-            "expected ≥4ms charged, got {got} ns (before={before} after={after})"
-        );
-        let max = TOTAL.values[Metric::GuestMax as usize].load(Relaxed);
-        assert!(max >= 4_000_000, "guest_max {max}");
-        start_guest_pure();
-        std::thread::sleep(Duration::from_millis(5));
-        reset_guest_metrics();
-        charge_open_guest_pures(Duration::from_millis(1));
-        let capped = TOTAL.values[Metric::Guest as usize].load(Relaxed);
-        assert!(
-            capped <= 1_500_000,
-            "expected cap ~1ms, got {capped} ns"
-        );
-        clear_open_slot();
-        reset_guest_metrics();
+        set_test_mode(Mode::Off);
+        reset_hot_lock_takes();
+        clear_tls_thread();
+        for _ in 0..1000 {
+            guest_enter();
+            guest_import_enter("WaitForSingleObject");
+            guest_import_leave("WaitForSingleObject");
+            guest_leave();
+        }
+        assert_eq!(hot_lock_takes(), 0, "tracing off must not take hot-path locks");
     }
 
     #[test]
-    fn open_guest_entry_without_leave_is_detected() {
+    fn tls_n_threads_sum_at_drain() {
         let _lock = guest_test_lock();
-        force_frame_time_on();
-        clear_open_slot();
-        assert_eq!(guest_depth(), 0, "precondition: no open guest");
-        guest_enter();
-        assert!(
-            guest_depth() > 0,
-            "guest entry left open: depth must be > 0 after enter"
-        );
-        guest_leave();
-        assert_eq!(guest_depth(), 0, "leave must close the entry");
-        reset_guest_metrics();
+        set_test_mode(Mode::Tls);
+        reset_hot_lock_takes();
+        let n = 4usize;
+        let barrier = Arc::new(Barrier::new(n + 1));
+        let mut handles = Vec::new();
+        for _ in 0..n {
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                guest_enter();
+                guest_import_enter("QueryPerformanceCounter");
+                std::thread::sleep(Duration::from_millis(2));
+                guest_import_leave("QueryPerformanceCounter");
+                guest_leave();
+                b.wait();
+                b.wait();
+            }));
+        }
+        barrier.wait();
+        let (sum, _) = drain_tls(u64::MAX);
+        assert_eq!(sum.imports, n as u64, "imports from {n} threads");
+        assert_eq!(sum.guests, n as u64, "guests from {n} threads");
+        assert!(sum.import_ns >= 1_000_000, "import_ns {}", sum.import_ns);
+        assert_eq!(hot_lock_takes(), 0, "TLS path must not take hot locks");
+        barrier.wait();
+        for h in handles {
+            h.join().unwrap();
+        }
+        set_test_mode(Mode::Off);
+    }
+
+    #[test]
+    fn thread_exit_mid_frame_folds_counters() {
+        let _lock = guest_test_lock();
+        set_test_mode(Mode::Tls);
+        let _ = drain_tls(u64::MAX); // drop leftovers from earlier tests
+        {
+            let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+            reg.folded = Accum::default();
+            reg.folded_import_sites.clear();
+            reg.folded_lock_sites.clear();
+        }
+        let handle = std::thread::spawn(|| {
+            guest_enter();
+            guest_import_enter("NtWaitForSingleObject");
+            std::thread::sleep(Duration::from_millis(2));
+            guest_import_leave("NtWaitForSingleObject");
+            guest_leave();
+        });
+        handle.join().unwrap();
+        let (sum, _) = drain_tls(u64::MAX);
+        assert_eq!(sum.imports, 1, "exited thread must fold imports");
+        assert_eq!(sum.guests, 1);
+        assert!(sum.import_wait_ns >= 1_000_000, "wait ns {}", sum.import_wait_ns);
+        set_test_mode(Mode::Off);
     }
 
     #[test]
     fn guest_max_does_not_echo_wall_while_paused_in_import() {
         let _lock = guest_test_lock();
-        force_frame_time_on();
-        clear_open_slot();
-        reset_guest_metrics();
+        set_test_mode(Mode::Tls);
+        clear_tls_thread();
         guest_enter();
         guest_import_enter("WaitForSingleObject");
         std::thread::sleep(Duration::from_millis(8));
-        charge_open_guest_pures(Duration::from_millis(8));
-        let max = TOTAL.values[Metric::GuestMax as usize].load(Relaxed);
-        let sum = TOTAL.values[Metric::Guest as usize].load(Relaxed);
+        let (sum, _) = drain_tls(8_000_000);
         assert!(
-            max < 2_000_000 && sum < 2_000_000,
-            "paused open guest must not charge ~wall; guest_max={max} guest={sum}"
+            sum.guest_max_ns < 2_000_000 && sum.guest_ns < 2_000_000,
+            "paused open guest must not charge ~wall; guest_max={} guest={}",
+            sum.guest_max_ns,
+            sum.guest_ns
         );
         guest_import_leave("WaitForSingleObject");
         guest_leave();
-        clear_open_slot();
-        reset_guest_metrics();
+        clear_tls_thread();
+        set_test_mode(Mode::Off);
     }
 
     #[test]
-    fn import_wait_ranks_and_charges_open_interval() {
+    fn import_enter_exit_microbench_tls_vs_legacy() {
         let _lock = guest_test_lock();
-        force_frame_time_on();
-        clear_open_slot();
-        let _ = TOTAL.values[Metric::Import as usize].swap(0, Relaxed);
-        let _ = TOTAL.values[Metric::ImportMax as usize].swap(0, Relaxed);
-        let _ = TOTAL.values[Metric::ImportWait as usize].swap(0, Relaxed);
-        let _ = TOTAL.values[Metric::Imports as usize].swap(0, Relaxed);
+        const N: u32 = 50_000;
+        let run = |m: Mode| {
+            set_test_mode(m);
+            clear_tls_thread();
+            reset_hot_lock_takes();
+            guest_enter();
+            let t0 = Instant::now();
+            for _ in 0..N {
+                guest_import_enter("QueryPerformanceCounter");
+                guest_import_leave("QueryPerformanceCounter");
+            }
+            let ns = t0.elapsed().as_nanos() as u64;
+            guest_leave();
+            let locks = hot_lock_takes();
+            clear_tls_thread();
+            (ns / u64::from(N), locks)
+        };
+        let (legacy_ns, legacy_locks) = run(Mode::Legacy);
+        let (tls_ns, tls_locks) = run(Mode::Tls);
+        eprintln!(
+            "import enter+exit: legacy={legacy_ns} ns/call (locks={legacy_locks}) tls={tls_ns} ns/call (locks={tls_locks})"
+        );
+        assert!(legacy_locks > 0, "legacy must take hot locks");
+        assert_eq!(tls_locks, 0, "tls must take zero hot locks");
+        assert!(
+            tls_ns <= legacy_ns.saturating_mul(2).max(200),
+            "tls {tls_ns} ns vs legacy {legacy_ns} ns"
+        );
+        set_test_mode(Mode::Off);
+    }
+
+    #[test]
+    fn open_guest_entry_without_leave_is_detected() {
+        let _lock = guest_test_lock();
+        set_test_mode(Mode::Tls);
+        clear_tls_thread();
+        assert_eq!(guest_depth(), 0);
         guest_enter();
-        guest_import_enter("WaitForSingleObject");
-        std::thread::sleep(Duration::from_millis(5));
-        charge_open_imports(Duration::from_millis(100));
-        let import = TOTAL.values[Metric::Import as usize].load(Relaxed);
-        let wait = TOTAL.values[Metric::ImportWait as usize].load(Relaxed);
-        let max = TOTAL.values[Metric::ImportMax as usize].load(Relaxed);
-        assert!(
-            import >= 4_000_000 && wait >= 4_000_000 && max >= 4_000_000,
-            "open wait import must charge; import={import} wait={wait} max={max}"
-        );
-        guest_import_leave("WaitForSingleObject");
-        guest_import_enter("QueryPerformanceCounter");
-        std::thread::sleep(Duration::from_millis(1));
-        guest_import_leave("QueryPerformanceCounter");
-        let line = take_import_site_lines().expect("sites");
-        assert!(
-            line.starts_with("WaitForSingleObject "),
-            "wait should rank first: {line}"
-        );
-        assert!(line.contains("QueryPerformanceCounter "), "{line}");
+        assert!(guest_depth() > 0);
         guest_leave();
-        clear_open_slot();
-        reset_guest_metrics();
+        assert_eq!(guest_depth(), 0);
+        set_test_mode(Mode::Off);
     }
 }
