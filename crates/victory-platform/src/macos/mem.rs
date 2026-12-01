@@ -566,6 +566,10 @@ pub struct Window {
 }
 
 impl Window {
+    pub fn from_address(at: usize) -> Window {
+        Window { at }
+    }
+
     pub fn as_mut_ptr(&self) -> *mut u8 {
         self.at as *mut u8
     }

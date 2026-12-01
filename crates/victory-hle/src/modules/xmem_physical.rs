@@ -85,17 +85,34 @@ pub trait Observer: Send + Sync {
 /// Released pools whose own mapping an observer holds ([`Observer::holds_released_pools`]).
 static HELD: Mutex<BTreeMap<usize, PagePool>> = Mutex::new(BTreeMap::new());
 
+#[cfg(target_os = "macos")]
+static HELD_METAL: Mutex<BTreeMap<usize, std::sync::Arc<victory_gpu::MetalPhysicalHeap>>> =
+    Mutex::new(BTreeMap::new());
+
 /// Unmaps the own mapping of released pool `id`, which the observer held until now
 /// ([`Observer::holds_released_pools`]). Nothing for a pool not held.
 pub fn let_go_of_pool(id: usize) {
     let gone = HELD.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     drop(gone);
+    #[cfg(target_os = "macos")]
+    {
+        let gone = HELD_METAL.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        drop(gone);
+    }
 }
 
 /// Released pools whose mapping is still held, and their bytes.
 pub fn held_pools() -> (usize, usize) {
     let held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-    (held.len(), held.values().map(PagePool::len).sum())
+    let mut n = held.len();
+    let mut bytes: usize = held.values().map(PagePool::len).sum();
+    #[cfg(target_os = "macos")]
+    {
+        let metal = HELD_METAL.lock().unwrap_or_else(|e| e.into_inner());
+        n += metal.len();
+        bytes += metal.values().map(|m| m.len()).sum::<usize>();
+    }
+    (n, bytes)
 }
 
 static OBSERVER: Mutex<Option<Arc<dyn Observer>>> = Mutex::new(None);
@@ -128,8 +145,11 @@ pub fn pools() -> Vec<PoolInfo> {
 
 /// One allocation of physical pages.
 struct Pool {
-    /// Given up in `drop`, or handed to [`HELD`].
-    pool: std::mem::ManuallyDrop<PagePool>,
+    /// Given up in `drop`, or handed to [`HELD`]. Absent when [`metal`] backs the section.
+    pool: Option<std::mem::ManuallyDrop<PagePool>>,
+    /// Johnny shared-MTLBuffer backing (`VICTORY_METAL_PHYSICAL_HEAPS`).
+    #[cfg(target_os = "macos")]
+    metal: Option<std::sync::Arc<victory_gpu::MetalPhysicalHeap>>,
     info: PoolInfo,
     /// Who allocated it (`VICTORY_TRACE_OWNERS`).
     owner: Option<Owner>,
@@ -140,6 +160,35 @@ struct Pool {
 
 impl Pool {
     fn new(size: usize) -> std::io::Result<Pool> {
+        static IDS: AtomicUsize = AtomicUsize::new(1);
+        let id = IDS.fetch_add(1, Ordering::Relaxed);
+        #[cfg(target_os = "macos")]
+        if victory_gpu::metal_physical_heaps() {
+            let metal = victory_gpu::MetalPhysicalHeap::new(size).ok_or_else(|| {
+                std::io::Error::other("MetalPhysicalHeap::new refused the section size")
+            })?;
+            let metal = std::sync::Arc::new(metal);
+            let info = PoolInfo {
+                id,
+                base: metal.cpu_address(),
+                len: metal.len(),
+                memory_entry: None,
+            };
+            POOLS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(info.id, info);
+            if let Some(observer) = observer() {
+                observer.pool_created(&info);
+            }
+            return Ok(Pool {
+                pool: None,
+                metal: Some(metal),
+                info,
+                owner: tracing_owners().then(Owner::now),
+                backs: false,
+            });
+        }
         // Pages are committed when first mapped or written (`commit`) where
         // the host can be asked to (Grand Theft Auto VI asks for 6.1 GiB at
         // once, which a busy Windows host often cannot commit: error 1450).
@@ -156,9 +205,8 @@ impl Pool {
         })?;
         #[cfg(not(windows))]
         let pool = PagePool::new(size)?;
-        static IDS: AtomicUsize = AtomicUsize::new(1);
         let info = PoolInfo {
-            id: IDS.fetch_add(1, Ordering::Relaxed),
+            id,
             base: pool.base().map_or(0, |b| b as usize),
             len: pool.len(),
             #[cfg(target_os = "macos")]
@@ -174,12 +222,28 @@ impl Pool {
             observer.pool_created(&info);
         }
         Ok(Pool {
-            pool: std::mem::ManuallyDrop::new(pool),
+            pool: Some(std::mem::ManuallyDrop::new(pool)),
+            #[cfg(target_os = "macos")]
+            metal: None,
             info,
             owner: tracing_owners().then(Owner::now),
             #[cfg(target_os = "macos")]
             backs: false,
         })
+    }
+
+    fn window(&self, offset: usize, len: usize) -> std::io::Result<Window> {
+        #[cfg(target_os = "macos")]
+        if let Some(metal) = &self.metal {
+            if offset.checked_add(len).is_none_or(|end| end > metal.len()) {
+                return Err(std::io::Error::other("range outside the metal physical heap"));
+            }
+            return Ok(Window::from_address(metal.cpu_address() + offset));
+        }
+        self.pool
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("pool has no page backing"))?
+            .window(offset, len)
     }
 }
 
@@ -194,12 +258,23 @@ impl Drop for Pool {
             observer.pool_released(&self.info);
             held = observer.holds_released_pools();
         }
-        // SAFETY: `pool` is not used after this.
-        let pool = unsafe { std::mem::ManuallyDrop::take(&mut self.pool) };
-        if held {
-            HELD.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(self.info.id, pool);
+        #[cfg(target_os = "macos")]
+        if let Some(metal) = self.metal.take() {
+            if held {
+                HELD_METAL
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(self.info.id, metal);
+            }
+        }
+        if let Some(mut slot) = self.pool.take() {
+            // SAFETY: `pool` is not used after this.
+            let pool = unsafe { std::mem::ManuallyDrop::take(&mut slot) };
+            if held {
+                HELD.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(self.info.id, pool);
+            }
         }
     }
 }
@@ -858,7 +933,7 @@ impl View {
     fn map(slice: &Slice, n: usize) -> Option<View> {
         let (offset, len) = (slice.index * PAGE, n * PAGE);
         let pool = slice.pool.clone();
-        let window = pool.pool.window(offset, len).ok()?;
+        let window = pool.window(offset, len).ok()?;
         let view = View {
             window,
             len,
@@ -1391,13 +1466,20 @@ fn record_pages(physical: &mut Physical, base: usize, len: usize, slice: &Slice)
 fn host_map(base: usize, len: usize, slice: &Slice) -> std::io::Result<()> {
     #[cfg(test)]
     tests::MAPS.with(|m| m.set(m.get() + 1));
-    // SAFETY: the title's own reservation; the range is its to give.
-    unsafe {
-        slice
-            .pool
-            .pool
-            .map_over(slice.index * PAGE, len, base, Protect::READ_WRITE)
+    #[cfg(target_os = "macos")]
+    if let Some(metal) = &slice.pool.metal {
+        // SAFETY: title reservation owned by the caller; metal heap lives in the pool.
+        return if unsafe { metal.alias_view(base, slice.index * PAGE, len) } {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("mach_vm_remap onto MetalPhysicalHeap failed"))
+        };
     }
+    let Some(pool) = slice.pool.pool.as_ref() else {
+        return Err(std::io::Error::other("pool has no page backing"));
+    };
+    // SAFETY: the title's own reservation; the range is its to give.
+    unsafe { pool.map_over(slice.index * PAGE, len, base, Protect::READ_WRITE) }
 }
 
 fn finish_map(physical: &mut Physical, base: usize, len: usize, slice: Slice) {
@@ -1484,9 +1566,17 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         if let Some(observer) = observer() {
             observer.unmapped(from, to - from);
         }
-        // SAFETY: a view we mapped; it becomes a placeholder, or no access,
-        // again.
-        let _ = unsafe { mem::unmap_over(from as *mut u8, to - from) };
+        #[cfg(target_os = "macos")]
+        let metal = slice.pool.metal.is_some();
+        #[cfg(not(target_os = "macos"))]
+        let metal = false;
+        if metal {
+            // SAFETY: view we aliased onto a MetalPhysicalHeap; detach to private anon pages.
+            let _ = unsafe { victory_gpu::metal_detach_view(from, to - from) };
+        } else {
+            // SAFETY: a view we mapped; it becomes a placeholder, or no access, again.
+            let _ = unsafe { mem::unmap_over(from as *mut u8, to - from) };
+        }
         if at < base {
             let left = (at, base - at, slice.clone());
             remap(physical, left);

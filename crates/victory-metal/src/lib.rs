@@ -32,6 +32,10 @@ pub mod icb;
 #[cfg(target_os = "macos")]
 pub mod mem;
 #[cfg(target_os = "macos")]
+pub mod physical;
+#[cfg(target_os = "macos")]
+pub use physical::{MetalPhysicalHeap, metal_detach_view, metal_physical_heaps};
+#[cfg(target_os = "macos")]
 pub mod metal;
 #[cfg(target_os = "macos")]
 pub mod metalfx;
