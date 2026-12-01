@@ -1,7 +1,8 @@
-//! G4 owned per-frame packet (`VICTORY_PACKET_SPLIT=1`).
+//! G4 owned per-frame packet (`VICTORY_PACKET_SPLIT=1`, off by default — known regression).
 //!
 //! Guest records into list snapshots it owns, then hands a [`FramePacket`] to the submit worker.
 //! Lists are [`NativeList::snapshot`] copies; named pins and heap starts are owned values.
+//! Off→on measured executes 35→230 / cbs 69→241 / remirror 28→284 ms; frame_depth is a counter only.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,6 +12,7 @@ use super::list::NativeList;
 use super::title::Wait;
 use victory_metal::metal::Metal;
 
+/// Opt-in only (`=1`); default path must not packet-split.
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| matches!(std::env::var("VICTORY_PACKET_SPLIT").as_deref(), Ok("1")))

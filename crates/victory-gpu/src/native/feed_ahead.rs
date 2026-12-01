@@ -14,16 +14,11 @@ pub fn feed_ahead() -> bool {
     })
 }
 
-/// One segment per piece when set. Default off (DVFS); on under `VICTORY_PACKET_SPLIT` so each
-/// TITLE hold is one segment (G4 load held 90–700 ms on fat pieces).
+/// One segment per piece when set. Default off (DVFS); never implied by PACKET_SPLIT
+/// (that default raised executes 35→230 / cbs 69→241).
 pub fn flush_each_segment() -> bool {
     static FLUSH: OnceLock<bool> = OnceLock::new();
-    let want = *FLUSH.get_or_init(|| {
-        if let Ok(v) = std::env::var("VICTORY_FEED_FLUSH_SEGMENTS") {
-            return v == "1";
-        }
-        super::packet::enabled()
-    });
+    let want = *FLUSH.get_or_init(|| std::env::var("VICTORY_FEED_FLUSH_SEGMENTS").as_deref() == Ok("1"));
     want && feed_ahead() && super::frame_depth::frame_depth() >= 2
 }
 
