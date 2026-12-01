@@ -3738,24 +3738,32 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 memory: pool_gen, resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             };
             let live = !matches!(h.records.get(), super::list::Records::Released);
-            let mut gaps = if live {
-                self.clean_tables.gaps(table, dependencies)
-            } else {
-                vec![(*at, end)]
-            };
-            // Off: a table not wholly clean is read whole, as before ranges were kept.
-            if !self.table_ranges && !gaps.is_empty() {
-                gaps.clear();
-                gaps.push((*at, end));
-            }
-            if gaps.is_empty() {
-                self.clean_tables.recycle(gaps);
-                #[cfg(target_os = "macos")]
-                if self.trace_mirrors {
-                    frame_time::count(Metric::TableClean, 1);
-                    frame_time::count(Metric::TableEntriesSkipped, end.saturating_sub(*at) as u64);
+            if !self.table_ranges {
+                // Legacy: exact table key only (switch off keeps pre-#681 skip semantics).
+                if live && self.clean_tables.contains(table, dependencies) {
+                    #[cfg(target_os = "macos")]
+                    if self.trace_mirrors {
+                        frame_time::count(Metric::TableClean, 1);
+                        frame_time::count(Metric::TableEntriesSkipped, end.saturating_sub(*at) as u64);
+                    }
+                    continue;
                 }
-                continue;
+            } else {
+                let mut gaps = if live {
+                    self.clean_tables.gaps(table, dependencies)
+                } else {
+                    vec![(*at, end)]
+                };
+                if gaps.is_empty() {
+                    self.clean_tables.recycle(gaps);
+                    #[cfg(target_os = "macos")]
+                    if self.trace_mirrors {
+                        frame_time::count(Metric::TableClean, 1);
+                        frame_time::count(Metric::TableEntriesSkipped, end.saturating_sub(*at) as u64);
+                    }
+                    continue;
+                }
+                self.clean_tables.recycle(std::mem::take(&mut gaps));
             }
             #[cfg(target_os = "macos")]
             let (mut visit, dirty_only) = if use_store_marks {
@@ -3772,9 +3780,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let (mut visit, dirty_only) = self.remirror_visit_ranges(table, dependencies, h.start, step);
             // Clip to clean-table gaps when ranges are on and we are not already on a dirty-only walk.
             if self.table_ranges && !dirty_only {
+                let gaps = if live {
+                    self.clean_tables.gaps(table, dependencies)
+                } else {
+                    vec![(*at, end)]
+                };
                 visit = gaps.clone();
+                self.clean_tables.recycle(gaps);
             }
-            self.clean_tables.recycle(gaps);
             #[cfg(target_os = "macos")]
             if self.trace_mirrors {
                 frame_time::count(Metric::TableScan, 1);

@@ -1,8 +1,8 @@
 //! Clean tables are valid only while preparing one submission. Plain title stores have no
 //! notification; the next submission must read the records again, even with unchanged epochs.
-//! Entries found clean are kept as ranges (`VICTORY_TABLE_CLEAN_RANGES`), so a table overlapping
-//! earlier ones reads only the rest. [`PersistentTables`] keeps table→deps across submissions for
-//! `VICTORY_PERSISTENT_DESC`.
+//! With `VICTORY_TABLE_CLEAN_RANGES=1`, entries found clean are kept as merged ranges so a table
+//! overlapping earlier ones reads only the rest. Off: exact table keys only (legacy).
+//! [`PersistentTables`] keeps table→deps across submissions for `VICTORY_PERSISTENT_DESC`.
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
@@ -30,7 +30,10 @@ struct Clean {
 #[derive(Default)]
 pub(super) struct CleanTables {
     active: Cell<bool>,
-    entries: RefCell<HashMap<Heap, Clean>>,
+    /// Legacy exact-table marks (`VICTORY_TABLE_CLEAN_RANGES` off).
+    exact: RefCell<HashMap<Table, Dependencies>>,
+    /// Range marks for overlapping tables (`VICTORY_TABLE_CLEAN_RANGES=1`).
+    ranges: RefCell<HashMap<Heap, Clean>>,
     scratch: RefCell<Vec<(usize, usize)>>,
 }
 
@@ -65,23 +68,25 @@ pub(super) struct Preparation<'a>(&'a CleanTables);
 impl Drop for Preparation<'_> {
     fn drop(&mut self) {
         self.0.active.set(false);
-        self.0.entries.borrow_mut().clear();
+        self.0.exact.borrow_mut().clear();
+        self.0.ranges.borrow_mut().clear();
     }
 }
 
 impl CleanTables {
     pub fn begin(&self, enabled: bool) -> Preparation<'_> {
-        self.entries.borrow_mut().clear();
+        self.exact.borrow_mut().clear();
+        self.ranges.borrow_mut().clear();
         self.active.set(enabled);
         Preparation(self)
     }
 
+    /// Exact table key (legacy / switch off).
     pub fn contains(&self, table: Table, dependencies: Dependencies) -> bool {
-        self.gaps(table, dependencies).is_empty()
+        self.active.get() && self.exact.borrow().get(&table) == Some(&dependencies)
     }
 
-    /// The parts of `table` not known clean under `dependencies`, in order. Give the vector back
-    /// to [`Self::recycle`] when done.
+    /// The parts of `table` not known clean under range marks. Give the vector back to [`Self::recycle`].
     pub fn gaps(
         &self,
         (addr, id, first, end): Table,
@@ -92,7 +97,7 @@ impl CleanTables {
         if first >= end {
             return gaps;
         }
-        let entries = self.entries.borrow();
+        let entries = self.ranges.borrow();
         let clean = entries
             .get(&(addr, id))
             .filter(|c| self.active.get() && c.dependencies == Some(dependencies));
@@ -101,7 +106,6 @@ impl CleanTables {
             return gaps;
         };
         let mut from = first;
-        // The range starting at or before `first` may reach into the table; then those after it.
         let before = clean.ranges.range(..=first).next_back().map(|(&a, &b)| (a, b));
         for (a, b) in before
             .into_iter()
@@ -125,18 +129,22 @@ impl CleanTables {
         *self.scratch.borrow_mut() = gaps;
     }
 
-    pub fn mark(&self, (addr, id, first, end): Table, dependencies: Dependencies) {
-        if !self.active.get() || first >= end {
+    pub fn mark(&self, table: Table, dependencies: Dependencies) {
+        if !self.active.get() {
             return;
         }
-        let mut entries = self.entries.borrow_mut();
+        let (addr, id, first, end) = table;
+        if first >= end {
+            return;
+        }
+        self.exact.borrow_mut().insert(table, dependencies);
+        let mut entries = self.ranges.borrow_mut();
         let clean = entries.entry((addr, id)).or_default();
         if clean.dependencies != Some(dependencies) {
             clean.ranges.clear();
             clean.dependencies = Some(dependencies);
         }
         let (mut a, mut b) = (first, end);
-        // Merge every range that overlaps or touches [a, b).
         let touching: Vec<usize> = clean
             .ranges
             .range(..=b)
@@ -156,7 +164,10 @@ impl CleanTables {
         if !self.active.get() {
             return;
         }
-        for (&(addr, _), clean) in self.entries.borrow_mut().iter_mut() {
+        self.exact
+            .borrow_mut()
+            .retain(|&(h, _, a, b), _| h != heap || end <= a || b <= first);
+        for (&(addr, _), clean) in self.ranges.borrow_mut().iter_mut() {
             if addr == heap {
                 Self::cut(clean, first, end);
             }
@@ -288,6 +299,9 @@ mod tests {
             [(10, 40)],
             "marks under other dependencies replace the old"
         );
+        // Exact contains stays keyed: a sub-range mark does not make the exact parent contain.
+        assert!(!clean.contains((7, h, 10, 40), deps));
+        assert!(clean.contains((7, h, 10, 12), other));
     }
 
     #[test]
