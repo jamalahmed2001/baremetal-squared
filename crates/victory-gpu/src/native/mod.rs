@@ -49,6 +49,10 @@ pub(crate) mod frame_depth;
 pub(crate) mod frame_trace;
 #[cfg(target_os = "macos")]
 pub(crate) mod glue;
+#[cfg(target_os = "macos")]
+pub mod host_replay;
+#[cfg(target_os = "macos")]
+pub(crate) mod sync_model;
 pub mod host;
 pub mod list;
 pub mod memory;
