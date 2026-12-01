@@ -628,8 +628,33 @@ pub(crate) fn pure_read_state(s: u32) -> bool {
     s != 0 && (s & !READ_ONLY) == 0
 }
 
+/// `ResourceBarrier` as the pass trace writes it (#612).
+#[cfg(target_os = "macos")]
+fn describe_barriers(barriers: &[Barrier], kept: bool) -> String {
+    let each: Vec<String> = barriers
+        .iter()
+        .map(|b| {
+            let what = match b.kind {
+                0 => format!("t{:#x}>{:#x}", b.second >> 32, b.last as u32),
+                1 => "alias".into(),
+                2 => "uav".into(),
+                k => format!("k{k}"),
+            };
+            format!("{what}:f{}:{:#x}", b.flags, b.first as usize)
+        })
+        .collect();
+    format!("api=ResourceBarrier kept={kept} b=[{}]", each.join(" "))
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    #[cfg(target_os = "macos")]
+    if count > 0 && !barriers.is_null() && crate::native::pass_on() {
+        // SAFETY: the title passes `count` barriers.
+        let slice = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        // Our macOS path does not order on title barriers yet (kept=false); note them only.
+        crate::native::glue::pass_note_barrier(this, &describe_barriers(slice, false));
+    }
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -2183,6 +2208,13 @@ pub(crate) fn take_counts() -> (u64, u64) {
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+    #[cfg(target_os = "macos")]
+    if count > 0 && !_groups.is_null() && crate::native::pass_on() {
+        crate::native::glue::pass_note_barrier(
+            this,
+            &format!("api=Barrier groups={count} kept=false"),
+        );
+    }
     #[cfg(windows)]
     if count > 0
         && let Some(list) = host_list(this)
@@ -2636,5 +2668,17 @@ mod tests {
         assert!(!pure_read_state(0), "COMMON is not a pure transition");
         assert!(!pure_read_state(0x8), "UAV");
         assert!(!pure_read_state(0x4), "RENDER_TARGET");
+    
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_pass_trace_describes_each_title_barrier_and_whether_it_is_kept() {
+        let uav = Barrier { kind: 2, flags: 0, first: std::ptr::null(), second: 0, last: 0 };
+        let begin = Barrier { kind: 0, flags: 1, first: 0x1000 as This, second: 0x8 << 32, last: 0x800 };
+        assert_eq!(
+            describe_barriers(&[uav, begin], true),
+            "api=ResourceBarrier kept=true b=[uav:f0:0x0 t0x8>0x800:f1:0x1000]"
+        );
     }
+
 }
