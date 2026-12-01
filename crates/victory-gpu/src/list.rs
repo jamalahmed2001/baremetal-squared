@@ -620,6 +620,14 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// Johnny 87102a0: pure read-only states including VB/IB/INDIRECT_ARGUMENT (not texture-only).
+/// macOS native already ignores title barriers (no Metal mid-list barrier); this mask is the
+/// filter locksplit/BareMetal barrier recording should use when it lands.
+pub(crate) fn pure_read_state(s: u32) -> bool {
+    const READ_ONLY: u32 = 0x1 | 0x2 | 0x20 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000;
+    s != 0 && (s & !READ_ONLY) == 0
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -2618,5 +2626,16 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[test]
+    fn johnny_pure_read_includes_vertex_index_indirect() {
+        assert!(pure_read_state(0x1), "VERTEX_AND_CONSTANT_BUFFER");
+        assert!(pure_read_state(0x2), "INDEX_BUFFER");
+        assert!(pure_read_state(0x200), "INDIRECT_ARGUMENT");
+        assert!(pure_read_state(0x1 | 0x2 | 0x200));
+        assert!(!pure_read_state(0), "COMMON is not a pure transition");
+        assert!(!pure_read_state(0x8), "UAV");
+        assert!(!pure_read_state(0x4), "RENDER_TARGET");
     }
 }
