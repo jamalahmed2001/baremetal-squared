@@ -10,7 +10,7 @@ pub(super) struct Dependencies {
     pub spans: u64,
 }
 
-type Table = (u64, usize, usize); // heap address, first entry, exclusive end
+pub(super) type Table = (u64, *const (), usize, usize); // title address, heap identity, first, end
 
 #[derive(Default)]
 pub(super) struct CleanTables {
@@ -36,7 +36,7 @@ impl PersistentTables {
     pub fn invalidate(&self, heap: u64, first: usize, end: usize) {
         self.entries
             .borrow_mut()
-            .retain(|&(h, a, b), _| h != heap || end <= a || b <= first);
+            .retain(|&(h, _, a, b), _| h != heap || end <= a || b <= first);
     }
 
     pub fn clear(&self) {
@@ -70,7 +70,7 @@ impl CleanTables {
 
     pub fn invalidate(&self, heap: u64, first: usize, end: usize) {
         if self.active.get() {
-            self.entries.borrow_mut().retain(|&(h, a, b), _| h != heap || end <= a || b <= first);
+            self.entries.borrow_mut().retain(|&(h, _, a, b), _| h != heap || end <= a || b <= first);
         }
     }
 }
@@ -82,7 +82,8 @@ mod tests {
     fn persistent_tables_survive_across_marks_and_invalidate_like_clean() {
         let p = PersistentTables::default();
         let deps = Dependencies { memory: 1, resources: 2, spans: 3 };
-        let table = (100, 4, 16);
+        let heap = std::ptr::dangling::<()>();
+        let table = (100, heap, 4, 16);
         assert!(!p.contains(table, deps));
         p.mark(table, deps);
         assert!(p.contains(table, deps));
@@ -100,15 +101,17 @@ mod tests {
     fn boundaries_dependencies_and_overlapping_writes() {
         let clean = CleanTables::default();
         let deps = Dependencies { memory: 1, resources: 2, spans: 3 };
-        let table = (100, 4, 16);
+        let heap = std::ptr::dangling::<()>();
+        let table = (100, heap, 4, 16);
         clean.mark(table, deps);
         assert!(!clean.contains(table, deps));
         {
             let _scope = clean.begin(true);
             clean.mark(table, deps);
             assert!(clean.contains(table, deps));
-            assert!(!clean.contains((100, 4, 17), deps));
-            assert!(!clean.contains((101, 4, 16), deps));
+            assert!(!clean.contains((100, heap, 4, 17), deps));
+            assert!(!clean.contains((101, heap, 4, 16), deps));
+            assert!(!clean.contains((100, std::ptr::null(), 4, 16), deps));
             for changed in [Dependencies { memory: 2, ..deps }, Dependencies { resources: 3, ..deps }, Dependencies { spans: 4, ..deps }] {
                 assert!(!clean.contains(table, changed));
             }
@@ -133,7 +136,7 @@ mod tests {
         let clean = CleanTables::default();
         let _scope = clean.begin(false);
         let deps = Dependencies { memory: 1, resources: 1, spans: 1 };
-        clean.mark((1, 0, 16), deps);
-        assert!(!clean.contains((1, 0, 16), deps));
+        clean.mark((1, std::ptr::dangling::<()>(), 0, 16), deps);
+        assert!(!clean.contains((1, std::ptr::dangling::<()>(), 0, 16), deps));
     }
 }
