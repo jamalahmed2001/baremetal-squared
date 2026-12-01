@@ -368,6 +368,10 @@ fn ensure_title(guard: &mut TitleGuard) -> bool {
                 suggested_texture_budget_mib = suggested >> 20,
                 "native host: Metal"
             );
+            tracing::info!(
+                no_inline = no_inline_compiles(),
+                "pipeline compiles: frame waits off by default (VICTORY_INLINE_COMPILES=1 restores)"
+            );
             let mut title = Title::new(metal, pools().clone());
             title.set_texture_budget(budget);
             **guard = Some(Shared(title));
@@ -2416,12 +2420,13 @@ fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool) -> 
         return p.clone();
     }
     // A cold first world frame binds ~1,300 pipelines; translating them all here holds the frame
-    // past the title's watchdog. Once the frame has spent its budget, a pipeline whose shaders are
-    // not translated yet is put off: its work is dropped this time (not cached, so a later draw
-    // makes it), and its shaders go to the front of the prewarm pool.
+    // past the title's watchdog. By default (`no_inline_compiles`) the frame never translates or
+    // waits: unready shaders are put off and their work dropped this time (retried later), and
+    // Metal compiles run only on `pipeline-compile` workers. `VICTORY_INLINE_COMPILES=1` restores
+    // the old budget wait (10 s then 20 ms).
     let frame = crate::frame::current();
     let left = frame_left();
-    if left.is_zero()
+    if (no_inline_compiles() || left.is_zero())
         && let Some((stages, _)) = crate::pipeline::native_stages(key as This)
         && stages.iter().any(|(_, s)| !s.native_ready())
     {
@@ -2434,7 +2439,7 @@ fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool) -> 
         }
         return Pipe::Refused;
     }
-    // A pipeline Metal is still compiling when the budget ends is put off the same way.
+    // A pipeline Metal is still compiling when the budget ends (or with no-inline always) is put off.
     t.compile_wait = compile_wait(t);
     let put_off = t.shaders.put_off;
     let (made, console) = make_pipe(t, key, targets, rect);
@@ -2529,14 +2534,25 @@ fn a_compiler_crash_spends_the_frame_budget() {
     assert!(frame_spent_by_crash(), "and `compile_wait` tells it from a frame out of time");
 }
 
-/// How long a new pipeline may hold the current frame while Metal makes it: what the frame has
-/// left of its budget; past it, the few ms a pipeline the disk cache and the archive hold takes
-/// (so a warm frame that outlasts its budget puts none off), until one is not made in them; then
-/// nothing. A cold world frame asks for some 800 past its budget: 20 ms each would be 16 s. A
-/// frame a crash spent gets nothing: the compiler service is down for the rest of it, and the
-/// 20 ms window let 12 pipelines of one frame fail within 0.22 s, each refused and remembered as
-/// a crash of its own.
+/// Default: the frame never waits on Metal compiles (`Duration::ZERO`). Set
+/// `VICTORY_INLINE_COMPILES=1` to restore the old budget (10 s, then 20 ms for archive hits).
+fn no_inline_compiles() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var_os("VICTORY_INLINE_COMPILES").is_some_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
+/// How long a new pipeline may hold the current frame while Metal makes it.
+///
+/// Default is zero (queue the compile, put the draw off). With `VICTORY_INLINE_COMPILES=1`: what
+/// the frame has left of its budget; past it, 20 ms for an archive/disk hit, then nothing. A cold
+/// world frame asking for ~800 past budget at 20 ms each would be 16 s. A crash-spent frame gets
+/// nothing.
 fn compile_wait(t: &MetalTitle) -> std::time::Duration {
+    if no_inline_compiles() {
+        return std::time::Duration::ZERO;
+    }
     const ARCHIVED: std::time::Duration = std::time::Duration::from_millis(20);
     /// The frame last past its budget, and the pipelines put off before that.
     static PAST: Mutex<(u64, u64)> = Mutex::new((0, 0));
@@ -2970,7 +2986,7 @@ fn thread_pipe(t: &mut MetalTitle, key: usize) -> Pipe<Metal> {
     if let Some(p) = t.thread_pipes.get(&key) {
         return p.clone();
     }
-    if frame_left().is_zero()
+    if (no_inline_compiles() || frame_left().is_zero())
         && let Some(s) = crate::pipeline::compute_shader(key as This)
         && !s.threads_ready()
     {
@@ -3013,8 +3029,17 @@ fn make_host_pipe(
             t.refused_translation(&name, "console amplification/other stages are not translated".into());
             return Pipe::MeshRefused(super::title::MeshRefusal::ConversionFailed);
         }
-        let pixel = stages.iter().find(|s| s.0 == "pixel").map(|s| s.1.as_ref());
-        return match (graphics.as_ref(), mesh.native_linked(pixel)) {
+        let pixel = stages.iter().find(|s| s.0 == "pixel").map(|s| s.1.clone());
+        if (no_inline_compiles() || frame_left().is_zero()) && !mesh.linked_ready(pixel.as_deref()) {
+            let mesh = mesh.clone();
+            let pixel = pixel.clone();
+            put_off(format!("{} linked", mesh.hash), move || {
+                drop(mesh.native_linked(pixel.as_deref()));
+            });
+            t.shaders.put_off += 1;
+            return Pipe::Refused;
+        }
+        return match (graphics.as_ref(), mesh.native_linked(pixel.as_deref())) {
             // Use the source mesh identity for the once-per-shader output-limit warning,
             // regardless of the stream's stage order or which pixel shader it pairs with.
             (Some(g), Ok(linked)) => {
@@ -3034,7 +3059,7 @@ fn make_host_pipe(
     let mut hosts = Vec::new();
     for (stage, shader) in &stages {
         let rectangle = rect && *stage == "vertex" && graphics.as_ref().is_some_and(|g| !g.is_guessed());
-        if rectangle && frame_left().is_zero() && !shader.rect_ready() {
+        if rectangle && (no_inline_compiles() || frame_left().is_zero()) && !shader.rect_ready() {
             let shader = shader.clone();
             put_off(format!("{} rect", shader.hash), move || { let _ = shader.native_rect(); });
             t.shaders.put_off += 1;
@@ -3043,7 +3068,7 @@ fn make_host_pipe(
         let made = (if rectangle { shader.native_rect() } else { shader.native() }).map(Arc::clone).map_err(str::to_owned);
         let made = match made {
             Ok(_) if *stage == "pixel" && integer != 0 => {
-                if frame_left().is_zero() && !shader.targets_cached(integer) {
+                if (no_inline_compiles() || frame_left().is_zero()) && !shader.targets_cached(integer) {
                     let s = shader.clone();
                     put_off(format!("{} targets {integer}", s.hash), move || drop(s.translate_targets(integer)));
                     // Counted as put off, so `pipe` does not keep the refusal.
@@ -4439,10 +4464,9 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool) -> P
     if let Some(p) = g.made.borrow().get(&key) {
         return p.clone();
     }
-    // As in `pipe`: past the frame's budget, a translation not made yet goes to a worker and the
-    // draw is dropped this time (nothing is cached; the worker's result is, on disk or in the
-    // shader).
-    let spent = frame_left().is_zero();
+    // As in `pipe`: with no-inline (default) or past the frame's budget, a translation not made
+    // yet goes to a worker and the draw is dropped this time.
+    let spent = no_inline_compiles() || frame_left().is_zero();
     if spent && rect && !g.vs_source.rect_ready() {
         let s = g.vs_source.clone();
         put_off(format!("{} rect", s.hash), move || drop(s.native_rect()));

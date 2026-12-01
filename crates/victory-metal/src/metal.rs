@@ -726,16 +726,67 @@ pub(crate) fn load_library(dev: &Dev, lib: &[u8]) -> Result<Retained<ProtocolObj
 
 type Job = Box<dyn FnOnce() + Send>;
 
+/// Times a non-zero `within` wait returned a pipeline on the calling (frame) thread.
+static INLINE_COMPILES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Process-wide in-frame compile waits (also on the frame line as `inline_compiles` when traced).
+pub fn inline_compiles() -> u64 {
+    INLINE_COMPILES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Pipelines waiting for a `pipeline-compile` thread. The one asked for last goes first: it is
 /// the one a frame may be waiting for, behind those earlier frames put off.
 static JOBS: (std::sync::Mutex<Vec<Job>>, std::sync::Condvar) = (std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new());
 
-/// Runs `job` on one of the `pipeline-compile` threads (as many as cores, started at the first).
+/// Workers for pipeline compiles: the performance cores but two (BareMetal #655 / #605), matching
+/// the shader prewarm pool so Metal's compiler service does not take every core at default QoS.
+fn compile_pool_size(cores: usize) -> usize {
+    let performance = {
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const std::ffi::c_char,
+                old: *mut std::ffi::c_void,
+                old_len: *mut usize,
+                new: *mut std::ffi::c_void,
+                new_len: usize,
+            ) -> i32;
+        }
+        let mut n: i32 = 0;
+        let mut len = std::mem::size_of::<i32>();
+        // SAFETY: documented sysctl name and an int-sized output.
+        let ok = unsafe {
+            sysctlbyname(c"hw.perflevel0.physicalcpu".as_ptr(), (&raw mut n).cast(), &mut len, std::ptr::null_mut(), 0)
+        } == 0;
+        (ok && n > 0).then_some(n as usize)
+    };
+    compile_pool_for(cores, performance)
+}
+
+fn compile_pool_for(cores: usize, performance: Option<usize>) -> usize {
+    let fast = performance.unwrap_or(cores).min(cores);
+    fast.saturating_sub(2).max(2).min(cores).max(1)
+}
+
+fn lower_compile_priority() {
+    // `QOS_CLASS_DEFAULT`; -15 is the lowest relative priority it allows (same as shader-prewarm).
+    const QOS_CLASS_DEFAULT: u32 = 0x15;
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
+    }
+    // SAFETY: libSystem's documented call, for the calling thread only.
+    unsafe { pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, -15) };
+}
+
+/// Runs `job` on a `pipeline-compile` thread (performance cores but two, low priority).
 fn compile_later(job: Job) {
     static THREADS: std::sync::Once = std::sync::Once::new();
     THREADS.call_once(|| {
-        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
-            let _ = std::thread::Builder::new().name("pipeline-compile".into()).spawn(|| {
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let n = compile_pool_size(cores);
+        tracing::info!(threads = n, cores, "pipeline compile pool started");
+        for i in 0..n {
+            let _ = std::thread::Builder::new().name(format!("pipeline-compile-{i}")).spawn(|| {
+                lower_compile_priority();
                 loop {
                     let mut jobs = JOBS.0.lock().unwrap_or_else(|e| e.into_inner());
                     let job = loop {
@@ -757,6 +808,10 @@ fn compile_later(job: Job) {
 /// What the job `start` gives makes, on a `pipeline-compile` thread, if it comes within `wait`.
 /// `None` while it is still being made: the same `key` later picks it up, without waiting again
 /// (its draws come many times a frame, and frames after the first would stall on it in turn).
+///
+/// A non-zero `wait` that returns a result is an in-frame compile hitch: counted on the frame
+/// line as `inline_compiles` / `inline_compile_wait` when `VICTORY_TRACE_FRAME_TIME=1`. The native
+/// frame path passes [`std::time::Duration::ZERO`] unless `VICTORY_INLINE_COMPILES=1`.
 pub(crate) fn within<T: 'static, J: FnOnce() -> T + Send + 'static>(
     compiling: &Compiling<T>,
     key: [u8; 32],
@@ -776,13 +831,42 @@ pub(crate) fn within<T: 'static, J: FnOnce() -> T + Send + 'static>(
             (rx, wait)
         }
     };
-    match rx.recv_timeout(wait) {
-        Ok(made) => Ok(Some(made.0)),
-        Err(RecvTimeoutError::Timeout) => {
-            compiling.borrow_mut().insert(key, rx);
-            Ok(None)
+    if wait.is_zero() {
+        match rx.try_recv() {
+            Ok(made) => Ok(Some(made.0)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                compiling.borrow_mut().insert(key, rx);
+                Ok(None)
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("the pipeline's compile thread ended without a result".into())
+            }
         }
-        Err(RecvTimeoutError::Disconnected) => Err("the pipeline's compile thread ended without a result".into()),
+    } else {
+        let began = std::time::Instant::now();
+        match rx.recv_timeout(wait) {
+            Ok(made) => {
+                let ns = began.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                crate::frame_time::count(crate::frame_time::Metric::InlineCompiles, 1);
+                crate::frame_time::count(crate::frame_time::Metric::InlineCompileWait, ns);
+                let n = INLINE_COMPILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::info!(
+                        inline_compiles = n,
+                        ms = began.elapsed().as_millis() as u64,
+                        "waited for a pipeline compile on the frame"
+                    );
+                }
+                Ok(Some(made.0))
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                compiling.borrow_mut().insert(key, rx);
+                Ok(None)
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                Err("the pipeline's compile thread ended without a result".into())
+            }
+        }
     }
 }
 
@@ -1334,6 +1418,14 @@ mod tests {
     fn recommended_working_set_is_nonzero_on_real_hardware() {
         let m = Metal::new().expect("Metal device available on macOS");
         assert!(m.recommended_working_set() > 0);
+    }
+
+    #[test]
+    fn compile_pool_is_the_performance_cores_but_two() {
+        assert_eq!(compile_pool_for(10, None), 8);
+        assert_eq!(compile_pool_for(10, Some(8)), 6);
+        assert_eq!(compile_pool_for(2, None), 2);
+        assert_eq!(compile_pool_for(1, None), 1);
     }
 
     /// A pipeline still compiling when the wait ends is not an error: the same call later picks
