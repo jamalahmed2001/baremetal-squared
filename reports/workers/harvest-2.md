@@ -7,8 +7,8 @@ No game run. No pushes. Local commits only.
 
 | | |
 |---|---|
-| tip | `5e835878beea3a7d8da50ee4cef3939b1e42898b` |
-| sha16 | `5e835878beea3a7d` |
+| tip |  |
+| sha16 |  |
 | base before harvest | `4f139695d` (consol-all + steal3-driver merge) |
 
 ```
