@@ -3,10 +3,10 @@
 Date: 2026-12-01  
 Worktree: `upstream/wt-consall` branch `perf/consol-all`  
 Base: `perf/consol-v2` @ `8a5775008`  
-Tip: `3342804b0`  
+Tip: `58c10ecee`  
 Binary: `target-consol-all/release/victory` → **Mach-O 64-bit executable arm64**  
 bin sha16: `8e8b0ebfff2efb53` (release build used for the band; librt + test sync commits after)  
-commit sha16: `3342804b0`  
+commit sha16: `58c10ecee`  
 **Do not push.**
 
 `DIDNT-WORK.md` respected: no OFFLOCK_PREP / TABLE_REUSE / LIST_FAST / upload arena / 4-way IC / TITLE yield / #457 / per-worker mirror APPLY.
