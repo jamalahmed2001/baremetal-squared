@@ -14,7 +14,7 @@ use super::state::Graphics;
 use super::title::{Guessed, Pipe, TargetFormats, Title, TitleList, Wait};
 use crate::object::This;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use victory_backend::resources::{HeapKind};
 use victory_metal::frame_time::{self, Metric, Timer};
@@ -28,6 +28,8 @@ struct Shared(MetalTitle);
 unsafe impl Send for Shared {}
 
 static TITLE: Mutex<Option<Shared>> = Mutex::new(None);
+/// Live title for [`super::packet`] worker encode (no TITLE mutex). Set under TITLE at ensure.
+static PACKET_TITLE: AtomicPtr<MetalTitle> = AtomicPtr::new(std::ptr::null_mut());
 static TIMER_PENDING: AtomicBool = AtomicBool::new(true);
 /// Set by refresh when depth ≥ 2 advanced a piece and more held work remains (skip timer sleep).
 static TIMER_MORE_PIECES: AtomicBool = AtomicBool::new(false);
@@ -334,8 +336,15 @@ enum PendingListOp {
 
 static PENDING_LIST: Mutex<Vec<PendingListOp>> = Mutex::new(Vec::new());
 
+fn publish_packet_title(guard: &mut TitleGuard) {
+    if let Some(shared) = guard.as_mut() {
+        PACKET_TITLE.store(std::ptr::from_mut(&mut shared.0), Ordering::Release);
+    }
+}
+
 fn ensure_title(guard: &mut TitleGuard) -> bool {
     if guard.is_some() {
+        publish_packet_title(guard);
         return true;
     }
     if FAILED.load(Ordering::Relaxed) {
@@ -362,6 +371,7 @@ fn ensure_title(guard: &mut TitleGuard) -> bool {
             let mut title = Title::new(metal, pools().clone());
             title.set_texture_budget(budget);
             **guard = Some(Shared(title));
+            publish_packet_title(guard);
             start_timer();
             true
         }
@@ -377,6 +387,9 @@ fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) ->
     if FAILED.load(Ordering::Relaxed) {
         return None;
     }
+    // Packet worker encodes off TITLE under SUBMIT; guest host paths wait so the raw title
+    // pointer is exclusive for that window (lock_max_hold no longer includes encode).
+    super::packet::wait_if_encoding();
     // Resource registrations must land before mirrors that realize them.
     if !matches!(kind, Metric::HoldResource) {
         flush_pending_resources();
@@ -928,16 +941,17 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     let mut arm_sites = false;
     let mut arm_clear = false;
     let segs_ready = segs.is_some();
-    // Johnny sync model: guest HoldSubmit = hold_segments only; worker pumps under TITLE.
-    // Skips TITLE-yield piece path (banned). Flag-off keeps feed / yield / submit_synced.
-    let sync_model = unlocked && super::sync_model::enabled();
+    // Johnny sync model / G4 packet split: guest HoldSubmit = owned segments only; worker pumps.
+    let packet_split = unlocked && super::packet::enabled();
+    let sync_model = unlocked && !packet_split && super::sync_model::enabled();
     // Depth ≥ 2: one segment per piece. Feed-ahead (default) keeps TITLE and re-promotes
     // between commits; `VICTORY_FEED_AHEAD=0` yields TITLE between pieces (overlap-3).
-    let depth2 = unlocked && !sync_model && super::frame_depth::frame_depth() >= 2;
+    let depth2 = unlocked && !sync_model && !packet_split && super::frame_depth::frame_depth() >= 2;
     let feed = depth2 && super::feed_ahead::feed_ahead();
     let yield_pieces = depth2 && !feed;
     let mut named = Some(named);
     let mut abandoned = false;
+    let mut packet = None;
     with_title_kind(Metric::HoldSubmit, |t| {
         for key in drew.into_iter().chain(t.host.take_gpu_written()) {
             t.gpu_written(key);
@@ -954,7 +968,18 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             resolve_lists(t);
         }
         let segments = segs.take().unwrap_or_else(|| segments(t));
-        if sync_model {
+        if packet_split {
+            // Publish descriptor twin for heaps this packet touches (shared MTLBuffer / write marks).
+            t.host.sync_heaps(None);
+            let heap_starts = packet_heap_starts(&segments);
+            packet = Some(super::packet::FramePacket::from_owned(
+                super::packet::next_generation(),
+                queue as usize,
+                segments,
+                named.take().unwrap_or_default(),
+                heap_starts,
+            ));
+        } else if sync_model {
             t.hold_segments(queue as usize, segments);
         } else if feed || yield_pieces {
             t.hold_segments(queue as usize, segments);
@@ -966,10 +991,21 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         } else {
             t.submit(queue as usize, segments);
         }
-        if !sync_model && !yield_pieces {
+        if !sync_model && !packet_split && !yield_pieces {
             if let Some(n) = named.take() {
                 t.let_named_go(n);
             }
+            if super::change_proportional::descriptor_signal() {
+                arm_heaps = Some(t.host.heap_ranges());
+                arm_textures = Some(t.texture_watch_ranges());
+            } else if super::store_sites::wanted() || super::descriptor_trace::sites() {
+                arm_heaps = Some(t.host.heap_ranges());
+                arm_sites = true;
+            } else if victory_platform::watch::active() {
+                arm_clear = true;
+            }
+        }
+        if packet_split || sync_model {
             if super::change_proportional::descriptor_signal() {
                 arm_heaps = Some(t.host.heap_ranges());
                 arm_textures = Some(t.texture_watch_ranges());
@@ -981,32 +1017,14 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             }
         }
     });
-    if sync_model && !abandoned {
-        // TITLE released: worker encodes while guest can record. SUBMIT_ORDER still held.
-        super::sync_model::pump_async();
-        // Johnny ahead: while GPU runs the just-committed work, mirror dirty heap slots
-        // for the next submit (leftovers stay for execute's sync_heaps).
-        if super::heap_mirror::ahead_on() {
-            let budget = super::heap_mirror::pause().unwrap_or(std::time::Duration::from_millis(8));
-            let started = std::time::Instant::now();
-            let _ = with_title_kind(Metric::HoldSync, |t| {
-                t.host.sync_heaps_ahead(&|| started.elapsed() >= budget);
-            });
+    if packet_split && !abandoned {
+        if let Some(p) = packet.take() {
+            super::packet::post(p);
         }
-        with_title_kind(Metric::HoldSubmit, |t| {
-            if let Some(n) = named.take() {
-                t.let_named_go(n);
-            }
-            if super::change_proportional::descriptor_signal() {
-                arm_heaps = Some(t.host.heap_ranges());
-                arm_textures = Some(t.texture_watch_ranges());
-            } else if super::store_sites::wanted() || super::descriptor_trace::sites() {
-                arm_heaps = Some(t.host.heap_ranges());
-                arm_sites = true;
-            } else if victory_platform::watch::active() {
-                arm_clear = true;
-            }
-        });
+    } else if sync_model && !abandoned {
+        // TITLE released: worker encodes; guest must not wait (G4 / arch-p2).
+        let named_hand = named.take().unwrap_or_default();
+        super::sync_model::post_pump(named_hand);
     } else if yield_pieces && !abandoned {
         while with_title_kind(Metric::HoldSubmit, |t| t.pump_budget(Some(1))).unwrap_or(false) {}
         with_title_kind(Metric::HoldSubmit, |t| {
@@ -1045,9 +1063,65 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     }
 }
 
-/// One `Title::pump` under HoldSubmit for [`super::sync_model`]. Returns whether held work remains.
+/// One held piece under HoldSubmit for [`super::sync_model`], then TITLE is released.
 pub(crate) fn sync_model_pump_once() -> bool {
-    with_title_kind(Metric::HoldSubmit, |t| t.pump()).unwrap_or(false)
+    flush_pending_mirrors();
+    with_title_kind(Metric::HoldSubmit, |t| t.pump_budget(Some(1))).unwrap_or(false)
+}
+
+pub(crate) fn sync_model_ahead(f: impl FnOnce(&mut MetalTitle)) {
+    let _ = with_title_kind(Metric::HoldSync, f);
+}
+
+pub(crate) fn sync_model_release_named(named: Vec<std::collections::HashSet<usize>>) {
+    let _ = with_title_kind(Metric::HoldSubmit, |t| {
+        for n in named {
+            t.let_named_go(n);
+        }
+    });
+}
+
+fn packet_heap_starts(segments: &[(super::list::NativeList<Metal>, Vec<super::title::Wait>)]) -> Vec<u64> {
+    use super::list::{Cmd, Root};
+    let mut starts = Vec::new();
+    for (list, _) in segments {
+        for cmd in &list.cmds {
+            let root = match cmd {
+                Cmd::Dispatch { root, .. } | Cmd::Draw { root, .. } => root,
+                _ => continue,
+            };
+            for r in root.iter().flatten() {
+                if let Root::Table(h, _) = r {
+                    if !starts.contains(&h.start) {
+                        starts.push(h.start);
+                    }
+                }
+            }
+        }
+    }
+    starts
+}
+
+/// Packet worker: prepare+encode without taking the TITLE mutex (G4 class 3).
+pub(crate) fn packet_worker_run(packet: super::packet::FramePacket) {
+    flush_pending_mirrors();
+    let ptr = PACKET_TITLE.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: ENCODING + SUBMIT held; guest with_title waits via wait_if_encoding, so this
+    // exclusive &mut does not race the TITLE mutex holders.
+    let t = unsafe { &mut *ptr };
+    let _ = t.ensure_queue(packet.queue);
+    t.hold_segments(packet.queue, packet.segments);
+    while t.pump_budget(Some(1)) {}
+    if super::heap_mirror::ahead_on() {
+        let budget = super::heap_mirror::pause().unwrap_or(std::time::Duration::from_millis(8));
+        let started = std::time::Instant::now();
+        t.host.sync_heaps_ahead(&|| started.elapsed() >= budget);
+    }
+    t.let_named_go(packet.named);
+    let _ = packet.heap_starts;
 }
 
 pub(crate) fn queue_signal(queue: This, fence: This, value: u64) {
@@ -2039,6 +2113,12 @@ fn apply_mirror_batch(t: &mut MetalTitle, batch: Vec<MirrorPlan>) {
 }
 
 fn flush_pending_mirrors() {
+    // Packet / sync_model: Create*View applies on the submit worker, not the record thread.
+    if (super::packet::enabled() && !super::packet::on_worker())
+        || (super::sync_model::enabled() && !super::sync_model::on_worker())
+    {
+        return;
+    }
     flush_pending_resources();
     let raw = std::mem::take(&mut *PENDING_MIRRORS.lock().unwrap_or_else(|e| e.into_inner()));
     if raw.is_empty() {
