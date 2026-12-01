@@ -68,12 +68,20 @@ fn use_legacy() -> bool {
     matches!(mode(), Mode::Legacy | Mode::Check)
 }
 
-/// Draws since last Present (always-on, lock-free); used by [`pace`].
+/// Draws since last Present when [`frame_pace_enabled`]; used by [`pace`].
 static PACE_DRAWS: AtomicU64 = AtomicU64::new(0);
 
-/// Always-on, lock-free line every 64 presents so untraced runs can be band-gated.
+fn frame_pace_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("VICTORY_FRAME_PACE").as_deref(), Ok("1")))
+}
+
+/// Opt-in (`VICTORY_FRAME_PACE=1`) lock-free line every 64 presents for band-gating.
 #[inline]
 pub fn pace(frame: u64) {
+    if !frame_pace_enabled() {
+        return;
+    }
     let draws = PACE_DRAWS.swap(0, Relaxed);
     if frame != 0 && frame.is_multiple_of(64) {
         tracing::info!(frame, draws, "frame pace");
@@ -445,8 +453,7 @@ impl fmt::Display for Snapshot {
 
 #[inline]
 pub fn count(metric: Metric, n: u64) {
-    // Always-on draw tally for [`pace`] (lock-free); tracer may be off.
-    if matches!(metric, Metric::Draws) {
+    if matches!(metric, Metric::Draws) && frame_pace_enabled() {
         PACE_DRAWS.fetch_add(n, Relaxed);
     }
     if enabled() {
