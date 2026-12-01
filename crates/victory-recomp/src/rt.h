@@ -266,6 +266,10 @@ static inline void fl_set_raw(Fl *f, int sz, u64 r, int cf, int of) {
 }
 /* Rotates leave ZF/SF/PF alone. */
 static inline void fl_set_cfof(Fl *f, int cf, int of) {
+  if (f->k == FK_RAW) {
+    f->c = (f->c & ~(1ull | 8ull)) | (u64)cf | (u64)of << 3;
+    return;
+  }
   u64 keep = (u64)fl_zf(f) << 1 | (u64)fl_sf(f) << 2 | (u64)fl_pf(f) << 4;
   f->k = FK_RAW; f->c = keep | (u64)cf | (u64)of << 3;
 }
@@ -277,6 +281,10 @@ static inline void fl_set_ucomi(Fl *f, double a, double b) {
 
 /* Update one flag, keep the rest. */
 static inline void fl_set_flag(Fl *f, int bit, int v) {
+  if (f->k == FK_RAW) {
+    f->c = (f->c & ~(1ull << bit)) | (u64)(v != 0) << bit;
+    return;
+  }
   u64 c = (u64)fl_cf(f) | (u64)fl_zf(f) << 1 | (u64)fl_sf(f) << 2 | (u64)fl_of(f) << 3 | (u64)fl_pf(f) << 4;
   c = (c & ~(1ull << bit)) | (u64)(v != 0) << bit;
   f->k = FK_RAW; f->c = c;
