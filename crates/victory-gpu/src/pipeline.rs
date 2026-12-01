@@ -288,12 +288,24 @@ impl Shader {
     /// `VICTORY_MESH_FIT=0` it is left as linked). Kept by the content of both containers: the
     /// outputs a mesh program keeps, their order and its passes depend on the pixel program it
     /// is linked to, so one mesh program has a translation per pixel partner.
-    pub(crate) fn native_linked(&self, pixel: Option<&Shader>) -> Result<Linked, String> {
+    fn linked_cache() -> &'static Mutex<HashMap<LinkKey, Result<Linked, String>>> {
         static CACHE: std::sync::OnceLock<Mutex<HashMap<LinkKey, Result<Linked, String>>>> = std::sync::OnceLock::new();
+        CACHE.get_or_init(Default::default)
+    }
+
+    /// Whether [`Self::native_linked`] already holds this mesh+pixel pair (no work left for the frame).
+    pub(crate) fn linked_ready(&self, pixel: Option<&Shader>) -> bool {
         let mesh = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let ps = pixel.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
         let key = link_key(&mesh, ps.as_deref());
-        let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        Self::linked_cache().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key)
+    }
+
+    pub(crate) fn native_linked(&self, pixel: Option<&Shader>) -> Result<Linked, String> {
+        let mesh = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let ps = pixel.map(|p| p.container.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let key = link_key(&mesh, ps.as_deref());
+        let mut cache = Self::linked_cache().lock().unwrap_or_else(|e| e.into_inner());
         cache.entry(key).or_insert_with(|| {
             let linked = link(&mesh, ps.as_deref(), crate::native::shaders::mesh_fit())?;
             use victory_shader::emit::Fitted;

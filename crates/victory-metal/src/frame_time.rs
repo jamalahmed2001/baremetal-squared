@@ -191,6 +191,8 @@ metrics! {
     MemoryTables => ("memory_tables", Count),
     MoreRecords => ("more_records", Ms),
     Texbuf => ("texbuf", Ms),
+    InlineCompiles => ("inline_compiles", Count),
+    InlineCompileWait => ("inline_compile_wait", Ms),
 }
 
 const N: usize = FIELDS.len();
