@@ -1112,6 +1112,31 @@ mod tests {
     }
 
     #[test]
+    fn submission_prep_timers_read_no_clock_and_stay_zero_with_tracing_off() {
+        if enabled() {
+            return; // Run with VICTORY_TRACE_FRAME_TIME set: nothing to check.
+        }
+        use Metric::*;
+        let timed = [
+            Segments,
+            NoteWritten,
+            Typed,
+            Args,
+            MoreRecords,
+            Texbuf,
+        ];
+        for metric in timed {
+            assert!(Timer::new(metric).started().is_none());
+        }
+        let table = Timer::counted(MemoryTable, MemoryTables);
+        assert!(table.started().is_none());
+        drop(table);
+        for metric in timed.into_iter().chain([MemoryTable, MemoryTables]) {
+            assert_eq!(TOTAL.values[metric as usize].load(Relaxed), 0);
+        }
+    }
+
+    #[test]
     fn lock_site_wait_ranks_by_wait_time() {
         note_lock_site("a.rs", 1, Duration::from_millis(1), Duration::from_millis(2));
         note_lock_site("b.rs", 2, Duration::from_millis(5), Duration::from_millis(1));
