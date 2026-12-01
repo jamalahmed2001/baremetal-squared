@@ -2586,17 +2586,18 @@ impl GraphicsBackend for Metal {
         // The handler is installed before commit, but latency must start at commit, not before
         // allocating/copying the block. This shared timestamp exists only with tracing enabled.
         let committed = frame_time::enabled().then(|| {
-            std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new())
+            std::sync::Arc::new(std::sync::OnceLock::<(std::time::Instant, f64)>::new())
         });
         let completed_commit = committed.clone();
         let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
             let done = unsafe { done.as_ref() };
-            if let Some(started) = completed_commit.as_ref().and_then(|t| t.get()) {
+            if let Some((started, commit)) = completed_commit.as_ref().and_then(|t| t.get()) {
                 frame_time::completed(
                     started.elapsed(),
-                    done.GPUStartTime(),
+                    *commit,
+done.GPUStartTime(),
                     done.GPUEndTime(),
                     done.kernelStartTime(),
                     done.kernelEndTime(),
@@ -3134,16 +3135,17 @@ impl Metal {
                 });
                 self.trace_commit(serial, queue_id, "parallel");
                 let committed = frame_time::enabled().then(|| {
-                    std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new())
+                    std::sync::Arc::new(std::sync::OnceLock::<(std::time::Instant, f64)>::new())
                 });
                 let completed_commit = committed.clone();
                 let owed_done = owed.clone();
                 let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                     let done = unsafe { done.as_ref() };
-                    if let Some(started) = completed_commit.as_ref().and_then(|t| t.get()) {
-                        frame_time::completed(
-                            started.elapsed(),
-                            done.GPUStartTime(),
+                    if let Some((started, commit)) = completed_commit.as_ref().and_then(|t| t.get()) {
+                frame_time::completed(
+                    started.elapsed(),
+                    *commit,
+done.GPUStartTime(),
                             done.GPUEndTime(),
                             done.kernelStartTime(),
                             done.kernelEndTime(),
@@ -3211,7 +3213,7 @@ impl Metal {
             d
         });
         let committed = frame_time::enabled().then(|| {
-            std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new())
+            std::sync::Arc::new(std::sync::OnceLock::<(std::time::Instant, f64)>::new())
         });
         let completed_commit = committed.clone();
         let owed_done = owed.clone();
@@ -3219,10 +3221,11 @@ impl Metal {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
             let done = unsafe { done.as_ref() };
-            if let Some(started) = completed_commit.as_ref().and_then(|t| t.get()) {
+            if let Some((started, commit)) = completed_commit.as_ref().and_then(|t| t.get()) {
                 frame_time::completed(
                     started.elapsed(),
-                    done.GPUStartTime(),
+                    *commit,
+done.GPUStartTime(),
                     done.GPUEndTime(),
                     done.kernelStartTime(),
                     done.kernelEndTime(),
@@ -3279,7 +3282,7 @@ impl Metal {
     fn finish_commit(
         &self,
         cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-        stamp: Option<std::sync::Arc<std::sync::OnceLock<std::time::Instant>>>,
+        stamp: Option<std::sync::Arc<std::sync::OnceLock<(std::time::Instant, f64)>>>,
     ) {
         if self.defer_commits.get() {
             if !self.burst_lead_committed.get() {
@@ -3296,7 +3299,7 @@ impl Metal {
     fn commit_retained(
         &self,
         cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-        stamp: Option<std::sync::Arc<std::sync::OnceLock<std::time::Instant>>>,
+        stamp: Option<std::sync::Arc<std::sync::OnceLock<(std::time::Instant, f64)>>>,
     ) {
         let now = std::time::Instant::now();
         if let Some(prev) = self.last_commit_at.get() {
@@ -3308,7 +3311,7 @@ impl Metal {
         self.last_commit_at.set(Some(now));
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
         if let (Some(stamp), Some(started)) = (&stamp, commit.started()) {
-            let _ = stamp.set(started);
+            let _ = stamp.set((started, frame_time::commit_host_time()));
         }
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit);

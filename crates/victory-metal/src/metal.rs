@@ -59,7 +59,7 @@ pub struct Metal {
     pub(crate) pending_commits: std::cell::RefCell<
         Vec<(
             Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-            Option<std::sync::Arc<std::sync::OnceLock<std::time::Instant>>>,
+            Option<std::sync::Arc<std::sync::OnceLock<(std::time::Instant, f64)>>>,
         )>,
     >,
     /// Wall time of the last real `commit()` (for `feed_gap`).
