@@ -1034,6 +1034,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
 
 /// One held piece under HoldSubmit for [`super::sync_model`], then TITLE is released.
 pub(crate) fn sync_model_pump_once() -> bool {
+    flush_pending_mirrors();
     with_title_kind(Metric::HoldSubmit, |t| t.pump_budget(Some(1))).unwrap_or(false)
 }
 
@@ -2040,6 +2041,10 @@ fn apply_mirror_batch(t: &mut MetalTitle, batch: Vec<MirrorPlan>) {
 }
 
 fn flush_pending_mirrors() {
+    // SYNC_MODEL: Create*View applies on the submit worker before each piece, not on record.
+    if super::sync_model::enabled() && !super::sync_model::on_worker() {
+        return;
+    }
     flush_pending_resources();
     let raw = std::mem::take(&mut *PENDING_MIRRORS.lock().unwrap_or_else(|e| e.into_inner()));
     if raw.is_empty() {

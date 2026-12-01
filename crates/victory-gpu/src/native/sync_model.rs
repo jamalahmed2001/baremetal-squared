@@ -2,9 +2,19 @@
 //! Guest posts and returns. Named pins hand off after that pump. `SUBMIT` owns the pump generation;
 //! TITLE is taken only per piece so record can run between pieces.
 
+use std::cell::Cell;
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
+
+thread_local! {
+    static ON_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// True on the `victory native submit` worker (device-mirror flush runs here under SYNC_MODEL).
+pub(crate) fn on_worker() -> bool {
+    ON_WORKER.with(|c| c.get())
+}
 
 /// Orders the submit worker's pump generation (record uses TITLE between pieces).
 pub(crate) static SUBMIT: Mutex<()> = Mutex::new(());
@@ -78,6 +88,7 @@ fn ensure_worker() {
         let _ = std::thread::Builder::new()
             .name("victory native submit".into())
             .spawn(|| {
+                ON_WORKER.with(|c| c.set(true));
                 while !STOP.load(Ordering::Acquire) {
                     let target = {
                         let mut s = PUMP.lock().unwrap_or_else(|e| e.into_inner());
