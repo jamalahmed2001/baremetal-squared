@@ -368,6 +368,8 @@ impl PresentBackend for Metal {
         // A hidden window shows nothing; a drawable asked for already is still taken below.
         if HIDDEN.load(std::sync::atomic::Ordering::Relaxed) && !surface.acquiring.get() {
             surface.frames.set(surface.frames.get() + 1);
+            self.present_frames.set(self.present_frames.get() + 1);
+            self.flush_deferred_residency(false);
             if counting_green() {
                 surface.green.borrow_mut().presented();
             }
@@ -428,6 +430,8 @@ impl PresentBackend for Metal {
             };
             cb.presentDrawable(ProtocolObject::from_ref(&*drawable));
             cb.commit();
+            self.present_frames.set(self.present_frames.get() + 1);
+            self.flush_deferred_residency(false);
             if counting_green() {
                 let mut g = surface.green.borrow_mut();
                 if let Some((buf, bgra)) = probe {

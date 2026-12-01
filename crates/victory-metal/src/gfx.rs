@@ -275,7 +275,7 @@ impl Heap {
             frame_time::count(Metric::SetAdds, adds);
             frame_time::count(Metric::SetRemoves, removes);
             if adds != 0 || removes != 0 {
-                self.publish_set(set);
+                self.publish_set_changes(metal, set, adds, removes);
             }
             // With no difference there is nothing pending in Metal, so retirement is safe too.
             // Only here, after the set is published, do the removed allocations go.
@@ -290,6 +290,22 @@ impl Heap {
             gone.extend(retired.drain().map(|(_, r)| r));
             metal.keep_until_done(gone, views);
             self.dirty.set(false);
+        }
+    }
+
+    /// Commit adds immediately; defer removal-only commits to present (Johnny 87102a0).
+    fn publish_set_changes(
+        &self,
+        metal: &Metal,
+        set: &ProtocolObject<dyn MTLResidencySet>,
+        adds: u64,
+        removes: u64,
+    ) {
+        if adds != 0 {
+            self.publish_set(set);
+            metal.clear_deferred_residency(set);
+        } else if removes != 0 {
+            metal.defer_residency_remove(set, removes, &self.set_commits);
         }
     }
 
@@ -6443,6 +6459,7 @@ mod heap_set_tests {
         drop(texture);
         m.clear_entry(&heap, 0);
         m.use_heap_cb(&heap, &mut Vec::new(), |_| {});
+        m.flush_deferred_residency(true);
         m.let_go_of_done();
         assert!(weak.load().is_some(), "kept while the command buffer committed before runs");
         landed(serial, 0, false);
@@ -6536,8 +6553,9 @@ mod heap_set_tests {
                 let calls = heaps.each_ref().map(|heap| {
                     let before = set_calls(&m);
                     m.use_heap_cb(heap, &mut Vec::new(), |_| {});
+                    m.flush_deferred_residency(true);
                     let after = set_calls(&m);
-                    assert_set_matches(heap);
+                    assert_set_matches(&m, heap);
                     (after.0 - before.0, after.1 - before.1)
                 });
                 assert_eq!(calls[0], calls[1], "write {n}");
@@ -6584,11 +6602,13 @@ mod heap_set_tests {
             assert_eq!(heap.typed_views.get(), typed);
             if n % 17 == 0 {
                 heap.commit_set(&m);
-                assert_set_matches(&heap);
+                m.flush_deferred_residency(true);
+                assert_set_matches(&m, &heap);
             }
         }
         heap.commit_set(&m);
-        assert_set_matches(&heap);
+        m.flush_deferred_residency(true);
+        assert_set_matches(&m, &heap);
         let samplers = m.create_heap(HeapKind::Sampler, 2).unwrap();
         let sampler = m.create_sampler(&SamplerDesc {
             min: Filter::Nearest, mag: Filter::Linear, mip: Filter::Nearest,
@@ -6601,7 +6621,8 @@ mod heap_set_tests {
         assert_eq!(samplers.capture_descriptor(1).words, entry.words);
     }
 
-    fn assert_set_matches(heap: &Heap) {
+    fn assert_set_matches(m: &Metal, heap: &Heap) {
+        m.flush_deferred_residency(true);
         let set = heap.set.as_ref().unwrap();
         let counts = heap.allocation_counts();
         assert_eq!(set.allocationCount(), counts.len() + 1, "includes the heap buffer");
@@ -6676,14 +6697,14 @@ mod heap_set_tests {
         let m = Metal::new().unwrap().with_heap_sets();
         let heap = m.create_heap(HeapKind::Resource, 1).unwrap();
         let Some(set) = &heap.set else { return };
-        assert_set_matches(&heap);
+        assert_set_matches(&m, &heap);
         let heap_only = set.allocatedSize();
         let old = m.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 1024, 1024)).unwrap();
         let old_weak = objc2::rc::Weak::from_retained(&old.tex);
         m.write_texture(&heap, 0, &old, 0.0);
         let mut attached = Vec::new();
         m.use_heap_cb(&heap, &mut attached, |_| {});
-        assert_set_matches(&heap);
+        assert_set_matches(&m, &heap);
         let (bytes, commits) = (set.allocatedSize(), heap.set_commits.get());
         let (adds, removes) = set_calls(&m);
         let new = m.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 16, 16)).unwrap();
@@ -6697,7 +6718,7 @@ mod heap_set_tests {
         m.use_heap_cb(&heap, &mut attached, |_| panic!("already attached to this command buffer"));
         assert_eq!(heap.set_commits.get(), commits + 1);
         assert_eq!(set_calls(&m), (adds + 1, removes + 1), "one add and one remove in one commit");
-        assert_set_matches(&heap);
+        assert_set_matches(&m, &heap);
         assert_eq!(heap.pending_retired().0, 0);
         assert!(let_go(&m, || old_weak.load().is_none()), "the committed removal releases the old texture once earlier work is done");
         // Metal reports sizes in its own granules: a 16x16 texture may add nothing it shows.
@@ -6714,7 +6735,7 @@ mod heap_set_tests {
         let mut attached = Vec::new();
         m.write_texture(&heap, 0, &texture, 0.0);
         m.use_heap_cb(&heap, &mut attached, |_| {});
-        assert_set_matches(&heap);
+        assert_set_matches(&m, &heap);
         let (bytes, commits) = (set.allocatedSize(), heap.set_commits.get());
         let calls = set_calls(&m);
         m.clear_entry(&heap, 0);
@@ -6725,7 +6746,7 @@ mod heap_set_tests {
         m.use_heap_cb(&heap, &mut attached, |_| panic!("already attached"));
         assert_eq!(heap.set_commits.get(), commits, "unchanged membership needs no commit");
         assert_eq!(set_calls(&m), calls);
-        assert_set_matches(&heap);
+        assert_set_matches(&m, &heap);
         assert_eq!(set.allocationCount(), 2);
         assert_eq!(set.allocatedSize(), bytes);
         assert_eq!(heap.pending_retired().0, 0);
@@ -6737,7 +6758,7 @@ mod heap_set_tests {
         let m = Metal::new().unwrap().with_heap_sets();
         let heap = m.create_heap(HeapKind::Resource, 1).unwrap();
         let Some(set) = &heap.set else { return };
-        assert_set_matches(&heap);
+        assert_set_matches(&m, &heap);
         let calls = set_calls(&m);
         let commits = heap.set_commits.get();
         let texture = m.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 2, 2)).unwrap();
@@ -6751,7 +6772,7 @@ mod heap_set_tests {
         m.use_heap_cb(&heap, &mut Vec::new(), |_| {});
         assert_eq!(set_calls(&m), calls);
         assert_eq!(heap.set_commits.get(), commits);
-        assert_set_matches(&heap);
+        assert_set_matches(&m, &heap);
         assert!(let_go(&m, || weak.load().is_none()), "a no-op reconciliation also releases retired objects");
     }
 
@@ -6762,7 +6783,7 @@ mod heap_set_tests {
         let Some(set) = &heap.set else { return };
         let texture = m.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 2, 2)).unwrap();
         let mut attached = Vec::new();
-        assert_set_matches(&heap);
+        assert_set_matches(&m, &heap);
         // Add-remove-add, then remove-add-remove, each spanning a single commit.
         for present in [true, false] {
             let (adds, removes) = set_calls(&m);
@@ -6777,10 +6798,14 @@ mod heap_set_tests {
                 assert_eq!(heap.set_commits.get(), commits);
             }
             m.use_heap_cb(&heap, &mut attached, |_| {});
+            if !present {
+                assert_eq!(heap.set_commits.get(), commits, "removal-only defers");
+                m.flush_deferred_residency(true);
+            }
             assert_eq!(set_calls(&m), (adds + u64::from(present), removes + u64::from(!present)));
             assert_eq!(heap.set_commits.get(), commits + 1);
             assert_eq!(set.containsAllocation(ProtocolObject::from_ref(&*texture.tex)), present);
-            assert_set_matches(&heap);
+            assert_set_matches(&m, &heap);
         }
     }
 
@@ -6802,8 +6827,10 @@ mod heap_set_tests {
         assert_eq!(heap.set_commits.get(), commits);
         assert!(buffer_weak.load().is_some() && view_weak.load().is_some());
         m.use_heap_cb(&heap, &mut attached, |_| panic!("already attached"));
+        assert_eq!(heap.set_commits.get(), commits, "removal-only commit defers to present");
+        m.flush_deferred_residency(true);
         assert_eq!(heap.set_commits.get(), commits + 1);
-        assert_set_matches(&heap);
+        assert_set_matches(&m, &heap);
         assert!(let_go(&m, || buffer_weak.load().is_none() && view_weak.load().is_none()));
     }
 
@@ -6829,7 +6856,7 @@ mod heap_set_tests {
         assert_eq!(set.allocationCount(), 2);
         assert!(set.containsAllocation(ProtocolObject::from_ref(&*textures[RETIRED_OBJECTS + 1].tex)));
         assert_eq!(set_calls(&m), (2, 0), "only the heap buffer and final texture were added");
-        assert_set_matches(&heap);
+        assert_set_matches(&m, &heap);
     }
 
     #[test]
@@ -6848,7 +6875,7 @@ mod heap_set_tests {
         assert!(heap.dirty.get());
         m.write_typed_buffer(&heap, 0, &buffer, ptr, 1024, Format::Rgba32Uint, true);
         m.clear_entry(&heap, 0);
-        assert_set_matches(&heap);
+        assert_set_matches(&m, &heap);
         assert_eq!(heap.set_commits.get(), commits, "reconciliation has no net change");
         assert_eq!(set_calls(&m), calls);
     }
@@ -6866,7 +6893,7 @@ mod heap_set_tests {
         }
         let mut attached = Vec::new();
         m.use_heap_cb(&heap, &mut attached, |_| {});
-        assert_set_matches(&heap);
+        assert_set_matches(&m, &heap);
         let commits = heap.set_commits.get();
         let (adds, removes) = set_calls(&m);
         for i in 0..3 {
@@ -6875,9 +6902,11 @@ mod heap_set_tests {
         assert_eq!(set_calls(&m), (adds, removes));
         assert!(weak.iter().all(|w| w.load().is_some()));
         m.use_heap_cb(&heap, &mut attached, |_| panic!("already attached"));
+        assert_eq!(heap.set_commits.get(), commits, "removal-only defers");
+        m.flush_deferred_residency(true);
         assert_eq!(heap.set_commits.get(), commits + 1);
         assert_eq!(set_calls(&m), (adds, removes + 3));
-        assert_set_matches(&heap);
+        assert_set_matches(&m, &heap);
         assert!(let_go(&m, || weak[..3].iter().all(|w| w.load().is_none())));
 
         // Drop with a committed retirement and a desired addition that Metal never saw.
@@ -6922,7 +6951,7 @@ mod heap_set_tests {
         let attaches = |heap: &Heap, attached_heaps: &mut Vec<*const Heap>| {
             let mut called = false;
             m.use_heap_cb(heap, attached_heaps, |_| called = true);
-            assert_set_matches(heap);
+            assert_set_matches(&m, heap);
             called
         };
         let mut first = Vec::new();
@@ -7005,7 +7034,7 @@ mod heap_set_tests {
         let held = || {
             // Match production use, including releasing objects retained for pending removals.
             m.use_heap_cb(&heap, &mut Vec::new(), |_| {});
-            assert_set_matches(&heap);
+            assert_set_matches(&m, &heap);
             set.allocationCount()
         };
         let texture = || m.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 2, 2)).unwrap();
