@@ -58,6 +58,8 @@ pub(crate) mod sync_model;
 #[cfg(target_os = "macos")]
 pub(crate) mod packet;
 #[cfg(target_os = "macos")]
+pub(crate) mod submit_owned;
+#[cfg(target_os = "macos")]
 pub(crate) mod heap_mirror;
 pub mod host;
 pub mod list;
