@@ -1032,9 +1032,9 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     }
 }
 
-/// One `Title::pump` under HoldSubmit for [`super::sync_model`]. Returns whether held work remains.
+/// One held piece under HoldSubmit for [`super::sync_model`], then TITLE is released.
 pub(crate) fn sync_model_pump_once() -> bool {
-    with_title_kind(Metric::HoldSubmit, |t| t.pump()).unwrap_or(false)
+    with_title_kind(Metric::HoldSubmit, |t| t.pump_budget(Some(1))).unwrap_or(false)
 }
 
 /// Worker-side ahead heap sync under HoldSync ([`super::sync_model`]).

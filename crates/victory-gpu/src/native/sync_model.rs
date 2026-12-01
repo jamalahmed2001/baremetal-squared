@@ -1,9 +1,13 @@
 //! Johnny sync model (`VICTORY_SYNC_MODEL=1`): guest `hold_segments` only; worker pumps. Off by default.
-//! Guest posts and returns — it does not wait. Named pins hand off to the worker after that pump.
+//! Guest posts and returns. Named pins hand off after that pump. `SUBMIT` owns the pump generation;
+//! TITLE is taken only per piece so record can run between pieces.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
+
+/// Orders the submit worker's pump generation (record uses TITLE between pieces).
+pub(crate) static SUBMIT: Mutex<()> = Mutex::new(());
 
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -85,6 +89,7 @@ fn ensure_worker() {
                         }
                         s.posted
                     };
+                    let _submit = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
                     while super::glue::sync_model_pump_once() {}
                     if super::heap_mirror::ahead_on() {
                         let budget =
@@ -107,6 +112,7 @@ fn ensure_worker() {
                     if !release.is_empty() {
                         let _ = super::glue::sync_model_release_named(release);
                     }
+                    drop(_submit);
                     {
                         let mut s = PUMP.lock().unwrap_or_else(|e| e.into_inner());
                         s.done = target;
