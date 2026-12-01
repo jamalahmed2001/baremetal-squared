@@ -3505,6 +3505,31 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     if !t.info.render_target() && t.info.flags & UNORDERED_ACCESS == 0 {
                         t.uploaded_mips = if r.blank { 0 } else { t.uploaded_mips | detiled_mips };
                     }
+                    #[cfg(target_os = "macos")]
+                    if super::title_tex_release::wanted() && !r.blank {
+                        // Inline holds_only_memory: `self` is already borrowed as `host`/`textures`.
+                        let memory_only = !t.info.render_target()
+                            && !t.gpu_written
+                            && t.info.desc().is_some_and(|d| !d.format.is_depth())
+                            && !host.ever_unordered(key);
+                        let write_oracle = texture_dirty_on();
+                        let host_may_read_tiled = t.info.format == 115 || !gpu_detile_on();
+                        let input = super::title_tex_release::ReleaseInput {
+                            memory_only,
+                            write_oracle_armed: write_oracle,
+                            host_may_read_tiled,
+                            read_observed: super::title_tex_release::is_poisoned(key),
+                        };
+                        // SAFETY: title texture memory range the upload just read.
+                        unsafe {
+                            super::title_tex_release::maybe_release_after_upload(
+                                key,
+                                t.info.memory.cast_mut(),
+                                t.info.size,
+                                input,
+                            );
+                        }
+                    }
                 }
                 Err(e) => {
                     // Count + stamp last so this content is not retried every frame; never stall.
@@ -3884,6 +3909,26 @@ impl Job {
             tiled.resize(self.size, 0);
         }
         let tiled = &mut tiled[..self.size];
+        #[cfg(target_os = "macos")]
+        if super::title_tex_release::wanted()
+            && !super::title_tex_release::allow_tiled_read(self.key)
+        {
+            // Fail closed: released pages may be zero; keep Metal, skip this prepare read.
+            let hash = self.last.unwrap_or_else(|| dirty_upload_stamp(self.key, self.serial, self.uploads));
+            return Ready {
+                key: self.key,
+                serial: self.serial,
+                bytes: self.size,
+                hash,
+                memory: wrap.unwrap_or(self.memory),
+                probe: hash,
+                unreadable: false,
+                blank: false,
+                levels: None,
+                gpu: None,
+                cost: [std::time::Duration::ZERO, std::time::Duration::ZERO, started.elapsed()],
+            };
+        }
         let unreadable = read_into(Some(&self.pools), self.memory, tiled, self.partial);
         let read = started.elapsed();
         let hash = content_hash(tiled);

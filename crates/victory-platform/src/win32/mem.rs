@@ -114,6 +114,15 @@ pub unsafe fn protect(addr: *mut u8, len: usize, prot: Protect) -> io::Result<Pr
     Ok(Protect(old))
 }
 
+/// Best-effort page discard (macOS: `MADV_FREE_REUSABLE`). On Windows this is a no-op success:
+/// offering pages back without a read trap is not wired here.
+///
+/// # Safety
+/// The range must be mapped by the caller.
+pub unsafe fn advise_reusable(_addr: *mut u8, _len: usize) -> io::Result<()> {
+    Ok(())
+}
+
 /// Gives the pages back and returns the range to reserved, no access.
 ///
 /// # Safety

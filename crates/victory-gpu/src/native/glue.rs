@@ -16,7 +16,7 @@ use crate::object::This;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use victory_backend::resources::{HeapKind};
+use victory_backend::resources::{HeapKind, ResourceBackend};
 use victory_metal::frame_time::{self, Metric, Timer};
 use victory_metal::metal::Metal;
 
@@ -1702,6 +1702,10 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     }
     drop(present);
     let presented = crate::queue::presented();
+    // Always-on one-line memory summary every 600 presents (task_info / atomics; no TITLE lock).
+    if presented > 0 && presented.is_multiple_of(600) {
+        memory_summary_line(presented);
+    }
     if crate::native::frame_trace::configured() {
         // Window uses the just-completed present index (FRAMES already bumped in PresentX).
         crate::native::frame_trace::snapshot_dirty(presented);
@@ -2942,6 +2946,61 @@ pub(crate) fn draw_counts() -> (u64, u64, u64, u64) {
     )
 }
 
+
+/// One-line memory summary every 600 presents: `task_info` footprint plus last-known Metal /
+/// title counters (atomics / try-lock; never blocks the present path on TITLE).
+fn memory_summary_line(presented: u64) {
+    #[cfg(target_os = "macos")]
+    let footprint_mib = victory_platform::mem::footprint() >> 20;
+    #[cfg(not(target_os = "macos"))]
+    let footprint_mib = 0usize;
+    // Best-effort snapshot without waiting on TITLE.
+    let (title_touched_mib, metal_tex_mib, metal_buf_mib) = match TITLE.try_lock() {
+        Ok(guard) => {
+            let Some(shared) = guard.as_ref() else {
+                tracing::info!(
+                    presented,
+                    footprint_mib,
+                    title_touched_mib = 0u64,
+                    metal_tex_mib = 0u64,
+                    metal_buf_mib = 0u64,
+                    "memory summary"
+                );
+                return;
+            };
+            let t = &shared.0;
+            let pools = t.host.memory();
+            let (_, tables) = pools.mappings();
+            let mut pool_lens = std::collections::HashMap::<usize, usize>::new();
+            for (_, _, p, _) in &tables {
+                pool_lens.insert(p.id, p.len);
+            }
+            let title_touched_mib = pool_lens.values().map(|&l| l as u64).sum::<u64>() >> 20;
+            let mut metal_tex = 0u64;
+            let mut seen = std::collections::HashSet::new();
+            for ttex in t.textures.values() {
+                let ptr = std::rc::Rc::as_ptr(&ttex.texture);
+                if seen.insert(ptr) {
+                    metal_tex += t.host.backend.texture_bytes(&ttex.texture);
+                }
+            }
+            let metal_all =
+                victory_backend::backend::ComputeBackend::allocated_bytes(&t.host.backend);
+            let metal_tex_mib = metal_tex >> 20;
+            let metal_buf_mib = metal_all.saturating_sub(metal_tex) >> 20;
+            (title_touched_mib, metal_tex_mib, metal_buf_mib)
+        }
+        Err(_) => (0u64, 0u64, 0u64),
+    };
+    tracing::info!(
+        presented,
+        footprint_mib,
+        title_touched_mib,
+        metal_tex_mib,
+        metal_buf_mib,
+        "memory summary"
+    );
+}
 
 /// The frame log's line of native draw counters, and the commands dropped by kind (kept out of
 /// `PresentX`, whose frame it would otherwise enlarge).
