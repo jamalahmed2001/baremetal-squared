@@ -106,6 +106,15 @@ pub fn title_pipeline_held() -> bool {
 /// Frame-time guest/host accounting (`VICTORY_TRACE_FRAME_TIME`).
 #[cfg(target_os = "macos")]
 pub use victory_metal::frame_time;
+
+/// Johnny zero-copy XMem physical heaps (`VICTORY_METAL_PHYSICAL_HEAPS=1`).
+#[cfg(target_os = "macos")]
+pub use victory_metal::{MetalPhysicalHeap, metal_detach_view, metal_physical_heaps};
+
+#[cfg(not(target_os = "macos"))]
+pub fn metal_physical_heaps() -> bool {
+    false
+}
 #[cfg(windows)]
 pub use watch::{
     Writing as KernelWrite, fault_tracking, title_memory_aliased, title_memory_remapped,
