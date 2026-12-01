@@ -117,6 +117,9 @@ mod descriptor_batch;
 mod mirror_cache;
 #[path = "table_clean.rs"]
 mod table_clean;
+#[cfg(target_os = "macos")]
+#[path = "raw_publish.rs"]
+pub mod raw_publish;
 pub use mirror_cache::DescriptorBackend;
 
 pub struct NativeHost<B: DescriptorBackend> {
@@ -3627,6 +3630,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // Inclusive of mirror() calls; report separately so they are not added twice to mirror.
         #[cfg(target_os = "macos")]
         let _remirror = Timer::counted(Metric::Remirror, Metric::Remirrors);
+        #[cfg(target_os = "macos")]
+        if raw_publish::skips_remirror() {
+            return;
+        }
         if self.try_remirror_parallel(root, binding) {
             return;
         }
@@ -6011,6 +6018,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         {
             let _sync = Timer::counted(Metric::Remirror, Metric::Remirrors);
             self.sync_heaps(None);
+            self.raw_publish_flush();
         }
         let _tables = self.clean_tables.begin(self.table_clean);
         self.prep_scope.set(self.prep_scope.get() + 1);

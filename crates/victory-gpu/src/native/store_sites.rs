@@ -100,9 +100,32 @@ pub(crate) fn use_marks() -> bool {
     true
 }
 
+/// Start of the adopted view heap, if any (`VICTORY_STORE_SITES` / raw publish).
+pub(crate) fn adopted_start() -> Option<u64> {
+    let start = MARKS.start.load(Acquire);
+    (MARKS.len.load(Relaxed) != 0).then_some(start)
+}
+
+/// Slot count of the adopted view heap.
+pub(crate) fn adopted_count() -> Option<usize> {
+    ADOPTED
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|a| a.count)
+}
+
+fn adopt_wanted() -> bool {
+    wanted()
+        || matches!(
+            std::env::var("VICTORY_RAW_HEAP_PUBLISH").ok().as_deref(),
+            Some("1" | "check")
+        )
+}
+
 /// Adopt the first shader-visible resource heap for slot marks.
 pub(crate) fn adopt(start: u64, count: usize, kind_resource: bool) {
-    if !wanted() || !kind_resource || count == 0 {
+    if !adopt_wanted() || !kind_resource || count == 0 {
         return;
     }
     let mut adopted = ADOPTED.write().unwrap_or_else(|e| e.into_inner());
