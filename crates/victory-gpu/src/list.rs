@@ -2668,7 +2668,7 @@ mod tests {
         assert!(!pure_read_state(0), "COMMON is not a pure transition");
         assert!(!pure_read_state(0x8), "UAV");
         assert!(!pure_read_state(0x4), "RENDER_TARGET");
-    
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
