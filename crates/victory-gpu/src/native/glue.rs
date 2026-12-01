@@ -1718,6 +1718,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
             super::frame_depth::frame_depth() as u64,
         );
     }
+    frame_time::pace(presented);
     let timing = frame_time::report();
     if let Some(snap) = timing {
         crate::native::frame_trace::on_present(
