@@ -1590,7 +1590,7 @@ mod tests {
         assert_eq!((m.message_count)(acp), 1, "disconnected");
         (m.release)(acp);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
-    
+    }
 
     fn acp_methods(acp: *mut Acp) -> &'static AcpMethods {
         unsafe { &*(*acp).functions().cast::<AcpMethods>() }

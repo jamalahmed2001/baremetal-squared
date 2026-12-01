@@ -2525,7 +2525,7 @@ mod tests {
         let r = current(hub, GAMEPAD_KIND, 1).unwrap();
         assert_eq!(pad(r), physical);
         release(r);
-    
+    }
 
     /// `expose_object` swaps each object's table in place via AtomicPtr first word.
     #[test]

@@ -799,7 +799,7 @@ mod tests {
         let bad = desc(256, 256, 1, 28, 0x103);
         assert_eq!(XGCreateTextureComputer(&bad, &mut c), E_INVALIDARG);
         assert!(module().exports.len() == 2);
-    
+    }
 
     #[test]
     fn a_table_the_bridge_stores_in_the_first_word_is_the_computers() {
