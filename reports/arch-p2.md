@@ -53,22 +53,29 @@ Old binary still **waits** in `pump_async`. World medians (draws 3000–6000, wa
 n=92 &lt; 250 bar — treat as **ASSUMED** directionally (matches the fault quote’s wall/hold_submit/mirrors/gpu_idle).  
 guest_host **68** while lock_held **308**: worker holds TITLE during pump; guest blocks on the wait — **no overlap**. **CONFIRMED** serialiser = post-then-wait + TITLE on pump.
 
-### AFTER (all four classes, bin `b60fa089d2e8cea6`)
+### AFTER (all four classes, bin `b60fa089d2e8cea6`) — `runs/archp2-after-queued-173157`
 
-**BLOCKED** on shared `game.lock` — `wt-g2` (and `wt-presentfix`) held the lock when the after band was queued. Waiter: `runs/archp2-after-queued-*/` (PID in `waiter.pid`). Paste medians here when n&gt;250:
+Reached frame ~3200 during load, then **SIGTERM** (`signal=15`) at 17:33:54Z — not a host crash. **No world band** (draws stayed ~11/frame; load, not 3000–6000).
 
-| | wall | lock_held | lock_wait | gpu_idle | frame_depth | mirrors | gpu | draws | picture |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| after | *pending* | | | | expect ≥2 | | | | |
+Early load signals (not the bar):
+
+| signal | value | note |
+|---|---|---|
+| `frame_depth` | **2** | class 3 default on |
+| `hold_mirror` | **0.0** | class 4: Create*View not applied on record thread |
+| `mirrors` | ~44 / load frame | not the world 103k path |
+| `hold_submit` | ~0.0–0.4 | guest post path |
+
+World after table: **BLOCKED** (killed before world).
 
 ### Per-class world A/B
 
 | class | before → after world | status |
 |---|---|---|
-| 1 post-without-wait | wait band above → after pending | code **CONFIRMED**; world after **BLOCKED** (lock) |
-| 2 SUBMIT + piece TITLE | same stack band | code **CONFIRMED**; world **BLOCKED** |
-| 3 depth default 2 | frame_depth 1 in before | code **CONFIRMED**; world **BLOCKED** |
-| 4 mirrors on worker | device_mirrors still ~19k on before (guest flush) | code **CONFIRMED**; remirror ~103k still on execute path — **ASSUMED** device flush moves off record; remirror count **FLAT** until heap model changes |
+| 1 post-without-wait | wait band above → no world after | code **CONFIRMED**; world after **BLOCKED** (SIGTERM in load) |
+| 2 SUBMIT + piece TITLE | same | code **CONFIRMED**; world **BLOCKED** |
+| 3 depth default 2 | before depth 1; after load depth **2** | code **CONFIRMED**; load signal **CONFIRMED**; world **BLOCKED** |
+| 4 mirrors on worker | before device_mirrors ~19k on guest; after load `hold_mirror` 0 | code **CONFIRMED**; remirror 103k on execute still **ASSUMED FLAT** for wall |
 
 ## Bar check
 
@@ -78,8 +85,8 @@ Wanted: `lock_held`/`lock_wait` small, `gpu_idle` small, `frame_depth >= 2`, `wa
 |---|---|
 | Fault serialisation named | **CONFIRMED** |
 | Four class commits on `perf/arch-p2` | **CONFIRMED** |
-| World after proves wall → gpu | **BLOCKED** (game.lock) |
-| Intermediate per-class bands n&gt;250 | **BLOCKED** (one game; after not started) |
+| World after proves wall → gpu | **BLOCKED** (SIGTERM before world; n=0 world) |
+| Intermediate per-class bands n&gt;250 | **BLOCKED** |
 | ~103k mirrors gone | **FLAT** expected for remirror-during-execute; class 4 only moves Create*View apply |
 
 ## Picture
