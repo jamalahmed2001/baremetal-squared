@@ -597,7 +597,14 @@ int rt_store_hook_arm(const u64 *starts, const u64 *ends, unsigned n, u64 page) 
   return rt_store_hook_on;
 }
 
+/* Lifted units may call the slow path by name (cold-path symbol). Keep a thin hot wrapper. */
+void rt_note_store_n_slow(u8 *p, u64 n);
 void rt_note_store_n(u8 *p, u64 n) {
+  if (!rt_store_hook_on) return;
+  rt_note_store_n_slow(p, n);
+}
+
+void rt_note_store_n_slow(u8 *p, u64 n) {
   if (!rt_store_hook_on) return;
   if (tls_store_gen != store_gen) {
     tls_store_gen = store_gen;
