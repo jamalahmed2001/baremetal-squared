@@ -14,16 +14,15 @@ pub fn feed_ahead() -> bool {
     })
 }
 
-/// One segment per piece when set. Default off: short CBs (~0.5 ms) with host gaps
-/// pay a DVFS tax on busy `gpu` (`reports/gpu-efficiency.md`); batching segments
-/// keeps ~2 ms/CB like depth-1 runs.
+/// One segment per piece when set. Default off (DVFS); on under `VICTORY_PACKET_SPLIT` so each
+/// TITLE hold is one segment (G4 load held 90–700 ms on fat pieces).
 pub fn flush_each_segment() -> bool {
     static FLUSH: OnceLock<bool> = OnceLock::new();
     let want = *FLUSH.get_or_init(|| {
-        std::env::var("VICTORY_FEED_FLUSH_SEGMENTS")
-            .ok()
-            .map(|v| v == "1")
-            .unwrap_or(false)
+        if let Ok(v) = std::env::var("VICTORY_FEED_FLUSH_SEGMENTS") {
+            return v == "1";
+        }
+        super::packet::enabled()
     });
     want && feed_ahead() && super::frame_depth::frame_depth() >= 2
 }
