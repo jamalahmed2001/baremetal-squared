@@ -485,6 +485,8 @@ pub struct Texture {
     tex: Retained<ProtocolObject<dyn MTLTexture>>,
     /// What the pixels are as Metal reads them: sizes the CPU transfers' bounds check.
     format: Format,
+    /// Slice count a layered color attachment covers (`setRenderTargetArrayLength`).
+    target_layers: usize,
     /// Present reuses the display-value view instead of allocating an sRGB view each frame.
     present_view: std::cell::OnceCell<Retained<ProtocolObject<dyn MTLTexture>>>,
     /// Fitted format/type/mip/slice views. A view retains the Metal parent; that parent does
@@ -2015,7 +2017,7 @@ impl ResourceBackend for Metal {
             .dev
             .newTextureWithDescriptor(&td)
             .ok_or("newTextureWithDescriptor failed")?;
-        Ok(Texture { tex, format: d.format, present_view: Default::default(), views: Default::default() })
+        Ok(Texture { tex, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default() })
     }
 
     fn create_texture_view(&self, t: &Texture, v: &ViewDesc) -> Result<Texture, String> {
@@ -2091,7 +2093,16 @@ impl ResourceBackend for Metal {
             views.insert(key, tex.clone());
             tex
         };
-        Ok(Texture { tex, format: title_format, present_view: Default::default(), views: Default::default() })
+        Ok(Texture { tex, format: title_format, target_layers: 1, present_view: Default::default(), views: Default::default() })
+    }
+
+    fn create_layered_target_view(&self, t: &Texture, v: &ViewDesc) -> Result<Texture, String> {
+        let mut view = self.create_texture_view(t, v)?;
+        if view.tex.textureType() != MTLTextureType::Type2DArray || view.tex.arrayLength() != v.slices.1 {
+            return Err("layered attachment does not cover the requested 2D array slices".into());
+        }
+        view.target_layers = v.slices.1;
+        Ok(view)
     }
 
     fn create_texture_over_memory(
@@ -2121,7 +2132,7 @@ impl ResourceBackend for Metal {
             .buf
             .newTextureWithDescriptor_offset_bytesPerRow(&td, offset, row_pitch)
             .ok_or("buffer-backed texture refused (offset, pitch or format)")?;
-        Ok(Texture { tex, format: d.format, present_view: Default::default(), views: Default::default() })
+        Ok(Texture { tex, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default() })
     }
 
     fn linear_alignment(&self, f: Format) -> usize {
@@ -4907,7 +4918,7 @@ impl Metal {
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         target: &Texture,
-        color: [f32; 4],
+        color: [f64; 4],
         rects: &[ClearRect],
         set_on_queue: bool,
         order: Ordering<'_>,
@@ -4931,10 +4942,8 @@ impl Metal {
         {
             return Err("rectangular color clear requires a single-sampled 2D color target".into());
         }
-        if target.format.is_depth()
-            || !target.tex.usage().contains(MTLTextureUsage::RenderTarget)
-        {
-            return Err("rectangular color clear requires a renderable color format".into());
+        if target.format.is_depth() {
+            return Err("rectangular color clear requires a color format".into());
         }
 
         // Private RT scratch (no CPU map); retained CB keeps it alive until blits finish.
@@ -4953,6 +4962,7 @@ impl Metal {
         let scratch = Texture {
             tex: self.dev.newTextureWithDescriptor(&td).ok_or("no rectangular clear texture")?,
             format: target.format,
+            target_layers: 1,
             present_view: Default::default(),
             views: Default::default(),
         };
@@ -4967,18 +4977,21 @@ impl Metal {
             order,
             attached_heaps,
         )?;
+        let scratch = &scratch;
         let copies: Vec<_> = regions
             .into_iter()
-            .map(|(dst_origin, size)| BlitOp::CopyTexture {
-                src: &scratch,
-                src_mip: 0,
-                src_slice: 0,
-                src_origin: [0, 0, 0],
-                size,
-                dst: target,
-                dst_mip: 0,
-                dst_slice: 0,
-                dst_origin,
+            .flat_map(|(dst_origin, size)| {
+                (0..target.target_layers).map(move |layer| BlitOp::CopyTexture {
+                    src: scratch,
+                    src_mip: 0,
+                    src_slice: 0,
+                    src_origin: [0, 0, 0],
+                    size,
+                    dst: target,
+                    dst_mip: 0,
+                    dst_slice: layer,
+                    dst_origin,
+                })
             })
             .collect();
         self.encode_blit(cb, &copies, order)
@@ -5048,6 +5061,14 @@ impl Metal {
             }
         }
         let desc = MTLRenderPassDescriptor::new();
+        let attachments = || rp.color.iter().map(|c| c.texture).chain(rp.depth.iter().map(|d| d.texture));
+        let layers = attachments().map(|t| t.target_layers).max().unwrap_or(1);
+        if layers > 1 {
+            if attachments().any(|t| t.target_layers != layers) {
+                return Err("layered render attachments have different slice counts".into());
+            }
+            desc.setRenderTargetArrayLength(layers);
+        }
         desc.setRenderTargetWidth(rt_size.0);
         desc.setRenderTargetHeight(rt_size.1);
         if targetless {
@@ -5062,10 +5083,10 @@ impl Metal {
                 Some(v) => {
                     a.setLoadAction(MTLLoadAction::Clear);
                     a.setClearColor(MTLClearColor {
-                        red: v[0] as f64,
-                        green: v[1] as f64,
-                        blue: v[2] as f64,
-                        alpha: v[3] as f64,
+                        red: v[0],
+                        green: v[1],
+                        blue: v[2],
+                        alpha: v[3],
                     });
                 }
                 None => a.setLoadAction(MTLLoadAction::Load),
@@ -5843,7 +5864,7 @@ mod render_target_tests {
     use super::*;
     use objc2_foundation::NSString;
 
-    fn draw_green_triangles(metal: &Metal, target: &Texture, clear: Option<[f32; 4]>, viewports: &[Option<Viewport>]) {
+    fn draw_green_triangles(metal: &Metal, target: &Texture, clear: Option<[f64; 4]>, viewports: &[Option<Viewport>]) {
         let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
         let library = metal.dev.newLibraryWithSource_options_error(&NSString::from_str(r#"
             #include <metal_stdlib>

@@ -875,42 +875,73 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// What an unordered access clear of `view` clears: the level of a texture the view names
-    /// (the plane of its twin, for a depth texture), as an attachment, with a description for
-    /// traces; or a buffer view's range. A texture the host has not realized gives `None`.
+    /// (the plane of its twin, for a depth texture), as an attachment, with its host format when
+    /// known and a description for traces; or a buffer view's range. A texture the host has not
+    /// realized gives `None`.
     #[cfg(target_os = "macos")]
     pub(crate) fn unordered_clear_target(&self, view: &crate::descriptor::View) -> Option<(ClearTarget<B>, String, (u32, u32))> {
         let resources = self.resources.borrow();
         match decode(view, &resources)? {
             Decoded::Buffer { addr, size, .. } => Some((ClearTarget::Buffer(addr, size as usize), "buffer".into(), (size, 0))),
-            Decoded::Image { resource, mips, .. } => {
+            Decoded::Image { resource, mips, slices, .. } => {
                 let Some(Res::Texture(texture)) = resources.get(&resource) else { return None };
                 let texture = texture.clone();
-                let info = texture_info_of(resource);
-                let (format, size) = info.map_or((0, (0, 0)), |i| (i.format, (i.width, i.height)));
+                let regions = super::uav_clear_regions::on();
+                let info = texture_info_of(resource).or_else(|| {
+                    let (address, desc) = regions.then(|| super::uav_clear_regions::placed_texture(view)).flatten()?;
+                    crate::resource::placed_info(address, desc)
+                });
+                let (format, size) = info.as_ref().map_or((0, (0, 0)), |i| (i.format, (i.width, i.height)));
                 if let Some((plane, _)) = self.twin_plane(resource, &texture, view) {
-                    return Some((ClearTarget::Texture(plane), format!("depth twin of format {format}"), size));
+                    return Some((ClearTarget::Texture(plane.clone(), self.twin_clear_format(resource, &plane, view)), format!("depth twin of format {format}"), size));
                 }
                 if self.depths.borrow().contains_key(&resource) {
                     return None;
                 }
-                // shortcut: only a texture that is also a render target can be an attachment;
-                // one that is unordered access alone is not cleared (a blit from a filled
-                // buffer would do it). Upgrade when a title's clear of such a texture is seen
-                // (`glue::clear_unordered` warns once).
-                if !self.clearable.borrow().contains(&resource) {
+                let attachable = self.clearable.borrow().contains(&resource);
+                let mip = mips.map_or(0, |m| m.0 as usize);
+                if regions
+                    && let Some(desc) = info.and_then(|i| i.desc())
+                    && desc.dim != TexDim::D3
+                {
+                    let target = super::uav_clear_regions::target(&self.backend, texture, &desc, mip, slices, attachable)?;
+                    return Some((target, format!("texture of format {format} level {mip}"), size));
+                }
+                if !attachable {
                     return None;
                 }
-                let mip = mips.map_or(0, |m| m.0 as usize);
+                let own = info_format(resource);
                 let target = if mip == 0 {
                     texture
                 } else {
-                    let own = info_format(resource)?;
-                    Rc::new(self.backend.create_texture_view(&texture, &ViewDesc { format: own, mips: (mip, 1), slices: (0, usize::MAX), swizzle: ViewDesc::IDENTITY, }).ok()?)
+                    Rc::new(self.backend.create_texture_view(&texture, &ViewDesc { format: own?, mips: (mip, 1), slices: (0, usize::MAX), swizzle: ViewDesc::IDENTITY, }).ok()?)
                 };
-                Some((ClearTarget::Texture(target), format!("texture of format {format} level {mip}"), size))
+                Some((ClearTarget::Texture(target, own), format!("texture of format {format} level {mip}"), size))
             }
             Decoded::Sampler { .. } => None,
         }
+    }
+
+    /// The format an unordered access clear of `view` writes to twin `plane` of depth texture
+    /// `resource` in: the plane's own (`twin::plane_formats`), whatever the view's, as the plane
+    /// is a texture of that format; but R16_UNORM for a 16-bit unorm view of a float plane (the
+    /// console's 16-bit depth held as host float depth), so a uint clear's 16 bits are its value.
+    #[cfg(target_os = "macos")]
+    fn twin_clear_format(&self, resource: usize, plane: &Rc<B::Texture>, view: &crate::descriptor::View) -> Option<Format> {
+        use crate::descriptor::View;
+        let desc = self.depths.borrow().get(&resource)?.1;
+        let twins = self.twins.borrow();
+        let i = twins.get(&resource)?.as_ref()?.planes.iter().position(|p| Rc::ptr_eq(&p.texture, plane))?;
+        let physical = twin::plane_formats(desc.format)?.get(i)?.0;
+        let requested = match view {
+            View::Unordered(_, _, Some(d)) => super::descriptors::format(d[0]),
+            View::Placed(_, _, d) => super::descriptors::format(d[0]),
+            _ => None,
+        };
+        Some(match (physical, requested) {
+            (Format::R32Float, Some(Format::R16Unorm)) => Format::R16Unorm,
+            _ => physical,
+        })
     }
 
     /// The title texture the table bound at root `slot` shows at `entry` (debugging).
@@ -6768,10 +6799,15 @@ fn parse_root_values_filter(raw: &str) -> RootValuesFilter {
 /// What an unordered access clear writes ([`NativeHost::unordered_clear_target`]).
 #[cfg(target_os = "macos")]
 pub(crate) enum ClearTarget<B: GraphicsBackend> {
-    Texture(Rc<B::Texture>),
+    /// The attachment and the host format a clear writes it in (`None`: not known, a texture
+    /// the title did not describe).
+    Texture(Rc<B::Texture>, Option<Format>),
+    /// Clear through a scratch attachment and blit into this texture.
+    StagedTexture(Rc<B::Texture>, Option<Format>),
     /// Title address and length.
     Buffer(u64, usize),
 }
+
 
 /// The host format of title texture `r`.
 #[cfg(target_os = "macos")]

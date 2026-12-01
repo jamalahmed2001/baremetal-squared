@@ -2370,6 +2370,76 @@ fn check_rectangular_color_clear(
     }
 }
 
+/// UAV clears honour the view's mip, array slices, and optional rectangles; pixels outside stay.
+#[test]
+fn unordered_clear_keeps_pixels_outside_the_requested_mip_slices_and_rect() {
+    use crate::list::Rect;
+    let Some(pool) = pool(9594, 16) else { return };
+    let mut slots = [0u64; 4];
+    let handle = slots.as_mut_ptr() as u64;
+    let cases = [
+        (4, 1, 28), (5, 1, 28), (4, 0, 28),
+        (4, 1, 42), (5, 1, 42), (4, 0, 42), (5, 0, 42),
+        (4, 1, 43),
+    ];
+    for (flags, rect_count, format) in cases {
+        // Neither the unsigned nor the signed value can survive an f32 round trip.
+        let (method, color, cleared) = if matches!(format, 42 | 43) {
+            let value = 0xf000_0001u32;
+            (0x1a8, [value, 0, 0, 0], value.to_ne_bytes())
+        } else {
+            (0x1b0, [1f32, 0., 0., 1.].map(f32::to_bits), [255, 0, 0, 255])
+        };
+        let resource = crate::resource::test_texture_array_at(
+            pool.va(0), (8, 8), 2, 3, format, Swizzle::LINEAR.0, flags,
+        );
+        let key = resource as usize;
+        with_title(|title| {
+            let texture = title.texture_of(key).unwrap();
+            // Model data written by an earlier GPU operation. A new UAV-only
+            // texture would still take its first upload from title memory.
+            title.sync_dirty();
+            title.gpu_written(key);
+            for layer in 0..3 {
+                for mip in 0..2 {
+                    let w = 8 >> mip;
+                    let initial = [17, layer as u8, mip as u8, 255].repeat(w * w);
+                    title.host.backend.upload_texture(&texture, mip, layer, &initial, w * 4, 0);
+                }
+            }
+        }).unwrap();
+        let desc = [format, 5, 1, 1, 2, 0, 0, 0, 0, 0];
+        crate::descriptor::create_uav(std::ptr::null(), resource, std::ptr::null(), &desc, handle);
+        let list = crate::list::test_list(false, std::ptr::null());
+        let clear = slot::<extern "system" fn(This, u64, u64, This, *const [u32; 4], u32, *const Rect)>(list, method);
+        let mut rect = Rect { left: 1, top: 0, right: 2, bottom: 1 };
+        clear(list, 0, handle, resource, &color, rect_count, &rect);
+        rect.left = 0;
+        std::hint::black_box(rect);
+        run_title_list(list);
+        with_title(|title| {
+            let texture = title.texture_of(key).unwrap();
+            for layer in 0..3 {
+                for mip in 0..2 {
+                    let w = 8 >> mip;
+                    let mut data = vec![0; w * w * 4];
+                    title.host.backend.read_texture(&texture, mip, layer, &mut data, w * 4, 0);
+                    for (index, pixel) in data.as_chunks::<4>().0.iter().enumerate() {
+                        let expected = if mip == 1 && layer >= 1 && (rect_count == 0 || index == 1) {
+                            cleared
+                        } else {
+                            [17, layer as u8, mip as u8, 255]
+                        };
+                        assert_eq!(*pixel, expected, "format {format}, flags {flags}, mip {mip}, layer {layer}, pixel {index}");
+                    }
+                }
+            }
+        }).unwrap();
+        slot::<extern "system" fn(This) -> u32>(list, 0x10)(list);
+        slot::<extern "system" fn(This) -> u32>(resource, 0x10)(resource);
+    }
+}
+
 /// Closes title list `list`, submits it and waits for the GPU to run it.
 fn run_title_list(list: This) {
     let (q, f) = (crate::queue::test_queue(false), {

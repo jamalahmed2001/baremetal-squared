@@ -358,6 +358,14 @@ pub trait ResourceBackend: ComputeBackend {
         tex: &Self::Texture,
         view: &ViewDesc,
     ) -> Result<Self::Texture, String>;
+    /// A render attachment that addresses every array slice selected by the view.
+    fn create_layered_target_view(
+        &self,
+        tex: &Self::Texture,
+        view: &ViewDesc,
+    ) -> Result<Self::Texture, String> {
+        self.create_texture_view(tex, view)
+    }
     /// A 2D, single-mip texture whose texels are the title memory at `title` (zero copy): no upload,
     /// CPU and GPU see the same bytes. `title` and `row_pitch` must be multiples of `linear_alignment`.
     fn create_texture_over_memory(
@@ -719,8 +727,9 @@ pub struct MeshPipelineDesc<'a> {
 
 pub struct ColorTarget<'a, B: GraphicsBackend + ?Sized> {
     pub texture: &'a B::Texture,
-    /// `None` loads the previous contents.
-    pub clear: Option<[f32; 4]>,
+    /// `None` loads the previous contents. Doubles, as Metal's clear colour: one holds every
+    /// 32-bit integer exactly (an integer target's clear).
+    pub clear: Option<[f64; 4]>,
 }
 
 pub struct DepthTarget<'a, B: GraphicsBackend + ?Sized> {
@@ -900,7 +909,7 @@ pub enum Pass<'a, B: GraphicsBackend + ?Sized> {
     Blit(Vec<BlitOp<'a, B>>),
     ClearColorRects {
         target: &'a B::Texture,
-        color: [f32; 4],
+        color: [f64; 4],
         rects: &'a [ClearRect],
     },
     Upscale(UpscalePass<'a, B>),

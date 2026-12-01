@@ -1890,20 +1890,26 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
     });
 }
 
-/// `ClearUnorderedAccessViewUint` / `...Float` of the view at descriptor slot `cpu` (ignored on
-/// the native host before): a texture view's level is cleared as a render pass's load action
-/// does, if the texture is also a render target; a depth texture's on the plane of its
-/// writable twin the view names; a buffer view is filled, when the value is one byte repeated
-/// (what a fill can write). Grand Theft Auto VI was not seen calling these in its first world
-/// frames (2026-11-27), so this is exercised by the GPU test only.
-/// shortcut: the whole view, whatever the rectangles; slice 0 of an array; a texture that is
-/// unordered access alone is not cleared (`NativeHost::unordered_clear_target`).
-pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: bool) {
+/// `ClearUnorderedAccessViewUint` / `...Float` of the view at descriptor slot `cpu`: a texture
+/// view's selected mip/slices (and optional rectangles) clear as a render pass load or via a
+/// scratch blit for UAV-only targets; a depth twin plane in its own format; a buffer filled when
+/// its element is one byte repeated. Uint clears copy each value's low bits ([`super::uav_clear`]).
+pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: bool, rects: &[crate::list::Rect]) {
     let Some(view) = crate::descriptor::view(cpu) else {
         warn_once("an unordered access clear of a slot without a view");
         return;
     };
     with_list(this, |t, l| {
+        let regions = super::uav_clear_regions::on();
+        let placed = regions.then(|| super::uav_clear_regions::placed_texture(&view)).flatten();
+        if let Some((address, desc)) = placed {
+            let key = super::textures::placed_key(address, desc);
+            if let Some(info) = crate::resource::placed_info(address, desc)
+                && let Some((pool, _)) = t.host.memory().resolve(address, 1)
+            {
+                t.placed_view(address, key, pool.id, info, false);
+            }
+        }
         // The texture the view names is realized first (the host only knows realized ones).
         if let crate::descriptor::View::Unordered(r, ..) = &view
             && crate::resource::is_resource(*r as This)
@@ -1924,19 +1930,43 @@ pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: boo
                 seen.push((what, values, float));
             }
         }
+        use super::host::ClearTarget;
+        let staged = matches!(target, ClearTarget::StagedTexture(..));
         match target {
-            super::host::ClearTarget::Texture(texture) => {
-                let color = if float { values.map(f32::from_bits) } else { values.map(|v| v as f32) };
-                l.list.clear_render_target(&texture, color);
-            }
-            super::host::ClearTarget::Buffer(addr, len) => {
-                let bytes = values[0].to_le_bytes();
-                if bytes.iter().all(|&b| b == bytes[0]) {
-                    l.list.fill(addr, len, bytes[0]);
+            ClearTarget::Texture(texture, format) | ClearTarget::StagedTexture(texture, format) => {
+                let color = if values == [0; 4] {
+                    [0.0; 4]
+                } else if float {
+                    values.map(|v| f64::from(f32::from_bits(v)))
+                } else if let Some(color) = format.and_then(|f| super::uav_clear::uint_clear_color(f, values)) {
+                    color
                 } else {
-                    warn_once("an unordered access clear of a buffer to a value that is not one byte repeated: not done");
+                    warn_once("an unordered access uint clear of a texture whose format no clear colour sets to those bits: not done");
+                    return;
+                };
+                if regions {
+                    match view {
+                        crate::descriptor::View::Unordered(resource, ..) => trace_bump(resource, 1),
+                        _ => {
+                            if let Some((address, desc)) = placed {
+                                trace_bump(super::textures::placed_key(address, desc), 1);
+                            }
+                        }
+                    }
+                }
+                if regions && !rects.is_empty() {
+                    l.list.clear_render_target_rects_exact(&texture, color, rects);
+                } else if staged {
+                    let whole = crate::list::Rect { left: 0, top: 0, right: i32::MAX, bottom: i32::MAX };
+                    l.list.clear_render_target_rects_exact(&texture, color, &[whole]);
+                } else {
+                    l.list.clear_render_target_exact(&texture, color);
                 }
             }
+            ClearTarget::Buffer(addr, len) => match super::uav_clear::buffer_clear_byte(&view, values, float) {
+                Some(byte) => l.list.fill(addr, len, byte),
+                None => warn_once("an unordered access clear of a buffer to an element that is not one byte repeated: not done"),
+            },
         }
     });
 }
