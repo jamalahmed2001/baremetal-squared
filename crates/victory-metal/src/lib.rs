@@ -16,6 +16,8 @@ pub mod disk;
 #[cfg(target_os = "macos")]
 pub mod frame_time;
 #[cfg(target_os = "macos")]
+pub mod encode;
+#[cfg(target_os = "macos")]
 pub mod efficiency;
 #[cfg(target_os = "macos")]
 pub mod frame_replay;

@@ -324,6 +324,10 @@ metrics! {
     PresentThreadHost => ("present_thread_host_ms", Ms),
     PresentThreadTitleWait => ("present_thread_title_wait_ms", Ms),
     PresentThreadBlocked => ("present_thread_blocked_ms", Ms),
+    EncodeWorkers => ("encode_workers", Count),
+    EncodePieces => ("encode_pieces", Count),
+    EncodeCbs => ("encode_cbs", Count),
+    EncodeFails => ("encode_fails", Count),
 }
 
 const N: usize = FIELDS.len();

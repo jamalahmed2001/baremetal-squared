@@ -2431,6 +2431,9 @@ impl GraphicsBackend for Metal {
             self.trace_enc.borrow_mut().clear();
             self.trace_args.borrow_mut().clear();
         }
+        if self.want_parallel_encode(work.passes.len()) {
+            return self.submit_passes_parallel(queue, work);
+        }
         let mut cb = self.new_command_buffer(queue).map_err(SubmitFailure::uncommitted)?;
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut label = String::new();
@@ -2838,6 +2841,406 @@ impl Metal {
         out[..len].copy_from_slice(unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>(), len) });
         true
     }
+}
+
+impl Metal {
+    fn want_parallel_encode(&self, pass_count: usize) -> bool {
+        self.encode_parallel
+            && self.residency_sets
+            && !self.trace_fails
+            && self.gate_stats.is_none()
+            && !gpu_passes::enabled()
+            && pass_count >= 2
+    }
+
+    fn flush_heaps_in_passes(&self, passes: &[Pass<'_, Metal>]) {
+        let mut seen = HashSet::new();
+        for pass in passes {
+            let heaps = match pass {
+                Pass::Compute(ds) => ds
+                    .iter()
+                    .flat_map(|d| [d.heaps.resource, d.heaps.sampler])
+                    .flatten()
+                    .collect::<Vec<_>>(),
+                Pass::Render(rp) => rp
+                    .draws
+                    .iter()
+                    .flat_map(|d| [d.heaps.resource, d.heaps.sampler])
+                    .flatten()
+                    .collect(),
+                Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Upscale(_) => Vec::new(),
+            };
+            for h in heaps {
+                let p = std::ptr::from_ref(h) as usize;
+                if seen.insert(p) && h.dirty.get() {
+                    h.commit_set(self);
+                }
+            }
+        }
+    }
+
+    fn encode_pass_into(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        pass: &Pass<'_, Metal>,
+        set_on_queue: bool,
+        order: Ordering<'_>,
+        attached_heaps: &mut Vec<*const Heap>,
+    ) -> Result<(), String> {
+        match pass {
+            Pass::Compute(dispatches) => {
+                let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
+                self.encode_compute(cb, dispatches, set_on_queue, order, attached_heaps)
+            }
+            Pass::Render(rp) => {
+                let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
+                self.encode_render(cb, rp, set_on_queue, order, attached_heaps)
+            }
+            Pass::Blit(ops) => {
+                let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);
+                self.encode_blit(cb, ops, order)
+            }
+            Pass::ClearColorRects { target, color, rects } => {
+                let _encode = Timer::counted(Metric::EncRender, Metric::PassesClear);
+                self.encode_color_clear_rects(cb, target, *color, rects, set_on_queue, order, attached_heaps)
+            }
+            Pass::Upscale(u) => {
+                let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
+                self.encode_metalfx(cb, u, order)
+            }
+        }
+    }
+
+    /// Parallel path for [`GraphicsBackend::submit_passes`]: encode pieces concurrently, commit in order.
+    fn submit_passes_parallel(
+        &self,
+        queue: &Queue,
+        work: &PassSubmission<'_, Self>,
+    ) -> Result<(), SubmitFailure> {
+        let workers = crate::encode::workers();
+        let chunk = crate::encode::capped_chunk_size(work.passes.len(), workers);
+        let n_pieces = crate::encode::capped_piece_count(work.passes.len(), workers);
+        frame_time::count(Metric::EncodeWorkers, workers as u64);
+        crate::encode::note_pieces(n_pieces as u64);
+        crate::encode::note_cbs(n_pieces as u64);
+
+        let set_on_queue = queue.1.get();
+        let pieces_event = if n_pieces > 1 {
+            Some(track_event(self.dev.newSharedEvent().ok_or_else(|| {
+                SubmitFailure::uncommitted("newSharedEvent failed")
+            })?))
+        } else {
+            None
+        };
+
+        let mut ranges = Vec::with_capacity(n_pieces);
+        {
+            let mut start = 0;
+            while start < work.passes.len() {
+                let end = (start + chunk).min(work.passes.len());
+                ranges.push((start, end));
+                start = end;
+            }
+        }
+
+        // One queue-order step for the whole submission (same as the serial path).
+        let order_wait = set_on_queue.then(|| {
+            let n = queue.3.get();
+            queue.3.set(n + 1);
+            n
+        });
+
+        let mut cbs: Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>> =
+            Vec::with_capacity(ranges.len());
+        for (i, _) in ranges.iter().enumerate() {
+            let cb = if i == 0 {
+                let cb = self
+                    .new_command_buffer(queue)
+                    .map_err(SubmitFailure::uncommitted)?;
+                // GPU detile blit committed in flush_texture_uploads: wait here, not on the CPU.
+                if let Some((ev, v)) = self.take_blit_wait() {
+                    cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), v);
+                }
+                for (f, v) in work.waits {
+                    if let Some((ev, raw)) = f.encode_wait(*v) {
+                        cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), raw);
+                    }
+                }
+                if let Some(n) = order_wait.filter(|&n| n > 0) {
+                    cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), n);
+                }
+                cb
+            } else {
+                let after = pieces_event.as_ref().map(|e| (&**e, i as u64));
+                self.next_piece(queue, work.waits, &mut Vec::new(), after)
+                    .map_err(SubmitFailure::uncommitted)?
+            };
+            cbs.push(cb);
+        }
+
+        self.flush_heaps_in_passes(work.passes);
+
+        let orders: Vec<Option<Order>> = (0..ranges.len())
+            .map(|_| {
+                set_on_queue.then(|| Order {
+                    fence: self.dev.newFence(),
+                    started: Cell::new(false),
+                })
+            })
+            .collect();
+
+        struct PieceOut {
+            refused: Vec<usize>,
+            fill_idxs: Vec<usize>,
+            first_error: Option<String>,
+        }
+
+        // usize addresses so the worker closure is Send (ObjC / Pass types are not Sync).
+        #[derive(Clone, Copy)]
+        struct Ctx {
+            metal: usize,
+            passes: usize,
+            pass_len: usize,
+            cbs: usize,
+            order_fences: usize,
+            order_started: usize,
+            ranges: usize,
+            n: usize,
+            set_on_queue: bool,
+        }
+
+        let cb_ptrs: Vec<usize> = cbs
+            .iter()
+            .map(|c| Retained::as_ptr(c) as usize)
+            .collect();
+        let order_fence_ptrs: Vec<usize> = orders
+            .iter()
+            .map(|o| {
+                o.as_ref()
+                    .and_then(|o| o.fence.as_ref())
+                    .map(|f| Retained::as_ptr(f) as usize)
+                    .unwrap_or(0)
+            })
+            .collect();
+        let order_started_ptrs: Vec<usize> = orders
+            .iter()
+            .map(|o| {
+                o.as_ref()
+                    .map(|o| &o.started as *const Cell<bool> as usize)
+                    .unwrap_or(0)
+            })
+            .collect();
+        let ctx = Ctx {
+            metal: self as *const Metal as usize,
+            passes: work.passes.as_ptr() as usize,
+            pass_len: work.passes.len(),
+            cbs: cb_ptrs.as_ptr() as usize,
+            order_fences: order_fence_ptrs.as_ptr() as usize,
+            order_started: order_started_ptrs.as_ptr() as usize,
+            ranges: ranges.as_ptr() as usize,
+            n: ranges.len(),
+            set_on_queue,
+        };
+        let outs = std::sync::Arc::new(
+            (0..ranges.len())
+                .map(|_| {
+                    std::sync::Mutex::new(PieceOut {
+                        refused: Vec::new(),
+                        fill_idxs: Vec::new(),
+                        first_error: None,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        );
+        let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        std::thread::scope(|scope| {
+            let run = |ctx: Ctx, next: &std::sync::atomic::AtomicUsize, outs: &Vec<std::sync::Mutex<PieceOut>>| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= ctx.n {
+                        break;
+                    }
+                    let (start, end) =
+                        unsafe { *(ctx.ranges as *const (usize, usize)).add(i) };
+                    let metal = unsafe { &*(ctx.metal as *const Metal) };
+                    let passes = unsafe {
+                        std::slice::from_raw_parts(
+                            ctx.passes as *const Pass<'_, Metal>,
+                            ctx.pass_len,
+                        )
+                    };
+                    let cb = unsafe {
+                        &*((ctx.cbs as *const usize).add(i).read()
+                            as *const ProtocolObject<dyn MTLCommandBuffer>)
+                    };
+                    let order = {
+                        let f = unsafe { (ctx.order_fences as *const usize).add(i).read() };
+                        let s = unsafe { (ctx.order_started as *const usize).add(i).read() };
+                        if f == 0 || s == 0 {
+                            None
+                        } else {
+                            Some((
+                                unsafe { &*(f as *const ProtocolObject<dyn MTLFence>) },
+                                unsafe { &*(s as *const Cell<bool>) },
+                            ))
+                        }
+                    };
+                    let mut attached = Vec::new();
+                    let mut refused = Vec::new();
+                    let mut first_error = None;
+                    let mut fill_idxs = Vec::new();
+                    for (n, pass) in passes[start..end].iter().enumerate() {
+                        let abs = start + n;
+                        if let Err(e) =
+                            metal.encode_pass_into(cb, pass, ctx.set_on_queue, order, &mut attached)
+                        {
+                            if let Pass::Blit(_) = pass {
+                                fill_idxs.push(abs);
+                            }
+                            refused.push(abs);
+                            if first_error.is_none() {
+                                first_error = Some(e);
+                            }
+                        }
+                    }
+                    let mut out = outs[i].lock().unwrap_or_else(|e| e.into_inner());
+                    out.refused = refused;
+                    out.fill_idxs = fill_idxs;
+                    out.first_error = first_error;
+                }
+            };
+            let threads = workers.min(ctx.n).max(1);
+            for _ in 1..threads {
+                let next = std::sync::Arc::clone(&next);
+                let outs = std::sync::Arc::clone(&outs);
+                let _ = std::thread::Builder::new()
+                    .name("victory parallel encode".into())
+                    .spawn_scoped(scope, move || run(ctx, &next, &outs));
+            }
+            run(ctx, &next, &outs);
+        });
+
+        let mut refused: Vec<usize> = Vec::new();
+        let mut first_error: Option<String> = None;
+        let mut cbs = cbs.into_iter();
+        for (i, &(start, end)) in ranges.iter().enumerate() {
+            let cb = cbs.next().expect("one CB per piece");
+            let mut out = outs[i].lock().unwrap_or_else(|e| e.into_inner());
+            refused.append(&mut out.refused);
+            if first_error.is_none() {
+                if out.first_error.is_some() {
+                    crate::encode::note_fail();
+                }
+                first_error = out.first_error.take();
+            }
+            let order = orders[i]
+                .as_ref()
+                .and_then(|o| o.fence.as_ref().map(|f| (&**f, &o.started)));
+            let mut refused_fills = Vec::new();
+            for &abs in &out.fill_idxs {
+                if let Pass::Blit(ops) = &work.passes[abs] {
+                    for op in ops {
+                        if let BlitOp::Fill { dst, len, value } = op {
+                            refused_fills.push(BlitOp::Fill {
+                                dst: *dst,
+                                len: *len,
+                                value: *value,
+                            });
+                        }
+                    }
+                }
+            }
+            if !refused_fills.is_empty() {
+                let _ = self.encode_blit(&cb, &refused_fills, order);
+            }
+            let is_last = i + 1 == ranges.len();
+            if !is_last {
+                if let Some(event) = &pieces_event {
+                    let piece = (i + 1) as u64;
+                    cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), piece);
+                    let owed =
+                        Owed::of(vec![(event.clone(), piece)], &work.passes[start..end], 0);
+                    let _piece_owed = self.commit_piece(queue, cb, owed, piece, None, vec![]);
+                }
+            } else {
+                if set_on_queue {
+                    cb.encodeSignalEvent_value(
+                        ProtocolObject::from_ref(&*queue.2),
+                        queue.3.get(),
+                    );
+                }
+                let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
+                let mut events = Vec::with_capacity(work.signals.len() + 1);
+                if set_on_queue {
+                    events.push((queue.2.clone(), queue.3.get()));
+                }
+                for (f, v) in work.signals {
+                    match f.encode_signal(&self.dev, *v) {
+                        Ok(pairs) => {
+                            for (ev, raw) in pairs {
+                                cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*ev), raw);
+                                events.push((ev, raw));
+                            }
+                        }
+                        Err(e) => {
+                            first_error.get_or_insert_with(|| e.to_string());
+                        }
+                    }
+                }
+                let owed = std::sync::Arc::new(Owed::of(
+                    events,
+                    &work.passes[start..end],
+                    work.signals.len(),
+                ));
+                flights().push_back(Flight {
+                    serial,
+                    queue: queue_id,
+                    since: std::time::Instant::now(),
+                    owed: owed.clone(),
+                });
+                self.trace_commit(serial, queue_id, "parallel");
+                let committed = frame_time::enabled().then(|| {
+                    std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new())
+                });
+                let completed_commit = committed.clone();
+                let owed_done = owed.clone();
+                let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                    let done = unsafe { done.as_ref() };
+                    if let Some(started) = completed_commit.as_ref().and_then(|t| t.get()) {
+                        frame_time::completed(
+                            started.elapsed(),
+                            done.GPUStartTime(),
+                            done.GPUEndTime(),
+                            done.kernelStartTime(),
+                            done.kernelEndTime(),
+                        );
+                    }
+                    landed(serial, queue_id, done.error().is_some());
+                    if done.error().is_some() {
+                        owed_done.recover();
+                    }
+                    owed_done
+                        .completed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    owed_done.pay_refund();
+                });
+                unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
+                self.finish_commit(cb, committed);
+            }
+        }
+
+        match first_error {
+            Some(e) => Err(SubmitFailure {
+                committed: true,
+                refused,
+                error: e,
+            }),
+            None => Ok(()),
+        }
+    }
+
 }
 
 impl Metal {
@@ -6093,6 +6496,42 @@ mod owed_tests {
         let bytes = unsafe { std::slice::from_raw_parts(region.ptr, 16) };
         assert_eq!(&bytes[..8], &[1; 8]);
         assert_eq!(&bytes[8..], &[2; 8]);
+    }
+
+    /// Parallel encode: pieces finish out of order on workers; commits stay in title order.
+    #[test]
+    fn encode_parallel_commits_pieces_in_order() {
+        let m = Metal::new()
+            .unwrap()
+            .with_residency_sets(true)
+            .with_encode_parallel(true);
+        let region = Region::new(page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        // SAFETY: inside the region; the GPU is idle.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        let q = m.create_queue().unwrap();
+        let fence = m.create_fence(0).unwrap();
+        let mut passes: Vec<_> = (0..20u8)
+            .map(|n| Pass::Blit(vec![BlitOp::Fill { dst: (&buf, at(usize::from(n) * 8)), len: 8, value: n + 1 }]))
+            .collect();
+        passes.push(Pass::Blit(vec![BlitOp::Fill { dst: (&buf, at(0)), len: 8, value: 0xEE }]));
+        assert!(m.residency_sets(), "parallel encode needs residency sets");
+        assert!(m.encode_parallel);
+        let signals = [(&fence, 1)];
+        let before = m.command_buffers();
+        m.submit_passes(&q, &PassSubmission { waits: &[], passes: &passes, signals: &signals })
+            .unwrap();
+        assert!(
+            m.command_buffers() - before >= 2,
+            "parallel path must commit more than one CB for 21 passes"
+        );
+        assert!(m.wait(&fence, 1, 5000), "ordered commit must signal");
+        // SAFETY: inside the region; the GPU is done with it.
+        let bytes = unsafe { std::slice::from_raw_parts(region.ptr, 20 * 8) };
+        assert_eq!(&bytes[..8], &[0xEE; 8], "last fill overwrote pass 0");
+        for n in 1..20 {
+            assert_eq!(&bytes[n * 8..][..8], &[n as u8 + 1; 8], "pass {n}");
+        }
     }
 
     /// A submission of more passes than a command buffer takes goes in several, in order: every

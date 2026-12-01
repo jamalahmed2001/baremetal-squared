@@ -49,6 +49,8 @@ pub struct Metal {
     pub(crate) gate_batch: bool,
     /// Command buffers `submit_passes` committed.
     pub(crate) committed: std::cell::Cell<u64>,
+    /// `VICTORY_ENCODE=parallel`: encode submission pieces on workers; commit stays ordered.
+    pub(crate) encode_parallel: bool,
     /// When set, encoded CBs after the lead wait in [`Self::pending_commits`] until a burst flush.
     pub(crate) defer_commits: std::cell::Cell<bool>,
     /// True once the first CB of the current burst has been committed (GPU is fed).
@@ -563,6 +565,7 @@ impl Metal {
             // keeps one gate and one small buffer per record (the pre-batch behaviour).
             gate_batch: std::env::var("VICTORY_GATE_BATCH").map_or(true, |v| v.trim() != "0"),
             committed: Default::default(),
+            encode_parallel: crate::encode::parallel(),
             defer_commits: Default::default(),
             burst_lead_committed: Default::default(),
             pending_commits: Default::default(),
@@ -677,6 +680,11 @@ impl Metal {
     }
 
     /// At most `n` passes of a submission in one command buffer (0: no limit).
+    pub fn with_encode_parallel(mut self, on: bool) -> Self {
+        self.encode_parallel = on;
+        self
+    }
+
     pub fn with_passes_per_buffer(mut self, n: usize) -> Metal {
         self.passes_per_buffer = n;
         self
