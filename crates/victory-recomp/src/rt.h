@@ -122,6 +122,8 @@ int rt_store_hook_arm(const u64 *starts, const u64 *ends, unsigned n, u64 page);
 void rt_store_hook_clear(void);
 int rt_store_hook_armed(void);
 int rt_store_hook_overflowed(void);
+/* Lifted units branch on this by name; must match librt's exported symbol. */
+extern volatile int rt_store_hook_on;
 void rt_note_store_n(u8 *p, u64 n);
 static inline void rt_note_store(u8 *p) { rt_note_store_n(p, 1); }
 /* Per-thread guest state: the TEB `gs:` addresses and the guest stack [lo, hi). A thread that never calls this
