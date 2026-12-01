@@ -195,6 +195,10 @@ metrics! {
     InlineCompileWait => ("inline_compile_wait", Ms),
     SubmitTitleTakes => ("submit_title_takes", Count),
     SubmitTitleMs => ("submit_title_ms", Ms),
+    EncodeWorkers => ("encode_workers", Count),
+    EncodePieces => ("encode_pieces", Count),
+    EncodeCbs => ("encode_cbs", Count),
+    EncodeFails => ("encode_fails", Count),
 }
 
 const N: usize = FIELDS.len();
