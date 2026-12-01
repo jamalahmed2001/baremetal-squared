@@ -39,6 +39,8 @@ const UNORDERED_ACCESS: u32 = 4;
 mod attachments;
 #[cfg(target_os = "macos")]
 pub(crate) mod bake;
+#[cfg(target_os = "macos")]
+pub(super) mod over_memory;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
 pub(crate) const HEAP_READ_KEEP: u64 = 64;
@@ -1477,6 +1479,8 @@ fn start_scanner() {
 /// A texture the host keeps for a title texture.
 pub struct Tracked<B: ResourceBackend> {
     pub texture: Rc<B::Texture>,
+    #[cfg(target_os = "macos")]
+    over_memory: Option<over_memory::Mapping>,
     pub(super) info: TextureInfo,
     /// Which texture this is: its key (an object's address, a placement) names another one later.
     serial: u64,
@@ -1526,10 +1530,18 @@ pub struct Tracked<B: ResourceBackend> {
 }
 
 impl<B: ResourceBackend> Tracked<B> {
-    /// Whether the host texture is no longer filled from title memory: the GPU wrote it
-    /// ([`Title::gpu_written`]). One never uploaded and not a render target takes its first upload.
+    /// Whether the texture skips CPU uploads. A direct view already shows title memory.
+    /// A GPU-written texture keeps its GPU contents.
     fn kept_from_memory(&self) -> bool {
-        self.gpu_written && (self.uploads > 0 || self.info.render_target())
+        self.is_over_memory()
+            || (self.gpu_written && (self.uploads > 0 || self.info.render_target()))
+    }
+
+    fn is_over_memory(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.over_memory.is_some();
+        #[cfg(not(target_os = "macos"))]
+        false
     }
 }
 
@@ -2064,7 +2076,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let pool_ranges = pools.pool_ranges(info.memory as u64, info.size as u64);
         let pool_origin = (pool_ranges.len() == 1 && pool_ranges[0].2 >= info.size as u64)
             .then(|| (pool_ranges[0].0, pool_ranges[0].1));
-        if let Some(owner) = self.identical_copy(&info, pool_origin) {
+        let owner = self.identical_copy(&info, pool_origin);
+        #[cfg(target_os = "macos")]
+        let owner = owner.filter(|&owner| self.detach_over_memory(owner));
+        if let Some(owner) = owner {
             let tex = self.textures[&owner].texture.clone();
             let owner_dropped = self.textures[&owner].dropped;
             self.host.register_texture(key, &tex);
@@ -2082,14 +2097,26 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             return true;
         }
-        let tex = match self.host.texture(&desc) {
+        #[cfg(target_os = "macos")]
+        let (direct, over_memory) = if dropped == 0 && pool_origin.is_some() && !is_placed_key(key) {
+            over_memory::realize(&self.host.backend, &pools, &info, &desc)
+                .map_or((None, None), |(texture, mapping)| (Some(texture), Some(mapping)))
+        } else {
+            (None, None)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let direct: Option<Rc<B::Texture>> = None;
+        let is_direct = direct.is_some();
+        let tex = match direct.map_or_else(|| self.host.texture(&desc), Ok) {
             Ok(t) => t,
             Err(e) => {
                 tracing::warn!(error = %e, ?desc, "no host texture");
                 return false;
             }
         };
-        let host_bytes = if dropped > 0 {
+        let host_bytes = if is_direct {
+            0
+        } else if dropped > 0 {
             host_texture_bytes(&desc)
         } else {
             info.size as u64
@@ -2110,7 +2137,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // Depth-stencil textures are GPU-written depth targets whose CPU tile layout (e.g.
         // 4-byte or 2-byte plane 0) does not match Metal's combined depth-stencil texel layout,
         // so watching or uploading CPU memory cannot produce valid replaceRegion transfers.
-        if !desc.format.is_depth() {
+        if !desc.format.is_depth() && !is_direct {
             start_scanner();
             if info.render_target() {
                 // Render targets are not read at first submission (`unloaded`), so the scanner
@@ -2148,6 +2175,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             key,
             Tracked {
                 texture: tex,
+                #[cfg(target_os = "macos")]
+                over_memory,
                 info,
                 serial,
                 last: None,
@@ -2257,6 +2286,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn texture_of(&mut self, key: usize) -> Option<Rc<B::Texture>> {
         self.realize(key);
         let key = self.owner_of(key);
+        #[cfg(target_os = "macos")]
+        if self.textures.get(&key).is_some_and(Tracked::is_over_memory) {
+            let pools = self.host.memory();
+            self.refresh_over_memory(key, &pools);
+        }
         let serial = self.budget.serial;
         let epoch = self.gpu_epoch;
         self.textures.get_mut(&key).map(|t| {
@@ -2264,6 +2298,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             t.last_named_epoch = epoch;
             t.texture.clone()
         })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn prepare_texture_copy_destination(&mut self, key: usize) -> bool {
+        self.detach_over_memory(self.owner_of(key))
     }
 
     /// The GPU writes title texture `key` (made already): a copy, draw or clear recorded into it,
@@ -2278,6 +2317,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let key = self.owner_of(key);
         // A placed view sharing an object's texture ([`Self::alias_placed`]) writes the object's.
         let key = self.sharing_object(key).unwrap_or(key);
+        #[cfg(target_os = "macos")]
+        self.detach_over_memory(key);
         if let Some((_, due)) = self.alias_copies.get_mut(&key) {
             *due = self.sync_serial.saturating_add(ALIAS_DUE);
         }
@@ -4373,7 +4414,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// access), that no heap entry shows and no recorded or submitted work holds (the host's two
     /// references are all there are: `Title::textures` and the host's resources).
     fn evictable(&self, key: usize, t: &Tracked<B>) -> bool {
-        self.holds_only_memory(key, t) && Rc::strong_count(&t.texture) <= 2 && !self.host.texture_in_use(key) && !self.heap_read_lately(key)
+        !t.is_over_memory()
+            && self.holds_only_memory(key, t)
+            && Rc::strong_count(&t.texture) <= 2
+            && !self.host.texture_in_use(key)
+            && !self.heap_read_lately(key)
     }
 
     /// Whether copy `t` (title texture `key`) holds only what title memory does: a sampled texture
@@ -4635,7 +4680,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 candidates.push((key, t.host_bytes, t.used));
             } else if self.host.texture_in_use(key) {
                 shown += t.host_bytes;
-                if self.holds_only_memory(key, t)
+                if !t.is_over_memory()
+                    && self.holds_only_memory(key, t)
                     && Rc::strong_count(&t.texture) <= 2
                     && self.retired_epoch > 0
                     && t.last_named_epoch < self.retired_epoch
@@ -5562,6 +5608,8 @@ mod tests {
 
         let make_tracked = |hot_until: u64| Tracked::<Capture> {
             texture: Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 4, 4)),
+            #[cfg(target_os = "macos")]
+            over_memory: None,
             used: 0,
             info: TextureInfo {
                 dimension: Dimension::Tex2d,
@@ -5723,6 +5771,8 @@ mod tests {
                     i,
                     Tracked {
                         texture: Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 128, 128)),
+                        #[cfg(target_os = "macos")]
+                        over_memory: None,
                         used: 0,
                         info: TextureInfo {
                             dimension: Dimension::Tex2d,
@@ -5979,7 +6029,10 @@ mod offlock_probe_tests {
             element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::LINEAR,
         }).unwrap();
         Tracked {
-            texture: Rc::new(key), info: TextureInfo {
+            texture: Rc::new(key),
+            #[cfg(target_os = "macos")]
+            over_memory: None,
+            info: TextureInfo {
                 dimension: Dimension::Tex2d, format: 28, width: 4, height: 4, depth_or_layers: 1,
                 flags: 0, layout, memory: memory.as_ptr(), size: memory.len(),
             },
