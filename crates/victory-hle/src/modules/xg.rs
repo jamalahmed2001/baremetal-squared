@@ -11,7 +11,7 @@
 // Title code passes pointers the real library would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 use victory_formats::texture::{Dimension, Error, Layout, Swizzle, Texture, TextureDesc};
 
@@ -87,11 +87,26 @@ pub extern "system" fn XGSuggestSwizzleMode(
 
 #[repr(C)]
 pub struct Computer {
-    vtable: &'static Vtable,
+    /// The first slot of its method table. Atomic: `title::expose` swaps it in place for a copy
+    /// the title can call while other threads read it.
+    functions: AtomicPtr<*const ()>,
     refs: AtomicU32,
     desc: ResourceDesc,
     mips: u32,
     texture: Texture,
+}
+
+// The title reads the table pointer as a computer's first word, the bridge stores it there.
+const _: () = assert!(std::mem::offset_of!(Computer, functions) == 0);
+const _: () = assert!(std::mem::offset_of!(Computer, refs) == 8);
+const _: () = assert!(size_of::<AtomicPtr<*const ()>>() == size_of::<*const ()>());
+const _: () = assert!(size_of::<Vtable>() == 13 * size_of::<*const ()>());
+
+impl Computer {
+    /// The first slot of its method table now: ours, or the bridged copy that replaced it.
+    pub fn functions(&self) -> *const *const () {
+        self.functions.load(Ordering::Acquire).cast_const()
+    }
 }
 
 type This = *mut Computer;
@@ -123,15 +138,15 @@ pub extern "system" fn XGCreateTextureComputer(
     );
     let mips = texture.planes[0].layout.mips.len() as u32;
     let computer = Box::new(Computer {
-        vtable: &VTABLE,
+        functions: AtomicPtr::new(VTABLE.0.as_ptr().cast_mut()),
         refs: AtomicU32::new(1),
         desc,
         mips,
         texture,
     });
     let computer = Box::into_raw(computer);
-    // SAFETY: checked non-null; a live heap object whose first word is its
-    // table.
+    // SAFETY: checked non-null; a live heap object whose first word is an
+    // `AtomicPtr` table pointer.
     unsafe { out.write(crate::title::expose(computer, 13, "xg texture computer").cast_mut()) };
     S_OK
 }
@@ -632,8 +647,10 @@ mod tests {
 
     /// Method `index` of a computer, as the title calls it.
     fn slot<T: Copy>(c: This, index: usize) -> T {
-        // SAFETY: the computer is live; T is the slot's function type.
-        unsafe { std::mem::transmute_copy(&(*c).vtable.0[index]) }
+        // SAFETY: the computer is live and its table has `index`.
+        let f = unsafe { *(*c).functions().add(index) };
+        // SAFETY: T is the slot's function type.
+        unsafe { std::mem::transmute_copy(&f) }
     }
 
     fn create(d: &ResourceDesc) -> This {
@@ -782,5 +799,23 @@ mod tests {
         let bad = desc(256, 256, 1, 28, 0x103);
         assert_eq!(XGCreateTextureComputer(&bad, &mut c), E_INVALIDARG);
         assert!(module().exports.len() == 2);
+    
+
+    #[test]
+    fn a_table_the_bridge_stores_in_the_first_word_is_the_computers() {
+        static BRIDGED: Vtable = Vtable([std::ptr::null(); 13]);
+        let c = create(&desc(128, 4, 1, 11, 0x100));
+        assert_eq!(unsafe { (*c).functions() }, VTABLE.0.as_ptr());
+        let addr = c as usize;
+        std::thread::spawn(move || {
+            let word = unsafe { &*(addr as *const AtomicPtr<*const ()>) };
+            assert_eq!(word.load(Ordering::Acquire).cast_const(), VTABLE.0.as_ptr());
+            word.store(BRIDGED.0.as_ptr().cast_mut(), Ordering::Release);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(unsafe { (*c).functions() }, BRIDGED.0.as_ptr());
+        assert_eq!(release(c), 0);
     }
+
 }

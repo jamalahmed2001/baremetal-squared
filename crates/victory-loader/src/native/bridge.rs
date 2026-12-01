@@ -721,7 +721,8 @@ pub unsafe fn expose_object(this: *const (), len: usize, area: &'static str) {
         return;
     }
     use std::sync::atomic::{AtomicPtr, Ordering};
-    // SAFETY: the first word is a pointer-sized table pointer.
+    // SAFETY: the caller's word is an AtomicPtr<*const ()> by contract (GPU Object, xgameruntime,
+    // GameInput Object/Device/Reading, xg::Computer, audio::Acp).
     let word = unsafe { &*this.cast::<AtomicPtr<*const ()>>() };
     let raw = word.load(Ordering::Acquire).cast_const();
     // SAFETY: forwarded.

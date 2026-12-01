@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -197,17 +197,37 @@ unsafe impl<const N: usize> Sync for Table<N> {}
 /// The input object; one per hub.
 #[repr(C)]
 pub struct Object {
-    vtable: &'static Table<22>,
+    /// The first slot of its method table. Atomic: `title::expose` swaps it in place for a copy
+    /// the title can call while other threads read it.
+    functions: AtomicPtr<*const ()>,
     hub: *const Hub,
+}
+
+// The title reads the table pointer as an object's first word, the bridge stores it there.
+const _: () = assert!(std::mem::offset_of!(Object, functions) == 0);
+const _: () = assert!(size_of::<Object>() == 16);
+
+impl Object {
+    /// The first slot of its method table now: ours, or the bridged copy that replaced it.
+    pub fn functions(&self) -> *const *const () {
+        self.functions.load(Ordering::Acquire).cast_const()
+    }
 }
 
 #[repr(C)]
 pub struct Device {
-    vtable: &'static Table<21>,
+    /// The first slot of its method table. Atomic: `title::expose` swaps it in place for a copy
+    /// the title can call while other threads read it.
+    functions: AtomicPtr<*const ()>,
     hub: *const Hub,
     index: usize,
     info: DeviceInfo,
 }
+
+// The title reads the table pointer as a device's first word, the bridge stores it there.
+const _: () = assert!(std::mem::offset_of!(Device, functions) == 0);
+const _: () = assert!(std::mem::offset_of!(Device, hub) == 8);
+const _: () = assert!(size_of::<Device>() == 24 + size_of::<DeviceInfo>());
 
 /// What a device says about itself. The title reads `id` (+0x20); the rest
 /// follows the public layout and is zero where we have nothing to say.
@@ -258,11 +278,16 @@ impl Device {
             ..Default::default()
         };
         Device {
-            vtable: &DEVICE,
+            functions: AtomicPtr::new(DEVICE.0.as_ptr().cast_mut()),
             hub: std::ptr::null(),
             index,
             info,
         }
+    }
+
+    /// The first slot of its method table now: ours, or the bridged copy that replaced it.
+    pub fn functions(&self) -> *const *const () {
+        self.functions.load(Ordering::Acquire).cast_const()
     }
 
     fn hub(&self) -> &'static Hub {
@@ -279,7 +304,9 @@ enum Value {
 
 #[repr(C)]
 pub struct Reading {
-    vtable: &'static Table<25>,
+    /// The first slot of its method table. Atomic: `title::expose` swaps it in place for a copy
+    /// the title can call while other threads read it.
+    functions: AtomicPtr<*const ()>,
     refs: AtomicU32,
     device: *const Device,
     sequence: u64,
@@ -287,7 +314,17 @@ pub struct Reading {
     value: Value,
 }
 
+// The title reads the table pointer as a reading's first word, the bridge stores it there.
+const _: () = assert!(std::mem::offset_of!(Reading, functions) == 0);
+const _: () = assert!(std::mem::offset_of!(Reading, refs) == 8);
+const _: () = assert!(size_of::<AtomicPtr<*const ()>>() == size_of::<*const ()>());
+
 impl Reading {
+    /// The first slot of its method table now: ours, or the bridged copy that replaced it.
+    pub fn functions(&self) -> *const *const () {
+        self.functions.load(Ordering::Acquire).cast_const()
+    }
+
     fn kind(&self) -> u32 {
         match self.value {
             Value::Pad(_) => GAMEPAD_KIND,
@@ -302,7 +339,7 @@ struct Ref(NonNull<Reading>);
 impl Ref {
     fn new(reading: Reading) -> Ref {
         let reading = Box::leak(Box::new(reading));
-        // SAFETY: a live heap object whose first word is its table.
+        // SAFETY: a live heap object whose first word is an `AtomicPtr` table pointer.
         unsafe { crate::title::expose(&raw const *reading, 25, "game input reading") };
         Ref(NonNull::from(reading))
     }
@@ -412,7 +449,7 @@ impl Hub {
     fn new(source: Box<dyn Source>) -> &'static Hub {
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
-                vtable: &INPUT,
+                functions: AtomicPtr::new(INPUT.0.as_ptr().cast_mut()),
                 hub: std::ptr::null(),
             },
             devices: std::array::from_fn(Device::new),
@@ -425,7 +462,8 @@ impl Hub {
             }),
             returned: Condvar::new(),
         }));
-        // SAFETY: just allocated and never freed; nothing else sees it yet.
+        // SAFETY: just allocated and never freed; nothing else sees it yet. Each device's first
+        // word is an `AtomicPtr` table pointer.
         unsafe {
             (*hub).object.hub = hub;
             for device in &mut (*hub).devices {
@@ -569,7 +607,7 @@ impl State {
                 slot.history.pop_front();
             }
             slot.history.push_back(Ref::new(Reading {
-                vtable: &READING,
+                functions: AtomicPtr::new(READING.0.as_ptr().cast_mut()),
                 refs: AtomicU32::new(1),
                 device: &devices[index],
                 sequence: slot.sequence,
@@ -1098,8 +1136,8 @@ pub extern "system" fn GameInputCreate(out: *mut This) -> HRESULT {
     if out.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: checked non-null; the title passes room for a pointer.
-    // SAFETY: the hub's object, heap allocated, first word its table.
+    // SAFETY: checked non-null; the hub's object is heap allocated and its first word is an
+    // `AtomicPtr` table pointer.
     unsafe { out.write(crate::title::expose(&HUB.object, 22, "game input")) };
     S_OK
 }
@@ -1857,9 +1895,28 @@ mod tests {
         }
     }
 
-    fn slot<F: Copy, T>(object: *const T, offset: usize) -> F {
-        // SAFETY: our objects start with their table, which has the slot.
-        let f = unsafe { *(*(object as *const *const *const ())).add(offset / 8) };
+    trait Exposed {
+        fn functions(&self) -> *const *const ();
+    }
+    impl Exposed for Object {
+        fn functions(&self) -> *const *const () {
+            Object::functions(self)
+        }
+    }
+    impl Exposed for Device {
+        fn functions(&self) -> *const *const () {
+            Device::functions(self)
+        }
+    }
+    impl Exposed for Reading {
+        fn functions(&self) -> *const *const () {
+            Reading::functions(self)
+        }
+    }
+
+    fn slot<F: Copy, T: Exposed>(object: *const T, offset: usize) -> F {
+        // SAFETY: our objects are live and their table has the slot.
+        let f = unsafe { *(*object).functions().add(offset / 8) };
         // SAFETY: the caller names the slot's signature.
         unsafe { std::mem::transmute_copy(&f) }
     }
@@ -2345,7 +2402,8 @@ mod tests {
             _: u32,
         ) {
             // From inside its own callback, unregistering fails at once.
-            let unregister = slot::<extern "system" fn(This, u64, u64) -> bool, _>(context, 0x68);
+            let unregister =
+                slot::<extern "system" fn(This, u64, u64) -> bool, _>(context.cast::<Object>(), 0x68);
             if !unregister(context.cast(), token, 0) {
                 FROM_INSIDE.fetch_add(1, Ordering::SeqCst);
             }
@@ -2467,5 +2525,57 @@ mod tests {
         let r = current(hub, GAMEPAD_KIND, 1).unwrap();
         assert_eq!(pad(r), physical);
         release(r);
+    
+
+    /// `expose_object` swaps each object's table in place via AtomicPtr first word.
+    #[test]
+    fn a_table_the_bridge_stores_in_the_first_word_is_the_objects() {
+        static BRIDGED_OBJECT: Table<22> = Table([std::ptr::null(); 22]);
+        static BRIDGED_DEVICE: Table<21> = Table([std::ptr::null(); 21]);
+        static BRIDGED_READING: Table<25> = Table([std::ptr::null(); 25]);
+
+        let object = Object {
+            functions: AtomicPtr::new(INPUT.0.as_ptr().cast_mut()),
+            hub: std::ptr::null(),
+        };
+        let device = Device::new(0);
+        let reading = Reading {
+            functions: AtomicPtr::new(READING.0.as_ptr().cast_mut()),
+            refs: AtomicU32::new(1),
+            device: &raw const device,
+            sequence: 1,
+            timestamp: 0,
+            value: Value::Pad(PadState::default()),
+        };
+
+        assert_eq!(object.functions(), INPUT.0.as_ptr());
+        assert_eq!(device.functions(), DEVICE.0.as_ptr());
+        assert_eq!(reading.functions(), READING.0.as_ptr());
+
+        let object_addr = &raw const object as usize;
+        let device_addr = &raw const device as usize;
+        let reading_addr = &raw const reading as usize;
+        std::thread::spawn(move || {
+            unsafe {
+                let word = &*(object_addr as *const AtomicPtr<*const ()>);
+                assert_eq!(word.load(Ordering::Acquire).cast_const(), INPUT.0.as_ptr());
+                word.store(BRIDGED_OBJECT.0.as_ptr().cast_mut(), Ordering::Release);
+
+                let word = &*(device_addr as *const AtomicPtr<*const ()>);
+                assert_eq!(word.load(Ordering::Acquire).cast_const(), DEVICE.0.as_ptr());
+                word.store(BRIDGED_DEVICE.0.as_ptr().cast_mut(), Ordering::Release);
+
+                let word = &*(reading_addr as *const AtomicPtr<*const ()>);
+                assert_eq!(word.load(Ordering::Acquire).cast_const(), READING.0.as_ptr());
+                word.store(BRIDGED_READING.0.as_ptr().cast_mut(), Ordering::Release);
+            }
+        })
+        .join()
+        .unwrap();
+
+        assert_eq!(object.functions(), BRIDGED_OBJECT.0.as_ptr());
+        assert_eq!(device.functions(), BRIDGED_DEVICE.0.as_ptr());
+        assert_eq!(reading.functions(), BRIDGED_READING.0.as_ptr());
     }
+
 }

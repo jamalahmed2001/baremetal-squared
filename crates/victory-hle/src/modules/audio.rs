@@ -19,7 +19,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
@@ -806,8 +806,23 @@ impl State {
 /// The interface object: its method table, then our state.
 #[repr(C)]
 pub struct Acp {
-    vtable: &'static AcpMethods,
+    /// The first slot of its method table. Atomic: `title::expose` swaps it in place for a copy
+    /// the title can call while other threads read it.
+    functions: AtomicPtr<*const ()>,
     state: Mutex<State>,
+}
+
+// The title reads the table pointer as the ACP's first word, the bridge stores it there.
+const _: () = assert!(std::mem::offset_of!(Acp, functions) == 0);
+const _: () = assert!(size_of::<AtomicPtr<*const ()>>() == size_of::<*const ()>());
+const _: () = assert!(size_of::<AcpMethods>() == 6 * size_of::<*const ()>());
+const _: () = assert!(align_of::<AcpMethods>() == align_of::<*const ()>());
+
+impl Acp {
+    /// The first slot of its method table now: ours, or the bridged copy that replaced it.
+    pub fn functions(&self) -> *const *const () {
+        self.functions.load(Ordering::Acquire).cast_const()
+    }
 }
 
 #[repr(C)]
@@ -931,7 +946,7 @@ pub extern "system" fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT {
         return E_INVALIDARG;
     }
     let acp = Box::new(Acp {
-        vtable: &ACP_METHODS,
+        functions: AtomicPtr::new((&raw const ACP_METHODS).cast::<*const ()>().cast_mut()),
         state: Mutex::new(State {
             connected: false,
             mask: 0,
@@ -941,8 +956,8 @@ pub extern "system" fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT {
         }),
     });
     let acp = Box::into_raw(acp);
-    // SAFETY: checked non-null; a live heap object whose first word is its
-    // table of 6 methods.
+    // SAFETY: checked non-null; a live heap object whose first word is an
+    // `AtomicPtr` table pointer of 6 methods.
     unsafe { out.write(crate::title::expose(acp, 6, "acp").cast_mut()) };
     S_OK
 }
@@ -1087,8 +1102,7 @@ mod tests {
 
         let mut acp = std::ptr::null_mut();
         assert_eq!(AcpHalCreate(&mut acp), S_OK);
-        // SAFETY: just created.
-        let m = unsafe { (*acp).vtable };
+        let m = acp_methods(acp);
         assert_eq!((m.connect)(acp, 0x1000, 0x1000), S_OK);
         let submit = |command: u32, words: &[u32]| {
             assert_eq!(
@@ -1168,8 +1182,7 @@ mod tests {
 
         let mut acp = std::ptr::null_mut();
         assert_eq!(AcpHalCreate(&mut acp), S_OK);
-        // SAFETY: just created.
-        let m = unsafe { (*acp).vtable };
+        let m = acp_methods(acp);
         assert_eq!((m.connect)(acp, 0x1000, 0x1000), S_OK);
         let submit = |command: u32, words: &[u32]| {
             assert_eq!(
@@ -1249,8 +1262,7 @@ mod tests {
 
         let mut acp = std::ptr::null_mut();
         assert_eq!(AcpHalCreate(&mut acp), S_OK);
-        // SAFETY: just created.
-        let m = unsafe { (*acp).vtable };
+        let m = acp_methods(acp);
         assert_eq!((m.connect)(acp, 0x1000, 0x1000), S_OK);
         let submit = |command: u32, words: &[u32]| {
             assert_eq!(
@@ -1482,8 +1494,7 @@ mod tests {
 
         let mut acp = std::ptr::null_mut();
         assert_eq!(AcpHalCreate(&mut acp), S_OK);
-        // SAFETY: just created.
-        let m = unsafe { (*acp).vtable };
+        let m = acp_methods(acp);
         assert_eq!((m.connect)(acp, 16, 2), S_OK);
         let mask = COMMAND_COMPLETED;
         assert_eq!(
@@ -1553,8 +1564,7 @@ mod tests {
         // the registration to be acknowledged.
         let mut acp = std::ptr::null_mut();
         assert_eq!(AcpHalCreate(&mut acp), S_OK);
-        // SAFETY: just created.
-        let m = unsafe { (*acp).vtable };
+        let m = acp_methods(acp);
         assert_eq!((m.connect)(acp, 0x804, 0x804), S_OK);
         let mask = 0xfe_u32;
         let data = (&raw const mask).cast();
@@ -1580,5 +1590,36 @@ mod tests {
         assert_eq!((m.message_count)(acp), 1, "disconnected");
         (m.release)(acp);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    
+
+    fn acp_methods(acp: *mut Acp) -> &'static AcpMethods {
+        unsafe { &*(*acp).functions().cast::<AcpMethods>() }
     }
+
+    #[test]
+    fn a_table_the_bridge_stores_in_the_first_word_is_the_acps() {
+        static BRIDGED: [usize; 6] = [0; 6];
+        let mut acp = std::ptr::null_mut();
+        assert_eq!(AcpHalCreate(&mut acp), S_OK);
+        let ours = (&raw const ACP_METHODS).cast::<*const ()>();
+        let bridged = (&raw const BRIDGED).cast::<*const ()>();
+        assert_eq!(unsafe { (*acp).functions() }, ours);
+        let addr = acp as usize;
+        std::thread::spawn(move || {
+            let word = unsafe { &*(addr as *const AtomicPtr<*const ()>) };
+            assert_eq!(
+                word.load(Ordering::Acquire).cast_const(),
+                (&raw const ACP_METHODS).cast::<*const ()>()
+            );
+            word.store(
+                (&raw const BRIDGED).cast::<*const ()>().cast_mut(),
+                Ordering::Release,
+            );
+        })
+        .join()
+        .unwrap();
+        assert_eq!(unsafe { (*acp).functions() }, bridged);
+        release(acp);
+    }
+
 }
