@@ -3,7 +3,7 @@
 # Usage: tools/macos/run-native.sh [--headless] [--seconds N] [--console series-x|series-s] <game folder or .exe>
 #   --headless            no window; frames go to an offscreen layer
 #   --seconds N, --seconds=N stop the run after N decimal seconds (default: run until you close it)
-#   --console MODEL       console model reported to the game (default: series-s on <=24 GB Macs, else series-x;
+#   --console MODEL       console model reported to the game (default: series-x only with >=32 GB and >=14 GPU cores;
 #                         explicit series-x is forced to series-s below 24 GiB unless VICTORY_ALLOW_SERIES_X_LOW_MEMORY=1)
 # Extra VICTORY_* variables in your environment are passed through
 # (see docs/native-host.md, "Bring-up diagnostics").
@@ -51,7 +51,8 @@ exe="$(cd "$(dirname "$exe")" && pwd)/$(basename "$exe")"
 cd "$(dirname "$0")/../.."
 
 source tools/macos/native-binary.sh
-[[ -n "$console" ]] || console=$(default_console "$ram_gb")
+gpu_cores=$(apple_gpu_cores)
+[[ -n "$console" ]] || console=$(default_console "$ram_gb" "$gpu_cores")
 forced_console=""
 # Match the runtime's explicit Series X policy (#772 / #770): refuse Series X below 24 GiB.
 if [[ "$console" == series-x && "${VICTORY_ALLOW_SERIES_X_LOW_MEMORY:-0}" != 1 ]] &&
@@ -69,7 +70,7 @@ mkdir -p runs || exit 1
 run_dir=$(mktemp -d "runs/$(date +%Y%m%d-%H%M%S)-XXXXXX") || exit 1
 log="$run_dir/victory.log"
 {
-  echo "# $(sw_vers -productName) $(sw_vers -productVersion), $(sysctl -n machdep.cpu.brand_string), ${ram_gb} GB, console=${console}"
+  echo "# $(sw_vers -productName) $(sw_vers -productVersion), $(sysctl -n machdep.cpu.brand_string), ${ram_gb} GB, gpu_cores=${gpu_cores:-?}, console=${console}"
   [[ -z "$forced_console" ]] || echo "# $forced_console"
   echo "# commit $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 } > "$log"

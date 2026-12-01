@@ -19,14 +19,21 @@ find_rustup() {
   return 1
 }
 
-# The console model run-native.sh reports when --console is not given, from the
-# Mac's RAM in whole GiB. Series X declares 13.5 GiB of title memory: more than
-# Metal's working set on 16 GB Macs (#8), and it can still run out of GPU
-# memory at the world load on 24 GB (#79, #110). Series S declares 7.6 GiB.
-# Explicit `--console series-x` below 24 GiB is also forced to Series S (#772)
+# The console model run-native.sh reports when --console is not given.
+# Series X declares 13.5 GiB of title memory; Series S declares 7.6 GiB.
+# Automatic Series X needs >=32 GiB RAM and >=14 Apple GPU cores (#769).
+# Explicit `--console series-x` below 24 GiB is forced to Series S (#772)
 # unless VICTORY_ALLOW_SERIES_X_LOW_MEMORY=1.
 default_console() {
-  if (( $1 <= 24 )); then echo series-s; else echo series-x; fi
+  local ram_gb=$1 gpu_cores=${2:-0}
+  if (( ram_gb >= 32 && gpu_cores >= 14 )); then echo series-x; else echo series-s; fi
+}
+
+# Apple GPU core count from IORegistry (0 if unreadable).
+apple_gpu_cores() {
+  local n
+  n=$(ioreg -r -d 1 -c AGXAccelerator 2>/dev/null | awk -F'= ' '/"gpu-core-count"/ {gsub(/[^0-9]/,"",$2); print $2; exit}')
+  [[ "$n" =~ ^[0-9]+$ ]] && echo "$n" || echo 0
 }
 
 # Cargo resolves environment overrides and local/global build.target-dir config.
