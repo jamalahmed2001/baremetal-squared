@@ -53,6 +53,8 @@ pub(crate) mod glue;
 pub mod host_replay;
 #[cfg(target_os = "macos")]
 pub(crate) mod sync_model;
+#[cfg(target_os = "macos")]
+pub(crate) mod heap_mirror;
 pub mod host;
 pub mod list;
 pub mod memory;

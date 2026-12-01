@@ -18,7 +18,18 @@ pub(crate) fn persistent_enabled() -> bool {
 
 /// Heap dirty tracking / arming for either descriptor flag.
 pub(crate) fn descriptor_signal() -> bool {
-    enabled() || persistent_enabled()
+    enabled()
+        || persistent_enabled()
+        || {
+            #[cfg(target_os = "macos")]
+            {
+                super::heap_mirror::enabled()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                false
+            }
+        }
 }
 
 /// Whether texture staging may be write-watched and skipped when clean.
@@ -134,7 +145,7 @@ pub(crate) fn sorted_dirty_pages() -> Vec<usize> {
 /// Whether remirror may visit only dirty index ranges for a table whose persistent deps still match.
 #[cfg(target_os = "macos")]
 pub(crate) fn dirty_only_ok() -> bool {
-    persistent_enabled()
+    (persistent_enabled() || super::heap_mirror::enabled())
         && victory_platform::watch::armed()
         && !victory_platform::watch::dirty_overflowed()
 }
