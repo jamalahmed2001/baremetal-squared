@@ -5,8 +5,8 @@ Branch `perf/graphics-packet` @ tip below. Worktree `wt-gfx2`.
 (no TITLE yield, no 4-way dispatch IC re-run, no per-worker mirror APPLY,
 no offline-artifact FPS claims, kill by PID only, `draws>=3000` for picture).
 
-Binary (pre-class rebuild): arm64 `target-gfx-base/release/victory`
-sha16 `f8b79209f3ba2f19`. No push.
+Binary after classes: arm64 `target-gfx-base/release/victory`
+sha16 `663e6cd6d17bf761` (`file` = arm64). No push.
 
 ## 1. On-screen fault list (catalogue)
 
