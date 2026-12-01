@@ -5170,6 +5170,12 @@ pub(crate) fn execute_indirect(
     count: Option<u64>,
 ) -> bool {
     use crate::signature::Command;
+    // `VICTORY_NATIVE_LOCK_SPLIT`: record now; replay runs it (caller cannot see a drop then).
+    if split::deferred(this, move |this| {
+        execute_indirect(this, command, stride, max, records, count);
+    }) {
+        return true;
+    }
     let at = |i: u32| records + u64::from(i) * u64::from(stride);
     match command {
         Command::DispatchMesh => {
@@ -5447,6 +5453,16 @@ pub(crate) fn set_heaps(this: This, heaps: &[This]) {
     if this.is_null() {
         return;
     }
+    // `VICTORY_NATIVE_LOCK_SPLIT`: keep SetDescriptorHeaps in `ops` (else live-list bind is dropped).
+    if split::on() {
+        let owned: Vec<usize> = heaps.iter().map(|&h| h as usize).collect();
+        if split::deferred(this, move |this| {
+            let heaps: Vec<This> = owned.iter().map(|&h| h as This).collect();
+            set_heaps(this, &heaps);
+        }) {
+            return;
+        }
+    }
     if list_batch_queue(PendingListOp::SetHeaps {
         list: this as usize,
         heaps: heaps.iter().map(|&h| h as usize).collect(),
@@ -5656,6 +5672,15 @@ pub(crate) fn resolve(this: This, dst: This, dst_sub: u32, src: This, src_sub: u
 
 /// `CopyResource` between two title textures. Returns `false` if the host cannot copy them.
 pub(crate) fn copy_texture_resource(this: This, dst: This, src: This) -> bool {
+    let (d, s) = (dst as usize, src as usize);
+    // `VICTORY_NATIVE_LOCK_SPLIT`: keep CopyResource in `ops` (live-list copy is dropped at submit).
+    if split::deferred(this, move |this| {
+        if !copy_texture_resource(this, d as This, s as This) {
+            dropped_op("CopyResource", d as This, s as This);
+        }
+    }) {
+        return true;
+    }
     let (Some(src_info), Some(dst_info)) = (
         crate::resource::texture_info(src),
         crate::resource::texture_info(dst),
@@ -5727,6 +5752,14 @@ pub(crate) fn copy_texture_region(
     src: crate::list::CopyLocation,
     source_box: Option<[u32; 6]>,
 ) -> bool {
+    // `VICTORY_NATIVE_LOCK_SPLIT`: keep CopyTextureRegion in `ops` (live-list copy is dropped at submit).
+    if split::deferred(this, move |this| {
+        if !copy_texture_region(this, dst, origin, src, source_box) {
+            dropped_op("CopyTextureRegion", dst.resource, src.resource);
+        }
+    }) {
+        return true;
+    }
     const SUBRESOURCE: u32 = 0;
     const FOOTPRINT: u32 = 1;
     let dst_origin = [origin[0] as usize, origin[1] as usize, origin[2] as usize];
