@@ -568,21 +568,112 @@ fn read_texture_chunk(
     whole
 }
 
+/// Why prepare goes through `mach_vm_read_overwrite` (`safe_read`): title threads can unmap
+/// mid-read while sync runs without TITLE (`mod.rs` safe_read; this path). Direct memcpy is
+/// opt-in and fail-closed when the pool generation moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TexReadDirectMode {
+    Off,
+    Use,
+    Check,
+}
+
+fn tex_read_direct_mode() -> TexReadDirectMode {
+    static MODE: std::sync::OnceLock<TexReadDirectMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_TEX_READ_DIRECT").ok().as_deref() {
+        None | Some("" | "0") => TexReadDirectMode::Off,
+        Some("check") => TexReadDirectMode::Check,
+        Some(_) => TexReadDirectMode::Use,
+    })
+}
+
+fn read_span_safe(span_at: usize, dst: &mut [u8]) -> bool {
+    if super::safe_read(span_at as *const u8, dst) {
+        true
+    } else {
+        let _ = read_texture_bytes_known(span_at as *const u8, dst, true);
+        false
+    }
+}
+
+/// Direct copy of a PoolTable-mapped title span. Caller rechecks generation after the whole read.
+fn read_span_direct(span_at: usize, dst: &mut [u8]) -> bool {
+    // SAFETY: span_at..+dst.len() was listed as mapped; generation fail-closed after the pass.
+    unsafe {
+        std::ptr::copy_nonoverlapping(span_at as *const u8, dst.as_mut_ptr(), dst.len());
+    }
+    true
+}
+
+fn read_mapped_safe(memory: &PoolTable, at: usize, out: &mut [u8]) -> Option<bool> {
+    memory.read_mapped_with(at, out, read_span_safe)
+}
+
+/// Direct path: memcpy mapped spans; `None` means fail closed to `safe_read` (generation moved
+/// or no pool mapping).
+fn read_mapped_direct(memory: &PoolTable, at: usize, out: &mut [u8]) -> Option<bool> {
+    let before = memory.generation();
+    let whole = memory.read_mapped_with(at, out, read_span_direct)?;
+    direct_accept(memory, before, whole)
+}
+
+fn direct_accept(memory: &PoolTable, before: u64, whole: bool) -> Option<bool> {
+    if memory.generation() != before {
+        None
+    } else {
+        Some(whole)
+    }
+}
+
 /// Reads `[at, at + out.len())` of title memory: coalescing mapped spans through [`PoolTable`]
 /// first when a pool backs the range (one fault-checked `safe_read` per contiguous mapped span and
 /// zero syscalls over unmapped fine-mip holes), else through [`read_texture_bytes_known`].
+///
+/// `VICTORY_TEX_READ_DIRECT=1`: memcpy mapped spans (no `mach_vm_read_overwrite`); generation
+/// change fails closed to `safe_read`. `=check`: both paths; mismatch keeps safe bytes.
 fn read_bytes(memory: Option<&PoolTable>, at: usize, out: &mut [u8], known_partial: bool) -> bool {
-    if let Some(whole) = memory.and_then(|m| {
-        m.read_mapped_with(at, out, |span_at, dst| {
-            if super::safe_read(span_at as *const u8, dst) {
-                true
-            } else {
-                let _ = read_texture_bytes_known(span_at as *const u8, dst, true);
-                false
+    let Some(memory) = memory else {
+        return read_texture_bytes_known(at as *const u8, out, known_partial);
+    };
+    match tex_read_direct_mode() {
+        TexReadDirectMode::Off => {
+            if let Some(whole) = read_mapped_safe(memory, at, out) {
+                return whole;
             }
-        })
-    }) {
-        return whole;
+        }
+        TexReadDirectMode::Use => {
+            if let Some(whole) = read_mapped_direct(memory, at, out) {
+                return whole;
+            }
+            if let Some(whole) = read_mapped_safe(memory, at, out) {
+                return whole;
+            }
+        }
+        TexReadDirectMode::Check => {
+            let mut direct_buf = vec![0u8; out.len()];
+            let safe = read_mapped_safe(memory, at, out);
+            let direct = read_mapped_direct(memory, at, &mut direct_buf);
+            match (safe, direct) {
+                (Some(sw), Some(dw)) => {
+                    if out != direct_buf.as_slice() || sw != dw {
+                        tracing::error!(
+                            at = format_args!("{at:#x}"),
+                            len = out.len(),
+                            "VICTORY_TEX_READ_DIRECT=check mismatch; using safe_read"
+                        );
+                    }
+                    return sw;
+                }
+                (Some(sw), None) => {
+                    tracing::error!(
+                        at = format_args!("{at:#x}"),
+                        "VICTORY_TEX_READ_DIRECT=check direct failed closed; using safe_read"
+                    );
+                    return sw;
+                }
+                (None, _) => {}
+            }
+        }
     }
     read_texture_bytes_known(at as *const u8, out, known_partial)
 }
@@ -3617,12 +3708,51 @@ impl<B: ResourceBackend> PendingUploads<B> {
     }
 }
 
+/// `VICTORY_UPLOAD_THREAD=1`: encode/flush texture uploads on a worker thread; present waits for
+/// commit before clearing `BLOCK_TITLE_PUMP`. GPU sample order stays on `blit_event`.
+fn upload_thread_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("VICTORY_UPLOAD_THREAD").as_deref(), Ok("1")))
+}
+
 #[cfg(target_os = "macos")]
 impl PendingUploads<victory_metal::metal::Metal> {
     /// Uploads without TITLE; caller sets `BLOCK_TITLE_PUMP`. `backend` is the title Metal
     /// (submit `ORDER` held; blit_* only on this path).
+    ///
+    /// With `VICTORY_UPLOAD_THREAD=1`, blit encode/flush runs on a joined worker so the presenting
+    /// thread is not inside `copyFromBuffer` / `checkDependentBlits`. Half-upload safety: caller
+    /// keeps `BLOCK_TITLE_PUMP` until this returns (commit done); title CBs GPU-wait `blit_event`
+    /// via `take_blit_wait` before sampling.
     pub(super) fn run_offlock(&self, backend: &victory_metal::metal::Metal) {
-        self.run_uploads(backend);
+        let _t = victory_metal::frame_time::Timer::new(victory_metal::frame_time::Metric::SyncUpload);
+        if !upload_thread_on() {
+            self.run_uploads(backend);
+            return;
+        }
+        // Metal / PendingUploads are !Sync. Pass addresses as usize (Send); worker alone touches
+        // blit_* while BLOCK_TITLE_PUMP is held; join before the caller clears the block.
+        let pending_addr = self as *const Self as usize;
+        let backend_addr = backend as *const _ as usize;
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = done.clone();
+        let join = std::thread::Builder::new()
+            .name("victory-upload".into())
+            .spawn(move || {
+                // SAFETY: caller joins before dropping self/backend; BLOCK holds title pump.
+                unsafe {
+                    let pending = &*(pending_addr as *const PendingUploads<victory_metal::metal::Metal>);
+                    let metal = &*(backend_addr as *const victory_metal::metal::Metal);
+                    pending.run_uploads(metal);
+                }
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            })
+            .expect("victory-upload thread");
+        join.join().expect("victory-upload join");
+        assert!(
+            done.load(std::sync::atomic::Ordering::Acquire),
+            "upload worker must finish before BLOCK_TITLE_PUMP clears"
+        );
     }
 }
 
@@ -4804,6 +4934,48 @@ mod tests {
         let a = dirty_upload_stamp(1, 2, 3);
         let b = dirty_upload_stamp(1, 2, 4);
         assert_ne!(a, b, "each upload stamp differs so changed stays true");
+    }
+
+    /// Direct memcpy of PoolTable-mapped title pages matches `safe_read` hashes; stale generation fails closed.
+    #[test]
+    fn tex_read_direct_matches_safe_read_hash_and_fails_closed_on_generation() {
+        use super::super::memory::{PoolInfo, PoolObserver, PoolTable};
+        let mut pages = vec![0u8; 0x3000];
+        for (i, b) in pages.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(131) & 0xff) as u8;
+        }
+        let at = pages.as_mut_ptr() as usize;
+        let pool = PoolInfo {
+            id: 7,
+            base: at,
+            len: pages.len(),
+            memory_entry: None,
+        };
+        let t = PoolTable::default();
+        t.pool_created(&pool);
+        t.mapped(at, 0x2000, &pool, 0);
+
+        let mut safe = vec![0u8; 0x1800];
+        let mut direct = vec![0u8; 0x1800];
+        assert_eq!(read_mapped_safe(&t, at + 0x100, &mut safe), Some(true));
+        assert_eq!(read_mapped_direct(&t, at + 0x100, &mut direct), Some(true));
+        assert_eq!(content_hash(&safe), content_hash(&direct));
+        assert_eq!(safe, direct);
+
+        let before = t.generation();
+        t.unmapped(at, 0x1000);
+        assert_ne!(t.generation(), before);
+        assert_eq!(
+            direct_accept(&t, before, true),
+            None,
+            "generation moved ⇒ fail closed to safe_read"
+        );
+        let mut miss = vec![0u8; 0x1000];
+        assert_eq!(
+            read_mapped_direct(&t, at, &mut miss),
+            None,
+            "unmapped range: no pool span ⇒ fail closed"
+        );
     }
 
     #[test]
