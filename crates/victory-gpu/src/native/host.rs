@@ -171,6 +171,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     quick_mirrored: Cell<u64>,
     descriptor_batch: descriptor_batch::Mode,
     table_clean: bool,
+    /// `VICTORY_TABLE_CLEAN_RANGES=1`: a table overlapping clean entries reads only the rest.
+    table_ranges: bool,
     /// Replay a previous command's preparation when its root/PSO/heaps match (`VICTORY_PREP_REUSE=0` off).
     prep_reuse: bool,
     /// Preparations reused so far ([`Self::prep_reused`]).
@@ -801,6 +803,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             finger_recent_dup_total: Cell::new(0),
             descriptor_batch: descriptor_batch::Mode::from_switch(),
             table_clean: std::env::var("VICTORY_TABLE_CLEAN").as_deref() != Ok("0"),
+            table_ranges: std::env::var("VICTORY_TABLE_CLEAN_RANGES").as_deref() == Ok("1"),
             prep_reuse: std::env::var("VICTORY_PREP_REUSE").as_deref() != Ok("0"),
             prep_reused: Cell::new(0),
             clean_tables: Default::default(),
@@ -3483,6 +3486,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 spans: self.spans_made.get(),
             };
             let live = !matches!(h.records.get(), super::list::Records::Released);
+            // Parallel path: wholly-clean skip only (range clipping stays on the ordered remirror).
             if live && self.clean_tables.contains(table, dependencies) {
                 if self.trace_mirrors {
                     frame_time::count(Metric::TableClean, 1);
@@ -3734,7 +3738,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 memory: pool_gen, resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             };
             let live = !matches!(h.records.get(), super::list::Records::Released);
-            if live && self.clean_tables.contains(table, dependencies) {
+            let mut gaps = if live {
+                self.clean_tables.gaps(table, dependencies)
+            } else {
+                vec![(*at, end)]
+            };
+            // Off: a table not wholly clean is read whole, as before ranges were kept.
+            if !self.table_ranges && !gaps.is_empty() {
+                gaps.clear();
+                gaps.push((*at, end));
+            }
+            if gaps.is_empty() {
+                self.clean_tables.recycle(gaps);
                 #[cfg(target_os = "macos")]
                 if self.trace_mirrors {
                     frame_time::count(Metric::TableClean, 1);
@@ -3743,7 +3758,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 continue;
             }
             #[cfg(target_os = "macos")]
-            let (visit, dirty_only) = if use_store_marks {
+            let (mut visit, dirty_only) = if use_store_marks {
                 let runs = super::store_sites::take_span(h.start, *at, end);
                 if runs.is_empty() {
                     self.remirror_visit_ranges(table, dependencies, h.start, step)
@@ -3754,9 +3769,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.remirror_visit_ranges(table, dependencies, h.start, step)
             };
             #[cfg(not(target_os = "macos"))]
-            let (visit, dirty_only) = self.remirror_visit_ranges(table, dependencies, h.start, step);
+            let (mut visit, dirty_only) = self.remirror_visit_ranges(table, dependencies, h.start, step);
+            // Clip to clean-table gaps when ranges are on and we are not already on a dirty-only walk.
+            if self.table_ranges && !dirty_only {
+                visit = gaps.clone();
+            }
+            self.clean_tables.recycle(gaps);
             #[cfg(target_os = "macos")]
-            if self.trace_mirrors { frame_time::count(Metric::TableScan, 1); }
+            if self.trace_mirrors {
+                frame_time::count(Metric::TableScan, 1);
+                let scanned: usize = visit.iter().map(|g| g.1 - g.0).sum();
+                frame_time::count(Metric::TableEntriesScanned, scanned as u64);
+                frame_time::count(
+                    Metric::TableEntriesSkipped,
+                    end.saturating_sub(*at).saturating_sub(scanned) as u64,
+                );
+            }
             let mut complete = true;
             // Plain loads where the heap's memory is known readable; otherwise the whole span in
             // one read (a system call each), entry by entry only if part of it cannot be read.
