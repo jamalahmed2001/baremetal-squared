@@ -2537,3 +2537,53 @@ fn a_description_placed_again_over_other_bytes_is_read_again_at_once() {
     assert_eq!(f.title.uploads_of(key), 2);
     assert!(f.title.host.knows(key) && f.title.texture_watched(key));
 }
+
+/// HEAP_MIRROR sync must not walk dirty pages outside live slots (mirrored / pending / title_views).
+#[test]
+fn heap_mirror_sync_skips_dirty_outside_live_slots() {
+    let page = 4096usize;
+    let step = 32usize;
+    let start = 0x10_0000u64;
+    let count = 512;
+    // Two dirty pages → indices 0..256 if walked blindly.
+    let dirty = [0x10_0000usize, 0x10_1000];
+    let live = super::indices_to_ranges(&[5, 6, 7, 200]);
+    let visit = super::sync_heap_visit_ranges(start, count, step, page, &dirty, &[], &live);
+    assert_eq!(visit, vec![(5, 8), (200, 201)]);
+    let visited: usize = visit.iter().map(|&(a, b)| b - a).sum();
+    assert_eq!(visited, 4);
+    assert!(visited < 256, "must not remirror the whole dirty page span");
+    // No live slots → sync nothing even when dirty.
+    assert!(super::sync_heap_visit_ranges(start, count, step, page, &dirty, &[], &[]).is_empty());
+    // Leftover ranges also clip to live.
+    let left = [(0, 128)];
+    assert_eq!(
+        super::sync_heap_visit_ranges(start, count, step, page, &[], &left, &live),
+        vec![(5, 8)]
+    );
+}
+
+#[test]
+fn heap_mirror_index_noops_when_stamp_current() {
+    let h = NativeHost::new(Recording::default());
+    let mut slot = [0u32; 8];
+    let handle = slot.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, handle, 1).unwrap();
+    h.memory.mapped(
+        0x7000_0000,
+        256,
+        &PoolInfo {
+            id: 1,
+            base: 0x3000_0000,
+            len: 256,
+            memory_entry: None,
+        },
+        0,
+    );
+    crate::descriptor::record(handle, crate::descriptor::View::Constant(0x7000_0000, 256));
+    assert!(h.mirror_index(&heap, 0));
+    let writes = h.backend.writes.get();
+    assert!(writes >= 1);
+    assert!(h.mirror_index(&heap, 0), "current stamp must early-out as done");
+    assert_eq!(h.backend.writes.get(), writes, "ahead/sync must not remirror a current stamp");
+}

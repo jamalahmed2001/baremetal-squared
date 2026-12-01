@@ -602,8 +602,7 @@ unsafe fn record_loaded(handle: u64) -> [u8; 12] {
     unsafe { (handle as *const [u8; 12]).read_volatile() }
 }
 
-/// Whether two records are the same bytes: two integer compares, not a call.
-#[inline(always)]
+/// Merge overlapping / adjacent `[first, end)` index ranges.
 #[cfg(target_os = "macos")]
 fn coalesce_index_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     if ranges.is_empty() {
@@ -624,6 +623,72 @@ fn coalesce_index_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)>
     out
 }
 
+/// Intersection of two coalesced sorted `[first, end)` range lists.
+#[cfg(target_os = "macos")]
+fn intersect_index_ranges(a: &[(usize, usize)], b: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        let (a0, a1) = a[i];
+        let (b0, b1) = b[j];
+        let lo = a0.max(b0);
+        let hi = a1.min(b1);
+        if lo < hi {
+            out.push((lo, hi));
+        }
+        if a1 <= b1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
+/// Singleton indices → coalesced `[first, end)` ranges (sorted unique input).
+#[cfg(target_os = "macos")]
+fn indices_to_ranges(indices: &[usize]) -> Vec<(usize, usize)> {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for &i in indices {
+        if let Some(last) = ranges.last_mut() {
+            if last.1 == i {
+                last.1 = i + 1;
+                continue;
+            }
+        }
+        ranges.push((i, i + 1));
+    }
+    ranges
+}
+
+/// Dirty / leftover sync ranges clipped to live heap slots the GPU may already hold
+/// (`mirrored` ∪ `pending_mirror` ∪ `title_views`). Remirror still covers newly bound dirty slots.
+#[cfg(target_os = "macos")]
+fn sync_heap_visit_ranges(
+    heap_start: u64,
+    count: usize,
+    step: usize,
+    page: usize,
+    dirty: &[usize],
+    left: &[(usize, usize)],
+    live: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    if live.is_empty() {
+        return Vec::new();
+    }
+    let mut ranges: Vec<(usize, usize)> = left.to_vec();
+    if !dirty.is_empty() {
+        ranges.extend(super::change_proportional::dirty_index_ranges(
+            0, count, heap_start, step, page, dirty,
+        ));
+    } else if left.is_empty() {
+        return Vec::new();
+    }
+    ranges = coalesce_index_ranges(ranges);
+    intersect_index_ranges(&ranges, live)
+}
+
+/// Whether two records are the same bytes: two integer compares, not a call.
 fn same_record(a: &[u8; 12], b: &[u8; 12]) -> bool {
     let words = |r: &[u8; 12]| {
         (u64::from_ne_bytes(r[..8].try_into().expect("8 bytes")), u32::from_ne_bytes(r[8..].try_into().expect("4 bytes")))
@@ -2093,16 +2158,56 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
-    /// Writes entry `index` of `heap` again from the title's record there, whatever was mirrored
-    /// before (`bake.rs`: a texture made again for it). Whether it now shows something.
+    /// Live slots `sync_heaps` may touch: already mirrored, pending, or followed title views.
     #[cfg(target_os = "macos")]
-    pub(crate) fn mirror_index(&self, heap: &NativeHeap<B>, index: usize) -> bool {
-        heap.mirrored.borrow_mut().remove(&index);
-        heap.pending_mirror.borrow_mut().remove(&index);
-        self.mirror(heap.start + index as u64 * Self::step(heap.kind)).is_ok_and(|done| done)
+    fn live_sync_ranges(heap: &NativeHeap<B>) -> Vec<(usize, usize)> {
+        let mut indices = Vec::new();
+        for (i, _) in heap.mirrored.borrow().iter() {
+            if i < heap.count {
+                indices.push(i);
+            }
+        }
+        for (i, _) in heap.pending_mirror.borrow().iter() {
+            if i < heap.count {
+                indices.push(i);
+            }
+        }
+        for (i, _) in heap.title_views.borrow().iter() {
+            if i < heap.count {
+                indices.push(i);
+            }
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        indices_to_ranges(&indices)
     }
 
-    /// Johnny `sync_heaps`: mirror dirty (or leftover) descriptor slots once before remirror.
+    /// Writes entry `index` of `heap` again from the title's record there when the stamp is
+    /// missing or record/deps changed. Ahead/sync must not force-remirror a current stamp.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn mirror_index(&self, heap: &NativeHeap<B>, index: usize) -> bool {
+        if index >= heap.count {
+            return false;
+        }
+        let handle = heap.start + index as u64 * Self::step(heap.kind);
+        let record = if self.records_readable(heap) {
+            // SAFETY: the heap's whole range is readable, and `index` is inside it.
+            unsafe { record_loaded(handle) }
+        } else {
+            record_at(handle)
+        };
+        let memory = self.memory.generation();
+        let epoch = self.resources_epoch.get();
+        if self.mirror_current(heap, index, record, memory, epoch) {
+            return true;
+        }
+        if heap.pending_mirror.borrow().get(&index) == Some(&(record, memory, epoch)) {
+            return false;
+        }
+        self.mirror(handle).is_ok_and(|done| done)
+    }
+
+    /// Johnny `sync_heaps`: mirror dirty (or leftover) live descriptor slots once before remirror.
     /// `ran` ends an ahead round early; unfinished ranges are left for the next sync.
     #[cfg(target_os = "macos")]
     pub(crate) fn sync_heaps(&self, ran: Option<&dyn Fn() -> bool>) {
@@ -2123,27 +2228,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if step == 0 || heap.count == 0 {
                 continue;
             }
-            let mut ranges: Vec<(usize, usize)> = left
+            let left_here: Vec<(usize, usize)> = left
                 .iter()
                 .filter(|l| l.heap_start == heap.start)
                 .map(|l| (l.first.min(heap.count), l.end.min(heap.count)))
                 .filter(|(a, b)| a < b)
                 .collect();
-            if !dirty.is_empty() {
-                ranges.extend(super::change_proportional::dirty_index_ranges(
-                    0,
-                    heap.count,
-                    heap.start,
-                    step,
-                    page,
-                    &dirty,
-                ));
-            } else if left.is_empty() {
-                // No dirty oracle yet: do not walk the whole heap (that would be remirror).
+            let live = Self::live_sync_ranges(heap);
+            let ranges = sync_heap_visit_ranges(
+                heap.start,
+                heap.count,
+                step,
+                page,
+                &dirty,
+                &left_here,
+                &live,
+            );
+            if ranges.is_empty() {
                 continue;
             }
-            ranges.sort_unstable();
-            ranges = coalesce_index_ranges(ranges);
             for &(mut first, end) in &ranges {
                 while first < end {
                     if ran.is_some_and(|r| r()) {

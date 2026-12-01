@@ -1,9 +1,11 @@
 //! Johnny descriptor-heap mirroring on the native host.
 //!
 //! `VICTORY_HEAP_MIRROR=1` (off by default): once per `NativeHost::execute`, sync
-//! dirty descriptor-heap slots into host entries (`sync_heaps`) before the
-//! per-draw remirror walk — Johnny's `descriptor::sync_heaps` shape. Remirror
-//! then mostly early-outs on current stamps / dirty-only visits.
+//! dirty *live* descriptor-heap slots (`mirrored` ∪ `pending_mirror` ∪ `title_views`)
+//! into host entries (`sync_heaps`) before the per-draw remirror walk — Johnny's
+//! `descriptor::sync_heaps` shape, clipped so unbound dirty pages are not walked.
+//! Remirror then mostly early-outs on current stamps / dirty-only visits; ahead
+//! rounds skip no-op remirrors when the stamp is already current.
 //!
 //! `VICTORY_ASYNC_HEAP_SYNC=1` (off by default; needs `VICTORY_SYNC_MODEL`): run
 //! rounds of that sync while the submit worker has left GPU work in flight
