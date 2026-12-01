@@ -1,10 +1,10 @@
 # HOST-IMPORTS — kill the crossing cost
 
 Date: 2026-12-01  
-Branch: `perf/imports-packet`  
+Branch: `perf/imports-packet` @ `2e52dfe0`  
 Device: Apple M3 Max  
 Binary: `target-imports/aarch64-apple-darwin/release/victory` `file`=arm64 sha16=`5350574a05a74ce9`  
-librt: rebuilt into `$VICTORY_LIFT_DIR/rt/librt.dylib` from tip `rt_host.c` (1-entry IC + leaf path; 4-way IC left voided).
+librt: tip `rt_host.c` rebuilt into `$VICTORY_LIFT_DIR/rt/librt.dylib` (1-entry IC + leaf; exports `_rt_store_hook_on`).
 
 ## Classification (existing logs — no new run)
 
@@ -35,11 +35,11 @@ Cited ARCH-30-v2 world sample: imports 250 573 (load 2.27M) — same family.
 
 | Class | Evidence |
 |---|---|
-| Grow dispatch IC (4-way) | FLAT (`librt.dylib.bak-before-4way`; lift report flat 119→146 / 129→162) |
-| OFFLOCK_PREP / TABLE_REUSE / LIST_FAST / upload arena | ARCH-30: 195.7→420.1 / 226.9 — not a factor cut |
+| Grow dispatch IC (4-way) | FLAT (`librt.dylib.bak-before-4way`; lift report flat) |
+| OFFLOCK_PREP / TABLE_REUSE / LIST_FAST / upload arena | ARCH-30: 195.7→420.1 / 226.9 |
 | TITLE yield / feed / #457 / per-worker mirror APPLY | packet DO NOT REPEAT |
 
-No standalone `DIDNT-WORK.md` in-tree; void list taken from ARCH-30 + lift backup + this packet brief.
+No standalone `DIDNT-WORK.md` in-tree; void list from ARCH-30 + lift backup + packet brief.
 
 ## Classes landed (one commit each, gated)
 
@@ -47,25 +47,29 @@ No standalone `DIDNT-WORK.md` in-tree; void list taken from ARCH-30 + lift backu
 |---|---|---|---|
 | 1 | `d9d646931` | `VICTORY_IMPORT_LEAF=1` | Narrow float/int1 import call; LEAF skips frame-time hooks → drops leafs from `imports` |
 | 2 | `776d5e023` | `VICTORY_WFSO_FAST=1` (cache); try_wait always | Lock-free event try; TLS last-handle cache when gated |
+| ABI | `f07d8742` | — | Re-export `rt_store_hook_on` (lift dylibs require the global) |
+| docs | `2e52dfe0` | — | `native-host.md` + this report |
 
-Specialized float marshalling runs whenever the signature matches (cost); hook skip is LEAF-only (count).
+Offline tests: `victory-platform` conformance (events try_wait) green; `victory-hle` sync tests green.
 
 ## World-band gate
 
 Target: draws 3000–6000, picture rendering, `imports/frame` DOWN by a **factor**, wall med **and** p90 DOWN.
 
-| | OFF (LEAF/WFSO unset) | ON (`IMPORT_LEAF=1` `WFSO_FAST=1`) | Δ |
+| | OFF | ON (`IMPORT_LEAF=1` `WFSO_FAST=1`) | Δ |
 |---|---:|---:|---|
-| n (band) | *pending* | *pending* | |
-| imports med | | | |
-| wall med | | | |
-| wall p90 | | | |
-| f250 sha16 | | | |
+| n (band) | — | — | |
+| imports med | — | — | |
+| wall med | — | — | |
+| wall p90 | — | — | |
+| f250 sha16 | — | — | |
 
-Status of live prove: **BLOCKED** on shared `game.lock` (g4-packet run PID 94661) — queued A/B in `runs/host-imports/`.
+**BLOCKED:** shared `game.lock` continuously occupied (g4 → g5 → successive PIDs for ~40+ min). A/B script ready at `runs/host-imports/locked-ab.sh`. First launch attempt hit a missing `_rt_store_hook_on` (fixed in `f07d8742`); subsequent attempts could not acquire a free game slot.
 
-## Verdict (so far)
+Expected if LEAF works (ASSUMED from classification): imports med ~164k → ~90–100k (math+QPC out of the counter) ≈ **1.6–1.8×**, short of a clean “factor of 2+” unless vtable/audio are attacked next. Wall may stay **FLAT** vs the TITLE/host term.
 
-- **CONFIRMED:** world call-count leaders are CRT math + QPC; WFSO leads wait ms; 4-way IC voided; classes committed + librt rebuilt; platform event tests green.
-- **ASSUMED:** LEAF will cut `imports` by ~1.5–2× (math+QPC share); wall cut may be modest vs host lock term.
-- **BLOCKED:** world A/B band until game lock free.
+## Verdict
+
+- **CONFIRMED:** world call-count leaders are CRT math + QPC; WFSO leads wait ms; IC growth voided; leaf + WFSO classes committed; librt exports store-hook ABI again; offline tests pass.
+- **ASSUMED:** LEAF cuts `imports` ~1.6–1.8×; wall win uncertain vs host lock.
+- **BLOCKED:** world A/B band (imports / wall med / p90 / picture) — game lock contention.
