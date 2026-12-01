@@ -80,8 +80,16 @@ pub struct Pairs {
     pub epoch: u64,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Searches of the pair list ([`Pairs::pair`]) this thread made.
+    static SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Pairs {
     fn pair(&mut self, key: PairKey) -> Option<u32> {
+        #[cfg(test)]
+        SEARCHES.with(|n| n.set(n.get() + 1));
         let n = match self.keys.iter().rposition(|k| *k == Some(key)) {
             Some(n) => n,
             None => match self.keys.iter().position(Option::is_none) {
@@ -136,6 +144,10 @@ pub fn build(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
     for _ in 0..BLOCK / 2 {
         words.extend([null, 0]);
     }
+    // The pages of a mapping share their pair a chunk (2 GiB) at a time: the last key's pair is
+    // kept instead of searching the list again for every 64 KiB page (a rebuild walks every mapped
+    // page; ~3.7 ms a world frame before). `Pairs::pair` changes nothing for a key it has.
+    let mut last: Option<(PairKey, Option<u32>)> = None;
     for m in maps {
         let from = m.at.next_multiple_of(PAGE);
         let end = (m.at + m.len) & !(PAGE - 1);
@@ -154,7 +166,15 @@ pub fn build(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
                 len: m.pool_len,
                 chunk: pool_at / CHUNK,
             };
-            let Some(pair) = pairs.pair(key) else { continue };
+            let pair = match last {
+                Some((k, pair)) if k == key => pair,
+                _ => {
+                    let pair = pairs.pair(key);
+                    last = Some((key, pair));
+                    pair
+                }
+            };
+            let Some(pair) = pair else { continue };
             let l1 = (page >> 28) as usize;
             if words[l1] == 0 {
                 words[l1] = (words.len() - LEVEL_1) as u32 / BLOCK as u32;
@@ -379,6 +399,26 @@ mod tests {
         let (view, offset) = lookup(words, va)?;
         let key = pairs.keys[((view - FIRST) / 2 - 1) as usize].unwrap();
         Some((key.pool, key.chunk * CHUNK + u64::from(offset)))
+    }
+
+    /// A rebuild searches the pair list once a run of pages sharing a pair, not once a page, and
+    /// resolves the same: across a chunk boundary, and back to an earlier chunk.
+    #[test]
+    fn the_table_searches_the_pairs_once_a_chunk_run() {
+        let mut pairs = Pairs::default();
+        let maps = [
+            // 64 pages of chunk 0, then 2 pages either side of the 2 GiB boundary, then chunk 0 again.
+            map(0x10_0000_0000, 64 * PAGE, 1, 0x1_0000_0000, 0),
+            map(0x20_0000_0000, 2 * PAGE, 1, 0x1_0000_0000, CHUNK - PAGE),
+            map(0x30_0000_0000, PAGE, 1, 0x1_0000_0000, 0x10_0000),
+        ];
+        let before = SEARCHES.with(|n| n.get());
+        let words = build(&maps, &mut pairs, FIRST);
+        assert_eq!(SEARCHES.with(|n| n.get()) - before, 3, "a search a run of one pair (67 pages)");
+        assert_eq!(resolve(&words, &pairs, 0x10_0000_0000 + 63 * PAGE + 8), Some((1, 63 * PAGE + 8)));
+        assert_eq!(resolve(&words, &pairs, 0x20_0000_0000 + 4), Some((1, CHUNK - PAGE + 4)));
+        assert_eq!(resolve(&words, &pairs, 0x20_0000_0000 + PAGE + 4), Some((1, CHUNK + 4)));
+        assert_eq!(resolve(&words, &pairs, 0x30_0000_0000), Some((1, 0x10_0000)));
     }
 
     #[test]

@@ -183,6 +183,14 @@ metrics! {
     TimerTicks => ("timer_ticks", Count),
     TimerBusy => ("timer_busy", Count),
     TimerIdle => ("timer_idle", Count),
+    Segments => ("segments", Ms),
+    NoteWritten => ("note_written", Ms),
+    Typed => ("typed", Ms),
+    Args => ("args", Ms),
+    MemoryTable => ("memory_table", Ms),
+    MemoryTables => ("memory_tables", Count),
+    MoreRecords => ("more_records", Ms),
+    Texbuf => ("texbuf", Ms),
 }
 
 const N: usize = FIELDS.len();

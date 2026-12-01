@@ -823,6 +823,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         }
     };
     let segments = |t: &MetalTitle| {
+        let _segments = Timer::new(Metric::Segments);
         let mut segments = Vec::new();
         for &l in lists.iter().filter(|l| !l.is_null()) {
             let list = crate::list::native(l);
