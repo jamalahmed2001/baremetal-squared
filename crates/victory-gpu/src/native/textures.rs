@@ -752,12 +752,77 @@ struct GpuLevel {
     linear_len: usize,
 }
 
+/// `VICTORY_DETILE_RUN_CACHE=0`: re-walk `Layout::runs` every upload. Default on: cache runs by
+/// layout fingerprint so dirty-proven GPU plans do not re-walk the swizzle every frame.
+fn detile_run_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_DETILE_RUN_CACHE").as_deref() != Ok("0"))
+}
+
+fn layout_run_fingerprint(layout: &Layout) -> u64 {
+    let d = &layout.desc;
+    let dim = match d.dimension {
+        Dimension::Tex1d => 1u64,
+        Dimension::Tex2d => 2,
+        Dimension::Tex3d => 3,
+    };
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for x in [
+        d.width as u64,
+        d.height as u64,
+        d.depth as u64,
+        d.mips as u64,
+        d.element_bytes as u64,
+        d.samples as u64,
+        d.block as u64,
+        d.swizzle.0 as u64,
+        dim,
+        layout.size,
+        layout.slices as u64,
+        layout.first_tail_mip as u64,
+    ] {
+        h ^= x;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h
+}
+
+fn cached_runs(
+    layout: &Layout,
+    mip: u32,
+    slice: u32,
+    linear_len: usize,
+    row: usize,
+    slice_pitch: usize,
+) -> Result<Vec<(usize, usize, usize)>, victory_formats::texture::Error> {
+    if !detile_run_cache_on() {
+        return layout.runs(mip, slice, linear_len, row, slice_pitch);
+    }
+    type Key = (u64, u32, u32, usize, usize, usize);
+    type Cache = std::collections::HashMap<Key, std::sync::Arc<Vec<(usize, usize, usize)>>>;
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Cache>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(Cache::new()));
+    let key = (layout_run_fingerprint(layout), mip, slice, linear_len, row, slice_pitch);
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+        return Ok((*hit).clone());
+    }
+    let runs = layout.runs(mip, slice, linear_len, row, slice_pitch)?;
+    let arc = std::sync::Arc::new(runs);
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, arc.clone());
+    Ok((*arc).clone())
+}
+
+/// Optional tiled bytes: when present, skip never-uploaded all-zero fine mips (same as CPU).
 fn detile_gpu_plan(
     layout: &Layout,
     dimension: Dimension,
     tiled_len: usize,
-    _uploaded_mips: u32,
+    uploaded_mips: u32,
     skip: usize,
+    tiled: Option<&[u8]>,
 ) -> (Vec<GpuLevel>, u32, Result<(), String>) {
     if !layout.addressable() {
         return (
@@ -771,17 +836,38 @@ fn detile_gpu_plan(
     }
     let slices = if dimension == Dimension::Tex3d { 1 } else { layout.slices };
     let n = layout.desc.element_bytes as usize;
+    let slice_size = layout.slice_size as usize;
     let mut levels = Vec::new();
     let mut detiled_mips = 0u32;
     for mip in skip as u32..layout.mips.len() as u32 {
         let bit = if mip < 32 { 1u32 << mip } else { 0 };
+        if let Some(tiled) = tiled {
+            if bit != 0 && uploaded_mips & bit == 0 && mip < layout.first_tail_mip {
+                let mip_start = layout.mips[mip as usize].offset as usize;
+                let mip_end = if mip > 0 {
+                    layout.mips[mip as usize - 1].offset as usize
+                } else {
+                    slice_size
+                };
+                let zero_across_slices = mip_start <= mip_end
+                    && (0..layout.slices as usize).all(|s| {
+                        let base = s * slice_size;
+                        tiled
+                            .get(base + mip_start..base + mip_end)
+                            .is_some_and(is_all_zero)
+                    });
+                if zero_across_slices {
+                    continue;
+                }
+            }
+        }
         let m = &layout.mips[mip as usize];
         let row = m.width as usize * n;
         let slice_pitch = row * m.height as usize;
         let depth = layout.subresource_depth(mip).max(1) as usize;
         let linear_len = slice_pitch * depth;
         for slice in 0..slices {
-            match layout.runs(mip, slice, linear_len, row, slice_pitch) {
+            match cached_runs(layout, mip, slice, linear_len, row, slice_pitch) {
                 Ok(runs) => {
                     if runs.iter().any(|&(t, _, len)| t.saturating_add(len) > tiled_len) {
                         return (
@@ -3511,8 +3597,20 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     }
                 }
                 Err(e) => {
+                    // Count + stamp last so this content is not retried every frame; never stall.
                     stats.undetilable += 1;
-                    tracing::warn!(texture = key, error = %e, "a title texture was not detiled");
+                    static WARNED: std::sync::OnceLock<std::sync::Mutex<HashSet<usize>>> =
+                        std::sync::OnceLock::new();
+                    let warned = WARNED.get_or_init(|| std::sync::Mutex::new(HashSet::new()));
+                    let first = warned.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+                    if first {
+                        tracing::warn!(
+                            texture = key,
+                            undetilable = stats.undetilable,
+                            error = %e,
+                            "a title texture was not detiled"
+                        );
+                    }
                 }
             }
             if env_set!("VICTORY_TRACE_TEXTURE_PROBE") && !t.info.render_target() {
@@ -3845,6 +3943,7 @@ impl Job {
                 self.size,
                 self.uploaded_mips,
                 self.skip,
+                None,
             );
             return Ready {
                 key: self.key,
@@ -3895,6 +3994,7 @@ impl Job {
                     tiled.len(),
                     self.uploaded_mips,
                     self.skip,
+                    Some(tiled),
                 )),
             )
         } else {
@@ -4734,7 +4834,8 @@ mod tests {
         let tiled: Vec<u8> = (0..layout.size as usize).map(|i| (i % 251) as u8).collect();
         let (cpu, cpu_bits, cpu_ok) = detile_changed(&layout, Dimension::Tex2d, 56, &tiled, 0, 0);
         cpu_ok.unwrap();
-        let (gpu, gpu_bits, gpu_ok) = detile_gpu_plan(&layout, Dimension::Tex2d, tiled.len(), 0, 0);
+        let (gpu, gpu_bits, gpu_ok) =
+            detile_gpu_plan(&layout, Dimension::Tex2d, tiled.len(), 0, 0, Some(&tiled));
         gpu_ok.unwrap();
         assert_eq!(cpu_bits, gpu_bits);
         assert_eq!(cpu.len(), gpu.len());
