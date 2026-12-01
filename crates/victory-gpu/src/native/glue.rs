@@ -981,6 +981,15 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     if sync_model && !abandoned {
         // TITLE released: worker encodes while guest can record. SUBMIT_ORDER still held.
         super::sync_model::pump_async();
+        // Johnny ahead: while GPU runs the just-committed work, mirror dirty heap slots
+        // for the next submit (leftovers stay for execute's sync_heaps).
+        if super::heap_mirror::ahead_on() {
+            let budget = super::heap_mirror::pause().unwrap_or(std::time::Duration::from_millis(8));
+            let started = std::time::Instant::now();
+            let _ = with_title_kind(Metric::HoldSync, |t| {
+                t.host.sync_heaps_ahead(&|| started.elapsed() >= budget);
+            });
+        }
         with_title_kind(Metric::HoldSubmit, |t| {
             if let Some(n) = named.take() {
                 t.let_named_go(n);

@@ -604,6 +604,26 @@ unsafe fn record_loaded(handle: u64) -> [u8; 12] {
 
 /// Whether two records are the same bytes: two integer compares, not a call.
 #[inline(always)]
+#[cfg(target_os = "macos")]
+fn coalesce_index_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if ranges.is_empty() {
+        return ranges;
+    }
+    ranges.sort_unstable();
+    let mut out = Vec::with_capacity(ranges.len());
+    let (mut a, mut b) = ranges[0];
+    for &(c, d) in &ranges[1..] {
+        if c <= b {
+            b = b.max(d);
+        } else {
+            out.push((a, b));
+            (a, b) = (c, d);
+        }
+    }
+    out.push((a, b));
+    out
+}
+
 fn same_record(a: &[u8; 12], b: &[u8; 12]) -> bool {
     let words = |r: &[u8; 12]| {
         (u64::from_ne_bytes(r[..8].try_into().expect("8 bytes")), u32::from_ne_bytes(r[8..].try_into().expect("4 bytes")))
@@ -2082,6 +2102,79 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.mirror(heap.start + index as u64 * Self::step(heap.kind)).is_ok_and(|done| done)
     }
 
+    /// Johnny `sync_heaps`: mirror dirty (or leftover) descriptor slots once before remirror.
+    /// `ran` ends an ahead round early; unfinished ranges are left for the next sync.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn sync_heaps(&self, ran: Option<&dyn Fn() -> bool>) {
+        if !super::heap_mirror::enabled() {
+            return;
+        }
+        let left = super::heap_mirror::take_left();
+        let heaps: Vec<Rc<NativeHeap<B>>> = self.heaps.borrow().clone();
+        let page = victory_platform::mem::page_size();
+        let dirty = if super::change_proportional::dirty_only_ok() {
+            super::change_proportional::sorted_dirty_pages()
+        } else {
+            Vec::new()
+        };
+        let mut changed = 0usize;
+        for heap in &heaps {
+            let step = Self::step(heap.kind) as usize;
+            if step == 0 || heap.count == 0 {
+                continue;
+            }
+            let mut ranges: Vec<(usize, usize)> = left
+                .iter()
+                .filter(|l| l.heap_start == heap.start)
+                .map(|l| (l.first.min(heap.count), l.end.min(heap.count)))
+                .filter(|(a, b)| a < b)
+                .collect();
+            if !dirty.is_empty() {
+                ranges.extend(super::change_proportional::dirty_index_ranges(
+                    0,
+                    heap.count,
+                    heap.start,
+                    step,
+                    page,
+                    &dirty,
+                ));
+            } else if left.is_empty() {
+                // No dirty oracle yet: do not walk the whole heap (that would be remirror).
+                continue;
+            }
+            ranges.sort_unstable();
+            ranges = coalesce_index_ranges(ranges);
+            for &(mut first, end) in &ranges {
+                while first < end {
+                    if ran.is_some_and(|r| r()) {
+                        super::heap_mirror::leave(heap.start, first, end);
+                        for &(a, b) in ranges.iter().skip_while(|&&(a, _)| a < end).skip(1) {
+                            super::heap_mirror::leave(heap.start, a, b);
+                        }
+                        super::heap_mirror::cut();
+                        super::heap_mirror::changed(changed);
+                        return;
+                    }
+                    if self.mirror_index(heap, first) {
+                        changed += 1;
+                    }
+                    first += 1;
+                }
+            }
+        }
+        super::heap_mirror::changed(changed);
+    }
+
+    /// Johnny `sync_heaps_ahead` while GPU / submit work runs.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn sync_heaps_ahead(&self, ran: &dyn Fn() -> bool) {
+        if !super::heap_mirror::ahead_on() {
+            return;
+        }
+        let _round = super::heap_mirror::Round::start();
+        self.sync_heaps(Some(ran));
+    }
+
     /// Replaces `key`'s host texture and dropped mip range (for example when unmapped fine mips
     /// become mapped), re-mirroring every heap entry currently showing `key`.
     pub fn upgrade_texture(&self, key: usize, texture: &Rc<B::Texture>, dropped: usize, host_mips: usize) {
@@ -3407,8 +3500,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     ) -> (Vec<(usize, usize)>, bool) {
         let (at, end) = (table.2, table.3);
         #[cfg(target_os = "macos")]
-        if super::change_proportional::dirty_only_ok()
-            && self.persistent_tables.contains(table, dependencies)
+        if (super::change_proportional::dirty_only_ok()
+            && self.persistent_tables.contains(table, dependencies))
+            || (super::heap_mirror::enabled() && super::change_proportional::dirty_only_ok())
         {
             let page = victory_platform::mem::page_size();
             let dirty = super::change_proportional::sorted_dirty_pages();
@@ -5810,6 +5904,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         #[cfg(target_os = "macos")]
         drop(follow);
+        #[cfg(target_os = "macos")]
+        {
+            let _sync = Timer::counted(Metric::Remirror, Metric::Remirrors);
+            self.sync_heaps(None);
+        }
         let _tables = self.clean_tables.begin(self.table_clean);
         self.prep_scope.set(self.prep_scope.get() + 1);
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
