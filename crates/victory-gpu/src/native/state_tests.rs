@@ -639,7 +639,7 @@ fn unordered_access_clears_write_the_view() {
         crate::descriptor::view(start + 32 * i).expect("a view")
     };
     let texture = |view: &crate::descriptor::View| match r.h.unordered_clear_target(view) {
-        Some((ClearTarget::Texture(t), ..)) => t,
+        Some((ClearTarget::Texture(t, _), ..)) => t,
         _ => panic!("a texture to clear"),
     };
     // An 8-bit mask the title made a render target and unordered access, cleared to 1.0.

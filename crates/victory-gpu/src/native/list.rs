@@ -1397,7 +1397,7 @@ pub enum Cmd<B: GraphicsBackend> {
         slice_pitch: usize,
     },
     Clear {
-        color: Option<(Rc<B::Texture>, [f32; 4])>,
+        color: Option<(Rc<B::Texture>, [f64; 4])>,
         depth: Option<DepthClear<B::Texture>>,
         rects: Option<Rc<[ClearRect]>>,
     },
@@ -2058,6 +2058,11 @@ impl<B: GraphicsBackend> NativeList<B> {
     /// `ClearRenderTargetView`. shortcut: each clear is a render pass of its own (load action
     /// clear); folding it into the following draws' pass saves one pass per clear.
     pub fn clear_render_target(&mut self, target: &Rc<B::Texture>, color: [f32; 4]) {
+        self.clear_render_target_exact(target, color.map(f64::from));
+    }
+
+    /// The same, to a clear colour in doubles: an integer target's 32-bit values exactly.
+    pub fn clear_render_target_exact(&mut self, target: &Rc<B::Texture>, color: [f64; 4]) {
         self.cmds.push(Cmd::Clear {
             color: Some((target.clone(), color)),
             depth: None,
@@ -2072,7 +2077,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         rects: &[ClearRect],
     ) {
         self.cmds.push(Cmd::Clear {
-            color: Some((target.clone(), color)),
+            color: Some((target.clone(), color.map(f64::from))),
             depth: None,
             rects: Some(Rc::from(rects)),
         });

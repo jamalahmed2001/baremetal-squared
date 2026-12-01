@@ -1800,9 +1800,11 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
 /// `ClearUnorderedAccessViewUint` / `...Float` of the view at descriptor slot `cpu` (ignored on
 /// the native host before): a texture view's level is cleared as a render pass's load action
 /// does, if the texture is also a render target; a depth texture's on the plane of its
-/// writable twin the view names; a buffer view is filled, when the value is one byte repeated
-/// (what a fill can write). Grand Theft Auto VI was not seen calling these in its first world
-/// frames (2026-11-27), so this is exercised by the GPU test only.
+/// writable twin the view names, in the plane's own format; a buffer view is filled, when its
+/// element is one byte repeated (what a fill can write). The uint clear copies each value's low
+/// bits into its channel, with no format conversion (D3D12): [`super::uav_clear`] (#528).
+/// All zeros clear any view, whatever its format. Grand Theft Auto VI was not seen calling these
+/// in its first world frames (2026-11-27), so this is exercised by the GPU tests only.
 /// shortcut: the whole view, whatever the rectangles; slice 0 of an array; a texture that is
 /// unordered access alone is not cleared (`NativeHost::unordered_clear_target`).
 pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: bool) {
@@ -1832,18 +1834,21 @@ pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: boo
             }
         }
         match target {
-            super::host::ClearTarget::Texture(texture) => {
-                let color = if float { values.map(f32::from_bits) } else { values.map(|v| v as f32) };
-                l.list.clear_render_target(&texture, color);
+            // Zero bits are 0.0 in every format, known or not (the commonest clear).
+            super::host::ClearTarget::Texture(texture, _) if values == [0; 4] => {
+                l.list.clear_render_target_exact(&texture, [0.0; 4]);
             }
-            super::host::ClearTarget::Buffer(addr, len) => {
-                let bytes = values[0].to_le_bytes();
-                if bytes.iter().all(|&b| b == bytes[0]) {
-                    l.list.fill(addr, len, bytes[0]);
-                } else {
-                    warn_once("an unordered access clear of a buffer to a value that is not one byte repeated: not done");
-                }
+            super::host::ClearTarget::Texture(texture, _) if float => {
+                l.list.clear_render_target(&texture, values.map(f32::from_bits));
             }
+            super::host::ClearTarget::Texture(texture, format) => match format.and_then(|f| super::uav_clear::uint_clear_color(f, values)) {
+                Some(color) => l.list.clear_render_target_exact(&texture, color),
+                None => warn_once("an unordered access uint clear of a texture whose format no clear colour sets to those bits: not done"),
+            },
+            super::host::ClearTarget::Buffer(addr, len) => match super::uav_clear::buffer_clear_byte(&view, values, float) {
+                Some(byte) => l.list.fill(addr, len, byte),
+                None => warn_once("an unordered access clear of a buffer to an element that is not one byte repeated: not done"),
+            },
         }
     });
 }
