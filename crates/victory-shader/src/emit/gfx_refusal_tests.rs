@@ -3381,6 +3381,32 @@ fn a_pair_swap_of_a_mask_and_data_gives_the_data_back_as_a_number() {
     }
 }
 
+/// Lockstep prefix-sum shape: EXEC from `s_bitreplicate_b64_b32` of a constant, then a store.
+const LOCKSTEP_REPLICATED_EXEC: &[u32] = &[
+    0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+    0x4A06_00FF,
+    0x0000_03E8, // v_add_nc_u32 v3, 1000, v0
+    0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
+    0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+    0xBF88_0007, // s_cbranch_execz 7
+    0xD760_0006,
+    0x0001_4703, // v_readlane_b32 s6, v3, 35
+    0xBEFE_3BFF,
+    0xFF00_FF00, // s_bitreplicate_b64_b32 exec, 0xff00ff00
+    0x7E04_0206, // v_mov_b32 v2, s6
+    0xDC70_8000,
+    0x0002_0201, // global_store_dword v1, v2, s[2:3]
+    0x88FE_047E, // s_or_b64 exec, exec, s[4:5]
+    0xBF81_0000, // s_endpgm
+];
+
+#[test]
+fn a_replicated_constant_exec_guards_by_its_constant_in_lockstep() {
+    if let Err(e) = emit_wave64_cs(LOCKSTEP_REPLICATED_EXEC, 64, false) {
+        panic!("{e}");
+    }
+}
+
 /// [`SWAPPED_COPIES`] with `s21` set to 8 before the branch: the edges bring 8 and 7, so what the
 /// register holds after the join depends on the path the wave ran last, and it stays refused.
 #[test]

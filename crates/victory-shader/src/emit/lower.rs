@@ -3271,12 +3271,27 @@ impl<'a> Lower<'a> {
         Ok(if high { y } else { x })
     }
 
-    /// Both dwords of a mask holding lanes that do not reach the block
-    /// writing it (a complement, a copy made where EXEC is not known), so
-    /// no ballot there gives it: with console lanes, the scalar operation
-    /// that writes it applied to its operands' numbers, as the console does;
-    /// with host lanes (`MaskData::Host`), only wave-size-safe bitwise ops
-    /// and selects on host ballots.
+    /// `s_bitreplicate_b64_b32`: bit i → bits 2i and 2i+1 (console wave64 lighting).
+    fn bit_replicate(&mut self, c: usize, a: V) -> (V, V) {
+        let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
+        let halves = [self.s.m.bin(c, Bin::And, a, low), self.s.m.bin(c, Bin::LShr, a, k16)];
+        halves
+            .map(|mut x| {
+                for (d, keep) in [(8, 0x00FF_00FF), (4, 0x0F0F_0F0F), (2, 0x3333_3333), (1, 0x5555_5555)]
+                {
+                    let d = self.s.m.i32(d);
+                    let t = self.s.m.bin(c, Bin::Shl, x, d);
+                    let t = self.s.m.bin(c, Bin::Or, x, t);
+                    let keep = self.s.m.i32(keep);
+                    x = self.s.m.bin(c, Bin::And, t, keep);
+                }
+                let one = self.s.m.i32(1);
+                let t = self.s.m.bin(c, Bin::Shl, x, one);
+                self.s.m.bin(c, Bin::Or, x, t)
+            })
+            .into()
+    }
+
     /// Why an unwritten mask value cannot be a number: spilled to a VGPR lane
     /// and read back into a join, a join with no spill, or a live-in.
     fn unwritten_mask(&self, lo: Value) -> Why {
@@ -3385,11 +3400,15 @@ impl<'a> Lower<'a> {
         };
         let wave64 = self.x.native.wave64;
         let width = if wave64 { "_b64" } else { "_b32" };
-        let op = inst
-            .name()
-            .strip_prefix("s_")
-            .and_then(|n| n.strip_suffix(width))
-            .ok_or(WIDTH)?;
+        let named = |suf: &str| inst.name().strip_prefix("s_").and_then(|n| n.strip_suffix(suf));
+        // Wave64 lighting: s_bitreplicate_b64_b32 ends in _b32 so the width strip alone refuses WIDTH.
+        let replicate =
+            inst.name() == "s_bitreplicate_b64_b32" && wave64 && self.mask_data == MaskData::Console;
+        let op = if replicate {
+            "bitreplicate"
+        } else {
+            named(width).ok_or(WIDTH)?
+        };
         let (save, f_op) = match (op.strip_suffix("_saveexec"), op.strip_suffix("_wrexec")) {
             (Some(f), _) => (Some(true), f),
             (_, Some(f)) => (Some(false), f),
@@ -3443,6 +3462,10 @@ impl<'a> Lower<'a> {
                 };
                 Ok(l.s.m.i32(x))
             };
+            if replicate {
+                let a = word(self, 0, 0)?;
+                return Ok(self.bit_replicate(at, a));
+            }
             if save == Some(true) && !writes_exec {
                 // `s_*_saveexec` writes the incoming `EXEC` into `sdst`.
                 let lo_e = self.i32_of(inst.read(Reg::S(EXEC)).ok_or(OPERAND)?)?;
