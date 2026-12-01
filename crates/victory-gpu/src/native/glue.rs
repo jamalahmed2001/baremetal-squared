@@ -354,8 +354,10 @@ fn ensure_title(guard: &mut TitleGuard) -> bool {
         Ok(metal) => {
             let console = crate::console::current();
             let (gpu_optimal, standard) = console.title_memory();
-            let budget =
-                super::textures::texture_budget(std::env::var("VICTORY_METAL_TEXTURE_BUDGET_MB").ok().as_deref());
+            let budget = super::textures::texture_budget(
+                std::env::var("VICTORY_METAL_TEXTURE_BUDGET_MB").ok().as_deref(),
+                victory_metal::metal::physical_memory(),
+            );
             let suggested = super::textures::suggested_texture_budget(
                 metal.recommended_working_set(),
                 (gpu_optimal + standard) as u64,

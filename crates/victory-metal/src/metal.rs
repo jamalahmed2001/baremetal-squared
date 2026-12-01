@@ -461,7 +461,7 @@ fn sets_supported(dev: &Dev) -> bool {
 }
 
 /// The Mac's memory in bytes (`hw.memsize`), 0 if it cannot be read.
-fn physical_memory() -> u64 {
+pub fn physical_memory() -> u64 {
     let (mut bytes, mut len) = (0u64, size_of::<u64>());
     // SAFETY: `hw.memsize` is a 64-bit value, written into `bytes`.
     let read = unsafe {
