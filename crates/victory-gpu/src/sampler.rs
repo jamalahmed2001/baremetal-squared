@@ -9,7 +9,6 @@ use windows::Win32::Graphics::Direct3D12::*;
 /// The fields both forms share. Platform neutral: the host D3D12 description ([`Fields::host`]) and
 /// the native backend's (`crate::native`) are both made from it.
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct Fields {
     /// Point 0, bilinear 1, anisotropic point 2, anisotropic bilinear 3.
     pub(crate) mag: u32,
