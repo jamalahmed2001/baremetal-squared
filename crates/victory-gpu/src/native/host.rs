@@ -124,7 +124,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// change ([`Self::follow_title_pages`]), unless `VICTORY_FOLLOW_POOL_VIEWS=0`.
     follow_pool_views: bool,
     /// Walk only views overlapping pool-table dirty ranges (`VICTORY_FOLLOW_CHANGED=0`: every view).
-    follow_changed: bool,
+    pub follow_changed: bool,
     /// Views whose ranges overlapped dirty (or every view when the dirty log flooded).
     follow_checked: Cell<u64>,
     /// Followed views skipped because their range did not overlap a dirty mapping.
@@ -996,6 +996,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Followed views skipped as outside the dirty ranges.
     pub fn follow_skipped(&self) -> u64 {
         self.follow_skipped.get()
+    }
+
+    /// Same [`Self::follow_title_pages`] the game calls — for offline host replay.
+    pub fn replay_follow(&self) {
+        self.follow_title_pages();
     }
 
     /// Executes that reused a previous prep set (`VICTORY_ENCODE_REPLAY`).

@@ -924,9 +924,12 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     let mut arm_sites = false;
     let mut arm_clear = false;
     let segs_ready = segs.is_some();
+    // Johnny sync model: guest HoldSubmit = hold_segments only; worker pumps under TITLE.
+    // Skips TITLE-yield piece path (banned). Flag-off keeps feed / yield / submit_synced.
+    let sync_model = unlocked && super::sync_model::enabled();
     // Depth ≥ 2: one segment per piece. Feed-ahead (default) keeps TITLE and re-promotes
     // between commits; `VICTORY_FEED_AHEAD=0` yields TITLE between pieces (overlap-3).
-    let depth2 = unlocked && super::frame_depth::frame_depth() >= 2;
+    let depth2 = unlocked && !sync_model && super::frame_depth::frame_depth() >= 2;
     let feed = depth2 && super::feed_ahead::feed_ahead();
     let yield_pieces = depth2 && !feed;
     let mut named = Some(named);
@@ -947,7 +950,9 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             resolve_lists(t);
         }
         let segments = segs.take().unwrap_or_else(|| segments(t));
-        if feed || yield_pieces {
+        if sync_model {
+            t.hold_segments(queue as usize, segments);
+        } else if feed || yield_pieces {
             t.hold_segments(queue as usize, segments);
             if feed {
                 let _ = t.pump();
@@ -957,7 +962,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         } else {
             t.submit(queue as usize, segments);
         }
-        if !yield_pieces {
+        if !sync_model && !yield_pieces {
             if let Some(n) = named.take() {
                 t.let_named_go(n);
             }
@@ -972,7 +977,24 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             }
         }
     });
-    if yield_pieces && !abandoned {
+    if sync_model && !abandoned {
+        // TITLE released: worker encodes while guest can record. SUBMIT_ORDER still held.
+        super::sync_model::pump_async();
+        with_title_kind(Metric::HoldSubmit, |t| {
+            if let Some(n) = named.take() {
+                t.let_named_go(n);
+            }
+            if super::change_proportional::descriptor_signal() {
+                arm_heaps = Some(t.host.heap_ranges());
+                arm_textures = Some(t.texture_watch_ranges());
+            } else if super::store_sites::wanted() || super::descriptor_trace::sites() {
+                arm_heaps = Some(t.host.heap_ranges());
+                arm_sites = true;
+            } else if victory_platform::watch::active() {
+                arm_clear = true;
+            }
+        });
+    } else if yield_pieces && !abandoned {
         while with_title_kind(Metric::HoldSubmit, |t| t.pump_budget(Some(1))).unwrap_or(false) {}
         with_title_kind(Metric::HoldSubmit, |t| {
             if let Some(n) = named.take() {
@@ -1008,6 +1030,11 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     } else if arm_clear {
         victory_platform::watch::watch(&[]);
     }
+}
+
+/// One `Title::pump` under HoldSubmit for [`super::sync_model`]. Returns whether held work remains.
+pub(crate) fn sync_model_pump_once() -> bool {
+    with_title_kind(Metric::HoldSubmit, |t| t.pump()).unwrap_or(false)
 }
 
 pub(crate) fn queue_signal(queue: This, fence: This, value: u64) {

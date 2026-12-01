@@ -154,6 +154,24 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
+    /// Offline host-cost replay of a frame capture (no title). Census / submit path.
+    #[cfg(target_os = "macos")]
+    ReplayHost {
+        /// Capture directory (`VICTORY_RECORD` / `VICTORY_TRACE_RUN` output).
+        dir: PathBuf,
+        /// Force remirror dialect (not ported here — exits 2).
+        #[arg(long)]
+        remirror: bool,
+        /// Census path: follow only dirty-overlapping views (default).
+        #[arg(long)]
+        follow_changed: bool,
+        /// Census path: walk every followed view.
+        #[arg(long)]
+        follow_full: bool,
+        /// Census path: optional present frame span `A-B` or `N`.
+        #[arg(long)]
+        frames: Option<String>,
+    },
     /// Show the resolved configuration and check it.
     Config,
 }
@@ -337,6 +355,31 @@ fn main() -> Result<()> {
                 // Preserve all 32 bits of the Windows process status.
                 std::process::exit(code as i32);
             }
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        Command::ReplayHost {
+            dir,
+            remirror,
+            follow_changed,
+            follow_full,
+            frames,
+        } => {
+            let mut args = vec![dir.display().to_string()];
+            if remirror {
+                args.push("--remirror".into());
+            }
+            if follow_changed {
+                args.push("--follow-changed".into());
+            }
+            if follow_full {
+                args.push("--follow-full".into());
+            }
+            if let Some(f) = frames {
+                args.push("--frames".into());
+                args.push(f);
+            }
+            victory_gpu::native::host_replay::run(&args);
             Ok(())
         }
         Command::Config => show_config(),

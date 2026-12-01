@@ -19,6 +19,18 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::OnceLock;
+
+/// `VICTORY_SYNC_MODEL=1|fence|async`: always MTLFence-chain encoders (Johnny metal-bridge).
+fn sync_model_fence() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("VICTORY_SYNC_MODEL").as_deref(),
+            Ok("1") | Ok("fence") | Ok("async")
+        )
+    })
+}
 
 pub(crate) type Res = Retained<ProtocolObject<dyn MTLResource>>;
 pub(crate) type TextureObject = Retained<ProtocolObject<dyn MTLTexture>>;
@@ -2302,13 +2314,16 @@ impl GraphicsBackend for Metal {
         // With residency sets the encoders do not name what they reach through a heap (nor, with
         // the pool's set on the queue, the title's buffers), so Metal cannot order them: this
         // command buffer starts after the previous one finished, and each encoder after the one
-        // before.
+        // before. `VICTORY_SYNC_MODEL` always chains encoders with an MTLFence (Johnny metal-bridge).
         let set_on_queue = queue.1.get();
-        let order = set_on_queue.then(|| {
-            let n = queue.3.get();
-            queue.3.set(n + 1);
-            if n > 0 {
-                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), n);
+        let sync_fence = sync_model_fence();
+        let order = (set_on_queue || sync_fence).then(|| {
+            if set_on_queue {
+                let n = queue.3.get();
+                queue.3.set(n + 1);
+                if n > 0 {
+                    cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), n);
+                }
             }
             Order {
                 fence: self.dev.newFence(),
