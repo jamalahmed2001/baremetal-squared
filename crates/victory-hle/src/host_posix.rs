@@ -32,6 +32,7 @@ mod mf;
 mod mixer;
 #[cfg(target_arch = "aarch64")]
 mod unwinding;
+mod sleep_yield;
 mod sync;
 mod system;
 pub(crate) mod ucrt;
@@ -138,9 +139,9 @@ pub(crate) fn sleep_remaining_after_step(
 }
 
 pub extern "system" fn Sleep(ms: u32) {
-    // Win32 Sleep(0) yields the time slice; std::thread::sleep(0) may return without yielding.
+    // Win32 Sleep(0) yields; optional `VICTORY_SLEEP_YIELD=park` backs off a zero-yield storm.
+    sleep_yield::on_sleep(ms);
     if ms == 0 {
-        std::thread::yield_now();
         return;
     }
     // #642: a long Sleep must not burn time while a Metal pipeline build holds this title thread,
