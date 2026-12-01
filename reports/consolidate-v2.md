@@ -2,11 +2,12 @@
 
 Date: 2026-12-01  
 Worktree: `upstream/wt-consol2` branch `perf/consol-v2`  
-Tip: `18b773632dc540f8`  
+Tip: `a0d85e042b5c59cd` (code tip `18b773632dc540f8` + this report)  
 Binary: `target-consol-v2/release/victory` → **Mach-O 64-bit executable arm64**  
 **Do not push.**
 
-`DIDNT-WORK.md` was missing in-repo; reconstructed at `reports/DIDNT-WORK.md` from the prompt ban list + `cleanfind` KEEP/DROP.
+`DIDNT-WORK.md` was missing in-repo; reconstructed at `reports/DIDNT-WORK.md` from the prompt ban list + `cleanfind` KEEP/DROP.  
+`perf/consol` is checked out in `wt-consol` at the pre-merge tip; this work landed on `perf/consol-v2` in `wt-consol2` (same intended base).
 
 ## Carried list (fix → commit)
 
@@ -65,22 +66,26 @@ Binary: `target-consol-v2/release/victory` → **Mach-O 64-bit executable arm64*
 
 ## Baseline world band
 
-Run dir: *(fill after band)*  
-sha16: `18b773632dc540f8`  
+Run: `upstream/runs/consol-v2-baseline-20261201-181756`  
+sha16: `a0d85e042b5c59cd`  
 Switches: `VICTORY_PARALLEL_HOST=1 VICTORY_PASSES_PER_BUFFER=8 VICTORY_TRACE_FRAME_TIME=1` (+ lift/skip/mute defaults). No PACKET_SPLIT / HEAP_MIRROR / SLOT_GROUP / OFFLOCK.  
-`VICTORY_KEYS`: continuous Enter 0.5 s step for 750 s.  
-Scorer: `reports/score-consol-band.py`.
+`VICTORY_KEYS`: continuous Enter 0.5 s step (~750 s).  
+Scorer: `upstream/runs/scripts/score-consol-band.py` (kept outside repo; `.py` not on policy allowlist under `reports/`).
 
-| metric | value | Status |
-|---|---|---|
-| wall median | *pending* | |
-| wall p90 | *pending* | |
-| lock_held median | *pending* | |
-| lock_max_hold median | *pending* | |
-| mirrors median | *pending* | |
-| gpu_idle median | *pending* | |
-| frame_depth median | *pending* | |
-| draws median / n | *pending* | |
-| picture rendering | *pending* (draws 3000–6000) | |
+| metric | world 3000–6000 | load sticky (draws≈11) | Status |
+|---|---:|---:|---|
+| n | **0** | 21536 | world **BLOCKED** |
+| wall median | — | 33.3 | load **CONFIRMED** |
+| wall p90 | — | 37.9 | load **CONFIRMED** |
+| lock_held median | — | 0.6 | load **CONFIRMED** |
+| lock_max_hold median | — | 0.3 | load **CONFIRMED** |
+| mirrors median | — | 44.0 | load **CONFIRMED** |
+| gpu_idle median | — | 0.4 | load **CONFIRMED** |
+| frame_depth median | — | 1.0 | load **CONFIRMED** |
+| draws median | — | 11.0 | load **CONFIRMED** |
+| timeouts / device_failed | 0 / 0 | 0 / 0 | **CONFIRMED** |
+| picture rendering (world) | — | — | **BLOCKED** (never left load; draws≤11 for 780 s) |
 
-Band was queued behind peer `wt-g4` game.lock (PACKET_SPLIT prove); did not kill peer by PID.
+Clean exit: `stopped the GPU's work` after timeout. Queued behind peer g4/g5 game.lock; did not kill peers.
+
+**ASSUMED:** same tree can reach world under a longer/warmer path (peers have); this band is the measured consol-v2 tip under the lean switch set above.
