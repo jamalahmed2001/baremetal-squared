@@ -3356,6 +3356,31 @@ fn a_join_of_swapped_copies_of_one_value_is_that_value() {
     }
 }
 
+/// Wave32 three-`s_xor_b64` swap with mask in s10 and data (7) in s11: after the swap s21 is 7.
+const SWAPPED_MASK_AND_DATA_PAIR: &[u32] = &[
+    0xD4C4_000A,
+    0x0002_0090, // v_cmp_gt_u32 s10, 16, v0
+    0xBE8B_0387, // s_mov_b32 s11, 7
+    0xBE94_0385, // s_mov_b32 s20, 5
+    0xBE95_0389, // s_mov_b32 s21, 9
+    0x898A_140A, // s_xor_b64 s[10:11], s[10:11], s[20:21]
+    0x8994_140A, // s_xor_b64 s[20:21], s[10:11], s[20:21]
+    0x898A_140A, // s_xor_b64 s[10:11], s[10:11], s[20:21]
+    0xBE86_3C14, // s_and_saveexec_b32 s6, s20
+    0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+    0x7E04_0215, // v_mov_b32 v2, s21
+    0xDC70_8000,
+    0x0002_0201, // global_store_dword v1, v2, s[2:3]
+    0xBF81_0000, // s_endpgm
+];
+
+#[test]
+fn a_pair_swap_of_a_mask_and_data_gives_the_data_back_as_a_number() {
+    if let Err(e) = emit_cs(SWAPPED_MASK_AND_DATA_PAIR, false, 32, false) {
+        panic!("{e}");
+    }
+}
+
 /// [`SWAPPED_COPIES`] with `s21` set to 8 before the branch: the edges bring 8 and 7, so what the
 /// register holds after the join depends on the path the wave ran last, and it stays refused.
 #[test]
