@@ -58,6 +58,11 @@ pub fn note_command_buffer_failed(error: &NSError) {
     if error.code() == CB_ERROR_TIMEOUT {
         return;
     }
+    // VICTORY_DEVICE_FAIL_LATCH=0: diagnostic, tests whether the latch (not the GPU error) ends the run.
+    static LATCH_OFF: OnceLock<bool> = OnceLock::new();
+    if *LATCH_OFF.get_or_init(|| std::env::var("VICTORY_DEVICE_FAIL_LATCH").as_deref() == Ok("0")) {
+        return;
+    }
     if DEVICE_FAILED.swap(true, AtomicOrdering::AcqRel) {
         return;
     }
