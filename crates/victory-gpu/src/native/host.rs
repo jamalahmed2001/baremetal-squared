@@ -1785,17 +1785,46 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Views whose 16 KiB-aligned range overlaps any 4 KiB page of `dirty`, unique by
     /// `(heap.start, index)`. Empty when dirty misses every view.
     ///
-    /// Scans the followed views themselves rather than a page→owner index: the index was built on
-    /// the mirror hot path (a `set_title_view` per remirror) and walked `len / 4 KiB` pages each
-    /// time, so a large buffer view cost ~10x the whole mirror (#regression). This runs once per
-    /// follow / submit, not per mirror.
+    /// Default: scans the followed views themselves rather than a page→owner index: that index was
+    /// built on the mirror hot path (a `set_title_view` per remirror) and walked `len / 4 KiB`
+    /// pages each time, so a large buffer view cost ~10x the whole mirror (#regression). This runs
+    /// once per follow / submit, not per mirror.
+    ///
+    /// `VICTORY_DIRTY_INDEX=1`: sort/coalesce dirty ranges once, binary-search per view (still no
+    /// per-page structure on `set_title_view`). `=check`: both paths; mismatch keeps the scan.
     fn dirty_title_view_candidates(&self, dirty: &super::memory::DirtyRanges) -> Vec<(u64, usize)> {
+        #[cfg(target_os = "macos")]
+        let _t = Timer::new(Metric::DirtyCandidates);
         let super::memory::DirtyRanges::Ranges(r) = dirty else {
             return Vec::new();
         };
         if r.is_empty() {
             return Vec::new();
         }
+        match dirty_index_mode() {
+            DirtyIndexMode::Off => self.dirty_title_view_candidates_scan(r),
+            DirtyIndexMode::Use => {
+                let views = self.collect_title_view_ranges();
+                dirty_candidates_index(&views, r)
+            }
+            DirtyIndexMode::Check => {
+                let scan = self.dirty_title_view_candidates_scan(r);
+                let views = self.collect_title_view_ranges();
+                let index = dirty_candidates_index(&views, r);
+                if scan != index {
+                    tracing::error!(
+                        scan = scan.len(),
+                        index = index.len(),
+                        "VICTORY_DIRTY_INDEX=check mismatch; using scan"
+                    );
+                }
+                scan
+            }
+        }
+    }
+
+    /// Legacy nested scan (default): no extra view-list allocation.
+    fn dirty_title_view_candidates_scan(&self, r: &[(usize, usize)]) -> Vec<(u64, usize)> {
         let heaps: Vec<Rc<NativeHeap<B>>> = self.heaps.borrow().clone();
         let mut out: Vec<(u64, usize)> = Vec::new();
         for h in &heaps {
@@ -1816,6 +1845,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
         out.sort_unstable();
         out.dedup();
         out
+    }
+
+    /// `(heap.start, index, addr, len)` for every followed title view (alias inputs).
+    fn collect_title_view_ranges(&self) -> Vec<(u64, usize, u64, u64)> {
+        let heaps: Vec<Rc<NativeHeap<B>>> = self.heaps.borrow().clone();
+        let mut views = Vec::with_capacity(self.title_view_n.get() as usize);
+        for h in &heaps {
+            for (index, &(addr, len, _)) in h.title_views.borrow().iter() {
+                views.push((h.start, index, addr, len));
+            }
+        }
+        views
     }
 
     /// True when any dirty title page is covered by a followed buffer view.
@@ -6949,6 +6990,111 @@ fn table_check_count(slot: usize, binding: Option<&Binding>, floor: usize) -> us
     count
 }
 
+/// `VICTORY_DIRTY_INDEX`: off (nested scan), `1` (sorted dirty index), `check` (both; scan wins on mismatch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirtyIndexMode {
+    Off,
+    Use,
+    Check,
+}
+
+fn dirty_index_mode() -> DirtyIndexMode {
+    static MODE: std::sync::OnceLock<DirtyIndexMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_DIRTY_INDEX").ok().as_deref() {
+        None | Some("" | "0") => DirtyIndexMode::Off,
+        Some("check") => DirtyIndexMode::Check,
+        Some(_) => DirtyIndexMode::Use,
+    })
+}
+
+/// 16 KiB-aligned `[base, end)` for a title wrap — same rounding as [`NativeHost::alias_range`].
+fn title_view_alias_range(addr: u64, len: u64) -> Option<(u64, u64)> {
+    const PAGE: u64 = 1 << 14;
+    if addr == 0 || len == 0 {
+        return None;
+    }
+    let end = addr.checked_add(len)?.checked_add(PAGE - 1)? & !(PAGE - 1);
+    Some((addr & !(PAGE - 1), end))
+}
+
+/// Page-round dirty ranges (4 KiB), sort by start, coalesce overlaps/touches.
+fn coalesce_dirty_index(ranges: &[(usize, usize)]) -> Vec<(u64, u64)> {
+    let mut v: Vec<(u64, u64)> = ranges
+        .iter()
+        .filter_map(|&(a, e)| {
+            if e <= a {
+                return None;
+            }
+            let ds = (a & !0xfff) as u64;
+            let de = ((e + 0xfff) & !0xfff) as u64;
+            (ds < de).then_some((ds, de))
+        })
+        .collect();
+    v.sort_unstable_by_key(|&(s, _)| s);
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(v.len());
+    for (s, e) in v {
+        if let Some(last) = out.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        out.push((s, e));
+    }
+    out
+}
+
+/// Whether `[base, end)` overlaps any coalesced dirty interval (sorted, non-overlapping).
+fn dirty_index_hits(index: &[(u64, u64)], base: u64, end: u64) -> bool {
+    if base >= end || index.is_empty() {
+        return false;
+    }
+    // First range with start >= end; previous is the only coalesced candidate that can overlap.
+    let i = index.partition_point(|&(s, _)| s < end);
+    i > 0 && base < index[i - 1].1
+}
+
+/// Nested scan: each view × each dirty range (legacy path).
+fn dirty_candidates_scan(views: &[(u64, usize, u64, u64)], ranges: &[(usize, usize)]) -> Vec<(u64, usize)> {
+    let mut out: Vec<(u64, usize)> = Vec::new();
+    for &(heap, index, addr, len) in views {
+        let Some((base, end)) = title_view_alias_range(addr, len) else {
+            continue;
+        };
+        let hit = ranges.iter().any(|&(a, e)| {
+            let ds = (a & !0xfff) as u64;
+            let de = ((e + 0xfff) & !0xfff) as u64;
+            ds < end && base < de
+        });
+        if hit {
+            out.push((heap, index));
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Sort/coalesce dirty once, binary-search per view. No per-page owner map on remirror.
+fn dirty_candidates_index(views: &[(u64, usize, u64, u64)], ranges: &[(usize, usize)]) -> Vec<(u64, usize)> {
+    let index = coalesce_dirty_index(ranges);
+    if index.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<(u64, usize)> = Vec::new();
+    for &(heap, idx, addr, len) in views {
+        let Some((base, end)) = title_view_alias_range(addr, len) else {
+            continue;
+        };
+        if dirty_index_hits(&index, base, end) {
+            out.push((heap, idx));
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7003,6 +7149,101 @@ mod tests {
         assert_eq!(h.root_view(&heap, 0x7002_0040), (addr::pair_index(8, 1), 0x4040));
         assert_eq!(h.root_view(&heap, 0x7001_5000), (addr::pair_index(8, 0), 0));
         assert!(h.maps.borrow().is_none());
+    }
+
+    /// 16 KiB alias edges: view at +0x1000 rounds down; dirty just below / at the rounded end.
+    #[test]
+    fn dirty_index_matches_scan_on_alias_rounding_edges() {
+        const ALIAS: u64 = 1 << 14;
+        let views = vec![
+            // [0x1000, 0x1001) → alias [0, 0x4000)
+            (1u64, 0usize, 0x1000u64, 1u64),
+            // touches alias end from below via dirty page-round
+            (1, 1, ALIAS - 1, 1),
+            // starts exactly at next alias page — must miss dirty ending at ALIAS
+            (1, 2, ALIAS, 0x100),
+            (2, 0, 0x8000_1000, 0x200),
+            (0, 0, 0u64, 0x1000u64), // addr 0 skipped
+        ];
+        let ranges = vec![
+            (0x3000usize, 0x3001),           // inside first alias
+            (0x3fff, 0x4000),                // ends at alias end (half-open: still inside [0,4000))
+            (0x4000, 0x4001),                // starts at alias end — miss view 0/1, hit view 2
+            (0x8000_0000, 0x8000_0001),      // page-rounds into 0x8000_1000's alias [0x8000_0000, 0x8000_4000)
+            (0x9000_0000, 0x9000_1000),      // hits nothing
+        ];
+        let scan = dirty_candidates_scan(&views, &ranges);
+        let index = dirty_candidates_index(&views, &ranges);
+        assert_eq!(scan, index);
+        assert_eq!(scan, vec![(1, 0), (1, 1), (1, 2), (2, 0)]);
+    }
+
+    /// 10k views × 1k dirty ranges: index equals scan (incl. edge overlaps); fails without index path.
+    #[test]
+    fn dirty_index_matches_scan_on_10k_views_x_1k_ranges() {
+        const VIEWS: usize = 10_000;
+        const RANGES: usize = 1_000;
+        const STRIDE: u64 = 1 << 20; // 1 MiB apart so aliases do not merge
+        let mut views = Vec::with_capacity(VIEWS);
+        for i in 0..VIEWS {
+            let addr = 0x1000_0000 + i as u64 * STRIDE + 0x1800; // not 16 KiB aligned
+            let len = if i % 7 == 0 { 1 } else { 0x2000 + (i as u64 % 0x1000) };
+            views.push((i as u64 / 64, i % 64, addr, len));
+        }
+        let mut ranges = Vec::with_capacity(RANGES);
+        // Hits: first, last, mid views; also a range that only overlaps via 4 KiB page round.
+        for i in 0..RANGES {
+            let kind = i % 5;
+            let (a, e) = match kind {
+                0 => {
+                    let v = i % VIEWS;
+                    let base = 0x1000_0000 + v as u64 * STRIDE;
+                    (base as usize + 0x10, base as usize + 0x20)
+                }
+                1 => {
+                    // Just below next view's alias floor — should miss that view.
+                    let v = (i * 3) % VIEWS;
+                    let next = 0x1000_0000 + v as u64 * STRIDE;
+                    (next as usize - 0x20, next as usize - 0x10)
+                }
+                2 => {
+                    // Touches alias end from inside via unaligned dirty end.
+                    let v = (i * 5) % VIEWS;
+                    let alias_end = (0x1000_0000 + v as u64 * STRIDE + 0x1800 + 0x2000 + 0x3fff) & !0x3fff;
+                    (alias_end as usize - 1, alias_end as usize)
+                }
+                3 => (0xdead_0000 + i * 0x1000, 0xdead_0000 + i * 0x1000 + 0x100),
+                _ => {
+                    let v = VIEWS - 1 - (i % 17);
+                    let base = 0x1000_0000 + v as u64 * STRIDE + 0x3f00;
+                    (base as usize, base as usize + 0x80)
+                }
+            };
+            ranges.push((a, e.max(a + 1)));
+        }
+        // Unsorted / non-coalesced on purpose (PoolTable only coalesces with last).
+        ranges.swap(0, RANGES / 2);
+        ranges.swap(1, RANGES - 1);
+
+        let scan = dirty_candidates_scan(&views, &ranges);
+        let index = dirty_candidates_index(&views, &ranges);
+        assert_eq!(scan, index, "index must match nested scan on 10k×1k");
+        assert!(!scan.is_empty(), "fixture must produce hits");
+        // Index must stay well under nested scan time on this shape.
+        let t0 = std::time::Instant::now();
+        for _ in 0..8 {
+            std::hint::black_box(dirty_candidates_scan(&views, &ranges));
+        }
+        let scan_ns = t0.elapsed().as_nanos();
+        let t1 = std::time::Instant::now();
+        for _ in 0..8 {
+            std::hint::black_box(dirty_candidates_index(&views, &ranges));
+        }
+        let index_ns = t1.elapsed().as_nanos();
+        assert!(
+            index_ns * 4 < scan_ns,
+            "index should be much faster than scan (scan={scan_ns}ns index={index_ns}ns)"
+        );
     }
 }
 

@@ -33,6 +33,24 @@ fn sync_model_fence() -> bool {
     })
 }
 
+/// Merge adjacent tiled→linear runs so one blit covers a contiguous span (`VICTORY_UPLOAD_THREAD`).
+fn coalesce_blit_runs(runs: &[(usize, usize, usize)]) -> Vec<(usize, usize, usize)> {
+    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(runs.len());
+    for &(t, l, n) in runs {
+        if n == 0 {
+            continue;
+        }
+        if let Some(last) = out.last_mut() {
+            if last.0 + last.2 == t && last.1 + last.2 == l {
+                last.2 += n;
+                continue;
+            }
+        }
+        out.push((t, l, n));
+    }
+    out
+}
+
 // Non-timeout CB errors (SubmissionsIgnored/Internal/PageFault) can leave heap.buf wild; mirrors fail closed.
 static DEVICE_FAILED: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
@@ -1620,6 +1638,11 @@ impl Metal {
         self.blit_event.get().cloned().map(|ev| (ev, v))
     }
 
+    fn upload_thread_batch_blits() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| matches!(std::env::var("VICTORY_UPLOAD_THREAD").as_deref(), Ok("1")))
+    }
+
     /// Wrap title tiled pages and blit `Layout::runs` into `tex`. False: caller gathers on the CPU.
     /// Encodes into one open CB; flush commits and title CBs GPU-wait the signal.
     fn gpu_detile(
@@ -1681,6 +1704,13 @@ impl Metal {
             .newBufferWithLength_options(linear_len.max(16), MTLResourceOptions::StorageModeShared)
         else {
             return false;
+        };
+        let coalesced;
+        let runs = if Self::upload_thread_batch_blits() {
+            coalesced = coalesce_blit_runs(runs);
+            coalesced.as_slice()
+        } else {
+            runs
         };
         for &(t_off, l_off, n) in runs {
             if n == 0 || t_off.saturating_add(n) > tiled_len || l_off.saturating_add(n) > linear_len {
@@ -7370,5 +7400,26 @@ mod heap_usage_tests {
         m.residency_sets = false;
         let plain = m.create_heap(HeapKind::Resource, 1).unwrap();
         assert_eq!(m.heap_allocations(&plain, &[0]), None);
+    }
+}
+
+#[cfg(test)]
+mod upload_blit_tests {
+    use super::coalesce_blit_runs;
+
+    #[test]
+    fn coalesce_blit_runs_merges_adjacent_and_skips_empty() {
+        let runs = [
+            (0usize, 0usize, 64usize),
+            (64, 64, 64),
+            (128, 200, 32), // linear dest not contiguous with prior end 128 — no merge
+            (160, 232, 16), // contiguous with (128,200,32) on both sides
+            (200, 300, 0),  // empty skipped
+            (200, 248, 8),  // tiled gap after merged 176
+        ];
+        assert_eq!(
+            coalesce_blit_runs(&runs),
+            vec![(0, 0, 128), (128, 200, 48), (200, 248, 8)]
+        );
     }
 }
