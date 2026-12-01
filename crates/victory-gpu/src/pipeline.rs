@@ -65,6 +65,8 @@ pub(crate) struct Shader {
     /// Classified before prewarming can release the container.
     #[cfg(target_os = "macos")]
     builder: bool,
+    #[cfg(target_os = "macos")]
+    ambient: Option<crate::native::ambient::Role>,
     /// Shared source container. Native graphics retains it for rectangle-list translation
     /// and mesh/pixel linking; other stages release it after translation.
     #[cfg(any(windows, test, target_os = "macos"))]
@@ -197,12 +199,18 @@ fn with_first_binds<R>(f: impl FnOnce(&mut crate::prewarm::FirstBinds) -> R) -> 
 
 impl Shader {
     fn new(stage: &'static str, bytes: &[u8]) -> Shader {
+        let digest = blake3::hash(bytes);
+        let hash = digest.to_hex()[..16].to_owned();
+        #[cfg(target_os = "macos")]
+        let ambient = crate::native::ambient::role(stage, bytes, &hash);
         Shader {
             stage,
-            hash: blake3::hash(bytes).to_hex()[..16].to_owned(),
+            hash,
             size: bytes.len(),
             #[cfg(target_os = "macos")]
             builder: stage == "compute" && is_builder_container(bytes),
+            #[cfg(target_os = "macos")]
+            ambient,
             #[cfg(any(windows, test, target_os = "macos"))]
             container: Mutex::new(bytes.to_vec()),
             #[cfg(windows)]
@@ -528,6 +536,14 @@ const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 #[cfg(target_os = "macos")]
 pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn ambient_role(this: This) -> Option<crate::native::ambient::Role> {
+    if this.is_null() {
+        return None;
+    }
+    pipeline(this).shaders.iter().find_map(|shader| shader.ambient)
 }
 
 /// A title pipeline's stages (name, shader) and graphics state, for the native host.

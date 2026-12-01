@@ -10,6 +10,8 @@ use crate::frame_time::{self, Metric, Timer};
 use crate::gpu_passes::{self, PassKind};
 use crate::metal::{Buffer, Metal, Queue};
 use crate::resources::*;
+
+pub(crate) mod ambient;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -127,6 +129,7 @@ fn summarize_pass(pass: &Pass<'_, Metal>) -> (PassKind, u32, u32, u32) {
         Pass::Blit(ops) => (PassKind::Blit, ops.len() as u32, 0, 0),
         Pass::ClearColorRects { rects, .. } => (PassKind::Clear, rects.len() as u32, 0, 0),
         Pass::Upscale(_) => (PassKind::Upscale, 1, 0, 0),
+        Pass::Ambient(_) => (PassKind::Compute, 1, 0, 0),
     }
 }
 
@@ -2441,6 +2444,12 @@ impl GraphicsBackend for Metal {
                 Pass::Upscale(u) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
                     self.encode_metalfx(&cb, u, order)
+                }
+                Pass::Ambient(pass) => {
+                    if let Err(error) = self.encode_ambient(&cb, pass, order) {
+                        self.ambient.borrow_mut().note_refused(pass.stage, &error);
+                    }
+                    Ok(())
                 }
             };
             match (&encoded, pass_id) {

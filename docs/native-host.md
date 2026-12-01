@@ -2905,6 +2905,18 @@ builder/intersection path and its per-pipeline translation/conversion refusals.
 It does not port the Wine fork's separate whole-builder readiness/rest scheduler
 or establish that all builder stages can run safely on Metal.
 
+## Ambient lighting (RT-off stand-in)
+
+While the ray-tracing structure builder is off, native Metal inserts stand-in ambient lighting
+after the probe-resolve / reflection / sky passes (`crates/victory-gpu/src/native/ambient.rs`,
+`crates/victory-metal/src/gfx/ambient.rs`). Default-on: unset `VICTORY_AMBIENT` enables mode `1`
+when `VICTORY_BVH_BUILDER` is not `1`. Set `VICTORY_AMBIENT=0` to disable, or `estimate` for the
+radiance-cache path. Pass selectors (`VICTORY_AMBIENT_PASS`, `_REFLECT_PASS`, `_SKY_PASS`) and
+tuning (`_LEVEL`, `_SHADE`, `_SKY`, `_REFLECT`, `_FLOOR`, `_KEEP`, …) map 1:1 from BareMetal's
+`BAREMETAL_AMBIENT*` switches. Mode `1` defaults to the console-profile hashes measured in-game;
+override them when the pipeline profile changes.
+
+
 CPU regressions cover the detector's boundary cases, native pipeline tagging after
 prewarm releases the source, exact opt-in parsing, and both node-test instructions
 for all eight node types with and without no-hit lowering. The switch/translation
