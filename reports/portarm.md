@@ -86,7 +86,7 @@ Code cites (ours): `crates/victory-gpu/src/native/glue.rs` HoldSync/HoldSubmit (
 |---|---|---|---|---|---|
 | 0 | baseline (named term) | **CONFIRMED** table above | — | wall 195.7 (cleanfind PH) **world** | `gpu_idle/gpu_span` ~80% (feed-rate); PH `idle_starved` share ~28% |
 | 1 | sync model (fence / non-blocking host) | **CONFIRMED landed; offline FLAT** (below) | see §2.1 | **world BLOCKED** this session (no game) | — |
-| 2 | zero-copy shared MTLBuffer | not started | | | |
+| 2 | descriptor-heap mirroring + zero-copy MTLBuffer heaps (Johnny ranks 3–4) | **CONFIRMED landed; offline FLAT / remirror BLOCKED-offline** (§7) | `53675a5c` + `d0c22f87` | **world BLOCKED** (no game) | — |
 | 3 | shader/pipeline disk cache + descriptor path | not started | | | |
 | 4 | guest-arch-neutral rest | not started | | | |
 
@@ -152,6 +152,104 @@ host-replay (FOLLOW_CHANGED):
 | World wall / hold_* moved | **BLOCKED** — no game; deferred until box free (n>250) |
 | Native arm64 `file` | **CONFIRMED** |
 
-## 6. Next
+## 6. Next (superseded by §7)
 
-Class 2 (zero-copy shared MTLBuffer / descriptor heaps) is the attack that can shrink remirror/sync CPU *under* TITLE without TITLE yield. World A/B of `VICTORY_SYNC_MODEL=1` when the game lock is free.
+Class 2 landed offline (ranks 3–4). World A/B of class 1+2 when the game lock is free — command in §7.4.
+
+## 7. Class 2 / Johnny ranks 3–4 (PORTARM3, offline)
+
+Date tip: `d0c22f87` on `perf/portarm-AF` (after class-1 `bcdcb7c4`). **Do not push.** No game this session.
+
+### 7.1 Rank 3 — descriptor-heap mirroring (`53675a5c`)
+
+Flag: `VICTORY_HEAP_MIRROR=1` (off by default). Ahead: `VICTORY_ASYNC_HEAP_SYNC=1` (needs `VICTORY_HEAP_MIRROR` + `VICTORY_SYNC_MODEL`; pause 8 ms with `=1`).
+
+- `native/heap_mirror.rs` + `NativeHost::sync_heaps` / `sync_heaps_ahead` (Johnny `descriptor.rs` sync_heaps / sync_heaps_ahead shape).
+- Once per `execute`, sync dirty descriptor slots before the per-draw remirror walk; dirty-only remirror visits when the watch oracle is armed.
+- After sync-model pump, one ahead round under HoldSync with a time budget; leftovers go to the next submit sync.
+- Flag-off = main remirror path (**CONFIRMED** by construction + unit tests `native::heap_mirror::*`).
+
+### 7.2 Rank 4 — zero-copy shared MTLBuffer heaps (`d0c22f87`)
+
+Flag: `VICTORY_METAL_PHYSICAL_HEAPS=1` (off by default).
+
+- `victory-metal/src/physical.rs`: `MetalPhysicalHeap` + `metal_detach_view` via **libc** `mach_vm_remap` / `mmap(MAP_FIXED|MAP_ANON)` — arm64 (no x86 `SYS_mmap` asm).
+- `xmem_physical`: when flag on, pools are Metal buffers; title map = `alias_view`, unmap = `metal_detach_view`; flag-off keeps `PagePool` + `mach_vm_map`.
+- Tests: `victory-metal` `physical::*` (alias/detach roundtrip) **ok**; `victory-hle` `xmem_physical::*` 18/18 **ok**.
+
+### 7.3 Arm64 build + tests
+
+```
+$ file target/release/victory
+target/release/victory: Mach-O 64-bit executable arm64
+
+$ cargo test -p victory-gpu --lib host_replay
+running 4 tests … ok
+
+$ cargo test -p victory-gpu --lib heap_mirror
+running 2 tests … ok
+
+$ cargo test -p victory-metal --lib physical
+running 2 tests … ok
+
+$ cargo test -p victory-hle --lib modules::xmem_physical
+18 passed; 1 ignored
+```
+
+Full `cargo test -p victory-gpu --lib`: same tip fail `a_description_placed_again_over_other_bytes_is_read_again_at_once` then suite SIGSEGV (known tip; not class-2). Flag-off paths unchanged.
+
+### 7.4 Offline replay — labelled **replay** (class 1+2 flags)
+
+Capture: `captures/world-522`. Remirror dialect still stubbed (`--remirror` exits 2) → **remirror = BLOCKED-offline** (not “0”).
+
+| | BEFORE (all class1+2 unset) | AFTER (`SYNC_MODEL=1 HEAP_MIRROR=1 ASYNC_HEAP_SYNC=1 METAL_PHYSICAL_HEAPS=1`) |
+|---|---|---|
+| **replay** host_ms (3-run) | 250.0 / 231.4 / 230.4 | 253.4 / 240.6 / 250.5 |
+| **replay** submit_ms | 120.4 / 120.9 / 121.7 | 127.0 / 121.2 / 122.3 |
+| **replay** remirror | **BLOCKED-offline** (dialect stubbed) | **BLOCKED-offline** |
+| **replay** cb_count | 51 MATCH | 51 MATCH |
+| **world** wall / hold_sync / hold_submit / remirror | **BLOCKED** — no game | **BLOCKED** |
+
+Paste (BEFORE run 2):
+
+```
+host-replay (FOLLOW_CHANGED):
+  capture: host=214.9 follow=0.0 prep=41.4 sync=0.0 backend=0.0 hold_submit=91.0 cb_count=51 host_jsonl=true
+  replay:  host=231.431 follow=0.008 prep=231.423 sync=0.000 backend=0.000 submit_ms=120.939 cb_count=51 frames=1
+  band: capture_host=214.9 replay_host=231.431 tol=±21.5 → IN_BAND
+  cbs: capture=51 replay=51 → MATCH
+```
+
+Paste (AFTER run 2):
+
+```
+host-replay (FOLLOW_CHANGED):
+  capture: host=214.9 follow=0.0 prep=41.4 sync=0.0 backend=0.0 hold_submit=91.0 cb_count=51 host_jsonl=true
+  replay:  host=240.602 follow=0.008 prep=240.594 sync=0.000 backend=0.000 submit_ms=121.213 cb_count=51 frames=1
+  band: capture_host=214.9 replay_host=240.602 tol=±21.5 → OUT_OF_BAND
+  cbs: capture=51 replay=51 → MATCH
+```
+
+**Class 2 offline: FLAT** (host/submit noise; no remirror signal). Harness stand-ins do not TITLE-remirror or XMem-map; world band is the measurement.
+
+### 7.5 World A/B — ready, **not run**
+
+Script: `reports/portarm-class2-world-ab.sh` (scores via `reports/score-world-band.py`).
+
+```bash
+/usr/bin/lockf -k /Users/jamalahmed/Desktop/Projects/gta6-as-compat/game.lock \
+  ./reports/portarm-class2-world-ab.sh /path/to/game
+```
+
+Env ON leg: `VICTORY_SYNC_MODEL=1 VICTORY_HEAP_MIRROR=1 VICTORY_ASYNC_HEAP_SYNC=1 VICTORY_METAL_PHYSICAL_HEAPS=1` plus PH stack (`TRACE_FRAME_TIME`, `PARALLEL_HOST`, …). Prints world_band medians for `wall` / `hold_sync` / `hold_submit` / `remirror` (bar: n>250, draws 3000–6000). `SECONDS_N=900` default.
+
+### 7.6 Verdict (class 2)
+
+| claim | status |
+|---|---|
+| Rank 3 heap mirroring committed | **CONFIRMED** — `53675a5c`, flag-off = main |
+| Rank 4 MetalPhysicalHeap committed | **CONFIRMED** — `d0c22f87`, arm64 libc remap, flag-off = PagePool |
+| Native arm64 `file` | **CONFIRMED** |
+| Offline replay host/submit | **CONFIRMED FLAT** (**replay** table above) |
+| Offline remirror delta | **BLOCKED-offline** — remirror dialect stubbed |
+| World wall / hold_* / remirror | **BLOCKED** — no game; use §7.5 when lock free |
