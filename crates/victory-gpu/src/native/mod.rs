@@ -68,6 +68,8 @@ pub mod title;
 pub(crate) mod twin;
 #[cfg(target_os = "macos")]
 pub(crate) mod uav_clear;
+#[cfg(target_os = "macos")]
+mod uav_clear_regions;
 
 #[cfg(target_os = "macos")]
 pub type Host = host::NativeHost<victory_metal::metal::Metal>;

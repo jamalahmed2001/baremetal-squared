@@ -2076,8 +2076,17 @@ impl<B: GraphicsBackend> NativeList<B> {
         color: [f32; 4],
         rects: &[ClearRect],
     ) {
+        self.clear_render_target_rects_exact(target, color.map(f64::from), rects);
+    }
+
+    pub fn clear_render_target_rects_exact(
+        &mut self,
+        target: &Rc<B::Texture>,
+        color: [f64; 4],
+        rects: &[ClearRect],
+    ) {
         self.cmds.push(Cmd::Clear {
-            color: Some((target.clone(), color.map(f64::from))),
+            color: Some((target.clone(), color)),
             depth: None,
             rects: Some(Rc::from(rects)),
         });

@@ -358,6 +358,14 @@ pub trait ResourceBackend: ComputeBackend {
         tex: &Self::Texture,
         view: &ViewDesc,
     ) -> Result<Self::Texture, String>;
+    /// A render attachment that addresses every array slice selected by the view.
+    fn create_layered_target_view(
+        &self,
+        tex: &Self::Texture,
+        view: &ViewDesc,
+    ) -> Result<Self::Texture, String> {
+        self.create_texture_view(tex, view)
+    }
     /// A 2D, single-mip texture whose texels are the title memory at `title` (zero copy): no upload,
     /// CPU and GPU see the same bytes. `title` and `row_pitch` must be multiples of `linear_alignment`.
     fn create_texture_over_memory(

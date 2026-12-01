@@ -6,6 +6,7 @@
 #[derive(Clone, Copy, PartialEq)]
 enum Channels {
     Uint,
+    Sint,
     Unorm,
     Snorm,
     Float,
@@ -29,6 +30,15 @@ fn clear_channels(format: victory_backend::resources::Format) -> Option<(Channel
         Rg32Uint => (Uint, [32, 32, 0, 0]),
         Rgba32Uint => (Uint, [32; 4]),
         Rgb10a2Uint => (Uint, [10, 10, 10, 2]),
+        R8Sint => (Sint, [8, 0, 0, 0]),
+        Rg8Sint => (Sint, [8, 8, 0, 0]),
+        Rgba8Sint => (Sint, [8; 4]),
+        R16Sint => (Sint, [16, 0, 0, 0]),
+        Rg16Sint => (Sint, [16, 16, 0, 0]),
+        Rgba16Sint => (Sint, [16; 4]),
+        R32Sint => (Sint, [32, 0, 0, 0]),
+        Rg32Sint => (Sint, [32, 32, 0, 0]),
+        Rgba32Sint => (Sint, [32; 4]),
         R8Unorm => (Unorm, [8, 0, 0, 0]),
         Rg8Unorm => (Unorm, [8, 8, 0, 0]),
         Rgba8Unorm | Bgra8Unorm => (Unorm, [8; 4]),
@@ -101,12 +111,11 @@ pub(crate) fn uint_clear_color(
         let bits = low_bits(v, n);
         *c = match kind {
             Channels::Uint => f64::from(bits),
+            Channels::Sint => f64::from(sign_extend(bits, n)),
             Channels::Unorm => f64::from(bits) / f64::from((1u32 << n) - 1),
             Channels::Snorm => {
                 let max = (1i32 << (n - 1)) - 1;
-                // The low n bits, sign-extended.
-                let signed = ((bits << (32 - n)) as i32) >> (32 - n);
-                f64::from(signed.max(-max)) / f64::from(max)
+                f64::from(sign_extend(bits, n).max(-max)) / f64::from(max)
             }
             Channels::Float if n == 32 => f64::from(f32::from_bits(bits)),
             Channels::Float => f64::from(half(bits as u16)),
@@ -118,6 +127,11 @@ pub(crate) fn uint_clear_color(
 /// The low `n` bits of `v` (none for 0).
 fn low_bits(v: u32, n: u32) -> u32 {
     if n >= 32 { v } else { v & ((1 << n) - 1) }
+}
+
+fn sign_extend(bits: u32, width: u32) -> i32 {
+    let shift = 32 - width;
+    ((bits << shift) as i32) >> shift
 }
 
 /// The byte an unordered access clear of buffer `view` writes to every byte of its range, when
@@ -237,6 +251,14 @@ fn unordered_access_uint_clears_keep_the_low_bits() {
         [16_777_217.0, 0.0, 0.0, 0.0]
     );
     assert_eq!(at(Rgba32Uint, [u32::MAX; 4]), [4_294_967_295.0; 4]);
+    assert_eq!(
+        at(R32Sint, [0xf000_0001, 9, 9, 9]),
+        [-268_435_455.0, 0.0, 0.0, 0.0]
+    );
+    assert_eq!(
+        at(Rgba8Sint, [0x17f, 0x180, 0x1ff, 0x100]),
+        [127.0, -128.0, -1.0, 0.0]
+    );
     assert_eq!(
         at(Rgb10a2Uint, [0x7ff, 3, 0x400, 7]),
         [1023.0, 3.0, 0.0, 3.0]
