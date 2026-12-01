@@ -153,6 +153,7 @@ impl<'a> Scene<'a> {
                 clear_stencil: Some(0),
             }),
             draws,
+            barrier_before: false,
         })
     }
 
@@ -298,6 +299,7 @@ fn indexed_draw_with_depth_test_and_depth_sampling() {
         threads_per_group: [4, 4, 1],
         indirect: None,
         count: None,
+        barrier_before: false,
     }];
     s.submit(&[
         s.pass(vec![quad, tri], [0.0, 0.0, 0.0, 1.0]),
@@ -775,6 +777,7 @@ fn a_target_drawn_in_one_pass_is_sampled_by_the_next() {
                 clear_stencil: Some(0),
             }),
             draws: vec![present],
+            barrier_before: false,
         });
         s.submit(&[s.pass(vec![s.draw(0.5, call, 0, false)], [1.0, 0.0, 0.0, 1.0]), second]);
         assert!(s.pixels().iter().all(|p| *p == [0, 255, 0, 255]), "pass 1 drew green");
@@ -894,6 +897,7 @@ fn heap_sampled(m: &Metal, ps: &str, index: usize, sampler: [u32; 10]) -> [u8; 4
             clear_stencil: Some(0),
         }),
         draws: vec![present],
+        barrier_before: false,
     });
     s.submit(&[
         s.pass(vec![s.draw(0.5, call, 0, false)], [1.0, 0.0, 0.0, 1.0]),

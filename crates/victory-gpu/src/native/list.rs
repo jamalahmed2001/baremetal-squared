@@ -1437,6 +1437,8 @@ pub enum Cmd<B: GraphicsBackend> {
         depth_reversed: bool,
         auto_exposure: bool,
     },
+    /// A resource barrier, enhanced barrier group, or pipeline sync recorded by the title.
+    Barrier,
 }
 
 impl<B: GraphicsBackend> Clone for Cmd<B> {
@@ -1599,6 +1601,7 @@ impl<B: GraphicsBackend> Clone for Cmd<B> {
                 depth_reversed: *depth_reversed,
                 auto_exposure: *auto_exposure,
             },
+            Cmd::Barrier => Cmd::Barrier,
         }
     }
 }
@@ -1721,7 +1724,21 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.cmds.is_empty()
+        !self.cmds.iter().any(|c| !matches!(c, Cmd::Barrier))
+    }
+
+    pub fn barrier(&mut self) {
+        self.cmds.push(Cmd::Barrier);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn ends_with_barrier(&self) -> bool {
+        matches!(self.cmds.last(), Some(Cmd::Barrier))
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn cmd_count(&self) -> usize {
+        self.cmds.len()
     }
 
     /// What was recorded so far as a list of its own, leaving this one empty with its state kept

@@ -4717,6 +4717,9 @@ fn gate_run_compute(work: &[&crate::backend::Dispatch<'_, Metal>], start: usize,
     let mut stride = 0u32;
     while end < work.len() {
         let next = work[end];
+        if next.barrier_before {
+            break;
+        }
         let Some((nb, np)) = next.indirect else { break };
         if !std::ptr::eq(nb, buf) {
             break;
@@ -5051,6 +5054,9 @@ impl Metal {
         let mut j = 0;
         while j < work.len() {
             let d = work[j];
+            if d.barrier_before && j > 0 {
+                e.memoryBarrierWithScope(MTLBarrierScope::Buffers | MTLBarrierScope::Textures);
+            }
             // Coalesce consecutive compatible *direct* dispatches into one ICB execute.
             let run_end = if icb_on && d.indirect.is_none() {
                 let mut end = j + 1;
@@ -5244,7 +5250,7 @@ impl Metal {
         a: &crate::backend::Dispatch<'_, Metal>,
         b: &crate::backend::Dispatch<'_, Metal>,
     ) -> bool {
-        if a.indirect.is_some() || b.indirect.is_some() {
+        if a.indirect.is_some() || b.indirect.is_some() || b.barrier_before {
             return false;
         }
         if !std::ptr::eq(Retained::as_ptr(&a.pipeline.0), Retained::as_ptr(&b.pipeline.0)) {
@@ -5359,6 +5365,7 @@ impl Metal {
                 color: vec![ColorTarget { texture: &scratch, clear: Some(color) }],
                 depth: None,
                 draws: vec![],
+                barrier_before: false,
             },
             set_on_queue,
             order,
@@ -6296,6 +6303,7 @@ mod render_target_tests {
                 indirect: None,
                 count: None,
             }).collect(),
+            barrier_before: false,
         })];
         metal.submit_passes(&queue, &PassSubmission {
             passes: &passes,

@@ -2695,6 +2695,18 @@ pub(crate) fn set_pipeline(this: This, pipeline: This) {
     with_plain_list(this, |l| l.pipeline = pipeline as usize);
 }
 
+/// Title resource barrier / pipeline sync: records [`super::list::Cmd::Barrier`].
+pub(crate) fn barrier(this: This) {
+    if split::deferred(this, barrier) {
+        return;
+    }
+    with_plain_list(this, |l| {
+        if !l.list.ends_with_barrier() {
+            l.list.barrier();
+        }
+    });
+}
+
 /// The host pipeline of title pipeline `key` for a draw into `targets`, made at first use. A
 /// console pipeline's state names no target formats, so it is made again for each set of targets.
 fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats, rect: bool) -> Pipe<Metal> {

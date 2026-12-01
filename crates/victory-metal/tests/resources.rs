@@ -42,6 +42,7 @@ fn srv_and_uav_through_a_descriptor_table() {
             threads_per_group: [64, 1, 1],
             indirect: None,
             count: None,
+            barrier_before: false,
         }];
         run(&m, &w);
         let out: Vec<u32> = a.read(half, N);
@@ -133,6 +134,7 @@ impl Grid<'_> {
             threads_per_group: [4, 4, 1],
             indirect: None,
             count: None,
+            barrier_before: false,
         }];
         run(m, &w);
         let f: Vec<f32> = a.read(0, cells * 4);
@@ -690,6 +692,7 @@ fn icb_direct_run_writes_what_one_by_one_ones_do() {
                 threads_per_group: [64, 1, 1],
                 indirect: None,
                 count: None,
+                barrier_before: false,
             })
             .collect();
         run(&m, &work);
@@ -741,6 +744,7 @@ fn icb_direct_run_accepts_per_command_root_bindings() {
                     threads_per_group: [64, 1, 1],
                     indirect: None,
                     count: None,
+                    barrier_before: false,
                 }
             })
             .collect();
@@ -789,6 +793,7 @@ fn indirect_dispatch_reads_its_group_counts_from_title_memory() {
             threads_per_group: [64, 1, 1],
             indirect: Some((&a.buf, a.at(record) as *const u8)),
             count: None,
+            barrier_before: false,
         }];
         run(&m, &w);
         let out: Vec<u32> = a.read(dst, N);
@@ -817,6 +822,7 @@ fn indirect(m: &Metal, record: [u32; 3]) -> Vec<u32> {
         threads_per_group: [64, 1, 1],
         indirect: Some((&a.buf, a.at(at) as *const u8)),
         count: None,
+        barrier_before: false,
     }];
     run(m, &w);
     a.read(dst, N)
@@ -869,6 +875,7 @@ fn a_count_buffer_limits_the_indirect_dispatches_that_run() {
                     threads_per_group: [64, 1, 1],
                     indirect: Some((&a.buf, a.at(records + 12 * i as usize) as *const u8)),
                     count: Some((&a.buf, a.at(counter) as *const u8, i)),
+                    barrier_before: false,
                 })
                 .collect();
             run(&m, &w);
@@ -921,6 +928,7 @@ fn gate_dispatches_for_many_indirect_records() {
                     threads_per_group: [64, 1, 1],
                     indirect: Some((&a.buf, a.at(records + 12 * i as usize) as *const u8)),
                     count: counted.then_some((&a.buf, a.at(counter) as *const u8, i)),
+                    barrier_before: false,
                 })
                 .collect();
             let (gates, _) = victory_metal::with_gate_count(|| run(&m, &w));
@@ -966,6 +974,7 @@ fn a_batched_gate_runs_the_same_indirect_dispatches_as_one_per_record() {
                     threads_per_group: [64, 1, 1],
                     indirect: Some((&a.buf, a.at(records + 12 * i as usize) as *const u8)),
                     count: count.map(|_| (&a.buf, a.at(counter) as *const u8, i)),
+                    barrier_before: false,
                 })
                 .collect();
             run(&m, &w);
@@ -1001,6 +1010,7 @@ fn zero_sized_dispatch_and_blit_do_not_fail_validation() {
             threads_per_group: [64, 1, 1],
             indirect: None,
             count: None,
+            barrier_before: false,
         }];
         let blits = vec![
             BlitOp::Fill { dst: (&a.buf, a.at(0) as *const u8), len: 0, value: 0xaa },
@@ -1121,6 +1131,7 @@ fn fill(m: &Metal, dxil: &[u8], tex: &<Metal as ResourceBackend>::Texture, k: &[
             threads_per_group: g,
             indirect: None,
             count: None,
+            barrier_before: false,
         }],
     );
 }

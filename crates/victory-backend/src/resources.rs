@@ -770,6 +770,8 @@ pub struct RenderPass<'a, B: GraphicsBackend + ?Sized> {
     pub color: Vec<ColorTarget<'a, B>>,
     pub depth: Option<DepthTarget<'a, B>>,
     pub draws: Vec<Draw<'a, B>>,
+    /// Title barrier or pipeline sync before this pass.
+    pub barrier_before: bool,
 }
 
 /// Signed view-relative bounds, with exclusive right and bottom edges.

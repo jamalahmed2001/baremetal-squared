@@ -622,6 +622,15 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    #[cfg(target_os = "macos")]
+    if count > 0 && !barriers.is_null() {
+        const BEGIN_ONLY: u32 = 1;
+        // SAFETY: the title passes `count` barriers.
+        let slice = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        if slice.iter().any(|b| !(b.kind == 0 && b.flags & BEGIN_ONLY != 0)) {
+            crate::native::glue::barrier(this);
+        }
+    }
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -1437,10 +1446,14 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 }
 
 /// Pipeline syncs: waits for earlier work and cache flushes, at the top or
-/// bottom of the pipe `(flags, control, address, size)`. Host lists order
-/// their own work and every submission is waited for, so there is nothing
-/// to do.
-extern "system" fn sync(_: This, _flags: u32, _control: u32, _address: u64, _size: u64) {}
+/// bottom of the pipe `(flags, control, address, size)`. Guess: console list
+/// slots `0x418` / `0x420` order prior GPU work, so Metal records a barrier.
+extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _size: u64) {
+    #[cfg(target_os = "macos")]
+    crate::native::glue::barrier(this);
+    #[cfg(not(target_os = "macos"))]
+    let _ = this;
+}
 
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.
@@ -2170,12 +2183,71 @@ pub(crate) fn take_counts() -> (u64, u64) {
 }
 
 
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BarrierGroup {
+    kind: u32,
+    count: u32,
+    barriers: *const u8,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TextureBarrier {
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+    layout_before: u32,
+    layout_after: u32,
+    resource: This,
+    subresources: [u32; 6],
+    flags: u32,
+}
+
+#[cfg(target_os = "macos")]
+const _: () = assert!(size_of::<BarrierGroup>() == 16);
+#[cfg(target_os = "macos")]
+const _: () = assert!(size_of::<TextureBarrier>() == 64);
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+    #[cfg(target_os = "macos")]
+    if count > 0 && !_groups.is_null() {
+        const GLOBAL_GROUP: u32 = 0;
+        const TEXTURE_GROUP: u32 = 1;
+        const BUFFER_GROUP: u32 = 2;
+        let mut orders = false;
+        // SAFETY: the title passes `count` 16-byte barrier groups.
+        let groups = unsafe { std::slice::from_raw_parts(_groups.cast::<BarrierGroup>(), count as usize) };
+        for g in groups {
+            if g.count == 0 || g.barriers.is_null() {
+                continue;
+            }
+            match g.kind {
+                GLOBAL_GROUP | BUFFER_GROUP => orders = true,
+                TEXTURE_GROUP => {
+                    // SAFETY: texture barrier group with `g.count` 64-byte entries.
+                    let tbs = unsafe {
+                        std::slice::from_raw_parts(g.barriers.cast::<TextureBarrier>(), g.count as usize)
+                    };
+                    if tbs.iter().any(|tb| tb.sync_before != 0) {
+                        orders = true;
+                    }
+                }
+                _ => orders = true,
+            }
+        }
+        if orders {
+            crate::native::glue::barrier(this);
+        }
+    }
     #[cfg(windows)]
     if count > 0
         && let Some(list) = host_list(this)
@@ -2194,7 +2266,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         // SAFETY: an open list.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (this, count);
 }
 
@@ -2616,6 +2688,40 @@ mod tests {
         resolve_queries(list, null, 0, 0, 2, buffer, u64::MAX - 8);
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         for object in [buffer, list, allocator] {
+            assert_eq!(release(object), 0);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn barriers_and_syncs_mark_the_native_list_while_discard_and_split_begin_do_not() {
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let mut list = null;
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        let cmds_len = || {
+            crate::native::glue::with_list(list, |_, l| l.list.cmd_count()).expect("Metal device")
+        };
+        let reset_cmds = || {
+            crate::native::glue::with_list(list, |_, l| l.list.reset()).expect("Metal device");
+        };
+
+        reset_cmds();
+        let split_begin = Barrier { kind: 0, flags: 1, first: null, second: 0, last: 0 };
+        barrier(list, 1, &split_begin);
+        assert_eq!(cmds_len(), 0);
+        barrier(list, 1, &UAV_BARRIER);
+        barrier(list, 1, &UAV_BARRIER);
+        assert_eq!(cmds_len(), 1);
+
+        reset_cmds();
+        sync(list, 0, 0, 0, 0);
+        sync(list, 0, 0, 0, 0);
+        assert_eq!(cmds_len(), 1);
+
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        for object in [list, allocator] {
             assert_eq!(release(object), 0);
         }
     }

@@ -638,6 +638,7 @@ fn replay(
                         threads_per_group: p.tpg,
                         indirect: None,
                         count: None,
+                        barrier_before: false,
                     });
                 }
                 dispatch_stores.push(dispatches);

@@ -1168,6 +1168,7 @@ mod tests {
             threads_per_group: [64, 1, 1],
             indirect: None,
             count: None,
+            barrier_before: false,
         }
     }
 
