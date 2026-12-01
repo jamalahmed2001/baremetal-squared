@@ -7,17 +7,22 @@ thread_local! {
     static FORCE: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
-/// Pipeline depth from `VICTORY_FRAME_DEPTH` (1..=3, default 1).
+/// Pipeline depth from `VICTORY_FRAME_DEPTH` (1..=3).
+/// Default 1; with `VICTORY_PACKET_SPLIT=1` default 2 so N+1 can record while N prepares.
 pub fn frame_depth() -> usize {
     if let Some(d) = FORCE.with(|c| c.get()) {
         return d;
     }
     static DEPTH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *DEPTH.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        let default = if super::packet::enabled() { 2 } else { 1 };
+        #[cfg(not(target_os = "macos"))]
+        let default = 1;
         std::env::var("VICTORY_FRAME_DEPTH")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(1)
+            .unwrap_or(default)
             .clamp(1, 3)
     })
 }
