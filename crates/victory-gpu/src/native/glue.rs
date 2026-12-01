@@ -699,8 +699,10 @@ fn refresh(t: &mut MetalTitle) -> bool {
             fences_moved |= crate::fence::sync_host_changed(fence as This, value);
         }
     }
-    // Depth ≥ 2 without feed-ahead: one piece per refresh so TITLE frees between ticks.
-    let pumped = if t.holds() {
+    // #721: with coalesce on, give an imminent submit one periodic refresh without a pump.
+    let should_pump = !super::timer_coalesce::coalesce_pump()
+        || t.timer_should_pump(super::timer_coalesce::SubmitHandoff::imminent());
+    let pumped = if t.holds() && should_pump {
         let _pump = Timer::new(Metric::TimerPump);
         if super::frame_depth::frame_depth() >= 2 && !super::feed_ahead::feed_ahead() {
             t.pump_budget(Some(1))
@@ -713,7 +715,8 @@ fn refresh(t: &mut MetalTitle) -> bool {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_none_or(|l| l.elapsed().as_secs() >= 5) {
+        if last.is_none_or(|l| l.elapsed().as_secs() >= 5) && super::timer_coalesce::stuck_scan_due()
+        {
             let stuck = t.stuck(std::time::Duration::from_secs(2));
             if !stuck.is_empty() {
                 *last = Some(std::time::Instant::now());
@@ -810,6 +813,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     let order_wait = Timer::new(Metric::OrderWait);
     let _order = SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
     drop(order_wait);
+    let mut handoff = super::timer_coalesce::SubmitHandoff::default();
     // Tests share one title and count the uploads of their own `sync_dirty` calls, which another
     // test's submission with textures read but not yet uploaded would upset: there the lock is
     // kept from the probes to the uploads (`Title::submit`).
@@ -867,11 +871,17 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             named = with_title_kind(Metric::HoldSync, |t| t.keep_named_keys(keys)).unwrap_or_default();
         }
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
-            if offlock_probes {
+            let jobs = if offlock_probes {
                 let (jobs, snapshot) = t.probe_jobs();
                 probes = Some(snapshot);
                 jobs
-            } else { t.sync_jobs() }
+            } else {
+                t.sync_jobs()
+            };
+            if jobs.is_empty() && probes.is_none() {
+                handoff.arm();
+            }
+            jobs
         })
         .unwrap_or_default();
         if let Some(probes) = probes {
@@ -917,6 +927,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             super::BLOCK_TITLE_PUMP.store(false, Ordering::Release);
         }
     }
+    handoff.arm();
     // DREW is its own mutex: take it before TITLE so HoldSubmit does not nest the two.
     let drew = std::mem::take(&mut *DREW.lock().unwrap_or_else(|e| e.into_inner()));
     // Watch arming needs only owned ranges; collect under TITLE, arm after release.
