@@ -272,6 +272,10 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// The colour textures that can be render pass attachments ([`Self::register_attachable`]):
     /// what an unordered access clear can clear.
     clearable: RefCell<std::collections::HashSet<usize>>,
+    /// Captured backend descriptors for inplace slots, keyed by view-table `(index, generation)`.
+    inplace_keeps: RefCell<HashMap<(u32, u32), B::Descriptor>>,
+    /// Pool-table generation when inplace keeps were last cleared.
+    inplace_memory: Cell<u64>,
 }
 
 /// Warns that a dropped command was a fill: a bottom-of-pipe value write, which another queue's
@@ -586,6 +590,9 @@ fn heaps<B: GraphicsBackend>(h: &HeapPair<B>) -> Heaps<'_, B> {
 
 /// The title's record in descriptor slot `handle` (tag, view index, generation).
 fn record_at(handle: u64) -> [u8; 12] {
+    if super::inplace_entries::wanted() {
+        return super::inplace_entries::record_from_slot(&super::inplace_entries::read_slot(handle));
+    }
     let mut r = [0u8; 12];
     super::safe_read(handle as *const u8, &mut r);
     r
@@ -595,10 +602,13 @@ fn record_at(handle: u64) -> [u8; 12] {
 /// ([`NativeHost::records_readable`]).
 ///
 /// # Safety
-/// `handle..handle + 12` is mapped readable. The title may store to it meanwhile, as it may
-/// between any two reads of the kernel path.
+/// `handle..handle + 12` (or +32 when inplace is on) is mapped readable.
 unsafe fn record_loaded(handle: u64) -> [u8; 12] {
-    // SAFETY: the caller's. Volatile: the bytes are the title's, never assumed unchanged.
+    if super::inplace_entries::wanted() {
+        return super::inplace_entries::record_from_slot(&unsafe {
+            super::inplace_entries::load_slot(handle)
+        });
+    }
     unsafe { (handle as *const [u8; 12]).read_volatile() }
 }
 
@@ -843,6 +853,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             twins: RefCell::default(),
             twin_copies: std::cell::Cell::new(0),
             clearable: RefCell::default(),
+            inplace_keeps: RefCell::default(),
+            inplace_memory: Cell::new(0),
         }
     }
 
@@ -2977,9 +2989,106 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     epoch: Cell::new(epoch),
                 });
                 self.count_quick(record, None, constant);
+                self.publish_inplace_buffer(heap, index, record);
                 Some(Ok(true))
             }
         }
+    }
+
+    /// After a plain-buffer mirror: write the finished Metal words into the title slot.
+    fn publish_inplace_buffer(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12]) {
+        if !super::inplace_entries::wanted() {
+            return;
+        }
+        let tag = u32::from_le_bytes(record[..4].try_into().expect("4"));
+        if tag != crate::descriptor::VIEW_TAG {
+            return;
+        }
+        let view_i = u32::from_le_bytes(record[4..8].try_into().expect("4"));
+        let generation = u32::from_le_bytes(record[8..12].try_into().expect("4"));
+        let Some(words) = self.backend.argument_words(&heap.heap, index) else {
+            return;
+        };
+        // Typed buffer views carry a non-zero textureViewID — keep them on the old path.
+        if words[1] != 0 {
+            super::inplace_entries::note_fallback();
+            return;
+        }
+        let desc = self.backend.capture_descriptor(&heap.heap, index);
+        self.inplace_keeps.borrow_mut().insert((view_i, generation), desc);
+        let handle = heap.start + index as u64 * Self::step(heap.kind);
+        // SAFETY: `handle` is the live title slot this mirror just read.
+        unsafe {
+            super::inplace_entries::write_slot(handle, words, view_i, generation);
+        }
+    }
+
+    fn clear_inplace_keeps_if_memory_moved(&self) {
+        if !super::inplace_entries::wanted() {
+            return;
+        }
+        let memory_gen = self.memory.generation();
+        if self.inplace_memory.get() != memory_gen {
+            self.inplace_keeps.borrow_mut().clear();
+            self.inplace_memory.set(memory_gen);
+        }
+    }
+
+    /// Lookup-free strided apply for one inplace title slot. `None` → caller falls back.
+    fn apply_inplace_slot(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        slot: &[u8],
+        memory: u64,
+        epoch: u64,
+    ) -> Option<()> {
+        let words = super::inplace_entries::entry_words(slot)?;
+        let (view_i, generation) = super::inplace_entries::slot_tag(slot)?;
+        let keep = self.inplace_keeps.borrow().get(&(view_i, generation)).cloned();
+        let Some(keep) = keep else {
+            super::inplace_entries::note_fallback();
+            return None;
+        };
+        let desc = self.backend.descriptor_with_words(&keep, words);
+        self.backend.write_descriptor(&heap.heap, index, &desc);
+        let record = super::inplace_entries::classic_record(view_i, generation);
+        heap.mark_mirrored(
+            index,
+            MirrorStamp {
+                record,
+                memory,
+                fixed_null: words[2] == 0,
+                resources: None,
+                epoch: Cell::new(epoch),
+            },
+        );
+        heap.pending_mirror.borrow_mut().remove(&index);
+        super::inplace_entries::note_strided(1);
+        Some(())
+    }
+
+    fn inplace_check_slot(&self, heap: &NativeHeap<B>, index: usize, slot: &[u8]) {
+        if !super::inplace_entries::checking() {
+            return;
+        }
+        let Some(expected) = super::inplace_entries::entry_words(slot) else {
+            return;
+        };
+        let Some(actual) = self.backend.argument_words(&heap.heap, index) else {
+            return;
+        };
+        let ok = actual == expected;
+        if !ok {
+            tracing::warn!(
+                heap = heap.start,
+                index,
+                ?expected,
+                ?actual,
+                "inplace entries check: argument word difference; keeping old mirror"
+            );
+        }
+        super::inplace_entries::note_compare(ok);
     }
 
     /// The decode-cache miss counters of one quick mirror, as the general path counts them.
@@ -3662,6 +3771,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // Inclusive of mirror() calls; report separately so they are not added twice to mirror.
         #[cfg(target_os = "macos")]
         let _remirror = Timer::counted(Metric::Remirror, Metric::Remirrors);
+        self.clear_inplace_keeps_if_memory_moved();
         if self.try_remirror_parallel(root, binding) {
             return;
         }
@@ -3724,10 +3834,36 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 });
             #[cfg(target_os = "macos")]
             if loads && self.trace_mirrors { frame_time::count(Metric::RecordLoads, 1); }
+            let slot_of = |index: usize| -> [u8; super::inplace_entries::SLOT] {
+                let handle = h.start + (index * step) as u64;
+                if !super::inplace_entries::wanted() {
+                    let mut slot = [0u8; super::inplace_entries::SLOT];
+                    let r = if loads {
+                        unsafe { (handle as *const [u8; 12]).read_volatile() }
+                    } else if whole {
+                        span[(index - *at) * step..][..12].try_into().expect("12")
+                    } else {
+                        record_at(handle)
+                    };
+                    slot[..12].copy_from_slice(&r);
+                    return slot;
+                }
+                if loads {
+                    unsafe { super::inplace_entries::load_slot(handle) }
+                } else if whole && step >= super::inplace_entries::SLOT {
+                    let mut slot = [0u8; super::inplace_entries::SLOT];
+                    slot.copy_from_slice(&span[(index - *at) * step..][..super::inplace_entries::SLOT]);
+                    slot
+                } else {
+                    super::inplace_entries::read_slot(handle)
+                }
+            };
             let record_of = |index: usize| -> [u8; 12] {
+                if super::inplace_entries::wanted() {
+                    return super::inplace_entries::record_from_slot(&slot_of(index));
+                }
                 let handle = h.start + (index * step) as u64;
                 if loads {
-                    // SAFETY: `records_readable` covers the heap's whole range, which the span is in.
                     unsafe { record_loaded(handle) }
                 } else if whole {
                     span[(index - *at) * step..][..12].try_into().expect("12 bytes")
@@ -3737,15 +3873,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     record_at(handle)
                 }
             };
-            // One entry that needs it, mirrored: the quick path if it was classified for it.
             let mut mirror_entry = |index: usize, record: [u8; 12], kind: Quick, res_gen: u64| {
                 let handle = h.start + (index * step) as u64;
                 changed += 1;
+                if super::inplace_entries::on() {
+                    let slot = slot_of(index);
+                    if self.apply_inplace_slot(h, index, &slot, pool_gen, res_gen).is_some() {
+                        return;
+                    }
+                }
                 let quick_done = self.mirror_quick(h, index, record, kind, pool_gen, res_gen);
                 #[cfg(target_os = "macos")]
                 if quick_done.is_some() && self.trace_mirrors { frame_time::count(Metric::Mirrors, 1); }
-                // shortcut: views of resources the host has not realized yet are not made here
-                // (`glue::mirror` does that for device writes); such an entry stays as it was.
                 let result = if let Some(done) = quick_done {
                     done
                 } else if self.cache_mirrors {
@@ -3767,8 +3906,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         tracing::debug!(error = %e, handle = format!("{handle:#x}"), "a table entry was not mirrored at submission");
                     }
                 }
-                // Only mirror() records success. In particular a null view
-                // after an unmapped-buffer failure must be retried once mapped.
+                if super::inplace_entries::checking() {
+                    self.inplace_check_slot(h, index, &slot_of(index));
+                }
             };
             // Visit ranges: full span, or dirty pages only under VICTORY_PERSISTENT_DESC.
             // Epoch bump mid-table fails the remainder toward a full exact loop.
@@ -3809,6 +3949,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             };
                             if current || pending.get(&index) == Some(&(record, pool_gen, classified)) {
                                 continue;
+                            }
+                            // Inplace slots with a keep: no view-table lookup; mirror_entry strided-applies.
+                            if super::inplace_entries::on() {
+                                let slot = slot_of(index);
+                                if super::inplace_entries::slot_tag(&slot)
+                                    .is_some_and(|k| self.inplace_keeps.borrow().contains_key(&k))
+                                {
+                                    quick.push((index, record, Quick::General));
+                                    continue;
+                                }
                             }
                             let views = views.get_or_insert_with(crate::descriptor::view_records);
                             quick.push((index, record, Self::classify(views.get(record), &resources)));

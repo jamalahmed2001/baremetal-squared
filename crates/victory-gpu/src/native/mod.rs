@@ -59,6 +59,7 @@ pub(crate) mod sync_model;
 pub(crate) mod packet;
 #[cfg(target_os = "macos")]
 pub(crate) mod heap_mirror;
+pub(crate) mod inplace_entries;
 pub mod host;
 pub mod list;
 pub mod memory;
