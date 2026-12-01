@@ -141,7 +141,7 @@ impl<'a> Scene<'a> {
         }
     }
 
-    fn pass<'b>(&'b self, draws: Vec<Draw<'b, Metal>>, clear: [f32; 4]) -> Pass<'b, Metal> {
+    fn pass<'b>(&'b self, draws: Vec<Draw<'b, Metal>>, clear: [f64; 4]) -> Pass<'b, Metal> {
         Pass::Render(RenderPass {
             color: vec![ColorTarget {
                 texture: &self.color,
