@@ -1103,9 +1103,7 @@ fn packet_heap_starts(segments: &[(super::list::NativeList<Metal>, Vec<super::ti
 }
 
 /// Packet worker: install owned segments, then pump one piece per TITLE hold under SUBMIT.
-///
-/// TITLE-free encode via `PACKET_TITLE` (raw) hit boot GPU timeouts; piece TITLE under SUBMIT
-/// still posts without guest wait and keeps lock_max_hold to one piece (G4 class 3 ship path).
+/// TITLE-free encode hit boot GPU timeouts; piece TITLE + segment flush is the ship path.
 pub(crate) fn packet_worker_run(packet: super::packet::FramePacket) {
     flush_pending_mirrors();
     let queue = packet.queue;
