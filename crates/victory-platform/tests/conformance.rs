@@ -280,7 +280,11 @@ fn a_thread_returns_its_exit_code_and_has_its_own_id() {
 #[test]
 fn events_follow_win32_rules() {
     let auto = Event::new(false, false).unwrap();
+    assert!(!auto.try_wait());
     assert!(!auto.wait(Some(Duration::from_millis(10))));
+    auto.set();
+    assert!(auto.try_wait(), "lock-free take of a signalled auto-reset");
+    assert!(!auto.try_wait(), "auto-reset consumed it");
     auto.set();
     assert!(auto.wait(Some(Duration::ZERO)));
     assert!(
