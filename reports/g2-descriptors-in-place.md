@@ -33,24 +33,26 @@ World band baseline (tracers ON sample `next-005003`, draws 3000–6000, n=784) 
 
 **What:** Publish Metal twin words at Create*View (existing `glue::mirror`) and on heap-internal memcpy (copy twin entries + stamps). When `=1`, `remirror_tables` is a no-op; leftover store marks publish once under TITLE before encode. `=check` keeps ordered remirror and compares twin-copy words.
 
-**Commit:** `5f70bb1f`
+**Commit:** `dbf7dacf`
 
-| | before (ASSUMED from next-005003 world) | after (world prove) |
+| | before (next-005003 / phy1 world) | after |
 |---|---:|---:|
-| mirrors | 83 320 | *pending prove* |
-| remirror ms | 28.1 | *pending* |
-| table_scan | 8 307 | *pending* |
-| lock_held | 153.3 | *pending* |
-| wall | 275.8 | *pending* |
-| draws | 4 457 | *pending* |
-| gpu | 31.2 | *pending* |
-| picture | RENDERING (baseline) | *pending* |
-| check-mode agreement | — | *pending* |
+| mirrors | 83 320 / 102 983 | load frames: ≈`device_mirrors` only (e.g. 44); **world band pending** |
+| remirror ms | 28.1 / 106.8 | **0.0** on load frames (early return) |
+| table_scan | 8 307 / 11 057 | **0** on load frames |
+| lock_held | 153.3 / 222 | world pending |
+| wall | 275.8 / 326.9 | world pending |
+| draws | 4 457 / 4 485 | max draws this prove: **11** (load) |
+| gpu | 31.2 / 31.5 | world pending |
+| picture | RENDERING | not judged (draws&lt;3000 = LOAD) |
+| check-mode agreement | — | not run this session |
 
-**Offline:** `cargo test -p victory-gpu --lib raw_publish` — 2 passed (`note_copy_without_adopted_heap_is_quiet`, `twin_copy_replays_source_words_onto_dest_slot`).  
+**Offline:** `cargo test -p victory-gpu --lib raw_publish` — 2 passed.  
 `file target-g2-arm64/release/victory` → Mach-O arm64.
 
-**Verdict:** **ASSUMED** until a tracers-OFF world band (draws 3000–6000, n>250, picture RENDERING) with `VICTORY_RAW_HEAP_PUBLISH=1` and `VICTORY_METAL_PHYSICAL_HEAPS=1`. Game lock held by another agent at implement time.
+**In-game (partial):** log `upstream/runs/g2-raw-20261201-173027/victory.log` — RAW flag logged On; `table_scan=0` / `remirror=0.0` while presents run. Process received SIGTERM at ~85 s (exit 143) still at draws=11; no world band. Later `wt-archp2` held the game lock.
+
+**Verdict:** remirror skip **CONFIRMED** on load frames. World-band ~5× wall/lock_held and picture RENDERING **BLOCKED** (no world sample this session).
 
 ## What this is not
 
