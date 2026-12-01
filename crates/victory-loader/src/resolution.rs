@@ -1,7 +1,7 @@
 //! The title's output size and render scale (`VICTORY_OUTPUT`,
-//! `VICTORY_RENDER_SCALE`, `VICTORY_UPSCALER`; each off without it): places
-//! in the title's code changed at load, each compared byte for byte first
-//! and left alone, said so, if it differs (another build of the title).
+//! `VICTORY_RENDER_SCALE`, `VICTORY_UPSCALER`, `VICTORY_METALFX`; each off
+//! without it): places in the title's code changed at load, each compared
+//! byte for byte first and left alone, said so, if it differs (another build).
 //!
 //! What the title does (game_scarlett_master.exe 1.0.2.1, image offsets):
 //!
@@ -110,6 +110,41 @@ pub fn asked_upscaler() -> Option<u32> {
         );
     }
     kind
+}
+
+const METALFX_WINDOW: (u32, u32) = (1920, 1080);
+
+/// `VICTORY_METALFX=<scale|check>`; patches title output when `VICTORY_OUTPUT` is unset.
+pub fn asked_metalfx_scale() -> Option<f32> {
+    let spec = std::env::var("VICTORY_METALFX").ok()?;
+    let scale = parse_metalfx_scale(&spec);
+    if scale.is_none() {
+        eprintln!("VIctory: VICTORY_METALFX={spec}: expected 0.5 to 1.0 or check");
+    }
+    scale
+}
+
+pub fn parse_metalfx_scale(spec: &str) -> Option<f32> {
+    let spec = spec.trim();
+    if spec.eq_ignore_ascii_case("check") {
+        return Some(2.0 / 3.0);
+    }
+    spec.parse::<f32>().ok().filter(|s| (0.5..=1.0).contains(s))
+}
+
+/// Largest [`MODES`] entry ≤ `round(window×scale)`, else the rounded size.
+pub fn metalfx_title_output(scale: f32) -> (u32, u32) {
+    let (ww, wh) = METALFX_WINDOW;
+    let want = (
+        ((ww as f32) * scale).round().max(1.0) as u32,
+        ((wh as f32) * scale).round().max(1.0) as u32,
+    );
+    MODES
+        .iter()
+        .copied()
+        .filter(|&(w, h)| w <= want.0 && h <= want.1)
+        .max_by_key(|&(w, h)| (w as u64) * (h as u64))
+        .unwrap_or(want)
 }
 
 /// A place to change: its offset in the image and the bytes there
@@ -374,6 +409,13 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             group.push((&POOL_CHECK, pool_check_code()));
         }
         asked.push((group, format!("{w}x{h}")));
+    } else if let Some(scale) = asked_metalfx_scale() {
+        let (w, h) = metalfx_title_output(scale);
+        let mut group = vec![(&OUTPUT, output_code(w, h))];
+        if (w, h) != (3840, 2160) {
+            group.push((&POOL_CHECK, pool_check_code()));
+        }
+        asked.push((group, format!("metalfx {scale} → {w}x{h}")));
     }
     if let Some(s) = asked_render_scale() {
         asked.push((
@@ -480,6 +522,11 @@ mod tests {
         assert_eq!(parse_render_scale("1"), Some(1.0));
         assert_eq!(parse_render_scale("0.4"), None);
         assert_eq!(parse_render_scale("1.5"), None);
+        assert_eq!(parse_metalfx_scale("0.67"), Some(0.67));
+        assert_eq!(parse_metalfx_scale("check"), Some(2.0 / 3.0));
+        assert_eq!(parse_metalfx_scale("0.4"), None);
+        assert_eq!(metalfx_title_output(0.67), (1280, 720));
+        assert_eq!(metalfx_title_output(0.5), (960, 540));
     }
 
     /// The calls and loads in the bytes compared are the ones the

@@ -110,6 +110,15 @@ pub struct Surface {
     frames: std::cell::Cell<u64>,
     /// `VICTORY_COUNT_GREEN` state: pixel probes of frames the GPU has not finished, and pacing.
     green: RefCell<GreenCount>,
+    spatial_out: RefCell<Option<SpatialOut>>,
+    spatial_check: RefCell<Option<SpatialOut>>,
+}
+
+struct SpatialOut {
+    width: usize,
+    height: usize,
+    format: MTLPixelFormat,
+    tex: Retained<ProtocolObject<dyn MTLTexture>>,
 }
 
 struct StagedReadback {
@@ -341,6 +350,8 @@ impl PresentBackend for Metal {
             last_readback: RefCell::default(),
             frames: Default::default(),
             green: Default::default(),
+            spatial_out: RefCell::default(),
+            spatial_check: RefCell::default(),
         })
     }
 
@@ -410,18 +421,23 @@ impl PresentBackend for Metal {
             // An sRGB source is shown as the bytes it holds when the layer is not sRGB (the title's
             // swap chain holds display values).
             let src = first.view_without_srgb(self);
+            let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
+            let picture = spatial_present_source(self, surface, &cb, &src, &target)?;
             let pass = MTLRenderPassDescriptor::new();
             // SAFETY: colour attachment 0 always exists.
             let a = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
             a.setTexture(Some(&target));
             a.setLoadAction(MTLLoadAction::DontCare);
             a.setStoreAction(MTLStoreAction::Store);
-            let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
             let e = cb
                 .renderCommandEncoderWithDescriptor(&pass)
                 .ok_or("no render encoder")?;
             for (i, source) in sources.iter().enumerate() {
-                let view = if i == 0 { src.clone() } else { source.view_without_srgb(self) };
+                let view = if i == 0 {
+                    picture.clone()
+                } else {
+                    source.view_without_srgb(self)
+                };
                 let state = pipeline(self, surface, target.pixelFormat(), i > 0)?;
                 e.setRenderPipelineState(&state);
                 // SAFETY: slot 0 of the fragment stage takes the source texture.
@@ -432,7 +448,7 @@ impl PresentBackend for Metal {
                 };
             }
             e.endEncoding();
-            let probe = if counting_green() { probe_pixels(self, &cb, &src) } else { None };
+            let probe = if counting_green() { probe_pixels(self, &cb, &picture) } else { None };
             // Stage before presentDrawable when a dump may read it (CA owns the drawable after).
             let (rw, rh, rfmt) = (target.width(), target.height(), target.pixelFormat());
             let staged = if staging_readback() {
@@ -463,6 +479,139 @@ impl PresentBackend for Metal {
             Ok(true)
         })
     }
+}
+
+/// `VICTORY_METALFX` present hook: spatial upscale or check-mode side encode; fail → bilinear.
+fn spatial_present_source(
+    metal: &Metal,
+    surface: &Surface,
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    src: &Retained<ProtocolObject<dyn MTLTexture>>,
+    target: &ProtocolObject<dyn MTLTexture>,
+) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, String> {
+    let mode = crate::metalfx::present_scale();
+    if matches!(mode, crate::metalfx::PresentScale::Off) || crate::metalfx::spatial_disabled() {
+        return Ok(src.clone());
+    }
+    let (iw, ih) = (src.width(), src.height());
+    let (ow, oh) = (target.width(), target.height());
+    if iw == 0 || ih == 0 || (iw >= ow && ih >= oh) {
+        return Ok(src.clone());
+    }
+    let color_fmt = src.pixelFormat();
+    let out_fmt = target.pixelFormat();
+    if let Err(why) = crate::metalfx::spatial_ensure(
+        &metal.dev,
+        color_fmt,
+        out_fmt,
+        [iw as u32, ih as u32],
+        [ow as u32, oh as u32],
+    ) {
+        tracing::debug!(error = %why, "VICTORY_METALFX: using bilinear present");
+        return Ok(src.clone());
+    }
+    let Some((_color_usage, out_usage)) = crate::metalfx::spatial_texture_usage() else {
+        return Ok(src.clone());
+    };
+    let out = ensure_spatial_tex(&surface.spatial_out, &metal.dev, ow, oh, out_fmt, out_usage)?;
+    if let Err(why) = crate::metalfx::spatial_encode(cb, src, &out) {
+        tracing::warn!(error = %why, "VICTORY_METALFX: spatial encode failed; bilinear present");
+        return Ok(src.clone());
+    }
+    if matches!(mode, crate::metalfx::PresentScale::Check { .. }) {
+        let check = ensure_spatial_tex(
+            &surface.spatial_check,
+            &metal.dev,
+            ow,
+            oh,
+            out_fmt,
+            MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderWrite,
+        )?;
+        blit_fullscreen(metal, surface, cb, src, &check)?;
+        let (sw, sh) = (out.width(), out.height());
+        let (cw, ch) = (check.width(), check.height());
+        if (sw, sh) != (cw, ch) || (sw, sh) != (ow, oh) {
+            let why = format!("spatial check size mismatch out={sw}x{sh} check={cw}x{ch} drawable={ow}x{oh}");
+            tracing::warn!(error = %why, "VICTORY_METALFX=check: size difference; bilinear present");
+            return Ok(src.clone());
+        }
+        static CHECKED: std::sync::Once = std::sync::Once::new();
+        CHECKED.call_once(|| {
+            tracing::info!(
+                input = %format!("{iw}x{ih}"),
+                output = %format!("{ow}x{oh}"),
+                "VICTORY_METALFX=check: spatial scaler sizes match; live present stays bilinear"
+            );
+        });
+        return Ok(src.clone());
+    }
+    Ok(out)
+}
+
+fn ensure_spatial_tex(
+    slot: &RefCell<Option<SpatialOut>>,
+    device: &ProtocolObject<dyn MTLDevice>,
+    width: usize,
+    height: usize,
+    format: MTLPixelFormat,
+    usage: MTLTextureUsage,
+) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, String> {
+    {
+        let borrow = slot.borrow();
+        if let Some(s) = borrow.as_ref()
+            && s.width == width
+            && s.height == height
+            && s.format == format
+        {
+            return Ok(s.tex.clone());
+        }
+    }
+    let td = MTLTextureDescriptor::new();
+    td.setTextureType(MTLTextureType::Type2D);
+    td.setPixelFormat(format);
+    // SAFETY: size properties on a fresh descriptor.
+    unsafe {
+        td.setWidth(width);
+        td.setHeight(height);
+    }
+    td.setUsage(usage | MTLTextureUsage::ShaderRead);
+    td.setStorageMode(MTLStorageMode::Private);
+    let tex = device
+        .newTextureWithDescriptor(&td)
+        .ok_or("VICTORY_METALFX: no spatial output texture")?;
+    *slot.borrow_mut() = Some(SpatialOut {
+        width,
+        height,
+        format,
+        tex: tex.clone(),
+    });
+    Ok(tex)
+}
+
+fn blit_fullscreen(
+    metal: &Metal,
+    surface: &Surface,
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    src: &ProtocolObject<dyn MTLTexture>,
+    dst: &ProtocolObject<dyn MTLTexture>,
+) -> Result<(), String> {
+    let pass = MTLRenderPassDescriptor::new();
+    // SAFETY: colour attachment 0 always exists.
+    let a = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+    a.setTexture(Some(dst));
+    a.setLoadAction(MTLLoadAction::DontCare);
+    a.setStoreAction(MTLStoreAction::Store);
+    let e = cb
+        .renderCommandEncoderWithDescriptor(&pass)
+        .ok_or("VICTORY_METALFX: no check encoder")?;
+    let state = pipeline(metal, surface, dst.pixelFormat(), false)?;
+    e.setRenderPipelineState(&state);
+    // SAFETY: fragment slot 0.
+    unsafe { e.setFragmentTexture_atIndex(Some(src), 0) };
+    // SAFETY: fullscreen triangle.
+    unsafe { e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
+    e.endEncoding();
+    Ok(())
 }
 
 /// Full-frame staging blit: on for FRAME_DUMP / TRACE_RUN_PRESENT, or always in tests (cfg).
