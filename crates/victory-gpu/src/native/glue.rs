@@ -5462,6 +5462,10 @@ pub(crate) fn copy_texture_resource(this: This, dst: This, src: This) -> bool {
         if !copy_formats(sf, df) {
             return false;
         }
+        #[cfg(target_os = "macos")]
+        if !t.prepare_texture_copy_destination(dst as usize) {
+            return false;
+        }
         // Host levels first: a level a host texture was made without may give it all of them.
         let levels: Vec<_> = (0..mips).map(|mip| (t.copy_level(src as usize, mip), t.copy_level(dst as usize, mip))).collect();
         let (Some(src_tex), Some(dst_tex)) = (t.texture_of(src as usize), t.texture_of(dst as usize)) else {
@@ -5551,6 +5555,10 @@ pub(crate) fn copy_texture_region(
                 let (Some(src_mip), Some(dst_mip)) = levels else {
                     return true;
                 };
+                #[cfg(target_os = "macos")]
+                if !t.prepare_texture_copy_destination(dst.resource as usize) {
+                    return false;
+                }
                 let (Some(src_tex), Some(dst_tex)) =
                     (t.texture_of(src.resource as usize), t.texture_of(dst.resource as usize))
                 else {
@@ -5612,6 +5620,10 @@ pub(crate) fn copy_texture_region(
                 let Some(dst_mip) = t.copy_level(dst.resource as usize, dst_mip) else {
                     return true;
                 };
+                #[cfg(target_os = "macos")]
+                if !t.prepare_texture_copy_destination(dst.resource as usize) {
+                    return false;
+                }
                 let Some(dst_tex) = t.texture_of(dst.resource as usize) else {
                     return false;
                 };

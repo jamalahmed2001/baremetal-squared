@@ -594,8 +594,12 @@ fn texture_over_zero_copy_memory() {
         z: 1,
         filter: Filter::Nearest,
     };
+    let copied = m.create_texture(&d2(Format::Rgba8Unorm, 4, 4)).unwrap();
     let check = |v: u8| {
-        for (i, c) in g.run(&t).iter().enumerate() {
+        m.upload_texture(&copied, 0, 0, &px(v), pitch, 0);
+        let samples = g.run(&t);
+        assert_eq!(samples, g.run(&copied), "every sampled channel matches the copied path");
+        for (i, c) in samples.iter().enumerate() {
             let want = (v as usize + i / 4 + i % 4) as f32 / 255.0;
             assert!(near(c[0], want), "texel {i}: {} != {want}", c[0]);
         }

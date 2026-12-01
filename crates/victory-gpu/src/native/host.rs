@@ -315,6 +315,8 @@ struct Span<B: GraphicsBackend> {
     /// Which buffer this is of those made for the range: a heap entry written for another one
     /// shows a buffer since replaced.
     version: u64,
+    /// Last submission that asked for this span (idle prune).
+    used: u64,
     /// `mach_vm_remap` pieces in a [`victory_metal::mem::Stitch`] (one VM region each on macOS);
     /// `0` when the span wraps the title's own already-mapped VA instead.
     pieces: usize,
@@ -327,6 +329,8 @@ struct Span<B: GraphicsBackend> {
 /// count let a buffer go (and its alias be unmapped) while command buffers that read it were
 /// still queued behind held work, and the GPU then faulted on the unmapped pages (docs/hang-notes.md).
 const SPAN_GRACE: u64 = 64;
+/// Cap on live span buffers that no resource-heap entry currently names.
+const IDLE_SPANS: usize = 64;
 
 /// Released pools ([`NativeHost::held_pools`]): the backend's work mark when the host heard of
 /// the release, the buffers that wrapped them, and their ids.
@@ -1306,6 +1310,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let generation = self.memory.generation();
         if self.span_generation.get() == generation {
+            let _ = self.prune_idle_spans(now);
             return;
         }
         self.span_generation.set(generation);
@@ -1385,6 +1390,42 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 );
             }
         }
+        drop(spans);
+        let _ = self.prune_idle_spans(now);
+    }
+
+    /// Drop idle unreferenced span buffers once more than [`IDLE_SPANS`] are live.
+    fn prune_idle_spans(&self, now: u64) -> usize {
+        if self.spans.borrow().len() <= IDLE_SPANS {
+            return 0;
+        }
+        let mut shown = HashSet::new();
+        for heap in self.heaps.borrow().iter() {
+            if heap.kind == HeapKind::Resource {
+                shown.extend(heap.spanned.borrow().values().map(|&(k, _)| k));
+            }
+        }
+        let mut spans = self.spans.borrow_mut();
+        let excess = spans.len().saturating_sub(IDLE_SPANS);
+        if excess == 0 {
+            return 0;
+        }
+        let mut idle: Vec<(u64, (usize, usize))> = spans
+            .iter()
+            .filter(|&(&k, s)| !shown.contains(&k) && s.used < now)
+            .map(|(&k, s)| (s.used, k))
+            .collect();
+        idle.sort_unstable();
+        let mut pruned = 0;
+        for (_, k) in idle.into_iter().take(excess) {
+            if let Some(old) = spans.remove(&k) {
+                self.retired_spans
+                    .borrow_mut()
+                    .push_back((now, self.backend.work_mark(), old.buf));
+                pruned += 1;
+            }
+        }
+        pruned
     }
 
     /// The buffer and address of `[addr, addr + len)` where no single run of one pool shows it:
@@ -1418,9 +1459,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if size > SPAN_LIMIT {
             return Err(unmapped());
         }
-        if let Some(s) = spans.get(&(start, size))
+        if let Some(s) = spans.get_mut(&(start, size))
             && s.generation == generation
         {
+            s.used = self.submissions.get();
             return Ok((s.buf.clone(), s.base.wrapping_add(a - start).cast_const(), ((start, size), s.version)));
         }
         let layout = self.memory.covering(start, start + size);
@@ -1438,6 +1480,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             && s.layout == layout
         {
             s.generation = generation;
+            s.used = self.submissions.get();
             return Ok((s.buf.clone(), s.base.wrapping_add(a - start).cast_const(), ((start, size), s.version)));
         }
         let mapped: usize = layout.iter().map(|p| p.1).sum();
@@ -1507,6 +1550,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 layout,
                 generation,
                 version: made,
+                used: self.submissions.get(),
                 pieces: piece_count,
             },
         ) {

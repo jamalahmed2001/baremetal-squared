@@ -197,6 +197,11 @@ metrics! {
     InlineCompileWait => ("inline_compile_wait", Ms),
     SubmitTitleTakes => ("submit_title_takes", Count),
     SubmitTitleMs => ("submit_title_ms", Ms),
+    ZeroCopyTextures => ("zero_copy_textures", Count),
+    ZeroCopyBytes => ("zero_copy_bytes", Count),
+    ZeroCopyChecked => ("zero_copy_checked", Count),
+    ZeroCopyDifferences => ("zero_copy_differences", Count),
+    ZeroCopyCheckSkipped => ("zero_copy_check_skipped", Count),
 }
 
 const N: usize = FIELDS.len();
