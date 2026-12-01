@@ -72,6 +72,10 @@ struct TitleGuard {
     guard: std::sync::MutexGuard<'static, Option<Shared>>,
     held: Option<std::time::Instant>,
     kind: Metric,
+    /// Callsite for [`frame_time::note_lock_site`] / [`note_lock`] (set only on real acquires).
+    site: Option<(&'static str, u32)>,
+    asked: Option<std::time::Instant>,
+    got: Option<std::time::Instant>,
 }
 
 impl TitleGuard {
@@ -98,6 +102,19 @@ impl std::ops::DerefMut for TitleGuard {
 impl Drop for TitleGuard {
     fn drop(&mut self) {
         TIMER_PENDING.store(self.guard.as_ref().is_some_and(|t| t.0.timer_needed()), Ordering::Release);
+        if let (Some(site), Some(asked), Some(got)) = (self.site, self.asked, self.got) {
+            let wait = got.saturating_duration_since(asked);
+            let hold = got.elapsed();
+            if frame_time::enabled() {
+                frame_time::note_lock_site(site.0, site.1, wait, hold);
+            }
+            if lock_traced() {
+                note_lock(site, wait, hold);
+            }
+            if super::submit_owned::on_worker() {
+                super::submit_owned::note_title_take(wait + hold);
+            }
+        }
         if let Some(held) = self.held {
             frame_time::lock_released(held, self.kind);
         }
@@ -107,20 +124,75 @@ impl Drop for TitleGuard {
 
 static TITLE_TAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+thread_local! {
+    /// Preferred lock-site label for the next [`lock`] / [`try_lock`] (nested scopes restore).
+    static LOCK_SITE: std::cell::Cell<Option<(&'static str, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+struct SiteScope {
+    prev: Option<(&'static str, u32)>,
+}
+
+impl SiteScope {
+    #[track_caller]
+    fn push() -> Self {
+        let at = std::panic::Location::caller();
+        let prev = LOCK_SITE.with(|c| c.replace(Some((at.file(), at.line()))));
+        Self { prev }
+    }
+
+    fn push_named(file: &'static str, line: u32) -> Self {
+        let prev = LOCK_SITE.with(|c| c.replace(Some((file, line))));
+        Self { prev }
+    }
+}
+
+impl Drop for SiteScope {
+    fn drop(&mut self) {
+        LOCK_SITE.with(|c| c.set(self.prev));
+    }
+}
+
+fn lock_site() -> Option<(&'static str, u32)> {
+    LOCK_SITE.with(|c| c.get())
+}
+
 fn lock() -> TitleGuard {
     TITLE_TAKES.fetch_add(1, Ordering::Relaxed);
+    let asked = std::time::Instant::now();
     let waiting = frame_time::start();
     let guard = TITLE.lock().unwrap_or_else(|e| e.into_inner());
+    let got = std::time::Instant::now();
     let held = waiting.map(frame_time::lock_acquired);
-    TitleGuard { guard, held, kind: Metric::HoldOther }
+    TitleGuard {
+        guard,
+        held,
+        kind: Metric::HoldOther,
+        site: Some(lock_site().unwrap_or(("glue::lock", 0))),
+        asked: Some(asked),
+        got: Some(got),
+    }
 }
 
 fn try_lock() -> Option<TitleGuard> {
+    // Submit-owned / packet encode owns the raw title via ENCODING; do not race it.
+    if super::packet::encoding() {
+        return None;
+    }
+    let asked = std::time::Instant::now();
     let waiting = frame_time::start();
     let guard = TITLE.try_lock().ok()?;
     TITLE_TAKES.fetch_add(1, Ordering::Relaxed);
+    let got = std::time::Instant::now();
     let held = waiting.map(frame_time::lock_acquired);
-    Some(TitleGuard { guard, held, kind: Metric::HoldOther })
+    Some(TitleGuard {
+        guard,
+        held,
+        kind: Metric::HoldOther,
+        site: Some(lock_site().unwrap_or(("glue::try_lock", 0))),
+        asked: Some(asked),
+        got: Some(got),
+    })
 }
 
 #[cfg(test)]
@@ -197,32 +269,12 @@ pub(crate) fn with_title<R>(f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
 }
 
 /// [`with_title`], the time the lock is held counted under `kind`; with [`lock_traced`], also
-/// under the caller's line. With `VICTORY_TRACE_FRAME_TIME`, every take is attributed by callsite
-/// for the frame's `frame lock waits:` line (wait and hold).
+/// under the caller's line. With `VICTORY_TRACE_FRAME_TIME`, every real TITLE acquire is attributed
+/// via [`SiteScope`] → [`lock`] / [`try_lock`] (nested reuse does not invent a site take).
 #[track_caller]
 fn with_title_kind<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
-    let site = frame_time::enabled() || lock_traced();
-    if !site {
-        return with_title_untraced(kind, f);
-    }
-    let at = std::panic::Location::caller();
-    let asked = std::time::Instant::now();
-    let mut got = None;
-    let r = with_title_untraced(kind, |t| {
-        got = Some(std::time::Instant::now());
-        f(t)
-    });
-    if let Some(got) = got {
-        let wait = got - asked;
-        let hold = got.elapsed();
-        if frame_time::enabled() {
-            frame_time::note_lock_site(at.file(), at.line(), wait, hold);
-        }
-        if lock_traced() {
-            note_lock((at.file(), at.line()), wait, hold);
-        }
-    }
-    r
+    let _site = SiteScope::push();
+    with_title_untraced(kind, f)
 }
 
 /// Soft release after this many ops so one thread does not keep TITLE forever.
@@ -510,9 +562,7 @@ fn with_run_title<R>(kind: RunKind, metric: Metric, f: impl FnOnce(&mut MetalTit
         TITLE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
         return Some(r);
     }
-    // Capture before TLS closures: #[track_caller] does not apply inside them.
-    let site = frame_time::enabled() || lock_traced();
-    let at = std::panic::Location::caller();
+    let _site = SiteScope::push();
     HELD_RUN.with(|cell| {
         let reuse = matches!(
             cell.borrow().as_ref(),
@@ -527,8 +577,6 @@ fn with_run_title<R>(kind: RunKind, metric: Metric, f: impl FnOnce(&mut MetalTit
             return r;
         }
         // Singular call: take, apply, release. No cross-COM hold.
-        let asked = std::time::Instant::now();
-        let mut got = None;
         let mut guard = lock().kind(metric);
         if !ensure_title(&mut guard) {
             return None;
@@ -536,23 +584,7 @@ fn with_run_title<R>(kind: RunKind, metric: Metric, f: impl FnOnce(&mut MetalTit
         if matches!(kind, RunKind::Mirror) {
             frame_time::count(Metric::MirrorBatches, 1);
         }
-        let r = run_with_guard(&mut guard, |t| {
-            got = Some(std::time::Instant::now());
-            f(t)
-        });
-        if site {
-            if let Some(got) = got {
-                let wait = got - asked;
-                let hold = got.elapsed();
-                if frame_time::enabled() {
-                    frame_time::note_lock_site(at.file(), at.line(), wait, hold);
-                }
-                if lock_traced() {
-                    note_lock((at.file(), at.line()), wait, hold);
-                }
-            }
-        }
-        r
+        run_with_guard(&mut guard, f)
     })
 }
 
@@ -565,16 +597,13 @@ fn with_held_run<R>(kind: RunKind, metric: Metric, f: impl FnOnce() -> R) -> Opt
     if FAILED.load(Ordering::Relaxed) {
         return None;
     }
-    let site = frame_time::enabled() || lock_traced();
-    let at = std::panic::Location::caller();
-    let asked = std::time::Instant::now();
+    let _site = SiteScope::push();
     HELD_RUN.with(|cell| {
         *cell.borrow_mut() = None;
         let mut guard = lock().kind(metric);
         if !ensure_title(&mut guard) {
             return None;
         }
-        let got = std::time::Instant::now();
         if matches!(kind, RunKind::Mirror) {
             frame_time::count(Metric::MirrorBatches, 1);
         }
@@ -583,16 +612,6 @@ fn with_held_run<R>(kind: RunKind, metric: Metric, f: impl FnOnce() -> R) -> Opt
         flush_pending_mirrors();
         flush_pending_list_ops();
         *cell.borrow_mut() = None;
-        if site {
-            let wait = got - asked;
-            let hold = got.elapsed();
-            if frame_time::enabled() {
-                frame_time::note_lock_site(at.file(), at.line(), wait, hold);
-            }
-            if lock_traced() {
-                note_lock((at.file(), at.line()), wait, hold);
-            }
-        }
         Some(r)
     })
 }
@@ -672,14 +691,13 @@ fn start_timer() {
                     sleep_ms = 1;
                     continue;
                 }
-                let asked = std::time::Instant::now();
+                let _site = SiteScope::push_named("timer refresh", 0);
                 let Some(mut guard) = try_lock() else {
                     frame_time::count(Metric::TimerBusy, 1);
                     sleep_ms = 1;
                     continue;
                 };
                 guard = guard.kind(Metric::HoldTimer);
-                let got = std::time::Instant::now();
                 let mut progressed = false;
                 if let Some(t) = guard.as_mut() {
                     frame_time::count(Metric::TimerTicks, 1);
@@ -689,14 +707,6 @@ fn start_timer() {
                 }
                 let more_pieces = TIMER_MORE_PIECES.swap(false, Ordering::AcqRel);
                 drop(guard);
-                let wait = got - asked;
-                let hold = got.elapsed();
-                if frame_time::enabled() {
-                    frame_time::note_lock_site("timer refresh", 0, wait, hold);
-                }
-                if lock_traced() {
-                    note_lock(("timer refresh", 0), wait, hold);
-                }
                 if progressed {
                     // Yield TITLE between pieces without a 1 ms gap when another piece is ready.
                     sleep_ms = if more_pieces { 0 } else { 1 };
@@ -958,12 +968,15 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     let mut arm_sites = false;
     let mut arm_clear = false;
     let segs_ready = segs.is_some();
-    // Johnny sync model / G4 packet split: guest HoldSubmit = owned segments only; worker pumps.
-    let packet_split = unlocked && super::packet::enabled();
-    let sync_model = unlocked && !packet_split && super::sync_model::enabled();
+    // Submit-owned / packet split: guest HoldSubmit = owned segments only; worker pumps.
+    let submit_owned = unlocked && super::submit_owned::enabled();
+    let packet_split = unlocked && !submit_owned && super::packet::enabled();
+    let owned_handoff = submit_owned || packet_split;
+    let sync_model = unlocked && !owned_handoff && super::sync_model::enabled();
     // Depth ≥ 2: one segment per piece. Feed-ahead (default) keeps TITLE and re-promotes
     // between commits; `VICTORY_FEED_AHEAD=0` yields TITLE between pieces (overlap-3).
-    let depth2 = unlocked && !sync_model && !packet_split && super::frame_depth::frame_depth() >= 2;
+    // Submit-owned keeps the caller's frame depth (does not force depth 2).
+    let depth2 = unlocked && !sync_model && !owned_handoff && super::frame_depth::frame_depth() >= 2;
     let feed = depth2 && super::feed_ahead::feed_ahead();
     let yield_pieces = depth2 && !feed;
     let mut named = Some(named);
@@ -985,7 +998,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             resolve_lists(t);
         }
         let segments = segs.take().unwrap_or_else(|| segments(t));
-        if packet_split {
+        if owned_handoff {
             // Publish descriptor twin for heaps this packet touches (shared MTLBuffer / write marks).
             t.host.sync_heaps(None);
             let heap_starts = packet_heap_starts(&segments);
@@ -1008,7 +1021,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         } else {
             t.submit(queue as usize, segments);
         }
-        if !sync_model && !packet_split && !yield_pieces {
+        if !sync_model && !owned_handoff && !yield_pieces {
             if let Some(n) = named.take() {
                 t.let_named_go(n);
             }
@@ -1022,7 +1035,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                 arm_clear = true;
             }
         }
-        if packet_split || sync_model {
+        if owned_handoff || sync_model {
             if super::change_proportional::descriptor_signal() {
                 arm_heaps = Some(t.host.heap_ranges());
                 arm_textures = Some(t.texture_watch_ranges());
@@ -1034,7 +1047,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             }
         }
     });
-    if packet_split && !abandoned {
+    if owned_handoff && !abandoned {
         if let Some(p) = packet.take() {
             super::packet::post(p);
         }
@@ -1119,9 +1132,17 @@ fn packet_heap_starts(segments: &[(super::list::NativeList<Metal>, Vec<super::ti
     starts
 }
 
-/// Packet worker: install owned segments, then pump one piece per TITLE hold under SUBMIT.
-/// TITLE-free encode hit boot GPU timeouts; piece TITLE + segment flush is the ship path.
+/// Packet / submit-owned worker. Submit-owned: one fat `pump` (no segment flush). `=1` is TITLE-free
+/// under ENCODING; `=check` keeps the same fat pump under TITLE. Packet-split stays piece-TITLE.
 pub(crate) fn packet_worker_run(packet: super::packet::FramePacket) {
+    if super::submit_owned::enabled() {
+        if super::submit_owned::title_free() {
+            submit_owned_worker_run(packet);
+        } else {
+            submit_owned_worker_run_titled(packet);
+        }
+        return;
+    }
     flush_pending_mirrors();
     let queue = packet.queue;
     let segments = packet.segments;
@@ -1140,6 +1161,68 @@ pub(crate) fn packet_worker_run(packet: super::packet::FramePacket) {
         });
     }
     let _ = with_title_kind(Metric::HoldSubmit, |t| t.let_named_go(named));
+}
+
+fn submit_owned_worker_run_titled(packet: super::packet::FramePacket) {
+    flush_pending_mirrors();
+    let queue = packet.queue;
+    let segments = packet.segments;
+    let named = packet.named;
+    let _ = packet.heap_starts;
+    let _ = with_title_kind(Metric::HoldSubmit, |t| {
+        let _ = t.ensure_queue(queue);
+        t.hold_segments(queue, segments);
+        let _ = t.pump();
+        if super::heap_mirror::ahead_on() {
+            let budget = super::heap_mirror::pause().unwrap_or(std::time::Duration::from_millis(8));
+            let started = std::time::Instant::now();
+            t.host.sync_heaps_ahead(&|| started.elapsed() >= budget);
+        }
+        t.let_named_go(named);
+    });
+}
+
+fn submit_owned_worker_run(packet: super::packet::FramePacket) {
+    let ptr = PACKET_TITLE.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: ENCODING + SUBMIT held; guest with_title waits; timer try_lock sees encoding().
+    let t = unsafe { &mut *ptr };
+    flush_pending_mirrors_on(t);
+    let queue = packet.queue;
+    let segments = packet.segments;
+    let named = packet.named;
+    let _ = packet.heap_starts;
+    let _ = t.ensure_queue(queue);
+    t.hold_segments(queue, segments);
+    // Fat pump: same batching as submit_synced (no FEED_FLUSH_SEGMENTS / packet segment split).
+    let _ = t.pump();
+    if super::heap_mirror::ahead_on() {
+        let budget = super::heap_mirror::pause().unwrap_or(std::time::Duration::from_millis(8));
+        let started = std::time::Instant::now();
+        t.host.sync_heaps_ahead(&|| started.elapsed() >= budget);
+    }
+    t.let_named_go(named);
+}
+
+fn flush_pending_mirrors_on(t: &mut MetalTitle) {
+    flush_pending_resources_on(t);
+    let raw = std::mem::take(&mut *PENDING_MIRRORS.lock().unwrap_or_else(|e| e.into_inner()));
+    if raw.is_empty() {
+        return;
+    }
+    let batch: Vec<MirrorPlan> = raw.into_iter().map(|(h, p)| mirror_plan(h, p)).collect();
+    frame_time::count(Metric::MirrorBatches, 1);
+    apply_mirror_batch(t, batch);
+}
+
+fn flush_pending_resources_on(t: &mut MetalTitle) {
+    let batch = std::mem::take(&mut *PENDING_RESOURCES.lock().unwrap_or_else(|e| e.into_inner()));
+    if batch.is_empty() {
+        return;
+    }
+    apply_resource_batch(t, batch);
 }
 
 pub(crate) fn queue_signal(queue: This, fence: This, value: u64) {
@@ -2138,6 +2221,7 @@ fn flush_pending_resources() {
         HELD_RUN.with(|cell| *cell.borrow_mut() = Some(held));
         return;
     }
+    let _site = SiteScope::push_named("flush_pending_resources", 0);
     let mut guard = lock().kind(Metric::HoldResource);
     if !ensure_title(&mut guard) {
         return;
@@ -2165,8 +2249,8 @@ fn apply_mirror_batch(t: &mut MetalTitle, batch: Vec<MirrorPlan>) {
 }
 
 fn flush_pending_mirrors() {
-    // Packet / sync_model: Create*View applies on the submit worker, not the record thread.
-    if (super::packet::enabled() && !super::packet::on_worker())
+    // Packet / submit-owned / sync_model: Create*View applies on the submit worker, not the record thread.
+    if (super::packet::handoff_enabled() && !super::packet::on_worker() && !super::submit_owned::on_worker())
         || (super::sync_model::enabled() && !super::sync_model::on_worker())
     {
         return;
@@ -2193,6 +2277,7 @@ fn flush_pending_mirrors() {
         return;
     }
     // lock() directly — not with_title_kind — so callers that flush before taking TITLE cannot recurse.
+    let _site = SiteScope::push_named("flush_pending_mirrors", 0);
     let mut guard = lock().kind(Metric::HoldMirror);
     if !ensure_title(&mut guard) {
         return;
@@ -2293,6 +2378,7 @@ fn flush_pending_list_ops() {
         FLUSHING_LIST.set(false);
         return;
     }
+    let _site = SiteScope::push_named("flush_pending_list_ops", 0);
     let mut guard = lock().kind(Metric::HoldList);
     if !ensure_title(&mut guard) {
         FLUSHING_LIST.set(false);
