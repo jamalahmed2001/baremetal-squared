@@ -1,10 +1,11 @@
 # G4 — THE PACKET SPLIT
 
 Date: 2026-12-01  
-Branch: `perf/g4-packet` tip `b2331549`  
+Branch: `perf/g4-packet` tip `417a31d75`  
 Worktree: `upstream/wt-g4`  
-Binary: `target-g4-arm64/release/victory` arm64 sha16 `ed263a4e0950df1e`  
-Run: `upstream/runs/g4-packet-20261201-175931` (780 s, exit 124 timeout)  
+Binary: `target-g4-arm64/release/victory` arm64 sha16 `5c12991e12849553` (segment-flush)  
+Prior load run: `upstream/runs/g4-packet-20261201-175931` sha16 `ed263a4e0950df1e` (780 s, exit 124)  
+Retest queued behind `target-consol-v2` (librt restored from `bak-pre-imports-leaf` after 18:13 drop of `_rt_note_store_n_slow`).  
 **Do not push.**
 
 ## Target
@@ -28,14 +29,14 @@ TITLE one mutex; `pump_async` posted then **waited**; `frame_depth` default 1.
 |---|---|---|---|
 | 1 | Owned packet | `5ffe14b7` | `FramePacket` owns list snapshots + named + heap starts |
 | 2 | Hand-off queue | `0cac560b` | `sync_model::post_pump` returns (no `PUMP_CV.wait`) |
-| 3 | Submit off TITLE | `30816f8c` → `169b0328` | PACKET_SPLIT worker; TITLE-free raw encode **reverted** after boot GPU timeouts; piece TITLE under `SUBMIT` |
+| 3 | Submit off TITLE | `30816f8c` → `169b0328` → `417a31d75` | worker + piece TITLE under `SUBMIT`; TITLE-free raw **reverted**; segment flush default under packet-split |
 | 4 | frame_depth ≥ 2 | `e2d13399` | packet-split default depth **2** |
 
 Unit: `packet::tests` 2 ok; `sync_model::tests::post_leaves_generation_open_for_the_worker` ok.
 
 ## Switch
 
-`VICTORY_PACKET_SPLIT=1` (off by default). Owned-packet hand-off, no guest pump wait, depth default 2, mirrors on worker. Worker: `SUBMIT` + one TITLE hold per piece.
+`VICTORY_PACKET_SPLIT=1` (off by default). Owned-packet hand-off, no guest pump wait, depth default 2, mirrors on worker. Worker: `SUBMIT` + one TITLE hold per segment piece (`FEED_FLUSH_SEGMENTS` defaults on with packet-split).
 
 ## Bands
 
@@ -65,7 +66,7 @@ All frames wall&lt;2000: lock_max_hold med **0.4** p90 **1.0**; holds&gt;90 ms: 
 |---|---|---|
 | 1 Owned packet | unit `packet_holds_owned_segment_snapshots`; submit builds `FramePacket` | **CONFIRMED** |
 | 2 Hand-off no wait | unit `post_leaves_*`; guest `post` returns; load `hold_submit` med **0.6** (vs fault 202) | **CONFIRMED** (load); world **BLOCKED** |
-| 3 Submit off TITLE | TITLE-free raw encode → boot GPU timeout (exit 70, first attempt). Shipped: piece TITLE under SUBMIT. lock_max_hold med/p90 tiny on load; **7** spikes &gt;90 ms remain | TITLE-free **BLOCKED**; piece path **ASSUMED** helpful; world gate **BLOCKED** |
+| 3 Submit off TITLE | TITLE-free raw encode → boot GPU timeout. Shipped: piece TITLE + segment flush (`417a31d75`). Prior load: lock_max_hold med/p90 tiny; **7** spikes &gt;90 ms at `glue.rs:1116` (fat pieces) | TITLE-free **BLOCKED**; segment-flush **ASSUMED**; world gate **BLOCKED** pending retest |
 | 4 frame_depth ≥ 2 | every scored frame `frame_depth=2` | **CONFIRMED** |
 
 ## Gate
