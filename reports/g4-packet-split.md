@@ -1,7 +1,7 @@
 # G4 — THE PACKET SPLIT
 
 Date: 2026-12-01  
-Branch: `perf/g4-packet` tip `3ee42cecb`  
+Branch: `perf/g4-packet` tip `ab7ac46c8`  
 Worktree: `upstream/wt-g4`  
 Binary: `target-g4-arm64/release/victory` arm64 sha16 `5c12991e12849553`  
 Gate run: `upstream/runs/g4-packet-20261201-185655` (timeout 780 s → exit 124; GPU drain hung 66 CBs)  
