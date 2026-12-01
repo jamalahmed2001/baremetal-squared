@@ -502,7 +502,7 @@ impl HostHeap {
         }
         // SAFETY: a dword of the mapped table, which has one per slot below
         // `HEAP_VIEWS` (then the clamps).
-        unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride) };
+        unsafe { (*data as *mut u32).add(index as usize).write(stride) };
     }
 
     /// The view-stride table, for root SRV `VIEW_STRIDES`.
