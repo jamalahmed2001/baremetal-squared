@@ -2,7 +2,7 @@
 
 Date: 2026-12-01  
 Worktree: `upstream/wt-consol2` branch `perf/consol-v2`  
-Tip: `a0d85e042b5c59cd` (code tip `18b773632dc540f8` + this report)  
+Tip: `20f3a967` (code tip `18b773632`; report commits a0d85e04…20f3a967)  
 Binary: `target-consol-v2/release/victory` → **Mach-O 64-bit executable arm64**  
 **Do not push.**
 
@@ -67,7 +67,7 @@ Binary: `target-consol-v2/release/victory` → **Mach-O 64-bit executable arm64*
 ## Baseline world band
 
 Run: `upstream/runs/consol-v2-baseline-20261201-181756`  
-sha16: `a0d85e042b5c59cd`  
+sha16: `20f3a967` (band binary built at `18b773632`)  
 Switches: `VICTORY_PARALLEL_HOST=1 VICTORY_PASSES_PER_BUFFER=8 VICTORY_TRACE_FRAME_TIME=1` (+ lift/skip/mute defaults). No PACKET_SPLIT / HEAP_MIRROR / SLOT_GROUP / OFFLOCK.  
 `VICTORY_KEYS`: continuous Enter 0.5 s step (~750 s).  
 Scorer: `upstream/runs/scripts/score-consol-band.py` (kept outside repo; `.py` not on policy allowlist under `reports/`).
