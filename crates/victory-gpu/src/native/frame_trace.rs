@@ -943,6 +943,44 @@ pub fn view_kind_from_binding(v: super::list::View) -> ViewKind {
     }
 }
 
+
+/// One `NativeHost::execute` shape for offline host-replay (`kind=submit` in host.jsonl).
+#[derive(Clone, Debug, Default)]
+pub struct SubmitRec {
+    pub queue: u64,
+    pub lists: u32,
+    pub cmds: u32,
+    pub passes: u32,
+    pub pieces: Vec<u32>,
+    pub enum_ms: f64,
+    pub piece_prep_ms: f64,
+    pub commit_ms: f64,
+}
+
+pub fn passes_per_buffer() -> usize {
+    std::env::var("VICTORY_PASSES_PER_BUFFER")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
+pub fn piece_pass_counts(n_passes: usize, per: usize) -> Vec<u32> {
+    if n_passes == 0 {
+        return Vec::new();
+    }
+    if per == 0 || n_passes <= per {
+        return vec![n_passes as u32];
+    }
+    let mut out = Vec::with_capacity(n_passes.div_ceil(per));
+    let mut left = n_passes;
+    while left > 0 {
+        let n = left.min(per);
+        out.push(n as u32);
+        left -= n;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
