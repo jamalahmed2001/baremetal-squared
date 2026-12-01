@@ -129,12 +129,63 @@ const char *rt_import_name(u64 t) {
 typedef u64 (*FnI)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, double, double, double, double, double, double, double, double);
 typedef double (*FnD)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, double, double, double, double, double, double, double, double);
 typedef float (*FnF)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, double, double, double, double, double, double, double, double);
+/* Narrow float/int callees: world frames burn ~66k CRT math crossings/frame through the 16+8 trampoline. */
+typedef float (*FnF1)(float);
+typedef float (*FnF2)(float, float);
+typedef double (*FnD1)(double);
+typedef double (*FnD2)(double, double);
+typedef u64 (*FnI1)(u64);
 
 static RtGuestImportHook guest_import_enter_hook;
 static RtGuestImportHook guest_import_leave_hook;
 void rt_set_guest_import_hooks(RtGuestImportHook enter, RtGuestImportHook leave) {
   guest_import_enter_hook = enter;
   guest_import_leave_hook = leave;
+}
+
+/* VICTORY_IMPORT_LEAF=1: float leafs and 1-int (QPC-shaped) skip frame-time import hooks. */
+static int import_leaf_on(void) {
+  static int v = -1;
+  if (v < 0) {
+    const char *e = getenv("VICTORY_IMPORT_LEAF");
+    v = e && e[0] && e[0] != '0';
+  }
+  return v;
+}
+
+/* Pure float/double args, ≤2, float/double result: exp2f / powf / atan2f shape. */
+static int is_float_leaf(const RtImport *m) {
+  if (m->raw || m->argc == 0 || m->argc > 2 || m->bmask || m->hmask) return 0;
+  if (m->ret != RT_RET_F32 && m->ret != RT_RET_F64) return 0;
+  unsigned all = (1u << m->argc) - 1;
+  return ((m->fmask | m->smask) & all) == all;
+}
+
+/* Single integer arg, integer/void result: QueryPerformanceCounter shape (not WFSO ii>w). */
+static int is_int1_leaf(const RtImport *m) {
+  if (m->raw || m->argc != 1 || m->bmask || m->hmask) return 0;
+  if (m->fmask | m->smask) return 0;
+  return m->ret == RT_RET_I32 || m->ret == RT_RET_I64 || m->ret == RT_RET_VOID;
+}
+
+static int try_float_leaf(Cpu *c, const RtImport *m) {
+  if (!is_float_leaf(m)) return 0;
+  if (m->ret == RT_RET_F32) {
+    if (m->argc == 1) c->x[0].f[0] = ((FnF1)m->fn)(c->x[0].f[0]);
+    else c->x[0].f[0] = ((FnF2)m->fn)(c->x[0].f[0], c->x[1].f[0]);
+  } else {
+    if (m->argc == 1) c->x[0].g[0] = ((FnD1)m->fn)(c->x[0].g[0]);
+    else c->x[0].g[0] = ((FnD2)m->fn)(c->x[0].g[0], c->x[1].g[0]);
+  }
+  return 1;
+}
+
+static int try_int1_leaf(Cpu *c, const RtImport *m) {
+  if (!is_int1_leaf(m)) return 0;
+  u64 r = ((FnI1)m->fn)(c->r[1]); /* rcx */
+  if (m->ret == RT_RET_I32) c->r[0] = (u32)r;
+  else if (m->ret == RT_RET_I64) c->r[0] = r;
+  return 1;
 }
 
 static void import_call(Cpu *c, const RtImport *m) {
@@ -149,6 +200,20 @@ static void import_call(Cpu *c, const RtImport *m) {
   if (trace) {
     uint64_t tid; pthread_threadid_np(0, &tid);
     fprintf(stderr, "imp t%llu %s(%llx,%llx,%llx,%llx)\n", (unsigned long long)tid, m->name, (unsigned long long)c->r[1], (unsigned long long)c->r[2], (unsigned long long)c->r[8], (unsigned long long)c->r[9]);
+  }
+  /* Leaf fast path: direct narrow call. With VICTORY_IMPORT_LEAF=1, skip import hooks (drops Imports count). */
+  int leaf = import_leaf_on();
+  if (!m->raw && (is_float_leaf(m) || is_int1_leaf(m))) {
+    if (!leaf && guest_import_enter_hook) guest_import_enter_hook();
+    if (try_float_leaf(c, m) || try_int1_leaf(c, m)) {
+      if (!leaf && guest_import_leave_hook) guest_import_leave_hook();
+      if (trace) fprintf(stderr, "  = %llx\n", (unsigned long long)c->r[0]);
+      rt_cur = saved;
+      rt_cur_imp = saved_imp;
+      c->r[4] += 8;
+      return;
+    }
+    if (!leaf && guest_import_leave_hook) guest_import_leave_hook();
   }
   if (guest_import_enter_hook) guest_import_enter_hook();
   if (m->raw) {
