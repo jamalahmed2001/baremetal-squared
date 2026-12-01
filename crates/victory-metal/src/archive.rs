@@ -1,10 +1,7 @@
-//! Compiled pipeline states kept across runs in an `MTLBinaryArchive` (one file in the library
-//! cache's folder, `disk::use_dir`). A pipeline is looked up in the archive first (failing on a
-//! miss); a miss is compiled as before and added. The archive is written back every few seconds
-//! while pipelines are being added (on a thread of its own: a write takes about half a second
-//! and the frame's thread used to wait for it), and when the backend is dropped, so a run that
-//! is killed loses at most the last few seconds' pipelines. A file Metal refuses (another GPU or
-//! OS) is replaced by an empty archive.
+//! Compiled pipeline states in sharded `MTLBinaryArchive` files (`disk::use_dir`).
+//! Johnny 87102a0: immutable `list` of read archives (no lock on lookup) plus a background
+//! write archive capped at 32 MiB per shard. A miss compiles then queues an add; serialize
+//! runs on the archive worker.
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -12,10 +9,12 @@ use objc2_foundation::{NSArray, NSCopying, NSString, NSURL};
 use objc2_metal::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const SAVE_EVERY: Duration = Duration::from_secs(5);
+const SHARD_MAX_BYTES: u64 = 32 << 20;
+const MAX_SHARDS: u32 = 31;
 
 enum Job {
     Add {
@@ -28,21 +27,20 @@ enum Job {
 }
 
 pub(crate) struct Archive {
+    /// Background write target; never placed in `list` until the next process open.
     archive: Retained<ProtocolObject<dyn MTLBinaryArchive>>,
+    /// Immutable read archives loaded at open — lookups take no lock (Johnny 87102a0).
     list: Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>>,
     path: std::path::PathBuf,
+    shard_idx: u32,
     added: AtomicU32,
-    /// Guess: Apple does not say an archive may be added to while another thread uses it.
-    changing: RwLock<()>,
-    /// Adds used to run on the compile thread `within` waits for; a save's read lock then held
-    /// that thread (and the frame) for the serialize. Queued here instead.
     jobs: Mutex<Vec<Job>>,
     wake: Condvar,
+    write_lock: Mutex<()>,
 }
 
-// SAFETY: Metal's devices and archives may be used from any thread; `changing` orders the adds.
+// SAFETY: read `list` is immutable; writes are serialized on `write_lock` / the worker.
 unsafe impl Send for Archive {}
-// SAFETY: as above.
 unsafe impl Sync for Archive {}
 
 type Dev = Retained<ProtocolObject<dyn MTLDevice>>;
@@ -54,40 +52,69 @@ impl Archive {
 
     fn open_in(dev: &Dev, dir: &std::path::Path) -> Option<Arc<Archive>> {
         let gpu = blake3::hash(dev.name().to_string().as_bytes()).to_hex();
-        let path = dir.join(format!("pipelines-{}.metalarchive", &gpu[..8]));
-        let make = |load: bool| {
+        let shard_path = |idx: u32| {
+            if idx == 0 {
+                dir.join(format!("pipelines-{}.metalarchive", &gpu[..8]))
+            } else {
+                dir.join(format!("pipelines-{}-{idx:02}.metalarchive", &gpu[..8]))
+            }
+        };
+        let make = |path: Option<&std::path::Path>| {
             let d = MTLBinaryArchiveDescriptor::new();
-            if load {
-                d.setUrl(Some(&url(&path)));
+            if let Some(path) = path {
+                d.setUrl(Some(&url(path)));
             }
             dev.newBinaryArchiveWithDescriptor_error(&d)
         };
-        let archive = match path.exists().then(|| make(true)) {
-            Some(Ok(a)) => a,
-            _ => {
-                let _ = std::fs::remove_file(&path);
-                make(false).ok()?
+        let mut loaded = Vec::new();
+        let mut last_existing = None::<u32>;
+        let mut last_size = 0u64;
+        for idx in 0..=MAX_SHARDS {
+            let path = shard_path(idx);
+            let sz = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if sz == 0 {
+                continue;
             }
+            match make(Some(&path)) {
+                Ok(a) => {
+                    loaded.push(a);
+                    last_existing = Some(idx);
+                    last_size = sz;
+                }
+                Err(_) => {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        let write_idx = match last_existing {
+            None => 0,
+            Some(i) if last_size < SHARD_MAX_BYTES => i,
+            Some(i) if i < MAX_SHARDS => i + 1,
+            Some(_) => MAX_SHARDS,
         };
-        let list = NSArray::from_retained_slice(&[archive.clone()]);
+        let path = shard_path(write_idx);
+        let write_sz = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let archive = if write_sz > 0 && write_sz < SHARD_MAX_BYTES {
+            make(Some(&path)).or_else(|_| make(None)).ok()?
+        } else {
+            make(None).ok()?
+        };
+        let list = NSArray::from_retained_slice(&loaded);
         let archive = Arc::new(Archive {
             archive,
             list,
             path,
+            shard_idx: write_idx,
             added: AtomicU32::new(0),
-            changing: RwLock::new(()),
             jobs: Mutex::new(Vec::new()),
             wake: Condvar::new(),
+            write_lock: Mutex::new(()),
         });
         let weak = Arc::downgrade(&archive);
         let _ = std::thread::Builder::new()
             .name("pipeline-archive".into())
             .spawn(move || Archive::worker(weak));
         Some(archive)
-    }
-
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, ()> {
-        self.changing.read().unwrap_or_else(|e| e.into_inner())
     }
 
     fn worker(weak: std::sync::Weak<Archive>) {
@@ -128,7 +155,7 @@ impl Archive {
                     }
                     Job::Add { what, add } => {
                         let started = Instant::now();
-                        let _changing = a.changing.write().unwrap_or_else(|e| e.into_inner());
+                        let _write = a.write_lock.lock().unwrap_or_else(|e| e.into_inner());
                         if add(&a) {
                             a.added.fetch_add(1, Ordering::Relaxed);
                         }
@@ -162,20 +189,25 @@ impl Archive {
     }
 
     fn write_file(&self) {
-        static WRITING: Mutex<()> = Mutex::new(());
-        let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         if self.added.swap(0, Ordering::Relaxed) == 0 {
             return;
         }
         let started = Instant::now();
-        let _reading = self.read();
         let tmp = self.path.with_extension(format!("{}.tmp", std::process::id()));
         if self.archive.serializeToURL_error(&url(&tmp)).is_err()
             || std::fs::rename(&tmp, &self.path).is_err()
         {
             let _ = std::fs::remove_file(&tmp);
+            note(started, "pipeline archive write failed");
+            return;
         }
         note(started, "pipeline archive written");
+        let sz = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        if sz >= SHARD_MAX_BYTES && self.shard_idx < MAX_SHARDS {
+            // Next adds go to a fresh shard; reads keep the immutable `list` from open.
+            tracing::info!(shard = self.shard_idx, sz, "pipeline archive shard full; next open loads it read-only");
+        }
     }
 
     pub(crate) fn render(
@@ -185,17 +217,17 @@ impl Archive {
         crash_key: &str,
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, String> {
         let started = Instant::now();
-        d.setBinaryArchives(Some(&self.list));
-        let reading = self.read();
-        if let Ok(p) = dev.newRenderPipelineStateWithDescriptor_options_reflection_error(
-            d,
-            MTLPipelineOption::FailOnBinaryArchiveMiss,
-            None,
-        ) {
-            note(started, "render pipeline from the archive");
-            return Ok(p);
+        if self.list.count() > 0 {
+            d.setBinaryArchives(Some(&self.list));
+            if let Ok(p) = dev.newRenderPipelineStateWithDescriptor_options_reflection_error(
+                d,
+                MTLPipelineOption::FailOnBinaryArchiveMiss,
+                None,
+            ) {
+                note(started, "render pipeline from the archive");
+                return Ok(p);
+            }
         }
-        drop(reading);
         d.setBinaryArchives(None);
         let p = compile_render(dev, d, crash_key)?;
         let desc = Sendable(d.copy());
@@ -232,8 +264,10 @@ impl Archive {
     }
 
     fn archived_mesh(&self, dev: &Dev, d: &MTLMeshRenderPipelineDescriptor) -> Option<RenderPso> {
+        if self.list.count() == 0 {
+            return None;
+        }
         d.setBinaryArchives(Some(&self.list));
-        let _reading = self.read();
         dev.newRenderPipelineStateWithMeshDescriptor_options_reflection_error(
             d,
             MTLPipelineOption::FailOnBinaryArchiveMiss,
@@ -249,17 +283,17 @@ impl Archive {
         crash_key: &str,
     ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String> {
         let started = Instant::now();
-        d.setBinaryArchives(Some(&self.list));
-        let reading = self.read();
-        if let Ok(p) = dev.newComputePipelineStateWithDescriptor_options_reflection_error(
-            d,
-            MTLPipelineOption::FailOnBinaryArchiveMiss,
-            None,
-        ) {
-            note(started, "compute pipeline from the archive");
-            return Ok(p);
+        if self.list.count() > 0 {
+            d.setBinaryArchives(Some(&self.list));
+            if let Ok(p) = dev.newComputePipelineStateWithDescriptor_options_reflection_error(
+                d,
+                MTLPipelineOption::FailOnBinaryArchiveMiss,
+                None,
+            ) {
+                note(started, "compute pipeline from the archive");
+                return Ok(p);
+            }
         }
-        drop(reading);
         d.setBinaryArchives(None);
         let p = compile_compute(dev, d, crash_key)?;
         let desc = Sendable(d.copy());
