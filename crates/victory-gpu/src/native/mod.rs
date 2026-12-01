@@ -71,6 +71,8 @@ pub mod offline;
 pub mod shaders;
 pub mod state;
 pub mod textures;
+#[cfg(target_os = "macos")]
+pub(crate) mod title_tex_release;
 pub mod title;
 pub(crate) mod twin;
 #[cfg(target_os = "macos")]

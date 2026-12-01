@@ -196,6 +196,28 @@ pub unsafe fn protect(addr: *mut u8, len: usize, prot: Protect) -> io::Result<Pr
     Ok(old)
 }
 
+/// Marks `[addr, addr+len)` reclaimable (`MADV_FREE_REUSABLE`): the VA stays, the system may
+/// drop the physical pages. A later touch before reclaim keeps the bytes; after reclaim the
+/// pages come back zero-filled (no signal). Prefer write-watch / dirty oracles before relying
+/// on a subsequent read of those bytes.
+///
+/// # Safety
+/// The range must be mapped by the caller.
+pub unsafe fn advise_reusable(addr: *mut u8, len: usize) -> io::Result<()> {
+    // Darwin: MADV_FREE_REUSABLE = 7 (same value across recent SDKs).
+    const MADV_FREE_REUSABLE: i32 = 7;
+    unsafe extern "C" {
+        fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+    }
+    // SAFETY: caller owns the mapping; libc validates the range.
+    let r = unsafe { madvise(addr.cast(), len, MADV_FREE_REUSABLE) };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Gives the pages back and returns the range to reserved, no access.
 ///
 /// # Safety
