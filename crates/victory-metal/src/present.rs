@@ -12,7 +12,6 @@ use crate::gfx::Texture;
 use crate::resources::{PresentBackend};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2::msg_send;
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceITUR_2100_PQ};
 use objc2_foundation::NSSize as CGSize;
 use objc2_foundation::NSString;
@@ -80,6 +79,67 @@ fn hdr_source(enabled: bool, format: MTLPixelFormat) -> bool {
 fn reporting_hdr() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_REPORT_HDR").as_deref() == Ok("1"))
+}
+
+/// `VICTORY_PRESENT_PACING`: off (default), `30` (1/30 s min duration + display sync), `vsync`, `check`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PresentPacing {
+    Off,
+    Fps30,
+    Vsync,
+    Check,
+}
+
+pub const PRESENT_PACE_30_HZ: f64 = 1.0 / 30.0;
+
+pub fn parse_present_pacing(raw: Option<&str>) -> PresentPacing {
+    match raw.map(str::trim).unwrap_or("") {
+        "" | "0" | "off" | "Off" | "OFF" => PresentPacing::Off,
+        "30" | "fps30" | "FPS30" => PresentPacing::Fps30,
+        "vsync" | "Vsync" | "VSYNC" => PresentPacing::Vsync,
+        "check" | "Check" | "CHECK" => PresentPacing::Check,
+        other => {
+            tracing::warn!(other, "VICTORY_PRESENT_PACING: unknown mode, using off");
+            PresentPacing::Off
+        }
+    }
+}
+
+fn present_pacing() -> PresentPacing {
+    static MODE: std::sync::OnceLock<PresentPacing> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_present_pacing(std::env::var("VICTORY_PRESENT_PACING").ok().as_deref()))
+}
+
+/// Live schedule: `check` matches Off so the on-screen path stays unchanged.
+pub fn present_schedule(mode: PresentPacing) -> PresentSchedule {
+    match mode {
+        PresentPacing::Off | PresentPacing::Check | PresentPacing::Vsync => PresentSchedule::Plain,
+        PresentPacing::Fps30 => PresentSchedule::AfterMinimum(PRESENT_PACE_30_HZ),
+    }
+}
+
+pub fn present_display_sync(mode: PresentPacing) -> bool {
+    matches!(mode, PresentPacing::Fps30 | PresentPacing::Vsync)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PresentSchedule {
+    Plain,
+    AfterMinimum(f64),
+}
+
+fn present_drawable(
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    drawable: &ProtocolObject<dyn CAMetalDrawable>,
+    schedule: PresentSchedule,
+) {
+    let drawable = ProtocolObject::from_ref(drawable);
+    match schedule {
+        PresentSchedule::Plain => cb.presentDrawable(drawable),
+        PresentSchedule::AfterMinimum(secs) => {
+            cb.presentDrawable_afterMinimumDuration(drawable, secs)
+        }
+    }
 }
 
 /// Apple's direct PQ presentation path: preserve encoded values in a 10-bit
@@ -231,8 +291,7 @@ impl Layer {
 }
 
 impl Metal {
-    /// A layer drawing to this device: `width` by `height` drawables in BGRA, readable (not
-    /// frame-buffer only), vsync off.
+    /// Layer: `width`×`height` BGRA drawables, readable. Display sync follows `VICTORY_PRESENT_PACING`.
     pub fn create_layer(&self, width: usize, height: usize) -> Layer {
         let layer = CAMetalLayer::new();
         layer.setDevice(Some(&self.dev));
@@ -242,8 +301,8 @@ impl Metal {
             width: width as f64,
             height: height as f64,
         });
-        // SAFETY: a plain BOOL property of CAMetalLayer.
-        let _: () = unsafe { msg_send![&*layer, setDisplaySyncEnabled: false] };
+        // Off (default): sync false so a slow frame does not pace nextDrawable on the worker.
+        layer.setDisplaySyncEnabled(present_display_sync(present_pacing()));
         Layer(layer)
     }
 }
@@ -440,7 +499,7 @@ impl PresentBackend for Metal {
             } else {
                 None
             };
-            cb.presentDrawable(ProtocolObject::from_ref(&*drawable));
+            present_drawable(&cb, &drawable, present_schedule(present_pacing()));
             cb.commit();
             self.present_frames.set(self.present_frames.get() + 1);
             self.flush_deferred_residency(false);
@@ -612,6 +671,96 @@ mod tests {
     use super::*;
     use crate::backend::ComputeBackend;
     use crate::resources::{Format, ResourceBackend, TextureDesc};
+
+    #[test]
+    fn present_pacing_parse_and_check_matches_off() {
+        assert_eq!(parse_present_pacing(None), PresentPacing::Off);
+        assert_eq!(parse_present_pacing(Some("")), PresentPacing::Off);
+        assert_eq!(parse_present_pacing(Some("off")), PresentPacing::Off);
+        assert_eq!(parse_present_pacing(Some("30")), PresentPacing::Fps30);
+        assert_eq!(parse_present_pacing(Some("fps30")), PresentPacing::Fps30);
+        assert_eq!(parse_present_pacing(Some("vsync")), PresentPacing::Vsync);
+        assert_eq!(parse_present_pacing(Some("check")), PresentPacing::Check);
+        assert_eq!(parse_present_pacing(Some("nope")), PresentPacing::Off);
+        assert_eq!(present_schedule(PresentPacing::Check), present_schedule(PresentPacing::Off));
+        assert_eq!(present_schedule(PresentPacing::Off), PresentSchedule::Plain);
+        assert_eq!(
+            present_schedule(PresentPacing::Fps30),
+            PresentSchedule::AfterMinimum(PRESENT_PACE_30_HZ)
+        );
+        assert!(!present_display_sync(PresentPacing::Off));
+        assert!(!present_display_sync(PresentPacing::Check));
+        assert!(present_display_sync(PresentPacing::Fps30));
+        assert!(present_display_sync(PresentPacing::Vsync));
+    }
+
+    #[test]
+    fn create_layer_defaults_match_audit() {
+        let Ok(metal) = Metal::new() else { return };
+        let layer = metal.create_layer(4, 4);
+        assert_eq!(layer.0.pixelFormat(), MTLPixelFormat::BGRA8Unorm);
+        assert!(!layer.0.framebufferOnly());
+        assert!(!layer.0.displaySyncEnabled());
+        assert!(!layer.0.presentsWithTransaction());
+        assert!(layer.0.allowsNextDrawableTimeout());
+        assert_eq!(layer.0.maximumDrawableCount(), 3);
+        // Colour space is whatever Core Animation defaulted; HDR path alone sets PQ explicitly.
+        layer.0.setDisplaySyncEnabled(present_display_sync(PresentPacing::Fps30));
+        assert!(layer.0.displaySyncEnabled());
+    }
+
+    #[test]
+    fn paced_present_after_minimum_duration_commits() {
+        let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::backend::Submission;
+        let Ok(metal) = Metal::new() else { return };
+        let layer = metal.create_layer(4, 4);
+        layer.0.setDisplaySyncEnabled(true);
+        let queue = metal.create_queue().unwrap();
+        let picture = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
+        metal.upload_texture(&picture, 0, 0, &[0, 255, 0, 255].repeat(16), 16, 64);
+        let drawable = layer.0.nextDrawable().expect("drawable");
+        let target = drawable.texture();
+        let pass = MTLRenderPassDescriptor::new();
+        let a = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+        a.setTexture(Some(&target));
+        a.setLoadAction(MTLLoadAction::DontCare);
+        a.setStoreAction(MTLStoreAction::Store);
+        let cb = queue.0.commandBuffer().unwrap();
+        let lib = metal
+            .dev
+            .newLibraryWithSource_options_error(&NSString::from_str(SHADER), None)
+            .unwrap();
+        let d = MTLRenderPipelineDescriptor::new();
+        d.setVertexFunction(lib.newFunctionWithName(&NSString::from_str("present_vertex")).as_deref());
+        d.setFragmentFunction(
+            lib.newFunctionWithName(&NSString::from_str("present_fragment"))
+                .as_deref(),
+        );
+        let att = unsafe { d.colorAttachments().objectAtIndexedSubscript(0) };
+        att.setPixelFormat(target.pixelFormat());
+        let state = metal.dev.newRenderPipelineStateWithDescriptor_error(&d).unwrap();
+        let e = cb.renderCommandEncoderWithDescriptor(&pass).unwrap();
+        e.setRenderPipelineState(&state);
+        let src = picture.view_without_srgb(&metal);
+        unsafe { e.setFragmentTexture_atIndex(Some(&src), 0) };
+        unsafe { e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
+        e.endEncoding();
+        present_drawable(&cb, &*drawable, PresentSchedule::AfterMinimum(PRESENT_PACE_30_HZ));
+        cb.commit();
+        let fence = metal.create_fence(0).unwrap();
+        metal
+            .submit(
+                &queue,
+                &Submission {
+                    waits: &[],
+                    dispatches: &[],
+                    signals: &[(&fence, 1)],
+                },
+            )
+            .unwrap();
+        assert!(metal.wait(&fence, 1, 5000));
+    }
 
     #[test]
     fn hdr_requires_opt_in_and_a_ten_bit_source() {
