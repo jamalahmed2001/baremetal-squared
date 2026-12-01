@@ -979,21 +979,9 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         }
     });
     if sync_model && !abandoned {
-        // TITLE released: worker encodes while guest can record. SUBMIT_ORDER still held.
-        super::sync_model::pump_async();
-        // Johnny ahead: while GPU runs the just-committed work, mirror dirty heap slots
-        // for the next submit (leftovers stay for execute's sync_heaps).
-        if super::heap_mirror::ahead_on() {
-            let budget = super::heap_mirror::pause().unwrap_or(std::time::Duration::from_millis(8));
-            let started = std::time::Instant::now();
-            let _ = with_title_kind(Metric::HoldSync, |t| {
-                t.host.sync_heaps_ahead(&|| started.elapsed() >= budget);
-            });
-        }
+        // Arm watches on the guest; named pins + ahead sync hand off to the worker.
+        // Guest returns after post — does not wait for pump (ARCH P2 class 1).
         with_title_kind(Metric::HoldSubmit, |t| {
-            if let Some(n) = named.take() {
-                t.let_named_go(n);
-            }
             if super::change_proportional::descriptor_signal() {
                 arm_heaps = Some(t.host.heap_ranges());
                 arm_textures = Some(t.texture_watch_ranges());
@@ -1004,6 +992,8 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                 arm_clear = true;
             }
         });
+        let named_hand = named.take().unwrap_or_default();
+        super::sync_model::post_pump(named_hand);
     } else if yield_pieces && !abandoned {
         while with_title_kind(Metric::HoldSubmit, |t| t.pump_budget(Some(1))).unwrap_or(false) {}
         with_title_kind(Metric::HoldSubmit, |t| {
@@ -1045,6 +1035,20 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
 /// One `Title::pump` under HoldSubmit for [`super::sync_model`]. Returns whether held work remains.
 pub(crate) fn sync_model_pump_once() -> bool {
     with_title_kind(Metric::HoldSubmit, |t| t.pump()).unwrap_or(false)
+}
+
+/// Worker-side ahead heap sync under HoldSync ([`super::sync_model`]).
+pub(crate) fn sync_model_ahead(f: impl FnOnce(&mut MetalTitle)) {
+    let _ = with_title_kind(Metric::HoldSync, f);
+}
+
+/// Worker releases texture budget pins handed off with [`super::sync_model::post_pump`].
+pub(crate) fn sync_model_release_named(named: Vec<std::collections::HashSet<usize>>) {
+    let _ = with_title_kind(Metric::HoldSubmit, |t| {
+        for n in named {
+            t.let_named_go(n);
+        }
+    });
 }
 
 pub(crate) fn queue_signal(queue: This, fence: This, value: u64) {
