@@ -5824,7 +5824,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut p = Prep {
             root: RootArgs::default(),
             ps_root: None,
-            bufs: vec![],
+            bufs: Vec::with_capacity(8),
             vertex: vec![],
             index: None,
             blit: vec![],
