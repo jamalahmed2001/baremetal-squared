@@ -67,6 +67,8 @@ pub mod host_replay;
 #[cfg(target_os = "macos")]
 pub(crate) mod host_replay_remirror;
 #[cfg(target_os = "macos")]
+pub(crate) mod ambient;
+#[cfg(target_os = "macos")]
 pub(crate) mod glue;
 pub mod host;
 pub mod list;

@@ -68,6 +68,7 @@ pub struct Metal {
     pub(crate) trace_enc: std::cell::RefCell<Vec<String>>,
     /// Tracing: the gate buffers of the indirect dispatches encoded since the last commit.
     pub(crate) trace_args: std::cell::RefCell<Vec<(String, usize, usize)>>,
+    pub(crate) ambient: std::cell::RefCell<crate::gfx::ambient::Ambient>,
     pub(crate) pipe_names: std::cell::RefCell<std::collections::HashMap<usize, String>>,
     /// The kernel that gates `ExecuteIndirect` records by a count (`gfx.rs`), made at first use.
     pub(crate) gate:
@@ -585,6 +586,7 @@ impl Metal {
             pending_commits: Default::default(),
             last_commit_at: Default::default(),
             pipe_names: Default::default(),
+            ambient: Default::default(),
             trace_enc: Default::default(),
             trace_args: Default::default(),
             gate: Default::default(),

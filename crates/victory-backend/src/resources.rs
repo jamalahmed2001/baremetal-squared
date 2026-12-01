@@ -860,8 +860,50 @@ pub struct UpscalePass<'a, B: GraphicsBackend + ?Sized> {
     pub auto_exposure: bool,
 }
 
+/// Ambient lighting work inserted after the corresponding title shader.
+#[derive(Clone, Copy)]
+pub enum AmbientStage {
+    Sky,
+    Keep,
+    Raise,
+    Air,
+    Hold,
+}
+
+impl AmbientStage {
+    pub fn is_sky(self) -> bool {
+        matches!(self, Self::Sky)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sky => "ambient_sky",
+            Self::Keep => "ambient_keep",
+            Self::Raise => "ambient_raise",
+            Self::Air => "ambient_air",
+            Self::Hold => "ambient_hold",
+        }
+    }
+}
+
+pub struct AmbientPass<T> {
+    pub stage: AmbientStage,
+    pub image: T,
+    pub depth: Option<T>,
+    /// Root constants in the order shared with the D3D12 shaders.
+    pub constants: AmbientConstants,
+    pub gather: bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum AmbientConstants {
+    Constant([u32; 17]),
+    Estimate([u32; 29]),
+}
+
 pub enum Pass<'a, B: GraphicsBackend + ?Sized> {
     Compute(&'a [Dispatch<'a, B>]),
+    Ambient(&'a AmbientPass<std::rc::Rc<B::Texture>>),
     Render(RenderPass<'a, B>),
     Blit(Vec<BlitOp<'a, B>>),
     ClearColorRects {
