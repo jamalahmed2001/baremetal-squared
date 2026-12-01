@@ -2914,7 +2914,9 @@ when `VICTORY_BVH_BUILDER` is not `1`. Set `VICTORY_AMBIENT=0` to disable, or `e
 radiance-cache path. Pass selectors (`VICTORY_AMBIENT_PASS`, `_REFLECT_PASS`, `_SKY_PASS`) and
 tuning (`_LEVEL`, `_SHADE`, `_SKY`, `_REFLECT`, `_FLOOR`, `_KEEP`, …) map 1:1 from BareMetal's
 `BAREMETAL_AMBIENT*` switches. Mode `1` defaults to the console-profile hashes measured in-game;
-override them when the pipeline profile changes.
+with `VICTORY_CONSOLE_PIPELINES=0` it defaults to the stream-profile hashes instead
+(`34fb51b8a0312e82` / `6fad2980c2774c90` / `a7cfe758751c20aa`). Override them when the
+pipeline profile changes.
 
 
 CPU regressions cover the detector's boundary cases, native pipeline tagging after
