@@ -219,29 +219,52 @@ void rt_unresolved(Cpu *c, u64 t) {
 }
 
 void rt_dispatch(Cpu *c, u64 target) {
-  // One-entry TLS IC: hot indirect calls often repeat the same target.
-  static __thread u64 ic_target;
-  static __thread void (*ic_fn)(Cpu *);
-  static __thread const RtImport *ic_imp;
-  if (__builtin_expect(target == ic_target, 1)) {
-    if (ic_fn) {
-      ic_fn(c);
+  /* 4-entry TLS IC, move-to-front: wrappers fan out across a few targets. */
+  enum { IC_N = 4 };
+  static __thread u64 ic_t[IC_N];
+  static __thread void (*ic_fn[IC_N])(Cpu *);
+  static __thread const RtImport *ic_imp[IC_N];
+  static __thread unsigned ic_img;
+  for (unsigned k = 0; k < IC_N; k++) {
+    if (target != ic_t[k]) continue;
+    void (*fn)(Cpu *) = ic_fn[k];
+    const RtImport *imp = ic_imp[k];
+    if (k) {
+      ic_t[k] = ic_t[0];
+      ic_fn[k] = ic_fn[0];
+      ic_imp[k] = ic_imp[0];
+      ic_t[0] = target;
+      ic_fn[0] = fn;
+      ic_imp[0] = imp;
+    }
+    if (fn) {
+      fn(c);
       return;
     }
-    if (ic_imp) {
-      import_call(c, ic_imp);
+    if (imp) {
+      import_call(c, imp);
       return;
     }
   }
-  for (unsigned i = 0, n = __atomic_load_n(&n_images, __ATOMIC_ACQUIRE); i < n; i++) {
+  unsigned n = __atomic_load_n(&n_images, __ATOMIC_ACQUIRE);
+  unsigned start = ic_img < n ? ic_img : 0;
+  for (unsigned step = 0; step < n; step++) {
+    unsigned i = start + step;
+    if (i >= n) i -= n;
     const RtImg *m = &images[i];
     u64 rva = target - (u64)m->base;
     if (__builtin_expect(rva < m->size, 1)) {
       const RtEntry *e = lookup(m, (u32)rva);
       if (__builtin_expect(e != 0, 1)) {
-        ic_target = target;
-        ic_fn = e->fn;
-        ic_imp = 0;
+        for (unsigned k = IC_N - 1; k > 0; k--) {
+          ic_t[k] = ic_t[k - 1];
+          ic_fn[k] = ic_fn[k - 1];
+          ic_imp[k] = ic_imp[k - 1];
+        }
+        ic_t[0] = target;
+        ic_fn[0] = e->fn;
+        ic_imp[0] = 0;
+        ic_img = i;
         e->fn(c);
         return;
       }
@@ -252,9 +275,14 @@ void rt_dispatch(Cpu *c, u64 target) {
   if (target - (u64)imp_area < sizeof imp_area) {
     unsigned i = (unsigned)((target - (u64)imp_area) / 16);
     if (i < n_imps) {
-      ic_target = target;
-      ic_fn = 0;
-      ic_imp = &imps[i];
+      for (unsigned k = IC_N - 1; k > 0; k--) {
+        ic_t[k] = ic_t[k - 1];
+        ic_fn[k] = ic_fn[k - 1];
+        ic_imp[k] = ic_imp[k - 1];
+      }
+      ic_t[0] = target;
+      ic_fn[0] = 0;
+      ic_imp[0] = &imps[i];
       import_call(c, &imps[i]);
       return;
     }
