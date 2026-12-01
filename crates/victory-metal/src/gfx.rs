@@ -2488,13 +2488,12 @@ impl GraphicsBackend for Metal {
                 }
             }
         }
-        if set_on_queue {
-            cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
-        }
-        // The refused passes' fills, in the GPU's order: after the passes that ran, before this
-        // command buffer's fence signals.
+        // Fills before the order event: an event covers only prior work; the next CB waits on it (#556).
         if !refused_fills.is_empty() {
             let _ = self.encode_blit(&cb, &refused_fills, order);
+        }
+        if set_on_queue {
+            cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
         }
         let mut events = Vec::with_capacity(work.signals.len() + 1);
         if set_on_queue {
