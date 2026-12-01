@@ -70,6 +70,15 @@ pub(crate) static SUBMIT: Mutex<()> = Mutex::new(());
 /// Set while the worker is inside prepare/encode (no TITLE). Guest host mutators wait.
 pub(crate) static ENCODING: AtomicBool = AtomicBool::new(false);
 
+pub(crate) fn encoding() -> bool {
+    ENCODING.load(Ordering::Acquire)
+}
+
+/// Guest hand-off for packet-split or submit-owned (shared queue / ENCODING).
+pub(crate) fn handoff_enabled() -> bool {
+    enabled() || super::submit_owned::enabled()
+}
+
 thread_local! {
     static ON_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -84,7 +93,7 @@ pub(crate) fn next_generation() -> u64 {
 
 /// Guest must not hold TITLE. Pushes an owned packet and returns — never waits.
 pub(crate) fn post(packet: FramePacket) {
-    if !enabled() {
+    if !handoff_enabled() {
         return;
     }
     ensure_worker();
@@ -115,9 +124,15 @@ fn ensure_worker() {
                     };
                     let Some(packet) = packet else { continue };
                     let _submit = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
+                    if super::submit_owned::enabled() {
+                        super::submit_owned::enter_worker();
+                    }
                     ENCODING.store(true, Ordering::Release);
                     super::glue::packet_worker_run(packet);
                     ENCODING.store(false, Ordering::Release);
+                    if super::submit_owned::enabled() {
+                        super::submit_owned::leave_worker();
+                    }
                     drop(_submit);
                     DONE.fetch_add(1, Ordering::Release);
                     Q_CV.notify_all();
@@ -128,7 +143,7 @@ fn ensure_worker() {
 
 /// Guest host-mutating paths: wait while the worker encodes off TITLE.
 pub(crate) fn wait_if_encoding() {
-    if !enabled() || on_worker() || !ENCODING.load(Ordering::Acquire) {
+    if !handoff_enabled() || on_worker() || !encoding() {
         return;
     }
     // Block until the worker drops SUBMIT (encode finished).

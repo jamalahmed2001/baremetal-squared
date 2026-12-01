@@ -205,6 +205,8 @@ metrics! {
     Texbuf => ("texbuf", Ms),
     InlineCompiles => ("inline_compiles", Count),
     InlineCompileWait => ("inline_compile_wait", Ms),
+    SubmitTitleTakes => ("submit_title_takes", Count),
+    SubmitTitleMs => ("submit_title_ms", Ms),
 }
 
 const N: usize = FIELDS.len();
@@ -872,12 +874,14 @@ fn take_lock_site_lines() -> Option<(String, String)> {
         return None;
     }
     let mut rows: Vec<_> = sites.drain().collect();
+    let attributed: u64 = rows.iter().map(|(_, s)| s[0]).sum();
     let mut by_wait = rows.clone();
     by_wait.sort_by_key(|(_, s)| std::cmp::Reverse(s[1]));
     by_wait.truncate(8);
     rows.sort_by_key(|(_, s)| std::cmp::Reverse(s[0]));
     rows.truncate(8);
-    Some((format_lock_sites(&by_wait), format_lock_sites(&rows)))
+    let takes = format!("attributed={attributed}; {}", format_lock_sites(&rows));
+    Some((format_lock_sites(&by_wait), takes))
 }
 
 /// Only called by an enabled completion handler. Metal timestamps are seconds in one
@@ -1147,7 +1151,7 @@ mod tests {
         assert!(waits.starts_with("b.rs:2 "), "{waits}");
         assert!(waits.contains("a.rs:1 "), "{waits}");
         // a.rs:1 has n=2; b.rs:2 has n=1 → take-rank leads with a.
-        assert!(takes.starts_with("a.rs:1 "), "{takes}");
+        assert!(takes.starts_with("attributed=3; a.rs:1 "), "{takes}");
         assert!(take_lock_site_lines().is_none());
     }
 
