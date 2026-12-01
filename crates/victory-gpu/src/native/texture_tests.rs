@@ -3106,16 +3106,22 @@ fn the_least_recently_used_textures_go_first_until_the_excess_is_freed() {
     assert_eq!(choose_evictions(c, 10_000), vec![2, 3, 4, 1]);
 }
 
-/// The budget is off unless `VICTORY_METAL_TEXTURE_BUDGET_MB` sets it; the figure suggested for a
-/// Mac is what Metal's working set leaves after the title's memory, with a floor.
+/// Unset/`auto` picks a GiB cap from physical RAM; explicit MiB overrides; `0` turns it off.
+/// The suggested figure for a Mac is what Metal's working set leaves after the title's memory.
 #[test]
-fn the_texture_budget_is_off_unless_set() {
+fn the_texture_budget_follows_physical_ram_unless_overridden() {
     use crate::native::textures::{MIN_TEXTURE_BUDGET, suggested_texture_budget, texture_budget};
     const MIB: u64 = 1 << 20;
-    assert_eq!(texture_budget(None), 0, "off by default");
-    assert_eq!(texture_budget(Some("2048")), 2048 * MIB);
-    assert_eq!(texture_budget(Some("0")), 0, "0: no budget");
-    assert_eq!(texture_budget(Some("lots")), 0, "not a number: no budget");
+    const GIB: u64 = 1 << 30;
+    assert_eq!(texture_budget(None, 16 * GIB), 2 * GIB, "16 GB → 2 GiB");
+    assert_eq!(texture_budget(Some("auto"), 24 * GIB), 3 * GIB, "24 GB → 3 GiB");
+    assert_eq!(texture_budget(None, 32 * GIB), 4 * GIB, "32 GB → 4 GiB");
+    assert_eq!(texture_budget(None, 36 * GIB), 6 * GIB, "36 GB → 6 GiB");
+    assert_eq!(texture_budget(None, 48 * GIB), 6 * GIB, "48 GB → 6 GiB");
+    assert_eq!(texture_budget(None, 64 * GIB), 8 * GIB, "64 GB → 8 GiB");
+    assert_eq!(texture_budget(Some("2048"), 16 * GIB), 2048 * MIB);
+    assert_eq!(texture_budget(Some("0"), 16 * GIB), 0, "0: no budget");
+    assert_eq!(texture_budget(Some("lots"), 16 * GIB), 2 * GIB, "invalid → auto");
     // An M4 with 16 GB, Series S (#8).
     assert_eq!(suggested_texture_budget(12124 * MIB, 7776 * MIB), 4348 * MIB);
     // Series X on the same Mac: the title alone is past the working set.

@@ -4161,10 +4161,19 @@ pub(super) const RECHECK: u64 = 64;
 /// frame.
 pub const MIN_TEXTURE_BUDGET: u64 = 1536 << 20;
 
-/// Bytes of host texture copies to allow: `VICTORY_METAL_TEXTURE_BUDGET_MB` MiB. Off (0) unless
-/// that is set to a number, until there are runs on more machines.
-pub fn texture_budget(var: Option<&str>) -> u64 {
-    var.and_then(|v| v.trim().parse::<u64>().ok()).map_or(0, |mb| mb << 20)
+/// Host texture copy limit in bytes. Unset, `auto`, or an invalid override uses physical RAM
+/// tiers (16 GB→2 GiB, 24→3, 32→4, 36–48→6, 64+→8). Explicit `0` turns the budget off.
+pub fn texture_budget(var: Option<&str>, physical_memory: u64) -> u64 {
+    let auto_gib = match physical_memory >> 30 {
+        64.. => 8,
+        36..=63 => 6,
+        32..=35 => 4,
+        24..=31 => 3,
+        _ => 2,
+    };
+    var.and_then(|v| v.trim().parse::<u64>().ok())
+        .and_then(|mib| mib.checked_mul(1 << 20))
+        .unwrap_or(auto_gib << 30)
 }
 
 /// The budget to try on this Mac, logged at startup: what Metal's recommended working set leaves

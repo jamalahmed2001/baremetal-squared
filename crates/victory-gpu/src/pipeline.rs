@@ -84,6 +84,14 @@ pub(crate) struct Shader {
     /// host put it together), to read it again for [`native_threads`].
     #[cfg(target_os = "macos")]
     at: std::sync::atomic::AtomicUsize,
+    /// The prewarm pool put its translation in the disk cache without keeping it ([`prewarm`]):
+    /// `native()` reads it there, without translating.
+    #[cfg(target_os = "macos")]
+    ahead: std::sync::atomic::AtomicBool,
+    /// The prewarm pool keeps its translation: an earlier run bound it early, or a pipeline put
+    /// off waits for it.
+    #[cfg(target_os = "macos")]
+    wanted: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Shader {
@@ -119,15 +127,17 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 /// Translate `shader` ahead on a host worker, so the title's thread finds it done when it first
 /// binds it: ~1,300 first binds at the first world frame would otherwise translate inline, tens
 /// of seconds in all, past the title's own watchdog. `native()` is a `OnceLock`, so whoever gets
-/// there first does the work. Shaders earlier runs bound go first ([`crate::prewarm`]); the
-/// workers are all cores but two, below the title's threads. `VICTORY_NO_SHADER_PREWARM=1` turns
-/// this off.
+/// there first does the work. Translations the pool does not keep go only to the disk cache
+/// ([`keeps_translation`]), where the first bind reads them. Shaders earlier runs bound go first
+/// ([`crate::prewarm`]); the workers are all cores but two, below the title's threads.
+/// `VICTORY_NO_SHADER_PREWARM=1` turns this off.
 #[cfg(target_os = "macos")]
 static QUEUE: crate::prewarm::Queue<Arc<Shader>> = crate::prewarm::Queue::new();
 
 /// Puts `shader` at the front of the prewarm pool's work (a pipeline that was put off waits for it).
 #[cfg(target_os = "macos")]
 pub(crate) fn prewarm_next(shader: &Arc<Shader>) {
+    shader.wanted.store(true, std::sync::atomic::Ordering::Relaxed);
     QUEUE.push(shader.clone(), true);
 }
 
@@ -154,7 +164,7 @@ fn prewarm(shader: &Arc<Shader>) {
                 crate::prewarm::lower_priority();
                 loop {
                     let s = QUEUE.pop();
-                    let held = s.native().map_or(0, |h| h.dxil.len());
+                    let held = s.warm();
                     let dxil_mb = (DXIL.fetch_add(held, Relaxed) + held) >> 20;
                     let n = DONE.fetch_add(1, Relaxed) + 1;
                     if n.is_power_of_two() {
@@ -169,8 +179,20 @@ fn prewarm(shader: &Arc<Shader>) {
     });
     if on {
         QUEUED.fetch_add(1, Relaxed);
-        QUEUE.push(shader.clone(), with_first_binds(|l| l.contains(&shader.hash)));
+        let first = with_first_binds(|l| l.contains(&shader.hash));
+        shader.wanted.store(first, Relaxed);
+        QUEUE.push(shader.clone(), first);
     }
+}
+
+/// Whether the prewarm pool keeps a shader's translation in memory rather than only putting it
+/// in the disk cache: when it is `wanted` ([`Shader::wanted`]), when there is no disk cache to
+/// read it back from, and when every container is being dumped (`VICTORY_DUMP_ALL_SHADERS`,
+/// which `native()` does). The game registers some 16,000 shaders and binds a fraction of them;
+/// their DXIL, about 1 GiB, otherwise stays for the whole run.
+#[cfg(any(test, target_os = "macos"))]
+fn keeps_translation(wanted: bool, disk_cache: bool, dumping: bool) -> bool {
+    wanted || !disk_cache || dumping
 }
 
 /// Inspect both archive DXIL/XDAT and the native host's ACCC/FSPX pieces, through
@@ -215,7 +237,16 @@ impl Shader {
             threads: std::sync::OnceLock::new(),
             #[cfg(target_os = "macos")]
             at: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(target_os = "macos")]
+            ahead: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(target_os = "macos")]
+            wanted: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn for_test(stage: &'static str, bytes: &[u8]) -> Shader {
+        Self::new(stage, bytes)
     }
 
     /// The translation for the native host, made on first use; the reason if there is none.
@@ -316,9 +347,40 @@ impl Shader {
         }).clone()
     }
 
-    /// Whether the translation for the native host is made (or refused) already.
+    /// Whether the translation for the native host is made (or refused) already, or in the disk
+    /// cache, where `native()` reads it without translating.
     pub(crate) fn native_ready(&self) -> bool {
-        self.native.get().is_some()
+        self.native.get().is_some() || self.ahead.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The prewarm pool's work on this shader: its translation made, and kept
+    /// ([`keeps_translation`]) or only put in the disk cache. Returns the DXIL bytes kept.
+    fn warm(&self) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dumping = std::env::var_os("VICTORY_DUMP_ALL_SHADERS").is_some_and(|v| !v.is_empty() && v != "0");
+        if self.native.get().is_some() || keeps_translation(self.wanted.load(Relaxed), true, dumping) {
+            return self.native().map_or(0, |h| h.dxil.len());
+        }
+        let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
+        if self.native.get().is_some() || container.is_empty() {
+            return 0;
+        }
+        crate::native::shaders::keep(&container);
+        if crate::native::shaders::cached(&container) {
+            self.ahead.store(true, Relaxed);
+            return 0;
+        }
+        // Into the disk cache (a refusal too), where `native()` reads it.
+        let made = crate::native::shaders::translate(&container);
+        if keeps_translation(false, crate::native::shaders::cached(&container), false) {
+            // No disk cache: keep what was made, as `native()` would have.
+            drop(container);
+            let held = made.as_ref().map_or(0, |h| h.dxil.len());
+            let _ = self.native.set(made.map(Arc::new));
+            return held;
+        }
+        self.ahead.store(true, Relaxed);
+        0
     }
 
     /// Whether the rectangle-list translation is made (or refused) already.
@@ -1540,6 +1602,25 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(s.native.get().is_some_and(|r| r.is_err()));
+    }
+
+    #[test]
+    fn the_prewarm_pool_keeps_only_translations_it_cannot_read_back() {
+        assert!(!keeps_translation(false, true, false), "a shader no one waits for: disk cache only");
+        assert!(keeps_translation(true, true, false), "an early first bind or a put-off pipeline's");
+        assert!(keeps_translation(false, false, false), "no disk cache to read it back from");
+        assert!(keeps_translation(false, true, true), "dumping every container");
+    }
+
+    /// A translation in the disk cache counts as made: a pipeline is not put off for it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_shader_translated_ahead_into_the_disk_cache_is_ready() {
+        let s = Shader::for_test("compute", b"not a container, translated ahead");
+        assert!(!s.native_ready());
+        s.ahead.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(s.native_ready());
+        assert!(s.native.get().is_none(), "nothing held in memory");
     }
 
     #[cfg(target_os = "macos")]
