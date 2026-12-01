@@ -137,6 +137,8 @@ metrics! {
     MirrorBatches => ("mirror_batches", Count),
     DeviceMirrors => ("device_mirrors", Count),
     DeviceMirror => ("device_mirror", Ms),
+    InplaceFallback => ("inplace_fallback", Count),
+    InplaceStrided => ("inplace_strided", Count),
     Realize => ("realize", Ms),
     Remirror => ("remirror", Ms),
     Remirrors => ("remirrors", Count),

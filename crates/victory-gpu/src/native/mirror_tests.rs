@@ -59,6 +59,9 @@ impl DescriptorBackend for Recording {
         heap.borrow_mut().insert(index, (entry.0, entry.1));
         if let Some(detail) = &entry.2 { self.detail(heap, index, **detail); }
     }
+    fn descriptor_with_words(&self, entry: &Self::Descriptor, words: [u64; 3]) -> Self::Descriptor {
+        RecordedEntry(words[0] as usize, words[2] as u32, entry.2.clone())
+    }
 }
 
 impl ComputeBackend for Recording {
@@ -2637,4 +2640,45 @@ fn idle_span_buffers_prune_oldest_unreferenced_and_leave_mirror_cache() {
     h.submissions.set(3);
     h.refresh_spans();
     assert!(span1_weak.upgrade().is_none(), "retired span and mirror_cache entry are released after work completes");
+}
+
+#[test]
+fn inplace_strided_apply_equals_mirror_words() {
+    use crate::native::inplace_entries::{self, SLOT};
+    let mut slots = [0u32; 16];
+    let start = slots.as_mut_ptr() as u64;
+    let h = NativeHost::new(Recording::default());
+    h.memory.mapped(
+        0x7000_0000,
+        65536,
+        &PoolInfo {
+            id: 1,
+            base: 0x3000_0000,
+            len: 65536,
+            memory_entry: None,
+        },
+        0,
+    );
+    let heap = h.heap(HeapKind::Resource, start, 2).unwrap();
+    crate::descriptor::record(start, crate::descriptor::View::Constant(0x7000_0000, 256));
+    assert!(h.mirror(start).unwrap());
+    let words = h.backend.argument_words(&heap.heap, 0).unwrap();
+    assert_ne!(words, [0; 3]);
+    let [tag, view_i, generation] = unsafe { (start as *const [u32; 3]).read_unaligned() };
+    assert_eq!(tag, crate::descriptor::VIEW_TAG);
+    let desc = h.backend.capture_descriptor(&heap.heap, 0);
+    h.inplace_keeps.borrow_mut().insert((view_i, generation), desc);
+    let packed = inplace_entries::pack_slot(words, view_i, generation);
+    unsafe {
+        (start as *mut [u8; SLOT]).write_unaligned(packed);
+        std::ptr::copy_nonoverlapping(slots.as_ptr(), slots.as_mut_ptr().add(8), 8);
+    }
+    let dest = unsafe { std::slice::from_raw_parts((start + 32) as *const u8, SLOT) };
+    assert!(h.apply_inplace_slot(&heap, 1, dest, 0, 0).is_some());
+    assert_eq!(h.backend.argument_words(&heap.heap, 1), Some(words));
+    // Corrupted title entry must disagree with the Metal twin (check mode signal).
+    let mut bad = packed;
+    bad[0] ^= 0xff;
+    assert_ne!(inplace_entries::entry_words(&bad), Some(words));
+    drop(heap);
 }

@@ -291,6 +291,21 @@ pub struct Descriptor {
     kind: Metric,
 }
 
+impl Descriptor {
+    pub fn with_words(&self, words: [u64; 3]) -> Self {
+        let kind = if self.keep.as_ref().is_some_and(|r| r.1.is_some()) {
+            Metric::MirrorTyped
+        } else if words[1] != 0 {
+            Metric::MirrorImage
+        } else if words[2] == 0 {
+            Metric::MirrorNull
+        } else {
+            Metric::MirrorBuffer
+        };
+        Self { words, keep: self.keep.clone(), kind }
+    }
+}
+
 impl Heap {
     pub fn capture_descriptor(&self, index: usize) -> Descriptor {
         let words = self.argument_words(index);
