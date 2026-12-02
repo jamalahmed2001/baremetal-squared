@@ -7258,7 +7258,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let _counted = super::descriptor_trace::Submission;
         self.submissions.set(self.submissions.get() + 1);
         #[cfg(target_os = "macos")]
-        let split_prepped = super::exec::split() && super::exec::split_commit_prepped();
+        let split_prepped = (super::exec::split() || super::exec::free())
+            && super::exec::split_commit_prepped();
         #[cfg(not(target_os = "macos"))]
         let split_prepped = false;
         if !split_prepped {

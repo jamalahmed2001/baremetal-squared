@@ -144,8 +144,8 @@ pub(crate) fn wait_if_encoding() {
     if on_worker() {
         return;
     }
-    // TITLE-free / split gate: guests wait; gate owner skips (COMMIT re-takes TITLE).
-    if super::exec::title_free() || super::exec::split() {
+    // TITLE-free / split|free gate: guests wait; gate owner skips (COMMIT re-takes TITLE).
+    if super::exec::title_free() || super::exec::gate_exec() {
         if !super::exec::holding_encode_gate() {
             while super::exec::encoding_active() {
                 std::thread::yield_now();

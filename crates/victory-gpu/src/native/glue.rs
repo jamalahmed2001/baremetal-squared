@@ -217,8 +217,8 @@ fn try_lock() -> Option<TitleGuard> {
     if super::packet::encoding() {
         return None;
     }
-    // Parallel encode / split TRANSLATE: timer must not pump the same Title mutably under try_lock.
-    if (super::exec::title_free() || super::exec::split()) && super::exec::encoding_active() {
+    // Parallel / split|free gate: timer must not pump Title while encode owns it.
+    if (super::exec::title_free() || super::exec::gate_exec()) && super::exec::encoding_active() {
         return None;
     }
     let asked = std::time::Instant::now();
@@ -1384,11 +1384,18 @@ fn submit_now(queue: This, lists: &mut Lists<'_>) {
     let exec_parallel = unlocked && !owned_handoff && !sync_model && super::exec::parallel();
     let exec_check = unlocked && !owned_handoff && !sync_model && super::exec::checking();
     let exec_split = unlocked && !owned_handoff && !sync_model && super::exec::split();
+    let exec_free = unlocked && !owned_handoff && !sync_model && super::exec::free();
     let exec_title_free = exec_parallel || exec_check;
     // Depth ≥ 2: one segment per piece. Feed-ahead (default) keeps TITLE and re-promotes
     // between commits; `VICTORY_FEED_AHEAD=0` yields TITLE between pieces (overlap-3).
     // Submit-owned keeps the caller's frame depth (does not force depth 2).
-    let depth2 = unlocked && !sync_model && !owned_handoff && !exec_title_free && !exec_split && super::frame_depth::frame_depth() >= 2;
+    let depth2 = unlocked
+        && !sync_model
+        && !owned_handoff
+        && !exec_title_free
+        && !exec_split
+        && !exec_free
+        && super::frame_depth::frame_depth() >= 2;
     let feed = depth2 && super::feed_ahead::feed_ahead();
     let yield_pieces = depth2 && !feed;
     let mut named = Some(named);
@@ -1422,7 +1429,7 @@ fn submit_now(queue: This, lists: &mut Lists<'_>) {
                 named.take().unwrap_or_default(),
                 heap_starts,
             ));
-        } else if sync_model || exec_title_free || exec_split {
+        } else if sync_model || exec_title_free || exec_split || exec_free {
             t.hold_segments(queue as usize, segments);
             if exec_check {
                 check_queues = Some(t.pending_queues());
@@ -1437,7 +1444,8 @@ fn submit_now(queue: This, lists: &mut Lists<'_>) {
         } else {
             t.submit(queue as usize, segments);
         }
-        if !sync_model && !owned_handoff && !yield_pieces && !exec_title_free && !exec_split {
+        if !sync_model && !owned_handoff && !yield_pieces && !exec_title_free && !exec_split && !exec_free
+        {
             if let Some(n) = named.take() {
                 t.let_named_go(n);
             }
@@ -1451,7 +1459,7 @@ fn submit_now(queue: This, lists: &mut Lists<'_>) {
                 arm_clear = true;
             }
         }
-        if owned_handoff || sync_model || exec_title_free || exec_split {
+        if owned_handoff || sync_model || exec_title_free || exec_split || exec_free {
             if super::change_proportional::descriptor_signal() {
                 arm_heaps = Some(t.host.heap_ranges());
                 arm_textures = Some(t.texture_watch_ranges());
@@ -1467,9 +1475,16 @@ fn submit_now(queue: This, lists: &mut Lists<'_>) {
         if let Some(p) = packet.take() {
             super::packet::post(p);
         }
-    } else if exec_split && !abandoned {
+    } else if (exec_split || exec_free) && !abandoned {
         // One rule: gate enters with take under TITLE; SplitCheckout::Drop puts back + leaves gate.
+        // free: COMMIT Metal without TITLE mutex (gate exclusive); split: COMMIT under TITLE.
         let threads = super::exec::exec_threads();
+        let free_mode = exec_free;
+        let check_label = if free_mode {
+            "free-check"
+        } else {
+            "split-check"
+        };
         let prepared = with_title_kind(Metric::HoldSubmit, |t| {
             super::exec::SplitPrepare::under_title(t, queue as usize)
         });
@@ -1483,7 +1498,7 @@ fn submit_now(queue: This, lists: &mut Lists<'_>) {
                 for (job, ser) in prepared.checkout.jobs().iter().zip(serial) {
                     if job.effects != ser {
                         panic!(
-                            "VICTORY_EXEC=split-check: split≠serial queue={} split={:?} serial={:?}",
+                            "VICTORY_EXEC={check_label}: translate≠serial queue={} on={:?} serial={:?}",
                             job.queue,
                             job.effects.iter().map(|e| e.kind()).collect::<Vec<_>>(),
                             ser.iter().map(|e| e.kind()).collect::<Vec<_>>(),
@@ -1501,7 +1516,7 @@ fn submit_now(queue: This, lists: &mut Lists<'_>) {
                 super::exec::assert_split_matches_flag_off(&flat, flag_off);
             }
             super::exec::with_commit(|| {
-                let committed = with_title_kind(Metric::HoldSubmit, |t| {
+                let apply = |t: &mut MetalTitle| {
                     for job in prepared.checkout.jobs_mut() {
                         t.commit_effects(&job.effects, &mut job.fifo);
                     }
@@ -1510,16 +1525,27 @@ fn submit_now(queue: This, lists: &mut Lists<'_>) {
                         let on_q = t.held_queue_shapes();
                         if on_q != off_q {
                             panic!(
-                                "VICTORY_EXEC=split-check: held queues after COMMIT ≠ flag-off pump on={on_q:?} off={off_q:?}"
+                                "VICTORY_EXEC={check_label}: held queues after COMMIT ≠ flag-off pump on={on_q:?} off={off_q:?}"
                             );
                         }
                     }
                     if let Some(n) = named.take() {
                         t.let_named_go(n);
                     }
-                });
-                // Device failed → Drop restores remainders while gate still held.
-                let _ = committed;
+                };
+                if free_mode {
+                    // Gate exclusive: guests wait on encoding_active; no TITLE mutex across Metal.
+                    let ptr = PACKET_TITLE.load(Ordering::Acquire);
+                    if ptr.is_null() {
+                        super::exec::note_free_fallback();
+                        let _ = with_title_kind(Metric::HoldSubmit, apply);
+                    } else {
+                        // SAFETY: encode gate held; Title lives for process; guests blocked.
+                        apply(unsafe { &mut *ptr });
+                    }
+                } else {
+                    let _ = with_title_kind(Metric::HoldSubmit, apply);
+                }
             });
         }
     } else if exec_title_free && !abandoned {

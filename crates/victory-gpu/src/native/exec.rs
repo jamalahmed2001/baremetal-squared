@@ -1,7 +1,7 @@
 //! `VICTORY_EXEC`: per-title-queue execute without TITLE across pump/Metal.
 //! `=parallel` / `=check`: TITLE-free concurrent pumps (ALLOW_PARALLEL for =parallel).
-//! `=check` compares serial translate decisions to parallel pump ops and scans unfenced shares.
-//! `=split` / `=split-check`: TRANSLATE (queue-local effects) then serial COMMIT.
+//! `=split` / `=split-check`: TRANSLATE then serial COMMIT under TITLE.
+//! `=free` / `=free-check`: like split, but COMMIT Metal runs without the TITLE mutex (encode gate).
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -23,6 +23,10 @@ pub(crate) enum Mode {
     Split,
     /// Compare translate effect list to a second walk; fail closed on mismatch.
     SplitCheck,
+    /// Like split, but Metal/host.execute runs without the TITLE mutex (encode gate exclusive).
+    Free,
+    /// `=free` vs flag-off pump; fail closed on piece mismatch.
+    FreeCheck,
 }
 
 thread_local! {
@@ -114,7 +118,7 @@ pub(crate) fn assert_split_matches_flag_off(split: &[Effect], flag_off: &[FlagOf
 
 /// Process-wide test override so scoped threads see the same `VICTORY_EXEC` mode.
 #[cfg(test)]
-static TEST_MODE: AtomicU8 = AtomicU8::new(0); // 0=unset, 1=Off, 2=Check, 3=Parallel, 4=Split, 5=SplitCheck
+static TEST_MODE: AtomicU8 = AtomicU8::new(0); // 0=unset … 7=FreeCheck
 
 pub(crate) fn mode() -> Mode {
     #[cfg(test)]
@@ -124,6 +128,8 @@ pub(crate) fn mode() -> Mode {
         3 => return Mode::Parallel,
         4 => return Mode::Split,
         5 => return Mode::SplitCheck,
+        6 => return Mode::Free,
+        7 => return Mode::FreeCheck,
         _ => {}
     }
     if let Some(m) = OVERRIDE.get() {
@@ -137,6 +143,8 @@ pub(crate) fn mode() -> Mode {
             Some("check") => Mode::Check,
             Some("split") => Mode::Split,
             Some("split-check") => Mode::SplitCheck,
+            Some("free") => Mode::Free,
+            Some("free-check") => Mode::FreeCheck,
             Some("parallel" | "1") => {
                 if std::env::var("VICTORY_EXEC_ALLOW_PARALLEL").as_deref() == Ok("1") {
                     Mode::Parallel
@@ -155,7 +163,7 @@ pub(crate) fn mode() -> Mode {
         if m != Mode::Off {
             tracing::info!(
                 ?m,
-                "VICTORY_EXEC: split=translate/commit; parallel only with VICTORY_EXEC_ALLOW_PARALLEL=1; check/split-check fail-closed"
+                "VICTORY_EXEC: free=encode without TITLE mutex; split=translate/commit; parallel needs ALLOW_PARALLEL"
             );
         }
         m
@@ -170,6 +178,8 @@ pub(crate) fn parse_mode(v: Option<&str>, allow_parallel: bool) -> Mode {
         Some("check") => Mode::Check,
         Some("split") => Mode::Split,
         Some("split-check") => Mode::SplitCheck,
+        Some("free") => Mode::Free,
+        Some("free-check") => Mode::FreeCheck,
         Some("parallel" | "1") => {
             if allow_parallel {
                 Mode::Parallel
@@ -197,9 +207,37 @@ pub(crate) fn split_checking() -> bool {
     matches!(mode(), Mode::SplitCheck)
 }
 
+pub(crate) fn free() -> bool {
+    matches!(mode(), Mode::Free | Mode::FreeCheck)
+}
+
+pub(crate) fn free_checking() -> bool {
+    matches!(mode(), Mode::FreeCheck)
+}
+
+/// Gate / wait_if_encoding: split or free checkout owns the encode gate.
+pub(crate) fn gate_exec() -> bool {
+    split() || free()
+}
+
+static FREE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_free_fallback() {
+    FREE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn free_fallbacks() -> u64 {
+    FREE_FALLBACKS.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_free_fallbacks() {
+    FREE_FALLBACKS.store(0, Ordering::Relaxed);
+}
+
 /// `VICTORY_EXEC_THREADS=<n>|auto`: parallel TRANSLATE workers (split only). 0/unset = serial.
 pub(crate) fn exec_threads() -> usize {
-    if !split() {
+    if !split() && !free() {
         return 0;
     }
     #[cfg(test)]
@@ -387,6 +425,8 @@ pub(crate) fn with_mode<R>(m: Mode, f: impl FnOnce() -> R) -> R {
         Mode::Parallel => 3,
         Mode::Split => 4,
         Mode::SplitCheck => 5,
+        Mode::Free => 6,
+        Mode::FreeCheck => 7,
     };
     let _guard = Guard {
         prev_atomic: TEST_MODE.swap(code, Ordering::AcqRel),
@@ -916,6 +956,7 @@ pub(crate) fn reset_counters() {
     WAITED.store(0, Ordering::Relaxed);
     GPU_EPOCH.store(0, Ordering::Relaxed);
     COMMIT_BUSY.store(false, Ordering::Relaxed);
+    FREE_FALLBACKS.store(0, Ordering::Relaxed);
 }
 
 /// One queue's taken FIFO + translate output (slots filled by [`translate_jobs`]).
@@ -1033,7 +1074,7 @@ impl SplitPrepare {
         let mut checkout = SplitCheckout::take(title, submit_queue);
         let refs: Vec<_> = checkout.jobs.iter().map(|j| &j.fifo).collect();
         let snap = title.bake_translate_snap(&refs);
-        let checking = split_checking();
+        let checking = split_checking() || free_checking();
         let serial = if checking {
             Some(
                 checkout
@@ -1087,6 +1128,8 @@ mod tests {
         assert_eq!(parse_mode(Some("check"), false), Mode::Check);
         assert_eq!(parse_mode(Some("split"), false), Mode::Split);
         assert_eq!(parse_mode(Some("split-check"), false), Mode::SplitCheck);
+        assert_eq!(parse_mode(Some("free"), false), Mode::Free);
+        assert_eq!(parse_mode(Some("free-check"), false), Mode::FreeCheck);
         assert_eq!(
             parse_mode(Some("parallel"), false),
             Mode::Off,
@@ -1100,6 +1143,70 @@ mod tests {
             "unknown values must be Off"
         );
         assert_eq!(parse_mode(Some("on"), false), Mode::Off);
+    }
+
+    /// Free COMMIT: encode gate exclusive; guest with_title waits; TITLE mutex not required.
+    #[test]
+    fn free_commit_gate_blocks_guest_without_title_mutex() {
+        reset_counters();
+        with_mode(Mode::Free, || {
+            if crate::native::glue::with_title(|_| ()).is_none() {
+                return;
+            }
+            let both_ready = Barrier::new(2);
+            let guest_started = AtomicBool::new(false);
+            let guest_done = AtomicBool::new(false);
+            let saw_guest_blocked = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let checkout = crate::native::glue::with_title(|t| {
+                        t.hold_segments(
+                            46,
+                            vec![(NativeList::<Metal>::default(), Vec::new())],
+                        );
+                        SplitCheckout::take(t, 46)
+                    })
+                    .expect("title for free take");
+                    assert!(encoding_active());
+                    assert!(holding_encode_gate());
+                    // Simulate free COMMIT: gate held, TITLE mutex released.
+                    both_ready.wait();
+                    while !guest_started.load(Ordering::SeqCst) {
+                        std::thread::yield_now();
+                    }
+                    for _ in 0..64 {
+                        std::thread::yield_now();
+                    }
+                    saw_guest_blocked.store(!guest_done.load(Ordering::SeqCst), Ordering::SeqCst);
+                    drop(checkout);
+                });
+                scope.spawn(|| {
+                    both_ready.wait();
+                    assert!(encoding_active());
+                    guest_started.store(true, Ordering::SeqCst);
+                    super::super::packet::wait_if_encoding();
+                    guest_done.store(true, Ordering::SeqCst);
+                    assert!(!encoding_active());
+                });
+            });
+            assert!(
+                saw_guest_blocked.load(Ordering::SeqCst),
+                "guest must wait on encode gate during free COMMIT without TITLE"
+            );
+            assert_eq!(free_fallbacks(), 0);
+        });
+        reset_counters();
+    }
+
+    #[test]
+    fn free_fallback_counter_increments() {
+        reset_free_fallbacks();
+        assert_eq!(free_fallbacks(), 0);
+        note_free_fallback();
+        note_free_fallback();
+        assert_eq!(free_fallbacks(), 2);
+        reset_free_fallbacks();
+        assert_eq!(free_fallbacks(), 0);
     }
 
     #[test]
