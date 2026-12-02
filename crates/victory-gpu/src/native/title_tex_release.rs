@@ -592,10 +592,10 @@ fn install_hook_and_summary() {
         victory_platform::tex_trap::set_hook(Some(fault_hook));
         // SAFETY: libc atexit; handler only loads atomics / logs.
         unsafe extern "C" {
-            fn atexit(f: extern "C" fn()) -> i32;
+            fn atexit(f: Option<unsafe extern "C" fn()>) -> i32;
         }
         unsafe {
-            let _ = atexit(print_summary);
+            let _ = atexit(Some(print_summary));
         }
     });
 }
