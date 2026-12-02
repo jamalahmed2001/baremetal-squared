@@ -480,7 +480,10 @@ static const u32 FX1_EDX = 0x2FD3FBFF; /* SYSCALL, NX, MMXEXT, FXSR_OPT, 1G page
  * Without it every leaf returned id 0, so per-core queues all collapsed. */
 static __thread u32 rt_vcpu;
 static __thread int rt_vcpu_set;
+static __thread int rt_vcpu_counted;
+static __thread u32 rt_vcpu_counted_id;
 static _Atomic int rt_topo_cached = -1;
+static _Atomic u32 rt_vcpu_id_counts[64];
 
 static int rt_topo_on(void) {
   int v = atomic_load(&rt_topo_cached);
@@ -491,13 +494,47 @@ static int rt_topo_on(void) {
   return v;
 }
 
+static void rt_vcpu_uncount(void) {
+  if (!rt_vcpu_counted) return;
+  if (rt_vcpu_counted_id < 64) {
+    atomic_fetch_sub_explicit(&rt_vcpu_id_counts[rt_vcpu_counted_id], 1, memory_order_relaxed);
+  }
+  rt_vcpu_counted = 0;
+}
+
 void rt_set_vcpu(u32 id) {
-  rt_vcpu = id & 0xffu;
+  id &= 0xffu;
+  rt_vcpu_uncount();
+  rt_vcpu = id;
   rt_vcpu_set = 1;
+  if (id < 64) {
+    atomic_fetch_add_explicit(&rt_vcpu_id_counts[id], 1, memory_order_relaxed);
+    rt_vcpu_counted_id = id;
+    rt_vcpu_counted = 1;
+  }
+}
+
+void rt_clear_vcpu(void) {
+  rt_vcpu_uncount();
+  rt_vcpu_set = 0;
+  rt_vcpu = 0;
 }
 
 u32 rt_get_vcpu(void) {
   return (rt_topo_on() && rt_vcpu_set) ? rt_vcpu : 0;
+}
+
+void rt_vcpu_census(u32 *live, u32 *distinct) {
+  u32 l = 0, d = 0;
+  for (u32 i = 0; i < 64; i++) {
+    u32 c = atomic_load_explicit(&rt_vcpu_id_counts[i], memory_order_relaxed);
+    if (c) {
+      l += c;
+      d++;
+    }
+  }
+  if (live) *live = l;
+  if (distinct) *distinct = d;
 }
 
 static u32 rt_apic_id(void) { return rt_get_vcpu(); }

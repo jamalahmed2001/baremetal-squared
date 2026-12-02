@@ -289,6 +289,9 @@ static inline u64 pext64(u64 src, u64 m) { u64 r = 0; for (u64 b = 1; m; b <<= 1
 void rt_cpuid(u32 leaf, u32 sub, u32 *a, u32 *b, u32 *c, u32 *d);
 void rt_set_vcpu(u32 id);
 u32 rt_get_vcpu(void);
+/* Live set_vcpu holders and distinct ids (runtime table; for =unique self-check). */
+void rt_vcpu_census(u32 *live, u32 *distinct);
+void rt_clear_vcpu(void);
 u64 rt_xgetbv(u32 index);
 u64 rt_rdtsc(void);
 
