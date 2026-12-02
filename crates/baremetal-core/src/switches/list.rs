@@ -580,6 +580,8 @@ super::switches! {
     // Metal
     AB_SCHEDULE: String = "unset", Metal, Diagnostic, Value,
         "Alternates live performance switches at presents and traces each phase: SWITCH=0;60s or @file";
+    AMBIENT_SKY_ONCE: Bool = "off", Metal, Experimental, OnlyOne,
+        "Computes constant ambient sky lighting once per pass (#627, expires 2026-12-15)";
     AUX_RESIDENCY_SET: Bool = "off", Metal, Experimental, Number,
         "1 puts stable non-pool host buffers in a second queue residency set (no requestResidency) to cut useResource";
     COMPUTE_BATCH_GATES: Bool = "on", Metal, KillSwitch, UnlessZero,

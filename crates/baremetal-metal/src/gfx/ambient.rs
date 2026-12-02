@@ -15,6 +15,7 @@ use shader::SOURCE;
 
 #[derive(Default)]
 pub(crate) struct Ambient {
+    sky_once: bool,
     sky: Option<RawTexture>,
     dummy: Option<RawTexture>,
     estimate: Option<(RawBuffer, RawBuffer)>,
@@ -25,6 +26,13 @@ pub(crate) struct Ambient {
 }
 
 impl Ambient {
+    pub(crate) fn new() -> Self {
+        Self {
+            sky_once: baremetal_core::switches::AMBIENT_SKY_ONCE.on(),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn note_refused(&mut self, stage: AmbientStage, error: &str) {
         if self.refused.insert(stage.label()) {
             tracing::warn!(stage = stage.label(), %error, "native ambient pass skipped");
@@ -66,6 +74,17 @@ impl Ambient {
                     .map_err(|e| e.localizedDescription().to_string())
             })
             .clone()
+    }
+
+    /// Each pass owns its scratch so other passes and queues can use a different sky.
+    fn prepare_sky(&mut self, metal: &Metal, depth: bool) -> Option<([State; 2], RawBuffer)> {
+        let sky = self.pipeline(metal, "constant_sky", false).ok()?;
+        let light = self.pipeline(metal, "constant_light_prepared", depth).ok()?;
+        let result = metal.dev.newBufferWithLength_options(
+            size_of::<[f32; 4]>(),
+            MTLResourceOptions::StorageModePrivate,
+        )?;
+        Some(([sky, light], result))
     }
 
     fn dummy(&mut self, metal: &Metal) -> Result<RawTexture, String> {
@@ -209,6 +228,18 @@ impl Metal {
         });
         let is_depth = depth.is_some_and(|d| super::is_depth(d.pixelFormat()));
         let sky = ambient.sky.clone();
+        // The command buffer retains the scratch. Use the inline kernel if preparation fails.
+        let prepared = match pass.constants {
+            AmbientConstants::Constant(words)
+                if ambient.sky_once
+                    && matches!(pass.stage, AmbientStage::Raise | AmbientStage::Hold)
+                    && sky.is_some()
+                    && f32::from_bits(words[8]) > 0.0 =>
+            {
+                ambient.prepare_sky(self, is_depth)
+            }
+            _ => None,
+        };
 
         type Step = (&'static str, [usize; 3], [usize; 3]);
         let steps: &[Step] = match pass.stage {
@@ -216,6 +247,10 @@ impl Metal {
             AmbientStage::Keep => &[
                 ("keep_radiance", [64, 36, 1], [8, 4, 1]),
                 ("update_mean", [1, 1, 1], [1, 1, 1]),
+            ],
+            AmbientStage::Raise | AmbientStage::Hold if prepared.is_some() => &[
+                ("constant_sky", [1, 1, 1], [1, 1, 1]),
+                ("constant_light_prepared", grid, [8, 8, 1]),
             ],
             AmbientStage::Raise | AmbientStage::Hold
                 if matches!(pass.constants, AmbientConstants::Constant(_)) =>
@@ -232,16 +267,22 @@ impl Metal {
             AmbientStage::Alpha => &[("scale_alpha_light", grid, [8, 8, 2])],
             AmbientStage::Hold => &[("hold_reflections", grid, [8, 8, 1])],
         };
-        let pipelines = steps
-            .iter()
-            .map(|&(name, _, _)| {
-                let reads_depth = matches!(
-                    name,
-                    "place_cells" | "gather_light" | "raise_light" | "constant_light"
-                );
-                ambient.pipeline(self, name, is_depth && reads_depth)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let (pipelines, sky_result) = match prepared {
+            Some((pipelines, result)) => (Vec::from(pipelines), Some(result)),
+            None => (
+                steps
+                    .iter()
+                    .map(|&(name, _, _)| {
+                        let reads_depth = matches!(
+                            name,
+                            "place_cells" | "gather_light" | "raise_light" | "constant_light"
+                        );
+                        ambient.pipeline(self, name, is_depth && reads_depth)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                None,
+            ),
+        };
         let dummy = ambient.dummy(self)?;
         let mut constants = pass.constants;
         let data: &[u32] = match &mut constants {
@@ -276,9 +317,18 @@ impl Metal {
             None
         };
 
-        let encoder = cb
-            .computeCommandEncoder()
-            .ok_or("no ambient compute encoder")?;
+        let timed = self.samples.borrow_mut().as_mut().and_then(|samples| {
+            let programs = [(pass.stage.label().to_owned(), steps.len())];
+            samples.compute(
+                crate::pass_timing::key("ambient", "dispatches", steps.len(), &programs),
+                MTLDispatchType::Serial,
+            )
+        });
+        let encoder = match &timed {
+            Some(descriptor) => cb.computeCommandEncoderWithDescriptor(descriptor),
+            None => cb.computeCommandEncoder(),
+        }
+        .ok_or("no ambient compute encoder")?;
         encoder.setLabel(Some(&NSString::from_str(pass.stage.label())));
         if let Some(order) = order {
             order.wait_compute(&encoder);
@@ -289,6 +339,9 @@ impl Metal {
             if let Some((cells, points)) = buffers {
                 encoder.setBuffer_offset_atIndex(Some(cells), 0, 1);
                 encoder.setBuffer_offset_atIndex(Some(points), 0, 2);
+            }
+            if let Some(sky_result) = &sky_result {
+                encoder.setBuffer_offset_atIndex(Some(sky_result), 0, 3);
             }
             encoder.setTexture_atIndex(Some(&image), 0);
             encoder.setTexture_atIndex(Some(depth.unwrap_or(&dummy)), 1);
@@ -454,6 +507,7 @@ mod tests {
         let metal = Metal::new().unwrap().with_residency_sets(false);
         let sky = texture(&metal, Format::Rgba16Float, TexDim::D2Array);
         let light = texture(&metal, Format::R32Uint, TexDim::D2);
+        let reflection = texture(&metal, Format::R32Uint, TexDim::D2);
         let depth = texture(&metal, Format::D32FloatS8, TexDim::D2);
         // Half precision 1.0 in each channel of the first slice.
         metal.upload_texture(
@@ -476,16 +530,6 @@ mod tests {
             constants: AmbientConstants::Constant(words),
             gather: false,
         };
-        let clear_depth = Pass::Render(RenderPass {
-            color: vec![],
-            depth: Some(DepthTarget {
-                texture: depth.as_ref(),
-                clear: Some(0.5),
-                clear_stencil: None,
-            }),
-            draws: vec![],
-            barrier_before: false,
-        });
         let raise = AmbientPass {
             stage: AmbientStage::Raise,
             image: light.clone(),
@@ -493,20 +537,62 @@ mod tests {
             constants: AmbientConstants::Constant(words),
             gather: false,
         };
+        // Hold uses a different sky gain in the same command buffer.
+        words[8] = 0.5f32.to_bits();
+        words[10] = 0.5f32.to_bits();
+        let hold = AmbientPass {
+            stage: AmbientStage::Hold,
+            image: reflection.clone(),
+            depth: None,
+            constants: AmbientConstants::Constant(words),
+            gather: false,
+        };
         let queue = metal.create_queue().unwrap();
         let fence = metal.create_fence(0).unwrap();
-        metal
-            .submit_passes(
-                &queue,
-                &PassSubmission {
-                    waits: &[],
-                    passes: &[clear_depth, Pass::Ambient(&marker), Pass::Ambient(&raise)],
-                    signals: &[(&fence, 1)],
-                },
-            )
-            .unwrap();
-        assert!(metal.wait(&fence, 1, 5000));
+        let run = |serial, sky_once| {
+            metal.ambient.borrow_mut().sky_once = sky_once;
+            // Shared exponent 16 and mantissas 256 encode white.
+            let white = (16u32 << 27) | (256 << 18) | (256 << 9) | 256;
+            metal.upload_texture(&reflection, 0, 0, &white.to_le_bytes().repeat(64), 32, 0);
+            metal
+                .submit_passes(
+                    &queue,
+                    &PassSubmission {
+                        waits: &[],
+                        passes: &[
+                            Pass::Render(RenderPass {
+                                color: vec![],
+                                depth: Some(DepthTarget {
+                                    texture: depth.as_ref(),
+                                    clear: Some(0.5),
+                                    clear_stencil: None,
+                                }),
+                                draws: vec![],
+                                barrier_before: false,
+                            }),
+                            Pass::Ambient(&marker),
+                            Pass::Ambient(&raise),
+                            Pass::Ambient(&hold),
+                        ],
+                        signals: &[(&fence, serial)],
+                    },
+                )
+                .unwrap();
+            assert!(metal.wait(&fence, serial, 5000));
+            [&light, &reflection].map(|target| {
+                let mut pixels = vec![0; 8 * 8 * 4];
+                metal.read_texture(target, 0, 0, &mut pixels, 32, 0);
+                pixels
+            })
+        };
+        let inline = run(1, false);
         assert_eq!(unpack(packed_pixel(&metal, &light)), [0.25; 3]);
+        assert_eq!(unpack(packed_pixel(&metal, &reflection)), [0.25; 3]);
+        assert_eq!(run(2, true), inline, "raise and hold match at every pixel");
+        let ambient = metal.ambient.borrow();
+        assert!(ambient.pipelines[&("constant_sky", false)].is_ok());
+        assert!(ambient.pipelines[&("constant_light_prepared", true)].is_ok());
+        assert!(ambient.pipelines[&("constant_light_prepared", false)].is_ok());
     }
 
     /// `BAREMETAL_AMBIENT_KEEP=1` (held below 0): the constant pass keeps the title's own light

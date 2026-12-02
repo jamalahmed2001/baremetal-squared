@@ -813,7 +813,7 @@ impl Metal {
             frame_overlap: baremetal_core::switches::FRAME_OVERLAP.on(),
             request_residency: baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
             committed: Default::default(),
-            ambient: Default::default(),
+            ambient: std::cell::RefCell::new(crate::gfx::ambient::Ambient::new()),
             metalfx: Default::default(),
             metalfx_upscale: Default::default(),
             pipe_names: Default::default(),

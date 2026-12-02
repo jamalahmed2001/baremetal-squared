@@ -358,11 +358,8 @@ float open_to_light(Depth depth, constant Floor &s, int2 p, float2 size) {
     return saturate(1.0f - s.strength * 2.0f * sum / N);
 }
 
-kernel void constant_light(constant Floor &s [[buffer(0)]],
-    texture2d<uint, access::read_write> light [[texture(0)]], Depth depth [[texture(1)]],
-    texture2d<float, access::read> sky [[texture(2)]], uint3 at [[thread_position_in_grid]]) {
-    if (at.x >= s.width || at.y >= s.height) return;
-    float3 around = from_around(sky, s);
+__attribute__((always_inline)) inline void write_constant_light(constant Floor &s,
+    texture2d<uint, access::read_write> light, Depth depth, uint3 at, float3 around) {
     // What the resolve left is not kept: without rays its inputs are never
     // written and it holds whatever their memory did (bright magenta on
     // translucent surfaces, blocks of colours indoors: the fork's run v6,
@@ -393,5 +390,25 @@ kernel void constant_light(constant Floor &s [[buffer(0)]],
         if (all(isfinite(was)) && dot(was, LUMA) > dot(found, LUMA)) found = was;
     }
     light.write(uint4(pack(found)), at.xy);
+}
+
+kernel void constant_light(constant Floor &s [[buffer(0)]],
+    texture2d<uint, access::read_write> light [[texture(0)]], Depth depth [[texture(1)]],
+    texture2d<float, access::read> sky [[texture(2)]], uint3 at [[thread_position_in_grid]]) {
+    if (at.x >= s.width || at.y >= s.height) return;
+    write_constant_light(s, light, depth, at, from_around(sky, s));
+}
+
+kernel void constant_sky(constant Floor &s [[buffer(0)]], device float4 &result [[buffer(3)]],
+    texture2d<float, access::read> sky [[texture(2)]]) {
+    result = float4(from_around(sky, s), 0.0f);
+}
+
+kernel void constant_light_prepared(constant Floor &s [[buffer(0)]],
+    device const float4 &sky [[buffer(3)]],
+    texture2d<uint, access::read_write> light [[texture(0)]], Depth depth [[texture(1)]],
+    uint3 at [[thread_position_in_grid]]) {
+    if (at.x >= s.width || at.y >= s.height) return;
+    write_constant_light(s, light, depth, at, sky.rgb);
 }
 "#;

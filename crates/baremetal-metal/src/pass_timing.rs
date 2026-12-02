@@ -1,8 +1,8 @@
 //! `BAREMETAL_PASS_TIMING=1`: GPU time per pass (#460), off by default.
 //!
 //! The host otherwise times whole command buffers (`GPUEndTime - GPUStartTime`), so a slow pass in
-//! a world frame cannot be told from the others. With the switch, each compute, render and blit pass
-//! of a submission gets two timestamp samples, at the start and the end of its encoder, through its
+//! a world frame cannot be told from the others. With the switch, each compute (including ambient),
+//! render and blit pass gets two timestamp samples, at the start and end of its encoder, through its
 //! pass descriptor (`sampleBufferAttachments`; Apple GPUs sample at stage boundaries only, not
 //! between dispatches or draws). One `MTLCounterSampleBuffer` per command buffer holds them; when
 //! the command buffer completes, they are resolved and each pass's time is added to its key: the
