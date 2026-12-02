@@ -1,8 +1,9 @@
 //! `VICTORY_PARALLEL_HOST`: across-texture/host fan-out only (within-texture rayon inert — nested map-lock blow-up; `reports/harvest-conflict.md`).
-//! `VICTORY_HOST_POOL=1`: inline small `classify_heaps` batches (no per-call `spawn_scoped`).
+//! `VICTORY_HOST_POOL`: classify_heaps without per-call spawn/park when set (`=1` threshold, `=inline`, `=pool`, `=check`).
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Whether `VICTORY_PARALLEL_HOST` is set (any value).
@@ -11,10 +12,36 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PARALLEL_HOST").is_some())
 }
 
-/// `VICTORY_HOST_POOL=1`: classify_heaps skips fan-out below [`HOST_POOL_INLINE_BELOW`].
+/// `VICTORY_HOST_POOL` modes for `classify_heaps` fan-out (s55/s112 wait on per-call `spawn_scoped`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostPoolMode {
+    /// Unset: historical per-call `spawn_scoped`.
+    Off,
+    /// `=1`: inline when jobs &lt; [`HOST_POOL_INLINE_BELOW`].
+    Threshold,
+    /// `=inline`: always on the calling thread.
+    Inline,
+    /// `=pool`: persistent workers; small batches still inline (no park).
+    Pool,
+    /// `=check`: preferred path vs spawn; panic on mismatch (release-safe).
+    Check,
+}
+
+/// Parsed once. `=1` keeps the original threshold behaviour.
+pub(crate) fn host_pool_mode() -> HostPoolMode {
+    static MODE: OnceLock<HostPoolMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_HOST_POOL").as_deref() {
+        Ok("1") => HostPoolMode::Threshold,
+        Ok("inline") => HostPoolMode::Inline,
+        Ok("pool") => HostPoolMode::Pool,
+        Ok("check") => HostPoolMode::Check,
+        _ => HostPoolMode::Off,
+    })
+}
+
+/// True when any HOST_POOL mode is active (counters / docs).
 pub(crate) fn host_pool() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| matches!(std::env::var("VICTORY_HOST_POOL").as_deref(), Ok("1")))
+    !matches!(host_pool_mode(), HostPoolMode::Off)
 }
 
 /// s55: many remirror calls × few heaps; spawn/park dominated, classify work did not.
@@ -177,16 +204,201 @@ pub(crate) fn classify_heap(job: &HeapClassifyJob) -> Vec<usize> {
 }
 
 pub(crate) fn classify_heaps(jobs: &[HeapClassifyJob], threads: usize) -> Vec<Vec<usize>> {
-    let mut threads = threads;
-    if host_pool() {
-        // Many+small: remirror already batches heaps; avoid spawn below threshold (host.rs owns frame coalesce).
-        let inline = jobs.len() < HOST_POOL_INLINE_BELOW;
-        note_classify(jobs.len(), inline);
-        if inline {
-            threads = 1;
+    let mode = host_pool_mode();
+    let small = jobs.len() < HOST_POOL_INLINE_BELOW;
+    match mode {
+        HostPoolMode::Off => map_collect(jobs.len(), threads, |i| classify_heap(&jobs[i])),
+        HostPoolMode::Threshold => {
+            note_classify(jobs.len(), small);
+            let t = if small { 1 } else { threads };
+            map_collect(jobs.len(), t, |i| classify_heap(&jobs[i]))
+        }
+        HostPoolMode::Inline => {
+            note_classify(jobs.len(), true);
+            map_collect(jobs.len(), 1, |i| classify_heap(&jobs[i]))
+        }
+        HostPoolMode::Pool => {
+            note_classify(jobs.len(), small);
+            if small || threads <= 1 || jobs.len() <= 1 {
+                map_collect(jobs.len(), 1, |i| classify_heap(&jobs[i]))
+            } else {
+                persist_classify(jobs, threads)
+            }
+        }
+        HostPoolMode::Check => {
+            // Force a multi-worker spawn path when possible so check can see drift.
+            let spawn_threads = threads.max(2).min(jobs.len().max(1));
+            let spawn = map_collect(jobs.len(), spawn_threads, |i| classify_heap(&jobs[i]));
+            let preferred = if small || jobs.len() <= 1 {
+                note_classify(jobs.len(), true);
+                map_collect(jobs.len(), 1, |i| classify_heap(&jobs[i]))
+            } else {
+                note_classify(jobs.len(), false);
+                persist_classify(jobs, spawn_threads)
+            };
+            if spawn != preferred {
+                panic!(
+                    "VICTORY_HOST_POOL=check: classify_heaps spawn vs preferred mismatch (jobs={}, spawn_threads={})",
+                    jobs.len(),
+                    spawn_threads
+                );
+            }
+            preferred
         }
     }
-    map_collect(jobs.len(), threads, |i| classify_heap(&jobs[i]))
+}
+
+/// Completion latch for one classify batch: `left` + panic list live under the same mutex as
+/// `done` (s133: Atomic outside the Condvar lost wakeups; worker panic left the caller hung).
+struct PersistLatch {
+    left: usize,
+    panics: Vec<String>,
+}
+
+/// One classify batch handed to the persistent worker set.
+struct PersistBatch {
+    jobs: Arc<Vec<HeapClassifyJob>>,
+    next: AtomicUsize,
+    out: Mutex<Vec<(usize, Vec<usize>)>>,
+    latch: Mutex<PersistLatch>,
+    done: Condvar,
+}
+
+enum PersistMsg {
+    Run(Arc<PersistBatch>),
+}
+
+struct PersistPool {
+    tx: mpsc::Sender<PersistMsg>,
+}
+
+fn persist_pool() -> &'static PersistPool {
+    static POOL: OnceLock<PersistPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let n = workers();
+        let (tx, rx) = mpsc::channel::<PersistMsg>();
+        let rx = Arc::new(Mutex::new(rx));
+        for i in 0..n {
+            let rx = Arc::clone(&rx);
+            let _ = std::thread::Builder::new()
+                .name(format!("victory host pool {i}"))
+                .spawn(move || persist_worker(rx));
+        }
+        PersistPool { tx }
+    })
+}
+
+fn persist_finish(batch: &PersistBatch, panic_msg: Option<String>) {
+    let mut g = batch.latch.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(msg) = panic_msg {
+        g.panics.push(msg);
+    }
+    debug_assert!(g.left > 0);
+    g.left -= 1;
+    if g.left == 0 {
+        batch.done.notify_one();
+    }
+}
+
+fn persist_worker_body(batch: &PersistBatch) {
+    loop {
+        let i = batch.next.fetch_add(1, Ordering::Relaxed);
+        if i >= batch.jobs.len() {
+            break;
+        }
+        let v = classify_heap(&batch.jobs[i]);
+        batch
+            .out
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((i, v));
+    }
+}
+
+fn persist_worker(rx: Arc<Mutex<Receiver<PersistMsg>>>) {
+    loop {
+        let msg = {
+            let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+            guard.recv()
+        };
+        let Ok(PersistMsg::Run(batch)) = msg else {
+            break;
+        };
+        let panic_msg = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            persist_worker_body(&batch);
+        })) {
+            Ok(()) => None,
+            Err(payload) => Some(persist_panic_message(payload)),
+        };
+        persist_finish(&batch, panic_msg);
+    }
+}
+
+fn persist_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "box Any".to_string()
+    }
+}
+
+/// Fan-out over a process-long worker set (no per-call `spawn_scoped`).
+fn persist_classify(jobs: &[HeapClassifyJob], threads: usize) -> Vec<Vec<usize>> {
+    if jobs.is_empty() {
+        return Vec::new();
+    }
+    let threads = threads.min(jobs.len()).max(1);
+    if threads == 1 {
+        return map_collect(jobs.len(), 1, |i| classify_heap(&jobs[i]));
+    }
+    // Caller + (threads-1) persistent workers.
+    let helpers = threads - 1;
+    let batch = Arc::new(PersistBatch {
+        jobs: Arc::new(jobs.to_vec()),
+        next: AtomicUsize::new(0),
+        out: Mutex::new(Vec::with_capacity(jobs.len())),
+        latch: Mutex::new(PersistLatch {
+            left: threads,
+            panics: Vec::new(),
+        }),
+        done: Condvar::new(),
+    });
+    let pool = persist_pool();
+    for _ in 0..helpers {
+        pool.tx
+            .send(PersistMsg::Run(Arc::clone(&batch)))
+            .expect("victory host pool workers alive");
+    }
+    let caller = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        persist_worker_body(&batch);
+    }));
+    // Join under the latch mutex (s133: completion must not race Condvar wait).
+    {
+        let mut g = batch.latch.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert!(g.left > 0);
+        g.left -= 1;
+        if g.left == 0 {
+            batch.done.notify_one();
+        } else {
+            while g.left != 0 {
+                g = batch.done.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        if !g.panics.is_empty() {
+            panic!(
+                "VICTORY_HOST_POOL=pool: worker panic: {}",
+                g.panics.join("; ")
+            );
+        }
+    }
+    if let Err(payload) = caller {
+        std::panic::resume_unwind(payload);
+    }
+    let mut done = std::mem::take(&mut *batch.out.lock().unwrap_or_else(|e| e.into_inner()));
+    done.sort_by_key(|&(i, _)| i);
+    done.into_iter().map(|(_, v)| v).collect()
 }
 
 pub(crate) fn model_texture_job(seed: u64, size: usize) -> u64 {
@@ -403,5 +615,37 @@ mod tests {
         assert!(after.0 >= before.0 + 1, "calls {}→{}", before.0, after.0);
         assert!(after.1 >= before.1 + 3, "items {}→{}", before.1, after.1);
         assert!(after.2 >= before.2 + 1, "inline {}→{}", before.2, after.2);
+    }
+
+    #[test]
+    fn persist_classify_matches_serial_on_wide_batch() {
+        let heaps = model_many_small_heaps(16, 128);
+        let serial = map_collect(heaps.len(), 1, |i| classify_heap(&heaps[i]));
+        let pooled = persist_classify(&heaps, 4);
+        assert_eq!(serial, pooled);
+    }
+
+    #[test]
+    fn host_pool_check_path_agrees_with_spawn() {
+        // Direct check of the comparison the `=check` mode uses (env may be Off in unit tests).
+        let heaps = model_many_small_heaps(12, 64);
+        let spawn = map_collect(heaps.len(), 4, |i| classify_heap(&heaps[i]));
+        let preferred = persist_classify(&heaps, 4);
+        assert_eq!(spawn, preferred);
+        let inline = map_collect(heaps.len(), 1, |i| classify_heap(&heaps[i]));
+        assert_eq!(spawn, inline);
+    }
+
+    #[test]
+    fn persist_classify_stress_no_lost_wakeup() {
+        // s133: Atomic left + Condvar lost wakeups under helper-finishes-first; many iterations.
+        let heaps = model_many_small_heaps(24, 64);
+        let serial = map_collect(heaps.len(), 1, |i| classify_heap(&heaps[i]));
+        for threads in [2usize, 4, 8] {
+            for _ in 0..200 {
+                let pooled = persist_classify(&heaps, threads);
+                assert_eq!(serial, pooled, "threads={threads}");
+            }
+        }
     }
 }
