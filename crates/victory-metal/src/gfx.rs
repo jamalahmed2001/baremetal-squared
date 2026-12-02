@@ -109,7 +109,7 @@ pub fn free_descriptor_heap_gap(heap: &Heap, used_entries: usize) {
         return;
     };
     let len = end - start;
-    // SAFETY: heap.buf is our Shared MTLBuffer; contents() is the CPU mapping for its life.
+    // SAFETY: heap buffer is our Shared MTLBuffer; contents() is the CPU mapping for its life.
     let base = heap.buf().contents().as_ptr() as usize;
     if mode == HeapGapMode::Check {
         // Fail closed: any non-zero byte in the gap means remirror wrote past title count.
