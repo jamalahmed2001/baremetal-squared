@@ -725,6 +725,46 @@ pub(super) fn timer_backoff_ms(prev: u64) -> u64 {
     (prev.saturating_mul(2)).clamp(1, 8)
 }
 
+fn order_wait_snapshot(
+    t: &MetalTitle,
+) -> (
+    Vec<victory_metal::HeldMemWait>,
+    Vec<victory_metal::TitleOrderState>,
+) {
+    let memory = t.host.memory();
+    let read = |address: u64, bytes: u8| super::title::read_title(&memory, address, bytes);
+    let held = t
+        .held
+        .blocked(&read)
+        .into_iter()
+        .filter(|(.., since, unmet)| *since >= std::time::Duration::from_secs(1) && !unmet.is_empty())
+        .flat_map(|(q, _, since, unmet)| {
+            let held_ms = since.as_millis().min(u128::from(u64::MAX)) as u64;
+            unmet.into_iter().map(move |w| victory_metal::HeldMemWait {
+                queue: q,
+                address: w.address,
+                reference: w.reference,
+                now: read(w.address, w.bytes),
+                held_ms,
+            })
+        })
+        .collect();
+    let orders = t
+        .backend_queues()
+        .map(|(title_queue, q)| {
+            let (done, made) = q.order_state();
+            victory_metal::TitleOrderState {
+                title_queue,
+                metal_queue: q.metal_id(),
+                done,
+                made,
+                held: t.held.holds_work(title_queue),
+            }
+        })
+        .collect();
+    (held, orders)
+}
+
 fn refresh(t: &mut MetalTitle) -> bool {
     // Fences first; TimerPump/host.execute only when a queue still holds work.
     let mut fences_moved = false;
@@ -776,6 +816,13 @@ fn refresh(t: &mut MetalTitle) -> bool {
                         "command buffers in flight while work is held: {flying}; order events behind: {order:?}; commands dropped at unmapped memory so far: {}",
                         t.host.unmapped()
                     );
+                }
+                if victory_metal::order_wait_traced() {
+                    let cbs = victory_metal::gfx::order_wait_flights();
+                    let (held, orders) = order_wait_snapshot(t);
+                    for line in victory_metal::format_order_wait_join(&cbs, &held, &orders) {
+                        tracing::warn!("{line}");
+                    }
                 }
             }
         }

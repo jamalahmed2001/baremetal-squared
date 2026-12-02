@@ -2464,22 +2464,35 @@ impl GraphicsBackend for Metal {
         // the pool's set on the queue, the title's buffers), so Metal cannot order them: this
         // command buffer starts after the previous one finished, and each encoder after the one
         // before. `VICTORY_SYNC_MODEL` always chains encoders with an MTLFence (Johnny metal-bridge).
+        // `VICTORY_ORDER_WAIT=title` drops the queue shared-event chain: same-queue order is Metal's
+        // serial commit order; cross-queue order is the title's fences / memory waits only.
         let set_on_queue = queue.1.get();
         let sync_fence = sync_model_fence();
-        let order = (set_on_queue || sync_fence).then(|| {
-            if set_on_queue {
-                let n = queue.3.get();
+        let chain_order = crate::order_wait::encode_queue_order_event(set_on_queue);
+        let queue_id_for_order = Retained::as_ptr(&queue.0) as *const u8 as usize;
+        let (submission_order_wait, submission_order_signal) = if set_on_queue {
+            let n = queue.3.get();
+            if n > 0 {
+                crate::order_wait::note_check_drop(n, queue_id_for_order);
+            }
+            if chain_order {
                 queue.3.set(n + 1);
                 if n > 0 {
                     cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), n);
                 }
+                ((n > 0).then_some(n), Some(n + 1))
+            } else {
+                (None, None)
             }
-            Order {
-                fence: self.dev.newFence(),
-                started: Cell::new(false),
-            }
+        } else {
+            (None, None)
+        };
+        let order = (set_on_queue || sync_fence).then(|| Order {
+            fence: self.dev.newFence(),
+            started: Cell::new(false),
         });
         let order = order.as_ref().and_then(|o| o.fence.as_ref().map(|f| (&**f, &o.started)));
+        let mut order_wait_pending = submission_order_wait;
         // A pass that cannot be encoded must not take the submission's fence signals and
         // bottom-of-pipe value writes with it: the title's compute queues wait for those writes,
         // and a lost one is `Unsignaled CrossQueueBarrier` (the title then dies). The failing pass
@@ -2597,7 +2610,9 @@ impl GraphicsBackend for Metal {
                     (format!("{label} piece {piece} | {enc}"), std::mem::take(&mut *self.trace_args.borrow_mut()))
                 });
                 let pass_ids = std::mem::take(&mut cb_passes);
-                let piece_owed = self.commit_piece(queue, cb, owed, piece, tinfo, pass_ids);
+                let piece_ow = order_wait_pending.take();
+                let piece_owed =
+                    self.commit_piece(queue, cb, owed, piece, tinfo, pass_ids, piece_ow, None);
                 first = n + 1;
                 cb = match self.next_piece(queue, work.waits, &mut attached_heaps, Some((&**event, piece))) {
                     Ok(cb) => cb,
@@ -2628,7 +2643,7 @@ impl GraphicsBackend for Metal {
                 }
             }
         }
-        if set_on_queue {
+        if chain_order {
             cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
         }
         // The refused passes' fills, in the GPU's order: after the passes that ran, before this
@@ -2637,7 +2652,7 @@ impl GraphicsBackend for Metal {
             let _ = self.encode_blit(&cb, &refused_fills, order);
         }
         let mut events = Vec::with_capacity(work.signals.len() + 1);
-        if set_on_queue {
+        if chain_order {
             events.push((queue.2.clone(), queue.3.get()));
         }
         for (f, v) in work.signals {
@@ -2655,7 +2670,16 @@ impl GraphicsBackend for Metal {
             }
         }
         let owed = std::sync::Arc::new(Owed::of(events, &work.passes[first..], work.signals.len()));
-        flights().push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone() });
+        let fill_addrs = owed.fill_addrs.clone();
+        flights().push_back(Flight {
+            serial,
+            queue: queue_id,
+            since: std::time::Instant::now(),
+            owed: owed.clone(),
+            order_wait: order_wait_pending.take(),
+            order_signal: submission_order_signal,
+            fill_addrs,
+        });
         // A command buffer the GPU fails is logged (the first few), not silently dropped.
         let trace = self.trace_fails;
         let tinfo = trace.then(|| (serial, label.clone(), self.trace_enc.borrow().join(" | ")));
@@ -3259,6 +3283,8 @@ impl Metal {
         piece: u64,
         tinfo: Option<(String, Vec<(String, usize, usize)>)>,
         pass_ids: Vec<u32>,
+        order_wait: Option<u64>,
+        order_signal: Option<u64>,
     ) -> std::sync::Arc<Owed> {
         let owed = std::sync::Arc::new(owed);
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3274,7 +3300,16 @@ impl Metal {
         if dropped {
             cb = self.new_command_buffer(queue).expect("a command buffer");
         }
-        flights().push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone() });
+        let fill_addrs = owed.fill_addrs.clone();
+        flights().push_back(Flight {
+            serial,
+            queue: queue_id,
+            since: std::time::Instant::now(),
+            owed: owed.clone(),
+            order_wait,
+            order_signal,
+            fill_addrs,
+        });
         self.trace_commit(serial, queue_id, &format!("piece {piece}"));
         gpu_passes::attach(serial, &pass_ids);
         let trace = self.trace_fails;
@@ -3684,6 +3719,22 @@ pub(crate) struct Owed {
     refund: std::sync::Mutex<Vec<(Retained<ProtocolObject<dyn MTLBuffer>>, usize, usize, u8)>>,
     /// Set by the completion handler before it pays a refund: an attach past it pays at once.
     completed: std::sync::atomic::AtomicBool,
+    /// Title/host pointers of each owed fill start (`VICTORY_TRACE_ORDER_WAIT` join).
+    fill_addrs: Vec<u64>,
+}
+
+fn fills_addrs_from_passes(passes: &[Pass<'_, Metal>]) -> Vec<u64> {
+    let mut addrs = Vec::new();
+    for pass in passes {
+        if let Pass::Blit(ops) = pass {
+            for op in ops {
+                if let BlitOp::Fill { dst, .. } = op {
+                    addrs.push(dst.1 as u64);
+                }
+            }
+        }
+    }
+    addrs
 }
 
 impl Owed {
@@ -3717,6 +3768,7 @@ impl Owed {
                 }
             }
         }
+        let fill_addrs = fills_addrs_from_passes(passes);
         Owed {
             recovery: std::sync::Once::new(),
             events,
@@ -3724,6 +3776,7 @@ impl Owed {
             signals,
             refund: std::sync::Mutex::default(),
             completed: std::sync::atomic::AtomicBool::new(false),
+            fill_addrs,
         }
     }
 
@@ -3816,6 +3869,12 @@ struct Flight {
     queue: usize,
     since: std::time::Instant,
     owed: std::sync::Arc<Owed>,
+    /// Queue order-event wait encoded on this buffer (`VICTORY_TRACE_ORDER_WAIT`).
+    order_wait: Option<u64>,
+    /// Queue order-event value this buffer signals when it completes.
+    order_signal: Option<u64>,
+    /// Title/host pointers of owed fills (for joining to held memory waits).
+    fill_addrs: Vec<u64>,
 }
 
 /// Tests only. The list below is the process's, and a recovery with no age pays every command
@@ -4254,6 +4313,22 @@ pub fn fence_cb_of(fence: usize, value: u64) -> Option<(u64, String)> {
         .unwrap_or_else(|e| e.into_inner())
         .get(&(fence, value))
         .cloned()
+}
+
+/// In-flight command buffers with their order-event wait/signal and owed fill addresses.
+pub fn order_wait_flights() -> Vec<crate::order_wait::OrderWaitCb> {
+    let flying = flights();
+    flying
+        .iter()
+        .map(|f| crate::order_wait::OrderWaitCb {
+            serial: f.serial,
+            queue: f.queue,
+            order_wait: f.order_wait,
+            order_signal: f.order_signal,
+            age_ms: f.since.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+            fill_addrs: f.fill_addrs.clone(),
+        })
+        .collect()
 }
 
 /// Logs each command buffer in flight for over 3 s, once (the locks are not held while logging),
@@ -7051,7 +7126,15 @@ mod heap_set_tests {
         // A command buffer that may read the entry is committed and not yet done.
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let owed = std::sync::Arc::new(Owed::of(Vec::new(), &[], 0));
-        flights().push_back(Flight { serial, queue: 0, since: std::time::Instant::now(), owed });
+        flights().push_back(Flight {
+            serial,
+            queue: 0,
+            since: std::time::Instant::now(),
+            owed,
+            order_wait: None,
+            order_signal: None,
+            fill_addrs: Vec::new(),
+        });
         drop(texture);
         m.clear_entry(&heap, 0);
         m.use_heap_cb(&heap, &mut Vec::new(), |_| {});

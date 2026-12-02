@@ -991,7 +991,7 @@ fn write_satisfies_wait(written: u64, bytes: u8, w: &ValueWait) -> bool {
 
 /// The value a wait tests: from the pool when the address lies in one, else read from the
 /// process's own memory (which may fault-free fail: the read is checked by the kernel).
-fn read_title(memory: &PoolTable, address: u64, bytes: u8) -> Option<u64> {
+pub(super) fn read_title(memory: &PoolTable, address: u64, bytes: u8) -> Option<u64> {
     let n = usize::from(bytes.min(8));
     let at = match memory.resolve(address, n as u64) {
         Some((_, p)) => p,

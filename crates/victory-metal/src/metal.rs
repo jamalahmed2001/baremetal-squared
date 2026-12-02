@@ -500,6 +500,11 @@ impl Queue {
     pub fn order_state(&self) -> (u64, u64) {
         (self.2.signaledValue(), self.3.get())
     }
+
+    /// Metal command-queue pointer, for joining title queues to in-flight order waits.
+    pub fn metal_id(&self) -> usize {
+        Retained::as_ptr(&self.0) as *const u8 as usize
+    }
 }
 
 impl Metal {
