@@ -197,3 +197,6 @@ mod tests;
 
 #[cfg(test)]
 mod vertex_tests;
+
+#[cfg(test)]
+mod refusal_tests;

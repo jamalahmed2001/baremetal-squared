@@ -1407,13 +1407,9 @@ fn submit_now(queue: This, lists: &mut Lists<'_>) {
         for key in drew.into_iter().chain(t.host.take_gpu_written()) {
             t.gpu_written(key);
         }
-        if t.ensure_queue(queue as usize).is_err() {
-            if let Some(n) = named.take() {
-                t.let_named_go(n);
-            }
-            abandoned = true;
-            return;
-        }
+        // A queue that cannot be made yet still takes the work: the pump makes it when the work
+        // may run, or pays the work's value writes on the CPU (#532).
+        let _ = t.ensure_queue(queue as usize);
         // keep_named path already resolved; only resolve when we still need a fresh snapshot.
         if !segs_ready {
             resolve_lists(t, lists);

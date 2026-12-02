@@ -8129,6 +8129,30 @@ impl<B: DescriptorBackend> NativeHost<B> {
         !self.held_fills.borrow().is_empty()
     }
 
+    /// Pays on the CPU the value writes of lists that will never reach the GPU (#532 / #80).
+    pub fn pay_fills_on_cpu(&self, lists: &[&NativeList<B>]) -> usize {
+        let mut paid = 0usize;
+        for c in lists.iter().flat_map(|l| &l.cmds) {
+            let Cmd::Fill { dst, len, value } = c else { continue };
+            match self.resolve_or_alias(*dst, *len as u64) {
+                Ok((_, ptr)) => {
+                    victory_platform::host_writes::note_host_write(
+                        victory_platform::host_writes::HostWriter::UncommittedFill,
+                        ptr as usize,
+                        *len,
+                    );
+                    // SAFETY: the range lies inside a mapped pool's title memory: it resolved.
+                    unsafe { std::ptr::write_bytes(ptr.cast_mut(), *value, *len) };
+                    paid += 1;
+                }
+                Err(e) => lost_fill(c, &e),
+            }
+        }
+        if paid > 0 {
+            std::sync::atomic::fence(Ordering::Release);
+        }
+        paid
+    }
 }
 
 /// `VICTORY_TRACE_ROOT_VALUES` filter: pipeline-name substrings (shader hashes) and how many `u32`

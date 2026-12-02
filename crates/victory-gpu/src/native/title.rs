@@ -248,6 +248,9 @@ pub struct Guessed<B: GraphicsBackend> {
 /// An operation that must keep its place between list submissions in the held FIFO.
 enum QueuedAction<B: PresentBackend + super::host::DescriptorBackend> {
     Signal(Rc<B::Queue>, Rc<B::Fence>, u64),
+    /// Signal whose backend queue or fence could not be made yet (#532): title keys, fence
+    /// initial value, signal value. Remade each pump; never dropped.
+    Unmade(usize, usize, u64, u64),
     Present(Rc<B::Queue>, Rc<B::Surface>, Vec<Rc<B::Texture>>),
 }
 
@@ -390,6 +393,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     timer_pump_handoff: super::timer_coalesce::PumpHandoff,
     /// Operations held behind work, indexed by the token in a FIFO Signal item.
     actions: HashMap<usize, QueuedAction<B>>,
+    /// How many of `actions` are [`QueuedAction::Unmade`] (#532).
+    unmade: usize,
     next_action: usize,
     /// Highest value each fence was told to reach, who queued that signal, and when (diagnostics).
     requested: HashMap<usize, FenceRequest>,
@@ -462,6 +467,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             #[cfg(target_os = "macos")]
             timer_pump_handoff: Default::default(),
             actions: HashMap::new(),
+            unmade: 0,
             next_action: 0,
             stats: Stats::default(),
         }
@@ -574,7 +580,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// `ID3D12CommandQueue::Signal`: retain the action at its queue's head
     /// until submission succeeds, including when no earlier work is held.
     pub fn signal_queue(&mut self, queue: usize, fence: usize, initial: u64, value: u64) {
-        let (Ok(q), Ok(f)) = (self.queue(queue), self.fence(fence, initial)) else { return };
         let n = self.next_action;
         self.next_action += 1;
         let now = std::time::Instant::now();
@@ -594,7 +599,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 },
             );
         }
-        self.actions.insert(n, QueuedAction::Signal(q, f, value));
+        let action = match (self.queue(queue), self.fence(fence, initial)) {
+            (Ok(q), Ok(f)) => QueuedAction::Signal(q, f, value),
+            (q, f) => {
+                let error = q.err().or(f.err()).unwrap_or_default();
+                tracing::warn!(%error, "a queue's fence signal has no backend queue or fence yet; retaining it");
+                self.unmade += 1;
+                QueuedAction::Unmade(queue, fence, initial, value)
+            }
+        };
+        self.actions.insert(n, action);
         self.held.push(queue, Item::Signal(n, 0));
         self.pump();
     }
@@ -802,6 +816,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let _pump = Timer::counted(Metric::Pump, Metric::Pumps);
         // Value writes of a submission that never committed, held for a fence value (#484).
         self.host.pay_held_fills();
+        self.make_unmade_signals();
         if self.held.is_empty() {
             return false;
         }
@@ -871,8 +886,29 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         {
             self.stats.pieces += 1;
         }
-        let Some(q) = self.queues.get(&queue).cloned() else {
-            return;
+        // A queue the title released while its work was held, or one that could not be made
+        // when the work came, is made now: dropped, the work lost its value writes (#532).
+        let q = match self.queues.get(&queue) {
+            Some(q) => q.clone(),
+            None => match self.host.backend.create_queue() {
+                Ok(q) => self.queues.entry(queue).or_insert(Rc::new(q)).clone(),
+                Err(e) => {
+                    let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
+                    let paid = self.host.pay_fills_on_cpu(&refs);
+                    #[cfg(target_os = "macos")]
+                    if super::exec::title_free() {
+                        super::exec::note_refused();
+                    } else {
+                        self.stats.refused += 1;
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        self.stats.refused += 1;
+                    }
+                    tracing::warn!(error = %e, paid, "title work has no backend queue; its value writes were paid on the CPU");
+                    return;
+                }
+            },
         };
         let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
         let ours = self.back.next(&self.host, queue);
@@ -1028,6 +1064,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     Err(e) => tracing::warn!(error = %e, "a held present was not queued"),
                 }
             }
+            Some(QueuedAction::Unmade(..)) => return false,
             None => {}
         }
         self.actions.remove(&n);
@@ -1205,6 +1242,28 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// Whether any queue holds work (a timer should test it again soon).
     pub fn holds(&self) -> bool {
         !self.held.is_empty()
+    }
+
+    /// Signals held without a backend queue or fence ([`QueuedAction::Unmade`]) become ordinary
+    /// Signals once both can be made (#532).
+    fn make_unmade_signals(&mut self) {
+        if self.unmade == 0 {
+            return;
+        }
+        let unmade: Vec<(usize, usize, usize, u64, u64)> = self
+            .actions
+            .iter()
+            .filter_map(|(&n, a)| match a {
+                QueuedAction::Unmade(q, f, initial, value) => Some((n, *q, *f, *initial, *value)),
+                _ => None,
+            })
+            .collect();
+        for (n, queue, fence, initial, value) in unmade {
+            if let (Ok(q), Ok(f)) = (self.queue(queue), self.fence(fence, initial)) {
+                self.actions.insert(n, QueuedAction::Signal(q, f, value));
+                self.unmade -= 1;
+            }
+        }
     }
 
     /// Makes sure title queue `key` has a backend queue before work is held for it.
