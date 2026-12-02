@@ -829,8 +829,42 @@ unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
                         };
                         format!("fault={} rcx={}", fmt(fault), fmt(rcx))
                     };
+                    let r11 = c.gpr[11];
+                    let r15 = c.gpr[15];
+                    let title_write = {
+                        let fmt = |addr: u64| {
+                            victory_platform::mem::last_title_write_covering(addr as usize)
+                                .map_or_else(
+                                    || "none".to_string(),
+                                    |(e, age_ms)| {
+                                        format!(
+                                            "{}:{:#x}+{:#x}:tid{}:{age_ms}ms",
+                                            e.op, e.base, e.len, e.tid
+                                        )
+                                    },
+                                )
+                        };
+                        format!("r15={} r11={}", fmt(r15), fmt(r11))
+                    };
+                    let span = format!(
+                        "r15={} r11={}",
+                        victory_core::crash::span_cover_at(r15),
+                        victory_core::crash::span_cover_at(r11)
+                    );
+                    let freed = format!(
+                        "r15={} r11={}",
+                        victory_core::crash::freed_at(r15),
+                        victory_core::crash::freed_at(r11)
+                    );
+                    // Prefer the live list block (rcx); fall back to the fault VA.
+                    let owners_addr = if (0x10000..0x7fff_ffff_0000).contains(&rcx) {
+                        rcx
+                    } else {
+                        fault
+                    };
+                    let owners = victory_core::crash::owners_at(owners_addr);
                     tracing::warn!(
-                        "av-trace image+{:#x} rcx={:#x} rcx_class={} fault={:#x} fault_class={} rcx_plus={:#x} write={} kind={} si_code={} esr={:#x} host_pc={:#x} align4={} prot={} mem={}",
+                        "av-trace image+{:#x} rcx={:#x} rcx_class={} fault={:#x} fault_class={} rcx_plus={:#x} write={} kind={} si_code={} esr={:#x} host_pc={:#x} align4={} prot={} mem={} title_write={} span={} freed={} {}",
                         rip_rva.unwrap_or(c.rip as usize),
                         rcx,
                         classify_av_ptr(rcx, base.map(|b| b as u64)),
@@ -845,6 +879,10 @@ unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
                         fault & 3,
                         prot,
                         mem,
+                        title_write,
+                        span,
+                        freed,
+                        owners,
                     );
                     if let Some(base) = base {
                         let chain: Vec<usize> = backtrace(*c, stack_bounds())

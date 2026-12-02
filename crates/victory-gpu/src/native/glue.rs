@@ -47,6 +47,16 @@ pub fn describe(at: u64) -> Option<String> {
     guard.as_ref().map(|t| t.0.host.describe(at))
 }
 
+/// Live title-span cover for av-trace (no `TITLE`; needs `VICTORY_TRACE_TITLE_WRITE=1`).
+pub fn span_cover_line(at: u64) -> String {
+    crate::native::span_cover::line(at as usize)
+}
+
+/// Freed-allocator cover for av-trace (`VICTORY_TRACE_FREED=1`).
+pub fn freed_line(at: u64) -> String {
+    crate::native::freed::line(at)
+}
+
 /// What `victory_hle`'s physical-memory observer forwards its four calls to
 /// (`pool_created`, `pool_released`, `mapped`, `unmapped`): a plain handle on the pool table the
 /// native host reads, safe to call from any title thread, before or after the GPU exists.
