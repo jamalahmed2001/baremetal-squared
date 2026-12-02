@@ -1900,7 +1900,9 @@ ever being encoded (`next_piece` failed), their fills are attached to the last c
 failed or not (`Owed::attach_refund`, `Owed::pay_refund`). A submission that never committed lost
 every pass and has no GPU work in flight: the host pays all of its fills on the CPU, in order,
 with a release fence after them (`crates/victory-gpu/src/native/host.rs`), and warns the first
-time (`native host pays a lost submission's value writes on the CPU`). What a waiting queue can
+time (`native host pays a lost submission's value writes on the CPU`). Fills that waited for a
+fence value are held until that value is reached (`pay_held_fills`, #484), so they do not land
+before work they were ordered after; later lost submissions wait behind held fills. What a waiting queue can
 read early from a paid fill is nothing harmful: the fill is a plain store of the word range into
 coherent title memory plus a release fence, so a queue polling the barrier word reads the old
 value (keeps waiting) or the filled one; a partial multi-word fill just means it waits on the next
@@ -1910,6 +1912,9 @@ console has no refused submissions. Tests:
 `vertex_tests::a_submission_that_never_committed_pays_its_value_writes_on_the_cpu`,
 `vertex_tests::a_committed_failure_leaves_the_fills_to_the_backend`,
 `vertex_tests::an_uncommitted_failure_pays_every_fill_on_the_cpu`,
+`vertex_tests::an_uncommitted_failure_holds_its_fills_until_its_waits_are_reached`,
+`vertex_tests::a_later_uncommitted_failure_waits_behind_held_fills`,
+`vertex_tests::the_next_submission_pays_fills_whose_waits_are_reached`,
 `vertex_tests::a_submitted_piece_leaves_its_value_writes_to_the_gpu` and
 `owed_tests::fills_attached_after_a_piece_commit_are_paid_by_the_completion`.
 

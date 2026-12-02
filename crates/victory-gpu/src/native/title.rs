@@ -620,7 +620,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// discharge these obligations but cannot create one; every producer holds TITLE.
     #[cfg(target_os = "macos")]
     pub(super) fn timer_needed(&self) -> bool {
-        !self.held.is_empty() || !self.requested.is_empty() || self.back.has_pending()
+        !self.held.is_empty()
+            || !self.requested.is_empty()
+            || self.back.has_pending()
+            || self.host.holds_fills()
     }
 
     /// A timer pass may publish fences without running a queue pump. Give an
@@ -703,7 +706,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 self.waiting.insert(token, f);
                 continue;
             };
-            if let Err(e) = self.host.execute(&q, &[], &[(&*f, value)], &[]) {
+            if let Err(e) = self.host.execute(&q, &[], &[(&f, value)], &[]) {
                 tracing::warn!(error = %e, "frame-depth fence wait was not queued; retaining CPU hold");
                 self.waiting.insert(token, f);
                 self.held.push(queue, Item::FenceWait(token, value));
@@ -797,6 +800,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.timer_pump_handoff.pumped();
         #[cfg(target_os = "macos")]
         let _pump = Timer::counted(Metric::Pump, Metric::Pumps);
+        // Value writes of a submission that never committed, held for a fence value (#484).
+        self.host.pay_held_fills();
         if self.held.is_empty() {
             return false;
         }
@@ -894,8 +899,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             signals.push((&**f, *v));
         }
         let gpu_waits = self.pending_gpu_waits.remove(&queue).unwrap_or_default();
-        let wait_refs: Vec<(&B::Fence, u64)> =
-            gpu_waits.iter().map(|(f, v)| (&**f, *v)).collect();
+        let wait_refs: Vec<(&Rc<B::Fence>, u64)> =
+            gpu_waits.iter().map(|(f, v)| (f, *v)).collect();
         #[cfg(target_os = "macos")]
         let heap_starts = {
             super::exec::note_check_queue(queue);
@@ -1507,7 +1512,7 @@ mod scheduling_tests {
         let gate = title.fence(10, 0).unwrap();
         // Deliberately stall a backend producer. A title wait must stay CPU-side even after
         // its signal commits; the same rule applies if this producer subsequently fails.
-        title.host.execute(&producer, &[], &[(&*gate, 1)], &[]).unwrap();
+        title.host.execute(&producer, &[], &[(&gate, 1)], &[]).unwrap();
         title.signal_queue(1, 20, 0, 7);
         title.wait_queue(2, 20, 0, 7);
         assert!(title.held.holds_work(2));
@@ -1529,7 +1534,7 @@ mod scheduling_tests {
         title.ensure_queue(2).unwrap();
         // Stall producer on Metal so Signal(20)=7 is submitted but not completed.
         let gate = title.fence(10, 0).unwrap();
-        title.host.execute(&producer, &[], &[(&*gate, 1)], &[]).unwrap();
+        title.host.execute(&producer, &[], &[(&gate, 1)], &[]).unwrap();
         title.signal_queue(1, 20, 0, 7);
         title.wait_queue(2, 20, 0, 7);
         let fence20 = title.fence(20, 0).unwrap();

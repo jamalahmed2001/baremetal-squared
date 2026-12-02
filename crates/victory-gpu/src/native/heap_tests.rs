@@ -2939,7 +2939,7 @@ fn own_buffer_released_while_metal_cb_is_in_flight_stays_mapped_and_clears_heap(
     assert!(t.host.mirror(start).unwrap());
 
     let queue = t.host.backend.create_queue().unwrap();
-    let gate = t.host.backend.create_fence(0).unwrap();
+    let gate = std::rc::Rc::new(t.host.backend.create_fence(0).unwrap());
     let done = t.host.backend.create_fence(0).unwrap();
 
     let mut list = NativeList::default();

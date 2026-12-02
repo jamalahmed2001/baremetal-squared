@@ -633,10 +633,10 @@ fn descriptor_table_buffers_decode_into_metal_heap() {
 
     let q = h.backend.create_queue().unwrap();
     let (a, b) = (
-        h.backend.create_fence(0).unwrap(),
+        std::rc::Rc::new(h.backend.create_fence(0).unwrap()),
         h.backend.create_fence(0).unwrap(),
     );
-    h.execute(&q, &[&l], &[], &[(&a, 1)]).unwrap();
+    h.execute(&q, &[&l], &[], &[(&*a, 1)]).unwrap();
     h.execute(&q, &[&l2], &[(&a, 1)], &[(&b, 1)]).unwrap();
     assert!(h.backend.wait(&b, 1, 10_000));
     assert_eq!(
@@ -2145,7 +2145,7 @@ fn pool_buffers_are_resident_through_one_set_per_queue() {
         pool.write(src, &(0..N as u32).collect::<Vec<_>>());
         let pso = h.compute_pipeline(&fixture_affine(), [64, 1, 1]).unwrap();
         let qs: Vec<_> = (0..queues).map(|_| h.backend.create_queue().unwrap()).collect();
-        let f = h.backend.create_fence(0).unwrap();
+        let f = std::rc::Rc::new(h.backend.create_fence(0).unwrap());
         let mut value = 0;
         for i in 0..submissions {
             let mut l = NativeList::default();
@@ -2155,7 +2155,7 @@ fn pool_buffers_are_resident_through_one_set_per_queue() {
             l.set_compute_root_view(2, pool.va(dst));
             l.dispatch((N / 64) as u32, 1, 1).unwrap();
             value += 1;
-            h.execute(&qs[i % queues], &[&l], &[(&f, value - 1)], &[(&f, value)]).unwrap();
+            h.execute(&qs[i % queues], &[&l], &[(&f, value - 1)], &[(&*f, value)]).unwrap();
         }
         assert!(h.backend.wait(&f, value, 10_000));
         let last = submissions as u32 + 1;

@@ -112,7 +112,7 @@ impl GraphicsBackend for Capture {
 
 impl ComputeBackend for Capture {
     type Queue = ();
-    type Fence = ();
+    type Fence = std::cell::Cell<u64>;
     type Buffer = usize;
     type Pipeline = ();
     type Heap = RefCell<Vec<Option<TextureDesc>>>;
@@ -124,8 +124,8 @@ impl ComputeBackend for Capture {
     fn create_queue(&self) -> Result<(), String> {
         unreachable!()
     }
-    fn create_fence(&self, _: u64) -> Result<(), String> {
-        unreachable!()
+    fn create_fence(&self, v: u64) -> Result<Self::Fence, String> {
+        Ok(v.into())
     }
     fn host_buffer(&self, len: usize) -> Result<(usize, *mut u8), String> {
         let mut bytes = vec![0; len].into_boxed_slice();
@@ -145,14 +145,14 @@ impl ComputeBackend for Capture {
     fn submit(&self, _: &(), _: &Submission<'_, Self>) -> Result<(), String> {
         unreachable!()
     }
-    fn signal(&self, _: &(), _: u64) {
-        unreachable!()
+    fn signal(&self, f: &Self::Fence, v: u64) {
+        f.set(v);
     }
-    fn completed(&self, _: &()) -> u64 {
-        unreachable!()
+    fn completed(&self, f: &Self::Fence) -> u64 {
+        f.get()
     }
-    fn wait(&self, _: &(), _: u64, _: u64) -> bool {
-        unreachable!()
+    fn wait(&self, f: &Self::Fence, v: u64, _: u64) -> bool {
+        f.get() >= v
     }
 }
 
@@ -274,6 +274,73 @@ fn an_uncommitted_failure_pays_every_fill_on_the_cpu() {
     assert!(err.is_err(), "the backend refused the submission");
     assert_eq!(&mem[0x100..0x108], &[0xAB; 8], "the first fill was paid");
     assert_eq!(&mem[0x200..0x204], &[0x5A; 4], "the second fill was paid");
+}
+
+/// A submission that never committed waited for a fence value: its fills come after that value is
+/// reached, not at once (#484). Until then the host holds them.
+#[test]
+fn an_uncommitted_failure_holds_its_fills_until_its_waits_are_reached() {
+    use std::rc::Rc;
+    let backend = Capture::default();
+    backend.refuse.replace(Some((false, vec![])));
+    let host = NativeHost::new(backend);
+    let mem = vec![0u8; 0x4000].into_boxed_slice();
+    let alias = aliased_pool(&host, &mem);
+    let gate = Rc::new(host.backend.create_fence(0).unwrap());
+    let mut list = NativeList::default();
+    list.fill(alias + 0x100, 8, 0xAB);
+    let err = host.execute(&(), &[&list], &[(&gate, 1)], &[]);
+    assert!(err.is_err(), "the backend refused the submission");
+    assert_eq!(&mem[0x100..0x108], &[0; 8], "the fill landed before the value it waited for");
+    assert!(host.holds_fills());
+    assert_eq!(host.pay_held_fills(), (0, 1), "the wait is not reached yet");
+    assert_eq!(&mem[0x100..0x108], &[0; 8]);
+    host.backend.signal(&gate, 1);
+    assert_eq!(host.pay_held_fills(), (1, 0), "the wait is reached");
+    assert_eq!(&mem[0x100..0x108], &[0xAB; 8], "the fill was paid");
+    assert!(!host.holds_fills());
+}
+
+/// Fills held for a wait keep their order: a later lost submission with no wait of its own is held
+/// behind them (#484).
+#[test]
+fn a_later_uncommitted_failure_waits_behind_held_fills() {
+    use std::rc::Rc;
+    let backend = Capture::default();
+    backend.refuse.replace(Some((false, vec![])));
+    let host = NativeHost::new(backend);
+    let mem = vec![0u8; 0x4000].into_boxed_slice();
+    let alias = aliased_pool(&host, &mem);
+    let gate = Rc::new(host.backend.create_fence(0).unwrap());
+    let mut first = NativeList::default();
+    first.fill(alias + 0x100, 4, 0x11);
+    assert!(host.execute(&(), &[&first], &[(&gate, 1)], &[]).is_err());
+    let mut second = NativeList::default();
+    second.fill(alias + 0x100, 4, 0x22);
+    assert!(host.execute(&(), &[&second], &[], &[]).is_err());
+    assert_eq!(&mem[0x100..0x104], &[0; 4], "the later fill went ahead of the held one");
+    host.backend.signal(&gate, 1);
+    assert_eq!(host.pay_held_fills(), (2, 0));
+    assert_eq!(&mem[0x100..0x104], &[0x22; 4], "the fills landed in queue order");
+}
+
+/// A held fill whose wait is reached is paid by the next submission, with no other call (#484).
+#[test]
+fn the_next_submission_pays_fills_whose_waits_are_reached() {
+    use std::rc::Rc;
+    let backend = Capture::default();
+    backend.refuse.replace(Some((false, vec![])));
+    let host = NativeHost::new(backend);
+    let mem = vec![0u8; 0x4000].into_boxed_slice();
+    let alias = aliased_pool(&host, &mem);
+    let gate = Rc::new(host.backend.create_fence(0).unwrap());
+    let mut list = NativeList::default();
+    list.fill(alias + 0x100, 4, 0x33);
+    assert!(host.execute(&(), &[&list], &[(&gate, 1)], &[]).is_err());
+    host.backend.signal(&gate, 1);
+    host.backend.refuse.replace(None);
+    host.execute(&(), &[], &[], &[]).unwrap();
+    assert_eq!(&mem[0x100..0x104], &[0x33; 4], "the next submission paid the held fill");
 }
 
 #[test]
