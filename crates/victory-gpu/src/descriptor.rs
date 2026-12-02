@@ -554,6 +554,8 @@ pub(crate) enum View {
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
+    /// Lazily allocated by the optional census. Zero means no key for this entry.
+    placed_keys: Vec<usize>,
     index: std::collections::BTreeMap<View, u32>,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
@@ -562,6 +564,7 @@ struct Views {
 
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     list: Vec::new(),
+    placed_keys: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
@@ -637,6 +640,9 @@ pub(crate) fn forget(resource: usize) {
         }
         views.index.remove(&view);
         views.list[i as usize].1 = generation.wrapping_add(1).max(1);
+        if let Some(key) = views.placed_keys.get_mut(i as usize) {
+            *key = 0;
+        }
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -715,6 +721,36 @@ pub(crate) fn view_records() -> ViewRecords {
 impl ViewRecords {
     /// The view `record` (tag, index, generation) names, if it is current.
     pub(crate) fn get(&self, record: [u8; 12]) -> Result<&View, RecordError> {
+        self.entry(record).map(|(_, view)| view)
+    }
+
+    /// Decode every live record. A placement replacement or copy selects the entry named
+    /// by the new bytes. The census resolves alias ownership separately.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn census_key(&mut self, record: [u8; 12], cache: bool) -> Option<usize> {
+        let (index, view) = self.entry(record).ok()?;
+        match view {
+            View::Shader(resource, _) | View::Unordered(resource, ..) => Some(*resource),
+            View::Placed(_, description, view) => {
+                if cache && let Some(&key) = self.0.placed_keys.get(index).filter(|&&key| key != 0) {
+                    return Some(key);
+                }
+                let address = u64::from(view[10]) | u64::from(view[11]) << 32;
+                if !cache {
+                    return Some(crate::native::textures::placed_key(address, description));
+                }
+                let key = crate::native::textures::placed_key_once(address, description);
+                if index >= self.0.placed_keys.len() {
+                    self.0.placed_keys.resize(index + 1, 0);
+                }
+                self.0.placed_keys[index] = key;
+                Some(key)
+            }
+            _ => None,
+        }
+    }
+
+    fn entry(&self, record: [u8; 12]) -> Result<(usize, &View), RecordError> {
         let [tag, i, generation] = std::array::from_fn(|n| {
             u32::from_le_bytes(record[n * 4..][..4].try_into().expect("record word"))
         });
@@ -725,7 +761,7 @@ impl ViewRecords {
         if *current != generation {
             return Err(RecordError::Stale);
         }
-        Ok(view)
+        Ok((i as usize, view))
     }
 }
 

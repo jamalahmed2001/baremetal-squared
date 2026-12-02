@@ -117,7 +117,17 @@ mod descriptor_batch;
 mod mirror_cache;
 #[path = "table_clean.rs"]
 mod table_clean;
+#[cfg(target_os = "macos")]
+mod texture_census;
 pub use mirror_cache::DescriptorBackend;
+
+/// `VICTORY_TEXTURE_CENSUS_CACHE=1`: cache placed-view keys across budget census scans.
+#[cfg(target_os = "macos")]
+fn texture_census_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("VICTORY_TEXTURE_CENSUS_CACHE").as_deref(), Ok("1")))
+}
+
 
 pub struct NativeHost<B: DescriptorBackend> {
     pub backend: B,
@@ -3600,40 +3610,52 @@ impl<B: DescriptorBackend> NativeHost<B> {
     where
         B: 'a,
     {
-        use crate::descriptor::View;
-        let (mut tables, mut named) = (std::collections::HashSet::new(), std::collections::HashSet::new());
-        for cmd in lists.flat_map(|l| &l.cmds) {
-            let (root, binding) = match cmd {
-                Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
-                Cmd::Draw { root, binding, .. } => (root, binding.as_deref()),
-                _ => continue,
-            };
-            for (slot, r) in root.iter().enumerate() {
-                let Some(Root::Table(h, at)) = r else { continue };
-                let span = Self::table_span(h, slot, *at, binding);
-                if h.kind != HeapKind::Resource || !tables.insert((h.start, span.clone())) {
-                    continue;
-                }
-                let step = Self::step(h.kind) as usize;
-                let mut records = vec![0u8; span.len() * step];
-                if !super::safe_read((h.start + (span.start * step) as u64) as *const u8, &mut records) {
-                    continue;
-                }
-                for (i, record) in records.chunks(step).enumerate() {
-                    if record[..12] == [0; 12] {
+        #[cfg(target_os = "macos")]
+        {
+            Self::resources_named_with_cache(lists, texture_census_cache())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            use crate::descriptor::View;
+            let (mut tables, mut named) =
+                (std::collections::HashSet::new(), std::collections::HashSet::new());
+            for cmd in lists.flat_map(|l| &l.cmds) {
+                let (root, binding) = match cmd {
+                    Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
+                    Cmd::Draw { root, binding, .. } => (root, binding.as_deref()),
+                    _ => continue,
+                };
+                for (slot, r) in root.iter().enumerate() {
+                    let Some(Root::Table(h, at)) = r else { continue };
+                    let span = Self::table_span(h, slot, *at, binding);
+                    if h.kind != HeapKind::Resource || !tables.insert((h.start, span.clone())) {
                         continue;
                     }
-                    match crate::descriptor::view(h.start + ((span.start + i) * step) as u64) {
-                        Some(View::Shader(r, _) | View::Unordered(r, ..)) => named.insert(r),
-                        Some(View::Placed(_, res, d)) => {
-                            named.insert(super::textures::placed_key(u64::from(d[10]) | u64::from(d[11]) << 32, &res))
+                    let step = Self::step(h.kind) as usize;
+                    let mut records = vec![0u8; span.len() * step];
+                    if !super::safe_read(
+                        (h.start + (span.start * step) as u64) as *const u8,
+                        &mut records,
+                    ) {
+                        continue;
+                    }
+                    for (i, record) in records.chunks(step).enumerate() {
+                        if record[..12] == [0; 12] {
+                            continue;
                         }
-                        _ => continue,
-                    };
+                        match crate::descriptor::view(h.start + ((span.start + i) * step) as u64) {
+                            Some(View::Shader(r, _) | View::Unordered(r, ..)) => named.insert(r),
+                            Some(View::Placed(_, res, d)) => named.insert(super::textures::placed_key(
+                                u64::from(d[10]) | u64::from(d[11]) << 32,
+                                &res,
+                            )),
+                            _ => continue,
+                        };
+                    }
                 }
             }
+            named
         }
-        named
     }
 
     /// Whether any texture is given up under the texture budget and not made again.
