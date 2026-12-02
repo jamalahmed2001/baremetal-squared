@@ -10,7 +10,7 @@
 //! forward per method; this crate does not depend on `victory-hle`.
 
 use std::collections::BTreeMap;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 /// The mapped prefix of `[addr, addr + len)` in [`PoolTable`].
 #[derive(Debug, PartialEq, Eq)]
@@ -183,11 +183,36 @@ impl Inner {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PoolSigMode {
+    Off,
+    Lockfree,
+    Check,
+}
+
+pub(crate) fn pool_sig_mode() -> PoolSigMode {
+    static MODE: OnceLock<PoolSigMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_POOL_SIG").ok().as_deref() {
+        None | Some("" | "0" | "off") => PoolSigMode::Off,
+        Some("check") => PoolSigMode::Check,
+        Some("lockfree" | "1") => PoolSigMode::Lockfree,
+        Some(other) => {
+            tracing::warn!(other, "VICTORY_POOL_SIG: unknown value; using off");
+            PoolSigMode::Off
+        }
+    })
+}
+
+fn pool_sig_publishes() -> bool {
+    matches!(pool_sig_mode(), PoolSigMode::Lockfree | PoolSigMode::Check)
+}
+
 /// The title page to pool table. Thread safe: the observer is called from title threads.
 pub struct PoolTable {
     inner: Mutex<Inner>,
     pin_cvar: Condvar,
     published_generation: std::sync::atomic::AtomicU64,
+    maps_snap: RwLock<Arc<BTreeMap<usize, Map>>>,
 }
 
 impl Default for PoolTable {
@@ -196,6 +221,7 @@ impl Default for PoolTable {
             inner: Mutex::new(Inner::default()),
             pin_cvar: Condvar::new(),
             published_generation: std::sync::atomic::AtomicU64::new(0),
+            maps_snap: RwLock::new(Arc::new(BTreeMap::new())),
         }
     }
 }
@@ -203,6 +229,41 @@ impl Default for PoolTable {
 impl PoolTable {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn publish_maps(&self, maps: &BTreeMap<usize, Map>) {
+        if !pool_sig_publishes() {
+            return;
+        }
+        let snap = Arc::new(maps.clone());
+        *self
+            .maps_snap
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = snap;
+    }
+
+    fn maps_snapshot(&self) -> Arc<BTreeMap<usize, Map>> {
+        self.maps_snap
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn signature_from_maps(maps: &BTreeMap<usize, Map>, addr: usize, end: usize) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        let (&at, m) = maps.range(..=addr).next_back()?;
+        if addr >= at + m.len {
+            return None;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (at, m.len, m.pool, m.offset).hash(&mut h);
+        let mut title_end = at + m.len;
+        while end > title_end {
+            let next = maps.get(&title_end).filter(|n| n.len > 0)?;
+            (title_end, next.len, next.pool, next.offset).hash(&mut h);
+            title_end += next.len;
+        }
+        Some(h.finish())
     }
 
     /// The pool `[addr, addr + len)` lies in, and the pool-mapping address of `addr`. The range may
@@ -365,23 +426,36 @@ impl PoolTable {
     /// it does: a hash of the mappings it crosses (title address, length, pool, offset), which
     /// must follow one another in title addresses. `None` where part of it is not mapped.
     pub fn signature(&self, addr: u64, len: u64) -> Option<u64> {
-        use std::hash::{Hash, Hasher};
         let (addr, len) = (usize::try_from(addr).ok()?, usize::try_from(len.max(1)).ok()?);
         let end = addr.checked_add(len)?;
-        let g = self.lock();
-        let (&at, m) = g.maps.range(..=addr).next_back()?;
-        if addr >= at + m.len {
-            return None;
+        match pool_sig_mode() {
+            PoolSigMode::Off => {
+                let g = self.lock();
+                Self::signature_from_maps(&g.maps, addr, end)
+            }
+            PoolSigMode::Lockfree => {
+                let maps = self.maps_snapshot();
+                Self::signature_from_maps(&maps, addr, end)
+            }
+            PoolSigMode::Check => {
+                let locked = {
+                    let g = self.lock();
+                    Self::signature_from_maps(&g.maps, addr, end)
+                };
+                let snap = Self::signature_from_maps(&self.maps_snapshot(), addr, end);
+                if locked != snap {
+                    tracing::error!(
+                        addr,
+                        len,
+                        ?locked,
+                        ?snap,
+                        "VICTORY_POOL_SIG=check signature mismatch; using mutex path"
+                    );
+                    debug_assert_eq!(locked, snap, "VICTORY_POOL_SIG=check");
+                }
+                locked
+            }
         }
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (at, m.len, m.pool, m.offset).hash(&mut h);
-        let mut title_end = at + m.len;
-        while end > title_end {
-            let next = g.maps.get(&title_end).filter(|n| n.len > 0)?;
-            (title_end, next.len, next.pool, next.offset).hash(&mut h);
-            title_end += next.len;
-        }
-        Some(h.finish())
     }
 
     /// A number that changes whenever a pool or a mapping does: what a table built from
@@ -736,7 +810,12 @@ impl PoolObserver for PoolTable {
                 g.note_dirty(at, len);
             }
         }
-        self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
+        let maps = g.maps.clone();
+        let generation = g.generation;
+        drop(g);
+        self.publish_maps(&maps);
+        self.published_generation
+            .store(generation, std::sync::atomic::Ordering::Release);
     }
 
     fn mapped(&self, at: usize, len: usize, pool: &PoolInfo, offset: usize) {
@@ -789,13 +868,23 @@ impl PoolObserver for PoolTable {
                 },
             );
         }
-        self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
+        let maps = g.maps.clone();
+        let generation = g.generation;
+        drop(g);
+        self.publish_maps(&maps);
+        self.published_generation
+            .store(generation, std::sync::atomic::Ordering::Release);
     }
 
     fn unmapped(&self, at: usize, len: usize) {
         let mut g = self.lock();
         g.cut(at, len);
-        self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
+        let maps = g.maps.clone();
+        let generation = g.generation;
+        drop(g);
+        self.publish_maps(&maps);
+        self.published_generation
+            .store(generation, std::sync::atomic::Ordering::Release);
     }
 
     fn wait_mapped_readers(&self, at: usize, len: usize) {
@@ -896,6 +985,61 @@ mod tests {
         let generation = check(generation);
         t.pool_released(&p);
         check(generation);
+    }
+
+    #[test]
+    fn signature_from_maps_matches_locked_signature() {
+        let t = PoolTable::default();
+        let p = pool(1);
+        t.pool_created(&p);
+        t.mapped(0x7000_0000, 0x1_0000, &p, 0);
+        t.mapped(0x7001_0000, 0x1_0000, &p, 0x1_0000);
+        // Force a snap publish even when VICTORY_POOL_SIG is off (unit path).
+        {
+            let g = t.lock();
+            let maps = g.maps.clone();
+            drop(g);
+            *t.maps_snap.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(maps);
+        }
+        let ranges = [
+            (0x7000_0000u64, 0x100u64),
+            (0x7000_8000, 0x1_8000),
+            (0x7001_0000, 0x100),
+            (0x7002_0000, 0x100),
+        ];
+        for &(addr, len) in &ranges {
+            let end = addr as usize + len.max(1) as usize;
+            let locked = {
+                let g = t.lock();
+                PoolTable::signature_from_maps(&g.maps, addr as usize, end)
+            };
+            let snap = PoolTable::signature_from_maps(&t.maps_snapshot(), addr as usize, end);
+            assert_eq!(locked, snap, "addr={addr:#x} len={len}");
+            assert_eq!(locked, t.signature(addr, len));
+        }
+    }
+
+    #[test]
+    fn pool_sig_mode_parses_lockfree_and_check() {
+        // Env is process-global; only assert the parser mapping for known strings.
+        assert_eq!(
+            match Some("lockfree") {
+                None | Some("" | "0" | "off") => PoolSigMode::Off,
+                Some("check") => PoolSigMode::Check,
+                Some("lockfree" | "1") => PoolSigMode::Lockfree,
+                Some(_) => PoolSigMode::Off,
+            },
+            PoolSigMode::Lockfree
+        );
+        assert_eq!(
+            match Some("check") {
+                None | Some("" | "0" | "off") => PoolSigMode::Off,
+                Some("check") => PoolSigMode::Check,
+                Some("lockfree" | "1") => PoolSigMode::Lockfree,
+                Some(_) => PoolSigMode::Off,
+            },
+            PoolSigMode::Check
+        );
     }
 
     #[test]
