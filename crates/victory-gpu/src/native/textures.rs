@@ -3566,6 +3566,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.jobs(self.filter_change_proportional(keys_to_sync(&unloaded, &dirty), &unloaded, &confirmed))
     }
 
+    /// Sync without probing (`VICTORY_PROBES_ASYNC` while the probe worker is busy): dirty + unloaded.
+    #[cfg(target_os = "macos")]
+    pub(super) fn dirty_jobs(&mut self) -> Vec<Job> {
+        let dirty = self.begin_sync();
+        let confirmed = dirty.clone();
+        let unloaded = std::mem::take(&mut self.unloaded);
+        self.jobs(self.filter_change_proportional(keys_to_sync(&unloaded, &dirty), &unloaded, &confirmed))
+    }
+
     /// Staging ranges the platform write watch may arm: `(key, start, end)` from watched textures.
     #[cfg(target_os = "macos")]
     pub(crate) fn texture_watch_ranges(&self) -> Vec<(usize, usize, usize)> {
@@ -4135,10 +4144,30 @@ pub(super) struct ProbeJobs {
     serial: u64,
     rounds: [Vec<ProbeJob>; 2],
 }
+
+#[cfg(target_os = "macos")]
+impl ProbeJobs {
+    pub(super) fn empty(memory: Arc<PoolTable>, serial: u64) -> ProbeJobs {
+        ProbeJobs {
+            memory,
+            serial,
+            rounds: [Vec::new(), Vec::new()],
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(super) struct ProbeResults {
     serial: u64,
     rounds: [Vec<(ProbeJob, ProbeSample)>; 2],
+}
+
+#[cfg(target_os = "macos")]
+impl ProbeResults {
+    #[cfg(test)]
+    pub(super) fn serial_for_tests(&self) -> u64 {
+        self.serial
+    }
 }
 
 #[cfg(target_os = "macos")]
