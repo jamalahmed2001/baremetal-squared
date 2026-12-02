@@ -196,8 +196,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
 
         for (identity, (heap, mut spans)) in heaps {
-            // Inaccessible and partially readable heaps keep the ordered kernel-read path.
-            if !self.records_readable(heap) {
+            let mapped = crate::native::mapped_read::wanted();
+            // Inaccessible / unpinned heaps keep the ordered kernel-read path.
+            if !mapped && !self.records_readable(heap) {
                 continue;
             }
             let step = Self::step(heap.kind);
@@ -211,10 +212,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     frame_time::count(Metric::RecordLoads, 1);
                 }
                 quick.clear();
-                self.classify_changes(heap, span, dependencies, &mut quick, |index| {
-                    // SAFETY: records_readable covers the whole heap, including this slot.
+                let load = |index: usize| {
+                    // SAFETY: caller pinned the span or records_readable covers the heap.
                     unsafe { record_loaded(heap.start + index as u64 * step) }
-                });
+                };
+                let classified = if mapped {
+                    let start = (heap.start + (span.start as u64) * step) as usize;
+                    let len = span.len().saturating_mul(step as usize);
+                    crate::native::mapped_read::with_pinned_title(&self.memory, start, len, || {
+                        self.classify_changes(heap, span.clone(), dependencies, &mut quick, load);
+                    })
+                    .is_some()
+                } else {
+                    self.classify_changes(heap, span.clone(), dependencies, &mut quick, load);
+                    true
+                };
+                if !classified {
+                    continue;
+                }
                 for &(index, record, kind) in &quick {
                     if !self.stage_batch_entry(
                         heap,
