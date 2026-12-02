@@ -74,6 +74,9 @@ pub trait Observer: Send + Sync {
     fn mapped(&self, _at: usize, _len: usize, _pool: &PoolInfo, _offset: usize) {}
     /// `[at, at + len)` of title memory shows no pool any more.
     fn unmapped(&self, _at: usize, _len: usize) {}
+    /// After [`Self::unmapped`], wait until direct mapped readers of `[at, at + len)` drop so
+    /// the physical unmap cannot fault a concurrent host memcpy. Default: no-op.
+    fn wait_mapped_readers(&self, _at: usize, _len: usize) {}
     /// Whether a released pool's own mapping stays until [`let_go_of_pool`] is called with its
     /// id, rather than going when [`Self::pool_released`] returns: for a GPU backend whose queued
     /// work may still reach the pool through a buffer over that mapping.
@@ -1565,6 +1568,8 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         victory_gpu::title_memory_remapped(from, to - from);
         if let Some(observer) = observer() {
             observer.unmapped(from, to - from);
+            // Defer physical unmap until VICTORY_MAPPED_READ pins drop (PoolTable).
+            observer.wait_mapped_readers(from, to - from);
         }
         #[cfg(target_os = "macos")]
         let metal = slice.pool.metal.is_some();
