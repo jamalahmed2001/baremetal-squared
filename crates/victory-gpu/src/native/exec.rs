@@ -3,8 +3,8 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use super::title::Title;
 use victory_metal::metal::Metal;
@@ -21,7 +21,18 @@ thread_local! {
     static CURRENT_QUEUE: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
+/// Process-wide test override so scoped threads see the same `VICTORY_EXEC` mode.
+#[cfg(test)]
+static TEST_MODE: AtomicU8 = AtomicU8::new(0); // 0=unset, 1=Off, 2=Check, 3=Parallel
+
 pub(crate) fn mode() -> Mode {
+    #[cfg(test)]
+    match TEST_MODE.load(Ordering::Acquire) {
+        1 => return Mode::Off,
+        2 => return Mode::Check,
+        3 => return Mode::Parallel,
+        _ => {}
+    }
     if let Some(m) = OVERRIDE.get() {
         return m;
     }
@@ -51,11 +62,23 @@ pub(crate) fn checking() -> bool {
     matches!(mode(), Mode::Check)
 }
 
+/// TITLE-free pump path (`=parallel` or overlapping `=check`).
+pub(crate) fn title_free() -> bool {
+    matches!(mode(), Mode::Parallel | Mode::Check)
+}
+
 #[cfg(test)]
 pub(crate) fn with_mode<R>(m: Mode, f: impl FnOnce() -> R) -> R {
+    let code = match m {
+        Mode::Off => 1u8,
+        Mode::Check => 2,
+        Mode::Parallel => 3,
+    };
+    let prev_atomic = TEST_MODE.swap(code, Ordering::AcqRel);
     let prev = OVERRIDE.replace(Some(m));
     let r = f();
     OVERRIDE.set(prev);
+    TEST_MODE.store(prev_atomic, Ordering::Release);
     r
 }
 
@@ -66,6 +89,8 @@ pub(crate) enum Site {
     RemirrorHeap(u64),
     /// Backend residency set commits (`host.rs` make_resident / Metal heap sets).
     Residency,
+    /// Shared Title maps (pending_writes / stats / gpu_epoch) without a title fence.
+    Title,
 }
 
 thread_local! {
@@ -74,9 +99,16 @@ thread_local! {
 
 static CHECK_ON: AtomicBool = AtomicBool::new(false);
 
-thread_local! {
-    static TOUCHES: Cell<Option<*mut HashMap<usize, HashSet<Site>>>> = const { Cell::new(None) };
-    static FENCED: Cell<*mut HashSet<(usize, usize)>> = const { Cell::new(std::ptr::null_mut()) };
+struct CheckState {
+    touches: HashMap<usize, HashSet<Site>>,
+    fenced: HashSet<(usize, usize)>,
+}
+
+static CHECK_STATE: Mutex<Option<CheckState>> = Mutex::new(None);
+/// Title fence edges recorded under TITLE (before check_around_pump) while `=check`.
+fn known_fences() -> &'static Mutex<HashSet<(usize, usize)>> {
+    static KNOWN: OnceLock<Mutex<HashSet<(usize, usize)>>> = OnceLock::new();
+    KNOWN.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 static CONFLICTS: AtomicU64 = AtomicU64::new(0);
@@ -84,10 +116,17 @@ static PUMPS_RELEASED: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_ENCODES: AtomicU32 = AtomicU32::new(0);
 static MAX_CONCURRENT: AtomicUsize = AtomicUsize::new(0);
 static RESIDENCY_BUSY: AtomicBool = AtomicBool::new(false);
+static PENDING_WRITES_BUSY: AtomicBool = AtomicBool::new(false);
 
 /// Coarse slots to keep order on the same remirror heap without a process mutex.
 static HEAP_BUSY: [AtomicBool; 64] = [const { AtomicBool::new(false) }; 64];
 static QUEUE_BUSY: [AtomicBool; 64] = [const { AtomicBool::new(false) }; 64];
+
+/// Pieces / refused under parallel (Title.stats races otherwise).
+static PIECES: AtomicU64 = AtomicU64::new(0);
+static REFUSED: AtomicU64 = AtomicU64::new(0);
+static WAITED: AtomicU64 = AtomicU64::new(0);
+static GPU_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn heap_slot(start: u64) -> usize {
     (start as usize).wrapping_mul(0x9E3779B1) % HEAP_BUSY.len()
@@ -115,6 +154,10 @@ pub(crate) fn note_residency() {
     touch(Site::Residency);
 }
 
+pub(crate) fn note_title() {
+    touch(Site::Title);
+}
+
 pub(crate) fn clear_check_queue() {
     CHECK_QUEUE.set(None);
     CURRENT_QUEUE.set(None);
@@ -124,25 +167,32 @@ pub(crate) fn touch(site: Site) {
     if !checking() || !CHECK_ON.load(Ordering::Relaxed) {
         return;
     }
-    let Some(q) = CHECK_QUEUE.get() else { return };
-    TOUCHES.with(|cell| {
-        let Some(ptr) = cell.get() else { return };
-        // SAFETY: pointer live only for `check_around_pump` on this thread.
-        let map = unsafe { &mut *ptr };
-        map.entry(q).or_default().insert(site);
-    });
+    let Some(q) = CHECK_QUEUE.get().or_else(|| CURRENT_QUEUE.get()) else {
+        return;
+    };
+    let Ok(mut guard) = CHECK_STATE.lock() else {
+        return;
+    };
+    if let Some(state) = guard.as_mut() {
+        state.touches.entry(q).or_default().insert(site);
+    }
 }
 
 pub(crate) fn note_fence_edge(producer: usize, waiter: usize) {
-    if !checking() || !CHECK_ON.load(Ordering::Relaxed) || producer == waiter {
+    if !checking() || producer == waiter {
         return;
     }
-    let ptr = FENCED.get();
-    if ptr.is_null() {
+    if let Ok(mut known) = known_fences().lock() {
+        known.insert((producer, waiter));
+    }
+    if !CHECK_ON.load(Ordering::Relaxed) {
         return;
     }
-    // SAFETY: pointer live only for `check_around_pump` on this thread.
-    unsafe { (*ptr).insert((producer, waiter)) };
+    if let Ok(mut guard) = CHECK_STATE.lock() {
+        if let Some(state) = guard.as_mut() {
+            state.fenced.insert((producer, waiter));
+        }
+    }
 }
 
 fn ordered(fenced: &HashSet<(usize, usize)>, a: usize, b: usize) -> bool {
@@ -180,17 +230,30 @@ fn report_conflicts(
 }
 
 pub(crate) fn check_around_pump(pump: impl FnOnce()) -> u64 {
-    let mut touches: HashMap<usize, HashSet<Site>> = HashMap::new();
-    let mut fenced: HashSet<(usize, usize)> = HashSet::new();
+    let prior = known_fences()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    {
+        let mut guard = CHECK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CheckState {
+            touches: HashMap::new(),
+            fenced: prior,
+        });
+    }
     CHECK_ON.store(true, Ordering::Release);
-    TOUCHES.set(Some((&mut touches) as *mut _));
-    FENCED.set((&mut fenced) as *mut _);
     pump();
-    FENCED.set(std::ptr::null_mut());
-    TOUCHES.set(None);
     CHECK_ON.store(false, Ordering::Release);
     clear_check_queue();
-    let n = report_conflicts(&touches, &fenced);
+    let state = CHECK_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_else(|| CheckState {
+            touches: HashMap::new(),
+            fenced: HashSet::new(),
+        });
+    let n = report_conflicts(&state.touches, &state.fenced);
     if n > 0 {
         panic!(
             "VICTORY_EXEC=check: {n} unfenced shared mutable touch(es) between title queues (fail closed)"
@@ -216,7 +279,7 @@ pub(crate) fn with_remirror_order<R>(starts: &[u64], f: impl FnOnce() -> R) -> R
     r
 }
 
-/// Keep order on residency set commits only.
+/// Keep order on residency set commits only (`make_resident`, not whole execute).
 pub(crate) fn with_residency_order<R>(f: impl FnOnce() -> R) -> R {
     note_residency();
     while RESIDENCY_BUSY.swap(true, Ordering::AcqRel) {
@@ -225,6 +288,33 @@ pub(crate) fn with_residency_order<R>(f: impl FnOnce() -> R) -> R {
     let r = f();
     RESIDENCY_BUSY.store(false, Ordering::Release);
     r
+}
+
+/// Order for Title.pending_writes (and promote_waits reads of it).
+pub(crate) fn with_pending_writes_order<R>(f: impl FnOnce() -> R) -> R {
+    note_title();
+    while PENDING_WRITES_BUSY.swap(true, Ordering::AcqRel) {
+        std::thread::yield_now();
+    }
+    let r = f();
+    PENDING_WRITES_BUSY.store(false, Ordering::Release);
+    r
+}
+
+pub(crate) fn note_piece() {
+    PIECES.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_refused() {
+    REFUSED.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_waited(n: u64) {
+    WAITED.fetch_add(n, Ordering::Relaxed);
+}
+
+pub(crate) fn note_gpu_epoch() {
+    GPU_EPOCH.fetch_add(1, Ordering::Relaxed);
 }
 
 fn enter_queue(queue: usize) {
@@ -253,11 +343,34 @@ pub(crate) fn active_encodes() -> u32 {
 /// Step 2/3: drain one queue with TITLE released. No process SUBMIT — queues overlap.
 pub(crate) fn pump_title_free(title: &mut Title<Metal>, queue: usize) {
     enter_queue(queue);
+    note_check_queue(queue);
     CURRENT_QUEUE.set(Some(queue));
     let _ = title.pump_queue(queue);
     CURRENT_QUEUE.set(None);
+    clear_check_queue();
     leave_queue(queue);
     PUMPS_RELEASED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Overlap TITLE-free pumps for every pending queue (check / multi-queue drain).
+pub(crate) fn pump_pending_title_free(title: &mut Title<Metal>, queues: &[usize]) {
+    if queues.is_empty() {
+        return;
+    }
+    if queues.len() == 1 {
+        pump_title_free(title, queues[0]);
+        return;
+    }
+    let addr = title as *mut Title<Metal> as usize;
+    std::thread::scope(|scope| {
+        for &q in queues {
+            scope.spawn(move || {
+                // SAFETY: per-queue FIFO ownership + site order; alias is the parallel contract.
+                let t = unsafe { &mut *(addr as *mut Title<Metal>) };
+                pump_title_free(t, q);
+            });
+        }
+    });
 }
 
 pub(crate) fn pumps_released() -> u64 {
@@ -279,11 +392,17 @@ pub(crate) fn reset_counters() {
     PUMPS_RELEASED.store(0, Ordering::Relaxed);
     MAX_CONCURRENT.store(0, Ordering::Relaxed);
     ACTIVE_ENCODES.store(0, Ordering::Relaxed);
+    PIECES.store(0, Ordering::Relaxed);
+    REFUSED.store(0, Ordering::Relaxed);
+    WAITED.store(0, Ordering::Relaxed);
+    GPU_EPOCH.store(0, Ordering::Relaxed);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
     #[test]
@@ -305,6 +424,16 @@ mod tests {
         let mut touches: HashMap<usize, HashSet<Site>> = HashMap::new();
         touches.insert(1, HashSet::from([Site::RemirrorHeap(0x1000)]));
         touches.insert(2, HashSet::from([Site::RemirrorHeap(0x1000)]));
+        assert_eq!(report_conflicts(&touches, &HashSet::new()), 1);
+        reset_counters();
+    }
+
+    #[test]
+    fn check_fail_closes_on_unfenced_title() {
+        reset_counters();
+        let mut touches: HashMap<usize, HashSet<Site>> = HashMap::new();
+        touches.insert(1, HashSet::from([Site::Title]));
+        touches.insert(2, HashSet::from([Site::Title]));
         assert_eq!(report_conflicts(&touches, &HashSet::new()), 1);
         reset_counters();
     }
@@ -349,6 +478,56 @@ mod tests {
     }
 
     #[test]
+    fn check_around_pump_fails_on_unfenced_title_touch() {
+        reset_counters();
+        with_mode(Mode::Check, || {
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                check_around_pump(|| {
+                    note_check_queue(1);
+                    note_title();
+                    clear_check_queue();
+                    note_check_queue(2);
+                    note_title();
+                    clear_check_queue();
+                })
+            }));
+            assert!(panicked.is_err(), "check must fail-close on shared Title without a fence");
+        });
+        reset_counters();
+    }
+
+    #[test]
+    fn wait_if_encoding_blocks_while_title_free_encode_active() {
+        reset_counters();
+        with_mode(Mode::Parallel, || {
+            let ready = Barrier::new(2);
+            let guest_done = AtomicBool::new(false);
+            let saw_guest_blocked = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    enter_queue(9);
+                    ready.wait();
+                    std::thread::sleep(Duration::from_millis(40));
+                    saw_guest_blocked.store(!guest_done.load(Ordering::SeqCst), Ordering::SeqCst);
+                    leave_queue(9);
+                });
+                scope.spawn(|| {
+                    ready.wait();
+                    super::super::packet::wait_if_encoding();
+                    guest_done.store(true, Ordering::SeqCst);
+                    assert!(!encoding_active());
+                });
+            });
+            assert!(
+                saw_guest_blocked.load(Ordering::SeqCst),
+                "guest with_title path must wait on encoding_active"
+            );
+            assert!(guest_done.load(Ordering::SeqCst));
+        });
+        reset_counters();
+    }
+
+    #[test]
     fn two_queues_replay_concurrently() {
         reset_counters();
         let in_replay = AtomicUsize::new(0);
@@ -381,6 +560,49 @@ mod tests {
             max_concurrent() >= 2,
             "ACTIVE_ENCODES peak {}, want >= 2",
             max_concurrent()
+        );
+        reset_counters();
+    }
+
+    #[test]
+    fn residency_order_does_not_serialize_whole_replay() {
+        reset_counters();
+        let in_replay = AtomicUsize::new(0);
+        let replay_overlap = AtomicUsize::new(0);
+        let in_resident = AtomicUsize::new(0);
+        let resident_overlap = AtomicUsize::new(0);
+        let ready = Barrier::new(2);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                let in_replay = &in_replay;
+                let replay_overlap = &replay_overlap;
+                let in_resident = &in_resident;
+                let resident_overlap = &resident_overlap;
+                let ready = &ready;
+                scope.spawn(move || {
+                    ready.wait();
+                    let c = in_replay.fetch_add(1, Ordering::SeqCst) + 1;
+                    replay_overlap.fetch_max(c, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(30));
+                    with_residency_order(|| {
+                        let r = in_resident.fetch_add(1, Ordering::SeqCst) + 1;
+                        resident_overlap.fetch_max(r, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(5));
+                        in_resident.fetch_sub(1, Ordering::SeqCst);
+                    });
+                    in_replay.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert!(
+            replay_overlap.load(Ordering::SeqCst) >= 2,
+            "two queues must overlap outside residency, peak={}",
+            replay_overlap.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            resident_overlap.load(Ordering::SeqCst),
+            1,
+            "residency step must stay exclusive"
         );
         reset_counters();
     }
