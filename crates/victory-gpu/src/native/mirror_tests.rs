@@ -85,6 +85,9 @@ impl DescriptorBackend for Recording {
     fn descriptor_with_words(&self, entry: &Self::Descriptor, words: [u64; 3]) -> Self::Descriptor {
         RecordedEntry(words[0] as usize, words[2] as u32, entry.2.clone())
     }
+    fn descriptor_words(&self, entry: &Self::Descriptor) -> [u64; 3] {
+        [entry.0 as u64, 0, u64::from(entry.1)]
+    }
 }
 
 impl ComputeBackend for Recording {
@@ -2731,7 +2734,15 @@ fn inplace_strided_apply_equals_mirror_words() {
     let [tag, view_i, generation] = unsafe { (start as *const [u32; 3]).read_unaligned() };
     assert_eq!(tag, crate::descriptor::VIEW_TAG);
     let desc = h.backend.capture_descriptor(&heap.heap, 0);
-    h.inplace_keeps.borrow_mut().insert((view_i, generation), desc);
+    let record = inplace_entries::classic_record(view_i, generation);
+    h.inplace_keeps.borrow_mut().insert(
+        (view_i, generation),
+        super::InplaceKeep {
+            desc,
+            resources: None,
+            record,
+        },
+    );
     let packed = inplace_entries::pack_slot(words, view_i, generation);
     unsafe {
         (start as *mut [u8; SLOT]).write_unaligned(packed);
@@ -2740,6 +2751,7 @@ fn inplace_strided_apply_equals_mirror_words() {
     let dest = unsafe { std::slice::from_raw_parts((start + 32) as *const u8, SLOT) };
     assert!(h.apply_inplace_slot(&heap, 1, dest, 0, 0).is_some());
     assert_eq!(h.backend.argument_words(&heap.heap, 1), Some(words));
+    assert_eq!(h.shadow_inplace_words(dest), Some(words));
     // Corrupted title entry must disagree with the Metal twin (check mode signal).
     let mut bad = packed;
     bad[0] ^= 0xff;
@@ -2832,7 +2844,15 @@ fn inplace_strided_apply_carries_texture_view_id() {
     let base = h.backend.capture_descriptor(&heap.heap, 0);
     let desc = h.backend.descriptor_with_words(&base, words);
     h.backend.write_descriptor(&heap.heap, 0, &desc);
-    h.inplace_keeps.borrow_mut().insert((view_i, generation), desc);
+    let record = inplace_entries::classic_record(view_i, generation);
+    h.inplace_keeps.borrow_mut().insert(
+        (view_i, generation),
+        super::InplaceKeep {
+            desc,
+            resources: Some((42, 7)),
+            record,
+        },
+    );
     let packed = inplace_entries::pack_slot(words, view_i, generation);
     unsafe {
         (start as *mut [u8; SLOT]).write_unaligned(packed);
@@ -2843,6 +2863,11 @@ fn inplace_strided_apply_carries_texture_view_id() {
     let got = h.backend.argument_words(&heap.heap, 1).unwrap();
     assert_eq!(got[0], words[0]);
     assert_eq!(got[2], words[2]);
+    assert_eq!(
+        h.mirrored_resources_for_test(&heap, 1),
+        Some((42, 7)),
+        "resource stamp must come from keep, not title spare bytes"
+    );
     drop(heap);
 }
 

@@ -821,6 +821,10 @@ pub struct Descriptor {
 }
 
 impl Descriptor {
+    pub fn words(&self) -> [u64; 3] {
+        self.words
+    }
+
     pub fn with_words(&self, words: [u64; 3]) -> Self {
         let kind = if self.keep.as_ref().is_some_and(|r| r.1.is_some()) {
             Metric::MirrorTyped

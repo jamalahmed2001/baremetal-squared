@@ -445,8 +445,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// The colour textures that can be render pass attachments ([`Self::register_attachable`]):
     /// what an unordered access clear can clear.
     clearable: RefCell<std::collections::HashSet<usize>>,
-    /// Captured backend descriptors for inplace slots, keyed by view-table `(index, generation)`.
-    inplace_keeps: RefCell<HashMap<(u32, u32), B::Descriptor>>,
+    /// Inplace keep: Metal descriptor + resource stamp + classic 12 B record.
+    /// Stamp/resources live here (not in title slot bytes 24..32); tag in the slot only names the keep.
+    inplace_keeps: RefCell<HashMap<(u32, u32), InplaceKeep<B::Descriptor>>>,
     /// Pool-table generation when inplace keeps were last cleared.
     inplace_memory: Cell<u64>,
     /// Host-memory allocations whose `Memory::drop` arrived while overlapping `own_buffer` wraps
@@ -454,6 +455,13 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// before [`HeldMemories::drop`] frees any backing memory.
     #[cfg(target_os = "macos")]
     held_memory: RefCell<HeldMemories>,
+}
+
+/// Host-side identity for an inplace title slot (resource version stays off the title heap).
+struct InplaceKeep<D> {
+    desc: D,
+    resources: Option<(usize, u64)>,
+    record: [u8; 12],
 }
 
 /// Warns that a dropped command was a fill: a bottom-of-pipe value write, which another queue's
@@ -1000,6 +1008,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
     #[cfg(test)]
     pub(super) fn quick_run_differences_for_test(&self) -> u64 {
         self.quick_run.differences()
+    }
+
+    #[cfg(test)]
+    pub(super) fn mirrored_resources_for_test(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+    ) -> Option<(usize, u64)> {
+        heap.mirrored.borrow().get(&index).and_then(|s| s.resources)
     }
 
     pub fn new(backend: B) -> Self {
@@ -3877,7 +3894,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let published = kind.unwrap_or_else(|| inplace_entries::classify_words(words));
         let desc = self.backend.capture_descriptor(&heap.heap, index);
-        self.inplace_keeps.borrow_mut().insert((view_i, generation), desc);
+        let resources = heap
+            .mirrored
+            .borrow()
+            .get(&index)
+            .and_then(|s| s.resources);
+        let classic = inplace_entries::classic_record(view_i, generation);
+        self.inplace_keeps.borrow_mut().insert(
+            (view_i, generation),
+            InplaceKeep {
+                desc,
+                resources,
+                record: classic,
+            },
+        );
         let handle = heap.start + index as u64 * Self::step(heap.kind);
         // SAFETY: `handle` is the live title slot this mirror just wrote.
         unsafe {
@@ -3907,21 +3937,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
     ) -> Option<()> {
         let words = super::inplace_entries::entry_words(slot)?;
         let (view_i, generation) = super::inplace_entries::slot_tag(slot)?;
-        let keep = self.inplace_keeps.borrow().get(&(view_i, generation)).cloned();
-        let Some(keep) = keep else {
+        let keep = self.inplace_keeps.borrow().get(&(view_i, generation)).map(|k| {
+            (
+                self.backend.descriptor_with_words(&k.desc, words),
+                k.resources,
+                k.record,
+            )
+        });
+        let Some((desc, resources, record)) = keep else {
             super::inplace_entries::note_fallback(super::inplace_entries::Fallback::Stale);
             return None;
         };
-        let desc = self.backend.descriptor_with_words(&keep, words);
         self.backend.write_descriptor(&heap.heap, index, &desc);
-        let record = super::inplace_entries::classic_record(view_i, generation);
         heap.mark_mirrored(
             index,
             MirrorStamp {
                 record,
                 memory,
                 fixed_null: words[2] == 0,
-                resources: None,
+                resources,
                 epoch: Cell::new(epoch),
             },
         );
@@ -3930,27 +3964,36 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Some(())
     }
 
+    /// Shadow inplace apply (no live heap write): what `apply_inplace_slot` would produce.
+    fn shadow_inplace_words(&self, slot: &[u8]) -> Option<[u64; 3]> {
+        let words = super::inplace_entries::entry_words(slot)?;
+        let key = super::inplace_entries::slot_tag(slot)?;
+        let keeps = self.inplace_keeps.borrow();
+        let keep = keeps.get(&key)?;
+        let shadow = self.backend.descriptor_with_words(&keep.desc, words);
+        Some(self.backend.descriptor_words(&shadow))
+    }
+
+    /// After classic remirror: shadow-apply inplace and panic if words differ.
     fn inplace_check_slot(&self, heap: &NativeHeap<B>, index: usize, slot: &[u8]) {
         if !super::inplace_entries::checking() {
             return;
         }
-        let Some(expected) = super::inplace_entries::entry_words(slot) else {
+        let Some(shadow) = self.shadow_inplace_words(slot) else {
             return;
         };
-        let Some(actual) = self.backend.argument_words(&heap.heap, index) else {
+        let Some(classic) = self.backend.argument_words(&heap.heap, index) else {
             return;
         };
-        let ok = actual == expected;
+        let ok = shadow == classic;
         if !ok {
-            tracing::warn!(
-                heap = heap.start,
-                index,
-                ?expected,
-                ?actual,
-                "inplace entries check: argument word difference; keeping old mirror"
+            super::inplace_entries::note_compare(false);
+            panic!(
+                "inplace entries check: shadow apply {shadow:?} != classic remirror {classic:?} (heap {:#x} index {index})",
+                heap.start
             );
         }
-        super::inplace_entries::note_compare(ok);
+        super::inplace_entries::note_compare(true);
     }
 
     /// The decode-cache miss counters of one quick mirror, as the general path counts them.
