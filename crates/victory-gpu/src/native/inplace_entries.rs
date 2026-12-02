@@ -355,17 +355,17 @@ fn install_exit_report() {
     #[cfg(unix)]
     {
         unsafe extern "C" {
-            fn atexit(f: Option<unsafe extern "C" fn()>) -> i32;
+            fn atexit(f: extern "C" fn()) -> i32;
         }
         // SAFETY: report is leaf (atomics + tracing).
         unsafe {
-            atexit(Some(exit_report));
+            let _ = atexit(exit_report);
         }
     }
 }
 
 #[cfg(unix)]
-unsafe extern "C" fn exit_report() {
+extern "C" fn exit_report() {
     report();
 }
 

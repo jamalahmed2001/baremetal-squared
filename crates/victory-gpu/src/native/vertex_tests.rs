@@ -70,6 +70,12 @@ impl super::host::DescriptorBackend for Capture {
             other => other.clone(),
         }
     }
+    fn descriptor_words(&self, entry: &Self::Descriptor) -> [u64; 3] {
+        match entry {
+            CapturedDescriptor::Buffer(_, ptr, size) => [*ptr as u64, 0, u64::from(*size)],
+            CapturedDescriptor::Texture(_) => [0, 1, 0],
+        }
+    }
 }
 
 impl GraphicsBackend for Capture {
