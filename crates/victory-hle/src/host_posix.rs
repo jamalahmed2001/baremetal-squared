@@ -622,6 +622,7 @@ pub extern "system" fn SetEvent(handle: *mut c_void) -> i32 {
     };
     e.set();
     sync::signalled();
+    jobwake_note(handle as usize, "SetEvent", e.is_manual());
     1
 }
 
@@ -799,11 +800,76 @@ pub extern "system" fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32 
         object.wait(timeout)
     };
     watched(handle as usize, if got { "wait got it" } else { "wait timed out" }, ms);
+    if ms != 0 {
+        let manual = matches!(&object, Waitable::Event(e) if e.is_manual());
+        let kind = match &object {
+            Waitable::Event(_) => "event",
+            Waitable::Semaphore(_) => "sem",
+            Waitable::Mutex(_) => "mutex",
+        };
+        jobwake_wait(handle as usize, kind, manual, got, ms);
+    }
     if got {
         WAIT_OBJECT_0
     } else {
         WAIT_TIMEOUT
     }
+}
+
+fn jobwake_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_TRACE_JOBWAKE") {
+        Ok(v) => v != "0",
+        Err(_) => false,
+    })
+}
+
+fn jobwake_note(handle: usize, what: &str, manual: bool) {
+    if !jobwake_on() {
+        return;
+    }
+    tracing::warn!(
+        handle = format_args!("{handle:#x}"),
+        what,
+        manual,
+        tid = victory_platform::thread::current_id(),
+        "jobwake"
+    );
+}
+
+fn jobwake_wait(handle: usize, kind: &str, manual: bool, got: bool, ms: u32) {
+    if !jobwake_on() {
+        return;
+    }
+    // Rate-limit: infinite waits that keep timing out are noisy; log got or first miss.
+    thread_local! {
+        static LAST: std::cell::Cell<(usize, u64)> = const { std::cell::Cell::new((0, 0)) };
+    }
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    if !got {
+        let skip = LAST.with(|c| {
+            let (h, k) = c.get();
+            if h == handle && n.wrapping_sub(k) < 64 {
+                true
+            } else {
+                c.set((handle, n));
+                false
+            }
+        });
+        if skip {
+            return;
+        }
+    }
+    tracing::warn!(
+        handle = format_args!("{handle:#x}"),
+        kind,
+        manual,
+        got,
+        ms,
+        tid = victory_platform::thread::current_id(),
+        "jobwake wait"
+    );
 }
 
 static LEDGER: LazyLock<Mutex<HashMap<usize, (Vec<usize>, u64, u64)>>> = LazyLock::new(Default::default);
@@ -929,6 +995,8 @@ pub extern "system" fn CreateThread(
             move || {
                 me.tid.store(thread::current_id(), Ordering::Relaxed);
                 lock(&me.state).port = Some(native::threadctl::ThreadPort::current());
+                // Affinity may have been set on our handle before we ran; publish vcpu for CPUID.
+                system::sync_vcpu_from_thread_affinity();
                 // A suspension that came in before the thread was up. The count is read and
                 // `running` set under one lock: a `SuspendThread` in between saw the thread not
                 // running, did not stop it, and it then ran suspended.

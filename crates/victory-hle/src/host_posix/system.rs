@@ -143,17 +143,54 @@ fn stored_affinity(thread: *mut c_void) -> Option<u64> {
     None
 }
 
+fn vcpu_from_mask(mask: u64) -> u32 {
+    if mask == 0 {
+        0
+    } else {
+        mask.trailing_zeros()
+    }
+}
+
+fn publish_vcpu(mask: u64) {
+    if topology_mode() != TopologyMode::On {
+        return;
+    }
+    victory_rt::set_vcpu(vcpu_from_mask(mask));
+}
+
 fn store_affinity(thread: *mut c_void, mask: u64) {
     if let Some(t) = affinity_thread_object(thread) {
         t.affinity.store(mask, Ordering::Relaxed);
     }
     if is_current_thread(thread) {
         CURRENT_AFFINITY.with(|c| c.set(mask));
+        publish_vcpu(mask);
+    } else if let Some(t) = affinity_thread_object(thread) {
+        // Parent set the child's handle: apply when that thread is current later via sync.
+        let _ = t;
+    }
+}
+
+/// Call on a title thread after its tid is known so a mask set on its handle becomes this thread's APIC id.
+pub(crate) fn sync_vcpu_from_thread_affinity() {
+    if topology_mode() != TopologyMode::On {
+        return;
+    }
+    let mask = stored_affinity((-2isize) as *mut c_void).unwrap_or(0);
+    if mask != 0 {
+        CURRENT_AFFINITY.with(|c| c.set(mask));
+        publish_vcpu(mask);
     }
 }
 
 fn affinity_for_get(thread: *mut c_void) -> u64 {
-    resolve_affinity_get(stored_affinity(thread), full_affinity_mask(), topology_mode())
+    let mask = resolve_affinity_get(stored_affinity(thread), full_affinity_mask(), topology_mode());
+    if topology_mode() == TopologyMode::On && is_current_thread(thread) {
+        if let Some(stored) = stored_affinity(thread) {
+            publish_vcpu(stored);
+        }
+    }
+    mask
 }
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -1210,12 +1247,13 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
 }
 
 pub extern "system" fn GetCurrentProcessorNumber() -> u32 {
-    let mask = affinity_for_get((-2isize) as *mut c_void);
-    if mask == 0 {
-        0
+    let cur = (-2isize) as *mut c_void;
+    let mask = affinity_for_get(cur);
+    vcpu_from_mask(if topology_mode() == TopologyMode::On {
+        stored_affinity(cur).unwrap_or(mask)
     } else {
-        mask.trailing_zeros()
-    }
+        0
+    })
 }
 
 pub extern "system" fn GetCurrentProcessorNumberEx(out: *mut u8) -> i32 {
@@ -3430,6 +3468,16 @@ mod tests {
     }
 
     #[test]
+    fn vcpu_from_mask_uses_lowest_set_bit() {
+        assert_eq!(vcpu_from_mask(0), 0);
+        assert_eq!(vcpu_from_mask(0x1), 0);
+        assert_eq!(vcpu_from_mask(0x2), 1);
+        assert_eq!(vcpu_from_mask(0x8), 3);
+        assert_eq!(vcpu_from_mask(0x7), 0);
+        assert_eq!(vcpu_from_mask(0x3), 0);
+    }
+
+    #[test]
     fn topology_on_returns_stored_group_affinity_for_current_thread() {
         // One test owns TEST_TOPOLOGY_MODE (cargo runs lib tests in parallel).
         let cur = (-2isize) as *mut c_void;
@@ -3456,6 +3504,7 @@ mod tests {
             full_affinity_mask(),
             "topology off keeps the legacy full mask"
         );
+        assert_eq!(GetCurrentProcessorNumber(), 0, "topology off keeps APIC/processor 0");
 
         TEST_TOPOLOGY_MODE.store(2, Ordering::SeqCst);
         CURRENT_AFFINITY.with(|c| c.set(1 << 4));
