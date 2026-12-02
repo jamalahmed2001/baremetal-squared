@@ -19,7 +19,8 @@
 //!
 //! `VICTORY_ENSURE_MEMO=1|check`: skip the full ensure for a heap entry the last full pass left
 //! shown and unchanged (record, resource version, mirror stamp) for [`MEMO_KEEP`] submissions.
-//! `=check` still runs the full pass and fails closed (warn) when a memoed entry would change.
+//! `=check` takes the same skip decision as `=1`, compares it to flag-off (and to a full on-path
+//! ensure), and panics on a difference. Flag-off runs the pre-memo ensure only.
 
 use crate::native::host::DescriptorBackend;
 use crate::native::list::{NativeHeap, Root};
@@ -41,7 +42,8 @@ pub(crate) static BAKE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// the caller).
 pub(crate) static BAKE_NS: AtomicU64 = AtomicU64::new(0);
 
-/// `VICTORY_ENSURE_MEMO`: `1` or `check`/`verify` (full pass still runs; misses counted); unset/`off` is off.
+/// `VICTORY_ENSURE_MEMO`: `1` (on), `check`/`verify` (on-path skip + compare to flag-off, panic on
+/// mismatch); unset/`off` is off.
 fn ensure_memo_mode() -> Option<bool> {
     static MEMO: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     *MEMO.get_or_init(|| match std::env::var("VICTORY_ENSURE_MEMO").as_deref() {
@@ -118,7 +120,55 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.ensure_sources_in(heap, indices, pipeline, ensure_memo_mode())
     }
 
+    /// Drop every ensure memo for the heap that started at `heap_start` (descriptor heap release /
+    /// address reuse must not hit a stale skip).
+    pub(crate) fn forget_ensure_memo(&mut self, heap_start: u64) {
+        self.ensure_memo.retain(|&(start, _), _| start != heap_start);
+    }
+
+    /// Whether a memo hit for `index` is still valid.
+    fn ensure_memo_hit(&self, heap: &NativeHeap<B>, index: usize) -> bool {
+        let record = self.host.entry_record(heap, index);
+        self.ensure_memo.get(&(heap.start, index)).is_some_and(|m| {
+            m.record == record
+                && self.sync_serial.saturating_sub(m.serial) < MEMO_KEEP
+                && m.shown.is_none_or(|(key, version)| {
+                    heap.shows_at(index) == Some(key)
+                        && self.host.resource_version(key) == version
+                        && self.host.mirror_carries(heap, index, &record, key, version)
+                })
+        })
+    }
+
+    /// Work flag-off's ensure would still do for `index` (make/mirror). Heap-read refresh alone is
+    /// not a difference: the memo's point is to skip that while the stamp holds.
+    fn flag_off_needs_ensure_work(&self, heap: &NativeHeap<B>, index: usize) -> bool {
+        let Some((key, _)) = self.host.entry_texture(heap, index) else {
+            return false;
+        };
+        !(heap.shows_at(index) == Some(key) && self.host.texture_at(key).is_some())
+    }
+
+    /// Work a full on-path ensure would still do for `index` (stricter shown + upload queue).
+    fn on_path_needs_ensure_work(&self, heap: &NativeHeap<B>, index: usize) -> bool {
+        let Some((key, _)) = self.host.entry_texture(heap, index) else {
+            return true;
+        };
+        let record = self.host.entry_record(heap, index);
+        let version = self.host.resource_version(key);
+        let shown = heap.shows_at(index) == Some(key)
+            && self.host.texture_at(key).is_some()
+            && self.host.mirror_carries(heap, index, &record, key, version);
+        if !shown {
+            return true;
+        }
+        let owner = self.owner_of(key);
+        let owner = self.sharing_object(owner).unwrap_or(owner);
+        self.textures.get(&owner).is_some_and(|t| t.uploads == 0 && !t.info.render_target() && !t.gpu_written)
+    }
+
     /// [`Self::heap_draw_sources`] with the memo mode (`VICTORY_ENSURE_MEMO`).
+    /// `None` = flag-off (perf/next ensure). `Some(false)` = on. `Some(true)` = check.
     pub(crate) fn ensure_sources_in(
         &mut self,
         heap: &Rc<NativeHeap<B>>,
@@ -128,32 +178,27 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     ) -> Sources {
         let mut found = Sources::default();
         BAKE[0].fetch_add(1, Relaxed);
-        let mut memo_missed = 0u64;
         if self.ensure_memo.len() > 1 << 16 {
             self.ensure_memo.clear();
         }
         for &index in indices {
-            let mut memoed = false;
-            if memo.is_some() {
-                let record = self.host.entry_record(heap, index);
-                memoed = self.ensure_memo.get(&(heap.start, index)).is_some_and(|m| {
-                    m.record == record
-                        && self.sync_serial.saturating_sub(m.serial) < MEMO_KEEP
-                        && m.shown.is_none_or(|(key, version)| {
-                            heap.shows_at(index) == Some(key)
-                                && self.host.resource_version(key) == version
-                                && self.host.mirror_carries(heap, index, &record, key, version)
-                        })
-                });
-                if memoed && memo == Some(false) {
-                    found.memo_hits += 1;
-                    found.textures += usize::from(self.ensure_memo[&(heap.start, index)].shown.is_some());
-                    continue;
+            let memoed = memo.is_some() && self.ensure_memo_hit(heap, index);
+            if memoed {
+                // On and check both take the skip decision.
+                found.memo_hits += 1;
+                found.textures += usize::from(self.ensure_memo[&(heap.start, index)].shown.is_some());
+                if memo == Some(true)
+                    && (self.flag_off_needs_ensure_work(heap, index) || self.on_path_needs_ensure_work(heap, index))
+                {
+                    panic!(
+                        "VICTORY_ENSURE_MEMO=check: on-path skip differs from flag-off/full ensure (heap {:#x} index {index} pipeline {pipeline})",
+                        heap.start
+                    );
                 }
+                continue;
             }
             // No "no texture" memo: the object behind an unchanged record can become one.
             let Some((key, placed)) = self.host.entry_texture(heap, index) else {
-                memo_missed += u64::from(memoed);
                 if memo.is_some() {
                     self.ensure_memo.remove(&(heap.start, index));
                 }
@@ -161,7 +206,6 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             };
             found.textures += 1;
             let record = self.host.entry_record(heap, index);
-            let mut would_change = false;
             // With the memo on, require a matching mirror stamp too (sibling mir=ok): shows_at alone
             // can stay set after the stamp goes stale, and a memo must not skip a remirror.
             let version_now = self.host.resource_version(key);
@@ -169,7 +213,6 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 && self.host.texture_at(key).is_some()
                 && (memo.is_none() || self.host.mirror_carries(heap, index, &record, key, version_now));
             if !shown {
-                would_change = true;
                 found.null += 1;
                 let covered = self.host.is_covered(key);
                 let evicted = self.host.is_evicted(key);
@@ -200,7 +243,6 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 }
             }
             if needs_upload {
-                would_change = true;
                 // Flag-off keeps the old warn-only path; with the memo on, queue the upload as the
                 // sibling ensure does so a memo never skips that side effect.
                 if memo.is_some() {
@@ -220,13 +262,6 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     self.ensure_memo.remove(&(heap.start, index));
                 }
             }
-            if memoed {
-                found.memo_hits += 1;
-                memo_missed += u64::from(would_change);
-            }
-        }
-        if memo_missed != 0 {
-            tracing::warn!(memo_missed, pipeline, "VICTORY_ENSURE_MEMO: a memoed entry would have been changed");
         }
         BAKE[1].fetch_add(found.textures as u64, Relaxed);
         BAKE[4].fetch_add(found.made as u64, Relaxed);
