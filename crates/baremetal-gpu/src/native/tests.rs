@@ -38,6 +38,8 @@ mod double_tests;
 mod mesh_tests;
 #[path = "nan_tests.rs"]
 mod nan_tests;
+#[path = "native32_tests.rs"]
+mod native32_tests;
 #[path = "rect_tests.rs"]
 mod rect_tests;
 #[path = "scaled_vertex_tests.rs"]

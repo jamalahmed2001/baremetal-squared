@@ -26,6 +26,8 @@
 //! - **2048, fast flush**: fold constant flushes and omit flushes of values already known flushed.
 //! - **16384, guarded scalar loads**: group a wave32 scalar raw load only when its complete span
 //!   is aligned and inside one bound raw view. Use dword loads for partial or wrapping spans.
+//! - **262144, native wave32** (#745, C3.1): a wave64 compute program proven not to need 64-lane
+//!   waves runs as 32-lane host waves, each a wave of its own (`native32.rs`).
 
 use super::{Lower, Tail};
 use crate::emit::bitcode::{Attr, Bin, Cast, Term, V, pred};
@@ -44,6 +46,8 @@ pub(super) const SATURATING_CASTS: u32 = 32768;
 pub(super) const MIN_MAX3: u32 = 65536;
 /// Use one barrier for adjacent plain LDS reads in split console flow.
 pub(super) const ADJACENT_LDS_READS: u32 = 131072;
+/// Run proven wave64 compute as 32-lane waves (`native32.rs`).
+pub(super) const NATIVE_WAVE32: u32 = 262144;
 
 /// Whether `emit_kept` also translates `p` in lockstep, to keep the one of fewer group barriers
 /// (bit 8192): wave64 compute
