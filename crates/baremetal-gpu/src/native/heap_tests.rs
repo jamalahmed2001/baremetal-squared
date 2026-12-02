@@ -577,6 +577,38 @@ fn a_released_texture_leaves_the_heap() {
     assert_eq!(heap.heap.borrow()[&1], (4, u32::MAX));
 }
 
+#[test]
+fn a_released_texture_leaves_an_idle_heaps_residency_set() {
+    let h = super::Host::new(Metal::new().unwrap().with_heap_sets());
+    if !h.backend.residency_sets() {
+        eprintln!("skipped: no residency sets on this system");
+        return;
+    }
+    let mut records = [0u32; 16];
+    let start = records.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 2).unwrap();
+    let texture = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 64, 64)).unwrap();
+    let key = Rc::as_ptr(&texture) as usize;
+    h.register_texture(key, &texture);
+    for handle in [start, start + 32] {
+        crate::descriptor::create_srv(std::ptr::null_mut(), key as _, std::ptr::null(), handle);
+        assert!(h.mirror(handle).unwrap());
+    }
+    h.backend.flush_heap(&heap.heap);
+    let committed = h.backend.residency_counts();
+    assert_eq!(committed.set_adds, 2, "the heap buffer and one texture allocation");
+    drop(texture);
+
+    h.release_resource(key);
+
+    assert_eq!(h.cleared(), 2);
+    assert_eq!(
+        h.backend.residency_counts().set_removes,
+        committed.set_removes + 1,
+        "the texture must leave the set without another submission using this heap"
+    );
+}
+
 /// A compute program of the title's shape: a raw UAV in the table at user data 4, and the
 /// resource heap's base in s6, which no metadata record names. It loads the image descriptor at
 /// heap entry 1 and stores its texel's green channel (1.0; 0.0 for entry 0) through the UAV.

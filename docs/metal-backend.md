@@ -414,8 +414,9 @@ allocation per commit", skips unchanged membership, and releases retired objects
 The heap buffer is added and committed at creation, each command buffer uses the set via
 `useResidencySet`, and destruction removes all allocations and commits once before releasing objects:
 residency follows the frame. `clear_entry` empties an
-entry (zero bytes, nothing kept): the host clears the entries of a texture the title released, so
-what the heap keeps alive and wired does not grow with play time.
+entry (zero bytes, no resource). On final texture release, the host clears all matching entries
+and reconciles each affected heap once. Even an idle heap drops the allocation from its committed
+set when its last reference is cleared. In-flight work keeps its own references until completion.
 
 `BAREMETAL_METAL_RESIDENCY_SETS=0` names every allocation a heap names to every encoder with
 `useResource` instead, which is also what a Mac with less than 32 GiB does when the switch is unset.
@@ -470,9 +471,8 @@ Not known: how the default does on a Mac with 16 or 18 GB; it was run with 48 GB
 (`native draws so far`, every 64 frames) logs `heap_set_mb`, the most bytes one heap's set held
 (pool buffers its entries name count whole), `heap_allocations`, and, to see where the memory is
 when command buffers stall (#79), `metal_mb` (the device's `currentAllocatedSize`) and
-`footprint_mb` (the process's physical footprint). Not done: an entry that names a
-texture the title has released keeps it, alive and in the set, until the title overwrites the entry,
-as naming per encoder did; `useHeap` for `MTLHeap`-placed textures.
+`footprint_mb` (the process's physical footprint). `useHeap` for `MTLHeap`-placed textures is still
+pending.
 
 ### Textures and samplers
 

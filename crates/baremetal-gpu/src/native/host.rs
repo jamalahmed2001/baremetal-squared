@@ -2626,7 +2626,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return;
         }
         for heap in self.heaps.borrow().iter() {
-            for index in heap.take_entries(key) {
+            let entries = heap.take_entries(key);
+            if entries.is_empty() {
+                continue;
+            }
+            for index in entries {
                 if remirror {
                     heap.mirrored.borrow_mut().remove(&index);
                     heap.pending_mirror.borrow_mut().remove(&index);
@@ -2634,6 +2638,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 heap.typed_pending.borrow_mut().set(index, false, false);
                 self.backend.clear_entry(&heap.heap, index);
                 self.cleared.set(self.cleared.get() + 1);
+            }
+            if !remirror {
+                // Final releases also reach idle heaps. Reconcile once after all the slots are
+                // clear so the backend can retire the allocation as soon as earlier work finishes.
+                self.backend.flush_heap(&heap.heap);
             }
         }
     }
