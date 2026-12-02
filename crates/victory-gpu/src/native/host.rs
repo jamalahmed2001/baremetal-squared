@@ -12,6 +12,7 @@ use super::list::{
 };
 use super::memory::PoolTable;
 use std::cell::{Cell, RefCell};
+use super::fast_hash::HashMap as FastMap;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
@@ -262,6 +263,8 @@ mod table_clean;
 mod page_map;
 #[cfg(target_os = "macos")]
 mod texture_census;
+#[path = "note_written.rs"]
+mod note_written;
 pub use mirror_cache::DescriptorBackend;
 
 /// `VICTORY_PAGE_MAP_INCREMENTAL=1`: refresh only changed GPU page-map ranges.
@@ -349,10 +352,10 @@ pub struct NativeHost<B: DescriptorBackend> {
     release_generation: Cell<u64>,
     mirror_cache_limit: usize,
     // Diagnostic history holds keys/reasons only, never allocations. Absent with tracing off.
-    mirror_misses: RefCell<HashMap<[u8; 12], mirror_cache::Miss>>,
+    mirror_misses: RefCell<FastMap<[u8; 12], mirror_cache::Miss>>,
     #[cfg(target_os = "macos")]
     cache_working: RefCell<(u64, std::collections::HashSet<[u8; 12]>)>,
-    mirror_cache: RefCell<HashMap<[u8; 12], mirror_cache::CachedMirror<B::Descriptor>>>,
+    mirror_cache: RefCell<FastMap<[u8; 12], mirror_cache::CachedMirror<B::Descriptor>>>,
     #[cfg(target_os = "macos")]
     trace_mirrors: bool,
     memory: Arc<PoolTable>,
@@ -379,7 +382,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     resources_epoch: std::cell::Cell<u64>,
     /// Each live resource key's last change, from `resources_epoch`. Absent keys have version 0;
     /// a re-registration always gets a fresh nonzero version, even at the same title address.
-    resource_versions: RefCell<HashMap<usize, u64>>,
+    resource_versions: RefCell<FastMap<usize, u64>>,
     /// Textures made without their top levels (`VICTORY_TEXTURE_DROP_TOP_MIP`): key to
     /// (levels dropped, levels the host texture has).
     dropped: RefCell<HashMap<usize, (usize, usize)>>,
@@ -4283,7 +4286,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// shortcut: a shader that indexes the descriptor heap itself, and pixel shader writes, are
     /// not seen; add them when a title texture needs it.
     fn note_written(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
-        use crate::descriptor::View;
         let mut written = Vec::new();
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
@@ -4291,36 +4293,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 continue;
             }
             let span = Self::table_span(h, slot, *at, binding);
-            let step = Self::step(h.kind);
-            let views = crate::descriptor::view_records();
-            let mut note = |record: [u8; 12]| match views.get(record) {
-                Ok(View::Unordered(r, ..)) => written.push(*r),
-                Ok(View::Placed(true, res, d)) if res[0] > 1 => {
-                    let address = u64::from(d[10]) | u64::from(d[11]) << 32;
-                    written.push(super::textures::placed_key(address, res));
-                }
-                _ => {}
-            };
-            let start = (h.start + (span.start as u64) * step) as usize;
-            let len = span.len().saturating_mul(step as usize);
-            let pinned = super::mapped_read::wanted()
-                && super::mapped_read::with_pinned_title(&self.memory, start, len, || {
-                    for index in span.clone() {
-                        // SAFETY: pin covers the visit span.
-                        note(unsafe { record_loaded(h.start + index as u64 * step) });
-                    }
-                })
-                .is_some();
-            if pinned {
-                // noted under pin
-            } else if !super::mapped_read::wanted() && self.records_readable(h) {
-                // SAFETY: records_readable covers the heap's whole range.
-                span.for_each(|index| note(unsafe { record_loaded(h.start + index as u64 * step) }));
-            } else {
-                #[cfg(target_os = "macos")]
-                let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
-                Self::table_records(h, span).into_iter().for_each(note);
-            }
+            self.append_table_written(h, span, &mut written);
         }
         if let Some(back) = self.written.borrow_mut().as_mut() {
             back.extend(written.iter().copied());

@@ -1,7 +1,10 @@
 //! Clean tables are valid only while preparing one submission. Plain title stores have no
 //! notification; the next submission must read the records again, even with unchanged epochs.
 //! [`PersistentTables`] keeps table→deps across submissions for `VICTORY_PERSISTENT_DESC`.
-use std::{cell::{Cell, RefCell}, collections::HashMap};
+use std::{
+    cell::{Cell, RefCell, RefMut},
+    collections::HashMap,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Dependencies {
@@ -13,9 +16,17 @@ pub(super) struct Dependencies {
 pub(super) type Table = (u64, *const (), usize, usize); // title address, heap identity, first, end
 
 #[derive(Default)]
+pub(super) struct Written {
+    pub records: Vec<[u8; 12]>,
+    pub keys: Vec<usize>,
+}
+
+#[derive(Default)]
 pub(super) struct CleanTables {
     active: Cell<bool>,
     entries: RefCell<HashMap<Table, Dependencies>>,
+    /// Memoized unordered-access keys for clean tables (`VICTORY_NOTE_WRITTEN_MEMO`).
+    written: RefCell<HashMap<Table, Written>>,
 }
 
 /// Cross-submission remirror deps; dirty-only visit when this still matches (see persistent-desc).
@@ -50,12 +61,14 @@ impl Drop for Preparation<'_> {
     fn drop(&mut self) {
         self.0.active.set(false);
         self.0.entries.borrow_mut().clear();
+        self.0.written.borrow_mut().clear();
     }
 }
 
 impl CleanTables {
     pub fn begin(&self, enabled: bool) -> Preparation<'_> {
         self.entries.borrow_mut().clear();
+        self.written.borrow_mut().clear();
         self.active.set(enabled);
         Preparation(self)
     }
@@ -65,12 +78,32 @@ impl CleanTables {
     }
 
     pub fn mark(&self, table: Table, dependencies: Dependencies) {
-        if self.active.get() { self.entries.borrow_mut().insert(table, dependencies); }
+        if self.active.get() {
+            self.entries.borrow_mut().insert(table, dependencies);
+        }
+    }
+
+    pub fn written(
+        &self,
+        table: Table,
+        dependencies: Dependencies,
+    ) -> Option<RefMut<'_, Written>> {
+        if !self.contains(table, dependencies) {
+            return None;
+        }
+        Some(RefMut::map(self.written.borrow_mut(), |m| {
+            m.entry(table).or_default()
+        }))
     }
 
     pub fn invalidate(&self, heap: u64, first: usize, end: usize) {
         if self.active.get() {
-            self.entries.borrow_mut().retain(|&(h, _, a, b), _| h != heap || end <= a || b <= first);
+            self.entries
+                .borrow_mut()
+                .retain(|&(h, _, a, b), _| h != heap || end <= a || b <= first);
+            self.written
+                .borrow_mut()
+                .retain(|&(h, _, a, b), _| h != heap || end <= a || b <= first);
         }
     }
 }

@@ -44,6 +44,8 @@ pub(crate) mod parallel_host;
 pub mod descriptors;
 pub mod freed;
 mod entries;
+pub(crate) mod prep_mode;
+pub(crate) mod fast_hash;
 pub(crate) mod feed_ahead;
 pub(crate) mod frame_depth;
 #[cfg(target_os = "macos")]

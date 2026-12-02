@@ -131,7 +131,7 @@ fn union(spans: &mut Vec<Range<usize>>) -> Vec<Range<usize>> {
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
-    fn batch_dependencies(&self) -> table_clean::Dependencies {
+    pub(super) fn batch_dependencies(&self) -> table_clean::Dependencies {
         table_clean::Dependencies {
             memory: self.memory.generation(),
             resources: self.resources_epoch.get(),

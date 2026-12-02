@@ -214,6 +214,8 @@ metrics! {
     TableClean => ("table_clean", Count),
     TableScan => ("table_scan", Count),
     TableEntriesSkipped => ("table_entries_skipped", Count),
+    EntriesPageLiveMismatch => ("entries_page_live_mismatch", Count),
+    NoteWrittenMemoMismatch => ("note_written_memo_mismatch", Count),
     MissCold => ("miss_cold", Count),
     MissEvicted => ("miss_evicted", Count),
     MissStale => ("miss_stale", Count),
