@@ -2821,7 +2821,7 @@ fn inplace_strided_apply_carries_texture_view_id() {
     let words = [0xDEAD_0000, 0xABCD_EF01, 64];
     let view_i = 9u32;
     let generation = 3u32;
-    h.backend.write_buffer(&heap.heap, 0, &RecordedBuffer { _memory: None }, words[0] as *const u8, words[2] as u32);
+    h.backend.write_buffer(&heap.heap, 0, &RecordedBuffer { _memory: None, release: None }, words[0] as *const u8, words[2] as u32);
     // Force words[1] via descriptor_with_words after capture.
     let base = h.backend.capture_descriptor(&heap.heap, 0);
     let desc = h.backend.descriptor_with_words(&base, words);

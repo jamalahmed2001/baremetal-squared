@@ -566,8 +566,9 @@ impl PoolTable {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// The mapping containing title address `addr`, if any, without copying the table.
-    pub(super) fn mapping_at(&self, addr: u64) -> Option<super::addr::Mapping> {
+    /// The mapping containing title address `addr`, if any. The returned guard keeps a
+    /// [`MappedPin`] until drop so physical unmap waits out the caller's use of `base` (s167/s170).
+    pub(super) fn mapping_at(&self, addr: u64) -> Option<MappingAt<'_>> {
         let addr_usize = usize::try_from(addr).ok()?;
         let from_snap = |snap: &PoolSnap| -> Option<super::addr::Mapping> {
             let (&at, m) = snap.maps.range(..=addr_usize).next_back()?;
@@ -591,20 +592,21 @@ impl PoolTable {
                 _ => None,
             }
         };
+        let hold = |mapping: super::addr::Mapping| -> Option<MappingAt<'_>> {
+            let pin = self.pin_mapped(mapping.at as usize, mapping.len as usize)?;
+            Some(MappingAt {
+                mapping,
+                _pin: pin,
+            })
+        };
         match pool_snapshot_mode() {
-            PoolSnapshotMode::Off => locked_at(),
+            PoolSnapshotMode::Off => hold(locked_at()?),
             PoolSnapshotMode::On => {
-                // s72: pin so physical unmap waits while we take base from the snap.
-                let pin = self.pin_mapped(addr_usize, 1)?;
-                let out = match self.load_snap() {
-                    Some(s) => from_snap(&s),
-                    None => {
-                        drop(pin);
-                        return locked_at();
-                    }
+                let mapping = match self.load_snap() {
+                    Some(s) => from_snap(&s)?,
+                    None => locked_at()?,
                 };
-                drop(pin);
-                out
+                hold(mapping)
             }
             PoolSnapshotMode::Check => {
                 let snap_arc = self.load_snap();
@@ -614,7 +616,7 @@ impl PoolTable {
                 if locked != snap {
                     panic!("VICTORY_POOL_SNAPSHOT=check: mapping_at mismatch addr={addr:#x}");
                 }
-                locked
+                hold(locked?)
             }
         }
     }
@@ -1088,6 +1090,19 @@ impl PoolObserver for PoolTable {
     }
 }
 
+/// [`PoolTable::mapping_at`] result: mapping plus a pin held for the caller's use of `base`.
+pub(super) struct MappingAt<'a> {
+    mapping: super::addr::Mapping,
+    _pin: MappedPin<'a>,
+}
+
+impl std::ops::Deref for MappingAt<'_> {
+    type Target = super::addr::Mapping;
+    fn deref(&self) -> &Self::Target {
+        &self.mapping
+    }
+}
+
 /// Guard from [`PoolTable::pin_mapped`]: keeps the title VA alive until drop (unmap waits).
 pub struct MappedPin<'a> {
     table: &'a PoolTable,
@@ -1423,6 +1438,40 @@ mod tests {
         let second = t.mapping_at(0x6fff).unwrap();
         assert_eq!((second.at, second.len, second.pool, second.offset), (0x5000, 0x2000, 2, 0x800));
         assert!(t.mapping_at(0x7000).is_none());
+    }
+
+    /// s167/s170: MappingAt's pin blocks wait_mapped_readers until the guard drops.
+    #[test]
+    fn mapping_at_pin_outlives_returned_mapping() {
+        use std::sync::{Arc, Barrier};
+        use std::time::{Duration, Instant};
+        let t = Arc::new(PoolTable::default());
+        let p = pool(1);
+        t.pool_created(&p);
+        t.mapped(0x9000_0000, 0x1_0000, &p, 0);
+        {
+            let g = t.lock();
+            t.publish_snap_for_test(&g);
+        }
+        let held = t.mapping_at(0x9000_0100).expect("mapped");
+        let _ = held.base;
+        let barrier = Arc::new(Barrier::new(2));
+        let t2 = Arc::clone(&t);
+        let b2 = Arc::clone(&barrier);
+        let waiter = std::thread::spawn(move || {
+            b2.wait();
+            let start = Instant::now();
+            t2.wait_mapped_readers(0x9000_0000, 0x1_0000);
+            start.elapsed()
+        });
+        barrier.wait();
+        std::thread::sleep(Duration::from_millis(50));
+        drop(held);
+        let waited = waiter.join().expect("waiter");
+        assert!(
+            waited >= Duration::from_millis(40),
+            "unmap wait should have blocked on MappingAt pin: {waited:?}"
+        );
     }
 
     #[test]

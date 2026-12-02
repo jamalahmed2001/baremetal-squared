@@ -261,8 +261,6 @@ mod table_clean;
 #[cfg(target_os = "macos")]
 mod texture_census;
 mod page_map;
-#[cfg(target_os = "macos")]
-mod texture_census;
 pub use mirror_cache::DescriptorBackend;
 
 /// `VICTORY_TEXTURE_CENSUS_CACHE=1`: cache placed-view keys across budget census scans.
@@ -276,13 +274,6 @@ fn texture_census_cache() -> bool {
 fn page_map_incremental() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| matches!(std::env::var("VICTORY_PAGE_MAP_INCREMENTAL").as_deref(), Ok("1")))
-}
-
-/// `VICTORY_TEXTURE_CENSUS_CACHE=1`: cache placed-view keys across budget census scans.
-#[cfg(target_os = "macos")]
-fn texture_census_cache() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| matches!(std::env::var("VICTORY_TEXTURE_CENSUS_CACHE").as_deref(), Ok("1")))
 }
 
 pub struct NativeHost<B: DescriptorBackend> {
@@ -5352,8 +5343,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// The pair view and the offset in it of root view address `a` (see [`addr::root_view`]).
     fn root_view(&self, heap: &NativeHeap<B>, a: u64) -> (u32, u32) {
+        // MappingAt pin lives across mapped_root_view (s167/s170: do not drop before use of base).
         let mapping = self.memory.mapping_at(a);
-        addr::mapped_root_view(mapping.as_ref(), &mut self.contract.borrow_mut().pairs, heap.count as u32, a)
+        addr::mapped_root_view(
+            mapping.as_deref(),
+            &mut self.contract.borrow_mut().pairs,
+            heap.count as u32,
+            a,
+        )
     }
 
     /// The pool table in title-address order, and its generation: made again only
