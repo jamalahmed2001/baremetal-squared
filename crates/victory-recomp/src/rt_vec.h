@@ -307,7 +307,10 @@ static inline void h_maskst_q(u8 *p, X128 m, X128 v) {
   LP(2) if (m.q[k] >> 63) { rt_note_store_n(p + 8 * k, 8); st64(p + 8 * k, v.q[k]); }
 }
 
-/* ---- FMA: a*b + c with one rounding. `ng` negates the product, `sc` the addend. ---- */
+/* ---- FMA: a*b + c with one rounding. `ng` negates the product, `sc` the addend.
+ * x86 forms map here: fmadd (0,0), fmsub (0,1), fnmadd (1,0), fnmsub (1,1).
+ * On arm64 use a single fused NEON/scalar op (not mul-then-add); NaN operand
+ * preference matches the previous scalar fmaf loop for bit-identical results. ---- */
 /* The x86 default NaN (negative) when the result is NaN and no input was. */
 static inline float nan3f(float r, float a, float b, float c) {
   u32 br, ba, bb, bc; memcpy(&br, &r, 4); memcpy(&ba, &a, 4); memcpy(&bb, &b, 4); memcpy(&bc, &c, 4);
@@ -320,26 +323,99 @@ static inline double nan3d(double r, double a, double b, double c) {
   memcpy(&r, &br, 8); return r;
 }
 /* A NaN operand passes through unchanged (negation applies only to the arithmetic). */
-static inline float fma1f(float a, float b, float c, int ng, int sc) {
+__attribute__((always_inline)) static inline float fma1f(float a, float b, float c, int ng, int sc) {
   if (a != a) return a;
   if (b != b) return b;
   if (c != c) return c;
-  return nan3f(fmaf(ng ? -a : a, b, sc ? -c : c), a, b, c);
+  return nan3f(__builtin_fmaf(ng ? -a : a, b, sc ? -c : c), a, b, c);
 }
-static inline double fma1d(double a, double b, double c, int ng, int sc) {
+__attribute__((always_inline)) static inline double fma1d(double a, double b, double c, int ng, int sc) {
   if (a != a) return a;
   if (b != b) return b;
   if (c != c) return c;
-  return nan3d(fma(ng ? -a : a, b, sc ? -c : c), a, b, c);
+  return nan3d(__builtin_fma(ng ? -a : a, b, sc ? -c : c), a, b, c);
 }
-static inline X128 h_fma_ps(X128 a, X128 b, X128 c, int ng, int sc) { X128 r; LP(4) r.f[k] = fma1f(a.f[k], b.f[k], c.f[k], ng, sc); return r; }
-static inline X128 h_fma_pd(X128 a, X128 b, X128 c, int ng, int sc) { X128 r; LP(2) r.g[k] = fma1d(a.g[k], b.g[k], c.g[k], ng, sc); return r; }
+#ifdef __aarch64__
+#include <arm_neon.h>
+__attribute__((always_inline)) static inline X128 h_fma_ps(X128 a, X128 b, X128 c, int ng, int sc) {
+  float32x4_t va, vb, vc; memcpy(&va, &a, 16); memcpy(&vb, &b, 16); memcpy(&vc, &c, 16);
+  if (ng) va = vnegq_f32(va);
+  if (sc) vc = vnegq_f32(vc);
+  float32x4_t vr = vfmaq_f32(vc, va, vb); /* vc + va*vb, one rounding */
+  X128 r; memcpy(&r, &vr, 16);
+  LP(4) {
+    float af = a.f[k], bf = b.f[k], cf = c.f[k];
+    if (af != af) r.f[k] = af;
+    else if (bf != bf) r.f[k] = bf;
+    else if (cf != cf) r.f[k] = cf;
+    else r.f[k] = nan3f(r.f[k], af, bf, cf);
+  }
+  return r;
+}
+__attribute__((always_inline)) static inline X128 h_fma_pd(X128 a, X128 b, X128 c, int ng, int sc) {
+  float64x2_t va, vb, vc; memcpy(&va, &a, 16); memcpy(&vb, &b, 16); memcpy(&vc, &c, 16);
+  if (ng) va = vnegq_f64(va);
+  if (sc) vc = vnegq_f64(vc);
+  float64x2_t vr = vfmaq_f64(vc, va, vb);
+  X128 r; memcpy(&r, &vr, 16);
+  LP(2) {
+    double af = a.g[k], bf = b.g[k], cf = c.g[k];
+    if (af != af) r.g[k] = af;
+    else if (bf != bf) r.g[k] = bf;
+    else if (cf != cf) r.g[k] = cf;
+    else r.g[k] = nan3d(r.g[k], af, bf, cf);
+  }
+  return r;
+}
+#else
+__attribute__((always_inline)) static inline X128 h_fma_ps(X128 a, X128 b, X128 c, int ng, int sc) { X128 r; LP(4) r.f[k] = fma1f(a.f[k], b.f[k], c.f[k], ng, sc); return r; }
+__attribute__((always_inline)) static inline X128 h_fma_pd(X128 a, X128 b, X128 c, int ng, int sc) { X128 r; LP(2) r.g[k] = fma1d(a.g[k], b.g[k], c.g[k], ng, sc); return r; }
+#endif
 /* Scalar: lane 0 from the operation, the rest from `d` (the destination register). */
-static inline X128 h_fma_ss(X128 d, X128 a, X128 b, X128 c, int ng, int sc) { d.f[0] = fma1f(a.f[0], b.f[0], c.f[0], ng, sc); return d; }
-static inline X128 h_fma_sd(X128 d, X128 a, X128 b, X128 c, int ng, int sc) { d.g[0] = fma1d(a.g[0], b.g[0], c.g[0], ng, sc); return d; }
+__attribute__((always_inline)) static inline X128 h_fma_ss(X128 d, X128 a, X128 b, X128 c, int ng, int sc) { d.f[0] = fma1f(a.f[0], b.f[0], c.f[0], ng, sc); return d; }
+__attribute__((always_inline)) static inline X128 h_fma_sd(X128 d, X128 a, X128 b, X128 c, int ng, int sc) { d.g[0] = fma1d(a.g[0], b.g[0], c.g[0], ng, sc); return d; }
 /* fmaddsub (sub = 1: even lanes subtract c) and fmsubadd (sub = 0: even lanes add). */
-static inline X128 h_fmas_ps(X128 a, X128 b, X128 c, int sub) { X128 r; LP(4) r.f[k] = fma1f(a.f[k], b.f[k], c.f[k], 0, (k & 1) != sub); return r; }
-static inline X128 h_fmas_pd(X128 a, X128 b, X128 c, int sub) { X128 r; LP(2) r.g[k] = fma1d(a.g[k], b.g[k], c.g[k], 0, (k & 1) != sub); return r; }
+__attribute__((always_inline)) static inline X128 h_fmas_ps(X128 a, X128 b, X128 c, int sub) {
+#ifdef __aarch64__
+  float32x4_t va, vb, vc; memcpy(&va, &a, 16); memcpy(&vb, &b, 16); memcpy(&vc, &c, 16);
+  /* lanes that subtract: (k&1)!=sub → sc=1 */
+  uint32x4_t odd = {0, ~0u, 0, ~0u};
+  uint32x4_t even = {~0u, 0, ~0u, 0};
+  uint32x4_t neg = sub ? even : odd;
+  vc = vbslq_f32(neg, vnegq_f32(vc), vc);
+  float32x4_t vr = vfmaq_f32(vc, va, vb);
+  X128 r; memcpy(&r, &vr, 16);
+  LP(4) {
+    float af = a.f[k], bf = b.f[k], cf = c.f[k];
+    if (af != af) r.f[k] = af;
+    else if (bf != bf) r.f[k] = bf;
+    else if (cf != cf) r.f[k] = cf;
+    else r.f[k] = nan3f(r.f[k], af, bf, cf);
+  }
+  return r;
+#else
+  X128 r; LP(4) r.f[k] = fma1f(a.f[k], b.f[k], c.f[k], 0, (k & 1) != sub); return r;
+#endif
+}
+__attribute__((always_inline)) static inline X128 h_fmas_pd(X128 a, X128 b, X128 c, int sub) {
+#ifdef __aarch64__
+  float64x2_t va, vb, vc; memcpy(&va, &a, 16); memcpy(&vb, &b, 16); memcpy(&vc, &c, 16);
+  uint64x2_t neg = sub ? (uint64x2_t){~0ull, 0} : (uint64x2_t){0, ~0ull};
+  vc = vbslq_f64(neg, vnegq_f64(vc), vc);
+  float64x2_t vr = vfmaq_f64(vc, va, vb);
+  X128 r; memcpy(&r, &vr, 16);
+  LP(2) {
+    double af = a.g[k], bf = b.g[k], cf = c.g[k];
+    if (af != af) r.g[k] = af;
+    else if (bf != bf) r.g[k] = bf;
+    else if (cf != cf) r.g[k] = cf;
+    else r.g[k] = nan3d(r.g[k], af, bf, cf);
+  }
+  return r;
+#else
+  X128 r; LP(2) r.g[k] = fma1d(a.g[k], b.g[k], c.g[k], 0, (k & 1) != sub); return r;
+#endif
+}
 
 /* ---- AES-NI, PCLMULQDQ, phminposuw, SSE4a ----
  * On arm64 AES and carry-less multiply are the ARM crypto extensions (the `aes` feature covers
