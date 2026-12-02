@@ -780,16 +780,59 @@ unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
                 if AV_TRACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
                     let base = unwind::image_base_of(c.rip as usize);
                     let fault = r.information.get(1).copied().unwrap_or(0) as u64;
+                    let write = r.information.first().copied().unwrap_or(0);
                     let rcx = c.gpr[1];
                     let rip_rva = base.map(|b| c.rip as usize - b);
+                    let meta = take_av_fault_meta();
+                    let kind = meta
+                        .map(|m| classify_av_fault_kind(m.signo, m.si_code))
+                        .unwrap_or("unknown");
+                    let (si_code, esr, host_pc) =
+                        meta.map_or((0, 0, 0), |m| (m.si_code, m.esr, m.host_pc));
+                    let prot = {
+                        #[cfg(target_os = "macos")]
+                        {
+                            use victory_platform::mem::Protect;
+                            victory_platform::mem::query(fault as usize).map_or(
+                                "unmapped",
+                                |reg| {
+                                    let p = reg.protect;
+                                    if p == Protect::NO_ACCESS {
+                                        "NO_ACCESS"
+                                    } else if p == Protect::READ {
+                                        "READ"
+                                    } else if p == Protect::READ_WRITE {
+                                        "READ_WRITE"
+                                    } else if p == Protect::READ_EXECUTE {
+                                        "READ_EXECUTE"
+                                    } else if p == Protect::READ_WRITE_EXECUTE {
+                                        "READ_WRITE_EXECUTE"
+                                    } else {
+                                        "other_prot"
+                                    }
+                                },
+                            )
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            "n/a"
+                        }
+                    };
                     tracing::warn!(
-                        "av-trace image+{:#x} rcx={:#x} rcx_class={} fault={:#x} fault_class={} rcx_plus={:#x}",
+                        "av-trace image+{:#x} rcx={:#x} rcx_class={} fault={:#x} fault_class={} rcx_plus={:#x} write={} kind={} si_code={} esr={:#x} host_pc={:#x} align4={} prot={}",
                         rip_rva.unwrap_or(c.rip as usize),
                         rcx,
                         classify_av_ptr(rcx, base.map(|b| b as u64)),
                         fault,
                         classify_av_ptr(fault, base.map(|b| b as u64)),
                         fault.wrapping_sub(rcx),
+                        write,
+                        kind,
+                        si_code,
+                        esr,
+                        host_pc,
+                        fault & 3,
+                        prot,
                     );
                     if let Some(base) = base {
                         let chain: Vec<usize> = backtrace(*c, stack_bounds())
@@ -1297,9 +1340,57 @@ pub mod api {
 }
 
 /// `VICTORY_TRACE_AV=1`: classify ACCESS_VIOLATION pointers and dump a call chain.
-fn trace_av_enabled() -> bool {
+pub(crate) fn trace_av_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_TRACE_AV").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Host-side fault facts from `victory_rt::Fault`, for the next `av-trace` line.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AvFaultMeta {
+    pub signo: u32,
+    pub si_code: u32,
+    pub esr: u32,
+    pub host_pc: u64,
+}
+
+std::thread_local! {
+    static AV_FAULT_META: std::cell::Cell<Option<AvFaultMeta>> = const { std::cell::Cell::new(None) };
+}
+
+/// Arm64 lift path: stash `RtFault` fields so the SEH `av-trace` line can name maperr/accerr/adraln.
+pub fn note_av_fault_meta(signo: u32, si_code: u32, esr: u32, host_pc: u64) {
+    if !trace_av_enabled() {
+        return;
+    }
+    AV_FAULT_META.with(|c| {
+        c.set(Some(AvFaultMeta {
+            signo,
+            si_code,
+            esr,
+            host_pc,
+        }))
+    });
+}
+
+fn take_av_fault_meta() -> Option<AvFaultMeta> {
+    AV_FAULT_META.with(|c| c.take())
+}
+
+/// Darwin `si_code` (+ signo) → why the CPU refused the access (testable; no guest bytes).
+/// `maperr`/`accerr` ⇒ unmapped or protected (UAF / decommit face); `adraln` ⇒ unaligned atomic/access (lift face).
+pub(crate) fn classify_av_fault_kind(signo: u32, si_code: u32) -> &'static str {
+    match (signo, si_code) {
+        // SIGSEGV: SEGV_MAPERR=1, SEGV_ACCERR=2 (macOS).
+        (11, 1) => "maperr",
+        (11, 2) => "accerr",
+        // SIGBUS: BUS_ADRALN=1, BUS_ADRERR=2 (macOS).
+        (10, 1) => "adraln",
+        (10, 2) => "adrerr",
+        (10, _) => "bus",
+        (11, _) => "segv",
+        _ => "other",
+    }
 }
 
 /// What kind of bad pointer an AV hit (testable; no guest bytes).
@@ -1353,5 +1444,14 @@ mod empty_bbox_tests {
         assert_eq!(classify_av_ptr(0x14000_000c, Some(0x14000_0000)), "image_base_plus");
         assert_eq!(classify_av_ptr(0x10, None), "near_null");
         assert_eq!(classify_av_ptr(0x3041_890b8, Some(0x14000_0000)), "other");
+    }
+
+    #[test]
+    fn av_fault_kind_separates_maperr_accerr_adraln() {
+        use super::classify_av_fault_kind;
+        assert_eq!(classify_av_fault_kind(11, 1), "maperr");
+        assert_eq!(classify_av_fault_kind(11, 2), "accerr");
+        assert_eq!(classify_av_fault_kind(10, 1), "adraln");
+        assert_eq!(classify_av_fault_kind(10, 2), "adrerr");
     }
 }
