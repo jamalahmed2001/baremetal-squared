@@ -1606,8 +1606,6 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) -> Vec<UnmapDetach> {
         victory_gpu::title_memory_remapped(from, to - from);
         if let Some(observer) = observer() {
             observer.unmapped(from, to - from);
-            // Defer physical unmap until VICTORY_MAPPED_READ pins drop (PoolTable).
-            observer.wait_mapped_readers(from, to - from);
         }
         #[cfg(target_os = "macos")]
         let metal = slice.pool.metal.is_some();
