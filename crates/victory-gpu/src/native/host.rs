@@ -115,6 +115,8 @@ type TwinDepth<T> = (usize, Rc<T>, Rc<T>, [usize; 3]);
 mod descriptor_batch;
 #[path = "mirror_cache.rs"]
 mod mirror_cache;
+#[path = "quick_run.rs"]
+mod quick_run;
 #[path = "table_clean.rs"]
 mod table_clean;
 #[cfg(target_os = "macos")]
@@ -185,6 +187,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Entries [`Self::mirror_quick`] wrote or settled, for tests.
     #[cfg(test)]
     quick_mirrored: Cell<u64>,
+    /// `VICTORY_QUICK_RUN=1|check`: mirror classified Buffer/Nothing entries in runs (#537).
+    quick_run: quick_run::Switch,
     descriptor_batch: descriptor_batch::Mode,
     table_clean: bool,
     /// Replay a previous command's preparation when its root/PSO/heaps match (`VICTORY_PREP_REUSE=0` off).
@@ -812,6 +816,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.descriptor_batch = descriptor_batch::Mode::On;
     }
 
+    #[cfg(test)]
+    pub(super) fn enable_quick_run_for_test(&mut self, check: bool) {
+        self.quick_run = quick_run::Switch::for_test(if check {
+            quick_run::PrepMode::Verify
+        } else {
+            quick_run::PrepMode::On
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn quick_run_differences_for_test(&self) -> u64 {
+        self.quick_run.differences()
+    }
+
     pub fn new(backend: B) -> Self {
         Self::with_memory(backend, Arc::new(PoolTable::default()))
     }
@@ -832,6 +850,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             quick: RefCell::default(),
             #[cfg(test)]
             quick_mirrored: Cell::new(0),
+            quick_run: quick_run::Switch::new(),
             fast_buffers: std::env::var("VICTORY_BUFFER_FAST").as_deref() != Ok("0"),
             follow_pool_views: std::env::var("VICTORY_FOLLOW_POOL_VIEWS").as_deref() != Ok("0"),
             follow_changed: std::env::var("VICTORY_FOLLOW_CHANGED").as_deref() != Ok("0"),
@@ -4207,14 +4226,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                     }
                 }
-                exact_from = end;
-                for &(index, record, kind) in &quick {
-                    mirror_entry(index, record, kind, classified);
-                    if self.resources_epoch.get() != classified {
-                        exact_from = index + 1;
-                        epoch_broke = true;
-                        break;
-                    }
+                let mode = self.quick_run.mode(super::descriptor_trace::on());
+                exact_from = self
+                    .run_quick(h, &quick, (pool_gen, classified), mode, |(index, record, kind)| {
+                        mirror_entry(index, record, kind, classified);
+                    })
+                    .unwrap_or(end);
+                if exact_from < end {
+                    epoch_broke = true;
                 }
                 if dirty_only {
                     checked += visit.iter().map(|&(a, b)| b.saturating_sub(a) as u64).sum::<u64>();
