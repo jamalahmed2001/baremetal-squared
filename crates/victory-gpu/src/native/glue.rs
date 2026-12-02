@@ -16,7 +16,7 @@ use crate::object::This;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use victory_backend::resources::{HeapKind};
+use victory_backend::resources::{HeapKind, ResourceBackend};
 use victory_metal::frame_time::{self, Metric, Timer};
 use victory_metal::metal::Metal;
 
@@ -338,6 +338,7 @@ static PENDING_RESOURCES: Mutex<Vec<PendingResource>> = Mutex::new(Vec::new());
 /// List COM shapes that storm TITLE takes on draw-heavy frames (run 1250). Queued under
 /// `VICTORY_LOCK_BATCH` like Create*Resource — flush every [`PENDING_LIST_FLUSH`] or on the next
 /// non-queued list/submit/mirror take. Never parks TITLE across a COM return (runs 389–393).
+#[derive(Clone)]
 enum PendingListOp {
     Dispatch {
         list: usize,
@@ -626,6 +627,7 @@ fn with_run_list<R>(
     if this.is_null() {
         return None;
     }
+    flush_pending_for_list(this);
     with_run_title(RunKind::List(this as usize), metric, |t| {
         let mut list = crate::list::native(this).lock().unwrap_or_else(|e| e.into_inner());
         resolve_pending_roots(t, &mut list);
@@ -841,6 +843,7 @@ pub(crate) fn finish_list(this: This) {
     if this.is_null() {
         return;
     }
+    flush_pending_for_list(this);
     flush_pending_list_ops();
     end_held_run_if(RunKind::List(this as usize));
 }
@@ -865,6 +868,7 @@ fn with_plain_list<R>(this: This, f: impl FnOnce(&mut MetalList) -> R) -> Option
     // state was applied immediately while the draws waited, so a `DrawIndexed` flushed after its
     // index buffer had already been changed or cleared and was dropped as "indexed draw without an
     // index buffer" - the intro's guessed-pipeline background drew black (#regression).
+    flush_pending_for_list(this);
     flush_pending_list_ops();
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var("VICTORY_LIST_LOCAL").as_deref() != Ok("0")) {
@@ -888,6 +892,9 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     }
     // Apply queued Create*View mirrors and draw/dispatch COM batches first.
     flush_pending_mirrors();
+    for &l in lists.iter().filter(|l| !l.is_null()) {
+        flush_pending_for_list(l);
+    }
     flush_pending_list_ops();
     // Ops already applied under held runs; release this thread's hold before submit takes TITLE.
     end_held_run();
@@ -1836,6 +1843,10 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     }
     drop(present);
     let presented = crate::queue::presented();
+    // Opt-in: `VICTORY_MEMORY_SUMMARY=1` (s25 had this always-on; gated so flags-off matches all-in).
+    if presented > 0 && presented.is_multiple_of(600) && memory_summary_enabled() {
+        memory_summary_line(presented);
+    }
     if crate::native::frame_trace::configured() {
         // Window uses the just-completed present index (FRAMES already bumped in PresentX).
         crate::native::frame_trace::snapshot_dirty(presented);
@@ -1852,6 +1863,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
             super::frame_depth::frame_depth() as u64,
         );
     }
+    frame_time::pace(presented);
     let timing = frame_time::report();
     if let Some(snap) = timing {
         crate::native::frame_trace::on_present(
@@ -2336,8 +2348,8 @@ fn flush_pending_mirrors() {
     let _ = run_with_guard(&mut guard, |t| apply_mirror_batch(t, batch));
 }
 
-fn apply_pending_list_op(t: &mut MetalTitle, op: PendingListOp) {
-    let list_ptr = match &op {
+fn pending_list_op_list(op: &PendingListOp) -> This {
+    match op {
         PendingListOp::Dispatch { list, .. }
         | PendingListOp::DispatchThreads { list, .. }
         | PendingListOp::DispatchMesh { list, .. }
@@ -2345,7 +2357,139 @@ fn apply_pending_list_op(t: &mut MetalTitle, op: PendingListOp) {
         | PendingListOp::Draw { list, .. }
         | PendingListOp::DrawIndexed { list, .. }
         | PendingListOp::SetHeaps { list, .. } => *list as This,
-    };
+    }
+}
+
+fn to_local_op(op: PendingListOp) -> super::title::PendingLocalOp {
+    match op {
+        PendingListOp::Dispatch { x, y, z, .. } => super::title::PendingLocalOp::Dispatch { x, y, z },
+        PendingListOp::DispatchThreads { threads, .. } => {
+            super::title::PendingLocalOp::DispatchThreads { threads }
+        }
+        PendingListOp::DispatchMesh {
+            groups,
+            record,
+            count,
+            stride,
+            n,
+            ..
+        } => super::title::PendingLocalOp::DispatchMesh {
+            groups,
+            record,
+            count,
+            stride,
+            n,
+        },
+        PendingListOp::ExecuteIndirect {
+            command,
+            stride,
+            max,
+            records,
+            count,
+            ..
+        } => super::title::PendingLocalOp::ExecuteIndirect {
+            command,
+            stride,
+            max,
+            records,
+            count,
+        },
+        PendingListOp::Draw {
+            vertices,
+            instances,
+            first,
+            first_instance,
+            ..
+        } => super::title::PendingLocalOp::Draw {
+            vertices,
+            instances,
+            first,
+            first_instance,
+        },
+        PendingListOp::DrawIndexed {
+            indices,
+            instances,
+            first,
+            base,
+            first_instance,
+            ..
+        } => super::title::PendingLocalOp::DrawIndexed {
+            indices,
+            instances,
+            first,
+            base,
+            first_instance,
+        },
+        PendingListOp::SetHeaps { heaps, .. } => super::title::PendingLocalOp::SetHeaps { heaps },
+    }
+}
+
+fn from_local_op(list: usize, op: super::title::PendingLocalOp) -> PendingListOp {
+    match op {
+        super::title::PendingLocalOp::Dispatch { x, y, z } => PendingListOp::Dispatch { list, x, y, z },
+        super::title::PendingLocalOp::DispatchThreads { threads } => {
+            PendingListOp::DispatchThreads { list, threads }
+        }
+        super::title::PendingLocalOp::DispatchMesh {
+            groups,
+            record,
+            count,
+            stride,
+            n,
+        } => PendingListOp::DispatchMesh {
+            list,
+            groups,
+            record,
+            count,
+            stride,
+            n,
+        },
+        super::title::PendingLocalOp::ExecuteIndirect {
+            command,
+            stride,
+            max,
+            records,
+            count,
+        } => PendingListOp::ExecuteIndirect {
+            list,
+            command,
+            stride,
+            max,
+            records,
+            count,
+        },
+        super::title::PendingLocalOp::Draw {
+            vertices,
+            instances,
+            first,
+            first_instance,
+        } => PendingListOp::Draw {
+            list,
+            vertices,
+            instances,
+            first,
+            first_instance,
+        },
+        super::title::PendingLocalOp::DrawIndexed {
+            indices,
+            instances,
+            first,
+            base,
+            first_instance,
+        } => PendingListOp::DrawIndexed {
+            list,
+            indices,
+            instances,
+            first,
+            base,
+            first_instance,
+        },
+        super::title::PendingLocalOp::SetHeaps { heaps } => PendingListOp::SetHeaps { list, heaps },
+    }
+}
+
+fn apply_pending_list_op(t: &mut MetalTitle, op: PendingListOp) {
+    let list_ptr = pending_list_op_list(&op);
     if list_ptr.is_null() {
         return;
     }
@@ -2399,11 +2543,13 @@ fn apply_pending_list_op(t: &mut MetalTitle, op: PendingListOp) {
     }
 }
 
-fn flush_pending_list_ops() {
-    if FLUSHING_LIST.get() {
-        return;
+fn apply_pending_batch(t: &mut MetalTitle, batch: Vec<PendingListOp>) {
+    for op in batch {
+        apply_pending_list_op(t, op);
     }
-    let batch = std::mem::take(&mut *PENDING_LIST.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+fn run_pending_batch(batch: Vec<PendingListOp>) {
     if batch.is_empty() {
         return;
     }
@@ -2412,19 +2558,13 @@ fn flush_pending_list_ops() {
     let live = HELD_TITLE.get();
     if !live.is_null() {
         // SAFETY: pointer set only for the duration of run_with_guard on this thread.
-        for op in batch {
-            apply_pending_list_op(unsafe { &mut *live }, op);
-        }
+        apply_pending_batch(unsafe { &mut *live }, batch);
         FLUSHING_LIST.set(false);
         return;
     }
     if let Some(mut held) = HELD_RUN.with(|cell| cell.borrow_mut().take()) {
         held.guard.kind = Metric::HoldList;
-        let _ = run_with_guard(&mut held.guard, |t| {
-            for op in batch {
-                apply_pending_list_op(t, op);
-            }
-        });
+        let _ = run_with_guard(&mut held.guard, |t| apply_pending_batch(t, batch));
         HELD_RUN.with(|cell| *cell.borrow_mut() = Some(held));
         FLUSHING_LIST.set(false);
         return;
@@ -2435,15 +2575,97 @@ fn flush_pending_list_ops() {
         FLUSHING_LIST.set(false);
         return;
     }
-    let _ = run_with_guard(&mut guard, |t| {
-        for op in batch {
-            apply_pending_list_op(t, op);
-        }
-    });
+    let _ = run_with_guard(&mut guard, |t| apply_pending_batch(t, batch));
     FLUSHING_LIST.set(false);
 }
 
+fn take_local_pending(list: This) -> Vec<PendingListOp> {
+    if list.is_null() {
+        return Vec::new();
+    }
+    let mut guard = crate::list::native(list)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let local = std::mem::take(&mut guard.pending_local);
+    local
+        .into_iter()
+        .map(|op| from_local_op(list as usize, op))
+        .collect()
+}
+
+/// Drain `VICTORY_PENDING_LOCAL` ops queued on this list (existing list mutex; no process lock).
+fn flush_pending_for_list(list: This) {
+    if FLUSHING_LIST.get() || list.is_null() || !super::pending_local::local() {
+        return;
+    }
+    let batch = take_local_pending(list);
+    if batch.is_empty() {
+        return;
+    }
+    if super::pending_local::checking() {
+        let global = {
+            let mut p = PENDING_LIST.lock().unwrap_or_else(|e| e.into_inner());
+            let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *p)
+                .into_iter()
+                .partition(|op| pending_list_op_list(op) == list);
+            *p = rest;
+            mine
+        };
+        if global.len() != batch.len() {
+            super::pending_local::note_check_mismatch();
+            tracing::error!(
+                local = batch.len(),
+                global = global.len(),
+                "VICTORY_PENDING_LOCAL=check mismatch; using global batch"
+            );
+            run_pending_batch(global);
+            return;
+        }
+    }
+    super::pending_local::note_local_flush();
+    run_pending_batch(batch);
+}
+
+fn flush_pending_list_ops() {
+    if FLUSHING_LIST.get() {
+        return;
+    }
+    // Local/check: per-list queues own apply; Close/submit/with_plain_list call flush_pending_for_list.
+    if super::pending_local::local() {
+        return;
+    }
+    let batch = std::mem::take(&mut *PENDING_LIST.lock().unwrap_or_else(|e| e.into_inner()));
+    if batch.is_empty() {
+        return;
+    }
+    run_pending_batch(batch);
+}
+
 fn queue_pending_list_op(op: PendingListOp) {
+    if super::pending_local::local() {
+        let list = pending_list_op_list(&op);
+        if list.is_null() {
+            return;
+        }
+        let for_global = super::pending_local::checking().then(|| op.clone());
+        let flush = {
+            let mut guard = crate::list::native(list)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.pending_local.push(to_local_op(op));
+            guard.pending_local.len() >= PENDING_LIST_FLUSH
+        };
+        if let Some(op) = for_global {
+            PENDING_LIST
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(op);
+        }
+        if flush {
+            flush_pending_for_list(list);
+        }
+        return;
+    }
     let flush = {
         let mut p = PENDING_LIST.lock().unwrap_or_else(|e| e.into_inner());
         p.push(op);
@@ -3079,6 +3301,66 @@ pub(crate) fn draw_counts() -> (u64, u64, u64, u64) {
     )
 }
 
+
+fn memory_summary_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("VICTORY_MEMORY_SUMMARY").as_deref(), Ok("1")))
+}
+
+/// One-line memory summary every 600 presents: `task_info` footprint plus last-known Metal /
+/// title counters (atomics / try-lock; never blocks the present path on TITLE).
+fn memory_summary_line(presented: u64) {
+    #[cfg(target_os = "macos")]
+    let footprint_mib = victory_platform::mem::footprint() >> 20;
+    #[cfg(not(target_os = "macos"))]
+    let footprint_mib = 0usize;
+    // Best-effort snapshot without waiting on TITLE.
+    let (title_touched_mib, metal_tex_mib, metal_buf_mib) = match TITLE.try_lock() {
+        Ok(guard) => {
+            let Some(shared) = guard.as_ref() else {
+                tracing::info!(
+                    presented,
+                    footprint_mib,
+                    title_touched_mib = 0u64,
+                    metal_tex_mib = 0u64,
+                    metal_buf_mib = 0u64,
+                    "memory summary"
+                );
+                return;
+            };
+            let t = &shared.0;
+            let pools = t.host.memory();
+            let (_, tables) = pools.mappings();
+            let mut pool_lens = std::collections::HashMap::<usize, usize>::new();
+            for (_, _, p, _) in &tables {
+                pool_lens.insert(p.id, p.len);
+            }
+            let title_touched_mib = pool_lens.values().map(|&l| l as u64).sum::<u64>() >> 20;
+            let mut metal_tex = 0u64;
+            let mut seen = std::collections::HashSet::new();
+            for ttex in t.textures.values() {
+                let ptr = std::rc::Rc::as_ptr(&ttex.texture);
+                if seen.insert(ptr) {
+                    metal_tex += t.host.backend.texture_bytes(&ttex.texture);
+                }
+            }
+            let metal_all =
+                victory_backend::backend::ComputeBackend::allocated_bytes(&t.host.backend);
+            let metal_tex_mib = metal_tex >> 20;
+            let metal_buf_mib = metal_all.saturating_sub(metal_tex) >> 20;
+            (title_touched_mib, metal_tex_mib, metal_buf_mib)
+        }
+        Err(_) => (0u64, 0u64, 0u64),
+    };
+    tracing::info!(
+        presented,
+        footprint_mib,
+        title_touched_mib,
+        metal_tex_mib,
+        metal_buf_mib,
+        "memory summary"
+    );
+}
 
 /// The frame log's line of native draw counters, and the commands dropped by kind (kept out of
 /// `PresentX`, whose frame it would otherwise enlarge).
@@ -5509,6 +5791,10 @@ pub(crate) fn copy_texture_resource(this: This, dst: This, src: This) -> bool {
         if !copy_formats(sf, df) {
             return false;
         }
+        #[cfg(target_os = "macos")]
+        if !t.prepare_texture_copy_destination(dst as usize) {
+            return false;
+        }
         // Host levels first: a level a host texture was made without may give it all of them.
         let levels: Vec<_> = (0..mips).map(|mip| (t.copy_level(src as usize, mip), t.copy_level(dst as usize, mip))).collect();
         let (Some(src_tex), Some(dst_tex)) = (t.texture_of(src as usize), t.texture_of(dst as usize)) else {
@@ -5598,6 +5884,10 @@ pub(crate) fn copy_texture_region(
                 let (Some(src_mip), Some(dst_mip)) = levels else {
                     return true;
                 };
+                #[cfg(target_os = "macos")]
+                if !t.prepare_texture_copy_destination(dst.resource as usize) {
+                    return false;
+                }
                 let (Some(src_tex), Some(dst_tex)) =
                     (t.texture_of(src.resource as usize), t.texture_of(dst.resource as usize))
                 else {
@@ -5659,6 +5949,10 @@ pub(crate) fn copy_texture_region(
                 let Some(dst_mip) = t.copy_level(dst.resource as usize, dst_mip) else {
                     return true;
                 };
+                #[cfg(target_os = "macos")]
+                if !t.prepare_texture_copy_destination(dst.resource as usize) {
+                    return false;
+                }
                 let Some(dst_tex) = t.texture_of(dst.resource as usize) else {
                     return false;
                 };
@@ -6009,6 +6303,78 @@ mod lock_batch_tests {
                 dispatch(list, 1, 1, 1);
             }
             one_run(title_lock_takes() - before);
+        });
+    }
+
+    #[test]
+    fn pending_local_queues_on_the_list_not_the_process_mutex() {
+        let _serial = serial();
+        let Ok(_) = victory_metal::metal::Metal::new() else {
+            return;
+        };
+        let _ = with_title(|_| ());
+        let a = crate::list::test_list(true, std::ptr::null());
+        let b = crate::list::test_list(true, std::ptr::null());
+        super::super::pending_local::reset_counters();
+        super::super::pending_local::with_mode(super::super::pending_local::Mode::On, || {
+            with_lock_batch(true, || {
+                end_held_run();
+                flush_pending_for_list(a);
+                flush_pending_for_list(b);
+                let before = title_lock_takes();
+                for _ in 0..(PENDING_LIST_FLUSH - 1) {
+                    dispatch(a, 1, 1, 1);
+                    dispatch(b, 1, 1, 1);
+                }
+                assert_eq!(title_lock_takes(), before, "below flush: no TITLE");
+                assert!(
+                    PENDING_LIST
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty(),
+                    "process PENDING_LIST must stay empty under VICTORY_PENDING_LOCAL=1"
+                );
+                let na = crate::list::native(a)
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pending_local
+                    .len();
+                let nb = crate::list::native(b)
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pending_local
+                    .len();
+                assert_eq!(na, PENDING_LIST_FLUSH - 1);
+                assert_eq!(nb, PENDING_LIST_FLUSH - 1);
+                dispatch(a, 1, 1, 1);
+                one_run(title_lock_takes() - before);
+                assert_eq!(
+                    crate::list::native(a)
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pending_local
+                        .len(),
+                    0
+                );
+                assert_eq!(
+                    crate::list::native(b)
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pending_local
+                        .len(),
+                    PENDING_LIST_FLUSH - 1
+                );
+                finish_list(b);
+                assert_eq!(
+                    crate::list::native(b)
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pending_local
+                        .len(),
+                    0
+                );
+                assert!(super::super::pending_local::local_flushes() >= 2);
+            });
         });
     }
 

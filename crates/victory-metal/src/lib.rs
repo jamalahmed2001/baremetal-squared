@@ -7,7 +7,9 @@ pub use victory_backend::{backend, resources};
 #[cfg(target_os = "macos")]
 mod archive;
 #[cfg(target_os = "macos")]
-pub use archive::{counts as pipeline_archive_counts, is_compiler_crash};
+pub use archive::{
+    counts as pipeline_archive_counts, is_compiler_crash, pipe_async, PipeAsync,
+};
 #[cfg(any(target_os = "macos", test))]
 mod residency;
 #[cfg(any(target_os = "macos", test))]
@@ -15,6 +17,8 @@ mod dense;
 pub mod disk;
 #[cfg(target_os = "macos")]
 pub mod frame_time;
+#[cfg(target_os = "macos")]
+pub mod encode;
 #[cfg(target_os = "macos")]
 pub mod efficiency;
 #[cfg(target_os = "macos")]

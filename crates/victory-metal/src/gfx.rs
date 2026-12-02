@@ -33,6 +33,148 @@ fn sync_model_fence() -> bool {
     })
 }
 
+/// Merge adjacent tiled→linear runs so one blit covers a contiguous span (`VICTORY_UPLOAD_THREAD`).
+fn coalesce_blit_runs(runs: &[(usize, usize, usize)]) -> Vec<(usize, usize, usize)> {
+    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(runs.len());
+    for &(t, l, n) in runs {
+        if n == 0 {
+            continue;
+        }
+        if let Some(last) = out.last_mut() {
+            if last.0 + last.2 == t && last.1 + last.2 == l {
+                last.2 += n;
+                continue;
+            }
+        }
+        out.push((t, l, n));
+    }
+    out
+}
+
+/// `VICTORY_DETILE_DIRECT=1|check`: skip the ephemeral linear Shared buffer when
+/// `Layout::runs` is one full-width row per image row with a constant tiled pitch
+/// (LINEAR, or any layout that collapses to that). One buffer→texture blit from the
+/// NoCopy title wrap replaces gather-into-linear + blit-to-texture.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DetileDirectMode {
+    Off,
+    On,
+    Check,
+}
+
+fn detile_direct_mode() -> DetileDirectMode {
+    static MODE: OnceLock<DetileDirectMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_DETILE_DIRECT").ok().as_deref() {
+        None | Some("" | "0") => DetileDirectMode::Off,
+        Some("check") => DetileDirectMode::Check,
+        Some(_) => DetileDirectMode::On,
+    })
+}
+
+/// Rectangular source over the wrapped title pages that feeds one `copyFromBuffer`→texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirectDetile {
+    /// Byte offset of row 0 inside the title range passed to `upload_texture_runs`.
+    tiled_off: usize,
+    /// Bytes between consecutive row starts in title memory (≥ `row_bytes`).
+    source_pitch: usize,
+    rows: usize,
+    row_bytes: usize,
+}
+
+/// When every image row is exactly one run of `row_pitch` bytes and the tiled starts
+/// form an arithmetic sequence, Metal can blit straight from the wrap (source pitch =
+/// that step). `None` → keep the intermediate linear buffer.
+fn plan_direct_detile(
+    runs: &[(usize, usize, usize)],
+    row_pitch: usize,
+    linear_len: usize,
+    rows: usize,
+) -> Option<DirectDetile> {
+    if rows == 0 || row_pitch == 0 || linear_len != row_pitch.checked_mul(rows)? || runs.is_empty() {
+        return None;
+    }
+    // Whole image as one coalesced run (LINEAR with pitch == width after coalesce).
+    if runs.len() == 1 {
+        let (t, l, n) = runs[0];
+        if l == 0 && n == linear_len {
+            return Some(DirectDetile {
+                tiled_off: t,
+                source_pitch: row_pitch,
+                rows,
+                row_bytes: row_pitch,
+            });
+        }
+        return None;
+    }
+    if runs.len() != rows {
+        return None;
+    }
+    let mut tiled_at = vec![None; rows];
+    for &(t, l, n) in runs {
+        if n != row_pitch || l % row_pitch != 0 {
+            return None;
+        }
+        let row = l / row_pitch;
+        if row >= rows || tiled_at[row].is_some() {
+            return None;
+        }
+        tiled_at[row] = Some(t);
+    }
+    let first = tiled_at[0]?;
+    let pitch = if rows == 1 {
+        row_pitch
+    } else {
+        let second = tiled_at[1]?;
+        second.checked_sub(first).filter(|&p| p >= row_pitch)?
+    };
+    for (i, at) in tiled_at.iter().enumerate() {
+        if *at != Some(first + i * pitch) {
+            return None;
+        }
+    }
+    Some(DirectDetile {
+        tiled_off: first,
+        source_pitch: pitch,
+        rows,
+        row_bytes: row_pitch,
+    })
+}
+
+/// CPU stand-in for what a direct Metal blit would read from `tiled` into tight rows.
+fn gather_direct(plan: DirectDetile, tiled: &[u8], out: &mut [u8]) -> bool {
+    let need = plan.row_bytes.checked_mul(plan.rows).unwrap_or(0);
+    if out.len() < need {
+        return false;
+    }
+    for row in 0..plan.rows {
+        let src = plan.tiled_off.checked_add(row.checked_mul(plan.source_pitch).unwrap_or(usize::MAX));
+        let Some(src) = src else {
+            return false;
+        };
+        let end = src.checked_add(plan.row_bytes).unwrap_or(usize::MAX);
+        if end > tiled.len() {
+            return false;
+        }
+        let dst = row * plan.row_bytes;
+        out[dst..dst + plan.row_bytes].copy_from_slice(&tiled[src..end]);
+    }
+    true
+}
+
+fn gather_runs(runs: &[(usize, usize, usize)], tiled: &[u8], out: &mut [u8]) -> bool {
+    for &(t, l, n) in runs {
+        if n == 0 {
+            continue;
+        }
+        if t.saturating_add(n) > tiled.len() || l.saturating_add(n) > out.len() {
+            return false;
+        }
+        out[l..l + n].copy_from_slice(&tiled[t..t + n]);
+    }
+    true
+}
+
 // Non-timeout CB errors (SubmissionsIgnored/Internal/PageFault) can leave heap.buf wild; mirrors fail closed.
 static DEVICE_FAILED: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
@@ -1640,8 +1782,17 @@ impl Metal {
         self.blit_event.get().cloned().map(|ev| (ev, v))
     }
 
+    fn upload_thread_batch_blits() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| matches!(std::env::var("VICTORY_UPLOAD_THREAD").as_deref(), Ok("1")))
+    }
+
     /// Wrap title tiled pages and blit `Layout::runs` into `tex`. False: caller gathers on the CPU.
     /// Encodes into one open CB; flush commits and title CBs GPU-wait the signal.
+    ///
+    /// `VICTORY_DETILE_DIRECT=1`: when runs are one full-width row each with a constant tiled pitch,
+    /// blit straight from the wrap into `tex` (no ephemeral linear Shared buffer). `=check` compares
+    /// a CPU gather via the plan against the run gather and fails closed to the old path on mismatch.
     fn gpu_detile(
         &self,
         t: &Texture,
@@ -1696,11 +1847,81 @@ impl Metal {
         let Some(src) = src else {
             return false;
         };
+
+        let rows = h.saturating_mul(d);
+        let mode = detile_direct_mode();
+        let plan = (mode != DetileDirectMode::Off).then(|| plan_direct_detile(runs, row_pitch, linear_len, rows)).flatten();
+        let use_direct = match (mode, plan) {
+            (DetileDirectMode::On, Some(_)) => true,
+            (DetileDirectMode::Check, Some(plan)) => {
+                // SAFETY: same mapped title span `upload_texture_runs` already reads for the GPU path.
+                let tiled_slice = unsafe { std::slice::from_raw_parts(tiled, tiled_len) };
+                let mut via_runs = vec![0u8; linear_len];
+                let mut via_plan = vec![0u8; linear_len];
+                let ok = gather_runs(runs, tiled_slice, &mut via_runs)
+                    && gather_direct(plan, tiled_slice, &mut via_plan)
+                    && via_runs == via_plan;
+                if !ok {
+                    tracing::error!(
+                        mip,
+                        slice,
+                        rows,
+                        row_pitch,
+                        linear_len,
+                        "VICTORY_DETILE_DIRECT=check mismatch; using gather+blit"
+                    );
+                }
+                // Check keeps the old gather+blit path (fail closed); unit tests cover the plan.
+                false
+            }
+            _ => false,
+        };
+
+        if use_direct {
+            let plan = plan.expect("use_direct implies plan");
+            let last = plan
+                .tiled_off
+                .saturating_add((plan.rows.saturating_sub(1)).saturating_mul(plan.source_pitch))
+                .saturating_add(plan.row_bytes);
+            if last > tiled_len {
+                return false;
+            }
+            let bytes_per_image = if d > 1 {
+                plan.source_pitch.saturating_mul(h)
+            } else {
+                0
+            };
+            // SAFETY: plan offsets lie inside the wrapped title range; size matches the mip.
+            unsafe {
+                e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
+                    &src,
+                    tiled_off + plan.tiled_off,
+                    plan.source_pitch,
+                    bytes_per_image,
+                    size([w, h, d]),
+                    &t.tex,
+                    slice,
+                    mip,
+                    MTLOrigin { x: 0, y: 0, z: 0 },
+                    MTLBlitOption::empty(),
+                );
+            }
+            self.blit_keep.borrow_mut().push(src);
+            return true;
+        }
+
         let Some(linear) = self
             .dev
             .newBufferWithLength_options(linear_len.max(16), MTLResourceOptions::StorageModeShared)
         else {
             return false;
+        };
+        let coalesced;
+        let runs = if Self::upload_thread_batch_blits() {
+            coalesced = coalesce_blit_runs(runs);
+            coalesced.as_slice()
+        } else {
+            runs
         };
         for &(t_off, l_off, n) in runs {
             if n == 0 || t_off.saturating_add(n) > tiled_len || l_off.saturating_add(n) > linear_len {
@@ -2125,6 +2346,8 @@ impl ResourceBackend for Metal {
         Ok(view)
     }
 
+    const TEXTURE_OVER_MEMORY: bool = true;
+
     fn create_texture_over_memory(
         &self,
         buffer: &Buffer,
@@ -2400,6 +2623,9 @@ impl GraphicsBackend for Metal {
             report_in_flight();
             self.trace_enc.borrow_mut().clear();
             self.trace_args.borrow_mut().clear();
+        }
+        if self.want_parallel_encode(work.passes.len()) {
+            return self.submit_passes_parallel(queue, work);
         }
         let mut cb = self.new_command_buffer(queue).map_err(SubmitFailure::uncommitted)?;
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2832,6 +3058,419 @@ impl Metal {
         out[..len].copy_from_slice(unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>(), len) });
         true
     }
+}
+
+impl Metal {
+    fn want_parallel_encode(&self, pass_count: usize) -> bool {
+        self.encode_parallel
+            && self.residency_sets
+            && !self.trace_fails
+            && self.gate_stats.is_none()
+            && !gpu_passes::enabled()
+            && pass_count >= 2
+    }
+
+    fn flush_heaps_in_passes(&self, passes: &[Pass<'_, Metal>]) {
+        let mut seen = HashSet::new();
+        for pass in passes {
+            let heaps = match pass {
+                Pass::Compute(ds) => ds
+                    .iter()
+                    .flat_map(|d| [d.heaps.resource, d.heaps.sampler])
+                    .flatten()
+                    .collect::<Vec<_>>(),
+                Pass::Render(rp) => rp
+                    .draws
+                    .iter()
+                    .flat_map(|d| [d.heaps.resource, d.heaps.sampler])
+                    .flatten()
+                    .collect(),
+                Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Upscale(_) => Vec::new(),
+            };
+            for h in heaps {
+                let p = std::ptr::from_ref(h) as usize;
+                if seen.insert(p) && h.dirty.get() {
+                    h.commit_set(self);
+                }
+            }
+        }
+    }
+
+    fn encode_pass_into(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        pass: &Pass<'_, Metal>,
+        set_on_queue: bool,
+        order: Ordering<'_>,
+        attached_heaps: &mut Vec<*const Heap>,
+    ) -> Result<(), String> {
+        match pass {
+            Pass::Compute(dispatches) => {
+                let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
+                self.encode_compute(cb, dispatches, set_on_queue, order, attached_heaps)
+            }
+            Pass::Render(rp) => {
+                let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
+                self.encode_render(cb, rp, set_on_queue, order, attached_heaps)
+            }
+            Pass::Blit(ops) => {
+                let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);
+                self.encode_blit(cb, ops, order)
+            }
+            Pass::ClearColorRects { target, color, rects } => {
+                let _encode = Timer::counted(Metric::EncRender, Metric::PassesClear);
+                self.encode_color_clear_rects(cb, target, *color, rects, set_on_queue, order, attached_heaps)
+            }
+            Pass::Upscale(u) => {
+                let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
+                self.encode_metalfx(cb, u, order)
+            }
+        }
+    }
+
+    /// Parallel path for [`GraphicsBackend::submit_passes`]: encode pieces concurrently, commit in order.
+    fn submit_passes_parallel(
+        &self,
+        queue: &Queue,
+        work: &PassSubmission<'_, Self>,
+    ) -> Result<(), SubmitFailure> {
+        let workers = crate::encode::workers();
+        let chunk = crate::encode::capped_chunk_size(work.passes.len(), workers);
+        let n_pieces = crate::encode::capped_piece_count(work.passes.len(), workers);
+        frame_time::count(Metric::EncodeWorkers, workers as u64);
+        crate::encode::note_pieces(n_pieces as u64);
+        crate::encode::note_cbs(n_pieces as u64);
+
+        let set_on_queue = queue.1.get();
+        let pieces_event = if n_pieces > 1 {
+            Some(track_event(self.dev.newSharedEvent().ok_or_else(|| {
+                SubmitFailure::uncommitted("newSharedEvent failed")
+            })?))
+        } else {
+            None
+        };
+
+        let mut ranges = Vec::with_capacity(n_pieces);
+        {
+            let mut start = 0;
+            while start < work.passes.len() {
+                let end = (start + chunk).min(work.passes.len());
+                ranges.push((start, end));
+                start = end;
+            }
+        }
+
+        // One queue-order step for the whole submission (same as the serial path).
+        let chain_order = crate::order_wait::encode_queue_order_event(set_on_queue);
+        let order_wait = if set_on_queue && chain_order {
+            let n = queue.3.get();
+            queue.3.set(n + 1);
+            Some(n)
+        } else {
+            None
+        };
+
+        let mut cbs: Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>> =
+            Vec::with_capacity(ranges.len());
+        for (i, _) in ranges.iter().enumerate() {
+            let cb = if i == 0 {
+                let cb = self
+                    .new_command_buffer(queue)
+                    .map_err(SubmitFailure::uncommitted)?;
+                // GPU detile blit committed in flush_texture_uploads: wait here, not on the CPU.
+                if let Some((ev, v)) = self.take_blit_wait() {
+                    cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), v);
+                }
+                for (f, v) in work.waits {
+                    if let Some((ev, raw)) = f.encode_wait(*v) {
+                        cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), raw);
+                    }
+                }
+                if let Some(n) = order_wait.filter(|&n| n > 0) {
+                    cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), n);
+                }
+                cb
+            } else {
+                let after = pieces_event.as_ref().map(|e| (&**e, i as u64));
+                self.next_piece(queue, work.waits, &mut Vec::new(), after)
+                    .map_err(SubmitFailure::uncommitted)?
+            };
+            cbs.push(cb);
+        }
+
+        self.flush_heaps_in_passes(work.passes);
+
+        let orders: Vec<Option<Order>> = (0..ranges.len())
+            .map(|_| {
+                set_on_queue.then(|| Order {
+                    fence: self.dev.newFence(),
+                    started: Cell::new(false),
+                })
+            })
+            .collect();
+
+        struct PieceOut {
+            refused: Vec<usize>,
+            fill_idxs: Vec<usize>,
+            first_error: Option<String>,
+        }
+
+        // usize addresses so the worker closure is Send (ObjC / Pass types are not Sync).
+        #[derive(Clone, Copy)]
+        struct Ctx {
+            metal: usize,
+            passes: usize,
+            pass_len: usize,
+            cbs: usize,
+            order_fences: usize,
+            order_started: usize,
+            ranges: usize,
+            n: usize,
+            set_on_queue: bool,
+        }
+
+        let cb_ptrs: Vec<usize> = cbs
+            .iter()
+            .map(|c| Retained::as_ptr(c) as usize)
+            .collect();
+        let order_fence_ptrs: Vec<usize> = orders
+            .iter()
+            .map(|o| {
+                o.as_ref()
+                    .and_then(|o| o.fence.as_ref())
+                    .map(|f| Retained::as_ptr(f) as usize)
+                    .unwrap_or(0)
+            })
+            .collect();
+        let order_started_ptrs: Vec<usize> = orders
+            .iter()
+            .map(|o| {
+                o.as_ref()
+                    .map(|o| &o.started as *const Cell<bool> as usize)
+                    .unwrap_or(0)
+            })
+            .collect();
+        let ctx = Ctx {
+            metal: self as *const Metal as usize,
+            passes: work.passes.as_ptr() as usize,
+            pass_len: work.passes.len(),
+            cbs: cb_ptrs.as_ptr() as usize,
+            order_fences: order_fence_ptrs.as_ptr() as usize,
+            order_started: order_started_ptrs.as_ptr() as usize,
+            ranges: ranges.as_ptr() as usize,
+            n: ranges.len(),
+            set_on_queue,
+        };
+        let outs = std::sync::Arc::new(
+            (0..ranges.len())
+                .map(|_| {
+                    std::sync::Mutex::new(PieceOut {
+                        refused: Vec::new(),
+                        fill_idxs: Vec::new(),
+                        first_error: None,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        );
+        let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        std::thread::scope(|scope| {
+            let run = |ctx: Ctx, next: &std::sync::atomic::AtomicUsize, outs: &Vec<std::sync::Mutex<PieceOut>>| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= ctx.n {
+                        break;
+                    }
+                    let (start, end) =
+                        unsafe { *(ctx.ranges as *const (usize, usize)).add(i) };
+                    let metal = unsafe { &*(ctx.metal as *const Metal) };
+                    let passes = unsafe {
+                        std::slice::from_raw_parts(
+                            ctx.passes as *const Pass<'_, Metal>,
+                            ctx.pass_len,
+                        )
+                    };
+                    let cb = unsafe {
+                        &*((ctx.cbs as *const usize).add(i).read()
+                            as *const ProtocolObject<dyn MTLCommandBuffer>)
+                    };
+                    let order = {
+                        let f = unsafe { (ctx.order_fences as *const usize).add(i).read() };
+                        let s = unsafe { (ctx.order_started as *const usize).add(i).read() };
+                        if f == 0 || s == 0 {
+                            None
+                        } else {
+                            Some((
+                                unsafe { &*(f as *const ProtocolObject<dyn MTLFence>) },
+                                unsafe { &*(s as *const Cell<bool>) },
+                            ))
+                        }
+                    };
+                    let mut attached = Vec::new();
+                    let mut refused = Vec::new();
+                    let mut first_error = None;
+                    let mut fill_idxs = Vec::new();
+                    for (n, pass) in passes[start..end].iter().enumerate() {
+                        let abs = start + n;
+                        if let Err(e) =
+                            metal.encode_pass_into(cb, pass, ctx.set_on_queue, order, &mut attached)
+                        {
+                            if let Pass::Blit(_) = pass {
+                                fill_idxs.push(abs);
+                            }
+                            refused.push(abs);
+                            if first_error.is_none() {
+                                first_error = Some(e);
+                            }
+                        }
+                    }
+                    let mut out = outs[i].lock().unwrap_or_else(|e| e.into_inner());
+                    out.refused = refused;
+                    out.fill_idxs = fill_idxs;
+                    out.first_error = first_error;
+                }
+            };
+            let threads = workers.min(ctx.n).max(1);
+            for _ in 1..threads {
+                let next = std::sync::Arc::clone(&next);
+                let outs = std::sync::Arc::clone(&outs);
+                let _ = std::thread::Builder::new()
+                    .name("victory parallel encode".into())
+                    .spawn_scoped(scope, move || run(ctx, &next, &outs));
+            }
+            run(ctx, &next, &outs);
+        });
+
+        let mut refused: Vec<usize> = Vec::new();
+        let mut first_error: Option<String> = None;
+        let mut cbs = cbs.into_iter();
+        for (i, &(start, end)) in ranges.iter().enumerate() {
+            let cb = cbs.next().expect("one CB per piece");
+            let mut out = outs[i].lock().unwrap_or_else(|e| e.into_inner());
+            refused.append(&mut out.refused);
+            if first_error.is_none() {
+                if out.first_error.is_some() {
+                    crate::encode::note_fail();
+                }
+                first_error = out.first_error.take();
+            }
+            let order = orders[i]
+                .as_ref()
+                .and_then(|o| o.fence.as_ref().map(|f| (&**f, &o.started)));
+            let mut refused_fills = Vec::new();
+            for &abs in &out.fill_idxs {
+                if let Pass::Blit(ops) = &work.passes[abs] {
+                    for op in ops {
+                        if let BlitOp::Fill { dst, len, value } = op {
+                            refused_fills.push(BlitOp::Fill {
+                                dst: *dst,
+                                len: *len,
+                                value: *value,
+                            });
+                        }
+                    }
+                }
+            }
+            if !refused_fills.is_empty() {
+                let _ = self.encode_blit(&cb, &refused_fills, order);
+            }
+            let is_last = i + 1 == ranges.len();
+            if !is_last {
+                if let Some(event) = &pieces_event {
+                    let piece = (i + 1) as u64;
+                    cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), piece);
+                    let owed =
+                        Owed::of(vec![(event.clone(), piece)], &work.passes[start..end], 0);
+                    let _piece_owed =
+                        self.commit_piece(queue, cb, owed, piece, None, vec![], None, None);
+                }
+            } else {
+                if chain_order {
+                    cb.encodeSignalEvent_value(
+                        ProtocolObject::from_ref(&*queue.2),
+                        queue.3.get(),
+                    );
+                }
+                let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
+                let mut events = Vec::with_capacity(work.signals.len() + 1);
+                if chain_order {
+                    events.push((queue.2.clone(), queue.3.get()));
+                }
+                for (f, v) in work.signals {
+                    match f.encode_signal(&self.dev, *v) {
+                        Ok(pairs) => {
+                            for (ev, raw) in pairs {
+                                cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*ev), raw);
+                                events.push((ev, raw));
+                            }
+                        }
+                        Err(e) => {
+                            first_error.get_or_insert_with(|| e.to_string());
+                        }
+                    }
+                }
+                let owed = std::sync::Arc::new(Owed::of(
+                    events,
+                    &work.passes[start..end],
+                    work.signals.len(),
+                ));
+                let fill_addrs = owed.fill_addrs.clone();
+                let (ow, os) = match order_wait {
+                    Some(n) if n > 0 => (Some(n), Some(n + 1)),
+                    Some(n) => (None, Some(n + 1)),
+                    None => (None, None),
+                };
+                flights().push_back(Flight {
+                    serial,
+                    queue: queue_id,
+                    since: std::time::Instant::now(),
+                    owed: owed.clone(),
+                    order_wait: ow,
+                    order_signal: os,
+                    fill_addrs,
+                });
+                self.trace_commit(serial, queue_id, "parallel");
+                let committed = frame_time::enabled().then(|| {
+                    std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new())
+                });
+                let completed_commit = committed.clone();
+                let owed_done = owed.clone();
+                let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                    let done = unsafe { done.as_ref() };
+                    if let Some(started) = completed_commit.as_ref().and_then(|t| t.get()) {
+                        frame_time::completed(
+                            started.elapsed(),
+                            done.GPUStartTime(),
+                            done.GPUEndTime(),
+                            done.kernelStartTime(),
+                            done.kernelEndTime(),
+                        );
+                    }
+                    landed(serial, queue_id, done.error().is_some());
+                    if done.error().is_some() {
+                        owed_done.recover();
+                    }
+                    owed_done
+                        .completed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    owed_done.pay_refund();
+                });
+                unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
+                self.finish_commit(cb, committed);
+            }
+        }
+
+        match first_error {
+            Some(e) => Err(SubmitFailure {
+                committed: true,
+                refused,
+                error: e,
+            }),
+            None => Ok(()),
+        }
+    }
+
 }
 
 impl Metal {
@@ -6140,6 +6779,42 @@ mod owed_tests {
         assert_eq!(&bytes[8..], &[2; 8]);
     }
 
+    /// Parallel encode: pieces finish out of order on workers; commits stay in title order.
+    #[test]
+    fn encode_parallel_commits_pieces_in_order() {
+        let m = Metal::new()
+            .unwrap()
+            .with_residency_sets(true)
+            .with_encode_parallel(true);
+        let region = Region::new(page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        // SAFETY: inside the region; the GPU is idle.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        let q = m.create_queue().unwrap();
+        let fence = m.create_fence(0).unwrap();
+        let mut passes: Vec<_> = (0..20u8)
+            .map(|n| Pass::Blit(vec![BlitOp::Fill { dst: (&buf, at(usize::from(n) * 8)), len: 8, value: n + 1 }]))
+            .collect();
+        passes.push(Pass::Blit(vec![BlitOp::Fill { dst: (&buf, at(0)), len: 8, value: 0xEE }]));
+        assert!(m.residency_sets(), "parallel encode needs residency sets");
+        assert!(m.encode_parallel);
+        let signals = [(&fence, 1)];
+        let before = m.command_buffers();
+        m.submit_passes(&q, &PassSubmission { waits: &[], passes: &passes, signals: &signals })
+            .unwrap();
+        assert!(
+            m.command_buffers() - before >= 2,
+            "parallel path must commit more than one CB for 21 passes"
+        );
+        assert!(m.wait(&fence, 1, 5000), "ordered commit must signal");
+        // SAFETY: inside the region; the GPU is done with it.
+        let bytes = unsafe { std::slice::from_raw_parts(region.ptr, 20 * 8) };
+        assert_eq!(&bytes[..8], &[0xEE; 8], "last fill overwrote pass 0");
+        for n in 1..20 {
+            assert_eq!(&bytes[n * 8..][..8], &[n as u8 + 1; 8], "pass {n}");
+        }
+    }
+
     /// A submission of more passes than a command buffer takes goes in several, in order: every
     /// pass runs and the fence is signalled once the last has.
     #[test]
@@ -7473,5 +8148,98 @@ mod heap_usage_tests {
         m.residency_sets = false;
         let plain = m.create_heap(HeapKind::Resource, 1).unwrap();
         assert_eq!(m.heap_allocations(&plain, &[0]), None);
+    }
+}
+
+#[cfg(test)]
+mod upload_blit_tests {
+    use super::coalesce_blit_runs;
+
+    #[test]
+    fn coalesce_blit_runs_merges_adjacent_and_skips_empty() {
+        let runs = [
+            (0usize, 0usize, 64usize),
+            (64, 64, 64),
+            (128, 200, 32), // linear dest not contiguous with prior end 128 — no merge
+            (160, 232, 16), // contiguous with (128,200,32) on both sides
+            (200, 300, 0),  // empty skipped
+            (200, 248, 8),  // tiled gap after merged 176
+        ];
+        assert_eq!(
+            coalesce_blit_runs(&runs),
+            vec![(0, 0, 128), (128, 200, 48), (200, 248, 8)]
+        );
+    }
+}
+
+#[cfg(test)]
+mod detile_direct_tests {
+    use super::*;
+
+    #[test]
+    fn plan_direct_detile_matches_run_gather_on_linear_rows() {
+        // LINEAR-shaped: one full-width run per row, constant tiled pitch (== row_pitch).
+        let (w, h, bpp) = (17usize, 9usize, 4usize);
+        let row = w * bpp;
+        let pitch = row; // tightly packed title rows
+        let linear_len = row * h;
+        let tiled_len = pitch * h;
+        let tiled: Vec<u8> = (0..tiled_len).map(|i| (i % 251) as u8).collect();
+        let runs: Vec<_> = (0..h).map(|y| (y * pitch, y * row, row)).collect();
+
+        let plan = plan_direct_detile(&runs, row, linear_len, h).expect("linear rows plan");
+        assert_eq!(
+            plan,
+            DirectDetile {
+                tiled_off: 0,
+                source_pitch: pitch,
+                rows: h,
+                row_bytes: row,
+            }
+        );
+
+        let mut via_runs = vec![0u8; linear_len];
+        let mut via_plan = vec![0u8; linear_len];
+        assert!(gather_runs(&runs, &tiled, &mut via_runs));
+        assert!(gather_direct(plan, &tiled, &mut via_plan));
+        assert_eq!(via_runs, via_plan);
+
+        // Coalesced single run (pitch == row): still one direct blit.
+        let one = [(0usize, 0usize, linear_len)];
+        let plan1 = plan_direct_detile(&one, row, linear_len, h).expect("coalesced plan");
+        assert_eq!(plan1.source_pitch, row);
+        let mut via_one = vec![0u8; linear_len];
+        assert!(gather_direct(plan1, &tiled, &mut via_one));
+        assert_eq!(via_one, via_runs);
+    }
+
+    #[test]
+    fn plan_direct_detile_accepts_padded_title_pitch() {
+        let (w, h, bpp) = (8usize, 4usize, 4usize);
+        let row = w * bpp;
+        let pitch = 64; // title rows padded past width
+        let linear_len = row * h;
+        let tiled_len = pitch * h;
+        let tiled: Vec<u8> = (0..tiled_len).map(|i| (i % 199) as u8).collect();
+        let runs: Vec<_> = (0..h).map(|y| (y * pitch, y * row, row)).collect();
+        let plan = plan_direct_detile(&runs, row, linear_len, h).expect("padded pitch");
+        assert_eq!(plan.source_pitch, pitch);
+        let mut a = vec![0u8; linear_len];
+        let mut b = vec![0u8; linear_len];
+        assert!(gather_runs(&runs, &tiled, &mut a));
+        assert!(gather_direct(plan, &tiled, &mut b));
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn plan_direct_detile_rejects_multi_run_rows() {
+        // Two runs on one row → micro-tile shape; keep the intermediate buffer.
+        let row = 16usize;
+        let runs = [(0usize, 0usize, 8usize), (64usize, 8usize, 8usize)];
+        assert!(plan_direct_detile(&runs, row, row, 1).is_none());
+        // Non-arithmetic tiled starts (gap then jump back).
+        assert!(plan_direct_detile(&[(0, 0, row), (100, row, row), (50, row * 2, row)], row, row * 3, 3).is_none());
+        // Shrinking tiled pitch.
+        assert!(plan_direct_detile(&[(100, 0, row), (50, row, row)], row, row * 2, 2).is_none());
     }
 }

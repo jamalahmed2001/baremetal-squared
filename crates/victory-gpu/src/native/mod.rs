@@ -60,6 +60,8 @@ pub(crate) mod packet;
 #[cfg(target_os = "macos")]
 pub(crate) mod submit_owned;
 #[cfg(target_os = "macos")]
+pub(crate) mod pending_local;
+#[cfg(target_os = "macos")]
 pub(crate) mod heap_mirror;
 pub(crate) mod inplace_entries;
 pub mod host;
@@ -71,6 +73,8 @@ pub mod offline;
 pub mod shaders;
 pub mod state;
 pub mod textures;
+#[cfg(target_os = "macos")]
+pub(crate) mod title_tex_release;
 pub mod title;
 pub(crate) mod twin;
 #[cfg(target_os = "macos")]

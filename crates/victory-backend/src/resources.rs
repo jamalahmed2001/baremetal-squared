@@ -366,6 +366,9 @@ pub trait ResourceBackend: ComputeBackend {
     ) -> Result<Self::Texture, String> {
         self.create_texture_view(tex, view)
     }
+    /// Whether the backend can create a sampled texture over shared title memory.
+    const TEXTURE_OVER_MEMORY: bool = false;
+
     /// A 2D, single-mip texture whose texels are the title memory at `title` (zero copy): no upload,
     /// CPU and GPU see the same bytes. `title` and `row_pitch` must be multiples of `linear_alignment`.
     fn create_texture_over_memory(

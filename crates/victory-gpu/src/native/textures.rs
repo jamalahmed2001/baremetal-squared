@@ -39,6 +39,8 @@ const UNORDERED_ACCESS: u32 = 4;
 mod attachments;
 #[cfg(target_os = "macos")]
 pub(crate) mod bake;
+#[cfg(target_os = "macos")]
+pub(super) mod over_memory;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
 pub(crate) const HEAP_READ_KEEP: u64 = 64;
@@ -568,21 +570,112 @@ fn read_texture_chunk(
     whole
 }
 
+/// Why prepare goes through `mach_vm_read_overwrite` (`safe_read`): title threads can unmap
+/// mid-read while sync runs without TITLE (`mod.rs` safe_read; this path). Direct memcpy is
+/// opt-in and fail-closed when the pool generation moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TexReadDirectMode {
+    Off,
+    Use,
+    Check,
+}
+
+fn tex_read_direct_mode() -> TexReadDirectMode {
+    static MODE: std::sync::OnceLock<TexReadDirectMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_TEX_READ_DIRECT").ok().as_deref() {
+        None | Some("" | "0") => TexReadDirectMode::Off,
+        Some("check") => TexReadDirectMode::Check,
+        Some(_) => TexReadDirectMode::Use,
+    })
+}
+
+fn read_span_safe(span_at: usize, dst: &mut [u8]) -> bool {
+    if super::safe_read(span_at as *const u8, dst) {
+        true
+    } else {
+        let _ = read_texture_bytes_known(span_at as *const u8, dst, true);
+        false
+    }
+}
+
+/// Direct copy of a PoolTable-mapped title span. Caller rechecks generation after the whole read.
+fn read_span_direct(span_at: usize, dst: &mut [u8]) -> bool {
+    // SAFETY: span_at..+dst.len() was listed as mapped; generation fail-closed after the pass.
+    unsafe {
+        std::ptr::copy_nonoverlapping(span_at as *const u8, dst.as_mut_ptr(), dst.len());
+    }
+    true
+}
+
+fn read_mapped_safe(memory: &PoolTable, at: usize, out: &mut [u8]) -> Option<bool> {
+    memory.read_mapped_with(at, out, read_span_safe)
+}
+
+/// Direct path: memcpy mapped spans; `None` means fail closed to `safe_read` (generation moved
+/// or no pool mapping).
+fn read_mapped_direct(memory: &PoolTable, at: usize, out: &mut [u8]) -> Option<bool> {
+    let before = memory.generation();
+    let whole = memory.read_mapped_with(at, out, read_span_direct)?;
+    direct_accept(memory, before, whole)
+}
+
+fn direct_accept(memory: &PoolTable, before: u64, whole: bool) -> Option<bool> {
+    if memory.generation() != before {
+        None
+    } else {
+        Some(whole)
+    }
+}
+
 /// Reads `[at, at + out.len())` of title memory: coalescing mapped spans through [`PoolTable`]
 /// first when a pool backs the range (one fault-checked `safe_read` per contiguous mapped span and
 /// zero syscalls over unmapped fine-mip holes), else through [`read_texture_bytes_known`].
+///
+/// `VICTORY_TEX_READ_DIRECT=1`: memcpy mapped spans (no `mach_vm_read_overwrite`); generation
+/// change fails closed to `safe_read`. `=check`: both paths; mismatch keeps safe bytes.
 fn read_bytes(memory: Option<&PoolTable>, at: usize, out: &mut [u8], known_partial: bool) -> bool {
-    if let Some(whole) = memory.and_then(|m| {
-        m.read_mapped_with(at, out, |span_at, dst| {
-            if super::safe_read(span_at as *const u8, dst) {
-                true
-            } else {
-                let _ = read_texture_bytes_known(span_at as *const u8, dst, true);
-                false
+    let Some(memory) = memory else {
+        return read_texture_bytes_known(at as *const u8, out, known_partial);
+    };
+    match tex_read_direct_mode() {
+        TexReadDirectMode::Off => {
+            if let Some(whole) = read_mapped_safe(memory, at, out) {
+                return whole;
             }
-        })
-    }) {
-        return whole;
+        }
+        TexReadDirectMode::Use => {
+            if let Some(whole) = read_mapped_direct(memory, at, out) {
+                return whole;
+            }
+            if let Some(whole) = read_mapped_safe(memory, at, out) {
+                return whole;
+            }
+        }
+        TexReadDirectMode::Check => {
+            let mut direct_buf = vec![0u8; out.len()];
+            let safe = read_mapped_safe(memory, at, out);
+            let direct = read_mapped_direct(memory, at, &mut direct_buf);
+            match (safe, direct) {
+                (Some(sw), Some(dw)) => {
+                    if out != direct_buf.as_slice() || sw != dw {
+                        tracing::error!(
+                            at = format_args!("{at:#x}"),
+                            len = out.len(),
+                            "VICTORY_TEX_READ_DIRECT=check mismatch; using safe_read"
+                        );
+                    }
+                    return sw;
+                }
+                (Some(sw), None) => {
+                    tracing::error!(
+                        at = format_args!("{at:#x}"),
+                        "VICTORY_TEX_READ_DIRECT=check direct failed closed; using safe_read"
+                    );
+                    return sw;
+                }
+                (None, _) => {}
+            }
+        }
     }
     read_texture_bytes_known(at as *const u8, out, known_partial)
 }
@@ -1386,6 +1479,8 @@ fn start_scanner() {
 /// A texture the host keeps for a title texture.
 pub struct Tracked<B: ResourceBackend> {
     pub texture: Rc<B::Texture>,
+    #[cfg(target_os = "macos")]
+    over_memory: Option<over_memory::Mapping>,
     pub(super) info: TextureInfo,
     /// Which texture this is: its key (an object's address, a placement) names another one later.
     serial: u64,
@@ -1435,10 +1530,18 @@ pub struct Tracked<B: ResourceBackend> {
 }
 
 impl<B: ResourceBackend> Tracked<B> {
-    /// Whether the host texture is no longer filled from title memory: the GPU wrote it
-    /// ([`Title::gpu_written`]). One never uploaded and not a render target takes its first upload.
+    /// Whether the texture skips CPU uploads. A direct view already shows title memory.
+    /// A GPU-written texture keeps its GPU contents.
     fn kept_from_memory(&self) -> bool {
-        self.gpu_written && (self.uploads > 0 || self.info.render_target())
+        self.is_over_memory()
+            || (self.gpu_written && (self.uploads > 0 || self.info.render_target()))
+    }
+
+    fn is_over_memory(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.over_memory.is_some();
+        #[cfg(not(target_os = "macos"))]
+        false
     }
 }
 
@@ -1973,7 +2076,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let pool_ranges = pools.pool_ranges(info.memory as u64, info.size as u64);
         let pool_origin = (pool_ranges.len() == 1 && pool_ranges[0].2 >= info.size as u64)
             .then(|| (pool_ranges[0].0, pool_ranges[0].1));
-        if let Some(owner) = self.identical_copy(&info, pool_origin) {
+        let owner = self.identical_copy(&info, pool_origin);
+        #[cfg(target_os = "macos")]
+        let owner = owner.filter(|&owner| self.detach_over_memory(owner));
+        if let Some(owner) = owner {
             let tex = self.textures[&owner].texture.clone();
             let owner_dropped = self.textures[&owner].dropped;
             self.host.register_texture(key, &tex);
@@ -1991,14 +2097,26 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             return true;
         }
-        let tex = match self.host.texture(&desc) {
+        #[cfg(target_os = "macos")]
+        let (direct, over_memory) = if dropped == 0 && pool_origin.is_some() && !is_placed_key(key) {
+            over_memory::realize(&self.host.backend, &pools, &info, &desc)
+                .map_or((None, None), |(texture, mapping)| (Some(texture), Some(mapping)))
+        } else {
+            (None, None)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let direct: Option<Rc<B::Texture>> = None;
+        let is_direct = direct.is_some();
+        let tex = match direct.map_or_else(|| self.host.texture(&desc), Ok) {
             Ok(t) => t,
             Err(e) => {
                 tracing::warn!(error = %e, ?desc, "no host texture");
                 return false;
             }
         };
-        let host_bytes = if dropped > 0 {
+        let host_bytes = if is_direct {
+            0
+        } else if dropped > 0 {
             host_texture_bytes(&desc)
         } else {
             info.size as u64
@@ -2019,7 +2137,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // Depth-stencil textures are GPU-written depth targets whose CPU tile layout (e.g.
         // 4-byte or 2-byte plane 0) does not match Metal's combined depth-stencil texel layout,
         // so watching or uploading CPU memory cannot produce valid replaceRegion transfers.
-        if !desc.format.is_depth() {
+        if !desc.format.is_depth() && !is_direct {
             start_scanner();
             if info.render_target() {
                 // Render targets are not read at first submission (`unloaded`), so the scanner
@@ -2057,6 +2175,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             key,
             Tracked {
                 texture: tex,
+                #[cfg(target_os = "macos")]
+                over_memory,
                 info,
                 serial,
                 last: None,
@@ -2166,6 +2286,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn texture_of(&mut self, key: usize) -> Option<Rc<B::Texture>> {
         self.realize(key);
         let key = self.owner_of(key);
+        #[cfg(target_os = "macos")]
+        if self.textures.get(&key).is_some_and(Tracked::is_over_memory) {
+            let pools = self.host.memory();
+            self.refresh_over_memory(key, &pools);
+        }
         let serial = self.budget.serial;
         let epoch = self.gpu_epoch;
         self.textures.get_mut(&key).map(|t| {
@@ -2173,6 +2298,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             t.last_named_epoch = epoch;
             t.texture.clone()
         })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn prepare_texture_copy_destination(&mut self, key: usize) -> bool {
+        self.detach_over_memory(self.owner_of(key))
     }
 
     /// The GPU writes title texture `key` (made already): a copy, draw or clear recorded into it,
@@ -2187,6 +2317,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let key = self.owner_of(key);
         // A placed view sharing an object's texture ([`Self::alias_placed`]) writes the object's.
         let key = self.sharing_object(key).unwrap_or(key);
+        #[cfg(target_os = "macos")]
+        self.detach_over_memory(key);
         if let Some((_, due)) = self.alias_copies.get_mut(&key) {
             *due = self.sync_serial.saturating_add(ALIAS_DUE);
         }
@@ -3505,6 +3637,31 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     if !t.info.render_target() && t.info.flags & UNORDERED_ACCESS == 0 {
                         t.uploaded_mips = if r.blank { 0 } else { t.uploaded_mips | detiled_mips };
                     }
+                    #[cfg(target_os = "macos")]
+                    if super::title_tex_release::wanted() && !r.blank {
+                        // Inline holds_only_memory: `self` is already borrowed as `host`/`textures`.
+                        let memory_only = !t.info.render_target()
+                            && !t.gpu_written
+                            && t.info.desc().is_some_and(|d| !d.format.is_depth())
+                            && !host.ever_unordered(key);
+                        let write_oracle = texture_dirty_on();
+                        let host_may_read_tiled = t.info.format == 115 || !gpu_detile_on();
+                        let input = super::title_tex_release::ReleaseInput {
+                            memory_only,
+                            write_oracle_armed: write_oracle,
+                            host_may_read_tiled,
+                            read_observed: super::title_tex_release::is_poisoned(key),
+                        };
+                        // SAFETY: title texture memory range the upload just read.
+                        unsafe {
+                            super::title_tex_release::maybe_release_after_upload(
+                                key,
+                                t.info.memory.cast_mut(),
+                                t.info.size,
+                                input,
+                            );
+                        }
+                    }
                 }
                 Err(e) => {
                     // Count + stamp last so this content is not retried every frame; never stall.
@@ -3617,12 +3774,51 @@ impl<B: ResourceBackend> PendingUploads<B> {
     }
 }
 
+/// `VICTORY_UPLOAD_THREAD=1`: encode/flush texture uploads on a worker thread; present waits for
+/// commit before clearing `BLOCK_TITLE_PUMP`. GPU sample order stays on `blit_event`.
+fn upload_thread_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("VICTORY_UPLOAD_THREAD").as_deref(), Ok("1")))
+}
+
 #[cfg(target_os = "macos")]
 impl PendingUploads<victory_metal::metal::Metal> {
     /// Uploads without TITLE; caller sets `BLOCK_TITLE_PUMP`. `backend` is the title Metal
     /// (submit `ORDER` held; blit_* only on this path).
+    ///
+    /// With `VICTORY_UPLOAD_THREAD=1`, blit encode/flush runs on a joined worker so the presenting
+    /// thread is not inside `copyFromBuffer` / `checkDependentBlits`. Half-upload safety: caller
+    /// keeps `BLOCK_TITLE_PUMP` until this returns (commit done); title CBs GPU-wait `blit_event`
+    /// via `take_blit_wait` before sampling.
     pub(super) fn run_offlock(&self, backend: &victory_metal::metal::Metal) {
-        self.run_uploads(backend);
+        let _t = victory_metal::frame_time::Timer::new(victory_metal::frame_time::Metric::SyncUpload);
+        if !upload_thread_on() {
+            self.run_uploads(backend);
+            return;
+        }
+        // Metal / PendingUploads are !Sync. Pass addresses as usize (Send); worker alone touches
+        // blit_* while BLOCK_TITLE_PUMP is held; join before the caller clears the block.
+        let pending_addr = self as *const Self as usize;
+        let backend_addr = backend as *const _ as usize;
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = done.clone();
+        let join = std::thread::Builder::new()
+            .name("victory-upload".into())
+            .spawn(move || {
+                // SAFETY: caller joins before dropping self/backend; BLOCK holds title pump.
+                unsafe {
+                    let pending = &*(pending_addr as *const PendingUploads<victory_metal::metal::Metal>);
+                    let metal = &*(backend_addr as *const victory_metal::metal::Metal);
+                    pending.run_uploads(metal);
+                }
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            })
+            .expect("victory-upload thread");
+        join.join().expect("victory-upload join");
+        assert!(
+            done.load(std::sync::atomic::Ordering::Acquire),
+            "upload worker must finish before BLOCK_TITLE_PUMP clears"
+        );
     }
 }
 
@@ -3884,6 +4080,26 @@ impl Job {
             tiled.resize(self.size, 0);
         }
         let tiled = &mut tiled[..self.size];
+        #[cfg(target_os = "macos")]
+        if super::title_tex_release::wanted()
+            && !super::title_tex_release::allow_tiled_read(self.key)
+        {
+            // Fail closed: released pages may be zero; keep Metal, skip this prepare read.
+            let hash = self.last.unwrap_or_else(|| dirty_upload_stamp(self.key, self.serial, self.uploads));
+            return Ready {
+                key: self.key,
+                serial: self.serial,
+                bytes: self.size,
+                hash,
+                memory: wrap.unwrap_or(self.memory),
+                probe: hash,
+                unreadable: false,
+                blank: false,
+                levels: None,
+                gpu: None,
+                cost: [std::time::Duration::ZERO, std::time::Duration::ZERO, started.elapsed()],
+            };
+        }
         let unreadable = read_into(Some(&self.pools), self.memory, tiled, self.partial);
         let read = started.elapsed();
         let hash = content_hash(tiled);
@@ -4243,7 +4459,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// access), that no heap entry shows and no recorded or submitted work holds (the host's two
     /// references are all there are: `Title::textures` and the host's resources).
     fn evictable(&self, key: usize, t: &Tracked<B>) -> bool {
-        self.holds_only_memory(key, t) && Rc::strong_count(&t.texture) <= 2 && !self.host.texture_in_use(key) && !self.heap_read_lately(key)
+        !t.is_over_memory()
+            && self.holds_only_memory(key, t)
+            && Rc::strong_count(&t.texture) <= 2
+            && !self.host.texture_in_use(key)
+            && !self.heap_read_lately(key)
     }
 
     /// Whether copy `t` (title texture `key`) holds only what title memory does: a sampled texture
@@ -4505,7 +4725,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 candidates.push((key, t.host_bytes, t.used));
             } else if self.host.texture_in_use(key) {
                 shown += t.host_bytes;
-                if self.holds_only_memory(key, t)
+                if !t.is_over_memory()
+                    && self.holds_only_memory(key, t)
                     && Rc::strong_count(&t.texture) <= 2
                     && self.retired_epoch > 0
                     && t.last_named_epoch < self.retired_epoch
@@ -4804,6 +5025,48 @@ mod tests {
         let a = dirty_upload_stamp(1, 2, 3);
         let b = dirty_upload_stamp(1, 2, 4);
         assert_ne!(a, b, "each upload stamp differs so changed stays true");
+    }
+
+    /// Direct memcpy of PoolTable-mapped title pages matches `safe_read` hashes; stale generation fails closed.
+    #[test]
+    fn tex_read_direct_matches_safe_read_hash_and_fails_closed_on_generation() {
+        use super::super::memory::{PoolInfo, PoolObserver, PoolTable};
+        let mut pages = vec![0u8; 0x3000];
+        for (i, b) in pages.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(131) & 0xff) as u8;
+        }
+        let at = pages.as_mut_ptr() as usize;
+        let pool = PoolInfo {
+            id: 7,
+            base: at,
+            len: pages.len(),
+            memory_entry: None,
+        };
+        let t = PoolTable::default();
+        t.pool_created(&pool);
+        t.mapped(at, 0x2000, &pool, 0);
+
+        let mut safe = vec![0u8; 0x1800];
+        let mut direct = vec![0u8; 0x1800];
+        assert_eq!(read_mapped_safe(&t, at + 0x100, &mut safe), Some(true));
+        assert_eq!(read_mapped_direct(&t, at + 0x100, &mut direct), Some(true));
+        assert_eq!(content_hash(&safe), content_hash(&direct));
+        assert_eq!(safe, direct);
+
+        let before = t.generation();
+        t.unmapped(at, 0x1000);
+        assert_ne!(t.generation(), before);
+        assert_eq!(
+            direct_accept(&t, before, true),
+            None,
+            "generation moved ⇒ fail closed to safe_read"
+        );
+        let mut miss = vec![0u8; 0x1000];
+        assert_eq!(
+            read_mapped_direct(&t, at, &mut miss),
+            None,
+            "unmapped range: no pool span ⇒ fail closed"
+        );
     }
 
     #[test]
@@ -5390,6 +5653,8 @@ mod tests {
 
         let make_tracked = |hot_until: u64| Tracked::<Capture> {
             texture: Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 4, 4)),
+            #[cfg(target_os = "macos")]
+            over_memory: None,
             used: 0,
             info: TextureInfo {
                 dimension: Dimension::Tex2d,
@@ -5551,6 +5816,8 @@ mod tests {
                     i,
                     Tracked {
                         texture: Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 128, 128)),
+                        #[cfg(target_os = "macos")]
+                        over_memory: None,
                         used: 0,
                         info: TextureInfo {
                             dimension: Dimension::Tex2d,
@@ -5807,7 +6074,10 @@ mod offlock_probe_tests {
             element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::LINEAR,
         }).unwrap();
         Tracked {
-            texture: Rc::new(key), info: TextureInfo {
+            texture: Rc::new(key),
+            #[cfg(target_os = "macos")]
+            over_memory: None,
+            info: TextureInfo {
                 dimension: Dimension::Tex2d, format: 28, width: 4, height: 4, depth_or_layers: 1,
                 flags: 0, layout, memory: memory.as_ptr(), size: memory.len(),
             },

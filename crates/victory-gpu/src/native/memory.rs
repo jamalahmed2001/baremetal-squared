@@ -70,6 +70,8 @@ struct Map {
     len: usize,
     pool: usize,
     offset: usize,
+    /// Inner generation when this mapping was inserted (remap detection for zero-copy textures).
+    mapped_at: u64,
 }
 
 /// Half-open title ranges the pool table changed since the last [`PoolTable::take_dirty`].
@@ -194,6 +196,44 @@ impl PoolTable {
     /// are not next to each other in the pool is refused: one pointer cannot show it.
     pub fn resolve(&self, addr: u64, len: u64) -> Option<(PoolInfo, *const u8)> {
         self.resolve_or_refusal(addr, len).ok()
+    }
+
+    /// Runs with the mapped pool held stable against observer changes. The mapping version
+    /// changes when any byte in the range is remapped, even to the same physical pages.
+    pub(super) fn with_linear_mapping<T>(
+        &self,
+        addr: u64,
+        len: u64,
+        use_mapping: impl FnOnce(&PoolInfo, *const u8, u64) -> T,
+    ) -> Option<T> {
+        let (addr, len) = (
+            usize::try_from(addr).ok()?,
+            usize::try_from(len.max(1)).ok()?,
+        );
+        let g = self.lock();
+        let (&at, m) = g.maps.range(..=addr).next_back()?;
+        if addr >= at + m.len {
+            return None;
+        }
+        let end = addr.checked_add(len)?;
+        let (mut title_end, mut pool_end) = (at + m.len, m.offset + m.len);
+        let mut mapped_at = m.mapped_at;
+        while end > title_end {
+            let next = g.maps.get(&title_end)?;
+            // An empty mapping continues nothing: without this the walk would not advance.
+            if next.len == 0 || next.pool != m.pool || next.offset != pool_end {
+                return None;
+            }
+            title_end += next.len;
+            pool_end += next.len;
+            mapped_at = mapped_at.max(next.mapped_at);
+        }
+        let pool = g.pools.get(&m.pool)?;
+        Some(use_mapping(
+            pool,
+            (pool.base + m.offset + (addr - at)) as *const u8,
+            mapped_at,
+        ))
     }
 
     /// Why [`Self::resolve`] refuses `[addr, addr + len)`, when it does. `None` when resolve
@@ -582,7 +622,8 @@ impl PoolObserver for PoolTable {
         let mut g = self.lock();
         g.pools.entry(pool.id).or_insert_with(|| pool.clone());
         g.cut(at, len);
-        let (mut at, mut len, mut offset) = (at, len, offset);
+        let mapped_at = g.generation;
+        let (mut at, mut len, mut offset, mut mapped_at) = (at, len, offset, mapped_at);
         // Same predicate as resolve / read coalescing: join a predecessor that
         // ends here in title address and continues in the same pool.
         if len > 0
@@ -595,6 +636,7 @@ impl PoolObserver for PoolTable {
             offset = prev.offset;
             len += prev.len;
             at = prev_at;
+            mapped_at = mapped_at.max(prev.mapped_at);
             g.maps.remove(&prev_at);
         }
         g.maps.insert(
@@ -603,6 +645,7 @@ impl PoolObserver for PoolTable {
                 len,
                 pool: pool.id,
                 offset,
+                mapped_at,
             },
         );
         if len > 0
@@ -613,6 +656,7 @@ impl PoolObserver for PoolTable {
             && offset + len == next.offset
         {
             let next_len = next.len;
+            let next_mapped = next.mapped_at;
             g.maps.remove(&next_at);
             g.maps.insert(
                 at,
@@ -620,6 +664,7 @@ impl PoolObserver for PoolTable {
                     len: len + next_len,
                     pool: pool.id,
                     offset,
+                    mapped_at: mapped_at.max(next_mapped),
                 },
             );
         }

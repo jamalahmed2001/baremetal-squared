@@ -3,6 +3,7 @@
  * targets) and the imports the host binds. */
 #include "rt.h"
 #include <pthread.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <signal.h>
@@ -16,6 +17,59 @@ u8 *IMG; /* one image, compiled into the same dylib as the runtime */
 static __thread u8 *tl_gs, *tl_lo, *tl_hi;
 extern __thread u64 rt_resume_va;
 static int env_flag_on(const char *name, int def_on);
+
+/* VICTORY_TRACE_TRAP_IMPORTS: per-thread last-N import ring dumped by rt_trap (off = no cost). */
+#define TRAP_IMPORT_RING_MAX 64
+typedef struct {
+  const char *name;
+  u64 rax;
+} TrapImport;
+static __thread TrapImport trap_imps[TRAP_IMPORT_RING_MAX];
+static __thread unsigned trap_imp_i;
+static __thread unsigned trap_imp_n;
+static __thread unsigned trap_imp_cap; /* 0 = unset/off, else 1..TRAP_IMPORT_RING_MAX */
+
+static unsigned trap_import_cap(void) {
+  if (trap_imp_cap) return trap_imp_cap;
+  const char *e = getenv("VICTORY_TRACE_TRAP_IMPORTS");
+  if (!e || !e[0] || e[0] == '0' || !strcmp(e, "false") || !strcmp(e, "no") || !strcmp(e, "off")) {
+    trap_imp_cap = TRAP_IMPORT_RING_MAX + 1; /* sentinel: off */
+    return 0;
+  }
+  unsigned n = 32;
+  if (e[0] >= '1' && e[0] <= '9') {
+    char *end = 0;
+    unsigned long v = strtoul(e, &end, 10);
+    if (end != e && v > 0) n = (unsigned)v;
+  }
+  if (n > TRAP_IMPORT_RING_MAX) n = TRAP_IMPORT_RING_MAX;
+  trap_imp_cap = n;
+  return n;
+}
+
+static void note_trap_import(const char *name, u64 rax) {
+  unsigned cap = trap_import_cap();
+  if (!cap || cap > TRAP_IMPORT_RING_MAX) return;
+  trap_imps[trap_imp_i % cap] = (TrapImport){ .name = name, .rax = rax };
+  trap_imp_i++;
+  if (trap_imp_n < cap) trap_imp_n++;
+}
+
+static void dump_trap_imports(void) {
+  unsigned cap = trap_import_cap();
+  if (!cap || cap > TRAP_IMPORT_RING_MAX || !trap_imp_n) return;
+  uint64_t tid = 0;
+  pthread_threadid_np(0, &tid);
+  fprintf(stderr, "rt_trap: last %u imports on thread %llu (oldest first):\n",
+          trap_imp_n, (unsigned long long)tid);
+  unsigned start = trap_imp_i - trap_imp_n;
+  for (unsigned k = 0; k < trap_imp_n; k++) {
+    TrapImport *e = &trap_imps[(start + k) % cap];
+    fprintf(stderr, "rt_trap:   [%u] %s rax=%#llx\n", k, e->name ? e->name : "?",
+            (unsigned long long)e->rax);
+  }
+}
+
 void rt_trap(const char *why) {
   /* Wine-LKG: title int3/ud2 asserts — soft-return past the call (debugger step-over). */
   if (why && !strcmp(why, "int3/ud2")) {
@@ -35,6 +89,7 @@ void rt_trap(const char *why) {
   if (dladdr(__builtin_return_address(0), &di) && di.dli_sname)
     fprintf(stderr, "rt_trap: %s (in %s, %s)\n", why, di.dli_sname, di.dli_fname ? di.dli_fname : "?");
   else fprintf(stderr, "rt_trap: %s\n", why);
+  dump_trap_imports();
   if (getenv("RT_TRAP_TLS") && tl_gs) { u64 *arr = *(u64 **)(tl_gs + 0x58); fprintf(stderr, "rt_trap: gs=%p tls_array=%p [0]=%llx [1]=%llx epoch0=%d\n", (void*)tl_gs, (void*)arr, arr ? (unsigned long long)arr[0] : 0, arr ? (unsigned long long)arr[1] : 0, arr && arr[0] ? *(int*)(arr[0] + 4) : 0); }
   abort();
 }
@@ -208,6 +263,7 @@ static void import_call(Cpu *c, const RtImport *m) {
     if (try_float_leaf(c, m) || try_int1_leaf(c, m)) {
       if (!leaf && guest_import_leave_hook) guest_import_leave_hook();
       if (trace) fprintf(stderr, "  = %llx\n", (unsigned long long)c->r[0]);
+      note_trap_import(m->name, c->r[0]);
       rt_cur = saved;
       rt_cur_imp = saved_imp;
       c->r[4] += 8;
@@ -241,6 +297,7 @@ static void import_call(Cpu *c, const RtImport *m) {
   }
   if (guest_import_leave_hook) guest_import_leave_hook();
   if (trace) fprintf(stderr, "  = %llx\n", (unsigned long long)c->r[0]);
+  note_trap_import(m->name, c->r[0]);
   rt_cur = saved;
   rt_cur_imp = saved_imp;
   c->r[4] += 8; /* the import's `ret`: pop the return address the call pushed */

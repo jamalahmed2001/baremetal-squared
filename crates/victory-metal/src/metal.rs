@@ -49,6 +49,8 @@ pub struct Metal {
     pub(crate) gate_batch: bool,
     /// Command buffers `submit_passes` committed.
     pub(crate) committed: std::cell::Cell<u64>,
+    /// `VICTORY_ENCODE=parallel`: encode submission pieces on workers; commit stays ordered.
+    pub(crate) encode_parallel: bool,
     /// When set, encoded CBs after the lead wait in [`Self::pending_commits`] until a burst flush.
     pub(crate) defer_commits: std::cell::Cell<bool>,
     /// True once the first CB of the current burst has been committed (GPU is fed).
@@ -477,9 +479,8 @@ pub fn physical_memory() -> u64 {
 /// buffer that uses the heap, so residency follows the frame. Naming it to every encoder with
 /// `useResource` instead (`0`) cost the kernel about 155 ms per drawing render pass in GTA VI's
 /// world, whose heap names 37,000 allocations. The title's pool buffers stay named by the
-/// encoders that use them: in a set on the queue (`1`) all of title memory (about 6.7 GB) is
-/// resident for the whole process, which on an 18 GB Mac preceded
-/// `kIOGPUCommandBufferCallbackErrorTimeout` and `...OutOfMemory`.
+/// encoders that use them on Macs with at most 16 GiB (#8), even when sets are forced.
+/// Adding a pool set to each queue pins title memory alongside the descriptor heaps.
 ///
 /// Guess: the heaps' sets are safe from 32 GiB. The world's heap set holds 17 to 18 GB, more
 /// than a 16 or 18 GB Mac has, and none has run it: until one has, a smaller Mac keeps
@@ -488,7 +489,7 @@ fn residency_mode(asked: Option<&str>, supported: bool, memory: u64) -> (bool, b
     match asked {
         Some("0") => (false, false),
         Some("heap") => (supported, false),
-        Some(_) => (supported, supported),
+        Some(_) => (supported, supported && memory > 16 << 30),
         None => (supported && memory >= 32 << 30, false),
     }
 }
@@ -568,6 +569,7 @@ impl Metal {
             // keeps one gate and one small buffer per record (the pre-batch behaviour).
             gate_batch: std::env::var("VICTORY_GATE_BATCH").map_or(true, |v| v.trim() != "0"),
             committed: Default::default(),
+            encode_parallel: crate::encode::parallel(),
             defer_commits: Default::default(),
             burst_lead_committed: Default::default(),
             pending_commits: Default::default(),
@@ -682,6 +684,11 @@ impl Metal {
     }
 
     /// At most `n` passes of a submission in one command buffer (0: no limit).
+    pub fn with_encode_parallel(mut self, on: bool) -> Self {
+        self.encode_parallel = on;
+        self
+    }
+
     pub fn with_passes_per_buffer(mut self, n: usize) -> Metal {
         self.passes_per_buffer = n;
         self
@@ -1419,7 +1426,8 @@ mod tests {
         assert_eq!(residency_mode(Some("heap"), true, 16 * GIB), (true, false));
         assert_eq!(residency_mode(Some("heap"), false, 16 * GIB), (false, false));
         assert_eq!(residency_mode(Some("0"), true, 64 * GIB), (false, false));
-        assert_eq!(residency_mode(Some("1"), true, 16 * GIB), (true, true));
+        assert_eq!(residency_mode(Some("1"), true, 16 * GIB), (true, false));
+        assert_eq!(residency_mode(Some("1"), true, 24 * GIB), (true, true));
         assert!(physical_memory() >= GIB);
     }
 
