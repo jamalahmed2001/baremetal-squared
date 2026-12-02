@@ -7007,7 +7007,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             buffers.extend(p.indirect.iter().map(|b| &*b.0));
             buffers.extend(p.count.iter().map(|b| &*b.0));
         }
-        if let Err(e) = self.backend.make_resident(queue, &buffers) {
+        #[cfg(target_os = "macos")]
+        let resident_result = if super::exec::title_free() {
+            super::exec::with_residency_order(|| self.backend.make_resident(queue, &buffers))
+        } else {
+            self.backend.make_resident(queue, &buffers)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let resident_result = self.backend.make_resident(queue, &buffers);
+        if let Err(e) = resident_result {
             tracing::warn!(error = %e, "pool buffers were not made resident");
         }
         #[cfg(target_os = "macos")]
