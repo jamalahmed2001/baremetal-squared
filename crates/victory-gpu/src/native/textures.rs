@@ -1134,10 +1134,6 @@ pub(super) struct Back<B: PresentBackend + super::host::DescriptorBackend> {
     /// A fence of ours per title queue, and the last value queued on it.
     fences: HashMap<usize, (Rc<B::Fence>, u64)>,
     /// Submissions not yet copied back: reached when the fence has the value.
-    /// On macOS the trailing gen is the pool-table generation at submit (guest-write guard).
-    #[cfg(target_os = "macos")]
-    pending: Vec<(Rc<B::Fence>, u64, Vec<usize>, u64)>,
-    #[cfg(not(target_os = "macos"))]
     pending: Vec<(Rc<B::Fence>, u64, Vec<usize>)>,
     /// Textures already logged.
     logged: std::collections::HashSet<usize>,
@@ -1184,12 +1180,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Back<B> {
         if let Some((fence, value)) = signal
             && !written.is_empty()
         {
-            #[cfg(target_os = "macos")]
-            {
-                let pool_gen = victory_metal::guest_write::generation();
-                self.pending.push((fence, value, written, pool_gen));
-            }
-            #[cfg(not(target_os = "macos"))]
             self.pending.push((fence, value, written));
         }
     }
@@ -1990,31 +1980,22 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub(super) fn copy_back(&mut self) {
         let mut done = Vec::new();
         let backend = &self.host.backend;
-        #[cfg(target_os = "macos")]
-        self.back.pending.retain(|(fence, value, keys, pool_gen)| {
-            let reached = backend.completed(fence) >= *value;
-            if reached {
-                done.extend(keys.iter().map(|&k| (k, *pool_gen)));
-            }
-            !reached
-        });
-        #[cfg(not(target_os = "macos"))]
         self.back.pending.retain(|(fence, value, keys)| {
             let reached = backend.completed(fence) >= *value;
             if reached {
-                done.extend(keys.iter().map(|&k| (k, 0u64)));
+                done.extend(keys.iter().copied());
             }
             !reached
         });
-        done.sort_unstable_by_key(|&(k, _)| k);
-        done.dedup_by_key(|&mut (k, _)| k);
-        for (key, pool_gen) in done {
-            self.write_back(key, pool_gen);
+        done.sort_unstable();
+        done.dedup();
+        for key in done {
+            self.write_back(key);
         }
     }
 
     /// Retiles the host texture of `key` into its title memory.
-    fn write_back(&mut self, key: usize, captured_gen: u64) {
+    fn write_back(&mut self, key: usize) {
         let pools = self.host.memory();
         // Not a texture (a buffer view), or released since: nothing to copy.
         let Some(t) = self.textures.get_mut(&key) else { return };
@@ -2047,14 +2028,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if t.last == Some(hash) {
             return;
         }
-        // Through the pool's own mapping; `None` when the title unmapped the memory meanwhile.
-        let Ok((_buffer, at)) = self.host.resolve(info.memory as u64, info.size as u64) else { return };
+        let address = info.memory as u64;
+        let size = info.size as u64;
+        // Retain the pool wrap across the store (check+write under one mapping lock below).
+        let Ok((_buffer, _)) = self.host.resolve(address, size) else { return };
         // The title may have unmapped the range and remapped it into another pool since the view
         // was placed: copying back would then write over whatever holds it now, one way a freed
         // block's link ends up with a garbage offset (#339).
-        let address = info.memory as u64;
         if let Some(&(_, pool)) = self.placed.get(&address).filter(|&&(k, _)| k == key) {
-            let mapped = self.host.memory().resolve(address, info.size as u64).map(|(p, _)| p.id);
+            let mapped = self.host.memory().resolve(address, size).map(|(p, _)| p.id);
             if Some(pool) != mapped {
                 if self.back.logged.insert(key) {
                     tracing::warn!(
@@ -2068,30 +2050,36 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         // With VICTORY_TRACE_FREED=1, a copy-back into a range the title's allocator freed is
         // logged and skipped (#339): writing over a freed block corrupts whatever holds it now.
-        if crate::native::freed::overlaps(address, info.size as u64) {
-            crate::native::freed::check(address, info.size as u64, "texture copy-back");
+        if crate::native::freed::overlaps(address, size) {
+            crate::native::freed::check(address, size, "texture copy-back");
             if self.back.logged.insert(key) {
                 tracing::warn!(texture = key, ?described, "a GPU-written texture's copy-back was skipped: its title memory is in a freed range (#339)");
             }
             return;
         }
-        #[cfg(target_os = "macos")]
-        {
-            let cap = victory_metal::guest_write::Capture {
-                site: "texture copy-back",
-                addr: address,
-                len: info.size as u64,
-                pool_gen: captured_gen,
-                at: std::time::Instant::now(),
-            };
-            if !victory_metal::guest_write::allow(&cap) {
-                return;
+        let tiled_len = tiled.len();
+        let tiled_ptr = tiled.as_ptr();
+        // Store through pool.base under the mapping lock while `_buffer` retains the wrap:
+        // same pages the submit-time resolve saw; no guest-VA re-resolve after a remap.
+        let wrote = pools.with_linear_mapping(address, size, |_pool, at, _mapped_at| {
+            // SAFETY: `at` is pool.base+offset for `size` bytes; pool wrap retained by `_buffer`.
+            unsafe { std::ptr::copy_nonoverlapping(tiled_ptr, at.cast_mut(), tiled_len) };
+        });
+        if wrote.is_none() {
+            #[cfg(target_os = "macos")]
+            if victory_metal::guest_write::active() {
+                let id = victory_metal::guest_write::RangeId {
+                    site: "texture copy-back",
+                    addr: address,
+                    len: size,
+                    pool: 0,
+                    mapped_at: 0,
+                    at: std::time::Instant::now(),
+                };
+                let _ = victory_metal::guest_write::allow_reresolve(&id, false);
             }
+            return;
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = captured_gen;
-        // SAFETY: `resolve` gives `size` mapped, writable bytes of the pool; the buffer is kept.
-        unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), at.cast_mut(), tiled.len()) };
         // What the host texture holds, so the scanner's sighting of this write uploads nothing.
         t.last = Some(hash);
         if self.back.logged.insert(key) {
