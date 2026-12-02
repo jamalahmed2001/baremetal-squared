@@ -227,6 +227,7 @@ pub(crate) fn release_vcpu() {
         release_vcpu_locked(&mut table, tid);
     }
     CURRENT_VCPU.with(|c| c.set(None));
+    victory_rt::clear_vcpu();
 }
 
 fn allocate_unique_vcpu(mask: u64) -> u32 {

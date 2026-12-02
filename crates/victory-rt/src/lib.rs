@@ -158,9 +158,14 @@ type SetGuestImportHooks =
 type UnresolvedCount = unsafe extern "C" fn() -> u64;
 type Cpuid = unsafe extern "C" fn(u32, u32, *mut u32, *mut u32, *mut u32, *mut u32);
 type SetVcpu = unsafe extern "C" fn(u32);
+type GetVcpu = unsafe extern "C" fn() -> u32;
+type ClearVcpu = unsafe extern "C" fn();
+type VcpuCensus = unsafe extern "C" fn(*mut u32, *mut u32);
 
 static RT: OnceLock<Rt> = OnceLock::new();
 static SET_VCPU: OnceLock<Option<SetVcpu>> = OnceLock::new();
+static CLEAR_VCPU: OnceLock<Option<ClearVcpu>> = OnceLock::new();
+static VCPU_CENSUS: OnceLock<Option<VcpuCensus>> = OnceLock::new();
 
 /// Sets this thread's virtual APIC id for `rt_cpuid` under `VICTORY_CPU_TOPOLOGY=1|unique`.
 pub fn set_vcpu(id: u32) {
@@ -168,6 +173,30 @@ pub fn set_vcpu(id: u32) {
         // SAFETY: optional symbol from librt; same process TLS the lifted CPUID reads.
         unsafe { f(id) };
     }
+}
+
+/// Drops this thread's virtual APIC id from the runtime census (thread exit).
+pub fn clear_vcpu() {
+    if let Some(Some(f)) = CLEAR_VCPU.get() {
+        // SAFETY: optional symbol from librt.
+        unsafe { f() };
+    }
+}
+
+/// Fail-closed probe for `VICTORY_CPU_TOPOLOGY=unique`: set then get must round-trip the probe id.
+pub(crate) fn unique_runtime_gate_ok(
+    has_set: bool,
+    has_get: bool,
+    got_after_set: u32,
+    probe: u32,
+) -> Result<(), &'static str> {
+    if !has_set || !has_get {
+        return Err("librt lacks rt_set_vcpu/rt_get_vcpu");
+    }
+    if got_after_set != probe {
+        return Err("librt unique gate missing (rt_get_vcpu ignores unique; CPUID APIC stays 0)");
+    }
+    Ok(())
 }
 
 /// Calls a lifted guest function (a callback pointer the title gave us) with Windows x64 arguments; bit `i`
@@ -348,8 +377,35 @@ pub fn open(dylib: &Path) -> Result<()> {
             Some(unsafe { std::mem::transmute::<*mut c_void, SetVcpu>(p) })
         }
     };
+    let get_vcpu = {
+        let c = CString::new("rt_get_vcpu")?;
+        let p = unsafe { dlsym(lib, c.as_ptr()) };
+        if p.is_null() {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute::<*mut c_void, GetVcpu>(p) })
+        }
+    };
+    let clear_vcpu = {
+        let c = CString::new("rt_clear_vcpu")?;
+        let p = unsafe { dlsym(lib, c.as_ptr()) };
+        if p.is_null() {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute::<*mut c_void, ClearVcpu>(p) })
+        }
+    };
+    let vcpu_census = {
+        let c = CString::new("rt_vcpu_census")?;
+        let p = unsafe { dlsym(lib, c.as_ptr()) };
+        if p.is_null() {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute::<*mut c_void, VcpuCensus>(p) })
+        }
+    };
+    let topo = std::env::var("VICTORY_CPU_TOPOLOGY").ok();
     if set_vcpu.is_none() {
-        let topo = std::env::var("VICTORY_CPU_TOPOLOGY").ok();
         if matches!(topo.as_deref(), Some("1" | "on" | "unique")) {
             // Fail visible: optional dlsym would otherwise leave every thread on APIC 0.
             eprintln!(
@@ -358,7 +414,48 @@ pub fn open(dylib: &Path) -> Result<()> {
             );
         }
     }
+    if matches!(topo.as_deref(), Some("unique")) {
+        const PROBE: u32 = 0x5a;
+        let got = match (set_vcpu, get_vcpu) {
+            (Some(set), Some(get)) => {
+                // SAFETY: librt TLS probe on the loading thread before guest code runs.
+                unsafe {
+                    set(PROBE);
+                    let g = get();
+                    if let Some(clear) = clear_vcpu {
+                        clear();
+                    } else {
+                        set(0);
+                    }
+                    g
+                }
+            }
+            _ => u32::MAX,
+        };
+        if let Err(msg) = unique_runtime_gate_ok(set_vcpu.is_some(), get_vcpu.is_some(), got, PROBE)
+        {
+            bail!("VICTORY_CPU_TOPOLOGY=unique: {msg}; refusing to start");
+        }
+        if let Some(census) = vcpu_census {
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let mut live = 0u32;
+                let mut distinct = 0u32;
+                // SAFETY: optional librt census over the runtime's own id table.
+                unsafe { census(&mut live, &mut distinct) };
+                eprintln!(
+                    "VICTORY_CPU_TOPOLOGY=unique self-check: live_guest_vcpus={live} distinct_cpuid_ids={distinct}"
+                );
+            });
+        } else {
+            eprintln!(
+                "VICTORY_CPU_TOPOLOGY=unique: librt lacks rt_vcpu_census; self-check line skipped"
+            );
+        }
+    }
     let _ = SET_VCPU.set(set_vcpu);
+    let _ = CLEAR_VCPU.set(clear_vcpu);
+    let _ = VCPU_CENSUS.set(vcpu_census);
     if RT.set(rt).is_err() {
         bail!("a host is already loaded in this process");
     }
@@ -718,5 +815,19 @@ impl Host {
 
     pub fn image(&self) -> (*mut u8, usize) {
         (self.img, self.size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unique_runtime_gate_ok;
+
+    #[test]
+    fn unique_runtime_gate_fail_closed_without_symbols_or_unique_accept() {
+        assert!(unique_runtime_gate_ok(false, true, 0x5a, 0x5a).is_err());
+        assert!(unique_runtime_gate_ok(true, false, 0x5a, 0x5a).is_err());
+        // Frozen librt: set stores id but get returns 0 when env is unique (no unique gate).
+        assert!(unique_runtime_gate_ok(true, true, 0, 0x5a).is_err());
+        assert!(unique_runtime_gate_ok(true, true, 0x5a, 0x5a).is_ok());
     }
 }
