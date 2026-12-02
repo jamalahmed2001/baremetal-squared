@@ -597,6 +597,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn wait_queue(&mut self, queue: usize, fence: usize, initial: u64, value: u64) {
         let Ok(f) = self.fence(fence, initial) else { return };
         if self.held.holds_work(queue) || self.host.backend.completed(&f) < value {
+            #[cfg(target_os = "macos")]
+            if let Some(r) = self.requested.get(&fence) {
+                super::exec::note_fence_edge(r.queue, queue);
+            }
             let token = self.next_action;
             self.next_action += 1;
             self.waiting.insert(token, f);
@@ -653,6 +657,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if depth <= 1 || self.held.is_empty() {
             return;
         }
+        #[cfg(target_os = "macos")]
+        if super::exec::title_free() {
+            super::exec::with_pending_writes_order(|| self.prune_pending_writes());
+        } else {
+            self.prune_pending_writes();
+        }
+        #[cfg(not(target_os = "macos"))]
         self.prune_pending_writes();
 
         // Fence waits: producer Signal already submitted → empty CB that only waits.
@@ -696,10 +707,27 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
 
         // Memory waits: each EQUAL wait matches an in-flight value write → clear waits, attach fences.
-        let pending_writes = &self.pending_writes;
-        let mem = self.held.take_promotable_segment_waits(|waits| {
-            Self::memory_waits_promotable(pending_writes, waits)
-        });
+        #[cfg(target_os = "macos")]
+        let mem = if super::exec::title_free() {
+            super::exec::with_pending_writes_order(|| {
+                let pending_writes = &self.pending_writes;
+                self.held.take_promotable_segment_waits(|waits| {
+                    Self::memory_waits_promotable(pending_writes, waits)
+                })
+            })
+        } else {
+            let pending_writes = &self.pending_writes;
+            self.held.take_promotable_segment_waits(|waits| {
+                Self::memory_waits_promotable(pending_writes, waits)
+            })
+        };
+        #[cfg(not(target_os = "macos"))]
+        let mem = {
+            let pending_writes = &self.pending_writes;
+            self.held.take_promotable_segment_waits(|waits| {
+                Self::memory_waits_promotable(pending_writes, waits)
+            })
+        };
         for (queue, fences) in mem {
             self.pending_gpu_waits.entry(queue).or_default().extend(fences);
             #[cfg(target_os = "macos")]
@@ -822,7 +850,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         };
         let track_epoch = budget.limit > 0 || super::frame_depth::frame_depth() >= 2;
         let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>| {
-            stats.pieces += 1;
+            #[cfg(target_os = "macos")]
+            if super::exec::title_free() {
+                super::exec::note_piece();
+            } else {
+                stats.pieces += 1;
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                stats.pieces += 1;
+            }
             let Some(q) = queues.get(&queue).cloned() else {
                 return;
             };
@@ -859,10 +896,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             #[cfg(not(target_os = "macos"))]
             let heap_starts: Vec<u64> = Vec::new();
             let _ = &heap_starts;
+            // Remirror order covers heap tables inside execute; residency is only around make_resident.
             #[cfg(target_os = "macos")]
-            let ok = if super::exec::parallel() {
+            let ok = if super::exec::title_free() {
                 super::exec::with_remirror_order(&heap_starts, || {
-                    super::exec::with_residency_order(|| host.execute(&q, &refs, &wait_refs, &signals))
+                    host.execute(&q, &refs, &wait_refs, &signals)
                 })
             } else {
                 host.execute(&q, &refs, &wait_refs, &signals)
@@ -871,7 +909,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let ok = host.execute(&q, &refs, &wait_refs, &signals);
             let ok = match ok {
                 Err(e) => {
-                    stats.refused += 1;
+                    #[cfg(target_os = "macos")]
+                    if super::exec::title_free() {
+                        super::exec::note_refused();
+                    } else {
+                        stats.refused += 1;
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        stats.refused += 1;
+                    }
                     tracing::warn!(error = %e, "a piece of title work was refused");
                     if let Some((f, v)) = &epoch_sig {
                         host.backend.signal(f, *v);
@@ -884,6 +931,33 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             super::exec::clear_check_queue();
             if ok {
                 if let Some((f, v)) = &epoch_sig {
+                    #[cfg(target_os = "macos")]
+                    if super::exec::title_free() {
+                        super::exec::with_pending_writes_order(|| {
+                            for list in &lists {
+                                for &(addr, written, bytes) in &list.value_writes {
+                                    pending_writes.entry(addr).or_default().push((
+                                        f.clone(),
+                                        *v,
+                                        written,
+                                        bytes,
+                                    ));
+                                }
+                            }
+                        });
+                    } else {
+                        for list in &lists {
+                            for &(addr, written, bytes) in &list.value_writes {
+                                pending_writes.entry(addr).or_default().push((
+                                    f.clone(),
+                                    *v,
+                                    written,
+                                    bytes,
+                                ));
+                            }
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
                     for list in &lists {
                         for &(addr, written, bytes) in &list.value_writes {
                             pending_writes.entry(addr).or_default().push((
@@ -896,7 +970,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     }
                 }
             }
-            *gpu_epoch += 1;
+            #[cfg(target_os = "macos")]
+            if super::exec::title_free() {
+                super::exec::note_gpu_epoch();
+            } else {
+                *gpu_epoch += 1;
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                *gpu_epoch += 1;
+            }
             back.submitted(host, ours);
         };
         let mut signal = |n: usize, _: u64| {
@@ -946,7 +1029,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 max_pieces,
             }),
         };
-        stats.waited += done.waited.len() as u64;
+        #[cfg(target_os = "macos")]
+        if super::exec::title_free() {
+            super::exec::note_waited(done.waited.len() as u64);
+        } else {
+            stats.waited += done.waited.len() as u64;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            stats.waited += done.waited.len() as u64;
+        }
         let retired = done.retired_waits.len();
         for token in done.retired_waits {
             waiting.remove(&token);
