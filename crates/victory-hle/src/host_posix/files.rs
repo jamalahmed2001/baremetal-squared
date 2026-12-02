@@ -331,6 +331,13 @@ pub extern "system" fn ReadFile(
             }
         }
     }
+    if done > 0 {
+        victory_platform::host_writes::note_host_write(
+            victory_platform::host_writes::HostWriter::FileRead,
+            buffer as usize,
+            done,
+        );
+    }
     match &ov {
         Some(ov) => ov.complete(done),
         None => {

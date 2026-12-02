@@ -7182,6 +7182,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if let Cmd::Fill { len, value, .. } = cmds[k] {
                         // Prep holds the pool buffer Rc; ptr is into pool.base (retained backing).
                         let (_, ptr) = &preps[k].blit[0];
+                        victory_platform::host_writes::note_host_write(
+                            victory_platform::host_writes::HostWriter::UncommittedFill,
+                            *ptr as usize,
+                            *len,
+                        );
                         // SAFETY: the range lies inside a mapped pool's title memory: it resolved.
                         unsafe { std::ptr::write_bytes(*ptr as *mut u8, *value, *len) };
                         paid += 1;

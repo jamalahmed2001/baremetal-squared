@@ -2063,6 +2063,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // same pages the submit-time resolve saw; no guest-VA re-resolve after a remap.
         let wrote = pools.with_linear_mapping(address, size, |_pool, at, _mapped_at| {
             victory_platform::mem::note_title_write("texture_copy_back", at as usize, tiled_len);
+            victory_platform::host_writes::note_host_write(
+                victory_platform::host_writes::HostWriter::TextureCopyBack,
+                at as usize,
+                tiled_len,
+            );
             // SAFETY: `at` is pool.base+offset for `size` bytes; pool wrap retained by `_buffer`.
             unsafe { std::ptr::copy_nonoverlapping(tiled_ptr, at.cast_mut(), tiled_len) };
         });

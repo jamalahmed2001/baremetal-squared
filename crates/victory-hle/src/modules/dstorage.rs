@@ -1341,6 +1341,11 @@ fn into_destination(
         // GPU side's guard on title buffers; open them first.
         #[cfg(windows)]
         let _writing = victory_gpu::kernel_will_write(request.destination as usize, len);
+        victory_platform::host_writes::note_host_write(
+            victory_platform::host_writes::HostWriter::DstorageDest,
+            request.destination as usize,
+            len,
+        );
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
