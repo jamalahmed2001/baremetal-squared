@@ -321,6 +321,8 @@ metrics! {
     Args => ("args", Ms),
     MemoryTable => ("memory_table", Ms),
     MemoryTables => ("memory_tables", Count),
+    PageMap => ("page_map", Ms),
+
     MoreRecords => ("more_records", Ms),
     Texbuf => ("texbuf", Ms),
     InlineCompiles => ("inline_compiles", Count),
