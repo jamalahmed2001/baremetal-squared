@@ -884,6 +884,34 @@ unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
                         freed,
                         owners,
                     );
+                    // Soft-list node is r15 (s64/s95); dump host→title writes on its page ±4.
+                    if victory_platform::host_writes::host_writes_on() {
+                        let node = r15 as usize;
+                        let (lo, hi) = victory_platform::host_writes::av_window(node);
+                        let (hits, lasts) =
+                            victory_platform::host_writes::collect_for_av(node);
+                        let now = std::time::Instant::now();
+                        tracing::warn!(
+                            "av-trace host_writes node={:#x} window={:#x}..{:#x} hits={} lasts={}",
+                            node,
+                            lo,
+                            hi,
+                            hits.len(),
+                            lasts.len()
+                        );
+                        for ev in &hits {
+                            tracing::warn!(
+                                "host-write hit {}",
+                                victory_platform::host_writes::format_event(ev, now)
+                            );
+                        }
+                        for ev in &lasts {
+                            tracing::warn!(
+                                "host-write last {}",
+                                victory_platform::host_writes::format_event(ev, now)
+                            );
+                        }
+                    }
                     if let Some(base) = base {
                         let chain: Vec<usize> = backtrace(*c, stack_bounds())
                             .into_iter()

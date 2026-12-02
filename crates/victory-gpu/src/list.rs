@@ -499,6 +499,8 @@ extern "system" fn list_release(this: This) -> u32 {
     }
     // Its recording holds `Rc`s of the native host: dropped under the host's lock.
     #[cfg(target_os = "macos")]
+    crate::native::glue::forget_list(this);
+    #[cfg(target_os = "macos")]
     return crate::native::glue::locked(|| object::release_boxed::<List>(this));
     #[cfg(not(target_os = "macos"))]
     return object::release_boxed::<List>(this);
@@ -1021,6 +1023,12 @@ pub(crate) fn read_back(list: &crate::host::HostList, dst: &CopyLocation, at: [u
         for &(at, n) in &rows {
             let (at, n) = (at as usize, n as usize);
             let _writing = crate::watch::writing(title + at, n);
+            #[cfg(target_os = "macos")]
+            victory_platform::host_writes::note_host_write(
+                victory_platform::host_writes::HostWriter::ListTextureReadback,
+                title + at,
+                n,
+            );
             crate::host::write_mapped((title + at) as *mut u8, (data + at) as *const u8, n);
         }
     });

@@ -754,12 +754,40 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        // The largest textures' buffers are not kept.
+        // Default keeps up to 32 MiB per thread. `VICTORY_SCRATCH_TRIM=1` keeps 1 MiB;
+        // `=check` would-trim but still keeps 32 MiB (fail closed).
         const KEEP: usize = 32 << 20;
-        if self.0.len() <= KEEP {
-            SCRATCH.set(std::mem::take(&mut self.0));
+        const TRIM: usize = 1 << 20;
+        let keep = scratch_keep(KEEP, TRIM);
+        if self.0.len() > KEEP {
+            return;
         }
+        if self.0.len() > keep {
+            self.0.truncate(keep);
+            self.0.shrink_to(keep);
+        }
+        SCRATCH.set(std::mem::take(&mut self.0));
     }
+}
+
+fn scratch_keep(default_keep: usize, trim_keep: usize) -> usize {
+    scratch_keep_for(scratch_trim_mode(), default_keep, trim_keep)
+}
+
+fn scratch_keep_for(mode: u8, default_keep: usize, trim_keep: usize) -> usize {
+    match mode {
+        1 => trim_keep,
+        _ => default_keep, // off and check both keep the old bound
+    }
+}
+
+fn scratch_trim_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_SCRATCH_TRIM").as_deref() {
+        Ok("1") => 1,
+        Ok("check") => 2,
+        _ => 0,
+    })
 }
 
 /// Bytes of title memory read at a time to compare it: small enough to stay
@@ -997,6 +1025,7 @@ mod tests {
         assert_eq!(changed(&mut last, &memory, 4500).0, Some(false));
     }
 
+    #[cfg(windows)]
     #[test]
     fn kernel_reads_refuse_the_pages_committed_refuses() {
         use windows_sys::Win32::System::Memory::{
@@ -1048,6 +1077,7 @@ mod tests {
         unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
     }
 
+    #[cfg(windows)]
     #[test]
     fn committed_rejects_overflow_and_noaccess_pages() {
         use windows_sys::Win32::System::Memory::{
@@ -1071,5 +1101,14 @@ mod tests {
         assert!(committed(rw.cast::<u8>(), 4096));
         // SAFETY: freeing the allocation above.
         unsafe { VirtualFree(rw, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn scratch_trim_keeps_one_mib_only_when_use() {
+        const KEEP: usize = 32 << 20;
+        const TRIM: usize = 1 << 20;
+        assert_eq!(scratch_keep_for(0, KEEP, TRIM), KEEP);
+        assert_eq!(scratch_keep_for(2, KEEP, TRIM), KEEP, "check fails closed");
+        assert_eq!(scratch_keep_for(1, KEEP, TRIM), TRIM);
     }
 }

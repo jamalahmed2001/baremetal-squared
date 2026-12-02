@@ -81,6 +81,7 @@ impl ValueWait {
 }
 
 /// What a queue holds, in its order.
+#[derive(Clone, Debug)]
 pub(crate) enum Item<S> {
     /// A list segment and the waits at its start.
     Segment(S, Vec<ValueWait>),
@@ -442,6 +443,70 @@ fn pump_fifo_limited<S>(queue: usize, items: &mut Fifo<S>, w: &mut World<S>, max
         done.advanced = true;
     }
     done
+}
+
+/// Queue-local translate output: no shared host mutation (VICTORY_EXEC=split).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Translated<S> {
+    Piece(Vec<S>),
+    Signal(usize, u64),
+    RetireWait(usize),
+}
+
+/// Walk `items` like [`pump_fifo`], emitting effects instead of running them.
+/// Blocked heads stay on the FIFO. Pure w.r.t. shared host state.
+pub(crate) fn translate_fifo<S: Clone>(
+    items: &mut Fifo<S>,
+    read: &dyn Fn(u64, u8) -> Option<u64>,
+    fence: &dyn Fn(usize) -> u64,
+) -> Vec<Translated<S>> {
+    let mut out = Vec::new();
+    let mut piece = Vec::new();
+    loop {
+        let ready = match items.front_mut() {
+            None => false,
+            Some((Item::Segment(_, waits), _, fresh)) => {
+                let mut ok = true;
+                for wait in waits.iter() {
+                    match wait.holds(read) {
+                        Some(true) => {}
+                        Some(false) => ok = false,
+                        None => {}
+                    }
+                }
+                if !ok {
+                    *fresh = false;
+                }
+                ok
+            }
+            Some((Item::Signal(..), ..)) => {
+                if !piece.is_empty() {
+                    out.push(Translated::Piece(std::mem::take(&mut piece)));
+                }
+                true
+            }
+            Some((Item::FenceWait(token, value), _, fresh)) => {
+                let ok = fence(*token) >= *value;
+                if !ok {
+                    *fresh = false;
+                }
+                ok
+            }
+        };
+        if !ready {
+            break;
+        }
+        match items.pop_front().map(|(item, ..)| item) {
+            Some(Item::Segment(s, _)) => piece.push(s),
+            Some(Item::Signal(token, value)) => out.push(Translated::Signal(token, value)),
+            Some(Item::FenceWait(token, _)) => out.push(Translated::RetireWait(token)),
+            None => {}
+        }
+    }
+    if !piece.is_empty() {
+        out.push(Translated::Piece(piece));
+    }
+    out
 }
 
 #[cfg(test)]

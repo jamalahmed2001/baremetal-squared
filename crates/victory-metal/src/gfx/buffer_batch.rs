@@ -7,7 +7,7 @@ impl Heap {
         assert!(index < self.count);
         // SAFETY: the checked slot is live and the title excludes writes during use.
         unsafe {
-            self.buf
+            self.buf()
                 .contents()
                 .as_ptr()
                 .cast::<[u64; 3]>()
@@ -38,15 +38,25 @@ impl Metal {
             None,
         );
         heap.typed_views.set(dense.typed());
-        let full = dense.retired() + dense.retired_views() > RETIRED_OBJECTS;
+        let retired_views = dense.retired_views();
+        let full = dense.retired() + retired_views > RETIRED_OBJECTS;
         drop(dense);
         if heap.trace_mirrors && !made {
             frame_time::count(Metric::BufferRetained, 1);
         }
-        if heap.set.is_some() && (change.added || change.retired) {
-            heap.dirty.set(true);
-            if change.retired && full {
-                heap.commit_set(self);
+        if heap.set.is_some() {
+            if change.added || change.retired {
+                heap.dirty.set(true);
+            }
+            if retired_views > 0 {
+                heap.views_dirty.set(true);
+            }
+            if (change.retired || retired_views > 0) && full {
+                if heap.dirty.get() {
+                    heap.commit_set(self);
+                } else {
+                    heap.flush_retired_views(self);
+                }
             }
         }
     }
@@ -84,7 +94,7 @@ impl Metal {
                 (e.index, [gpu, 0, u64::from(e.size)], same)
             })
             .collect();
-        let base = heap.buf.contents().as_ptr().cast::<[u64; 3]>();
+        let base = heap.buf().contents().as_ptr().cast::<[u64; 3]>();
         let (written, same, null) = std::thread::scope(|scope| {
             let len = writes.len().div_ceil(workers);
             let mut stripes = writes.chunks(len);

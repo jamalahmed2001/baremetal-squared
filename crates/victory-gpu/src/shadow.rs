@@ -210,6 +210,11 @@ impl Shadow {
         }
         {
             let _writing = crate::watch::writing(from, n);
+            victory_platform::host_writes::note_host_write(
+                victory_platform::host_writes::HostWriter::ShadowCopyBack,
+                from,
+                n,
+            );
             crate::host::write_mapped(from as *mut u8, host.as_ptr(), n);
         }
         // Our write is not the title's: the copy holds the page as it is.

@@ -189,6 +189,10 @@ metrics! {
     TimerPump => ("timer_pump", Ms),
     TimerFences => ("timer_fences", Ms),
     Submits => ("submits", Count),
+    SubmitReexec => ("submit_reexec", Count),
+    SubmitQueueDepth => ("submit_queue_depth", Count),
+    SubmitBusy => ("submit_busy", Ms),
+    SubmitEnqueue => ("submit_enqueue", Ms),
     OrderWait => ("order_wait", Ms),
     SyncProbe => ("sync_probe", Ms),
     ProbeReads => ("probe_reads", Count),
@@ -322,6 +326,7 @@ metrics! {
     MemoryTable => ("memory_table", Ms),
     MemoryTables => ("memory_tables", Count),
     PageMap => ("page_map", Ms),
+    TextureCensus => ("texture_census", Ms),
 
     MoreRecords => ("more_records", Ms),
     Texbuf => ("texbuf", Ms),

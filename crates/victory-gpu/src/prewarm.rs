@@ -246,17 +246,8 @@ pub(crate) fn read_kept(file: &Path) -> Option<Vec<u8>> {
 /// on the shaders it needed.
 #[cfg(target_os = "macos")]
 pub(crate) fn lower_priority() {
-    if victory_platform::qos::ThreadQosMode::configured().applies() {
-        victory_platform::thread::apply_host_role(victory_platform::qos::HostQosRole::Utility);
-        return;
-    }
-    // `QOS_CLASS_DEFAULT` in <sys/qos.h>; -15 is the lowest relative priority it allows.
-    const QOS_CLASS_DEFAULT: u32 = 0x15;
-    unsafe extern "C" {
-        fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
-    }
-    // SAFETY: libSystem's documented call, for the calling thread only.
-    unsafe { pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, -15) };
+    // Always DEFAULT/−15 (flag off and =map): Utility parks these on E-cores (~2× slower).
+    victory_platform::thread::apply_compile_pool_qos();
 }
 
 #[cfg(test)]

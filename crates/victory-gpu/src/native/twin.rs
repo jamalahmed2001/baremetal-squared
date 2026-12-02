@@ -103,6 +103,7 @@ impl<B: GraphicsBackend> Twin<B> {
                 // Attachable: an unordered access clear is a render pass's load action.
                 render_target: true,
                 unordered_access: true,
+                shader_resource: true,
             })?;
             let mut routes = Vec::with_capacity(slices * mips);
             for slice in 0..slices {

@@ -126,6 +126,10 @@ pub(crate) fn with_pinned_title<R>(
     len: usize,
     read: impl FnOnce() -> R,
 ) -> Option<R> {
+    #[cfg(target_os = "macos")]
+    if super::title_tex_release::wanted() {
+        super::title_tex_release::ensure_present(at, len);
+    }
     let pin = memory.pin_mapped(at, len)?;
     let out = read();
     drop(pin);

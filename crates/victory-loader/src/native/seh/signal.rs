@@ -29,6 +29,7 @@ unsafe extern "C" {
 
 const SIGILL: i32 = 4;
 const SIGTRAP: i32 = 5;
+const SIGABRT: i32 = 6;
 const SIGFPE: i32 = 8;
 const SIGBUS: i32 = 10;
 const SIGSEGV: i32 = 11;
@@ -36,7 +37,7 @@ const SA_ONSTACK: i32 = 0x1;
 const SA_SIGINFO: i32 = 0x40;
 const SIG_DFL: usize = 0;
 const SIG_IGN: usize = 1;
-const SIGNALS: [i32; 5] = [SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP];
+const SIGNALS: [i32; 6] = [SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT];
 
 /// What each signal was set to before ours, for faults that are not ours.
 static mut OLD: [SigAction; 32] = [SigAction {
@@ -49,6 +50,7 @@ static mut OLD: [SigAction; 32] = [SigAction {
 pub fn install() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
+        super::host_trap::install_panic_hook();
         for signal in SIGNALS {
             let action = SigAction {
                 handler: on_signal as *const () as usize,
@@ -79,6 +81,7 @@ const MC_FLOAT: usize = 16 + 168;
 // Thread state words.
 const T_RDI: usize = 4;
 const T_RSI: usize = 5;
+const T_RBP: usize = 6;
 const T_RSP: usize = 7;
 const T_RIP: usize = 16;
 const T_RFLAGS: usize = 17;
@@ -254,10 +257,9 @@ fn cache_hint_len(code: &[u8]) -> Option<usize> {
 /// # Safety
 /// Called by the kernel with a valid `siginfo_t` and `ucontext_t`.
 unsafe extern "C" fn on_signal(signal: i32, info: *mut u8, uc: *mut u8) {
-    // A write into a page the diagnostic write watch keeps read-only (`VICTORY_TRACE_DESCRIPTORS
-    // =sites`), whoever wrote: the watch reopens the page and the store runs again. Title and host
-    // code alike, so a host write there is not fatal. Off, this is one relaxed load.
-    if (signal == SIGSEGV || signal == SIGBUS) && victory_platform::watch::active() {
+    // Title-tex trap (NO_ACCESS after upload) and write-watch (READ-only sites): restore / reopen
+    // then retry. Off paths are one relaxed load each.
+    if signal == SIGSEGV || signal == SIGBUS {
         // SAFETY: the kernel's `siginfo_t` and machine context for this signal.
         let (err, fault, si_addr, rip) = unsafe {
             let mc = uc.add(UC_MCONTEXT).cast::<*mut u8>().read();
@@ -269,11 +271,22 @@ unsafe extern "C" fn on_signal(signal: i32, info: *mut u8, uc: *mut u8) {
             )
         };
         let at = if fault != 0 { fault as usize } else { si_addr };
-        if err & 2 != 0 && victory_platform::watch::on_write_fault(at, rip as usize) {
+        let is_write = err & 2 != 0;
+        if victory_platform::tex_trap::active() && victory_platform::tex_trap::on_fault(at, is_write)
+        {
+            return;
+        }
+        if is_write
+            && victory_platform::watch::active()
+            && victory_platform::watch::on_write_fault(at, rip as usize)
+        {
             return;
         }
     }
-    if !gs_is_teb() {
+    // Host traps (non-TEB) and SIGABRT always leave SEH: abort is not a guest exception we map.
+    if signal == SIGABRT || !gs_is_teb() {
+        // SAFETY: kernel `siginfo_t` / `ucontext_t` for this signal.
+        unsafe { note_host_trap(signal, info, uc) };
         // SAFETY: the same arguments.
         return unsafe { chain(signal, info, uc) };
     }
@@ -478,6 +491,236 @@ unsafe extern "C" fn on_signal(signal: i32, info: *mut u8, uc: *mut u8) {
     }
 }
 
+fn host_trap_trace_on() -> bool {
+    super::host_trap::enabled()
+}
+
+#[repr(C)]
+struct DlInfo {
+    fname: *const u8,
+    fbase: *mut u8,
+    sname: *const u8,
+    saddr: *mut u8,
+}
+
+unsafe extern "C" {
+    fn write(fd: i32, buf: *const u8, n: usize) -> isize;
+    fn pthread_self() -> usize;
+    fn pthread_getname_np(t: usize, name: *mut u8, len: usize) -> i32;
+    fn dladdr(addr: *const u8, info: *mut DlInfo) -> i32;
+}
+
+fn write_stderr(bytes: &[u8]) {
+    // SAFETY: write(2) to stderr; async-signal-safe.
+    unsafe {
+        let _ = write(2, bytes.as_ptr(), bytes.len());
+    }
+}
+
+fn push_bytes(buf: &mut [u8], at: &mut usize, bytes: &[u8]) {
+    let n = bytes.len().min(buf.len().saturating_sub(*at));
+    buf[*at..*at + n].copy_from_slice(&bytes[..n]);
+    *at += n;
+}
+
+fn push_u64_dec(buf: &mut [u8], at: &mut usize, mut v: u64) {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    if v == 0 {
+        push_bytes(buf, at, b"0");
+        return;
+    }
+    while v > 0 && i > 0 {
+        i -= 1;
+        tmp[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    push_bytes(buf, at, &tmp[i..]);
+}
+
+fn push_i32_dec(buf: &mut [u8], at: &mut usize, v: i32) {
+    if v < 0 {
+        push_bytes(buf, at, b"-");
+        push_u64_dec(buf, at, (-(v as i64)) as u64);
+    } else {
+        push_u64_dec(buf, at, v as u64);
+    }
+}
+
+fn push_hex(buf: &mut [u8], at: &mut usize, mut v: u64) {
+    push_bytes(buf, at, b"0x");
+    let mut tmp = [0u8; 16];
+    let mut i = tmp.len();
+    if v == 0 {
+        push_bytes(buf, at, b"0");
+        return;
+    }
+    while v > 0 && i > 0 {
+        i -= 1;
+        let d = (v & 0xf) as u8;
+        tmp[i] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+        v >>= 4;
+    }
+    push_bytes(buf, at, &tmp[i..]);
+}
+
+fn cstr_bytes(p: *const u8) -> &'static [u8] {
+    if p.is_null() {
+        return b"?";
+    }
+    // SAFETY: dladdr / pthread names are NUL-terminated when non-null.
+    unsafe {
+        let mut n = 0usize;
+        while *p.add(n) != 0 && n < 256 {
+            n += 1;
+        }
+        std::slice::from_raw_parts(p, n)
+    }
+}
+
+fn image_leaf(path: &[u8]) -> &[u8] {
+    path.rsplit(|b| *b == b'/').next().unwrap_or(path)
+}
+
+/// Testable shape of the async-safe host-trap header line (no frames).
+pub(crate) fn format_host_trap(
+    signal: i32,
+    si_code: i32,
+    rip: u64,
+    image: &str,
+    symbol_off: &str,
+    tid: u64,
+    thread_name: &str,
+) -> String {
+    format!(
+        "host-trap sig={signal} si_code={si_code} rip={rip:#x} image={image} symbol+off={symbol_off} tid={tid} thread-name={thread_name}"
+    )
+}
+
+fn resolve_rip(rip: u64, image_out: &mut [u8], image_len: &mut usize, sym_out: &mut [u8], sym_len: &mut usize) {
+    *image_len = 0;
+    *sym_len = 0;
+    push_bytes(image_out, image_len, b"?");
+    push_bytes(sym_out, sym_len, b"?");
+    let mut info = DlInfo {
+        fname: std::ptr::null(),
+        fbase: std::ptr::null_mut(),
+        sname: std::ptr::null(),
+        saddr: std::ptr::null_mut(),
+    };
+    // SAFETY: best-effort dladdr; not strictly async-signal-safe but cheap when available.
+    if unsafe { dladdr(rip as *const u8, &mut info) } == 0 {
+        return;
+    }
+    *image_len = 0;
+    let leaf = image_leaf(cstr_bytes(info.fname));
+    push_bytes(image_out, image_len, leaf);
+    *sym_len = 0;
+    if info.sname.is_null() || info.saddr.is_null() {
+        push_bytes(sym_out, sym_len, b"?");
+        return;
+    }
+    let name = cstr_bytes(info.sname);
+    push_bytes(sym_out, sym_len, name);
+    push_bytes(sym_out, sym_len, b"+");
+    let off = rip.wrapping_sub(info.saddr as u64);
+    push_hex(sym_out, sym_len, off);
+}
+
+fn walk_frames(rbp: u64, out: &mut [u64; 16]) -> usize {
+    let mut n = 0usize;
+    let mut fp = rbp;
+    let mut guard = 0u32;
+    while n < 16 && fp >= 0x1000 && fp & 7 == 0 && guard < 64 {
+        guard += 1;
+        // SAFETY: best-effort frame walk; stop on fault via null/odd checks only.
+        let next = unsafe { (fp as *const u64).read() };
+        let ret = unsafe { (fp as *const u64).add(1).read() };
+        if ret < 0x1000 {
+            break;
+        }
+        out[n] = ret;
+        n += 1;
+        if next <= fp {
+            break;
+        }
+        fp = next;
+    }
+    n
+}
+
+/// Log a host fault before chain→SIG_DFL. Async-signal-safe writes only.
+///
+/// # Safety
+/// `info` / `uc` are the kernel's for this signal.
+unsafe fn note_host_trap(signal: i32, info: *mut u8, uc: *mut u8) {
+    if !host_trap_trace_on() {
+        return;
+    }
+    static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 4 {
+        return;
+    }
+    // SAFETY: kernel `siginfo_t` and machine context for this delivery.
+    let (si_code, rip, rbp) = unsafe {
+        let mc = uc.add(UC_MCONTEXT).cast::<*mut u8>().read();
+        (
+            info.add(INFO_CODE).cast::<i32>().read(),
+            mc.add(MC_THREAD + T_RIP * 8).cast::<u64>().read(),
+            mc.add(MC_THREAD + T_RBP * 8).cast::<u64>().read(),
+        )
+    };
+    let tid = victory_platform::thread::current_id() as u64;
+
+    let mut name = [0u8; 64];
+    // SAFETY: pthread_getname_np on this thread; best-effort in-handler.
+    let _ = unsafe { pthread_getname_np(pthread_self(), name.as_mut_ptr(), name.len()) };
+    let name_len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    let thread_name = if name_len == 0 { b"?" } else { &name[..name_len] };
+
+    let mut image = [0u8; 96];
+    let mut image_len = 0usize;
+    let mut sym = [0u8; 160];
+    let mut sym_len = 0usize;
+    resolve_rip(rip, &mut image, &mut image_len, &mut sym, &mut sym_len);
+
+    let mut line = [0u8; 512];
+    let mut at = 0usize;
+    push_bytes(&mut line, &mut at, b"VIctory: host-trap sig=");
+    push_i32_dec(&mut line, &mut at, signal);
+    push_bytes(&mut line, &mut at, b" si_code=");
+    push_i32_dec(&mut line, &mut at, si_code);
+    push_bytes(&mut line, &mut at, b" rip=");
+    push_hex(&mut line, &mut at, rip);
+    push_bytes(&mut line, &mut at, b" image=");
+    push_bytes(&mut line, &mut at, &image[..image_len]);
+    push_bytes(&mut line, &mut at, b" symbol+off=");
+    push_bytes(&mut line, &mut at, &sym[..sym_len]);
+    push_bytes(&mut line, &mut at, b" tid=");
+    push_u64_dec(&mut line, &mut at, tid);
+    push_bytes(&mut line, &mut at, b" thread-name=");
+    push_bytes(&mut line, &mut at, thread_name);
+    push_bytes(&mut line, &mut at, b"\n");
+    write_stderr(&line[..at]);
+
+    let mut frames = [0u64; 16];
+    let n = walk_frames(rbp, &mut frames);
+    let mut frame_line = [0u8; 384];
+    let mut fat = 0usize;
+    push_bytes(&mut frame_line, &mut fat, b"VIctory: host-trap frames=");
+    for (i, &f) in frames[..n].iter().enumerate() {
+        if i > 0 {
+            push_bytes(&mut frame_line, &mut fat, b",");
+        }
+        push_hex(&mut frame_line, &mut fat, f);
+    }
+    if n == 0 {
+        push_bytes(&mut frame_line, &mut fat, b"none");
+    }
+    push_bytes(&mut frame_line, &mut fat, b"\n");
+    write_stderr(&frame_line[..fat]);
+}
+
 /// Hands a signal that is not ours to the handler that was there before.
 ///
 /// # Safety
@@ -521,7 +764,21 @@ unsafe fn chain(signal: i32, info: *mut u8, uc: *mut u8) {
 
 #[cfg(test)]
 mod tests {
-    use super::{cache_hint_len, cache_hint_loop, clzero_loop_limit, sse4a};
+    use super::{
+        SIGTRAP, cache_hint_len, cache_hint_loop, clzero_loop_limit, format_host_trap, sse4a,
+    };
+
+    #[test]
+    fn format_host_trap_names_sigtrap() {
+        let line = format_host_trap(SIGTRAP, 1, 0x1000_abcd, "libX.dylib", "foo+0x10", 42, "gpu");
+        assert!(line.contains("sig=5"), "{line}");
+        assert!(line.contains("rip=0x1000abcd"), "{line}");
+        assert!(line.contains("tid=42"), "{line}");
+        assert!(line.contains("si_code=1"), "{line}");
+        assert!(line.contains("image=libX.dylib"), "{line}");
+        assert!(line.contains("symbol+off=foo+0x10"), "{line}");
+        assert!(line.contains("thread-name=gpu"), "{line}");
+    }
 
     #[test]
     fn cache_hint_loops_are_recognised() {

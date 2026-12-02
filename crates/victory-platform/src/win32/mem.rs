@@ -156,6 +156,21 @@ pub struct Region {
     pub protect: Protect,
 }
 
+/// Bytes of `[addr, addr + len)` currently resident. Windows stub: reports `len` (no mincore).
+pub fn resident_bytes(_addr: usize, len: usize) -> usize {
+    len
+}
+
+/// Whether every page of the range is resident. Windows stub: always true.
+pub fn pages_resident(_addr: usize, _len: usize) -> bool {
+    true
+}
+
+/// Host malloc in-use bytes. Windows stub: 0.
+pub fn malloc_in_use_bytes() -> usize {
+    0
+}
+
 /// The mapped region containing `addr` (a run of pages with one protection),
 /// or `None` if it is free.
 pub fn query(addr: usize) -> Option<Region> {

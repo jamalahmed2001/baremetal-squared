@@ -149,6 +149,21 @@ pub trait ComputeBackend {
     fn create_fence(&self, initial: u64) -> Result<Self::Fence, String>;
     /// Wrap `ptr..ptr+len` (page-aligned) without copying; it stays mapped while the buffer lives.
     fn wrap_title_memory(&self, ptr: *mut u8, len: usize) -> Result<Self::Buffer, String>;
+    /// Like [`Self::wrap_title_memory`], for short-lived host-owned buffer memory: stays
+    /// encoder-named rather than joining a queue residency set, and stores `true` into `released`
+    /// once the backend and every command buffer, view, or heap referencing it have let go of the
+    /// buffer. The caller keeps `ptr..ptr+len` mapped until `released` is `true` and submitted
+    /// work has finished. Default flips `released` immediately (non-Metal backends).
+    fn wrap_title_memory_tracked(
+        &self,
+        ptr: *mut u8,
+        len: usize,
+        released: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Self::Buffer, String> {
+        let buf = self.wrap_title_memory(ptr, len)?;
+        released.store(true, std::sync::atomic::Ordering::Release);
+        Ok(buf)
+    }
     /// A buffer over `len` bytes (a multiple of 64 KiB) that no single mapping holds: zero-filled
     /// memory in which each piece `(at, src, n)` (64 KiB multiples) shows the `n` bytes mapped at
     /// `src`, the same physical pages and not a copy, at offset `at`. Returns the buffer and
@@ -159,6 +174,11 @@ pub trait ComputeBackend {
     /// views across them).
     fn wrap_title_span(&self, _len: usize, _pieces: &[(usize, *mut u8, usize)]) -> Result<(Self::Buffer, *mut u8), String> {
         Err("this backend wraps single mappings only".into())
+    }
+    /// Transient title-address alias; default is [`Self::wrap_title_memory`]. Under
+    /// `VICTORY_POOL_RELEASE_HOLD` Metal keeps these encoder-named (not in `pool_set`).
+    fn wrap_title_alias(&self, ptr: *mut u8, len: usize) -> Result<Self::Buffer, String> {
+        self.wrap_title_memory(ptr, len)
     }
     /// The bytes of GPU memory the device holds for this process now, where the backend knows
     /// (Metal's `currentAllocatedSize`), for memory measurements.
@@ -175,6 +195,8 @@ pub trait ComputeBackend {
     fn work_done(&self, _mark: u64) -> bool {
         true
     }
+    /// Drop backend objects retained for finished command buffers so deallocators can run.
+    fn reclaim_completed(&self) {}
     /// Whether [`Self::note_fill`] keeps what it is told (`VICTORY_TRACE_GATE=1` on Metal).
     fn traces_fills(&self) -> bool {
         false

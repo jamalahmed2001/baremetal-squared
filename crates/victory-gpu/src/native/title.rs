@@ -70,6 +70,9 @@ pub struct TitleList<B: GraphicsBackend> {
     /// its draw, and the title resources bound as targets (for the target trace).
     pub strides: Vec<u32>,
     pub target_keys: Vec<usize>,
+    /// The recording was moved to the submit thread (`VICTORY_SUBMIT_THREAD`); until `Reset`,
+    /// another submission of the list reuses the kept recording.
+    pub taken: bool,
     /// `VICTORY_PENDING_LOCAL` LOCK_BATCH ops for this list (drained under TITLE in glue).
     pub(crate) pending_local: Vec<PendingLocalOp>,
 }
@@ -136,6 +139,7 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
             targets_ready: true,
             strides: Vec::new(),
             target_keys: Vec::new(),
+            taken: false,
             pending_local: Vec::new(),
         }
     }
@@ -328,6 +332,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// Textures a draw that takes views from the heap at indices in its constants named, with the
     /// submission (`sync_serial`) it was recorded before (`textures/bake.rs`): kept meanwhile.
     pub(super) heap_read: HashMap<usize, u64>,
+    /// What the last full ensure of each heap entry (heap start, index) left (`VICTORY_ENSURE_MEMO`).
+    pub(super) ensure_memo: HashMap<(u64, usize), super::textures::bake::EnsureMemo>,
     /// Resource objects the GPU writes whose texture placed views over the same memory cannot
     /// show (block-compressed views of plain texels of the block's size): the views' keys, and
     /// the submission (`sync_serial`) through which the object's texture is copied into theirs
@@ -429,6 +435,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             at_pool: HashMap::new(),
             full: Default::default(),
             heap_read: HashMap::new(),
+            ensure_memo: HashMap::new(),
             alias_copies: HashMap::new(),
             covered: Default::default(),
             covered_epoch: Default::default(),
@@ -749,6 +756,25 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// Queue ids with pending execute work.
     pub fn pending_queues(&self) -> Vec<usize> {
         self.held.pending_queues()
+    }
+
+    /// Take one queue FIFO for TRANSLATE (`VICTORY_EXEC=split`).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn take_queue_fifo(
+        &mut self,
+        queue: usize,
+    ) -> crate::hold::Fifo<Rc<NativeList<B>>> {
+        self.held.take_fifo(queue)
+    }
+
+    /// Restore FIFO remainder after COMMIT.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn put_queue_fifo(
+        &mut self,
+        queue: usize,
+        fifo: crate::hold::Fifo<Rc<NativeList<B>>>,
+    ) {
+        self.held.put_fifo(queue, fifo);
     }
 
     /// Like [`Self::pump`], but stops after `max_pieces` host executes when set.
@@ -1161,6 +1187,145 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn ensure_queue(&mut self, key: usize) -> Result<(), String> {
         self.queue(key).map(|_| ())
     }
+}
+
+#[cfg(target_os = "macos")]
+impl Title<victory_metal::metal::Metal> {
+    /// Immutable fence + memory-wait values for TITLE-free TRANSLATE (built under TITLE).
+    pub(crate) fn bake_translate_snap(
+        &self,
+        fifos: &[&crate::hold::Fifo<Rc<NativeList<victory_metal::metal::Metal>>>],
+    ) -> TranslateSnap {
+        use victory_backend::backend::ComputeBackend;
+        use crate::hold::Item;
+        let memory = self.host.memory();
+        let mut values: HashMap<(u64, u8), Option<u64>> = HashMap::new();
+        for fifo in fifos {
+            for (item, ..) in fifo.iter() {
+                if let Item::Segment(_, waits) = item {
+                    for w in waits {
+                        values
+                            .entry((w.address, w.bytes))
+                            .or_insert_with(|| read_title(&memory, w.address, w.bytes));
+                    }
+                }
+            }
+        }
+        let fence_done: HashMap<usize, u64> = self
+            .waiting
+            .iter()
+            .map(|(&token, f)| (token, self.host.backend.completed(f)))
+            .collect();
+        TranslateSnap { values, fence_done }
+    }
+
+    /// Serial TRANSLATE under TITLE: live pool/fence reads (flag-off pump decisions).
+    pub(crate) fn translate_live(
+        &self,
+        queue: usize,
+        fifo: &mut crate::hold::Fifo<Rc<NativeList<victory_metal::metal::Metal>>>,
+    ) -> Vec<super::exec::Effect> {
+        use victory_backend::backend::ComputeBackend;
+        let memory = self.host.memory();
+        let read = |address: u64, bytes: u8| read_title(&memory, address, bytes);
+        let fence = |token: usize| {
+            self.waiting
+                .get(&token)
+                .map_or(0, |f| self.host.backend.completed(f))
+        };
+        super::exec::translate_queue_fifo(queue, fifo, &read, &fence)
+    }
+
+    /// TRANSLATE using an immutable snap (no live PoolTable / fence reads).
+    pub(crate) fn translate_with_snap(
+        queue: usize,
+        fifo: &mut crate::hold::Fifo<Rc<NativeList<victory_metal::metal::Metal>>>,
+        snap: &TranslateSnap,
+    ) -> Vec<super::exec::Effect> {
+        let read = |address: u64, bytes: u8| {
+            snap.values
+                .get(&(address, bytes))
+                .copied()
+                .flatten()
+        };
+        let fence = |token: usize| snap.fence_done.get(&token).copied().unwrap_or(0);
+        super::exec::translate_queue_fifo(queue, fifo, &read, &fence)
+    }
+
+    /// COMMIT: apply translate effects in order (shared host / Metal).
+    pub(crate) fn commit_effects(&mut self, effects: &[super::exec::Effect]) {
+        use super::exec::Effect;
+        use victory_metal::metal::Metal;
+        let needs_prep = effects.iter().any(|e| {
+            matches!(e, Effect::ExecutePiece { lists, .. } if !lists.is_empty())
+        });
+        if needs_prep {
+            self.host.prep_split_commit();
+        }
+        let mut apply = || {
+            for effect in effects {
+                match effect {
+                    Effect::ExecutePiece { queue, lists } => {
+                        self.stats.pieces += 1;
+                        let Some(q) = self.queues.get(queue).cloned() else {
+                            continue;
+                        };
+                        let refs: Vec<&NativeList<Metal>> = lists.iter().map(|l| &**l).collect();
+                        let gpu_waits = self.pending_gpu_waits.remove(queue).unwrap_or_default();
+                        let wait_refs: Vec<_> = gpu_waits.iter().map(|(f, v)| (&**f, *v)).collect();
+                        super::exec::note_check_queue(*queue);
+                        let result = self.host.execute(&q, &refs, &wait_refs, &[]);
+                        super::exec::clear_check_queue();
+                        if let Err(e) = result {
+                            self.stats.refused += 1;
+                            tracing::warn!(error = %e, "split COMMIT piece refused");
+                        }
+                        self.gpu_epoch += 1;
+                    }
+                    Effect::Signal { token, value: _ } => {
+                        match self.actions.remove(token) {
+                            Some(QueuedAction::Signal(q, f, value)) => {
+                                if let Err(e) = self.host.execute(&q, &[], &[], &[(&*f, value)]) {
+                                    tracing::warn!(error = %e, "split COMMIT signal refused");
+                                    self.actions.insert(
+                                        *token,
+                                        QueuedAction::Signal(q, f, value),
+                                    );
+                                    continue;
+                                }
+                                for r in self.requested.values_mut() {
+                                    if r.action == *token {
+                                        r.submitted = true;
+                                    }
+                                }
+                            }
+                            Some(other) => {
+                                self.actions.insert(*token, other);
+                            }
+                            None => {}
+                        }
+                    }
+                    Effect::RetireWait { token } => {
+                        self.waiting.remove(token);
+                    }
+                }
+            }
+        };
+        if needs_prep {
+            super::exec::with_split_commit_prep(apply);
+        } else {
+            apply();
+        }
+    }
+}
+
+/// Immutable wait oracle for TITLE-free TRANSLATE (no live PoolTable pointer).
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TranslateSnap {
+    /// `(address, bytes) →` value read under TITLE when the snap was baked.
+    pub(crate) values: HashMap<(u64, u8), Option<u64>>,
+    pub(crate) fence_done: HashMap<usize, u64>,
 }
 
 fn list_heap_starts<B: GraphicsBackend>(lists: &[&NativeList<B>]) -> Vec<u64> {

@@ -12,10 +12,11 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::{BTreeMap, HashMap};
+use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Once, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::modules::xmem_physical::{self, Held, Owner, enter, tracing_owners};
 use victory_gpu::clock;
@@ -342,6 +343,11 @@ pub extern "system" fn VirtualAlloc(
                     unsafe { mem::release(p, len) }?;
                     return Err(e);
                 }
+                victory_platform::host_writes::note_host_write(
+                    victory_platform::host_writes::HostWriter::CommitZero,
+                    p as usize,
+                    len,
+                );
             }
             lock(&REGIONS).insert(p as usize, len);
             region_made(p as usize);
@@ -358,9 +364,17 @@ pub extern "system" fn VirtualAlloc(
         };
         // SAFETY: the title commits inside a reservation of its own; if `XMemVirtualAlloc` made
         // the reservation without `MEM_COMMIT`, back the touched 64 KiB granules with a pool now.
-        crate::modules::xmem::commit_if_reserved(start, end, prot)
+        let committed = crate::modules::xmem::commit_if_reserved(start, end, prot)
             .unwrap_or_else(|| unsafe { mem::commit(start as *mut u8, end - start, prot) })
-            .map(|()| start as *mut u8)
+            .map(|()| start as *mut u8);
+        if committed.is_ok() {
+            victory_platform::host_writes::note_host_write(
+                victory_platform::host_writes::HostWriter::CommitZero,
+                start,
+                end - start,
+            );
+        }
+        committed
     } else {
         set_error(ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
@@ -402,8 +416,8 @@ pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32)
         if tracing_owners() {
             lock(&REGION_OWNERS).remove(&(address as usize));
         }
-        // SAFETY: a region this shim made.
-        unsafe { mem::release(address.cast(), len) }.is_ok()
+        // SAFETY: a region this shim made; MEM_STRICT may quarantine before unmap.
+        unsafe { victory_platform::mem_strict::release_or_quarantine(address.cast(), len) }.is_ok()
     } else if kind & MEM_DECOMMIT != 0 {
         let at = address as usize;
         // Size 0 is the rest of the region (all of it from its base), as on Windows; a range
@@ -646,6 +660,7 @@ pub extern "system" fn SetEvent(handle: *mut c_void) -> i32 {
     e.set();
     sync::signalled();
     jobwake_note(handle as usize, "SetEvent", e.is_manual());
+    jobtake_note_import();
     1
 }
 
@@ -655,6 +670,7 @@ pub extern "system" fn ResetEvent(handle: *mut c_void) -> i32 {
         return 0;
     };
     e.reset();
+    jobtake_note_import();
     1
 }
 
@@ -816,6 +832,12 @@ pub extern "system" fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32 
         set_error(ERROR_INVALID_HANDLE);
         return WAIT_FAILED;
     };
+    let is_event = matches!(&object, Waitable::Event(_));
+    let manual = matches!(&object, Waitable::Event(e) if e.is_manual());
+    if ms != 0 {
+        // Closing an awake window: next blocking wait = re-park (or take→park).
+        jobtake_before_wait();
+    }
     let got = if ms == 0 {
         object.try_take()
     } else {
@@ -824,13 +846,15 @@ pub extern "system" fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32 
     };
     watched(handle as usize, if got { "wait got it" } else { "wait timed out" }, ms);
     if ms != 0 {
-        let manual = matches!(&object, Waitable::Event(e) if e.is_manual());
         let kind = match &object {
             Waitable::Event(_) => "event",
             Waitable::Semaphore(_) => "sem",
             Waitable::Mutex(_) => "mutex",
         };
         jobwake_wait(handle as usize, kind, manual, got, ms);
+        if got && is_event && !manual && ms == INFINITE {
+            jobtake_after_wake(handle as usize);
+        }
     }
     if got {
         WAIT_OBJECT_0
@@ -893,6 +917,205 @@ fn jobwake_wait(handle: usize, kind: &str, manual: bool, got: bool, ms: u32) {
         tid = victory_platform::thread::current_id(),
         "jobwake wait"
     );
+}
+
+/// `VICTORY_TRACE_JOBTAKE=1`: wake→next-wait import count; 0 imports & <1ms = repark.
+fn jobtake_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_TRACE_JOBTAKE") {
+        Ok(v) => v != "0",
+        Err(_) => false,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct JobtakeTls {
+    awake: bool,
+    imports: u32,
+    wake_ns: u64,
+}
+
+impl JobtakeTls {
+    const fn new() -> Self {
+        Self {
+            awake: false,
+            imports: 0,
+            wake_ns: 0,
+        }
+    }
+}
+
+thread_local! {
+    static JOBTAKE_TLS: Cell<JobtakeTls> = const { Cell::new(JobtakeTls::new()) };
+}
+
+struct JobtakeBucket {
+    wakes: u64,
+    takes: u64,
+    reparks: u64,
+    imports: u64,
+}
+
+static JOBTAKE_TOTAL: LazyLock<Mutex<JobtakeBucket>> =
+    LazyLock::new(|| Mutex::new(JobtakeBucket { wakes: 0, takes: 0, reparks: 0, imports: 0 }));
+static JOBTAKE_BY_TID: LazyLock<Mutex<HashMap<u32, JobtakeBucket>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static JOBTAKE_SAMPLER: AtomicBool = AtomicBool::new(false);
+
+fn jobtake_mono_ns() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_nanos()
+        .min(u128::from(u64::MAX)) as u64
+}
+
+fn jobtake_ensure_sampler() {
+    if JOBTAKE_SAMPLER.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    static START: Once = Once::new();
+    START.call_once(|| {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(Duration::from_secs(1));
+            if !jobtake_on() {
+                continue;
+            }
+            let (wakes, takes, reparks, imports) = {
+                let mut t = lock(&JOBTAKE_TOTAL);
+                let out = (t.wakes, t.takes, t.reparks, t.imports);
+                *t = JobtakeBucket {
+                    wakes: 0,
+                    takes: 0,
+                    reparks: 0,
+                    imports: 0,
+                };
+                out
+            };
+            if wakes == 0 && takes == 0 && reparks == 0 {
+                continue;
+            }
+            let per = {
+                let mut map = lock(&JOBTAKE_BY_TID);
+                let mut rows: Vec<(u32, JobtakeBucket)> = map
+                    .drain()
+                    .map(|(tid, b)| (tid, b))
+                    .collect();
+                rows.sort_by_key(|(tid, _)| *tid);
+                rows
+            };
+            let mut workers = String::new();
+            for (i, (tid, b)) in per.into_iter().enumerate() {
+                if i > 0 {
+                    workers.push(' ');
+                }
+                workers.push_str(&format!(
+                    "{tid:#x}:w{}t{}r{}i{}",
+                    b.wakes, b.takes, b.reparks, b.imports
+                ));
+            }
+            tracing::warn!(
+                wakes,
+                takes,
+                reparks,
+                imports,
+                workers = workers.as_str(),
+                "jobtake"
+            );
+        });
+    });
+}
+
+fn jobtake_is_take(imports: u32, elapsed_ns: u64) -> bool {
+    imports > 0 || elapsed_ns >= 1_000_000
+}
+
+fn jobtake_note_import() {
+    if !jobtake_on() {
+        return;
+    }
+    JOBTAKE_TLS.with(|c| {
+        let mut s = c.get();
+        if !s.awake {
+            return;
+        }
+        s.imports = s.imports.saturating_add(1);
+        c.set(s);
+    });
+}
+
+fn jobtake_after_wake(_handle: usize) {
+    if !jobtake_on() {
+        return;
+    }
+    jobtake_ensure_sampler();
+    let tid = thread::current_id();
+    JOBTAKE_TLS.with(|c| {
+        c.set(JobtakeTls {
+            awake: true,
+            imports: 0,
+            wake_ns: jobtake_mono_ns(),
+        });
+    });
+    {
+        let mut t = lock(&JOBTAKE_TOTAL);
+        t.wakes = t.wakes.saturating_add(1);
+    }
+    {
+        let mut map = lock(&JOBTAKE_BY_TID);
+        let b = map.entry(tid).or_insert(JobtakeBucket {
+            wakes: 0,
+            takes: 0,
+            reparks: 0,
+            imports: 0,
+        });
+        b.wakes = b.wakes.saturating_add(1);
+    }
+}
+
+fn jobtake_before_wait() {
+    if !jobtake_on() {
+        return;
+    }
+    let (awake, imports, wake_ns) = JOBTAKE_TLS.with(|c| {
+        let s = c.get();
+        if !s.awake {
+            return (false, 0u32, 0u64);
+        }
+        c.set(JobtakeTls::new());
+        (true, s.imports, s.wake_ns)
+    });
+    if !awake {
+        return;
+    }
+    let elapsed_ns = jobtake_mono_ns().saturating_sub(wake_ns);
+    let take = jobtake_is_take(imports, elapsed_ns);
+    let tid = thread::current_id();
+    {
+        let mut t = lock(&JOBTAKE_TOTAL);
+        if take {
+            t.takes = t.takes.saturating_add(1);
+        } else {
+            t.reparks = t.reparks.saturating_add(1);
+        }
+        t.imports = t.imports.saturating_add(u64::from(imports));
+    }
+    {
+        let mut map = lock(&JOBTAKE_BY_TID);
+        let b = map.entry(tid).or_insert(JobtakeBucket {
+            wakes: 0,
+            takes: 0,
+            reparks: 0,
+            imports: 0,
+        });
+        if take {
+            b.takes = b.takes.saturating_add(1);
+        } else {
+            b.reparks = b.reparks.saturating_add(1);
+        }
+        b.imports = b.imports.saturating_add(u64::from(imports));
+    }
 }
 
 static LEDGER: LazyLock<Mutex<HashMap<usize, (Vec<usize>, u64, u64)>>> = LazyLock::new(Default::default);
@@ -1796,5 +2019,14 @@ mod memory_tests {
             elapsed < std::time::Duration::from_millis(500),
             "Sleep(0)×10k must be yield-cheap, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn jobtake_classifies_empty_repark_vs_take() {
+        assert!(!jobtake_is_take(0, 0));
+        assert!(!jobtake_is_take(0, 999_999));
+        assert!(jobtake_is_take(1, 0));
+        assert!(jobtake_is_take(0, 1_000_000));
+        assert!(jobtake_is_take(3, 50));
     }
 }

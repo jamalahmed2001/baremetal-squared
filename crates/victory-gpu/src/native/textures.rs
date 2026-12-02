@@ -34,6 +34,7 @@ use victory_formats::texture::{Dimension, Layout};
 const RENDER_TARGET: u32 = 1;
 const DEPTH_STENCIL: u32 = 2;
 const UNORDERED_ACCESS: u32 = 4;
+const DENY_SHADER_RESOURCE: u32 = 8;
 
 #[cfg(target_os = "macos")]
 mod attachments;
@@ -289,6 +290,7 @@ impl TextureInfo {
             mips: self.layout.mips.len().max(1),
             render_target: self.render_target(),
             unordered_access: self.flags & UNORDERED_ACCESS != 0,
+            shader_resource: self.flags & DENY_SHADER_RESOURCE == 0,
         })
     }
 
@@ -652,6 +654,11 @@ fn direct_accept(memory: &PoolTable, before: u64, whole: bool) -> Option<bool> {
 /// `VICTORY_TEX_READ_DIRECT=1`: memcpy mapped spans (no `mach_vm_read_overwrite`); generation
 /// change fails closed to `safe_read`. `=check`: both paths; mismatch keeps safe bytes.
 fn read_bytes(memory: Option<&PoolTable>, at: usize, out: &mut [u8], known_partial: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    if super::title_tex_release::wanted() {
+        // Host reader gate (detile / Job::read / texture scan / probes): restore before touch.
+        super::title_tex_release::ensure_present(at, out.len());
+    }
     let Some(memory) = memory else {
         return read_texture_bytes_known(at as *const u8, out, known_partial);
     };
@@ -1090,7 +1097,7 @@ pub fn upload_from<B: ResourceBackend>(
 
 /// The reverse of [`upload`]: every mip of every slice of `tex`, retiled into `tiled` (the
 /// texture's whole memory; bytes between subresources stay as they are).
-fn download<B: ResourceBackend>(
+pub(super) fn download<B: ResourceBackend>(
     backend: &B,
     tex: &B::Texture,
     info: &TextureInfo,
@@ -1399,6 +1406,47 @@ fn watch_in<R>(watched: &Watched, f: impl FnOnce(&mut Watch) -> R) -> R {
     f(watched.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
 }
 
+/// `VICTORY_SCAN_RESIDENT=1|check`: skip hashing textures whose title pages are not yet resident
+/// (`mincore`), so the scanner does not fault never-touched pool pages into the footprint. Off by
+/// default. `=check`: still full-read (fail closed); counts would-skip as `scan_check_mismatch`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ScanResidentMode {
+    Off,
+    Use,
+    Check,
+}
+
+fn scan_resident_mode() -> ScanResidentMode {
+    #[cfg(test)]
+    if let Some(m) = SCAN_RESIDENT_FORCE.with(|f| f.get()) {
+        return m;
+    }
+    static MODE: std::sync::OnceLock<ScanResidentMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_SCAN_RESIDENT").as_deref() {
+        Ok("1") => ScanResidentMode::Use,
+        Ok("check") => ScanResidentMode::Check,
+        _ => ScanResidentMode::Off,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static SCAN_RESIDENT_FORCE: std::cell::Cell<Option<ScanResidentMode>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Last scanner round: MiB skipped as non-resident, MiB still read, check mismatches.
+static SCAN_RESIDENT_STATS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+pub(super) fn scan_resident_stats_mib() -> (u64, u64, u64) {
+    (
+        SCAN_RESIDENT_STATS[0].load(std::sync::atomic::Ordering::Relaxed),
+        SCAN_RESIDENT_STATS[1].load(std::sync::atomic::Ordering::Relaxed),
+        SCAN_RESIDENT_STATS[2].load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 /// One round of the scanner: hashes the memory of each texture `watched` lists, without holding
 /// it, and marks those that changed since they were last read whole.
 /// With `VICTORY_TEXTURE_DIRTY`: pool/write dirty ⇒ mark dirty with no hash; clean ⇒ skip;
@@ -1416,6 +1464,10 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
         .then(|| watch_in(watched, |w| w.pools.values().next().map(|p| p.dirty())))
         .flatten();
     let write_skip = texture_dirty_on().then(super::change_proportional::TextureSkip::capture);
+    let resident_mode = scan_resident_mode();
+    let mut skip_bytes = 0u64;
+    let mut read_bytes_n = 0u64;
+    let mut check_mismatch = 0u64;
     for &(key, entry) in &list {
         let (at, size, target, _) = entry;
         if let (Some(dirty), Some(skip)) = (&pool_dirty, &write_skip) {
@@ -1428,6 +1480,8 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
                         w.dirty.insert(key);
                     }
                 });
+                #[cfg(target_os = "macos")]
+                super::title_tex_release::note_touched(key);
                 continue;
             }
             if skip.active() {
@@ -1445,6 +1499,23 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
         }) else {
             continue;
         };
+        let skip_nonresident = match resident_mode {
+            ScanResidentMode::Off => false,
+            ScanResidentMode::Use => !victory_platform::mem::pages_resident(at, size),
+            ScanResidentMode::Check => {
+                let would_skip = !victory_platform::mem::pages_resident(at, size);
+                if would_skip {
+                    // Fail closed: still read; count that Use would have skipped.
+                    skip_bytes += size as u64;
+                    check_mismatch += 1;
+                }
+                false
+            }
+        };
+        if skip_nonresident {
+            skip_bytes += size as u64;
+            continue;
+        }
         let mut h = ContentHasher::new();
         let mut unreadable = false;
         for off in (0..size).step_by(buf.len()) {
@@ -1452,6 +1523,7 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
             unreadable |= !read_bytes(pool.as_deref(), at + off, &mut buf[..n], was_partial);
             h.update(&buf[..n]);
             scan_pace(n);
+            read_bytes_n += n as u64;
         }
         let h = h.finalize();
         watch_in(watched, |w| {
@@ -1471,6 +1543,9 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
             }
         });
     }
+    SCAN_RESIDENT_STATS[0].store(skip_bytes >> 20, std::sync::atomic::Ordering::Relaxed);
+    SCAN_RESIDENT_STATS[1].store(read_bytes_n >> 20, std::sync::atomic::Ordering::Relaxed);
+    SCAN_RESIDENT_STATS[2].store(check_mismatch, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// `VICTORY_TEXTURE_SCAN_MBPS=<n>`: the scanner reads at most `n` MiB of title memory a second
@@ -1952,22 +2027,146 @@ fn apply_probe<B: ResourceBackend>(
     }
 }
 
+/// `VICTORY_PLACED_KEY=1|check`: fast content-hasher keys instead of blake3 (s134 ~16 ms/frame).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlacedKeyMode {
+    Off,
+    Fast,
+    Check,
+}
+
+fn placed_key_mode() -> PlacedKeyMode {
+    use std::sync::OnceLock;
+    static MODE: OnceLock<PlacedKeyMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_PLACED_KEY").ok().as_deref() {
+        Some("1") | Some("fast") => PlacedKeyMode::Fast,
+        Some("check") => PlacedKeyMode::Check,
+        _ => PlacedKeyMode::Off,
+    })
+}
+
+fn pack_placed_key_input(address: u64, description: &[u32; 14]) -> [u8; 64] {
+    let mut input = [0; 64];
+    input[..8].copy_from_slice(&address.to_le_bytes());
+    for (dest, word) in input[8..].chunks_exact_mut(4).zip(description) {
+        dest.copy_from_slice(&word.to_le_bytes());
+    }
+    // Description words 1 and 13 are padding from the title's view records.
+    input[12..16].fill(0);
+    input[60..64].fill(0);
+    input
+}
+
+fn tagged_u64_key(word: u64) -> usize {
+    (word | 1 << 63) as usize
+}
+
+fn placed_key_blake3(input: &[u8; 64]) -> usize {
+    tagged_placed_key(blake3::hash(input))
+}
+
+fn placed_key_fast(input: &[u8; 64]) -> usize {
+    // Same mixer as texture content hashes: non-crypto, ~ns on 64 bytes (blake3 was the hot leaf).
+    tagged_u64_key(content_hash(input).0)
+}
+
+fn placed_key_check_injective(blake: usize, fast: usize) {
+    use std::sync::{Mutex, OnceLock};
+    static MAP: OnceLock<Mutex<(std::collections::HashMap<usize, usize>, std::collections::HashMap<usize, usize>)>> =
+        OnceLock::new();
+    let mut maps = MAP
+        .get_or_init(|| Mutex::new((std::collections::HashMap::new(), std::collections::HashMap::new())))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(&prev) = maps.0.get(&blake) {
+        if prev != fast {
+            panic!("VICTORY_PLACED_KEY=check: blake3 key rebound to a different fast key");
+        }
+    } else {
+        maps.0.insert(blake, fast);
+    }
+    if let Some(&prev) = maps.1.get(&fast) {
+        if prev != blake {
+            panic!(
+                "VICTORY_PLACED_KEY=check: fast-key collision (two blake3 identities share one fast key)"
+            );
+        }
+    } else {
+        maps.1.insert(fast, blake);
+    }
+}
+
 /// The key of a texture a view names by address and description (no resource object): a number no
 /// object address has (the top bit is set).
 pub fn placed_key(address: u64, description: &[u32; 14]) -> usize {
-    let mut h = blake3::Hasher::new();
-    h.update(&address.to_le_bytes());
-    for (i, w) in description.iter().enumerate() {
-        // Words 1 and 13 are padding (stack bytes in the title's records).
-        h.update(&(if i == 1 || i == 13 { 0 } else { *w }).to_le_bytes());
+    let input = pack_placed_key_input(address, description);
+    match placed_key_mode() {
+        PlacedKeyMode::Off => placed_key_blake3(&input),
+        PlacedKeyMode::Fast => placed_key_fast(&input),
+        PlacedKeyMode::Check => {
+            let blake = placed_key_blake3(&input);
+            let fast = placed_key_fast(&input);
+            placed_key_check_injective(blake, fast);
+            blake
+        }
     }
-    let b = h.finalize();
-    (u64::from_le_bytes(b.as_bytes()[..8].try_into().expect("8 bytes")) | 1 << 63) as usize
+}
+
+pub(crate) fn placed_key_once(address: u64, description: &[u32; 14]) -> usize {
+    // Same mode / padding as [`placed_key`]; kept as a separate entry for descriptor hot paths.
+    placed_key(address, description)
+}
+
+fn tagged_placed_key(hash: blake3::Hash) -> usize {
+    tagged_u64_key(u64::from_le_bytes(hash.as_bytes()[..8].try_into().expect("8 bytes")))
 }
 
 /// Whether `key` is a placed view's ([`placed_key`]) and not a resource object's address.
 fn is_placed_key(key: usize) -> bool {
     key >> 63 != 0
+}
+
+#[cfg(test)]
+#[test]
+fn texture_census_cache_hash_matches_the_ordered_stream_hash() {
+    for address in [0, 0x12_3456_789a, u64::MAX] {
+        let words = std::array::from_fn(|index| (index as u32).wrapping_mul(0x915d_013b));
+        assert_eq!(placed_key_once(address, &words), placed_key(address, &words));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn placed_key_fast_is_stable_and_padding_blind() {
+    let words = std::array::from_fn(|index| (index as u32).wrapping_mul(0x915d_013b));
+    let mut dirty = words;
+    dirty[1] = 0xdead_beef;
+    dirty[13] = 0x0bad_f00d;
+    let input = pack_placed_key_input(0x1000, &words);
+    let input_dirty = pack_placed_key_input(0x1000, &dirty);
+    assert_eq!(placed_key_fast(&input), placed_key_fast(&input_dirty));
+    assert_eq!(placed_key_blake3(&input), placed_key_blake3(&input_dirty));
+    assert_ne!(
+        placed_key_fast(&input),
+        placed_key_fast(&pack_placed_key_input(0x1008, &words))
+    );
+    assert!(placed_key_fast(&input) >> 63 != 0);
+}
+
+#[cfg(test)]
+#[test]
+fn placed_key_check_accepts_distinct_fixtures() {
+    let mut seen_blake = std::collections::HashSet::new();
+    let mut seen_fast = std::collections::HashSet::new();
+    for i in 0u32..256 {
+        let words = std::array::from_fn(|index| index as u32 ^ i.wrapping_mul(0x9e37_79b9));
+        let input = pack_placed_key_input(0x10_0000 + u64::from(i) * 0x100, &words);
+        let b = placed_key_blake3(&input);
+        let f = placed_key_fast(&input);
+        placed_key_check_injective(b, f);
+        assert!(seen_blake.insert(b), "blake3 collision in fixture");
+        assert!(seen_fast.insert(f), "fast collision in fixture");
+    }
 }
 
 impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
@@ -2061,10 +2260,26 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let tiled_ptr = tiled.as_ptr();
         // Store through pool.base under the mapping lock while `_buffer` retains the wrap:
         // same pages the submit-time resolve saw; no guest-VA re-resolve after a remap.
-        let wrote = pools.with_linear_mapping(address, size, |_pool, at, _mapped_at| {
-            victory_platform::mem::note_title_write("texture_copy_back", at as usize, tiled_len);
-            // SAFETY: `at` is pool.base+offset for `size` bytes; pool wrap retained by `_buffer`.
-            unsafe { std::ptr::copy_nonoverlapping(tiled_ptr, at.cast_mut(), tiled_len) };
+        let wrote = pools.with_linear_mapping(address, size, |pool, at, _mapped_at| {
+            let alloc_end = pool.base.saturating_add(pool.len);
+            let max = alloc_end.saturating_sub(at as usize);
+            let n = victory_platform::mem_strict::clamp_write_len(
+                "texture_copy_back",
+                at as usize,
+                tiled_len,
+                max,
+            );
+            if n == 0 {
+                return;
+            }
+            victory_platform::mem::note_title_write("texture_copy_back", at as usize, n);
+            victory_platform::host_writes::note_host_write(
+                victory_platform::host_writes::HostWriter::TextureCopyBack,
+                at as usize,
+                n,
+            );
+            // SAFETY: `at` is pool.base+offset; n ≤ remaining pool bytes; wrap retained by `_buffer`.
+            unsafe { std::ptr::copy_nonoverlapping(tiled_ptr, at.cast_mut(), n) };
         });
         if wrote.is_none() {
             #[cfg(target_os = "macos")]
@@ -3407,7 +3622,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.stale_audit();
         let pools = self.host.memory();
         self.upgrade_trimmed_textures(&pools);
-        watch(|w| std::mem::take(&mut w.dirty))
+        let mut dirty = watch(|w| std::mem::take(&mut w.dirty));
+        #[cfg(target_os = "macos")]
+        if super::title_tex_release::wanted() {
+            dirty.extend(super::title_tex_release::take_write_dirty());
+        }
+        dirty
     }
 
     /// Snapshot only CPU metadata. No Rc or Metal object may cross the unlocked interval.
@@ -3701,18 +3921,22 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     }
                     #[cfg(target_os = "macos")]
                     if super::title_tex_release::wanted() && !r.blank {
-                        // Inline holds_only_memory: `self` is already borrowed as `host`/`textures`.
+                        let is_depth = t.info.desc().is_some_and(|d| d.format.is_depth());
                         let memory_only = !t.info.render_target()
                             && !t.gpu_written
-                            && t.info.desc().is_some_and(|d| !d.format.is_depth())
+                            && !is_depth
                             && !host.ever_unordered(key);
                         let write_oracle = texture_dirty_on();
-                        let host_may_read_tiled = t.info.format == 115 || !gpu_detile_on();
+                        // Trap/check restore via ensure_present, so CPU detile / scan may read after restore.
+                        let host_may_read_tiled = false;
                         let input = super::title_tex_release::ReleaseInput {
                             memory_only,
                             write_oracle_armed: write_oracle,
                             host_may_read_tiled,
                             read_observed: super::title_tex_release::is_poisoned(key),
+                            format: t.info.format,
+                            addressable: t.info.layout.addressable(),
+                            is_depth,
                         };
                         // SAFETY: title texture memory range the upload just read.
                         unsafe {
@@ -4105,27 +4329,35 @@ impl Job {
                 })
         }).flatten();
         if let Some(hash) = skip {
-            let gpu = detile_gpu_plan(
-                &self.layout,
-                self.dimension,
-                self.size,
-                self.uploaded_mips,
-                self.skip,
-                None,
-            );
-            return Ready {
-                key: self.key,
-                serial: self.serial,
-                bytes: self.size,
-                hash,
-                memory: wrap.unwrap_or(self.memory),
-                probe: hash,
-                unreadable: false,
-                blank: false,
-                levels: None,
-                gpu: Some(gpu),
-                cost: [std::time::Duration::ZERO, std::time::Duration::ZERO, started.elapsed()],
-            };
+            // s151: restore before GPU wrap reads title pages (was NoCopy past allow_tiled_read).
+            #[cfg(target_os = "macos")]
+            let wrap_ok = !super::title_tex_release::wanted()
+                || super::title_tex_release::allow_tiled_read(self.key);
+            #[cfg(not(target_os = "macos"))]
+            let wrap_ok = true;
+            if wrap_ok {
+                let gpu = detile_gpu_plan(
+                    &self.layout,
+                    self.dimension,
+                    self.size,
+                    self.uploaded_mips,
+                    self.skip,
+                    None,
+                );
+                return Ready {
+                    key: self.key,
+                    serial: self.serial,
+                    bytes: self.size,
+                    hash,
+                    memory: wrap.unwrap_or(self.memory),
+                    probe: hash,
+                    unreadable: false,
+                    blank: false,
+                    levels: None,
+                    gpu: Some(gpu),
+                    cost: [std::time::Duration::ZERO, std::time::Duration::ZERO, started.elapsed()],
+                };
+            }
         }
         // Sampled before the whole read: a write between the two is then a change to the next
         // probe, not part of what it compares with.
@@ -4214,6 +4446,23 @@ impl Job {
     }
 }
 
+/// `VICTORY_SCRATCH_TRIM=1|check`: shrink per-worker prepare scratch to 1 MiB between jobs (default
+/// keeps the largest capacity for the whole batch). `=check` keeps capacity (fail closed).
+fn prepare_scratch_trim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("VICTORY_SCRATCH_TRIM").as_deref(), Ok("1")))
+}
+
+#[cfg(test)]
+fn prepare_scratch_cap_after(mode_use: bool, capacity: usize) -> usize {
+    const TRIM: usize = 1 << 20;
+    if mode_use && capacity > TRIM {
+        TRIM
+    } else {
+        capacity
+    }
+}
+
 /// Reads, hashes and detiles the textures of `jobs`, in their order. This is the bulk of a texture
 /// sync and needs nothing of the host, so it runs without the host's lock, on a few threads.
 pub(super) fn prepare(jobs: &[Job]) -> Prepared {
@@ -4222,6 +4471,7 @@ pub(super) fn prepare(jobs: &[Job]) -> Prepared {
     let threads = super::parallel_host::prepare_threads(jobs.len());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::Mutex::new(Vec::with_capacity(jobs.len()));
+    let trim = prepare_scratch_trim();
     let work = || {
         let mut tiled = Vec::new();
         loop {
@@ -4229,6 +4479,13 @@ pub(super) fn prepare(jobs: &[Job]) -> Prepared {
             let Some(job) = jobs.get(i) else { break };
             let ready = job.read(&mut tiled);
             done.lock().unwrap_or_else(|e| e.into_inner()).push((i, ready));
+            if trim {
+                const KEEP: usize = 1 << 20;
+                if tiled.capacity() > KEEP {
+                    tiled.clear();
+                    tiled.shrink_to(KEEP);
+                }
+            }
         }
     };
     if threads <= 1 || jobs.len() <= 1 {
@@ -5205,6 +5462,55 @@ mod tests {
 
     fn seen(watched: &Watched) -> HashMap<usize, ContentHash> {
         watch_in(watched, |w| w.seen.clone())
+    }
+
+    #[test]
+    fn scratch_trim_prepare_cap_drops_to_one_mib() {
+        assert_eq!(prepare_scratch_cap_after(false, 32 << 20), 32 << 20);
+        assert_eq!(prepare_scratch_cap_after(true, 32 << 20), 1 << 20);
+        assert_eq!(prepare_scratch_cap_after(true, 100), 100);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn scan_resident_skips_untouched_pages_without_faulting() {
+        use victory_platform::mem::{Protect, alloc, pages_resident, release, resident_bytes};
+        let page = victory_platform::mem::page_size();
+        let len = page * 8;
+        // SAFETY: anonymous test mapping.
+        let p = unsafe { alloc(None, len, Protect::READ_WRITE) }.expect("alloc");
+        assert!(!pages_resident(p as usize, len), "fresh pages must start non-resident");
+        let entry = (p as usize, len, false, 0u64);
+        let w = watched([(1, entry)]);
+        SCAN_RESIDENT_FORCE.with(|f| f.set(Some(ScanResidentMode::Use)));
+        let dirty = dirty_this_round(&w);
+        SCAN_RESIDENT_FORCE.with(|f| f.set(None));
+        let after = resident_bytes(p as usize, len);
+        // SAFETY: free test mapping.
+        unsafe { release(p, len) }.ok();
+        assert!(dirty.is_empty(), "Use must not establish seen/dirty on non-resident memory");
+        assert_eq!(after, 0, "Use must not fault pages in, got {after}");
+        assert_eq!(seen(&w).get(&1), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn scan_resident_check_still_reads_fail_closed() {
+        use victory_platform::mem::{Protect, alloc, release};
+        let page = victory_platform::mem::page_size();
+        let len = page * 2;
+        // SAFETY: anonymous test mapping.
+        let p = unsafe { alloc(None, len, Protect::READ_WRITE) }.expect("alloc");
+        let entry = (p as usize, len, false, 0u64);
+        let w = watched([(1, entry)]);
+        SCAN_RESIDENT_FORCE.with(|f| f.set(Some(ScanResidentMode::Check)));
+        let dirty = dirty_this_round(&w);
+        let (_, _, mismatch) = scan_resident_stats_mib();
+        SCAN_RESIDENT_FORCE.with(|f| f.set(None));
+        // SAFETY: free test mapping.
+        unsafe { release(p, len) }.ok();
+        assert_eq!(dirty, [1].into(), "check fails closed to a full read");
+        assert!(mismatch >= 1, "check counts the would-skip");
     }
 
     #[test]

@@ -136,6 +136,7 @@ pub unsafe fn reserve(at: Option<usize>, len: usize) -> io::Result<*mut u8> {
         unsafe { mach_vm_deallocate(task(), addr, len as u64) };
         return Err(e);
     }
+    crate::mem_strict::note_alloc(addr as usize, len);
     Ok(addr as *mut u8)
 }
 
@@ -178,8 +179,26 @@ pub unsafe fn flush_icache(addr: *mut u8, len: usize) {
 /// # Safety
 /// The range must lie in a reservation of the caller.
 pub unsafe fn commit(addr: *mut u8, len: usize, prot: Protect) -> io::Result<()> {
+    // Only a transition from no-access (or unmapped) is "fresh"; re-commit of
+    // live pages must keep bytes, as Windows does. Aliased-pool decommit leaves
+    // stale bytes behind NO_ACCESS — MEM_STRICT catches that on the way back.
+    let fresh = query(addr as usize).is_none_or(|r| r.protect == Protect::NO_ACCESS);
     // SAFETY: forwarded from the caller.
-    unsafe { protect(addr, len, prot) }.map(|_| ())
+    unsafe { protect(addr, len, prot) }?;
+    if fresh && crate::mem_strict::MemStrictMode::configured().applies() {
+        let writable = prot == Protect::READ_WRITE || prot == Protect::READ_WRITE_EXECUTE;
+        if !writable {
+            // SAFETY: briefly RW so check/zero can touch the fresh pages.
+            unsafe { protect(addr, len, Protect::READ_WRITE) }?;
+        }
+        // SAFETY: range is writable for the strict pass.
+        unsafe { crate::mem_strict::after_fresh_commit(addr, len) };
+        if !writable {
+            // SAFETY: restore the caller's protection.
+            unsafe { protect(addr, len, prot) }?;
+        }
+    }
+    Ok(())
 }
 
 /// Sets the protection of a range and returns the first page's previous one.
@@ -250,6 +269,7 @@ pub unsafe fn decommit(addr: *mut u8, len: usize) -> io::Result<()> {
 /// # Safety
 /// The range must be the caller's, and not used afterwards.
 pub unsafe fn release(addr: *mut u8, len: usize) -> io::Result<()> {
+    // Under MEM_STRICT=1 title frees go through `release_or_quarantine` first.
     super::note_mem_event("release", addr as usize, len);
     // SAFETY: forwarded from the caller.
     check("mach_vm_deallocate", unsafe {
@@ -341,6 +361,87 @@ pub fn footprint() -> usize {
     } else {
         0
     }
+}
+
+/// Bytes of `[addr, addr + len)` that are currently resident in core (`mincore`).
+/// Does not fault pages in. Unaligned `addr` is rounded down; `len` covers through the last byte.
+pub fn resident_bytes(addr: usize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let page = page_size();
+    let start = addr & !(page - 1);
+    let end = addr.saturating_add(len).saturating_add(page - 1) & !(page - 1);
+    let span = end.saturating_sub(start);
+    if span == 0 {
+        return 0;
+    }
+    let n = span / page;
+    let mut vec = vec![0u8; n];
+    unsafe extern "C" {
+        fn mincore(addr: *const std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
+    }
+    // SAFETY: `vec` has one byte per page of the mapped span; mincore only writes those bytes.
+    let ok = unsafe { mincore(start as *const _, span, vec.as_mut_ptr()) } == 0;
+    if !ok {
+        return 0;
+    }
+    vec.iter().filter(|&&b| b & 1 != 0).count() * page
+}
+
+/// Whether every page of `[addr, addr + len)` is resident. Empty ranges are resident.
+pub fn pages_resident(addr: usize, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    resident_bytes(addr, len) >= len
+}
+
+/// Sum of `size_in_use` across all malloc zones (host heap, not title pools or Metal).
+pub fn malloc_in_use_bytes() -> usize {
+    unsafe extern "C" {
+        fn malloc_get_all_zones(
+            task: MachPort,
+            reader: *const std::ffi::c_void,
+            zones: *mut *mut *mut std::ffi::c_void,
+            count: *mut u32,
+        ) -> KernReturn;
+        fn malloc_zone_statistics(zone: *mut std::ffi::c_void, stats: *mut MallocStatistics);
+    }
+    #[repr(C)]
+    struct MallocStatistics {
+        blocks_in_use: u32,
+        size_in_use: usize,
+        max_size_in_use: usize,
+        size_allocated: usize,
+    }
+    let mut zones: *mut *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut count = 0u32;
+    // SAFETY: Darwin malloc introspection; zones pointer is filled on success.
+    let kr = unsafe {
+        malloc_get_all_zones(task(), std::ptr::null(), &mut zones, &mut count)
+    };
+    if kr != KERN_SUCCESS || zones.is_null() || count == 0 {
+        return 0;
+    }
+    let mut total = 0usize;
+    for i in 0..count as usize {
+        // SAFETY: `count` zones returned by malloc_get_all_zones.
+        let zone = unsafe { *zones.add(i) };
+        if zone.is_null() {
+            continue;
+        }
+        let mut stats = MallocStatistics {
+            blocks_in_use: 0,
+            size_in_use: 0,
+            max_size_in_use: 0,
+            size_allocated: 0,
+        };
+        // SAFETY: zone from malloc_get_all_zones; stats is a local.
+        unsafe { malloc_zone_statistics(zone, &mut stats) };
+        total = total.saturating_add(stats.size_in_use);
+    }
+    total
 }
 
 /// The first mapped region that ends above `addr`: the one containing it, or
@@ -680,5 +781,21 @@ mod tests {
         assert_eq!(free_gap(0x10000, usize::MAX, 0, page_size()), None);
         assert_eq!(free_gap(0, usize::MAX, page_size(), (usize::MAX >> 1) + 2), None);
         assert_eq!(free_gap(usize::MAX, usize::MAX, page_size(), page_size()), None);
+    }
+
+    #[test]
+    fn resident_bytes_sees_touched_pages_only() {
+        let page = page_size();
+        let len = page * 4;
+        // SAFETY: fresh anonymous mapping for the test.
+        let p = unsafe { alloc(None, len, Protect::READ_WRITE) }.expect("alloc");
+        // SAFETY: just allocated.
+        unsafe { std::ptr::write_bytes(p, 0, page) };
+        let got = resident_bytes(p as usize, len);
+        // SAFETY: release the test mapping.
+        unsafe { release(p, len) }.ok();
+        assert!(got >= page, "touched page counts resident, got {got}");
+        assert!(got < len, "untouched pages stay non-resident, got {got} of {len}");
+        assert!(malloc_in_use_bytes() > 0);
     }
 }
