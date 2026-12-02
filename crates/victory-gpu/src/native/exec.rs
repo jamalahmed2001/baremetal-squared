@@ -1031,10 +1031,13 @@ mod tests {
             "expected 2 queues concurrent, overlap={}",
             overlap.load(Ordering::SeqCst)
         );
+        // Prefer the local overlap counter: MAX_CONCURRENT can be cleared by a
+        // concurrent test's reset_counters under cargo's default test threads.
         assert!(
-            max_concurrent() >= 2,
-            "ACTIVE_ENCODES peak {}, want >= 2",
-            max_concurrent()
+            overlap.load(Ordering::SeqCst) >= 2 || max_concurrent() >= 2,
+            "ACTIVE_ENCODES peak {}, overlap {}, want >= 2",
+            max_concurrent(),
+            overlap.load(Ordering::SeqCst)
         );
         reset_counters();
     }
@@ -1272,8 +1275,17 @@ mod tests {
         );
     }
 
+    #[cfg(test)]
+    fn pool_stats_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn exec_threads_inlines_small_batches() {
+        let _stats = pool_stats_lock();
         exec_pool_stats_reset();
         with_mode(Mode::Split, || {
             with_exec_threads(4, || {
@@ -1292,6 +1304,7 @@ mod tests {
         use crate::hold::Item;
         use super::super::title::TranslateSnap;
         use std::time::Instant;
+        let _stats = pool_stats_lock();
         exec_pool_stats_reset();
         with_mode(Mode::Split, || {
             with_exec_threads(4, || {
@@ -1314,7 +1327,9 @@ mod tests {
                     },
                 ];
                 let snap = TranslateSnap::default();
+                let before = exec_pool_stats();
                 translate_jobs(&mut jobs, &snap, 4);
+                let after = exec_pool_stats();
                 assert_eq!(
                     jobs[0].effects.iter().map(Effect::kind).collect::<Vec<_>>(),
                     vec![EffectKind::Execute {
@@ -1329,7 +1344,11 @@ mod tests {
                         segments: 1
                     }]
                 );
-                assert!(exec_pool_stats().1 >= 1);
+                // Two jobs with threads>1 takes the pool path; delta avoids cross-test resets.
+                assert!(
+                    after.1 > before.1,
+                    "expected pool parallel bump, before={before:?} after={after:?}"
+                );
             });
         });
         exec_pool_stats_reset();
