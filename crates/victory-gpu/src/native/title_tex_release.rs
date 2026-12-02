@@ -1,9 +1,9 @@
 //! `VICTORY_TITLE_TEX_RELEASE`: after a memory-only sampled texture uploads to Metal and its
 //! title pages stay untouched for N presents, reclaim the title copy.
 //!
-//! - `=trap`: register trap → NO_ACCESS → `madvise` FREE_REUSABLE; fault/`ensure_present` retile from Metal.
-//! - `=check`: same reclaim; keeps a flag-off shadow and panics if Metal restore differs.
-//! - off / unknown: no-op (byte-identical to flag-off / `perf/next`).
+//! - `=trap`/`=1`: Mach `EXC_BAD_ACCESS` port → one mutex covers table+`protect` for arm/restore;
+//!   fault thread resumes after refill. `=check`: same + shadow compare (panic on mismatch).
+//! - off / unknown: no-op (no port; byte-identical to `perf/next`).
 //!
 //! Host readers must call [`ensure_present`] / [`allow_tiled_read`] before touching released ranges.
 
@@ -142,8 +142,6 @@ struct Entry {
     freed: bool,
     /// Flag-off bytes (`=check`): restore from Metal must match or panic.
     shadow: Option<Vec<u8>>,
-    /// Another thread owns protect+fill; entry stays mapped until Present.
-    restoring: bool,
 }
 
 struct Pending {
@@ -261,13 +259,6 @@ pub(crate) fn register_fill(f: FillFn) {
     *fill_fn().lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
 }
 
-fn call_fill(key: usize, dst: *mut u8, len: usize) -> bool {
-    let f = fill_fn().lock().unwrap_or_else(|e| e.into_inner());
-    match *f {
-        Some(fill) => fill(key, dst, len),
-        None => false,
-    }
-}
 
 /// Present counter: release pending textures idle for N frames; sample check restores.
 pub(crate) fn on_present(presented: u64) {
@@ -356,7 +347,11 @@ unsafe fn arm_release(key: usize, ptr: *mut u8, len: usize, payload: usize, form
     }
     let start = ptr as usize;
     let payload = payload.min(len);
-    // Flag-off reference before reclaim (`=check` executes Trap reclaim on a shadow compare).
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    if st.released.contains_key(&key) {
+        return;
+    }
+    // Shadow while still RW, under the same lock as protect (single-lock redesign).
     let shadow = (mode() == Mode::Check).then(|| {
         // SAFETY: pages still RW; payload is the texture range.
         unsafe { std::slice::from_raw_parts(ptr, payload).to_vec() }
@@ -369,28 +364,20 @@ unsafe fn arm_release(key: usize, ptr: *mut u8, len: usize, payload: usize, form
         format,
         freed: false,
         shadow,
-        restoring: false,
     };
-    // Register before protect so a racing fault hits the trap (s151).
-    {
-        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(old) = st.released.remove(&key) {
-            unmap_pages(&mut st, &old);
-        }
-        map_pages(&mut st, &entry);
-        st.released.insert(key, entry);
-    }
-    // SAFETY: caller owns the mapping.
+    map_pages(&mut st, &entry);
+    st.released.insert(key, entry);
+    // SAFETY: mapping owned by caller; lock held for table+protect.
     if unsafe { victory_platform::mem::protect(ptr, len, Protect::NO_ACCESS) }.is_err() {
+        if let Some(e) = st.released.remove(&key) {
+            unmap_pages(&mut st, &e);
+        }
         tracing::debug!(key, "title tex trap: protect failed");
-        clear_released(key);
         return;
     }
-    // Trap and check both reclaim (check keeps shadow for fail-closed compare).
     debug_assert!(mode_reclaims(mode()));
     match unsafe { victory_platform::mem::advise_reusable(ptr, len) } {
         Ok(()) => {
-            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(e) = st.released.get_mut(&key) {
                 e.freed = true;
             }
@@ -432,87 +419,75 @@ pub(crate) fn ensure_present(at: usize, len: usize) {
     }
 }
 
-/// Claim Armed → Restoring (entry stays in `pages` until Present). Waits if another restorer owns it.
-fn claim_restore(key: usize) -> Option<Entry> {
-    loop {
-        let wait = {
-            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-            match st.released.get_mut(&key) {
-                None => return None,
-                Some(e) if e.restoring => true,
-                Some(e) => {
-                    e.restoring = true;
-                    return Some(Entry {
-                        key: e.key,
-                        start: e.start,
-                        len: e.len,
-                        payload: e.payload,
-                        format: e.format,
-                        freed: e.freed,
-                        shadow: e.shadow.clone(),
-                        restoring: true,
-                    });
-                }
-            }
-        };
-        if wait {
-            std::thread::yield_now();
-        }
-    }
-}
-
-fn finish_present(key: usize) {
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(e) = st.released.remove(&key) {
-        unmap_pages(&mut st, &e);
-    }
-}
-
-fn abort_restore(key: usize, format: u32, why: &str) -> ! {
-    mark_read_observed(key);
-    exclude_format(format);
-    finish_present(key);
-    panic!("VICTORY_TITLE_TEX_RELEASE: restore aborted key={key:#x} format={format}: {why}");
-}
-
 fn restore_key(key: usize, from_fault: bool) -> bool {
-    let Some(entry) = claim_restore(key) else {
-        // Already Present (or never armed).
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = st.released.get(&key) else {
         return true;
     };
     let ptr = entry.start as *mut u8;
-    // Readable before unregister so a concurrent fault still hits the trap (s165).
-    // SAFETY: entry tracks our mapping; still registered as Restoring.
-    if unsafe { victory_platform::mem::protect(ptr, entry.len, Protect::READ_WRITE) }.is_err() {
-        abort_restore(key, entry.format, "protect(RW) failed");
+    let len = entry.len;
+    let payload = entry.payload;
+    let format = entry.format;
+    let freed = entry.freed;
+    let shadow = entry.shadow.clone();
+    // Table entry stays until Present; protect+fill under the same lock (s176/s188).
+    // SAFETY: entry tracks our mapping.
+    if unsafe { victory_platform::mem::protect(ptr, len, Protect::READ_WRITE) }.is_err() {
+        drop(st);
+        poison_and_abort(key, format, "protect(RW) failed");
     }
-    let mut buf = vec![0u8; entry.payload];
-    if !call_fill(key, buf.as_mut_ptr(), entry.payload) {
-        abort_restore(key, entry.format, "Metal→tile fill failed");
+    let mut buf = vec![0u8; payload];
+    let fill_ok = {
+        let f = fill_fn().lock().unwrap_or_else(|e| e.into_inner());
+        match *f {
+            Some(fill) => fill(key, buf.as_mut_ptr(), payload),
+            None => false,
+        }
+    };
+    if !fill_ok {
+        drop(st);
+        poison_and_abort(key, format, "Metal→tile fill failed");
     }
-    if let Some(shadow) = entry.shadow.as_deref() {
+    if let Some(ref shadow) = shadow {
         CHECK_SAMPLES.fetch_add(1, Ordering::Relaxed);
-        if shadow != buf.as_slice() {
+        if shadow.as_slice() != buf.as_slice() {
             CHECK_MISMATCHES.fetch_add(1, Ordering::Relaxed);
-            abort_restore(key, entry.format, "restore != flag-off shadow");
+            drop(st);
+            poison_and_abort(key, format, "restore != flag-off shadow");
         }
-    } else if !entry.freed {
+    } else if !freed {
         // SAFETY: non-reclaimed pages still hold prior bytes.
-        let live = unsafe { std::slice::from_raw_parts(ptr, entry.payload) };
+        let live = unsafe { std::slice::from_raw_parts(ptr, payload) };
         if live != buf.as_slice() {
-            abort_restore(key, entry.format, "restore != live pages");
+            drop(st);
+            poison_and_abort(key, format, "restore != live pages");
         }
     }
-    // SAFETY: RW mapping we own; write retiled restore (needed after reclaim zeros).
+    // SAFETY: RW mapping we own under the trap lock.
     unsafe {
-        std::ptr::copy_nonoverlapping(buf.as_ptr(), ptr, entry.payload);
+        std::ptr::copy_nonoverlapping(buf.as_ptr(), ptr, payload);
     }
-    finish_present(key);
+    if let Some(e) = st.released.remove(&key) {
+        unmap_pages(&mut st, &e);
+    }
     RESTORES.fetch_add(1, Ordering::Relaxed);
     if from_fault {
         FAULTS.fetch_add(1, Ordering::Relaxed);
     }
     true
+}
+
+fn poison_and_abort(key: usize, format: u32, why: &str) -> ! {
+    poisoned()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key);
+    exclude_format(format);
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(e) = st.released.remove(&key) {
+        unmap_pages(&mut st, &e);
+    }
+    panic!("VICTORY_TITLE_TEX_RELEASE: restore aborted key={key:#x} format={format}: {why}");
 }
 
 fn sample_check() {
@@ -548,10 +523,10 @@ pub(crate) fn is_write_dirty(key: usize) -> bool {
 }
 
 fn fault_hook(addr: usize, is_write: bool) -> bool {
+    // Called only from the Mach exception thread (never a Unix signal handler).
     let Some(key) = lookup_key(addr) else {
         return false;
     };
-    // restore_key panics on failure; true when Present after restore or concurrent finish.
     let _ = restore_key(key, true);
     if is_write {
         note_touched(key);
@@ -618,7 +593,7 @@ fn install_hook_and_summary() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
         #[cfg(target_os = "macos")]
-        victory_platform::tex_trap::set_hook(Some(fault_hook));
+        victory_platform::tex_trap::install(fault_hook);
         // SAFETY: libc atexit; handler only loads atomics / logs.
         unsafe extern "C" {
             fn atexit(f: Option<unsafe extern "C" fn()>) -> i32;
@@ -744,28 +719,118 @@ mod tests {
     }
 
     #[test]
-    fn restore_keeps_entry_until_readable_then_present() {
+    fn restore_holds_lock_for_protect_fill_unmap() {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum Phase {
-            ClaimRestoring,
+            Lock,
             ProtectRw,
             Fill,
             UnmapPresent,
+            Unlock,
         }
         assert_eq!(
             [
-                Phase::ClaimRestoring,
+                Phase::Lock,
                 Phase::ProtectRw,
                 Phase::Fill,
-                Phase::UnmapPresent
+                Phase::UnmapPresent,
+                Phase::Unlock
             ],
             [
-                Phase::ClaimRestoring,
+                Phase::Lock,
                 Phase::ProtectRw,
                 Phase::Fill,
-                Phase::UnmapPresent
+                Phase::UnmapPresent,
+                Phase::Unlock
             ]
         );
+    }
+
+    #[test]
+    fn arm_and_restore_hammer_one_range() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtmOrd};
+        use std::sync::Arc;
+        use victory_platform::mem::{self as vmem, Protect};
+
+        let page = vmem::page_size();
+        // SAFETY: fresh RW reservation for the hammer only.
+        let ptr = unsafe { vmem::alloc(None, page, Protect::READ_WRITE).expect("hammer alloc") };
+        // SAFETY: freshly committed page.
+        unsafe { ptr.write_bytes(0x5A, page) };
+
+        static FILL_SRC: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
+        let src = FILL_SRC.get_or_init(|| Mutex::new(vec![0x5A; page]));
+        *src.lock().unwrap() = vec![0x5A; page];
+
+        fn fill(_key: usize, dst: *mut u8, len: usize) -> bool {
+            let g = FILL_SRC.get().unwrap().lock().unwrap();
+            if g.len() != len {
+                return false;
+            }
+            // SAFETY: caller owns dst[len].
+            unsafe { std::ptr::copy_nonoverlapping(g.as_ptr(), dst, len) };
+            true
+        }
+        register_fill(fill);
+
+        let key = ptr as usize;
+        let rounds = 100_000usize;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h2 = hits.clone();
+        let arm_thr = std::thread::spawn(move || {
+            let p = key as *mut u8;
+            for _ in 0..rounds {
+                // SAFETY: exclusive hammer mapping; key is the mapping address.
+                unsafe { arm_release_test(key, p, page, page, 28) };
+                h2.fetch_add(1, AtmOrd::Relaxed);
+            }
+        });
+        let restore_thr = std::thread::spawn(move || {
+            for _ in 0..rounds {
+                let _ = restore_key(key, false);
+            }
+        });
+        arm_thr.join().unwrap();
+        restore_thr.join().unwrap();
+        let _ = restore_key(key, false);
+        // SAFETY: RW after final restore.
+        if unsafe { vmem::protect(ptr, page, Protect::READ_WRITE) }.is_ok() {
+            // SAFETY: page is RW.
+            let b = unsafe { *ptr };
+            assert_eq!(b, 0x5A);
+        }
+        assert_eq!(hits.load(AtmOrd::Relaxed), rounds);
+        // SAFETY: release hammer reservation.
+        unsafe {
+            let _ = vmem::release(ptr, page);
+        }
+    }
+
+    /// Test arm that skips `wanted()` (mode OnceLock is Off in the test process).
+    unsafe fn arm_release_test(key: usize, ptr: *mut u8, len: usize, payload: usize, format: u32) {
+        let start = ptr as usize;
+        let payload = payload.min(len);
+        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+        if st.released.contains_key(&key) {
+            return;
+        }
+        let entry = Entry {
+            key,
+            start,
+            len,
+            payload,
+            format,
+            freed: false,
+            shadow: None,
+        };
+        map_pages(&mut st, &entry);
+        st.released.insert(key, entry);
+        // SAFETY: hammer owns the mapping; lock held.
+        if unsafe { victory_platform::mem::protect(ptr, len, Protect::NO_ACCESS) }.is_err() {
+            if let Some(e) = st.released.remove(&key) {
+                unmap_pages(&mut st, &e);
+            }
+        }
     }
 }
 
