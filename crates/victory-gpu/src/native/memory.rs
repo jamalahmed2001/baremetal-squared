@@ -10,8 +10,8 @@
 //! forward per method; this crate does not depend on `victory-hle`.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicPtr, Ordering as AtomicOrdering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::Ordering as AtomicOrdering;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 /// The mapped prefix of `[addr, addr + len)` in [`PoolTable`].
 #[derive(Debug, PartialEq, Eq)]
@@ -232,7 +232,8 @@ struct PoolSnap {
     pools: BTreeMap<usize, PoolInfo>,
 }
 
-/// `VICTORY_POOL_SNAPSHOT=1|check`: lock-free signature / mapping lookups from a published snap.
+/// `VICTORY_POOL_SNAPSHOT=1|check`: readers clone a published `Arc` under a brief `RwLock` read
+/// (s133: no Arc-from-raw race; no `arc-swap` in the workspace lockfile).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PoolSnapshotMode {
     Off,
@@ -254,8 +255,8 @@ pub struct PoolTable {
     inner: Mutex<Inner>,
     pin_cvar: Condvar,
     published_generation: std::sync::atomic::AtomicU64,
-    /// `Arc<PoolSnap>` as raw pointer; null until first publish. Swapped under the table mutex.
-    published_snap: AtomicPtr<PoolSnap>,
+    /// Readers clone the `Arc` under a read lock held only for the clone (s133 UAF fix).
+    published_snap: RwLock<Option<Arc<PoolSnap>>>,
 }
 
 impl Default for PoolTable {
@@ -264,17 +265,7 @@ impl Default for PoolTable {
             inner: Mutex::new(Inner::default()),
             pin_cvar: Condvar::new(),
             published_generation: std::sync::atomic::AtomicU64::new(0),
-            published_snap: AtomicPtr::new(std::ptr::null_mut()),
-        }
-    }
-}
-
-impl Drop for PoolTable {
-    fn drop(&mut self) {
-        let p = *self.published_snap.get_mut();
-        if !p.is_null() {
-            // SAFETY: pointer from Arc::into_raw in publish_snap.
-            drop(unsafe { Arc::from_raw(p) });
+            published_snap: RwLock::new(None),
         }
     }
 }
@@ -284,48 +275,40 @@ impl PoolTable {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Publish maps+pools+generation as one Arc while still holding the table mutex (s70: no
-    /// half-publish window between snap and generation).
+    /// Publish maps+pools+generation as one Arc while still holding the table mutex.
+    /// Snap is installed before `published_generation` so gen never leads the Arc (s133).
     fn publish_snap(&self, g: &Inner) {
+        if !matches!(pool_snapshot_mode(), PoolSnapshotMode::Off) {
+            self.store_snap_arc(g);
+        }
         self.published_generation
             .store(g.generation, AtomicOrdering::Release);
-        if matches!(pool_snapshot_mode(), PoolSnapshotMode::Off) {
-            return;
-        }
-        self.swap_snap_arc(g);
     }
 
-    fn swap_snap_arc(&self, g: &Inner) {
+    fn store_snap_arc(&self, g: &Inner) {
         let snap = Arc::new(PoolSnap {
             generation: g.generation,
             maps: g.maps.clone(),
             pools: g.pools.clone(),
         });
-        let new = Arc::into_raw(snap) as *mut PoolSnap;
-        let old = self.published_snap.swap(new, AtomicOrdering::Release);
-        if !old.is_null() {
-            // SAFETY: previous value from Arc::into_raw here.
-            drop(unsafe { Arc::from_raw(old) });
-        }
+        *self
+            .published_snap
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(snap);
     }
 
     #[cfg(test)]
     fn publish_snap_for_test(&self, g: &Inner) {
+        self.store_snap_arc(g);
         self.published_generation
             .store(g.generation, AtomicOrdering::Release);
-        self.swap_snap_arc(g);
     }
 
     fn load_snap(&self) -> Option<Arc<PoolSnap>> {
-        let p = self.published_snap.load(AtomicOrdering::Acquire);
-        if p.is_null() {
-            return None;
-        }
-        // SAFETY: non-null pointer from Arc::into_raw in publish_snap; bump before from_raw.
-        unsafe {
-            Arc::increment_strong_count(p);
-            Some(Arc::from_raw(p))
-        }
+        self.published_snap
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn signature_from_snap(snap: &PoolSnap, addr: u64, len: u64) -> Option<u64> {
@@ -529,15 +512,18 @@ impl PoolTable {
     pub fn signature(&self, addr: u64, len: u64) -> Option<u64> {
         match pool_snapshot_mode() {
             PoolSnapshotMode::Off => self.signature_locked(addr, len),
-            PoolSnapshotMode::On => self
-                .load_snap()
-                .and_then(|s| Self::signature_from_snap(&s, addr, len))
-                .or_else(|| self.signature_locked(addr, len)),
+            PoolSnapshotMode::On => match self.load_snap() {
+                Some(s) => Self::signature_from_snap(&s, addr, len),
+                None => self.signature_locked(addr, len),
+            },
             PoolSnapshotMode::Check => {
+                // Snap first, then locked: a publish between samples fails closed (s133).
+                let snap_arc = self.load_snap();
+                self.check_snap_gen_aligned(snap_arc.as_deref());
+                let snap = snap_arc
+                    .as_ref()
+                    .and_then(|s| Self::signature_from_snap(s, addr, len));
                 let locked = self.signature_locked(addr, len);
-                let snap = self
-                    .load_snap()
-                    .and_then(|s| Self::signature_from_snap(&s, addr, len));
                 if locked != snap {
                     panic!(
                         "VICTORY_POOL_SNAPSHOT=check: signature mismatch locked={locked:?} snap={snap:?} addr={addr:#x} len={len}"
@@ -553,10 +539,31 @@ impl PoolTable {
         self.load_snap().map(|s| s.generation)
     }
 
+    /// Fail closed if a published snap's generation disagrees with `published_generation`.
+    fn check_snap_gen_aligned(&self, snap: Option<&PoolSnap>) {
+        let Some(s) = snap else {
+            return;
+        };
+        let published = self
+            .published_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        if s.generation != published {
+            panic!(
+                "VICTORY_POOL_SNAPSHOT=check: snap generation {} != published {}",
+                s.generation, published
+            );
+        }
+    }
+
     /// A number that changes whenever a pool or a mapping does: what a table built from
     /// [`PoolTable::mappings`] is current for.
     pub fn generation(&self) -> u64 {
-        self.published_generation.load(std::sync::atomic::Ordering::Acquire)
+        // Prefer the published snap so gen never leads the Arc readers use (s133).
+        if let Some(s) = self.load_snap() {
+            return s.generation;
+        }
+        self.published_generation
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The mapping containing title address `addr`, if any, without copying the table.
@@ -577,36 +584,33 @@ impl PoolTable {
                 offset: m.offset as u64,
             })
         };
+        let locked_at = || {
+            let g = self.lock();
+            match g.maps.range(..=addr_usize).next_back() {
+                Some((&at, m)) if addr_usize - at < m.len => g.page_mapping(at, m),
+                _ => None,
+            }
+        };
         match pool_snapshot_mode() {
-            PoolSnapshotMode::Off => {
-                let g = self.lock();
-                let (&at, m) = g.maps.range(..=addr_usize).next_back()?;
-                if addr_usize - at >= m.len {
-                    return None;
-                }
-                g.page_mapping(at, m)
-            }
+            PoolSnapshotMode::Off => locked_at(),
             PoolSnapshotMode::On => {
-                if let Some(s) = self.load_snap() {
-                    return from_snap(&s);
-                }
-                let g = self.lock();
-                let (&at, m) = g.maps.range(..=addr_usize).next_back()?;
-                if addr_usize - at >= m.len {
-                    None
-                } else {
-                    g.page_mapping(at, m)
-                }
-            }
-            PoolSnapshotMode::Check => {
-                let locked = {
-                    let g = self.lock();
-                    match g.maps.range(..=addr_usize).next_back() {
-                        Some((&at, m)) if addr_usize - at < m.len => g.page_mapping(at, m),
-                        _ => None,
+                // s72: pin so physical unmap waits while we take base from the snap.
+                let pin = self.pin_mapped(addr_usize, 1)?;
+                let out = match self.load_snap() {
+                    Some(s) => from_snap(&s),
+                    None => {
+                        drop(pin);
+                        return locked_at();
                     }
                 };
-                let snap = self.load_snap().and_then(|s| from_snap(&s));
+                drop(pin);
+                out
+            }
+            PoolSnapshotMode::Check => {
+                let snap_arc = self.load_snap();
+                self.check_snap_gen_aligned(snap_arc.as_deref());
+                let snap = snap_arc.as_ref().and_then(|s| from_snap(s));
+                let locked = locked_at();
                 if locked != snap {
                     panic!("VICTORY_POOL_SNAPSHOT=check: mapping_at mismatch addr={addr:#x}");
                 }
@@ -1232,6 +1236,56 @@ mod tests {
         assert!(t.signature_locked(0x7000_0000, 256).is_none());
         // Re-validate path used by title_alias: gen moved and signature is None — fail closed.
         assert_ne!(t.signature_locked(0x7000_0000, 256), Some(sig));
+    }
+
+    /// s133: concurrent publish vs load_snap must not UAF (RwLock Arc clone, not AtomicPtr bump).
+    #[test]
+    fn pool_snap_concurrent_swap_and_load() {
+        use std::sync::{Arc, Barrier};
+        let t = Arc::new(PoolTable::default());
+        let p = pool(1);
+        t.pool_created(&p);
+        t.mapped(0x7000_0000, 65536, &p, 0);
+        {
+            let g = t.lock();
+            t.publish_snap_for_test(&g);
+        }
+        let barrier = Arc::new(Barrier::new(3));
+        let mut handles = Vec::new();
+        for role in 0..2 {
+            let t = Arc::clone(&t);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for i in 0..5_000 {
+                    if role == 0 {
+                        let g = t.lock();
+                        t.publish_snap_for_test(&g);
+                        drop(g);
+                        if i % 64 == 0 {
+                            let _ = t.signature_locked(0x7000_0100, 16);
+                        }
+                    } else if let Some(s) = t.load_snap() {
+                        let _ = PoolTable::signature_from_snap(&s, 0x7000_0100, 16);
+                        let _ = s.generation;
+                    }
+                }
+            }));
+        }
+        barrier.wait();
+        for i in 0..5_000 {
+            if let Some(s) = t.load_snap() {
+                let _ = s.generation;
+            }
+            if i % 128 == 0 {
+                let g = t.lock();
+                t.publish_snap_for_test(&g);
+            }
+        }
+        for h in handles {
+            h.join().expect("snap race thread");
+        }
+        assert!(t.load_snap().is_some());
     }
 
     #[test]

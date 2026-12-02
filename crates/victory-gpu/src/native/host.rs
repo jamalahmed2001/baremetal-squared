@@ -1780,6 +1780,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         const LARGE_BYTES: u64 = 16 << 20;
         static USE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let (base, end) = Self::alias_range(addr, len)?;
+        // s72/s133: pin across signature→wrap so physical unmap waits out this use.
+        let pin = self
+            .memory
+            .pin_mapped(base as usize, (end - base) as usize)?;
         let generation = self.memory.generation();
         let now = USE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         {
@@ -1796,7 +1800,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         .map_or(true, |sg| sg == generation);
                 if still {
                     *used = now;
-                    return Some((b.clone(), addr as *const u8, *sig));
+                    let out = Some((b.clone(), addr as *const u8, *sig));
+                    drop(pin);
+                    return out;
                 }
             }
         }
@@ -1806,6 +1812,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if GAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
                 tracing::info!(addr = format!("{addr:#x}"), len, "a buffer view over title memory with a gap stays the null view");
             }
+            drop(pin);
             return None;
         };
         {
@@ -1815,7 +1822,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             {
                 *g = generation;
                 *used = now;
-                return Some((b.clone(), addr as *const u8, sig));
+                let out = Some((b.clone(), addr as *const u8, sig));
+                drop(pin);
+                return out;
             }
         }
         // What a large wrap costs (#267 review): the process footprint and Metal's own count.
@@ -1872,6 +1881,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         ONCE.call_once(|| {
             tracing::info!(addr = format!("{addr:#x}"), len, "a buffer view not linear in its pool reads the title's own mapping (first time)");
         });
+        drop(pin);
         Some((buf, addr as *const u8, sig))
     }
 
