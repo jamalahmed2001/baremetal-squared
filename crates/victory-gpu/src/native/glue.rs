@@ -1263,9 +1263,30 @@ fn submit_owned_worker_run(packet: super::packet::FramePacket) {
     t.let_named_go(named);
 }
 
+fn take_pending_mirrors() -> Vec<(u64, bool)> {
+    if super::mirror_local::local() {
+        let local = super::mirror_local::take_all();
+        if super::mirror_local::checking() {
+            let global =
+                std::mem::take(&mut *PENDING_MIRRORS.lock().unwrap_or_else(|e| e.into_inner()));
+            if global.len() != local.len() {
+                super::mirror_local::note_check_mismatch();
+                tracing::error!(
+                    local = local.len(),
+                    global = global.len(),
+                    "VICTORY_MIRROR_LOCAL=check mismatch; using global batch"
+                );
+                return global;
+            }
+        }
+        return local;
+    }
+    std::mem::take(&mut *PENDING_MIRRORS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 fn flush_pending_mirrors_on(t: &mut MetalTitle) {
     flush_pending_resources_on(t);
-    let raw = std::mem::take(&mut *PENDING_MIRRORS.lock().unwrap_or_else(|e| e.into_inner()));
+    let raw = take_pending_mirrors();
     if raw.is_empty() {
         return;
     }
@@ -2311,10 +2332,14 @@ fn flush_pending_mirrors() {
     if (super::packet::handoff_enabled() && !super::packet::on_worker() && !super::submit_owned::on_worker())
         || (super::sync_model::enabled() && !super::sync_model::on_worker())
     {
+        // Publish TLS so the worker's later drain sees this thread's Create*View queue.
+        if super::mirror_local::local() {
+            super::mirror_local::publish_local();
+        }
         return;
     }
     flush_pending_resources();
-    let raw = std::mem::take(&mut *PENDING_MIRRORS.lock().unwrap_or_else(|e| e.into_inner()));
+    let raw = take_pending_mirrors();
     if raw.is_empty() {
         return;
     }
@@ -2688,6 +2713,22 @@ pub(crate) fn mirror(handle: u64, placement: bool) {
     if !lock_batch_on() {
         let plan = mirror_plan(handle, placement);
         with_run_title(RunKind::Mirror, Metric::HoldMirror, |t| mirror_apply(t, plan));
+        return;
+    }
+    if super::mirror_local::local() {
+        let for_global = super::mirror_local::checking().then_some((handle, placement));
+        let flush = super::mirror_local::queue(handle, placement, PENDING_MIRROR_FLUSH);
+        if let Some(pair) = for_global {
+            PENDING_MIRRORS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(pair);
+        }
+        if flush {
+            // Publish before TITLE flush so other threads' drain sees a full batch boundary.
+            super::mirror_local::publish_local();
+            flush_pending_mirrors();
+        }
         return;
     }
     let flush = {
@@ -6139,6 +6180,43 @@ mod lock_batch_tests {
             }
             // Exact flush size triggers one take inside mirror(); no cross-COM TITLE park.
             one_run(title_lock_takes() - before);
+        });
+    }
+
+    #[test]
+    fn mirror_local_queues_without_process_mutex() {
+        let _serial = serial();
+        let Ok(_) = victory_metal::metal::Metal::new() else {
+            return;
+        };
+        let _ = with_title(|_| ());
+        let (_keep, handles) = recorded_handles(PENDING_MIRROR_FLUSH);
+        super::super::mirror_local::with_mode(super::super::mirror_local::Mode::On, || {
+            super::super::mirror_local::reset_for_test();
+            with_lock_batch(true, || {
+                end_held_run();
+                flush_pending_mirrors();
+                let before = title_lock_takes();
+                for &h in &handles[..PENDING_MIRROR_FLUSH - 1] {
+                    mirror(h, true);
+                }
+                assert_eq!(title_lock_takes(), before, "below flush: no TITLE");
+                assert!(
+                    PENDING_MIRRORS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty(),
+                    "process PENDING_MIRRORS must stay empty under VICTORY_MIRROR_LOCAL=1"
+                );
+                assert_eq!(
+                    super::super::mirror_local::local_len(),
+                    PENDING_MIRROR_FLUSH - 1
+                );
+                mirror(handles[PENDING_MIRROR_FLUSH - 1], true);
+                one_run(title_lock_takes() - before);
+                assert_eq!(super::super::mirror_local::local_len(), 0);
+                assert!(super::super::mirror_local::publishes() >= 1);
+            });
         });
     }
 
