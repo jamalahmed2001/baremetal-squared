@@ -188,12 +188,14 @@ struct VcpuEntry {
     pinned: bool,
 }
 
+/// Overflow APIC range: exclusive of console job workers (0..15), fits librt `id &= 0xff`.
+const OVERFLOW_ID_BASE: u32 = CONSOLE_LOGICAL_CPUS;
+const OVERFLOW_ID_END: u32 = 256;
+
 struct VcpuTable {
     by_tid: HashMap<u32, VcpuEntry>,
-    /// Exactly one live owner per id; free ⇒ absent.
+    /// Exactly one live owner per id; free ⇒ absent. Covers console ids and overflow.
     owner: HashMap<u32, u32>,
-    /// Next exclusive overflow id (≥ console logical count) when the free list is empty.
-    next_overflow: u32,
     /// Threads that took an overflow id (no free id of their class).
     overflow_hits: u64,
 }
@@ -202,7 +204,6 @@ static VCPU_TABLE: LazyLock<Mutex<VcpuTable>> = LazyLock::new(|| {
     Mutex::new(VcpuTable {
         by_tid: HashMap::new(),
         owner: HashMap::new(),
-        next_overflow: CONSOLE_LOGICAL_CPUS,
         overflow_hits: 0,
     })
 });
@@ -262,9 +263,38 @@ fn mask_is_pinned(allow: u64, full: u64) -> bool {
 }
 
 fn take_overflow_id(table: &mut VcpuTable, tid: u32) -> u32 {
-    let id = table.next_overflow;
-    table.next_overflow = table.next_overflow.saturating_add(1).max(CONSOLE_LOGICAL_CPUS);
     table.overflow_hits = table.overflow_hits.saturating_add(1);
+    let mut chosen: Option<u32> = None;
+    for id in OVERFLOW_ID_BASE..OVERFLOW_ID_END {
+        if !table.owner.contains_key(&id) {
+            chosen = Some(id);
+            break;
+        }
+    }
+    let id = match chosen {
+        Some(id) => id,
+        None => {
+            tracing::error!(
+                tid,
+                hits = table.overflow_hits,
+                "VICTORY_CPU_TOPOLOGY=unique: overflow id pool exhausted"
+            );
+            if topology_mode() == TopologyMode::UniqueCheck {
+                panic!(
+                    "VICTORY_CPU_TOPOLOGY=unique-check: overflow id pool exhausted, tid={tid}"
+                );
+            }
+            // Fail closed: do not mint an id that wraps into job-worker APIC 0..15.
+            panic!("VICTORY_CPU_TOPOLOGY=unique: overflow id pool exhausted, tid={tid}");
+        }
+    };
+    // librt publishes `id & 0xff`; overflow must never equal a console job-worker id.
+    assert!(
+        id >= OVERFLOW_ID_BASE && id < OVERFLOW_ID_END,
+        "overflow id {id} aliases job-worker APIC range 0..{}",
+        CONSOLE_LOGICAL_CPUS - 1
+    );
+    table.owner.insert(id, tid);
     tracing::warn!(
         tid,
         id,
@@ -3796,7 +3826,6 @@ mod tests {
         let mut table = lock(&VCPU_TABLE);
         table.by_tid.clear();
         table.owner.clear();
-        table.next_overflow = CONSOLE_LOGICAL_CPUS;
         table.overflow_hits = 0;
         CURRENT_VCPU.with(|c| c.set(None));
         CURRENT_AFFINITY.with(|c| c.set(0));
@@ -3908,14 +3937,80 @@ mod tests {
         assert_eq!(allocate_unique_vcpu_for(11, 0x2), 1);
         assert_eq!(allocate_unique_vcpu_for(12, 0x4), 2);
         let overflow = allocate_unique_vcpu_for(13, 0x7);
-        assert!(overflow >= CONSOLE_LOGICAL_CPUS, "overflow not in 0..15, got {overflow}");
+        assert!(
+            (OVERFLOW_ID_BASE..OVERFLOW_ID_END).contains(&overflow),
+            "overflow not in 16..255, got {overflow}"
+        );
+        assert_eq!(
+            lock(&VCPU_TABLE).owner.get(&overflow),
+            Some(&13),
+            "overflow id is owned"
+        );
         assert_eq!(lock(&VCPU_TABLE).owner.get(&0), Some(&10), "did not steal bit 0");
         assert_eq!(lock(&VCPU_TABLE).overflow_hits, 1);
+        assert_eq!(
+            allocate_unique_vcpu_for(13, 0x7),
+            overflow,
+            "owned overflow is stable across re-publish"
+        );
+        assert_eq!(
+            lock(&VCPU_TABLE).overflow_hits,
+            1,
+            "stable reuse must not re-hit overflow"
+        );
+        assert!(
+            (overflow & 0xff) >= CONSOLE_LOGICAL_CPUS,
+            "8-bit APIC must never alias job workers 0..15, got {}",
+            overflow & 0xff
+        );
 
         // Release returns id to the free list.
         release_vcpu_locked(&mut lock(&VCPU_TABLE), 10);
         assert!(lock(&VCPU_TABLE).owner.get(&0).is_none());
         assert_eq!(allocate_unique_vcpu_for(99, 0x1), 0, "freed id reusable");
+
+        // Fill every console id; floaters take owned overflow; re-publish does not churn.
+        reset_vcpu_table_for_test();
+        TEST_TOPOLOGY_MODE.store(3, Ordering::SeqCst);
+        let full = full_affinity_mask();
+        for i in 0u32..CONSOLE_LOGICAL_CPUS {
+            assert_eq!(allocate_unique_vcpu_for(3000 + i, 1u64 << i), i);
+        }
+        let mut overflow_ids = Vec::new();
+        for i in 0u32..40 {
+            let id = allocate_unique_vcpu_for(4000 + i, full);
+            assert!(
+                (OVERFLOW_ID_BASE..OVERFLOW_ID_END).contains(&id),
+                "floater {i} expected overflow, got {id}"
+            );
+            assert_eq!(
+                lock(&VCPU_TABLE).owner.get(&id),
+                Some(&(4000 + i)),
+                "overflow id {id} must be in owner map"
+            );
+            overflow_ids.push(id);
+        }
+        let hits = lock(&VCPU_TABLE).overflow_hits;
+        assert_eq!(hits, 40, "40 threads took the overflow path, got {hits}");
+        for i in 0u32..40 {
+            assert_eq!(
+                allocate_unique_vcpu_for(4000 + i, full),
+                overflow_ids[i as usize],
+                "re-publish must not churn overflow id"
+            );
+        }
+        assert_eq!(
+            lock(&VCPU_TABLE).overflow_hits,
+            40,
+            "re-publish must not increment overflow_hits"
+        );
+        release_vcpu_locked(&mut lock(&VCPU_TABLE), 4000);
+        assert!(lock(&VCPU_TABLE).owner.get(&overflow_ids[0]).is_none());
+        assert_eq!(
+            allocate_unique_vcpu_for(4999, full),
+            overflow_ids[0],
+            "freed overflow id returns to free list"
+        );
 
         TEST_TOPOLOGY_MODE.store(u32::MAX, Ordering::SeqCst);
         reset_vcpu_table_for_test();
