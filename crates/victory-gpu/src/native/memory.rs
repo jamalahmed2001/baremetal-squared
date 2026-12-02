@@ -512,22 +512,43 @@ impl PoolTable {
             .any(|(_, m)| g.pools.contains_key(&m.pool))
     }
 
-    /// Reads `[addr, addr + out.len())` across the title-address spans mapped in this table,
-    /// coalescing adjacent mappings (even across different pools or out-of-order physical pages)
-    /// into one `read_span` call each and zeroing unmapped gaps without calling `read_span` or
-    /// querying VM regions. Returns `None` when no mapping overlaps `[addr, addr + out.len())`,
-    /// `Some(true)` when the entire range was mapped and read cleanly, and `Some(false)` when part
-    /// of the range was unmapped or `read_span` reported a partial/failed span.
-    pub fn read_mapped_with(
+    /// Whether every byte in `[addr, addr + len)` is mapped in a live pool.
+    /// Uses the host's map table only (no `mach_vm_region` / `mach_vm_read_overwrite`).
+    pub fn fully_mapped(&self, addr: u64, len: u64) -> bool {
+        let Ok(addr) = usize::try_from(addr) else {
+            return false;
+        };
+        let Ok(len) = usize::try_from(len) else {
+            return false;
+        };
+        if len == 0 {
+            return true;
+        }
+        let Some(end) = addr.checked_add(len) else {
+            return false;
+        };
+        let g = self.lock();
+        let mut cur = addr;
+        while cur < end {
+            let Some((&a, m)) = g.maps.range(..=cur).next_back() else {
+                return false;
+            };
+            if m.len == 0 || !g.pools.contains_key(&m.pool) || a > cur || a.saturating_add(m.len) <= cur
+            {
+                return false;
+            }
+            cur = a.saturating_add(m.len);
+        }
+        true
+    }
+
+    /// Collects coalesced mapped `[start, stop)` spans overlapping `[addr, end)`.
+    /// Returns `None` when nothing overlaps.
+    fn mapped_spans(
         &self,
         addr: usize,
-        out: &mut [u8],
-        mut read_span: impl FnMut(usize, &mut [u8]) -> bool,
-    ) -> Option<bool> {
-        if out.is_empty() {
-            return Some(true);
-        }
-        let end = addr.checked_add(out.len())?;
+        end: usize,
+    ) -> Option<([(usize, usize); 8], usize, Vec<(usize, usize)>)> {
         let mut inline = [(0usize, 0usize); 8];
         let mut inline_len = 0usize;
         let mut extra: Vec<(usize, usize)> = Vec::new();
@@ -567,6 +588,26 @@ impl PoolTable {
                 return None;
             }
         }
+        Some((inline, inline_len, extra))
+    }
+
+    /// Reads `[addr, addr + out.len())` across the title-address spans mapped in this table,
+    /// coalescing adjacent mappings (even across different pools or out-of-order physical pages)
+    /// into one `read_span` call each and zeroing unmapped gaps without calling `read_span` or
+    /// querying VM regions. Returns `None` when no mapping overlaps `[addr, addr + out.len())`,
+    /// `Some(true)` when the entire range was mapped and read cleanly, and `Some(false)` when part
+    /// of the range was unmapped or `read_span` reported a partial/failed span.
+    pub fn read_mapped_with(
+        &self,
+        addr: usize,
+        out: &mut [u8],
+        mut read_span: impl FnMut(usize, &mut [u8]) -> bool,
+    ) -> Option<bool> {
+        if out.is_empty() {
+            return Some(true);
+        }
+        let end = addr.checked_add(out.len())?;
+        let (inline, inline_len, extra) = self.mapped_spans(addr, end)?;
         let mut cur = addr;
         let mut whole = true;
         for &(start, stop) in inline[..inline_len].iter().chain(extra.iter()) {
@@ -582,6 +623,39 @@ impl PoolTable {
         if cur < end {
             out[cur - addr..].fill(0);
             whole = false;
+        }
+        Some(whole)
+    }
+
+    /// Like [`Self::read_mapped_with`], but refuses any unmapped gap (no zero-fill).
+    /// Returns `None` when the range is not fully covered by the host map table; callers fall
+    /// back to a fault-safe path. `Some(true)` means every byte was mapped and `read_span` ok.
+    pub fn read_mapped_whole_with(
+        &self,
+        addr: usize,
+        out: &mut [u8],
+        mut read_span: impl FnMut(usize, &mut [u8]) -> bool,
+    ) -> Option<bool> {
+        if out.is_empty() {
+            return Some(true);
+        }
+        let end = addr.checked_add(out.len())?;
+        let (inline, inline_len, extra) = self.mapped_spans(addr, end)?;
+        let mut cur = addr;
+        for &(start, stop) in inline[..inline_len].iter().chain(extra.iter()) {
+            if start != cur {
+                return None;
+            }
+            cur = stop;
+        }
+        if cur != end {
+            return None;
+        }
+        let mut whole = true;
+        for &(start, stop) in inline[..inline_len].iter().chain(extra.iter()) {
+            if !read_span(start, &mut out[start - addr..stop - addr]) {
+                whole = false;
+            }
         }
         Some(whole)
     }
@@ -869,6 +943,37 @@ mod tests {
         let second = t.mapping_at(0x6fff).unwrap();
         assert_eq!((second.at, second.len, second.pool, second.offset), (0x5000, 0x2000, 2, 0x800));
         assert!(t.mapping_at(0x7000).is_none());
+    }
+
+    #[test]
+    fn read_mapped_whole_with_refuses_gaps_without_zero_fill() {
+        let t = PoolTable::default();
+        let (pa, pb) = (pool(1), pool(2));
+        t.pool_created(&pa);
+        t.pool_created(&pb);
+        t.mapped(0x9000_0000, 0x1_0000, &pa, 0);
+        t.mapped(0x9002_0000, 0x1_0000, &pb, 0);
+
+        let mut out = vec![0xAAu8; 0x3_0000];
+        assert_eq!(
+            t.read_mapped_whole_with(0x9000_0000, &mut out, |_, _| panic!("gap must refuse")),
+            None
+        );
+        assert!(out.iter().all(|&b| b == 0xAA), "no zero-fill on refuse");
+
+        t.mapped(0x9001_0000, 0x1_0000, &pa, 0x1_0000);
+        out.fill(0xAA);
+        let mut spans = Vec::new();
+        assert_eq!(
+            t.read_mapped_whole_with(0x9000_0000, &mut out, |at, dst| {
+                spans.push((at, dst.len()));
+                dst.fill(0x5A);
+                true
+            }),
+            Some(true)
+        );
+        assert_eq!(spans, vec![(0x9000_0000, 0x3_0000)]);
+        assert!(out.iter().all(|&b| b == 0x5A));
     }
 
     #[test]

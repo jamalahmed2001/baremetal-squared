@@ -582,10 +582,26 @@ enum TexReadDirectMode {
 
 fn tex_read_direct_mode() -> TexReadDirectMode {
     static MODE: std::sync::OnceLock<TexReadDirectMode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_TEX_READ_DIRECT").ok().as_deref() {
-        None | Some("" | "0") => TexReadDirectMode::Off,
-        Some("check") => TexReadDirectMode::Check,
-        Some(_) => TexReadDirectMode::Use,
+    *MODE.get_or_init(|| {
+        // `VICTORY_MAPPED_READ` extends the same idea (host-map direct reads) to remirror too;
+        // for prepare it prefers the no-zero-fill whole-map path below.
+        if matches!(
+            std::env::var("VICTORY_MAPPED_READ").ok().as_deref(),
+            Some("check")
+        ) {
+            return TexReadDirectMode::Check;
+        }
+        if matches!(
+            std::env::var("VICTORY_MAPPED_READ").ok().as_deref(),
+            Some(v) if v != "" && v != "0"
+        ) {
+            return TexReadDirectMode::Use;
+        }
+        match std::env::var("VICTORY_TEX_READ_DIRECT").ok().as_deref() {
+            None | Some("" | "0") => TexReadDirectMode::Off,
+            Some("check") => TexReadDirectMode::Check,
+            Some(_) => TexReadDirectMode::Use,
+        }
     })
 }
 
@@ -612,10 +628,14 @@ fn read_mapped_safe(memory: &PoolTable, at: usize, out: &mut [u8]) -> Option<boo
 }
 
 /// Direct path: memcpy mapped spans; `None` means fail closed to `safe_read` (generation moved
-/// or no pool mapping).
+/// or no pool mapping). With `VICTORY_MAPPED_READ`, only fully-mapped ranges (no gap zero-fill).
 fn read_mapped_direct(memory: &PoolTable, at: usize, out: &mut [u8]) -> Option<bool> {
     let before = memory.generation();
-    let whole = memory.read_mapped_with(at, out, read_span_direct)?;
+    let whole = if super::mapped_read::wanted() {
+        memory.read_mapped_whole_with(at, out, read_span_direct)?
+    } else {
+        memory.read_mapped_with(at, out, read_span_direct)?
+    };
     direct_accept(memory, before, whole)
 }
 
