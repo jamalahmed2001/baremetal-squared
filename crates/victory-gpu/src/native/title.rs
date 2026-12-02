@@ -774,6 +774,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         queue: usize,
         fifo: crate::hold::Fifo<Rc<NativeList<B>>>,
     ) {
+        if super::exec::split_checking() && self.held.pending_len(queue) > 0 {
+            panic!(
+                "VICTORY_EXEC=split-check: queue {queue:#x} held mutated while FIFO was taken"
+            );
+        }
         self.held.put_fifo(queue, fifo);
     }
 

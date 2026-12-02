@@ -773,17 +773,34 @@ fn leave_queue(queue: usize) {
     QUEUE_BUSY[queue_slot(queue)].store(false, Ordering::Release);
 }
 
-/// True while any per-queue encode is in pump_title_free, or split TRANSLATE holds the gate.
+/// True while any per-queue encode is in pump_title_free, or split TRANSLATE/COMMIT holds the gate.
 pub(crate) fn encoding_active() -> bool {
     ACTIVE_ENCODES.load(Ordering::Acquire) > 0
 }
 
-/// Hold the encode gate across TITLE-free split TRANSLATE so with_title waits.
+thread_local! {
+    /// Nesting depth for [`with_translate_gate`] on this thread (skip self-wait in `wait_if_encoding`).
+    static GATE_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// True when this thread owns [`with_translate_gate`] (COMMIT may take TITLE without spinning).
+pub(crate) fn holding_encode_gate() -> bool {
+    GATE_DEPTH.with(|d| d.get() > 0)
+}
+
+/// Encode gate for split TRANSLATE+COMMIT (guests wait; owner may re-take TITLE for COMMIT).
 pub(crate) fn with_translate_gate<R>(f: impl FnOnce() -> R) -> R {
+    GATE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
     ACTIVE_ENCODES.fetch_add(1, Ordering::AcqRel);
-    let r = f();
-    ACTIVE_ENCODES.fetch_sub(1, Ordering::AcqRel);
-    r
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE_ENCODES.fetch_sub(1, Ordering::AcqRel);
+            GATE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+    let _guard = Guard;
+    f()
 }
 
 pub(crate) fn active_encodes() -> u32 {
@@ -975,36 +992,36 @@ pub(crate) fn split_queue(title: &mut Title<Metal>, queue: usize) {
     let _ = title.host.publish_remirror_snap();
     with_translate_gate(|| {
         translate_jobs(&mut jobs, &snap, threads);
-    });
-    if let Some(serial) = serial {
-        for (job, ser) in jobs.iter().zip(serial) {
-            if job.effects != ser {
-                panic!(
-                    "VICTORY_EXEC=split-check: split≠serial queue={} split={:?} serial={:?}",
-                    job.queue,
-                    job.effects.iter().map(Effect::kind).collect::<Vec<_>>(),
-                    ser.iter().map(Effect::kind).collect::<Vec<_>>(),
-                );
+        if let Some(serial) = serial {
+            for (job, ser) in jobs.iter().zip(serial) {
+                if job.effects != ser {
+                    panic!(
+                        "VICTORY_EXEC=split-check: split≠serial queue={} split={:?} serial={:?}",
+                        job.queue,
+                        job.effects.iter().map(Effect::kind).collect::<Vec<_>>(),
+                        ser.iter().map(Effect::kind).collect::<Vec<_>>(),
+                    );
+                }
             }
         }
-    }
-    if let Some(ref flag_off) = flag_off {
-        let flat: Vec<Effect> = jobs.iter().flat_map(|j| j.effects.iter().cloned()).collect();
-        assert_split_matches_flag_off(&flat, flag_off);
-    }
-    with_commit(|| {
-        for job in &mut jobs {
-            title.commit_effects(&job.effects, &mut job.fifo);
-            title.put_queue_fifo(job.queue, std::mem::take(&mut job.fifo));
+        if let Some(ref flag_off) = flag_off {
+            let flat: Vec<Effect> = jobs.iter().flat_map(|j| j.effects.iter().cloned()).collect();
+            assert_split_matches_flag_off(&flat, flag_off);
         }
-        if let Some(off_q) = flag_off_queues {
-            let on_q = title.held_queue_shapes();
-            if on_q != off_q {
-                panic!(
-                    "VICTORY_EXEC=split-check: held queues after COMMIT ≠ flag-off pump on={on_q:?} off={off_q:?}"
-                );
+        with_commit(|| {
+            for job in &mut jobs {
+                title.commit_effects(&job.effects, &mut job.fifo);
+                title.put_queue_fifo(job.queue, std::mem::take(&mut job.fifo));
             }
-        }
+            if let Some(off_q) = flag_off_queues {
+                let on_q = title.held_queue_shapes();
+                if on_q != off_q {
+                    panic!(
+                        "VICTORY_EXEC=split-check: held queues after COMMIT ≠ flag-off pump on={on_q:?} off={off_q:?}"
+                    );
+                }
+            }
+        });
     });
 }
 
@@ -1150,6 +1167,56 @@ mod tests {
                 "guest with_title path must wait on encoding_active"
             );
             assert!(guest_done.load(Ordering::SeqCst));
+        });
+        reset_counters();
+    }
+
+    /// q-split-113434 class: gate must cover COMMIT so Signal cannot land on empty held mid-window.
+    #[test]
+    fn split_gate_blocks_guest_across_commit_window() {
+        reset_counters();
+        with_mode(Mode::Split, || {
+            let both_ready = Barrier::new(2);
+            let guest_started = AtomicBool::new(false);
+            let guest_done = AtomicBool::new(false);
+            let saw_guest_blocked = AtomicBool::new(false);
+            let owner_entered_commit = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    with_translate_gate(|| {
+                        assert!(holding_encode_gate());
+                        assert!(encoding_active());
+                        both_ready.wait();
+                        while !guest_started.load(Ordering::SeqCst) {
+                            std::thread::yield_now();
+                        }
+                        // Simulate COMMIT under the same gate (owner may call wait_if_encoding).
+                        owner_entered_commit.store(true, Ordering::SeqCst);
+                        super::super::packet::wait_if_encoding();
+                        for _ in 0..64 {
+                            std::thread::yield_now();
+                        }
+                        saw_guest_blocked.store(!guest_done.load(Ordering::SeqCst), Ordering::SeqCst);
+                    });
+                });
+                scope.spawn(|| {
+                    both_ready.wait();
+                    assert!(encoding_active());
+                    guest_started.store(true, Ordering::SeqCst);
+                    while !owner_entered_commit.load(Ordering::SeqCst) {
+                        std::thread::yield_now();
+                    }
+                    super::super::packet::wait_if_encoding();
+                    guest_done.store(true, Ordering::SeqCst);
+                    assert!(!encoding_active());
+                });
+            });
+            assert!(
+                saw_guest_blocked.load(Ordering::SeqCst),
+                "guest must wait until split COMMIT releases the translate gate"
+            );
+            assert!(guest_done.load(Ordering::SeqCst));
+            assert!(!holding_encode_gate());
         });
         reset_counters();
     }

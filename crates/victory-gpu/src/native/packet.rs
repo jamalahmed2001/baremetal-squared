@@ -144,10 +144,12 @@ pub(crate) fn wait_if_encoding() {
     if on_worker() {
         return;
     }
-    // TITLE-free pumps / split TRANSLATE: guest must not alias &mut Title mid-window.
+    // TITLE-free / split gate: guests wait; gate owner skips (COMMIT re-takes TITLE).
     if super::exec::title_free() || super::exec::split() {
-        while super::exec::encoding_active() {
-            std::thread::yield_now();
+        if !super::exec::holding_encode_gate() {
+            while super::exec::encoding_active() {
+                std::thread::yield_now();
+            }
         }
         if handoff_enabled() && encoding() {
             drop(SUBMIT.lock().unwrap_or_else(|e| e.into_inner()));

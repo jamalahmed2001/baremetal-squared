@@ -1531,42 +1531,43 @@ fn submit_now(queue: This, lists: &mut Lists<'_>) {
         });
         let snap = snap.expect("split bake under TITLE");
         let mut jobs = jobs.expect("split jobs under TITLE");
+        // Gate through COMMIT: empty held + put_fifo replace otherwise races Signal (q-split-113434).
         super::exec::with_translate_gate(|| {
             super::exec::translate_jobs(&mut jobs, &snap, threads);
-        });
-        if let Some(serial) = serial {
-            for (job, ser) in jobs.iter().zip(serial) {
-                if job.effects != ser {
-                    panic!(
-                        "VICTORY_EXEC=split-check: split≠serial queue={} split={:?} serial={:?}",
-                        job.queue,
-                        job.effects.iter().map(|e| e.kind()).collect::<Vec<_>>(),
-                        ser.iter().map(|e| e.kind()).collect::<Vec<_>>(),
-                    );
-                }
-            }
-        }
-        if let Some(ref flag_off) = flag_off {
-            let flat: Vec<_> = jobs.iter().flat_map(|j| j.effects.iter().cloned()).collect();
-            super::exec::assert_split_matches_flag_off(&flat, flag_off);
-        }
-        super::exec::with_commit(|| {
-            with_title_kind(Metric::HoldSubmit, |t| {
-                for job in &mut jobs {
-                    t.commit_effects(&job.effects, &mut job.fifo);
-                    t.put_queue_fifo(job.queue, std::mem::take(&mut job.fifo));
-                }
-                if let Some(off_q) = flag_off_queues {
-                    let on_q = t.held_queue_shapes();
-                    if on_q != off_q {
+            if let Some(serial) = serial {
+                for (job, ser) in jobs.iter().zip(serial) {
+                    if job.effects != ser {
                         panic!(
-                            "VICTORY_EXEC=split-check: held queues after COMMIT ≠ flag-off pump on={on_q:?} off={off_q:?}"
+                            "VICTORY_EXEC=split-check: split≠serial queue={} split={:?} serial={:?}",
+                            job.queue,
+                            job.effects.iter().map(|e| e.kind()).collect::<Vec<_>>(),
+                            ser.iter().map(|e| e.kind()).collect::<Vec<_>>(),
                         );
                     }
                 }
-                if let Some(n) = named.take() {
-                    t.let_named_go(n);
-                }
+            }
+            if let Some(ref flag_off) = flag_off {
+                let flat: Vec<_> = jobs.iter().flat_map(|j| j.effects.iter().cloned()).collect();
+                super::exec::assert_split_matches_flag_off(&flat, flag_off);
+            }
+            super::exec::with_commit(|| {
+                with_title_kind(Metric::HoldSubmit, |t| {
+                    for job in &mut jobs {
+                        t.commit_effects(&job.effects, &mut job.fifo);
+                        t.put_queue_fifo(job.queue, std::mem::take(&mut job.fifo));
+                    }
+                    if let Some(off_q) = flag_off_queues {
+                        let on_q = t.held_queue_shapes();
+                        if on_q != off_q {
+                            panic!(
+                                "VICTORY_EXEC=split-check: held queues after COMMIT ≠ flag-off pump on={on_q:?} off={off_q:?}"
+                            );
+                        }
+                    }
+                    if let Some(n) = named.take() {
+                        t.let_named_go(n);
+                    }
+                });
             });
         });
     } else if exec_title_free && !abandoned {

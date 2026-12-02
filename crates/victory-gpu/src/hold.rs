@@ -707,6 +707,30 @@ mod tests {
     }
 
     #[test]
+    fn put_fifo_replaces_and_drops_concurrent_push() {
+        let mut held = Held::new();
+        held.push(1, Item::Segment("seg", vec![]));
+        held.push(1, Item::Signal(9, 1));
+        let mut taken = held.take_fifo(1);
+        assert_eq!(taken.len(), 2);
+        assert!(held.is_empty());
+        // Guest Signal while FIFOs are checked out (translate→commit gap without a gate).
+        held.push(1, Item::Signal(99, 2));
+        assert_eq!(held.pending_len(1), 1);
+        held.put_fifo(1, std::mem::take(&mut taken));
+        assert_eq!(held.pending_len(1), 2, "remainder restored");
+        let shapes: Vec<_> = held
+            .queue_shapes()
+            .into_iter()
+            .flat_map(|(_, s)| s)
+            .collect();
+        assert!(
+            !shapes.iter().any(|s| matches!(s, ItemShape::Signal { token: 99, .. })),
+            "concurrent Signal 99 must be gone after put_fifo replace"
+        );
+    }
+
+    #[test]
     fn take_fifo_gives_exclusive_ownership_across_queues() {
         use std::sync::Barrier;
         use std::sync::atomic::AtomicUsize;
