@@ -4102,6 +4102,9 @@ pub(crate) struct Owed {
     /// an attach after the completion pays what is there at once, which is that order kept.
     #[allow(clippy::type_complexity)]
     refund: std::sync::Mutex<Vec<(Retained<ProtocolObject<dyn MTLBuffer>>, usize, usize, u8)>>,
+    /// Guest-write captures paired with `fills` / refund fills (`VICTORY_GUEST_WRITE_GUARD`).
+    fill_caps: Vec<Option<crate::guest_write::Capture>>,
+    refund_caps: std::sync::Mutex<Vec<Option<crate::guest_write::Capture>>>,
     /// Set by the completion handler before it pays a refund: an attach past it pays at once.
     completed: std::sync::atomic::AtomicBool,
     /// Title/host pointers of each owed fill start (`VICTORY_TRACE_ORDER_WAIT` join).
@@ -4141,6 +4144,8 @@ impl Owed {
         signals: usize,
     ) -> Owed {
         let mut fills = Vec::new();
+        let capture = crate::guest_write::active();
+        let mut fill_caps = Vec::new();
         for pass in passes {
             if let Pass::Blit(ops) = pass {
                 for op in ops {
@@ -4149,6 +4154,13 @@ impl Owed {
                     // to a replay that checks the source is unchanged.
                     if let BlitOp::Fill { dst, len, value } = op {
                         fills.push((dst.0.buf.clone(), dst.1 as usize - dst.0.base as usize, *len, *value));
+                        if capture {
+                            fill_caps.push(crate::guest_write::capture(
+                                "owed recover fill",
+                                dst.1 as u64,
+                                *len as u64,
+                            ));
+                        }
                     }
                 }
             }
@@ -4160,6 +4172,8 @@ impl Owed {
             fills,
             signals,
             refund: std::sync::Mutex::default(),
+            fill_caps,
+            refund_caps: std::sync::Mutex::default(),
             completed: std::sync::atomic::AtomicBool::new(false),
             fill_addrs,
         }
@@ -4173,19 +4187,28 @@ impl Owed {
         &self,
         refund: Vec<BlitOp<'_, Metal>>,
     ) {
-        let fills = refund
-            .iter()
-            .filter_map(|op| match op {
-                BlitOp::Fill { dst, len, value } => {
-                    Some((dst.0.buf.clone(), dst.1 as usize - dst.0.base as usize, *len, *value))
+        let capture = crate::guest_write::active();
+        let mut fills = Vec::new();
+        let mut caps = Vec::new();
+        for op in &refund {
+            if let BlitOp::Fill { dst, len, value } = op {
+                fills.push((dst.0.buf.clone(), dst.1 as usize - dst.0.base as usize, *len, *value));
+                if capture {
+                    caps.push(crate::guest_write::capture(
+                        "owed refund fill",
+                        dst.1 as u64,
+                        *len as u64,
+                    ));
                 }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+            }
+        }
         if fills.is_empty() {
             return;
         }
         self.refund.lock().unwrap_or_else(|e| e.into_inner()).extend(fills);
+        if capture {
+            self.refund_caps.lock().unwrap_or_else(|e| e.into_inner()).extend(caps);
+        }
         // The completion handler already ran (the command buffer was done before this call): its
         // passes have run, so paying at once is the console's order. Else the handler pays.
         if self.completed.load(std::sync::atomic::Ordering::Acquire) {
@@ -4199,19 +4222,30 @@ impl Owed {
     /// them (a second payment could overwrite a newer value the title wrote in between).
     fn pay_refund(&self) {
         let refund = std::mem::take(&mut *self.refund.lock().unwrap_or_else(|e| e.into_inner()));
+        let caps = std::mem::take(&mut *self.refund_caps.lock().unwrap_or_else(|e| e.into_inner()));
         if refund.is_empty() {
             return;
         }
-        for (buf, off, len, value) in refund.iter() {
-            // SAFETY: the range lies inside the wrapped title memory (the caller resolved it).
-            unsafe { std::ptr::write_bytes(buf.contents().as_ptr().cast::<u8>().add(*off), *value, *len) };
+        let mut paid = 0usize;
+        for (i, (buf, off, len, value)) in refund.iter().enumerate() {
+            let cap = caps.get(i).and_then(|c| c.as_ref());
+            let mut did = false;
+            crate::guest_write::guarded(cap, || {
+                // SAFETY: the range lies inside the wrapped title memory (the caller resolved it).
+                unsafe { std::ptr::write_bytes(buf.contents().as_ptr().cast::<u8>().add(*off), *value, *len) };
+                did = true;
+            });
+            paid += usize::from(did);
+        }
+        if paid == 0 {
+            return;
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
             tracing::warn!(
                 "metal: paid {} value writes of passes a piece boundary stopped from encoding, after the GPU's earlier passes",
-                refund.len()
+                paid
             );
         }
     }
@@ -4221,9 +4255,16 @@ impl Owed {
     pub(crate) fn recover(&self) {
         self.recovery.call_once(|| {
             static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            for (buf, off, len, value) in &self.fills {
-                // SAFETY: the range lies inside the wrapped title memory (the caller resolved it).
-                unsafe { std::ptr::write_bytes(buf.contents().as_ptr().cast::<u8>().add(*off), *value, *len) };
+            let mut paid = 0usize;
+            for (i, (buf, off, len, value)) in self.fills.iter().enumerate() {
+                let cap = self.fill_caps.get(i).and_then(|c| c.as_ref());
+                let mut did = false;
+                crate::guest_write::guarded(cap, || {
+                    // SAFETY: the range lies inside the wrapped title memory (the caller resolved it).
+                    unsafe { std::ptr::write_bytes(buf.contents().as_ptr().cast::<u8>().add(*off), *value, *len) };
+                    did = true;
+                });
+                paid += usize::from(did);
             }
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             for (e, v) in &self.events {
@@ -4235,7 +4276,7 @@ impl Owed {
                 tracing::warn!(
                     "metal: a command buffer failed, was lost or was left at a stop; paid {} fence signals and {} value writes on the CPU",
                     self.signals,
-                    self.fills.len()
+                    paid
                 );
             }
         });
