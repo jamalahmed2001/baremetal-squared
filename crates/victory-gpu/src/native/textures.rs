@@ -570,9 +570,8 @@ fn read_texture_chunk(
     whole
 }
 
-/// Why prepare goes through `mach_vm_read_overwrite` (`safe_read`): title threads can unmap
-/// mid-read while sync runs without TITLE (`mod.rs` safe_read; this path). Direct memcpy is
-/// opt-in and fail-closed when the pool generation moves.
+/// Default prepare uses `safe_read` (unmap mid-read without TITLE). `VICTORY_MAPPED_READ` pins
+/// via `mapped_read::read_whole`; `VICTORY_TEX_READ_DIRECT` alone uses gen fail-closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TexReadDirectMode {
     Off,
@@ -628,14 +627,13 @@ fn read_mapped_safe(memory: &PoolTable, at: usize, out: &mut [u8]) -> Option<boo
 }
 
 /// Direct path: memcpy mapped spans; `None` means fail closed to `safe_read` (generation moved
-/// or no pool mapping). With `VICTORY_MAPPED_READ`, only fully-mapped ranges (no gap zero-fill).
+/// or no pool mapping). With `VICTORY_MAPPED_READ`, only via [`mapped_read::read_whole`] (pin).
 fn read_mapped_direct(memory: &PoolTable, at: usize, out: &mut [u8]) -> Option<bool> {
+    if super::mapped_read::wanted() {
+        return super::mapped_read::read_whole(memory, at, out);
+    }
     let before = memory.generation();
-    let whole = if super::mapped_read::wanted() {
-        memory.read_mapped_whole_with(at, out, read_span_direct)?
-    } else {
-        memory.read_mapped_with(at, out, read_span_direct)?
-    };
+    let whole = memory.read_mapped_with(at, out, read_span_direct)?;
     direct_accept(memory, before, whole)
 }
 
@@ -672,28 +670,49 @@ fn read_bytes(memory: Option<&PoolTable>, at: usize, out: &mut [u8], known_parti
             }
         }
         TexReadDirectMode::Check => {
-            let mut direct_buf = vec![0u8; out.len()];
-            let safe = read_mapped_safe(memory, at, out);
-            let direct = read_mapped_direct(memory, at, &mut direct_buf);
-            match (safe, direct) {
-                (Some(sw), Some(dw)) => {
-                    if out != direct_buf.as_slice() || sw != dw {
+            // MAPPED_READ=check implies this arm: compare under one pin with a stable re-read so a
+            // title write between two unpinned passes is not reported as a stale-view bug.
+            if super::mapped_read::wanted() {
+                if let Some(whole) = super::mapped_read::check_read_whole(memory, at, out) {
+                    return whole;
+                }
+            } else {
+                let mut direct_buf = vec![0u8; out.len()];
+                let safe = read_mapped_safe(memory, at, out);
+                let direct = read_mapped_direct(memory, at, &mut direct_buf);
+                match (safe, direct) {
+                    (Some(sw), Some(dw)) => {
+                        if out != direct_buf.as_slice() || sw != dw {
+                            // Stable re-read before treating as real mismatch (compare race).
+                            let mut safe2 = vec![0u8; out.len()];
+                            let mut direct2 = vec![0u8; out.len()];
+                            let s2 = read_mapped_safe(memory, at, &mut safe2);
+                            let d2 = read_mapped_direct(memory, at, &mut direct2);
+                            if s2 == Some(true) && d2 == Some(true) && safe2 == direct2 {
+                                out.copy_from_slice(&safe2);
+                                return true;
+                            }
+                            tracing::error!(
+                                at = format_args!("{at:#x}"),
+                                len = out.len(),
+                                "VICTORY_TEX_READ_DIRECT=check mismatch; using safe_read"
+                            );
+                            if let Some(true) = s2 {
+                                out.copy_from_slice(&safe2);
+                                return true;
+                            }
+                        }
+                        return sw;
+                    }
+                    (Some(sw), None) => {
                         tracing::error!(
                             at = format_args!("{at:#x}"),
-                            len = out.len(),
-                            "VICTORY_TEX_READ_DIRECT=check mismatch; using safe_read"
+                            "VICTORY_TEX_READ_DIRECT=check direct failed closed; using safe_read"
                         );
+                        return sw;
                     }
-                    return sw;
+                    (None, _) => {}
                 }
-                (Some(sw), None) => {
-                    tracing::error!(
-                        at = format_args!("{at:#x}"),
-                        "VICTORY_TEX_READ_DIRECT=check direct failed closed; using safe_read"
-                    );
-                    return sw;
-                }
-                (None, _) => {}
             }
         }
     }

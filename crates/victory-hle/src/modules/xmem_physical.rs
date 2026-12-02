@@ -833,7 +833,11 @@ pub(super) fn back_uncovered_with_pools(base: usize, len: usize) -> bool {
 /// Gives back what [`back_with_pool`] mapped, before the range is released.
 #[cfg(not(windows))]
 pub(super) fn release_pool_backing(base: usize, len: usize) {
-    unmap(&mut physical(), base, len);
+    let detach = {
+        let mut physical = physical();
+        unmap(&mut physical, base, len)
+    };
+    finish_unmap_detach(detach);
 }
 
 /// Sub-ranges of `[base, end)` (both multiples of `PAGE`) where no physical-page
@@ -1086,7 +1090,10 @@ pub extern "system" fn XMemMapPhysicalPages(
             return std::ptr::null_mut();
         }
     }
-    unmap(&mut physical, base, n * PAGE);
+    let detach = unmap(&mut physical, base, n * PAGE);
+    drop(physical);
+    finish_unmap_detach(detach);
+    let mut physical = self::physical();
     if pages.is_null() {
         return address;
     }
@@ -1256,7 +1263,10 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     if from != 0 && !may_map(&physical, to, len) {
         return false;
     }
-    unmap(&mut physical, to, len);
+    let detach = unmap(&mut physical, to, len);
+    drop(physical);
+    finish_unmap_detach(detach);
+    let mut physical = self::physical();
     let mut k = 0;
     while k < len {
         if from == 0 {
@@ -1519,14 +1529,42 @@ fn commit(base: usize, len: usize) -> bool {
     }
 }
 
+/// Title range to detach after pins drain (wait happens without [`PHYSICAL`]).
+struct UnmapDetach {
+    from: usize,
+    len: usize,
+    metal: bool,
+}
+
+/// Wait for mapped readers, then detach title VAs. Must not run under [`PHYSICAL`]:
+/// pinned readers are leaf (no PHYSICAL/TITLE); holding PHYSICAL here deadlocks.
+fn finish_unmap_detach(detach: Vec<UnmapDetach>) {
+    if let Some(obs) = observer() {
+        for d in &detach {
+            obs.wait_mapped_readers(d.from, d.len);
+        }
+    }
+    for d in detach {
+        if d.metal {
+            // SAFETY: view we aliased onto a MetalPhysicalHeap; detach to private anon pages.
+            let _ = unsafe { victory_gpu::metal_detach_view(d.from, d.len) };
+        } else {
+            // SAFETY: a view we mapped; it becomes a placeholder, or no access, again.
+            let _ = unsafe { mem::unmap_over(d.from as *mut u8, d.len) };
+        }
+    }
+}
+
 /// Returns `[base, base + len)` to what a reservation is (a placeholder on
 /// Windows); views reaching past it keep the rest of their mapping.
-fn unmap(physical: &mut Physical, base: usize, len: usize) {
+/// Caller must [`finish_unmap_detach`] the result **after** dropping [`PHYSICAL`].
+fn unmap(physical: &mut Physical, base: usize, len: usize) -> Vec<UnmapDetach> {
     // A zero-length unmap must not split the view containing `base`.
     if len == 0 {
-        return;
+        return Vec::new();
     }
     let end = base + len;
+    let mut detach = Vec::new();
     // Pinned page numbers whose page went from `shown` (Windows may show it again, `remap`).
     let mut unpinned = Vec::new();
     // Views do not overlap: the one holding `base`, then those starting
@@ -1575,13 +1613,11 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let metal = slice.pool.metal.is_some();
         #[cfg(not(target_os = "macos"))]
         let metal = false;
-        if metal {
-            // SAFETY: view we aliased onto a MetalPhysicalHeap; detach to private anon pages.
-            let _ = unsafe { victory_gpu::metal_detach_view(from, to - from) };
-        } else {
-            // SAFETY: a view we mapped; it becomes a placeholder, or no access, again.
-            let _ = unsafe { mem::unmap_over(from as *mut u8, to - from) };
-        }
+        detach.push(UnmapDetach {
+            from,
+            len: to - from,
+            metal,
+        });
         if at < base {
             let left = (at, base - at, slice.clone());
             remap(physical, left);
@@ -1604,6 +1640,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             physical.free.insert(number);
         }
     }
+    detach
 }
 
 /// What lies outside an unmapped range of a view, mapped again on Windows
@@ -2459,7 +2496,9 @@ mod tests {
             assert!(trips("a view over another").is_empty());
             // Over the second page of the first view: the mapping paths unmap first, this does not.
             assert!(map(&mut physical, p + PAGE, PAGE, new));
-            unmap(&mut physical, p, 2 * PAGE);
+            let detach = unmap(&mut physical, p, 2 * PAGE);
+            drop(physical);
+            finish_unmap_detach(detach);
         }
         assert_eq!(trips("a view over another"), [(second, first)]);
         assert_eq!(XMemFreePhysicalPages(2, a.as_ptr()), 1);
@@ -2491,7 +2530,8 @@ mod tests {
             [0x10_0030],
             "a number still mapped is not given again"
         );
-        unmap(&mut physical, p, PAGE);
+        let detach = unmap(&mut physical, p, PAGE);
+        finish_unmap_detach(detach);
         assert_eq!(physical.number(&pool(1), 1), [b[0]], "unmapped, it is");
     }
 
@@ -2501,5 +2541,87 @@ mod tests {
         assert_eq!(number_kept((1 << 25) - FRAMES), None);
         assert_eq!(number_kept(1 << 25), Some(0));
         assert_eq!(number_kept((1 << 25) + 0x10_0000), Some(0x10_0000));
+    }
+
+    /// Forced schedule: pin held across unmap; wait runs only after PHYSICAL is dropped.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unmap_waits_for_pins_without_holding_physical() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+        use victory_gpu::native::memory::{PoolObserver, PoolTable};
+
+        struct Feed {
+            table: PoolTable,
+            waited_free: AtomicBool,
+        }
+        impl Observer for Feed {
+            fn pool_created(&self, pool: &PoolInfo) {
+                self.table.pool_created(&victory_gpu::native::memory::PoolInfo {
+                    id: pool.id,
+                    base: pool.base,
+                    len: pool.len,
+                    memory_entry: pool.memory_entry,
+                });
+            }
+            fn mapped(&self, at: usize, len: usize, pool: &PoolInfo, offset: usize) {
+                self.table.mapped(
+                    at,
+                    len,
+                    &victory_gpu::native::memory::PoolInfo {
+                        id: pool.id,
+                        base: pool.base,
+                        len: pool.len,
+                        memory_entry: pool.memory_entry,
+                    },
+                    offset,
+                );
+            }
+            fn unmapped(&self, at: usize, len: usize) {
+                self.table.unmapped(at, len);
+            }
+            fn wait_mapped_readers(&self, at: usize, len: usize) {
+                match PHYSICAL.try_lock() {
+                    Ok(_g) => self.waited_free.store(true, Ordering::SeqCst),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        panic!("wait_mapped_readers must not run under PHYSICAL")
+                    }
+                    Err(std::sync::TryLockError::Poisoned(e)) => {
+                        drop(e.into_inner());
+                        self.waited_free.store(true, Ordering::SeqCst);
+                    }
+                }
+                self.table.wait_mapped_readers(at, len);
+            }
+        }
+
+        let feed = Arc::new(Feed {
+            table: PoolTable::default(),
+            waited_free: AtomicBool::new(false),
+        });
+        let old = set_observer(Some(feed.clone()));
+        let pages = allocate(1);
+        let a = reserve(1);
+        let addr = a as usize;
+        assert_eq!(XMemMapPhysicalPages(a, 1, pages.as_ptr()), a);
+        let pin = feed.table.pin_mapped(addr, PAGE).expect("PoolTable mapped");
+        let barrier = Arc::new(Barrier::new(2));
+        let b2 = Arc::clone(&barrier);
+        let unmapper = std::thread::spawn(move || {
+            b2.wait();
+            let p = addr as *mut c_void;
+            assert_eq!(XMemMapPhysicalPages(p, 1, std::ptr::null()), p);
+        });
+        barrier.wait();
+        std::thread::sleep(Duration::from_millis(50));
+        drop(pin);
+        unmapper.join().unwrap();
+        assert!(
+            feed.waited_free.load(Ordering::SeqCst),
+            "unmap must wait_mapped_readers"
+        );
+        set_observer(old);
+        assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
     }
 }
