@@ -1406,6 +1406,47 @@ fn watch_in<R>(watched: &Watched, f: impl FnOnce(&mut Watch) -> R) -> R {
     f(watched.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
 }
 
+/// `VICTORY_SCAN_RESIDENT=1|check`: skip hashing textures whose title pages are not yet resident
+/// (`mincore`), so the scanner does not fault never-touched pool pages into the footprint. Off by
+/// default. `=check`: still full-read (fail closed); counts would-skip as `scan_check_mismatch`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ScanResidentMode {
+    Off,
+    Use,
+    Check,
+}
+
+fn scan_resident_mode() -> ScanResidentMode {
+    #[cfg(test)]
+    if let Some(m) = SCAN_RESIDENT_FORCE.with(|f| f.get()) {
+        return m;
+    }
+    static MODE: std::sync::OnceLock<ScanResidentMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_SCAN_RESIDENT").as_deref() {
+        Ok("1") => ScanResidentMode::Use,
+        Ok("check") => ScanResidentMode::Check,
+        _ => ScanResidentMode::Off,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static SCAN_RESIDENT_FORCE: std::cell::Cell<Option<ScanResidentMode>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Last scanner round: MiB skipped as non-resident, MiB still read, check mismatches.
+static SCAN_RESIDENT_STATS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+pub(super) fn scan_resident_stats_mib() -> (u64, u64, u64) {
+    (
+        SCAN_RESIDENT_STATS[0].load(std::sync::atomic::Ordering::Relaxed),
+        SCAN_RESIDENT_STATS[1].load(std::sync::atomic::Ordering::Relaxed),
+        SCAN_RESIDENT_STATS[2].load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 /// One round of the scanner: hashes the memory of each texture `watched` lists, without holding
 /// it, and marks those that changed since they were last read whole.
 /// With `VICTORY_TEXTURE_DIRTY`: pool/write dirty ⇒ mark dirty with no hash; clean ⇒ skip;
@@ -1423,6 +1464,10 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
         .then(|| watch_in(watched, |w| w.pools.values().next().map(|p| p.dirty())))
         .flatten();
     let write_skip = texture_dirty_on().then(super::change_proportional::TextureSkip::capture);
+    let resident_mode = scan_resident_mode();
+    let mut skip_bytes = 0u64;
+    let mut read_bytes_n = 0u64;
+    let mut check_mismatch = 0u64;
     for &(key, entry) in &list {
         let (at, size, target, _) = entry;
         if let (Some(dirty), Some(skip)) = (&pool_dirty, &write_skip) {
@@ -1454,6 +1499,23 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
         }) else {
             continue;
         };
+        let skip_nonresident = match resident_mode {
+            ScanResidentMode::Off => false,
+            ScanResidentMode::Use => !victory_platform::mem::pages_resident(at, size),
+            ScanResidentMode::Check => {
+                let would_skip = !victory_platform::mem::pages_resident(at, size);
+                if would_skip {
+                    // Fail closed: still read; count that Use would have skipped.
+                    skip_bytes += size as u64;
+                    check_mismatch += 1;
+                }
+                false
+            }
+        };
+        if skip_nonresident {
+            skip_bytes += size as u64;
+            continue;
+        }
         let mut h = ContentHasher::new();
         let mut unreadable = false;
         for off in (0..size).step_by(buf.len()) {
@@ -1461,6 +1523,7 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
             unreadable |= !read_bytes(pool.as_deref(), at + off, &mut buf[..n], was_partial);
             h.update(&buf[..n]);
             scan_pace(n);
+            read_bytes_n += n as u64;
         }
         let h = h.finalize();
         watch_in(watched, |w| {
@@ -1480,6 +1543,9 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
             }
         });
     }
+    SCAN_RESIDENT_STATS[0].store(skip_bytes >> 20, std::sync::atomic::Ordering::Relaxed);
+    SCAN_RESIDENT_STATS[1].store(read_bytes_n >> 20, std::sync::atomic::Ordering::Relaxed);
+    SCAN_RESIDENT_STATS[2].store(check_mismatch, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// `VICTORY_TEXTURE_SCAN_MBPS=<n>`: the scanner reads at most `n` MiB of title memory a second
@@ -4380,6 +4446,23 @@ impl Job {
     }
 }
 
+/// `VICTORY_SCRATCH_TRIM=1|check`: shrink per-worker prepare scratch to 1 MiB between jobs (default
+/// keeps the largest capacity for the whole batch). `=check` keeps capacity (fail closed).
+fn prepare_scratch_trim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("VICTORY_SCRATCH_TRIM").as_deref(), Ok("1")))
+}
+
+#[cfg(test)]
+fn prepare_scratch_cap_after(mode_use: bool, capacity: usize) -> usize {
+    const TRIM: usize = 1 << 20;
+    if mode_use && capacity > TRIM {
+        TRIM
+    } else {
+        capacity
+    }
+}
+
 /// Reads, hashes and detiles the textures of `jobs`, in their order. This is the bulk of a texture
 /// sync and needs nothing of the host, so it runs without the host's lock, on a few threads.
 pub(super) fn prepare(jobs: &[Job]) -> Prepared {
@@ -4388,6 +4471,7 @@ pub(super) fn prepare(jobs: &[Job]) -> Prepared {
     let threads = super::parallel_host::prepare_threads(jobs.len());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::Mutex::new(Vec::with_capacity(jobs.len()));
+    let trim = prepare_scratch_trim();
     let work = || {
         let mut tiled = Vec::new();
         loop {
@@ -4395,6 +4479,13 @@ pub(super) fn prepare(jobs: &[Job]) -> Prepared {
             let Some(job) = jobs.get(i) else { break };
             let ready = job.read(&mut tiled);
             done.lock().unwrap_or_else(|e| e.into_inner()).push((i, ready));
+            if trim {
+                const KEEP: usize = 1 << 20;
+                if tiled.capacity() > KEEP {
+                    tiled.clear();
+                    tiled.shrink_to(KEEP);
+                }
+            }
         }
     };
     if threads <= 1 || jobs.len() <= 1 {
@@ -5371,6 +5462,55 @@ mod tests {
 
     fn seen(watched: &Watched) -> HashMap<usize, ContentHash> {
         watch_in(watched, |w| w.seen.clone())
+    }
+
+    #[test]
+    fn scratch_trim_prepare_cap_drops_to_one_mib() {
+        assert_eq!(prepare_scratch_cap_after(false, 32 << 20), 32 << 20);
+        assert_eq!(prepare_scratch_cap_after(true, 32 << 20), 1 << 20);
+        assert_eq!(prepare_scratch_cap_after(true, 100), 100);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn scan_resident_skips_untouched_pages_without_faulting() {
+        use victory_platform::mem::{Protect, alloc, pages_resident, release, resident_bytes};
+        let page = victory_platform::mem::page_size();
+        let len = page * 8;
+        // SAFETY: anonymous test mapping.
+        let p = unsafe { alloc(None, len, Protect::READ_WRITE) }.expect("alloc");
+        assert!(!pages_resident(p as usize, len), "fresh pages must start non-resident");
+        let entry = (p as usize, len, false, 0u64);
+        let w = watched([(1, entry)]);
+        SCAN_RESIDENT_FORCE.with(|f| f.set(Some(ScanResidentMode::Use)));
+        let dirty = dirty_this_round(&w);
+        SCAN_RESIDENT_FORCE.with(|f| f.set(None));
+        let after = resident_bytes(p as usize, len);
+        // SAFETY: free test mapping.
+        unsafe { release(p, len) }.ok();
+        assert!(dirty.is_empty(), "Use must not establish seen/dirty on non-resident memory");
+        assert_eq!(after, 0, "Use must not fault pages in, got {after}");
+        assert_eq!(seen(&w).get(&1), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn scan_resident_check_still_reads_fail_closed() {
+        use victory_platform::mem::{Protect, alloc, release};
+        let page = victory_platform::mem::page_size();
+        let len = page * 2;
+        // SAFETY: anonymous test mapping.
+        let p = unsafe { alloc(None, len, Protect::READ_WRITE) }.expect("alloc");
+        let entry = (p as usize, len, false, 0u64);
+        let w = watched([(1, entry)]);
+        SCAN_RESIDENT_FORCE.with(|f| f.set(Some(ScanResidentMode::Check)));
+        let dirty = dirty_this_round(&w);
+        let (_, _, mismatch) = scan_resident_stats_mib();
+        SCAN_RESIDENT_FORCE.with(|f| f.set(None));
+        // SAFETY: free test mapping.
+        unsafe { release(p, len) }.ok();
+        assert_eq!(dirty, [1].into(), "check fails closed to a full read");
+        assert!(mismatch >= 1, "check counts the would-skip");
     }
 
     #[test]

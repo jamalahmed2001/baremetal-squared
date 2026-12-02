@@ -2512,6 +2512,31 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
+    /// Host-side counters for `VICTORY_MEMORY_SUMMARY`: mirror-cache entries, own-buffer MiB,
+    /// dense descriptor entry pages.
+    pub(crate) fn host_memory_counters(&self) -> (usize, u64, usize) {
+        let mirror_cache_n = self.mirror_cache.borrow().len();
+        let host_own_mib = self
+            .own
+            .borrow()
+            .iter()
+            .map(|(&(start, _), &(stop, _))| stop.saturating_sub(start))
+            .sum::<u64>()
+            >> 20;
+        let mut entry_pages = 0usize;
+        for h in self.heaps.borrow().iter().filter(|h| h.kind == HeapKind::Resource) {
+            entry_pages += h.mirrored.borrow().pages_made()
+                + h.pending_mirror.borrow().pages_made()
+                + h.title_views.borrow().pages_made()
+                + h.spanned.borrow().pages_made()
+                + h.twin_uavs.borrow().pages_made()
+                + h.twin_srvs.borrow().pages_made()
+                + h.depth_srvs.borrow().pages_made()
+                + h.images.borrow().of.pages_made();
+        }
+        (mirror_cache_n, host_own_mib, entry_pages)
+    }
+
     /// What the host keeps besides texture copies, for `VICTORY_TRACE_MEMORY`: buffers over pools
     /// (they wrap title memory: no memory of their own), span buffers and wraps of the title's
     /// own pages (aliases of title pages: no memory of their own either), the host's own buffers

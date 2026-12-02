@@ -3917,12 +3917,20 @@ fn memory_summary_enabled() -> bool {
 }
 
 /// One-line memory summary every 600 presents: `task_info` footprint plus last-known Metal /
-/// title counters (atomics / try-lock; never blocks the present path on TITLE).
+/// title counters (atomics / try-lock; never blocks the present path on TITLE). Also host-side
+/// rows: title_resident (mincore), malloc zones, mirror_cache entries, host_own buffers, scanner
+/// skip/read under `VICTORY_SCAN_RESIDENT`.
 fn memory_summary_line(presented: u64) {
     #[cfg(target_os = "macos")]
     let footprint_mib = victory_platform::mem::footprint() >> 20;
     #[cfg(not(target_os = "macos"))]
     let footprint_mib = 0usize;
+    #[cfg(target_os = "macos")]
+    let malloc_mib = victory_platform::mem::malloc_in_use_bytes() >> 20;
+    #[cfg(not(target_os = "macos"))]
+    let malloc_mib = 0usize;
+    let (scan_skip_mib, scan_read_mib, scan_check_mismatch) =
+        super::textures::scan_resident_stats_mib();
     // Best-effort snapshot without waiting on TITLE.
     let snap = match TITLE.try_lock() {
         Ok(guard) => {
@@ -3931,6 +3939,7 @@ fn memory_summary_line(presented: u64) {
                     presented,
                     footprint_mib,
                     title_touched_mib = 0u64,
+                    title_resident_mib = 0u64,
                     metal_tex_mib = 0u64,
                     metal_buf_mib = 0u64,
                     metal_rt_mib = 0u64,
@@ -3940,6 +3949,13 @@ fn memory_summary_line(presented: u64) {
                     metal_heap_mib = 0u64,
                     metal_heap_gap_mib = 0u64,
                     metal_own_buf_mib = 0u64,
+                    malloc_mib,
+                    mirror_cache_n = 0usize,
+                    host_own_mib = 0u64,
+                    entry_pages = 0usize,
+                    scan_skip_mib,
+                    scan_read_mib,
+                    scan_check_mismatch,
                     "memory summary"
                 );
                 return;
@@ -3947,11 +3963,20 @@ fn memory_summary_line(presented: u64) {
             let t = &shared.0;
             let pools = t.host.memory();
             let (_, tables) = pools.mappings();
-            let mut pool_lens = std::collections::HashMap::<usize, usize>::new();
+            let mut pool_lens = std::collections::HashMap::<usize, (usize, usize)>::new();
             for (_, _, p, _) in &tables {
-                pool_lens.insert(p.id, p.len);
+                pool_lens.entry(p.id).or_insert((p.base, p.len));
             }
-            let title_touched_mib = pool_lens.values().map(|&l| l as u64).sum::<u64>() >> 20;
+            let title_touched_mib =
+                pool_lens.values().map(|&(_, l)| l as u64).sum::<u64>() >> 20;
+            #[cfg(target_os = "macos")]
+            let title_resident_mib = pool_lens
+                .values()
+                .map(|&(base, len)| victory_platform::mem::resident_bytes(base, len) as u64)
+                .sum::<u64>()
+                >> 20;
+            #[cfg(not(target_os = "macos"))]
+            let title_resident_mib = title_touched_mib;
             let mut metal_tex = 0u64;
             let mut metal_rt = 0u64;
             let mut metal_ml_elig = 0u64;
@@ -3977,8 +4002,10 @@ fn memory_summary_line(presented: u64) {
                 victory_backend::backend::ComputeBackend::allocated_bytes(&t.host.backend);
             let metal_tex_mib = metal_tex >> 20;
             let metal_buf_mib = metal_all.saturating_sub(metal_tex) >> 20;
+            let (mirror_cache_n, host_own_mib, entry_pages) = t.host.host_memory_counters();
             (
                 title_touched_mib,
+                title_resident_mib,
                 metal_tex_mib,
                 metal_buf_mib,
                 metal_rt >> 20,
@@ -3988,12 +4015,18 @@ fn memory_summary_line(presented: u64) {
                 classes.heap >> 20,
                 classes.heap_gap >> 20,
                 classes.own >> 20,
+                mirror_cache_n,
+                host_own_mib,
+                entry_pages,
             )
         }
-        Err(_) => (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64),
+        Err(_) => (
+            0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0usize, 0u64, 0usize,
+        ),
     };
     let (
         title_touched_mib,
+        title_resident_mib,
         metal_tex_mib,
         metal_buf_mib,
         metal_rt_mib,
@@ -4003,11 +4036,15 @@ fn memory_summary_line(presented: u64) {
         metal_heap_mib,
         metal_heap_gap_mib,
         metal_own_buf_mib,
+        mirror_cache_n,
+        host_own_mib,
+        entry_pages,
     ) = snap;
     tracing::info!(
         presented,
         footprint_mib,
         title_touched_mib,
+        title_resident_mib,
         metal_tex_mib,
         metal_buf_mib,
         metal_rt_mib,
@@ -4017,6 +4054,13 @@ fn memory_summary_line(presented: u64) {
         metal_heap_mib,
         metal_heap_gap_mib,
         metal_own_buf_mib,
+        malloc_mib,
+        mirror_cache_n,
+        host_own_mib,
+        entry_pages,
+        scan_skip_mib,
+        scan_read_mib,
+        scan_check_mismatch,
         "memory summary"
     );
 }
