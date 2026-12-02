@@ -140,6 +140,8 @@ impl ThreadTeb {
     fn new() -> ThreadTeb {
         #[cfg(target_arch = "x86_64")]
         super::seh::install();
+        #[cfg(not(target_arch = "x86_64"))]
+        super::seh::install_panic_hook();
         let layout = Layout::from_size_align(TEB_SIZE, 0x1000).expect("layout");
         // SAFETY: a non-zero layout.
         let teb = unsafe { alloc_zeroed(layout) };

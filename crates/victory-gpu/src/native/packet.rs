@@ -144,8 +144,8 @@ pub(crate) fn wait_if_encoding() {
     if on_worker() {
         return;
     }
-    // TITLE-free pumps publish PACKET_TITLE; guest must not alias &mut Title.
-    if super::exec::title_free() {
+    // TITLE-free pumps / split TRANSLATE: guest must not alias &mut Title mid-window.
+    if super::exec::title_free() || super::exec::split() {
         while super::exec::encoding_active() {
             std::thread::yield_now();
         }

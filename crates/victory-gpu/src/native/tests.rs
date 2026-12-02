@@ -69,6 +69,7 @@ fn volume_view_mips_and_full_depth_reach_the_backend() {
         depth_or_layers: 24,
         mips: 2,
         unordered_access: true,
+        shader_resource: true,
         ..TextureDesc::d2(Format::Rgb10a2Unorm, 24, 16)
     });
     let key = Rc::as_ptr(&texture) as usize;

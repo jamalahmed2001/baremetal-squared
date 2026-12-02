@@ -72,6 +72,7 @@ pub(crate) mod resource_local;
 pub(crate) mod heap_mirror;
 pub(crate) mod inplace_entries;
 pub(crate) mod mapped_read;
+pub(crate) mod share_root;
 pub mod host;
 pub mod list;
 pub mod memory;
@@ -105,6 +106,9 @@ pub use glue::{
 pub fn safe_read(at: *const u8, out: &mut [u8]) -> bool {
     #[cfg(target_os = "macos")]
     {
+        if title_tex_release::wanted() {
+            title_tex_release::ensure_present(at as usize, out.len());
+        }
         unsafe extern "C" {
             static mach_task_self_: u32;
             fn mach_vm_read_overwrite(

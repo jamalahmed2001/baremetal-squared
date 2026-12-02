@@ -24,6 +24,7 @@ libc = "0.2"
 tracing.workspace = true
 objc2-quartz-core = "0.3"
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColorSpace"] }
+victory-platform.workspace = true
 
 [lints]
 workspace = true

@@ -31,6 +31,7 @@
 //! last.
 
 pub mod context;
+pub mod host_trap;
 pub mod unwind;
 
 #[cfg(any(target_arch = "x86_64", test))]
@@ -50,6 +51,7 @@ pub use dispatch::{
 };
 #[cfg(target_arch = "x86_64")]
 pub use signal::install;
+pub use host_trap::{enabled as host_trap_enabled, install_panic_hook, note_metal_cb_fail};
 
 /// The functions title code calls (bound by name in `victory-hle`).
 pub mod api {

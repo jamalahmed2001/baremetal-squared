@@ -120,13 +120,17 @@ impl Pairs {
     }
 
     /// Pool `pool` was released: its pairs are free for other pools.
-    pub fn release(&mut self, pool: usize) {
-        for k in &mut self.keys {
+    /// Returns the 1-based pair indices that were cleared.
+    pub fn release(&mut self, pool: usize) -> Vec<u32> {
+        let mut freed = Vec::new();
+        for (idx, k) in self.keys.iter_mut().enumerate() {
             if k.is_some_and(|k| k.pool == pool) {
                 *k = None;
                 self.epoch += 1;
+                freed.push(idx as u32 + 1);
             }
         }
+        freed
     }
 
     /// The bytes of the pool a pair shows: from `chunk * CHUNK`, a chunk and a page long, as far

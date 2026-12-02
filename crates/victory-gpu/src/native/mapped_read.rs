@@ -3,6 +3,7 @@
 //! Rule: every in-place title read goes through [`with_pinned_title`] (pin → leaf read → unpin).
 //! A pinned reader takes no lock and never waits. Anything that cannot pin uses `safe_read`.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use super::memory::PoolTable;
@@ -12,6 +13,53 @@ pub(crate) enum Mode {
     Off,
     Use,
     Check,
+}
+
+static CHECKS: AtomicU64 = AtomicU64::new(0);
+static AGREES: AtomicU64 = AtomicU64::new(0);
+static RACES: AtomicU64 = AtomicU64::new(0);
+static ERRORS: AtomicU64 = AtomicU64::new(0);
+
+fn note_check(outcome: CheckCompare) {
+    CHECKS.fetch_add(1, Ordering::Relaxed);
+    match outcome {
+        CheckCompare::Agree => {
+            AGREES.fetch_add(1, Ordering::Relaxed);
+        }
+        CheckCompare::Race => {
+            RACES.fetch_add(1, Ordering::Relaxed);
+        }
+        CheckCompare::Persistent => {
+            ERRORS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+extern "C" fn print_check_summary() {
+    let checks = CHECKS.load(Ordering::Relaxed);
+    if checks == 0 {
+        return;
+    }
+    tracing::warn!(
+        checks,
+        agree = AGREES.load(Ordering::Relaxed),
+        race = RACES.load(Ordering::Relaxed),
+        error = ERRORS.load(Ordering::Relaxed),
+        "VICTORY_MAPPED_READ=check summary"
+    );
+}
+
+fn install_check_summary() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        // SAFETY: libc atexit; handler only loads atomics and logs.
+        unsafe extern "C" {
+            fn atexit(f: extern "C" fn()) -> i32;
+        }
+        unsafe {
+            let _ = atexit(print_check_summary);
+        }
+    });
 }
 
 pub(crate) fn mode() -> Mode {
@@ -27,6 +75,9 @@ pub(crate) fn mode() -> Mode {
                 ?m,
                 "VICTORY_MAPPED_READ: title reads via PoolTable (no mach_vm_read_overwrite when mapped)"
             );
+        }
+        if m == Mode::Check {
+            install_check_summary();
         }
         m
     })
@@ -75,6 +126,10 @@ pub(crate) fn with_pinned_title<R>(
     len: usize,
     read: impl FnOnce() -> R,
 ) -> Option<R> {
+    #[cfg(target_os = "macos")]
+    if super::title_tex_release::wanted() {
+        super::title_tex_release::ensure_present(at, len);
+    }
     let pin = memory.pin_mapped(at, len)?;
     let out = read();
     drop(pin);
@@ -107,15 +162,35 @@ pub(crate) fn read_inplace(memory: &PoolTable, at: usize, out: &mut [u8]) -> Opt
 /// Result of a `=check` compare of `safe_read` vs title memcpy under one pin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CheckCompare {
-    /// Both passes agreed (first or after stable re-read).
+    /// Both passes agreed on the first try (quiet span).
     Agree,
-    /// Still disagreed after re-read under the same pin (not a one-shot race).
+    /// Title memory moved between passes — keep the direct (mapped) view; not an ERROR.
+    Race,
+    /// Both sides stable across re-read and still unequal — real mismatch (fail closed to safe).
     Persistent,
 }
 
+/// After a disagreeing first pass: race if either side moved or the re-read settled; ERROR only
+/// when both snapshots are unchanged and still unequal.
+pub(crate) fn classify_check(
+    safe1: &[u8],
+    direct1: &[u8],
+    ok2: bool,
+    safe2: &[u8],
+    direct2: &[u8],
+) -> CheckCompare {
+    if ok2 && safe2 == direct2 {
+        return CheckCompare::Race;
+    }
+    if ok2 && (safe2 != safe1 || direct2 != direct1) {
+        return CheckCompare::Race;
+    }
+    CheckCompare::Persistent
+}
+
 /// Under one pin: `safe_read` into `out`, memcpy into a side buffer, compare.
-/// A title write between the two passes is a compare race — re-read both before
-/// treating it as a real mismatch. Mapping cannot change while pinned.
+/// A title write between the two passes is a compare race — re-read both; if either side still
+/// moves, keep direct. Mapping cannot change while pinned.
 pub(crate) fn compare_safe_and_direct_under_pin(
     at: usize,
     out: &mut [u8],
@@ -128,27 +203,30 @@ pub(crate) fn compare_safe_and_direct_under_pin(
     if safe_ok && out == direct.as_slice() {
         return CheckCompare::Agree;
     }
-    // Stable re-read under the same pin.
+    let safe1 = out.to_vec();
+    let direct1 = direct;
     let mut safe2 = vec![0u8; out.len()];
     let mut direct2 = vec![0u8; out.len()];
     let ok2 = crate::native::safe_read(at as *const u8, &mut safe2);
     copy_mapped(at, &mut direct2);
-    if ok2 && safe2 == direct2 {
-        out.copy_from_slice(&safe2);
-        return CheckCompare::Agree;
+    let outcome = classify_check(&safe1, &direct1, ok2, &safe2, &direct2);
+    match outcome {
+        CheckCompare::Agree => {}
+        CheckCompare::Race => out.copy_from_slice(&direct2),
+        CheckCompare::Persistent if ok2 => out.copy_from_slice(&safe2),
+        CheckCompare::Persistent => {}
     }
-    if ok2 {
-        out.copy_from_slice(&safe2);
-    }
-    CheckCompare::Persistent
+    outcome
 }
 
 /// `VICTORY_MAPPED_READ=check` prepare path: pin, compare safe vs direct, stable re-read on
-/// disagreement. `None` = cannot pin → caller falls back. `out` keeps safe bytes.
+/// disagreement. `None` = cannot pin → caller falls back. Race keeps direct; Persistent keeps safe.
 pub(crate) fn check_read_whole(memory: &PoolTable, at: usize, out: &mut [u8]) -> Option<bool> {
     with_pinned_title(memory, at, out.len(), || {
-        match compare_safe_and_direct_under_pin(at, out, || {}) {
-            CheckCompare::Agree => true,
+        let outcome = compare_safe_and_direct_under_pin(at, out, || {});
+        note_check(outcome);
+        match outcome {
+            CheckCompare::Agree | CheckCompare::Race => true,
             CheckCompare::Persistent => {
                 tracing::error!(
                     at = format_args!("{at:#x}"),
@@ -331,8 +409,6 @@ mod tests {
         assert!(loads(false, true, false), "flag off keeps records_readable loads");
     }
 
-    /// Title write between safe and direct looks like a mismatch; stable re-read under the pin
-    /// must clear it (compare race, not a stale view).
     #[test]
     fn check_compare_race_cleared_by_stable_reread() {
         let mut pages = vec![0x11u8; 0x1000];
@@ -350,12 +426,33 @@ mod tests {
         let mut out = vec![0u8; 0x800];
         let outcome = with_pinned_title(&t, at, out.len(), || {
             compare_safe_and_direct_under_pin(at, &mut out, || {
-                // Race: title streams new bytes after safe_read, before memcpy.
                 pages[..0x800].fill(0x22);
             })
         });
-        assert_eq!(outcome, Some(CheckCompare::Agree), "re-read must clear a one-shot race");
-        assert!(out.iter().all(|&b| b == 0x22), "out keeps the stable safe bytes");
+        assert_eq!(outcome, Some(CheckCompare::Race), "settled re-read is a race, not ERROR");
+        assert!(out.iter().all(|&b| b == 0x22), "out keeps the direct/fresh bytes");
+    }
+
+    #[test]
+    fn classify_moving_between_passes_is_race_not_error() {
+        let safe1 = [1u8, 1, 1, 1];
+        let direct1 = [2u8, 2, 2, 2];
+        let safe2 = [3u8, 3, 3, 3];
+        let direct2 = [4u8, 4, 4, 4];
+        assert_eq!(
+            classify_check(&safe1, &direct1, true, &safe2, &direct2),
+            CheckCompare::Race
+        );
+    }
+
+    #[test]
+    fn classify_frozen_unequal_is_persistent_error() {
+        let safe = [1u8, 1, 1, 1];
+        let direct = [2u8, 2, 2, 2];
+        assert_eq!(
+            classify_check(&safe, &direct, true, &safe, &direct),
+            CheckCompare::Persistent
+        );
     }
 
     #[test]

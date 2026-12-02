@@ -1,11 +1,15 @@
 //! `VICTORY_EXEC`: per-title-queue execute without TITLE across pump/Metal.
-//! `=parallel` pumps queues concurrently (step 3); `=check` fail-closes unfenced shared touches.
+//! `=parallel` / `=check`: legacy concurrent pumps (unused once `=split` lands).
+//! `=split` / `=split-check`: TRANSLATE (queue-local effects) then serial COMMIT.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
+use crate::hold::{self, Fifo, Translated};
+use super::list::NativeList;
 use super::title::Title;
 use victory_metal::metal::Metal;
 
@@ -14,16 +18,22 @@ pub(crate) enum Mode {
     Off,
     Check,
     Parallel,
+    /// TRANSLATE off TITLE → effect list; COMMIT serial (shared host / Metal).
+    Split,
+    /// Compare translate effect list to a second walk; fail closed on mismatch.
+    SplitCheck,
 }
 
 thread_local! {
     static OVERRIDE: Cell<Option<Mode>> = const { Cell::new(None) };
     static CURRENT_QUEUE: Cell<Option<usize>> = const { Cell::new(None) };
+    /// COMMIT already ran shared prep (follow / remirror / spans); execute skips them.
+    static SPLIT_COMMIT_PREPPED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Process-wide test override so scoped threads see the same `VICTORY_EXEC` mode.
 #[cfg(test)]
-static TEST_MODE: AtomicU8 = AtomicU8::new(0); // 0=unset, 1=Off, 2=Check, 3=Parallel
+static TEST_MODE: AtomicU8 = AtomicU8::new(0); // 0=unset, 1=Off, 2=Check, 3=Parallel, 4=Split, 5=SplitCheck
 
 pub(crate) fn mode() -> Mode {
     #[cfg(test)]
@@ -31,6 +41,8 @@ pub(crate) fn mode() -> Mode {
         1 => return Mode::Off,
         2 => return Mode::Check,
         3 => return Mode::Parallel,
+        4 => return Mode::Split,
+        5 => return Mode::SplitCheck,
         _ => {}
     }
     if let Some(m) = OVERRIDE.get() {
@@ -38,20 +50,54 @@ pub(crate) fn mode() -> Mode {
     }
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let m = match std::env::var("VICTORY_EXEC").ok().as_deref().map(str::trim) {
+        let raw = std::env::var("VICTORY_EXEC").ok();
+        let m = match raw.as_deref().map(str::trim) {
             None | Some("" | "0") => Mode::Off,
             Some("check") => Mode::Check,
-            Some("parallel" | "1") => Mode::Parallel,
-            Some(_) => Mode::Parallel,
+            Some("split") => Mode::Split,
+            Some("split-check") => Mode::SplitCheck,
+            Some("parallel" | "1") => {
+                if std::env::var("VICTORY_EXEC_ALLOW_PARALLEL").as_deref() == Ok("1") {
+                    Mode::Parallel
+                } else {
+                    tracing::error!(
+                        "VICTORY_EXEC=parallel refused without VICTORY_EXEC_ALLOW_PARALLEL=1; using Off"
+                    );
+                    Mode::Off
+                }
+            }
+            Some(other) => {
+                tracing::error!(value = other, "unknown VICTORY_EXEC value; using Off");
+                Mode::Off
+            }
         };
         if m != Mode::Off {
             tracing::info!(
                 ?m,
-                "VICTORY_EXEC: per-queue pending FIFOs; parallel multi-queue replay; check fail-closes unfenced shared touches"
+                "VICTORY_EXEC: split=translate/commit; parallel only with VICTORY_EXEC_ALLOW_PARALLEL=1; check/split-check fail-closed"
             );
         }
         m
     })
+}
+
+/// Parse helper for unit tests (mirrors [`mode`] env rules without OnceLock).
+#[cfg(test)]
+pub(crate) fn parse_mode(v: Option<&str>, allow_parallel: bool) -> Mode {
+    match v.map(str::trim) {
+        None | Some("" | "0") => Mode::Off,
+        Some("check") => Mode::Check,
+        Some("split") => Mode::Split,
+        Some("split-check") => Mode::SplitCheck,
+        Some("parallel" | "1") => {
+            if allow_parallel {
+                Mode::Parallel
+            } else {
+                Mode::Off
+            }
+        }
+        Some(_) => Mode::Off,
+    }
 }
 
 pub(crate) fn parallel() -> bool {
@@ -60,6 +106,177 @@ pub(crate) fn parallel() -> bool {
 
 pub(crate) fn checking() -> bool {
     matches!(mode(), Mode::Check)
+}
+
+pub(crate) fn split() -> bool {
+    matches!(mode(), Mode::Split | Mode::SplitCheck)
+}
+
+pub(crate) fn split_checking() -> bool {
+    matches!(mode(), Mode::SplitCheck)
+}
+
+/// `VICTORY_EXEC_THREADS=<n>|auto`: parallel TRANSLATE workers (split only). 0/unset = serial.
+pub(crate) fn exec_threads() -> usize {
+    if !split() {
+        return 0;
+    }
+    #[cfg(test)]
+    if let Some(n) = TEST_THREADS.load(Ordering::Acquire).checked_sub(1) {
+        return n;
+    }
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| match std::env::var("VICTORY_EXEC_THREADS").ok().as_deref().map(str::trim) {
+        None | Some("" | "0" | "off") => 0,
+        Some("auto") => std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .saturating_sub(2)
+            .clamp(2, 8),
+        Some(v) => v.parse::<usize>().ok().unwrap_or(0).min(16),
+    })
+}
+
+#[cfg(test)]
+static TEST_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn with_exec_threads<R>(n: usize, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_THREADS.swap(n + 1, Ordering::AcqRel);
+    let r = f();
+    TEST_THREADS.store(prev, Ordering::Release);
+    r
+}
+
+/// Inline below this many queues (no pool wake / join park).
+pub(crate) const EXEC_THREADS_INLINE_BELOW: usize = 2;
+
+static EXEC_POOL_INLINE: AtomicU64 = AtomicU64::new(0);
+static EXEC_POOL_PARALLEL: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn exec_pool_stats() -> (u64, u64) {
+    (
+        EXEC_POOL_INLINE.load(Ordering::Relaxed),
+        EXEC_POOL_PARALLEL.load(Ordering::Relaxed),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn exec_pool_stats_reset() {
+    EXEC_POOL_INLINE.store(0, Ordering::Relaxed);
+    EXEC_POOL_PARALLEL.store(0, Ordering::Relaxed);
+}
+
+struct TranslatePool {
+    tx: std::sync::mpsc::Sender<PoolMsg>,
+}
+
+enum PoolMsg {
+    Batch {
+        next: Arc<AtomicUsize>,
+        end: usize,
+        f: Arc<dyn Fn(usize) + Send + Sync + 'static>,
+        done: Arc<(Mutex<usize>, std::sync::Condvar)>,
+    },
+}
+
+fn translate_pool() -> &'static TranslatePool {
+    static POOL: OnceLock<TranslatePool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<PoolMsg>();
+        let rx = Arc::new(Mutex::new(rx));
+        for i in 0..16usize {
+            let rx = rx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("victory exec translate {i}"))
+                .spawn(move || loop {
+                    let msg = {
+                        let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.recv()
+                    };
+                    let Ok(PoolMsg::Batch {
+                        next,
+                        end,
+                        f,
+                        done,
+                    }) = msg
+                    else {
+                        break;
+                    };
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= end {
+                            break;
+                        }
+                        f(i);
+                    }
+                    let (lock, cv) = &*done;
+                    let mut left = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *left = left.saturating_sub(1);
+                    if *left == 0 {
+                        cv.notify_one();
+                    }
+                });
+        }
+        TranslatePool { tx }
+    })
+}
+
+/// Run `f(i)` for `i in 0..n` on the persistent translate pool (or inline when small).
+pub(crate) fn map_translate_indices(
+    n: usize,
+    threads: usize,
+    f: impl Fn(usize) + Send + Sync + 'static,
+) {
+    if n == 0 {
+        return;
+    }
+    let threads = threads.min(n).max(1);
+    if threads <= 1 || n < EXEC_THREADS_INLINE_BELOW {
+        EXEC_POOL_INLINE.fetch_add(1, Ordering::Relaxed);
+        for i in 0..n {
+            f(i);
+        }
+        return;
+    }
+    EXEC_POOL_PARALLEL.fetch_add(1, Ordering::Relaxed);
+    let f = Arc::new(f);
+    let next = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new((Mutex::new(threads), std::sync::Condvar::new()));
+    let pool = translate_pool();
+    for _ in 0..threads {
+        pool.tx
+            .send(PoolMsg::Batch {
+                next: next.clone(),
+                end: n,
+                f: f.clone(),
+                done: done.clone(),
+            })
+            .expect("exec translate pool alive");
+    }
+    let (lock, cv) = &*done;
+    let mut left = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while *left > 0 {
+        left = cv.wait(left).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// True while [`Title::commit_effects`] runs shared prep once for a split submit.
+pub(crate) fn split_commit_prepped() -> bool {
+    SPLIT_COMMIT_PREPPED.get()
+}
+
+/// Run `f` with execute skipping shared remirror/follow/spans (already done at COMMIT).
+pub(crate) fn with_split_commit_prep<R>(f: impl FnOnce() -> R) -> R {
+    let prev = SPLIT_COMMIT_PREPPED.replace(true);
+    let r = f();
+    SPLIT_COMMIT_PREPPED.set(prev);
+    r
+}
+
+/// Queue id for the piece currently under encode / COMMIT execute (encode_replay shard).
+pub(crate) fn current_queue() -> Option<usize> {
+    CURRENT_QUEUE.get()
 }
 
 /// TITLE-free pump path (`=parallel` or overlapping `=check`).
@@ -73,6 +290,8 @@ pub(crate) fn with_mode<R>(m: Mode, f: impl FnOnce() -> R) -> R {
         Mode::Off => 1u8,
         Mode::Check => 2,
         Mode::Parallel => 3,
+        Mode::Split => 4,
+        Mode::SplitCheck => 5,
     };
     let prev_atomic = TEST_MODE.swap(code, Ordering::AcqRel);
     let prev = OVERRIDE.replace(Some(m));
@@ -80,6 +299,130 @@ pub(crate) fn with_mode<R>(m: Mode, f: impl FnOnce() -> R) -> R {
     OVERRIDE.set(prev);
     TEST_MODE.store(prev_atomic, Ordering::Release);
     r
+}
+
+/// Ordered COMMIT work from a queue TRANSLATE (VICTORY_EXEC=split).
+#[derive(Clone)]
+pub(crate) enum Effect {
+    ExecutePiece {
+        queue: usize,
+        lists: Vec<Rc<NativeList<Metal>>>,
+    },
+    Signal {
+        token: usize,
+        value: u64,
+    },
+    RetireWait {
+        token: usize,
+    },
+}
+
+impl PartialEq for Effect {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Effect::ExecutePiece {
+                    queue: q1,
+                    lists: a,
+                },
+                Effect::ExecutePiece {
+                    queue: q2,
+                    lists: b,
+                },
+            ) => {
+                q1 == q2
+                    && a.len() == b.len()
+                    && a.iter().zip(b.iter()).all(|(x, y)| Rc::ptr_eq(x, y))
+            }
+            (
+                Effect::Signal {
+                    token: t1,
+                    value: v1,
+                },
+                Effect::Signal {
+                    token: t2,
+                    value: v2,
+                },
+            ) => t1 == t2 && v1 == v2,
+            (Effect::RetireWait { token: t1 }, Effect::RetireWait { token: t2 }) => t1 == t2,
+            _ => false,
+        }
+    }
+}
+impl Eq for Effect {}
+
+/// Comparable shape for split-check / unit tests (no Rc pointers).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EffectKind {
+    Execute { queue: usize, segments: usize },
+    Signal { token: usize, value: u64 },
+    RetireWait { token: usize },
+}
+
+impl Effect {
+    pub(crate) fn kind(&self) -> EffectKind {
+        match self {
+            Effect::ExecutePiece { queue, lists } => EffectKind::Execute {
+                queue: *queue,
+                segments: lists.len(),
+            },
+            Effect::Signal { token, value } => EffectKind::Signal {
+                token: *token,
+                value: *value,
+            },
+            Effect::RetireWait { token } => EffectKind::RetireWait { token: *token },
+        }
+    }
+}
+
+fn effects_from_translated(
+    queue: usize,
+    translated: Vec<Translated<Rc<NativeList<Metal>>>>,
+) -> Vec<Effect> {
+    translated
+        .into_iter()
+        .map(|t| match t {
+            Translated::Piece(lists) => Effect::ExecutePiece { queue, lists },
+            Translated::Signal(token, value) => Effect::Signal { token, value },
+            Translated::RetireWait(token) => Effect::RetireWait { token },
+        })
+        .collect()
+}
+
+/// TRANSLATE one queue FIFO into effects (no shared host writes).
+pub(crate) fn translate_queue_fifo(
+    queue: usize,
+    fifo: &mut Fifo<Rc<NativeList<Metal>>>,
+    read: &dyn Fn(u64, u8) -> Option<u64>,
+    fence: &dyn Fn(usize) -> u64,
+) -> Vec<Effect> {
+    effects_from_translated(queue, hold::translate_fifo(fifo, read, fence))
+}
+
+/// Second walk for split-check (must match [`translate_queue_fifo`]).
+pub(crate) fn translate_queue_fifo_check(
+    queue: usize,
+    fifo: &mut Fifo<Rc<NativeList<Metal>>>,
+    read: &dyn Fn(u64, u8) -> Option<u64>,
+    fence: &dyn Fn(usize) -> u64,
+) -> Vec<Effect> {
+    translate_queue_fifo(queue, fifo, read, fence)
+}
+
+static COMMIT_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Serial COMMIT gate: one submit applies effects; others wait (tests submit-during-commit).
+pub(crate) fn with_commit<R>(f: impl FnOnce() -> R) -> R {
+    while COMMIT_BUSY.swap(true, Ordering::AcqRel) {
+        std::thread::yield_now();
+    }
+    let r = f();
+    COMMIT_BUSY.store(false, Ordering::Release);
+    r
+}
+
+pub(crate) fn commit_busy() -> bool {
+    COMMIT_BUSY.load(Ordering::Acquire)
 }
 
 /// Mutable sites. Per-queue encode_replay is not listed (sharded by CURRENT_QUEUE).
@@ -331,9 +674,17 @@ fn leave_queue(queue: usize) {
     QUEUE_BUSY[queue_slot(queue)].store(false, Ordering::Release);
 }
 
-/// True while any per-queue encode is in pump_title_free.
+/// True while any per-queue encode is in pump_title_free, or split TRANSLATE holds the gate.
 pub(crate) fn encoding_active() -> bool {
     ACTIVE_ENCODES.load(Ordering::Acquire) > 0
+}
+
+/// Hold the encode gate across TITLE-free split TRANSLATE so with_title waits.
+pub(crate) fn with_translate_gate<R>(f: impl FnOnce() -> R) -> R {
+    ACTIVE_ENCODES.fetch_add(1, Ordering::AcqRel);
+    let r = f();
+    ACTIVE_ENCODES.fetch_sub(1, Ordering::AcqRel);
+    r
 }
 
 pub(crate) fn active_encodes() -> u32 {
@@ -396,6 +747,92 @@ pub(crate) fn reset_counters() {
     REFUSED.store(0, Ordering::Relaxed);
     WAITED.store(0, Ordering::Relaxed);
     GPU_EPOCH.store(0, Ordering::Relaxed);
+    COMMIT_BUSY.store(false, Ordering::Relaxed);
+}
+
+/// One queue's taken FIFO + translate output (slots filled by [`translate_jobs`]).
+pub(crate) struct TranslateJob {
+    pub queue: usize,
+    pub fifo: Fifo<Rc<NativeList<Metal>>>,
+    pub effects: Vec<Effect>,
+}
+
+/// TRANSLATE jobs (optional pool). Caller runs split-check against serial separately.
+pub(crate) fn translate_jobs(
+    jobs: &mut [TranslateJob],
+    snap: &super::title::TranslateSnap,
+    threads: usize,
+) {
+    if jobs.is_empty() {
+        return;
+    }
+    let jobs_ptr = jobs.as_mut_ptr() as usize;
+    let snap = snap.clone();
+    let n = jobs.len();
+    let workers = if threads > 1 { threads } else { 1 };
+    map_translate_indices(n, workers, move |i| {
+        // SAFETY: each index exclusive; jobs live for the call; Effects stay in-slot (!Send Rc).
+        let job = unsafe { &mut *(jobs_ptr as *mut TranslateJob).add(i) };
+        job.effects = Title::<Metal>::translate_with_snap(job.queue, &mut job.fifo, &snap);
+    });
+}
+
+/// TRANSLATE + optional split-check vs serial live, then COMMIT under the commit gate.
+pub(crate) fn split_queue(title: &mut Title<Metal>, queue: usize) {
+    let threads = exec_threads();
+    let mut queues = title.pending_queues();
+    if !queues.contains(&queue) {
+        queues.push(queue);
+        queues.sort_unstable();
+    }
+    let mut jobs: Vec<TranslateJob> = queues
+        .into_iter()
+        .map(|q| TranslateJob {
+            queue: q,
+            fifo: title.take_queue_fifo(q),
+            effects: Vec::new(),
+        })
+        .filter(|j| !j.fifo.is_empty() || j.queue == queue)
+        .collect();
+    if jobs.is_empty() {
+        return;
+    }
+    let refs: Vec<_> = jobs.iter().map(|j| &j.fifo).collect();
+    let snap = title.bake_translate_snap(&refs);
+    let serial = if split_checking() {
+        Some(
+            jobs.iter()
+                .map(|j| {
+                    let mut clone = j.fifo.clone();
+                    title.translate_live(j.queue, &mut clone)
+                })
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        None
+    };
+    let _ = title.host.publish_remirror_snap();
+    with_translate_gate(|| {
+        translate_jobs(&mut jobs, &snap, threads);
+    });
+    if let Some(serial) = serial {
+        for (job, ser) in jobs.iter().zip(serial) {
+            if job.effects != ser {
+                panic!(
+                    "VICTORY_EXEC=split-check: split≠serial queue={} split={:?} serial={:?}",
+                    job.queue,
+                    job.effects.iter().map(Effect::kind).collect::<Vec<_>>(),
+                    ser.iter().map(Effect::kind).collect::<Vec<_>>(),
+                );
+            }
+        }
+    }
+    with_commit(|| {
+        for job in jobs {
+            title.commit_effects(&job.effects);
+            title.put_queue_fifo(job.queue, job.fifo);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -407,15 +844,23 @@ mod tests {
 
     #[test]
     fn env_values_parse() {
-        let parse = |v: Option<&str>| match v {
-            None | Some("" | "0") => Mode::Off,
-            Some("check") => Mode::Check,
-            Some("parallel" | "1") => Mode::Parallel,
-            Some(_) => Mode::Parallel,
-        };
-        assert_eq!(parse(None), Mode::Off);
-        assert_eq!(parse(Some("check")), Mode::Check);
-        assert_eq!(parse(Some("parallel")), Mode::Parallel);
+        assert_eq!(parse_mode(None, false), Mode::Off);
+        assert_eq!(parse_mode(Some("check"), false), Mode::Check);
+        assert_eq!(parse_mode(Some("split"), false), Mode::Split);
+        assert_eq!(parse_mode(Some("split-check"), false), Mode::SplitCheck);
+        assert_eq!(
+            parse_mode(Some("parallel"), false),
+            Mode::Off,
+            "parallel refused without allow override"
+        );
+        assert_eq!(parse_mode(Some("parallel"), true), Mode::Parallel);
+        assert_eq!(parse_mode(Some("1"), true), Mode::Parallel);
+        assert_eq!(
+            parse_mode(Some("split_check"), false),
+            Mode::Off,
+            "unknown values must be Off"
+        );
+        assert_eq!(parse_mode(Some("on"), false), Mode::Off);
     }
 
     #[test]
@@ -605,5 +1050,255 @@ mod tests {
             "residency step must stay exclusive"
         );
         reset_counters();
+    }
+
+    #[test]
+    fn split_translate_orders_two_queues() {
+        use crate::hold::{Item, translate_fifo};
+        use std::time::Instant;
+        let mut fa = Fifo::new();
+        let mut fb = Fifo::new();
+        fa.push_back((Item::Segment("a1", vec![]), Instant::now(), true));
+        fa.push_back((Item::Segment("a2", vec![]), Instant::now(), true));
+        fb.push_back((Item::Segment("b1", vec![]), Instant::now(), true));
+        let read = |_: u64, _: u8| Some(0u64);
+        let fence = |_: usize| 0u64;
+        let ta = translate_fifo(&mut fa, &read, &fence);
+        let tb = translate_fifo(&mut fb, &read, &fence);
+        let mut kinds: Vec<EffectKind> = Vec::new();
+        for t in ta {
+            match t {
+                Translated::Piece(s) => kinds.push(EffectKind::Execute {
+                    queue: 1,
+                    segments: s.len(),
+                }),
+                _ => unreachable!(),
+            }
+        }
+        for t in tb {
+            match t {
+                Translated::Piece(s) => kinds.push(EffectKind::Execute {
+                    queue: 2,
+                    segments: s.len(),
+                }),
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(
+            kinds,
+            [
+                EffectKind::Execute {
+                    queue: 1,
+                    segments: 2
+                },
+                EffectKind::Execute {
+                    queue: 2,
+                    segments: 1
+                }
+            ]
+        );
+        assert!(fa.is_empty() && fb.is_empty());
+    }
+
+    #[test]
+    fn split_translate_fence_crosses_queues() {
+        use crate::hold::{Item, translate_fifo};
+        use std::time::Instant;
+        let mut producer = Fifo::new();
+        let mut waiter = Fifo::new();
+        producer.push_back((Item::Segment("p", vec![]), Instant::now(), true));
+        producer.push_back((Item::Signal(7, 3), Instant::now(), true));
+        waiter.push_back((Item::FenceWait(7, 3), Instant::now(), true));
+        waiter.push_back((Item::Segment("w", vec![]), Instant::now(), true));
+        let read = |_: u64, _: u8| Some(0u64);
+        let fence_blocked = |_: usize| 0u64;
+        let tp = translate_fifo(&mut producer, &read, &fence_blocked);
+        let tw_blocked = translate_fifo(&mut waiter, &read, &fence_blocked);
+        assert!(matches!(tp.last(), Some(Translated::Signal(7, 3))));
+        assert!(
+            tw_blocked.is_empty(),
+            "waiter must not retire before producer signal commits"
+        );
+        assert_eq!(waiter.len(), 2);
+        let fence_done = |t: usize| if t == 7 { 3 } else { 0 };
+        let tw = translate_fifo(&mut waiter, &read, &fence_done);
+        assert_eq!(
+            tw,
+            [
+                Translated::RetireWait(7),
+                Translated::Piece(vec!["w"])
+            ]
+        );
+    }
+
+    #[test]
+    fn submit_waits_while_commit_busy() {
+        reset_counters();
+        let ready = Barrier::new(2);
+        let saw_busy = AtomicBool::new(false);
+        let finished = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                with_commit(|| {
+                    ready.wait();
+                    std::thread::sleep(Duration::from_millis(40));
+                    assert!(commit_busy());
+                });
+                finished.fetch_add(1, Ordering::SeqCst);
+            });
+            scope.spawn(|| {
+                ready.wait();
+                while !commit_busy() {
+                    std::thread::yield_now();
+                }
+                saw_busy.store(true, Ordering::SeqCst);
+                with_commit(|| {});
+                finished.fetch_add(1, Ordering::SeqCst);
+            });
+        });
+        assert!(saw_busy.load(Ordering::SeqCst));
+        assert_eq!(finished.load(Ordering::SeqCst), 2);
+        assert!(!commit_busy());
+        reset_counters();
+    }
+
+    #[test]
+    fn split_commit_prep_flag_scopes() {
+        assert!(!split_commit_prepped());
+        with_split_commit_prep(|| {
+            assert!(split_commit_prepped());
+            with_split_commit_prep(|| assert!(split_commit_prepped()));
+            assert!(split_commit_prepped());
+        });
+        assert!(!split_commit_prepped());
+    }
+
+    #[test]
+    fn current_queue_tracks_note_check_queue() {
+        assert!(current_queue().is_none());
+        note_check_queue(3);
+        assert_eq!(current_queue(), Some(3));
+        clear_check_queue();
+        assert!(current_queue().is_none());
+    }
+
+    #[test]
+    fn translate_snap_uses_baked_values_not_live_memory() {
+        use crate::hold::Item;
+        use super::super::title::TranslateSnap;
+        use std::time::Instant;
+        let list = Rc::new(NativeList::<Metal>::default());
+        let mut fifo = Fifo::new();
+        fifo.push_back((
+            Item::Segment(
+                list,
+                vec![crate::hold::ValueWait {
+                    address: 0x1000,
+                    bytes: 4,
+                    comparison: 3,
+                    reference: 7,
+                    mask: 0xffff_ffff,
+                }],
+            ),
+            Instant::now(),
+            true,
+        ));
+        // Snap says the wait is unsatisfied (value 0); without snap a live read might differ.
+        let snap = TranslateSnap {
+            values: HashMap::from([((0x1000u64, 4u8), Some(0u64))]),
+            fence_done: HashMap::new(),
+        };
+        let effects = Title::<Metal>::translate_with_snap(1, &mut fifo, &snap);
+        assert!(
+            effects.is_empty(),
+            "blocked wait must leave the segment on the FIFO"
+        );
+        assert_eq!(fifo.len(), 1);
+    }
+
+    #[test]
+    fn split_check_compares_snap_translate_to_serial_live_shape() {
+        use crate::hold::Item;
+        use super::super::title::TranslateSnap;
+        use std::time::Instant;
+        let a = Rc::new(NativeList::<Metal>::default());
+        let mut fifo = Fifo::new();
+        fifo.push_back((Item::Segment(a, Vec::new()), Instant::now(), true));
+        let mut clone = fifo.clone();
+        let snap = TranslateSnap::default();
+        let split = Title::<Metal>::translate_with_snap(3, &mut fifo, &snap);
+        // Serial live with empty waits needs no memory; same effect list.
+        let read = |_: u64, _: u8| Some(0u64);
+        let fence = |_: usize| 0u64;
+        let serial = translate_queue_fifo(3, &mut clone, &read, &fence);
+        assert!(
+            split == serial,
+            "split snap translate must match serial live kinds={:?} vs {:?}",
+            split.iter().map(Effect::kind).collect::<Vec<_>>(),
+            serial.iter().map(Effect::kind).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn exec_threads_inlines_small_batches() {
+        exec_pool_stats_reset();
+        with_mode(Mode::Split, || {
+            with_exec_threads(4, || {
+                assert_eq!(exec_threads(), 4);
+                map_translate_indices(1, 4, |_| {});
+                assert_eq!(exec_pool_stats(), (1, 0));
+                map_translate_indices(4, 4, |_| {});
+                assert_eq!(exec_pool_stats().1, 1);
+            });
+        });
+        exec_pool_stats_reset();
+    }
+
+    #[test]
+    fn parallel_translate_matches_serial_kinds() {
+        use crate::hold::Item;
+        use super::super::title::TranslateSnap;
+        use std::time::Instant;
+        exec_pool_stats_reset();
+        with_mode(Mode::Split, || {
+            with_exec_threads(4, || {
+                let a = Rc::new(NativeList::<Metal>::default());
+                let b = Rc::new(NativeList::<Metal>::default());
+                let mut fa = Fifo::new();
+                let mut fb = Fifo::new();
+                fa.push_back((Item::Segment(a, Vec::new()), Instant::now(), true));
+                fb.push_back((Item::Segment(b, Vec::new()), Instant::now(), true));
+                let mut jobs = vec![
+                    TranslateJob {
+                        queue: 1,
+                        fifo: fa,
+                        effects: Vec::new(),
+                    },
+                    TranslateJob {
+                        queue: 2,
+                        fifo: fb,
+                        effects: Vec::new(),
+                    },
+                ];
+                let snap = TranslateSnap::default();
+                translate_jobs(&mut jobs, &snap, 4);
+                assert_eq!(
+                    jobs[0].effects.iter().map(Effect::kind).collect::<Vec<_>>(),
+                    vec![EffectKind::Execute {
+                        queue: 1,
+                        segments: 1
+                    }]
+                );
+                assert_eq!(
+                    jobs[1].effects.iter().map(Effect::kind).collect::<Vec<_>>(),
+                    vec![EffectKind::Execute {
+                        queue: 2,
+                        segments: 1
+                    }]
+                );
+                assert!(exec_pool_stats().1 >= 1);
+            });
+        });
+        exec_pool_stats_reset();
     }
 }

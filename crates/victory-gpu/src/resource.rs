@@ -622,8 +622,9 @@ fn place<'a>(
     total
 }
 
-/// Zeroed host memory standing in for GPU memory.
-pub(crate) struct Memory {
+/// Zeroed host memory standing in for GPU memory; its [`Drop`] performs the actual release
+/// (either directly or after [`Memory::drop`] hands it to the native host to outlive GPU work).
+pub(crate) struct RawMemory {
     ptr: NonNull<u8>,
     layout: Layout,
     /// Set when the memory came from the title's allocator, with these
@@ -632,7 +633,73 @@ pub(crate) struct Memory {
     /// Set when the memory came from the runtime's graphics memory
     /// ([`use_graphics_memory`]; it goes back there).
     graphics: bool,
+    #[cfg(all(test, target_os = "macos"))]
+    on_drop: Option<Box<dyn FnOnce() + Send>>,
 }
+
+// SAFETY: `RawMemory` uniquely owns its allocation; on macOS, title-allocator frees are only
+// drained on title threads outside `TITLE`.
+unsafe impl Send for RawMemory {}
+
+impl RawMemory {
+    pub(crate) fn as_ptr(&self) -> *mut u8 {
+        self.ptr.as_ptr()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn address(&self) -> u64 {
+        self.ptr.as_ptr() as u64
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn len(&self) -> u64 {
+        self.layout.size() as u64
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn attributes(&self) -> Option<u64> {
+        self.attributes
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn zeroed_with_drop(size: usize, align: usize, on_drop: impl FnOnce() + Send + 'static) -> Self {
+        let layout = Layout::from_size_align(size, align).expect("valid test layout");
+        // SAFETY: tests pass non-zero page-aligned sizes.
+        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).expect("test alloc_zeroed");
+        Self {
+            ptr,
+            layout,
+            attributes: None,
+            graphics: false,
+            on_drop: Some(Box::new(on_drop)),
+        }
+    }
+}
+
+impl Drop for RawMemory {
+    fn drop(&mut self) {
+        #[cfg(all(test, target_os = "macos"))]
+        if let Some(hook) = self.on_drop.take() {
+            hook();
+        }
+        if self.graphics {
+            if let Some(&(_, free)) = GRAPHICS_MEMORY.get() {
+                free(self.ptr.as_ptr());
+            }
+            return;
+        }
+        match (self.attributes, ALLOCATOR.get()) {
+            (Some(attributes), Some(&(_, free))) => free(self.ptr.as_ptr().cast(), attributes),
+            // SAFETY: allocated in `new` with this layout.
+            _ => unsafe { dealloc(self.ptr.as_ptr(), self.layout) },
+        }
+    }
+}
+
+/// Zeroed host memory standing in for GPU memory. On macOS under `VICTORY_DEFER_OWN_BUFFER`,
+/// [`Drop`] hands the allocation to the native host if any live or pending no-copy `own_buffer`
+/// wrap overlaps it, so GPU work in flight never reads unmapped or recycled pages.
+pub(crate) struct Memory(Option<RawMemory>);
 
 /// `(size, alignment)` to zeroed memory the host GPU reaches at its own
 /// address, null if it cannot give that.
@@ -725,12 +792,14 @@ impl Memory {
         // SAFETY: the allocator handed out `size` bytes.
         unsafe { ptr.as_ptr().write_bytes(0, layout.size()) };
         note_origin("the title's allocator", ptr.as_ptr(), layout.size());
-        Ok(Memory {
+        Ok(Memory(Some(RawMemory {
             ptr,
             layout,
             attributes: Some(attributes),
             graphics: false,
-        })
+            #[cfg(all(test, target_os = "macos"))]
+            on_drop: None,
+        })))
     }
 
     /// `size` zeroed bytes aligned to `alignment` (a power of two).
@@ -739,7 +808,16 @@ impl Memory {
     }
 
     pub(crate) fn address(&self) -> u64 {
-        self.ptr.as_ptr() as u64
+        self.as_ptr() as u64
+    }
+
+    fn as_ptr(&self) -> *mut u8 {
+        self.0.as_ref().expect("live memory").as_ptr()
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn attributes(&self) -> Option<u64> {
+        self.0.as_ref().expect("live memory").attributes()
     }
 
     fn new(info: AllocationInfo) -> Result<Memory, HRESULT> {
@@ -753,38 +831,38 @@ impl Memory {
             && let Some(ptr) = NonNull::new(alloc(layout.size(), layout.align()))
         {
             note_origin("graphics memory", ptr.as_ptr(), layout.size());
-            return Ok(Memory {
+            return Ok(Memory(Some(RawMemory {
                 ptr,
                 layout,
                 attributes: None,
                 graphics: true,
-            });
+                #[cfg(all(test, target_os = "macos"))]
+                on_drop: None,
+            })));
         }
         // SAFETY: the size is non-zero.
         let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(E_OUTOFMEMORY)?;
         note_origin("the host heap", ptr.as_ptr(), layout.size());
-        Ok(Memory {
+        Ok(Memory(Some(RawMemory {
             ptr,
             layout,
             attributes: None,
             graphics: false,
-        })
+            #[cfg(all(test, target_os = "macos"))]
+            on_drop: None,
+        })))
     }
 }
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        if self.graphics {
-            if let Some(&(_, free)) = GRAPHICS_MEMORY.get() {
-                free(self.ptr.as_ptr());
-            }
+        let Some(raw) = self.0.take() else { return };
+        #[cfg(target_os = "macos")]
+        if crate::native::host::defer_own_buffer() {
+            crate::native::glue::release_memory(raw);
             return;
         }
-        match (self.attributes, ALLOCATOR.get()) {
-            (Some(attributes), Some(&(_, free))) => free(self.ptr.as_ptr().cast(), attributes),
-            // SAFETY: allocated in `new` with this layout.
-            _ => unsafe { dealloc(self.ptr.as_ptr(), self.layout) },
-        }
+        drop(raw);
     }
 }
 
@@ -1589,12 +1667,11 @@ impl Resource {
 
     fn data(&self) -> *mut u8 {
         match self.backing {
-            Backing::Committed(ref memory) => memory.ptr.as_ptr(),
+            Backing::Committed(ref memory) => memory.as_ptr(),
             // SAFETY: placement checked the range lies inside the heap.
             Backing::Placed { heap, offset } => unsafe {
                 (*heap.cast::<Heap>())
                     .memory
-                    .ptr
                     .as_ptr()
                     .add(offset as usize)
             },
@@ -2384,7 +2461,7 @@ extern "system" fn gpu_address(this: This) -> u64 {
     if at >> 40 != 0 {
         static ONCE: [std::sync::Once; 2] = [std::sync::Once::new(), std::sync::Once::new()];
         let backing = match r.backing {
-            Backing::Committed(ref m) => format!("committed, attributes {:?}", m.attributes),
+            Backing::Committed(ref m) => format!("committed, attributes {:?}", m.attributes()),
             Backing::Placed { offset, .. } => format!("placed in a heap at {offset:#x}"),
             Backing::Address(_) => "at a title address".into(),
         };
@@ -2883,7 +2960,7 @@ mod tests {
         let heap = heap(1 << 20);
         // SAFETY: a heap we just made.
         let memory = unsafe { &(*heap.cast::<Heap>()).memory };
-        assert_eq!(memory.ptr.as_ptr() as u64 % KIB_64, 0);
+        assert_eq!(memory.as_ptr() as u64 % KIB_64, 0);
         let mut back = std::mem::MaybeUninit::<HeapDesc>::uninit();
         slot::<extern "system" fn(This, *mut HeapDesc)>(heap, 0x40)(heap, back.as_mut_ptr());
         // SAFETY: written above.
@@ -3512,7 +3589,7 @@ mod tests {
         let mut placed = null;
         assert_eq!(place(KIB_64, &buffer(KIB_64), &mut placed), S_OK);
         // SAFETY: a heap we made.
-        let base = unsafe { (*heap.cast::<Heap>()).memory.ptr.as_ptr() } as u64;
+        let base = unsafe { (*heap.cast::<Heap>()).memory.as_ptr() } as u64;
         assert_eq!(slot::<Address>(placed, 0x58)(placed), base + KIB_64);
         let mut other = null;
         assert_eq!(

@@ -398,6 +398,11 @@ extern "system" fn copy_into(
             std::slice::from_raw_parts(linear, a.linear),
         )
     };
+    victory_platform::host_writes::note_host_write(
+        victory_platform::host_writes::HostWriter::XgTileInto,
+        tiled.as_mut_ptr() as usize,
+        tiled.len(),
+    );
     let r = a
         .layout
         .tile(tiled, a.mip, a.slice, linear, row as usize, depth as usize);
@@ -435,6 +440,11 @@ extern "system" fn copy_from(
             std::slice::from_raw_parts_mut(linear, a.linear),
         )
     };
+    victory_platform::host_writes::note_host_write(
+        victory_platform::host_writes::HostWriter::XgDetileFrom,
+        linear.as_mut_ptr() as usize,
+        linear.len(),
+    );
     let r = a
         .layout
         .detile(tiled, a.mip, a.slice, linear, row as usize, depth as usize);

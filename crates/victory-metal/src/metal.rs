@@ -11,6 +11,14 @@ use objc2_metal::*;
 use std::ptr::NonNull;
 type Dev = Retained<ProtocolObject<dyn MTLDevice>>;
 
+fn pool_release_hold() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_POOL_RELEASE_HOLD").as_deref() {
+        Ok("1") | Ok("check") => true,
+        _ => false,
+    })
+}
+
 pub struct Metal {
     pub(crate) dev: Dev,
     /// Opened at creation when installed; shader compilation reports the error if absent.
@@ -83,12 +91,9 @@ pub struct Metal {
     /// fill's pointer (`ComputeBackend::note_fill`), and the fills encoded since the last commit.
     pub(crate) fill_notes: std::cell::RefCell<std::collections::HashMap<usize, String>>,
     pub(crate) cb_fills: std::cell::RefCell<Vec<String>>,
-    /// What heaps let go, kept until the command buffers made before have finished, with the
-    /// work mark then (`gfx.rs`, `Metal::keep_until_done`).
-    #[allow(clippy::type_complexity)]
-    pub(crate) kept_until_done: std::cell::RefCell<
-        std::collections::VecDeque<(u64, Vec<crate::gfx::Res>, Vec<crate::gfx::TextureObject>)>,
-    >,
+    /// What heaps let go (resources, views, and dropped heaps), kept until the command buffers
+    /// made before have finished, with the work mark then (`gfx.rs`, `Metal::keep_until_done`).
+    pub(crate) kept_until_done: crate::gfx::KeptQueue,
     /// Every sampler made, by descriptor: a heap entry holds only the sampler's ID, which Metal
     /// hands to a new sampler once the old one is freed. Few distinct descriptors exist.
     #[allow(clippy::type_complexity)]
@@ -785,26 +790,8 @@ fn compile_pool_for(cores: usize, performance: Option<usize>) -> usize {
 }
 
 fn lower_compile_priority() {
-    if std::env::var("VICTORY_THREAD_QOS")
-        .ok()
-        .as_deref()
-        .is_some_and(|v| v.eq_ignore_ascii_case("map") || v.eq_ignore_ascii_case("check"))
-    {
-        // `QOS_CLASS_UTILITY` — mapped host Utility role when VICTORY_THREAD_QOS=map|check.
-        const QOS_CLASS_UTILITY: u32 = 0x11;
-        unsafe extern "C" {
-            fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
-        }
-        unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
-        return;
-    }
-    // `QOS_CLASS_DEFAULT`; -15 is the lowest relative priority it allows (same as shader-prewarm).
-    const QOS_CLASS_DEFAULT: u32 = 0x15;
-    unsafe extern "C" {
-        fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
-    }
-    // SAFETY: libSystem's documented call, for the calling thread only.
-    unsafe { pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, -15) };
+    // Always DEFAULT/−15 (flag off and =map): same as shader-prewarm / perf/next off path.
+    victory_platform::thread::apply_compile_pool_qos();
 }
 
 /// Runs `job` on a `pipeline-compile` thread (performance cores but two, low priority).
@@ -999,10 +986,50 @@ impl ComputeBackend for Metal {
                 )
         }
         .ok_or("newBufferWithBytesNoCopy refused the range (alignment or size)")?;
+        victory_platform::host_writes::note_host_write(
+            victory_platform::host_writes::HostWriter::NocopyCreate,
+            ptr as usize,
+            len,
+        );
         Ok(Buffer {
             buf,
             base: ptr,
             pool: true,
+            gpu: Default::default(),
+            resident: Default::default(),
+            views: Default::default(),
+        })
+    }
+
+    fn wrap_title_memory_tracked(
+        &self,
+        ptr: *mut u8,
+        len: usize,
+        released: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Buffer, String> {
+        let p = NonNull::new(ptr.cast()).ok_or("null title memory")?;
+        let done = released.clone();
+        // Wait-free signal only: the deallocator can run on a Metal GCD thread, so it must never
+        // take host locks or invoke title allocators.
+        let dealloc = block2::RcBlock::new(move |_: NonNull<std::ffi::c_void>, _: usize| {
+            done.store(true, std::sync::atomic::Ordering::Release);
+        });
+        // SAFETY: the caller keeps `ptr..ptr+len` mapped until `released` becomes true.
+        let buf = unsafe {
+            self.dev
+                .newBufferWithBytesNoCopy_length_options_deallocator(
+                    p,
+                    len,
+                    MTLResourceOptions::StorageModeShared,
+                    Some(&dealloc),
+                )
+        }
+        .ok_or("newBufferWithBytesNoCopy refused the range (alignment or size)")?;
+        Ok(Buffer {
+            buf,
+            base: ptr,
+            // Short-lived host buffers stay encoder-named instead of joining the queue pool set.
+            pool: false,
             gpu: Default::default(),
             resident: Default::default(),
             views: Default::default(),
@@ -1032,17 +1059,51 @@ impl ComputeBackend for Metal {
             unsafe { crate::mem::Stitch::free(ptr, len) };
             return Err("newBufferWithBytesNoCopy refused a stitched range".into());
         };
+        victory_platform::host_writes::note_host_write(
+            victory_platform::host_writes::HostWriter::NocopyCreate,
+            ptr as usize,
+            len,
+        );
+        // Under POOL_RELEASE_HOLD, stitched spans stay encoder-named (baremetal `8a5745869`).
+        let pool = !pool_release_hold();
         Ok((
             Buffer {
                 buf,
                 base: ptr,
-                pool: true,
+                pool,
                 gpu: Default::default(),
                 resident: Default::default(),
                 views: Default::default(),
             },
             ptr,
         ))
+    }
+
+    fn wrap_title_alias(&self, ptr: *mut u8, len: usize) -> Result<Buffer, String> {
+        let p = NonNull::new(ptr.cast()).ok_or("null title alias")?;
+        // SAFETY: the caller keeps `ptr..ptr+len` mapped while the buffer and its work live.
+        let buf = unsafe {
+            self.dev
+                .newBufferWithBytesNoCopy_length_options_deallocator(
+                    p,
+                    len,
+                    MTLResourceOptions::StorageModeShared,
+                    None,
+                )
+        }
+        .ok_or("newBufferWithBytesNoCopy refused the alias range (alignment or size)")?;
+        Ok(Buffer {
+            buf,
+            base: ptr,
+            pool: false,
+            gpu: Default::default(),
+            resident: Default::default(),
+            views: Default::default(),
+        })
+    }
+
+    fn reclaim_completed(&self) {
+        self.let_go_of_done();
     }
 
     fn host_buffer(&self, len: usize) -> Result<(Buffer, *mut u8), String> {

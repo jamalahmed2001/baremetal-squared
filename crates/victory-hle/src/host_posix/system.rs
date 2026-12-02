@@ -12,9 +12,10 @@
 //! The C runtime (`api-ms-win-crt-*`) is not here.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use victory_gpu::clock;
@@ -29,6 +30,8 @@ thread_local! {
     static CURRENT_PRIORITY: Cell<i32> = const { Cell::new(0) };
     // Pseudo-handle (-2) affinity when no ThreadObject tid match yet.
     static CURRENT_AFFINITY: Cell<u64> = const { Cell::new(0) };
+    // Assigned virtual processor id under VICTORY_CPU_TOPOLOGY=unique (and tracked under =1).
+    static CURRENT_VCPU: Cell<Option<u32>> = const { Cell::new(None) };
 }
 
 fn is_current_thread(thread: *mut c_void) -> bool {
@@ -67,12 +70,13 @@ fn affinity_thread_object(thread: *mut c_void) -> Option<Arc<ThreadObject>> {
     }
 }
 
-// VICTORY_CPU_TOPOLOGY: return stored affinity on get (else full mask → ctz pins queue 0).
+// VICTORY_CPU_TOPOLOGY: honour stored affinity; =1 uses ctz(mask) as APIC; =unique assigns a live-unique id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TopologyMode {
     Off,
     Check,
     On,
+    Unique,
 }
 
 #[cfg(test)]
@@ -84,6 +88,7 @@ fn topology_mode() -> TopologyMode {
         0 => return TopologyMode::Off,
         1 => return TopologyMode::On,
         2 => return TopologyMode::Check,
+        3 => return TopologyMode::Unique,
         _ => {}
     }
     static MODE: OnceLock<TopologyMode> = OnceLock::new();
@@ -91,20 +96,25 @@ fn topology_mode() -> TopologyMode {
         None | Some("" | "0" | "off") => TopologyMode::Off,
         Some("check") => TopologyMode::Check,
         Some("1" | "on") => TopologyMode::On,
+        Some("unique") => TopologyMode::Unique,
         Some(other) => {
             tracing::warn!(
-                "VICTORY_CPU_TOPOLOGY={other:?} unknown; expected 1|on|check|0 (off)"
+                "VICTORY_CPU_TOPOLOGY={other:?} unknown; expected 1|on|unique|check|0 (off)"
             );
             TopologyMode::Off
         }
     })
 }
 
+fn topology_publishes(mode: TopologyMode) -> bool {
+    matches!(mode, TopologyMode::On | TopologyMode::Unique)
+}
+
 fn resolve_affinity_get(stored: Option<u64>, legacy: u64, mode: TopologyMode) -> u64 {
     let stored = stored.unwrap_or(legacy);
     match mode {
         TopologyMode::Off => legacy,
-        TopologyMode::On => stored,
+        TopologyMode::On | TopologyMode::Unique => stored,
         TopologyMode::Check => {
             if stored != legacy {
                 tracing::error!(
@@ -151,11 +161,214 @@ fn vcpu_from_mask(mask: u64) -> u32 {
     }
 }
 
-fn publish_vcpu(mask: u64) {
-    if topology_mode() != TopologyMode::On {
-        return;
+struct VcpuTable {
+    by_tid: HashMap<u32, u32>,
+    counts: HashMap<u32, u32>,
+}
+
+static VCPU_TABLE: LazyLock<Mutex<VcpuTable>> = LazyLock::new(|| {
+    Mutex::new(VcpuTable {
+        by_tid: HashMap::new(),
+        counts: HashMap::new(),
+    })
+});
+
+fn vcpu_stats(table: &VcpuTable) -> (u32, u32, u32) {
+    let live = table.by_tid.len() as u32;
+    let distinct = table.counts.len() as u32;
+    let sharing = table
+        .by_tid
+        .values()
+        .filter(|id| table.counts.get(id).copied().unwrap_or(0) > 1)
+        .count() as u32;
+    (distinct, live, sharing)
+}
+
+fn maybe_start_vcpu_jobwake_sampler() {
+    static START: Once = Once::new();
+    START.call_once(|| {
+        let on = match std::env::var("VICTORY_TRACE_JOBWAKE") {
+            Ok(v) => v != "0",
+            Err(_) => false,
+        };
+        if !on {
+            return;
+        }
+        std::thread::spawn(|| loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let (distinct, live, sharing) = {
+                let table = lock(&VCPU_TABLE);
+                vcpu_stats(&table)
+            };
+            if live == 0 {
+                continue;
+            }
+            tracing::warn!(distinct, live, sharing, "jobwake vcpu");
+        });
+    });
+}
+
+fn release_vcpu_locked(table: &mut VcpuTable, tid: u32) {
+    if let Some(id) = table.by_tid.remove(&tid) {
+        if let Some(c) = table.counts.get_mut(&id) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                table.counts.remove(&id);
+            }
+        }
     }
-    victory_rt::set_vcpu(vcpu_from_mask(mask));
+}
+
+/// Drop this thread's virtual processor id (CreateThread finish path).
+pub(crate) fn release_vcpu() {
+    let tid = thread::current_id();
+    {
+        let mut table = lock(&VCPU_TABLE);
+        release_vcpu_locked(&mut table, tid);
+    }
+    CURRENT_VCPU.with(|c| c.set(None));
+}
+
+fn allocate_unique_vcpu(mask: u64) -> u32 {
+    let tid = thread::current_id();
+    let allow = if mask == 0 {
+        full_affinity_mask()
+    } else {
+        mask
+    };
+    let mut table = lock(&VCPU_TABLE);
+    if let Some(&id) = table.by_tid.get(&tid) {
+        if allow & (1u64 << (id.min(63))) != 0 {
+            return id;
+        }
+        release_vcpu_locked(&mut table, tid);
+    }
+
+    let mut free: Option<u32> = None;
+    let mut least = (u32::MAX, 0u32);
+    for bit in 0u32..64 {
+        if allow & (1u64 << bit) == 0 {
+            continue;
+        }
+        let count = table.counts.get(&bit).copied().unwrap_or(0);
+        if count == 0 && free.is_none() {
+            free = Some(bit);
+        }
+        if count < least.0 {
+            least = (count, bit);
+        }
+    }
+    let id = free.unwrap_or(least.1);
+    table.by_tid.insert(tid, id);
+    *table.counts.entry(id).or_insert(0) += 1;
+    CURRENT_VCPU.with(|c| c.set(Some(id)));
+    maybe_start_vcpu_jobwake_sampler();
+    id
+}
+
+fn track_on_vcpu(id: u32) {
+    let tid = thread::current_id();
+    let mut table = lock(&VCPU_TABLE);
+    if let Some(&old) = table.by_tid.get(&tid) {
+        if old == id {
+            return;
+        }
+        release_vcpu_locked(&mut table, tid);
+    }
+    table.by_tid.insert(tid, id);
+    *table.counts.entry(id).or_insert(0) += 1;
+    CURRENT_VCPU.with(|c| c.set(Some(id)));
+    maybe_start_vcpu_jobwake_sampler();
+}
+
+fn check_vcpu_collisions(mask: u64) {
+    let ctz = vcpu_from_mask(mask);
+    // HANDLES before VCPU_TABLE (same order as store_affinity → publish).
+    let mut buckets: HashMap<u32, u32> = HashMap::new();
+    for obj in super::handles_exclusive().values() {
+        if let Object::Thread(t) = obj {
+            let m = t.affinity.load(Ordering::Relaxed);
+            if m != 0 {
+                *buckets.entry(vcpu_from_mask(m)).or_insert(0) += 1;
+            }
+        }
+    }
+    let cur = CURRENT_AFFINITY.with(|c| c.get());
+    if cur != 0 {
+        *buckets.entry(vcpu_from_mask(cur)).or_insert(0) += 1;
+    }
+    let preferred = {
+        let table = lock(&VCPU_TABLE);
+        let allow = if mask == 0 {
+            full_affinity_mask()
+        } else {
+            mask
+        };
+        let mut free: Option<u32> = None;
+        let mut least = (u32::MAX, 0u32);
+        let tid = thread::current_id();
+        for bit in 0u32..64 {
+            if allow & (1u64 << bit) == 0 {
+                continue;
+            }
+            let count = table.counts.get(&bit).copied().unwrap_or(0);
+            let count = if table.by_tid.get(&tid) == Some(&bit) {
+                count.saturating_sub(1)
+            } else {
+                count
+            };
+            if count == 0 && free.is_none() {
+                free = Some(bit);
+            }
+            if count < least.0 {
+                least = (count, bit);
+            }
+        }
+        free.unwrap_or(least.1)
+    };
+    if preferred != ctz {
+        tracing::error!(
+            mask = format_args!("{mask:#x}"),
+            ctz,
+            unique = preferred,
+            "VICTORY_CPU_TOPOLOGY=check: ctz≠unique; keeping legacy APIC path"
+        );
+    }
+    for (id, n) in buckets {
+        if n > 1 {
+            tracing::error!(
+                apic = id,
+                threads = n,
+                "VICTORY_CPU_TOPOLOGY=check: ctz APIC collision"
+            );
+        }
+    }
+}
+
+fn publish_vcpu(mask: u64) {
+    match topology_mode() {
+        TopologyMode::Off => {}
+        TopologyMode::Check => check_vcpu_collisions(mask),
+        TopologyMode::On => {
+            let id = vcpu_from_mask(mask);
+            track_on_vcpu(id);
+            victory_rt::set_vcpu(id);
+        }
+        TopologyMode::Unique => {
+            let id = allocate_unique_vcpu(mask);
+            victory_rt::set_vcpu(id);
+        }
+    }
+}
+
+fn current_vcpu_id(mask: u64) -> u32 {
+    match topology_mode() {
+        TopologyMode::Off | TopologyMode::Check => 0,
+        TopologyMode::On => vcpu_from_mask(mask),
+        TopologyMode::Unique => CURRENT_VCPU
+            .with(|c| c.get())
+            .unwrap_or_else(|| allocate_unique_vcpu(mask)),
+    }
 }
 
 fn store_affinity(thread: *mut c_void, mask: u64) {
@@ -173,7 +386,7 @@ fn store_affinity(thread: *mut c_void, mask: u64) {
 
 /// Call on a title thread after its tid is known so a mask set on its handle becomes this thread's APIC id.
 pub(crate) fn sync_vcpu_from_thread_affinity() {
-    if topology_mode() != TopologyMode::On {
+    if !topology_publishes(topology_mode()) && topology_mode() != TopologyMode::Check {
         return;
     }
     let mask = stored_affinity((-2isize) as *mut c_void).unwrap_or(0);
@@ -184,8 +397,9 @@ pub(crate) fn sync_vcpu_from_thread_affinity() {
 }
 
 fn affinity_for_get(thread: *mut c_void) -> u64 {
-    let mask = resolve_affinity_get(stored_affinity(thread), full_affinity_mask(), topology_mode());
-    if topology_mode() == TopologyMode::On && is_current_thread(thread) {
+    let mode = topology_mode();
+    let mask = resolve_affinity_get(stored_affinity(thread), full_affinity_mask(), mode);
+    if topology_publishes(mode) && is_current_thread(thread) {
         if let Some(stored) = stored_affinity(thread) {
             publish_vcpu(stored);
         }
@@ -1248,12 +1462,12 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
 
 pub extern "system" fn GetCurrentProcessorNumber() -> u32 {
     let cur = (-2isize) as *mut c_void;
-    let mask = affinity_for_get(cur);
-    vcpu_from_mask(if topology_mode() == TopologyMode::On {
-        stored_affinity(cur).unwrap_or(mask)
-    } else {
-        0
-    })
+    let _ = affinity_for_get(cur);
+    let mask = match topology_mode() {
+        TopologyMode::On | TopologyMode::Unique => stored_affinity(cur).unwrap_or(0),
+        TopologyMode::Off | TopologyMode::Check => 0,
+    };
+    current_vcpu_id(mask)
 }
 
 pub extern "system" fn GetCurrentProcessorNumberEx(out: *mut u8) -> i32 {
@@ -1955,6 +2169,13 @@ pub extern "system" fn FlsFree(index: u32) -> i32 {
     match lock(&FLS_USED).get_mut(index as usize) {
         Some(used) if *used => {
             *used = false;
+            // Windows clears the slot in every fiber; bump generation so stale
+            // per-thread values read as 0. =1 only (flag-off / =check keep old FLS live path).
+            if victory_platform::mem_strict::MemStrictMode::configured()
+                == victory_platform::mem_strict::MemStrictMode::On
+            {
+                FLS_GENERATION[index as usize].fetch_add(1, Ordering::Relaxed);
+            }
             1
         }
         _ => {
@@ -1966,6 +2187,12 @@ pub extern "system" fn FlsFree(index: u32) -> i32 {
 
 pub extern "system" fn FlsGetValue(index: u32) -> usize {
     set_error(0);
+    if victory_platform::mem_strict::MemStrictMode::configured()
+        == victory_platform::mem_strict::MemStrictMode::On
+        && !lock(&FLS_USED).get(index as usize).is_some_and(|u| *u)
+    {
+        return 0;
+    }
     let Some(generation) = FLS_GENERATION.get(index as usize) else {
         return 0;
     };
@@ -3477,6 +3704,14 @@ mod tests {
         assert_eq!(vcpu_from_mask(0x3), 0);
     }
 
+    fn reset_vcpu_table_for_test() {
+        let mut table = lock(&VCPU_TABLE);
+        table.by_tid.clear();
+        table.counts.clear();
+        CURRENT_VCPU.with(|c| c.set(None));
+        CURRENT_AFFINITY.with(|c| c.set(0));
+    }
+
     #[test]
     fn topology_on_returns_stored_group_affinity_for_current_thread() {
         // One test owns TEST_TOPOLOGY_MODE (cargo runs lib tests in parallel).
@@ -3485,6 +3720,7 @@ mod tests {
         ga[..8].copy_from_slice(&(1u64 << 5).to_le_bytes());
         let mut out = [0u8; 16];
 
+        reset_vcpu_table_for_test();
         TEST_TOPOLOGY_MODE.store(1, Ordering::SeqCst);
         assert_eq!(SetThreadGroupAffinity(cur, ga.as_ptr(), std::ptr::null_mut()), 1);
         assert_eq!(GetThreadGroupAffinity(cur, out.as_mut_ptr()), 1);
@@ -3515,8 +3751,55 @@ mod tests {
             "check mode fails closed to the legacy full mask"
         );
 
+        // =unique: masks that all ctz to 0 still get distinct in-mask ids.
+        reset_vcpu_table_for_test();
+        TEST_TOPOLOGY_MODE.store(3, Ordering::SeqCst);
+        ga[..8].copy_from_slice(&0x1u64.to_le_bytes());
+        assert_eq!(SetThreadGroupAffinity(cur, ga.as_ptr(), std::ptr::null_mut()), 1);
+        assert_eq!(GetThreadGroupAffinity(cur, out.as_mut_ptr()), 1);
+        assert_eq!(u64::from_le_bytes(out[..8].try_into().unwrap()), 0x1);
+        assert_eq!(GetCurrentProcessorNumber(), 0);
+
+        {
+            let mut table = lock(&VCPU_TABLE);
+            table.by_tid.insert(0xffff_ff01, 0);
+            *table.counts.entry(0).or_insert(0) += 1;
+        }
+        release_vcpu();
+        ga[..8].copy_from_slice(&0x3u64.to_le_bytes());
+        assert_eq!(SetThreadGroupAffinity(cur, ga.as_ptr(), std::ptr::null_mut()), 1);
+        let id_b = GetCurrentProcessorNumber();
+        assert_eq!(id_b, 1, "unique prefers free bit in mask over ctz");
+        assert_eq!(GetCurrentProcessorNumber(), id_b, "id is stable");
+
+        {
+            let mut table = lock(&VCPU_TABLE);
+            table.by_tid.insert(0xffff_ff02, 1);
+            *table.counts.entry(1).or_insert(0) += 1;
+        }
+        release_vcpu();
+        ga[..8].copy_from_slice(&0x3u64.to_le_bytes());
+        assert_eq!(SetThreadGroupAffinity(cur, ga.as_ptr(), std::ptr::null_mut()), 1);
+        assert_eq!(
+            GetCurrentProcessorNumber(),
+            0,
+            "when mask full, share least-loaded bit"
+        );
+
+        release_vcpu();
+        reset_vcpu_table_for_test();
+        TEST_TOPOLOGY_MODE.store(1, Ordering::SeqCst);
+        ga[..8].copy_from_slice(&0x7u64.to_le_bytes());
+        assert_eq!(SetThreadGroupAffinity(cur, ga.as_ptr(), std::ptr::null_mut()), 1);
+        assert_eq!(GetCurrentProcessorNumber(), 0, "=1 keeps ctz");
+
+        assert_eq!(
+            resolve_affinity_get(Some(0x7), 0x3fff, TopologyMode::Unique),
+            0x7
+        );
+
         TEST_TOPOLOGY_MODE.store(u32::MAX, Ordering::SeqCst);
-        CURRENT_AFFINITY.with(|c| c.set(0));
+        reset_vcpu_table_for_test();
     }
 }
 

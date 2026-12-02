@@ -10,12 +10,18 @@
 //! have landed. On any other OS the crate is empty.
 
 #[cfg(any(windows, target_os = "macos"))]
+pub mod host_writes;
+#[cfg(any(windows, target_os = "macos"))]
 pub mod mem;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod mem_strict;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod qos;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod sync;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod thread;
+#[cfg(target_os = "macos")]
+pub mod tex_trap;
 #[cfg(target_os = "macos")]
 pub mod watch;

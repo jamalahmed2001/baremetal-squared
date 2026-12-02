@@ -945,6 +945,11 @@ impl Drop for Writing {
 pub fn writing(at: usize, len: usize) -> Writing {
     // The length is the title's (`fread`'s size times count, saturated).
     victory_platform::mem::note_title_write("watch_writing", at, len);
+    victory_platform::host_writes::note_host_write(
+        victory_platform::host_writes::HostWriter::WatchWriting,
+        at,
+        len,
+    );
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     let mut g = guards();
     g.busy.push((first, last));
