@@ -30,15 +30,24 @@ pub(crate) fn mode() -> Mode {
 }
 
 pub(crate) fn wanted() -> bool {
-    mode() != Mode::Off
+    mode_enables_loads(mode())
 }
 
 pub(crate) fn on() -> bool {
-    mode() == Mode::Use
+    mode_is_use(mode())
 }
 
 pub(crate) fn checking() -> bool {
     mode() == Mode::Check
+}
+
+/// `=1` and `=check` both enable the direct/pin path (`=check` also compares to safe_read).
+pub(crate) fn mode_enables_loads(m: Mode) -> bool {
+    m != Mode::Off
+}
+
+pub(crate) fn mode_is_use(m: Mode) -> bool {
+    m == Mode::Use
 }
 
 /// Whether `[at, at + len)` is fully covered by the host map table at a stable generation.
@@ -62,16 +71,15 @@ pub(crate) fn copy_mapped(at: usize, out: &mut [u8]) {
 }
 
 /// Fills `out` from title `at` when the pool table covers the whole range (no kernel, no zero-fill).
-/// `None` = not fully mapped or generation moved → caller uses `safe_read`.
+/// Pins the range for the copy so a concurrent unmap waits ([`PoolTable::wait_mapped_readers`]).
+/// `None` = not fully mapped → caller uses `safe_read`.
 pub(crate) fn read_whole(memory: &PoolTable, at: usize, out: &mut [u8]) -> Option<bool> {
-    let before = memory.generation();
+    let _pin = memory.pin_mapped(at, out.len())?;
+    // Pin held: maps cannot be physically unmapped under us (xmem waits on pins).
     let whole = memory.read_mapped_whole_with(at, out, |span_at, dst| {
         copy_mapped(span_at, dst);
         true
     })?;
-    if memory.generation() != before {
-        return None;
-    }
     Some(whole)
 }
 
@@ -87,6 +95,15 @@ mod tests {
             len: 0x100_0000,
             memory_entry: None,
         }
+    }
+
+    #[test]
+    fn check_mode_enables_loads_path_not_only_use() {
+        assert!(mode_enables_loads(Mode::Check), "=check must exercise loads/pin");
+        assert!(mode_enables_loads(Mode::Use));
+        assert!(!mode_enables_loads(Mode::Off));
+        assert!(!mode_is_use(Mode::Check), "=check is not on(); remirror must key off wanted/check");
+        assert!(mode_is_use(Mode::Use));
     }
 
     #[test]
@@ -141,5 +158,42 @@ mod tests {
         t.unmapped(0x8001_0000, 0x1_0000);
         assert!(!t.fully_mapped(0x8000_0000, 0x2_0000));
         assert!(t.fully_mapped(0x8000_0000, 0x1_0000));
+    }
+
+    /// Forced schedule: pin held ⇒ wait_mapped_readers blocks until drop (unmap cannot race copy).
+    #[test]
+    fn pin_blocks_wait_until_drop_forced_schedule() {
+        use std::sync::{Arc, Barrier};
+        use std::time::{Duration, Instant};
+
+        let t = Arc::new(PoolTable::default());
+        let p = pool(1);
+        t.pool_created(&p);
+        t.mapped(0x8000_0000, 0x1_0000, &p, 0);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let t2 = Arc::clone(&t);
+        let b2 = Arc::clone(&barrier);
+        let waiter = std::thread::spawn(move || {
+            b2.wait();
+            let start = Instant::now();
+            t2.wait_mapped_readers(0x8000_0000, 0x1_0000);
+            start.elapsed()
+        });
+
+        let pin = t.pin_mapped(0x8000_0000, 0x1_0000).expect("mapped");
+        barrier.wait();
+        std::thread::sleep(Duration::from_millis(50));
+        let before_drop = Instant::now();
+        drop(pin);
+        let waited = waiter.join().expect("waiter");
+        assert!(
+            waited >= Duration::from_millis(40),
+            "wait returned too fast ({waited:?}): pin did not block unmap"
+        );
+        assert!(
+            before_drop.elapsed() < Duration::from_millis(200),
+            "drop did not release waiter promptly"
+        );
     }
 }

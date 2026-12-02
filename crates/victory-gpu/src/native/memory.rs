@@ -10,7 +10,7 @@
 //! forward per method; this crate does not depend on `victory-hle`.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
 /// The mapped prefix of `[addr, addr + len)` in [`PoolTable`].
 #[derive(Debug, PartialEq, Eq)]
@@ -39,6 +39,9 @@ pub trait PoolObserver: Send + Sync {
     fn pool_released(&self, pool: &PoolInfo);
     fn mapped(&self, at: usize, len: usize, pool: &PoolInfo, offset: usize);
     fn unmapped(&self, at: usize, len: usize);
+    /// After [`Self::unmapped`], wait until direct readers of `[at, at + len)` drop their pins
+    /// so the physical unmap cannot fault a concurrent memcpy. Default: no-op.
+    fn wait_mapped_readers(&self, _at: usize, _len: usize) {}
 }
 
 /// Called with a released pool's id once the GPU work submitted before the host heard of the
@@ -113,6 +116,9 @@ struct Inner {
     dirty: Vec<(usize, usize)>,
     /// `dirty` overflowed [`DIRTY_CAP`]: next take reports [`DirtyRanges::Full`].
     dirty_full: bool,
+    /// Half-open `[start, end)` ranges pinned by direct mapped readers (no process-wide lock
+    /// across the copy: only this table mutex briefly at pin/drop).
+    pins: Vec<(usize, usize)>,
 }
 
 impl Inner {
@@ -178,10 +184,20 @@ impl Inner {
 }
 
 /// The title page to pool table. Thread safe: the observer is called from title threads.
-#[derive(Default)]
 pub struct PoolTable {
     inner: Mutex<Inner>,
+    pin_cvar: Condvar,
     published_generation: std::sync::atomic::AtomicU64,
+}
+
+impl Default for PoolTable {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(Inner::default()),
+            pin_cvar: Condvar::new(),
+            published_generation: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
 }
 
 impl PoolTable {
@@ -512,6 +528,48 @@ impl PoolTable {
             .any(|(_, m)| g.pools.contains_key(&m.pool))
     }
 
+    /// Pin `[addr, addr + len)` for a direct read: bumps a per-range reader count under the
+    /// table mutex, then releases it for the copy. [`PoolObserver::wait_mapped_readers`] blocks
+    /// physical unmap of overlapping ranges until this guard drops. `None` if not fully mapped.
+    pub fn pin_mapped(&self, addr: usize, len: usize) -> Option<MappedPin<'_>> {
+        if len == 0 {
+            return Some(MappedPin {
+                table: self,
+                start: addr,
+                end: addr,
+            });
+        }
+        let end = addr.checked_add(len)?;
+        let mut g = self.lock();
+        if !fully_mapped_locked(&g, addr, end) {
+            return None;
+        }
+        g.pins.push((addr, end));
+        drop(g);
+        Some(MappedPin {
+            table: self,
+            start: addr,
+            end,
+        })
+    }
+
+    /// Block until no [`Self::pin_mapped`] guard overlaps `[addr, addr + len)`.
+    pub fn wait_mapped_readers(&self, addr: usize, len: usize) {
+        let Some(end) = addr.checked_add(len) else {
+            return;
+        };
+        if len == 0 {
+            return;
+        }
+        let mut g = self.lock();
+        while g.pins.iter().any(|&(a, e)| a < end && addr < e) {
+            g = self
+                .pin_cvar
+                .wait(g)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
     /// Whether every byte in `[addr, addr + len)` is mapped in a live pool.
     /// Uses the host's map table only (no `mach_vm_region` / `mach_vm_read_overwrite`).
     pub fn fully_mapped(&self, addr: u64, len: u64) -> bool {
@@ -528,18 +586,7 @@ impl PoolTable {
             return false;
         };
         let g = self.lock();
-        let mut cur = addr;
-        while cur < end {
-            let Some((&a, m)) = g.maps.range(..=cur).next_back() else {
-                return false;
-            };
-            if m.len == 0 || !g.pools.contains_key(&m.pool) || a > cur || a.saturating_add(m.len) <= cur
-            {
-                return false;
-            }
-            cur = a.saturating_add(m.len);
-        }
-        true
+        fully_mapped_locked(&g, addr, end)
     }
 
     /// Collects coalesced mapped `[start, stop)` spans overlapping `[addr, end)`.
@@ -750,6 +797,49 @@ impl PoolObserver for PoolTable {
         g.cut(at, len);
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
+
+    fn wait_mapped_readers(&self, at: usize, len: usize) {
+        PoolTable::wait_mapped_readers(self, at, len);
+    }
+}
+
+/// Guard from [`PoolTable::pin_mapped`]: keeps the title VA alive until drop (unmap waits).
+pub struct MappedPin<'a> {
+    table: &'a PoolTable,
+    start: usize,
+    end: usize,
+}
+
+impl Drop for MappedPin<'_> {
+    fn drop(&mut self) {
+        if self.start == self.end {
+            return;
+        }
+        let mut g = self.table.lock();
+        if let Some(i) = g
+            .pins
+            .iter()
+            .position(|&(a, e)| a == self.start && e == self.end)
+        {
+            g.pins.swap_remove(i);
+        }
+        drop(g);
+        self.table.pin_cvar.notify_all();
+    }
+}
+
+fn fully_mapped_locked(g: &Inner, addr: usize, end: usize) -> bool {
+    let mut cur = addr;
+    while cur < end {
+        let Some((&a, m)) = g.maps.range(..=cur).next_back() else {
+            return false;
+        };
+        if m.len == 0 || !g.pools.contains_key(&m.pool) || a > cur || a.saturating_add(m.len) <= cur {
+            return false;
+        }
+        cur = a.saturating_add(m.len);
+    }
+    true
 }
 
 #[cfg(test)]
@@ -974,6 +1064,36 @@ mod tests {
         );
         assert_eq!(spans, vec![(0x9000_0000, 0x3_0000)]);
         assert!(out.iter().all(|&b| b == 0x5A));
+    }
+
+    /// Forced schedule: after unmapped cuts the table, wait_mapped_readers still drains an open pin.
+    #[test]
+    fn wait_mapped_readers_drains_pin_after_table_unmap() {
+        use std::sync::{Arc, Barrier};
+        use std::time::{Duration, Instant};
+
+        let t = Arc::new(PoolTable::default());
+        let p = pool(1);
+        t.pool_created(&p);
+        t.mapped(0x9000_0000, 0x1_0000, &p, 0);
+        let pin = t.pin_mapped(0x9000_0000, 0x1_0000).expect("pin");
+        t.unmapped(0x9000_0000, 0x1_0000);
+        assert!(!t.fully_mapped(0x9000_0000, 0x1_0000), "table cut for new readers");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let t2 = Arc::clone(&t);
+        let b2 = Arc::clone(&barrier);
+        let waiter = std::thread::spawn(move || {
+            b2.wait();
+            let start = Instant::now();
+            t2.wait_mapped_readers(0x9000_0000, 0x1_0000);
+            start.elapsed()
+        });
+        barrier.wait();
+        std::thread::sleep(Duration::from_millis(50));
+        drop(pin);
+        let waited = waiter.join().unwrap();
+        assert!(waited >= Duration::from_millis(40), "pin must block physical-unmap wait ({waited:?})");
     }
 
     #[test]

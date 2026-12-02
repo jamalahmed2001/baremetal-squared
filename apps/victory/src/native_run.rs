@@ -405,47 +405,27 @@ pub fn run(
     victory_gpu::native::set_layer(layer.as_ptr())
         .map_err(|e| anyhow::anyhow!("no layer to present into: {e}"))?;
     let layer = layer.as_ptr();
-    // Debugging aid: VICTORY_FRAME_DUMP=<seconds>,<file.ppm> or f<N>,<file.ppm> (frame index).
-    // Saves the last presented frame once and logs the frame count + refused shaders.
-    if let Some((when, path)) = std::env::var("VICTORY_FRAME_DUMP")
-        .ok()
-        .and_then(|v| {
-            let (spec, p) = v.split_once(',')?;
-            let when = if let Some(n) = spec.strip_prefix('f').or_else(|| spec.strip_prefix('F')) {
-                FrameDumpWhen::AtFrame(n.parse().ok()?)
-            } else {
-                FrameDumpWhen::AfterSecs(spec.parse().ok()?)
-            };
-            Some((when, p.to_owned()))
-        })
-    {
-        std::thread::spawn(move || {
-            match when {
-                FrameDumpWhen::AfterSecs(secs) => {
-                    std::thread::sleep(std::time::Duration::from_secs(secs));
-                }
-                FrameDumpWhen::AtFrame(target) => {
-                    // hud().0 is queue::presented (atomic) — no TITLE takes while waiting.
-                    while victory_gpu::native::hud().0 < target {
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                    }
+    // Debugging aid: VICTORY_FRAME_DUMP (off by default). Utility thread only; never blocks present.
+    // Single: <secs>,<file.ppm> | f<N>,<file.ppm>
+    // Series: f<N>+<step>x<count>,<dir> → <dir>/f<frame>.ppm (outside the source tree).
+    if let Some(plan) = std::env::var("VICTORY_FRAME_DUMP").ok().as_deref().and_then(parse_frame_dump) {
+        match &plan {
+            FrameDumpPlan::Once { path, .. } => {
+                if let Err(e) = victory_core::ensure_outside_repo(path) {
+                    tracing::warn!(error = %e, "VICTORY_FRAME_DUMP refused");
+                } else {
+                    std::thread::spawn(move || run_frame_dump(plan));
                 }
             }
-            let frames = victory_gpu::native::hud().0;
-            tracing::warn!(
-                frames,
-                shaders = ?victory_gpu::native::shader_stats(),
-                "frame dump"
-            );
-            if let Some((w, h, bgra)) = victory_gpu::native::last_frame() {
-                let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
-                out.extend(bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]));
-                let _ = std::fs::write(&path, out);
-                tracing::warn!(w, h, path, frames, "frame saved");
-            } else {
-                tracing::warn!(frames, path, "frame dump: no present readback");
+            FrameDumpPlan::Series { dir, .. } => {
+                if let Err(e) = victory_core::ensure_outside_repo(dir) {
+                    tracing::warn!(error = %e, "VICTORY_FRAME_DUMP refused");
+                } else {
+                    let _ = std::fs::create_dir_all(dir);
+                    std::thread::spawn(move || run_frame_dump(plan));
+                }
             }
-        });
+        }
     }
     let launch = Launch(image, dlls);
     let go = move || {
@@ -467,6 +447,106 @@ pub fn run(
 enum FrameDumpWhen {
     AfterSecs(u64),
     AtFrame(u64),
+}
+
+enum FrameDumpPlan {
+    Once {
+        when: FrameDumpWhen,
+        path: PathBuf,
+    },
+    Series {
+        start: u64,
+        step: u64,
+        count: u32,
+        dir: PathBuf,
+    },
+}
+
+/// `VICTORY_FRAME_DUMP` value → plan. `None` = ignore (malformed / empty).
+fn parse_frame_dump(v: &str) -> Option<FrameDumpPlan> {
+    let (spec, dest) = v.split_once(',')?;
+    let dest = dest.trim();
+    if dest.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(dest);
+    if let Some(rest) = spec.strip_prefix('f').or_else(|| spec.strip_prefix('F')) {
+        if let Some((start_s, step_count)) = rest.split_once('+') {
+            let (step_s, count_s) = step_count.split_once('x')?;
+            let start: u64 = start_s.parse().ok()?;
+            let step: u64 = step_s.parse().ok().filter(|&n| n > 0)?;
+            let count: u32 = count_s.parse().ok().filter(|&n| n > 0)?;
+            return Some(FrameDumpPlan::Series {
+                start,
+                step,
+                count,
+                dir: path,
+            });
+        }
+        let n: u64 = rest.parse().ok()?;
+        return Some(FrameDumpPlan::Once {
+            when: FrameDumpWhen::AtFrame(n),
+            path,
+        });
+    }
+    let secs: u64 = spec.parse().ok()?;
+    Some(FrameDumpPlan::Once {
+        when: FrameDumpWhen::AfterSecs(secs),
+        path,
+    })
+}
+
+fn wait_for_frame(target: u64) {
+    // hud().0 is queue::presented (atomic) — no TITLE takes while waiting.
+    while victory_gpu::native::hud().0 < target {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn write_frame_ppm(path: &Path) {
+    let frames = victory_gpu::native::hud().0;
+    tracing::warn!(
+        frames,
+        shaders = ?victory_gpu::native::shader_stats(),
+        path = %path.display(),
+        "frame dump"
+    );
+    if let Some((w, h, bgra)) = victory_gpu::native::last_frame() {
+        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+        out.extend(bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]));
+        match std::fs::write(path, out) {
+            Ok(()) => tracing::warn!(w, h, path = %path.display(), frames, "frame saved"),
+            Err(e) => tracing::warn!(error = %e, path = %path.display(), frames, "frame dump write failed"),
+        }
+    } else {
+        tracing::warn!(frames, path = %path.display(), "frame dump: no present readback");
+    }
+}
+
+fn run_frame_dump(plan: FrameDumpPlan) {
+    match plan {
+        FrameDumpPlan::Once { when, path } => {
+            match when {
+                FrameDumpWhen::AfterSecs(secs) => {
+                    std::thread::sleep(std::time::Duration::from_secs(secs));
+                }
+                FrameDumpWhen::AtFrame(target) => wait_for_frame(target),
+            }
+            write_frame_ppm(&path);
+        }
+        FrameDumpPlan::Series {
+            start,
+            step,
+            count,
+            dir,
+        } => {
+            for i in 0..count {
+                let target = start.saturating_add(u64::from(i).saturating_mul(step));
+                wait_for_frame(target);
+                write_frame_ppm(&dir.join(format!("f{target}.ppm")));
+            }
+        }
+    }
 }
 
 /// What the title launch thread takes along: images that live for the process.
@@ -513,6 +593,9 @@ impl Observer for PoolFeed {
     fn unmapped(&self, at: usize, len: usize) {
         self.0.unmapped(at, len);
     }
+    fn wait_mapped_readers(&self, at: usize, len: usize) {
+        self.0.wait_mapped_readers(at, len);
+    }
     fn holds_released_pools(&self) -> bool {
         true
     }
@@ -520,7 +603,8 @@ impl Observer for PoolFeed {
 
 #[cfg(test)]
 mod tests {
-    use super::absent_title_dlls;
+    use super::{FrameDumpPlan, absent_title_dlls, parse_frame_dump};
+    use std::path::PathBuf;
 
     #[test]
     fn absent_title_dlls_are_named_once_and_runtime_dlls_never() {
@@ -538,5 +622,36 @@ mod tests {
             absent_title_dlls(&stubbed_from, &|d| !ours(d), &mapped),
             ["bink2scarlett.dll", "msvcp140.dll"]
         );
+    }
+
+    #[test]
+    fn frame_dump_parses_once_and_series() {
+        match parse_frame_dump("f3000,/tmp/one.ppm").unwrap() {
+            FrameDumpPlan::Once { path, .. } => assert_eq!(path, PathBuf::from("/tmp/one.ppm")),
+            FrameDumpPlan::Series { .. } => panic!("expected Once"),
+        }
+        match parse_frame_dump("f3000+600x6,/tmp/frames").unwrap() {
+            FrameDumpPlan::Series {
+                start,
+                step,
+                count,
+                dir,
+            } => {
+                assert_eq!((start, step, count), (3000, 600, 6));
+                assert_eq!(dir, PathBuf::from("/tmp/frames"));
+            }
+            FrameDumpPlan::Once { .. } => panic!("expected Series"),
+        }
+        assert!(parse_frame_dump("f3000+0x6,/tmp/x").is_none());
+        assert!(parse_frame_dump("f3000+600x0,/tmp/x").is_none());
+        assert!(parse_frame_dump("f3000").is_none());
+    }
+
+    #[test]
+    fn frame_dump_refuses_paths_inside_the_source_tree() {
+        let inside = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("frame.ppm");
+        assert!(victory_core::ensure_outside_repo(&inside).is_err());
+        let outside = PathBuf::from("/tmp/victory-frame-dump-test.ppm");
+        assert!(victory_core::ensure_outside_repo(&outside).is_ok());
     }
 }
