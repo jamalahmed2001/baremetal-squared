@@ -33,6 +33,130 @@ fn sync_model_fence() -> bool {
     })
 }
 
+/// `VICTORY_DETILE_DIRECT=1|check`: skip the ephemeral linear Shared buffer when
+/// `Layout::runs` is one full-width row per image row with a constant tiled pitch
+/// (LINEAR, or any layout that collapses to that). One buffer→texture blit from the
+/// NoCopy title wrap replaces gather-into-linear + blit-to-texture.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DetileDirectMode {
+    Off,
+    On,
+    Check,
+}
+
+fn detile_direct_mode() -> DetileDirectMode {
+    static MODE: OnceLock<DetileDirectMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_DETILE_DIRECT").ok().as_deref() {
+        None | Some("" | "0") => DetileDirectMode::Off,
+        Some("check") => DetileDirectMode::Check,
+        Some(_) => DetileDirectMode::On,
+    })
+}
+
+/// Rectangular source over the wrapped title pages that feeds one `copyFromBuffer`→texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirectDetile {
+    /// Byte offset of row 0 inside the title range passed to `upload_texture_runs`.
+    tiled_off: usize,
+    /// Bytes between consecutive row starts in title memory (≥ `row_bytes`).
+    source_pitch: usize,
+    rows: usize,
+    row_bytes: usize,
+}
+
+/// When every image row is exactly one run of `row_pitch` bytes and the tiled starts
+/// form an arithmetic sequence, Metal can blit straight from the wrap (source pitch =
+/// that step). `None` → keep the intermediate linear buffer.
+fn plan_direct_detile(
+    runs: &[(usize, usize, usize)],
+    row_pitch: usize,
+    linear_len: usize,
+    rows: usize,
+) -> Option<DirectDetile> {
+    if rows == 0 || row_pitch == 0 || linear_len != row_pitch.checked_mul(rows)? || runs.is_empty() {
+        return None;
+    }
+    // Whole image as one coalesced run (LINEAR with pitch == width after coalesce).
+    if runs.len() == 1 {
+        let (t, l, n) = runs[0];
+        if l == 0 && n == linear_len {
+            return Some(DirectDetile {
+                tiled_off: t,
+                source_pitch: row_pitch,
+                rows,
+                row_bytes: row_pitch,
+            });
+        }
+        return None;
+    }
+    if runs.len() != rows {
+        return None;
+    }
+    let mut tiled_at = vec![None; rows];
+    for &(t, l, n) in runs {
+        if n != row_pitch || l % row_pitch != 0 {
+            return None;
+        }
+        let row = l / row_pitch;
+        if row >= rows || tiled_at[row].is_some() {
+            return None;
+        }
+        tiled_at[row] = Some(t);
+    }
+    let first = tiled_at[0]?;
+    let pitch = if rows == 1 {
+        row_pitch
+    } else {
+        let second = tiled_at[1]?;
+        second.checked_sub(first).filter(|&p| p >= row_pitch)?
+    };
+    for (i, at) in tiled_at.iter().enumerate() {
+        if *at != Some(first + i * pitch) {
+            return None;
+        }
+    }
+    Some(DirectDetile {
+        tiled_off: first,
+        source_pitch: pitch,
+        rows,
+        row_bytes: row_pitch,
+    })
+}
+
+/// CPU stand-in for what a direct Metal blit would read from `tiled` into tight rows.
+fn gather_direct(plan: DirectDetile, tiled: &[u8], out: &mut [u8]) -> bool {
+    let need = plan.row_bytes.checked_mul(plan.rows).unwrap_or(0);
+    if out.len() < need {
+        return false;
+    }
+    for row in 0..plan.rows {
+        let src = plan.tiled_off.checked_add(row.checked_mul(plan.source_pitch).unwrap_or(usize::MAX));
+        let Some(src) = src else {
+            return false;
+        };
+        let end = src.checked_add(plan.row_bytes).unwrap_or(usize::MAX);
+        if end > tiled.len() {
+            return false;
+        }
+        let dst = row * plan.row_bytes;
+        out[dst..dst + plan.row_bytes].copy_from_slice(&tiled[src..end]);
+    }
+    true
+}
+
+fn gather_runs(runs: &[(usize, usize, usize)], tiled: &[u8], out: &mut [u8]) -> bool {
+    for &(t, l, n) in runs {
+        if n == 0 {
+            continue;
+        }
+        if t.saturating_add(n) > tiled.len() || l.saturating_add(n) > out.len() {
+            return false;
+        }
+        out[l..l + n].copy_from_slice(&tiled[t..t + n]);
+    }
+    true
+}
+
 // Non-timeout CB errors (SubmissionsIgnored/Internal/PageFault) can leave heap.buf wild; mirrors fail closed.
 static DEVICE_FAILED: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
@@ -1642,6 +1766,10 @@ impl Metal {
 
     /// Wrap title tiled pages and blit `Layout::runs` into `tex`. False: caller gathers on the CPU.
     /// Encodes into one open CB; flush commits and title CBs GPU-wait the signal.
+    ///
+    /// `VICTORY_DETILE_DIRECT=1`: when runs are one full-width row each with a constant tiled pitch,
+    /// blit straight from the wrap into `tex` (no ephemeral linear Shared buffer). `=check` compares
+    /// a CPU gather via the plan against the run gather and fails closed to the old path on mismatch.
     fn gpu_detile(
         &self,
         t: &Texture,
@@ -1696,6 +1824,69 @@ impl Metal {
         let Some(src) = src else {
             return false;
         };
+
+        let rows = h.saturating_mul(d);
+        let mode = detile_direct_mode();
+        let plan = (mode != DetileDirectMode::Off).then(|| plan_direct_detile(runs, row_pitch, linear_len, rows)).flatten();
+        let use_direct = match (mode, plan) {
+            (DetileDirectMode::On, Some(_)) => true,
+            (DetileDirectMode::Check, Some(plan)) => {
+                // SAFETY: same mapped title span `upload_texture_runs` already reads for the GPU path.
+                let tiled_slice = unsafe { std::slice::from_raw_parts(tiled, tiled_len) };
+                let mut via_runs = vec![0u8; linear_len];
+                let mut via_plan = vec![0u8; linear_len];
+                let ok = gather_runs(runs, tiled_slice, &mut via_runs)
+                    && gather_direct(plan, tiled_slice, &mut via_plan)
+                    && via_runs == via_plan;
+                if !ok {
+                    tracing::error!(
+                        mip,
+                        slice,
+                        rows,
+                        row_pitch,
+                        linear_len,
+                        "VICTORY_DETILE_DIRECT=check mismatch; using gather+blit"
+                    );
+                }
+                // Check keeps the old gather+blit path (fail closed); unit tests cover the plan.
+                false
+            }
+            _ => false,
+        };
+
+        if use_direct {
+            let plan = plan.expect("use_direct implies plan");
+            let last = plan
+                .tiled_off
+                .saturating_add((plan.rows.saturating_sub(1)).saturating_mul(plan.source_pitch))
+                .saturating_add(plan.row_bytes);
+            if last > tiled_len {
+                return false;
+            }
+            let bytes_per_image = if d > 1 {
+                plan.source_pitch.saturating_mul(h)
+            } else {
+                0
+            };
+            // SAFETY: plan offsets lie inside the wrapped title range; size matches the mip.
+            unsafe {
+                e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
+                    &src,
+                    tiled_off + plan.tiled_off,
+                    plan.source_pitch,
+                    bytes_per_image,
+                    size([w, h, d]),
+                    &t.tex,
+                    slice,
+                    mip,
+                    MTLOrigin { x: 0, y: 0, z: 0 },
+                    MTLBlitOption::empty(),
+                );
+            }
+            self.blit_keep.borrow_mut().push(src);
+            return true;
+        }
+
         let Some(linear) = self
             .dev
             .newBufferWithLength_options(linear_len.max(16), MTLResourceOptions::StorageModeShared)
@@ -7390,5 +7581,77 @@ mod heap_usage_tests {
         m.residency_sets = false;
         let plain = m.create_heap(HeapKind::Resource, 1).unwrap();
         assert_eq!(m.heap_allocations(&plain, &[0]), None);
+    }
+}
+
+#[cfg(test)]
+mod detile_direct_tests {
+    use super::*;
+
+    #[test]
+    fn plan_direct_detile_matches_run_gather_on_linear_rows() {
+        // LINEAR-shaped: one full-width run per row, constant tiled pitch (== row_pitch).
+        let (w, h, bpp) = (17usize, 9usize, 4usize);
+        let row = w * bpp;
+        let pitch = row; // tightly packed title rows
+        let linear_len = row * h;
+        let tiled_len = pitch * h;
+        let tiled: Vec<u8> = (0..tiled_len).map(|i| (i % 251) as u8).collect();
+        let runs: Vec<_> = (0..h).map(|y| (y * pitch, y * row, row)).collect();
+
+        let plan = plan_direct_detile(&runs, row, linear_len, h).expect("linear rows plan");
+        assert_eq!(
+            plan,
+            DirectDetile {
+                tiled_off: 0,
+                source_pitch: pitch,
+                rows: h,
+                row_bytes: row,
+            }
+        );
+
+        let mut via_runs = vec![0u8; linear_len];
+        let mut via_plan = vec![0u8; linear_len];
+        assert!(gather_runs(&runs, &tiled, &mut via_runs));
+        assert!(gather_direct(plan, &tiled, &mut via_plan));
+        assert_eq!(via_runs, via_plan);
+
+        // Coalesced single run (pitch == row): still one direct blit.
+        let one = [(0usize, 0usize, linear_len)];
+        let plan1 = plan_direct_detile(&one, row, linear_len, h).expect("coalesced plan");
+        assert_eq!(plan1.source_pitch, row);
+        let mut via_one = vec![0u8; linear_len];
+        assert!(gather_direct(plan1, &tiled, &mut via_one));
+        assert_eq!(via_one, via_runs);
+    }
+
+    #[test]
+    fn plan_direct_detile_accepts_padded_title_pitch() {
+        let (w, h, bpp) = (8usize, 4usize, 4usize);
+        let row = w * bpp;
+        let pitch = 64; // title rows padded past width
+        let linear_len = row * h;
+        let tiled_len = pitch * h;
+        let tiled: Vec<u8> = (0..tiled_len).map(|i| (i % 199) as u8).collect();
+        let runs: Vec<_> = (0..h).map(|y| (y * pitch, y * row, row)).collect();
+        let plan = plan_direct_detile(&runs, row, linear_len, h).expect("padded pitch");
+        assert_eq!(plan.source_pitch, pitch);
+        let mut a = vec![0u8; linear_len];
+        let mut b = vec![0u8; linear_len];
+        assert!(gather_runs(&runs, &tiled, &mut a));
+        assert!(gather_direct(plan, &tiled, &mut b));
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn plan_direct_detile_rejects_multi_run_rows() {
+        // Two runs on one row → micro-tile shape; keep the intermediate buffer.
+        let row = 16usize;
+        let runs = [(0usize, 0usize, 8usize), (64usize, 8usize, 8usize)];
+        assert!(plan_direct_detile(&runs, row, row, 1).is_none());
+        // Non-arithmetic tiled starts (gap then jump back).
+        assert!(plan_direct_detile(&[(0, 0, row), (100, row, row), (50, row * 2, row)], row, row * 3, 3).is_none());
+        // Shrinking tiled pitch.
+        assert!(plan_direct_detile(&[(100, 0, row), (50, row, row)], row, row * 2, 2).is_none());
     }
 }
