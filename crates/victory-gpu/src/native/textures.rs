@@ -2846,6 +2846,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     pub fn texture_released(&mut self, key: usize) {
+        #[cfg(target_os = "macos")]
+        if super::title_tex_release::wanted() {
+            super::title_tex_release::clear_released(key);
+        }
         let share = switch::on(switch::SHARE);
         let was_sharer = self.copies_of.remove(&key).map(|(owner, _)| owner);
         self.covered.remove(&key);
@@ -5617,20 +5621,29 @@ mod tests {
         let Ok(metal) = victory_metal::metal::Metal::new() else { return };
         use Dimension::{Tex1d, Tex2d, Tex3d};
         // (dimension, DXGI format, element bytes, width, height, depth or layers, mips)
+        // (dimension, DXGI format, element bytes, block, width, height, depth or layers, mips)
+        // Formats match `title_tex_release::PROVEN_FORMATS` (rule B).
         let shapes = [
-            (Tex1d, 28, 4, 256, 1, 1, 1),
-            (Tex2d, 61, 1, 128, 64, 1, 5),
-            (Tex2d, 10, 8, 256, 256, 1, 9),
-            (Tex2d, 41, 4, 64, 64, 4, 6),
-            (Tex3d, 41, 4, 256, 256, 16, 1),
-            (Tex3d, 17, 8, 64, 64, 64, 1),
-            (Tex3d, 28, 4, 32, 32, 32, 6),
+            (Tex1d, 28, 4, 1, 256, 1, 1, 1),
+            (Tex2d, 61, 1, 1, 128, 64, 1, 5),
+            (Tex2d, 10, 8, 1, 256, 256, 1, 9),
+            (Tex2d, 41, 4, 1, 64, 64, 4, 6),
+            (Tex3d, 41, 4, 1, 256, 256, 16, 1),
+            (Tex3d, 17, 8, 1, 64, 64, 64, 1),
+            (Tex3d, 28, 4, 1, 32, 32, 32, 6),
+            (Tex2d, 71, 8, 4, 256, 256, 1, 1),  // BC1
+            (Tex2d, 74, 16, 4, 256, 256, 1, 1), // BC2
+            (Tex2d, 77, 16, 4, 256, 256, 1, 1), // BC3
+            (Tex2d, 80, 8, 4, 256, 256, 1, 1),  // BC4
+            (Tex2d, 83, 16, 4, 256, 256, 1, 1), // BC5
+            (Tex2d, 95, 16, 4, 256, 256, 1, 1), // BC6H_UF16
+            (Tex2d, 98, 16, 4, 256, 256, 1, 1), // BC7
         ];
         let mut ran = 0;
-        for (dimension, format, element_bytes, width, height, depth, mips) in shapes {
+        for (dimension, format, element_bytes, block, width, height, depth, mips) in shapes {
             for swizzle in [Swizzle::LINEAR, Swizzle::SW_4KB_S, Swizzle::SW_64KB_S, Swizzle::SW_64KB_D_X] {
                 let what = format!("{dimension:?} {format} {width}x{height}x{depth} mips {mips} {swizzle:?}");
-                let desc = Desc { dimension, width, height, depth, mips, element_bytes, block: 1, samples: 1, swizzle };
+                let desc = Desc { dimension, width, height, depth, mips, element_bytes, block, samples: 1, swizzle };
                 // Not every mode exists for every shape.
                 let Ok(layout) = Layout::new(&desc) else { continue };
                 let mut want = vec![0u8; layout.size as usize];
