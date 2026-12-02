@@ -40,18 +40,27 @@ enum MemorylessMode {
     Check,
 }
 
+/// Dropped (s180): `metal_ml_elig_mib=0` with no MSAA / create-time Clear+DontCare proof under
+/// 100 MiB. Env is ignored so flag-off matches any set value.
 fn memoryless_mode() -> MemorylessMode {
-    static MODE: OnceLock<MemorylessMode> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_METAL_MEMORYLESS").ok().as_deref() {
-        Some("1") => MemorylessMode::On,
-        Some("check") => MemorylessMode::Check,
-        _ => MemorylessMode::Off,
-    })
+    MemorylessMode::Off
 }
 
-/// Attachment-only RT/depth (`!shader_resource`, no UAV): Memoryless is safe (no SRV, no blit-out).
+/// Attachment-only RT/depth (`!shader_resource`, no UAV): a *candidate* for Memoryless, not a proof.
 pub fn memoryless_eligible(d: &TextureDesc) -> bool {
     d.render_target && !d.unordered_access && !d.shader_resource
+}
+
+/// Pass-structure proof that an attachment is tile-only for this use: cleared (no Load of prior
+/// contents), store discarded (no Store), and never sampled/blitted/read back.
+pub fn memoryless_pass_proven(cleared: bool, store_dont_care: bool) -> bool {
+    cleared && store_dont_care
+}
+
+/// Whether create would mark Memoryless: eligible and pass-proven. Always false at create without
+/// a caller-supplied proof (and the flag is dropped).
+pub fn memoryless_should_mark(d: &TextureDesc, proven: bool) -> bool {
+    memoryless_eligible(d) && proven
 }
 
 /// Byte range `[start, end)` of unused descriptor entries between title-used slots and the
@@ -63,14 +72,39 @@ pub fn heap_gap_range(used_entries: usize) -> Option<(usize, usize)> {
     (end > start).then_some((start, end))
 }
 
+/// True when any byte in `gap` is non-zero (full-range; used by `VICTORY_HEAP_GAP_FREE=check`).
+pub fn heap_gap_nonzero(gap: &[u8]) -> bool {
+    gap.iter().any(|&b| b != 0)
+}
+
 fn memoryless_mismatches() -> &'static std::sync::atomic::AtomicU64 {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     &N
 }
 
-/// `VICTORY_METAL_MEMORYLESS=check` saw a shader bind of a would-be-memoryless texture.
+/// Kept for summary / tests; flag is dropped so this stays 0.
 pub fn memoryless_check_mismatches() -> u64 {
     memoryless_mismatches().load(AtomicOrdering::Relaxed)
+}
+
+fn memoryless_check_violation(why: &str) -> ! {
+    memoryless_mismatches().fetch_add(1, AtomicOrdering::Relaxed);
+    tracing::error!(why, "VICTORY_METAL_MEMORYLESS=check violation");
+    panic!("VICTORY_METAL_MEMORYLESS=check: {why}");
+}
+
+/// Refuse an illegal use of a Memoryless texture (flag dropped → always false).
+fn memoryless_refuse(t: &Texture, why: &str) -> bool {
+    match memoryless_mode() {
+        MemorylessMode::Off => false,
+        MemorylessMode::On => t.memoryless,
+        MemorylessMode::Check => {
+            if t.memoryless {
+                memoryless_check_violation(why);
+            }
+            false
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -98,8 +132,34 @@ pub fn heap_gap_check_mismatches() -> u64 {
     heap_gap_mismatches().load(AtomicOrdering::Relaxed)
 }
 
+fn heap_gap_check_violation(why: &str) -> ! {
+    heap_gap_mismatches().fetch_add(1, AtomicOrdering::Relaxed);
+    tracing::error!(why, "VICTORY_HEAP_GAP_FREE=check violation");
+    panic!("VICTORY_HEAP_GAP_FREE=check: {why}");
+}
+
+/// True when a heap entry occupies an index inside the unused middle `[used, HEAP_VIEWS-2)`.
+fn heap_has_placed_in_gap(heap: &Heap, used_entries: usize) -> bool {
+    let null_at = (1usize << 21).saturating_sub(2);
+    let in_gap = |idx: usize| idx >= used_entries && idx < null_at;
+    match &heap.dense {
+        Some(d) => d.borrow().iter().any(|(idx, ..)| in_gap(idx)),
+        None => heap.refs.borrow().keys().any(|&idx| in_gap(idx)),
+    }
+}
+
+/// Committed or still-encoding command buffers that could still read the Shared heap mapping.
+fn heap_gap_in_flight() -> bool {
+    if ENCODING.load(AtomicOrdering::Acquire) != u64::MAX {
+        return true;
+    }
+    !flights().is_empty()
+}
+
 /// Offer unused Metal descriptor-heap bytes between title `used` entries and the null-view
 /// slots at `HEAP_VIEWS-2` (`VICTORY_HEAP_GAP_FREE`). Keeps null views mapped.
+/// `=check` scans the whole gap and panics if dirty. `=1` madvise only when the gap is clean,
+/// no placed entry occupies it, and no in-flight / encoding command buffer covers it.
 pub fn free_descriptor_heap_gap(heap: &Heap, used_entries: usize) {
     let mode = heap_gap_mode();
     if mode == HeapGapMode::Off || heap.kind != HeapKind::Resource {
@@ -111,20 +171,17 @@ pub fn free_descriptor_heap_gap(heap: &Heap, used_entries: usize) {
     let len = end - start;
     // SAFETY: heap.buf is our Shared MTLBuffer; contents() is the CPU mapping for its life.
     let base = heap.buf().contents().as_ptr() as usize;
+    // SAFETY: within the buffer mapping we sized at create; full gap, not a 4 KiB sample.
+    let gap = unsafe { std::slice::from_raw_parts((base + start) as *const u8, len) };
+    let dirty = heap_gap_nonzero(gap);
     if mode == HeapGapMode::Check {
-        // Fail closed: any non-zero byte in the gap means remirror wrote past title count.
-        let mut dirty = 0u64;
-        let ptr = base + start;
-        let sample = len.min(4096);
-        // SAFETY: within the buffer mapping we sized at create.
-        let slice = unsafe { std::slice::from_raw_parts(ptr as *const u8, sample) };
-        if slice.iter().any(|&b| b != 0) {
-            dirty = 1;
+        if dirty {
+            heap_gap_check_violation("gap not zero");
         }
-        if dirty != 0 {
-            heap_gap_mismatches().fetch_add(1, AtomicOrdering::Relaxed);
-            tracing::warn!(used_entries, len, "VICTORY_HEAP_GAP_FREE=check: gap not zero");
-        }
+        return;
+    }
+    // On: prove no placed descriptor and no CB covers the gap before reclaim.
+    if dirty || heap_has_placed_in_gap(heap, used_entries) || heap_gap_in_flight() {
         return;
     }
     #[cfg(target_os = "macos")]
@@ -9829,7 +9886,15 @@ mod memory_cut_tests {
     }
 
     #[test]
-    fn attachment_only_texture_flagged_without_memoryless_on() {
+    fn heap_gap_nonzero_scans_whole_slice() {
+        let mut gap = vec![0u8; 8192];
+        assert!(!heap_gap_nonzero(&gap));
+        gap[4097] = 1; // past the old 4 KiB sample window
+        assert!(heap_gap_nonzero(&gap));
+    }
+
+    #[test]
+    fn attachment_only_stays_shared_without_pass_proof() {
         let Ok(m) = Metal::new() else {
             return;
         };
@@ -9843,5 +9908,11 @@ mod memory_cut_tests {
         assert!(t.attachment_only);
         assert!(!t.memoryless);
         assert_eq!(t.tex.storageMode(), MTLStorageMode::Shared);
+    }
+
+    #[test]
+    #[should_panic(expected = "VICTORY_HEAP_GAP_FREE=check")]
+    fn heap_gap_check_panics_on_dirty() {
+        heap_gap_check_violation("gap not zero");
     }
 }

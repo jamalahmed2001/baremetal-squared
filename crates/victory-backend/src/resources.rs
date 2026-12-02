@@ -190,8 +190,7 @@ pub struct TextureDesc {
     pub render_target: bool,
     /// `ALLOW_UNORDERED_ACCESS`.
     pub unordered_access: bool,
-    /// False when the title set `D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE`: attachment-only
-    /// (Metal may use `MTLStorageModeMemoryless` under `VICTORY_METAL_MEMORYLESS`).
+    /// False when the title set `D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE`: attachment-only.
     pub shader_resource: bool,
 }
 
@@ -342,7 +341,8 @@ pub trait ResourceBackend: ComputeBackend {
     /// alive and resident is let go.
     fn clear_entry(&self, heap: &Self::Heap, index: usize);
     /// Offer unused Metal descriptor-heap bytes between title `used_entries` and the null-view
-    /// slots (`VICTORY_HEAP_GAP_FREE`). Default: no-op.
+    /// slots (`VICTORY_HEAP_GAP_FREE`); Metal only madvise's when the gap is clean, unplaced, and
+    /// not covered by in-flight work. Default: no-op.
     fn free_descriptor_gap(&self, _heap: &Self::Heap, _used_entries: usize) {}
     /// Reconcile pending retired allocations on `heap` now (without waiting for another bind).
     fn flush_heap(&self, _heap: &Self::Heap) {}
