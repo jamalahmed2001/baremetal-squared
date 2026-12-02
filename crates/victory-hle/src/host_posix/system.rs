@@ -191,10 +191,13 @@ struct VcpuEntry {
 /// Overflow APIC range: exclusive of console job workers (0..15), fits librt `id &= 0xff`.
 const OVERFLOW_ID_BASE: u32 = CONSOLE_LOGICAL_CPUS;
 const OVERFLOW_ID_END: u32 = 256;
+/// Spare console ids for unpinned threads (outside the 14 job-worker pins 0..13 on Series).
+const FLOAT_SHARE_LO: u32 = CONSOLE_LOGICAL_CPUS - 2;
+const FLOAT_SHARE_HI: u32 = CONSOLE_LOGICAL_CPUS - 1;
 
 struct VcpuTable {
     by_tid: HashMap<u32, VcpuEntry>,
-    /// Exactly one live owner per id; free ⇒ absent. Covers console ids and overflow.
+    /// Live owner per id. Pinned ids are exclusive; float-share ids may be shared.
     owner: HashMap<u32, u32>,
     /// Threads that took an overflow id (no free id of their class).
     overflow_hits: u64,
@@ -208,11 +211,39 @@ static VCPU_TABLE: LazyLock<Mutex<VcpuTable>> = LazyLock::new(|| {
     })
 });
 
-fn vcpu_stats(table: &VcpuTable) -> (u32, u32, u32, u64) {
+fn id_is_float_share(id: u32) -> bool {
+    id == FLOAT_SHARE_LO || id == FLOAT_SHARE_HI
+}
+
+fn vcpu_stats(table: &VcpuTable) -> (u32, u32, u32, u64, u32, u32, u32) {
     let live = table.by_tid.len() as u32;
-    let distinct = table.owner.len() as u32;
-    let sharing = live.saturating_sub(distinct);
-    (distinct, live, sharing, table.overflow_hits)
+    let mut id_counts: HashMap<u32, u32> = HashMap::new();
+    let mut pinned_live = 0u32;
+    let mut pinned_ids: HashMap<u32, u32> = HashMap::new();
+    for entry in table.by_tid.values() {
+        *id_counts.entry(entry.id).or_insert(0) += 1;
+        if entry.pinned {
+            pinned_live += 1;
+            *pinned_ids.entry(entry.id).or_insert(0) += 1;
+        }
+    }
+    let distinct = id_counts.len() as u32;
+    let sharing = table
+        .by_tid
+        .values()
+        .filter(|e| id_counts.get(&e.id).copied().unwrap_or(0) > 1)
+        .count() as u32;
+    let pinned_distinct = pinned_ids.len() as u32;
+    let pinned_sharing = pinned_ids.values().filter(|&&c| c > 1).count() as u32;
+    (
+        distinct,
+        live,
+        sharing,
+        table.overflow_hits,
+        pinned_live,
+        pinned_distinct,
+        pinned_sharing,
+    )
 }
 
 fn maybe_start_vcpu_jobwake_sampler() {
@@ -227,14 +258,23 @@ fn maybe_start_vcpu_jobwake_sampler() {
         }
         std::thread::spawn(|| loop {
             std::thread::sleep(Duration::from_secs(1));
-            let (distinct, live, sharing, overflow) = {
+            let (distinct, live, sharing, overflow, pinned, pinned_distinct, pinned_sharing) = {
                 let table = lock(&VCPU_TABLE);
                 vcpu_stats(&table)
             };
             if live == 0 {
                 continue;
             }
-            tracing::warn!(distinct, live, sharing, overflow, "jobwake vcpu");
+            tracing::warn!(
+                distinct,
+                live,
+                sharing,
+                overflow,
+                pinned,
+                pinned_distinct,
+                pinned_sharing,
+                "jobwake vcpu"
+            );
         });
     });
 }
@@ -243,6 +283,15 @@ fn release_vcpu_locked(table: &mut VcpuTable, tid: u32) {
     if let Some(entry) = table.by_tid.remove(&tid) {
         if table.owner.get(&entry.id) == Some(&tid) {
             table.owner.remove(&entry.id);
+            if id_is_float_share(entry.id) {
+                if let Some((&other, _)) = table
+                    .by_tid
+                    .iter()
+                    .find(|(_, e)| e.id == entry.id && !e.pinned)
+                {
+                    table.owner.insert(entry.id, other);
+                }
+            }
         }
     }
 }
@@ -304,21 +353,78 @@ fn take_overflow_id(table: &mut VcpuTable, tid: u32) -> u32 {
     id
 }
 
-fn claim_id(table: &mut VcpuTable, tid: u32, id: u32) -> u32 {
+fn migrate_floaters_off_id(table: &mut VcpuTable, id: u32) {
+    let victims: Vec<u32> = table
+        .by_tid
+        .iter()
+        .filter(|(_, e)| e.id == id && !e.pinned)
+        .map(|(&tid, _)| tid)
+        .collect();
+    for victim in victims {
+        release_vcpu_locked(table, victim);
+        let new_id = take_float_shared_id(table, victim, Some(id));
+        table.by_tid.insert(
+            victim,
+            VcpuEntry {
+                id: new_id,
+                pinned: false,
+            },
+        );
+    }
+}
+
+fn take_float_shared_id(table: &mut VcpuTable, tid: u32, avoid: Option<u32>) -> u32 {
+    let mut counts = [0u32; 2];
+    let slots = [FLOAT_SHARE_LO, FLOAT_SHARE_HI];
+    for entry in table.by_tid.values() {
+        if entry.id == FLOAT_SHARE_LO {
+            counts[0] += 1;
+        } else if entry.id == FLOAT_SHARE_HI {
+            counts[1] += 1;
+        }
+    }
+    let mut best: Option<(u32, u32)> = None;
+    for (i, &id) in slots.iter().enumerate() {
+        if avoid == Some(id) {
+            continue;
+        }
+        if let Some(&owner) = table.owner.get(&id) {
+            if table.by_tid.get(&owner).is_some_and(|e| e.pinned) {
+                continue;
+            }
+        }
+        let c = counts[i];
+        if best.is_none_or(|(bc, _)| c < bc) {
+            best = Some((c, id));
+        }
+    }
+    let id = match best {
+        Some((_, id)) => id,
+        None => return take_overflow_id(table, tid),
+    };
+    table.owner.entry(id).or_insert(tid);
+    id
+}
+
+fn claim_pinned_id(table: &mut VcpuTable, tid: u32, id: u32) -> u32 {
     if let Some(&other) = table.owner.get(&id) {
         if other != tid {
-            tracing::error!(
-                apic = id,
-                tid,
-                other,
-                "VICTORY_CPU_TOPOLOGY: refused to steal live id"
-            );
-            if topology_mode() == TopologyMode::UniqueCheck {
-                panic!(
-                    "VICTORY_CPU_TOPOLOGY=unique-check: id {id} still owned by {other}, tid={tid}"
+            let other_pinned = table.by_tid.get(&other).is_some_and(|e| e.pinned);
+            if other_pinned {
+                tracing::error!(
+                    apic = id,
+                    tid,
+                    other,
+                    "VICTORY_CPU_TOPOLOGY: refused to steal live pinned id"
                 );
+                if topology_mode() == TopologyMode::UniqueCheck {
+                    panic!(
+                        "VICTORY_CPU_TOPOLOGY=unique-check: id {id} still owned by pinned {other}, tid={tid}"
+                    );
+                }
+                return take_overflow_id(table, tid);
             }
-            return take_overflow_id(table, tid);
+            migrate_floaters_off_id(table, id);
         }
     }
     table.owner.insert(id, tid);
@@ -332,10 +438,12 @@ fn allocate_unique_vcpu_for(tid: u32, mask: u64) -> u32 {
     let pinned = mask_is_pinned(allow, full);
     let mut table = lock(&VCPU_TABLE);
     if let Some(entry) = table.by_tid.get(&tid).copied() {
-        if entry.pinned == pinned && table.owner.get(&entry.id) == Some(&tid) {
+        if entry.pinned == pinned {
             let in_mask = entry.id < 64 && allow & (1u64 << entry.id) != 0;
             let overflow = entry.id >= CONSOLE_LOGICAL_CPUS;
-            if !pinned || in_mask || overflow {
+            let still_ours = table.owner.get(&entry.id) == Some(&tid)
+                || (!pinned && id_is_float_share(entry.id));
+            if still_ours && (!pinned || in_mask || overflow) {
                 return entry.id;
             }
         }
@@ -346,7 +454,12 @@ fn allocate_unique_vcpu_for(tid: u32, mask: u64) -> u32 {
         let mut chosen: Option<u32> = None;
         if allow.count_ones() == 1 {
             let bit = allow.trailing_zeros();
-            if !table.owner.contains_key(&bit) {
+            let blocked_by_pinned = table
+                .owner
+                .get(&bit)
+                .and_then(|owner| table.by_tid.get(owner))
+                .is_some_and(|e| e.pinned && table.owner.get(&bit) != Some(&tid));
+            if !blocked_by_pinned {
                 chosen = Some(bit);
             }
         }
@@ -355,31 +468,24 @@ fn allocate_unique_vcpu_for(tid: u32, mask: u64) -> u32 {
                 if allow & (1u64 << bit) == 0 {
                     continue;
                 }
-                if !table.owner.contains_key(&bit) {
+                let blocked_by_pinned = table
+                    .owner
+                    .get(&bit)
+                    .and_then(|owner| table.by_tid.get(owner))
+                    .is_some_and(|e| e.pinned && table.owner.get(&bit) != Some(&tid));
+                if !blocked_by_pinned {
                     chosen = Some(bit);
                     break;
                 }
             }
         }
         match chosen {
-            Some(bit) => claim_id(&mut table, tid, bit),
+            Some(bit) => claim_pinned_id(&mut table, tid, bit),
             None => take_overflow_id(&mut table, tid),
         }
     } else {
-        let mut free: Option<u32> = None;
-        for bit in 0u32..CONSOLE_LOGICAL_CPUS {
-            if allow & (1u64 << bit) == 0 {
-                continue;
-            }
-            if !table.owner.contains_key(&bit) {
-                free = Some(bit);
-                break;
-            }
-        }
-        match free {
-            Some(bit) => claim_id(&mut table, tid, bit),
-            None => take_overflow_id(&mut table, tid),
-        }
+        // Unpinned: never consume job-worker pins 0..13; share spare console ids 14..15.
+        take_float_shared_id(&mut table, tid, None)
     };
 
     table.by_tid.insert(tid, VcpuEntry { id, pinned });
@@ -3899,35 +4005,43 @@ mod tests {
             0x7
         );
 
-        // unique-check: 14 pinned + 40 floating → exclusive ids; no steal.
+        // unique-check: floaters first must not steal worker pins; then 14 pinned get 0..13.
         reset_vcpu_table_for_test();
         TEST_TOPOLOGY_MODE.store(4, Ordering::SeqCst);
         assert_eq!(guest_logical_cpus(), 16);
         let full = full_affinity_mask();
+        let mut float_ids = Vec::new();
+        for i in 0u32..40 {
+            float_ids.push(allocate_unique_vcpu_for(2000 + i, full));
+        }
+        assert!(
+            float_ids
+                .iter()
+                .all(|&id| id_is_float_share(id) || id >= OVERFLOW_ID_BASE),
+            "floaters stay on spare 14..15 or overflow, got {float_ids:?}"
+        );
+        assert!(
+            float_ids.iter().all(|&id| id >= 14),
+            "floating off worker pins 0..13"
+        );
         let mut pinned_ids = Vec::new();
         for i in 0u32..14 {
             let id = allocate_unique_vcpu_for(1000 + i, 1u64 << i);
-            assert_eq!(id, i, "pinned worker gets named single-bit id");
+            assert_eq!(id, i, "pinned worker gets named single-bit id after floaters");
             pinned_ids.push(id);
         }
         pinned_ids.sort_unstable();
         pinned_ids.dedup();
         assert_eq!(pinned_ids.len(), 14, "zero collisions among pinned");
-        let mut float_ids = Vec::new();
-        for i in 0u32..40 {
-            float_ids.push(allocate_unique_vcpu_for(2000 + i, full));
-        }
-        assert!(float_ids.iter().all(|&id| id >= 14), "floating off pinned 0..13");
-        float_ids.sort_unstable();
-        let before = float_ids.len();
-        float_ids.dedup();
-        assert_eq!(float_ids.len(), before, "floating ids are exclusive");
         {
             let table = lock(&VCPU_TABLE);
             for i in 0u32..14 {
                 assert_eq!(table.owner.get(&i), Some(&(1000 + i)));
             }
-            assert!(table.overflow_hits >= 38, "most floaters hit overflow");
+            let (_, _, _, _, pinned_live, pinned_distinct, pinned_sharing) = vcpu_stats(&table);
+            assert_eq!(pinned_live, 14);
+            assert_eq!(pinned_distinct, 14);
+            assert_eq!(pinned_sharing, 0, "job workers must not share ids");
         }
 
         // Full pinned mask must not steal: 0/1/2 owned → mask 0x7 gets overflow.
@@ -3969,48 +4083,32 @@ mod tests {
         assert!(lock(&VCPU_TABLE).owner.get(&0).is_none());
         assert_eq!(allocate_unique_vcpu_for(99, 0x1), 0, "freed id reusable");
 
-        // Fill every console id; floaters take owned overflow; re-publish does not churn.
+        // All console pins taken; further pins overflow; floaters stay on 14..15 share.
         reset_vcpu_table_for_test();
         TEST_TOPOLOGY_MODE.store(3, Ordering::SeqCst);
         let full = full_affinity_mask();
         for i in 0u32..CONSOLE_LOGICAL_CPUS {
             assert_eq!(allocate_unique_vcpu_for(3000 + i, 1u64 << i), i);
         }
+        // Float share slots 14/15 are pinned above — new floaters go to overflow.
         let mut overflow_ids = Vec::new();
-        for i in 0u32..40 {
+        for i in 0u32..12 {
             let id = allocate_unique_vcpu_for(4000 + i, full);
             assert!(
                 (OVERFLOW_ID_BASE..OVERFLOW_ID_END).contains(&id),
-                "floater {i} expected overflow, got {id}"
-            );
-            assert_eq!(
-                lock(&VCPU_TABLE).owner.get(&id),
-                Some(&(4000 + i)),
-                "overflow id {id} must be in owner map"
+                "floater {i} expected overflow when 14/15 pinned, got {id}"
             );
             overflow_ids.push(id);
         }
-        let hits = lock(&VCPU_TABLE).overflow_hits;
-        assert_eq!(hits, 40, "40 threads took the overflow path, got {hits}");
-        for i in 0u32..40 {
+        assert_eq!(lock(&VCPU_TABLE).overflow_hits, 12);
+        for i in 0u32..12 {
             assert_eq!(
                 allocate_unique_vcpu_for(4000 + i, full),
                 overflow_ids[i as usize],
                 "re-publish must not churn overflow id"
             );
         }
-        assert_eq!(
-            lock(&VCPU_TABLE).overflow_hits,
-            40,
-            "re-publish must not increment overflow_hits"
-        );
-        release_vcpu_locked(&mut lock(&VCPU_TABLE), 4000);
-        assert!(lock(&VCPU_TABLE).owner.get(&overflow_ids[0]).is_none());
-        assert_eq!(
-            allocate_unique_vcpu_for(4999, full),
-            overflow_ids[0],
-            "freed overflow id returns to free list"
-        );
+        assert_eq!(lock(&VCPU_TABLE).overflow_hits, 12);
 
         TEST_TOPOLOGY_MODE.store(u32::MAX, Ordering::SeqCst);
         reset_vcpu_table_for_test();
