@@ -14,7 +14,7 @@
 //! so host prep of the waiter can overlap that GPU work.
 
 use super::host::NativeHost;
-use super::list::{Binding, ComputePso, NativeList};
+use super::list::{Binding, Cmd, ComputePso, NativeList, Root};
 use super::memory::PoolTable;
 use crate::hold::{Held, Item, ValueWait, World};
 use std::collections::{HashMap, VecDeque};
@@ -713,10 +713,28 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.pump_budget(None)
     }
 
+    /// Drain only one title queue's pending FIFO (`VICTORY_EXEC` step 2).
+    pub fn pump_queue(&mut self, queue: usize) -> bool {
+        self.pump_budget_queue(queue, None)
+    }
+
+    /// Queue ids with pending execute work.
+    pub fn pending_queues(&self) -> Vec<usize> {
+        self.held.pending_queues()
+    }
+
     /// Like [`Self::pump`], but stops after `max_pieces` host executes when set.
     /// Callers that release TITLE between pieces use `Some(1)` so recording can continue
     /// while the GPU runs the piece just committed.
     pub fn pump_budget(&mut self, max_pieces: Option<u32>) -> bool {
+        self.pump_budget_filter(None, max_pieces)
+    }
+
+    fn pump_budget_queue(&mut self, queue: usize, max_pieces: Option<u32>) -> bool {
+        self.pump_budget_filter(Some(queue), max_pieces)
+    }
+
+    fn pump_budget_filter(&mut self, only: Option<usize>, max_pieces: Option<u32>) -> bool {
         #[cfg(target_os = "macos")]
         if super::BLOCK_TITLE_PUMP.load(std::sync::atomic::Ordering::Acquire) {
             return false;
@@ -737,7 +755,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if !super::feed_ahead::feed_ahead() {
             self.promote_waits();
             let flush = super::frame_depth::frame_depth() >= 2;
-            return self.pump_held(max_pieces, flush);
+            return self.pump_held(only, max_pieces, flush);
         }
         let flush = super::feed_ahead::flush_each_segment();
         let burst = super::feed_ahead::prep_ahead();
@@ -748,7 +766,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         loop {
             let stall = std::time::Instant::now();
             self.promote_waits();
-            if self.pump_held(Some(1), flush) {
+            if self.pump_held(only, Some(1), flush) {
                 any = true;
                 continue;
             }
@@ -756,7 +774,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             // produce the bottom-of-pipe write, then promote and retry once.
             if burst && self.host.backend.flush_commit_burst() {
                 self.promote_waits();
-                if self.pump_held(Some(1), flush) {
+                if self.pump_held(only, Some(1), flush) {
                     any = true;
                     self.host.backend.begin_commit_burst();
                     continue;
@@ -778,7 +796,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     /// One Held drain: `max_pieces` / `flush_each` control the feed pipeline.
-    fn pump_held(&mut self, max_pieces: Option<u32>, flush_each: bool) -> bool {
+    fn pump_held(&mut self, only: Option<usize>, max_pieces: Option<u32>, flush_each: bool) -> bool {
         let Title {
             host,
             queues,
@@ -832,8 +850,26 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let wait_refs: Vec<(&B::Fence, u64)> =
                 gpu_waits.iter().map(|(f, v)| (&**f, *v)).collect();
             #[cfg(target_os = "macos")]
-            super::exec::note_check_queue(queue);
-            let ok = match host.execute(&q, &refs, &wait_refs, &signals) {
+            let heap_starts = {
+                super::exec::note_check_queue(queue);
+                let starts = list_heap_starts(&refs);
+                super::exec::note_remirror_heaps(&starts);
+                starts
+            };
+            #[cfg(not(target_os = "macos"))]
+            let heap_starts: Vec<u64> = Vec::new();
+            let _ = &heap_starts;
+            #[cfg(target_os = "macos")]
+            let ok = if super::exec::parallel() {
+                super::exec::with_remirror_order(&heap_starts, || {
+                    super::exec::with_residency_order(|| host.execute(&q, &refs, &wait_refs, &signals))
+                })
+            } else {
+                host.execute(&q, &refs, &wait_refs, &signals)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let ok = host.execute(&q, &refs, &wait_refs, &signals);
+            let ok = match ok {
                 Err(e) => {
                     stats.refused += 1;
                     tracing::warn!(error = %e, "a piece of title work was refused");
@@ -889,14 +925,27 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             actions.remove(&n);
             true
         };
-        let done = held.pump(&mut World {
-            read: &read,
-            fence: &fence,
-            run: &mut run,
-            signal: &mut signal,
-            flush_each_segment: flush_each,
-            max_pieces,
-        });
+        let done = match only {
+            Some(q) => held.pump_queue(
+                q,
+                &mut World {
+                    read: &read,
+                    fence: &fence,
+                    run: &mut run,
+                    signal: &mut signal,
+                    flush_each_segment: flush_each,
+                    max_pieces,
+                },
+            ),
+            None => held.pump(&mut World {
+                read: &read,
+                fence: &fence,
+                run: &mut run,
+                signal: &mut signal,
+                flush_each_segment: flush_each,
+                max_pieces,
+            }),
+        };
         stats.waited += done.waited.len() as u64;
         let retired = done.retired_waits.len();
         for token in done.retired_waits {
@@ -1020,6 +1069,26 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn ensure_queue(&mut self, key: usize) -> Result<(), String> {
         self.queue(key).map(|_| ())
     }
+}
+
+fn list_heap_starts<B: GraphicsBackend>(lists: &[&NativeList<B>]) -> Vec<u64> {
+    let mut starts = Vec::new();
+    for list in lists {
+        for cmd in &list.cmds {
+            let root = match cmd {
+                Cmd::Dispatch { root, .. } | Cmd::Draw { root, .. } => root,
+                _ => continue,
+            };
+            for r in root.iter().flatten() {
+                if let Root::Table(h, _) = r {
+                    if !starts.contains(&h.start) {
+                        starts.push(h.start);
+                    }
+                }
+            }
+        }
+    }
+    starts
 }
 
 /// Whether an in-flight bottom-of-pipe write satisfies a title memory wait (for GPU promote).
