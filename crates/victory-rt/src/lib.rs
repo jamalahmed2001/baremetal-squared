@@ -162,7 +162,7 @@ type SetVcpu = unsafe extern "C" fn(u32);
 static RT: OnceLock<Rt> = OnceLock::new();
 static SET_VCPU: OnceLock<Option<SetVcpu>> = OnceLock::new();
 
-/// Sets this thread's virtual APIC id for `rt_cpuid` under `VICTORY_CPU_TOPOLOGY=1`.
+/// Sets this thread's virtual APIC id for `rt_cpuid` under `VICTORY_CPU_TOPOLOGY=1|unique`.
 pub fn set_vcpu(id: u32) {
     if let Some(Some(f)) = SET_VCPU.get() {
         // SAFETY: optional symbol from librt; same process TLS the lifted CPUID reads.
@@ -171,11 +171,12 @@ pub fn set_vcpu(id: u32) {
 }
 
 
-/// `VICTORY_CPU_TOPOLOGY=1|on` needs `rt_set_vcpu` in the lift's librt.
+/// `VICTORY_CPU_TOPOLOGY=1|on|unique` needs `rt_set_vcpu` in the lift's librt.
 fn refuse_stale_librt_topology(topo: Option<&str>, has_set_vcpu: bool) -> Result<()> {
-    if matches!(topo, Some("1" | "on")) && !has_set_vcpu {
+    if matches!(topo, Some("1" | "on" | "unique")) && !has_set_vcpu {
         bail!(
-            "VICTORY_CPU_TOPOLOGY=1 but librt lacks rt_set_vcpu; refusing to start (rebuild the lift runtime)"
+            "VICTORY_CPU_TOPOLOGY={} but librt lacks rt_set_vcpu; refusing to start (rebuild the lift runtime)",
+            topo.unwrap_or("1")
         );
     }
     Ok(())
@@ -735,11 +736,13 @@ mod topology_guard_tests {
     fn refuses_when_topology_on_without_symbol() {
         assert!(refuse_stale_librt_topology(Some("1"), false).is_err());
         assert!(refuse_stale_librt_topology(Some("on"), false).is_err());
+        assert!(refuse_stale_librt_topology(Some("unique"), false).is_err());
     }
 
     #[test]
     fn allows_when_symbol_present_or_topology_off() {
         assert!(refuse_stale_librt_topology(Some("1"), true).is_ok());
+        assert!(refuse_stale_librt_topology(Some("unique"), true).is_ok());
         assert!(refuse_stale_librt_topology(Some("0"), false).is_ok());
         assert!(refuse_stale_librt_topology(None, false).is_ok());
         assert!(refuse_stale_librt_topology(Some("check"), false).is_ok());
