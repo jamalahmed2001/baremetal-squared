@@ -49,9 +49,22 @@ fn memoryless_mode() -> MemorylessMode {
     })
 }
 
-/// Attachment-only RT/depth (`!shader_resource`, no UAV): Memoryless is safe (no SRV, no blit-out).
+/// Attachment-only RT/depth (`!shader_resource`, no UAV): a *candidate* for Memoryless, not a proof.
 pub fn memoryless_eligible(d: &TextureDesc) -> bool {
     d.render_target && !d.unordered_access && !d.shader_resource
+}
+
+/// Pass-structure proof that an attachment is tile-only for this use: cleared (no Load of prior
+/// contents), store discarded (no Store), and never sampled/blitted/read back. Without this,
+/// leave the texture Shared (`VICTORY_METAL_MEMORYLESS`).
+pub fn memoryless_pass_proven(cleared: bool, store_dont_care: bool) -> bool {
+    cleared && store_dont_care
+}
+
+/// Whether `=1` / `=check` would mark this create Memoryless: eligible and pass-proven.
+/// Create-time has no pass yet, so this is false unless a caller supplies proof.
+pub fn memoryless_should_mark(d: &TextureDesc, proven: bool) -> bool {
+    memoryless_eligible(d) && proven
 }
 
 /// Byte range `[start, end)` of unused descriptor entries between title-used slots and the
@@ -68,9 +81,29 @@ fn memoryless_mismatches() -> &'static std::sync::atomic::AtomicU64 {
     &N
 }
 
-/// `VICTORY_METAL_MEMORYLESS=check` saw a shader bind of a would-be-memoryless texture.
+/// `VICTORY_METAL_MEMORYLESS=check` violation count (also panics on each).
 pub fn memoryless_check_mismatches() -> u64 {
     memoryless_mismatches().load(AtomicOrdering::Relaxed)
+}
+
+fn memoryless_check_violation(why: &str) -> ! {
+    memoryless_mismatches().fetch_add(1, AtomicOrdering::Relaxed);
+    tracing::error!(why, "VICTORY_METAL_MEMORYLESS=check violation");
+    panic!("VICTORY_METAL_MEMORYLESS=check: {why}");
+}
+
+/// Refuse an illegal use of a Memoryless texture; under `=check`, panic on the same decision.
+fn memoryless_refuse(t: &Texture, why: &str) -> bool {
+    match memoryless_mode() {
+        MemorylessMode::Off => false,
+        MemorylessMode::On => t.memoryless,
+        MemorylessMode::Check => {
+            if t.memoryless {
+                memoryless_check_violation(why);
+            }
+            false
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2732,14 +2765,7 @@ impl ResourceBackend for Metal {
         if device_failed() {
             return;
         }
-        if t.attachment_only && memoryless_mode() == MemorylessMode::Check {
-            memoryless_mismatches().fetch_add(1, AtomicOrdering::Relaxed);
-            tracing::warn!(
-                index,
-                "VICTORY_METAL_MEMORYLESS=check: shader bind of attachment-only texture"
-            );
-        }
-        if t.memoryless {
+        if memoryless_refuse(t, "shader bind of memoryless texture") {
             return;
         }
         debug_assert_eq!(heap.kind, HeapKind::Resource);
@@ -2842,18 +2868,20 @@ impl ResourceBackend for Metal {
             });
             td.setMipmapLevelCount(d.mips);
         }
-        let want_memoryless = memoryless_eligible(d);
-        let use_memoryless = want_memoryless && memoryless_mode() == MemorylessMode::On;
-        let mut usage = if use_memoryless {
-            MTLTextureUsage::RenderTarget
-        } else {
-            MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView
-        };
+        // Memoryless only with pass proof (cleared + DontCare store, never blit/read/sample).
+        // Create has no pass yet → Shared, same as flag-off / perf/next.
+        let candidate = memoryless_eligible(d);
+        let use_memoryless =
+            memoryless_mode() == MemorylessMode::On && memoryless_should_mark(d, false);
+        let mut usage = MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView;
         if d.unordered_access {
             usage |= MTLTextureUsage::ShaderWrite;
         }
         if d.render_target {
             usage |= MTLTextureUsage::RenderTarget;
+        }
+        if use_memoryless {
+            usage = MTLTextureUsage::RenderTarget;
         }
         td.setUsage(usage);
         td.setStorageMode(if use_memoryless {
@@ -2873,7 +2901,7 @@ impl ResourceBackend for Metal {
             views: Default::default(),
             linear: None,
             memoryless: use_memoryless,
-            attachment_only: want_memoryless,
+            attachment_only: candidate,
         })
     }
 
@@ -3026,6 +3054,9 @@ impl ResourceBackend for Metal {
         row_pitch: usize,
         slice_pitch: usize,
     ) {
+        if memoryless_refuse(t, "upload_texture to memoryless texture") {
+            return;
+        }
         t.write_level(mip, slice, data, row_pitch, slice_pitch);
     }
 
@@ -3109,6 +3140,9 @@ impl ResourceBackend for Metal {
         row_pitch: usize,
         slice_pitch: usize,
     ) {
+        if memoryless_refuse(t, "read_texture of memoryless texture") {
+            return;
+        }
         let (w, h, d) = (
             (t.tex.width() >> mip).max(1),
             (t.tex.height() >> mip).max(1),
@@ -5601,12 +5635,38 @@ impl Metal {
         ops: &[BlitOp<'_, Metal>],
         order: Ordering<'_>,
     ) -> Result<(), String> {
-        let nonzero = |op: &BlitOp<'_, Metal>| match op {
-            BlitOp::Copy { len, .. } | BlitOp::Fill { len, .. } => *len > 0,
-            BlitOp::CopyTexture { size, .. } => !size.contains(&0),
-            BlitOp::CopyBufferToTexture { len, size, .. }
-            | BlitOp::CopyTextureToBuffer { len, size, .. } => *len > 0 && !size.contains(&0),
-            BlitOp::CopyDepthPlane { size, row_pitch, .. } => !size.contains(&0) && *row_pitch > 0,
+        let memoryless_blit = |op: &BlitOp<'_, Metal>| -> Option<&'static str> {
+            match op {
+                BlitOp::CopyTexture { src, dst, .. } => {
+                    (src.memoryless || dst.memoryless).then_some("CopyTexture with memoryless texture")
+                }
+                BlitOp::CopyBufferToTexture { dst, .. } => {
+                    dst.memoryless.then_some("CopyBufferToTexture to memoryless")
+                }
+                BlitOp::CopyTextureToBuffer { src, .. } => {
+                    src.memoryless.then_some("copy from memoryless texture")
+                }
+                BlitOp::CopyDepthPlane { texture, .. } => {
+                    texture.memoryless.then_some("CopyDepthPlane with memoryless texture")
+                }
+                BlitOp::Copy { .. } | BlitOp::Fill { .. } => None,
+            }
+        };
+        let nonzero = |op: &BlitOp<'_, Metal>| {
+            if let Some(why) = memoryless_blit(op) {
+                match memoryless_mode() {
+                    MemorylessMode::Off => {}
+                    MemorylessMode::On => return false,
+                    MemorylessMode::Check => memoryless_check_violation(why),
+                }
+            }
+            match op {
+                BlitOp::Copy { len, .. } | BlitOp::Fill { len, .. } => *len > 0,
+                BlitOp::CopyTexture { size, .. } => !size.contains(&0),
+                BlitOp::CopyBufferToTexture { len, size, .. }
+                | BlitOp::CopyTextureToBuffer { len, size, .. } => *len > 0 && !size.contains(&0),
+                BlitOp::CopyDepthPlane { size, row_pitch, .. } => !size.contains(&0) && *row_pitch > 0,
+            }
         };
         if !ops.iter().any(nonzero) {
             return Ok(());
@@ -6783,7 +6843,19 @@ impl Metal {
             // SAFETY: colour attachment index below 8.
             let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
             a.setTexture(Some(&c.texture.tex));
-            a.setStoreAction(MTLStoreAction::Store);
+            let cleared = c.clear.is_some();
+            // On-path: Memoryless only when pass-proven; else Store/Load like flag-off.
+            if c.texture.memoryless {
+                if !memoryless_pass_proven(cleared, true) {
+                    if memoryless_mode() == MemorylessMode::Check {
+                        memoryless_check_violation("memoryless color without Clear+DontCare proof");
+                    }
+                    return Err("memoryless color attachment requires Clear load and DontCare store".into());
+                }
+                a.setStoreAction(MTLStoreAction::DontCare);
+            } else {
+                a.setStoreAction(MTLStoreAction::Store);
+            }
             match c.clear {
                 Some(v) => {
                     a.setLoadAction(MTLLoadAction::Clear);
@@ -6794,7 +6866,12 @@ impl Metal {
                         alpha: v[3],
                     });
                 }
-                None => a.setLoadAction(MTLLoadAction::Load),
+                None => {
+                    if c.texture.memoryless {
+                        return Err("memoryless color attachment cannot Load".into());
+                    }
+                    a.setLoadAction(MTLLoadAction::Load);
+                }
             }
         }
         // Indirect draws are gated first, in a compute pass of their own: the count buffer's
@@ -6852,25 +6929,50 @@ impl Metal {
         if let Some(dp) = &rp.depth {
             let a = desc.depthAttachment();
             a.setTexture(Some(&dp.texture.tex));
-            a.setStoreAction(MTLStoreAction::Store);
+            let cleared = dp.clear.is_some();
+            if dp.texture.memoryless {
+                if !memoryless_pass_proven(cleared, true) {
+                    if memoryless_mode() == MemorylessMode::Check {
+                        memoryless_check_violation("memoryless depth without Clear+DontCare proof");
+                    }
+                    return Err("memoryless depth attachment requires Clear load and DontCare store".into());
+                }
+                a.setStoreAction(MTLStoreAction::DontCare);
+            } else {
+                a.setStoreAction(MTLStoreAction::Store);
+            }
             match dp.clear {
                 Some(v) => {
                     a.setLoadAction(MTLLoadAction::Clear);
                     a.setClearDepth(v as f64);
                 }
-                None => a.setLoadAction(MTLLoadAction::Load),
+                None => {
+                    if dp.texture.memoryless {
+                        return Err("memoryless depth attachment cannot Load".into());
+                    }
+                    a.setLoadAction(MTLLoadAction::Load);
+                }
             }
             // A combined depth and stencil texture is attached as both.
             if dp.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8 {
                 let a = desc.stencilAttachment();
                 a.setTexture(Some(&dp.texture.tex));
-                a.setStoreAction(MTLStoreAction::Store);
+                if dp.texture.memoryless {
+                    a.setStoreAction(MTLStoreAction::DontCare);
+                } else {
+                    a.setStoreAction(MTLStoreAction::Store);
+                }
                 match dp.clear_stencil {
                     Some(v) => {
                         a.setLoadAction(MTLLoadAction::Clear);
                         a.setClearStencil(u32::from(v));
                     }
-                    None => a.setLoadAction(MTLLoadAction::Load),
+                    None => {
+                        if dp.texture.memoryless {
+                            return Err("memoryless stencil attachment cannot Load".into());
+                        }
+                        a.setLoadAction(MTLLoadAction::Load);
+                    }
                 }
             }
         }
@@ -9818,6 +9920,23 @@ mod memory_cut_tests {
     }
 
     #[test]
+    fn memoryless_mark_requires_pass_proof() {
+        let rt = TextureDesc {
+            render_target: true,
+            shader_resource: false,
+            unordered_access: false,
+            ..TextureDesc::d2(Format::D32Float, 64, 64)
+        };
+        assert!(!memoryless_pass_proven(false, true));
+        assert!(!memoryless_pass_proven(true, false));
+        assert!(memoryless_pass_proven(true, true));
+        // Create-time has no proof → must not mark (flag-off and =1 agree).
+        assert!(!memoryless_should_mark(&rt, false));
+        assert!(memoryless_should_mark(&rt, true));
+        assert!(!memoryless_should_mark(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4), true));
+    }
+
+    #[test]
     fn heap_gap_range_between_used_and_null_views() {
         let used = 1_000_000usize;
         let (start, end) = heap_gap_range(used).expect("gap");
@@ -9829,7 +9948,7 @@ mod memory_cut_tests {
     }
 
     #[test]
-    fn attachment_only_texture_flagged_without_memoryless_on() {
+    fn attachment_only_stays_shared_without_pass_proof() {
         let Ok(m) = Metal::new() else {
             return;
         };
@@ -9843,5 +9962,11 @@ mod memory_cut_tests {
         assert!(t.attachment_only);
         assert!(!t.memoryless);
         assert_eq!(t.tex.storageMode(), MTLStorageMode::Shared);
+    }
+
+    #[test]
+    #[should_panic(expected = "VICTORY_METAL_MEMORYLESS=check")]
+    fn memoryless_check_panics_on_violation() {
+        memoryless_check_violation("unit-test violation");
     }
 }
