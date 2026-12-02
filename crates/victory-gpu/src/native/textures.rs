@@ -1952,19 +1952,25 @@ fn apply_probe<B: ResourceBackend>(
     }
 }
 
-/// The key of a texture a view names by address and description (no resource object): a number no
-/// object address has (the top bit is set).
-pub fn placed_key(address: u64, description: &[u32; 14]) -> usize {
-    let mut h = blake3::Hasher::new();
-    h.update(&address.to_le_bytes());
-    for (i, w) in description.iter().enumerate() {
-        // Words 1 and 13 are padding (stack bytes in the title's records).
-        h.update(&(if i == 1 || i == 13 { 0 } else { *w }).to_le_bytes());
-    }
-    tagged_placed_key(h.finalize())
+/// `VICTORY_PLACED_KEY=1|check`: fast content-hasher keys instead of blake3 (s134 ~16 ms/frame).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlacedKeyMode {
+    Off,
+    Fast,
+    Check,
 }
 
-pub(crate) fn placed_key_once(address: u64, description: &[u32; 14]) -> usize {
+fn placed_key_mode() -> PlacedKeyMode {
+    use std::sync::OnceLock;
+    static MODE: OnceLock<PlacedKeyMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_PLACED_KEY").ok().as_deref() {
+        Some("1") | Some("fast") => PlacedKeyMode::Fast,
+        Some("check") => PlacedKeyMode::Check,
+        _ => PlacedKeyMode::Off,
+    })
+}
+
+fn pack_placed_key_input(address: u64, description: &[u32; 14]) -> [u8; 64] {
     let mut input = [0; 64];
     input[..8].copy_from_slice(&address.to_le_bytes());
     for (dest, word) in input[8..].chunks_exact_mut(4).zip(description) {
@@ -1973,11 +1979,71 @@ pub(crate) fn placed_key_once(address: u64, description: &[u32; 14]) -> usize {
     // Description words 1 and 13 are padding from the title's view records.
     input[12..16].fill(0);
     input[60..64].fill(0);
-    tagged_placed_key(blake3::hash(&input))
+    input
+}
+
+fn tagged_u64_key(word: u64) -> usize {
+    (word | 1 << 63) as usize
+}
+
+fn placed_key_blake3(input: &[u8; 64]) -> usize {
+    tagged_placed_key(blake3::hash(input))
+}
+
+fn placed_key_fast(input: &[u8; 64]) -> usize {
+    // Same mixer as texture content hashes: non-crypto, ~ns on 64 bytes (blake3 was the hot leaf).
+    tagged_u64_key(content_hash(input).0)
+}
+
+fn placed_key_check_injective(blake: usize, fast: usize) {
+    use std::sync::{Mutex, OnceLock};
+    static MAP: OnceLock<Mutex<(std::collections::HashMap<usize, usize>, std::collections::HashMap<usize, usize>)>> =
+        OnceLock::new();
+    let mut maps = MAP
+        .get_or_init(|| Mutex::new((std::collections::HashMap::new(), std::collections::HashMap::new())))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(&prev) = maps.0.get(&blake) {
+        if prev != fast {
+            panic!("VICTORY_PLACED_KEY=check: blake3 key rebound to a different fast key");
+        }
+    } else {
+        maps.0.insert(blake, fast);
+    }
+    if let Some(&prev) = maps.1.get(&fast) {
+        if prev != blake {
+            panic!(
+                "VICTORY_PLACED_KEY=check: fast-key collision (two blake3 identities share one fast key)"
+            );
+        }
+    } else {
+        maps.1.insert(fast, blake);
+    }
+}
+
+/// The key of a texture a view names by address and description (no resource object): a number no
+/// object address has (the top bit is set).
+pub fn placed_key(address: u64, description: &[u32; 14]) -> usize {
+    let input = pack_placed_key_input(address, description);
+    match placed_key_mode() {
+        PlacedKeyMode::Off => placed_key_blake3(&input),
+        PlacedKeyMode::Fast => placed_key_fast(&input),
+        PlacedKeyMode::Check => {
+            let blake = placed_key_blake3(&input);
+            let fast = placed_key_fast(&input);
+            placed_key_check_injective(blake, fast);
+            blake
+        }
+    }
+}
+
+pub(crate) fn placed_key_once(address: u64, description: &[u32; 14]) -> usize {
+    // Same mode / padding as [`placed_key`]; kept as a separate entry for descriptor hot paths.
+    placed_key(address, description)
 }
 
 fn tagged_placed_key(hash: blake3::Hash) -> usize {
-    (u64::from_le_bytes(hash.as_bytes()[..8].try_into().expect("8 bytes")) | 1 << 63) as usize
+    tagged_u64_key(u64::from_le_bytes(hash.as_bytes()[..8].try_into().expect("8 bytes")))
 }
 
 /// Whether `key` is a placed view's ([`placed_key`]) and not a resource object's address.
@@ -1991,6 +2057,40 @@ fn texture_census_cache_hash_matches_the_ordered_stream_hash() {
     for address in [0, 0x12_3456_789a, u64::MAX] {
         let words = std::array::from_fn(|index| (index as u32).wrapping_mul(0x915d_013b));
         assert_eq!(placed_key_once(address, &words), placed_key(address, &words));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn placed_key_fast_is_stable_and_padding_blind() {
+    let words = std::array::from_fn(|index| (index as u32).wrapping_mul(0x915d_013b));
+    let mut dirty = words;
+    dirty[1] = 0xdead_beef;
+    dirty[13] = 0x0bad_f00d;
+    let input = pack_placed_key_input(0x1000, &words);
+    let input_dirty = pack_placed_key_input(0x1000, &dirty);
+    assert_eq!(placed_key_fast(&input), placed_key_fast(&input_dirty));
+    assert_eq!(placed_key_blake3(&input), placed_key_blake3(&input_dirty));
+    assert_ne!(
+        placed_key_fast(&input),
+        placed_key_fast(&pack_placed_key_input(0x1008, &words))
+    );
+    assert!(placed_key_fast(&input) >> 63 != 0);
+}
+
+#[cfg(test)]
+#[test]
+fn placed_key_check_accepts_distinct_fixtures() {
+    let mut seen_blake = std::collections::HashSet::new();
+    let mut seen_fast = std::collections::HashSet::new();
+    for i in 0u32..256 {
+        let words = std::array::from_fn(|index| index as u32 ^ i.wrapping_mul(0x9e37_79b9));
+        let input = pack_placed_key_input(0x10_0000 + u64::from(i) * 0x100, &words);
+        let b = placed_key_blake3(&input);
+        let f = placed_key_fast(&input);
+        placed_key_check_injective(b, f);
+        assert!(seen_blake.insert(b), "blake3 collision in fixture");
+        assert!(seen_fast.insert(f), "fast collision in fixture");
     }
 }
 
