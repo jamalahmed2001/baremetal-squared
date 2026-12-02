@@ -513,6 +513,9 @@ impl Observer for PoolFeed {
     fn unmapped(&self, at: usize, len: usize) {
         self.0.unmapped(at, len);
     }
+    fn wait_mapped_readers(&self, at: usize, len: usize) {
+        self.0.wait_mapped_readers(at, len);
+    }
     fn holds_released_pools(&self) -> bool {
         true
     }
