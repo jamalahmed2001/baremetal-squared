@@ -193,6 +193,9 @@ pub unsafe fn protect(addr: *mut u8, len: usize, prot: Protect) -> io::Result<Pr
     check("mach_vm_protect", unsafe {
         mach_vm_protect(task(), addr as u64, len as u64, 0, prot.0 as i32)
     })?;
+    if prot == Protect::NO_ACCESS {
+        super::note_mem_event("protect_NO_ACCESS", addr as usize, len);
+    }
     Ok(old)
 }
 
@@ -236,7 +239,9 @@ pub unsafe fn decommit(addr: *mut u8, len: usize) -> io::Result<()> {
     // SAFETY: just allocated.
     check("mach_vm_protect", unsafe {
         mach_vm_protect(task(), at, len as u64, 0, 0)
-    })
+    })?;
+    super::note_mem_event("decommit", addr as usize, len);
+    Ok(())
 }
 
 /// Unmaps `[addr, addr + len)`. On Windows the whole reservation starting at
@@ -245,6 +250,7 @@ pub unsafe fn decommit(addr: *mut u8, len: usize) -> io::Result<()> {
 /// # Safety
 /// The range must be the caller's, and not used afterwards.
 pub unsafe fn release(addr: *mut u8, len: usize) -> io::Result<()> {
+    super::note_mem_event("release", addr as usize, len);
     // SAFETY: forwarded from the caller.
     check("mach_vm_deallocate", unsafe {
         mach_vm_deallocate(task(), addr as u64, len as u64)
