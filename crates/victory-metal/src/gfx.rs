@@ -4456,6 +4456,12 @@ impl Owed {
             return;
         }
         for (buf, off, len, value) in refund.iter() {
+            let at = buf.contents().as_ptr() as usize + *off;
+            victory_platform::host_writes::note_host_write(
+                victory_platform::host_writes::HostWriter::OwedRefund,
+                at,
+                *len,
+            );
             // SAFETY: retained pool wrap; offset into pool.base (stable until pool release).
             unsafe { std::ptr::write_bytes(buf.contents().as_ptr().cast::<u8>().add(*off), *value, *len) };
         }
@@ -4472,6 +4478,12 @@ impl Owed {
     fn pay_main_fills_once(&self) {
         self.fills_once.call_once(|| {
             for (buf, off, len, value) in &self.fills {
+                let at = buf.contents().as_ptr() as usize + *off;
+                victory_platform::host_writes::note_host_write(
+                    victory_platform::host_writes::HostWriter::OwedMainFill,
+                    at,
+                    *len,
+                );
                 // SAFETY: retained pool wrap; offset into pool.base (stable until pool release).
                 unsafe {
                     std::ptr::write_bytes(
@@ -4514,7 +4526,15 @@ impl Owed {
         if main_fills {
             self.pay_main_fills_once();
         } else {
-            // GPU wrote them; mark paid so raise_events does not see unpaid main fills.
+            // GPU wrote them into the NoCopy wrap; mark paid and note completion ranges.
+            for (buf, off, len, _) in &self.fills {
+                let at = buf.contents().as_ptr() as usize + *off;
+                victory_platform::host_writes::note_host_write(
+                    victory_platform::host_writes::HostWriter::NocopyGpuComplete,
+                    at,
+                    *len,
+                );
+            }
             self.fills_once.call_once(|| {});
         }
         self.pay_refund();

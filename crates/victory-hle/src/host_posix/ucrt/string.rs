@@ -19,7 +19,14 @@ pub extern "system" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8
     // SAFETY: the title's buffers; they do not overlap by contract.
     unsafe { std::ptr::copy_nonoverlapping(src, dst, n) };
     #[cfg(target_os = "macos")]
-    victory_gpu::native::store_sites::note_store(dst as u64, n as u64);
+    {
+        victory_gpu::native::store_sites::note_store(dst as u64, n as u64);
+        victory_platform::host_writes::note_host_write(
+            victory_platform::host_writes::HostWriter::HleMemcpy,
+            dst as usize,
+            n,
+        );
+    }
     dst
 }
 
@@ -27,13 +34,26 @@ pub extern "system" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u
     // SAFETY: the title's buffers.
     unsafe { std::ptr::copy(src, dst, n) };
     #[cfg(target_os = "macos")]
-    victory_gpu::native::store_sites::note_store(dst as u64, n as u64);
+    {
+        victory_gpu::native::store_sites::note_store(dst as u64, n as u64);
+        victory_platform::host_writes::note_host_write(
+            victory_platform::host_writes::HostWriter::HleMemmove,
+            dst as usize,
+            n,
+        );
+    }
     dst
 }
 
 pub extern "system" fn memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
     // SAFETY: the title's buffer.
     unsafe { dst.write_bytes(c as u8, n) };
+    #[cfg(target_os = "macos")]
+    victory_platform::host_writes::note_host_write(
+        victory_platform::host_writes::HostWriter::HleMemset,
+        dst as usize,
+        n,
+    );
     dst
 }
 

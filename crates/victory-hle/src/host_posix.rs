@@ -342,6 +342,11 @@ pub extern "system" fn VirtualAlloc(
                     unsafe { mem::release(p, len) }?;
                     return Err(e);
                 }
+                victory_platform::host_writes::note_host_write(
+                    victory_platform::host_writes::HostWriter::CommitZero,
+                    p as usize,
+                    len,
+                );
             }
             lock(&REGIONS).insert(p as usize, len);
             region_made(p as usize);
@@ -358,9 +363,17 @@ pub extern "system" fn VirtualAlloc(
         };
         // SAFETY: the title commits inside a reservation of its own; if `XMemVirtualAlloc` made
         // the reservation without `MEM_COMMIT`, back the touched 64 KiB granules with a pool now.
-        crate::modules::xmem::commit_if_reserved(start, end, prot)
+        let committed = crate::modules::xmem::commit_if_reserved(start, end, prot)
             .unwrap_or_else(|| unsafe { mem::commit(start as *mut u8, end - start, prot) })
-            .map(|()| start as *mut u8)
+            .map(|()| start as *mut u8);
+        if committed.is_ok() {
+            victory_platform::host_writes::note_host_write(
+                victory_platform::host_writes::HostWriter::CommitZero,
+                start,
+                end - start,
+            );
+        }
+        committed
     } else {
         set_error(ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();

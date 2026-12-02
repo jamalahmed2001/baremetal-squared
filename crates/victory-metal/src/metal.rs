@@ -999,6 +999,11 @@ impl ComputeBackend for Metal {
                 )
         }
         .ok_or("newBufferWithBytesNoCopy refused the range (alignment or size)")?;
+        victory_platform::host_writes::note_host_write(
+            victory_platform::host_writes::HostWriter::NocopyCreate,
+            ptr as usize,
+            len,
+        );
         Ok(Buffer {
             buf,
             base: ptr,
@@ -1032,6 +1037,11 @@ impl ComputeBackend for Metal {
             unsafe { crate::mem::Stitch::free(ptr, len) };
             return Err("newBufferWithBytesNoCopy refused a stitched range".into());
         };
+        victory_platform::host_writes::note_host_write(
+            victory_platform::host_writes::HostWriter::NocopyCreate,
+            ptr as usize,
+            len,
+        );
         Ok((
             Buffer {
                 buf,
