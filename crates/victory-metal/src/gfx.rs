@@ -91,6 +91,71 @@ fn detile_buffer_mode() -> DetileBufferMode {
     })
 }
 
+/// `VICTORY_DETILE_SAFE=1|check`: GPU detile copies the exact tiled span into a host Shared
+/// buffer, then blits from that — never a page-rounded NoCopy wrap over title memory (which
+/// can cover neighbour live blocks) and never a late GPU read of a freed source span.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DetileSafeMode {
+    Off,
+    On,
+    Check,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_DETILE_SAFE: std::cell::Cell<Option<DetileSafeMode>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn detile_safe_mode() -> DetileSafeMode {
+    #[cfg(test)]
+    if let Some(m) = FORCE_DETILE_SAFE.with(|c| c.get()) {
+        return m;
+    }
+    static MODE: OnceLock<DetileSafeMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_DETILE_SAFE").ok().as_deref() {
+        None | Some("" | "0") => DetileSafeMode::Off,
+        Some("check") => DetileSafeMode::Check,
+        Some(_) => DetileSafeMode::On,
+    })
+}
+
+/// Page-rounded NoCopy bounds for `tiled..+tiled_len`. Pads are bytes before/after the span
+/// that the wrap would also cover (neighbour heap risk).
+fn detile_nocopy_bounds(tiled: usize, tiled_len: usize) -> Option<(usize /*start*/, usize /*wrap_len*/, usize /*pad_before*/, usize /*pad_after*/)> {
+    const PAGE: usize = 16384;
+    if tiled == 0 || tiled_len == 0 {
+        return None;
+    }
+    let start = tiled & !(PAGE - 1);
+    let end = tiled.checked_add(tiled_len)?;
+    let end_al = end.saturating_add(PAGE - 1) & !(PAGE - 1);
+    let wrap_len = end_al.saturating_sub(start);
+    if wrap_len == 0 {
+        return None;
+    }
+    Some((start, wrap_len, tiled - start, end_al - end))
+}
+
+fn detile_use_host_staging(pad_before: usize, pad_after: usize) -> bool {
+    match detile_safe_mode() {
+        DetileSafeMode::Off => false,
+        DetileSafeMode::On => true,
+        DetileSafeMode::Check => {
+            if pad_before > 0 || pad_after > 0 {
+                tracing::warn!(
+                    pad_before,
+                    pad_after,
+                    "VICTORY_DETILE_SAFE=check: NoCopy wrap would cover neighbour pages; using host staging"
+                );
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
 /// Metal-aligned bytes-per-row for a buffer-backed 2D texture, or `None` if unusable.
 fn aligned_linear_pitch(row_bytes: usize, align: usize) -> Option<usize> {
     if row_bytes == 0 || align == 0 {
@@ -1861,7 +1926,6 @@ impl Metal {
         slice_pitch: usize,
         linear_len: usize,
     ) -> bool {
-        const PAGE: usize = 16384;
         if tiled.is_null() || tiled_len == 0 || linear_len == 0 || runs.is_empty() || runs.len() > 16_384 {
             return false;
         }
@@ -1874,34 +1938,62 @@ impl Metal {
             return false;
         }
         let ptr = tiled as usize;
-        let start = ptr & !(PAGE - 1);
-        let Some(end) = ptr.checked_add(tiled_len) else {
+        let Some((start, wrap_len, pad_before, pad_after)) = detile_nocopy_bounds(ptr, tiled_len) else {
             return false;
         };
-        let end_al = end.saturating_add(PAGE - 1) & !(PAGE - 1);
-        let wrap_len = end_al.saturating_sub(start);
-        let tiled_off = ptr - start;
-        if wrap_len == 0 {
-            return false;
+        let stage = detile_use_host_staging(pad_before, pad_after);
+        if !stage
+            && (pad_before > 0 || pad_after > 0)
+            && crate::guest_write::tracing_on()
+        {
+            tracing::warn!(
+                site = "gpu-detile-nocopy",
+                pad_before,
+                pad_after,
+                tiled_len,
+                wrap_len,
+                "guest-write: GPU detile NoCopy wrap covers bytes outside the tiled span (neighbour pages)"
+            );
         }
         let Some((_, e)) = self.blit_encoder() else {
             return false;
         };
-        let p = NonNull::new(start as *mut std::ffi::c_void);
-        let Some(p) = p else {
-            return false;
-        };
-        // SAFETY: title texture memory stays mapped until flush_texture_uploads waits.
-        let src = unsafe {
-            self.dev.newBufferWithBytesNoCopy_length_options_deallocator(
-                p,
-                wrap_len,
-                MTLResourceOptions::StorageModeShared,
-                None,
-            )
-        };
-        let Some(src) = src else {
-            return false;
+        // Safe path: host Shared copy of the exact span (no neighbour pages; source pinned at memcpy).
+        // Default path: page-rounded NoCopy over title memory (blit_keep until CB completes).
+        let (src, tiled_off) = if stage {
+            let Some(buf) = self
+                .dev
+                .newBufferWithLength_options(tiled_len.max(16), MTLResourceOptions::StorageModeShared)
+            else {
+                return false;
+            };
+            // SAFETY: `tiled` covers tiled_len; buf is a fresh Shared allocation of that size.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    tiled,
+                    buf.contents().as_ptr().cast::<u8>(),
+                    tiled_len,
+                );
+            }
+            (buf, 0usize)
+        } else {
+            let p = NonNull::new(start as *mut std::ffi::c_void);
+            let Some(p) = p else {
+                return false;
+            };
+            // SAFETY: title pages must stay mapped until the detile CB completes (`blit_keep`).
+            let src = unsafe {
+                self.dev.newBufferWithBytesNoCopy_length_options_deallocator(
+                    p,
+                    wrap_len,
+                    MTLResourceOptions::StorageModeShared,
+                    None,
+                )
+            };
+            let Some(src) = src else {
+                return false;
+            };
+            (src, ptr - start)
         };
 
         let rows = h.saturating_mul(d);
@@ -8749,6 +8841,76 @@ mod upload_blit_tests {
             coalesce_blit_runs(&runs),
             vec![(0, 0, 128), (128, 200, 48), (200, 248, 8)]
         );
+    }
+}
+
+#[cfg(test)]
+mod detile_safe_tests {
+    use super::*;
+    use crate::mem::Region;
+
+    #[test]
+    fn nocopy_bounds_report_neighbour_pads() {
+        const PAGE: usize = 16384;
+        // Span starts 100 bytes into a page and ends 50 before the next page end.
+        let tiled = PAGE + 100;
+        let tiled_len = PAGE - 150;
+        let (start, wrap_len, before, after) =
+            detile_nocopy_bounds(tiled, tiled_len).expect("bounds");
+        assert_eq!(start, PAGE);
+        assert_eq!(before, 100);
+        assert_eq!(after, 50);
+        assert_eq!(wrap_len, PAGE);
+        // Exact page span: no pads.
+        let (s2, w2, b2, a2) = detile_nocopy_bounds(PAGE * 2, PAGE).expect("exact");
+        assert_eq!((s2, w2, b2, a2), (PAGE * 2, PAGE, 0, 0));
+    }
+
+    #[test]
+    fn detile_safe_staging_leaves_neighbour_pages_untouched() {
+        struct Force;
+        impl Drop for Force {
+            fn drop(&mut self) {
+                FORCE_DETILE_SAFE.with(|c| c.set(None));
+            }
+        }
+        FORCE_DETILE_SAFE.with(|c| c.set(Some(DetileSafeMode::On)));
+        let _force = Force;
+
+        let m = Metal::new().expect("Metal");
+        const PAGE: usize = 16384;
+        // One page of tiled texels between two poisoned neighbour pages.
+        let region = Region::new(PAGE * 3, None).unwrap();
+        // SAFETY: exclusive test mapping.
+        unsafe {
+            std::ptr::write_bytes(region.ptr, 0xEE, PAGE);
+            std::ptr::write_bytes(region.ptr.add(PAGE), 0x5A, PAGE);
+            std::ptr::write_bytes(region.ptr.add(PAGE * 2), 0xEE, PAGE);
+        }
+        let tex = m
+            .create_texture(&TextureDesc::d2(Format::R8Unorm, 128, 128))
+            .unwrap();
+        // 128*128 R8 = 16384; one full-page linear image as a single run.
+        let runs = [(0usize, 0usize, PAGE)];
+        assert!(m.gpu_detile(
+            &tex,
+            0,
+            0,
+            // SAFETY: middle page is the tiled span.
+            unsafe { region.ptr.add(PAGE) },
+            PAGE,
+            &runs,
+            128,
+            PAGE,
+            PAGE,
+        ));
+        m.flush_texture_uploads();
+        m.finish_texture_uploads();
+        // SAFETY: neighbours must be unchanged (safe path never NoCopy-wrapped them).
+        let left = unsafe { std::slice::from_raw_parts(region.ptr, 64) };
+        let right = unsafe { std::slice::from_raw_parts(region.ptr.add(PAGE * 2), 64) };
+        assert!(left.iter().all(|&b| b == 0xEE), "left neighbour poisoned");
+        assert!(right.iter().all(|&b| b == 0xEE), "right neighbour poisoned");
     }
 }
 
