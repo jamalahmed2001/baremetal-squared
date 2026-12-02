@@ -162,7 +162,7 @@ type SetVcpu = unsafe extern "C" fn(u32);
 static RT: OnceLock<Rt> = OnceLock::new();
 static SET_VCPU: OnceLock<Option<SetVcpu>> = OnceLock::new();
 
-/// Sets this thread's virtual APIC id for `rt_cpuid` under `VICTORY_CPU_TOPOLOGY=1`.
+/// Sets this thread's virtual APIC id for `rt_cpuid` under `VICTORY_CPU_TOPOLOGY=1|unique`.
 pub fn set_vcpu(id: u32) {
     if let Some(Some(f)) = SET_VCPU.get() {
         // SAFETY: optional symbol from librt; same process TLS the lifted CPUID reads.
@@ -350,10 +350,11 @@ pub fn open(dylib: &Path) -> Result<()> {
     };
     if set_vcpu.is_none() {
         let topo = std::env::var("VICTORY_CPU_TOPOLOGY").ok();
-        if matches!(topo.as_deref(), Some("1" | "on")) {
+        if matches!(topo.as_deref(), Some("1" | "on" | "unique")) {
             // Fail visible: optional dlsym would otherwise leave every thread on APIC 0.
             eprintln!(
-                "VICTORY_CPU_TOPOLOGY=1 but librt lacks rt_set_vcpu; per-thread APIC stays 0"
+                "VICTORY_CPU_TOPOLOGY={} but librt lacks rt_set_vcpu; per-thread APIC stays 0",
+                topo.as_deref().unwrap_or("1")
             );
         }
     }

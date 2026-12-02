@@ -1019,6 +1019,7 @@ pub extern "system" fn CreateThread(
                 }
             },
             move |code| {
+                system::release_vcpu();
                 if std::env::var_os("VICTORY_TRACE_HANDLES").is_some() {
                     tracing::warn!("title thread ends, code {code:#x}");
                 }

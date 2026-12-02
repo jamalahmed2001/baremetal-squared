@@ -476,7 +476,7 @@ static const u32 F7_EBX = B(0) | B(3) | B(5) | B(7) | B(8) | B(10) | B(18) | B(1
 static const u32 FX1_ECX = 0x75C237FB;
 static const u32 FX1_EDX = 0x2FD3FBFF; /* SYSCALL, NX, MMXEXT, FXSR_OPT, 1G pages, RDTSCP, LM */
 
-/* Per-thread virtual APIC id for VICTORY_CPU_TOPOLOGY=1 (HLE calls rt_set_vcpu).
+/* Per-thread virtual APIC id for VICTORY_CPU_TOPOLOGY=1|unique (HLE calls rt_set_vcpu).
  * Without it every leaf returned id 0, so per-core queues all collapsed. */
 static __thread u32 rt_vcpu;
 static __thread int rt_vcpu_set;
@@ -486,7 +486,7 @@ static int rt_topo_on(void) {
   int v = atomic_load(&rt_topo_cached);
   if (v >= 0) return v;
   const char *e = getenv("VICTORY_CPU_TOPOLOGY");
-  v = (e && (!strcmp(e, "1") || !strcmp(e, "on"))) ? 1 : 0;
+  v = (e && (!strcmp(e, "1") || !strcmp(e, "on") || !strcmp(e, "unique"))) ? 1 : 0;
   atomic_store(&rt_topo_cached, v);
   return v;
 }
