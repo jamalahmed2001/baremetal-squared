@@ -1310,8 +1310,9 @@ pub(crate) fn classify_av_ptr(ptr: u64, image_base: Option<u64>) -> &'static str
     if ptr < 0x1_0000 {
         return "near_null";
     }
+    // macOS aarch64 XMem/title VA window low bound (`xmem::address_range`, PAGEZERO end).
     if ptr == 0x1_0000_0000 {
-        return "4gib_sentinel";
+        return "xmem_window_lo";
     }
     if let Some(base) = image_base {
         if ptr == base {
@@ -1346,7 +1347,7 @@ mod empty_bbox_tests {
 
     #[test]
     fn av_ptr_classes_separate_sentinel_from_gpu_va() {
-        assert_eq!(classify_av_ptr(0x1_0000_0000, Some(0x14000_0000)), "4gib_sentinel");
+        assert_eq!(classify_av_ptr(0x1_0000_0000, Some(0x14000_0000)), "xmem_window_lo");
         assert_eq!(classify_av_ptr(0x244e_0000_0010, None), "gpu_va_like");
         assert_eq!(classify_av_ptr(0x14000_0000, Some(0x14000_0000)), "image_base");
         assert_eq!(classify_av_ptr(0x14000_000c, Some(0x14000_0000)), "image_base_plus");
