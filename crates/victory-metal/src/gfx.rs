@@ -91,6 +91,71 @@ fn detile_buffer_mode() -> DetileBufferMode {
     })
 }
 
+/// `VICTORY_DETILE_SAFE=1|check`: GPU detile copies the exact tiled span into a host Shared
+/// buffer, then blits from that — never a page-rounded NoCopy wrap over title memory (which
+/// can cover neighbour live blocks) and never a late GPU read of a freed source span.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DetileSafeMode {
+    Off,
+    On,
+    Check,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_DETILE_SAFE: std::cell::Cell<Option<DetileSafeMode>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn detile_safe_mode() -> DetileSafeMode {
+    #[cfg(test)]
+    if let Some(m) = FORCE_DETILE_SAFE.with(|c| c.get()) {
+        return m;
+    }
+    static MODE: OnceLock<DetileSafeMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_DETILE_SAFE").ok().as_deref() {
+        None | Some("" | "0") => DetileSafeMode::Off,
+        Some("check") => DetileSafeMode::Check,
+        Some(_) => DetileSafeMode::On,
+    })
+}
+
+/// Page-rounded NoCopy bounds for `tiled..+tiled_len`. Pads are bytes before/after the span
+/// that the wrap would also cover (neighbour heap risk).
+fn detile_nocopy_bounds(tiled: usize, tiled_len: usize) -> Option<(usize /*start*/, usize /*wrap_len*/, usize /*pad_before*/, usize /*pad_after*/)> {
+    const PAGE: usize = 16384;
+    if tiled == 0 || tiled_len == 0 {
+        return None;
+    }
+    let start = tiled & !(PAGE - 1);
+    let end = tiled.checked_add(tiled_len)?;
+    let end_al = end.saturating_add(PAGE - 1) & !(PAGE - 1);
+    let wrap_len = end_al.saturating_sub(start);
+    if wrap_len == 0 {
+        return None;
+    }
+    Some((start, wrap_len, tiled - start, end_al - end))
+}
+
+fn detile_use_host_staging(pad_before: usize, pad_after: usize) -> bool {
+    match detile_safe_mode() {
+        DetileSafeMode::Off => false,
+        DetileSafeMode::On => true,
+        DetileSafeMode::Check => {
+            if pad_before > 0 || pad_after > 0 {
+                tracing::warn!(
+                    pad_before,
+                    pad_after,
+                    "VICTORY_DETILE_SAFE=check: NoCopy wrap would cover neighbour pages; using host staging"
+                );
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
 /// Metal-aligned bytes-per-row for a buffer-backed 2D texture, or `None` if unusable.
 fn aligned_linear_pitch(row_bytes: usize, align: usize) -> Option<usize> {
     if row_bytes == 0 || align == 0 {
@@ -1861,7 +1926,6 @@ impl Metal {
         slice_pitch: usize,
         linear_len: usize,
     ) -> bool {
-        const PAGE: usize = 16384;
         if tiled.is_null() || tiled_len == 0 || linear_len == 0 || runs.is_empty() || runs.len() > 16_384 {
             return false;
         }
@@ -1874,34 +1938,62 @@ impl Metal {
             return false;
         }
         let ptr = tiled as usize;
-        let start = ptr & !(PAGE - 1);
-        let Some(end) = ptr.checked_add(tiled_len) else {
+        let Some((start, wrap_len, pad_before, pad_after)) = detile_nocopy_bounds(ptr, tiled_len) else {
             return false;
         };
-        let end_al = end.saturating_add(PAGE - 1) & !(PAGE - 1);
-        let wrap_len = end_al.saturating_sub(start);
-        let tiled_off = ptr - start;
-        if wrap_len == 0 {
-            return false;
+        let stage = detile_use_host_staging(pad_before, pad_after);
+        if !stage
+            && (pad_before > 0 || pad_after > 0)
+            && crate::guest_write::tracing_on()
+        {
+            tracing::warn!(
+                site = "gpu-detile-nocopy",
+                pad_before,
+                pad_after,
+                tiled_len,
+                wrap_len,
+                "guest-write: GPU detile NoCopy wrap covers bytes outside the tiled span (neighbour pages)"
+            );
         }
         let Some((_, e)) = self.blit_encoder() else {
             return false;
         };
-        let p = NonNull::new(start as *mut std::ffi::c_void);
-        let Some(p) = p else {
-            return false;
-        };
-        // SAFETY: title texture memory stays mapped until flush_texture_uploads waits.
-        let src = unsafe {
-            self.dev.newBufferWithBytesNoCopy_length_options_deallocator(
-                p,
-                wrap_len,
-                MTLResourceOptions::StorageModeShared,
-                None,
-            )
-        };
-        let Some(src) = src else {
-            return false;
+        // Safe path: host Shared copy of the exact span (no neighbour pages; source pinned at memcpy).
+        // Default path: page-rounded NoCopy over title memory (blit_keep until CB completes).
+        let (src, tiled_off) = if stage {
+            let Some(buf) = self
+                .dev
+                .newBufferWithLength_options(tiled_len.max(16), MTLResourceOptions::StorageModeShared)
+            else {
+                return false;
+            };
+            // SAFETY: `tiled` covers tiled_len; buf is a fresh Shared allocation of that size.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    tiled,
+                    buf.contents().as_ptr().cast::<u8>(),
+                    tiled_len,
+                );
+            }
+            (buf, 0usize)
+        } else {
+            let p = NonNull::new(start as *mut std::ffi::c_void);
+            let Some(p) = p else {
+                return false;
+            };
+            // SAFETY: title pages must stay mapped until the detile CB completes (`blit_keep`).
+            let src = unsafe {
+                self.dev.newBufferWithBytesNoCopy_length_options_deallocator(
+                    p,
+                    wrap_len,
+                    MTLResourceOptions::StorageModeShared,
+                    None,
+                )
+            };
+            let Some(src) = src else {
+                return false;
+            };
+            (src, ptr - start)
         };
 
         let rows = h.saturating_mul(d);
@@ -2974,7 +3066,14 @@ impl GraphicsBackend for Metal {
                     let _ = self.encode_blit(&cb, &refused_fills, order);
                     refused_fills.clear();
                 }
-                cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), piece);
+                encode_title_signal(
+                    &cb,
+                    event,
+                    piece,
+                    0,
+                    "piece-signal",
+                    serial,
+                );
                 let owed = Owed::of(vec![(event.clone(), piece)], &work.passes[first..=n], 0);
                 // The trace names what this piece holds, not the whole submission.
                 let tinfo = self.trace_fails.then(|| {
@@ -2987,7 +3086,10 @@ impl GraphicsBackend for Metal {
                     self.commit_piece(queue, cb, owed, piece, tinfo, pass_ids, piece_ow, None);
                 first = n + 1;
                 cb = match self.next_piece(queue, work.waits, &mut attached_heaps, Some((&**event, piece))) {
-                    Ok(cb) => cb,
+                    Ok(cb) => {
+                        piece_owed.seal();
+                        cb
+                    }
                     Err(e) => {
                         // The current piece never started: every pass from `first` on was lost,
                         // and the earlier pieces did commit. Their fills are paid once the last
@@ -3001,6 +3103,7 @@ impl GraphicsBackend for Metal {
                             }
                         }
                         piece_owed.attach_refund(refund);
+                        piece_owed.seal();
                         refused = lost;
                         return Err(SubmitFailure {
                             committed: true,
@@ -3016,7 +3119,14 @@ impl GraphicsBackend for Metal {
             }
         }
         if chain_order {
-            cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
+            encode_title_signal(
+                &cb,
+                &queue.2,
+                queue.3.get(),
+                0,
+                "queue-order-signal",
+                serial,
+            );
         }
         // The refused passes' fills, in the GPU's order: after the passes that ran, before this
         // command buffer's fence signals.
@@ -3032,7 +3142,14 @@ impl GraphicsBackend for Metal {
             match f.encode_signal(&self.dev, *v) {
                 Ok(pairs) => {
                     for (ev, raw) in pairs {
-                        cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*ev), raw);
+                        encode_title_signal(
+                            &cb,
+                            &ev,
+                            raw,
+                            0,
+                            "fence-signal",
+                            serial,
+                        );
                         events.push((ev, raw));
                     }
                 }
@@ -3042,6 +3159,7 @@ impl GraphicsBackend for Metal {
             }
         }
         let owed = std::sync::Arc::new(Owed::of(events, &work.passes[first..], work.signals.len()));
+        owed.set_work_id(serial);
         let fill_addrs = owed.fill_addrs.clone();
         flights().push_back(Flight {
             serial,
@@ -3067,6 +3185,7 @@ impl GraphicsBackend for Metal {
             std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new())
         });
         let completed_commit = committed.clone();
+        let owed_done = owed.clone();
         let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
@@ -3108,16 +3227,45 @@ impl GraphicsBackend for Metal {
                         eprintln!("metal: command buffer failed: {e:?} ({})", e.localizedDescription());
                     }
                 }
-                owed.recover();
+                if crate::fill_order::before_signal() {
+                    owed_done.settle("fail-cb", true);
+                } else {
+                    owed_done.recover();
+                    if crate::fill_order::checking() {
+                        let unpaid = owed_done.refund_len();
+                        if unpaid > 0 {
+                            crate::fill_order::note_signal_while_owed(
+                                "fail-cb-before-refund",
+                                serial,
+                                unpaid,
+                            );
+                        }
+                    }
+                    owed_done.completed.store(true, std::sync::atomic::Ordering::Release);
+                    owed_done.pay_refund();
+                }
+            } else if crate::fill_order::before_signal() {
+                owed_done.settle("ok-cb", false);
+            } else {
+                // Flags-off: GPU already signalled; refund after (check logs the race).
+                if crate::fill_order::checking() {
+                    let unpaid = owed_done.refund_len();
+                    if unpaid > 0 {
+                        crate::fill_order::note_signal_while_owed(
+                            "ok-cb-gpu-before-refund",
+                            serial,
+                            unpaid,
+                        );
+                    }
+                }
+                owed_done.completed.store(true, std::sync::atomic::Ordering::Release);
+                owed_done.pay_refund();
             }
-            // The fills of passes a piece boundary stopped from encoding: paid once this
-            // command buffer's passes have run (completion), failed or not (#80).
-            owed.completed.store(true, std::sync::atomic::Ordering::Release);
-            owed.pay_refund();
         });
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
         self.finish_commit(cb, committed);
+        owed.seal();
         match first_error {
             Some(e) => Err(SubmitFailure {
                 committed: true,
@@ -3559,17 +3707,22 @@ impl Metal {
             if !is_last {
                 if let Some(event) = &pieces_event {
                     let piece = (i + 1) as u64;
-                    cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), piece);
+                    encode_title_signal(&cb, event, piece, 0, "parallel-piece-signal", 0);
                     let owed =
                         Owed::of(vec![(event.clone(), piece)], &work.passes[start..end], 0);
-                    let _piece_owed =
+                    let piece_owed =
                         self.commit_piece(queue, cb, owed, piece, None, vec![], None, None);
+                    piece_owed.seal();
                 }
             } else {
                 if chain_order {
-                    cb.encodeSignalEvent_value(
-                        ProtocolObject::from_ref(&*queue.2),
+                    encode_title_signal(
+                        &cb,
+                        &queue.2,
                         queue.3.get(),
+                        0,
+                        "parallel-queue-order",
+                        0,
                     );
                 }
                 let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3582,7 +3735,14 @@ impl Metal {
                     match f.encode_signal(&self.dev, *v) {
                         Ok(pairs) => {
                             for (ev, raw) in pairs {
-                                cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*ev), raw);
+                                encode_title_signal(
+                                    &cb,
+                                    &ev,
+                                    raw,
+                                    0,
+                                    "parallel-fence-signal",
+                                    serial,
+                                );
                                 events.push((ev, raw));
                             }
                         }
@@ -3596,6 +3756,7 @@ impl Metal {
                     &work.passes[start..end],
                     work.signals.len(),
                 ));
+                owed.set_work_id(serial);
                 let fill_addrs = owed.fill_addrs.clone();
                 let (ow, os) = match order_wait {
                     Some(n) if n > 0 => (Some(n), Some(n + 1)),
@@ -3630,15 +3791,27 @@ impl Metal {
                     }
                     landed(serial, queue_id, done.error().is_some());
                     if done.error().is_some() {
-                        owed_done.recover();
+                        if crate::fill_order::before_signal() {
+                            owed_done.settle("parallel-fail-cb", true);
+                        } else {
+                            owed_done.recover();
+                            owed_done
+                                .completed
+                                .store(true, std::sync::atomic::Ordering::Release);
+                            owed_done.pay_refund();
+                        }
+                    } else if crate::fill_order::before_signal() {
+                        owed_done.settle("parallel-ok-cb", false);
+                    } else {
+                        owed_done
+                            .completed
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        owed_done.pay_refund();
                     }
-                    owed_done
-                        .completed
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    owed_done.pay_refund();
                 });
                 unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
                 self.finish_commit(cb, committed);
+                owed.seal();
             }
         }
 
@@ -3685,6 +3858,7 @@ impl Metal {
         if dropped {
             cb = self.new_command_buffer(queue).expect("a command buffer");
         }
+        owed.set_work_id(serial);
         let fill_addrs = owed.fill_addrs.clone();
         flights().push_back(Flight {
             serial,
@@ -3752,11 +3926,41 @@ impl Metal {
                     }
                 }
             }
-            if dropped || error.is_some() {
-                owed_done.recover();
+            if crate::fill_order::before_signal() {
+                owed_done.settle(
+                    if dropped || error.is_some() {
+                        "piece-fail-cb"
+                    } else {
+                        "piece-ok-cb"
+                    },
+                    dropped || error.is_some(),
+                );
+            } else {
+                if dropped || error.is_some() {
+                    owed_done.recover();
+                    if crate::fill_order::checking() {
+                        let unpaid = owed_done.refund_len();
+                        if unpaid > 0 {
+                            crate::fill_order::note_signal_while_owed(
+                                "piece-fail-before-refund",
+                                serial,
+                                unpaid,
+                            );
+                        }
+                    }
+                } else if crate::fill_order::checking() {
+                    let unpaid = owed_done.refund_len();
+                    if unpaid > 0 {
+                        crate::fill_order::note_signal_while_owed(
+                            "piece-ok-gpu-before-refund",
+                            serial,
+                            unpaid,
+                        );
+                    }
+                }
+                owed_done.completed.store(true, std::sync::atomic::Ordering::Release);
+                owed_done.pay_refund();
             }
-            owed_done.completed.store(true, std::sync::atomic::Ordering::Release);
-            owed_done.pay_refund();
         });
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
@@ -4087,8 +4291,13 @@ impl crate::metal::Compiler {
 /// every fence and barrier word waiting on it would hang; `recover` pays them from the CPU.
 ///
 /// The fills retain their buffer wrappers so the pool keeps the title memory mapped.
+///
+/// Under `VICTORY_FILL_ORDER=before-signal`, title-visible signals stay off the GPU; [`Owed::settle`]
+/// pays refund then fills then raises events, and [`Owed::seal`] closes the attach-refund window
+/// so a signal cannot race an unpaid refund.
 pub(crate) struct Owed {
-    recovery: std::sync::Once,
+    fills_once: std::sync::Once,
+    signals_once: std::sync::Once,
     events: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>,
     /// Buffer, offset, length, byte.
     #[allow(clippy::type_complexity)]
@@ -4102,11 +4311,12 @@ pub(crate) struct Owed {
     /// an attach after the completion pays what is there at once, which is that order kept.
     #[allow(clippy::type_complexity)]
     refund: std::sync::Mutex<Vec<(Retained<ProtocolObject<dyn MTLBuffer>>, usize, usize, u8)>>,
-    /// Guest-write captures paired with `fills` / refund fills (`VICTORY_GUEST_WRITE_GUARD`).
-    fill_caps: Vec<Option<crate::guest_write::Capture>>,
-    refund_caps: std::sync::Mutex<Vec<Option<crate::guest_write::Capture>>>,
     /// Set by the completion handler before it pays a refund: an attach past it pays at once.
     completed: std::sync::atomic::AtomicBool,
+    /// Attach-refund window closed (`VICTORY_FILL_ORDER=before-signal`).
+    sealed: std::sync::atomic::AtomicBool,
+    /// Flight serial for fill-order check logs.
+    work_id: std::sync::atomic::AtomicU64,
     /// Title/host pointers of each owed fill start (`VICTORY_TRACE_ORDER_WAIT` join).
     fill_addrs: Vec<u64>,
 }
@@ -4144,8 +4354,6 @@ impl Owed {
         signals: usize,
     ) -> Owed {
         let mut fills = Vec::new();
-        let capture = crate::guest_write::active();
-        let mut fill_caps = Vec::new();
         for pass in passes {
             if let Pass::Blit(ops) = pass {
                 for op in ops {
@@ -4153,29 +4361,57 @@ impl Owed {
                     // may have changed since), when a title needs a failed copy's data upgrade
                     // to a replay that checks the source is unchanged.
                     if let BlitOp::Fill { dst, len, value } = op {
+                        // Retained pool MTLBuffer + offset into pool.base (stable until pool
+                        // release): console write-to-old-pages. Never re-resolve guest VA; never
+                        // drop under GUARD (a skipped fill with a raised fence hangs waiters).
                         fills.push((dst.0.buf.clone(), dst.1 as usize - dst.0.base as usize, *len, *value));
-                        if capture {
-                            fill_caps.push(crate::guest_write::capture(
-                                "owed recover fill",
-                                dst.1 as u64,
-                                *len as u64,
-                            ));
-                        }
                     }
                 }
             }
         }
         let fill_addrs = fills_addrs_from_passes(passes);
         Owed {
-            recovery: std::sync::Once::new(),
+            fills_once: std::sync::Once::new(),
+            signals_once: std::sync::Once::new(),
             events,
             fills,
             signals,
             refund: std::sync::Mutex::default(),
-            fill_caps,
-            refund_caps: std::sync::Mutex::default(),
             completed: std::sync::atomic::AtomicBool::new(false),
+            sealed: std::sync::atomic::AtomicBool::new(false),
+            work_id: std::sync::atomic::AtomicU64::new(0),
             fill_addrs,
+        }
+    }
+
+    pub(crate) fn set_work_id(&self, id: u64) {
+        self.work_id.store(id, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn refund_len(&self) -> usize {
+        self.refund.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    fn unpaid_cpu_fills(&self) -> usize {
+        let main = if self.fills_once.is_completed() {
+            0
+        } else {
+            self.fills.len()
+        };
+        main + self.refund_len()
+    }
+
+    /// Closes the attach-refund window. Under `before-signal`, title events raise only after seal.
+    pub(crate) fn seal(&self) {
+        self.sealed
+            .store(true, std::sync::atomic::Ordering::Release);
+        if crate::fill_order::before_signal()
+            && self
+                .completed
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.pay_refund();
+            self.raise_events_once("seal");
         }
     }
 
@@ -4187,32 +4423,26 @@ impl Owed {
         &self,
         refund: Vec<BlitOp<'_, Metal>>,
     ) {
-        let capture = crate::guest_write::active();
-        let mut fills = Vec::new();
-        let mut caps = Vec::new();
-        for op in &refund {
-            if let BlitOp::Fill { dst, len, value } = op {
-                fills.push((dst.0.buf.clone(), dst.1 as usize - dst.0.base as usize, *len, *value));
-                if capture {
-                    caps.push(crate::guest_write::capture(
-                        "owed refund fill",
-                        dst.1 as u64,
-                        *len as u64,
-                    ));
+        let fills = refund
+            .iter()
+            .filter_map(|op| match op {
+                BlitOp::Fill { dst, len, value } => {
+                    Some((dst.0.buf.clone(), dst.1 as usize - dst.0.base as usize, *len, *value))
                 }
-            }
-        }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
         if fills.is_empty() {
             return;
         }
         self.refund.lock().unwrap_or_else(|e| e.into_inner()).extend(fills);
-        if capture {
-            self.refund_caps.lock().unwrap_or_else(|e| e.into_inner()).extend(caps);
-        }
         // The completion handler already ran (the command buffer was done before this call): its
         // passes have run, so paying at once is the console's order. Else the handler pays.
         if self.completed.load(std::sync::atomic::Ordering::Acquire) {
             self.pay_refund();
+            if crate::fill_order::before_signal() {
+                self.raise_events_once("attach_refund");
+            }
         }
     }
 
@@ -4222,65 +4452,115 @@ impl Owed {
     /// them (a second payment could overwrite a newer value the title wrote in between).
     fn pay_refund(&self) {
         let refund = std::mem::take(&mut *self.refund.lock().unwrap_or_else(|e| e.into_inner()));
-        let caps = std::mem::take(&mut *self.refund_caps.lock().unwrap_or_else(|e| e.into_inner()));
         if refund.is_empty() {
             return;
         }
-        let mut paid = 0usize;
-        for (i, (buf, off, len, value)) in refund.iter().enumerate() {
-            let cap = caps.get(i).and_then(|c| c.as_ref());
-            let mut did = false;
-            crate::guest_write::guarded(cap, || {
-                // SAFETY: the range lies inside the wrapped title memory (the caller resolved it).
-                unsafe { std::ptr::write_bytes(buf.contents().as_ptr().cast::<u8>().add(*off), *value, *len) };
-                did = true;
-            });
-            paid += usize::from(did);
-        }
-        if paid == 0 {
-            return;
+        for (buf, off, len, value) in refund.iter() {
+            // SAFETY: retained pool wrap; offset into pool.base (stable until pool release).
+            unsafe { std::ptr::write_bytes(buf.contents().as_ptr().cast::<u8>().add(*off), *value, *len) };
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
             tracing::warn!(
                 "metal: paid {} value writes of passes a piece boundary stopped from encoding, after the GPU's earlier passes",
-                paid
+                refund.len()
             );
         }
     }
 
-    /// Writes each fill, in order, then raises each event (never lowers it): a waiter that sees
-    /// its fence reached reads the values the submission wrote before it.
-    pub(crate) fn recover(&self) {
-        self.recovery.call_once(|| {
-            static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let mut paid = 0usize;
-            for (i, (buf, off, len, value)) in self.fills.iter().enumerate() {
-                let cap = self.fill_caps.get(i).and_then(|c| c.as_ref());
-                let mut did = false;
-                crate::guest_write::guarded(cap, || {
-                    // SAFETY: the range lies inside the wrapped title memory (the caller resolved it).
-                    unsafe { std::ptr::write_bytes(buf.contents().as_ptr().cast::<u8>().add(*off), *value, *len) };
-                    did = true;
-                });
-                paid += usize::from(did);
+    fn pay_main_fills_once(&self) {
+        self.fills_once.call_once(|| {
+            for (buf, off, len, value) in &self.fills {
+                // SAFETY: retained pool wrap; offset into pool.base (stable until pool release).
+                unsafe {
+                    std::ptr::write_bytes(
+                        buf.contents().as_ptr().cast::<u8>().add(*off),
+                        *value,
+                        *len,
+                    )
+                };
             }
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        });
+    }
+
+    fn raise_events_once(&self, site: &'static str) {
+        if crate::fill_order::before_signal()
+            && !self.sealed.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let unpaid = self.unpaid_cpu_fills();
+        crate::fill_order::note_signal_while_owed(
+            site,
+            self.work_id.load(std::sync::atomic::Ordering::Relaxed),
+            unpaid,
+        );
+        self.signals_once.call_once(|| {
             for (e, v) in &self.events {
                 if e.signaledValue() < *v {
                     e.setSignaledValue(*v);
                 }
             }
-            if WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
-                tracing::warn!(
-                    "metal: a command buffer failed, was lost or was left at a stop; paid {} fence signals and {} value writes on the CPU",
-                    self.signals,
-                    paid
-                );
-            }
         });
     }
+
+    /// Under `before-signal`: refund, then main fills, then events (once). `main_fills` false when
+    /// the GPU already wrote the submission fills.
+    pub(crate) fn settle(&self, site: &'static str, main_fills: bool) {
+        self.completed
+            .store(true, std::sync::atomic::Ordering::Release);
+        if main_fills {
+            self.pay_main_fills_once();
+        } else {
+            // GPU wrote them; mark paid so raise_events does not see unpaid main fills.
+            self.fills_once.call_once(|| {});
+        }
+        self.pay_refund();
+        self.raise_events_once(site);
+    }
+
+    /// Force seal + settle (stop / recover_lost under `before-signal`).
+    pub(crate) fn force_settle(&self, site: &'static str) {
+        self.sealed
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.settle(site, true);
+    }
+
+    /// Writes each fill, in order, then raises each event (never lowers it): a waiter that sees
+    /// its fence reached reads the values the submission wrote before it.
+    pub(crate) fn recover(&self) {
+        static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        self.pay_main_fills_once();
+        // Flags-off recover signals even if not sealed (GPU-fail / lost path).
+        self.sealed
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.raise_events_once("recover");
+        if WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
+            tracing::warn!(
+                "metal: a command buffer failed, was lost or was left at a stop; paid {} fence signals and {} value writes on the CPU",
+                self.signals,
+                self.fills.len()
+            );
+        }
+    }
+}
+
+/// Encode a title-visible shared-event signal, or defer it under `VICTORY_FILL_ORDER=before-signal`.
+fn encode_title_signal(
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    ev: &ProtocolObject<dyn MTLSharedEvent>,
+    value: u64,
+    unpaid_cpu_fills: usize,
+    site: &'static str,
+    work_id: u64,
+) {
+    if crate::fill_order::before_signal() {
+        return;
+    }
+    crate::fill_order::note_signal_while_owed(site, work_id, unpaid_cpu_fills);
+    cb.encodeSignalEvent_value(ProtocolObject::from_ref(ev), value);
 }
 
 // SAFETY: Metal allows the retained shared events and buffers to be used from either thread.
@@ -4423,9 +4703,16 @@ fn recover_lost_after(behind_a_failure: std::time::Duration, anyway: std::time::
         lost
     };
     for f in &lost {
-        f.owed.completed.store(true, std::sync::atomic::Ordering::Release);
-        f.owed.pay_refund();
-        f.owed.recover();
+        if crate::fill_order::before_signal() {
+            // One CPU settle only: fills then title-visible signals. A late GPU run of the
+            // same CB can still blit (docs guess); signals are not encoded on the GPU under
+            // before-signal, so the title cannot observe completion twice from events.
+            f.owed.force_settle("recover_lost");
+        } else {
+            f.owed.completed.store(true, std::sync::atomic::Ordering::Release);
+            f.owed.pay_refund();
+            f.owed.recover();
+        }
     }
     if !lost.is_empty() {
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -4588,6 +4875,27 @@ fn wake_and_drain(
     longest: std::time::Duration,
 ) -> (usize, usize) {
     let in_flight = flights().len();
+    // before-signal: pay every flight's fills before any title-visible stop/wake signal.
+    if crate::fill_order::before_signal() {
+        let left: Vec<Flight> = flights().drain(..).collect();
+        for f in &left {
+            f.owed.force_settle("stop");
+        }
+        for e in events {
+            if e.signaledValue() < STOP_VALUE {
+                e.setSignaledValue(STOP_VALUE);
+            }
+        }
+        return (in_flight, left.len());
+    }
+    if crate::fill_order::checking() {
+        for f in flights().iter() {
+            let unpaid = f.owed.unpaid_cpu_fills();
+            if unpaid > 0 {
+                crate::fill_order::note_signal_while_owed("stop-before-fills", f.serial, unpaid);
+            }
+        }
+    }
     for e in events {
         if e.signaledValue() < STOP_VALUE {
             e.setSignaledValue(STOP_VALUE);
@@ -7326,6 +7634,147 @@ mod owed_tests {
         t.join().unwrap();
         assert_eq!(last, 1, "the fence was reached before the fill it covers was written");
     }
+
+    /// Path 1: refund fills are paid before the title-visible fence under `before-signal`.
+    #[test]
+    fn fill_order_path1_refund_before_signal() {
+        struct Send<T>(T);
+        // SAFETY: test only; settle on one thread, this one only reads.
+        unsafe impl<T> std::marker::Send for Send<T> {}
+        let _mode = crate::fill_order::force(crate::fill_order::FillOrder::BeforeSignal);
+        let m = Metal::new().unwrap();
+        let len = 32 << 20;
+        let main = Region::new(len, None).unwrap();
+        let refund = Region::new(len, None).unwrap();
+        let main_buf = m.wrap_title_memory(main.ptr, main.len).unwrap();
+        let refund_buf = m.wrap_title_memory(refund.ptr, refund.len).unwrap();
+        let q = m.create_queue().unwrap();
+        let fence = m.create_fence(0).unwrap();
+        let passes = [Pass::Blit(vec![BlitOp::Fill {
+            dst: (&main_buf, main.ptr as *const u8),
+            len,
+            value: 0x11,
+        }])];
+        let signals = [(&fence, 1)];
+        let owed = Owed::new(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes,
+                signals: &signals,
+            },
+            false,
+        );
+        owed.attach_refund(vec![BlitOp::Fill {
+            dst: (&refund_buf, refund.ptr as *const u8),
+            len,
+            value: 0x22,
+        }]);
+        let owed = Send(owed);
+        let t = std::thread::spawn(move || {
+            let owed = owed;
+            owed.0.force_settle("path1");
+        });
+        while fence.0.signaledValue() < 1 {
+            std::hint::spin_loop();
+        }
+        // SAFETY: title-visible fence reached ⇒ both fills must already be present.
+        let main_last = unsafe { std::ptr::read_volatile(main.ptr.add(len - 1)) };
+        let refund_last = unsafe { std::ptr::read_volatile(refund.ptr.add(len - 1)) };
+        t.join().unwrap();
+        assert_eq!(main_last, 0x11, "main fill after signal");
+        assert_eq!(refund_last, 0x22, "refund fill after signal (old order signalled first)");
+    }
+
+    /// Path 2: stop pays flight fills before raising STOP_VALUE.
+    #[test]
+    fn fill_order_path2_stop_settles_before_stop_value() {
+        let _alone = FLIGHTS_IN_TESTS.write().unwrap_or_else(|e| e.into_inner());
+        let _mode = crate::fill_order::force(crate::fill_order::FillOrder::BeforeSignal);
+        let m = Metal::new().unwrap();
+        let region = Region::new(page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let q = m.create_queue().unwrap();
+        let (never, fence) = (m.create_fence(0).unwrap(), m.create_fence(0).unwrap());
+        let passes = [Pass::Blit(vec![BlitOp::Fill {
+            dst: (&buf, region.ptr as *const u8),
+            len: 8,
+            value: 0x5A,
+        }])];
+        let (waits, signals) = ([(&never, 1)], [(&fence, 3)]);
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &waits,
+                passes: &passes,
+                signals: &signals,
+            },
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(m.completed(&fence), 0, "still waiting");
+        let (in_flight, left) = wake_and_drain(
+            &[never.0.clone(), q.2.clone()],
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_millis(50),
+        );
+        assert!(in_flight >= 1);
+        assert_eq!(left, in_flight, "before-signal stop settles flights on the CPU");
+        // SAFETY: inside the region.
+        assert_eq!(unsafe { std::slice::from_raw_parts(region.ptr, 8) }, [0x5A; 8]);
+        assert_eq!(m.completed(&fence), 3, "owed fence before STOP");
+        assert!(never.0.signaledValue() >= STOP_VALUE);
+    }
+
+    /// Path 3: recover_lost / force_settle pays once; a second settle must not rewrite.
+    #[test]
+    fn fill_order_path3_settle_once_no_double_write() {
+        let _mode = crate::fill_order::force(crate::fill_order::FillOrder::BeforeSignal);
+        let m = Metal::new().unwrap();
+        let region = Region::new(page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let q = m.create_queue().unwrap();
+        let fence = m.create_fence(0).unwrap();
+        let passes = [Pass::Blit(vec![BlitOp::Fill {
+            dst: (&buf, region.ptr as *const u8),
+            len: 8,
+            value: 0x5A,
+        }])];
+        let signals = [(&fence, 7)];
+        let owed = Owed::new(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes,
+                signals: &signals,
+            },
+            false,
+        );
+        owed.force_settle("path3");
+        // SAFETY: inside the region.
+        assert_eq!(unsafe { std::slice::from_raw_parts(region.ptr, 8) }, [0x5A; 8]);
+        assert_eq!(fence.0.signaledValue(), 7);
+        // Title reuses the block after the signal.
+        // SAFETY: exclusive test access.
+        unsafe {
+            std::ptr::write_bytes(region.ptr, 0xCD, 8);
+        }
+        owed.force_settle("path3-again");
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(region.ptr, 8) },
+            [0xCD; 8],
+            "second settle must not rewrite after the title reused the block"
+        );
+        assert_eq!(fence.0.signaledValue(), 7);
+    }
+
+    #[test]
+    fn fill_order_check_counts_signal_while_owed() {
+        let _mode = crate::fill_order::force(crate::fill_order::FillOrder::Check);
+        let before = crate::fill_order::signal_while_owed_count();
+        crate::fill_order::note_signal_while_owed("unit", 42, 3);
+        assert_eq!(crate::fill_order::signal_while_owed_count(), before + 1);
+    }
 }
 
 #[cfg(test)]
@@ -8392,6 +8841,76 @@ mod upload_blit_tests {
             coalesce_blit_runs(&runs),
             vec![(0, 0, 128), (128, 200, 48), (200, 248, 8)]
         );
+    }
+}
+
+#[cfg(test)]
+mod detile_safe_tests {
+    use super::*;
+    use crate::mem::Region;
+
+    #[test]
+    fn nocopy_bounds_report_neighbour_pads() {
+        const PAGE: usize = 16384;
+        // Span starts 100 bytes into a page and ends 50 before the next page end.
+        let tiled = PAGE + 100;
+        let tiled_len = PAGE - 150;
+        let (start, wrap_len, before, after) =
+            detile_nocopy_bounds(tiled, tiled_len).expect("bounds");
+        assert_eq!(start, PAGE);
+        assert_eq!(before, 100);
+        assert_eq!(after, 50);
+        assert_eq!(wrap_len, PAGE);
+        // Exact page span: no pads.
+        let (s2, w2, b2, a2) = detile_nocopy_bounds(PAGE * 2, PAGE).expect("exact");
+        assert_eq!((s2, w2, b2, a2), (PAGE * 2, PAGE, 0, 0));
+    }
+
+    #[test]
+    fn detile_safe_staging_leaves_neighbour_pages_untouched() {
+        struct Force;
+        impl Drop for Force {
+            fn drop(&mut self) {
+                FORCE_DETILE_SAFE.with(|c| c.set(None));
+            }
+        }
+        FORCE_DETILE_SAFE.with(|c| c.set(Some(DetileSafeMode::On)));
+        let _force = Force;
+
+        let m = Metal::new().expect("Metal");
+        const PAGE: usize = 16384;
+        // One page of tiled texels between two poisoned neighbour pages.
+        let region = Region::new(PAGE * 3, None).unwrap();
+        // SAFETY: exclusive test mapping.
+        unsafe {
+            std::ptr::write_bytes(region.ptr, 0xEE, PAGE);
+            std::ptr::write_bytes(region.ptr.add(PAGE), 0x5A, PAGE);
+            std::ptr::write_bytes(region.ptr.add(PAGE * 2), 0xEE, PAGE);
+        }
+        let tex = m
+            .create_texture(&TextureDesc::d2(Format::R8Unorm, 128, 128))
+            .unwrap();
+        // 128*128 R8 = 16384; one full-page linear image as a single run.
+        let runs = [(0usize, 0usize, PAGE)];
+        assert!(m.gpu_detile(
+            &tex,
+            0,
+            0,
+            // SAFETY: middle page is the tiled span.
+            unsafe { region.ptr.add(PAGE) },
+            PAGE,
+            &runs,
+            128,
+            PAGE,
+            PAGE,
+        ));
+        m.flush_texture_uploads();
+        m.finish_texture_uploads();
+        // SAFETY: neighbours must be unchanged (safe path never NoCopy-wrapped them).
+        let left = unsafe { std::slice::from_raw_parts(region.ptr, 64) };
+        let right = unsafe { std::slice::from_raw_parts(region.ptr.add(PAGE * 2), 64) };
+        assert!(left.iter().all(|&b| b == 0xEE), "left neighbour poisoned");
+        assert!(right.iter().all(|&b| b == 0xEE), "right neighbour poisoned");
     }
 }
 

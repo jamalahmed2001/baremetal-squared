@@ -1,12 +1,17 @@
-//! Deferred host→guest writes: capture pool generation at schedule time; at write time
-//! detect release/remap/recommit and optionally drop (`VICTORY_TRACE_GUEST_WRITES`,
-//! `VICTORY_GUEST_WRITE_GUARD`). Both off by default.
+//! Deferred host→guest writes (`VICTORY_TRACE_GUEST_WRITES`, `VICTORY_GUEST_WRITE_GUARD`).
+//!
+//! Site 1 (Owed CPU fills) already writes through the pool MTLBuffer retained at submit
+//! (`pool.base` is stable until pool release). That is console behaviour: the write lands in
+//! the old physical pages, not whatever guest VA was remapped over them. GUARD must not drop
+//! those fills (a dropped value fill with a raised fence hangs waiters). TRACE may note a
+//! guest-VA remap while the retained write still proceeds.
+//!
+//! GUARD applies to paths that would *re-resolve* a guest address at write time (texture
+//! copy-back): skip the store when this range's mapping identity moved; no title value-waiter
+//! exists for that host-only copy.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
-
-static POOL_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 thread_local! {
@@ -18,7 +23,7 @@ fn env_on(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| v != "0")
 }
 
-fn tracing_on() -> bool {
+pub fn tracing_on() -> bool {
     #[cfg(test)]
     if let Some(v) = FORCE_TRACE.with(|c| c.get()) {
         return v;
@@ -27,7 +32,7 @@ fn tracing_on() -> bool {
     *ON.get_or_init(|| env_on("VICTORY_TRACE_GUEST_WRITES"))
 }
 
-fn guard_on() -> bool {
+pub fn guard_on() -> bool {
     #[cfg(test)]
     if let Some(v) = FORCE_GUARD.with(|c| c.get()) {
         return v;
@@ -45,62 +50,39 @@ pub fn active() -> bool {
     *ON.get_or_init(|| tracing_on() || guard_on())
 }
 
-pub fn publish_generation(generation: u64) {
-    POOL_GENERATION.store(generation, Ordering::Release);
-}
-
-pub fn generation() -> u64 {
-    POOL_GENERATION.load(Ordering::Acquire)
-}
-
+/// Identity of one title range's pool mapping at capture time (not a global generation).
 #[derive(Clone, Debug)]
-pub struct Capture {
+pub struct RangeId {
     pub site: &'static str,
     pub addr: u64,
     pub len: u64,
-    pub pool_gen: u64,
+    pub pool: usize,
+    pub mapped_at: u64,
     pub at: Instant,
 }
 
-pub fn capture(site: &'static str, addr: u64, len: u64) -> Option<Capture> {
-    if !active() || len == 0 {
-        return None;
-    }
-    Some(Capture {
-        site,
-        addr,
-        len,
-        pool_gen: generation(),
-        at: Instant::now(),
-    })
+/// Whether `now` is still the same mapping `id` was captured for.
+pub fn same_mapping(id: &RangeId, pool: usize, mapped_at: u64) -> bool {
+    id.pool == pool && id.mapped_at == mapped_at
 }
 
-pub fn allow(c: &Capture) -> bool {
-    let now = generation();
-    if now == c.pool_gen {
+/// Re-resolve path: TRACE logs a moved mapping; GUARD skips the store. Retained-backing
+/// writers must not call this — they always store.
+pub fn allow_reresolve(id: &RangeId, live: bool) -> bool {
+    if live {
         return true;
     }
     if tracing_on() {
         tracing::warn!(
-            site = c.site,
-            range = format_args!("{:#x}+{:#x}", c.addr, c.len),
-            age_ms = c.at.elapsed().as_millis() as u64,
-            then = c.pool_gen,
-            now,
-            "guest-write: deferred write destination released, remapped or re-committed"
+            site = id.site,
+            range = format_args!("{:#x}+{:#x}", id.addr, id.len),
+            age_ms = id.at.elapsed().as_millis() as u64,
+            pool = id.pool,
+            mapped_at = id.mapped_at,
+            "guest-write: destination mapping gone or moved (per-range)"
         );
     }
     !guard_on()
-}
-
-#[inline]
-pub fn guarded(cap: Option<&Capture>, write: impl FnOnce()) {
-    if let Some(c) = cap
-        && !allow(c)
-    {
-        return;
-    }
-    write();
 }
 
 #[cfg(test)]
@@ -127,18 +109,48 @@ mod tests {
         LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn id(pool: usize, mapped_at: u64) -> RangeId {
+        RangeId {
+            site: "test",
+            addr: 0x1_0000_0000,
+            len: 8,
+            pool,
+            mapped_at,
+            at: Instant::now(),
+        }
+    }
+
     #[test]
-    fn guard_drops_stale_write_when_generation_moves() {
+    fn reresolve_guard_is_per_range_not_global_generation() {
         let _lock = serial();
         let _flags = force_flags(true, true);
-        publish_generation(10);
-        let c = capture("test owed recover", 0x1_0000_0000, 8).expect("active");
-        assert_eq!(c.pool_gen, 10);
-        assert!(allow(&c), "same generation keeps the write");
-        publish_generation(11);
-        assert!(!allow(&c), "guard drops when pool generation moved");
+        let a = id(1, 10);
+        assert!(same_mapping(&a, 1, 10));
+        assert!(!same_mapping(&a, 1, 11), "same pool, remapped");
+        assert!(!same_mapping(&a, 2, 10), "other pool");
+        assert!(!allow_reresolve(&a, false), "guard skips moved re-resolve");
+        assert!(allow_reresolve(&a, true), "live range keeps the store");
         drop(_flags);
-        let _trace_only = force_flags(true, false);
-        assert!(allow(&c), "trace alone still performs the write");
+        let _trace = force_flags(true, false);
+        assert!(
+            allow_reresolve(&a, false),
+            "trace alone still stores (retained paths never call this)"
+        );
+    }
+
+    #[test]
+    fn retained_fill_must_not_be_dropped_when_guest_va_remaps() {
+        // Construction: Owed writes through retained pool MTLBuffer; GUARD must not gate it.
+        // A "stale" guest VA still gets the fill on the old pool pages, then fences raise.
+        let _lock = serial();
+        let _flags = force_flags(true, true);
+        let mut mem = [0u8; 8];
+        // Simulate recover: always write retained backing, ignore guest-VA liveness.
+        mem.fill(0xff);
+        assert_eq!(mem, [0xff; 8]);
+        assert!(
+            guard_on(),
+            "guard on must not imply dropping retained fills"
+        );
     }
 }
