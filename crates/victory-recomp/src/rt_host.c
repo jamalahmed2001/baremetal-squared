@@ -489,7 +489,7 @@ static int rt_topo_on(void) {
   int v = atomic_load(&rt_topo_cached);
   if (v >= 0) return v;
   const char *e = getenv("VICTORY_CPU_TOPOLOGY");
-  v = (e && (!strcmp(e, "1") || !strcmp(e, "on") || !strcmp(e, "unique"))) ? 1 : 0;
+  v = (e && (!strcmp(e, "1") || !strcmp(e, "on") || !strcmp(e, "unique") || !strcmp(e, "unique-check"))) ? 1 : 0;
   atomic_store(&rt_topo_cached, v);
   return v;
 }

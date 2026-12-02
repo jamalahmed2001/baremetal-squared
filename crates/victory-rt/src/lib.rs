@@ -406,7 +406,7 @@ pub fn open(dylib: &Path) -> Result<()> {
     };
     let topo = std::env::var("VICTORY_CPU_TOPOLOGY").ok();
     if set_vcpu.is_none() {
-        if matches!(topo.as_deref(), Some("1" | "on" | "unique")) {
+        if matches!(topo.as_deref(), Some("1" | "on" | "unique" | "unique-check")) {
             // Fail visible: optional dlsym would otherwise leave every thread on APIC 0.
             eprintln!(
                 "VICTORY_CPU_TOPOLOGY={} but librt lacks rt_set_vcpu; per-thread APIC stays 0",
@@ -414,7 +414,7 @@ pub fn open(dylib: &Path) -> Result<()> {
             );
         }
     }
-    if matches!(topo.as_deref(), Some("unique")) {
+    if matches!(topo.as_deref(), Some("unique" | "unique-check")) {
         const PROBE: u32 = 0x5a;
         let got = match (set_vcpu, get_vcpu) {
             (Some(set), Some(get)) => {

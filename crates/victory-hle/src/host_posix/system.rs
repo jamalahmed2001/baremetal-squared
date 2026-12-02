@@ -70,14 +70,18 @@ fn affinity_thread_object(thread: *mut c_void) -> Option<Arc<ThreadObject>> {
     }
 }
 
-// VICTORY_CPU_TOPOLOGY: honour stored affinity; =1 uses ctz(mask) as APIC; =unique assigns a live-unique id.
+// VICTORY_CPU_TOPOLOGY: honour stored affinity; =1 uses ctz(mask) as APIC; =unique pins narrow masks exclusively.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TopologyMode {
     Off,
     Check,
     On,
     Unique,
+    UniqueCheck,
 }
+
+/// Series S/X Zen 2 logical processors (CPUID leaf 1 already advertises 16).
+const CONSOLE_LOGICAL_CPUS: u32 = 16;
 
 #[cfg(test)]
 static TEST_TOPOLOGY_MODE: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -89,6 +93,7 @@ fn topology_mode() -> TopologyMode {
         1 => return TopologyMode::On,
         2 => return TopologyMode::Check,
         3 => return TopologyMode::Unique,
+        4 => return TopologyMode::UniqueCheck,
         _ => {}
     }
     static MODE: OnceLock<TopologyMode> = OnceLock::new();
@@ -97,9 +102,10 @@ fn topology_mode() -> TopologyMode {
         Some("check") => TopologyMode::Check,
         Some("1" | "on") => TopologyMode::On,
         Some("unique") => TopologyMode::Unique,
+        Some("unique-check") => TopologyMode::UniqueCheck,
         Some(other) => {
             tracing::warn!(
-                "VICTORY_CPU_TOPOLOGY={other:?} unknown; expected 1|on|unique|check|0 (off)"
+                "VICTORY_CPU_TOPOLOGY={other:?} unknown; expected 1|on|unique|unique-check|check|0 (off)"
             );
             TopologyMode::Off
         }
@@ -107,14 +113,21 @@ fn topology_mode() -> TopologyMode {
 }
 
 fn topology_publishes(mode: TopologyMode) -> bool {
-    matches!(mode, TopologyMode::On | TopologyMode::Unique)
+    matches!(
+        mode,
+        TopologyMode::On | TopologyMode::Unique | TopologyMode::UniqueCheck
+    )
+}
+
+fn topology_unique(mode: TopologyMode) -> bool {
+    matches!(mode, TopologyMode::Unique | TopologyMode::UniqueCheck)
 }
 
 fn resolve_affinity_get(stored: Option<u64>, legacy: u64, mode: TopologyMode) -> u64 {
     let stored = stored.unwrap_or(legacy);
     match mode {
         TopologyMode::Off => legacy,
-        TopologyMode::On | TopologyMode::Unique => stored,
+        TopologyMode::On | TopologyMode::Unique | TopologyMode::UniqueCheck => stored,
         TopologyMode::Check => {
             if stored != legacy {
                 tracing::error!(
@@ -128,8 +141,16 @@ fn resolve_affinity_get(stored: Option<u64>, legacy: u64, mode: TopologyMode) ->
     }
 }
 
+fn guest_logical_cpus() -> u32 {
+    if topology_unique(topology_mode()) {
+        CONSOLE_LOGICAL_CPUS
+    } else {
+        cpus().min(64)
+    }
+}
+
 fn full_affinity_mask() -> u64 {
-    let n = cpus().min(64);
+    let n = guest_logical_cpus().min(64);
     if n == 64 {
         u64::MAX
     } else {
@@ -161,15 +182,24 @@ fn vcpu_from_mask(mask: u64) -> u32 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VcpuEntry {
+    id: u32,
+    pinned: bool,
+}
+
 struct VcpuTable {
-    by_tid: HashMap<u32, u32>,
+    by_tid: HashMap<u32, VcpuEntry>,
     counts: HashMap<u32, u32>,
+    /// Exclusive owner of a pinned id (narrow/single-bit affinity).
+    pinned_owner: HashMap<u32, u32>,
 }
 
 static VCPU_TABLE: LazyLock<Mutex<VcpuTable>> = LazyLock::new(|| {
     Mutex::new(VcpuTable {
         by_tid: HashMap::new(),
         counts: HashMap::new(),
+        pinned_owner: HashMap::new(),
     })
 });
 
@@ -179,7 +209,7 @@ fn vcpu_stats(table: &VcpuTable) -> (u32, u32, u32) {
     let sharing = table
         .by_tid
         .values()
-        .filter(|id| table.counts.get(id).copied().unwrap_or(0) > 1)
+        .filter(|e| table.counts.get(&e.id).copied().unwrap_or(0) > 1)
         .count() as u32;
     (distinct, live, sharing)
 }
@@ -209,11 +239,16 @@ fn maybe_start_vcpu_jobwake_sampler() {
 }
 
 fn release_vcpu_locked(table: &mut VcpuTable, tid: u32) {
-    if let Some(id) = table.by_tid.remove(&tid) {
-        if let Some(c) = table.counts.get_mut(&id) {
+    if let Some(entry) = table.by_tid.remove(&tid) {
+        if let Some(c) = table.counts.get_mut(&entry.id) {
             *c = c.saturating_sub(1);
             if *c == 0 {
-                table.counts.remove(&id);
+                table.counts.remove(&entry.id);
+            }
+        }
+        if entry.pinned {
+            if table.pinned_owner.get(&entry.id) == Some(&tid) {
+                table.pinned_owner.remove(&entry.id);
             }
         }
     }
@@ -230,53 +265,138 @@ pub(crate) fn release_vcpu() {
     victory_rt::clear_vcpu();
 }
 
-fn allocate_unique_vcpu(mask: u64) -> u32 {
-    let tid = thread::current_id();
-    let allow = if mask == 0 {
-        full_affinity_mask()
-    } else {
-        mask
-    };
+fn mask_is_pinned(allow: u64, full: u64) -> bool {
+    allow != 0 && allow != full
+}
+
+fn pinned_collision(id: u32, tid: u32, other: u32) {
+    tracing::error!(
+        apic = id,
+        tid,
+        other,
+        "VICTORY_CPU_TOPOLOGY: pinned APIC collision"
+    );
+    if topology_mode() == TopologyMode::UniqueCheck {
+        panic!(
+            "VICTORY_CPU_TOPOLOGY=unique-check: pinned APIC {id} collision tid={tid} other={other}"
+        );
+    }
+}
+
+fn allocate_unique_vcpu_for(tid: u32, mask: u64) -> u32 {
+    let full = full_affinity_mask();
+    let allow = if mask == 0 { full } else { mask & full };
+    let allow = if allow == 0 { full } else { allow };
+    let pinned = mask_is_pinned(allow, full);
     let mut table = lock(&VCPU_TABLE);
-    if let Some(&id) = table.by_tid.get(&tid) {
-        if allow & (1u64 << (id.min(63))) != 0 {
-            return id;
+    if let Some(entry) = table.by_tid.get(&tid).copied() {
+        let still_in = allow & (1u64 << (entry.id.min(63))) != 0;
+        let pin_ok = entry.pinned == pinned
+            && (!pinned || table.pinned_owner.get(&entry.id) == Some(&tid));
+        let float_ok = !pinned && !table.pinned_owner.contains_key(&entry.id);
+        if still_in && pin_ok && (entry.pinned || float_ok) {
+            return entry.id;
         }
         release_vcpu_locked(&mut table, tid);
     }
 
-    let mut free: Option<u32> = None;
-    let mut least = (u32::MAX, 0u32);
-    for bit in 0u32..64 {
-        if allow & (1u64 << bit) == 0 {
-            continue;
+    let id = if pinned {
+        let named = if allow.count_ones() == 1 {
+            Some(allow.trailing_zeros())
+        } else {
+            None
+        };
+        let mut chosen: Option<u32> = named.filter(|&bit| {
+            match table.pinned_owner.get(&bit) {
+                None => true,
+                Some(&owner) if owner == tid => true,
+                Some(&other) => {
+                    pinned_collision(bit, tid, other);
+                    false
+                }
+            }
+        });
+        if chosen.is_none() {
+            for bit in 0u32..64 {
+                if allow & (1u64 << bit) == 0 {
+                    continue;
+                }
+                match table.pinned_owner.get(&bit) {
+                    None => {
+                        chosen = Some(bit);
+                        break;
+                    }
+                    Some(&owner) if owner == tid => {
+                        chosen = Some(bit);
+                        break;
+                    }
+                    Some(&other) => pinned_collision(bit, tid, other),
+                }
+            }
         }
-        let count = table.counts.get(&bit).copied().unwrap_or(0);
-        if count == 0 && free.is_none() {
-            free = Some(bit);
+        let id = chosen.unwrap_or_else(|| allow.trailing_zeros());
+        if let Some(&other) = table.pinned_owner.get(&id) {
+            if other != tid {
+                pinned_collision(id, tid, other);
+            }
         }
-        if count < least.0 {
-            least = (count, bit);
+        table.pinned_owner.insert(id, tid);
+        id
+    } else {
+        let mut free: Option<u32> = None;
+        let mut least = (u32::MAX, 0u32);
+        for bit in 0u32..64 {
+            if allow & (1u64 << bit) == 0 {
+                continue;
+            }
+            if table.pinned_owner.contains_key(&bit) {
+                continue;
+            }
+            let count = table.counts.get(&bit).copied().unwrap_or(0);
+            if count == 0 && free.is_none() {
+                free = Some(bit);
+            }
+            if count < least.0 {
+                least = (count, bit);
+            }
         }
-    }
-    let id = free.unwrap_or(least.1);
-    table.by_tid.insert(tid, id);
+        free.unwrap_or(if least.0 == u32::MAX {
+            // Every bit pinned: last resort (should not happen with 16 console CPUs + ≤14 workers).
+            allow.trailing_zeros()
+        } else {
+            least.1
+        })
+    };
+
+    table.by_tid.insert(tid, VcpuEntry { id, pinned });
     *table.counts.entry(id).or_insert(0) += 1;
-    CURRENT_VCPU.with(|c| c.set(Some(id)));
+    if tid == thread::current_id() {
+        CURRENT_VCPU.with(|c| c.set(Some(id)));
+    }
     maybe_start_vcpu_jobwake_sampler();
     id
+}
+
+fn allocate_unique_vcpu(mask: u64) -> u32 {
+    allocate_unique_vcpu_for(thread::current_id(), mask)
 }
 
 fn track_on_vcpu(id: u32) {
     let tid = thread::current_id();
     let mut table = lock(&VCPU_TABLE);
-    if let Some(&old) = table.by_tid.get(&tid) {
-        if old == id {
+    if let Some(old) = table.by_tid.get(&tid).copied() {
+        if old.id == id && !old.pinned {
             return;
         }
         release_vcpu_locked(&mut table, tid);
     }
-    table.by_tid.insert(tid, id);
+    table.by_tid.insert(
+        tid,
+        VcpuEntry {
+            id,
+            pinned: false,
+        },
+    );
     *table.counts.entry(id).or_insert(0) += 1;
     CURRENT_VCPU.with(|c| c.set(Some(id)));
     maybe_start_vcpu_jobwake_sampler();
@@ -313,7 +433,7 @@ fn check_vcpu_collisions(mask: u64) {
                 continue;
             }
             let count = table.counts.get(&bit).copied().unwrap_or(0);
-            let count = if table.by_tid.get(&tid) == Some(&bit) {
+            let count = if table.by_tid.get(&tid).map(|e| e.id) == Some(bit) {
                 count.saturating_sub(1)
             } else {
                 count
@@ -355,7 +475,7 @@ fn publish_vcpu(mask: u64) {
             track_on_vcpu(id);
             victory_rt::set_vcpu(id);
         }
-        TopologyMode::Unique => {
+        TopologyMode::Unique | TopologyMode::UniqueCheck => {
             let id = allocate_unique_vcpu(mask);
             victory_rt::set_vcpu(id);
         }
@@ -366,7 +486,7 @@ fn current_vcpu_id(mask: u64) -> u32 {
     match topology_mode() {
         TopologyMode::Off | TopologyMode::Check => 0,
         TopologyMode::On => vcpu_from_mask(mask),
-        TopologyMode::Unique => CURRENT_VCPU
+        TopologyMode::Unique | TopologyMode::UniqueCheck => CURRENT_VCPU
             .with(|c| c.get())
             .unwrap_or_else(|| allocate_unique_vcpu(mask)),
     }
@@ -1178,7 +1298,7 @@ fn cpus() -> u32 {
 
 pub extern "system" fn GetNativeSystemInfo(out: *mut u8) {
     // SYSTEM_INFO, 48 bytes.
-    let n = cpus();
+    let n = guest_logical_cpus();
     let mask = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
     // SAFETY: the title's SYSTEM_INFO.
     unsafe {
@@ -1228,7 +1348,7 @@ pub extern "system" fn GetLogicalProcessorInformation(out: *mut u8, length: *mut
     }
     // SYSTEM_LOGICAL_PROCESSOR_INFORMATION is 32 bytes: one entry per
     // core, and one for the package.
-    let n = cpus().min(64);
+    let n = guest_logical_cpus().min(64);
     let needed = (n + 1) * 32;
     // SAFETY: the title's length word and buffer.
     unsafe {
@@ -1397,7 +1517,7 @@ pub extern "system" fn SetThreadIdealProcessorEx(
     if topology_mode() != TopologyMode::Off && !ideal.is_null() {
         // SAFETY: PROCESSOR_NUMBER: Group u16, Number u8, Reserved u8.
         let number = unsafe { ideal.add(2).read() };
-        if u32::from(number) < cpus().min(64) {
+        if u32::from(number) < guest_logical_cpus().min(64) {
             store_affinity(thread, 1u64 << number);
         }
     }
@@ -1465,7 +1585,9 @@ pub extern "system" fn GetCurrentProcessorNumber() -> u32 {
     let cur = (-2isize) as *mut c_void;
     let _ = affinity_for_get(cur);
     let mask = match topology_mode() {
-        TopologyMode::On | TopologyMode::Unique => stored_affinity(cur).unwrap_or(0),
+        TopologyMode::On | TopologyMode::Unique | TopologyMode::UniqueCheck => {
+            stored_affinity(cur).unwrap_or(0)
+        }
         TopologyMode::Off | TopologyMode::Check => 0,
     };
     current_vcpu_id(mask)
@@ -3696,6 +3818,7 @@ mod tests {
         let mut table = lock(&VCPU_TABLE);
         table.by_tid.clear();
         table.counts.clear();
+        table.pinned_owner.clear();
         CURRENT_VCPU.with(|c| c.set(None));
         CURRENT_AFFINITY.with(|c| c.set(0));
     }
@@ -3739,7 +3862,7 @@ mod tests {
             "check mode fails closed to the legacy full mask"
         );
 
-        // =unique: masks that all ctz to 0 still get distinct in-mask ids.
+        // =unique: single-bit pin keeps named id; narrow mask takes a free exclusive bit.
         reset_vcpu_table_for_test();
         TEST_TOPOLOGY_MODE.store(3, Ordering::SeqCst);
         ga[..8].copy_from_slice(&0x1u64.to_le_bytes());
@@ -3748,31 +3871,13 @@ mod tests {
         assert_eq!(u64::from_le_bytes(out[..8].try_into().unwrap()), 0x1);
         assert_eq!(GetCurrentProcessorNumber(), 0);
 
-        {
-            let mut table = lock(&VCPU_TABLE);
-            table.by_tid.insert(0xffff_ff01, 0);
-            *table.counts.entry(0).or_insert(0) += 1;
-        }
         release_vcpu();
+        assert_eq!(allocate_unique_vcpu_for(0xffff_ff01, 0x1), 0);
         ga[..8].copy_from_slice(&0x3u64.to_le_bytes());
         assert_eq!(SetThreadGroupAffinity(cur, ga.as_ptr(), std::ptr::null_mut()), 1);
         let id_b = GetCurrentProcessorNumber();
-        assert_eq!(id_b, 1, "unique prefers free bit in mask over ctz");
+        assert_eq!(id_b, 1, "narrow mask takes free exclusive bit");
         assert_eq!(GetCurrentProcessorNumber(), id_b, "id is stable");
-
-        {
-            let mut table = lock(&VCPU_TABLE);
-            table.by_tid.insert(0xffff_ff02, 1);
-            *table.counts.entry(1).or_insert(0) += 1;
-        }
-        release_vcpu();
-        ga[..8].copy_from_slice(&0x3u64.to_le_bytes());
-        assert_eq!(SetThreadGroupAffinity(cur, ga.as_ptr(), std::ptr::null_mut()), 1);
-        assert_eq!(
-            GetCurrentProcessorNumber(),
-            0,
-            "when mask full, share least-loaded bit"
-        );
 
         release_vcpu();
         reset_vcpu_table_for_test();
@@ -3785,6 +3890,36 @@ mod tests {
             resolve_affinity_get(Some(0x7), 0x3fff, TopologyMode::Unique),
             0x7
         );
+
+        // unique-check: 14 pinned + 40 floating → no pinned collisions; floating off pinned ids.
+        reset_vcpu_table_for_test();
+        TEST_TOPOLOGY_MODE.store(4, Ordering::SeqCst);
+        assert_eq!(guest_logical_cpus(), 16);
+        let full = full_affinity_mask();
+        assert_eq!(full, (1u64 << 16) - 1);
+        let mut pinned_ids = Vec::new();
+        for i in 0u32..14 {
+            let id = allocate_unique_vcpu_for(1000 + i, 1u64 << i);
+            assert_eq!(id, i, "pinned worker gets named single-bit id");
+            pinned_ids.push(id);
+        }
+        pinned_ids.sort_unstable();
+        pinned_ids.dedup();
+        assert_eq!(pinned_ids.len(), 14, "zero collisions among pinned");
+        for i in 0u32..40 {
+            let id = allocate_unique_vcpu_for(2000 + i, full);
+            assert!(
+                id >= 14 && id < 16,
+                "floating stays off pinned ids, got {id}"
+            );
+        }
+        {
+            let table = lock(&VCPU_TABLE);
+            assert_eq!(table.pinned_owner.len(), 14);
+            for i in 0u32..14 {
+                assert_eq!(table.pinned_owner.get(&i), Some(&(1000 + i)));
+            }
+        }
 
         TEST_TOPOLOGY_MODE.store(u32::MAX, Ordering::SeqCst);
         reset_vcpu_table_for_test();
