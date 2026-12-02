@@ -70,6 +70,8 @@ pub struct TitleList<B: GraphicsBackend> {
     /// its draw, and the title resources bound as targets (for the target trace).
     pub strides: Vec<u32>,
     pub target_keys: Vec<usize>,
+    /// `VICTORY_PENDING_LOCAL` LOCK_BATCH ops for this list (drained under TITLE in glue).
+    pub(crate) pending_local: Vec<PendingLocalOp>,
 }
 
 /// The formats of a draw's bound colour and depth targets.
@@ -77,6 +79,48 @@ pub struct TitleList<B: GraphicsBackend> {
 pub struct TargetFormats {
     pub color: Vec<Format>,
     pub depth: Option<Format>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum PendingLocalOp {
+    Dispatch {
+        x: u32,
+        y: u32,
+        z: u32,
+    },
+    DispatchThreads {
+        threads: [u32; 3],
+    },
+    DispatchMesh {
+        groups: [u32; 3],
+        record: Option<u64>,
+        count: Option<u64>,
+        stride: u32,
+        n: u32,
+    },
+    ExecuteIndirect {
+        command: crate::signature::Command,
+        stride: u32,
+        max: u32,
+        records: u64,
+        count: Option<u64>,
+    },
+    Draw {
+        vertices: u32,
+        instances: u32,
+        first: u32,
+        first_instance: u32,
+    },
+    DrawIndexed {
+        indices: u32,
+        instances: u32,
+        first: u32,
+        base: i32,
+        first_instance: u32,
+    },
+    SetHeaps {
+        heaps: Vec<usize>,
+    },
 }
 
 impl<B: GraphicsBackend> Default for TitleList<B> {
@@ -92,6 +136,7 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
             targets_ready: true,
             strides: Vec::new(),
             target_keys: Vec::new(),
+            pending_local: Vec::new(),
         }
     }
 }
