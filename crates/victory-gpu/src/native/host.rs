@@ -8337,7 +8337,8 @@ mod tests {
         let (g, a) = h.mapping_list();
         let (_, b) = h.mapping_list();
         assert!(Rc::ptr_eq(&a, &b));
-        h.memory().mapped(0x7001_0000, 0x1_0000, &pool, 0x1_0000);
+        // Gap so adjacent-pool coalesce does not fold into one map entry.
+        h.memory().mapped(0x7002_0000, 0x1_0000, &pool, 0x2_0000);
         let (g2, c) = h.mapping_list();
         assert!(g2 != g && c.len() == 2);
     }
