@@ -115,9 +115,18 @@ type TwinDepth<T> = (usize, Rc<T>, Rc<T>, [usize; 3]);
 mod descriptor_batch;
 #[path = "mirror_cache.rs"]
 mod mirror_cache;
+#[path = "quick_run.rs"]
+mod quick_run;
 #[path = "table_clean.rs"]
 mod table_clean;
+mod page_map;
 pub use mirror_cache::DescriptorBackend;
+
+/// `VICTORY_PAGE_MAP_INCREMENTAL=1`: refresh only changed GPU page-map ranges.
+fn page_map_incremental() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("VICTORY_PAGE_MAP_INCREMENTAL").as_deref(), Ok("1")))
+}
 
 pub struct NativeHost<B: DescriptorBackend> {
     pub backend: B,
@@ -169,6 +178,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Entries [`Self::mirror_quick`] wrote or settled, for tests.
     #[cfg(test)]
     quick_mirrored: Cell<u64>,
+    /// `VICTORY_QUICK_RUN=1|check`: mirror classified Buffer/Nothing entries in runs (#537).
+    quick_run: quick_run::Switch,
     descriptor_batch: descriptor_batch::Mode,
     table_clean: bool,
     /// Replay a previous command's preparation when its root/PSO/heaps match (`VICTORY_PREP_REUSE=0` off).
@@ -796,6 +807,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.descriptor_batch = descriptor_batch::Mode::On;
     }
 
+    #[cfg(test)]
+    pub(super) fn enable_quick_run_for_test(&mut self, check: bool) {
+        self.quick_run = quick_run::Switch::for_test(if check {
+            quick_run::PrepMode::Verify
+        } else {
+            quick_run::PrepMode::On
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn quick_run_differences_for_test(&self) -> u64 {
+        self.quick_run.differences()
+    }
+
     pub fn new(backend: B) -> Self {
         Self::with_memory(backend, Arc::new(PoolTable::default()))
     }
@@ -816,6 +841,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             quick: RefCell::default(),
             #[cfg(test)]
             quick_mirrored: Cell::new(0),
+            quick_run: quick_run::Switch::new(),
             fast_buffers: std::env::var("VICTORY_BUFFER_FAST").as_deref() != Ok("0"),
             follow_pool_views: std::env::var("VICTORY_FOLLOW_POOL_VIEWS").as_deref() != Ok("0"),
             follow_changed: std::env::var("VICTORY_FOLLOW_CHANGED").as_deref() != Ok("0"),
@@ -4182,14 +4208,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                     }
                 }
-                exact_from = end;
-                for &(index, record, kind) in &quick {
-                    mirror_entry(index, record, kind, classified);
-                    if self.resources_epoch.get() != classified {
-                        exact_from = index + 1;
-                        epoch_broke = true;
-                        break;
-                    }
+                let mode = self.quick_run.mode(super::descriptor_trace::on());
+                exact_from = self
+                    .run_quick(h, &quick, (pool_gen, classified), mode, |(index, record, kind)| {
+                        mirror_entry(index, record, kind, classified);
+                    })
+                    .unwrap_or(end);
+                if exact_from < end {
+                    epoch_broke = true;
                 }
                 if dirty_only {
                     checked += visit.iter().map(|&(a, b)| b.saturating_sub(a) as u64).sum::<u64>();
@@ -4473,27 +4499,79 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// The page table of the pool-offset contract for `heap` and the pool table as it is now:
     /// rebuilt, into a buffer of its own, when a pool or a mapping changed since it was made.
     fn memory_table(&self, heap: &NativeHeap<B>) -> Result<Rc<Pages<B>>, String> {
+        self.memory_table_with_incremental(heap, page_map_incremental())
+    }
+
+    fn memory_table_with_incremental(
+        &self,
+        heap: &NativeHeap<B>,
+        incremental: bool,
+    ) -> Result<Rc<Pages<B>>, String> {
         if !addr::fits(heap.count) {
             return Err(format!(
                 "a resource heap of {} entries has no room for title memory views",
                 heap.count
             ));
         }
-        if let Some((g, t)) = &*heap.table.borrow()
-            && *g == self.memory.generation()
+        let mut cached = heap.table.borrow_mut();
+        if let Some(table) = &*cached
+            && table.generation == self.memory.generation()
+            && table.image.is_some() == incremental
         {
-            return Ok(t.clone());
+            return Ok(table.pages.clone());
         }
         #[cfg(target_os = "macos")]
         let _table = Timer::counted(Metric::MemoryTable, Metric::MemoryTables);
-        let (generation, maps) = self.mapping_list();
-        let mut c = self.contract.borrow_mut();
-        let words = addr::build(&maps, &mut c.pairs, heap.count as u32);
-        let table = Rc::new(Pages::new(&self.backend, words.len() * 4)?);
-        table.write(&words);
-        // The table it replaces stays with the submissions that read it ([`Pages`]).
-        *heap.table.borrow_mut() = Some((generation, table.clone()));
-        Ok(table)
+        #[cfg(target_os = "macos")]
+        let _page_map = incremental.then(|| Timer::new(Metric::PageMap));
+        let first = heap.count as u32;
+        let pairs = &mut self.contract.borrow_mut().pairs;
+        let table = if incremental {
+            let delta = cached
+                .as_ref()
+                .and_then(|t| Some((t.generation, t.image.as_ref()?)))
+                .filter(|(_, image)| image.pair_epoch == pairs.epoch)
+                .and_then(|(generation, image)| {
+                    let (generation, changes) = self.memory.page_changes_since(generation)?;
+                    Some((generation, changes, image))
+                });
+            let (generation, image) = match delta {
+                Some((generation, changes, _)) if changes.is_empty() => {
+                    let table = cached.as_mut().expect("delta has a cached image");
+                    table.generation = generation;
+                    return Ok(table.pages.clone());
+                }
+                Some((generation, changes, previous)) => {
+                    let mut image = previous.clone();
+                    image.update(&changes, pairs, first);
+                    (generation, image)
+                }
+                None => {
+                    let (generation, maps) = self.memory.page_mappings();
+                    (generation, addr::PageImage::build(&maps, pairs, first))
+                }
+            };
+            let pages = Rc::new(image.upload(&self.backend, first)?);
+            addr::CachedPageTable {
+                generation,
+                pages,
+                image: Some(image),
+            }
+        } else {
+            let (generation, maps) = self.mapping_list();
+            let words = addr::build(&maps, pairs, first);
+            let pages = Rc::new(Pages::new(&self.backend, words.len() * 4)?);
+            pages.write(&words);
+            addr::CachedPageTable {
+                generation,
+                pages,
+                image: None,
+            }
+        };
+        let pages = table.pages.clone();
+        // Existing submissions retain the Pages buffer they bound and its existing pool leases.
+        *cached = Some(table);
+        Ok(pages)
     }
 
     /// The memory of the null view (a page, shown with size 0), made at first use. Borrows the

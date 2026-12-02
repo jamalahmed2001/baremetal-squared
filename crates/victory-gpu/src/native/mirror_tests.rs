@@ -2631,3 +2631,67 @@ fn inplace_strided_apply_equals_mirror_words() {
     assert_ne!(inplace_entries::entry_words(&bad), Some(words));
     drop(heap);
 }
+
+/// `VICTORY_QUICK_RUN=1`: remirror of plain buffer records matches the ordered path once the
+/// pool list is warm; `=check` reports no stamp differences against that ordered path.
+#[test]
+fn quick_run_remirror_matches_ordered_buffer_tables() {
+    use crate::descriptor::View;
+
+    const N: usize = 64;
+    let pool = PoolInfo {
+        id: 1,
+        base: 0x3000_0000,
+        len: 65536,
+        memory_entry: None,
+    };
+    let run = |quick: Option<bool>| {
+        let mut records = vec![0u32; N * 8];
+        let start = records.as_mut_ptr() as u64;
+        let mut h = NativeHost::new(Recording::default());
+        (h.dense_entries, h.fast_buffers, h.cache_mirrors, h.record_loads) =
+            (true, true, true, true);
+        match quick {
+            Some(false) => h.enable_quick_run_for_test(false),
+            Some(true) => h.enable_quick_run_for_test(true),
+            None => {}
+        }
+        h.memory.mapped(0x7000_0000, 65536, &pool, 0);
+        let heap = h.heap(HeapKind::Resource, start, N).unwrap();
+        for i in 0..N {
+            let handle = start + (i * 32) as u64;
+            let at = 0x7000_0000 + (i as u64) * 256;
+            crate::descriptor::record(handle, View::Constant(at, 256));
+        }
+        let binding = Binding {
+            table_entries: vec![(0, N)],
+            ..Binding::default()
+        };
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        // First remirror warms last_pool via the ordered resolve; the second can run in prefix.
+        h.remirror_tables(&roots, Some(&binding));
+        h.remirror_tables(&roots, Some(&binding));
+        for i in 0..N {
+            let gpu = 0x3000_0000 + i * 256;
+            assert_eq!(
+                heap.heap.borrow().get(&i).copied(),
+                Some((gpu, 256)),
+                "entry {i}"
+            );
+            assert!(heap.mirrored.borrow().contains_key(&i), "stamp {i}");
+        }
+        (
+            h.backend.writes.get(),
+            h.quick_run_differences_for_test(),
+            heap.mirrored.borrow().len(),
+        )
+    };
+
+    let ordered = run(None);
+    let on = run(Some(false));
+    let check = run(Some(true));
+    assert_eq!(ordered.0, on.0, "writes: ordered vs quick_run=1");
+    assert_eq!(ordered.2, on.2, "stamps: ordered vs quick_run=1");
+    assert_eq!(check.1, 0, "quick_run=check reported stamp differences");
+    assert_eq!(ordered.0, check.0, "writes: ordered vs quick_run=check");
+}

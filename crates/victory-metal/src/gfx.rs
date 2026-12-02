@@ -91,9 +91,9 @@ fn detile_buffer_mode() -> DetileBufferMode {
     })
 }
 
-/// `VICTORY_DETILE_SAFE=1|check`: GPU detile copies the exact tiled span into a host Shared
-/// buffer, then blits from that — never a page-rounded NoCopy wrap over title memory (which
-/// can cover neighbour live blocks) and never a late GPU read of a freed source span.
+/// `VICTORY_DETILE_SAFE=1|check`: gather runs on the CPU into a host buffer and
+/// `replaceRegion` — never a page-rounded NoCopy wrap over title memory (neighbour coverage)
+/// and never a detile blit CB / `blit_event` wait (SAFE staging-blit hung title CBs on dsafe-a).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum DetileSafeMode {
     Off,
@@ -1955,46 +1955,46 @@ impl Metal {
                 "guest-write: GPU detile NoCopy wrap covers bytes outside the tiled span (neighbour pages)"
             );
         }
+        // SAFE: CPU gather + replaceRegion. Avoids neighbour NoCopy and avoids a detile blit CB
+        // that title CBs wait on via blit_event (dsafe-a: passes=0 CB timed out on that wait).
+        if stage {
+            let mut linear = vec![0u8; linear_len];
+            for &(t_off, l_off, n) in runs {
+                if n == 0 || t_off.saturating_add(n) > tiled_len || l_off.saturating_add(n) > linear_len {
+                    return false;
+                }
+                // SAFETY: tiled covers each run; linear is freshly allocated.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        tiled.add(t_off),
+                        linear.as_mut_ptr().add(l_off),
+                        n,
+                    );
+                }
+            }
+            self.upload_texture(t, mip, slice, &linear, row_pitch, slice_pitch);
+            return true;
+        }
         let Some((_, e)) = self.blit_encoder() else {
             return false;
         };
-        // Safe path: host Shared copy of the exact span (no neighbour pages; source pinned at memcpy).
-        // Default path: page-rounded NoCopy over title memory (blit_keep until CB completes).
-        let (src, tiled_off) = if stage {
-            let Some(buf) = self
-                .dev
-                .newBufferWithLength_options(tiled_len.max(16), MTLResourceOptions::StorageModeShared)
-            else {
-                return false;
-            };
-            // SAFETY: `tiled` covers tiled_len; buf is a fresh Shared allocation of that size.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    tiled,
-                    buf.contents().as_ptr().cast::<u8>(),
-                    tiled_len,
-                );
-            }
-            (buf, 0usize)
-        } else {
-            let p = NonNull::new(start as *mut std::ffi::c_void);
-            let Some(p) = p else {
-                return false;
-            };
-            // SAFETY: title pages must stay mapped until the detile CB completes (`blit_keep`).
-            let src = unsafe {
-                self.dev.newBufferWithBytesNoCopy_length_options_deallocator(
-                    p,
-                    wrap_len,
-                    MTLResourceOptions::StorageModeShared,
-                    None,
-                )
-            };
-            let Some(src) = src else {
-                return false;
-            };
-            (src, ptr - start)
+        let p = NonNull::new(start as *mut std::ffi::c_void);
+        let Some(p) = p else {
+            return false;
         };
+        // SAFETY: title pages must stay mapped until the detile CB completes (`blit_keep`).
+        let src = unsafe {
+            self.dev.newBufferWithBytesNoCopy_length_options_deallocator(
+                p,
+                wrap_len,
+                MTLResourceOptions::StorageModeShared,
+                None,
+            )
+        };
+        let Some(src) = src else {
+            return false;
+        };
+        let tiled_off = ptr - start;
 
         let rows = h.saturating_mul(d);
         let mode = detile_direct_mode();
@@ -8904,13 +8904,19 @@ mod detile_safe_tests {
             PAGE,
             PAGE,
         ));
+        // SAFE is CPU replaceRegion: no detile blit CB, so nothing for title CBs to wait on.
+        assert_eq!(m.blit_wait.get(), 0, "SAFE must not arm blit_event waits");
         m.flush_texture_uploads();
-        m.finish_texture_uploads();
+        assert_eq!(m.blit_wait.get(), 0);
         // SAFETY: neighbours must be unchanged (safe path never NoCopy-wrapped them).
         let left = unsafe { std::slice::from_raw_parts(region.ptr, 64) };
         let right = unsafe { std::slice::from_raw_parts(region.ptr.add(PAGE * 2), 64) };
         assert!(left.iter().all(|&b| b == 0xEE), "left neighbour poisoned");
         assert!(right.iter().all(|&b| b == 0xEE), "right neighbour poisoned");
+        // Uploaded texels from the middle page (not empty / not neighbour poison).
+        let mut out = vec![0u8; PAGE];
+        m.read_texture(&tex, 0, 0, &mut out, 128, PAGE);
+        assert!(out.iter().all(|&b| b == 0x5A), "SAFE CPU gather must land texels");
     }
 }
 

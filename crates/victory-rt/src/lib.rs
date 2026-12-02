@@ -170,6 +170,17 @@ pub fn set_vcpu(id: u32) {
     }
 }
 
+
+/// `VICTORY_CPU_TOPOLOGY=1|on` needs `rt_set_vcpu` in the lift's librt.
+fn refuse_stale_librt_topology(topo: Option<&str>, has_set_vcpu: bool) -> Result<()> {
+    if matches!(topo, Some("1" | "on")) && !has_set_vcpu {
+        bail!(
+            "VICTORY_CPU_TOPOLOGY=1 but librt lacks rt_set_vcpu; refusing to start (rebuild the lift runtime)"
+        );
+    }
+    Ok(())
+}
+
 /// Calls a lifted guest function (a callback pointer the title gave us) with Windows x64 arguments; bit `i`
 /// of `fmask` says argument `i` is a double given as its bit pattern. Returns `rax` and the low qword of `xmm0`.
 /// Usable from import functions: the call runs below the lifted frame that called the import.
@@ -348,15 +359,11 @@ pub fn open(dylib: &Path) -> Result<()> {
             Some(unsafe { std::mem::transmute::<*mut c_void, SetVcpu>(p) })
         }
     };
-    if set_vcpu.is_none() {
-        let topo = std::env::var("VICTORY_CPU_TOPOLOGY").ok();
-        if matches!(topo.as_deref(), Some("1" | "on")) {
-            // Fail visible: optional dlsym would otherwise leave every thread on APIC 0.
-            eprintln!(
-                "VICTORY_CPU_TOPOLOGY=1 but librt lacks rt_set_vcpu; per-thread APIC stays 0"
-            );
-        }
-    }
+    // Fail closed: a stale lift without rt_set_vcpu must not limp to a mid-run trap.
+    refuse_stale_librt_topology(
+        std::env::var("VICTORY_CPU_TOPOLOGY").ok().as_deref(),
+        set_vcpu.is_some(),
+    )?;
     let _ = SET_VCPU.set(set_vcpu);
     if RT.set(rt).is_err() {
         bail!("a host is already loaded in this process");
@@ -717,5 +724,24 @@ impl Host {
 
     pub fn image(&self) -> (*mut u8, usize) {
         (self.img, self.size)
+    }
+}
+
+#[cfg(test)]
+mod topology_guard_tests {
+    use super::refuse_stale_librt_topology;
+
+    #[test]
+    fn refuses_when_topology_on_without_symbol() {
+        assert!(refuse_stale_librt_topology(Some("1"), false).is_err());
+        assert!(refuse_stale_librt_topology(Some("on"), false).is_err());
+    }
+
+    #[test]
+    fn allows_when_symbol_present_or_topology_off() {
+        assert!(refuse_stale_librt_topology(Some("1"), true).is_ok());
+        assert!(refuse_stale_librt_topology(Some("0"), false).is_ok());
+        assert!(refuse_stale_librt_topology(None, false).is_ok());
+        assert!(refuse_stale_librt_topology(Some("check"), false).is_ok());
     }
 }
