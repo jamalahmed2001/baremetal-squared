@@ -88,12 +88,15 @@ impl L<'_> {
         }
         lo.extend(extra.iter().cloned());
         hi.extend(hi_extra.unwrap_or(extra).iter().cloned());
-        let s = Self::vset(
-            d,
-            wide,
-            &format!("{helper}({})", lo.join(", ")),
-            &format!("{helper}({})", hi.join(", ")),
-        );
+        let one = |args: &[String]| {
+            if self.ctx.opts.inline_fp && extra.is_empty() {
+                if let Some(e) = super::speed::inline_fp_expr(helper, args) {
+                    return e;
+                }
+            }
+            format!("{helper}({})", args.join(", "))
+        };
+        let s = Self::vset(d, wide, &one(&lo), &one(&hi));
         self.emit(&s);
         Ok(())
     }
@@ -105,7 +108,13 @@ impl L<'_> {
         let b = self.vscalar(i, 2, bytes)?;
         let mut args = vec![a, b];
         args.extend(extra.iter().cloned());
-        self.emit(&format!("x{d} = {helper}({}); xh{d} = xz();", args.join(", ")));
+        let rhs = if self.ctx.opts.inline_fp && extra.is_empty() {
+            super::speed::inline_fp_expr(helper, &args)
+        } else {
+            None
+        };
+        let rhs = rhs.unwrap_or_else(|| format!("{helper}({})", args.join(", ")));
+        self.emit(&format!("x{d} = {rhs}; xh{d} = xz();"));
         Ok(())
     }
 

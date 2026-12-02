@@ -13,7 +13,10 @@ pub const RT_HEADER: &str = concat!(include_str!("rt.h"), include_str!("rt_vec.h
 
 mod bits;
 mod legacy;
+mod speed;
 mod vex;
+
+pub use speed::LiftOpts;
 
 pub struct FuncIn<'a> {
     pub begin_va: u64,
@@ -44,6 +47,8 @@ pub struct Ctx<'a> {
     pub image_base: u64,
     /// Is this VA the start of a function in the unit (direct call target)?
     pub is_func: &'a (dyn Fn(u64) -> bool + Sync),
+    /// Opt-in speed passes (`VICTORY_LIFT_*`); default keeps prior C shape.
+    pub opts: LiftOpts,
 }
 
 #[derive(Default)]
@@ -356,6 +361,12 @@ struct L<'a> {
     spin: std::collections::HashSet<u64>,
     /// The cases of the function's tables of addresses, which its `JT` switch takes.
     jt: BTreeSet<u64>,
+    /// Per-insn: emit flag writes (VICTORY_LIFT_DEAD_FLAGS).
+    flags_need: Vec<bool>,
+    /// Call-site live masks when VICTORY_LIFT_CALL_LIVE (ip → gpr/xmm/xh).
+    call_live: std::collections::HashMap<u64, (u16, u16, u16)>,
+    /// Index of the instruction currently being lifted.
+    i_idx: usize,
 }
 
 type R<T> = Result<T, String>;
@@ -418,11 +429,22 @@ fn mask(bits: u32) -> String {
 }
 
 impl L<'_> {
-    fn sp(&self) -> &'static str {
-        if self.y { "SPILLY()" } else { "SPILL()" }
+    fn sp(&self) -> String {
+        if let Some(&(g, x, h)) = self.call_live.get(&self.f.ins.get(self.i_idx).map(|i| i.ip()).unwrap_or(0)) {
+            let (s, _) = speed::spill_assigns(g, x, if self.y { h } else { 0 });
+            return format!("do {{ {s} }} while (0)");
+        }
+        if self.y { "SPILLY()".into() } else { "SPILL()".into() }
     }
-    fn rl(&self) -> &'static str {
-        if self.y { "RELOADY()" } else { "RELOAD()" }
+    fn rl(&self) -> String {
+        if let Some(&(g, x, h)) = self.call_live.get(&self.f.ins.get(self.i_idx).map(|i| i.ip()).unwrap_or(0)) {
+            let (_, r) = speed::spill_assigns(g, x, if self.y { h } else { 0 });
+            return format!("do {{ {r} }} while (0)");
+        }
+        if self.y { "RELOADY()".into() } else { "RELOAD()".into() }
+    }
+    fn flags_live(&self) -> bool {
+        self.flags_need.get(self.i_idx).copied().unwrap_or(true)
     }
 
     fn emit(&mut self, s: &str) {
@@ -632,8 +654,13 @@ impl L<'_> {
         } else {
             "u64 cin = 0; "
         };
+        let flags = if self.flags_live() {
+            format!(" F.k = {kind}; F.sz = {bits}; F.a = a; F.b = b; F.r = r; F.c = cin;")
+        } else {
+            String::new()
+        };
         self.emit(&format!(
-            "{{ u64 a = {a}, b = {b}; {cin}(void)cin; u64 r = ({expr}) & {m}; {w} F.k = {kind}; F.sz = {bits}; F.a = a; F.b = b; F.r = r; F.c = cin; }}",
+            "{{ u64 a = {a}, b = {b}; {cin}(void)cin; u64 r = ({expr}) & {m}; {w}{flags} }}",
             m = mask(bits)
         ));
         Ok(())
@@ -1388,6 +1415,16 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
     labels.extend(resume_points.iter().copied());
     let (gpr, xmm, xh) = live_masks(f.ins);
     let y = xh != 0;
+    let flags_need = if ctx.opts.dead_flags {
+        speed::flags_needed(f.ins, &labels)
+    } else {
+        vec![true; f.ins.len()]
+    };
+    let call_live = if ctx.opts.call_live {
+        speed::call_live_masks(f.ins, &labels, (gpr, xmm, xh))
+    } else {
+        Default::default()
+    };
     let mut l = L {
         ctx,
         f,
@@ -1396,6 +1433,9 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         ips: f.ins.iter().map(|i| i.ip()).collect(),
         spin: spin_reads(f.ins),
         jt: BTreeSet::new(),
+        flags_need,
+        call_live,
+        i_idx: 0,
     };
     let mut errs = vec![];
     let mut prologue = live_prologue(gpr, xmm, xh);
@@ -1429,7 +1469,8 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         l.o.push_str("default: rt_trap(\"resume at an address this function has no entry for (continuing after a fault needs landing pads in the function)\"); }\n");
     }
     let mut expect = f.begin_va;
-    for i in f.ins {
+    for (idx, i) in f.ins.iter().enumerate() {
+        l.i_idx = idx;
         if i.ip() != expect {
             // Start of a merged part: nothing falls into it.
             l.o.push_str("rt_trap(\"fell into a merged part\");\n");
@@ -1533,7 +1574,7 @@ mod tests {
         let bytes = r.inner.code_buffer;
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let is_func = move |va: u64| va == at || va == entry;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, opts: LiftOpts::default() };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1589,7 +1630,7 @@ mod tests {
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let jmp = ins[1].ip();
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, opts: LiftOpts::default() };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1613,7 +1654,7 @@ mod tests {
         let bytes = a.assemble(at).unwrap();
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, opts: LiftOpts::default() };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1681,5 +1722,88 @@ mod tests {
             a.ret()
         });
         assert!(c.contains("__asm__ volatile(\"yield\" ::: \"memory\");"), "{c}");
+    }
+
+    #[test]
+    fn speed_opts_default_matches_baseline_shape() {
+        let off = lifted(|a| {
+            a.mov(eax, 1)?;
+            a.add(eax, 2)?;
+            a.ret()
+        });
+        assert!(off.contains("F.k ="), "{off}");
+        assert!(off.contains("SPILL()"), "{off}");
+    }
+
+    #[test]
+    fn dead_flags_option_omits_unused_flag_writes() {
+        const BASE: u64 = 0x1_4000_0000;
+        let at = BASE + 0x1000;
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.mov(eax, 1).unwrap();
+        a.add(eax, 2).unwrap();
+        a.ret().unwrap();
+        let bytes = a.assemble(at).unwrap();
+        let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
+        let is_func = move |va: u64| va == at;
+        let ctx = Ctx {
+            image_base: BASE,
+            is_func: &is_func,
+            opts: LiftOpts { dead_flags: true, ..LiftOpts::default() },
+        };
+        let f = FuncIn {
+            begin_va: at,
+            end_va: at + bytes.len() as u64,
+            ins: &ins,
+            tables: BTreeMap::new(),
+            extra: vec![],
+            landing_pads: vec![],
+            entries: vec![],
+        };
+        let c = lift_function(&ctx, &f).unwrap();
+        assert!(!c.contains("F.k ="), "{c}");
+    }
+
+    #[test]
+    fn call_live_option_emits_thin_spill_at_call() {
+        const BASE: u64 = 0x1_4000_0000;
+        let at = BASE + 0x1000;
+        let mut a = CodeAssembler::new(64).unwrap();
+        let mut callee = a.create_label();
+        a.mov(eax, 1).unwrap();
+        a.call(callee).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut callee).unwrap();
+        a.ret().unwrap();
+        let r = a.assemble_options(at, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS).unwrap();
+        let callee_ip = r.label_ip(&callee).unwrap();
+        let bytes = r.inner.code_buffer;
+        let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
+        let is_func = move |va: u64| va == at || va == callee_ip;
+        let ctx = Ctx {
+            image_base: BASE,
+            is_func: &is_func,
+            opts: LiftOpts { call_live: true, ..LiftOpts::default() },
+        };
+        let f = FuncIn {
+            begin_va: at,
+            end_va: at + bytes.len() as u64,
+            ins: &ins,
+            tables: BTreeMap::new(),
+            extra: vec![],
+            landing_pads: vec![],
+            entries: vec![],
+        };
+        let c = lift_function(&ctx, &f).unwrap();
+        assert!(c.contains("do {"), "{c}");
+        assert!(c.contains("c->r[0]=r0"), "{c}");
+    }
+
+    #[test]
+    fn inline_fp_option_emits_nanfix_inline() {
+        // Shape-only: helper name must not appear when INLINE_FP is on for vmulss.
+        let expr = speed::inline_fp_expr("h_vmulss", &["x0".into(), "x1".into()]).unwrap();
+        assert!(expr.contains("nanfix_f") && expr.contains("*"), "{expr}");
+        assert!(!expr.contains("h_vmulss"), "{expr}");
     }
 }

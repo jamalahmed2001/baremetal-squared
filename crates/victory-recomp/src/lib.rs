@@ -171,6 +171,7 @@ pub fn lift_image(img: &Image) -> Result<lift::Unit> {
         &lift::Ctx {
             image_base: base,
             is_func: &is_func,
+            opts: lift::LiftOpts::from_env(),
         },
         &fins,
     ))
@@ -227,6 +228,7 @@ pub fn lift_image_split(
     let ctx = lift::Ctx {
         image_base: base,
         is_func: &is_func,
+        opts: lift::LiftOpts::from_env(),
     };
     std::fs::create_dir_all(dir)?;
     write_if_changed(&dir.join("rt.h"), lift::RT_HEADER)?;
@@ -329,6 +331,7 @@ pub fn coverage(img: &Image) -> Result<Coverage> {
     let ctx = lift::Ctx {
         image_base: base,
         is_func: &is_func,
+        opts: lift::LiftOpts::from_env(),
     };
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let chunk = funcs.len().div_ceil(threads).max(1);

@@ -371,6 +371,7 @@ pub fn prepare(
         &Ctx {
             image_base: BASE,
             is_func: &is_func,
+            opts: Default::default(),
         },
         &fins,
     );
