@@ -120,12 +120,22 @@ fn detile_safe_mode() -> DetileSafeMode {
     })
 }
 
-fn mem_strict_applies() -> bool {
+fn mem_strict_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         matches!(
             std::env::var("VICTORY_MEM_STRICT").ok().as_deref().map(str::trim),
-            Some("1" | "on" | "ON" | "check" | "CHECK")
+            Some("1" | "on" | "ON")
+        )
+    })
+}
+
+fn mem_strict_check() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("VICTORY_MEM_STRICT").ok().as_deref().map(str::trim),
+            Some("check" | "CHECK")
         )
     })
 }
@@ -1977,8 +1987,14 @@ impl Metal {
                 "guest-write: GPU detile NoCopy wrap covers bytes outside the tiled span (neighbour pages)"
             );
         }
-        // MEM_STRICT: page-rounded NoCopy past the tiled span → force staging (fail closed).
-        if !stage && (pad_before > 0 || pad_after > 0) && mem_strict_applies() {
+        // MEM_STRICT=check: Off keeps NoCopy; On would stage → panic on difference.
+        if !stage && (pad_before > 0 || pad_after > 0) && mem_strict_check() {
+            panic!(
+                "VICTORY_MEM_STRICT=check mismatch at gpu-detile-nocopy: On would stage wrap past end pad_before={pad_before} pad_after={pad_after}"
+            );
+        }
+        // MEM_STRICT=1: force staging (fail closed).
+        if !stage && (pad_before > 0 || pad_after > 0) && mem_strict_on() {
             tracing::warn!(
                 site = "gpu-detile-nocopy",
                 pad_before,

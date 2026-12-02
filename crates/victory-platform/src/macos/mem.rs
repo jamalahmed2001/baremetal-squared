@@ -136,6 +136,7 @@ pub unsafe fn reserve(at: Option<usize>, len: usize) -> io::Result<*mut u8> {
         unsafe { mach_vm_deallocate(task(), addr, len as u64) };
         return Err(e);
     }
+    crate::mem_strict::note_alloc(addr as usize, len);
     Ok(addr as *mut u8)
 }
 

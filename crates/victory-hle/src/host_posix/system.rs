@@ -2170,8 +2170,10 @@ pub extern "system" fn FlsFree(index: u32) -> i32 {
         Some(used) if *used => {
             *used = false;
             // Windows clears the slot in every fiber; bump generation so stale
-            // per-thread values read as 0. Gated: default path kept for parity.
-            if victory_platform::mem_strict::MemStrictMode::configured().applies() {
+            // per-thread values read as 0. =1 only (flag-off / =check keep old FLS live path).
+            if victory_platform::mem_strict::MemStrictMode::configured()
+                == victory_platform::mem_strict::MemStrictMode::On
+            {
                 FLS_GENERATION[index as usize].fetch_add(1, Ordering::Relaxed);
             }
             1
@@ -2185,7 +2187,8 @@ pub extern "system" fn FlsFree(index: u32) -> i32 {
 
 pub extern "system" fn FlsGetValue(index: u32) -> usize {
     set_error(0);
-    if victory_platform::mem_strict::MemStrictMode::configured().applies()
+    if victory_platform::mem_strict::MemStrictMode::configured()
+        == victory_platform::mem_strict::MemStrictMode::On
         && !lock(&FLS_USED).get(index as usize).is_some_and(|u| *u)
     {
         return 0;
