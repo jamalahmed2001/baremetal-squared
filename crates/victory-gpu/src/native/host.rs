@@ -2489,7 +2489,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             .own
             .borrow()
             .iter()
-            .map(|(&(start, _), &(stop, _))| stop - start)
+            .map(|(&(start, _), ob)| ob.stop.saturating_sub(start))
             .sum();
         let mut heap = 0u64;
         let mut heap_gap = 0u64;
@@ -2520,7 +2520,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             .own
             .borrow()
             .iter()
-            .map(|(&(start, _), &(stop, _))| stop.saturating_sub(start))
+            .map(|(&(start, _), ob)| ob.stop.saturating_sub(start))
             .sum::<u64>()
             >> 20;
         let mut entry_pages = 0usize;
