@@ -139,12 +139,12 @@ fn ensure_worker() {
     });
 }
 
-/// Guest host-mutating paths: wait while the worker encodes off TITLE.
+/// Guest host-mutating paths: wait while encode owns the raw title off TITLE.
 pub(crate) fn wait_if_encoding() {
-    if !handoff_enabled() || on_worker() || !encoding() {
+    if !(handoff_enabled() || super::exec::parallel()) || on_worker() || !encoding() {
         return;
     }
-    // Block until the worker drops SUBMIT (encode finished).
+    // Block until encode drops SUBMIT (worker or VICTORY_EXEC title-free pump).
     drop(SUBMIT.lock().unwrap_or_else(|e| e.into_inner()));
 }
 
