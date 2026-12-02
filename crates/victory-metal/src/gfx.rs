@@ -3161,11 +3161,14 @@ impl Metal {
         }
 
         // One queue-order step for the whole submission (same as the serial path).
-        let order_wait = set_on_queue.then(|| {
+        let chain_order = crate::order_wait::encode_queue_order_event(set_on_queue);
+        let order_wait = if set_on_queue && chain_order {
             let n = queue.3.get();
             queue.3.set(n + 1);
-            n
-        });
+            Some(n)
+        } else {
+            None
+        };
 
         let mut cbs: Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>> =
             Vec::with_capacity(ranges.len());
@@ -3378,10 +3381,11 @@ impl Metal {
                     cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), piece);
                     let owed =
                         Owed::of(vec![(event.clone(), piece)], &work.passes[start..end], 0);
-                    let _piece_owed = self.commit_piece(queue, cb, owed, piece, None, vec![]);
+                    let _piece_owed =
+                        self.commit_piece(queue, cb, owed, piece, None, vec![], None, None);
                 }
             } else {
-                if set_on_queue {
+                if chain_order {
                     cb.encodeSignalEvent_value(
                         ProtocolObject::from_ref(&*queue.2),
                         queue.3.get(),
@@ -3390,7 +3394,7 @@ impl Metal {
                 let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
                 let mut events = Vec::with_capacity(work.signals.len() + 1);
-                if set_on_queue {
+                if chain_order {
                     events.push((queue.2.clone(), queue.3.get()));
                 }
                 for (f, v) in work.signals {
@@ -3411,11 +3415,20 @@ impl Metal {
                     &work.passes[start..end],
                     work.signals.len(),
                 ));
+                let fill_addrs = owed.fill_addrs.clone();
+                let (ow, os) = match order_wait {
+                    Some(n) if n > 0 => (Some(n), Some(n + 1)),
+                    Some(n) => (None, Some(n + 1)),
+                    None => (None, None),
+                };
                 flights().push_back(Flight {
                     serial,
                     queue: queue_id,
                     since: std::time::Instant::now(),
                     owed: owed.clone(),
+                    order_wait: ow,
+                    order_signal: os,
+                    fill_addrs,
                 });
                 self.trace_commit(serial, queue_id, "parallel");
                 let committed = frame_time::enabled().then(|| {
