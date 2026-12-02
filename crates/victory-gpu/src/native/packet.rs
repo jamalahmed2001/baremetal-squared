@@ -144,9 +144,14 @@ pub(crate) fn wait_if_encoding() {
     if on_worker() {
         return;
     }
-    // Parallel: TITLE may be taken for hold_segments on another queue while encodes run;
-    // only block host-wide packet/submit-owned ENCODING, not per-queue ACTIVE_ENCODES.
-    if super::exec::parallel() {
+    // TITLE-free pumps publish PACKET_TITLE; guest must not alias &mut Title.
+    if super::exec::title_free() {
+        while super::exec::encoding_active() {
+            std::thread::yield_now();
+        }
+        if handoff_enabled() && encoding() {
+            drop(SUBMIT.lock().unwrap_or_else(|e| e.into_inner()));
+        }
         return;
     }
     if !handoff_enabled() || !encoding() {
