@@ -793,8 +793,8 @@ fn cpus() -> u32 {
 
 pub extern "system" fn GetNativeSystemInfo(out: *mut u8) {
     // SYSTEM_INFO, 48 bytes.
-    let n = cpus();
-    let mask = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+    let n = super::topology::guest_logical_cpus();
+    let mask = super::topology::full_affinity_mask();
     // SAFETY: the title's SYSTEM_INFO.
     unsafe {
         std::ptr::write_bytes(out, 0, 48);
@@ -843,7 +843,7 @@ pub extern "system" fn GetLogicalProcessorInformation(out: *mut u8, length: *mut
     }
     // SYSTEM_LOGICAL_PROCESSOR_INFORMATION is 32 bytes: one entry per
     // core, and one for the package.
-    let n = cpus().min(64);
+    let n = super::topology::guest_logical_cpus().min(64);
     let needed = (n + 1) * 32;
     // SAFETY: the title's length word and buffer.
     unsafe {
@@ -861,10 +861,11 @@ pub extern "system" fn GetLogicalProcessorInformation(out: *mut u8, length: *mut
         let package = out.add(n as usize * 32);
         package
             .cast::<u64>()
-            .write_unaligned(if n == 64 { u64::MAX } else { (1 << n) - 1 });
+            .write_unaligned(super::topology::full_affinity_mask());
         package.add(8).cast::<u32>().write_unaligned(3);
         length.write_unaligned(needed);
     }
+    super::jobgate::note_sysinfo(n, super::topology::full_affinity_mask(), "GetLogicalProcessorInformation");
     1
 }
 
@@ -974,42 +975,92 @@ pub extern "system" fn SetProcessPriorityBoost(_process: isize, _disable: i32) -
 }
 
 pub extern "system" fn SetThreadIdealProcessorEx(
-    _thread: *mut c_void,
-    _ideal: *const u8,
+    thread: *mut c_void,
+    ideal: *const u8,
     previous: *mut u8,
 ) -> i32 {
     if !previous.is_null() {
         // SAFETY: a PROCESSOR_NUMBER (group u16, number u8, reserved u8).
         unsafe { std::ptr::write_bytes(previous, 0, 4) };
     }
+    if super::topology::topology_mode() != super::topology::TopologyMode::Off && !ideal.is_null() {
+        // SAFETY: PROCESSOR_NUMBER: Group u16, Number u8, Reserved u8.
+        let number = unsafe { ideal.add(2).read() };
+        if u32::from(number) < super::topology::guest_logical_cpus().min(64) {
+            super::topology::store_affinity(thread, 1u64 << number);
+        }
+        super::jobgate::note_ideal(thread::current_id(), number);
+    }
     1
 }
 
-pub extern "system" fn GetThreadGroupAffinity(_thread: *mut c_void, out: *mut u8) -> i32 {
-    let n = cpus().min(64);
+pub extern "system" fn GetThreadGroupAffinity(thread: *mut c_void, out: *mut u8) -> i32 {
+    if out.is_null() {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let mask = super::topology::affinity_for_get(thread);
     // GROUP_AFFINITY: Mask u64, Group u16, 6 reserved bytes.
     // SAFETY: the title's structure.
     unsafe {
         std::ptr::write_bytes(out, 0, 16);
-        out.cast::<u64>()
-            .write_unaligned(if n == 64 { u64::MAX } else { (1 << n) - 1 });
+        out.cast::<u64>().write_unaligned(mask);
     }
     1
 }
 
 pub extern "system" fn SetThreadGroupAffinity(
-    _thread: *mut c_void,
-    _affinity: *const u8,
+    thread: *mut c_void,
+    affinity: *const u8,
     previous: *mut u8,
 ) -> i32 {
     if !previous.is_null() {
-        GetThreadGroupAffinity(_thread, previous);
+        GetThreadGroupAffinity(thread, previous);
     }
+    let mask = if affinity.is_null() {
+        0
+    } else {
+        // SAFETY: GROUP_AFFINITY starts with Mask u64.
+        unsafe { affinity.cast::<u64>().read_unaligned() }
+    };
+    super::topology::store_affinity(thread, mask);
+    super::jobgate::note_affinity("SetThreadGroupAffinity", thread::current_id(), mask);
     1
 }
 
-pub extern "system" fn SetThreadAffinityMask(_thread: *mut c_void, _mask: usize) -> usize {
-    usize::MAX >> (64 - cpus().min(64))
+pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
+    let previous = super::topology::affinity_for_get(thread) as usize;
+    super::topology::store_affinity(thread, mask as u64);
+    super::jobgate::note_affinity("SetThreadAffinityMask", thread::current_id(), mask as u64);
+    previous
+}
+
+pub extern "system" fn GetCurrentProcessorNumber() -> u32 {
+    let cur = (-2isize) as *mut c_void;
+    let _ = super::topology::affinity_for_get(cur);
+    let mask = match super::topology::topology_mode() {
+        super::topology::TopologyMode::On
+        | super::topology::TopologyMode::Unique
+        | super::topology::TopologyMode::UniqueCheck => {
+            super::topology::stored_affinity(cur).unwrap_or(0)
+        }
+        super::topology::TopologyMode::Off | super::topology::TopologyMode::Check => 0,
+    };
+    super::topology::current_vcpu_id(mask)
+}
+
+pub extern "system" fn GetCurrentProcessorNumberEx(out: *mut u8) -> i32 {
+    if out.is_null() {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let number = GetCurrentProcessorNumber().min(255) as u8;
+    // SAFETY: PROCESSOR_NUMBER (group u16, number u8, reserved u8).
+    unsafe {
+        std::ptr::write_bytes(out, 0, 4);
+        out.add(2).write(number);
+    }
+    1
 }
 
 pub extern "system" fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize) {
@@ -2973,6 +3024,8 @@ pub(super) fn lookup(dll: &str, name: &str) -> Option<usize> {
             GetThreadGroupAffinity,
             SetThreadGroupAffinity,
             SetThreadAffinityMask,
+            GetCurrentProcessorNumber,
+            GetCurrentProcessorNumberEx,
             GetCurrentThreadStackLimits,
             GetStartupInfoW,
             GetCommandLineW,

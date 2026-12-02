@@ -35,6 +35,7 @@ mod mixer;
 mod unwinding;
 mod sync;
 mod system;
+mod topology;
 pub(crate) mod ucrt;
 mod winhttp;
 mod winsock;
@@ -70,7 +71,7 @@ const STILL_ACTIVE: u32 = 259;
 /// the least it takes of the address space.
 const GRANULARITY: usize = 64 << 10;
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -509,6 +510,8 @@ pub(crate) struct ThreadObject {
     gate: Event,
     state: Mutex<ThreadState>,
     tid: std::sync::atomic::AtomicU32,
+    /// Stored group affinity mask under `BAREMETAL_CPU_TOPOLOGY`.
+    affinity: std::sync::atomic::AtomicU64,
     start: usize,
     param: usize,
 }
@@ -557,6 +560,7 @@ pub(crate) fn current_thread_object() -> Arc<ThreadObject> {
                 exit_code: STILL_ACTIVE,
             }),
             tid: std::sync::atomic::AtomicU32::new(id),
+            affinity: std::sync::atomic::AtomicU64::new(0),
             start: 0,
             param: 0,
         });
@@ -574,7 +578,8 @@ struct ThreadState {
     exit_code: u32,
 }
 
-static HANDLES: LazyLock<Mutex<HashMap<usize, Object>>> = LazyLock::new(Default::default);
+pub(crate) static HANDLES: LazyLock<Mutex<HashMap<usize, Object>>> =
+    LazyLock::new(Default::default);
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
 fn new_handle(object: Object) -> *mut c_void {
@@ -957,6 +962,7 @@ pub extern "system" fn CreateThread(
             exit_code: STILL_ACTIVE,
         }),
         tid: std::sync::atomic::AtomicU32::new(0),
+        affinity: std::sync::atomic::AtomicU64::new(0),
         start,
         param: param as usize,
     });
@@ -972,6 +978,7 @@ pub extern "system" fn CreateThread(
             move || {
                 register_thread_id(thread::current_id(), &me);
                 lock(&me.state).port = Some(native::threadctl::ThreadPort::current());
+                topology::sync_vcpu_from_thread_affinity();
                 // A suspension that came in before the thread was up. The count is read and
                 // `running` set under one lock: a `SuspendThread` in between saw the thread not
                 // running, did not stop it, and it then ran suspended.
@@ -988,6 +995,7 @@ pub extern "system" fn CreateThread(
                 }
             },
             move |code| {
+                topology::release_vcpu();
                 system::fls_thread_exit();
                 if baremetal_core::switches::TRACE_HANDLES.on() {
                     tracing::warn!("title thread ends, code {code:#x}");

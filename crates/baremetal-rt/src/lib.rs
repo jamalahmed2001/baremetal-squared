@@ -142,8 +142,28 @@ type ThreadInit = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8);
 type SetFallback = unsafe extern "C" fn(unsafe extern "C" fn(*mut Cpu, u64));
 type UnresolvedCount = unsafe extern "C" fn() -> u64;
 type Cpuid = unsafe extern "C" fn(u32, u32, *mut u32, *mut u32, *mut u32, *mut u32);
+type SetVcpu = unsafe extern "C" fn(u32);
+type ClearVcpu = unsafe extern "C" fn();
 
 static RT: OnceLock<Rt> = OnceLock::new();
+static SET_VCPU: OnceLock<Option<SetVcpu>> = OnceLock::new();
+static CLEAR_VCPU: OnceLock<Option<ClearVcpu>> = OnceLock::new();
+
+/// Sets this thread's virtual APIC id for `rt_cpuid` under `BAREMETAL_CPU_TOPOLOGY=1|unique`.
+pub fn set_vcpu(id: u32) {
+    if let Some(Some(f)) = SET_VCPU.get() {
+        // SAFETY: optional symbol from librt; same process TLS the lifted CPUID reads.
+        unsafe { f(id) };
+    }
+}
+
+/// Drops this thread's virtual APIC id (thread exit).
+pub fn clear_vcpu() {
+    if let Some(Some(f)) = CLEAR_VCPU.get() {
+        // SAFETY: optional symbol from librt.
+        unsafe { f() };
+    }
+}
 
 /// Calls a lifted guest function (a callback pointer the title gave us) with Windows x64 arguments; bit `i`
 /// of `fmask` says argument `i` is a double given as its bit pattern. Returns `rax` and the low qword of `xmm0`.
@@ -310,6 +330,32 @@ pub fn open(dylib: &Path) -> Result<()> {
             )?),
         }
     };
+    let opt = |n: &str| -> Option<*mut c_void> {
+        let c = CString::new(n).ok()?;
+        // SAFETY: lib is a live handle.
+        let p = unsafe { dlsym(lib, c.as_ptr()) };
+        if p.is_null() { None } else { Some(p) }
+    };
+    let set_vcpu = opt("rt_set_vcpu").map(|p| unsafe {
+        std::mem::transmute::<*mut c_void, SetVcpu>(p)
+    });
+    let clear_vcpu = opt("rt_clear_vcpu").map(|p| unsafe {
+        std::mem::transmute::<*mut c_void, ClearVcpu>(p)
+    });
+    let topo = std::env::var("BAREMETAL_CPU_TOPOLOGY").ok();
+    if set_vcpu.is_none()
+        && matches!(
+            topo.as_deref(),
+            Some("1" | "on" | "unique" | "unique-check")
+        )
+    {
+        eprintln!(
+            "BAREMETAL_CPU_TOPOLOGY={} but librt lacks rt_set_vcpu; CPUID APIC stays 0 (HLE processor numbers still apply)",
+            topo.as_deref().unwrap_or("1")
+        );
+    }
+    let _ = SET_VCPU.set(set_vcpu);
+    let _ = CLEAR_VCPU.set(clear_vcpu);
     if RT.set(rt).is_err() {
         bail!("a host is already loaded in this process");
     }

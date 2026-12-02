@@ -9,6 +9,8 @@ super::switches! {
         "Root folder for derived data (shader caches, images); must be outside the repository";
     CONFIG: String = "baremetal.toml", Host, Stable, Value,
         "Path of the config file to read instead of ./baremetal.toml; it must exist";
+    CPU_TOPOLOGY: Enum = "off", Host, Experimental, Value,
+        "1|on|unique|unique-check|check: honour SetThreadGroupAffinity and assign per-thread virtual APIC ids (unique pins narrow masks so helpers get distinct processor numbers)";
     DATA_DIR: String = "config, else user cache", Host, Stable, Value,
         "Folder for what titles save and must keep (persistent storage); must be outside the repository";
     FIDELITYFX_DIR: String = "unset", Host, Deprecated, Value,
