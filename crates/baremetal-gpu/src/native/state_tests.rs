@@ -5,6 +5,7 @@
 use super::{Pool, fixture, host, run};
 use crate::native::Host;
 use crate::native::list::NativeList;
+use crate::native::state::Graphics;
 use std::rc::Rc;
 use baremetal_backend::resources::*;
 use baremetal_metal::metal::Metal;
@@ -249,6 +250,43 @@ fn blend_and_write_mask_are_applied() {
     r.draw(&mut l, &pso, 0, &triangle([1.0, 1.0, 1.0, 1.0]));
     run(&r.h, &[&l]);
     assert!(near(px(&r.read(&color), 8, 8), [64, 64, 64, 255]));
+}
+
+/// Alpha to coverage: the blend subobject's word 0 (`D3D12_BLEND_DESC::AlphaToCoverageEnable`,
+/// #397) is read into the pipeline's raster state and reaches Metal's `alphaToCoverageEnabled`,
+/// so a fragment of low alpha covers none of the target's samples, where the same pipeline
+/// without it draws every fragment solid.
+#[test]
+fn alpha_to_coverage_cuts_low_alpha_fragments() {
+    let Some(r) = Rig::new() else { return };
+    let color = r.target(Format::Rgba8Unorm, false);
+    // A blend subobject with word 0 as given: no blending, every channel of target 0 written.
+    let raster = |a2c: bool| {
+        let mut words = vec![u32::from(a2c), 0, 0, 0, 2, 1, 1, 2, 1, 1, 0, 0xf];
+        words.resize(2 + 80, 0);
+        let mut s = 8u32.to_le_bytes().to_vec();
+        s.extend(words.iter().flat_map(|w| w.to_le_bytes()));
+        let mut g = Graphics::default();
+        // SAFETY: a whole blend subobject, without pointers.
+        unsafe { g.read(8, s.as_ptr()) };
+        g.raster()
+    };
+    let state = [ColorState { blend: None, write_mask: 0xf }];
+    for (a2c, alpha, expected) in [
+        (true, 0.25, [0, 0, 255, 255]),
+        (true, 0.75, [255, 0, 0, 191]),
+        (false, 0.25, [255, 0, 0, 64]),
+    ] {
+        let pso = r.pipeline(None, &state, |d| d.raster = raster(a2c));
+        let mut l = r.list(&color, None, [0.0, 0.0, 1.0, 1.0]);
+        r.draw(&mut l, &pso, 0, &triangle([1.0, 0.0, 0.0, alpha]));
+        run(&r.h, &[&l]);
+        assert_eq!(
+            px(&r.read(&color), 8, 8),
+            expected,
+            "alpha to coverage {a2c}, alpha {alpha}"
+        );
+    }
 }
 
 /// Blending with a second source colour (`Src1` factors): the pixel program exports mrt0

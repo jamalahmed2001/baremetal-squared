@@ -844,3 +844,24 @@ Tests: `baremetal-shader` `emit::export_tests::a_vertex_id_rect_list_export_make
 (64 of 64 texels) and `vertex_id_rectangle_lists_draw_half_tiles_multiple_rects_and_interpolated_params`
 (32 of 64 half-tile, multi-rectangle direct and indirect draws, and interpolated `TEXCOORD` across
 the fourth corner).
+
+## Alpha to coverage of the blend description (#397)
+
+`Graphics::read` (`native/state.rs`) starts the blend subobject (type 8) at its word 1
+(`IndependentBlend`) and never read word 0, `D3D12_BLEND_DESC::AlphaToCoverageEnable`; a pipeline
+that asked for alpha to coverage covered its whole pixel whatever its alpha, so alpha-tested
+edges (hair cards, fences, foliage) drew as solid quads. Word 0 is now read into `Graphics`,
+carried by `baremetal_backend::resources::Raster::alpha_to_coverage`, and set as
+`alphaToCoverageEnabled` on both `MTLRenderPipelineDescriptor` and
+`MTLMeshRenderPipelineDescriptor`. `BAREMETAL_ALPHA_TO_COVERAGE=0` leaves it off, as before.
+A console derived-state record's tag 2 carries the same word 0 (`native/console_state.rs`).
+
+On this machine Metal applies alpha to coverage at `rasterSampleCount` 1 as well: the GPU test
+draws a fragment of alpha 0.25 into a one-sample target and nothing is written, where the same
+pipeline without alpha to coverage writes it (a threshold the hardware's one sample mask bit
+decides). Not covered: base pipelines whose state is guessed from the register image
+(`Graphics::guess_from`); there the equivalent is `DB_ALPHA_TO_MASK`, which is not read.
+
+Tests: `baremetal-gpu` `native::state::tests::blend_depth_stencil_and_raster_subobjects_are_read`
+(word 0 into `Raster::alpha_to_coverage`) and
+`native::tests::state_tests::alpha_to_coverage_cuts_low_alpha_fragments`.
