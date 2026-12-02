@@ -39,7 +39,7 @@ fn thread_object(thread: *mut c_void) -> Option<Arc<ThreadObject>> {
     if is_current_thread(thread) {
         return None;
     }
-    match lock(&super::HANDLES).get(&(thread as usize)) {
+    match super::handles_exclusive().get(&(thread as usize)) {
         Some(Object::Thread(t)) => Some(t.clone()),
         _ => None,
     }
@@ -49,7 +49,7 @@ fn thread_object_by_tid(tid: u32) -> Option<Arc<ThreadObject>> {
     if tid == 0 {
         return None;
     }
-    for obj in lock(&super::HANDLES).values() {
+    for obj in super::handles_exclusive().values() {
         if let Object::Thread(t) = obj
             && t.tid.load(Ordering::Relaxed) == tid
         {
@@ -1588,7 +1588,7 @@ pub extern "system" fn CreateMutexExW(
 }
 
 pub extern "system" fn ReleaseMutex(handle: *mut c_void) -> i32 {
-    let mutex = match lock(&super::HANDLES).get(&(handle as usize)) {
+    let mutex = match super::handles_exclusive().get(&(handle as usize)) {
         Some(Object::Mutex(m)) => Some(m.clone()),
         _ => None,
     };
@@ -1739,7 +1739,7 @@ fn until(due: i64) -> Duration {
 }
 
 fn timer_of(handle: *mut c_void) -> Option<Arc<TimerObject>> {
-    match lock(&super::HANDLES).get(&(handle as usize)) {
+    match super::handles_exclusive().get(&(handle as usize)) {
         Some(Object::Timer(t)) => Some(t.clone()),
         _ => None,
     }
