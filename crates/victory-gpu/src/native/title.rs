@@ -754,6 +754,25 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.held.pending_queues()
     }
 
+    /// Take one queue FIFO for TRANSLATE (`VICTORY_EXEC=split`).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn take_queue_fifo(
+        &mut self,
+        queue: usize,
+    ) -> crate::hold::Fifo<Rc<NativeList<B>>> {
+        self.held.take_fifo(queue)
+    }
+
+    /// Restore FIFO remainder after COMMIT.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn put_queue_fifo(
+        &mut self,
+        queue: usize,
+        fifo: crate::hold::Fifo<Rc<NativeList<B>>>,
+    ) {
+        self.held.put_fifo(queue, fifo);
+    }
+
     /// Like [`Self::pump`], but stops after `max_pieces` host executes when set.
     /// Callers that release TITLE between pieces use `Some(1)` so recording can continue
     /// while the GPU runs the piece just committed.
@@ -1163,6 +1182,76 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// Makes sure title queue `key` has a backend queue before work is held for it.
     pub fn ensure_queue(&mut self, key: usize) -> Result<(), String> {
         self.queue(key).map(|_| ())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Title<victory_metal::metal::Metal> {
+    /// TRANSLATE a taken FIFO into commit effects (no shared host writes).
+    pub(crate) fn translate_taken_fifo(
+        &self,
+        queue: usize,
+        fifo: &mut crate::hold::Fifo<Rc<NativeList<victory_metal::metal::Metal>>>,
+    ) -> Vec<super::exec::Effect> {
+        use victory_backend::backend::ComputeBackend;
+        let memory = self.host.memory();
+        let read = |address: u64, bytes: u8| read_title(&memory, address, bytes);
+        let fence = |token: usize| {
+            self.waiting
+                .get(&token)
+                .map_or(0, |f| self.host.backend.completed(f))
+        };
+        super::exec::translate_queue_fifo(queue, fifo, &read, &fence)
+    }
+
+    /// COMMIT: apply translate effects in order (shared host / Metal).
+    pub(crate) fn commit_effects(&mut self, effects: &[super::exec::Effect]) {
+        use super::exec::Effect;
+        use victory_metal::metal::Metal;
+        for effect in effects {
+            match effect {
+                Effect::ExecutePiece { queue, lists } => {
+                    self.stats.pieces += 1;
+                    let Some(q) = self.queues.get(queue).cloned() else {
+                        continue;
+                    };
+                    let refs: Vec<&NativeList<Metal>> = lists.iter().map(|l| &**l).collect();
+                    let gpu_waits = self.pending_gpu_waits.remove(queue).unwrap_or_default();
+                    let wait_refs: Vec<_> = gpu_waits.iter().map(|(f, v)| (&**f, *v)).collect();
+                    if let Err(e) = self.host.execute(&q, &refs, &wait_refs, &[]) {
+                        self.stats.refused += 1;
+                        tracing::warn!(error = %e, "split COMMIT piece refused");
+                    }
+                    self.gpu_epoch += 1;
+                }
+                Effect::Signal { token, value: _ } => {
+                    match self.actions.remove(token) {
+                        Some(QueuedAction::Signal(q, f, value)) => {
+                            if let Err(e) = self.host.execute(&q, &[], &[], &[(&*f, value)]) {
+                                tracing::warn!(error = %e, "split COMMIT signal refused");
+                                self.actions.insert(
+                                    *token,
+                                    QueuedAction::Signal(q, f, value),
+                                );
+                                continue;
+                            }
+                            for r in self.requested.values_mut() {
+                                if r.action == *token {
+                                    r.submitted = true;
+                                }
+                            }
+                        }
+                        Some(other) => {
+                            self.actions.insert(*token, other);
+                        }
+                        None => {}
+                    }
+                }
+                Effect::RetireWait { token } => {
+                    self.waiting.remove(token);
+                }
+            }
+        }
     }
 }
 

@@ -1062,14 +1062,15 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     let packet_split = unlocked && !submit_owned && super::packet::enabled();
     let owned_handoff = submit_owned || packet_split;
     let sync_model = unlocked && !owned_handoff && super::sync_model::enabled();
-    // VICTORY_EXEC=parallel|check: hold under TITLE, pump with TITLE released (step 1).
+    // VICTORY_EXEC=parallel|check: hold under TITLE, pump with TITLE released (legacy).
     let exec_parallel = unlocked && !owned_handoff && !sync_model && super::exec::parallel();
     let exec_check = unlocked && !owned_handoff && !sync_model && super::exec::checking();
+    let exec_split = unlocked && !owned_handoff && !sync_model && super::exec::split();
     let exec_title_free = exec_parallel || exec_check;
     // Depth ≥ 2: one segment per piece. Feed-ahead (default) keeps TITLE and re-promotes
     // between commits; `VICTORY_FEED_AHEAD=0` yields TITLE between pieces (overlap-3).
     // Submit-owned keeps the caller's frame depth (does not force depth 2).
-    let depth2 = unlocked && !sync_model && !owned_handoff && !exec_title_free && super::frame_depth::frame_depth() >= 2;
+    let depth2 = unlocked && !sync_model && !owned_handoff && !exec_title_free && !exec_split && super::frame_depth::frame_depth() >= 2;
     let feed = depth2 && super::feed_ahead::feed_ahead();
     let yield_pieces = depth2 && !feed;
     let mut named = Some(named);
@@ -1103,7 +1104,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                 named.take().unwrap_or_default(),
                 heap_starts,
             ));
-        } else if sync_model || exec_title_free {
+        } else if sync_model || exec_title_free || exec_split {
             t.hold_segments(queue as usize, segments);
             if exec_check {
                 check_queues = Some(t.pending_queues());
@@ -1118,7 +1119,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         } else {
             t.submit(queue as usize, segments);
         }
-        if !sync_model && !owned_handoff && !yield_pieces && !exec_title_free {
+        if !sync_model && !owned_handoff && !yield_pieces && !exec_title_free && !exec_split {
             if let Some(n) = named.take() {
                 t.let_named_go(n);
             }
@@ -1132,7 +1133,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                 arm_clear = true;
             }
         }
-        if owned_handoff || sync_model || exec_title_free {
+        if owned_handoff || sync_model || exec_title_free || exec_split {
             if super::change_proportional::descriptor_signal() {
                 arm_heaps = Some(t.host.heap_ranges());
                 arm_textures = Some(t.texture_watch_ranges());
@@ -1147,6 +1148,43 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     if owned_handoff && !abandoned {
         if let Some(p) = packet.take() {
             super::packet::post(p);
+        }
+    } else if exec_split && !abandoned {
+        // TRANSLATE off TITLE (queue-local effects); COMMIT under TITLE + commit gate.
+        let mut fifo = None;
+        let mut effects = None;
+        with_title_kind(Metric::HoldSubmit, |t| {
+            let mut taken = t.take_queue_fifo(queue as usize);
+            let check = if super::exec::split_checking() {
+                Some(taken.clone())
+            } else {
+                None
+            };
+            let got = t.translate_taken_fifo(queue as usize, &mut taken);
+            if let Some(mut clone) = check {
+                let again = t.translate_taken_fifo(queue as usize, &mut clone);
+                let a: Vec<_> = got.iter().map(|e| e.kind()).collect();
+                let b: Vec<_> = again.iter().map(|e| e.kind()).collect();
+                if a != b {
+                    panic!(
+                        "VICTORY_EXEC=split-check: effect mismatch queue={} new={a:?} again={b:?}",
+                        queue as usize
+                    );
+                }
+            }
+            fifo = Some(taken);
+            effects = Some(got);
+        });
+        if let (Some(fifo), Some(effects)) = (fifo, effects) {
+            super::exec::with_commit(|| {
+                with_title_kind(Metric::HoldSubmit, |t| {
+                    t.commit_effects(&effects);
+                    t.put_queue_fifo(queue as usize, fifo);
+                    if let Some(n) = named.take() {
+                        t.let_named_go(n);
+                    }
+                });
+            });
         }
     } else if exec_title_free && !abandoned {
         // TITLE released: per-queue FIFO ownership; guest with_title waits on encoding_active.
