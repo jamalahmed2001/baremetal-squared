@@ -78,6 +78,15 @@ pub(crate) struct HeapTwinSnap {
     pub mirrored: Vec<usize>,
 }
 
+/// Non-copy Metal class sizes for `VICTORY_MEMORY_SUMMARY` (bytes).
+pub(crate) struct MemoryClassBytes {
+    pub twin: u64,
+    pub depth: u64,
+    pub heap: u64,
+    pub heap_gap: u64,
+    pub own: u64,
+}
+
 /// Ablation of [`NativeHost::encode_stream_fingerprint`] to name which field blocks reuse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum FingerKind {
@@ -2198,6 +2207,50 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
+    /// Class bytes for `VICTORY_MEMORY_SUMMARY` (twins, depth attachments, descriptor heap and gap,
+    /// host-owned buffers). Not title texture copies.
+    pub(crate) fn memory_class_bytes(&self) -> MemoryClassBytes {
+        const ENTRY: u64 = 24;
+        let depth: u64 = self
+            .depths
+            .borrow()
+            .values()
+            .map(|(t, _)| self.backend.texture_bytes(t))
+            .sum();
+        let twin: u64 = self
+            .twins
+            .borrow()
+            .values()
+            .flatten()
+            .map(|t| self.backend.texture_bytes(&t.depth))
+            .sum();
+        let own: u64 = self
+            .own
+            .borrow()
+            .iter()
+            .map(|(&(start, _), &(stop, _))| stop - start)
+            .sum();
+        let mut heap = 0u64;
+        let mut heap_gap = 0u64;
+        for h in self.heaps.borrow().iter().filter(|h| h.kind == HeapKind::Resource) {
+            let metal = Self::resource_entries(h.count) as u64;
+            heap += metal * ENTRY;
+            // Gap title-used (+ RESERVED pairs) .. null views at HEAP_VIEWS-2.
+            let used = (h.count + addr::RESERVED) as u64;
+            let null_at = victory_shader::emit::HEAP_VIEWS as u64 - 2;
+            if null_at > used {
+                heap_gap += (null_at - used) * ENTRY;
+            }
+        }
+        MemoryClassBytes {
+            twin,
+            depth,
+            heap,
+            heap_gap,
+            own,
+        }
+    }
+
     /// What the host keeps besides texture copies, for `VICTORY_TRACE_MEMORY`: buffers over pools
     /// (they wrap title memory: no memory of their own), span buffers and wraps of the title's
     /// own pages (aliases of title pages: no memory of their own either), the host's own buffers
@@ -2702,6 +2755,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         for index in [at - 1, at] {
             self.backend.write_buffer(&heap.heap, index, &null.buf, null.ptr().cast_const(), 0);
         }
+        // Offer the unused middle (title count..null views) back; null slots stay mapped.
+        self.backend.free_descriptor_gap(&heap.heap, heap.count + addr::RESERVED);
         Ok(())
     }
 

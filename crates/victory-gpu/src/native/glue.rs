@@ -3561,7 +3561,7 @@ fn memory_summary_line(presented: u64) {
     #[cfg(not(target_os = "macos"))]
     let footprint_mib = 0usize;
     // Best-effort snapshot without waiting on TITLE.
-    let (title_touched_mib, metal_tex_mib, metal_buf_mib) = match TITLE.try_lock() {
+    let snap = match TITLE.try_lock() {
         Ok(guard) => {
             let Some(shared) = guard.as_ref() else {
                 tracing::info!(
@@ -3570,6 +3570,13 @@ fn memory_summary_line(presented: u64) {
                     title_touched_mib = 0u64,
                     metal_tex_mib = 0u64,
                     metal_buf_mib = 0u64,
+                    metal_rt_mib = 0u64,
+                    metal_ml_elig_mib = 0u64,
+                    metal_twin_mib = 0u64,
+                    metal_depth_mib = 0u64,
+                    metal_heap_mib = 0u64,
+                    metal_heap_gap_mib = 0u64,
+                    metal_own_buf_mib = 0u64,
                     "memory summary"
                 );
                 return;
@@ -3583,27 +3590,70 @@ fn memory_summary_line(presented: u64) {
             }
             let title_touched_mib = pool_lens.values().map(|&l| l as u64).sum::<u64>() >> 20;
             let mut metal_tex = 0u64;
+            let mut metal_rt = 0u64;
+            let mut metal_ml_elig = 0u64;
             let mut seen = std::collections::HashSet::new();
             for ttex in t.textures.values() {
                 let ptr = std::rc::Rc::as_ptr(&ttex.texture);
-                if seen.insert(ptr) {
-                    metal_tex += t.host.backend.texture_bytes(&ttex.texture);
+                if !seen.insert(ptr) {
+                    continue;
+                }
+                let b = t.host.backend.texture_bytes(&ttex.texture);
+                metal_tex += b;
+                if ttex.info.render_target() {
+                    metal_rt += b;
+                    if let Some(d) = ttex.info.desc() {
+                        if victory_metal::gfx::memoryless_eligible(&d) {
+                            metal_ml_elig += b;
+                        }
+                    }
                 }
             }
+            let classes = t.host.memory_class_bytes();
             let metal_all =
                 victory_backend::backend::ComputeBackend::allocated_bytes(&t.host.backend);
             let metal_tex_mib = metal_tex >> 20;
             let metal_buf_mib = metal_all.saturating_sub(metal_tex) >> 20;
-            (title_touched_mib, metal_tex_mib, metal_buf_mib)
+            (
+                title_touched_mib,
+                metal_tex_mib,
+                metal_buf_mib,
+                metal_rt >> 20,
+                metal_ml_elig >> 20,
+                classes.twin >> 20,
+                classes.depth >> 20,
+                classes.heap >> 20,
+                classes.heap_gap >> 20,
+                classes.own >> 20,
+            )
         }
-        Err(_) => (0u64, 0u64, 0u64),
+        Err(_) => (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64),
     };
+    let (
+        title_touched_mib,
+        metal_tex_mib,
+        metal_buf_mib,
+        metal_rt_mib,
+        metal_ml_elig_mib,
+        metal_twin_mib,
+        metal_depth_mib,
+        metal_heap_mib,
+        metal_heap_gap_mib,
+        metal_own_buf_mib,
+    ) = snap;
     tracing::info!(
         presented,
         footprint_mib,
         title_touched_mib,
         metal_tex_mib,
         metal_buf_mib,
+        metal_rt_mib,
+        metal_ml_elig_mib,
+        metal_twin_mib,
+        metal_depth_mib,
+        metal_heap_mib,
+        metal_heap_gap_mib,
+        metal_own_buf_mib,
         "memory summary"
     );
 }
@@ -4648,7 +4698,16 @@ fn flow_snap_target(t: &mut MetalTitle, l: &mut MetalList) {
     let (Some(desc), Some(src)) = (info.desc(), t.texture_of(key)) else { return };
     let (w, h) = (desc.width, desc.height);
     if !flow_snap_copyable(desc.format, [w, h, 1]) { return };
-    let Ok(copy) = t.host.texture(&victory_backend::resources::TextureDesc { mips: 1, depth_or_layers: 1, render_target: false, unordered_access: false, ..desc }) else { return };
+    let Ok(copy) = t.host.texture(&victory_backend::resources::TextureDesc {
+        mips: 1,
+        depth_or_layers: 1,
+        render_target: false,
+        unordered_access: false,
+        shader_resource: true,
+        ..desc
+    }) else {
+        return;
+    };
     l.list.copy_texture_region(&src, 0, 0, [0; 3], [w, h, 1], &copy, 0, 0, [0; 3]);
     let seq = FLOW_SEQ.load(Ordering::Relaxed);
     t.flow_snaps.push((seq, format!("draw {n} of {stages:?}"), copy, info.format, [w, h, 1]));

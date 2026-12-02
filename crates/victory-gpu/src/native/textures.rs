@@ -34,6 +34,7 @@ use victory_formats::texture::{Dimension, Layout};
 const RENDER_TARGET: u32 = 1;
 const DEPTH_STENCIL: u32 = 2;
 const UNORDERED_ACCESS: u32 = 4;
+const DENY_SHADER_RESOURCE: u32 = 8;
 
 #[cfg(target_os = "macos")]
 mod attachments;
@@ -289,6 +290,7 @@ impl TextureInfo {
             mips: self.layout.mips.len().max(1),
             render_target: self.render_target(),
             unordered_access: self.flags & UNORDERED_ACCESS != 0,
+            shader_resource: self.flags & DENY_SHADER_RESOURCE == 0,
         })
     }
 

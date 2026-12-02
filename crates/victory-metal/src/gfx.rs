@@ -33,6 +33,119 @@ fn sync_model_fence() -> bool {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MemorylessMode {
+    Off,
+    On,
+    Check,
+}
+
+fn memoryless_mode() -> MemorylessMode {
+    static MODE: OnceLock<MemorylessMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_METAL_MEMORYLESS").ok().as_deref() {
+        Some("1") => MemorylessMode::On,
+        Some("check") => MemorylessMode::Check,
+        _ => MemorylessMode::Off,
+    })
+}
+
+/// Attachment-only RT/depth (`!shader_resource`, no UAV): Memoryless is safe (no SRV, no blit-out).
+pub fn memoryless_eligible(d: &TextureDesc) -> bool {
+    d.render_target && !d.unordered_access && !d.shader_resource
+}
+
+/// Byte range `[start, end)` of unused descriptor entries between title-used slots and the
+/// null-view pair at `HEAP_VIEWS-2`. `None` when empty or inverted.
+pub fn heap_gap_range(used_entries: usize) -> Option<(usize, usize)> {
+    let null_at = (1usize << 21).saturating_sub(2);
+    let start = used_entries.saturating_mul(ENTRY);
+    let end = null_at.saturating_mul(ENTRY);
+    (end > start).then_some((start, end))
+}
+
+fn memoryless_mismatches() -> &'static std::sync::atomic::AtomicU64 {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    &N
+}
+
+/// `VICTORY_METAL_MEMORYLESS=check` saw a shader bind of a would-be-memoryless texture.
+pub fn memoryless_check_mismatches() -> u64 {
+    memoryless_mismatches().load(AtomicOrdering::Relaxed)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HeapGapMode {
+    Off,
+    On,
+    Check,
+}
+
+fn heap_gap_mode() -> HeapGapMode {
+    static MODE: OnceLock<HeapGapMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_HEAP_GAP_FREE").ok().as_deref() {
+        Some("1") => HeapGapMode::On,
+        Some("check") => HeapGapMode::Check,
+        _ => HeapGapMode::Off,
+    })
+}
+
+fn heap_gap_mismatches() -> &'static std::sync::atomic::AtomicU64 {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    &N
+}
+
+pub fn heap_gap_check_mismatches() -> u64 {
+    heap_gap_mismatches().load(AtomicOrdering::Relaxed)
+}
+
+/// Offer unused Metal descriptor-heap bytes between title `used` entries and the null-view
+/// slots at `HEAP_VIEWS-2` (`VICTORY_HEAP_GAP_FREE`). Keeps null views mapped.
+pub fn free_descriptor_heap_gap(heap: &Heap, used_entries: usize) {
+    let mode = heap_gap_mode();
+    if mode == HeapGapMode::Off || heap.kind != HeapKind::Resource {
+        return;
+    }
+    let Some((start, end)) = heap_gap_range(used_entries) else {
+        return;
+    };
+    let len = end - start;
+    // SAFETY: heap.buf is our Shared MTLBuffer; contents() is the CPU mapping for its life.
+    let base = heap.buf.contents().as_ptr() as usize;
+    if mode == HeapGapMode::Check {
+        // Fail closed: any non-zero byte in the gap means remirror wrote past title count.
+        let mut dirty = 0u64;
+        let ptr = base + start;
+        let sample = len.min(4096);
+        // SAFETY: within the buffer mapping we sized at create.
+        let slice = unsafe { std::slice::from_raw_parts(ptr as *const u8, sample) };
+        if slice.iter().any(|&b| b != 0) {
+            dirty = 1;
+        }
+        if dirty != 0 {
+            heap_gap_mismatches().fetch_add(1, AtomicOrdering::Relaxed);
+            tracing::warn!(used_entries, len, "VICTORY_HEAP_GAP_FREE=check: gap not zero");
+        }
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        const MADV_FREE_REUSABLE: i32 = 7;
+        // SAFETY: page-advise the unused middle; null-view pages at the high end stay.
+        let page = 16 * 1024usize;
+        let aligned = (base + start).div_ceil(page) * page;
+        let end_addr = (base + end) / page * page;
+        if end_addr > aligned {
+            unsafe {
+                libc::madvise(
+                    aligned as *mut libc::c_void,
+                    end_addr - aligned,
+                    MADV_FREE_REUSABLE,
+                );
+            }
+        }
+    }
+}
+
 /// Merge adjacent tiled→linear runs so one blit covers a contiguous span (`VICTORY_UPLOAD_THREAD`).
 fn coalesce_blit_runs(runs: &[(usize, usize, usize)]) -> Vec<(usize, usize, usize)> {
     let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(runs.len());
@@ -807,6 +920,10 @@ pub struct Texture {
     views: RefCell<std::collections::HashMap<TextureViewKey, TextureObject>>,
     /// When set, GPU detile can gather into this buffer and skip the texture blit.
     linear: Option<LinearBacking>,
+    /// `MTLStorageModeMemoryless` (tile memory only; no standing footprint).
+    memoryless: bool,
+    /// Title `DENY_SHADER_RESOURCE` attachment: Memoryless-eligible (`VICTORY_METAL_MEMORYLESS`).
+    attachment_only: bool,
 }
 
 /// What a CPU transfer of a `w` x `h` x `d` mip needs of `format`: `(row bytes, total bytes)`, or the
@@ -2250,6 +2367,8 @@ impl Metal {
                 row_pitch: pitch,
                 offset: 0,
             }),
+            memoryless: false,
+            attachment_only: false,
         })
     }
 }
@@ -2260,6 +2379,10 @@ impl ResourceBackend for Metal {
 
     fn create_heap(&self, kind: HeapKind, count: usize) -> Result<Heap, String> {
         self.create_heap_as(kind, count, std::env::var("VICTORY_DENSE_ENTRIES").as_deref() != Ok("0"))
+    }
+
+    fn free_descriptor_gap(&self, heap: &Heap, used_entries: usize) {
+        free_descriptor_heap_gap(heap, used_entries);
     }
 
     fn heap_address(&self, heap: &Heap, index: usize) -> u64 {
@@ -2453,6 +2576,16 @@ impl ResourceBackend for Metal {
         if device_failed() {
             return;
         }
+        if t.attachment_only && memoryless_mode() == MemorylessMode::Check {
+            memoryless_mismatches().fetch_add(1, AtomicOrdering::Relaxed);
+            tracing::warn!(
+                index,
+                "VICTORY_METAL_MEMORYLESS=check: shader bind of attachment-only texture"
+            );
+        }
+        if t.memoryless {
+            return;
+        }
         debug_assert_eq!(heap.kind, HeapKind::Resource);
         let id = resource_id(t.tex.gpuResourceID());
         let keep: Res = ProtocolObject::from_ref(&*t.tex).retain();
@@ -2545,7 +2678,13 @@ impl ResourceBackend for Metal {
             });
             td.setMipmapLevelCount(d.mips);
         }
-        let mut usage = MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView;
+        let want_memoryless = memoryless_eligible(d);
+        let use_memoryless = want_memoryless && memoryless_mode() == MemorylessMode::On;
+        let mut usage = if use_memoryless {
+            MTLTextureUsage::RenderTarget
+        } else {
+            MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView
+        };
         if d.unordered_access {
             usage |= MTLTextureUsage::ShaderWrite;
         }
@@ -2553,7 +2692,11 @@ impl ResourceBackend for Metal {
             usage |= MTLTextureUsage::RenderTarget;
         }
         td.setUsage(usage);
-        td.setStorageMode(MTLStorageMode::Shared);
+        td.setStorageMode(if use_memoryless {
+            MTLStorageMode::Memoryless
+        } else {
+            MTLStorageMode::Shared
+        });
         let tex = self
             .dev
             .newTextureWithDescriptor(&td)
@@ -2565,6 +2708,8 @@ impl ResourceBackend for Metal {
             present_view: Default::default(),
             views: Default::default(),
             linear: None,
+            memoryless: use_memoryless,
+            attachment_only: want_memoryless,
         })
     }
 
@@ -2648,6 +2793,8 @@ impl ResourceBackend for Metal {
             present_view: Default::default(),
             views: Default::default(),
             linear: None,
+            memoryless: t.memoryless,
+            attachment_only: t.attachment_only,
         })
     }
 
@@ -2696,6 +2843,8 @@ impl ResourceBackend for Metal {
             present_view: Default::default(),
             views: Default::default(),
             linear: None,
+            memoryless: false,
+            attachment_only: false,
         })
     }
 
@@ -6298,6 +6447,8 @@ impl Metal {
             present_view: Default::default(),
             views: Default::default(),
             linear: None,
+            memoryless: false,
+            attachment_only: false,
         };
         self.encode_render(
             cb,
@@ -9111,5 +9262,58 @@ mod detile_buffer_tests {
         let mut out = vec![0u8; row * d.height];
         m.read_texture(&t, 0, 0, &mut out, row, 0);
         assert_eq!(out, pattern);
+    }
+}
+
+#[cfg(test)]
+mod memory_cut_tests {
+    use super::*;
+
+    #[test]
+    fn memoryless_eligible_only_attachment_deny_shader() {
+        let rt = TextureDesc {
+            render_target: true,
+            shader_resource: false,
+            unordered_access: false,
+            ..TextureDesc::d2(Format::D32Float, 64, 64)
+        };
+        assert!(memoryless_eligible(&rt));
+        assert!(!memoryless_eligible(&TextureDesc {
+            shader_resource: true,
+            ..rt
+        }));
+        assert!(!memoryless_eligible(&TextureDesc {
+            unordered_access: true,
+            ..rt
+        }));
+        assert!(!memoryless_eligible(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)));
+    }
+
+    #[test]
+    fn heap_gap_range_between_used_and_null_views() {
+        let used = 1_000_000usize;
+        let (start, end) = heap_gap_range(used).expect("gap");
+        assert_eq!(start, used * ENTRY);
+        assert_eq!(end, ((1usize << 21) - 2) * ENTRY);
+        assert!(end > start);
+        assert!(heap_gap_range((1 << 21) - 2).is_none());
+        assert!(heap_gap_range(1 << 21).is_none());
+    }
+
+    #[test]
+    fn attachment_only_texture_flagged_without_memoryless_on() {
+        let Ok(m) = Metal::new() else {
+            return;
+        };
+        let d = TextureDesc {
+            render_target: true,
+            shader_resource: false,
+            unordered_access: false,
+            ..TextureDesc::d2(Format::D32Float, 32, 32)
+        };
+        let t = m.create_texture(&d).unwrap();
+        assert!(t.attachment_only);
+        assert!(!t.memoryless);
+        assert_eq!(t.tex.storageMode(), MTLStorageMode::Shared);
     }
 }
