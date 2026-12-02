@@ -2685,6 +2685,36 @@ fn inplace_strided_apply_equals_mirror_words() {
     drop(heap);
 }
 
+#[test]
+fn inplace_strided_apply_carries_texture_view_id() {
+    use crate::native::inplace_entries::{self, SLOT};
+    let mut slots = [0u32; 16];
+    let start = slots.as_mut_ptr() as u64;
+    let h = NativeHost::new(Recording::default());
+    let heap = h.heap(HeapKind::Resource, start, 2).unwrap();
+    // Simulate a finished image/typed entry: non-zero textureViewID in words[1].
+    let words = [0xDEAD_0000, 0xABCD_EF01, 64];
+    let view_i = 9u32;
+    let generation = 3u32;
+    h.backend.write_buffer(&heap.heap, 0, &RecordedBuffer { _memory: None }, words[0] as *const u8, words[2] as u32);
+    // Force words[1] via descriptor_with_words after capture.
+    let base = h.backend.capture_descriptor(&heap.heap, 0);
+    let desc = h.backend.descriptor_with_words(&base, words);
+    h.backend.write_descriptor(&heap.heap, 0, &desc);
+    h.inplace_keeps.borrow_mut().insert((view_i, generation), desc);
+    let packed = inplace_entries::pack_slot(words, view_i, generation);
+    unsafe {
+        (start as *mut [u8; SLOT]).write_unaligned(packed);
+        std::ptr::copy_nonoverlapping(slots.as_ptr(), slots.as_mut_ptr().add(8), 8);
+    }
+    let dest = unsafe { std::slice::from_raw_parts((start + 32) as *const u8, SLOT) };
+    assert!(h.apply_inplace_slot(&heap, 1, dest, 0, 0).is_some());
+    let got = h.backend.argument_words(&heap.heap, 1).unwrap();
+    assert_eq!(got[0], words[0]);
+    assert_eq!(got[2], words[2]);
+    drop(heap);
+}
+
 /// `VICTORY_QUICK_RUN=1`: remirror of plain buffer records matches the ordered path once the
 /// pool list is warm; `=check` reports no stamp differences against that ordered path.
 #[test]

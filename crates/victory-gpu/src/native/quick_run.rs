@@ -240,7 +240,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             processed
         };
         for &(index, record) in &published {
-            self.publish_inplace_buffer(heap, index, record);
+            self.publish_inplace(heap, index, record, None);
         }
         processed
     }
