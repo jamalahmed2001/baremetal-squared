@@ -3816,6 +3816,13 @@ impl RenderPipeline {
 // shortcut: a primitive that crosses a pixel between all four sample positions is missed, where
 // conservative rasterization shades it; expand the primitives in a geometry step if a title's
 // lights are seen to drop out at the edges of their volumes.
+/// Whether a render pipeline is made for a pass without attachments. A mesh pipeline never is,
+/// whether the mesh stage came in the mesh slot or was converted from the vertex slot (then
+/// `RenderPipelineDesc::mesh` is `None`, so the resolved stage decides).
+fn is_targetless(has_mesh_stage: bool, no_color: bool, no_depth: bool) -> bool {
+    !has_mesh_stage && no_color && no_depth
+}
+
 fn targetless_samples(dev: &ProtocolObject<dyn MTLDevice>) -> usize {
     if dev.supportsTextureSampleCount(4) { 4 } else { 1 }
 }
@@ -4106,7 +4113,7 @@ impl Metal {
             raster: d.raster,
             stencil: has_stencil,
             // (A mesh pipeline is not given the pass's sample count: it stays a pipeline with targets.)
-            targetless: d.mesh.is_none() && d.color.is_empty() && d.depth.is_none(),
+            targetless: is_targetless(mesh.is_some(), d.color.is_empty(), d.depth.is_none()),
             mesh,
             vs_static: self.static_samplers(d.mesh.as_ref().map_or(d.vs_layout, |m| m.layout))?,
             object_static: match d.mesh.as_ref().filter(|m| m.amplification.is_some()) {
@@ -7983,6 +7990,16 @@ mod render_target_tests {
         metal.read_texture(&target, 0, 0, &mut pixels, 16 * 4, 0);
         assert_eq!(pixels.as_chunks::<4>().0[8 * 16 + 12], [0, 255, 0, 255],
                    "the second draw must reach (12, 8) outside the first viewport");
+    }
+
+    /// A mesh program converted from the vertex slot leaves `desc.mesh` empty, yet it is a mesh
+    /// pipeline: it must not be counted as made for a pass without attachments (#528).
+    #[test]
+    fn a_mesh_stage_is_never_targetless() {
+        assert!(is_targetless(false, true, true));
+        assert!(!is_targetless(true, true, true), "a mesh stage, however it arrived, has targets");
+        assert!(!is_targetless(false, false, true));
+        assert!(!is_targetless(false, true, false));
     }
 
     /// Metal returning no depth-stencil state is an error of the pipeline that needs one, not a
