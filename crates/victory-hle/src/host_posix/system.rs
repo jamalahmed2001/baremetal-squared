@@ -14,7 +14,7 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use victory_gpu::clock;
@@ -27,6 +27,8 @@ use super::{Object, ThreadObject, files, lock, new_handle, set_error};
 
 thread_local! {
     static CURRENT_PRIORITY: Cell<i32> = const { Cell::new(0) };
+    // Pseudo-handle (-2) affinity when no ThreadObject tid match yet.
+    static CURRENT_AFFINITY: Cell<u64> = const { Cell::new(0) };
 }
 
 fn is_current_thread(thread: *mut c_void) -> bool {
@@ -41,6 +43,117 @@ fn thread_object(thread: *mut c_void) -> Option<Arc<ThreadObject>> {
         Some(Object::Thread(t)) => Some(t.clone()),
         _ => None,
     }
+}
+
+fn thread_object_by_tid(tid: u32) -> Option<Arc<ThreadObject>> {
+    if tid == 0 {
+        return None;
+    }
+    for obj in lock(&super::HANDLES).values() {
+        if let Object::Thread(t) = obj
+            && t.tid.load(Ordering::Relaxed) == tid
+        {
+            return Some(t.clone());
+        }
+    }
+    None
+}
+
+fn affinity_thread_object(thread: *mut c_void) -> Option<Arc<ThreadObject>> {
+    if is_current_thread(thread) {
+        thread_object_by_tid(thread::current_id())
+    } else {
+        thread_object(thread)
+    }
+}
+
+// VICTORY_CPU_TOPOLOGY: return stored affinity on get (else full mask → ctz pins queue 0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopologyMode {
+    Off,
+    Check,
+    On,
+}
+
+#[cfg(test)]
+static TEST_TOPOLOGY_MODE: AtomicU32 = AtomicU32::new(u32::MAX);
+
+fn topology_mode() -> TopologyMode {
+    #[cfg(test)]
+    match TEST_TOPOLOGY_MODE.load(Ordering::Relaxed) {
+        0 => return TopologyMode::Off,
+        1 => return TopologyMode::On,
+        2 => return TopologyMode::Check,
+        _ => {}
+    }
+    static MODE: OnceLock<TopologyMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_CPU_TOPOLOGY").ok().as_deref() {
+        None | Some("" | "0" | "off") => TopologyMode::Off,
+        Some("check") => TopologyMode::Check,
+        Some("1" | "on") => TopologyMode::On,
+        Some(other) => {
+            tracing::warn!(
+                "VICTORY_CPU_TOPOLOGY={other:?} unknown; expected 1|on|check|0 (off)"
+            );
+            TopologyMode::Off
+        }
+    })
+}
+
+fn resolve_affinity_get(stored: Option<u64>, legacy: u64, mode: TopologyMode) -> u64 {
+    let stored = stored.unwrap_or(legacy);
+    match mode {
+        TopologyMode::Off => legacy,
+        TopologyMode::On => stored,
+        TopologyMode::Check => {
+            if stored != legacy {
+                tracing::error!(
+                    stored = format_args!("{stored:#x}"),
+                    legacy = format_args!("{legacy:#x}"),
+                    "VICTORY_CPU_TOPOLOGY=check: GetThreadGroupAffinity stored≠full; returning full"
+                );
+            }
+            legacy
+        }
+    }
+}
+
+fn full_affinity_mask() -> u64 {
+    let n = cpus().min(64);
+    if n == 64 {
+        u64::MAX
+    } else {
+        (1u64 << n) - 1
+    }
+}
+
+fn stored_affinity(thread: *mut c_void) -> Option<u64> {
+    if let Some(t) = affinity_thread_object(thread) {
+        let m = t.affinity.load(Ordering::Relaxed);
+        if m != 0 {
+            return Some(m);
+        }
+    }
+    if is_current_thread(thread) {
+        let m = CURRENT_AFFINITY.with(|c| c.get());
+        if m != 0 {
+            return Some(m);
+        }
+    }
+    None
+}
+
+fn store_affinity(thread: *mut c_void, mask: u64) {
+    if let Some(t) = affinity_thread_object(thread) {
+        t.affinity.store(mask, Ordering::Relaxed);
+    }
+    if is_current_thread(thread) {
+        CURRENT_AFFINITY.with(|c| c.set(mask));
+    }
+}
+
+fn affinity_for_get(thread: *mut c_void) -> u64 {
+    resolve_affinity_get(stored_affinity(thread), full_affinity_mask(), topology_mode())
 }
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -1021,25 +1134,35 @@ pub extern "system" fn SetProcessPriorityBoost(_process: isize, _disable: i32) -
 }
 
 pub extern "system" fn SetThreadIdealProcessorEx(
-    _thread: *mut c_void,
-    _ideal: *const u8,
+    thread: *mut c_void,
+    ideal: *const u8,
     previous: *mut u8,
 ) -> i32 {
     if !previous.is_null() {
         // SAFETY: a PROCESSOR_NUMBER (group u16, number u8, reserved u8).
         unsafe { std::ptr::write_bytes(previous, 0, 4) };
     }
+    if topology_mode() != TopologyMode::Off && !ideal.is_null() {
+        // SAFETY: PROCESSOR_NUMBER: Group u16, Number u8, Reserved u8.
+        let number = unsafe { ideal.add(2).read() };
+        if u32::from(number) < cpus().min(64) {
+            store_affinity(thread, 1u64 << number);
+        }
+    }
     1
 }
 
-pub extern "system" fn GetThreadGroupAffinity(_thread: *mut c_void, out: *mut u8) -> i32 {
-    let n = cpus().min(64);
+pub extern "system" fn GetThreadGroupAffinity(thread: *mut c_void, out: *mut u8) -> i32 {
+    if out.is_null() {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let mask = affinity_for_get(thread);
     // GROUP_AFFINITY: Mask u64, Group u16, 6 reserved bytes.
     // SAFETY: the title's structure.
     unsafe {
         std::ptr::write_bytes(out, 0, 16);
-        out.cast::<u64>()
-            .write_unaligned(if n == 64 { u64::MAX } else { (1 << n) - 1 });
+        out.cast::<u64>().write_unaligned(mask);
     }
     1
 }
@@ -1058,14 +1181,13 @@ pub extern "system" fn SetThreadGroupAffinity(
         // SAFETY: GROUP_AFFINITY starts with Mask u64.
         unsafe { affinity.cast::<u64>().read_unaligned() }
     };
-    if let Some(t) = thread_object(thread) {
-        t.affinity.store(mask, Ordering::Relaxed);
-    }
+    store_affinity(thread, mask);
     if std::env::var_os("VICTORY_TRACE_THREADS").is_some() {
         tracing::warn!(
             tid = thread::current_id(),
             mask = format_args!("{mask:#x}"),
             current = is_current_thread(thread),
+            topology = format_args!("{:?}", topology_mode()),
             "SetThreadGroupAffinity"
         );
     }
@@ -1073,19 +1195,41 @@ pub extern "system" fn SetThreadGroupAffinity(
 }
 
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
-    let previous = usize::MAX >> (64 - cpus().min(64));
-    if let Some(t) = thread_object(thread) {
-        t.affinity.store(mask as u64, Ordering::Relaxed);
-    }
+    let previous = affinity_for_get(thread) as usize;
+    store_affinity(thread, mask as u64);
     if std::env::var_os("VICTORY_TRACE_THREADS").is_some() {
         tracing::warn!(
             tid = thread::current_id(),
             mask = format_args!("{mask:#x}"),
             current = is_current_thread(thread),
+            topology = format_args!("{:?}", topology_mode()),
             "SetThreadAffinityMask"
         );
     }
     previous
+}
+
+pub extern "system" fn GetCurrentProcessorNumber() -> u32 {
+    let mask = affinity_for_get((-2isize) as *mut c_void);
+    if mask == 0 {
+        0
+    } else {
+        mask.trailing_zeros()
+    }
+}
+
+pub extern "system" fn GetCurrentProcessorNumberEx(out: *mut u8) -> i32 {
+    if out.is_null() {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let number = GetCurrentProcessorNumber().min(255) as u8;
+    // SAFETY: PROCESSOR_NUMBER (group u16, number u8, reserved u8).
+    unsafe {
+        std::ptr::write_bytes(out, 0, 4);
+        out.add(2).write(number);
+    }
+    1
 }
 
 pub extern "system" fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize) {
@@ -2586,6 +2730,8 @@ pub(super) fn lookup(dll: &str, name: &str) -> Option<usize> {
             GetThreadGroupAffinity,
             SetThreadGroupAffinity,
             SetThreadAffinityMask,
+            GetCurrentProcessorNumber,
+            GetCurrentProcessorNumberEx,
             GetCurrentThreadStackLimits,
             GetStartupInfoW,
             GetCommandLineW,
@@ -3272,6 +3418,56 @@ mod tests {
         assert!(len >= 64);
         assert_eq!(GetLogicalProcessorInformation(std::ptr::null_mut(), std::ptr::null_mut()), 0);
         assert_eq!(super::super::GetLastError(), ERROR_INVALID_PARAMETER);
+    }
+
+    #[test]
+    fn resolve_affinity_get_honours_topology_mode() {
+        let legacy = 0x3fff;
+        assert_eq!(resolve_affinity_get(Some(1 << 3), legacy, TopologyMode::Off), legacy);
+        assert_eq!(resolve_affinity_get(Some(1 << 3), legacy, TopologyMode::On), 1 << 3);
+        assert_eq!(resolve_affinity_get(Some(1 << 3), legacy, TopologyMode::Check), legacy);
+        assert_eq!(resolve_affinity_get(None, legacy, TopologyMode::On), legacy);
+    }
+
+    #[test]
+    fn topology_on_returns_stored_group_affinity_for_current_thread() {
+        // One test owns TEST_TOPOLOGY_MODE (cargo runs lib tests in parallel).
+        let cur = (-2isize) as *mut c_void;
+        let mut ga = [0u8; 16];
+        ga[..8].copy_from_slice(&(1u64 << 5).to_le_bytes());
+        let mut out = [0u8; 16];
+
+        TEST_TOPOLOGY_MODE.store(1, Ordering::SeqCst);
+        assert_eq!(SetThreadGroupAffinity(cur, ga.as_ptr(), std::ptr::null_mut()), 1);
+        assert_eq!(GetThreadGroupAffinity(cur, out.as_mut_ptr()), 1);
+        assert_eq!(
+            u64::from_le_bytes(out[..8].try_into().unwrap()),
+            1 << 5,
+            "topology on must echo the mask Set stored"
+        );
+        assert_eq!(GetCurrentProcessorNumber(), 5);
+        assert!(lookup("kernel32.dll", "GetCurrentProcessorNumber").is_some());
+        assert!(lookup("kernel32.dll", "GetCurrentProcessorNumberEx").is_some());
+
+        TEST_TOPOLOGY_MODE.store(0, Ordering::SeqCst);
+        assert_eq!(GetThreadGroupAffinity(cur, out.as_mut_ptr()), 1);
+        assert_eq!(
+            u64::from_le_bytes(out[..8].try_into().unwrap()),
+            full_affinity_mask(),
+            "topology off keeps the legacy full mask"
+        );
+
+        TEST_TOPOLOGY_MODE.store(2, Ordering::SeqCst);
+        CURRENT_AFFINITY.with(|c| c.set(1 << 4));
+        assert_eq!(GetThreadGroupAffinity(cur, out.as_mut_ptr()), 1);
+        assert_eq!(
+            u64::from_le_bytes(out[..8].try_into().unwrap()),
+            full_affinity_mask(),
+            "check mode fails closed to the legacy full mask"
+        );
+
+        TEST_TOPOLOGY_MODE.store(u32::MAX, Ordering::SeqCst);
+        CURRENT_AFFINITY.with(|c| c.set(0));
     }
 }
 
