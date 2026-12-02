@@ -23,7 +23,7 @@ use baremetal_metal::metal::Metal;
 use super::pipeline_trace::{self, Skip, Work};
 use super::glue::{self, MetalList, MetalTitle};
 use super::list::{
-    Binding, Cmd, ComputePso, NativeHeap, Root, Targets, skip_direct_dispatch, skip_direct_draw,
+    Binding, Cmd, ComputePso, NativeHeap, Root, Targets, rect_strip_repeats, skip_direct_dispatch, skip_direct_draw,
 };
 use super::title::{why, MeshRefusal, Pipe, TargetFormats, Title};
 use crate::object::This;
@@ -1798,10 +1798,11 @@ pub(super) fn try_draw_instanced(
         FastGraphics::Miss => false,
         FastGraphics::Dropped => true,
         FastGraphics::Ready(r) => {
-            let (v, inst, fv, fi) = if r.strip {
-                (4, vertices / 3, 0, first / 3)
+            // A rectangle strip is drawn once for each of the caller's instances (#528).
+            let (v, inst, fv, fi, repeats) = if r.strip {
+                (4, vertices / 3, 0, first / 3, rect_strip_repeats(vertices / 3, instances))
             } else {
-                (vertices, instances, first, first_instance)
+                (vertices, instances, first, first_instance, 1)
             };
             let call = DrawCall::Arrays {
                 vertex_count: v,
@@ -1809,7 +1810,10 @@ pub(super) fn try_draw_instanced(
                 first_vertex: fv,
                 first_instance: fi,
             };
-            if !skip_direct_draw(&call) {
+            for _ in 0..repeats {
+                if skip_direct_draw(&call) {
+                    break;
+                }
                 let seg = l.done.len();
                 let pos = l.list.cmds_len();
                 let (roots, vertex, index, state) = record_draw_roots_and_vertex(l, false);
@@ -2240,6 +2244,45 @@ mod tests {
         assert_eq!(after[Capped::Dispatch as usize] - before[Capped::Dispatch as usize], 2);
         assert_eq!(after[Capped::Draw as usize] - before[Capped::Draw as usize], 2);
         assert_eq!(commands, ["dispatch", "thread-counted dispatch", "array draw", "indexed draw"]);
+    }
+
+    /// A rectangle-list draw with instances records one strip draw for each, from its first
+    /// rectangle (#528); one instance records the one draw it always did.
+    #[test]
+    fn fast_path_records_a_rectangle_strip_draw_for_each_instance() {
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+        let (_, graphics) = install_recording_pipelines();
+        let pso = glue::with_title(|t| match t.pipelines.get(&graphics) {
+            Some(Pipe::Render(pso, _)) => pso.clone(),
+            _ => panic!("the installed render pipeline"),
+        })
+        .unwrap();
+        let strip = Pipe::Render(pso, Some(Rc::new(Binding { rect_strip: true, ..Binding::default() })));
+        glue::with_title(|t| publish_rect_pipe(t, graphics, &TargetFormats::default(), false, &strip));
+        let list = crate::list::new_for_native_test();
+        glue::set_pipeline(list, graphics as This);
+        glue::topology(list, 17);
+        // Two rectangles from rectangle 1 (vertex 3), three instances; then the one-instance draw.
+        assert!(try_draw_instanced(list, 6, 3, 3, 5));
+        assert!(try_draw_instanced(list, 3, 1, 0, 0));
+        let calls = glue::with_title(|t| {
+            glue::with_plain_list_inner(list, |l| {
+                let segments = build_segments(t, l);
+                segments[0].0.cmds.iter().map(|cmd| match cmd {
+                    Cmd::Draw { call: DrawCall::Arrays { vertex_count, instance_count, first_vertex, first_instance }, .. } => {
+                        (*vertex_count, *instance_count, *first_vertex, *first_instance)
+                    }
+                    _ => panic!("expected an array draw"),
+                }).collect::<Vec<_>>()
+            })
+        })
+        .flatten()
+        .expect("submission segments");
+        glue::pipeline_released(graphics as This);
+        crate::list::free_for_native_test(list);
+        assert_eq!(calls, [(4, 2, 0, 1), (4, 2, 0, 1), (4, 2, 0, 1), (4, 1, 0, 0)]);
     }
 
     #[test]

@@ -6639,7 +6639,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
                 }
             }
             let call = if rect {
-                l.list.draw_instanced(4, vertices / 3, 0, first / 3)
+                l.list.draw_rect_strips(vertices / 3, first / 3, instances)
             } else {
                 l.list.draw_instanced(vertices, instances, first, first_instance)
             };

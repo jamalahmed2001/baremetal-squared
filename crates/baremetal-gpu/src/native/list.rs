@@ -2222,6 +2222,30 @@ pub(crate) fn draw_over_cap(call: &DrawCall) -> Option<Capped> {
     }
 }
 
+/// How many times a direct rectangle-list draw of `rects` rectangles is drawn for the caller's
+/// `instances` (#528). The host's instance is a rectangle (the strip's instance ID is the
+/// rectangle), so the caller's instances cannot be host instances; each is the same strip draw
+/// again. Guess: that is all they change, as the translation keeps the console instance ID at 0
+/// and refuses per-instance vertex attributes of a rectangle list, so `first_instance` has
+/// nothing to offset. The caller's instance count and rectangles together stay within the caps
+/// (`draw_over_cap`), else none is drawn. One instance is one draw, as before.
+pub(crate) fn rect_strip_repeats(rects: u32, instances: u32) -> u32 {
+    if rects == 0 || instances == 0 {
+        return 0;
+    }
+    let all = DrawCall::Arrays {
+        vertex_count: 4,
+        instance_count: rects.saturating_mul(instances),
+        first_vertex: 0,
+        first_instance: 0,
+    };
+    if let Some(kind) = draw_over_cap(&all) {
+        note_capped(kind, &all);
+        return 0;
+    }
+    instances
+}
+
 /// Counts one call of `kind` dropped by the caps; the first of each kind is logged with what it
 /// asked for. Returns whether this one was logged.
 pub(crate) fn note_capped(kind: Capped, asked: &dyn std::fmt::Debug) -> bool {
@@ -3185,6 +3209,16 @@ impl<B: GraphicsBackend> NativeList<B> {
         })
     }
 
+    /// A direct rectangle-list draw of `rects` rectangles from rectangle `first_rect`, as the
+    /// four-vertex strip instances a rectangle each (see [`rect_strip_repeats`]): one draw per
+    /// caller instance.
+    pub fn draw_rect_strips(&mut self, rects: u32, first_rect: u32, instances: u32) -> Result<(), String> {
+        for _ in 0..rect_strip_repeats(rects, instances) {
+            self.draw_instanced(4, rects, 0, first_rect)?;
+        }
+        Ok(())
+    }
+
     /// `DispatchMesh` of a mesh pipeline.
     pub fn dispatch_mesh(&mut self, x: u32, y: u32, z: u32) -> Result<(), String> {
         self.draw_call(DrawCall::Mesh { groups: [x, y, z] })
@@ -3254,6 +3288,30 @@ mod cap_tests {
         l.set_sample_mask(0);
         l.reset();
         assert_eq!(l.state.draw.quad_sample_mask, None);
+    }
+
+    /// A rectangle-list draw reaches the backend once for each of the caller's instances, with
+    /// the rectangle count and first rectangle intact (#528).
+    #[test]
+    fn a_rectangle_list_draw_is_recorded_once_per_instance() {
+        let draws = |l: &NativeList<Recording>| l.cmds.iter().map(|cmd| match cmd {
+            Cmd::Draw { call: DrawCall::Arrays { vertex_count, instance_count, first_vertex, first_instance }, .. } => {
+                (*vertex_count, *instance_count, *first_vertex, *first_instance)
+            }
+            _ => panic!("expected an array draw"),
+        }).collect::<Vec<_>>();
+        let mut l = list();
+        l.draw_rect_strips(2, 3, 3).unwrap();
+        assert_eq!(draws(&l), [(4, 2, 0, 3); 3]);
+        // One instance: the one draw it always was.
+        let mut one = list();
+        one.draw_rect_strips(2, 3, 1).unwrap();
+        assert_eq!(draws(&one), [(4, 2, 0, 3)]);
+        // No instances draw nothing; rectangles and instances together stay within the caps.
+        let mut none = list();
+        none.draw_rect_strips(2, 0, 0).unwrap();
+        none.draw_rect_strips(1 << 11, 0, 1 << 10).unwrap();
+        assert!(none.cmds.is_empty());
     }
 
     #[test]
