@@ -217,18 +217,20 @@ pub fn note_alloc(addr: usize, len: usize) {
         return;
     }
     flush_shadow_quarantine(false);
-    let q = SHADOW_QUARANTINE.lock().unwrap_or_else(|e| e.into_inner());
-    let end = addr.saturating_add(len);
-    let hit = q.iter().find_map(|e| {
-        let e_end = e.base.saturating_add(e.len);
-        (addr < e_end && e.base < end).then_some((e.base, e_end))
-    });
-    drop(q);
-    if let Some((base, e_end)) = hit {
+    let hit = {
+        let q = SHADOW_QUARANTINE.lock().unwrap_or_else(|e| e.into_inner());
+        let end = addr.saturating_add(len);
+        q.iter().find_map(|e| {
+            let e_end = e.base.saturating_add(e.len);
+            (addr < e_end && e.base < end).then_some((e.base, e_end))
+        })
+    };
+    if let Some((held, held_end)) = hit {
+        let end = addr.saturating_add(len);
         check_mismatch(
             "alloc_reuse",
             &format!(
-                "Off reused [{addr:#x},{end:#x}) while On would still quarantine [{base:#x},{e_end:#x})"
+                "Off reused [{addr:#x},{end:#x}) while On would still quarantine [{held:#x},{held_end:#x})"
             ),
         );
     }

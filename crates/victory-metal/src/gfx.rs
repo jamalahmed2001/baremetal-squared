@@ -147,8 +147,8 @@ pub fn free_descriptor_heap_gap(heap: &Heap, used_entries: usize) {
 }
 
 /// `VICTORY_DEFER_TYPED_VIEWS=1|check`: keep overwritten typed views and defer heap residency
-/// teardown until GPU work completes (baremetal e60292e57). `=check` enables the safer path
-/// (same as `1`): early free is strictly less safe, so there is no dual-path oracle.
+/// teardown until GPU work completes (baremetal e60292e57). Off matches `perf/next`. `=1` and
+/// `=check` both run the deferred path; `=check` fails closed (never early-frees on uncertainty).
 pub(crate) fn defer_typed_views() -> bool {
     #[cfg(test)]
     if let Some(v) = DEFER_TYPED_VIEWS_TEST.with(|c| c.get()) {
@@ -3263,6 +3263,7 @@ impl GraphicsBackend for Metal {
         }
         let mut cb = self.new_command_buffer(queue).map_err(SubmitFailure::uncommitted)?;
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _encoding = EncodingSerial::start(serial);
         let mut label = String::new();
         if self.trace_fails {
             label = format!(
@@ -3531,6 +3532,7 @@ impl GraphicsBackend for Metal {
             order_signal: submission_order_signal,
             fill_addrs,
         });
+        encoding_pushed(serial);
         // A command buffer the GPU fails is logged (the first few), not silently dropped.
         let trace = self.trace_fails;
         let tinfo = trace.then(|| (serial, label.clone(), self.trace_enc.borrow().join(" | ")));
@@ -4092,6 +4094,7 @@ impl Metal {
                     );
                 }
                 let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let _encoding = EncodingSerial::start(serial);
                 let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
                 let mut events = Vec::with_capacity(work.signals.len() + 1);
                 if chain_order {
@@ -4138,6 +4141,7 @@ impl Metal {
                     order_signal: os,
                     fill_addrs,
                 });
+                encoding_pushed(serial);
                 self.trace_commit(serial, queue_id, "parallel");
                 let committed = frame_time::enabled().then(|| {
                     std::sync::Arc::new(std::sync::OnceLock::<std::time::Instant>::new())
@@ -4212,6 +4216,7 @@ impl Metal {
     ) -> std::sync::Arc<Owed> {
         let owed = std::sync::Arc::new(owed);
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _encoding = EncodingSerial::start(serial);
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
         // Tests: a piece the GPU drops, as one it fails (its passes and its event signal not run).
         #[cfg(test)]
@@ -4235,6 +4240,7 @@ impl Metal {
             order_signal,
             fill_addrs,
         });
+        encoding_pushed(serial);
         self.trace_commit(serial, queue_id, &format!("piece {piece}"));
         gpu_passes::attach(serial, &pass_ids);
         let trace = self.trace_fails;
@@ -5035,10 +5041,45 @@ pub(crate) fn work_mark() -> u64 {
     SERIAL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Whether Metal has reported on every committed command buffer with a serial below `mark`
-/// (completed, failed, or paid as lost). A command buffer is made and committed on the thread
-/// that asks, so none below `mark` is still being encoded.
+/// Serial taken from [`SERIAL`] but not yet in [`flights`] (encode window). `u64::MAX` = none.
+static ENCODING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Marks `serial` as encoding until [`encoding_pushed`] or drop (covers early-return before push).
+pub(crate) struct EncodingSerial(u64);
+impl EncodingSerial {
+    pub(crate) fn start(serial: u64) -> Self {
+        ENCODING.store(serial, std::sync::atomic::Ordering::Release);
+        Self(serial)
+    }
+}
+impl Drop for EncodingSerial {
+    fn drop(&mut self) {
+        let _ = ENCODING.compare_exchange(
+            self.0,
+            u64::MAX,
+            std::sync::atomic::Ordering::Release,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+/// Clears the encode window once `serial` is in [`flights`].
+pub(crate) fn encoding_pushed(serial: u64) {
+    let _ = ENCODING.compare_exchange(
+        serial,
+        u64::MAX,
+        std::sync::atomic::Ordering::Release,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Whether every command buffer with serial below `mark` has finished (or been paid as lost),
+/// including one still being encoded and not yet pushed to [`flights`].
 pub(crate) fn work_done(mark: u64) -> bool {
+    let encoding = ENCODING.load(std::sync::atomic::Ordering::Acquire);
+    if encoding != u64::MAX && encoding < mark {
+        return false;
+    }
     flights().iter().all(|f| f.serial >= mark)
 }
 
@@ -9238,6 +9279,61 @@ mod heap_set_tests {
             landed(serial2, 0, false);
             assert!(let_go(&m, || view_a.load().is_none() && view_b.load().is_none()));
         }
+    }
+
+    #[test]
+    fn work_done_is_false_while_a_serial_is_still_encoding() {
+        let _order = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _encoding = EncodingSerial::start(serial);
+        let mark = work_mark();
+        assert!(
+            !work_done(mark),
+            "empty flights during encode must not count as work_done"
+        );
+        encoding_pushed(serial);
+        assert!(work_done(mark), "cleared encode window with no flights is done");
+    }
+
+    #[test]
+    fn heap_drop_parks_while_serial_is_encoding_even_if_flights_empty() {
+        let _force = force_defer_typed_views(true);
+        let _order = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let m = Metal::new().unwrap().with_heap_sets();
+        let heap = m.create_heap(HeapKind::Resource, 1).unwrap();
+        let Some(set) = heap.set.clone() else { return };
+        let heap_buf_weak = objc2::rc::Weak::from_retained(heap.buf());
+        let tex = m.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 2, 2)).unwrap();
+        let tex_weak = objc2::rc::Weak::from_retained(&tex.tex);
+        m.write_texture(&heap, 0, &tex, 0.0);
+        drop(tex);
+        m.use_heap_cb(&heap, &mut Vec::new(), |_| {});
+
+        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _encoding = EncodingSerial::start(serial);
+        drop(heap);
+        m.let_go_of_done();
+        assert_eq!(set.allocationCount(), 2, "heap must stay parked during encode window");
+        assert!(heap_buf_weak.load().is_some());
+        assert!(tex_weak.load().is_some());
+
+        encoding_pushed(serial);
+        let owed = std::sync::Arc::new(Owed::of(Vec::new(), &[], 0));
+        flights().push_back(Flight {
+            serial,
+            queue: 0,
+            since: std::time::Instant::now(),
+            owed,
+            order_wait: None,
+            order_signal: None,
+            fill_addrs: Vec::new(),
+        });
+        assert!(
+            set.allocationCount() == 2 && heap_buf_weak.load().is_some(),
+            "still held until the CB finishes"
+        );
+        landed(serial, 0, false);
+        assert!(let_go(&m, || set.allocationCount() == 0 && heap_buf_weak.load().is_none() && tex_weak.load().is_none()));
     }
 
     #[test]

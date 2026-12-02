@@ -3064,3 +3064,40 @@ fn heap_memory_backing_multiple_placed_own_buffers_waits_for_every_wrap() {
     drop(ready);
     assert!(freed.load(Ordering::Acquire));
 }
+
+#[test]
+fn live_own_wrap_defer_carries_gpu_mark_and_retargets_at_release() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let _force = super::force_defer_own_buffer(true);
+    let h = NativeHost::new(Recording::default());
+    h.backend.work.set(Some((7, 0)));
+    let freed = Arc::new(AtomicBool::new(false));
+    let raw = {
+        let f = freed.clone();
+        crate::resource::RawMemory::zeroed_with_drop(65536, 65536, move || f.store(true, Ordering::Release))
+    };
+    let addr = raw.address();
+    const KEY: usize = 0xBEEF_0030;
+    h.register_own_buffer(KEY, addr, 65536);
+    let _ = h.resolve(addr, 64).unwrap();
+    assert!(h.defer_or_return_memory(raw).is_none());
+    let marks = h.held_wait_marks_for_test();
+    assert_eq!(marks, vec![Some(7)], "live wrap must carry work_mark, not None");
+
+    h.backend.work.set(Some((9, 0)));
+    h.release_resource(KEY);
+    assert_eq!(
+        h.held_wait_marks_for_test(),
+        vec![Some(9)],
+        "release retargets held waits to the release-time mark"
+    );
+    assert!(h.take_ready_memory().is_empty());
+    assert!(!freed.load(Ordering::Acquire));
+    h.backend.work.set(Some((9, 9)));
+    let ready = h.take_ready_memory();
+    assert_eq!(ready.len(), 1);
+    drop(ready);
+    assert!(freed.load(Ordering::Acquire));
+}
