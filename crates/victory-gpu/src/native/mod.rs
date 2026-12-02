@@ -72,6 +72,7 @@ pub(crate) mod resource_local;
 pub(crate) mod heap_mirror;
 pub(crate) mod inplace_entries;
 pub(crate) mod mapped_read;
+pub(crate) mod share_root;
 pub mod host;
 pub mod list;
 pub mod memory;

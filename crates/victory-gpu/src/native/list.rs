@@ -1339,7 +1339,7 @@ type DepthClear<T> = (Rc<T>, Option<f32>, Option<u8>);
 pub enum Cmd<B: GraphicsBackend> {
     Dispatch {
         pso: Rc<ComputePso<B>>,
-        root: Vec<Option<Root<B>>>,
+        root: Rc<Vec<Option<Root<B>>>>,
         heaps: Heaps<B>,
         groups: [usize; 3],
         /// The thread counts of a dispatch that gives them (`DispatchX` with thread dimensions),
@@ -1405,7 +1405,7 @@ pub enum Cmd<B: GraphicsBackend> {
         pso: Rc<B::RenderPipeline>,
         binding: Option<Rc<Binding>>,
         topology: Topology,
-        root: Vec<Option<Root<B>>>,
+        root: Rc<Vec<Option<Root<B>>>>,
         heaps: Heaps<B>,
         targets: Targets<B>,
         vertex: Vec<(usize, u64, u32)>,
@@ -1610,6 +1610,8 @@ struct State<B: GraphicsBackend> {
     graphics_binding: Option<Rc<Binding>>,
     compute_root: Vec<Option<Root<B>>>,
     graphics_root: Vec<Option<Root<B>>>,
+    shared_compute_root: Option<Rc<Vec<Option<Root<B>>>>>,
+    shared_graphics_root: Option<Rc<Vec<Option<Root<B>>>>>,
     heaps: Heaps<B>,
     targets: Targets<B>,
     vertex: BTreeMap<usize, (u64, u32)>,
@@ -1635,6 +1637,17 @@ fn set<B: GraphicsBackend>(root: &mut Vec<Option<Root<B>>>, slot: usize, value: 
     root[slot] = Some(value);
 }
 
+fn invalidate_shared_root<B: GraphicsBackend>(
+    compute: bool,
+    state: &mut State<B>,
+) {
+    if compute {
+        state.shared_compute_root = None;
+    } else {
+        state.shared_graphics_root = None;
+    }
+}
+
 impl<B: GraphicsBackend> Default for NativeList<B> {
     fn default() -> Self {
         NativeList {
@@ -1647,6 +1660,8 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
                 graphics_binding: None,
                 compute_root: Vec::new(),
                 graphics_root: Vec::new(),
+                shared_compute_root: None,
+                shared_graphics_root: None,
                 heaps: (None, None),
                 targets: Targets {
                     color: Vec::new(),
@@ -1713,6 +1728,7 @@ impl<B: GraphicsBackend> NativeList<B> {
             &mut self.state.graphics_root
         };
         set(roots, slot, Root::PendingTable(handle));
+        invalidate_shared_root(compute, &mut self.state);
     }
 
     /// `Reset`: forget everything recorded and set.
@@ -1787,6 +1803,7 @@ impl<B: GraphicsBackend> NativeList<B> {
             slot,
             Root::Constants(words.to_vec()),
         );
+        invalidate_shared_root(true, &mut self.state);
     }
 
     /// `SetComputeRoot32BitConstant(s)` / `SetGraphicsRoot32BitConstant(s)` at `offset` words into
@@ -1806,11 +1823,13 @@ impl<B: GraphicsBackend> NativeList<B> {
         }
         all[offset..offset + words.len()].copy_from_slice(words);
         set(root, slot, Root::Constants(all));
+        invalidate_shared_root(compute, &mut self.state);
     }
 
     /// `SetComputeRootShaderResourceView` / `UnorderedAccessView` / `ConstantBufferView`.
     pub fn set_compute_root_view(&mut self, slot: usize, address: u64) {
         set(&mut self.state.compute_root, slot, Root::View(address));
+        invalidate_shared_root(true, &mut self.state);
     }
 
     /// `SetComputeRootDescriptorTable`.
@@ -1820,6 +1839,7 @@ impl<B: GraphicsBackend> NativeList<B> {
             slot,
             Root::Table(heap.clone(), index),
         );
+        invalidate_shared_root(true, &mut self.state);
     }
 
     pub fn set_graphics_root_constants(&mut self, slot: usize, words: &[u32]) {
@@ -1828,10 +1848,12 @@ impl<B: GraphicsBackend> NativeList<B> {
             slot,
             Root::Constants(words.to_vec()),
         );
+        invalidate_shared_root(false, &mut self.state);
     }
 
     pub fn set_graphics_root_view(&mut self, slot: usize, address: u64) {
         set(&mut self.state.graphics_root, slot, Root::View(address));
+        invalidate_shared_root(false, &mut self.state);
     }
 
     pub fn set_graphics_root_table(&mut self, slot: usize, heap: &Rc<NativeHeap<B>>, index: usize) {
@@ -1840,6 +1862,7 @@ impl<B: GraphicsBackend> NativeList<B> {
             slot,
             Root::Table(heap.clone(), index),
         );
+        invalidate_shared_root(false, &mut self.state);
     }
 
     /// `Dispatch`. Needs the compute pipeline set.
@@ -1888,9 +1911,13 @@ impl<B: GraphicsBackend> NativeList<B> {
         if indirect.is_none() && groups.contains(&0) {
             return Ok(());
         }
+        let root = super::share_root::snap(
+            &self.state.compute_root,
+            &mut self.state.shared_compute_root,
+        );
         self.cmds.push(Cmd::Dispatch {
             pso,
-            root: self.state.compute_root.clone(),
+            root,
             heaps: self.state.heaps.clone(),
             groups,
             threads,
@@ -2259,11 +2286,15 @@ impl<B: GraphicsBackend> NativeList<B> {
             .graphics
             .clone()
             .ok_or("draw without a graphics pipeline")?;
+        let root = super::share_root::snap(
+            &self.state.graphics_root,
+            &mut self.state.shared_graphics_root,
+        );
         self.cmds.push(Cmd::Draw {
             pso,
             binding: self.state.graphics_binding.clone(),
             topology,
-            root: self.state.graphics_root.clone(),
+            root,
             heaps: self.state.heaps.clone(),
             targets: self.state.targets.clone(),
             // A mesh dispatch reads no vertex or index buffers: stale ones are not resolved.
