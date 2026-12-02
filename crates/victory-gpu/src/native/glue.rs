@@ -900,9 +900,10 @@ fn with_plain_list<R>(this: This, f: impl FnOnce(&mut MetalList) -> R) -> Option
 /// calls came. Submissions, queue signals and waits, queue releases and presents all go through
 /// the one [`Fifo`], so a fence is signalled only after the work submitted before it.
 enum Job {
-    /// `(list, Some(recording))`, or `(list, None)` to re-execute a kept recording.
-    Submit { queue: usize, lists: Vec<(usize, Option<MetalList>)> },
-    ForgetList(usize),
+    /// `(list, generation, Some(recording))`, or `(list, generation, None)` to re-execute a kept recording.
+    Submit { queue: usize, lists: Vec<(usize, u64, Option<MetalList>)> },
+    /// Drop the kept recording for `list` only when its generation still matches.
+    ForgetList { list: usize, generation: u64 },
     Signal { queue: usize, fence: usize, initial: u64, value: u64 },
     Wait { queue: usize, fence: usize, initial: u64, value: u64 },
     QueueReleased(usize),
@@ -914,7 +915,7 @@ impl Job {
     fn kind(&self) -> &'static str {
         match self {
             Job::Submit { .. } => "submit",
-            Job::ForgetList(_) => "forget_list",
+            Job::ForgetList { .. } => "forget_list",
             Job::Signal { .. } => "signal",
             Job::Wait { .. } => "wait",
             Job::QueueReleased(_) => "queue_released",
@@ -924,23 +925,37 @@ impl Job {
     }
 }
 
-/// Recordings the submit thread has run, by list: D3D12 lets a closed list be executed again
-/// without `Reset`. Dropped on `Reset` or release ([`Job::ForgetList`]) or when re-recorded.
-struct Kept<T>(std::collections::HashMap<usize, T>);
+/// Recordings the submit thread has run, by list pointer + generation: D3D12 lets a closed list
+/// be executed again without `Reset`. Dropped on `Reset` or release ([`Job::ForgetList`]) or when
+/// re-recorded. The generation stops a stale forget from wiping a new list that reused the pointer.
+struct Kept<T>(std::collections::HashMap<usize, (u64, T)>);
 
 impl<T> Kept<T> {
-    fn store(&mut self, lists: Vec<(usize, Option<T>)>) -> (Vec<usize>, Vec<T>) {
+    fn store(&mut self, lists: Vec<(usize, u64, Option<T>)>) -> (Vec<(usize, u64)>, Vec<T>) {
         let mut replaced = Vec::new();
         let keys = lists
             .into_iter()
-            .map(|(key, recording)| {
-                replaced.extend(recording.and_then(|r| self.0.insert(key, r)));
-                key
+            .map(|(key, generation, recording)| {
+                if let Some(r) = recording {
+                    if let Some((_, old)) = self.0.insert(key, (generation, r)) {
+                        replaced.push(old);
+                    }
+                }
+                (key, generation)
             })
             .collect();
         (keys, replaced)
     }
+
+    fn forget(&mut self, list: usize, generation: u64) -> Option<T> {
+        match self.0.get(&list) {
+            Some((g, _)) if *g == generation => self.0.remove(&list).map(|(_, t)| t),
+            _ => None,
+        }
+    }
 }
+
+static SUBMIT_LIST_GEN: AtomicUsize = AtomicUsize::new(1);
 
 thread_local! {
     static KEPT: std::cell::RefCell<Kept<MetalList>> = std::cell::RefCell::new(Kept(std::collections::HashMap::new()));
@@ -1069,19 +1084,22 @@ fn run_job(job: Job) {
                 let mut kept = kept.borrow_mut();
                 let (keys, replaced) = kept.store(lists);
                 replaced.into_iter().for_each(retire_list);
-                let owned: Vec<MetalList> = keys.iter().filter_map(|k| kept.0.remove(k)).collect();
+                let owned: Vec<MetalList> = keys
+                    .iter()
+                    .filter_map(|(k, _)| kept.0.remove(k).map(|(_, rec)| rec))
+                    .collect();
                 (keys, owned)
             });
             submit_now(queue as This, &mut Lists::Owned(&mut owned));
             KEPT.with(|kept| {
                 let mut kept = kept.borrow_mut();
-                for (k, rec) in keys.into_iter().zip(owned) {
-                    kept.0.insert(k, rec);
+                for ((k, generation), rec) in keys.into_iter().zip(owned) {
+                    kept.0.insert(k, (generation, rec));
                 }
             });
         }
-        Job::ForgetList(list) => {
-            if let Some(recording) = KEPT.with(|kept| kept.borrow_mut().0.remove(&list)) {
+        Job::ForgetList { list, generation } => {
+            if let Some(recording) = KEPT.with(|kept| kept.borrow_mut().forget(list, generation)) {
                 retire_list(recording);
             }
         }
@@ -1176,11 +1194,13 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                     WARNED.call_once(|| {
                         tracing::warn!("a list executed again without Reset: resubmitting its kept recording")
                     });
-                    return (l as usize, None);
+                    return (l as usize, list.submit_generation, None);
                 }
                 let recording = std::mem::take(&mut *list);
+                let generation = SUBMIT_LIST_GEN.fetch_add(1, Ordering::Relaxed) as u64;
                 list.taken = true;
-                (l as usize, Some(recording))
+                list.submit_generation = generation;
+                (l as usize, generation, Some(recording))
             })
             .collect();
         apply_drew();
@@ -1196,9 +1216,17 @@ pub(crate) fn forget_list(this: This) {
         return;
     }
     let Some(w) = submit_worker() else { return };
-    if crate::list::native(this).lock().unwrap_or_else(|e| e.into_inner()).taken {
-        enqueue(w, Job::ForgetList(this as usize));
-    }
+    let generation = {
+        let list = crate::list::native(this).lock().unwrap_or_else(|e| e.into_inner());
+        if !list.taken {
+            return;
+        }
+        list.submit_generation
+    };
+    // Enqueue then drain: release/reset must not free or reuse `this` while ForgetList is pending
+    // (a new list at the same pointer would otherwise lose its kept recording).
+    enqueue(w, Job::ForgetList { list: this as usize, generation });
+    flush(w);
 }
 
 fn apply_drew() {
@@ -7184,13 +7212,24 @@ mod flow_tests {
     #[test]
     fn a_list_executed_again_resubmits_its_kept_recording() {
         let mut kept = Kept(std::collections::HashMap::new());
-        let (keys, replaced) = kept.store(vec![(1, Some("draws")), (2, Some("more"))]);
-        assert_eq!((keys, replaced), (vec![1, 2], vec![]));
-        let (keys, replaced) = kept.store(vec![(1, None)]);
-        assert_eq!((keys, replaced), (vec![1], vec![]));
-        assert_eq!(kept.0.get(&1), Some(&"draws"));
-        let (_, replaced) = kept.store(vec![(1, Some("again"))]);
+        let (keys, replaced) = kept.store(vec![(1, 10, Some("draws")), (2, 11, Some("more"))]);
+        assert_eq!((keys, replaced), (vec![(1, 10), (2, 11)], vec![]));
+        let (keys, replaced) = kept.store(vec![(1, 10, None)]);
+        assert_eq!((keys, replaced), (vec![(1, 10)], vec![]));
+        assert_eq!(kept.0.get(&1), Some(&(10, "draws")));
+        let (_, replaced) = kept.store(vec![(1, 12, Some("again"))]);
         assert_eq!(replaced, vec!["draws"]);
+    }
+
+    #[test]
+    fn a_stale_forget_does_not_drop_a_reused_pointer_recording() {
+        let mut kept = Kept(std::collections::HashMap::new());
+        let _ = kept.store(vec![(0x100, 1, Some("old"))]);
+        let _ = kept.store(vec![(0x100, 2, Some("new"))]);
+        assert_eq!(kept.forget(0x100, 1), None, "stale ForgetList must not wipe gen 2");
+        assert_eq!(kept.0.get(&0x100).map(|(g, r)| (*g, *r)), Some((2, "new")));
+        assert_eq!(kept.forget(0x100, 2), Some("new"));
+        assert!(kept.0.is_empty());
     }
 
     #[test]

@@ -73,6 +73,9 @@ pub struct TitleList<B: GraphicsBackend> {
     /// The recording was moved to the submit thread (`VICTORY_SUBMIT_THREAD`); until `Reset`,
     /// another submission of the list reuses the kept recording.
     pub taken: bool,
+    /// Generation paired with [`Self::taken`] so a queued `ForgetList` cannot drop a newer
+    /// recording if the list pointer was reused after release.
+    pub submit_generation: u64,
     /// `VICTORY_PENDING_LOCAL` LOCK_BATCH ops for this list (drained under TITLE in glue).
     pub(crate) pending_local: Vec<PendingLocalOp>,
 }
@@ -140,6 +143,7 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
             strides: Vec::new(),
             target_keys: Vec::new(),
             taken: false,
+            submit_generation: 0,
             pending_local: Vec::new(),
         }
     }
