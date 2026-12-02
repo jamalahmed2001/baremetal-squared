@@ -7,7 +7,7 @@
 //! and presents it after the work already submitted to the queue.
 
 use crate::metal::{Metal, Queue};
-use crate::frame_time::{Metric, Timer};
+use crate::frame_time::{self, Metric, Timer};
 use crate::gfx::{Encoding, Texture};
 use crate::resources::{PresentBackend};
 use objc2::rc::Retained;
@@ -22,6 +22,8 @@ use std::cell::RefCell;
 use baremetal_core::fast_hash::HashMap;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// Draws a texture over the whole target. Compiled by Metal's own compiler at run time (this is
 /// the one shader of the backend that is not converted DXIL).
@@ -43,6 +45,78 @@ fragment float4 present_fragment(Out in [[stage_in]], texture2d<float> source [[
 "#;
 
 type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
+type CommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
+
+#[derive(Default)]
+struct GpuCadence {
+    last: Option<(u64, f64)>,
+    period: Option<f64>,
+}
+
+impl GpuCadence {
+    fn record(&mut self, frame: u64, end: f64) {
+        if !end.is_finite() || end <= 0.0 {
+            return;
+        }
+        if let Some((previous_frame, previous_end)) = self.last {
+            if frame <= previous_frame || end <= previous_end {
+                return;
+            }
+            // Present blits mark the end of frames. Their spacing covers all work
+            // between presents, rather than timing only the copy into the drawable.
+            let elapsed = end - previous_end;
+            self.period = if frame == previous_frame + 1 && elapsed < 1.0 {
+                let sample = elapsed.clamp(1.0 / 240.0, 0.250);
+                Some(self.period.map_or(sample, |period| period * 0.75 + sample * 0.25))
+            } else {
+                // Skip a hidden, failed or paused frame as a cadence sample.
+                None
+            };
+        }
+        self.last = Some((frame, end));
+    }
+}
+
+#[derive(Default)]
+enum Pacing {
+    #[default]
+    Off,
+    Gpu(Arc<Mutex<GpuCadence>>),
+    Complete {
+        previous: RefCell<Option<CommandBuffer>>,
+        deferred: std::cell::Cell<Option<Instant>>,
+    },
+}
+
+impl Pacing {
+    fn from_switch(value: &str) -> Self {
+        match value.trim() {
+            "gpu" => Self::Gpu(Default::default()),
+            "complete" => Self::Complete { previous: Default::default(), deferred: Default::default() },
+            _ => Self::Off,
+        }
+    }
+
+    fn ready(&self) -> bool {
+        let Self::Complete { previous, deferred } = self else { return true };
+        let mut previous = previous.borrow_mut();
+        if previous.as_ref().is_some_and(|cb| {
+            !matches!(cb.status(), MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error)
+        }) {
+            let started = deferred.get().unwrap_or_else(Instant::now);
+            deferred.set(Some(started));
+            // Metal can fail to report a lost buffer. Keep the hold bounded.
+            if started.elapsed() < std::time::Duration::from_secs(1) {
+                return false;
+            }
+        }
+        previous.take();
+        if let Some(started) = deferred.take() {
+            frame_time::count(Metric::PresentCompletionWait, started.elapsed().as_nanos() as u64);
+        }
+        true
+    }
+}
 
 /// Whether the window showing the surfaces is minimised or wholly covered (its event loop says,
 /// [`set_window_hidden`]). macOS then hands out few drawables or none, and a present that waited
@@ -122,6 +196,7 @@ pub struct Surface {
     last: RefCell<Option<Retained<ProtocolObject<dyn MTLTexture>>>>,
     /// Frames presented.
     frames: std::cell::Cell<u64>,
+    pacing: Pacing,
     /// `BAREMETAL_COUNT_GREEN` state: pixel probes of frames the GPU has not finished, and pacing.
     green: RefCell<GreenCount>,
 }
@@ -371,6 +446,9 @@ impl PresentBackend for Metal {
             pipelines: RefCell::default(),
             last: RefCell::default(),
             frames: Default::default(),
+            pacing: Pacing::from_switch(
+                &baremetal_core::switches::PRESENT_PACING.var().unwrap_or_default(),
+            ),
             green: Default::default(),
         })
     }
@@ -404,6 +482,11 @@ impl PresentBackend for Metal {
                 surface.green.borrow_mut().presented();
             }
             return Ok(true);
+        }
+        // The title pump can retry a held present without sleeping under the title lock
+        // or asking for another drawable while the previous blit is still in flight.
+        if !surface.pacing.ready() {
+            return Ok(false);
         }
         let hdr = hdr_source(reporting_hdr(), first.view_without_srgb(self).pixelFormat());
         if !surface.acquiring.replace(true) {
@@ -472,19 +555,42 @@ impl PresentBackend for Metal {
                 // SAFETY: Metal copies the block before returning.
                 unsafe { presentable.addPresentedHandler(&*presented as *const _ as *mut _) };
             }
-            cb.presentDrawable(presentable);
-            if let Some(started) = crate::frame_time::start() {
-                let timing = crate::frame_time::GpuSubmission::begin(started);
+            let cadence = if let Pacing::Gpu(cadence) = &surface.pacing {
+                Some(Arc::clone(cadence))
+            } else {
+                None
+            };
+            let period = cadence.as_ref().and_then(|cadence| cadence.lock().unwrap().period);
+            if let Some(period) = period {
+                cb.presentDrawable_afterMinimumDuration(presentable, period);
+                frame_time::count(Metric::PacedDelay, (period * 1e9).round() as u64);
+            } else {
+                cb.presentDrawable(presentable);
+            }
+            let timing = frame_time::start().map(frame_time::GpuSubmission::begin);
+            if timing.is_some() || cadence.is_some() {
+                let frame = surface.frames.get() + 1;
                 let completed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                     // SAFETY: Metal passes the command buffer that completed.
                     let done = unsafe { done.as_ref() };
-                    timing.execution(done.GPUStartTime(), done.GPUEndTime());
+                    let end = done.GPUEndTime();
+                    if let Some(timing) = &timing {
+                        timing.present_completed(done.GPUStartTime(), end);
+                    }
+                    if let Some(cadence) = &cadence
+                        && done.status() == MTLCommandBufferStatus::Completed
+                    {
+                        cadence.lock().unwrap().record(frame, end);
+                    }
                 });
                 // SAFETY: Metal retains the completion block until the callback runs.
                 unsafe { cb.addCompletedHandler(&*completed as *const _ as *mut _) };
             }
             self.track_texture_present(&cb, sources);
             cb.commit();
+            if let Pacing::Complete { previous, .. } = &surface.pacing {
+                *previous.borrow_mut() = Some(cb.clone());
+            }
             if counting_green() {
                 let mut g = surface.green.borrow_mut();
                 if let Some((buf, bgra)) = probe {
@@ -533,6 +639,92 @@ mod tests {
     use super::*;
     use crate::backend::ComputeBackend;
     use crate::resources::{Format, ResourceBackend, TextureDesc};
+
+    #[test]
+    fn gpu_cadence_smooths_and_bounds_consecutive_completions() {
+        let mut cadence = GpuCadence::default();
+        cadence.record(1, 1.0);
+        assert_eq!(cadence.period, None);
+        cadence.record(2, 1.125);
+        assert_eq!(cadence.period, Some(0.125));
+        cadence.record(3, 1.625);
+        assert_eq!(cadence.period, Some(0.15625));
+        cadence.record(4, f64::NAN);
+        cadence.record(2, 1.75);
+        cadence.record(4, 1.5);
+        assert_eq!(cadence.last, Some((3, 1.625)));
+        cadence.record(5, 1.75);
+        assert_eq!(cadence.period, None);
+        cadence.record(6, 1.751);
+        assert_eq!(cadence.period, Some(1.0 / 240.0));
+        cadence.record(7, 3.0);
+        assert_eq!(cadence.period, None);
+    }
+
+    #[test]
+    fn pacing_requires_an_explicit_mode() {
+        for value in ["", "off", "0", "1", "unknown"] {
+            assert!(matches!(Pacing::from_switch(value), Pacing::Off));
+        }
+        assert!(matches!(Pacing::from_switch("gpu"), Pacing::Gpu(_)));
+        assert!(matches!(Pacing::from_switch("complete"), Pacing::Complete { .. }));
+    }
+
+    #[test]
+    fn gpu_pacing_measures_blit_completion_and_presents_with_a_period() {
+        let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else { return };
+        let layer = metal.create_layer(4, 4);
+        let mut surface = metal.create_surface(layer.as_ptr()).unwrap();
+        let cadence = Arc::new(Mutex::new(GpuCadence::default()));
+        surface.pacing = Pacing::Gpu(Arc::clone(&cadence));
+        let queue = metal.create_queue().unwrap();
+        let source = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
+        metal.upload_texture(&source, 0, 0, &[255, 0, 0, 255].repeat(16), 16, 64);
+
+        for frame in 1..=3 {
+            metal.present(&queue, &surface, &[&source]).unwrap();
+            let deadline = Instant::now() + std::time::Duration::from_secs(2);
+            while cadence.lock().unwrap().last.map(|(n, _)| n) != Some(frame) {
+                assert!(Instant::now() < deadline, "present {frame} never completed");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            if frame >= 2 {
+                assert!(cadence.lock().unwrap().period.is_some());
+            }
+        }
+        // The third frame used Metal's minimum-duration path.
+        let (_, _, bgra) = surface.read_last().unwrap();
+        assert_eq!(&bgra[..4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn completion_pacing_defers_until_the_previous_blit_finishes() {
+        let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else { return };
+        let layer = metal.create_layer(4, 4);
+        let mut surface = metal.create_surface(layer.as_ptr()).unwrap();
+        surface.pacing = Pacing::from_switch("complete");
+        let queue = metal.create_queue().unwrap();
+        let source = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
+        let gate = metal.dev.newSharedEvent().unwrap();
+        let first = queue.0.commandBuffer().unwrap();
+        first.encodeWaitForEvent_value(ProtocolObject::from_ref(&*gate), 1);
+        first.commit();
+        let presented = metal.present(&queue, &surface, &[&source]);
+        let deferred = metal.try_present(&queue, &surface, &[&source]);
+        let acquiring = surface.acquiring.get();
+        gate.setSignaledValue(1);
+
+        presented.unwrap();
+        assert_eq!(deferred, Ok(false));
+        assert!(!acquiring);
+        assert_eq!(surface.frames(), 1);
+        metal.present(&queue, &surface, &[&source]).unwrap();
+        assert_eq!(surface.frames(), 2);
+    }
 
     #[test]
     fn hdr_requires_opt_in_and_a_ten_bit_source() {

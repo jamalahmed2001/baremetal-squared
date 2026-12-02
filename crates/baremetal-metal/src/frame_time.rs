@@ -349,6 +349,10 @@ metrics! {
     CbLatency => ("cb_latency", Ms),
     CbLatencyMax => ("cb_latency_max", Ms),
     Present => ("present", Ms),
+    PresentGpuGap => ("present_gpu_gap", Ms),
+    PresentGpuSamples => ("present_gpu_samples", Count),
+    PacedDelay => ("paced_delay", Ms),
+    PresentCompletionWait => ("present_completion_wait", Ms),
     Drawable => ("drawable", Ms),
     FenceWait => ("fence_wait", Ms),
     FenceWaits => ("fence_waits", Count),
@@ -397,6 +401,7 @@ struct Counters {
     values: [AtomicU64; N],
     gpu_first: AtomicU64,
     gpu_last: AtomicU64,
+    present_gpu: Mutex<(u64, u64)>,
 }
 
 impl Counters {
@@ -405,6 +410,7 @@ impl Counters {
             values: [const { AtomicU64::new(0) }; N],
             gpu_first: AtomicU64::new(u64::MAX),
             gpu_last: AtomicU64::new(0),
+            present_gpu: Mutex::new((0, 0)),
         }
     }
 
@@ -421,8 +427,20 @@ impl Counters {
         self.gpu_last.fetch_max(last, Relaxed);
     }
 
+    fn present_gpu_gap(&self, gap: u64) {
+        let mut present = self.present_gpu.lock().unwrap_or_else(|e| e.into_inner());
+        present.0 += gap;
+        present.1 += 1;
+    }
+
     fn snapshot(&self) -> Snapshot {
-        let values = std::array::from_fn(|i| self.values[i].swap(0, Relaxed));
+        let mut values = std::array::from_fn(|i| self.values[i].swap(0, Relaxed));
+        // The sum and sample count must land on the same line.
+        let (gap, samples) = std::mem::take(
+            &mut *self.present_gpu.lock().unwrap_or_else(|e| e.into_inner()),
+        );
+        values[Metric::PresentGpuGap as usize] = gap;
+        values[Metric::PresentGpuSamples as usize] = samples;
         let first = self.gpu_first.swap(u64::MAX, Relaxed);
         let last = self.gpu_last.swap(0, Relaxed);
         Snapshot {
@@ -667,6 +685,25 @@ impl GpuSubmission {
         });
         intervals().gpu_end(self.submitted, host_clock(), execution);
     }
+
+    pub(crate) fn present_completed(&self, first: f64, last: f64) {
+        self.finish_idle(first, last);
+        self.execution(first, last);
+        if valid_timestamps(first, last)
+            && let Some(gap) = host_nanos(last).checked_sub(self.submitted)
+        {
+            TOTAL.present_gpu_gap(gap);
+        }
+    }
+
+    fn finish_idle(&self, first: f64, last: f64) {
+        if self.commit > 0.0 {
+            IN_FLIGHT.fetch_sub(1, Relaxed);
+            if valid_timestamps(first, last) {
+                CBS.lock().unwrap_or_else(|e| e.into_inner()).push([self.commit, first, last]);
+            }
+        }
+    }
 }
 
 fn valid_timestamps(first: f64, last: f64) -> bool {
@@ -682,13 +719,7 @@ pub(crate) fn completed(
     kernel_end: f64,
 ) {
     TOTAL.add(Metric::CbsDone, 1);
-    let commit = submission.commit;
-    if commit > 0.0 {
-        IN_FLIGHT.fetch_sub(1, Relaxed);
-        if gpu_start > 0.0 && gpu_end >= gpu_start {
-            CBS.lock().unwrap_or_else(|e| e.into_inner()).push([commit, gpu_start, gpu_end]);
-        }
-    }
+    submission.finish_idle(gpu_start, gpu_end);
     let latency = nanos(submission.started.elapsed());
     TOTAL.add(Metric::CbLatency, latency);
     TOTAL.max(Metric::CbLatencyMax, latency);
@@ -870,6 +901,8 @@ mod tests {
         counters.max(Metric::LockMaxHold, 1_500_000);
         counters.gpu_range(10_000_000, 12_000_000);
         counters.gpu_range(9_000_000, 11_000_000);
+        counters.present_gpu_gap(10_000_000);
+        counters.present_gpu_gap(20_000_000);
         let snapshot = counters.snapshot();
         assert_eq!(snapshot.values[Metric::Submits as usize], 3);
         assert_eq!(snapshot.values[Metric::LockHeld as usize], 3_500_000);
@@ -878,6 +911,7 @@ mod tests {
         let line = snapshot.to_string();
         assert!(line.contains(" lock_held=3.5"));
         assert!(line.contains(" submits=3 "));
+        assert!(line.contains(" present_gpu_gap=30.0 present_gpu_samples=2 "));
         assert!(line.ends_with(" gpu_span=3.0"));
         let empty = counters.snapshot();
         assert_eq!(empty.values, [0; N]);
