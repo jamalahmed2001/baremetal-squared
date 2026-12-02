@@ -12,10 +12,11 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::{BTreeMap, HashMap};
+use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Once, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::modules::xmem_physical::{self, Held, Owner, enter, tracing_owners};
 use victory_gpu::clock;
@@ -645,7 +646,9 @@ pub extern "system" fn SetEvent(handle: *mut c_void) -> i32 {
     };
     e.set();
     sync::signalled();
+    event_wake_note_set(handle as usize);
     jobwake_note(handle as usize, "SetEvent", e.is_manual());
+    jobtake_note_import();
     1
 }
 
@@ -655,6 +658,7 @@ pub extern "system" fn ResetEvent(handle: *mut c_void) -> i32 {
         return 0;
     };
     e.reset();
+    jobtake_note_import();
     1
 }
 
@@ -816,6 +820,12 @@ pub extern "system" fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32 
         set_error(ERROR_INVALID_HANDLE);
         return WAIT_FAILED;
     };
+    let is_event = matches!(&object, Waitable::Event(_));
+    let manual = matches!(&object, Waitable::Event(e) if e.is_manual());
+    if ms != 0 {
+        // Closing an awake window: next blocking wait = re-park (or take→park).
+        jobtake_before_wait();
+    }
     let got = if ms == 0 {
         object.try_take()
     } else {
@@ -824,13 +834,18 @@ pub extern "system" fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32 
     };
     watched(handle as usize, if got { "wait got it" } else { "wait timed out" }, ms);
     if ms != 0 {
-        let manual = matches!(&object, Waitable::Event(e) if e.is_manual());
         let kind = match &object {
             Waitable::Event(_) => "event",
             Waitable::Semaphore(_) => "sem",
             Waitable::Mutex(_) => "mutex",
         };
+        if got && is_event {
+            event_wake_note_wait(handle as usize);
+        }
         jobwake_wait(handle as usize, kind, manual, got, ms);
+        if got && is_event && !manual && ms == INFINITE {
+            jobtake_after_wake(handle as usize);
+        }
     }
     if got {
         WAIT_OBJECT_0
@@ -845,6 +860,111 @@ fn jobwake_on() -> bool {
         Ok(v) => v != "0",
         Err(_) => false,
     })
+}
+
+/// `VICTORY_EVENT_WAKE=stats|check`: coalesce-aware last-`SetEvent`→wait latency (off by default).
+/// `=check` is observe-only (same as stats); Event behaviour is unchanged.
+fn event_wake_stats_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_EVENT_WAKE") {
+        Ok(v) => event_wake_is_stats_value(&v),
+        Err(_) => false,
+    })
+}
+
+fn event_wake_is_stats_value(v: &str) -> bool {
+    matches!(v, "1" | "stats" | "check")
+}
+
+struct EventWakePending {
+    last_set: Instant,
+    sets: u32,
+}
+
+struct EventWakeBucket {
+    samples_us: Vec<u64>,
+    sets_at_wait: Vec<u32>,
+}
+
+static EVENT_WAKE_LAST: LazyLock<Mutex<HashMap<usize, EventWakePending>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static EVENT_WAKE_BUCKET: LazyLock<Mutex<EventWakeBucket>> = LazyLock::new(|| {
+    Mutex::new(EventWakeBucket {
+        samples_us: Vec::new(),
+        sets_at_wait: Vec::new(),
+    })
+});
+static EVENT_WAKE_SAMPLER: AtomicBool = AtomicBool::new(false);
+
+fn event_wake_ensure_sampler() {
+    if EVENT_WAKE_SAMPLER.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    std::thread::spawn(|| loop {
+        std::thread::sleep(Duration::from_secs(1));
+        if !event_wake_stats_on() {
+            continue;
+        }
+        let (mut samples, mut sets_at) = {
+            let mut b = lock(&EVENT_WAKE_BUCKET);
+            (
+                std::mem::take(&mut b.samples_us),
+                std::mem::take(&mut b.sets_at_wait),
+            )
+        };
+        if samples.is_empty() {
+            continue;
+        }
+        samples.sort_unstable();
+        sets_at.sort_unstable();
+        let n = samples.len();
+        let med = samples[n / 2];
+        let p95 = samples[(n.saturating_mul(95) / 100).min(n - 1)];
+        let sets_med = sets_at.get(sets_at.len() / 2).copied().unwrap_or(0);
+        tracing::warn!(
+            n,
+            last_set_us_med = med,
+            last_set_us_p95 = p95,
+            sets_pending_med = sets_med,
+            "eventwake"
+        );
+    });
+}
+
+fn event_wake_note_set(handle: usize) {
+    if !event_wake_stats_on() {
+        return;
+    }
+    event_wake_ensure_sampler();
+    let mut map = lock(&EVENT_WAKE_LAST);
+    match map.get_mut(&handle) {
+        Some(p) => {
+            p.last_set = Instant::now();
+            p.sets = p.sets.saturating_add(1);
+        }
+        None => {
+            map.insert(
+                handle,
+                EventWakePending {
+                    last_set: Instant::now(),
+                    sets: 1,
+                },
+            );
+        }
+    }
+}
+
+fn event_wake_note_wait(handle: usize) {
+    if !event_wake_stats_on() {
+        return;
+    }
+    let Some(pending) = lock(&EVENT_WAKE_LAST).remove(&handle) else {
+        return;
+    };
+    let us = pending.last_set.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+    let mut b = lock(&EVENT_WAKE_BUCKET);
+    b.samples_us.push(us);
+    b.sets_at_wait.push(pending.sets);
 }
 
 fn jobwake_note(handle: usize, what: &str, manual: bool) {
@@ -893,6 +1013,205 @@ fn jobwake_wait(handle: usize, kind: &str, manual: bool, got: bool, ms: u32) {
         tid = victory_platform::thread::current_id(),
         "jobwake wait"
     );
+}
+
+/// `VICTORY_TRACE_JOBTAKE=1`: wake→next-wait import count; 0 imports & <1ms = repark.
+fn jobtake_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_TRACE_JOBTAKE") {
+        Ok(v) => v != "0",
+        Err(_) => false,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct JobtakeTls {
+    awake: bool,
+    imports: u32,
+    wake_ns: u64,
+}
+
+impl JobtakeTls {
+    const fn new() -> Self {
+        Self {
+            awake: false,
+            imports: 0,
+            wake_ns: 0,
+        }
+    }
+}
+
+thread_local! {
+    static JOBTAKE_TLS: Cell<JobtakeTls> = const { Cell::new(JobtakeTls::new()) };
+}
+
+struct JobtakeBucket {
+    wakes: u64,
+    takes: u64,
+    reparks: u64,
+    imports: u64,
+}
+
+static JOBTAKE_TOTAL: LazyLock<Mutex<JobtakeBucket>> =
+    LazyLock::new(|| Mutex::new(JobtakeBucket { wakes: 0, takes: 0, reparks: 0, imports: 0 }));
+static JOBTAKE_BY_TID: LazyLock<Mutex<HashMap<u32, JobtakeBucket>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static JOBTAKE_SAMPLER: AtomicBool = AtomicBool::new(false);
+
+fn jobtake_mono_ns() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_nanos()
+        .min(u128::from(u64::MAX)) as u64
+}
+
+fn jobtake_ensure_sampler() {
+    if JOBTAKE_SAMPLER.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    static START: Once = Once::new();
+    START.call_once(|| {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(Duration::from_secs(1));
+            if !jobtake_on() {
+                continue;
+            }
+            let (wakes, takes, reparks, imports) = {
+                let mut t = lock(&JOBTAKE_TOTAL);
+                let out = (t.wakes, t.takes, t.reparks, t.imports);
+                *t = JobtakeBucket {
+                    wakes: 0,
+                    takes: 0,
+                    reparks: 0,
+                    imports: 0,
+                };
+                out
+            };
+            if wakes == 0 && takes == 0 && reparks == 0 {
+                continue;
+            }
+            let per = {
+                let mut map = lock(&JOBTAKE_BY_TID);
+                let mut rows: Vec<(u32, JobtakeBucket)> = map
+                    .drain()
+                    .map(|(tid, b)| (tid, b))
+                    .collect();
+                rows.sort_by_key(|(tid, _)| *tid);
+                rows
+            };
+            let mut workers = String::new();
+            for (i, (tid, b)) in per.into_iter().enumerate() {
+                if i > 0 {
+                    workers.push(' ');
+                }
+                workers.push_str(&format!(
+                    "{tid:#x}:w{}t{}r{}i{}",
+                    b.wakes, b.takes, b.reparks, b.imports
+                ));
+            }
+            tracing::warn!(
+                wakes,
+                takes,
+                reparks,
+                imports,
+                workers = workers.as_str(),
+                "jobtake"
+            );
+        });
+    });
+}
+
+fn jobtake_is_take(imports: u32, elapsed_ns: u64) -> bool {
+    imports > 0 || elapsed_ns >= 1_000_000
+}
+
+fn jobtake_note_import() {
+    if !jobtake_on() {
+        return;
+    }
+    JOBTAKE_TLS.with(|c| {
+        let mut s = c.get();
+        if !s.awake {
+            return;
+        }
+        s.imports = s.imports.saturating_add(1);
+        c.set(s);
+    });
+}
+
+fn jobtake_after_wake(_handle: usize) {
+    if !jobtake_on() {
+        return;
+    }
+    jobtake_ensure_sampler();
+    let tid = thread::current_id();
+    JOBTAKE_TLS.with(|c| {
+        c.set(JobtakeTls {
+            awake: true,
+            imports: 0,
+            wake_ns: jobtake_mono_ns(),
+        });
+    });
+    {
+        let mut t = lock(&JOBTAKE_TOTAL);
+        t.wakes = t.wakes.saturating_add(1);
+    }
+    {
+        let mut map = lock(&JOBTAKE_BY_TID);
+        let b = map.entry(tid).or_insert(JobtakeBucket {
+            wakes: 0,
+            takes: 0,
+            reparks: 0,
+            imports: 0,
+        });
+        b.wakes = b.wakes.saturating_add(1);
+    }
+}
+
+fn jobtake_before_wait() {
+    if !jobtake_on() {
+        return;
+    }
+    let (awake, imports, wake_ns) = JOBTAKE_TLS.with(|c| {
+        let s = c.get();
+        if !s.awake {
+            return (false, 0u32, 0u64);
+        }
+        c.set(JobtakeTls::new());
+        (true, s.imports, s.wake_ns)
+    });
+    if !awake {
+        return;
+    }
+    let elapsed_ns = jobtake_mono_ns().saturating_sub(wake_ns);
+    let take = jobtake_is_take(imports, elapsed_ns);
+    let tid = thread::current_id();
+    {
+        let mut t = lock(&JOBTAKE_TOTAL);
+        if take {
+            t.takes = t.takes.saturating_add(1);
+        } else {
+            t.reparks = t.reparks.saturating_add(1);
+        }
+        t.imports = t.imports.saturating_add(u64::from(imports));
+    }
+    {
+        let mut map = lock(&JOBTAKE_BY_TID);
+        let b = map.entry(tid).or_insert(JobtakeBucket {
+            wakes: 0,
+            takes: 0,
+            reparks: 0,
+            imports: 0,
+        });
+        if take {
+            b.takes = b.takes.saturating_add(1);
+        } else {
+            b.reparks = b.reparks.saturating_add(1);
+        }
+        b.imports = b.imports.saturating_add(u64::from(imports));
+    }
 }
 
 static LEDGER: LazyLock<Mutex<HashMap<usize, (Vec<usize>, u64, u64)>>> = LazyLock::new(Default::default);
@@ -1795,6 +2114,50 @@ mod memory_tests {
         assert!(
             elapsed < std::time::Duration::from_millis(500),
             "Sleep(0)×10k must be yield-cheap, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn jobtake_classifies_empty_repark_vs_take() {
+        assert!(!jobtake_is_take(0, 0));
+        assert!(!jobtake_is_take(0, 999_999));
+        assert!(jobtake_is_take(1, 0));
+        assert!(jobtake_is_take(0, 1_000_000));
+        assert!(jobtake_is_take(3, 50));
+    }
+
+    #[test]
+    fn event_wake_stats_values_and_last_set_wins() {
+        assert!(event_wake_is_stats_value("stats"));
+        assert!(event_wake_is_stats_value("check"));
+        assert!(event_wake_is_stats_value("1"));
+        assert!(!event_wake_is_stats_value("0"));
+        assert!(!event_wake_is_stats_value("off"));
+
+        // Coalesce: two Sets, one wait sample uses the later Instant.
+        let handle = 0x51a1usize;
+        {
+            let mut map = lock(&EVENT_WAKE_LAST);
+            map.insert(
+                handle,
+                EventWakePending {
+                    last_set: Instant::now() - Duration::from_millis(40),
+                    sets: 1,
+                },
+            );
+        }
+        {
+            let mut map = lock(&EVENT_WAKE_LAST);
+            let p = map.get_mut(&handle).expect("pending");
+            p.last_set = Instant::now();
+            p.sets = p.sets.saturating_add(1);
+        }
+        let pending = lock(&EVENT_WAKE_LAST).remove(&handle).expect("pending");
+        assert_eq!(pending.sets, 2);
+        let us = pending.last_set.elapsed().as_micros();
+        assert!(
+            us < 5_000,
+            "last-Set sample must ignore the stale first Set, got {us}us"
         );
     }
 }
