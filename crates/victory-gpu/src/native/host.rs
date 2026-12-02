@@ -2412,12 +2412,63 @@ impl<B: DescriptorBackend> NativeHost<B> {
         views
     }
 
-    /// True when any dirty title page is covered by a followed buffer view.
+    /// True when any dirty title page is covered by a followed buffer view (`VICTORY_DIRTY_ONCE`).
     fn dirty_hits_title_views(&self, dirty: &super::memory::DirtyRanges) -> bool {
         match dirty {
             super::memory::DirtyRanges::Full => true,
             super::memory::DirtyRanges::Ranges(r) if r.is_empty() => false,
-            _ => !self.dirty_title_view_candidates(dirty).is_empty(),
+            super::memory::DirtyRanges::Ranges(r) => match dirty_once_mode() {
+                DirtyOnceMode::Off => !self.dirty_title_view_candidates(dirty).is_empty(),
+                DirtyOnceMode::Use => self.dirty_title_view_any(r),
+                DirtyOnceMode::Check => {
+                    let full = !self.dirty_title_view_candidates(dirty).is_empty();
+                    let any = self.dirty_title_view_any(r);
+                    if full != any {
+                        tracing::error!(
+                            full,
+                            any,
+                            "VICTORY_DIRTY_ONCE=check hit mismatch; using full list"
+                        );
+                    }
+                    full
+                }
+            },
+        }
+    }
+
+    /// First-hit oracle for [`Self::dirty_hits_title_views`] (no full candidate list).
+    fn dirty_title_view_any(&self, r: &[(usize, usize)]) -> bool {
+        if r.is_empty() {
+            return false;
+        }
+        match dirty_index_mode() {
+            DirtyIndexMode::Off | DirtyIndexMode::Check => {
+                // Nested any; DIRTY_INDEX=check stays independent of this short-circuit.
+                let heaps: Vec<Rc<NativeHeap<B>>> = self.heaps.borrow().clone();
+                for h in &heaps {
+                    for &(addr, len, _) in h.title_views.borrow().values() {
+                        let Some((base, end)) = Self::alias_range(addr, len) else {
+                            continue;
+                        };
+                        if r.iter().any(|&(a, e)| {
+                            let ds = (a & !0xfff) as u64;
+                            let de = ((e + 0xfff) & !0xfff) as u64;
+                            ds < end && base < de
+                        }) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            DirtyIndexMode::Use => {
+                let views = self.collect_title_view_ranges();
+                let index = coalesce_dirty_index(r);
+                views.iter().any(|&(_, _, addr, len)| {
+                    title_view_alias_range(addr, len)
+                        .is_some_and(|(base, end)| dirty_index_hits(&index, base, end))
+                })
+            }
         }
     }
 
@@ -2445,10 +2496,43 @@ impl<B: DescriptorBackend> NativeHost<B> {
             tracing::info!(looks, generation, ?large, "following the title's pages under heap buffer views");
         }
 
-        // Change-only: visit only views that own a dirty page (no O(title_views) scan).
+        // Change-only follow; `VICTORY_DIRTY_ONCE=1` builds the candidate list once (default: twice).
         let candidates: Option<Vec<(u64, usize)>> = if filter {
-            if !self.dirty_hits_title_views(&dirty) {
-                let n = self.title_view_n.get();
+            let n = self.title_view_n.get();
+            let c = match dirty_once_mode() {
+                DirtyOnceMode::Off => {
+                    if !self.dirty_hits_title_views(&dirty) {
+                        if n > 0 {
+                            self.follow_skipped.set(self.follow_skipped.get() + n);
+                            #[cfg(target_os = "macos")]
+                            frame_time::count(Metric::FollowSkip, n);
+                        }
+                        return;
+                    }
+                    self.dirty_title_view_candidates(&dirty)
+                }
+                DirtyOnceMode::Use => self.dirty_title_view_candidates(&dirty),
+                DirtyOnceMode::Check => {
+                    let two = {
+                        let hit = !self.dirty_title_view_candidates(&dirty).is_empty();
+                        if hit {
+                            self.dirty_title_view_candidates(&dirty)
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    let one = self.dirty_title_view_candidates(&dirty);
+                    if two != one {
+                        tracing::error!(
+                            two = two.len(),
+                            one = one.len(),
+                            "VICTORY_DIRTY_ONCE=check follow mismatch; using two-scan list"
+                        );
+                    }
+                    two
+                }
+            };
+            if c.is_empty() {
                 if n > 0 {
                     self.follow_skipped.set(self.follow_skipped.get() + n);
                     #[cfg(target_os = "macos")]
@@ -2456,8 +2540,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 return;
             }
-            let c = self.dirty_title_view_candidates(&dirty);
-            let n = self.title_view_n.get();
             let checked = c.len() as u64;
             let skipped = n.saturating_sub(checked);
             if skipped > 0 {
@@ -8387,6 +8469,23 @@ fn dirty_index_mode() -> DirtyIndexMode {
     })
 }
 
+/// `VICTORY_DIRTY_ONCE`: off / `1` (one follow scan + first-hit emptiness) / `check`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirtyOnceMode {
+    Off,
+    Use,
+    Check,
+}
+
+fn dirty_once_mode() -> DirtyOnceMode {
+    static MODE: std::sync::OnceLock<DirtyOnceMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_DIRTY_ONCE").ok().as_deref() {
+        None | Some("" | "0") => DirtyOnceMode::Off,
+        Some("check") => DirtyOnceMode::Check,
+        Some(_) => DirtyOnceMode::Use,
+    })
+}
+
 /// 16 KiB-aligned `[base, end)` for a title wrap — same rounding as [`NativeHost::alias_range`].
 fn title_view_alias_range(addr: u64, len: u64) -> Option<(u64, u64)> {
     const PAGE: u64 = 1 << 14;
@@ -8453,6 +8552,31 @@ fn dirty_candidates_scan(views: &[(u64, usize, u64, u64)], ranges: &[(usize, usi
     out.sort_unstable();
     out.dedup();
     out
+}
+
+/// First-hit form of [`dirty_candidates_scan`] (no sort/dedup).
+fn dirty_candidates_any(views: &[(u64, usize, u64, u64)], ranges: &[(usize, usize)]) -> bool {
+    for &(_, _, addr, len) in views {
+        let Some((base, end)) = title_view_alias_range(addr, len) else {
+            continue;
+        };
+        if ranges.iter().any(|&(a, e)| {
+            let ds = (a & !0xfff) as u64;
+            let de = ((e + 0xfff) & !0xfff) as u64;
+            ds < end && base < de
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// First-hit form of [`dirty_candidates_index`].
+fn dirty_candidates_any_indexed(views: &[(u64, usize, u64, u64)], ranges: &[(usize, usize)]) -> bool {
+    let index = coalesce_dirty_index(ranges);
+    views.iter().any(|&(_, _, addr, len)| {
+        title_view_alias_range(addr, len).is_some_and(|(base, end)| dirty_index_hits(&index, base, end))
+    })
 }
 
 /// Sort/coalesce dirty once, binary-search per view. No per-page owner map on remirror.
@@ -8530,6 +8654,37 @@ mod tests {
         assert_eq!(h.root_view(&heap, 0x7002_0040), (addr::pair_index(8, 1), 0x4040));
         assert_eq!(h.root_view(&heap, 0x7001_5000), (addr::pair_index(8, 0), 0));
         assert!(h.maps.borrow().is_none());
+    }
+
+    /// Emptiness of the full candidate set matches first-hit any() (DIRTY_ONCE oracle).
+    #[test]
+    fn dirty_once_any_matches_full_candidate_emptiness() {
+        const ALIAS: u64 = 1 << 14;
+        let views = vec![
+            (1u64, 0usize, 0x1000u64, 1u64),
+            (1, 1, ALIAS - 1, 1),
+            (1, 2, ALIAS, 0x100),
+            (2, 0, 0x8000_1000, 0x200),
+            (0, 0, 0u64, 0x1000u64),
+        ];
+        let hit = vec![(0x3000usize, 0x3001)];
+        let miss = vec![(0x9000_0000usize, 0x9000_1000)];
+        assert_eq!(
+            !dirty_candidates_scan(&views, &hit).is_empty(),
+            dirty_candidates_any(&views, &hit)
+        );
+        assert_eq!(
+            !dirty_candidates_scan(&views, &miss).is_empty(),
+            dirty_candidates_any(&views, &miss)
+        );
+        assert_eq!(
+            !dirty_candidates_index(&views, &hit).is_empty(),
+            dirty_candidates_any_indexed(&views, &hit)
+        );
+        assert_eq!(
+            !dirty_candidates_index(&views, &miss).is_empty(),
+            dirty_candidates_any_indexed(&views, &miss)
+        );
     }
 
     /// 16 KiB alias edges: view at +0x1000 rounds down; dirty just below / at the rounded end.
