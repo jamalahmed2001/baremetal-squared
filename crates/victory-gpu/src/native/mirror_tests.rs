@@ -3218,6 +3218,51 @@ fn retirement_holds_only_pool_blocks_with_unfinished_work() {
     drop(ready);
 }
 
+/// s217: HOLD_UNTIL_FENCE alone (DEFER_OWN_BUFFER off) must still drain held pool blocks once
+/// work completes; TitleGuard reclaim uses the same drain.
+#[cfg(target_os = "macos")]
+#[test]
+fn hold_until_fence_alone_returns_held_block_when_work_done() {
+    let _defer_off = super::force_defer_own_buffer(false);
+    crate::native::hold_until_fence::with_hold(true, || {
+        assert!(
+            !super::defer_own_buffer(),
+            "test requires DEFER_OWN_BUFFER off"
+        );
+        assert!(crate::native::hold_until_fence::on());
+
+        let h = NativeHost::new(Recording::default());
+        h.backend.work.set(Some((5, 4)));
+        let raw = crate::resource::RawMemory::zeroed_with_drop(65536, 65536, || {});
+        let addr = raw.address() as usize;
+        let pool = PoolInfo {
+            id: 1,
+            base: addr,
+            len: 65536,
+            memory_entry: None,
+        };
+        h.memory.mapped(addr, pool.len, &pool, 0);
+        assert!(
+            h.defer_or_return_memory_for(raw, true).is_none(),
+            "pool-mapped block must stay held while work is unfinished"
+        );
+        assert_eq!(h.held_memory_count_for_test(), 1);
+        assert!(h.take_ready_memory().is_empty());
+        assert_eq!(h.held_memory_count_for_test(), 1);
+
+        h.backend.work.set(Some((6, 5)));
+        let ready = h.take_ready_memory();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(
+            h.held_memory_count_for_test(),
+            0,
+            "held count must return to zero after work mark completes"
+        );
+        h.memory.unmapped(addr, pool.len);
+        drop(ready);
+    });
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn retirement_keeps_an_unfinished_pool_block_mapped_at_teardown() {

@@ -3433,6 +3433,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             .collect()
     }
 
+    /// Count of `HeldMemory` entries waiting for wrap and/or pool marks (tests).
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn held_memory_count_for_test(&self) -> usize {
+        self.held_memory.borrow().0.len()
+    }
+
     /// Returns deferred host-memory allocations whose overlapping no-copy wraps have all been
     /// released by the backend and whose GPU work has finished. Callers drop the returned
     /// allocations on a title thread outside `TITLE`.

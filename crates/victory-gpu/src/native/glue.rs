@@ -123,10 +123,18 @@ impl std::ops::DerefMut for TitleGuard {
     }
 }
 
+/// Whether `TitleGuard::drop` should drain deferred host memory (`take_ready_memory`).
+/// Either `VICTORY_DEFER_OWN_BUFFER` or `VICTORY_HOLD_UNTIL_FENCE` parks entries; reclaim when
+/// either is on (baremetal #863: no defer gate on title unlock).
+#[cfg(target_os = "macos")]
+fn reclaim_deferred_memory() -> bool {
+    super::host::defer_own_buffer() || super::hold_until_fence::on()
+}
+
 impl Drop for TitleGuard {
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]
-        let may_reclaim = super::host::defer_own_buffer() && self.may_reclaim_memory();
+        let may_reclaim = reclaim_deferred_memory() && self.may_reclaim_memory();
         #[cfg(target_os = "macos")]
         let mut ready_memory = Vec::new();
         if let Some(guard) = self.guard.as_mut() {
@@ -7489,5 +7497,28 @@ mod flow_tests {
         assert_eq!(submit_thread_may_start(true, true, false, false), Ok(false));
         assert_eq!(submit_thread_may_start(true, false, true, false), Ok(false));
         assert_eq!(submit_thread_may_start(false, false, false, true), Ok(false));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn title_unlock_reclaims_when_hold_until_fence_alone_is_on() {
+        {
+            let _defer_off = super::super::host::force_defer_own_buffer(false);
+            assert!(!super::reclaim_deferred_memory(), "both switches off: old path, no reclaim");
+        }
+        {
+            let _defer_on = super::super::host::force_defer_own_buffer(true);
+            assert!(super::reclaim_deferred_memory(), "DEFER_OWN_BUFFER alone reclaims");
+        }
+        {
+            let _defer_off = super::super::host::force_defer_own_buffer(false);
+            crate::native::hold_until_fence::with_hold(true, || {
+                assert!(
+                    super::reclaim_deferred_memory(),
+                    "HOLD_UNTIL_FENCE alone must reclaim (s217)"
+                );
+            });
+            assert!(!super::reclaim_deferred_memory(), "hold off again: no reclaim");
+        }
     }
 }
