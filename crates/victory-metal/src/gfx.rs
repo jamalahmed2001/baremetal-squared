@@ -332,6 +332,18 @@ pub fn note_command_buffer_failed(error: &NSError) {
             error.code()
         );
     }
+    // VICTORY_TRACE_HOST_TRAP=1: same latch path that can end the run; name it before any later abort.
+    if std::env::var("VICTORY_TRACE_HOST_TRAP").as_deref() == Ok("1") {
+        let desc = error.localizedDescription();
+        let desc = desc.to_string();
+        let short: String = desc.chars().take(120).collect();
+        eprintln!(
+            "VIctory: host-trap metal-cb-fail code={} desc={} tid=? thread-name=?",
+            error.code(),
+            short
+        );
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+    }
 }
 
 #[cfg(test)]
