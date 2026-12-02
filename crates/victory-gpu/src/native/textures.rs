@@ -4637,7 +4637,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// Held-queue list snapshots for an offlock [`NativeHost::resources_named`] scan.
     pub(super) fn held_named_lists(&self) -> Vec<Rc<NativeList<B>>> {
-        self.held.segments().cloned().collect()
+        self.held.cloned_segments()
     }
 
     /// Realize + budget stamp for keys from [`NativeHost::resources_named`] (TITLE).

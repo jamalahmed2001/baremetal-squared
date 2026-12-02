@@ -16,8 +16,21 @@
 //! none can move. Order within a queue never changes, only the interleaving
 //! across queues.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// Serializes Held map take/put/push so TITLE-free pumps own a queue FIFO exclusively.
+static FIFO_MAP_BUSY: AtomicBool = AtomicBool::new(false);
+
+fn with_fifo_map<R>(f: impl FnOnce() -> R) -> R {
+    while FIFO_MAP_BUSY.swap(true, Ordering::AcqRel) {
+        std::thread::yield_now();
+    }
+    let r = f();
+    FIFO_MAP_BUSY.store(false, Ordering::Release);
+    r
+}
 
 /// A wait for a memory value, as a list records it: the value at `address`
 /// (`bytes` 4 or 8, the 32-bit form masked) compared with `reference` by a
@@ -93,14 +106,15 @@ pub(crate) struct Pumped {
     pub(crate) advanced: bool,
 }
 
-/// Every queue's held work.
+/// Every queue's held work. Per-queue FIFOs live in a map so one queue can be
+/// taken out, pumped, and put back without mutating another queue's deque.
 pub(crate) struct Held<S> {
-    queues: Vec<(usize, Fifo<S>)>,
+    queues: BTreeMap<usize, Fifo<S>>,
 }
 
 /// A queue's items, each with when it was pushed and whether it is fresh
 /// (not yet found waiting).
-type Fifo<S> = VecDeque<(Item<S>, Instant, bool)>;
+pub(crate) type Fifo<S> = VecDeque<(Item<S>, Instant, bool)>;
 
 impl<S> Default for Held<S> {
     fn default() -> Self {
@@ -109,8 +123,24 @@ impl<S> Default for Held<S> {
 }
 
 impl<S> Held<S> {
-    pub(crate) const fn new() -> Self {
-        Held { queues: Vec::new() }
+    pub(crate) fn new() -> Self {
+        Held {
+            queues: BTreeMap::new(),
+        }
+    }
+
+    /// Take one queue's FIFO (empty if none). Caller pumps it, then [`put_fifo`].
+    pub(crate) fn take_fifo(&mut self, queue: usize) -> Fifo<S> {
+        with_fifo_map(|| self.queues.remove(&queue).unwrap_or_default())
+    }
+
+    /// Restore a queue FIFO after a TITLE-free pump (drops empties).
+    pub(crate) fn put_fifo(&mut self, queue: usize, fifo: Fifo<S>) {
+        with_fifo_map(|| {
+            if !fifo.is_empty() {
+                self.queues.insert(queue, fifo);
+            }
+        })
     }
 }
 
@@ -136,10 +166,12 @@ impl<S> Held<S> {
     /// decided by its first test.
     pub(crate) fn push(&mut self, queue: usize, item: Item<S>) {
         let now = Instant::now();
-        match self.queues.iter_mut().find(|(q, _)| *q == queue) {
-            Some((_, items)) => items.push_back((item, now, true)),
-            None => self.queues.push((queue, VecDeque::from([(item, now, true)]))),
-        }
+        with_fifo_map(|| {
+            self.queues
+                .entry(queue)
+                .or_default()
+                .push_back((item, now, true));
+        })
     }
 
     /// Runs every queue's heads that may run, until none can (or [`World::max_pieces`]).
@@ -148,86 +180,38 @@ impl<S> Held<S> {
     }
 
     /// Drain only `queue`'s pending FIFO (per-title-queue execute). Other queues stay pending.
+    /// The FIFO is taken under map order so a TITLE-free pump owns it exclusively.
     pub(crate) fn pump_queue(&mut self, queue: usize, w: &mut World<S>) -> Pumped {
-        self.pump_filter(w, Some(queue))
+        let mut fifo = self.take_fifo(queue);
+        let done = pump_fifo(queue, &mut fifo, w);
+        self.put_fifo(queue, fifo);
+        done
     }
 
     fn pump_filter(&mut self, w: &mut World<S>, only: Option<usize>) -> Pumped {
+        if let Some(q) = only {
+            return self.pump_queue(q, w);
+        }
         let mut done = Pumped::default();
         let limit = w.max_pieces.unwrap_or(u32::MAX);
         'outer: loop {
             let mut moved = false;
-            for (queue, items) in &mut self.queues {
-                if only.is_some_and(|q| q != *queue) {
-                    continue;
-                }
+            let keys: Vec<usize> = with_fifo_map(|| self.queues.keys().copied().collect());
+            for queue in keys {
                 if done.pieces >= limit {
                     break 'outer;
                 }
-                let mut piece = Vec::new();
-                loop {
-                    let ready = match items.front_mut() {
-                        None => false,
-                        Some((Item::Segment(_, waits), since, fresh)) => {
-                            let mut ok = true;
-                            for wait in waits.iter() {
-                                match wait.holds(w.read) {
-                                    Some(true) => {}
-                                    Some(false) => ok = false,
-                                    None => done.unknown += 1,
-                                }
-                            }
-                            if !ok {
-                                *fresh = false;
-                            } else if !*fresh {
-                                done.waited.push((*queue, since.elapsed()));
-                            }
-                            ok
-                        }
-                        // A Signal or Wait keeps its place: the piece before
-                        // it runs first.
-                        Some((Item::Signal(token, value), ..)) => {
-                            if !piece.is_empty() {
-                                (w.run)(*queue, std::mem::take(&mut piece));
-                                done.pieces += 1;
-                                if done.pieces >= limit {
-                                    moved = true;
-                                    break;
-                                }
-                            }
-                            (w.signal)(*token, *value)
-                        }
-                        Some((Item::FenceWait(fence, value), _, fresh)) => {
-                            let ok = (w.fence)(*fence) >= *value;
-                            if !ok {
-                                *fresh = false;
-                            }
-                            ok
-                        }
-                    };
-                    if !ready {
-                        break;
-                    }
+                let mut fifo = self.take_fifo(queue);
+                let part = pump_fifo_limited(queue, &mut fifo, w, limit.saturating_sub(done.pieces));
+                self.put_fifo(queue, fifo);
+                done.pieces += part.pieces;
+                done.segments += part.segments;
+                done.waited.extend(part.waited);
+                done.retired_waits.extend(part.retired_waits);
+                done.unknown += part.unknown;
+                if part.pieces > 0 || part.advanced {
                     moved = true;
-                    match items.pop_front().map(|(item, ..)| item) {
-                        Some(Item::Segment(s, _)) => {
-                            piece.push(s);
-                            done.segments += 1;
-                            if w.flush_each_segment {
-                                (w.run)(*queue, std::mem::take(&mut piece));
-                                done.pieces += 1;
-                                if done.pieces >= limit {
-                                    break;
-                                }
-                            }
-                        }
-                        Some(Item::FenceWait(token, _)) => done.retired_waits.push(token),
-                        Some(Item::Signal(..)) | None => {}
-                    }
-                }
-                if !piece.is_empty() {
-                    (w.run)(*queue, piece);
-                    done.pieces += 1;
+                    done.advanced = true;
                 }
                 if done.pieces >= limit {
                     break 'outer;
@@ -236,68 +220,75 @@ impl<S> Held<S> {
             if !moved {
                 break;
             }
-            done.advanced = true;
         }
-        self.queues.retain(|(_, items)| !items.is_empty());
         done
     }
 
     /// How many items `queue` still holds (for per-queue pending tests).
     pub(crate) fn pending_len(&self, queue: usize) -> usize {
-        self.queues
-            .iter()
-            .find(|(q, _)| *q == queue)
-            .map(|(_, items)| items.len())
-            .unwrap_or(0)
+        with_fifo_map(|| self.queues.get(&queue).map(|items| items.len()).unwrap_or(0))
     }
 
     /// Queue ids that currently hold work.
     pub(crate) fn pending_queues(&self) -> Vec<usize> {
-        self.queues.iter().map(|(q, _)| *q).collect()
+        with_fifo_map(|| self.queues.keys().copied().collect())
     }
 
     /// The queues still holding work: (queue, items, how long the head
     /// waited, the head's waits that do not hold).
     pub(crate) fn blocked(&self, read: &dyn Fn(u64, u8) -> Option<u64>) -> Vec<(usize, usize, Duration, Vec<ValueWait>)> {
-        self.queues
-            .iter()
-            .filter_map(|(q, items)| {
-                let (head, since, _) = items.front()?;
-                let unmet = match head {
-                    Item::Segment(_, waits) => waits.iter().filter(|w| w.holds(read) == Some(false)).copied().collect(),
-                    _ => Vec::new(),
-                };
-                Some((*q, items.len(), since.elapsed(), unmet))
-            })
-            .collect()
+        with_fifo_map(|| {
+            self.queues
+                .iter()
+                .filter_map(|(q, items)| {
+                    let (head, since, _) = items.front()?;
+                    let unmet = match head {
+                        Item::Segment(_, waits) => waits.iter().filter(|w| w.holds(read) == Some(false)).copied().collect(),
+                        _ => Vec::new(),
+                    };
+                    Some((*q, items.len(), since.elapsed(), unmet))
+                })
+                .collect()
+        })
     }
 
     /// Whether no queue holds anything.
     pub(crate) fn is_empty(&self) -> bool {
-        self.queues.is_empty()
+        with_fifo_map(|| self.queues.is_empty())
     }
 
-    /// The segments held, on every queue.
-    pub(crate) fn segments(&self) -> impl Iterator<Item = &S> {
-        self.queues.iter().flat_map(|(_, items)| items.iter()).filter_map(|(item, ..)| match item {
-            Item::Segment(s, _) => Some(s),
-            _ => None,
+    /// Cloned segments held on every queue (map locked for the snapshot).
+    pub(crate) fn cloned_segments(&self) -> Vec<S>
+    where
+        S: Clone,
+    {
+        with_fifo_map(|| {
+            self.queues
+                .iter()
+                .flat_map(|(_, items)| items.iter())
+                .filter_map(|(item, ..)| match item {
+                    Item::Segment(s, _) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect()
         })
     }
 
     /// Whether `queue` holds anything.
     pub(crate) fn holds_work(&self, queue: usize) -> bool {
-        self.queues.iter().any(|(q, items)| *q == queue && !items.is_empty())
+        with_fifo_map(|| self.queues.get(&queue).is_some_and(|items| !items.is_empty()))
     }
 
     /// Kind of the head item on `queue`, for stall lines (`segment` / `signal` / `fence_wait`).
     pub(crate) fn head_kind(&self, queue: usize) -> Option<&'static str> {
-        self.queues.iter().find(|(q, _)| *q == queue).and_then(|(_, items)| {
-            match items.front()? {
-                (Item::Segment(..), ..) => Some("segment"),
-                (Item::Signal(..), ..) => Some("signal"),
-                (Item::FenceWait(..), ..) => Some("fence_wait"),
-            }
+        with_fifo_map(|| {
+            self.queues.get(&queue).and_then(|items| {
+                match items.front()? {
+                    (Item::Segment(..), ..) => Some("segment"),
+                    (Item::Signal(..), ..) => Some("signal"),
+                    (Item::FenceWait(..), ..) => Some("fence_wait"),
+                }
+            })
         })
     }
 
@@ -306,21 +297,23 @@ impl<S> Held<S> {
         &mut self,
         mut promote: impl FnMut(&[ValueWait]) -> Option<T>,
     ) -> Vec<(usize, T)> {
-        let mut out = Vec::new();
-        for (q, items) in &mut self.queues {
-            let Some((Item::Segment(_, waits), _, _)) = items.front_mut() else {
-                continue;
-            };
-            if waits.is_empty() {
-                continue;
+        with_fifo_map(|| {
+            let mut out = Vec::new();
+            for (q, items) in &mut self.queues {
+                let Some((Item::Segment(_, waits), _, _)) = items.front_mut() else {
+                    continue;
+                };
+                if waits.is_empty() {
+                    continue;
+                }
+                let Some(payload) = promote(waits) else {
+                    continue;
+                };
+                waits.clear();
+                out.push((*q, payload));
             }
-            let Some(payload) = promote(waits) else {
-                continue;
-            };
-            waits.clear();
-            out.push((*q, payload));
-        }
-        out
+            out
+        })
     }
 
     /// Pop fence-wait heads that `want(token, value)` accepts.
@@ -328,21 +321,23 @@ impl<S> Held<S> {
         &mut self,
         mut want: impl FnMut(usize, u64) -> bool,
     ) -> Vec<(usize, usize, u64)> {
-        let mut out = Vec::new();
-        for (q, items) in &mut self.queues {
-            let Some((Item::FenceWait(token, value), _, _)) = items.front() else {
-                continue;
-            };
-            if !want(*token, *value) {
-                continue;
+        with_fifo_map(|| {
+            let mut out = Vec::new();
+            for (q, items) in &mut self.queues {
+                let Some((Item::FenceWait(token, value), _, _)) = items.front() else {
+                    continue;
+                };
+                if !want(*token, *value) {
+                    continue;
+                }
+                let Some((Item::FenceWait(token, value), _, _)) = items.pop_front() else {
+                    continue;
+                };
+                out.push((*q, token, value));
             }
-            let Some((Item::FenceWait(token, value), _, _)) = items.pop_front() else {
-                continue;
-            };
-            out.push((*q, token, value));
-        }
-        self.queues.retain(|(_, items)| !items.is_empty());
-        out
+            self.queues.retain(|_, items| !items.is_empty());
+            out
+        })
     }
 
     /// Releases work held longer than `limit` at the heads of blocked
@@ -351,16 +346,102 @@ impl<S> Held<S> {
     // we do not emulate), which would hold the title's fences back until
     // its 30 s watchdog ends the run; remove once runs show it never fires.
     pub(crate) fn force_older_than(&mut self, limit: Duration) -> Vec<(usize, Vec<ValueWait>)> {
-        let mut forced = Vec::new();
-        for (q, items) in &mut self.queues {
-            if let Some((Item::Segment(_, waits), since, _)) = items.front_mut()
-                && since.elapsed() >= limit
-            {
-                forced.push((*q, std::mem::take(waits)));
+        with_fifo_map(|| {
+            let mut forced = Vec::new();
+            for (q, items) in &mut self.queues {
+                if let Some((Item::Segment(_, waits), since, _)) = items.front_mut()
+                    && since.elapsed() >= limit
+                {
+                    forced.push((*q, std::mem::take(waits)));
+                }
+            }
+            forced
+        })
+    }
+}
+
+fn pump_fifo<S>(queue: usize, items: &mut Fifo<S>, w: &mut World<S>) -> Pumped {
+    pump_fifo_limited(queue, items, w, u32::MAX)
+}
+
+fn pump_fifo_limited<S>(queue: usize, items: &mut Fifo<S>, w: &mut World<S>, max_pieces: u32) -> Pumped {
+    let mut done = Pumped::default();
+    let limit = max_pieces.min(w.max_pieces.unwrap_or(u32::MAX));
+    loop {
+        if done.pieces >= limit {
+            break;
+        }
+        let mut piece = Vec::new();
+        let mut moved = false;
+        loop {
+            let ready = match items.front_mut() {
+                None => false,
+                Some((Item::Segment(_, waits), since, fresh)) => {
+                    let mut ok = true;
+                    for wait in waits.iter() {
+                        match wait.holds(w.read) {
+                            Some(true) => {}
+                            Some(false) => ok = false,
+                            None => done.unknown += 1,
+                        }
+                    }
+                    if !ok {
+                        *fresh = false;
+                    } else if !*fresh {
+                        done.waited.push((queue, since.elapsed()));
+                    }
+                    ok
+                }
+                Some((Item::Signal(token, value), ..)) => {
+                    if !piece.is_empty() {
+                        (w.run)(queue, std::mem::take(&mut piece));
+                        done.pieces += 1;
+                        if done.pieces >= limit {
+                            moved = true;
+                            break;
+                        }
+                    }
+                    (w.signal)(*token, *value)
+                }
+                Some((Item::FenceWait(fence, value), _, fresh)) => {
+                    let ok = (w.fence)(*fence) >= *value;
+                    if !ok {
+                        *fresh = false;
+                    }
+                    ok
+                }
+            };
+            if !ready {
+                break;
+            }
+            moved = true;
+            match items.pop_front().map(|(item, ..)| item) {
+                Some(Item::Segment(s, _)) => {
+                    piece.push(s);
+                    done.segments += 1;
+                    if w.flush_each_segment {
+                        (w.run)(queue, std::mem::take(&mut piece));
+                        done.pieces += 1;
+                        if done.pieces >= limit {
+                            break;
+                        }
+                    }
+                }
+                Some(Item::FenceWait(token, _)) => done.retired_waits.push(token),
+                Some(Item::Signal(..)) | None => {}
             }
         }
-        forced
+        if !piece.is_empty() {
+            (w.run)(queue, piece);
+            done.pieces += 1;
+            moved = true;
+        }
+        if !moved || done.pieces >= limit {
+            break;
+        }
+        done.advanced = true;
     }
+    done
 }
 
 #[cfg(test)]
@@ -500,6 +581,43 @@ mod tests {
         assert_eq!(held.pending_len(2), 2);
         held.pump_queue(2, &mut world);
         assert_eq!(*log.borrow(), ["q1:a+b", "q2:x+y"]);
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn take_fifo_gives_exclusive_ownership_across_queues() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+        let mut held = Held::new();
+        held.push(1, Item::Segment("a", vec![]));
+        held.push(2, Item::Segment("x", vec![]));
+        let barrier = Barrier::new(2);
+        let overlap = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let addr = &raw mut held as usize;
+        std::thread::scope(|scope| {
+            for q in [1usize, 2] {
+                let barrier = &barrier;
+                let overlap = &overlap;
+                let peak = &peak;
+                scope.spawn(move || {
+                    // SAFETY: take_fifo/put_fifo serialize the map; each thread owns one FIFO.
+                    let h = unsafe { &mut *(addr as *mut Held<&'static str>) };
+                    let mut fifo = h.take_fifo(q);
+                    let c = overlap.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(c, Ordering::SeqCst);
+                    barrier.wait();
+                    overlap.fetch_sub(1, Ordering::SeqCst);
+                    assert_eq!(fifo.len(), 1);
+                    fifo.clear();
+                    h.put_fifo(q, fifo);
+                });
+            }
+        });
+        assert!(
+            peak.load(Ordering::SeqCst) >= 2,
+            "both FIFOs must be owned at once"
+        );
         assert!(held.is_empty());
     }
 
@@ -787,7 +905,8 @@ mod tests {
         held.push(1, Item::FenceWait(10, 3));
         held.push(1, Item::FenceWait(11, 1));
         held.push(2, Item::FenceWait(20, 5));
-        let taken = held.take_promotable_fence_waits(|token, _| token == 10 || token == 20);
+        let mut taken = held.take_promotable_fence_waits(|token, _| token == 10 || token == 20);
+        taken.sort_unstable();
         assert_eq!(taken, [(1, 10, 3), (2, 20, 5)]);
         assert!(held.holds_work(1));
         assert!(!held.holds_work(2));
