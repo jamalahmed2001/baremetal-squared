@@ -343,6 +343,39 @@ fn the_next_submission_pays_fills_whose_waits_are_reached() {
     assert_eq!(&mem[0x100..0x104], &[0x33; 4], "the next submission paid the held fill");
 }
 
+/// While a fill is held, the title may remap its VA onto a soft-list page. Paying must still write
+/// the original pool pages — re-resolving the VA would zero the soft-list next-link (#484 / AVNULL).
+#[test]
+fn a_held_fill_writes_its_original_pages_after_a_title_remap() {
+    use std::rc::Rc;
+    let backend = Capture::default();
+    backend.refuse.replace(Some((false, vec![])));
+    let host = NativeHost::new(backend);
+    let mem = vec![0u8; 0x4000].into_boxed_slice();
+    let alias = aliased_pool(&host, &mem);
+    let gate = Rc::new(host.backend.create_fence(0).unwrap());
+    let mut list = NativeList::default();
+    list.fill(alias + 0x100, 8, 0xAB);
+    assert!(host.execute(&(), &[&list], &[(&gate, 1)], &[]).is_err());
+    assert_eq!(&mem[0x100..0x108], &[0; 8]);
+
+    // Soft-list stand-in: same title VA, different host pages (canary 0xCD).
+    let soft = vec![0xCDu8; 0x4000].into_boxed_slice();
+    host.memory().unmapped(alias as usize, mem.len());
+    let pool = PoolInfo {
+        id: 2,
+        base: soft.as_ptr() as usize,
+        len: soft.len(),
+        memory_entry: None,
+    };
+    host.memory().mapped(alias as usize, pool.len, &pool, 0);
+
+    host.backend.signal(&gate, 1);
+    assert_eq!(host.pay_held_fills(), (1, 0));
+    assert_eq!(&soft[0x100..0x108], &[0xCD; 8], "remapped soft-list pages were not overwritten");
+    assert_eq!(&mem[0x100..0x108], &[0xAB; 8], "original pool pages received the fill");
+}
+
 #[test]
 fn a_submitted_piece_leaves_its_value_writes_to_the_gpu() {
     let host = NativeHost::new(Capture::default());

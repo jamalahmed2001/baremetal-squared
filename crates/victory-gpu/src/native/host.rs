@@ -701,12 +701,23 @@ impl<B: GraphicsBackend> Clone for Prep<B> {
     }
 }
 
+/// One fill of a submission that never committed, held until its waits are reached (#484).
+struct HeldFill<B: GraphicsBackend> {
+    len: usize,
+    value: u8,
+    /// Retains the destination's pool pages until the write lands. Re-resolving the title VA after
+    /// a remap would write into whatever now owns it (often a soft-list node) and zero a next-link
+    /// the walk at `image+0x4e9b4bf` then follows to null.
+    buffer: Rc<B::Buffer>,
+    ptr: *mut u8,
+}
+
 /// Fills of a submission that never committed, held on the CPU until every fence it waited for
 /// reaches its value (#484).
 struct HeldFills<B: GraphicsBackend> {
     waits: Vec<(Rc<B::Fence>, u64)>,
-    /// Title address, length and byte value of each fill, in queue order. Resolved again when paid.
-    fills: Vec<(u64, usize, u8)>,
+    /// Fills in queue order, each pinned to the buffer resolved at hold time.
+    fills: Vec<HeldFill<B>>,
 }
 
 /// What one command resolved to: title addresses are made into buffers here, kept alive until the
@@ -8059,10 +8070,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut fills = Vec::new();
             for group in &groups {
                 let Group::Blit(a, b) = group else { continue };
-                for cmd in &cmds[*a..*b] {
-                    if let Cmd::Fill { dst, len, value } = cmd {
-                        fills.push((*dst, *len, *value));
-                    }
+                for k in *a..*b {
+                    let Cmd::Fill { len, value, .. } = cmds[k] else { continue };
+                    let (buffer, ptr) = &preps[k].blit[0];
+                    fills.push(HeldFill {
+                        len: *len,
+                        value: *value,
+                        buffer: Rc::clone(buffer),
+                        ptr: (*ptr).cast_mut(),
+                    });
                 }
             }
             if !fills.is_empty() {
@@ -8102,19 +8118,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 break;
             }
             let front = held.pop_front().expect("front exists");
-            for &(dst, len, value) in &front.fills {
-                match self.resolve_or_alias(dst, len as u64) {
-                    Ok((_buffer, ptr)) => {
-                        victory_platform::host_writes::note_host_write(
-                            victory_platform::host_writes::HostWriter::UncommittedFill,
-                            ptr as usize,
-                            len,
-                        );
-                        // SAFETY: the range lies inside title memory mapped now: it resolved.
-                        unsafe { std::ptr::write_bytes(ptr as *mut u8, value, len) };
-                    }
-                    Err(e) => tracing::warn!("a held value write at {dst:#x} was dropped: {e}"),
-                }
+            for fill in &front.fills {
+                let _pin = &fill.buffer;
+                victory_platform::host_writes::note_host_write(
+                    victory_platform::host_writes::HostWriter::UncommittedFill,
+                    fill.ptr as usize,
+                    fill.len,
+                );
+                // SAFETY: `_pin` keeps the pool pages from hold time mapped; ptr is that range.
+                // Do not re-resolve the title VA — a remap would retarget the write.
+                unsafe { std::ptr::write_bytes(fill.ptr, fill.value, fill.len) };
             }
             paid += 1;
         }
