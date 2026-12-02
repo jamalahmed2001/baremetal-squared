@@ -98,6 +98,10 @@ pub(super) fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// Title VA window low bound on macOS aarch64 (and the usual non-32-bit low bound elsewhere).
+#[cfg(test)]
+pub(super) const WINDOW_LO: usize = 1 << 32;
+
 #[cfg(windows)]
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
@@ -601,6 +605,19 @@ mod tests {
         let process = std::ptr::null_mut();
         assert_eq!(XMemVirtualQuery(process, address, &mut info), 1);
         info
+    }
+
+    #[test]
+    fn address_range_window_starts_at_4gib() {
+        let (lo, hi) = address_range(0);
+        assert_eq!(lo, WINDOW_LO);
+        assert!(hi > lo);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            // 32-bit requests are also forced above PAGEZERO on arm64 macOS.
+            let (lo32, _) = address_range(ADDRESS_32BIT);
+            assert_eq!(lo32, WINDOW_LO);
+        }
     }
 
     #[test]

@@ -38,6 +38,27 @@ fn reservations() -> MutexGuard<'static, BTreeMap<usize, usize>> {
 fn track(base: usize, len: usize) {
     reservations().insert(base, len);
     crate::host_posix::adopt_region(base, len);
+    note_window_lo("track", base, len, 0, 0);
+}
+
+fn trace_xmem_lo() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TRACE_XMEM_LO").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `0x1_0000_0000` is the macOS aarch64 title VA window low bound (`address_range`).
+fn note_window_lo(op: &str, base: usize, len: usize, kind: u32, flags: u64) {
+    if !trace_xmem_lo() || base != 1 << 32 {
+        return;
+    }
+    tracing::warn!(
+        op,
+        base = format_args!("{base:#x}"),
+        len = format_args!("{len:#x}"),
+        kind = format_args!("{kind:#x}"),
+        flags = format_args!("{flags:#x}"),
+        "xmem-lo: title VA window low bound"
+    );
 }
 
 /// Serialises deferred pool-backing commits and releases on `XMemVirtualAlloc` reservations.
@@ -50,6 +71,7 @@ static COMMIT_LOCK: Mutex<()> = Mutex::new(());
 /// memories at one title address.
 pub(crate) fn forget_physical(base: usize, len: usize) {
     let _serial = COMMIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    note_window_lo("forget_physical", base, len, 0, 0);
     reservations().remove(&base);
     super::xmem_physical::release_pool_backing(base, len);
 }
@@ -235,6 +257,7 @@ pub extern "system" fn XMemVirtualAlloc(
                     "XMemVirtualAlloc"
                 );
             }
+            note_window_lo("XMemVirtualAlloc", p as usize, len, kind, flags);
             p.cast()
         }
         Err(error) => {
