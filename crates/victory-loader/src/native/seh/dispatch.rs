@@ -771,6 +771,35 @@ unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
                     .collect();
                 tracing::warn!("call chain image+ {chain:x?}");
             }
+            // VICTORY_TRACE_AV=1: on ACCESS_VIOLATION, classify the bad pointer and print the
+            // call chain (no RVA list needed). Decides cross-queue order (GPU VA in a CPU
+            // register) vs title-side garbage (4 GiB sentinel / near-null / image base).
+            if r.code == 0xc000_0005 && trace_av_enabled() {
+                static AV_TRACE: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                if AV_TRACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                    let base = unwind::image_base_of(c.rip as usize);
+                    let fault = r.information.get(1).copied().unwrap_or(0) as u64;
+                    let rcx = c.gpr[1];
+                    let rip_rva = base.map(|b| c.rip as usize - b);
+                    tracing::warn!(
+                        "av-trace image+{:#x} rcx={:#x} rcx_class={} fault={:#x} fault_class={} rcx_plus={:#x}",
+                        rip_rva.unwrap_or(c.rip as usize),
+                        rcx,
+                        classify_av_ptr(rcx, base.map(|b| b as u64)),
+                        fault,
+                        classify_av_ptr(fault, base.map(|b| b as u64)),
+                        fault.wrapping_sub(rcx),
+                    );
+                    if let Some(base) = base {
+                        let chain: Vec<usize> = backtrace(*c, stack_bounds())
+                            .into_iter()
+                            .map(|pc| pc.wrapping_sub(base))
+                            .collect();
+                        tracing::warn!("av-trace call chain image+ {chain:x?}");
+                    }
+                }
+            }
         }
     }
     let mut ptrs = ExceptionPointers {
@@ -1267,9 +1296,41 @@ pub mod api {
     }
 }
 
+/// `VICTORY_TRACE_AV=1`: classify ACCESS_VIOLATION pointers and dump a call chain.
+fn trace_av_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TRACE_AV").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// What kind of bad pointer an AV hit (testable; no guest bytes).
+pub(crate) fn classify_av_ptr(ptr: u64, image_base: Option<u64>) -> &'static str {
+    if ptr == 0 {
+        return "null";
+    }
+    if ptr < 0x1_0000 {
+        return "near_null";
+    }
+    if ptr == 0x1_0000_0000 {
+        return "4gib_sentinel";
+    }
+    if let Some(base) = image_base {
+        if ptr == base {
+            return "image_base";
+        }
+        if ptr > base && ptr - base < 0x1000 {
+            return "image_base_plus";
+        }
+    }
+    // Console GPU VAs seen in title structs (e.g. 0x244e_0000_0010).
+    if (ptr >> 40) >= 0x20 && (ptr >> 40) <= 0x2f {
+        return "gpu_va_like";
+    }
+    "other"
+}
+
 #[cfg(test)]
 mod empty_bbox_tests {
-    use super::{empty_bbox_ptr, soft_av_target};
+    use super::{classify_av_ptr, empty_bbox_ptr, soft_av_target};
 
     #[test]
     fn roadmap_empty_bbox_patterns_are_soft_targets() {
@@ -1281,5 +1342,15 @@ mod empty_bbox_tests {
         assert!(!empty_bbox_ptr(0x185c_ed80));
         assert!(!soft_av_target(0x185c_ed80));
         assert!(soft_av_target(0)); // null RIP soft path
+    }
+
+    #[test]
+    fn av_ptr_classes_separate_sentinel_from_gpu_va() {
+        assert_eq!(classify_av_ptr(0x1_0000_0000, Some(0x14000_0000)), "4gib_sentinel");
+        assert_eq!(classify_av_ptr(0x244e_0000_0010, None), "gpu_va_like");
+        assert_eq!(classify_av_ptr(0x14000_0000, Some(0x14000_0000)), "image_base");
+        assert_eq!(classify_av_ptr(0x14000_000c, Some(0x14000_0000)), "image_base_plus");
+        assert_eq!(classify_av_ptr(0x10, None), "near_null");
+        assert_eq!(classify_av_ptr(0x3041_890b8, Some(0x14000_0000)), "other");
     }
 }
