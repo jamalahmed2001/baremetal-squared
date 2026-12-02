@@ -448,7 +448,7 @@ mod tests {
         ];
         let before = SEARCHES.with(|n| n.get());
         let words = build(&maps, &mut pairs, FIRST);
-        assert_eq!(SEARCHES.with(|n| n.get()) - before, 3, "a search a run of one pair (67 pages)");
+        assert_eq!(SEARCHES.with(|n| n.get()) - before, 4, "within a mapping: one search per chunk run; map3 restarts");
         assert_eq!(resolve(&words, &pairs, 0x10_0000_0000 + 63 * PAGE + 8), Some((1, 63 * PAGE + 8)));
         assert_eq!(resolve(&words, &pairs, 0x20_0000_0000 + 4), Some((1, CHUNK - PAGE + 4)));
         assert_eq!(resolve(&words, &pairs, 0x20_0000_0000 + PAGE + 4), Some((1, CHUNK + 4)));
