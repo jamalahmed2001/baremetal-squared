@@ -141,10 +141,14 @@ static TEST_THREADS: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(test)]
 pub(crate) fn with_exec_threads<R>(n: usize, f: impl FnOnce() -> R) -> R {
-    let prev = TEST_THREADS.swap(n + 1, Ordering::AcqRel);
-    let r = f();
-    TEST_THREADS.store(prev, Ordering::Release);
-    r
+    struct Guard(usize);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_THREADS.store(self.0, Ordering::Release);
+        }
+    }
+    let _guard = Guard(TEST_THREADS.swap(n + 1, Ordering::AcqRel));
+    f()
 }
 
 /// Inline below this many queues (no pool wake / join park).
@@ -286,6 +290,16 @@ pub(crate) fn title_free() -> bool {
 
 #[cfg(test)]
 pub(crate) fn with_mode<R>(m: Mode, f: impl FnOnce() -> R) -> R {
+    struct Guard {
+        prev_atomic: u8,
+        prev_override: Option<Mode>,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            OVERRIDE.set(self.prev_override);
+            TEST_MODE.store(self.prev_atomic, Ordering::Release);
+        }
+    }
     let code = match m {
         Mode::Off => 1u8,
         Mode::Check => 2,
@@ -293,12 +307,11 @@ pub(crate) fn with_mode<R>(m: Mode, f: impl FnOnce() -> R) -> R {
         Mode::Split => 4,
         Mode::SplitCheck => 5,
     };
-    let prev_atomic = TEST_MODE.swap(code, Ordering::AcqRel);
-    let prev = OVERRIDE.replace(Some(m));
-    let r = f();
-    OVERRIDE.set(prev);
-    TEST_MODE.store(prev_atomic, Ordering::Release);
-    r
+    let _guard = Guard {
+        prev_atomic: TEST_MODE.swap(code, Ordering::AcqRel),
+        prev_override: OVERRIDE.replace(Some(m)),
+    };
+    f()
 }
 
 /// Ordered COMMIT work from a queue TRANSLATE (VICTORY_EXEC=split).
@@ -416,9 +429,14 @@ pub(crate) fn with_commit<R>(f: impl FnOnce() -> R) -> R {
     while COMMIT_BUSY.swap(true, Ordering::AcqRel) {
         std::thread::yield_now();
     }
-    let r = f();
-    COMMIT_BUSY.store(false, Ordering::Release);
-    r
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            COMMIT_BUSY.store(false, Ordering::Release);
+        }
+    }
+    let _guard = Guard;
+    f()
 }
 
 pub(crate) fn commit_busy() -> bool {
@@ -945,19 +963,28 @@ mod tests {
     fn wait_if_encoding_blocks_while_title_free_encode_active() {
         reset_counters();
         with_mode(Mode::Parallel, || {
-            let ready = Barrier::new(2);
+            let both_ready = Barrier::new(2);
+            let guest_started = AtomicBool::new(false);
             let guest_done = AtomicBool::new(false);
             let saw_guest_blocked = AtomicBool::new(false);
             std::thread::scope(|scope| {
                 scope.spawn(|| {
                     enter_queue(9);
-                    ready.wait();
-                    std::thread::sleep(Duration::from_millis(40));
+                    both_ready.wait();
+                    while !guest_started.load(Ordering::SeqCst) {
+                        std::thread::yield_now();
+                    }
+                    // Guest is in / entering wait_if_encoding while we still hold the gate.
+                    for _ in 0..64 {
+                        std::thread::yield_now();
+                    }
                     saw_guest_blocked.store(!guest_done.load(Ordering::SeqCst), Ordering::SeqCst);
                     leave_queue(9);
                 });
                 scope.spawn(|| {
-                    ready.wait();
+                    both_ready.wait();
+                    assert!(encoding_active());
+                    guest_started.store(true, Ordering::SeqCst);
                     super::super::packet::wait_if_encoding();
                     guest_done.store(true, Ordering::SeqCst);
                     assert!(!encoding_active());
@@ -975,20 +1002,23 @@ mod tests {
     #[test]
     fn two_queues_replay_concurrently() {
         reset_counters();
+        let both_in = Barrier::new(2);
         let in_replay = AtomicUsize::new(0);
         let overlap = AtomicUsize::new(0);
         let finished = AtomicUsize::new(0);
         let queues = [11usize, 22];
         std::thread::scope(|scope| {
             for &q in &queues {
+                let both_in = &both_in;
                 let in_replay = &in_replay;
                 let overlap = &overlap;
                 let finished = &finished;
                 scope.spawn(move || {
                     enter_queue(q);
+                    both_in.wait();
                     let c = in_replay.fetch_add(1, Ordering::SeqCst) + 1;
                     overlap.fetch_max(c, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(30));
+                    std::thread::sleep(Duration::from_millis(5));
                     in_replay.fetch_sub(1, Ordering::SeqCst);
                     leave_queue(q);
                     finished.fetch_add(1, Ordering::SeqCst);
@@ -1134,24 +1164,27 @@ mod tests {
     #[test]
     fn submit_waits_while_commit_busy() {
         reset_counters();
-        let ready = Barrier::new(2);
+        let holder_in = Barrier::new(2);
+        let waiter_saw = Barrier::new(2);
         let saw_busy = AtomicBool::new(false);
         let finished = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 with_commit(|| {
-                    ready.wait();
-                    std::thread::sleep(Duration::from_millis(40));
+                    assert!(commit_busy());
+                    holder_in.wait();
+                    waiter_saw.wait();
                     assert!(commit_busy());
                 });
                 finished.fetch_add(1, Ordering::SeqCst);
             });
             scope.spawn(|| {
-                ready.wait();
+                holder_in.wait();
                 while !commit_busy() {
                     std::thread::yield_now();
                 }
                 saw_busy.store(true, Ordering::SeqCst);
+                waiter_saw.wait();
                 with_commit(|| {});
                 finished.fetch_add(1, Ordering::SeqCst);
             });
