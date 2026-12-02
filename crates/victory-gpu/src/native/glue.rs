@@ -79,7 +79,7 @@ pub(crate) fn signal_event(event: usize) {
 }
 
 struct TitleGuard {
-    guard: std::sync::MutexGuard<'static, Option<Shared>>,
+    guard: Option<std::sync::MutexGuard<'static, Option<Shared>>>,
     held: Option<std::time::Instant>,
     kind: Metric,
     /// Callsite for [`frame_time::note_lock_site`] / [`note_lock`] (set only on real acquires).
@@ -93,25 +93,49 @@ impl TitleGuard {
         self.kind = kind;
         self
     }
+
+    fn may_reclaim_memory(&self) -> bool {
+        // Only genuine title D3D12 threads may drop deferred `RawMemory`, since `XMemFree` can
+        // invoke a title hook (never run on the background timer thread or the Cocoa UI thread).
+        matches!(
+            self.kind,
+            Metric::HoldSubmit
+                | Metric::HoldResource
+                | Metric::HoldList
+                | Metric::HoldFence
+                | Metric::HoldMirror
+                | Metric::HoldSync
+        )
+    }
 }
 
 impl std::ops::Deref for TitleGuard {
     type Target = Option<Shared>;
 
     fn deref(&self) -> &Self::Target {
-        &self.guard
+        self.guard.as_ref().expect("live TITLE guard")
     }
 }
 
 impl std::ops::DerefMut for TitleGuard {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.guard
+        self.guard.as_mut().expect("live TITLE guard")
     }
 }
 
 impl Drop for TitleGuard {
     fn drop(&mut self) {
-        TIMER_PENDING.store(self.guard.as_ref().is_some_and(|t| t.0.timer_needed()), Ordering::Release);
+        #[cfg(target_os = "macos")]
+        let may_reclaim = super::host::defer_own_buffer() && self.may_reclaim_memory();
+        #[cfg(target_os = "macos")]
+        let mut ready_memory = Vec::new();
+        if let Some(guard) = self.guard.as_mut() {
+            #[cfg(target_os = "macos")]
+            if may_reclaim && let Some(t) = guard.as_mut() {
+                ready_memory = t.0.host.take_ready_memory();
+            }
+            TIMER_PENDING.store(guard.as_ref().is_some_and(|t| t.0.timer_needed()), Ordering::Release);
+        }
         if let (Some(site), Some(asked), Some(got)) = (self.site, self.asked, self.got) {
             let wait = got.saturating_duration_since(asked);
             let hold = got.elapsed();
@@ -128,7 +152,11 @@ impl Drop for TitleGuard {
         if let Some(held) = self.held {
             frame_time::lock_released(held, self.kind);
         }
-        // The original mutex guard unlocks after this accounting, at the same scope boundary.
+        // Unlock `TITLE` before dropping deferred host memory (`XMemFree` must never run under
+        // `TITLE`).
+        drop(self.guard.take());
+        #[cfg(target_os = "macos")]
+        drop(ready_memory);
     }
 }
 
@@ -175,7 +203,7 @@ fn lock() -> TitleGuard {
     let got = std::time::Instant::now();
     let held = waiting.map(frame_time::lock_acquired);
     TitleGuard {
-        guard,
+        guard: Some(guard),
         held,
         kind: Metric::HoldOther,
         site: Some(lock_site().unwrap_or(("glue::lock", 0))),
@@ -200,7 +228,7 @@ fn try_lock() -> Option<TitleGuard> {
     let got = std::time::Instant::now();
     let held = waiting.map(frame_time::lock_acquired);
     Some(TitleGuard {
-        guard,
+        guard: Some(guard),
         held,
         kind: Metric::HoldOther,
         site: Some(lock_site().unwrap_or(("glue::try_lock", 0))),
@@ -2508,6 +2536,28 @@ pub(crate) fn resource_released(res: This) {
         return;
     }
     queue_pending_resource(PendingResource::Released { res: res as usize });
+}
+
+
+/// Hands a dropping host-memory allocation to the native host if any live or pending `own_buffer`
+/// wrap overlaps its range; otherwise drops it immediately on the caller's thread.
+///
+/// Never initializes `TITLE` and never holds `TITLE` across `RawMemory::drop` (which may call
+/// the title's `XMemFree` hook).
+#[cfg(target_os = "macos")]
+pub(crate) fn release_memory(raw: crate::resource::RawMemory) {
+    if !super::host::defer_own_buffer() || !super::host::has_live_own_wraps() {
+        drop(raw);
+        return;
+    }
+    let returned = {
+        let mut guard = lock().kind(Metric::HoldResource);
+        match guard.as_mut() {
+            Some(t) => t.0.host.defer_or_return_memory(raw),
+            None => Some(raw),
+        }
+    };
+    drop(returned);
 }
 
 /// A title texture object: its host texture is made, and filled from title memory when work is

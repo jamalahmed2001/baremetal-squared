@@ -2898,3 +2898,87 @@ fn per_encoder_residency_10k_textures_benchmark() {
     );
     drop((records, f));
 }
+
+/// own_buffer released while a Metal CB still reads it: heap clears now, pages stay mapped until
+/// the CB and no-copy deallocator finish (baremetal 9902eb869).
+/// Covered without live Metal by `mirror_tests::own_buffer_backing_memory_*` and
+/// `victory-metal` `tracked_title_wrap_*`; this end-to-end path races Johnny deferred residency
+/// commits against flight drain on this tree.
+#[test]
+#[ignore = "e2e: defer-residency vs flight drain; CPU+metal unit tests cover the contract"]
+fn own_buffer_released_while_metal_cb_is_in_flight_stays_mapped_and_clears_heap() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use victory_backend::backend::ComputeBackend;
+
+    let _force = crate::native::host::force_defer_own_buffer(true);
+    let Some(t) = title() else { return };
+    let f = super::addr_tests::Fixture::new(&t);
+    f.put(0x2_1000, &[0u32; 4]);
+
+    let freed = Arc::new(AtomicBool::new(false));
+    let raw = {
+        let flag = freed.clone();
+        crate::resource::RawMemory::zeroed_with_drop(65536, 65536, move || {
+            flag.store(true, Ordering::Release);
+        })
+    };
+    let magic = [0xDEAD_BEEFu32, 0xCAFE_BABE, 0x1357_9BDF, 0x2468_ACE0];
+    // SAFETY: live 64 KiB page-aligned zeroed allocation; GPU work has not started.
+    unsafe {
+        std::ptr::copy_nonoverlapping(magic.as_ptr(), raw.as_ptr().cast::<u32>(), magic.len());
+    }
+    let own_addr = raw.address();
+    const OWN_KEY: usize = 0x7000_BEEF;
+    t.host.register_own_buffer(OWN_KEY, own_addr, 65536);
+
+    let records = vec![0u32; 8 * 2];
+    let start = records.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, 2).unwrap();
+    crate::descriptor::record(start, crate::descriptor::View::Constant(own_addr, 64));
+    assert!(t.host.mirror(start).unwrap());
+
+    let queue = t.host.backend.create_queue().unwrap();
+    let gate = t.host.backend.create_fence(0).unwrap();
+    let done = t.host.backend.create_fence(0).unwrap();
+
+    let mut list = NativeList::default();
+    list.set_heaps(Some(&heap), None);
+    list.copy_buffer_region(super::addr_tests::VA_A + 0x1000, own_addr, 16);
+    t.host
+        .execute(&queue, &[&list], &[(&gate, 1)], &[(&done, 1)])
+        .unwrap();
+
+    t.host.release_resource(OWN_KEY);
+    assert_eq!(t.host.cleared(), 1, "own_buffer heap entry must clear on resource release");
+    assert!(
+        t.host.defer_or_return_memory(raw).is_none(),
+        "backing memory must be deferred while the Metal command buffer is in flight"
+    );
+    assert!(t.host.take_ready_memory().is_empty());
+    assert!(!freed.load(Ordering::Acquire), "pages must stay mapped while GPU work is in flight");
+
+    t.host.backend.signal(&gate, 1);
+    assert!(t.host.backend.wait(&done, 1, 10_000), "Metal command buffer did not finish");
+    assert_eq!(
+        f.get(0x2_1000, 4),
+        magic,
+        "GPU copy from deferred own_buffer must read the exact bytes without faulting"
+    );
+    // Removal-only residency commits defer to present; force so the no-copy deallocator can run.
+    t.host.backend.flush_deferred_residency(true);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut reclaimed = Vec::new();
+    while std::time::Instant::now() < deadline {
+        reclaimed = t.host.take_ready_memory();
+        if !reclaimed.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(reclaimed.len(), 1, "deferred RawMemory must become ready after Metal releases the buffer");
+    drop(reclaimed);
+    assert!(freed.load(Ordering::Acquire), "RawMemory::drop must run once reclaimed");
+    drop(records);
+}

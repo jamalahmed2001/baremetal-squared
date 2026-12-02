@@ -91,12 +91,9 @@ pub struct Metal {
     /// fill's pointer (`ComputeBackend::note_fill`), and the fills encoded since the last commit.
     pub(crate) fill_notes: std::cell::RefCell<std::collections::HashMap<usize, String>>,
     pub(crate) cb_fills: std::cell::RefCell<Vec<String>>,
-    /// What heaps let go, kept until the command buffers made before have finished, with the
-    /// work mark then (`gfx.rs`, `Metal::keep_until_done`).
-    #[allow(clippy::type_complexity)]
-    pub(crate) kept_until_done: std::cell::RefCell<
-        std::collections::VecDeque<(u64, Vec<crate::gfx::Res>, Vec<crate::gfx::TextureObject>)>,
-    >,
+    /// What heaps let go (resources, views, and dropped heaps), kept until the command buffers
+    /// made before have finished, with the work mark then (`gfx.rs`, `Metal::keep_until_done`).
+    pub(crate) kept_until_done: crate::gfx::KeptQueue,
     /// Every sampler made, by descriptor: a heap entry holds only the sampler's ID, which Metal
     /// hands to a new sampler once the old one is freed. Few distinct descriptors exist.
     #[allow(clippy::type_complexity)]
@@ -998,6 +995,41 @@ impl ComputeBackend for Metal {
             buf,
             base: ptr,
             pool: true,
+            gpu: Default::default(),
+            resident: Default::default(),
+            views: Default::default(),
+        })
+    }
+
+    fn wrap_title_memory_tracked(
+        &self,
+        ptr: *mut u8,
+        len: usize,
+        released: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Buffer, String> {
+        let p = NonNull::new(ptr.cast()).ok_or("null title memory")?;
+        let done = released.clone();
+        // Wait-free signal only: the deallocator can run on a Metal GCD thread, so it must never
+        // take host locks or invoke title allocators.
+        let dealloc = block2::RcBlock::new(move |_: NonNull<std::ffi::c_void>, _: usize| {
+            done.store(true, std::sync::atomic::Ordering::Release);
+        });
+        // SAFETY: the caller keeps `ptr..ptr+len` mapped until `released` becomes true.
+        let buf = unsafe {
+            self.dev
+                .newBufferWithBytesNoCopy_length_options_deallocator(
+                    p,
+                    len,
+                    MTLResourceOptions::StorageModeShared,
+                    Some(&dealloc),
+                )
+        }
+        .ok_or("newBufferWithBytesNoCopy refused the range (alignment or size)")?;
+        Ok(Buffer {
+            buf,
+            base: ptr,
+            // Short-lived host buffers stay encoder-named instead of joining the queue pool set.
+            pool: false,
             gpu: Default::default(),
             resident: Default::default(),
             views: Default::default(),

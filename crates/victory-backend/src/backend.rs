@@ -149,6 +149,21 @@ pub trait ComputeBackend {
     fn create_fence(&self, initial: u64) -> Result<Self::Fence, String>;
     /// Wrap `ptr..ptr+len` (page-aligned) without copying; it stays mapped while the buffer lives.
     fn wrap_title_memory(&self, ptr: *mut u8, len: usize) -> Result<Self::Buffer, String>;
+    /// Like [`Self::wrap_title_memory`], for short-lived host-owned buffer memory: stays
+    /// encoder-named rather than joining a queue residency set, and stores `true` into `released`
+    /// once the backend and every command buffer, view, or heap referencing it have let go of the
+    /// buffer. The caller keeps `ptr..ptr+len` mapped until `released` is `true` and submitted
+    /// work has finished. Default flips `released` immediately (non-Metal backends).
+    fn wrap_title_memory_tracked(
+        &self,
+        ptr: *mut u8,
+        len: usize,
+        released: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Self::Buffer, String> {
+        let buf = self.wrap_title_memory(ptr, len)?;
+        released.store(true, std::sync::atomic::Ordering::Release);
+        Ok(buf)
+    }
     /// A buffer over `len` bytes (a multiple of 64 KiB) that no single mapping holds: zero-filled
     /// memory in which each piece `(at, src, n)` (64 KiB multiples) shows the `n` bytes mapped at
     /// `src`, the same physical pages and not a copy, at offset `at`. Returns the buffer and

@@ -3865,3 +3865,12 @@ returned to 14 ms and `wall` to 205 ms (4.87 fps), below the pre-regression 32 m
 code still paid part of the maintenance. Rule: nothing keyed per page goes on the mirror path.
 
 Details and the bisect table: `reports/world-host-regression.md`.
+
+
+## Deferred typed-view / heap teardown (`VICTORY_DEFER_TYPED_VIEWS`)
+
+Baremetal `e60292e57`. Off by default; `=1` or `=check` (same safer path). Overwritten/cleared `MTLTextureTypeTextureBuffer` views stay in `keep_until_done` even when another heap entry still names the parent buffer; `Heap::drop` parks residency teardown until prior GPU work completes. Views-only flush skips residency reconcile/`requestResidency`.
+
+## Deferred `own_buffer` teardown (`VICTORY_DEFER_OWN_BUFFER`)
+
+Baremetal `9902eb869`. Off by default; `=1` or `=check` (same safer path). Host-owned no-copy wraps use `wrap_title_memory_tracked` (encoder-named, wait-free deallocator). `release_resource` clears heap slots showing the buffer; `Memory::drop` defers overlapping allocations until wraps and GPU work finish, draining outside `TITLE` on title threads.

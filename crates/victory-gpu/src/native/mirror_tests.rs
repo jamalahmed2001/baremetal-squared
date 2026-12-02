@@ -19,9 +19,19 @@ pub(in crate::native) struct Recording {
     work: Cell<Option<(u64, u64)>>,
     flushes: Cell<u64>,
     reclaims: Cell<u64>,
+    heap_bufs: RefCell<HashMap<(usize, usize), Rc<ReleaseToken>>>,
+    retired_bufs: RefCell<HashMap<usize, Vec<Rc<ReleaseToken>>>>,
+    kept_until_done: RefCell<std::collections::VecDeque<(Option<u64>, Vec<Rc<ReleaseToken>>)>>,
+}
+struct ReleaseToken(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl Drop for ReleaseToken {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 pub(in crate::native) struct RecordedBuffer {
     _memory: Option<Box<[u32]>>,
+    release: Option<Rc<ReleaseToken>>,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::native) enum EntryDetail {
@@ -41,6 +51,16 @@ impl Recording {
     fn detail(&self, heap: &Heap, index: usize, detail: EntryDetail) {
         if self.capture_details.get() { self.details.borrow_mut().insert((heap as *const _ as usize, index), detail); }
     }
+    fn replace_slot_buf(&self, heap: &Heap, index: usize, next: Option<Rc<ReleaseToken>>) {
+        let hid = heap as *const Heap as usize;
+        let old = match next {
+            Some(tok) => self.heap_bufs.borrow_mut().insert((hid, index), tok),
+            None => self.heap_bufs.borrow_mut().remove(&(hid, index)),
+        };
+        if let Some(old) = old {
+            self.retired_bufs.borrow_mut().entry(hid).or_default().push(old);
+        }
+    }
 }
 
 impl DescriptorBackend for Recording {
@@ -59,6 +79,7 @@ impl DescriptorBackend for Recording {
         self.writes.set(self.writes.get() + 1);
         self.replays.set(self.replays.get() + 1);
         heap.borrow_mut().insert(index, (entry.0, entry.1));
+        self.replace_slot_buf(heap, index, None);
         if let Some(detail) = &entry.2 { self.detail(heap, index, **detail); }
     }
     fn descriptor_with_words(&self, entry: &Self::Descriptor, words: [u64; 3]) -> Self::Descriptor {
@@ -80,7 +101,19 @@ impl ComputeBackend for Recording {
     }
     fn wrap_title_memory(&self, p: *mut u8, n: usize) -> Result<RecordedBuffer, String> {
         self.wraps.borrow_mut().push((p as usize, n));
-        Ok(RecordedBuffer { _memory: None })
+        Ok(RecordedBuffer { _memory: None, release: None })
+    }
+    fn wrap_title_memory_tracked(
+        &self,
+        p: *mut u8,
+        n: usize,
+        released: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<RecordedBuffer, String> {
+        self.wraps.borrow_mut().push((p as usize, n));
+        Ok(RecordedBuffer {
+            _memory: None,
+            release: Some(Rc::new(ReleaseToken(released))),
+        })
     }
     fn wrap_title_span(&self, n: usize, pieces: &[(usize, *mut u8, usize)]) -> Result<(RecordedBuffer, *mut u8), String> {
         self.spans.borrow_mut().push(pieces.iter().map(|&(at, p, len)| (at, p as usize, len)).collect());
@@ -94,6 +127,10 @@ impl ComputeBackend for Recording {
     }
     fn reclaim_completed(&self) {
         self.reclaims.set(self.reclaims.get() + 1);
+        let mut kept = self.kept_until_done.borrow_mut();
+        while kept.front().is_some_and(|(mark, _)| mark.is_none_or(|m| self.work_done(m))) {
+            kept.pop_front();
+        }
     }
     fn host_buffer(&self, len: usize) -> Result<(RecordedBuffer, *mut u8), String> {
         let mut memory = vec![0u32; len.div_ceil(4)].into_boxed_slice();
@@ -101,6 +138,7 @@ impl ComputeBackend for Recording {
         Ok((
             RecordedBuffer {
                 _memory: Some(memory),
+                release: None,
             },
             ptr,
         ))
@@ -137,9 +175,10 @@ impl ResourceBackend for Recording {
     fn heap_address(&self, h: &Heap, i: usize) -> u64 {
         h as *const Heap as u64 + i as u64 * 32
     }
-    fn write_buffer(&self, h: &Heap, i: usize, _: &RecordedBuffer, p: *const u8, n: u32) {
+    fn write_buffer(&self, h: &Heap, i: usize, b: &RecordedBuffer, p: *const u8, n: u32) {
         self.writes.set(self.writes.get() + 1);
         h.borrow_mut().insert(i, (p as usize, n));
+        self.replace_slot_buf(h, i, b.release.clone());
         self.detail(h, i, EntryDetail::Buffer(None));
     }
     fn write_typed_buffer(&self, h: &Heap, i: usize, b: &RecordedBuffer, p: *const u8, n: u32, f: Format, writable: bool) -> bool {
@@ -154,20 +193,31 @@ impl ResourceBackend for Recording {
             (source, Some(view))
         } else { (*t, None) };
         h.borrow_mut().insert(i, (source, u32::MAX));
+        self.replace_slot_buf(h, i, None);
         self.detail(h, i, EntryDetail::Image(view, lod.to_bits()));
     }
     fn write_sampler(&self, h: &Heap, i: usize, s: &SamplerDesc, bias: f32) {
         self.writes.set(self.writes.get() + 1);
         h.borrow_mut().insert(i, (0, u32::MAX - 1));
+        self.replace_slot_buf(h, i, None);
         self.detail(h, i, EntryDetail::Sampler(*s, bias.to_bits()));
     }
     fn clear_entry(&self, h: &Heap, i: usize) {
         self.writes.set(self.writes.get() + 1);
         h.borrow_mut().insert(i, (0, 0));
+        self.replace_slot_buf(h, i, None);
         self.detail(h, i, EntryDetail::Clear);
     }
-    fn flush_heap(&self, _: &Heap) {
-        self.flushes.set(self.flushes.get() + 1);
+    fn flush_heap(&self, h: &Heap) {
+        let hid = h as *const Heap as usize;
+        if let Some(gone) = self.retired_bufs.borrow_mut().remove(&hid)
+            && !gone.is_empty()
+        {
+            self.flushes.set(self.flushes.get() + 1);
+            self.kept_until_done.borrow_mut().push_back((self.work_mark(), gone));
+        } else {
+            self.flushes.set(self.flushes.get() + 1);
+        }
     }
     fn create_texture(&self, _: &TextureDesc) -> Result<usize, String> {
         self.textures.set(self.textures.get() + 1);
@@ -283,7 +333,7 @@ fn dense_table_workloads_benchmark() {
     // What the recording backend's own entry write (a hash map insert) costs in these numbers.
     let mut alone = Vec::new();
     for _ in 0..7 {
-        let (backend, heap, buffer) = (Recording::default(), Heap::default(), RecordedBuffer { _memory: None });
+        let (backend, heap, buffer) = (Recording::default(), Heap::default(), RecordedBuffer { _memory: None, release: None });
         let now = Instant::now();
         for i in 0..TABLES * 16 {
             backend.write_buffer(black_box(&heap), i, &buffer, (0x3000_0000 + i * 32) as *const u8, 32);
@@ -2484,7 +2534,7 @@ fn unique_buffer_mirror_benchmark() {
             for i in 0..N { assert_eq!(heap.heap.borrow()[&i], (0x3000_0000 + i * 32, 32)); }
             let now = Instant::now();
             for i in 0..N {
-                let (buffer, ptr, _) = h.resolve_view(black_box(0x7000_0000 + (i * 32) as u64), 32).unwrap();
+                let (buffer, ptr, _, _) = h.resolve_view(black_box(0x7000_0000 + (i * 32) as u64), 32).unwrap();
                 h.backend.write_buffer(&heap.heap, 0, &buffer, ptr, 32);
             }
             pool_samples.push(now.elapsed().as_nanos() as f64 / N as f64);
@@ -2852,4 +2902,163 @@ fn quick_run_remirror_matches_ordered_buffer_tables() {
     assert_eq!(ordered.2, on.2, "stamps: ordered vs quick_run=1");
     assert_eq!(check.1, 0, "quick_run=check reported stamp differences");
     assert_eq!(ordered.0, check.0, "writes: ordered vs quick_run=check");
+}
+
+#[test]
+fn releasing_an_own_buffer_clears_its_heap_entries_and_bypasses_mirror_cache() {
+    let _force = super::force_defer_own_buffer(true);
+    for fast_buffers in [false, true] {
+        let mut h = NativeHost::new(Recording::default());
+        h.fast_buffers = fast_buffers;
+        h.cache_mirrors = true;
+        h.backend.capture_details.set(true);
+        let records = vec![0u32; 8 * 4];
+        let start = records.as_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+        let own = vec![0u8; 2 << 16];
+        let own_at = (own.as_ptr() as u64 + 65535) & !65535;
+        const KEY: usize = 0xBEEF_0001;
+        h.register_own_buffer(KEY, own_at, 65536);
+
+        let mut typed_srv = [0u32; 10];
+        (typed_srv[0], typed_srv[1], typed_srv[6]) = (41, 1, 16);
+        crate::descriptor::record(start, crate::descriptor::View::Shader(KEY, None));
+        crate::descriptor::record(start + 32, crate::descriptor::View::Constant(own_at + 0x100, 64));
+        crate::descriptor::record(start + 64, crate::descriptor::View::Shader(KEY, Some(typed_srv)));
+
+        assert!(h.mirror(start).unwrap());
+        assert!(h.mirror(start + 32).unwrap());
+        assert!(h.mirror(start + 64).unwrap());
+        assert!(
+            h.mirror_cache.borrow().is_empty(),
+            "own_buffer descriptors must never enter mirror_cache (fast_buffers={fast_buffers})"
+        );
+        assert!(heap.typed_pending.borrow().contains(2));
+
+        h.release_resource(KEY);
+        assert_eq!(h.cleared(), 3, "every heap entry showing the released own_buffer must be cleared");
+        for i in 0..3 {
+            assert_eq!(heap.heap.borrow()[&i], (0, 0), "slot {i} must be cleared");
+            assert_eq!(
+                h.backend.details.borrow()[&(std::ptr::from_ref(&heap.heap) as usize, i)],
+                EntryDetail::Clear,
+                "slot {i} must record Clear",
+            );
+            assert!(heap.mirrored.borrow().get(&i).is_none(), "slot {i} stamp must be dropped");
+        }
+        assert!(!heap.typed_pending.borrow().contains(2), "pending typed bit must be cleared");
+        assert!(h.mirror(start + 32).is_err(), "stale CBV into released own_buffer must not replay");
+        drop(own);
+    }
+}
+
+#[test]
+fn own_buffer_backing_memory_waits_for_in_flight_work_and_idle_heap_flush() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let _force = super::force_defer_own_buffer(true);
+    let h = NativeHost::new(Recording::default());
+    let records = vec![0u32; 8 * 4];
+    let start = records.as_ptr() as u64;
+    let _heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+
+    let freed_a = Arc::new(AtomicBool::new(false));
+    let raw_a = {
+        let f = freed_a.clone();
+        crate::resource::RawMemory::zeroed_with_drop(65536, 65536, move || f.store(true, Ordering::Release))
+    };
+    let addr_a = raw_a.address();
+    const KEY_A: usize = 0xBEEF_0010;
+    h.register_own_buffer(KEY_A, addr_a, 65536);
+    h.backend.work.set(Some((1, 0)));
+    crate::descriptor::record(start, crate::descriptor::View::Constant(addr_a, 64));
+    assert!(h.mirror(start).unwrap());
+
+    h.release_resource(KEY_A);
+    assert_eq!(h.cleared(), 1);
+    assert_eq!(h.backend.flushes.get(), 1, "release flushes the heap holding cleared own_buffer entries");
+    assert!(h.defer_or_return_memory(raw_a).is_none(), "backing memory must stay held while work 1 is in flight");
+    assert!(!freed_a.load(Ordering::Acquire));
+
+    let freed_other = Arc::new(AtomicBool::new(false));
+    let raw_other = {
+        let f = freed_other.clone();
+        crate::resource::RawMemory::zeroed_with_drop(65536, 65536, move || f.store(true, Ordering::Release))
+    };
+    let returned = h.defer_or_return_memory(raw_other).expect("unrelated memory must not be deferred");
+    drop(returned);
+    assert!(freed_other.load(Ordering::Acquire));
+
+    assert!(h.take_ready_memory().is_empty(), "work 1 has not finished yet");
+    assert!(!freed_a.load(Ordering::Acquire));
+    h.backend.work.set(Some((1, 1)));
+    let ready = h.take_ready_memory();
+    assert_eq!(ready.len(), 1);
+    drop(ready);
+    assert!(freed_a.load(Ordering::Acquire), "backing memory frees once work 1 completes");
+
+    let pool = PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None };
+    h.memory.mapped(0x7000_0000, 65536, &pool, 0);
+    let freed_b = Arc::new(AtomicBool::new(false));
+    let raw_b = {
+        let f = freed_b.clone();
+        crate::resource::RawMemory::zeroed_with_drop(65536, 65536, move || f.store(true, Ordering::Release))
+    };
+    let addr_b = raw_b.address();
+    const KEY_B: usize = 0xBEEF_0011;
+    h.register_own_buffer(KEY_B, addr_b, 65536);
+    h.backend.work.set(Some((2, 1)));
+    crate::descriptor::record(start + 32, crate::descriptor::View::Constant(addr_b, 64));
+    assert!(h.mirror(start + 32).unwrap());
+    crate::descriptor::record(start + 32, crate::descriptor::View::Constant(0x7000_0000, 64));
+    assert!(h.mirror(start + 32).unwrap());
+
+    h.release_resource(KEY_B);
+    assert!(h.defer_or_return_memory(raw_b).is_none(), "overwritten retired wrap must still hold backing memory until work 2 finishes");
+    assert!(!freed_b.load(Ordering::Acquire));
+    h.backend.work.set(Some((2, 2)));
+    let ready = h.take_ready_memory();
+    assert_eq!(ready.len(), 1, "take_ready_memory must flush idle dirty heaps so overwritten wraps can release");
+    drop(ready);
+    assert!(freed_b.load(Ordering::Acquire));
+    assert!(!super::has_live_own_wraps(), "all tracked wrap guards must be reclaimed");
+}
+
+#[test]
+fn heap_memory_backing_multiple_placed_own_buffers_waits_for_every_wrap() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let _force = super::force_defer_own_buffer(true);
+    let h = NativeHost::new(Recording::default());
+    let freed = Arc::new(AtomicBool::new(false));
+    let raw_heap = {
+        let f = freed.clone();
+        crate::resource::RawMemory::zeroed_with_drop(128 << 10, 65536, move || f.store(true, Ordering::Release))
+    };
+    let base = raw_heap.address();
+    const PLACED_1: usize = 0xBEEF_0020;
+    const PLACED_2: usize = 0xBEEF_0021;
+    h.register_own_buffer(PLACED_1, base, 65536);
+    h.register_own_buffer(PLACED_2, base + 65536, 65536);
+
+    h.backend.work.set(Some((1, 0)));
+    let _ = h.resolve(base, 64).unwrap();
+    h.release_resource(PLACED_1);
+
+    h.backend.work.set(Some((2, 0)));
+    let _ = h.resolve(base + 65536, 64).unwrap();
+    h.release_resource(PLACED_2);
+
+    assert!(h.defer_or_return_memory(raw_heap).is_none());
+    h.backend.work.set(Some((2, 1)));
+    assert!(h.take_ready_memory().is_empty(), "shared heap memory must wait for PLACED_2 at mark 2");
+    assert!(!freed.load(Ordering::Acquire));
+
+    h.backend.work.set(Some((2, 2)));
+    let ready = h.take_ready_memory();
+    assert_eq!(ready.len(), 1);
+    drop(ready);
+    assert!(freed.load(Ordering::Acquire));
 }

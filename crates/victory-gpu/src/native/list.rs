@@ -148,6 +148,8 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// so unchanged entries are retried only once the pool table or registered resources change.
     pub pending_mirror: std::cell::RefCell<Entries<PendingMirror>>,
     pub images: std::cell::RefCell<Shown>,
+    /// The entries that show a host-memory buffer (`NativeHost::own_buffer`), by buffer key.
+    pub own_buffers: std::cell::RefCell<OwnShown>,
     /// The entries that show a buffer view through a span buffer (`NativeHost::span`): which
     /// span, and which of its buffers. Written again when the title maps the range differently.
     pub spanned: std::cell::RefCell<Entries<super::host::SpanRef>>,
@@ -208,6 +210,19 @@ pub struct Shown {
 impl Shown {
     pub fn new(count: usize, dense: bool) -> Self {
         Self { of: Entries::new(count, dense), entries: Default::default(), gone: Default::default() }
+    }
+}
+
+/// The host-memory buffer (`NativeHost::own_buffer`) each heap entry shows (`of`), and each
+/// buffer's entries (`entries`; may be stale until [`NativeHeap::take_own_entries`] checks `of`).
+pub struct OwnShown {
+    of: Entries<usize>,
+    entries: std::collections::HashMap<usize, Vec<usize>>,
+}
+
+impl OwnShown {
+    pub fn new(count: usize, dense: bool) -> Self {
+        Self { of: Entries::new(count, dense), entries: Default::default() }
     }
 }
 
@@ -279,6 +294,36 @@ impl<B: GraphicsBackend> NativeHeap<B> {
     /// once: the title has made a texture at that address again.
     pub fn take_gone(&self, resource: usize) -> Vec<usize> {
         self.images.borrow_mut().gone.remove(&resource).unwrap_or_default()
+    }
+
+    /// Entry `index` now shows host-memory buffer `resource` (`None`: anything else).
+    pub fn shows_own(&self, index: usize, resource: Option<usize>) {
+        let mut own = self.own_buffers.borrow_mut();
+        match resource {
+            Some(r) => {
+                if own.of.insert(index, r) != Some(r) {
+                    own.entries.entry(r).or_default().push(index);
+                }
+            }
+            None => {
+                if !own.of.is_empty() {
+                    own.of.remove(&index);
+                }
+            }
+        }
+    }
+
+    /// The entries that show host-memory buffer `resource`, which they stop showing.
+    pub fn take_own_entries(&self, resource: usize) -> Vec<usize> {
+        let OwnShown { of, entries } = &mut *self.own_buffers.borrow_mut();
+        let mut listed = entries.remove(&resource).unwrap_or_default();
+        listed.retain(|i| of.get(i) == Some(&resource));
+        listed.sort_unstable();
+        listed.dedup();
+        for i in &listed {
+            of.remove(i);
+        }
+        listed
     }
 }
 
