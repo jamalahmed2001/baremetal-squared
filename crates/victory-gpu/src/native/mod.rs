@@ -34,6 +34,7 @@ pub(crate) static BLOCK_TITLE_PUMP: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 pub mod addr;
+pub mod span_cover;
 pub(crate) mod change_proportional;
 pub mod console_state;
 pub(crate) mod descriptor_trace;
@@ -94,8 +95,9 @@ pub type Host = host::NativeHost<victory_metal::metal::Metal>;
 
 #[cfg(target_os = "macos")]
 pub use glue::{
-    create_layer, describe, frames_presented, hud, last_frame, metalfx_available, metalfx_destroy,
-    metalfx_dispatch, pool_observer, pools, set_event_hook, set_layer, shader_stats,
+    create_layer, describe, frames_presented, freed_line, hud, last_frame, metalfx_available,
+    metalfx_destroy, metalfx_dispatch, pool_observer, pools, set_event_hook, set_layer,
+    shader_stats, span_cover_line,
 };
 
 /// Reads `out.len()` bytes at `at` from this process, false if they cannot be read (unmapped

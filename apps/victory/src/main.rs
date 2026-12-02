@@ -251,6 +251,10 @@ fn main() -> Result<()> {
     let _ = victory_core::crash::DESCRIBE_ADDRESS.set(victory_gpu::native::describe);
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
     let _ = victory_core::crash::OWNERS_AT.set(victory_hle::modules::xmem_physical::av_owners_line);
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    let _ = victory_core::crash::SPAN_COVER_AT.set(victory_gpu::native::span_cover_line);
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    let _ = victory_core::crash::FREED_AT.set(victory_gpu::native::freed_line);
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {

@@ -1407,6 +1407,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 && let Some(old) = spans.remove(k)
             {
                 dropped += 1;
+                crate::native::span_cover::forget(k.0, k.1);
                 self.retired_spans.borrow_mut().push_back((now, self.backend.work_mark(), old.buf));
             }
         }
@@ -1457,6 +1458,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut pruned = 0;
         for (_, k) in idle.into_iter().take(excess) {
             if let Some(old) = spans.remove(&k) {
+                crate::native::span_cover::forget(k.0, k.1);
                 self.retired_spans
                     .borrow_mut()
                     .push_back((now, self.backend.work_mark(), old.buf));
@@ -1594,6 +1596,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         ) {
             self.retired_spans.borrow_mut().push_back((self.submissions.get(), self.backend.work_mark(), old.buf));
         }
+        crate::native::span_cover::note(start, size, piece_count, made);
         Ok((buf, base.wrapping_add(a - start).cast_const(), ((start, size), made)))
     }
 

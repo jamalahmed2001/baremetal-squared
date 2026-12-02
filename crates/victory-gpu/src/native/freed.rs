@@ -100,6 +100,20 @@ pub fn check(addr: u64, len: u64, what: &str) {
     }
 }
 
+/// Compact `freed=` fragment for av-trace (`off` / `none` / `serial:start+len`).
+pub fn line(addr: u64) -> String {
+    if !tracing_on() {
+        return "off".into();
+    }
+    let Ok(spans) = FREED.try_lock() else {
+        return "busy".into();
+    };
+    match overlapping(&spans, addr, 1).first().copied() {
+        Some((start, length, serial)) => format!("{serial}:{start:#x}+{length:#x}"),
+        None => "none".into(),
+    }
+}
+
 /// The spans of `spans` that overlap `[addr, addr + len)`.
 fn overlapping(spans: &[(u64, u64, u64)], addr: u64, len: u64) -> Vec<(u64, u64, u64)> {
     spans

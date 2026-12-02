@@ -9,6 +9,12 @@ pub static DESCRIBE_ADDRESS: OnceLock<fn(u64) -> Option<String>> = OnceLock::new
 /// Who owns title memory at `at` for `av-trace` (try-lock only; set by the app).
 pub static OWNERS_AT: OnceLock<fn(u64) -> String> = OnceLock::new();
 
+/// Live title-span cover for `av-trace` (`VICTORY_TRACE_TITLE_WRITE`; set by the app).
+pub static SPAN_COVER_AT: OnceLock<fn(u64) -> String> = OnceLock::new();
+
+/// Freed-allocator cover for `av-trace` (`VICTORY_TRACE_FREED`; set by the app).
+pub static FREED_AT: OnceLock<fn(u64) -> String> = OnceLock::new();
+
 /// [`DESCRIBE_ADDRESS`]'s text for `at`, if it is set and has something to say.
 pub fn describe(at: u64) -> Option<String> {
     DESCRIBE_ADDRESS.get().and_then(|f| f(at))
@@ -20,6 +26,22 @@ pub fn owners_at(at: u64) -> String {
         .get()
         .map(|f| f(at))
         .unwrap_or_else(|| "owners=none-checked:unset".into())
+}
+
+/// [`SPAN_COVER_AT`] for `at`, or `none` when unwired.
+pub fn span_cover_at(at: u64) -> String {
+    SPAN_COVER_AT
+        .get()
+        .map(|f| f(at))
+        .unwrap_or_else(|| "none".into())
+}
+
+/// [`FREED_AT`] for `at`, or `off` when unwired.
+pub fn freed_at(at: u64) -> String {
+    FREED_AT
+        .get()
+        .map(|f| f(at))
+        .unwrap_or_else(|| "off".into())
 }
 
 /// Reads `out.len()` bytes at `at`, false if they cannot be read (the kernel checks; nothing
