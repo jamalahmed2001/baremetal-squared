@@ -18,3 +18,76 @@ mod imp;
 mod imp;
 
 pub use imp::*;
+
+
+use std::sync::Mutex;
+use std::time::Instant;
+
+/// Recent title VA unmap / no-access events for `VICTORY_TRACE_AV` (ring of 32).
+#[derive(Clone, Copy, Debug)]
+pub struct MemEvent {
+    pub op: &'static str,
+    pub base: usize,
+    pub len: usize,
+    pub tid: u64,
+    pub at: Instant,
+}
+
+struct MemRing {
+    slots: [Option<MemEvent>; 32],
+    next: usize,
+}
+
+static MEM_RING: Mutex<Option<MemRing>> = Mutex::new(None);
+
+/// Record a release / decommit / NO_ACCESS protect (cheap; always on — 32 slots).
+pub fn note_mem_event(op: &'static str, base: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let tid = crate::thread::current_id() as u64;
+    let mut g = MEM_RING.lock().unwrap_or_else(|e| e.into_inner());
+    let ring = g.get_or_insert_with(|| MemRing {
+        slots: [None; 32],
+        next: 0,
+    });
+    ring.slots[ring.next % 32] = Some(MemEvent {
+        op,
+        base,
+        len,
+        tid,
+        at: Instant::now(),
+    });
+    ring.next = ring.next.wrapping_add(1);
+}
+
+/// Most recent ring event whose range covers `addr`, with age in ms.
+pub fn last_mem_event_covering(addr: usize) -> Option<(MemEvent, u64)> {
+    let g = MEM_RING.lock().unwrap_or_else(|e| e.into_inner());
+    let ring = g.as_ref()?;
+    let now = Instant::now();
+    let mut best: Option<(MemEvent, u64)> = None;
+    for slot in ring.slots.iter().flatten() {
+        if addr >= slot.base && addr < slot.base.saturating_add(slot.len) {
+            let age = now.duration_since(slot.at).as_millis() as u64;
+            if best.as_ref().is_none_or(|(_, a)| age <= *a) {
+                best = Some((*slot, age));
+            }
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+mod mem_event_tests {
+    use super::*;
+
+    #[test]
+    fn last_mem_event_covering_finds_release() {
+        note_mem_event("test_release", 0x1000, 0x1000);
+        let (ev, _age) = last_mem_event_covering(0x1800).expect("cover");
+        assert_eq!(ev.op, "test_release");
+        assert_eq!(ev.base, 0x1000);
+        assert!(last_mem_event_covering(0x3000).is_none());
+    }
+}
