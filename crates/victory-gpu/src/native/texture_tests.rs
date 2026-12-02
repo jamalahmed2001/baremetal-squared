@@ -3939,6 +3939,80 @@ fn the_ensure_memo_answers_an_unchanged_entry_and_gives_way_to_each_change() {
     drop(views);
 }
 
+/// Heap release drops ensure memos for that start so a reused descriptor VA cannot skip ensure.
+#[test]
+fn ensure_memo_cleared_when_heap_released() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let key = budget_placed(&mut t, &pool, 0, 32, 0x55);
+    let views = vec![0u32; 16];
+    let at = views.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 2).unwrap();
+    let res = crate::resource::test_texture_at(pool.va(0), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let words = crate::resource::texture_desc(res).unwrap();
+    assert_eq!(placed_srv(pool.va(0), &words, at), key);
+    assert!(t.host.mirror(at).unwrap());
+    t.sync_textures();
+    assert_eq!(t.ensure_sources_in(&heap, &[0], "test", Some(false)).memo_hits, 0);
+    assert_eq!(t.ensure_sources_in(&heap, &[0], "test", Some(false)).memo_hits, 1);
+    assert!(t.ensure_memo.contains_key(&(at, 0)));
+    t.forget_ensure_memo(at);
+    t.host.drop_heap(at);
+    assert!(!t.ensure_memo.contains_key(&(at, 0)), "memo cleared on heap release");
+    let heap = t.host.heap(HeapKind::Resource, at, 2).unwrap();
+    assert_eq!(placed_srv(pool.va(0), &words, at), key);
+    assert!(t.host.mirror(at).unwrap());
+    assert_eq!(t.ensure_sources_in(&heap, &[0], "test", Some(false)).memo_hits, 0, "no stale skip after reuse");
+    drop(views);
+}
+
+/// `VICTORY_ENSURE_MEMO=check`: the on-path skip runs, and agrees with flag-off when the entry is settled.
+#[test]
+fn ensure_memo_check_skips_when_flag_off_agrees() {
+    let Some((mut t, pool)) = budget_title() else { return };
+    let key = budget_placed(&mut t, &pool, 0, 32, 0x66);
+    let views = vec![0u32; 16];
+    let at = views.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 2).unwrap();
+    let res = crate::resource::test_texture_at(pool.va(0), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let words = crate::resource::texture_desc(res).unwrap();
+    assert_eq!(placed_srv(pool.va(0), &words, at), key);
+    assert!(t.host.mirror(at).unwrap());
+    t.sync_textures();
+    assert_eq!(t.ensure_sources_in(&heap, &[0], "test", Some(true)).memo_hits, 0, "first is full");
+    let check = t.ensure_sources_in(&heap, &[0], "test", Some(true));
+    assert_eq!(check.memo_hits, 1, "check executes the on-path skip");
+    assert_eq!(check.null, 0);
+    // Flag-off still does the full pass (no memo read) and leaves the entry shown.
+    let off = t.ensure_sources_in(&heap, &[0], "test", None);
+    assert_eq!(off.memo_hits, 0);
+    assert_eq!(heap.shows_at(0), Some(key));
+    drop(views);
+}
+
+/// `VICTORY_ENSURE_MEMO=check` panics when the on-path skip would miss work a full ensure does.
+#[test]
+#[should_panic(expected = "VICTORY_ENSURE_MEMO=check")]
+fn ensure_memo_check_panics_when_skip_differs() {
+    let Some((mut t, pool)) = budget_title() else {
+        panic!("VICTORY_ENSURE_MEMO=check: no Metal in test host");
+    };
+    let key = budget_placed(&mut t, &pool, 0, 32, 0x77);
+    let views = vec![0u32; 16];
+    let at = views.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 2).unwrap();
+    let res = crate::resource::test_texture_at(pool.va(0), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let words = crate::resource::texture_desc(res).unwrap();
+    assert_eq!(placed_srv(pool.va(0), &words, at), key);
+    assert!(t.host.mirror(at).unwrap());
+    t.sync_textures();
+    assert_eq!(t.ensure_sources_in(&heap, &[0], "test", Some(false)).memo_hits, 0);
+    assert_eq!(t.ensure_sources_in(&heap, &[0], "test", Some(false)).memo_hits, 1);
+    // Memo hit predicates still pass (shown + stamp), but on-path would queue an upload again.
+    t.textures.get_mut(&key).expect("tracked").uploads = 0;
+    let _ = t.ensure_sources_in(&heap, &[0], "test", Some(true));
+    drop(views);
+}
+
 /// `VICTORY_PLACED_SHARE=1`: a placed BC7 sRGB view over the memory of a BC7 object the GPU wrote
 /// (an encoder's result copied in) shows the object's host texture, whichever came first; title
 /// memory there never holds the GPU's result.

@@ -2315,7 +2315,10 @@ pub(crate) fn heap_released(start: u64) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|h| h.0 != start);
-    with_title_kind(Metric::HoldResource, |t| t.host.drop_heap(start));
+    with_title_kind(Metric::HoldResource, |t| {
+        t.forget_ensure_memo(start);
+        t.host.drop_heap(start);
+    });
 }
 
 /// The host heap the descriptor at `handle` is in (made now if it was not) and its index.
