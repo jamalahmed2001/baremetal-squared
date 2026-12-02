@@ -1787,8 +1787,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if let Some((sig, g, used, b)) = aliases.get_mut(&(base, end))
                 && *g == generation
             {
-                *used = now;
-                return Some((b.clone(), addr as *const u8, *sig));
+                // s70/s72: gen-cache alone is not enough across unmap — re-validate signature
+                // (and snap generation when published) before returning the wrap.
+                let still = self.memory.signature(base, end - base) == Some(*sig)
+                    && self
+                        .memory
+                        .snap_generation()
+                        .map_or(true, |sg| sg == generation);
+                if still {
+                    *used = now;
+                    return Some((b.clone(), addr as *const u8, *sig));
+                }
             }
         }
         let Some(sig) = self.memory.signature(base, end - base) else {

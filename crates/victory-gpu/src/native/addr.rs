@@ -65,7 +65,7 @@ pub struct PairKey {
 }
 
 /// A mapping of the pool table, as the table builder reads it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mapping {
     pub at: u64,
     pub len: u64,
