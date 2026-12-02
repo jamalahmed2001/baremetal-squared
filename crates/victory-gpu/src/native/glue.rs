@@ -1150,42 +1150,42 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             super::packet::post(p);
         }
     } else if exec_split && !abandoned {
-        // TRANSLATE off TITLE (queue-local effects); COMMIT under TITLE + commit gate.
+        // Take FIFO + bake fence/memory snap under TITLE; TRANSLATE off TITLE; COMMIT gated.
         let mut fifo = None;
-        let mut effects = None;
+        let mut check_fifo = None;
+        let mut snap = None;
         with_title_kind(Metric::HoldSubmit, |t| {
-            let mut taken = t.take_queue_fifo(queue as usize);
-            let check = if super::exec::split_checking() {
-                Some(taken.clone())
-            } else {
-                None
-            };
-            let got = t.translate_taken_fifo(queue as usize, &mut taken);
-            if let Some(mut clone) = check {
-                let again = t.translate_taken_fifo(queue as usize, &mut clone);
-                let a: Vec<_> = got.iter().map(|e| e.kind()).collect();
-                let b: Vec<_> = again.iter().map(|e| e.kind()).collect();
-                if a != b {
-                    panic!(
-                        "VICTORY_EXEC=split-check: effect mismatch queue={} new={a:?} again={b:?}",
-                        queue as usize
-                    );
-                }
+            let taken = t.take_queue_fifo(queue as usize);
+            if super::exec::split_checking() {
+                check_fifo = Some(taken.clone());
             }
+            snap = Some(t.bake_translate_snap());
+            let _ = t.host.publish_remirror_snap();
             fifo = Some(taken);
-            effects = Some(got);
         });
-        if let (Some(fifo), Some(effects)) = (fifo, effects) {
-            super::exec::with_commit(|| {
-                with_title_kind(Metric::HoldSubmit, |t| {
-                    t.commit_effects(&effects);
-                    t.put_queue_fifo(queue as usize, fifo);
-                    if let Some(n) = named.take() {
-                        t.let_named_go(n);
-                    }
-                });
-            });
+        let snap = snap.expect("split bake under TITLE");
+        let mut taken = fifo.expect("split fifo under TITLE");
+        let effects = MetalTitle::translate_with_snap(queue as usize, &mut taken, &snap);
+        if let Some(mut clone) = check_fifo {
+            let again = MetalTitle::translate_with_snap(queue as usize, &mut clone, &snap);
+            let a: Vec<_> = effects.iter().map(|e| e.kind()).collect();
+            let b: Vec<_> = again.iter().map(|e| e.kind()).collect();
+            if a != b {
+                panic!(
+                    "VICTORY_EXEC=split-check: effect mismatch queue={} new={a:?} again={b:?}",
+                    queue as usize
+                );
+            }
         }
+        super::exec::with_commit(|| {
+            with_title_kind(Metric::HoldSubmit, |t| {
+                t.commit_effects(&effects);
+                t.put_queue_fifo(queue as usize, taken);
+                if let Some(n) = named.take() {
+                    t.let_named_go(n);
+                }
+            });
+        });
     } else if exec_title_free && !abandoned {
         // TITLE released: per-queue FIFO ownership; guest with_title waits on encoding_active.
         let ptr = PACKET_TITLE.load(Ordering::Acquire);

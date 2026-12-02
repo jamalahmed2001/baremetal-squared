@@ -27,6 +27,8 @@ pub(crate) enum Mode {
 thread_local! {
     static OVERRIDE: Cell<Option<Mode>> = const { Cell::new(None) };
     static CURRENT_QUEUE: Cell<Option<usize>> = const { Cell::new(None) };
+    /// COMMIT already ran shared prep (follow / remirror / spans); execute skips them.
+    static SPLIT_COMMIT_PREPPED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Process-wide test override so scoped threads see the same `VICTORY_EXEC` mode.
@@ -80,6 +82,24 @@ pub(crate) fn split() -> bool {
 
 pub(crate) fn split_checking() -> bool {
     matches!(mode(), Mode::SplitCheck)
+}
+
+/// True while [`Title::commit_effects`] runs shared prep once for a split submit.
+pub(crate) fn split_commit_prepped() -> bool {
+    SPLIT_COMMIT_PREPPED.get()
+}
+
+/// Run `f` with execute skipping shared remirror/follow/spans (already done at COMMIT).
+pub(crate) fn with_split_commit_prep<R>(f: impl FnOnce() -> R) -> R {
+    let prev = SPLIT_COMMIT_PREPPED.replace(true);
+    let r = f();
+    SPLIT_COMMIT_PREPPED.set(prev);
+    r
+}
+
+/// Queue id for the piece currently under encode / COMMIT execute (encode_replay shard).
+pub(crate) fn current_queue() -> Option<usize> {
+    CURRENT_QUEUE.get()
 }
 
 /// TITLE-free pump path (`=parallel` or overlapping `=check`).
@@ -553,9 +573,11 @@ pub(crate) fn split_queue(title: &mut Title<Metal>, queue: usize) {
     } else {
         None
     };
-    let effects = title.translate_taken_fifo(queue, &mut fifo);
+    let snap = title.bake_translate_snap();
+    let _ = title.host.publish_remirror_snap();
+    let effects = Title::<Metal>::translate_with_snap(queue, &mut fifo, &snap);
     if let Some(mut clone) = check_fifo.take() {
-        let again = title.translate_taken_fifo(queue, &mut clone);
+        let again = Title::<Metal>::translate_with_snap(queue, &mut clone, &snap);
         let a: Vec<_> = effects.iter().map(Effect::kind).collect();
         let b: Vec<_> = again.iter().map(Effect::kind).collect();
         if a != b {
@@ -891,5 +913,25 @@ mod tests {
         assert_eq!(finished.load(Ordering::SeqCst), 2);
         assert!(!commit_busy());
         reset_counters();
+    }
+
+    #[test]
+    fn split_commit_prep_flag_scopes() {
+        assert!(!split_commit_prepped());
+        with_split_commit_prep(|| {
+            assert!(split_commit_prepped());
+            with_split_commit_prep(|| assert!(split_commit_prepped()));
+            assert!(split_commit_prepped());
+        });
+        assert!(!split_commit_prepped());
+    }
+
+    #[test]
+    fn current_queue_tracks_note_check_queue() {
+        assert!(current_queue().is_none());
+        note_check_queue(3);
+        assert_eq!(current_queue(), Some(3));
+        clear_check_queue();
+        assert!(current_queue().is_none());
     }
 }

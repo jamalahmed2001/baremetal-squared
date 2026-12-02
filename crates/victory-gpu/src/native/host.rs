@@ -60,6 +60,24 @@ type PoolHit<Buf> = RefCell<PoolHits<Buf>>;
 /// How many prior executes' full fingerprints are checked for cross-frame identity.
 const FINGER_RECENT_N: usize = 64;
 
+/// Immutable descriptor-twin tables for one split generation (TRANSLATE reads; COMMIT swaps).
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug)]
+pub(crate) struct RemirrorSnap {
+    pub generation: u64,
+    pub heaps: Vec<HeapTwinSnap>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug)]
+pub(crate) struct HeapTwinSnap {
+    pub start: u64,
+    pub count: usize,
+    pub title_views: Vec<(usize, super::list::TitleView)>,
+    pub pending: Vec<(usize, ([u8; 12], u64, u64))>,
+    pub mirrored: Vec<usize>,
+}
+
 /// Ablation of [`NativeHost::encode_stream_fingerprint`] to name which field blocks reuse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum FingerKind {
@@ -157,10 +175,15 @@ pub struct NativeHost<B: DescriptorBackend> {
     encode_replay: bool,
     /// Executes that reused a cached prep set under encode-replay.
     encode_replayed: Cell<u64>,
-    /// Finger → (primary preps, heap ranges). World frames have ~38 executes; a single slot
-    /// is thrashed before any stream can repeat (`VICTORY_ENCODE_REPLAY_SLOTS`, default 32).
-    encode_replay_slots: RefCell<Vec<(u64, Vec<Prep<B>>, Vec<HeapRange>)>>,
+    /// Per-queue finger → (primary preps, heap ranges). Sharded so split TRANSLATE/COMMIT
+    /// queues do not thrash one shared slot list (`VICTORY_ENCODE_REPLAY_SLOTS`, default 32).
+    encode_replay_slots: RefCell<HashMap<usize, Vec<(u64, Vec<Prep<B>>, Vec<HeapRange>)>>>,
     encode_replay_slot_limit: usize,
+    /// Immutable twin-table snapshot for split TRANSLATE (generation swapped at COMMIT).
+    #[cfg(target_os = "macos")]
+    remirror_snap: RefCell<Option<Arc<RemirrorSnap>>>,
+    #[cfg(target_os = "macos")]
+    remirror_gen: Cell<u64>,
     /// Recent full stream fingerprints (cross-frame identity; last [`FINGER_RECENT_N`]).
     finger_recent: RefCell<VecDeque<u64>>,
     /// `(interval_id, set)` of full / no-constants / shape fingers seen this frame interval.
@@ -859,12 +882,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
             title_view_n: Cell::new(0),
             encode_replay: std::env::var("VICTORY_ENCODE_REPLAY").as_deref() != Ok("0"),
             encode_replayed: Cell::new(0),
-            encode_replay_slots: RefCell::new(Vec::new()),
+            encode_replay_slots: RefCell::new(HashMap::new()),
             encode_replay_slot_limit: std::env::var("VICTORY_ENCODE_REPLAY_SLOTS")
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(32)
                 .clamp(1, 256),
+            #[cfg(target_os = "macos")]
+            remirror_snap: RefCell::new(None),
+            #[cfg(target_os = "macos")]
+            remirror_gen: Cell::new(0),
             finger_recent: RefCell::new(VecDeque::with_capacity(FINGER_RECENT_N)),
             finger_frame: RefCell::new((0, HashSet::new())),
             finger_const_frame: RefCell::new((0, HashSet::new())),
@@ -1216,6 +1243,70 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Executes that reused a previous prep set (`VICTORY_ENCODE_REPLAY`).
     pub fn encode_replayed(&self) -> u64 {
         self.encode_replayed.get()
+    }
+
+    fn encode_replay_queue(&self) -> usize {
+        #[cfg(target_os = "macos")]
+        {
+            super::exec::current_queue().unwrap_or(0)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            0
+        }
+    }
+
+    /// Publish an immutable twin-table snapshot for split TRANSLATE; bumps generation.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn publish_remirror_snap(&self) -> Arc<RemirrorSnap> {
+        let generation = self.remirror_gen.get().wrapping_add(1);
+        self.remirror_gen.set(generation);
+        let heaps: Vec<HeapTwinSnap> = self
+            .heaps
+            .borrow()
+            .iter()
+            .map(|h| HeapTwinSnap {
+                start: h.start,
+                count: h.count,
+                title_views: h
+                    .title_views
+                    .borrow()
+                    .iter()
+                    .map(|(i, v)| (i, *v))
+                    .collect(),
+                pending: h
+                    .pending_mirror
+                    .borrow()
+                    .iter()
+                    .map(|(i, v)| (i, *v))
+                    .collect(),
+                mirrored: h.mirrored.borrow().iter().map(|(i, _)| i).collect(),
+            })
+            .collect();
+        let snap = Arc::new(RemirrorSnap { generation, heaps });
+        *self.remirror_snap.borrow_mut() = Some(snap.clone());
+        snap
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(dead_code)] // TRANSLATE remirror planning reads this.
+    pub(crate) fn remirror_snap(&self) -> Option<Arc<RemirrorSnap>> {
+        self.remirror_snap.borrow().clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(dead_code)]
+    pub(crate) fn remirror_gen(&self) -> u64 {
+        self.remirror_gen.get()
+    }
+
+    /// Shared prep once per split COMMIT (follow + remirror sync + spans).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn prep_split_commit(&self) {
+        let _ = self.publish_remirror_snap();
+        self.refresh_spans();
+        self.follow_title_pages();
+        self.sync_heaps(None);
     }
 
     /// Lifetime fingerprint-identity hits: `(full, recent, no_constants, no_views, no_addrs, shape)`.
@@ -6573,7 +6664,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let _execute = Timer::counted(Metric::Execute, Metric::Executes);
         let _counted = super::descriptor_trace::Submission;
         self.submissions.set(self.submissions.get() + 1);
-        self.refresh_spans();
+        #[cfg(target_os = "macos")]
+        let split_prepped = super::exec::split() && super::exec::split_commit_prepped();
+        #[cfg(not(target_os = "macos"))]
+        let split_prepped = false;
+        if !split_prepped {
+            self.refresh_spans();
+        }
         // Pools released since the last look are held from here (`forget_released`).
         self.forget_released();
         self.let_go_of_pools();
@@ -6597,8 +6694,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.note_stream_fingerprint(lists, stream_finger);
         let mut encode_cache: Option<(Vec<Prep<B>>, usize)> = None;
         let mut encode_ranges: Option<Vec<HeapRange>> = None;
+        let replay_q = self.encode_replay_queue();
         if self.encode_replay && pool_views_clean && !lists.is_empty() && stream_finger != 0 {
-            let mut slots = self.encode_replay_slots.borrow_mut();
+            let mut by_q = self.encode_replay_slots.borrow_mut();
+            let slots = by_q.entry(replay_q).or_default();
             if let Some(i) = slots.iter().position(|(f, _, _)| *f == stream_finger) {
                 let (_, preps, ranges) = slots.remove(i);
                 if !preps.is_empty() {
@@ -6610,13 +6709,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let follow = Timer::new(Metric::Follow);
         // Fence-only executes must not take_dirty (would clear the oracle before real work).
-        if !lists.is_empty() {
+        // Split COMMIT already followed once for the whole effect list.
+        if !lists.is_empty() && !split_prepped {
             self.follow_title_pages();
         }
         #[cfg(target_os = "macos")]
         drop(follow);
         #[cfg(target_os = "macos")]
-        {
+        if !split_prepped {
             let _sync = Timer::counted(Metric::Remirror, Metric::Remirrors);
             self.sync_heaps(None);
         }
@@ -6927,9 +7027,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // Record primary prep for this stream while roots are still filled.
         // Store even when this execute saw pool dirty (so the next clean frame can hit).
         // Primary-only: EI expansions are rebuilt by more_records on replay.
-        // Multi-slot LRU: world ~38 executes/frame thrash a single last-finger slot.
+        // Per-queue multi-slot LRU: world ~38 executes/frame thrash a single last-finger slot.
         if self.encode_replay && !encode_store.is_empty() && stream_finger != 0 {
-            let mut slots = self.encode_replay_slots.borrow_mut();
+            let mut by_q = self.encode_replay_slots.borrow_mut();
+            let slots = by_q.entry(replay_q).or_default();
             slots.retain(|(f, _, _)| *f != stream_finger);
             slots.push((stream_finger, encode_store, heap_ranges.clone()));
             let lim = self.encode_replay_slot_limit.max(1);

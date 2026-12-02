@@ -1187,20 +1187,36 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
 #[cfg(target_os = "macos")]
 impl Title<victory_metal::metal::Metal> {
+    /// Fence + memory snapshot so TRANSLATE can run without holding TITLE.
+    pub(crate) fn bake_translate_snap(&self) -> TranslateSnap {
+        use victory_backend::backend::ComputeBackend;
+        let memory = self.host.memory();
+        let fence_done: HashMap<usize, u64> = self
+            .waiting
+            .iter()
+            .map(|(&token, f)| (token, self.host.backend.completed(f)))
+            .collect();
+        TranslateSnap { memory, fence_done }
+    }
+
     /// TRANSLATE a taken FIFO into commit effects (no shared host writes).
     pub(crate) fn translate_taken_fifo(
         &self,
         queue: usize,
         fifo: &mut crate::hold::Fifo<Rc<NativeList<victory_metal::metal::Metal>>>,
     ) -> Vec<super::exec::Effect> {
-        use victory_backend::backend::ComputeBackend;
-        let memory = self.host.memory();
-        let read = |address: u64, bytes: u8| read_title(&memory, address, bytes);
-        let fence = |token: usize| {
-            self.waiting
-                .get(&token)
-                .map_or(0, |f| self.host.backend.completed(f))
-        };
+        let snap = self.bake_translate_snap();
+        Self::translate_with_snap(queue, fifo, &snap)
+    }
+
+    /// TRANSLATE using a snap baked under TITLE (safe off the mutex).
+    pub(crate) fn translate_with_snap(
+        queue: usize,
+        fifo: &mut crate::hold::Fifo<Rc<NativeList<victory_metal::metal::Metal>>>,
+        snap: &TranslateSnap,
+    ) -> Vec<super::exec::Effect> {
+        let read = |address: u64, bytes: u8| read_title(&snap.memory, address, bytes);
+        let fence = |token: usize| snap.fence_done.get(&token).copied().unwrap_or(0);
         super::exec::translate_queue_fifo(queue, fifo, &read, &fence)
     }
 
@@ -1208,51 +1224,74 @@ impl Title<victory_metal::metal::Metal> {
     pub(crate) fn commit_effects(&mut self, effects: &[super::exec::Effect]) {
         use super::exec::Effect;
         use victory_metal::metal::Metal;
-        for effect in effects {
-            match effect {
-                Effect::ExecutePiece { queue, lists } => {
-                    self.stats.pieces += 1;
-                    let Some(q) = self.queues.get(queue).cloned() else {
-                        continue;
-                    };
-                    let refs: Vec<&NativeList<Metal>> = lists.iter().map(|l| &**l).collect();
-                    let gpu_waits = self.pending_gpu_waits.remove(queue).unwrap_or_default();
-                    let wait_refs: Vec<_> = gpu_waits.iter().map(|(f, v)| (&**f, *v)).collect();
-                    if let Err(e) = self.host.execute(&q, &refs, &wait_refs, &[]) {
-                        self.stats.refused += 1;
-                        tracing::warn!(error = %e, "split COMMIT piece refused");
+        let needs_prep = effects.iter().any(|e| {
+            matches!(e, Effect::ExecutePiece { lists, .. } if !lists.is_empty())
+        });
+        if needs_prep {
+            self.host.prep_split_commit();
+        }
+        let mut apply = || {
+            for effect in effects {
+                match effect {
+                    Effect::ExecutePiece { queue, lists } => {
+                        self.stats.pieces += 1;
+                        let Some(q) = self.queues.get(queue).cloned() else {
+                            continue;
+                        };
+                        let refs: Vec<&NativeList<Metal>> = lists.iter().map(|l| &**l).collect();
+                        let gpu_waits = self.pending_gpu_waits.remove(queue).unwrap_or_default();
+                        let wait_refs: Vec<_> = gpu_waits.iter().map(|(f, v)| (&**f, *v)).collect();
+                        super::exec::note_check_queue(*queue);
+                        let result = self.host.execute(&q, &refs, &wait_refs, &[]);
+                        super::exec::clear_check_queue();
+                        if let Err(e) = result {
+                            self.stats.refused += 1;
+                            tracing::warn!(error = %e, "split COMMIT piece refused");
+                        }
+                        self.gpu_epoch += 1;
                     }
-                    self.gpu_epoch += 1;
-                }
-                Effect::Signal { token, value: _ } => {
-                    match self.actions.remove(token) {
-                        Some(QueuedAction::Signal(q, f, value)) => {
-                            if let Err(e) = self.host.execute(&q, &[], &[], &[(&*f, value)]) {
-                                tracing::warn!(error = %e, "split COMMIT signal refused");
-                                self.actions.insert(
-                                    *token,
-                                    QueuedAction::Signal(q, f, value),
-                                );
-                                continue;
-                            }
-                            for r in self.requested.values_mut() {
-                                if r.action == *token {
-                                    r.submitted = true;
+                    Effect::Signal { token, value: _ } => {
+                        match self.actions.remove(token) {
+                            Some(QueuedAction::Signal(q, f, value)) => {
+                                if let Err(e) = self.host.execute(&q, &[], &[], &[(&*f, value)]) {
+                                    tracing::warn!(error = %e, "split COMMIT signal refused");
+                                    self.actions.insert(
+                                        *token,
+                                        QueuedAction::Signal(q, f, value),
+                                    );
+                                    continue;
+                                }
+                                for r in self.requested.values_mut() {
+                                    if r.action == *token {
+                                        r.submitted = true;
+                                    }
                                 }
                             }
+                            Some(other) => {
+                                self.actions.insert(*token, other);
+                            }
+                            None => {}
                         }
-                        Some(other) => {
-                            self.actions.insert(*token, other);
-                        }
-                        None => {}
+                    }
+                    Effect::RetireWait { token } => {
+                        self.waiting.remove(token);
                     }
                 }
-                Effect::RetireWait { token } => {
-                    self.waiting.remove(token);
-                }
             }
+        };
+        if needs_prep {
+            super::exec::with_split_commit_prep(apply);
+        } else {
+            apply();
         }
     }
+}
+
+/// Fence completions + pool table for TITLE-free TRANSLATE.
+#[cfg(target_os = "macos")]
+pub(crate) struct TranslateSnap {
+    memory: Arc<PoolTable>,
+    fence_done: HashMap<usize, u64>,
 }
 
 fn list_heap_starts<B: GraphicsBackend>(lists: &[&NativeList<B>]) -> Vec<u64> {
