@@ -71,6 +71,53 @@ fn detile_direct_mode() -> DetileDirectMode {
     })
 }
 
+/// `VICTORY_DETILE_BUFFER=1|check`: create eligible single-mip uncompressed 2D textures
+/// as Shared buffer-backed (`newTextureWithDescriptor:offset:bytesPerRow:`). GPU detile
+/// then gathers runs into that buffer and skips the second buffer→texture blit.
+/// `=check` still creates buffer-backed textures but keeps gather+blit (fail closed).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DetileBufferMode {
+    Off,
+    On,
+    Check,
+}
+
+fn detile_buffer_mode() -> DetileBufferMode {
+    static MODE: OnceLock<DetileBufferMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_DETILE_BUFFER").ok().as_deref() {
+        None | Some("" | "0") => DetileBufferMode::Off,
+        Some("check") => DetileBufferMode::Check,
+        Some(_) => DetileBufferMode::On,
+    })
+}
+
+/// Metal-aligned bytes-per-row for a buffer-backed 2D texture, or `None` if unusable.
+fn aligned_linear_pitch(row_bytes: usize, align: usize) -> Option<usize> {
+    if row_bytes == 0 || align == 0 {
+        return None;
+    }
+    Some(row_bytes.next_multiple_of(align))
+}
+
+/// Whether an upload can gather straight into a texture's linear Shared backing.
+fn buffer_detile_usable(
+    mip: usize,
+    slice: usize,
+    depth: usize,
+    row_pitch: usize,
+    linear_len: usize,
+    backing_pitch: usize,
+    backing_len: usize,
+    backing_off: usize,
+) -> bool {
+    mip == 0
+        && slice == 0
+        && depth == 1
+        && row_pitch == backing_pitch
+        && backing_len.saturating_sub(backing_off) >= linear_len
+        && linear_len > 0
+}
+
 /// Rectangular source over the wrapped title pages that feeds one `copyFromBuffer`→texture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DirectDetile {
@@ -643,6 +690,13 @@ impl Drop for Heap {
     }
 }
 
+/// Shared buffer a [`Texture`] samples when created under `VICTORY_DETILE_BUFFER`.
+struct LinearBacking {
+    buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+    row_pitch: usize,
+    offset: usize,
+}
+
 pub struct Texture {
     tex: Retained<ProtocolObject<dyn MTLTexture>>,
     /// What the pixels are as Metal reads them: sizes the CPU transfers' bounds check.
@@ -654,6 +708,8 @@ pub struct Texture {
     /// Fitted format/type/mip/slice views. A view retains the Metal parent; that parent does
     /// not retain the view. Heap entries retain views independently when this cache is cleared.
     views: RefCell<std::collections::HashMap<TextureViewKey, TextureObject>>,
+    /// When set, GPU detile can gather into this buffer and skip the texture blit.
+    linear: Option<LinearBacking>,
 }
 
 /// What a CPU transfer of a `w` x `h` x `d` mip needs of `format`: `(row bytes, total bytes)`, or the
@@ -1910,6 +1966,61 @@ impl Metal {
             return true;
         }
 
+        // Gather into the texture's own Shared buffer when pitches match (`VICTORY_DETILE_BUFFER=1`).
+        let buf_mode = detile_buffer_mode();
+        let use_backing = match (buf_mode, t.linear.as_ref()) {
+            (DetileBufferMode::On, Some(lin))
+                if buffer_detile_usable(
+                    mip,
+                    slice,
+                    d,
+                    row_pitch,
+                    linear_len,
+                    lin.row_pitch,
+                    lin.buf.length(),
+                    lin.offset,
+                ) =>
+            {
+                true
+            }
+            (DetileBufferMode::Check, Some(lin))
+                if buffer_detile_usable(
+                    mip,
+                    slice,
+                    d,
+                    row_pitch,
+                    linear_len,
+                    lin.row_pitch,
+                    lin.buf.length(),
+                    lin.offset,
+                ) =>
+            {
+                // Fail closed: keep gather+blit into the buffer-backed texture.
+                false
+            }
+            _ => false,
+        };
+        if use_backing {
+            let lin = t.linear.as_ref().expect("use_backing implies linear");
+            for &(t_off, l_off, n) in runs {
+                if n == 0 || t_off.saturating_add(n) > tiled_len || l_off.saturating_add(n) > linear_len {
+                    return false;
+                }
+                // SAFETY: run offsets lie inside the wrap and the texture's linear buffer.
+                unsafe {
+                    e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                        &src,
+                        tiled_off + t_off,
+                        &lin.buf,
+                        lin.offset + l_off,
+                        n,
+                    );
+                }
+            }
+            self.blit_keep.borrow_mut().push(src);
+            return true;
+        }
+
         let Some(linear) = self
             .dev
             .newBufferWithLength_options(linear_len.max(16), MTLResourceOptions::StorageModeShared)
@@ -1956,6 +2067,50 @@ impl Metal {
         self.blit_keep.borrow_mut().push(src);
         self.blit_keep.borrow_mut().push(linear);
         true
+    }
+
+    /// Single-mip uncompressed 2D Shared texture over its own linear buffer, or `None` if ineligible.
+    fn try_buffer_backed_texture(&self, d: &TextureDesc) -> Option<Texture> {
+        if d.dim != TexDim::D2
+            || d.mips != 1
+            || d.depth_or_layers != 1
+            || d.render_target
+            || d.unordered_access
+            || d.format.is_depth()
+            || d.format.block().0 != 1
+            || d.width == 0
+            || d.height == 0
+        {
+            return None;
+        }
+        let pf = pixel_format(d.format);
+        let align = self.dev.minimumLinearTextureAlignmentForPixelFormat(pf);
+        let pitch = aligned_linear_pitch(d.format.row_bytes(d.width), align)?;
+        let len = pitch.checked_mul(d.height)?;
+        let buf = self
+            .dev
+            .newBufferWithLength_options(len.max(16), MTLResourceOptions::StorageModeShared)?;
+        // SAFETY: plain 2D sizes; Metal validates at creation.
+        let td = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                pf, d.width, d.height, false,
+            )
+        };
+        td.setStorageMode(MTLStorageMode::Shared);
+        td.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView);
+        let tex = buf.newTextureWithDescriptor_offset_bytesPerRow(&td, 0, pitch)?;
+        Some(Texture {
+            tex,
+            format: d.format,
+            target_layers: 1,
+            present_view: Default::default(),
+            views: Default::default(),
+            linear: Some(LinearBacking {
+                buf,
+                row_pitch: pitch,
+                offset: 0,
+            }),
+        })
     }
 }
 
@@ -2226,6 +2381,11 @@ impl ResourceBackend for Metal {
     }
 
     fn create_texture(&self, d: &TextureDesc) -> Result<Texture, String> {
+        if detile_buffer_mode() != DetileBufferMode::Off {
+            if let Some(tex) = self.try_buffer_backed_texture(d) {
+                return Ok(tex);
+            }
+        }
         let td = MTLTextureDescriptor::new();
         td.setTextureType(tex_type(d.dim));
         td.setPixelFormat(pixel_format(d.format));
@@ -2258,7 +2418,14 @@ impl ResourceBackend for Metal {
             .dev
             .newTextureWithDescriptor(&td)
             .ok_or("newTextureWithDescriptor failed")?;
-        Ok(Texture { tex, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default() })
+        Ok(Texture {
+            tex,
+            format: d.format,
+            target_layers: 1,
+            present_view: Default::default(),
+            views: Default::default(),
+            linear: None,
+        })
     }
 
     fn create_texture_view(&self, t: &Texture, v: &ViewDesc) -> Result<Texture, String> {
@@ -2334,7 +2501,14 @@ impl ResourceBackend for Metal {
             views.insert(key, tex.clone());
             tex
         };
-        Ok(Texture { tex, format: title_format, target_layers: 1, present_view: Default::default(), views: Default::default() })
+        Ok(Texture {
+            tex,
+            format: title_format,
+            target_layers: 1,
+            present_view: Default::default(),
+            views: Default::default(),
+            linear: None,
+        })
     }
 
     fn create_layered_target_view(&self, t: &Texture, v: &ViewDesc) -> Result<Texture, String> {
@@ -2375,7 +2549,14 @@ impl ResourceBackend for Metal {
             .buf
             .newTextureWithDescriptor_offset_bytesPerRow(&td, offset, row_pitch)
             .ok_or("buffer-backed texture refused (offset, pitch or format)")?;
-        Ok(Texture { tex, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default() })
+        Ok(Texture {
+            tex,
+            format: d.format,
+            target_layers: 1,
+            present_view: Default::default(),
+            views: Default::default(),
+            linear: None,
+        })
     }
 
     fn linear_alignment(&self, f: Format) -> usize {
@@ -5699,6 +5880,7 @@ impl Metal {
             target_layers: 1,
             present_view: Default::default(),
             views: Default::default(),
+            linear: None,
         };
         self.encode_render(
             cb,
@@ -8241,5 +8423,59 @@ mod detile_direct_tests {
         assert!(plan_direct_detile(&[(0, 0, row), (100, row, row), (50, row * 2, row)], row, row * 3, 3).is_none());
         // Shrinking tiled pitch.
         assert!(plan_direct_detile(&[(100, 0, row), (50, row, row)], row, row * 2, 2).is_none());
+    }
+}
+
+#[cfg(test)]
+mod detile_buffer_tests {
+    use super::*;
+
+    #[test]
+    fn aligned_linear_pitch_rounds_up() {
+        assert_eq!(aligned_linear_pitch(400, 64), Some(448));
+        assert_eq!(aligned_linear_pitch(448, 64), Some(448));
+        assert_eq!(aligned_linear_pitch(0, 64), None);
+        assert_eq!(aligned_linear_pitch(64, 0), None);
+    }
+
+    #[test]
+    fn buffer_detile_usable_requires_matching_pitch() {
+        assert!(buffer_detile_usable(0, 0, 1, 256, 256 * 8, 256, 256 * 8, 0));
+        assert!(!buffer_detile_usable(1, 0, 1, 256, 256, 256, 256, 0));
+        assert!(!buffer_detile_usable(0, 1, 1, 256, 256, 256, 256, 0));
+        assert!(!buffer_detile_usable(0, 0, 2, 256, 256, 256, 256, 0));
+        assert!(!buffer_detile_usable(0, 0, 1, 200, 200, 256, 256, 0));
+        assert!(!buffer_detile_usable(0, 0, 1, 256, 300, 256, 256, 0));
+    }
+
+    #[test]
+    fn buffer_backed_texture_exposes_gathered_bytes() {
+        let Ok(m) = Metal::new() else {
+            return;
+        };
+        let d = TextureDesc::d2(Format::Rgba8Unorm, 16, 8);
+        let Some(t) = m.try_buffer_backed_texture(&d) else {
+            panic!("rgba8 16x8 should be buffer-backed");
+        };
+        let lin = t.linear.as_ref().expect("linear backing");
+        assert_eq!(lin.offset, 0);
+        assert!(lin.row_pitch >= d.format.row_bytes(d.width));
+        assert!(lin.buf.length() >= lin.row_pitch * d.height);
+
+        let row = lin.row_pitch;
+        let mut pattern = vec![0u8; row * d.height];
+        for y in 0..d.height {
+            for x in 0..d.width {
+                let i = y * row + x * 4;
+                pattern[i..i + 4].copy_from_slice(&[(x as u8).wrapping_mul(3), y as u8, 7, 255]);
+            }
+        }
+        // SAFETY: Shared buffer contents cover `pattern.len()`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(pattern.as_ptr(), lin.buf.contents().as_ptr().cast(), pattern.len());
+        }
+        let mut out = vec![0u8; row * d.height];
+        m.read_texture(&t, 0, 0, &mut out, row, 0);
+        assert_eq!(out, pattern);
     }
 }

@@ -315,6 +315,7 @@ static PENDING_MIRRORS: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
 
 /// Create/release of title resources queued under `VICTORY_LOCK_BATCH` (FIFO; flush before mirrors).
 /// Pointers are title COM object addresses (usize); applied under TITLE only.
+#[derive(Clone)]
 enum PendingResource {
     Buffer {
         res: usize,
@@ -1030,10 +1031,13 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     let packet_split = unlocked && !submit_owned && super::packet::enabled();
     let owned_handoff = submit_owned || packet_split;
     let sync_model = unlocked && !owned_handoff && super::sync_model::enabled();
+    // VICTORY_EXEC=parallel: hold under TITLE, pump with TITLE released (step 1).
+    let exec_parallel = unlocked && !owned_handoff && !sync_model && super::exec::parallel();
+    let exec_check = unlocked && !owned_handoff && !sync_model && super::exec::checking();
     // Depth ≥ 2: one segment per piece. Feed-ahead (default) keeps TITLE and re-promotes
     // between commits; `VICTORY_FEED_AHEAD=0` yields TITLE between pieces (overlap-3).
     // Submit-owned keeps the caller's frame depth (does not force depth 2).
-    let depth2 = unlocked && !sync_model && !owned_handoff && super::frame_depth::frame_depth() >= 2;
+    let depth2 = unlocked && !sync_model && !owned_handoff && !exec_parallel && super::frame_depth::frame_depth() >= 2;
     let feed = depth2 && super::feed_ahead::feed_ahead();
     let yield_pieces = depth2 && !feed;
     let mut named = Some(named);
@@ -1066,7 +1070,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                 named.take().unwrap_or_default(),
                 heap_starts,
             ));
-        } else if sync_model {
+        } else if sync_model || exec_parallel {
             t.hold_segments(queue as usize, segments);
         } else if feed || yield_pieces {
             t.hold_segments(queue as usize, segments);
@@ -1074,11 +1078,18 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                 let _ = t.pump();
             }
         } else if unlocked {
-            t.submit_synced(queue as usize, segments);
+            if exec_check {
+                t.hold_segments(queue as usize, segments);
+                super::exec::check_around_pump(|| {
+                    let _ = t.pump();
+                });
+            } else {
+                t.submit_synced(queue as usize, segments);
+            }
         } else {
             t.submit(queue as usize, segments);
         }
-        if !sync_model && !owned_handoff && !yield_pieces {
+        if !sync_model && !owned_handoff && !yield_pieces && !exec_parallel {
             if let Some(n) = named.take() {
                 t.let_named_go(n);
             }
@@ -1092,7 +1103,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                 arm_clear = true;
             }
         }
-        if owned_handoff || sync_model {
+        if owned_handoff || sync_model || exec_parallel {
             if super::change_proportional::descriptor_signal() {
                 arm_heaps = Some(t.host.heap_ranges());
                 arm_textures = Some(t.texture_watch_ranges());
@@ -1108,6 +1119,19 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         if let Some(p) = packet.take() {
             super::packet::post(p);
         }
+    } else if exec_parallel && !abandoned {
+        // TITLE released: pump_held + Metal under ENCODING (reuse packet SUBMIT; no new lock).
+        let ptr = PACKET_TITLE.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            // SAFETY: ENCODING+SUBMIT held inside pump_title_free; guest with_title waits.
+            let t = unsafe { &mut *ptr };
+            super::exec::pump_title_free(t);
+        }
+        with_title_kind(Metric::HoldSubmit, |t| {
+            if let Some(n) = named.take() {
+                t.let_named_go(n);
+            }
+        });
     } else if sync_model && !abandoned {
         // TITLE released: worker encodes; guest must not wait (G4 / arch-p2).
         let named_hand = named.take().unwrap_or_default();
@@ -1263,9 +1287,30 @@ fn submit_owned_worker_run(packet: super::packet::FramePacket) {
     t.let_named_go(named);
 }
 
+fn take_pending_mirrors() -> Vec<(u64, bool)> {
+    if super::mirror_local::local() {
+        let local = super::mirror_local::take_all();
+        if super::mirror_local::checking() {
+            let global =
+                std::mem::take(&mut *PENDING_MIRRORS.lock().unwrap_or_else(|e| e.into_inner()));
+            if global.len() != local.len() {
+                super::mirror_local::note_check_mismatch();
+                tracing::error!(
+                    local = local.len(),
+                    global = global.len(),
+                    "VICTORY_MIRROR_LOCAL=check mismatch; using global batch"
+                );
+                return global;
+            }
+        }
+        return local;
+    }
+    std::mem::take(&mut *PENDING_MIRRORS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 fn flush_pending_mirrors_on(t: &mut MetalTitle) {
     flush_pending_resources_on(t);
-    let raw = std::mem::take(&mut *PENDING_MIRRORS.lock().unwrap_or_else(|e| e.into_inner()));
+    let raw = take_pending_mirrors();
     if raw.is_empty() {
         return;
     }
@@ -1274,8 +1319,58 @@ fn flush_pending_mirrors_on(t: &mut MetalTitle) {
     apply_mirror_batch(t, batch);
 }
 
+fn resource_to_local(op: PendingResource) -> super::resource_local::Op {
+    match op {
+        PendingResource::Buffer { res, addr, len, own } => {
+            super::resource_local::Op::Buffer { res, addr, len, own }
+        }
+        PendingResource::Texture { res } => super::resource_local::Op::Texture { res },
+        PendingResource::Released { res } => super::resource_local::Op::Released { res },
+        PendingResource::PipelineReleased { pipeline } => {
+            super::resource_local::Op::PipelineReleased { pipeline }
+        }
+    }
+}
+
+fn resource_from_local(op: super::resource_local::Op) -> PendingResource {
+    match op {
+        super::resource_local::Op::Buffer { res, addr, len, own } => {
+            PendingResource::Buffer { res, addr, len, own }
+        }
+        super::resource_local::Op::Texture { res } => PendingResource::Texture { res },
+        super::resource_local::Op::Released { res } => PendingResource::Released { res },
+        super::resource_local::Op::PipelineReleased { pipeline } => {
+            PendingResource::PipelineReleased { pipeline }
+        }
+    }
+}
+
+fn take_pending_resources() -> Vec<PendingResource> {
+    if super::resource_local::local() {
+        let local: Vec<_> = super::resource_local::take_all()
+            .into_iter()
+            .map(resource_from_local)
+            .collect();
+        if super::resource_local::checking() {
+            let global =
+                std::mem::take(&mut *PENDING_RESOURCES.lock().unwrap_or_else(|e| e.into_inner()));
+            if global.len() != local.len() {
+                super::resource_local::note_check_mismatch();
+                tracing::error!(
+                    local = local.len(),
+                    global = global.len(),
+                    "VICTORY_RESOURCE_LOCAL=check mismatch; using global batch"
+                );
+                return global;
+            }
+        }
+        return local;
+    }
+    std::mem::take(&mut *PENDING_RESOURCES.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 fn flush_pending_resources_on(t: &mut MetalTitle) {
-    let batch = std::mem::take(&mut *PENDING_RESOURCES.lock().unwrap_or_else(|e| e.into_inner()));
+    let batch = take_pending_resources();
     if batch.is_empty() {
         return;
     }
@@ -2268,7 +2363,7 @@ fn apply_resource_batch(t: &mut MetalTitle, batch: Vec<PendingResource>) {
 }
 
 fn flush_pending_resources() {
-    let batch = std::mem::take(&mut *PENDING_RESOURCES.lock().unwrap_or_else(|e| e.into_inner()));
+    let batch = take_pending_resources();
     if batch.is_empty() {
         return;
     }
@@ -2293,6 +2388,22 @@ fn flush_pending_resources() {
 }
 
 fn queue_pending_resource(op: PendingResource) {
+    if super::resource_local::local() {
+        let for_global = super::resource_local::checking().then(|| op.clone());
+        let flush =
+            super::resource_local::queue(resource_to_local(op), PENDING_RESOURCE_FLUSH);
+        if let Some(op) = for_global {
+            PENDING_RESOURCES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(op);
+        }
+        if flush {
+            super::resource_local::publish_local();
+            flush_pending_resources();
+        }
+        return;
+    }
     let flush = {
         let mut p = PENDING_RESOURCES.lock().unwrap_or_else(|e| e.into_inner());
         p.push(op);
@@ -2316,10 +2427,14 @@ fn flush_pending_mirrors() {
     if (super::packet::handoff_enabled() && !super::packet::on_worker() && !super::submit_owned::on_worker())
         || (super::sync_model::enabled() && !super::sync_model::on_worker())
     {
+        // Publish TLS so the worker's later drain sees this thread's Create*View queue.
+        if super::mirror_local::local() {
+            super::mirror_local::publish_local();
+        }
         return;
     }
     flush_pending_resources();
-    let raw = std::mem::take(&mut *PENDING_MIRRORS.lock().unwrap_or_else(|e| e.into_inner()));
+    let raw = take_pending_mirrors();
     if raw.is_empty() {
         return;
     }
@@ -2693,6 +2808,22 @@ pub(crate) fn mirror(handle: u64, placement: bool) {
     if !lock_batch_on() {
         let plan = mirror_plan(handle, placement);
         with_run_title(RunKind::Mirror, Metric::HoldMirror, |t| mirror_apply(t, plan));
+        return;
+    }
+    if super::mirror_local::local() {
+        let for_global = super::mirror_local::checking().then_some((handle, placement));
+        let flush = super::mirror_local::queue(handle, placement, PENDING_MIRROR_FLUSH);
+        if let Some(pair) = for_global {
+            PENDING_MIRRORS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(pair);
+        }
+        if flush {
+            // Publish before TITLE flush so other threads' drain sees a full batch boundary.
+            super::mirror_local::publish_local();
+            flush_pending_mirrors();
+        }
         return;
     }
     let flush = {
@@ -6220,6 +6351,43 @@ mod lock_batch_tests {
     }
 
     #[test]
+    fn mirror_local_queues_without_process_mutex() {
+        let _serial = serial();
+        let Ok(_) = victory_metal::metal::Metal::new() else {
+            return;
+        };
+        let _ = with_title(|_| ());
+        let (_keep, handles) = recorded_handles(PENDING_MIRROR_FLUSH);
+        super::super::mirror_local::with_mode(super::super::mirror_local::Mode::On, || {
+            super::super::mirror_local::reset_for_test();
+            with_lock_batch(true, || {
+                end_held_run();
+                flush_pending_mirrors();
+                let before = title_lock_takes();
+                for &h in &handles[..PENDING_MIRROR_FLUSH - 1] {
+                    mirror(h, true);
+                }
+                assert_eq!(title_lock_takes(), before, "below flush: no TITLE");
+                assert!(
+                    PENDING_MIRRORS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty(),
+                    "process PENDING_MIRRORS must stay empty under VICTORY_MIRROR_LOCAL=1"
+                );
+                assert_eq!(
+                    super::super::mirror_local::local_len(),
+                    PENDING_MIRROR_FLUSH - 1
+                );
+                mirror(handles[PENDING_MIRROR_FLUSH - 1], true);
+                one_run(title_lock_takes() - before);
+                assert_eq!(super::super::mirror_local::local_len(), 0);
+                assert!(super::super::mirror_local::publishes() >= 1);
+            });
+        });
+    }
+
+    #[test]
     fn root_table_stores_pending_without_title_lock() {
         let _serial = serial();
         let Ok(_) = victory_metal::metal::Metal::new() else { return; };
@@ -6481,6 +6649,52 @@ mod lock_batch_tests {
             }
             // Exact flush size triggers one take inside queue; no cross-COM TITLE park.
             one_run(title_lock_takes() - before);
+        });
+    }
+
+    #[test]
+    fn resource_local_queues_without_process_mutex() {
+        let _serial = serial();
+        let Ok(_) = victory_metal::metal::Metal::new() else {
+            return;
+        };
+        let _ = with_title(|_| ());
+        super::super::resource_local::with_mode(super::super::resource_local::Mode::On, || {
+            super::super::resource_local::reset_for_test();
+            with_lock_batch(true, || {
+                end_held_run();
+                flush_pending_resources();
+                let before = title_lock_takes();
+                for i in 0..(PENDING_RESOURCE_FLUSH - 1) {
+                    buffer_created(
+                        std::ptr::null_mut(),
+                        0xA000_0000 + (i as u64) * 256,
+                        256,
+                        false,
+                    );
+                }
+                assert_eq!(title_lock_takes(), before, "below flush: no TITLE");
+                assert!(
+                    PENDING_RESOURCES
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty(),
+                    "process PENDING_RESOURCES must stay empty under VICTORY_RESOURCE_LOCAL=1"
+                );
+                assert_eq!(
+                    super::super::resource_local::local_len(),
+                    PENDING_RESOURCE_FLUSH - 1
+                );
+                buffer_created(
+                    std::ptr::null_mut(),
+                    0xA000_0000 + ((PENDING_RESOURCE_FLUSH - 1) as u64) * 256,
+                    256,
+                    false,
+                );
+                one_run(title_lock_takes() - before);
+                assert_eq!(super::super::resource_local::local_len(), 0);
+                assert!(super::super::resource_local::publishes() >= 1);
+            });
         });
     }
 

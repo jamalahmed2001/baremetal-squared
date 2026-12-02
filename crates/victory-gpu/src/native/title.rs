@@ -831,6 +831,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let gpu_waits = pending_gpu_waits.remove(&queue).unwrap_or_default();
             let wait_refs: Vec<(&B::Fence, u64)> =
                 gpu_waits.iter().map(|(f, v)| (&**f, *v)).collect();
+            #[cfg(target_os = "macos")]
+            super::exec::note_check_queue(queue);
             let ok = match host.execute(&q, &refs, &wait_refs, &signals) {
                 Err(e) => {
                     stats.refused += 1;
@@ -842,6 +844,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 }
                 Ok(()) => true,
             };
+            #[cfg(target_os = "macos")]
+            super::exec::clear_check_queue();
             if ok {
                 if let Some((f, v)) = &epoch_sig {
                     for list in &lists {
