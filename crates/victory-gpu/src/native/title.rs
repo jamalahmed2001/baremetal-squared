@@ -328,6 +328,8 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// Textures a draw that takes views from the heap at indices in its constants named, with the
     /// submission (`sync_serial`) it was recorded before (`textures/bake.rs`): kept meanwhile.
     pub(super) heap_read: HashMap<usize, u64>,
+    /// What the last full ensure of each heap entry (heap start, index) left (`VICTORY_ENSURE_MEMO`).
+    pub(super) ensure_memo: HashMap<(u64, usize), super::textures::bake::EnsureMemo>,
     /// Resource objects the GPU writes whose texture placed views over the same memory cannot
     /// show (block-compressed views of plain texels of the block's size): the views' keys, and
     /// the submission (`sync_serial`) through which the object's texture is copied into theirs
@@ -429,6 +431,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             at_pool: HashMap::new(),
             full: Default::default(),
             heap_read: HashMap::new(),
+            ensure_memo: HashMap::new(),
             alias_copies: HashMap::new(),
             covered: Default::default(),
             covered_epoch: Default::default(),
