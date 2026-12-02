@@ -189,8 +189,8 @@ fn try_lock() -> Option<TitleGuard> {
     if super::packet::encoding() {
         return None;
     }
-    // Parallel per-queue encode: timer must not pump the same Title mutably under try_lock.
-    if super::exec::title_free() && super::exec::encoding_active() {
+    // Parallel encode / split TRANSLATE: timer must not pump the same Title mutably under try_lock.
+    if (super::exec::title_free() || super::exec::split()) && super::exec::encoding_active() {
         return None;
     }
     let asked = std::time::Instant::now();
@@ -1150,37 +1150,73 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             super::packet::post(p);
         }
     } else if exec_split && !abandoned {
-        // Take FIFO + bake fence/memory snap under TITLE; TRANSLATE off TITLE; COMMIT gated.
-        let mut fifo = None;
-        let mut check_fifo = None;
+        // Take all pending FIFOs + immutable snap under TITLE; TRANSLATE gated; COMMIT ordered.
+        let threads = super::exec::exec_threads();
+        let mut jobs: Option<Vec<super::exec::TranslateJob>> = None;
         let mut snap = None;
+        let mut serial: Option<Vec<Vec<super::exec::Effect>>> = None;
         with_title_kind(Metric::HoldSubmit, |t| {
-            let taken = t.take_queue_fifo(queue as usize);
-            if super::exec::split_checking() {
-                check_fifo = Some(taken.clone());
+            let qid = queue as usize;
+            let mut queues = t.pending_queues();
+            if !queues.contains(&qid) {
+                queues.push(qid);
+                queues.sort_unstable();
             }
-            snap = Some(t.bake_translate_snap());
+            let mut taken: Vec<super::exec::TranslateJob> = queues
+                .into_iter()
+                .map(|q| super::exec::TranslateJob {
+                    queue: q,
+                    fifo: t.take_queue_fifo(q),
+                    effects: Vec::new(),
+                })
+                .filter(|j| !j.fifo.is_empty() || j.queue == qid)
+                .collect();
+            if taken.is_empty() {
+                taken.push(super::exec::TranslateJob {
+                    queue: qid,
+                    fifo: Default::default(),
+                    effects: Vec::new(),
+                });
+            }
+            let refs: Vec<_> = taken.iter().map(|j| &j.fifo).collect();
+            snap = Some(t.bake_translate_snap(&refs));
+            if super::exec::split_checking() {
+                serial = Some(
+                    taken
+                        .iter()
+                        .map(|j| {
+                            let mut clone = j.fifo.clone();
+                            t.translate_live(j.queue, &mut clone)
+                        })
+                        .collect(),
+                );
+            }
             let _ = t.host.publish_remirror_snap();
-            fifo = Some(taken);
+            jobs = Some(taken);
         });
         let snap = snap.expect("split bake under TITLE");
-        let mut taken = fifo.expect("split fifo under TITLE");
-        let effects = MetalTitle::translate_with_snap(queue as usize, &mut taken, &snap);
-        if let Some(mut clone) = check_fifo {
-            let again = MetalTitle::translate_with_snap(queue as usize, &mut clone, &snap);
-            let a: Vec<_> = effects.iter().map(|e| e.kind()).collect();
-            let b: Vec<_> = again.iter().map(|e| e.kind()).collect();
-            if a != b {
-                panic!(
-                    "VICTORY_EXEC=split-check: effect mismatch queue={} new={a:?} again={b:?}",
-                    queue as usize
-                );
+        let mut jobs = jobs.expect("split jobs under TITLE");
+        super::exec::with_translate_gate(|| {
+            super::exec::translate_jobs(&mut jobs, &snap, threads);
+        });
+        if let Some(serial) = serial {
+            for (job, ser) in jobs.iter().zip(serial) {
+                if job.effects != ser {
+                    panic!(
+                        "VICTORY_EXEC=split-check: split≠serial queue={} split={:?} serial={:?}",
+                        job.queue,
+                        job.effects.iter().map(|e| e.kind()).collect::<Vec<_>>(),
+                        ser.iter().map(|e| e.kind()).collect::<Vec<_>>(),
+                    );
+                }
             }
         }
         super::exec::with_commit(|| {
             with_title_kind(Metric::HoldSubmit, |t| {
-                t.commit_effects(&effects);
-                t.put_queue_fifo(queue as usize, taken);
+                for job in jobs {
+                    t.commit_effects(&job.effects);
+                    t.put_queue_fifo(job.queue, job.fifo);
+                }
                 if let Some(n) = named.take() {
                     t.let_named_go(n);
                 }

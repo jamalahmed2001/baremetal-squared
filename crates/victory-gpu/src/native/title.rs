@@ -1187,35 +1187,63 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
 #[cfg(target_os = "macos")]
 impl Title<victory_metal::metal::Metal> {
-    /// Fence + memory snapshot so TRANSLATE can run without holding TITLE.
-    pub(crate) fn bake_translate_snap(&self) -> TranslateSnap {
+    /// Immutable fence + memory-wait values for TITLE-free TRANSLATE (built under TITLE).
+    pub(crate) fn bake_translate_snap(
+        &self,
+        fifos: &[&crate::hold::Fifo<Rc<NativeList<victory_metal::metal::Metal>>>],
+    ) -> TranslateSnap {
         use victory_backend::backend::ComputeBackend;
+        use crate::hold::Item;
         let memory = self.host.memory();
+        let mut values: HashMap<(u64, u8), Option<u64>> = HashMap::new();
+        for fifo in fifos {
+            for (item, ..) in fifo.iter() {
+                if let Item::Segment(_, waits) = item {
+                    for w in waits {
+                        values
+                            .entry((w.address, w.bytes))
+                            .or_insert_with(|| read_title(&memory, w.address, w.bytes));
+                    }
+                }
+            }
+        }
         let fence_done: HashMap<usize, u64> = self
             .waiting
             .iter()
             .map(|(&token, f)| (token, self.host.backend.completed(f)))
             .collect();
-        TranslateSnap { memory, fence_done }
+        TranslateSnap { values, fence_done }
     }
 
-    /// TRANSLATE a taken FIFO into commit effects (no shared host writes).
-    pub(crate) fn translate_taken_fifo(
+    /// Serial TRANSLATE under TITLE: live pool/fence reads (flag-off pump decisions).
+    pub(crate) fn translate_live(
         &self,
         queue: usize,
         fifo: &mut crate::hold::Fifo<Rc<NativeList<victory_metal::metal::Metal>>>,
     ) -> Vec<super::exec::Effect> {
-        let snap = self.bake_translate_snap();
-        Self::translate_with_snap(queue, fifo, &snap)
+        use victory_backend::backend::ComputeBackend;
+        let memory = self.host.memory();
+        let read = |address: u64, bytes: u8| read_title(&memory, address, bytes);
+        let fence = |token: usize| {
+            self.waiting
+                .get(&token)
+                .map_or(0, |f| self.host.backend.completed(f))
+        };
+        super::exec::translate_queue_fifo(queue, fifo, &read, &fence)
     }
 
-    /// TRANSLATE using a snap baked under TITLE (safe off the mutex).
+    /// TRANSLATE using an immutable snap (no live PoolTable / fence reads).
     pub(crate) fn translate_with_snap(
         queue: usize,
         fifo: &mut crate::hold::Fifo<Rc<NativeList<victory_metal::metal::Metal>>>,
         snap: &TranslateSnap,
     ) -> Vec<super::exec::Effect> {
-        let read = |address: u64, bytes: u8| read_title(&snap.memory, address, bytes);
+        let read = |address: u64, bytes: u8| {
+            snap.values
+                .get(&(address, bytes))
+                .copied()
+                .flatten()
+        };
         let fence = |token: usize| snap.fence_done.get(&token).copied().unwrap_or(0);
         super::exec::translate_queue_fifo(queue, fifo, &read, &fence)
     }
@@ -1287,11 +1315,13 @@ impl Title<victory_metal::metal::Metal> {
     }
 }
 
-/// Fence completions + pool table for TITLE-free TRANSLATE.
+/// Immutable wait oracle for TITLE-free TRANSLATE (no live PoolTable pointer).
 #[cfg(target_os = "macos")]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct TranslateSnap {
-    memory: Arc<PoolTable>,
-    fence_done: HashMap<usize, u64>,
+    /// `(address, bytes) →` value read under TITLE when the snap was baked.
+    pub(crate) values: HashMap<(u64, u8), Option<u64>>,
+    pub(crate) fence_done: HashMap<usize, u64>,
 }
 
 fn list_heap_starts<B: GraphicsBackend>(lists: &[&NativeList<B>]) -> Vec<u64> {
