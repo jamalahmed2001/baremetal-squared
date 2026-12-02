@@ -5211,3 +5211,52 @@ fn a_render_target_keeps_its_copy_without_the_switch_or_with_levels() {
         t.texture_released(mips as usize);
     });
 }
+
+#[test]
+fn a_new_name_in_a_later_submission_samples_the_evicted_texture() {
+    use crate::native::textures::names::Mode;
+    use std::collections::HashSet;
+
+    let read = |cached: bool| {
+        let (mut t, pool) = budget_title()?;
+        let key = budget_texture(&mut t, &pool, 0, 0, 0x66);
+        t.set_texture_budget(1);
+        t.keep_to_budget();
+        assert!(!t.host.knows(key));
+        t.set_texture_budget(0);
+
+        // The first submission names nothing. Another list binds a new name in the same frame.
+        let empty = t.names_for_frame(7, Mode::On, |_| HashSet::new());
+        assert!(empty.is_empty());
+        t.finish_submission_names(empty);
+        let (list, color, records) = sampling_list(&mut t, &pool, key);
+        let actual_names = t.host.resources_named(std::iter::once(&list));
+        assert!(actual_names.contains(&key));
+        let selected = if cached {
+            t.names_for_frame(7, Mode::On, |t| t.host.resources_named(std::iter::once(&list)))
+        } else {
+            t.keep_named(std::iter::once(&list))
+        };
+        let explicitly_retained = selected.contains(&key);
+        t.ensure_queue(12).unwrap();
+        t.sync_dirty();
+        t.submit_synced(12, vec![(list, vec![])]);
+        t.finish_submission_names(selected);
+        t.signal_queue(12, 112, 0, 1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !t.try_wait(112, 0, 1) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut out = vec![0u8; SAMPLED * SAMPLED * 4];
+        t.host.backend.read_texture(&color, 0, 0, &mut out, SAMPLED * 4, 0);
+        let pixel: [u8; 4] = out[(8 * SAMPLED + 8) * 4..][..4].try_into().unwrap();
+        eprintln!("cached={cached} explicitly_retained={explicitly_retained} sampled={pixel:?}");
+        drop(records);
+        Some(pixel)
+    };
+    let Some(full) = read(false) else { return };
+    assert_eq!(full, [0x66, 0, 0, 0x66]);
+    let cached = read(true).unwrap();
+    assert_eq!(cached, full);
+}

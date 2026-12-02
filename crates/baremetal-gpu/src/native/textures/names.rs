@@ -56,6 +56,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         if frame == 0
             || frame != cached.frame
             || give_ups != cached.give_ups
+            // A later list can name a texture evicted before the first scan of this frame.
+            || self.host.any_evicted()
             || budget_due
             || budget.trace_due()
         {
