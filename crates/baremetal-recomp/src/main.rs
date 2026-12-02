@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
-use baremetal_recomp::{analyze, coverage, image::Image, lift_image};
+use baremetal_recomp::{analyze, coverage, image::Image, lift_image, lift_selected};
 
-const USAGE: &str = "usage: baremetal-recomp analyze <pe> | coverage <pe> | unsupported <pe> | lift <pe> <out.c> | lift-split <pe> <outdir> <funcs-per-unit> | flatten <pe> <out.bin> | exports <pe>";
+const USAGE: &str = "usage: baremetal-recomp analyze <pe> | coverage <pe> | unsupported <pe> | lift <pe> <out.c> | lift-split <pe> <outdir> <funcs-per-unit> | lift-rvas <pe> <outdir> <rva,rva,...> [seeds] | flatten <pe> <out.bin> | exports <pe>";
 
 /// One RVA per line (hex, `0x` optional); anything after the first word is a comment.
 fn rva_file(f: &str) -> Result<Vec<u32>> {
@@ -85,6 +85,40 @@ fn main() -> Result<()> {
             }
             if !unknown.is_empty() {
                 bail!("{} stubbed functions not in the known list", unknown.len());
+            }
+        }
+        "lift-rvas" => {
+            let dir = std::path::PathBuf::from(args.get(3).context(USAGE)?);
+            let list = args.get(4).context(USAGE)?;
+            let rvas: Vec<u32> = list
+                .split(',')
+                .map(|s| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16))
+                .collect::<Result<_, _>>()
+                .context("rva list")?;
+            let extra: Vec<u32> = match args.get(5) {
+                Some(f) => rva_file(f)?,
+                None => vec![],
+            };
+            std::fs::create_dir_all(&dir)?;
+            let mut ok = 0usize;
+            let mut bad = 0usize;
+            for (rva, r) in lift_selected(&img, &rvas, &extra)? {
+                match r {
+                    Ok(c) => {
+                        let path = dir.join(format!("f_{rva:x}.c"));
+                        std::fs::write(&path, c)?;
+                        ok += 1;
+                        eprintln!("ok {rva:#x} -> {}", path.display());
+                    }
+                    Err(e) => {
+                        bad += 1;
+                        eprintln!("fail {rva:#x}: {e}");
+                    }
+                }
+            }
+            eprintln!("lift-rvas done ok={ok} fail={bad}");
+            if bad > 0 {
+                bail!("{bad} functions failed");
             }
         }
         "forms" => {

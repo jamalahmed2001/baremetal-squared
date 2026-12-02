@@ -520,6 +520,44 @@ pub fn lift_image_split(
     Ok((funcs.len(), lifted.into_inner(), stubbed, chunks.len()))
 }
 
+/// Lift only the listed RVAs (one C string each). Used to relift hot functions without rewriting the whole image.
+pub fn lift_selected(img: &Image, rvas: &[u32], extra: &[u32]) -> Result<Vec<(u32, Result<String, String>)>> {
+    let funcs = groups(img, extra)?;
+    let base = img.info.image_base;
+    let entries = inner_entries(img, &funcs, extra);
+    let starts: HashSet<u64> = funcs
+        .iter()
+        .map(|(f, _)| base + f.begin as u64)
+        .chain(entries.values().flatten().copied())
+        .collect();
+    let is_func = |va: u64| starts.contains(&va);
+    let ctx = lift::Ctx {
+        image_base: base,
+        is_func: &is_func,
+    };
+    let by_begin: HashMap<u32, &(Func, Vec<Func>)> = funcs.iter().map(|g| (g.0.begin, g)).collect();
+    let mut out = Vec::with_capacity(rvas.len());
+    for &rva in rvas {
+        let Some((f, parts)) = by_begin.get(&rva) else {
+            out.push((rva, Err(format!("no function at {rva:#x}"))));
+            continue;
+        };
+        let (ins, _) = decode_group(img, f, parts);
+        let tables = tables_for(img, f, &ins);
+        let fin = lift::FuncIn {
+            begin_va: base + f.begin as u64,
+            end_va: base + f.end as u64,
+            ins: &ins,
+            tables,
+            extra: extra_ranges(img, parts),
+            landing_pads: landing_pads(img, f),
+            entries: entries.get(&f.begin).cloned().unwrap_or_default(),
+        };
+        out.push((rva, lift::lift_function(&ctx, &fin)));
+    }
+    Ok(out)
+}
+
 /// How much of an image the current lifter handles, by first blocking reason.
 #[derive(Default)]
 pub struct Coverage {

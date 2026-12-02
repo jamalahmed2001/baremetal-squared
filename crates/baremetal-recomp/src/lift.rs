@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use iced_x86::{ConditionCode, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{ConditionCode, Instruction, InstructionInfoFactory, Mnemonic, OpKind, Register};
 
 pub const RT_HEADER: &str = concat!(include_str!("rt.h"), include_str!("rt_vec.h"));
 
@@ -1131,6 +1131,162 @@ fn uses_vector(i: &Instruction) -> bool {
             }))
 }
 
+fn env_on(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| v != "0" && v != "false")
+}
+
+/// GPRs, XMM lows, and YMM highs named by the function (bit `i` is `r{i}` / `x{i}` / `xh{i}`).
+fn live_masks(ins: &[Instruction]) -> (u16, u16, u16) {
+    use iced_x86::FlowControl as FC;
+    let mut gpr = 0u16;
+    let mut xmm = 0u16;
+    let mut xh = 0u16;
+    let mut factory = InstructionInfoFactory::new();
+    let mark = |r: Register, gpr: &mut u16, xmm: &mut u16, xh: &mut u16| {
+        if r == Register::None {
+            return;
+        }
+        if r.is_gpr() {
+            let idx = r.full_register() as u32 - Register::RAX as u32;
+            if idx < 16 {
+                *gpr |= 1 << idx;
+            }
+            return;
+        }
+        let n = r.number();
+        if n >= 16 {
+            return;
+        }
+        if r.is_xmm() {
+            *xmm |= 1 << n;
+        } else if r.is_ymm() || r.is_zmm() {
+            *xmm |= 1 << n;
+            *xh |= 1 << n;
+        }
+    };
+    for i in ins {
+        match i.flow_control() {
+            FC::Call | FC::Return | FC::Interrupt => gpr |= 1 << 4,
+            _ => {}
+        }
+        match i.mnemonic() {
+            Mnemonic::Vzeroupper => xh = 0xffff,
+            Mnemonic::Vzeroall => {
+                xmm = 0xffff;
+                xh = 0xffff;
+            }
+            _ => {}
+        }
+        let info = factory.info(i);
+        for ru in info.used_registers() {
+            mark(ru.register(), &mut gpr, &mut xmm, &mut xh);
+        }
+        for m in info.used_memory() {
+            mark(m.base(), &mut gpr, &mut xmm, &mut xh);
+            mark(m.index(), &mut gpr, &mut xmm, &mut xh);
+        }
+        // VEX xmm writes zero the ymm high half (`xh{d} = xz()` in the emitter).
+        if i.code().encoding() == iced_x86::EncodingKind::VEX {
+            for ru in info.used_registers() {
+                let r = ru.register();
+                if r.is_xmm() {
+                    let n = r.number();
+                    if n < 16 {
+                        xh |= 1 << n;
+                    }
+                }
+            }
+        }
+    }
+    (gpr, xmm, xh)
+}
+
+fn store_assigns(mask: u16, lhs: &str, rhs: &str) -> String {
+    let mut s = String::new();
+    for i in 0..16u32 {
+        if mask & (1 << i) != 0 {
+            let _ = write!(s, "{lhs}[{i}]={rhs}{i};");
+        }
+    }
+    s
+}
+
+fn load_assigns(mask: u16, lhs: &str, rhs: &str) -> String {
+    let mut s = String::new();
+    for i in 0..16u32 {
+        if mask & (1 << i) != 0 {
+            let _ = write!(s, "{lhs}{i}={rhs}[{i}];");
+        }
+    }
+    s
+}
+
+/// `BAREMETAL_LIFT_LIVE_SPILL=1`: spill/reload only live regs instead of FUNC_PROLOGUE's full set.
+fn live_prologue(gpr: u16, xmm: u16, xh: u16) -> String {
+    let mut o = String::from("#undef SPILL\n#undef RELOAD\n#undef SPILLY\n#undef RELOADY\n");
+    let _ = writeln!(
+        o,
+        "#define SPILL() do {{ {}{} }} while (0)",
+        store_assigns(gpr, "c->r", "r"),
+        store_assigns(xmm, "c->x", "x"),
+    );
+    let _ = writeln!(
+        o,
+        "#define RELOAD() do {{ {}{} }} while (0)",
+        load_assigns(gpr, "r", "c->r"),
+        load_assigns(xmm, "x", "c->x"),
+    );
+    let _ = writeln!(
+        o,
+        "#define SPILLY() do {{ SPILL(); {} }} while (0)",
+        store_assigns(xh, "c->xh", "xh"),
+    );
+    let _ = writeln!(
+        o,
+        "#define RELOADY() do {{ RELOAD(); {} }} while (0)",
+        load_assigns(xh, "xh", "c->xh"),
+    );
+    let mut locals = String::new();
+    let mut gprs = Vec::new();
+    for i in 0..16u32 {
+        if gpr & (1 << i) != 0 {
+            gprs.push(format!("r{i}=c->r[{i}]"));
+        }
+    }
+    if !gprs.is_empty() {
+        locals.push_str("u64 ");
+        locals.push_str(&gprs.join(","));
+        locals.push_str(";\n");
+    }
+    let mut xmms = Vec::new();
+    for i in 0..16u32 {
+        if xmm & (1 << i) != 0 {
+            xmms.push(format!("x{i}=c->x[{i}]"));
+        }
+    }
+    if !xmms.is_empty() {
+        locals.push_str("X128 ");
+        locals.push_str(&xmms.join(","));
+        locals.push_str(";\n");
+    }
+    let mut xhs = Vec::new();
+    for i in 0..16u32 {
+        if xh & (1 << i) != 0 {
+            xhs.push(format!("xh{i}=c->xh[{i}]"));
+        }
+    }
+    if !xhs.is_empty() {
+        locals.push_str("X128 ");
+        locals.push_str(&xhs.join(","));
+        locals.push_str(";\n");
+    }
+    locals.push_str("Fl F = {0}; (void)F");
+    o.push_str(&locals);
+    o
+}
+
+const LIVE_UNDEF: &str = "#undef SPILL\n#undef RELOAD\n#undef SPILLY\n#undef RELOADY\n";
+
 pub fn lift_function(ctx: &Ctx, f: &FuncIn) -> Result<String, String> {
     let (o, errs) = lift_core(ctx, f, false);
     match errs.into_iter().next() {
@@ -1281,7 +1437,18 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
     };
     let resume_points: BTreeSet<u64> = pads.iter().copied().chain(f.ins.iter().filter(|i| marked(i)).map(|i| i.ip())).collect();
     labels.extend(resume_points.iter().copied());
-    let y = f.ins.iter().any(uses_vector);
+    // BAREMETAL_LIFT_LIVE_SPILL=1 → live masks; default → full FUNC_PROLOGUE (bit-exact with prior lift).
+    let live = env_on("BAREMETAL_LIFT_LIVE_SPILL");
+    let (gpr, xmm, xh) = if live {
+        live_masks(f.ins)
+    } else {
+        (0, 0, 0)
+    };
+    let y = if live {
+        xh != 0
+    } else {
+        f.ins.iter().any(uses_vector)
+    };
     let mut l = L {
         ctx,
         f,
@@ -1292,7 +1459,11 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         jt: BTreeSet::new(),
     };
     let mut errs = vec![];
-    let mut prologue = String::from(if y { "FUNC_PROLOGUE_Y()" } else { "FUNC_PROLOGUE()" });
+    let mut prologue = if live {
+        live_prologue(gpr, xmm, xh)
+    } else {
+        String::from(if y { "FUNC_PROLOGUE_Y()" } else { "FUNC_PROLOGUE()" })
+    };
     // A dispatch through a table of addresses (`jmp [base + 8*idx]`) passes the address to the `JT` switch in `jt`.
     if f.ins.iter().any(|i| {
         i.code() == iced_x86::Code::Jmp_rm64
@@ -1303,16 +1474,28 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
     }
     let mut body_at = 0;
     if pads.is_empty() {
-        let _ = writeln!(l.o, "void {}(Cpu *c) {{ {prologue};", name(f.begin_va, ctx.image_base));
+        if live {
+            let _ = writeln!(l.o, "void {}(Cpu *c) {{\n{prologue};", name(f.begin_va, ctx.image_base));
+        } else {
+            let _ = writeln!(l.o, "void {}(Cpu *c) {{ {prologue};", name(f.begin_va, ctx.image_base));
+        }
         body_at = l.o.len();
     } else {
         // The body takes `resume`: set when the host unwound to this frame, with the landing pad in
         // `rt_resume_va` and the registers in `c`, which the prologue loads as always.
-        let _ = writeln!(
-            l.o,
-            "static void fb_{:x}(Cpu *c, int resume) {{ {prologue};\nif (resume) switch (rt_resume_va - (u64)IMG + IMAGE_BASE) {{",
-            f.begin_va - ctx.image_base
-        );
+        if live {
+            let _ = writeln!(
+                l.o,
+                "static void fb_{:x}(Cpu *c, int resume) {{\n{prologue};\nif (resume) switch (rt_resume_va - (u64)IMG + IMAGE_BASE) {{",
+                f.begin_va - ctx.image_base
+            );
+        } else {
+            let _ = writeln!(
+                l.o,
+                "static void fb_{:x}(Cpu *c, int resume) {{ {prologue};\nif (resume) switch (rt_resume_va - (u64)IMG + IMAGE_BASE) {{",
+                f.begin_va - ctx.image_base
+            );
+        }
         for p in &resume_points {
             let _ = writeln!(l.o, "case {p:#x}ull: goto L_{p:x};");
         }
@@ -1344,7 +1527,13 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
     // Falling off the end of a function is only legal after a non-returning call.
     let tail = fall_on(&l, expect, "fell off end of function");
     if l.jt.is_empty() {
-        let _ = writeln!(l.o, "{tail} }}");
+        if live {
+            let _ = write!(l.o, "{tail}\n");
+            l.o.push_str(LIVE_UNDEF);
+            l.o.push_str("}\n");
+        } else {
+            let _ = writeln!(l.o, "{tail} }}");
+        }
     } else {
         // The function's dispatch through its tables of addresses (`jt`, the address read); one not among the
         // cases (no instruction here) goes to the dispatcher, as an untabled jump would.
@@ -1352,7 +1541,13 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         for t in &l.jt {
             let _ = write!(sw, "case {t:#x}ull: goto L_{t:x}; ");
         }
-        let _ = writeln!(sw, "default: {{ {}; rt_dispatch(c, jt); return; }} }}\n}}", l.sp());
+        if live {
+            let _ = write!(sw, "default: {{ {}; rt_dispatch(c, jt); return; }} }}\n", l.sp());
+            sw.push_str(LIVE_UNDEF);
+            sw.push_str("}\n");
+        } else {
+            let _ = writeln!(sw, "default: {{ {}; rt_dispatch(c, jt); return; }} }}\n}}", l.sp());
+        }
         l.o.push_str(&sw);
     }
     if !entries.is_empty() {
@@ -1361,7 +1556,15 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         let body = l.o[body_at..].to_string();
         for &e in &entries {
             if ipset.contains(&e) {
-                let _ = write!(l.o, "void {}(Cpu *c) {{ {prologue};\ngoto L_{e:x};\n{body}", name(e, ctx.image_base));
+                if live {
+                    let _ = write!(
+                        l.o,
+                        "void {}(Cpu *c) {{\n{prologue};\ngoto L_{e:x};\n{body}",
+                        name(e, ctx.image_base)
+                    );
+                } else {
+                    let _ = write!(l.o, "void {}(Cpu *c) {{ {prologue};\ngoto L_{e:x};\n{body}", name(e, ctx.image_base));
+                }
             } else {
                 let _ = writeln!(
                     l.o,
@@ -1512,6 +1715,34 @@ mod tests {
             entries: vec![],
         };
         lift_function(&ctx, &f).unwrap()
+    }
+
+    #[test]
+    fn a_gpr_leaf_default_uses_func_prologue() {
+        let c = lifted(|a| {
+            a.mov(eax, 1)?;
+            a.ret()
+        });
+        assert!(c.contains("FUNC_PROLOGUE()"), "{c}");
+        assert!(!c.contains("#undef SPILL"), "{c}");
+    }
+
+    #[test]
+    fn a_gpr_leaf_live_spill_spills_only_used_regs() {
+        // SAFETY: test-only env toggle; restored below.
+        unsafe { std::env::set_var("BAREMETAL_LIFT_LIVE_SPILL", "1") };
+        let c = lifted(|a| {
+            a.mov(eax, 1)?;
+            a.ret()
+        });
+        unsafe { std::env::remove_var("BAREMETAL_LIFT_LIVE_SPILL") };
+        assert!(c.contains("r0=c->r[0]"), "{c}");
+        assert!(c.contains("r4=c->r[4]"), "{c}");
+        assert!(c.contains("c->r[0]=r0"), "{c}");
+        assert!(c.contains("c->r[4]=r4"), "{c}");
+        assert!(!c.contains("r15"), "{c}");
+        assert!(!c.contains("c->x["), "{c}");
+        assert!(!c.contains("FUNC_PROLOGUE"), "{c}");
     }
 
     #[test]
