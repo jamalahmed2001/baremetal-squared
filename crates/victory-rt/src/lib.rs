@@ -157,8 +157,18 @@ type SetGuestImportHooks =
     unsafe extern "C" fn(Option<unsafe extern "C" fn()>, Option<unsafe extern "C" fn()>);
 type UnresolvedCount = unsafe extern "C" fn() -> u64;
 type Cpuid = unsafe extern "C" fn(u32, u32, *mut u32, *mut u32, *mut u32, *mut u32);
+type SetVcpu = unsafe extern "C" fn(u32);
 
 static RT: OnceLock<Rt> = OnceLock::new();
+static SET_VCPU: OnceLock<Option<SetVcpu>> = OnceLock::new();
+
+/// Sets this thread's virtual APIC id for `rt_cpuid` under `VICTORY_CPU_TOPOLOGY=1`.
+pub fn set_vcpu(id: u32) {
+    if let Some(Some(f)) = SET_VCPU.get() {
+        // SAFETY: optional symbol from librt; same process TLS the lifted CPUID reads.
+        unsafe { f(id) };
+    }
+}
 
 /// Calls a lifted guest function (a callback pointer the title gave us) with Windows x64 arguments; bit `i`
 /// of `fmask` says argument `i` is a double given as its bit pattern. Returns `rax` and the low qword of `xmm0`.
@@ -329,6 +339,25 @@ pub fn open(dylib: &Path) -> Result<()> {
             callback_context: std::mem::transmute::<*mut c_void, CallbackContext>(sym("rt_callback_context")?),
         }
     };
+    let set_vcpu = {
+        let c = CString::new("rt_set_vcpu")?;
+        let p = unsafe { dlsym(lib, c.as_ptr()) };
+        if p.is_null() {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute::<*mut c_void, SetVcpu>(p) })
+        }
+    };
+    if set_vcpu.is_none() {
+        let topo = std::env::var("VICTORY_CPU_TOPOLOGY").ok();
+        if matches!(topo.as_deref(), Some("1" | "on")) {
+            // Fail visible: optional dlsym would otherwise leave every thread on APIC 0.
+            eprintln!(
+                "VICTORY_CPU_TOPOLOGY=1 but librt lacks rt_set_vcpu; per-thread APIC stays 0"
+            );
+        }
+    }
+    let _ = SET_VCPU.set(set_vcpu);
     if RT.set(rt).is_err() {
         bail!("a host is already loaded in this process");
     }

@@ -7098,11 +7098,29 @@ impl<B: DescriptorBackend> NativeHost<B> {
             for group in &groups {
                 let Group::Blit(a, b) = group else { continue };
                 for k in *a..*b {
-                    if let Cmd::Fill { len, value, .. } = cmds[k] {
+                    if let Cmd::Fill { dst, len, value, .. } = cmds[k] {
                         let (_, ptr) = &preps[k].blit[0];
-                        // SAFETY: the range lies inside a mapped pool's title memory: it resolved.
-                        unsafe { std::ptr::write_bytes(*ptr as *mut u8, *value, *len) };
-                        paid += 1;
+                        #[cfg(target_os = "macos")]
+                        {
+                            let cap = victory_metal::guest_write::capture(
+                                "host lost-submit fill",
+                                *dst,
+                                *len as u64,
+                            );
+                            let mut did = false;
+                            victory_metal::guest_write::guarded(cap.as_ref(), || {
+                                // SAFETY: the range lies inside a mapped pool's title memory: it resolved.
+                                unsafe { std::ptr::write_bytes(*ptr as *mut u8, *value, *len) };
+                                did = true;
+                            });
+                            paid += usize::from(did);
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            // SAFETY: the range lies inside a mapped pool's title memory: it resolved.
+                            unsafe { std::ptr::write_bytes(*ptr as *mut u8, *value, *len) };
+                            paid += 1;
+                        }
                     }
                 }
             }

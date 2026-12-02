@@ -32,6 +32,8 @@ pub mod gfx;
 #[cfg(target_os = "macos")]
 pub mod order_wait;
 #[cfg(target_os = "macos")]
+pub mod guest_write;
+#[cfg(target_os = "macos")]
 pub use gfx::{device_failed, note_command_buffer_failed, with_gate_count};
 #[cfg(target_os = "macos")]
 pub use order_wait::{
