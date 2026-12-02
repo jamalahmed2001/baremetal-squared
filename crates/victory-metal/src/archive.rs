@@ -5,11 +5,12 @@
 //! then still compiles and fails closed if the archive hit disagrees with a successful compile.
 //! Johnny 87102a0: immutable `list` of read archives (no lock on lookup) plus a background
 //! write archive capped at 32 MiB per shard. A miss compiles then queues an add; serialize
-//! runs on the archive worker.
+//! runs on the archive worker. `VICTORY_PIPE_ASYNC=1` uses Metal async PSO creates, utility-QoS
+//! coalesced serialize, and warm archive open at `Metal::new` (`=check` fail-closed).
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::{NSArray, NSCopying, NSString, NSURL};
+use objc2_foundation::{NSArray, NSCopying, NSError, NSString, NSURL};
 use objc2_metal::*;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -18,10 +19,45 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const SAVE_EVERY: Duration = Duration::from_secs(5);
+/// Under `VICTORY_PIPE_ASYNC`, coalesce longer so a first-bind storm does not serialize every 5 s.
+const SAVE_EVERY_ASYNC: Duration = Duration::from_secs(30);
 const SHARD_MAX_BYTES: u64 = 32 << 20;
 const MAX_SHARDS: u32 = 31;
 /// Below this, a shard file is treated as truncated / corrupt without asking Metal.
 const MIN_ARCHIVE_BYTES: u64 = 32;
+
+/// Off-by-default async pipeline / archive path (`VICTORY_PIPE_ASYNC`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipeAsync {
+    Off,
+    On,
+    /// Sync and async create; refuse if they disagree on success/failure.
+    Check,
+}
+
+pub(crate) fn parse_pipe_async(v: &str) -> PipeAsync {
+    let v = v.trim();
+    if v.eq_ignore_ascii_case("check") {
+        PipeAsync::Check
+    } else if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") {
+        PipeAsync::On
+    } else {
+        PipeAsync::Off
+    }
+}
+
+/// Parsed once from `VICTORY_PIPE_ASYNC`.
+pub fn pipe_async() -> PipeAsync {
+    static MODE: OnceLock<PipeAsync> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_PIPE_ASYNC") {
+        Ok(v) => parse_pipe_async(&v),
+        Err(_) => PipeAsync::Off,
+    })
+}
+
+fn pipe_async_on() -> bool {
+    matches!(pipe_async(), PipeAsync::On | PipeAsync::Check)
+}
 
 enum Job {
     Add {
@@ -76,9 +112,12 @@ pub(crate) fn dedicated_dir() -> Option<&'static Path> {
     .as_deref()
 }
 
-/// Whether the process asked for the dedicated archive (Use or Check with a path / cache).
+/// Whether the process asked for the dedicated archive (Use or Check with a path / cache),
+/// or `VICTORY_PIPE_ASYNC` wants a warm archive open before world entry.
 pub(crate) fn load_at_start() -> bool {
-    matches!(mode(), Mode::Use | Mode::Check) || std::env::var_os("VICTORY_TRACE_PIPELINE_ARCHIVE").is_some()
+    pipe_async_on()
+        || matches!(mode(), Mode::Use | Mode::Check)
+        || std::env::var_os("VICTORY_TRACE_PIPELINE_ARCHIVE").is_some()
 }
 
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -261,7 +300,22 @@ impl Archive {
     }
 
     fn worker(weak: std::sync::Weak<Archive>) {
-        let mut next_save = Instant::now() + SAVE_EVERY;
+        // Utility QoS under PIPE_ASYNC so a multi-second serialize yields to title / compile work.
+        if pipe_async_on() {
+            const QOS_CLASS_UTILITY: u32 = 0x11;
+            unsafe extern "C" {
+                fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
+            }
+            // SAFETY: libSystem documented call for the calling thread only.
+            unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
+        }
+        let save_every = if pipe_async_on() {
+            SAVE_EVERY_ASYNC
+        } else {
+            SAVE_EVERY
+        };
+        let mut next_save = Instant::now() + save_every;
+        let mut dirty_since_save = false;
         loop {
             let Some(a) = weak.upgrade() else {
                 return;
@@ -274,11 +328,16 @@ impl Archive {
                     break batch;
                 }
                 let now = Instant::now();
-                if now >= next_save {
-                    next_save = now + SAVE_EVERY;
+                // Coalesce: only serialize when the add queue is idle (no new global lock).
+                if now >= next_save && dirty_since_save {
+                    next_save = now + save_every;
+                    dirty_since_save = false;
                     drop(jobs);
                     a.write_file();
                     break Vec::new();
+                }
+                if now >= next_save {
+                    next_save = now + save_every;
                 }
                 let (j, _) = a
                     .wake
@@ -294,6 +353,7 @@ impl Archive {
                     Job::Quit => return,
                     Job::Flush(done) => {
                         a.write_file();
+                        dirty_since_save = false;
                         let _ = done.send(());
                     }
                     Job::Add { what, add } => {
@@ -301,6 +361,7 @@ impl Archive {
                         let _write = a.write_lock.lock().unwrap_or_else(|e| e.into_inner());
                         if add(&a) {
                             a.added.fetch_add(1, Ordering::Relaxed);
+                            dirty_since_save = true;
                         }
                         note(started, what);
                     }
@@ -536,18 +597,205 @@ fn compile_with_deadline<P: 'static>(
     r
 }
 
+fn compile_render_sync(
+    dev: &Dev,
+    d: &MTLRenderPipelineDescriptor,
+) -> Result<RenderPso, String> {
+    dev.newRenderPipelineStateWithDescriptor_error(d)
+        .map_err(|e| e.localizedDescription().to_string())
+}
+
+fn compile_mesh_sync(dev: &Dev, d: &MTLMeshRenderPipelineDescriptor) -> Result<RenderPso, String> {
+    dev.newRenderPipelineStateWithMeshDescriptor_options_reflection_error(
+        d,
+        MTLPipelineOption::None,
+        None,
+    )
+    .map_err(|e| e.localizedDescription().to_string())
+}
+
+fn compile_compute_sync(
+    dev: &Dev,
+    d: &MTLComputePipelineDescriptor,
+) -> Result<ComputePso, String> {
+    dev.newComputePipelineStateWithDescriptor_options_reflection_error(
+        d,
+        MTLPipelineOption::None,
+        None,
+    )
+    .map_err(|e| e.localizedDescription().to_string())
+}
+
+fn retain_pso<T: ?Sized>(p: *mut ProtocolObject<T>) -> Option<Retained<ProtocolObject<T>>> {
+    // SAFETY: Metal hands a live pipeline state pointer into the completion handler.
+    unsafe { Retained::retain(p) }
+}
+
+fn ns_error(err: *mut NSError) -> String {
+    if err.is_null() {
+        "Metal pipeline create failed".into()
+    } else {
+        // SAFETY: non-null NSError from Metal's completion handler.
+        unsafe { &*err }.localizedDescription().to_string()
+    }
+}
+
+fn compile_render_async(
+    dev: &Dev,
+    d: &MTLRenderPipelineDescriptor,
+) -> Result<RenderPso, String> {
+    let (tx, rx) = mpsc::channel::<Result<RenderPso, String>>();
+    let tx = Mutex::new(Some(tx));
+    let done = block2::RcBlock::new(
+        move |pso: *mut ProtocolObject<dyn MTLRenderPipelineState>, err: *mut NSError| {
+            let r = if pso.is_null() {
+                Err(ns_error(err))
+            } else {
+                retain_pso(pso).ok_or_else(|| "null render pipeline from async create".into())
+            };
+            if let Ok(mut g) = tx.lock()
+                && let Some(tx) = g.take()
+            {
+                let _ = tx.send(r);
+            }
+        },
+    );
+    // SAFETY: Metal retains the handler until the create finishes.
+    unsafe {
+        dev.newRenderPipelineStateWithDescriptor_completionHandler(d, &*done as *const _ as *mut _);
+    }
+    match rx.recv_timeout(COMPILE_DEADLINE) {
+        Ok(r) => r,
+        Err(_) => Err(format!(
+            "Metal's async render create took over {} s (refused for this run)",
+            COMPILE_DEADLINE.as_secs()
+        )),
+    }
+}
+
+fn compile_mesh_async(dev: &Dev, d: &MTLMeshRenderPipelineDescriptor) -> Result<RenderPso, String> {
+    let (tx, rx) = mpsc::channel::<Result<RenderPso, String>>();
+    let tx = Mutex::new(Some(tx));
+    let done = block2::RcBlock::new(
+        move |pso: *mut ProtocolObject<dyn MTLRenderPipelineState>,
+              _refl: *mut MTLRenderPipelineReflection,
+              err: *mut NSError| {
+            let r = if pso.is_null() {
+                Err(ns_error(err))
+            } else {
+                retain_pso(pso).ok_or_else(|| "null mesh pipeline from async create".into())
+            };
+            if let Ok(mut g) = tx.lock()
+                && let Some(tx) = g.take()
+            {
+                let _ = tx.send(r);
+            }
+        },
+    );
+    // SAFETY: Metal retains the handler until the create finishes.
+    unsafe {
+        dev.newRenderPipelineStateWithMeshDescriptor_options_completionHandler(
+            d,
+            MTLPipelineOption::None,
+            &*done as *const _ as *mut _,
+        );
+    }
+    match rx.recv_timeout(COMPILE_DEADLINE) {
+        Ok(r) => r,
+        Err(_) => Err(format!(
+            "Metal's async mesh create took over {} s (refused for this run)",
+            COMPILE_DEADLINE.as_secs()
+        )),
+    }
+}
+
+fn compile_compute_async(
+    dev: &Dev,
+    d: &MTLComputePipelineDescriptor,
+) -> Result<ComputePso, String> {
+    let (tx, rx) = mpsc::channel::<Result<ComputePso, String>>();
+    let tx = Mutex::new(Some(tx));
+    let done = block2::RcBlock::new(
+        move |pso: *mut ProtocolObject<dyn MTLComputePipelineState>,
+              _refl: *mut MTLComputePipelineReflection,
+              err: *mut NSError| {
+            let r = if pso.is_null() {
+                Err(ns_error(err))
+            } else {
+                retain_pso(pso).ok_or_else(|| "null compute pipeline from async create".into())
+            };
+            if let Ok(mut g) = tx.lock()
+                && let Some(tx) = g.take()
+            {
+                let _ = tx.send(r);
+            }
+        },
+    );
+    // SAFETY: Metal retains the handler until the create finishes.
+    unsafe {
+        dev.newComputePipelineStateWithDescriptor_options_completionHandler(
+            d,
+            MTLPipelineOption::None,
+            &*done as *const _ as *mut _,
+        );
+    }
+    match rx.recv_timeout(COMPILE_DEADLINE) {
+        Ok(r) => r,
+        Err(_) => Err(format!(
+            "Metal's async compute create took over {} s (refused for this run)",
+            COMPILE_DEADLINE.as_secs()
+        )),
+    }
+}
+
+fn agree_or_fail<P>(
+    sync: Result<P, String>,
+    async_r: Result<P, String>,
+    what: &str,
+) -> Result<P, String> {
+    match (sync, async_r) {
+        (Ok(p), Ok(_)) => Ok(p),
+        (Err(e), Err(_)) => Err(e),
+        (Ok(_), Err(e)) => Err(format!(
+            "pipeline async check failed ({what}: sync ok, async refused): {e}"
+        )),
+        (Err(e), Ok(_)) => Err(format!(
+            "pipeline async check failed ({what}: async ok, sync refused): {e}"
+        )),
+    }
+}
+
 pub(crate) fn compile_render(
     dev: &Dev,
     d: &MTLRenderPipelineDescriptor,
     crash_key: &str,
 ) -> Result<RenderPso, String> {
-    let job = Sendable((dev.clone(), d.copy()));
-    compile_with_deadline("render pipeline compiled", crash_key, move || {
-        let job = job;
-        let (dev, d) = &job.0;
-        dev.newRenderPipelineStateWithDescriptor_error(d)
-            .map_err(|e| e.localizedDescription().to_string())
-    })
+    match pipe_async() {
+        PipeAsync::Off => {
+            let job = Sendable((dev.clone(), d.copy()));
+            compile_with_deadline("render pipeline compiled", crash_key, move || {
+                let job = job;
+                let (dev, d) = &job.0;
+                compile_render_sync(dev, d)
+            })
+        }
+        PipeAsync::On => {
+            let started = Instant::now();
+            let r = compile_render_async(dev, d);
+            note(started, "render pipeline compiled async");
+            remember_crash(&r, crash_key);
+            r
+        }
+        PipeAsync::Check => {
+            let started = Instant::now();
+            let async_r = compile_render_async(dev, d);
+            let sync = compile_render_sync(dev, d);
+            let r = agree_or_fail(sync, async_r, "render");
+            note(started, "render pipeline compiled check");
+            remember_crash(&r, crash_key);
+            r
+        }
+    }
 }
 
 pub(crate) fn compile_mesh(
@@ -555,17 +803,32 @@ pub(crate) fn compile_mesh(
     d: &MTLMeshRenderPipelineDescriptor,
     crash_key: &str,
 ) -> Result<RenderPso, String> {
-    let job = Sendable((dev.clone(), d.copy()));
-    compile_with_deadline("mesh pipeline compiled", crash_key, move || {
-        let job = job;
-        let (dev, d) = &job.0;
-        dev.newRenderPipelineStateWithMeshDescriptor_options_reflection_error(
-            d,
-            MTLPipelineOption::None,
-            None,
-        )
-        .map_err(|e| e.localizedDescription().to_string())
-    })
+    match pipe_async() {
+        PipeAsync::Off => {
+            let job = Sendable((dev.clone(), d.copy()));
+            compile_with_deadline("mesh pipeline compiled", crash_key, move || {
+                let job = job;
+                let (dev, d) = &job.0;
+                compile_mesh_sync(dev, d)
+            })
+        }
+        PipeAsync::On => {
+            let started = Instant::now();
+            let r = compile_mesh_async(dev, d);
+            note(started, "mesh pipeline compiled async");
+            remember_crash(&r, crash_key);
+            r
+        }
+        PipeAsync::Check => {
+            let started = Instant::now();
+            let async_r = compile_mesh_async(dev, d);
+            let sync = compile_mesh_sync(dev, d);
+            let r = agree_or_fail(sync, async_r, "mesh");
+            note(started, "mesh pipeline compiled check");
+            remember_crash(&r, crash_key);
+            r
+        }
+    }
 }
 
 pub(crate) fn compile_compute(
@@ -573,17 +836,32 @@ pub(crate) fn compile_compute(
     d: &MTLComputePipelineDescriptor,
     crash_key: &str,
 ) -> Result<ComputePso, String> {
-    let job = Sendable((dev.clone(), d.copy()));
-    compile_with_deadline("compute pipeline compiled", crash_key, move || {
-        let job = job;
-        let (dev, d) = &job.0;
-        dev.newComputePipelineStateWithDescriptor_options_reflection_error(
-            d,
-            MTLPipelineOption::None,
-            None,
-        )
-        .map_err(|e| e.localizedDescription().to_string())
-    })
+    match pipe_async() {
+        PipeAsync::Off => {
+            let job = Sendable((dev.clone(), d.copy()));
+            compile_with_deadline("compute pipeline compiled", crash_key, move || {
+                let job = job;
+                let (dev, d) = &job.0;
+                compile_compute_sync(dev, d)
+            })
+        }
+        PipeAsync::On => {
+            let started = Instant::now();
+            let r = compile_compute_async(dev, d);
+            note(started, "compute pipeline compiled async");
+            remember_crash(&r, crash_key);
+            r
+        }
+        PipeAsync::Check => {
+            let started = Instant::now();
+            let async_r = compile_compute_async(dev, d);
+            let sync = compile_compute_sync(dev, d);
+            let r = agree_or_fail(sync, async_r, "compute");
+            note(started, "compute pipeline compiled check");
+            remember_crash(&r, crash_key);
+            r
+        }
+    }
 }
 
 pub fn is_compiler_crash(error: &str) -> bool {
@@ -794,5 +1072,60 @@ mod tests {
             again.archived_mesh(&dev, &mesh_descriptor(&dev)).is_some(),
             "rebuilt archive serves the pipeline"
         );
+    }
+
+    #[test]
+    fn pipe_async_env_values() {
+        assert_eq!(parse_pipe_async(""), PipeAsync::Off);
+        assert_eq!(parse_pipe_async("0"), PipeAsync::Off);
+        assert_eq!(parse_pipe_async("1"), PipeAsync::On);
+        assert_eq!(parse_pipe_async("on"), PipeAsync::On);
+        assert_eq!(parse_pipe_async("CHECK"), PipeAsync::Check);
+    }
+
+    #[test]
+    fn agree_or_fail_is_closed_on_disagreement() {
+        assert!(agree_or_fail(Ok(1), Ok(2), "t").is_ok());
+        assert!(agree_or_fail::<i32>(Err("a".into()), Err("b".into()), "t").is_err());
+        let e = agree_or_fail(Ok(1), Err("async".into()), "mesh").unwrap_err();
+        assert!(e.contains("sync ok, async refused"), "{e}");
+        let e = agree_or_fail(Err("sync".into()), Ok(1), "mesh").unwrap_err();
+        assert!(e.contains("async ok, sync refused"), "{e}");
+    }
+
+    #[test]
+    fn async_mesh_create_matches_sync() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let d = mesh_descriptor(&dev);
+        let sync = compile_mesh_sync(&dev, &d).expect("sync mesh");
+        let async_r = compile_mesh_async(&dev, &d).expect("async mesh");
+        // Both produced a live PSO; check mode only compares success/failure.
+        drop(sync);
+        drop(async_r);
+        let d2 = mesh_descriptor(&dev);
+        let checked = agree_or_fail(
+            compile_mesh_sync(&dev, &d2),
+            compile_mesh_async(&dev, &d2),
+            "mesh",
+        );
+        assert!(checked.is_ok(), "{checked:?}");
+    }
+
+    #[test]
+    fn archive_save_flush_does_not_need_frame_lock() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let a = Archive::open_in(&dev, dir.path()).unwrap();
+        assert_eq!(a.list.count(), 0);
+        a.mesh(&dev, &mesh_descriptor(&dev), "mesh").unwrap();
+        a.save();
+        assert!(a.path.exists() || a.added.load(Ordering::Relaxed) == 0);
+        drop(a);
+        let again = Archive::open_in(&dev, dir.path()).unwrap();
+        assert!(again.archived_mesh(&dev, &mesh_descriptor(&dev)).is_some());
     }
 }
