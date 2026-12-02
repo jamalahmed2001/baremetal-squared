@@ -1030,10 +1030,13 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     let packet_split = unlocked && !submit_owned && super::packet::enabled();
     let owned_handoff = submit_owned || packet_split;
     let sync_model = unlocked && !owned_handoff && super::sync_model::enabled();
+    // VICTORY_EXEC=parallel: hold under TITLE, pump with TITLE released (step 1).
+    let exec_parallel = unlocked && !owned_handoff && !sync_model && super::exec::parallel();
+    let exec_check = unlocked && !owned_handoff && !sync_model && super::exec::checking();
     // Depth ≥ 2: one segment per piece. Feed-ahead (default) keeps TITLE and re-promotes
     // between commits; `VICTORY_FEED_AHEAD=0` yields TITLE between pieces (overlap-3).
     // Submit-owned keeps the caller's frame depth (does not force depth 2).
-    let depth2 = unlocked && !sync_model && !owned_handoff && super::frame_depth::frame_depth() >= 2;
+    let depth2 = unlocked && !sync_model && !owned_handoff && !exec_parallel && super::frame_depth::frame_depth() >= 2;
     let feed = depth2 && super::feed_ahead::feed_ahead();
     let yield_pieces = depth2 && !feed;
     let mut named = Some(named);
@@ -1066,7 +1069,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                 named.take().unwrap_or_default(),
                 heap_starts,
             ));
-        } else if sync_model {
+        } else if sync_model || exec_parallel {
             t.hold_segments(queue as usize, segments);
         } else if feed || yield_pieces {
             t.hold_segments(queue as usize, segments);
@@ -1074,11 +1077,18 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                 let _ = t.pump();
             }
         } else if unlocked {
-            t.submit_synced(queue as usize, segments);
+            if exec_check {
+                t.hold_segments(queue as usize, segments);
+                super::exec::check_around_pump(|| {
+                    let _ = t.pump();
+                });
+            } else {
+                t.submit_synced(queue as usize, segments);
+            }
         } else {
             t.submit(queue as usize, segments);
         }
-        if !sync_model && !owned_handoff && !yield_pieces {
+        if !sync_model && !owned_handoff && !yield_pieces && !exec_parallel {
             if let Some(n) = named.take() {
                 t.let_named_go(n);
             }
@@ -1092,7 +1102,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
                 arm_clear = true;
             }
         }
-        if owned_handoff || sync_model {
+        if owned_handoff || sync_model || exec_parallel {
             if super::change_proportional::descriptor_signal() {
                 arm_heaps = Some(t.host.heap_ranges());
                 arm_textures = Some(t.texture_watch_ranges());
@@ -1108,6 +1118,19 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         if let Some(p) = packet.take() {
             super::packet::post(p);
         }
+    } else if exec_parallel && !abandoned {
+        // TITLE released: pump_held + Metal under ENCODING (reuse packet SUBMIT; no new lock).
+        let ptr = PACKET_TITLE.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            // SAFETY: ENCODING+SUBMIT held inside pump_title_free; guest with_title waits.
+            let t = unsafe { &mut *ptr };
+            super::exec::pump_title_free(t);
+        }
+        with_title_kind(Metric::HoldSubmit, |t| {
+            if let Some(n) = named.take() {
+                t.let_named_go(n);
+            }
+        });
     } else if sync_model && !abandoned {
         // TITLE released: worker encodes; guest must not wait (G4 / arch-p2).
         let named_hand = named.take().unwrap_or_default();

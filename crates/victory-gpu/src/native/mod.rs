@@ -60,6 +60,8 @@ pub(crate) mod packet;
 #[cfg(target_os = "macos")]
 pub(crate) mod submit_owned;
 #[cfg(target_os = "macos")]
+pub(crate) mod exec;
+#[cfg(target_os = "macos")]
 pub(crate) mod pending_local;
 #[cfg(target_os = "macos")]
 pub(crate) mod heap_mirror;
