@@ -37,7 +37,8 @@ thread_local! {
 type TitleAliases<Buf> = RefCell<HashMap<(u64, u64), (u64, u64, u64, Rc<Buf>)>>;
 
 /// `VICTORY_DEFER_OWN_BUFFER=1|check`: tracked no-copy wraps, heap clearing, deferred Memory drop
-/// (baremetal 9902eb869). `=check` enables the safer path (same as `1`).
+/// (baremetal 9902eb869). Off matches `perf/next`. `=1` and `=check` both run the deferred path;
+/// `=check` fails closed (never early-frees on uncertainty).
 pub(crate) fn defer_own_buffer() -> bool {
     if let Some(v) = DEFER_OWN_BUFFER_TEST.with(|c| c.get()) {
         return v;
@@ -2728,13 +2729,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
             #[cfg(not(target_os = "macos"))]
             let _ = stop;
             drop(buf);
+            let mark = self.backend.work_mark();
+            #[cfg(target_os = "macos")]
+            self.retarget_held_waits(&released, mark);
             self.pending_own.borrow_mut().push(PendingOwnWrap {
                 #[cfg(target_os = "macos")]
                 start: addr,
                 #[cfg(target_os = "macos")]
                 stop,
                 released,
-                mark: self.backend.work_mark(),
+                mark,
                 _guard: guard,
             });
         }
@@ -3243,13 +3247,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let _ = (start, stop);
                     let OwnWrap { buf, released, guard } = wrap;
                     drop(buf);
+                    let mark = self.backend.work_mark();
+                    #[cfg(target_os = "macos")]
+                    self.retarget_held_waits(&released, mark);
                     self.pending_own.borrow_mut().push(PendingOwnWrap {
                         #[cfg(target_os = "macos")]
                         start,
                         #[cfg(target_os = "macos")]
                         stop,
                         released,
-                        mark: self.backend.work_mark(),
+                        mark,
                         _guard: guard,
                     });
                     self.refresh_pending_own();
@@ -3315,12 +3322,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mem_start = raw.address();
         let mem_end = mem_start.saturating_add(raw.len());
         let mut waits = Vec::new();
+        // Live wraps carry the GPU mark now (not None): release may flip `released` before
+        // in-flight work that still names the range finishes; mark-less waits would free early.
+        let mark_now = self.backend.work_mark();
         for (&(start, _), entry) in self.own.borrow().iter() {
             if mem_start < entry.stop
                 && start < mem_end
                 && let Some(wrap) = &entry.wrap
             {
-                waits.push((wrap.released.clone(), None));
+                waits.push((wrap.released.clone(), mark_now));
             }
         }
         for w in self.pending_own.borrow().iter() {
@@ -3337,6 +3347,30 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         self.held_memory.borrow_mut().0.push(entry);
         None
+    }
+
+    /// When a live wrap moves to `pending_own`, refresh HeldMemory waits that still name it so
+    /// they use the release-time GPU mark (s157: snapshot-at-drop can predate later submits).
+    #[cfg(target_os = "macos")]
+    fn retarget_held_waits(&self, released: &Arc<AtomicBool>, mark: Option<u64>) {
+        for held in self.held_memory.borrow_mut().0.iter_mut() {
+            for (rel, m) in held.waits.iter_mut() {
+                if Arc::ptr_eq(rel, released) {
+                    *m = mark;
+                }
+            }
+        }
+    }
+
+    /// GPU marks on held Memory::drop waits (s157 / s163).
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn held_wait_marks_for_test(&self) -> Vec<Option<u64>> {
+        self.held_memory
+            .borrow()
+            .0
+            .iter()
+            .flat_map(|h| h.waits.iter().map(|(_, m)| *m))
+            .collect()
     }
 
     /// Returns deferred host-memory allocations whose overlapping no-copy wraps have all been

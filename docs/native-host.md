@@ -3874,8 +3874,8 @@ Details and the bisect table: `reports/world-host-regression.md`.
 
 ## Deferred typed-view / heap teardown (`VICTORY_DEFER_TYPED_VIEWS`)
 
-Baremetal `e60292e57`. Off by default; `=1` or `=check` (same safer path). Overwritten/cleared `MTLTextureTypeTextureBuffer` views stay in `keep_until_done` even when another heap entry still names the parent buffer; `Heap::drop` parks residency teardown until prior GPU work completes. Views-only flush skips residency reconcile/`requestResidency`.
+Baremetal `e60292e57`. Off by default (matches `perf/next`); `=1` or `=check` both run the deferred path and fail closed (never early-free on uncertainty). Overwritten/cleared `MTLTextureTypeTextureBuffer` views stay in `keep_until_done` even when another heap entry still names the parent buffer; `Heap::drop` parks residency teardown until prior GPU work completes, including the encode window after a serial is taken but before it is pushed to `flights`. Views-only flush skips residency reconcile/`requestResidency`.
 
 ## Deferred `own_buffer` teardown (`VICTORY_DEFER_OWN_BUFFER`)
 
-Baremetal `9902eb869`. Off by default; `=1` or `=check` (same safer path). Host-owned no-copy wraps use `wrap_title_memory_tracked` (encoder-named, wait-free deallocator). `release_resource` clears heap slots showing the buffer; `Memory::drop` defers overlapping allocations until wraps and GPU work finish, draining outside `TITLE` on title threads.
+Baremetal `9902eb869`. Off by default (matches `perf/next`); `=1` or `=check` both run the deferred path and fail closed. Host-owned no-copy wraps use `wrap_title_memory_tracked` (encoder-named, wait-free deallocator). `release_resource` clears heap slots showing the buffer; `Memory::drop` defers overlapping allocations until wraps and GPU work finish (live wraps carry a real GPU mark, refreshed at release), draining outside `TITLE` on title threads.
