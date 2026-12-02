@@ -10,6 +10,7 @@
 //! forward per method; this crate does not depend on `victory-hle`.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 /// The mapped prefix of `[addr, addr + len)` in [`PoolTable`].
@@ -204,8 +205,18 @@ pub(crate) fn pool_sig_mode() -> PoolSigMode {
 }
 
 fn pool_sig_publishes() -> bool {
+    #[cfg(test)]
+    if FORCE_POOL_SIG_PUBLISH.load(AtomicOrdering::Relaxed) {
+        return true;
+    }
     matches!(pool_sig_mode(), PoolSigMode::Lockfree | PoolSigMode::Check)
 }
+
+#[cfg(test)]
+pub(super) static FORCE_POOL_SIG_PUBLISH: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+pub(super) static AFTER_COMMIT_HOOK: Mutex<Option<Box<dyn Fn() + Send>>> = Mutex::new(None);
 
 /// The title page to pool table. Thread safe: the observer is called from title threads.
 pub struct PoolTable {
@@ -231,15 +242,21 @@ impl PoolTable {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn publish_maps(&self, maps: &BTreeMap<usize, Map>) {
-        if !pool_sig_publishes() {
-            return;
+    /// Under the table mutex: write maps_snap, then store generation (Release). Readers Acquire.
+    fn commit_maps_pub(&self, maps: &BTreeMap<usize, Map>, generation: u64) {
+        if pool_sig_publishes() {
+            let snap = Arc::new(maps.clone());
+            *self
+                .maps_snap
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = snap;
         }
-        let snap = Arc::new(maps.clone());
-        *self
-            .maps_snap
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = snap;
+        self.published_generation
+            .store(generation, AtomicOrdering::Release);
+        #[cfg(test)]
+        if let Some(hook) = AFTER_COMMIT_HOOK.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            hook();
+        }
     }
 
     fn maps_snapshot(&self) -> Arc<BTreeMap<usize, Map>> {
@@ -449,9 +466,11 @@ impl PoolTable {
                         len,
                         ?locked,
                         ?snap,
-                        "VICTORY_POOL_SIG=check signature mismatch; using mutex path"
+                        "VICTORY_POOL_SIG=check signature mismatch"
                     );
-                    debug_assert_eq!(locked, snap, "VICTORY_POOL_SIG=check");
+                    panic!(
+                        "VICTORY_POOL_SIG=check: signature mismatch locked={locked:?} snap={snap:?} (fail closed)"
+                    );
                 }
                 locked
             }
@@ -461,7 +480,7 @@ impl PoolTable {
     /// A number that changes whenever a pool or a mapping does: what a table built from
     /// [`PoolTable::mappings`] is current for.
     pub fn generation(&self) -> u64 {
-        self.published_generation.load(std::sync::atomic::Ordering::Acquire)
+        self.published_generation.load(AtomicOrdering::Acquire)
     }
 
     /// The mapping containing title address `addr`, if any, without copying the table.
@@ -812,10 +831,8 @@ impl PoolObserver for PoolTable {
         }
         let maps = g.maps.clone();
         let generation = g.generation;
+        self.commit_maps_pub(&maps, generation);
         drop(g);
-        self.publish_maps(&maps);
-        self.published_generation
-            .store(generation, std::sync::atomic::Ordering::Release);
     }
 
     fn mapped(&self, at: usize, len: usize, pool: &PoolInfo, offset: usize) {
@@ -870,10 +887,8 @@ impl PoolObserver for PoolTable {
         }
         let maps = g.maps.clone();
         let generation = g.generation;
+        self.commit_maps_pub(&maps, generation);
         drop(g);
-        self.publish_maps(&maps);
-        self.published_generation
-            .store(generation, std::sync::atomic::Ordering::Release);
     }
 
     fn unmapped(&self, at: usize, len: usize) {
@@ -881,10 +896,8 @@ impl PoolObserver for PoolTable {
         g.cut(at, len);
         let maps = g.maps.clone();
         let generation = g.generation;
+        self.commit_maps_pub(&maps, generation);
         drop(g);
-        self.publish_maps(&maps);
-        self.published_generation
-            .store(generation, std::sync::atomic::Ordering::Release);
     }
 
     fn wait_mapped_readers(&self, at: usize, len: usize) {
@@ -989,18 +1002,12 @@ mod tests {
 
     #[test]
     fn signature_from_maps_matches_locked_signature() {
+        FORCE_POOL_SIG_PUBLISH.store(true, AtomicOrdering::Relaxed);
         let t = PoolTable::default();
         let p = pool(1);
         t.pool_created(&p);
         t.mapped(0x7000_0000, 0x1_0000, &p, 0);
         t.mapped(0x7001_0000, 0x1_0000, &p, 0x1_0000);
-        // Force a snap publish even when VICTORY_POOL_SIG is off (unit path).
-        {
-            let g = t.lock();
-            let maps = g.maps.clone();
-            drop(g);
-            *t.maps_snap.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(maps);
-        }
         let ranges = [
             (0x7000_0000u64, 0x100u64),
             (0x7000_8000, 0x1_8000),
@@ -1017,11 +1024,11 @@ mod tests {
             assert_eq!(locked, snap, "addr={addr:#x} len={len}");
             assert_eq!(locked, t.signature(addr, len));
         }
+        FORCE_POOL_SIG_PUBLISH.store(false, AtomicOrdering::Relaxed);
     }
 
     #[test]
     fn pool_sig_mode_parses_lockfree_and_check() {
-        // Env is process-global; only assert the parser mapping for known strings.
         assert_eq!(
             match Some("lockfree") {
                 None | Some("" | "0" | "off") => PoolSigMode::Off,
@@ -1040,6 +1047,71 @@ mod tests {
             },
             PoolSigMode::Check
         );
+    }
+
+    #[test]
+    fn commit_under_mutex_visible_to_snap_reader_before_unlock() {
+        // Fails before s68 if snap/generation publish after unlock: reader in the gap sees Some.
+        use std::sync::{Arc, Barrier};
+        FORCE_POOL_SIG_PUBLISH.store(true, AtomicOrdering::Relaxed);
+        let t = Arc::new(PoolTable::default());
+        let p = pool(1);
+        t.pool_created(&p);
+        t.mapped(0x9000_0000, 0x1_0000, &p, 0);
+        let before = t.generation();
+        let gate = Arc::new(Barrier::new(2));
+        let done = Arc::new(Barrier::new(2));
+        {
+            let gate = Arc::clone(&gate);
+            let done = Arc::clone(&done);
+            *AFTER_COMMIT_HOOK.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Box::new(move || {
+                    gate.wait();
+                    done.wait();
+                }));
+        }
+        let reader = {
+            let t = Arc::clone(&t);
+            let gate = Arc::clone(&gate);
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                gate.wait();
+                let end = 0x9000_0000 + 0x1_0000;
+                let snap = PoolTable::signature_from_maps(&t.maps_snapshot(), 0x9000_0000, end);
+                let generation = t.generation();
+                done.wait();
+                (snap, generation)
+            })
+        };
+        t.unmapped(0x9000_0000, 0x1_0000);
+        let (snap, generation) = reader.join().expect("reader");
+        *AFTER_COMMIT_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        FORCE_POOL_SIG_PUBLISH.store(false, AtomicOrdering::Relaxed);
+        assert!(
+            snap.is_none(),
+            "snap must show the hole before mutex unlock; got {snap:?}"
+        );
+        assert!(
+            generation > before,
+            "generation Release must be visible (Acquire) before unlock"
+        );
+    }
+
+    #[test]
+    fn pool_sig_check_panics_on_mismatch() {
+        if pool_sig_mode() != PoolSigMode::Check {
+            return;
+        }
+        use std::sync::Arc;
+        let t = PoolTable::default();
+        let p = pool(1);
+        t.pool_created(&p);
+        t.mapped(0x9000_0000, 0x1_0000, &p, 0);
+        *t.maps_snap.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(BTreeMap::new());
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = t.signature(0x9000_0000, 0x100);
+        }));
+        assert!(err.is_err(), "check must fail closed on locked!=snap");
     }
 
     #[test]
