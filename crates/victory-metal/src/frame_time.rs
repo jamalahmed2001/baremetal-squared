@@ -322,6 +322,7 @@ metrics! {
     MemoryTable => ("memory_table", Ms),
     MemoryTables => ("memory_tables", Count),
     TextureCensus => ("texture_census", Ms),
+    PageMap => ("page_map", Ms),
     MoreRecords => ("more_records", Ms),
     Texbuf => ("texbuf", Ms),
     InlineCompiles => ("inline_compiles", Count),

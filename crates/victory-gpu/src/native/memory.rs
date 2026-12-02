@@ -103,6 +103,9 @@ impl DirtyRanges {
 /// Cap on coalesced dirty ranges before a follow must walk every view.
 const DIRTY_CAP: usize = 256;
 
+/// Generations kept for [`PoolTable::page_changes_since`] / incremental GPU page maps.
+const CHANGES_KEPT: usize = 16_384;
+
 #[derive(Default)]
 struct Inner {
     pools: BTreeMap<usize, PoolInfo>,
@@ -116,6 +119,10 @@ struct Inner {
     dirty: Vec<(usize, usize)>,
     /// `dirty` overflowed [`DIRTY_CAP`]: next take reports [`DirtyRanges::Full`].
     dirty_full: bool,
+    /// Title ranges mappings changed over, with the generation of each change, oldest first.
+    changes: std::collections::VecDeque<(u64, usize, usize)>,
+    /// Generation from which [`Self::changes`] is whole.
+    changes_floor: u64,
     /// Half-open `[start, end)` ranges pinned by direct mapped readers (no process-wide lock
     /// across the copy: only this table mutex briefly at pin/drop).
     pins: Vec<(usize, usize)>,
@@ -124,11 +131,15 @@ struct Inner {
 impl Inner {
     /// Records that title `[at, at + len)` changed (map, unmap, or cut).
     fn note_dirty(&mut self, at: usize, len: usize) {
-        if self.dirty_full || len == 0 {
+        if len == 0 {
             return;
         }
         let end = at.saturating_add(len);
         if end <= at {
+            return;
+        }
+        self.note_change(at, end);
+        if self.dirty_full {
             return;
         }
         if let Some(last) = self.dirty.last_mut() {
@@ -145,6 +156,35 @@ impl Inner {
             return;
         }
         self.dirty.push((at, end));
+    }
+
+    fn note_change(&mut self, start: usize, end: usize) {
+        if self.changes.len() == CHANGES_KEPT
+            && let Some((g, ..)) = self.changes.pop_front()
+        {
+            self.changes_floor = g;
+        }
+        self.changes.push_back((self.generation, start, end));
+    }
+
+    fn changes_since(&self, since: u64) -> Option<impl Iterator<Item = (usize, usize)> + '_> {
+        if since < self.changes_floor {
+            return None;
+        }
+        let first = self.changes.partition_point(|change| change.0 <= since);
+        Some(self.changes.range(first..).map(|&(_, start, end)| (start, end)))
+    }
+
+    fn page_mapping(&self, at: usize, m: &Map) -> Option<super::addr::Mapping> {
+        let pool = self.pools.get(&m.pool)?;
+        Some(super::addr::Mapping {
+            at: at as u64,
+            len: m.len as u64,
+            pool: pool.id,
+            base: pool.base,
+            pool_len: pool.len as u64,
+            offset: m.offset as u64,
+        })
     }
 
     /// Removes `[at, at + len)` from the mappings, keeping what is left of any it cuts.
@@ -398,15 +438,55 @@ impl PoolTable {
         if addr_usize - at >= m.len {
             return None;
         }
-        let pool = g.pools.get(&m.pool)?;
-        Some(super::addr::Mapping {
-            at: at as u64,
-            len: m.len as u64,
-            pool: pool.id,
-            base: pool.base,
-            pool_len: pool.len as u64,
-            offset: m.offset as u64,
-        })
+        g.page_mapping(at, m)
+    }
+
+    /// Snapshot the changed GPU pages and only their overlapping mappings, under one lock.
+    /// Align outwards: a change to part of a page can make the whole page unmappable.
+    pub(super) fn page_changes_since(
+        &self,
+        since: u64,
+    ) -> Option<(u64, Vec<super::addr::PageChange>)> {
+        use super::addr::{ADDRESS_LIMIT, PAGE, PageChange};
+        let g = self.lock();
+        let ranges = g
+            .changes_since(since)?
+            .filter_map(|(start, end)| {
+                let start = start & !(PAGE as usize - 1);
+                let end = end.min(ADDRESS_LIMIT as usize).next_multiple_of(PAGE as usize);
+                (start < end).then_some((start, end))
+            })
+            .collect();
+        let changes = merge_ranges(ranges)
+            .into_iter()
+            .map(|(start, end)| {
+                let before = g
+                    .maps
+                    .range(..start)
+                    .next_back()
+                    .filter(|&(&at, m)| at + m.len > start);
+                let mappings = before
+                    .into_iter()
+                    .chain(g.maps.range(start..end))
+                    .filter_map(|(&at, m)| g.page_mapping(at, m))
+                    .collect();
+                PageChange {
+                    range: start as u64..end as u64,
+                    mappings,
+                }
+            })
+            .collect();
+        Some((g.generation, changes))
+    }
+
+    pub(super) fn page_mappings(&self) -> (u64, Vec<super::addr::Mapping>) {
+        let g = self.lock();
+        let maps = g
+            .maps
+            .iter()
+            .filter_map(|(&at, m)| g.page_mapping(at, m))
+            .collect();
+        (g.generation, maps)
     }
 
     /// Every mapping, by title address: `(at, len, pool, offset in the pool)`.
@@ -708,11 +788,35 @@ impl PoolTable {
     }
 }
 
+fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
 impl PoolObserver for PoolTable {
     fn pool_created(&self, pool: &PoolInfo) {
         let mut g = self.lock();
         g.generation += 1;
-        g.pools.insert(pool.id, pool.clone());
+        if g.pools.insert(pool.id, pool.clone()).is_some_and(|old| {
+            old.base != pool.base || old.len != pool.len
+        }) {
+            let changed: Vec<_> = g
+                .maps
+                .iter()
+                .filter(|(_, m)| m.pool == pool.id)
+                .map(|(&at, m)| (at, at + m.len))
+                .collect();
+            for (start, end) in changed {
+                g.note_change(start, end);
+            }
+        }
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
 
@@ -731,6 +835,9 @@ impl PoolObserver for PoolTable {
         if gone.len() > DIRTY_CAP {
             g.dirty.clear();
             g.dirty_full = true;
+            for (at, len) in &gone {
+                g.note_change(*at, *at + *len);
+            }
         } else {
             for (at, len) in gone {
                 g.note_dirty(at, len);
