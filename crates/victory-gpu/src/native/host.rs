@@ -5216,9 +5216,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         limits.push((255, 0));
                     }
                 }
-                (root, limits)
+                (root.as_slice(), limits)
             }
-            Cmd::Dispatch { root, .. } => (root, Vec::new()),
+            Cmd::Dispatch { root, .. } => (root.as_slice(), Vec::new()),
             _ => return,
         };
         let (reads, writes, _, _) = self.pass_views(root, &limits);
@@ -5439,8 +5439,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             };
             let (root, binding, target) = match c {
-                Cmd::Dispatch { root, pso, .. } => (Some(root), pso.binding.as_ref(), None),
-                Cmd::Draw { root, binding, targets, .. } => (Some(root), binding.as_deref(), targets.depth.as_ref()),
+                Cmd::Dispatch { root, pso, .. } => (Some(root.as_slice()), pso.binding.as_ref(), None),
+                Cmd::Draw { root, binding, targets, .. } => {
+                    (Some(root.as_slice()), binding.as_deref(), targets.depth.as_ref())
+                }
                 Cmd::Clear { color, depth, .. } => {
                     // An unordered access clear of a depth texture clears a plane of its twin.
                     if let Some((plane, _)) = color
