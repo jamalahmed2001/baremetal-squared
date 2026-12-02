@@ -410,6 +410,21 @@ fn publish_packet_title(guard: &mut TitleGuard) {
     }
 }
 
+fn fill_title_tex_from_metal(key: usize, dst: *mut u8, len: usize) -> bool {
+    with_title(|t| {
+        let Some(tex) = t.textures.get(&key) else {
+            return false;
+        };
+        if tex.info.size != len {
+            return false;
+        }
+        // SAFETY: restore owns `dst..+len` (texture payload).
+        let tiled = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+        super::textures::download(&t.host.backend, &tex.texture, &tex.info, tiled).is_ok()
+    })
+    .unwrap_or(false)
+}
+
 fn ensure_title(guard: &mut TitleGuard) -> bool {
     if guard.is_some() {
         publish_packet_title(guard);
@@ -446,6 +461,8 @@ fn ensure_title(guard: &mut TitleGuard) -> bool {
             title.set_texture_budget(budget);
             **guard = Some(Shared(title));
             publish_packet_title(guard);
+            #[cfg(target_os = "macos")]
+            super::title_tex_release::register_fill(fill_title_tex_from_metal);
             start_timer();
             true
         }
@@ -1957,6 +1974,8 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     }
     drop(present);
     let presented = crate::queue::presented();
+    #[cfg(target_os = "macos")]
+    super::title_tex_release::on_present(presented);
     // Opt-in: `VICTORY_MEMORY_SUMMARY=1` (s25 had this always-on; gated so flags-off matches all-in).
     if presented > 0 && presented.is_multiple_of(600) && memory_summary_enabled() {
         memory_summary_line(presented);

@@ -257,10 +257,9 @@ fn cache_hint_len(code: &[u8]) -> Option<usize> {
 /// # Safety
 /// Called by the kernel with a valid `siginfo_t` and `ucontext_t`.
 unsafe extern "C" fn on_signal(signal: i32, info: *mut u8, uc: *mut u8) {
-    // A write into a page the diagnostic write watch keeps read-only (`VICTORY_TRACE_DESCRIPTORS
-    // =sites`), whoever wrote: the watch reopens the page and the store runs again. Title and host
-    // code alike, so a host write there is not fatal. Off, this is one relaxed load.
-    if (signal == SIGSEGV || signal == SIGBUS) && victory_platform::watch::active() {
+    // Title-tex trap (NO_ACCESS after upload) and write-watch (READ-only sites): restore / reopen
+    // then retry. Off paths are one relaxed load each.
+    if signal == SIGSEGV || signal == SIGBUS {
         // SAFETY: the kernel's `siginfo_t` and machine context for this signal.
         let (err, fault, si_addr, rip) = unsafe {
             let mc = uc.add(UC_MCONTEXT).cast::<*mut u8>().read();
@@ -272,7 +271,15 @@ unsafe extern "C" fn on_signal(signal: i32, info: *mut u8, uc: *mut u8) {
             )
         };
         let at = if fault != 0 { fault as usize } else { si_addr };
-        if err & 2 != 0 && victory_platform::watch::on_write_fault(at, rip as usize) {
+        let is_write = err & 2 != 0;
+        if victory_platform::tex_trap::active() && victory_platform::tex_trap::on_fault(at, is_write)
+        {
+            return;
+        }
+        if is_write
+            && victory_platform::watch::active()
+            && victory_platform::watch::on_write_fault(at, rip as usize)
+        {
             return;
         }
     }

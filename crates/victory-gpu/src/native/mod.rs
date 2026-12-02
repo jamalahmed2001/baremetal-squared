@@ -106,6 +106,9 @@ pub use glue::{
 pub fn safe_read(at: *const u8, out: &mut [u8]) -> bool {
     #[cfg(target_os = "macos")]
     {
+        if title_tex_release::wanted() {
+            title_tex_release::ensure_present(at as usize, out.len());
+        }
         unsafe extern "C" {
             static mach_task_self_: u32;
             fn mach_vm_read_overwrite(

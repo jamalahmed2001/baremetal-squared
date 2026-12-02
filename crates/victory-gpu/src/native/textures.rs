@@ -652,6 +652,11 @@ fn direct_accept(memory: &PoolTable, before: u64, whole: bool) -> Option<bool> {
 /// `VICTORY_TEX_READ_DIRECT=1`: memcpy mapped spans (no `mach_vm_read_overwrite`); generation
 /// change fails closed to `safe_read`. `=check`: both paths; mismatch keeps safe bytes.
 fn read_bytes(memory: Option<&PoolTable>, at: usize, out: &mut [u8], known_partial: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    if super::title_tex_release::wanted() {
+        // Host reader gate (detile / Job::read / texture scan / probes): restore before touch.
+        super::title_tex_release::ensure_present(at, out.len());
+    }
     let Some(memory) = memory else {
         return read_texture_bytes_known(at as *const u8, out, known_partial);
     };
@@ -1090,7 +1095,7 @@ pub fn upload_from<B: ResourceBackend>(
 
 /// The reverse of [`upload`]: every mip of every slice of `tex`, retiled into `tiled` (the
 /// texture's whole memory; bytes between subresources stay as they are).
-fn download<B: ResourceBackend>(
+pub(super) fn download<B: ResourceBackend>(
     backend: &B,
     tex: &B::Texture,
     info: &TextureInfo,
@@ -1428,6 +1433,8 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
                         w.dirty.insert(key);
                     }
                 });
+                #[cfg(target_os = "macos")]
+                super::title_tex_release::note_touched(key);
                 continue;
             }
             if skip.active() {
@@ -3547,7 +3554,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.stale_audit();
         let pools = self.host.memory();
         self.upgrade_trimmed_textures(&pools);
-        watch(|w| std::mem::take(&mut w.dirty))
+        let mut dirty = watch(|w| std::mem::take(&mut w.dirty));
+        #[cfg(target_os = "macos")]
+        if super::title_tex_release::wanted() {
+            dirty.extend(super::title_tex_release::take_write_dirty());
+        }
+        dirty
     }
 
     /// Snapshot only CPU metadata. No Rc or Metal object may cross the unlocked interval.
@@ -3841,18 +3853,22 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     }
                     #[cfg(target_os = "macos")]
                     if super::title_tex_release::wanted() && !r.blank {
-                        // Inline holds_only_memory: `self` is already borrowed as `host`/`textures`.
+                        let is_depth = t.info.desc().is_some_and(|d| d.format.is_depth());
                         let memory_only = !t.info.render_target()
                             && !t.gpu_written
-                            && t.info.desc().is_some_and(|d| !d.format.is_depth())
+                            && !is_depth
                             && !host.ever_unordered(key);
                         let write_oracle = texture_dirty_on();
-                        let host_may_read_tiled = t.info.format == 115 || !gpu_detile_on();
+                        // Trap/check restore via ensure_present, so CPU detile / scan may read after restore.
+                        let host_may_read_tiled = false;
                         let input = super::title_tex_release::ReleaseInput {
                             memory_only,
                             write_oracle_armed: write_oracle,
                             host_may_read_tiled,
                             read_observed: super::title_tex_release::is_poisoned(key),
+                            format: t.info.format,
+                            addressable: t.info.layout.addressable(),
+                            is_depth,
                         };
                         // SAFETY: title texture memory range the upload just read.
                         unsafe {
@@ -4245,27 +4261,35 @@ impl Job {
                 })
         }).flatten();
         if let Some(hash) = skip {
-            let gpu = detile_gpu_plan(
-                &self.layout,
-                self.dimension,
-                self.size,
-                self.uploaded_mips,
-                self.skip,
-                None,
-            );
-            return Ready {
-                key: self.key,
-                serial: self.serial,
-                bytes: self.size,
-                hash,
-                memory: wrap.unwrap_or(self.memory),
-                probe: hash,
-                unreadable: false,
-                blank: false,
-                levels: None,
-                gpu: Some(gpu),
-                cost: [std::time::Duration::ZERO, std::time::Duration::ZERO, started.elapsed()],
-            };
+            // s151: restore before GPU wrap reads title pages (was NoCopy past allow_tiled_read).
+            #[cfg(target_os = "macos")]
+            let wrap_ok = !super::title_tex_release::wanted()
+                || super::title_tex_release::allow_tiled_read(self.key);
+            #[cfg(not(target_os = "macos"))]
+            let wrap_ok = true;
+            if wrap_ok {
+                let gpu = detile_gpu_plan(
+                    &self.layout,
+                    self.dimension,
+                    self.size,
+                    self.uploaded_mips,
+                    self.skip,
+                    None,
+                );
+                return Ready {
+                    key: self.key,
+                    serial: self.serial,
+                    bytes: self.size,
+                    hash,
+                    memory: wrap.unwrap_or(self.memory),
+                    probe: hash,
+                    unreadable: false,
+                    blank: false,
+                    levels: None,
+                    gpu: Some(gpu),
+                    cost: [std::time::Duration::ZERO, std::time::Duration::ZERO, started.elapsed()],
+                };
+            }
         }
         // Sampled before the whole read: a write between the two is then a change to the next
         // probe, not part of what it compares with.
