@@ -44,6 +44,8 @@ extern "system" fn unimplemented_import(site: &'static ImportSite) -> u64 {
             if previous == 0 {
                 tracing::warn!(dll = %site.dll, symbol = %site.symbol, "unimplemented import called, returning 0");
             }
+            let name = format!("{}!{}", site.dll, site.symbol);
+            crate::native::seh::av_postmortem::note_import(&name, 0, true);
             0
         }
         UnimplementedPolicy::Trap => {

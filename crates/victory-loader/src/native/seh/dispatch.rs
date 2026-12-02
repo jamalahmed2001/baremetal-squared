@@ -294,7 +294,7 @@ pub fn debug_break_address() -> usize {
 pub fn debug_break_address() -> usize { 0 }
 
 
-fn stack_bounds() -> Bounds {
+pub(crate) fn stack_bounds() -> Bounds {
     let teb = teb::current();
     // SAFETY: inside this thread's TEB block.
     unsafe {
@@ -693,10 +693,15 @@ unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
         // SAFETY: forwarded from the caller.
         unsafe { resume(ctx) };
     }
-    // First-chance log: the title's own handlers may hide where a fault started.
+            // First-chance log: the title's own handlers may hide where a fault started.
     // SAFETY: both are ours for this dispatch.
     unsafe {
         let (c, r) = (&*ctx, &*rec);
+        if r.code == 0xc000_0005 && super::av_postmortem::enabled() {
+            let fault = r.information.get(1).copied().unwrap_or(0) as u64;
+            let write = r.information.first().copied().unwrap_or(0) as u64;
+            super::av_postmortem::capture(c, fault, write);
+        }
         if r.code != 0x406d_1388 && r.code != 0xe06d_7363 {
             let g = &c.gpr;
             tracing::warn!(

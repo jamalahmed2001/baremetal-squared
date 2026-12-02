@@ -391,7 +391,10 @@ pub(crate) fn traced_import(dll: &str, symbol: &str) -> usize {
 /// Whether to log every call of every import (`VICTORY_TRACE_IMPORTS=1`).
 pub(crate) fn trace_imports() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TRACE_IMPORTS").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_TRACE_IMPORTS").is_some_and(|v| v != "0")
+            || super::seh::av_postmortem::enabled()
+    })
 }
 
 /// `(dll, symbol)` of an import stub's context word, as [`traced_import`] made it.
@@ -413,6 +416,16 @@ extern "C" fn trace_ret(info: &Traced, hr: i32, this: usize, ret: usize, start: 
         info.calls.fetch_add(1, Ordering::Relaxed);
         info.ticks.fetch_add(d, Ordering::Relaxed);
         info.longest.fetch_max(d, Ordering::Relaxed);
+    }
+    if super::seh::av_postmortem::enabled() {
+        let name = if info.name.is_empty() {
+            info.area.to_string()
+        } else if info.area.is_empty() {
+            info.name.to_string()
+        } else {
+            format!("{}!{}", info.area, info.name)
+        };
+        super::seh::av_postmortem::note_import(&name, hr as u32 as u64, false);
     }
     if if info.name.is_empty() { trace_level() > 0 && (hr < 0 || trace_level() == 2) } else { trace_imports() } {
         tracing::warn!(

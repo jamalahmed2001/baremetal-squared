@@ -30,6 +30,7 @@
 //! restores the host base after, and a jump to a `CONTEXT` sets the TEB
 //! last.
 
+pub mod av_postmortem;
 pub mod context;
 pub mod host_trap;
 pub mod unwind;
