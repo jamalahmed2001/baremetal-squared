@@ -31,7 +31,8 @@ pub mod order_wait;
 pub use gfx::{device_failed, note_command_buffer_failed, with_gate_count};
 #[cfg(target_os = "macos")]
 pub use order_wait::{
-    HeldMemWait, OrderWaitCb, TitleOrderState, format_order_wait_join, order_wait_traced,
+    HeldMemWait, OrderWaitCb, OrderWaitMode, TitleOrderState, encode_queue_order_event,
+    format_order_wait_join, order_wait_mode, order_wait_traced,
 };
 #[cfg(target_os = "macos")]
 pub mod icb;
