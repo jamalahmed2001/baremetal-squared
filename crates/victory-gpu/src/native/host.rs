@@ -2928,6 +2928,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// over the heap's whole range in this preparation scope (one query a heap and scope instead
     /// of a kernel read a table). Otherwise records are read through the kernel, which cannot
     /// fault.
+    ///
+    /// With `VICTORY_MAPPED_READ`, a PoolTable-covered heap (host maps; no `mach_vm_region`) also
+    /// counts as readable so remirror loads in place instead of `mach_vm_read_overwrite`.
     fn records_readable(&self, heap: &NativeHeap<B>) -> bool {
         use super::list::Records;
         if !self.record_loads || !self.dense_entries { return false; }
@@ -2937,13 +2940,33 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Records::Released => false,
             Records::Title(Some((asked, readable))) if asked == scope => readable,
             Records::Title(_) => {
-                let readable = super::readable(heap.start, heap.count as u64 * Self::step(heap.kind));
+                let len = heap.count as u64 * Self::step(heap.kind);
+                let readable = if super::mapped_read::on()
+                    && super::mapped_read::span_mapped(&self.memory, heap.start, len)
+                {
+                    true
+                } else {
+                    let readable = super::readable(heap.start, len);
+                    #[cfg(target_os = "macos")]
+                    if self.trace_mirrors {
+                        frame_time::count(Metric::RegionQueries, 1);
+                    }
+                    readable
+                };
                 heap.records.set(Records::Title(Some((scope, readable))));
-                #[cfg(target_os = "macos")]
-                if self.trace_mirrors { frame_time::count(Metric::RegionQueries, 1); }
                 readable
             }
         }
+    }
+
+    /// Visit-span cover when the whole heap is not PoolTable-mapped: load this `[at, end)` in place.
+    fn remirror_span_loads(&self, heap: &NativeHeap<B>, at: usize, end: usize, step: usize) -> bool {
+        if !super::mapped_read::on() || end <= at {
+            return false;
+        }
+        let start = heap.start.saturating_add((at * step) as u64);
+        let len = ((end - at) * step) as u64;
+        super::mapped_read::span_mapped(&self.memory, start, len)
     }
 
     /// Whether entries of `heap` may take [`Self::mirror_quick`].
@@ -3650,12 +3673,32 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 return false;
             }
             let step = Self::step(h.kind) as usize;
-            let loads = self.records_readable(h);
+            let loads = self.records_readable(h)
+                || self.remirror_span_loads(h, *at, end, step);
             let mut span = Vec::new();
             let whole = loads || {
                 span.resize(end.saturating_sub(*at) * step, 0u8);
+                let addr = (h.start + (*at * step) as u64) as *const u8;
                 let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
-                super::safe_read((h.start + (*at * step) as u64) as *const u8, &mut span)
+                let ok = super::safe_read(addr, &mut span);
+                if ok && super::mapped_read::checking() {
+                    let mut direct = vec![0u8; span.len()];
+                    if let Some(true) = super::mapped_read::read_whole(
+                        &self.memory,
+                        (h.start + (*at * step) as u64) as usize,
+                        &mut direct,
+                    ) {
+                        if direct != span {
+                            tracing::error!(
+                                heap = format_args!("{:#x}", h.start),
+                                at = *at,
+                                end,
+                                "VICTORY_MAPPED_READ=check remirror span mismatch; using safe_read"
+                            );
+                        }
+                    }
+                }
+                ok
             };
             if loads && self.trace_mirrors {
                 frame_time::count(Metric::RecordLoads, 1);
@@ -3673,7 +3716,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 for index in *at..end {
                     let handle = h.start + (index * step) as u64;
                     let record = if loads {
-                        // SAFETY: `records_readable` covers the heap's whole range.
+                        // SAFETY: records_readable or remirror_span_loads covers this index.
                         unsafe { record_loaded(handle) }
                     } else if whole {
                         span[(index - *at) * step..][..12]
@@ -3918,14 +3961,34 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // Plain loads where the heap's memory is known readable; otherwise the whole span in
             // one read (a system call each), entry by entry only if part of it cannot be read.
             // Dirty-only skips the whole-span read (clean pages stay untouched).
-            let loads = self.records_readable(h);
+            let loads = self.records_readable(h)
+                || self.remirror_span_loads(h, *at, end, step);
             let mut span = Vec::new();
             let whole = !dirty_only
                 && (loads || {
                     span.resize(end.saturating_sub(*at) * step, 0u8);
                     #[cfg(target_os = "macos")]
                     let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
-                    super::safe_read((h.start + (*at * step) as u64) as *const u8, &mut span)
+                    let ok = super::safe_read((h.start + (*at * step) as u64) as *const u8, &mut span);
+                    #[cfg(target_os = "macos")]
+                    if ok && super::mapped_read::checking() {
+                        let mut direct = vec![0u8; span.len()];
+                        if let Some(true) = super::mapped_read::read_whole(
+                            &self.memory,
+                            (h.start + (*at * step) as u64) as usize,
+                            &mut direct,
+                        ) {
+                            if direct != span {
+                                tracing::error!(
+                                    heap = format_args!("{:#x}", h.start),
+                                    at = *at,
+                                    end,
+                                    "VICTORY_MAPPED_READ=check remirror span mismatch; using safe_read"
+                                );
+                            }
+                        }
+                    }
+                    ok
                 });
             #[cfg(target_os = "macos")]
             if loads && self.trace_mirrors { frame_time::count(Metric::RecordLoads, 1); }
