@@ -1,5 +1,6 @@
 //! `VICTORY_EXEC`: per-title-queue execute without TITLE across pump/Metal.
-//! `=parallel` / `=check`: legacy concurrent pumps (unused once `=split` lands).
+//! `=parallel` / `=check`: TITLE-free concurrent pumps (ALLOW_PARALLEL for =parallel).
+//! `=check` compares serial translate decisions to parallel pump ops and scans unfenced shares.
 //! `=split` / `=split-check`: TRANSLATE (queue-local effects) then serial COMMIT.
 
 use std::cell::Cell;
@@ -822,6 +823,49 @@ pub(crate) fn pump_pending_title_free(title: &mut Title<Metal>, queues: &[usize]
     });
 }
 
+/// `=check`: serial translate decisions vs TITLE-free parallel pump (pieces), then unfenced-share scan.
+pub(crate) fn check_pending_title_free(title: &mut Title<Metal>, queues: &[usize]) {
+    if queues.is_empty() {
+        return;
+    }
+    // Same promote-before-drain as serial `pump` / split.
+    title.promote_waits_for_split();
+    let mut serial: Vec<Effect> = Vec::new();
+    for &q in queues {
+        let fifo = title.take_queue_fifo(q);
+        let mut clone = fifo.clone();
+        serial.extend(title.translate_live(q, &mut clone));
+        title.put_queue_fifo(q, fifo);
+    }
+    begin_flag_off_record();
+    check_around_pump(|| {
+        pump_pending_title_free(title, queues);
+    });
+    let parallel = end_flag_off_record();
+    assert_parallel_matches_serial(&serial, &parallel);
+}
+
+/// Fail closed when serial translate pieces disagree with parallel TITLE-free pump pieces.
+pub(crate) fn assert_parallel_matches_serial(serial: &[Effect], parallel: &[FlagOffOp]) {
+    let mut on: Vec<FlagOffOp> = serial
+        .iter()
+        .map(effect_to_flag_off)
+        .filter(|o| matches!(o, FlagOffOp::Piece { .. }))
+        .collect();
+    let mut off: Vec<FlagOffOp> = parallel
+        .iter()
+        .filter(|o| matches!(o, FlagOffOp::Piece { .. }))
+        .cloned()
+        .collect();
+    on.sort();
+    off.sort();
+    if on != off {
+        panic!(
+            "VICTORY_EXEC=check: serial≠parallel pieces serial={on:?} parallel={off:?}"
+        );
+    }
+}
+
 pub(crate) fn pumps_released() -> u64 {
     PUMPS_RELEASED.load(Ordering::Relaxed)
 }
@@ -1392,6 +1436,32 @@ mod tests {
         LOCK.get_or_init(|| Mutex::new(()))
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn check_serial_parallel_piece_compare() {
+        let a = Rc::new(NativeList::<Metal>::default());
+        let ptr = Rc::as_ptr(&a) as usize;
+        let serial = vec![Effect::ExecutePiece {
+            queue: 2,
+            lists: vec![a],
+        }];
+        let parallel = vec![FlagOffOp::Piece {
+            queue: 2,
+            lists: vec![ptr],
+        }];
+        assert_parallel_matches_serial(&serial, &parallel);
+    }
+
+    #[test]
+    #[should_panic(expected = "serial≠parallel")]
+    fn check_panics_when_parallel_piece_missing() {
+        let a = Rc::new(NativeList::<Metal>::default());
+        let serial = vec![Effect::ExecutePiece {
+            queue: 2,
+            lists: vec![a],
+        }];
+        assert_parallel_matches_serial(&serial, &[]);
     }
 
     #[test]

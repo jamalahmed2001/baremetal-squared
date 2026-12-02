@@ -1577,9 +1577,8 @@ fn submit_now(queue: This, lists: &mut Lists<'_>) {
             let t = unsafe { &mut *ptr };
             if exec_check {
                 let queues = check_queues.take().unwrap_or_else(|| vec![queue as usize]);
-                super::exec::check_around_pump(|| {
-                    super::exec::pump_pending_title_free(t, &queues);
-                });
+                // Serial translate vs parallel pump pieces + unfenced-share scan.
+                super::exec::check_pending_title_free(t, &queues);
             } else {
                 super::exec::pump_title_free(t, queue as usize);
             }
