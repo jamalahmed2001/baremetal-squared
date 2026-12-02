@@ -11,6 +11,24 @@ fn mode() -> PrepMode {
     *MODE.get_or_init(|| PrepMode::read("VICTORY_NOTE_WRITTEN_MEMO"))
 }
 
+/// How table records are loaded for note-written. Flag-off must keep the mapped-read pin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoadMode {
+    Pin,
+    Plain,
+    Safe,
+}
+
+fn load_mode(mapped_wanted: bool, records_readable: bool) -> LoadMode {
+    if mapped_wanted {
+        LoadMode::Pin
+    } else if records_readable {
+        LoadMode::Plain
+    } else {
+        LoadMode::Safe
+    }
+}
+
 impl<B: DescriptorBackend> NativeHost<B> {
     pub(super) fn append_table_written(
         &self,
@@ -19,21 +37,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
         written: &mut Vec<usize>,
     ) {
         let memo = mode();
-        let readable = self.records_readable(heap);
         if memo == PrepMode::Off {
-            Self::scan_written(heap, span, readable, written);
+            self.scan_written(heap, span, written);
             return;
         }
 
         let first = written.len();
         let table = (heap.start, Rc::as_ptr(heap).cast(), span.start, span.end);
         let deps = self.batch_dependencies();
-        if readable
-            && !span.is_empty()
+        if !span.is_empty()
             && let Some(mut memoed) = self.clean_tables.written(table, deps)
         {
-            // SAFETY: records_readable covers the heap's entire range, including this span.
-            let loaded: Vec<[u8; 12]> = unsafe { Self::load_written_records(heap, span.clone()).collect() };
+            let mut loaded = Vec::new();
+            self.load_written_into(heap, span.clone(), &mut loaded);
             if loaded.as_slice() != memoed.records.as_slice() {
                 memoed.records.clear();
                 memoed.records.extend_from_slice(&loaded);
@@ -42,11 +58,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             written.extend_from_slice(&memoed.keys);
         } else {
-            Self::scan_written(heap, span.clone(), readable, written);
+            self.scan_written(heap, span.clone(), written);
         }
         if memo == PrepMode::Check {
             let mut reference = Vec::new();
-            Self::scan_written(heap, span.clone(), readable, &mut reference);
+            self.scan_written(heap, span.clone(), &mut reference);
             if written[first..] != reference {
                 static MISMATCHES: AtomicU64 = AtomicU64::new(0);
                 prep_mode::warn_mismatch("VICTORY_NOTE_WRITTEN_MEMO", &MISMATCHES, || {
@@ -64,20 +80,32 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
-    fn scan_written(
-        heap: &NativeHeap<B>,
-        span: Range<usize>,
-        readable: bool,
-        keys: &mut Vec<usize>,
-    ) {
-        if readable {
-            // SAFETY: records_readable covers the heap's entire range, including this span.
-            let records = unsafe { Self::load_written_records(heap, span) };
-            append_keys(records, keys);
-        } else {
-            #[cfg(target_os = "macos")]
-            let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
-            append_keys(Self::table_records(heap, span).into_iter(), keys);
+    fn scan_written(&self, heap: &NativeHeap<B>, span: Range<usize>, keys: &mut Vec<usize>) {
+        let mut records = Vec::new();
+        self.load_written_into(heap, span, &mut records);
+        append_keys(records.into_iter(), keys);
+    }
+
+    fn load_written_into(&self, heap: &NativeHeap<B>, span: Range<usize>, out: &mut Vec<[u8; 12]>) {
+        let step = Self::step(heap.kind);
+        let start = (heap.start + (span.start as u64) * step) as usize;
+        let len = span.len().saturating_mul(step as usize);
+        match load_mode(super::super::mapped_read::wanted(), self.records_readable(heap)) {
+            LoadMode::Pin => {
+                let _ = super::super::mapped_read::with_pinned_title(&self.memory, start, len, || {
+                    // SAFETY: pin covers the visit span.
+                    out.extend(unsafe { Self::load_written_records(heap, span.clone()) });
+                });
+            }
+            LoadMode::Plain => {
+                // SAFETY: records_readable covers the heap's entire range, including this span.
+                out.extend(unsafe { Self::load_written_records(heap, span) });
+            }
+            LoadMode::Safe => {
+                #[cfg(target_os = "macos")]
+                let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
+                out.extend(Self::table_records(heap, span));
+            }
         }
     }
 
@@ -87,7 +115,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     ) -> impl Iterator<Item = [u8; 12]> + Clone + use<B> {
         let (start, step) = (heap.start, Self::step(heap.kind));
         span.map(move |index| {
-            // SAFETY: the caller guarantees this slot is readable.
+            // SAFETY: the caller guarantees this slot is readable (pin or records_readable).
             unsafe { record_loaded(start + index as u64 * step) }
         })
     }
@@ -113,6 +141,7 @@ fn append_keys(records: impl Iterator<Item = [u8; 12]>, keys: &mut Vec<usize>) {
 
 #[cfg(test)]
 mod tests {
+    use super::{LoadMode, load_mode};
     use super::super::super::prep_mode::PrepMode;
 
     #[test]
@@ -125,5 +154,13 @@ mod tests {
             },
             PrepMode::On
         );
+    }
+
+    #[test]
+    fn note_written_off_keeps_mapped_read_pin_over_plain_loads() {
+        assert_eq!(load_mode(true, true), LoadMode::Pin);
+        assert_eq!(load_mode(true, false), LoadMode::Pin);
+        assert_eq!(load_mode(false, true), LoadMode::Plain);
+        assert_eq!(load_mode(false, false), LoadMode::Safe);
     }
 }

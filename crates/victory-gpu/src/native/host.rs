@@ -120,8 +120,6 @@ mod mirror_cache;
 mod table_clean;
 #[path = "note_written.rs"]
 mod note_written;
-#[path = "quick_run.rs"]
-mod quick_run;
 pub use mirror_cache::DescriptorBackend;
 
 pub struct NativeHost<B: DescriptorBackend> {
@@ -182,7 +180,6 @@ pub struct NativeHost<B: DescriptorBackend> {
     prep_reused: Cell<u64>,
     clean_tables: table_clean::CleanTables,
     persistent_tables: table_clean::PersistentTables,
-    quick_run: quick_run::Switch,
     last_pool: PoolHit<B::Buffer>,
     release_generation: Cell<u64>,
     mirror_cache_limit: usize,
@@ -854,7 +851,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             prep_reused: Cell::new(0),
             clean_tables: Default::default(),
             persistent_tables: Default::default(),
-            quick_run: quick_run::Switch::new(),
             last_pool: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
             #[cfg(target_os = "macos")]
@@ -4157,23 +4153,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                 }
                 exact_from = end;
-                let mut rest = quick.as_slice();
-                let ran = self.run_quick(h, rest, pool_gen, classified, |(index, record, kind)| {
-                    mirror_entry(index, record, kind, classified);
-                });
-                rest = &rest[ran..];
-                for &(index, record, kind) in rest {
+                for &(index, record, kind) in &quick {
                     mirror_entry(index, record, kind, classified);
                     if self.resources_epoch.get() != classified {
                         exact_from = index + 1;
                         epoch_broke = true;
                         break;
-                    }
-                }
-                if self.resources_epoch.get() != classified && ran != 0 && !epoch_broke {
-                    if let Some(&(index, _, _)) = quick.get(ran.saturating_sub(1)) {
-                        exact_from = index + 1;
-                        epoch_broke = true;
                     }
                 }
                 if dirty_only {

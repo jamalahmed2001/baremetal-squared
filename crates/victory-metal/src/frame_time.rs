@@ -212,7 +212,6 @@ metrics! {
     TableEntriesSkipped => ("table_entries_skipped", Count),
     EntriesPageLiveMismatch => ("entries_page_live_mismatch", Count),
     NoteWrittenMemoMismatch => ("note_written_memo_mismatch", Count),
-    QuickRunMismatch => ("quick_run_mismatch", Count),
     MissCold => ("miss_cold", Count),
     MissEvicted => ("miss_evicted", Count),
     MissStale => ("miss_stale", Count),
