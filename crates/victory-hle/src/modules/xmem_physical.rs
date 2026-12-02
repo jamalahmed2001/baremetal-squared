@@ -605,6 +605,65 @@ pub(crate) fn conflict(case: &'static str, first: &Held, second: &Held) {
     tracing::warn!(case, %first, %second, "VICTORY_TRACE_OWNERS");
 }
 
+/// Host objects covering `at` for av-trace: physical views + VirtualAlloc regions (try-lock).
+pub fn owners_covering(at: usize) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut checked: Vec<&str> = vec!["views"];
+
+    match PHYSICAL.try_lock() {
+        Ok(physical) => {
+            if let Some((&base, &(size, ref slice))) = physical
+                .views
+                .range(..=at)
+                .next_back()
+                .filter(|(base, (size, _))| at < *base + size)
+            {
+                let held = Held::view(physical.owners.get(&base).copied(), base, size, slice);
+                parts.push(held.to_string());
+            }
+        }
+        Err(_) => parts.push("views=busy".into()),
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        checked.push("regions");
+        if let Some(held) = crate::host_posix::region_covering(at) {
+            parts.push(held.to_string());
+        }
+    }
+
+    if parts.is_empty() {
+        format!("owners=none-checked:{}", checked.join(","))
+    } else {
+        format!("owners=[{}]", parts.join("; "))
+    }
+}
+
+/// `owners_covering` plus GPU describe (for `OWNERS_AT` / av-trace).
+pub fn av_owners_line(at: u64) -> String {
+    let mut s = owners_covering(at as usize);
+    let gpu = victory_gpu::native::describe(at);
+    let useful = gpu.as_ref().is_some_and(|g| {
+        g.contains("in a pool")
+            || (g.contains("buffer views over it") && !g.contains("0 buffer views"))
+    });
+    match (useful, gpu) {
+        (true, Some(g)) if s.starts_with("owners=none-checked:") => {
+            format!("owners=[gpu:{g}]")
+        }
+        (true, Some(g)) => {
+            s.pop();
+            format!("{s}; gpu:{g}]")
+        }
+        _ if s.starts_with("owners=none-checked:") => {
+            s.push_str(",gpu");
+            s
+        }
+        _ => s,
+    }
+}
+
 /// The first view overlapping `[base, base + len)`.
 fn overlapping(physical: &Physical, base: usize, len: usize) -> Option<(usize, usize, &Slice)> {
     let end = base.saturating_add(len);
@@ -2477,6 +2536,38 @@ mod tests {
                 .map(|&(_, first, second)| (first, second))
                 .collect()
         })
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn owners_covering_names_a_mapped_view() {
+        let p = reserve(1) as usize;
+        let pages = allocate(1);
+        {
+            let mut physical = physical();
+            let slice = physical.pages[&pages[0]].clone();
+            assert!(map(&mut physical, p, PAGE, slice));
+        }
+        let line = owners_covering(p + 16);
+        assert!(
+            line.starts_with("owners=[view "),
+            "expected a view owner, got {line}"
+        );
+        assert!(line.contains(&format!("{p:#x}")), "{line}");
+        {
+            let mut physical = physical();
+            unmap(&mut physical, p, PAGE);
+        }
+        let after = owners_covering(p + 16);
+        assert!(
+            !after.contains("view "),
+            "view must be gone after unmap, got {after}"
+        );
+        assert!(
+            after.contains("region ") || after.starts_with("owners=none-checked:"),
+            "expected region or none-checked after unmap, got {after}"
+        );
+        assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
     }
 
     // Windows maps only over a placeholder: a view over another fails there before any bookkeeping.

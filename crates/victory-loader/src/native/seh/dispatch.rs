@@ -829,8 +829,15 @@ unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
                         };
                         format!("fault={} rcx={}", fmt(fault), fmt(rcx))
                     };
+                    // Prefer the live list block (rcx); fall back to the fault VA.
+                    let owners_addr = if (0x10000..0x7fff_ffff_0000).contains(&rcx) {
+                        rcx
+                    } else {
+                        fault
+                    };
+                    let owners = victory_core::crash::owners_at(owners_addr);
                     tracing::warn!(
-                        "av-trace image+{:#x} rcx={:#x} rcx_class={} fault={:#x} fault_class={} rcx_plus={:#x} write={} kind={} si_code={} esr={:#x} host_pc={:#x} align4={} prot={} mem={}",
+                        "av-trace image+{:#x} rcx={:#x} rcx_class={} fault={:#x} fault_class={} rcx_plus={:#x} write={} kind={} si_code={} esr={:#x} host_pc={:#x} align4={} prot={} mem={} {}",
                         rip_rva.unwrap_or(c.rip as usize),
                         rcx,
                         classify_av_ptr(rcx, base.map(|b| b as u64)),
@@ -845,6 +852,7 @@ unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
                         fault & 3,
                         prot,
                         mem,
+                        owners,
                     );
                     if let Some(base) = base {
                         let chain: Vec<usize> = backtrace(*c, stack_bounds())

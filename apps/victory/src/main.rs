@@ -249,6 +249,8 @@ fn main() -> Result<()> {
     // Crash reports name the GPU memory and views over the addresses a faulting thread held.
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
     let _ = victory_core::crash::DESCRIBE_ADDRESS.set(victory_gpu::native::describe);
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    let _ = victory_core::crash::OWNERS_AT.set(victory_hle::modules::xmem_physical::av_owners_line);
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {

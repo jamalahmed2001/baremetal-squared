@@ -6,9 +6,20 @@ use std::sync::OnceLock;
 /// name it (set by the app from the GPU crate). Must not block.
 pub static DESCRIBE_ADDRESS: OnceLock<fn(u64) -> Option<String>> = OnceLock::new();
 
+/// Who owns title memory at `at` for `av-trace` (try-lock only; set by the app).
+pub static OWNERS_AT: OnceLock<fn(u64) -> String> = OnceLock::new();
+
 /// [`DESCRIBE_ADDRESS`]'s text for `at`, if it is set and has something to say.
 pub fn describe(at: u64) -> Option<String> {
     DESCRIBE_ADDRESS.get().and_then(|f| f(at))
+}
+
+/// [`OWNERS_AT`] for `at`, or `owners=none-checked:unset` when unwired.
+pub fn owners_at(at: u64) -> String {
+    OWNERS_AT
+        .get()
+        .map(|f| f(at))
+        .unwrap_or_else(|| "owners=none-checked:unset".into())
 }
 
 /// Reads `out.len()` bytes at `at`, false if they cannot be read (the kernel checks; nothing
