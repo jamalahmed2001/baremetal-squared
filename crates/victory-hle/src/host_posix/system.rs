@@ -190,28 +190,28 @@ struct VcpuEntry {
 
 struct VcpuTable {
     by_tid: HashMap<u32, VcpuEntry>,
-    counts: HashMap<u32, u32>,
-    /// Exclusive owner of a pinned id (narrow/single-bit affinity).
-    pinned_owner: HashMap<u32, u32>,
+    /// Exactly one live owner per id; free ⇒ absent.
+    owner: HashMap<u32, u32>,
+    /// Next exclusive overflow id (≥ console logical count) when the free list is empty.
+    next_overflow: u32,
+    /// Threads that took an overflow id (no free id of their class).
+    overflow_hits: u64,
 }
 
 static VCPU_TABLE: LazyLock<Mutex<VcpuTable>> = LazyLock::new(|| {
     Mutex::new(VcpuTable {
         by_tid: HashMap::new(),
-        counts: HashMap::new(),
-        pinned_owner: HashMap::new(),
+        owner: HashMap::new(),
+        next_overflow: CONSOLE_LOGICAL_CPUS,
+        overflow_hits: 0,
     })
 });
 
-fn vcpu_stats(table: &VcpuTable) -> (u32, u32, u32) {
+fn vcpu_stats(table: &VcpuTable) -> (u32, u32, u32, u64) {
     let live = table.by_tid.len() as u32;
-    let distinct = table.counts.len() as u32;
-    let sharing = table
-        .by_tid
-        .values()
-        .filter(|e| table.counts.get(&e.id).copied().unwrap_or(0) > 1)
-        .count() as u32;
-    (distinct, live, sharing)
+    let distinct = table.owner.len() as u32;
+    let sharing = live.saturating_sub(distinct);
+    (distinct, live, sharing, table.overflow_hits)
 }
 
 fn maybe_start_vcpu_jobwake_sampler() {
@@ -226,30 +226,22 @@ fn maybe_start_vcpu_jobwake_sampler() {
         }
         std::thread::spawn(|| loop {
             std::thread::sleep(Duration::from_secs(1));
-            let (distinct, live, sharing) = {
+            let (distinct, live, sharing, overflow) = {
                 let table = lock(&VCPU_TABLE);
                 vcpu_stats(&table)
             };
             if live == 0 {
                 continue;
             }
-            tracing::warn!(distinct, live, sharing, "jobwake vcpu");
+            tracing::warn!(distinct, live, sharing, overflow, "jobwake vcpu");
         });
     });
 }
 
 fn release_vcpu_locked(table: &mut VcpuTable, tid: u32) {
     if let Some(entry) = table.by_tid.remove(&tid) {
-        if let Some(c) = table.counts.get_mut(&entry.id) {
-            *c = c.saturating_sub(1);
-            if *c == 0 {
-                table.counts.remove(&entry.id);
-            }
-        }
-        if entry.pinned {
-            if table.pinned_owner.get(&entry.id) == Some(&tid) {
-                table.pinned_owner.remove(&entry.id);
-            }
+        if table.owner.get(&entry.id) == Some(&tid) {
+            table.owner.remove(&entry.id);
         }
     }
 }
@@ -269,18 +261,38 @@ fn mask_is_pinned(allow: u64, full: u64) -> bool {
     allow != 0 && allow != full
 }
 
-fn pinned_collision(id: u32, tid: u32, other: u32) {
-    tracing::error!(
-        apic = id,
+fn take_overflow_id(table: &mut VcpuTable, tid: u32) -> u32 {
+    let id = table.next_overflow;
+    table.next_overflow = table.next_overflow.saturating_add(1).max(CONSOLE_LOGICAL_CPUS);
+    table.overflow_hits = table.overflow_hits.saturating_add(1);
+    tracing::warn!(
         tid,
-        other,
-        "VICTORY_CPU_TOPOLOGY: pinned APIC collision"
+        id,
+        hits = table.overflow_hits,
+        "VICTORY_CPU_TOPOLOGY=unique: overflow id (free list empty for class)"
     );
-    if topology_mode() == TopologyMode::UniqueCheck {
-        panic!(
-            "VICTORY_CPU_TOPOLOGY=unique-check: pinned APIC {id} collision tid={tid} other={other}"
-        );
+    id
+}
+
+fn claim_id(table: &mut VcpuTable, tid: u32, id: u32) -> u32 {
+    if let Some(&other) = table.owner.get(&id) {
+        if other != tid {
+            tracing::error!(
+                apic = id,
+                tid,
+                other,
+                "VICTORY_CPU_TOPOLOGY: refused to steal live id"
+            );
+            if topology_mode() == TopologyMode::UniqueCheck {
+                panic!(
+                    "VICTORY_CPU_TOPOLOGY=unique-check: id {id} still owned by {other}, tid={tid}"
+                );
+            }
+            return take_overflow_id(table, tid);
+        }
     }
+    table.owner.insert(id, tid);
+    id
 }
 
 fn allocate_unique_vcpu_for(tid: u32, mask: u64) -> u32 {
@@ -290,86 +302,57 @@ fn allocate_unique_vcpu_for(tid: u32, mask: u64) -> u32 {
     let pinned = mask_is_pinned(allow, full);
     let mut table = lock(&VCPU_TABLE);
     if let Some(entry) = table.by_tid.get(&tid).copied() {
-        let still_in = allow & (1u64 << (entry.id.min(63))) != 0;
-        let pin_ok = entry.pinned == pinned
-            && (!pinned || table.pinned_owner.get(&entry.id) == Some(&tid));
-        let float_ok = !pinned && !table.pinned_owner.contains_key(&entry.id);
-        if still_in && pin_ok && (entry.pinned || float_ok) {
-            return entry.id;
+        if entry.pinned == pinned && table.owner.get(&entry.id) == Some(&tid) {
+            let in_mask = entry.id < 64 && allow & (1u64 << entry.id) != 0;
+            let overflow = entry.id >= CONSOLE_LOGICAL_CPUS;
+            if !pinned || in_mask || overflow {
+                return entry.id;
+            }
         }
         release_vcpu_locked(&mut table, tid);
     }
 
     let id = if pinned {
-        let named = if allow.count_ones() == 1 {
-            Some(allow.trailing_zeros())
-        } else {
-            None
-        };
-        let mut chosen: Option<u32> = named.filter(|&bit| {
-            match table.pinned_owner.get(&bit) {
-                None => true,
-                Some(&owner) if owner == tid => true,
-                Some(&other) => {
-                    pinned_collision(bit, tid, other);
-                    false
-                }
+        let mut chosen: Option<u32> = None;
+        if allow.count_ones() == 1 {
+            let bit = allow.trailing_zeros();
+            if !table.owner.contains_key(&bit) {
+                chosen = Some(bit);
             }
-        });
+        }
         if chosen.is_none() {
             for bit in 0u32..64 {
                 if allow & (1u64 << bit) == 0 {
                     continue;
                 }
-                match table.pinned_owner.get(&bit) {
-                    None => {
-                        chosen = Some(bit);
-                        break;
-                    }
-                    Some(&owner) if owner == tid => {
-                        chosen = Some(bit);
-                        break;
-                    }
-                    Some(&other) => pinned_collision(bit, tid, other),
+                if !table.owner.contains_key(&bit) {
+                    chosen = Some(bit);
+                    break;
                 }
             }
         }
-        let id = chosen.unwrap_or_else(|| allow.trailing_zeros());
-        if let Some(&other) = table.pinned_owner.get(&id) {
-            if other != tid {
-                pinned_collision(id, tid, other);
-            }
+        match chosen {
+            Some(bit) => claim_id(&mut table, tid, bit),
+            None => take_overflow_id(&mut table, tid),
         }
-        table.pinned_owner.insert(id, tid);
-        id
     } else {
         let mut free: Option<u32> = None;
-        let mut least = (u32::MAX, 0u32);
-        for bit in 0u32..64 {
+        for bit in 0u32..CONSOLE_LOGICAL_CPUS {
             if allow & (1u64 << bit) == 0 {
                 continue;
             }
-            if table.pinned_owner.contains_key(&bit) {
-                continue;
-            }
-            let count = table.counts.get(&bit).copied().unwrap_or(0);
-            if count == 0 && free.is_none() {
+            if !table.owner.contains_key(&bit) {
                 free = Some(bit);
-            }
-            if count < least.0 {
-                least = (count, bit);
+                break;
             }
         }
-        free.unwrap_or(if least.0 == u32::MAX {
-            // Every bit pinned: last resort (should not happen with 16 console CPUs + ≤14 workers).
-            allow.trailing_zeros()
-        } else {
-            least.1
-        })
+        match free {
+            Some(bit) => claim_id(&mut table, tid, bit),
+            None => take_overflow_id(&mut table, tid),
+        }
     };
 
     table.by_tid.insert(tid, VcpuEntry { id, pinned });
-    *table.counts.entry(id).or_insert(0) += 1;
     if tid == thread::current_id() {
         CURRENT_VCPU.with(|c| c.set(Some(id)));
     }
@@ -390,6 +373,7 @@ fn track_on_vcpu(id: u32) {
         }
         release_vcpu_locked(&mut table, tid);
     }
+    // =1 path: ctz may collide; still record for JOBWAKE stats without exclusive claim.
     table.by_tid.insert(
         tid,
         VcpuEntry {
@@ -397,7 +381,6 @@ fn track_on_vcpu(id: u32) {
             pinned: false,
         },
     );
-    *table.counts.entry(id).or_insert(0) += 1;
     CURRENT_VCPU.with(|c| c.set(Some(id)));
     maybe_start_vcpu_jobwake_sampler();
 }
@@ -425,27 +408,22 @@ fn check_vcpu_collisions(mask: u64) {
         } else {
             mask
         };
-        let mut free: Option<u32> = None;
-        let mut least = (u32::MAX, 0u32);
         let tid = thread::current_id();
+        let mut free: Option<u32> = None;
         for bit in 0u32..64 {
             if allow & (1u64 << bit) == 0 {
                 continue;
             }
-            let count = table.counts.get(&bit).copied().unwrap_or(0);
-            let count = if table.by_tid.get(&tid).map(|e| e.id) == Some(bit) {
-                count.saturating_sub(1)
-            } else {
-                count
+            let taken = match table.owner.get(&bit) {
+                None => false,
+                Some(&owner) => owner != tid,
             };
-            if count == 0 && free.is_none() {
+            if !taken {
                 free = Some(bit);
-            }
-            if count < least.0 {
-                least = (count, bit);
+                break;
             }
         }
-        free.unwrap_or(least.1)
+        free.unwrap_or(allow.trailing_zeros())
     };
     if preferred != ctz {
         tracing::error!(
@@ -3817,8 +3795,9 @@ mod tests {
     fn reset_vcpu_table_for_test() {
         let mut table = lock(&VCPU_TABLE);
         table.by_tid.clear();
-        table.counts.clear();
-        table.pinned_owner.clear();
+        table.owner.clear();
+        table.next_overflow = CONSOLE_LOGICAL_CPUS;
+        table.overflow_hits = 0;
         CURRENT_VCPU.with(|c| c.set(None));
         CURRENT_AFFINITY.with(|c| c.set(0));
     }
@@ -3891,12 +3870,11 @@ mod tests {
             0x7
         );
 
-        // unique-check: 14 pinned + 40 floating → no pinned collisions; floating off pinned ids.
+        // unique-check: 14 pinned + 40 floating → exclusive ids; no steal.
         reset_vcpu_table_for_test();
         TEST_TOPOLOGY_MODE.store(4, Ordering::SeqCst);
         assert_eq!(guest_logical_cpus(), 16);
         let full = full_affinity_mask();
-        assert_eq!(full, (1u64 << 16) - 1);
         let mut pinned_ids = Vec::new();
         for i in 0u32..14 {
             let id = allocate_unique_vcpu_for(1000 + i, 1u64 << i);
@@ -3906,20 +3884,38 @@ mod tests {
         pinned_ids.sort_unstable();
         pinned_ids.dedup();
         assert_eq!(pinned_ids.len(), 14, "zero collisions among pinned");
+        let mut float_ids = Vec::new();
         for i in 0u32..40 {
-            let id = allocate_unique_vcpu_for(2000 + i, full);
-            assert!(
-                id >= 14 && id < 16,
-                "floating stays off pinned ids, got {id}"
-            );
+            float_ids.push(allocate_unique_vcpu_for(2000 + i, full));
         }
+        assert!(float_ids.iter().all(|&id| id >= 14), "floating off pinned 0..13");
+        float_ids.sort_unstable();
+        let before = float_ids.len();
+        float_ids.dedup();
+        assert_eq!(float_ids.len(), before, "floating ids are exclusive");
         {
             let table = lock(&VCPU_TABLE);
-            assert_eq!(table.pinned_owner.len(), 14);
             for i in 0u32..14 {
-                assert_eq!(table.pinned_owner.get(&i), Some(&(1000 + i)));
+                assert_eq!(table.owner.get(&i), Some(&(1000 + i)));
             }
+            assert!(table.overflow_hits >= 38, "most floaters hit overflow");
         }
+
+        // Full pinned mask must not steal: 0/1/2 owned → mask 0x7 gets overflow.
+        reset_vcpu_table_for_test();
+        TEST_TOPOLOGY_MODE.store(3, Ordering::SeqCst);
+        assert_eq!(allocate_unique_vcpu_for(10, 0x1), 0);
+        assert_eq!(allocate_unique_vcpu_for(11, 0x2), 1);
+        assert_eq!(allocate_unique_vcpu_for(12, 0x4), 2);
+        let overflow = allocate_unique_vcpu_for(13, 0x7);
+        assert!(overflow >= CONSOLE_LOGICAL_CPUS, "overflow not in 0..15, got {overflow}");
+        assert_eq!(lock(&VCPU_TABLE).owner.get(&0), Some(&10), "did not steal bit 0");
+        assert_eq!(lock(&VCPU_TABLE).overflow_hits, 1);
+
+        // Release returns id to the free list.
+        release_vcpu_locked(&mut lock(&VCPU_TABLE), 10);
+        assert!(lock(&VCPU_TABLE).owner.get(&0).is_none());
+        assert_eq!(allocate_unique_vcpu_for(99, 0x1), 0, "freed id reusable");
 
         TEST_TOPOLOGY_MODE.store(u32::MAX, Ordering::SeqCst);
         reset_vcpu_table_for_test();
