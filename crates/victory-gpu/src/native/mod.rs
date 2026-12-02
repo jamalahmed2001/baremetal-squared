@@ -64,6 +64,10 @@ pub(crate) mod exec;
 #[cfg(target_os = "macos")]
 pub(crate) mod pending_local;
 #[cfg(target_os = "macos")]
+pub(crate) mod mirror_local;
+#[cfg(target_os = "macos")]
+pub(crate) mod resource_local;
+#[cfg(target_os = "macos")]
 pub(crate) mod heap_mirror;
 pub(crate) mod inplace_entries;
 pub(crate) mod mapped_read;
