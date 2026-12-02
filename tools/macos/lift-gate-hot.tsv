@@ -1,0 +1,13 @@
+# Committed hot-RVA list for tools/macos/lift-gate (symbols + guest insn counts only).
+# guest counts from pe-decoded census (s251/hot-d0); no game bytes.
+fn	guest
+f_537f810	22
+f_6d8da0	244
+f_147e780	2844
+f_4dad4b0	674
+f_4dae2c0	643
+f_5207c00	8
+f_34edd0	116
+f_4db2020	388
+f_4db4b40	831
+f_87f0	129
