@@ -1134,6 +1134,10 @@ pub(super) struct Back<B: PresentBackend + super::host::DescriptorBackend> {
     /// A fence of ours per title queue, and the last value queued on it.
     fences: HashMap<usize, (Rc<B::Fence>, u64)>,
     /// Submissions not yet copied back: reached when the fence has the value.
+    /// On macOS the trailing gen is the pool-table generation at submit (guest-write guard).
+    #[cfg(target_os = "macos")]
+    pending: Vec<(Rc<B::Fence>, u64, Vec<usize>, u64)>,
+    #[cfg(not(target_os = "macos"))]
     pending: Vec<(Rc<B::Fence>, u64, Vec<usize>)>,
     /// Textures already logged.
     logged: std::collections::HashSet<usize>,
@@ -1180,6 +1184,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Back<B> {
         if let Some((fence, value)) = signal
             && !written.is_empty()
         {
+            #[cfg(target_os = "macos")]
+            {
+                let pool_gen = victory_metal::guest_write::generation();
+                self.pending.push((fence, value, written, pool_gen));
+            }
+            #[cfg(not(target_os = "macos"))]
             self.pending.push((fence, value, written));
         }
     }
@@ -1980,22 +1990,31 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub(super) fn copy_back(&mut self) {
         let mut done = Vec::new();
         let backend = &self.host.backend;
-        self.back.pending.retain(|(fence, value, keys)| {
+        #[cfg(target_os = "macos")]
+        self.back.pending.retain(|(fence, value, keys, pool_gen)| {
             let reached = backend.completed(fence) >= *value;
             if reached {
-                done.extend(keys.iter().copied());
+                done.extend(keys.iter().map(|&k| (k, *pool_gen)));
             }
             !reached
         });
-        done.sort_unstable();
-        done.dedup();
-        for key in done {
-            self.write_back(key);
+        #[cfg(not(target_os = "macos"))]
+        self.back.pending.retain(|(fence, value, keys)| {
+            let reached = backend.completed(fence) >= *value;
+            if reached {
+                done.extend(keys.iter().map(|&k| (k, 0u64)));
+            }
+            !reached
+        });
+        done.sort_unstable_by_key(|&(k, _)| k);
+        done.dedup_by_key(|&mut (k, _)| k);
+        for (key, pool_gen) in done {
+            self.write_back(key, pool_gen);
         }
     }
 
     /// Retiles the host texture of `key` into its title memory.
-    fn write_back(&mut self, key: usize) {
+    fn write_back(&mut self, key: usize, captured_gen: u64) {
         let pools = self.host.memory();
         // Not a texture (a buffer view), or released since: nothing to copy.
         let Some(t) = self.textures.get_mut(&key) else { return };
@@ -2056,6 +2075,21 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             return;
         }
+        #[cfg(target_os = "macos")]
+        {
+            let cap = victory_metal::guest_write::Capture {
+                site: "texture copy-back",
+                addr: address,
+                len: info.size as u64,
+                pool_gen: captured_gen,
+                at: std::time::Instant::now(),
+            };
+            if !victory_metal::guest_write::allow(&cap) {
+                return;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = captured_gen;
         // SAFETY: `resolve` gives `size` mapped, writable bytes of the pool; the buffer is kept.
         unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), at.cast_mut(), tiled.len()) };
         // What the host texture holds, so the scanner's sighting of this write uploads nothing.

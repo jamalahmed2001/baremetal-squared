@@ -714,6 +714,8 @@ impl PoolObserver for PoolTable {
         g.generation += 1;
         g.pools.insert(pool.id, pool.clone());
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
+        #[cfg(target_os = "macos")]
+        victory_metal::guest_write::publish_generation(g.generation);
     }
 
     fn pool_released(&self, pool: &PoolInfo) {
@@ -737,6 +739,8 @@ impl PoolObserver for PoolTable {
             }
         }
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
+        #[cfg(target_os = "macos")]
+        victory_metal::guest_write::publish_generation(g.generation);
     }
 
     fn mapped(&self, at: usize, len: usize, pool: &PoolInfo, offset: usize) {
@@ -790,12 +794,16 @@ impl PoolObserver for PoolTable {
             );
         }
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
+        #[cfg(target_os = "macos")]
+        victory_metal::guest_write::publish_generation(g.generation);
     }
 
     fn unmapped(&self, at: usize, len: usize) {
         let mut g = self.lock();
         g.cut(at, len);
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
+        #[cfg(target_os = "macos")]
+        victory_metal::guest_write::publish_generation(g.generation);
     }
 
     fn wait_mapped_readers(&self, at: usize, len: usize) {
