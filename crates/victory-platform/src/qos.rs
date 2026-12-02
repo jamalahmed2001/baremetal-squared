@@ -22,6 +22,9 @@ pub const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
 pub const THREAD_PRIORITY_HIGHEST: i32 = 2;
 pub const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
 
+/// Off-path demotion for shader-prewarm / put-off / pipeline-compile (perf cores, not E-only).
+pub const COMPILE_POOL_QOS: QosClass = QosClass::new(QOS_CLASS_DEFAULT, -15);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadQosMode {
     Off,
@@ -45,12 +48,10 @@ impl ThreadQosMode {
         })
     }
 
-    /// True when map or check is selected (check still wants plan logging).
     pub fn applies(self) -> bool {
         matches!(self, Self::Map | Self::Check)
     }
 
-    /// True only for `=map` (mutates QoS / joins workgroups).
     pub fn mutates(self) -> bool {
         matches!(self, Self::Map)
     }
@@ -85,8 +86,8 @@ impl HostQosRole {
     }
 }
 
-/// High → interactive; normal → initiated; below-normal+ → utility/background.
-pub fn qos_for_win_priority(priority: i32) -> QosClass {
+/// Raw Win32 → QoS before the TITLE/present floor.
+pub fn qos_for_win_priority_raw(priority: i32) -> QosClass {
     match priority {
         THREAD_PRIORITY_TIME_CRITICAL | THREAD_PRIORITY_HIGHEST => {
             QosClass::new(QOS_CLASS_USER_INTERACTIVE, 0)
@@ -102,6 +103,19 @@ pub fn qos_for_win_priority(priority: i32) -> QosClass {
     }
 }
 
+/// Guest map with a floor at `USER_INITIATED` (TITLE / pool / present holders must not go lower).
+pub fn qos_for_win_priority(priority: i32) -> QosClass {
+    floor_at_user_initiated(qos_for_win_priority_raw(priority))
+}
+
+pub fn floor_at_user_initiated(qos: QosClass) -> QosClass {
+    if qos.class < QOS_CLASS_USER_INITIATED {
+        QosClass::new(QOS_CLASS_USER_INITIATED, 0)
+    } else {
+        qos
+    }
+}
+
 pub fn qos_for_host_role(role: HostQosRole) -> QosClass {
     match role {
         HostQosRole::Interactive => QosClass::new(QOS_CLASS_USER_INTERACTIVE, 0),
@@ -110,10 +124,33 @@ pub fn qos_for_host_role(role: HostQosRole) -> QosClass {
     }
 }
 
-/// Fixed host-thread name → role table. Guest `title-thread` / `title-main` use Win32 priority.
+/// Higher class wins; same class keeps the less-negative relative priority.
+pub fn max_qos(a: QosClass, b: QosClass) -> QosClass {
+    match a.class.cmp(&b.class) {
+        std::cmp::Ordering::Greater => a,
+        std::cmp::Ordering::Less => b,
+        std::cmp::Ordering::Equal => {
+            if a.relative >= b.relative {
+                a
+            } else {
+                b
+            }
+        }
+    }
+}
+
+/// Guest priority after the floor, raised by any host role this thread already holds.
+pub fn effective_guest_qos(priority: i32, host: Option<HostQosRole>) -> QosClass {
+    let mut q = qos_for_win_priority(priority);
+    if let Some(role) = host {
+        q = max_qos(q, qos_for_host_role(role));
+    }
+    q
+}
+
+/// Fixed host-thread name → role. Compile/prewarm/put-off are omitted: they keep DEFAULT/−15.
 pub fn host_role_for_thread_name(name: &str) -> Option<HostQosRole> {
     let n = name;
-    // Frame-critical first (longer / more specific prefixes before shorter ones).
     if n.starts_with("victory native host")
         || n.starts_with("victory packet submit")
         || n.starts_with("victory native submit")
@@ -129,10 +166,7 @@ pub fn host_role_for_thread_name(name: &str) -> Option<HostQosRole> {
         return Some(HostQosRole::Worker);
     }
     if n.starts_with("dstorage")
-        || n.starts_with("pipeline-compile")
         || n.starts_with("pipeline-archive")
-        || n.starts_with("shader-prewarm")
-        || n.starts_with("shader-put-off")
         || n.starts_with("shader-cache-prune")
         || n.starts_with("victory texture scan")
         || n.starts_with("victory texture read")
@@ -148,7 +182,6 @@ pub fn host_role_for_thread_name(name: &str) -> Option<HostQosRole> {
     None
 }
 
-/// One-line plan for `=check` (and optional TRACE).
 pub fn format_host_plan(name: &str, role: HostQosRole) -> String {
     let qos = qos_for_host_role(role);
     format!(
@@ -164,6 +197,13 @@ pub fn format_win_plan(priority: i32) -> String {
     format!(
         "victory: THREAD_QOS plan guest priority={priority} qos={:#x} rel={}",
         qos.class, qos.relative
+    )
+}
+
+pub fn format_check_diff(kind: &str, on: QosClass, off_label: &str) -> String {
+    format!(
+        "victory: THREAD_QOS check {kind} on={:#x}/{} off={off_label} DIFF",
+        on.class, on.relative
     )
 }
 
@@ -189,18 +229,64 @@ mod tests {
             qos_for_win_priority(THREAD_PRIORITY_NORMAL),
             QosClass::new(QOS_CLASS_USER_INITIATED, 0)
         );
+    }
+
+    #[test]
+    fn guest_floor_keeps_title_threads_at_least_user_initiated() {
+        assert_eq!(
+            qos_for_win_priority_raw(THREAD_PRIORITY_BELOW_NORMAL).class,
+            QOS_CLASS_UTILITY
+        );
         assert_eq!(
             qos_for_win_priority(THREAD_PRIORITY_BELOW_NORMAL),
-            QosClass::new(QOS_CLASS_UTILITY, 0)
+            QosClass::new(QOS_CLASS_USER_INITIATED, 0)
         );
         assert_eq!(
             qos_for_win_priority(THREAD_PRIORITY_LOWEST),
-            QosClass::new(QOS_CLASS_UTILITY, -5)
+            QosClass::new(QOS_CLASS_USER_INITIATED, 0)
         );
         assert_eq!(
             qos_for_win_priority(THREAD_PRIORITY_IDLE),
-            QosClass::new(QOS_CLASS_BACKGROUND, 0)
+            QosClass::new(QOS_CLASS_USER_INITIATED, 0)
         );
+        assert_eq!(
+            floor_at_user_initiated(QosClass::new(QOS_CLASS_BACKGROUND, 0)).class,
+            QOS_CLASS_USER_INITIATED
+        );
+    }
+
+    #[test]
+    fn host_role_reapply_raises_guest_below_floor() {
+        let demoted = effective_guest_qos(
+            THREAD_PRIORITY_BELOW_NORMAL,
+            Some(HostQosRole::Interactive),
+        );
+        assert_eq!(demoted.class, QOS_CLASS_USER_INTERACTIVE);
+        let normal_on_present =
+            effective_guest_qos(THREAD_PRIORITY_NORMAL, Some(HostQosRole::Interactive));
+        assert_eq!(normal_on_present.class, QOS_CLASS_USER_INTERACTIVE);
+        let worker = effective_guest_qos(THREAD_PRIORITY_IDLE, Some(HostQosRole::Worker));
+        assert_eq!(worker.class, QOS_CLASS_USER_INITIATED);
+    }
+
+    #[test]
+    fn compile_pool_stays_default_nice_not_utility() {
+        assert_eq!(COMPILE_POOL_QOS.class, QOS_CLASS_DEFAULT);
+        assert_eq!(COMPILE_POOL_QOS.relative, -15);
+        assert_ne!(COMPILE_POOL_QOS.class, QOS_CLASS_UTILITY);
+        assert_eq!(host_role_for_thread_name("shader-prewarm-1"), None);
+        assert_eq!(host_role_for_thread_name("shader-put-off"), None);
+        assert_eq!(host_role_for_thread_name("pipeline-compile-0"), None);
+    }
+
+    #[test]
+    fn check_mode_does_not_mutate() {
+        assert!(ThreadQosMode::Check.applies());
+        assert!(!ThreadQosMode::Check.mutates());
+        let on = qos_for_win_priority(THREAD_PRIORITY_HIGHEST);
+        let line = format_check_diff("guest", on, "unchanged");
+        assert!(line.contains("DIFF"));
+        assert!(line.contains("off=unchanged"));
     }
 
     #[test]
@@ -228,8 +314,6 @@ mod tests {
         assert_eq!(ThreadQosMode::from_env_value(Some("MAP")), ThreadQosMode::Map);
         assert_eq!(ThreadQosMode::from_env_value(Some("check")), ThreadQosMode::Check);
         assert_eq!(ThreadQosMode::from_env_value(Some("1")), ThreadQosMode::Off);
-        assert!(ThreadQosMode::Check.applies());
-        assert!(!ThreadQosMode::Check.mutates());
         assert!(ThreadQosMode::Map.mutates());
     }
 
@@ -261,12 +345,10 @@ mod tests {
     }
 
     #[test]
-    fn host_name_table_demotes_background() {
+    fn host_name_table_demotes_true_background_only() {
         for name in [
             "dstorage 0",
-            "pipeline-compile-3",
             "pipeline-archive",
-            "shader-prewarm-1",
             "victory texture scan",
             "victory-upload",
             "shader-cache-prune",

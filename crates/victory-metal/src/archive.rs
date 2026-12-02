@@ -300,17 +300,15 @@ impl Archive {
     }
 
     fn worker(weak: std::sync::Weak<Archive>) {
+        // Utility QoS under PIPE_ASYNC so a multi-second serialize yields to title / compile work.
+        // Same as perf/next regardless of VICTORY_THREAD_QOS (flag-off must match).
         if pipe_async_on() {
-            if victory_platform::qos::ThreadQosMode::configured().applies() {
-                victory_platform::thread::apply_named_host_role("pipeline-archive");
-            } else {
-                const QOS_CLASS_UTILITY: u32 = 0x11;
-                unsafe extern "C" {
-                    fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
-                }
-                // SAFETY: libSystem documented call for the calling thread only.
-                unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
+            const QOS_CLASS_UTILITY: u32 = 0x11;
+            unsafe extern "C" {
+                fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
             }
+            // SAFETY: libSystem documented call for the calling thread only.
+            unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
         }
         let save_every = if pipe_async_on() {
             SAVE_EVERY_ASYNC

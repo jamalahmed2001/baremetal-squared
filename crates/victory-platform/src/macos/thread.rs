@@ -1,6 +1,7 @@
 //! pthread implementation of `thread` (through `std::thread`, which wraps
 //! them and takes the stack size).
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::io;
 use std::os::unix::thread::JoinHandleExt;
@@ -37,6 +38,11 @@ impl Drop for WorkgroupMembership {
         // SAFETY: token from a matching join on this thread; leave before thread exit.
         unsafe { os_workgroup_leave(self.wg as *mut c_void, &mut self.token) };
     }
+}
+
+thread_local! {
+    /// Host role last applied on this thread (Present path etc.); raises later guest demotions.
+    static HOST_ROLE: Cell<Option<HostQosRole>> = const { Cell::new(None) };
 }
 
 /// A thread started by [`spawn`].
@@ -154,11 +160,12 @@ fn join_frame_workgroup_once() {
     });
 }
 
-/// Apply `want` on this thread when `=map`. `=check` only logs (no mutation).
+fn host_role() -> Option<HostQosRole> {
+    HOST_ROLE.with(Cell::get)
+}
+
+/// Apply `want` when `=map`. `=check` / off do not mutate here.
 pub fn apply_self_qos(want: QosClass, mode: ThreadQosMode) -> bool {
-    if !mode.applies() {
-        return false;
-    }
     if !mode.mutates() {
         return false;
     }
@@ -176,51 +183,68 @@ pub fn apply_self_qos(want: QosClass, mode: ThreadQosMode) -> bool {
     true
 }
 
-/// Apply a Win32 priority mapping on the calling thread when the switch is on.
+/// Apply a Win32 priority mapping; re-raises by any remembered host role (Present path).
 pub fn apply_win_priority(priority: i32) -> bool {
     let mode = ThreadQosMode::configured();
-    if !mode.applies() {
-        return false;
-    }
+    let on = qos::effective_guest_qos(priority, host_role());
     if mode == ThreadQosMode::Check {
-        eprintln!("{}", qos::format_win_plan(priority));
+        eprintln!("{}", qos::format_check_diff("guest", on, "unchanged"));
         return false;
     }
-    apply_self_qos(qos::qos_for_win_priority(priority), mode)
+    if !mode.mutates() {
+        return false;
+    }
+    apply_self_qos(on, mode)
 }
 
-/// Apply a host role mapping once per calling thread when the switch is on.
+/// Remember and apply a host role. Re-applies on every call (Present must win over later demotions).
 pub fn apply_host_role(role: HostQosRole) {
-    thread_local! {
-        static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
+    HOST_ROLE.with(|c| c.set(Some(role)));
     let mode = ThreadQosMode::configured();
-    if !mode.applies() {
+    let on = qos::qos_for_host_role(role);
+    if mode == ThreadQosMode::Check {
+        let name = std::thread::current()
+            .name()
+            .unwrap_or(role.as_str())
+            .to_owned();
+        eprintln!("{}", qos::format_host_plan(&name, role));
+        eprintln!(
+            "{}",
+            qos::format_check_diff(&format!("host:{name}"), on, "unchanged")
+        );
         return;
     }
-    DONE.with(|done| {
-        if done.replace(true) {
-            return;
-        }
-        if mode == ThreadQosMode::Check {
-            let name = std::thread::current()
-                .name()
-                .unwrap_or(role.as_str())
-                .to_owned();
-            eprintln!("{}", qos::format_host_plan(&name, role));
-            return;
-        }
-        if apply_self_qos(qos::qos_for_host_role(role), mode)
-            && matches!(role, HostQosRole::Interactive | HostQosRole::Worker)
-        {
-            join_frame_workgroup_once();
-        }
-    });
+    if !mode.mutates() {
+        return;
+    }
+    if apply_self_qos(on, mode) && matches!(role, HostQosRole::Interactive | HostQosRole::Worker) {
+        join_frame_workgroup_once();
+    }
 }
 
 /// Look up the fixed host table by thread name and apply (or log under `=check`).
 pub fn apply_named_host_role(name: &str) {
     if let Some(role) = qos::host_role_for_thread_name(name) {
         apply_host_role(role);
+    }
+}
+
+/// Shader-prewarm / put-off / pipeline-compile: always DEFAULT/−15 (same as flag off / perf/next).
+pub fn apply_compile_pool_qos() {
+    let on = qos::COMPILE_POOL_QOS;
+    let mode = ThreadQosMode::configured();
+    if mode == ThreadQosMode::Check {
+        // On-path matches off for these workers after the s154 floor (never Utility).
+        let _ = on;
+    }
+    let rc = set_self_qos(on);
+    if rc != 0 {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "victory: pthread_set_qos_class_self_np({:#x}, {}) returned {rc}",
+                on.class, on.relative
+            );
+        }
     }
 }

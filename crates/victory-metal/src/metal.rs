@@ -785,17 +785,8 @@ fn compile_pool_for(cores: usize, performance: Option<usize>) -> usize {
 }
 
 fn lower_compile_priority() {
-    if victory_platform::qos::ThreadQosMode::configured().applies() {
-        victory_platform::thread::apply_named_host_role("pipeline-compile");
-        return;
-    }
-    // `QOS_CLASS_DEFAULT`; -15 is the lowest relative priority it allows (same as shader-prewarm).
-    const QOS_CLASS_DEFAULT: u32 = 0x15;
-    unsafe extern "C" {
-        fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
-    }
-    // SAFETY: libSystem's documented call, for the calling thread only.
-    unsafe { pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, -15) };
+    // Always DEFAULT/−15 (flag off and =map): same as shader-prewarm / perf/next off path.
+    victory_platform::thread::apply_compile_pool_qos();
 }
 
 /// Runs `job` on a `pipeline-compile` thread (performance cores but two, low priority).
