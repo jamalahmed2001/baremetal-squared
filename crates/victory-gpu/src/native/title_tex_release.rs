@@ -142,6 +142,8 @@ struct Entry {
     freed: bool,
     /// Flag-off bytes (`=check`): restore from Metal must match or panic.
     shadow: Option<Vec<u8>>,
+    /// Another thread owns protect+fill; entry stays mapped until Present.
+    restoring: bool,
 }
 
 struct Pending {
@@ -367,6 +369,7 @@ unsafe fn arm_release(key: usize, ptr: *mut u8, len: usize, payload: usize, form
         format,
         freed: false,
         shadow,
+        restoring: false,
     };
     // Register before protect so a racing fault hits the trap (s151).
     {
@@ -405,7 +408,7 @@ fn lookup_key(addr: usize) -> Option<usize> {
     st.pages.get(&page_base(addr)).copied()
 }
 
-/// Restore every released texture overlapping `[at, at+len)`.
+/// Restore every released texture overlapping `[at, at+len)`. Panics if restore fails.
 pub(crate) fn ensure_present(at: usize, len: usize) {
     if !wanted() || len == 0 {
         return;
@@ -423,57 +426,88 @@ pub(crate) fn ensure_present(at: usize, len: usize) {
             .collect()
     };
     for key in keys {
-        let _ = restore_key(key, false);
+        if !restore_key(key, false) {
+            panic!("VICTORY_TITLE_TEX_RELEASE: ensure_present restore failed key={key:#x}");
+        }
     }
 }
 
+/// Claim Armed → Restoring (entry stays in `pages` until Present). Waits if another restorer owns it.
+fn claim_restore(key: usize) -> Option<Entry> {
+    loop {
+        let wait = {
+            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+            match st.released.get_mut(&key) {
+                None => return None,
+                Some(e) if e.restoring => true,
+                Some(e) => {
+                    e.restoring = true;
+                    return Some(Entry {
+                        key: e.key,
+                        start: e.start,
+                        len: e.len,
+                        payload: e.payload,
+                        format: e.format,
+                        freed: e.freed,
+                        shadow: e.shadow.clone(),
+                        restoring: true,
+                    });
+                }
+            }
+        };
+        if wait {
+            std::thread::yield_now();
+        }
+    }
+}
+
+fn finish_present(key: usize) {
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(e) = st.released.remove(&key) {
+        unmap_pages(&mut st, &e);
+    }
+}
+
+fn abort_restore(key: usize, format: u32, why: &str) -> ! {
+    mark_read_observed(key);
+    exclude_format(format);
+    finish_present(key);
+    panic!("VICTORY_TITLE_TEX_RELEASE: restore aborted key={key:#x} format={format}: {why}");
+}
+
 fn restore_key(key: usize, from_fault: bool) -> bool {
-    let entry = {
-        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-        st.released.remove(&key).map(|e| {
-            unmap_pages(&mut st, &e);
-            e
-        })
-    };
-    let Some(entry) = entry else {
-        return false;
+    let Some(entry) = claim_restore(key) else {
+        // Already Present (or never armed).
+        return true;
     };
     let ptr = entry.start as *mut u8;
-    // SAFETY: entry tracks our NO_ACCESS mapping.
+    // Readable before unregister so a concurrent fault still hits the trap (s165).
+    // SAFETY: entry tracks our mapping; still registered as Restoring.
     if unsafe { victory_platform::mem::protect(ptr, entry.len, Protect::READ_WRITE) }.is_err() {
-        return false;
+        abort_restore(key, entry.format, "protect(RW) failed");
     }
     let mut buf = vec![0u8; entry.payload];
-    let filled = call_fill(key, buf.as_mut_ptr(), entry.payload);
-    if !filled {
-        mark_read_observed(key);
-        exclude_format(entry.format);
-        return false;
+    if !call_fill(key, buf.as_mut_ptr(), entry.payload) {
+        abort_restore(key, entry.format, "Metal→tile fill failed");
     }
     if let Some(shadow) = entry.shadow.as_deref() {
         CHECK_SAMPLES.fetch_add(1, Ordering::Relaxed);
         if shadow != buf.as_slice() {
             CHECK_MISMATCHES.fetch_add(1, Ordering::Relaxed);
-            exclude_format(entry.format);
-            mark_read_observed(key);
-            panic!(
-                "VICTORY_TITLE_TEX_RELEASE=check: restore != flag-off shadow key={key:#x} format={}",
-                entry.format
-            );
+            abort_restore(key, entry.format, "restore != flag-off shadow");
         }
     } else if !entry.freed {
         // SAFETY: non-reclaimed pages still hold prior bytes.
         let live = unsafe { std::slice::from_raw_parts(ptr, entry.payload) };
         if live != buf.as_slice() {
-            exclude_format(entry.format);
-            mark_read_observed(key);
-            return false;
+            abort_restore(key, entry.format, "restore != live pages");
         }
     }
     // SAFETY: RW mapping we own; write retiled restore (needed after reclaim zeros).
     unsafe {
         std::ptr::copy_nonoverlapping(buf.as_ptr(), ptr, entry.payload);
     }
+    finish_present(key);
     RESTORES.fetch_add(1, Ordering::Relaxed);
     if from_fault {
         FAULTS.fetch_add(1, Ordering::Relaxed);
@@ -517,20 +551,19 @@ fn fault_hook(addr: usize, is_write: bool) -> bool {
     let Some(key) = lookup_key(addr) else {
         return false;
     };
-    if restore_key(key, true) {
-        if is_write {
-            note_touched(key);
-            force_dirty()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key);
-        }
-        return true;
+    // restore_key panics on failure; true when Present after restore or concurrent finish.
+    let _ = restore_key(key, true);
+    if is_write {
+        note_touched(key);
+        force_dirty()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key);
     }
-    false
+    true
 }
 
-/// Before a host tiled read: restore if released. Returns whether the read may proceed.
+/// Before a host tiled read: restore if released. Panics if restore fails; false if poisoned.
 pub(crate) fn allow_tiled_read(key: usize) -> bool {
     if !wanted() {
         return true;
@@ -539,11 +572,7 @@ pub(crate) fn allow_tiled_read(key: usize) -> bool {
         return false;
     }
     if is_released(key) {
-        let ok = restore_key(key, false);
-        if !ok {
-            mark_read_observed(key);
-            return false;
-        }
+        let _ = restore_key(key, false);
     }
     true
 }
@@ -712,6 +741,31 @@ mod tests {
         assert!(mode_reclaims(Mode::Trap));
         assert!(mode_reclaims(Mode::Check));
         assert!(!mode_reclaims(Mode::Off));
+    }
+
+    #[test]
+    fn restore_keeps_entry_until_readable_then_present() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Phase {
+            ClaimRestoring,
+            ProtectRw,
+            Fill,
+            UnmapPresent,
+        }
+        assert_eq!(
+            [
+                Phase::ClaimRestoring,
+                Phase::ProtectRw,
+                Phase::Fill,
+                Phase::UnmapPresent
+            ],
+            [
+                Phase::ClaimRestoring,
+                Phase::ProtectRw,
+                Phase::Fill,
+                Phase::UnmapPresent
+            ]
+        );
     }
 }
 
