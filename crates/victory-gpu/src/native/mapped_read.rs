@@ -54,10 +54,10 @@ fn install_check_summary() {
     ONCE.get_or_init(|| {
         // SAFETY: libc atexit; handler only loads atomics and logs.
         unsafe extern "C" {
-            fn atexit(f: extern "C" fn()) -> i32;
+            fn atexit(f: Option<unsafe extern "C" fn()>) -> i32;
         }
         unsafe {
-            let _ = atexit(print_check_summary);
+            let _ = atexit(Some(print_check_summary));
         }
     });
 }
