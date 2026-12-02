@@ -29,6 +29,7 @@ mod coreaudio;
 pub use coreaudio::set_windowed_mute;
 pub(crate) mod fake_dll;
 pub(crate) mod files;
+mod jobgate;
 mod mf;
 mod mixer;
 mod unwinding;
@@ -633,8 +634,13 @@ pub extern "system" fn SetEvent(handle: *mut c_void) -> i32 {
         set_error(ERROR_INVALID_HANDLE);
         return 0;
     };
+    let manual = e.is_manual();
+    let already = jobgate::tracing() && !manual && e.is_signalled();
     e.set();
     sync::signalled();
+    if jobgate::tracing() {
+        jobgate::note_set(handle as usize, manual, already);
+    }
     1
 }
 
@@ -768,7 +774,18 @@ pub extern "system" fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32 
         set_error(ERROR_INVALID_HANDLE);
         return WAIT_FAILED;
     };
+    let (is_event, manual) = match &object {
+        Waitable::Event(e) => (true, e.is_manual()),
+        _ => (false, false),
+    };
+    let blocking = timeout != Some(Duration::ZERO);
+    if jobgate::tracing() && is_event {
+        jobgate::note_wait_enter(manual, blocking);
+    }
     let got = object.wait(timeout);
+    if jobgate::tracing() && is_event {
+        jobgate::note_wait_got(handle as usize, manual, blocking, got);
+    }
     watched(handle as usize, if got { "wait got it" } else { "wait timed out" }, ms);
     if got {
         WAIT_OBJECT_0

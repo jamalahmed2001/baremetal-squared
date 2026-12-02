@@ -107,6 +107,8 @@ super::switches! {
         "Turns on the unverified synthetic convolution reverb tail; off leaves the title's reverb silent";
     INPUT_LATCH: Bool = "off", Hle, Experimental, Value,
         "Holds pad presses and releases between two readings into the next; empty, 0 or off (trimmed) is off";
+    JOB_FIX: Enum = "off", Hle, Experimental, Value,
+        "1 or check: auto-reset Events keep one wake credit per SetEvent (no coalesce) and yield when waiters are parked so job helpers claim before the signaling thread self-serves";
     KEYS: List = "unset", Hle, Stable, Value,
         "Scripted input: <seconds>:<key>,... holds each key 0.2 s at that time after input starts";
     KEYS_FILE: String = "unset", Hle, Stable, Value,
@@ -135,6 +137,8 @@ super::switches! {
         "Logs each CreateFile path and access mask, and each ReadFile, on the macOS file host";
     TRACE_HANDLES: Bool = "off", Hle, Diagnostic, Set,
         "Logs handle creation, semaphores and title thread exit, and turns on handle wait/release tracking";
+    TRACE_JOBGATE: Bool = "off", Hle, Diagnostic, Set,
+        "Per present: auto-reset SetEvent/wake/empty-wake/helper-body counts (jobgate line)";
     TRACE_OWNERS: Bool = "off", Hle, Diagnostic, Set,
         "Keeps the owners of physical-page views and logs when two owners come to share pages";
     TRACE_RESUME: Bool = "off", Hle, Diagnostic, Set,
