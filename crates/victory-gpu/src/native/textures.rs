@@ -670,28 +670,49 @@ fn read_bytes(memory: Option<&PoolTable>, at: usize, out: &mut [u8], known_parti
             }
         }
         TexReadDirectMode::Check => {
-            let mut direct_buf = vec![0u8; out.len()];
-            let safe = read_mapped_safe(memory, at, out);
-            let direct = read_mapped_direct(memory, at, &mut direct_buf);
-            match (safe, direct) {
-                (Some(sw), Some(dw)) => {
-                    if out != direct_buf.as_slice() || sw != dw {
+            // MAPPED_READ=check implies this arm: compare under one pin with a stable re-read so a
+            // title write between two unpinned passes is not reported as a stale-view bug.
+            if super::mapped_read::wanted() {
+                if let Some(whole) = super::mapped_read::check_read_whole(memory, at, out) {
+                    return whole;
+                }
+            } else {
+                let mut direct_buf = vec![0u8; out.len()];
+                let safe = read_mapped_safe(memory, at, out);
+                let direct = read_mapped_direct(memory, at, &mut direct_buf);
+                match (safe, direct) {
+                    (Some(sw), Some(dw)) => {
+                        if out != direct_buf.as_slice() || sw != dw {
+                            // Stable re-read before treating as real mismatch (compare race).
+                            let mut safe2 = vec![0u8; out.len()];
+                            let mut direct2 = vec![0u8; out.len()];
+                            let s2 = read_mapped_safe(memory, at, &mut safe2);
+                            let d2 = read_mapped_direct(memory, at, &mut direct2);
+                            if s2 == Some(true) && d2 == Some(true) && safe2 == direct2 {
+                                out.copy_from_slice(&safe2);
+                                return true;
+                            }
+                            tracing::error!(
+                                at = format_args!("{at:#x}"),
+                                len = out.len(),
+                                "VICTORY_TEX_READ_DIRECT=check mismatch; using safe_read"
+                            );
+                            if let Some(true) = s2 {
+                                out.copy_from_slice(&safe2);
+                                return true;
+                            }
+                        }
+                        return sw;
+                    }
+                    (Some(sw), None) => {
                         tracing::error!(
                             at = format_args!("{at:#x}"),
-                            len = out.len(),
-                            "VICTORY_TEX_READ_DIRECT=check mismatch; using safe_read"
+                            "VICTORY_TEX_READ_DIRECT=check direct failed closed; using safe_read"
                         );
+                        return sw;
                     }
-                    return sw;
+                    (None, _) => {}
                 }
-                (Some(sw), None) => {
-                    tracing::error!(
-                        at = format_args!("{at:#x}"),
-                        "VICTORY_TEX_READ_DIRECT=check direct failed closed; using safe_read"
-                    );
-                    return sw;
-                }
-                (None, _) => {}
             }
         }
     }

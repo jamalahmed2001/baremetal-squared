@@ -104,6 +104,63 @@ pub(crate) fn read_inplace(memory: &PoolTable, at: usize, out: &mut [u8]) -> Opt
     })
 }
 
+/// Result of a `=check` compare of `safe_read` vs title memcpy under one pin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CheckCompare {
+    /// Both passes agreed (first or after stable re-read).
+    Agree,
+    /// Still disagreed after re-read under the same pin (not a one-shot race).
+    Persistent,
+}
+
+/// Under one pin: `safe_read` into `out`, memcpy into a side buffer, compare.
+/// A title write between the two passes is a compare race — re-read both before
+/// treating it as a real mismatch. Mapping cannot change while pinned.
+pub(crate) fn compare_safe_and_direct_under_pin(
+    at: usize,
+    out: &mut [u8],
+    between_first_passes: impl FnOnce(),
+) -> CheckCompare {
+    let mut direct = vec![0u8; out.len()];
+    let safe_ok = crate::native::safe_read(at as *const u8, out);
+    between_first_passes();
+    copy_mapped(at, &mut direct);
+    if safe_ok && out == direct.as_slice() {
+        return CheckCompare::Agree;
+    }
+    // Stable re-read under the same pin.
+    let mut safe2 = vec![0u8; out.len()];
+    let mut direct2 = vec![0u8; out.len()];
+    let ok2 = crate::native::safe_read(at as *const u8, &mut safe2);
+    copy_mapped(at, &mut direct2);
+    if ok2 && safe2 == direct2 {
+        out.copy_from_slice(&safe2);
+        return CheckCompare::Agree;
+    }
+    if ok2 {
+        out.copy_from_slice(&safe2);
+    }
+    CheckCompare::Persistent
+}
+
+/// `VICTORY_MAPPED_READ=check` prepare path: pin, compare safe vs direct, stable re-read on
+/// disagreement. `None` = cannot pin → caller falls back. `out` keeps safe bytes.
+pub(crate) fn check_read_whole(memory: &PoolTable, at: usize, out: &mut [u8]) -> Option<bool> {
+    with_pinned_title(memory, at, out.len(), || {
+        match compare_safe_and_direct_under_pin(at, out, || {}) {
+            CheckCompare::Agree => true,
+            CheckCompare::Persistent => {
+                tracing::error!(
+                    at = format_args!("{at:#x}"),
+                    len = out.len(),
+                    "VICTORY_MAPPED_READ=check mismatch; using safe_read"
+                );
+                true
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,5 +329,51 @@ mod tests {
         assert!(!loads(false, true, true), "no pin ⇒ no in-place under MAPPED_READ");
         assert!(loads(true, false, true));
         assert!(loads(false, true, false), "flag off keeps records_readable loads");
+    }
+
+    /// Title write between safe and direct looks like a mismatch; stable re-read under the pin
+    /// must clear it (compare race, not a stale view).
+    #[test]
+    fn check_compare_race_cleared_by_stable_reread() {
+        let mut pages = vec![0x11u8; 0x1000];
+        let at = pages.as_mut_ptr() as usize;
+        let t = PoolTable::default();
+        let p = PoolInfo {
+            id: 9,
+            base: at,
+            len: pages.len(),
+            memory_entry: None,
+        };
+        t.pool_created(&p);
+        t.mapped(at, 0x1000, &p, 0);
+
+        let mut out = vec![0u8; 0x800];
+        let outcome = with_pinned_title(&t, at, out.len(), || {
+            compare_safe_and_direct_under_pin(at, &mut out, || {
+                // Race: title streams new bytes after safe_read, before memcpy.
+                pages[..0x800].fill(0x22);
+            })
+        });
+        assert_eq!(outcome, Some(CheckCompare::Agree), "re-read must clear a one-shot race");
+        assert!(out.iter().all(|&b| b == 0x22), "out keeps the stable safe bytes");
+    }
+
+    #[test]
+    fn check_read_whole_agrees_on_quiet_mapped_span() {
+        let mut pages = vec![0x33u8; 0x1000];
+        let at = pages.as_mut_ptr() as usize;
+        let t = PoolTable::default();
+        let p = PoolInfo {
+            id: 10,
+            base: at,
+            len: pages.len(),
+            memory_entry: None,
+        };
+        t.pool_created(&p);
+        t.mapped(at, 0x1000, &p, 0);
+        let mut out = vec![0u8; 0x400];
+        assert_eq!(check_read_whole(&t, at, &mut out), Some(true));
+        assert_eq!(out, pages[..0x400]);
+        let _ = pages;
     }
 }
