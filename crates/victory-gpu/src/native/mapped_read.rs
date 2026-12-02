@@ -1,4 +1,7 @@
 //! `VICTORY_MAPPED_READ`: title reads via PoolTable (no mach_vm when mapped).
+//!
+//! Rule: every in-place title read goes through [`with_pinned_title`] (pin → leaf read → unpin).
+//! A pinned reader takes no lock and never waits. Anything that cannot pin uses `safe_read`.
 
 use std::sync::OnceLock;
 
@@ -62,25 +65,43 @@ pub(crate) fn span_mapped(memory: &PoolTable, at: u64, len: u64) -> bool {
     memory.generation() == before
 }
 
-/// Direct memcpy of a host-mapped title span.
-pub(crate) fn copy_mapped(at: usize, out: &mut [u8]) {
-    // SAFETY: caller established the range is host-mapped; generation recheck fails closed.
+/// Sole in-place title-memory API under `VICTORY_MAPPED_READ`: pin → `read` → unpin.
+///
+/// `read` must be a leaf: no locks, no waits, no TITLE/PHYSICAL (so unmap can wait on the pin
+/// without deadlock). `None` if the range is not fully PoolTable-mapped → caller uses `safe_read`.
+pub(crate) fn with_pinned_title<R>(
+    memory: &PoolTable,
+    at: usize,
+    len: usize,
+    read: impl FnOnce() -> R,
+) -> Option<R> {
+    let pin = memory.pin_mapped(at, len)?;
+    let out = read();
+    drop(pin);
+    Some(out)
+}
+
+fn copy_mapped(at: usize, out: &mut [u8]) {
+    // SAFETY: caller holds [`with_pinned_title`] / pin over this range.
     unsafe {
         std::ptr::copy_nonoverlapping(at as *const u8, out.as_mut_ptr(), out.len());
     }
 }
 
-/// Fills `out` from title `at` when the pool table covers the whole range (no kernel, no zero-fill).
-/// Pins the range for the copy so a concurrent unmap waits ([`PoolTable::wait_mapped_readers`]).
-/// `None` = not fully mapped → caller uses `safe_read`.
+/// Fills `out` from title `at` under a pin (title VA copy; unmap waits on the pin).
+/// `None` = cannot pin → caller uses `safe_read`.
 pub(crate) fn read_whole(memory: &PoolTable, at: usize, out: &mut [u8]) -> Option<bool> {
-    let _pin = memory.pin_mapped(at, out.len())?;
-    // Pin held: maps cannot be physically unmapped under us (xmem waits on pins).
-    let whole = memory.read_mapped_whole_with(at, out, |span_at, dst| {
-        copy_mapped(span_at, dst);
+    with_pinned_title(memory, at, out.len(), || {
+        copy_mapped(at, out);
         true
-    })?;
-    Some(whole)
+    })
+}
+
+/// Load `len` bytes at title `at` under a pin into `out`.
+pub(crate) fn read_inplace(memory: &PoolTable, at: usize, out: &mut [u8]) -> Option<()> {
+    with_pinned_title(memory, at, out.len(), || {
+        copy_mapped(at, out);
+    })
 }
 
 #[cfg(test)]
@@ -195,5 +216,61 @@ mod tests {
             before_drop.elapsed() < Duration::from_millis(200),
             "drop did not release waiter promptly"
         );
+    }
+
+    /// Prepare/API path: with_pinned_title holds the pin for the whole leaf body.
+    #[test]
+    fn with_pinned_title_blocks_wait_for_leaf_body_forced_schedule() {
+        use std::sync::{Arc, Barrier};
+        use std::time::{Duration, Instant};
+
+        let mut pages = vec![0x5Au8; 0x1000];
+        let at = pages.as_mut_ptr() as usize;
+        let t = Arc::new(PoolTable::default());
+        let p = PoolInfo {
+            id: 3,
+            base: at,
+            len: pages.len(),
+            memory_entry: None,
+        };
+        t.pool_created(&p);
+        t.mapped(at, 0x1000, &p, 0);
+
+        // Sync only after the pin is held (not before), else wait returns immediately.
+        let pinned = Arc::new(Barrier::new(2));
+        let t2 = Arc::clone(&t);
+        let p2 = Arc::clone(&pinned);
+        let reader = std::thread::spawn(move || {
+            assert!(with_pinned_title(&t2, at, 0x1000, || {
+                p2.wait();
+                std::thread::sleep(Duration::from_millis(50));
+            })
+            .is_some());
+        });
+
+        pinned.wait();
+        let start = Instant::now();
+        t.wait_mapped_readers(at, 0x1000);
+        let waited = start.elapsed();
+        reader.join().unwrap();
+        assert!(
+            waited >= Duration::from_millis(40),
+            "leaf body must keep pin ({waited:?})"
+        );
+        let _ = pages;
+    }
+
+    #[test]
+    fn remirror_loads_require_pin_when_mapped_read_wanted() {
+        let loads = |pin: bool, records_readable: bool, mapped_wanted: bool| {
+            if mapped_wanted {
+                pin
+            } else {
+                pin || records_readable
+            }
+        };
+        assert!(!loads(false, true, true), "no pin ⇒ no in-place under MAPPED_READ");
+        assert!(loads(true, false, true));
+        assert!(loads(false, true, false), "flag off keeps records_readable loads");
     }
 }

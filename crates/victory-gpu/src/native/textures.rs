@@ -570,9 +570,8 @@ fn read_texture_chunk(
     whole
 }
 
-/// Why prepare goes through `mach_vm_read_overwrite` (`safe_read`): title threads can unmap
-/// mid-read while sync runs without TITLE (`mod.rs` safe_read; this path). Direct memcpy is
-/// opt-in and fail-closed when the pool generation moves.
+/// Default prepare uses `safe_read` (unmap mid-read without TITLE). `VICTORY_MAPPED_READ` pins
+/// via `mapped_read::read_whole`; `VICTORY_TEX_READ_DIRECT` alone uses gen fail-closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TexReadDirectMode {
     Off,
@@ -628,14 +627,13 @@ fn read_mapped_safe(memory: &PoolTable, at: usize, out: &mut [u8]) -> Option<boo
 }
 
 /// Direct path: memcpy mapped spans; `None` means fail closed to `safe_read` (generation moved
-/// or no pool mapping). With `VICTORY_MAPPED_READ`, only fully-mapped ranges (no gap zero-fill).
+/// or no pool mapping). With `VICTORY_MAPPED_READ`, only via [`mapped_read::read_whole`] (pin).
 fn read_mapped_direct(memory: &PoolTable, at: usize, out: &mut [u8]) -> Option<bool> {
+    if super::mapped_read::wanted() {
+        return super::mapped_read::read_whole(memory, at, out);
+    }
     let before = memory.generation();
-    let whole = if super::mapped_read::wanted() {
-        memory.read_mapped_whole_with(at, out, read_span_direct)?
-    } else {
-        memory.read_mapped_with(at, out, read_span_direct)?
-    };
+    let whole = memory.read_mapped_with(at, out, read_span_direct)?;
     direct_accept(memory, before, whole)
 }
 
