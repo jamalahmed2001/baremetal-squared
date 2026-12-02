@@ -960,11 +960,16 @@ pub(crate) fn decommit(base: usize, len: usize) -> bool {
             ok = false;
             continue;
         }
-        // shortcut: zeroing touches every page it zeroes, also those never written; skip pages
-        // never touched (mincore) if a title decommits large ranges it did not use.
+        // Windows recommit-zero: alone pool-backed pages are zeroed here. Aliased pages keep
+        // bytes by default (guess); MEM_STRICT=1 zeros them too so a later commit is fresh.
+        let strict = victory_platform::mem_strict::MemStrictMode::configured()
+            == victory_platform::mem_strict::MemStrictMode::On;
         for k in (from - at) / PAGE..(to - at).div_ceil(PAGE) {
             let alone = |a: &Addresses| a.as_slice().len() == 1;
-            if slice.pool.backs && physical.shown.get(&slice.key(k)).is_some_and(alone) {
+            let shown = physical.shown.get(&slice.key(k));
+            let zero = slice.pool.backs
+                && (strict || shown.is_some_and(alone));
+            if zero {
                 let (a, b) = ((at + k * PAGE).max(from), (at + (k + 1) * PAGE).min(to));
                 // SAFETY: read-write just above.
                 unsafe { std::ptr::write_bytes(a as *mut u8, 0, b - a) };

@@ -120,6 +120,16 @@ fn detile_safe_mode() -> DetileSafeMode {
     })
 }
 
+fn mem_strict_applies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("VICTORY_MEM_STRICT").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "ON" | "check" | "CHECK")
+        )
+    })
+}
+
 /// Page-rounded NoCopy bounds for `tiled..+tiled_len`. Pads are bytes before/after the span
 /// that the wrap would also cover (neighbour heap risk).
 fn detile_nocopy_bounds(tiled: usize, tiled_len: usize) -> Option<(usize /*start*/, usize /*wrap_len*/, usize /*pad_before*/, usize /*pad_after*/)> {
@@ -1953,7 +1963,7 @@ impl Metal {
         let Some((start, wrap_len, pad_before, pad_after)) = detile_nocopy_bounds(ptr, tiled_len) else {
             return false;
         };
-        let stage = detile_use_host_staging(pad_before, pad_after);
+        let mut stage = detile_use_host_staging(pad_before, pad_after);
         if !stage
             && (pad_before > 0 || pad_after > 0)
             && crate::guest_write::tracing_on()
@@ -1966,6 +1976,16 @@ impl Metal {
                 wrap_len,
                 "guest-write: GPU detile NoCopy wrap covers bytes outside the tiled span (neighbour pages)"
             );
+        }
+        // MEM_STRICT: page-rounded NoCopy past the tiled span → force staging (fail closed).
+        if !stage && (pad_before > 0 || pad_after > 0) && mem_strict_applies() {
+            tracing::warn!(
+                site = "gpu-detile-nocopy",
+                pad_before,
+                pad_after,
+                "VICTORY_MEM_STRICT: host wrap covers bytes past allocation end"
+            );
+            stage = true;
         }
         // SAFE: CPU gather + replaceRegion. Avoids neighbour NoCopy and avoids a detile blit CB
         // that title CBs wait on via blit_event (dsafe-a: passes=0 CB timed out on that wait).

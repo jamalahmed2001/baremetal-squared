@@ -178,8 +178,26 @@ pub unsafe fn flush_icache(addr: *mut u8, len: usize) {
 /// # Safety
 /// The range must lie in a reservation of the caller.
 pub unsafe fn commit(addr: *mut u8, len: usize, prot: Protect) -> io::Result<()> {
+    // Only a transition from no-access (or unmapped) is "fresh"; re-commit of
+    // live pages must keep bytes, as Windows does. Aliased-pool decommit leaves
+    // stale bytes behind NO_ACCESS — MEM_STRICT catches that on the way back.
+    let fresh = query(addr as usize).is_none_or(|r| r.protect == Protect::NO_ACCESS);
     // SAFETY: forwarded from the caller.
-    unsafe { protect(addr, len, prot) }.map(|_| ())
+    unsafe { protect(addr, len, prot) }?;
+    if fresh && crate::mem_strict::MemStrictMode::configured().applies() {
+        let writable = prot == Protect::READ_WRITE || prot == Protect::READ_WRITE_EXECUTE;
+        if !writable {
+            // SAFETY: briefly RW so check/zero can touch the fresh pages.
+            unsafe { protect(addr, len, Protect::READ_WRITE) }?;
+        }
+        // SAFETY: range is writable for the strict pass.
+        unsafe { crate::mem_strict::after_fresh_commit(addr, len) };
+        if !writable {
+            // SAFETY: restore the caller's protection.
+            unsafe { protect(addr, len, prot) }?;
+        }
+    }
+    Ok(())
 }
 
 /// Sets the protection of a range and returns the first page's previous one.
@@ -250,6 +268,7 @@ pub unsafe fn decommit(addr: *mut u8, len: usize) -> io::Result<()> {
 /// # Safety
 /// The range must be the caller's, and not used afterwards.
 pub unsafe fn release(addr: *mut u8, len: usize) -> io::Result<()> {
+    // Under MEM_STRICT=1 title frees go through `release_or_quarantine` first.
     super::note_mem_event("release", addr as usize, len);
     // SAFETY: forwarded from the caller.
     check("mach_vm_deallocate", unsafe {

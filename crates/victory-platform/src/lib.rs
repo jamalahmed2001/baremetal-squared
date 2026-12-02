@@ -14,6 +14,8 @@ pub mod host_writes;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod mem;
 #[cfg(any(windows, target_os = "macos"))]
+pub mod mem_strict;
+#[cfg(any(windows, target_os = "macos"))]
 pub mod qos;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod sync;

@@ -416,8 +416,8 @@ pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32)
         if tracing_owners() {
             lock(&REGION_OWNERS).remove(&(address as usize));
         }
-        // SAFETY: a region this shim made.
-        unsafe { mem::release(address.cast(), len) }.is_ok()
+        // SAFETY: a region this shim made; MEM_STRICT may quarantine before unmap.
+        unsafe { victory_platform::mem_strict::release_or_quarantine(address.cast(), len) }.is_ok()
     } else if kind & MEM_DECOMMIT != 0 {
         let at = address as usize;
         // Size 0 is the rest of the region (all of it from its base), as on Windows; a range

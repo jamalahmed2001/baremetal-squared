@@ -2185,15 +2185,26 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let tiled_ptr = tiled.as_ptr();
         // Store through pool.base under the mapping lock while `_buffer` retains the wrap:
         // same pages the submit-time resolve saw; no guest-VA re-resolve after a remap.
-        let wrote = pools.with_linear_mapping(address, size, |_pool, at, _mapped_at| {
-            victory_platform::mem::note_title_write("texture_copy_back", at as usize, tiled_len);
+        let wrote = pools.with_linear_mapping(address, size, |pool, at, _mapped_at| {
+            let alloc_end = pool.base.saturating_add(pool.len);
+            let max = alloc_end.saturating_sub(at as usize);
+            let n = victory_platform::mem_strict::clamp_write_len(
+                "texture_copy_back",
+                at as usize,
+                tiled_len,
+                max,
+            );
+            if n == 0 {
+                return;
+            }
+            victory_platform::mem::note_title_write("texture_copy_back", at as usize, n);
             victory_platform::host_writes::note_host_write(
                 victory_platform::host_writes::HostWriter::TextureCopyBack,
                 at as usize,
-                tiled_len,
+                n,
             );
-            // SAFETY: `at` is pool.base+offset for `size` bytes; pool wrap retained by `_buffer`.
-            unsafe { std::ptr::copy_nonoverlapping(tiled_ptr, at.cast_mut(), tiled_len) };
+            // SAFETY: `at` is pool.base+offset; n ≤ remaining pool bytes; wrap retained by `_buffer`.
+            unsafe { std::ptr::copy_nonoverlapping(tiled_ptr, at.cast_mut(), n) };
         });
         if wrote.is_none() {
             #[cfg(target_os = "macos")]
