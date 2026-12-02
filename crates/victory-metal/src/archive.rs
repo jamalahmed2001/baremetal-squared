@@ -301,6 +301,7 @@ impl Archive {
 
     fn worker(weak: std::sync::Weak<Archive>) {
         // Utility QoS under PIPE_ASYNC so a multi-second serialize yields to title / compile work.
+        // Same as perf/next regardless of VICTORY_THREAD_QOS (flag-off must match).
         if pipe_async_on() {
             const QOS_CLASS_UTILITY: u32 = 0x11;
             unsafe extern "C" {
