@@ -1,28 +1,5 @@
-/* Shared n_fma* for BAREMETAL_LIFT_NATIVE_FMA lifts. Same NaN rules as h_fma* / fma1f. */
+/* Shared n_fma* for BAREMETAL_LIFT_NATIVE_FMA lifts. Uses fma1f/fma1d from rt.h. */
 #include "rt.h"
-
-static float nan3f(float r, float a, float b, float c) {
-  u32 br, ba, bb, bc; memcpy(&br, &r, 4); memcpy(&ba, &a, 4); memcpy(&bb, &b, 4); memcpy(&bc, &c, 4);
-  if ((br << 1) > 0xFF000000u && (ba << 1) <= 0xFF000000u && (bb << 1) <= 0xFF000000u && (bc << 1) <= 0xFF000000u) br = 0xFFC00000u;
-  memcpy(&r, &br, 4); return r;
-}
-static double nan3d(double r, double a, double b, double c) {
-  u64 br, ba, bb, bc; memcpy(&br, &r, 8); memcpy(&ba, &a, 8); memcpy(&bb, &b, 8); memcpy(&bc, &c, 8);
-  if ((br << 1) > 0xFFE0000000000000ull && (ba << 1) <= 0xFFE0000000000000ull && (bb << 1) <= 0xFFE0000000000000ull && (bc << 1) <= 0xFFE0000000000000ull) br = 0xFFF8000000000000ull;
-  memcpy(&r, &br, 8); return r;
-}
-static float fma1f(float a, float b, float c, int ng, int sc) {
-  if (a != a) return a;
-  if (b != b) return b;
-  if (c != c) return c;
-  return nan3f(fmaf(ng ? -a : a, b, sc ? -c : c), a, b, c);
-}
-static double fma1d(double a, double b, double c, int ng, int sc) {
-  if (a != a) return a;
-  if (b != b) return b;
-  if (c != c) return c;
-  return nan3d(fma(ng ? -a : a, b, sc ? -c : c), a, b, c);
-}
 
 X128 n_fma_ps(X128 a, X128 b, X128 c, int ng, int sc) {
   X128 r; for (int k = 0; k < 4; k++) r.f[k] = fma1f(a.f[k], b.f[k], c.f[k], ng, sc); return r;
