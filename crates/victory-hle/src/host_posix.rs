@@ -232,6 +232,12 @@ fn region_at(at: usize) -> Option<(usize, usize)> {
         .filter(|&(base, len)| at < base + len)
 }
 
+/// `VirtualAlloc` / `XMemVirtualAlloc` region covering `at` (for av-trace owners).
+pub(crate) fn region_covering(at: usize) -> Option<Held> {
+    let (base, len) = region_at(at)?;
+    Some(region_held("region", (base, len), base))
+}
+
 fn region_held(what: &'static str, (base, len): (usize, usize), owner_at: usize) -> Held {
     Held {
         what,
