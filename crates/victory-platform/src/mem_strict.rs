@@ -73,30 +73,80 @@ fn check_mismatch(site: &str, detail: &str) -> ! {
     panic!("VICTORY_MEM_STRICT=check mismatch at {site}: {detail}");
 }
 
+/// Whether zeroing `[addr, addr+len)` is safe (no other live mapping of these pages).
+///
+/// Default true (anonymous). `victory-hle` registers a checker over the physical-page
+/// `shown` table so aliased pool pages refuse zero (same rule as decommit).
+pub type MayZeroChecker = unsafe fn(addr: *mut u8, len: usize) -> bool;
+
+static MAY_ZERO: OnceLock<MayZeroChecker> = OnceLock::new();
+
+pub fn set_may_zero_checker(f: MayZeroChecker) {
+    let _ = MAY_ZERO.set(f);
+}
+
+/// # Safety
+/// `addr` must cover `len` readable/writable bytes of a title mapping the caller owns.
+pub unsafe fn may_zero_range(addr: *mut u8, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    match MAY_ZERO.get() {
+        // SAFETY: checker contract matches the caller’s mapping.
+        Some(f) => unsafe { f(addr, len) },
+        None => true,
+    }
+}
+
 /// # Safety
 /// `[addr, addr+len)` must be mapped writable by the caller.
 pub unsafe fn after_fresh_commit(addr: *mut u8, len: usize) {
     if len == 0 {
         return;
     }
-    match MemStrictMode::configured() {
-        MemStrictMode::Off => {}
-        MemStrictMode::Check => {
-            // Off leaves the bytes; On would zero. Shadow On and compare.
-            // SAFETY: caller owns a readable mapping of this range.
-            let stale = unsafe { page_has_nonzero(addr, len) };
-            if stale {
-                FRESH_NONZERO.fetch_add(1, Ordering::Relaxed);
-                check_mismatch(
-                    "after_fresh_commit",
-                    &format!("On would zero non-zero fresh page at {addr:p} len={len:#x}"),
-                );
+    let mode = MemStrictMode::configured();
+    if mode == MemStrictMode::Off {
+        return;
+    }
+    // Page-sized steps so may_zero / On zero / check probe agree over the whole range.
+    let page = crate::mem::page_size().max(1);
+    let mut off = 0usize;
+    while off < len {
+        let at = (addr as usize).wrapping_add(off);
+        let n = {
+            let mis = at % page;
+            if mis == 0 {
+                page.min(len - off)
+            } else {
+                (page - mis).min(len - off)
+            }
+        };
+        // SAFETY: within the caller's mapping.
+        let p = unsafe { addr.add(off) };
+        // SAFETY: as above.
+        let allowed = unsafe { may_zero_range(p, n) };
+        match mode {
+            MemStrictMode::Off => {}
+            MemStrictMode::On => {
+                if allowed {
+                    // SAFETY: writable fresh commit range; alone (or anonymous).
+                    unsafe { std::ptr::write_bytes(p, 0, n) };
+                }
+            }
+            MemStrictMode::Check => {
+                // Off leaves bytes; On zeros only when may_zero. Whole chunk, not a 4 KiB sample.
+                // SAFETY: readable mapping.
+                let stale = unsafe { page_has_nonzero(p, n) };
+                if allowed && stale {
+                    FRESH_NONZERO.fetch_add(1, Ordering::Relaxed);
+                    check_mismatch(
+                        "after_fresh_commit",
+                        &format!("On would zero non-zero fresh page at {p:p} len={n:#x}"),
+                    );
+                }
             }
         }
-        MemStrictMode::On => {
-            // SAFETY: caller owns a writable mapping of this range.
-            unsafe { std::ptr::write_bytes(addr, 0, len) };
-        }
+        off += n;
     }
 }
 
@@ -261,14 +311,24 @@ fn flush_shadow_quarantine(force: bool) {
 }
 
 /// # Safety
-/// `addr` must cover `len` readable bytes.
+/// `addr` must cover `len` readable bytes. Scans the whole range (s175).
 unsafe fn page_has_nonzero(addr: *const u8, len: usize) -> bool {
-    let probe = len.min(0x1000);
-    for i in 0..probe {
+    let mut i = 0usize;
+    // Word-stride then byte tail — still covers every byte of `len`.
+    while i + std::mem::size_of::<usize>() <= len {
+        // SAFETY: aligned or unaligned read within the mapping.
+        let w = unsafe { addr.add(i).cast::<usize>().read_unaligned() };
+        if w != 0 {
+            return true;
+        }
+        i += std::mem::size_of::<usize>();
+    }
+    while i < len {
         // SAFETY: within the caller's mapping.
         if unsafe { addr.add(i).read() } != 0 {
             return true;
         }
+        i += 1;
     }
     false
 }
@@ -294,6 +354,22 @@ mod tests {
         assert!(unsafe { page_has_nonzero(buf.as_ptr(), buf.len()) });
         buf[17] = 0;
         assert!(!unsafe { page_has_nonzero(buf.as_ptr(), buf.len()) });
+    }
+
+    #[test]
+    fn nonzero_probe_covers_past_first_page() {
+        let mut buf = vec![0u8; 0x1800];
+        buf[0x1400] = 1;
+        // SAFETY: owned buffer; must not stop at 0x1000.
+        assert!(unsafe { page_has_nonzero(buf.as_ptr(), buf.len()) });
+        buf[0x1400] = 0;
+        assert!(!unsafe { page_has_nonzero(buf.as_ptr(), buf.len()) });
+    }
+
+    #[test]
+    fn may_zero_defaults_true_without_checker() {
+        // SAFETY: null+0 is the empty range.
+        assert!(unsafe { may_zero_range(std::ptr::null_mut(), 0) });
     }
 
     #[test]

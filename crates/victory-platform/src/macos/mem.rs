@@ -180,8 +180,8 @@ pub unsafe fn flush_icache(addr: *mut u8, len: usize) {
 /// The range must lie in a reservation of the caller.
 pub unsafe fn commit(addr: *mut u8, len: usize, prot: Protect) -> io::Result<()> {
     // Only a transition from no-access (or unmapped) is "fresh"; re-commit of
-    // live pages must keep bytes, as Windows does. Aliased-pool decommit leaves
-    // stale bytes behind NO_ACCESS — MEM_STRICT catches that on the way back.
+    // live pages must keep bytes, as Windows does. MEM_STRICT may zero fresh
+    // pages only when may_zero_range allows (never aliased pool pages).
     let fresh = query(addr as usize).is_none_or(|r| r.protect == Protect::NO_ACCESS);
     // SAFETY: forwarded from the caller.
     unsafe { protect(addr, len, prot) }?;

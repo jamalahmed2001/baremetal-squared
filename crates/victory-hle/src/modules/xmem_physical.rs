@@ -507,9 +507,57 @@ static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
 });
 
 fn physical() -> MutexGuard<'static, Physical> {
+    ensure_may_zero_checker();
     // shortcut: fixed-address VM changes and observer updates share this lock, use range locks if
     // unrelated concurrent mappings contend. Readers must not see stale mappings after a change.
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn ensure_may_zero_checker() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        victory_platform::mem_strict::set_may_zero_checker(may_zero_checker);
+    });
+}
+
+/// True when zeroing `[addr, addr+len)` cannot corrupt another live title mapping of the same
+/// pool pages (MEM_STRICT / decommit share this rule — s151/s175).
+unsafe fn may_zero_checker(addr: *mut u8, len: usize) -> bool {
+    let physical = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+    range_may_zero_with(&physical, addr as usize, len)
+}
+
+fn range_may_zero_with(physical: &Physical, addr: usize, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let end = match addr.checked_add(len) {
+        Some(e) => e,
+        None => return false,
+    };
+    let first = physical
+        .views
+        .range(..addr)
+        .next_back()
+        .filter(|(at, (size, _))| *at + *size > addr);
+    for (&at, (size, slice)) in first.into_iter().chain(physical.views.range(addr..end)) {
+        let from = at.max(addr);
+        let to = (at + size).min(end);
+        if from >= to {
+            continue;
+        }
+        // Only pool-backed alone pages may be zeroed (matches prior decommit alone guard).
+        if !slice.pool.backs {
+            return false;
+        }
+        for k in (from - at) / PAGE..(to - at).div_ceil(PAGE) {
+            match physical.shown.get(&slice.key(k)) {
+                Some(a) if a.as_slice().len() == 1 => {}
+                _ => return false,
+            }
+        }
+    }
+    true
 }
 
 // `VICTORY_TRACE_OWNERS=1` (docs/native-host.md, "Bring-up diagnostics"): who made the views,
@@ -1010,15 +1058,11 @@ pub(crate) fn decommit(base: usize, len: usize) -> bool {
             ok = false;
             continue;
         }
-        // shortcut: zeroing touches every page it zeroes, also those never written; skip pages
-        // never touched (mincore) if a title decommits large ranges it did not use.
-        // Alone only: zeroing a page that other VAs still show would corrupt those aliases
-        // (s151). MEM_STRICT zeros on the later NO_ACCESS→commit instead.
+        // Zero alone pool pages only — same `range_may_zero_with` as MEM_STRICT fresh commit (s175).
         for k in (from - at) / PAGE..(to - at).div_ceil(PAGE) {
-            let alone = |a: &Addresses| a.as_slice().len() == 1;
-            if slice.pool.backs && physical.shown.get(&slice.key(k)).is_some_and(alone) {
-                let (a, b) = ((at + k * PAGE).max(from), (at + (k + 1) * PAGE).min(to));
-                // SAFETY: read-write just above.
+            let (a, b) = ((at + k * PAGE).max(from), (at + (k + 1) * PAGE).min(to));
+            if range_may_zero_with(&physical, a, b - a) {
+                // SAFETY: read-write just above; alone in `shown`.
                 unsafe { std::ptr::write_bytes(a as *mut u8, 0, b - a) };
             }
         }
