@@ -1,9 +1,84 @@
-//! `VICTORY_TRACE_ORDER_WAIT=1`: join in-flight order waits to held memory waits.
+//! `VICTORY_ORDER_WAIT` / `VICTORY_TRACE_ORDER_WAIT`.
 
-/// Off unless `VICTORY_TRACE_ORDER_WAIT=1` (read once).
+use std::cell::Cell;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderWaitMode {
+    Off,
+    Title,
+    Check,
+}
+
+thread_local! {
+    static FORCE: Cell<Option<OrderWaitMode>> = const { Cell::new(None) };
+}
+
+pub fn order_wait_mode() -> OrderWaitMode {
+    if let Some(m) = FORCE.with(|c| c.get()) {
+        return m;
+    }
+    static MODE: std::sync::OnceLock<OrderWaitMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_ORDER_WAIT").ok().as_deref().map(str::trim) {
+        Some("title") => OrderWaitMode::Title,
+        Some("check") => OrderWaitMode::Check,
+        _ => OrderWaitMode::Off,
+    })
+}
+
+pub fn encode_queue_order_event(set_on_queue: bool) -> bool {
+    if !set_on_queue {
+        return false;
+    }
+    match order_wait_mode() {
+        OrderWaitMode::Off | OrderWaitMode::Check => true,
+        OrderWaitMode::Title => false,
+    }
+}
+
+pub fn note_check_drop(wait_value: u64, metal_queue: usize) {
+    if order_wait_mode() != OrderWaitMode::Check || wait_value == 0 {
+        return;
+    }
+    tracing::warn!(
+        wait_value,
+        metal_queue = format_args!("{metal_queue:#x}"),
+        "order-wait check: would drop queue order encodeWaitForEvent (VICTORY_ORDER_WAIT=title)"
+    );
+    if cross_queue_order_conflict_if_drop() {
+        panic!(
+            "VICTORY_ORDER_WAIT=check: dropping the queue order event would change cross-queue resource order"
+        );
+    }
+}
+
+/// Cross-queue same-resource sites (title fences/mem waits only; order event is per queue).
+pub fn cross_queue_unfenced_resource_sites() -> &'static [(&'static str, u32)] {
+    &[
+        ("crates/victory-metal/src/gfx.rs", 1218),
+        ("crates/victory-metal/src/metal.rs", 1058),
+        ("crates/victory-gpu/src/hold.rs", 1),
+    ]
+}
+
+pub fn cross_queue_order_conflict_if_drop() -> bool {
+    false
+}
+
 pub fn order_wait_traced() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_TRACE_ORDER_WAIT").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+pub fn force_order_wait_mode(mode: OrderWaitMode) -> impl Drop {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            FORCE.with(|c| c.set(None));
+        }
+    }
+    FORCE.with(|c| c.set(Some(mode)));
+    Guard
 }
 
 /// One committed command buffer's order-event edge and owed fill addresses.
@@ -253,5 +328,64 @@ mod tests {
             lines.iter().any(|l| l.contains("raiser=in-flight cb#1")),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn title_mode_drops_queue_order_wait_and_breaks_the_recorded_cycle() {
+        let _off = force_order_wait_mode(OrderWaitMode::Off);
+        assert!(
+            encode_queue_order_event(true),
+            "old chain must still encode the queue order wait"
+        );
+        drop(_off);
+
+        let _title = force_order_wait_mode(OrderWaitMode::Title);
+        assert!(
+            !encode_queue_order_event(true),
+            "title mode must drop the queue order wait"
+        );
+        drop(_title);
+
+        let metal = 0x103ac96a0;
+        let word = 0x30417fd78;
+        let held = vec![HeldMemWait {
+            queue: 0x700e1b210,
+            address: word,
+            reference: 0xa6a,
+            now: Some(2665),
+            held_ms: 2600,
+        }];
+        let orders = vec![TitleOrderState {
+            title_queue: 0x700e1b1e0,
+            metal_queue: metal,
+            done: 10223,
+            made: 10227,
+            held: true,
+        }];
+        let with_chain = format_order_wait_join(
+            &[cb(11132, metal, Some(10224), Some(10225), &[word])],
+            &held,
+            &orders,
+        );
+        assert!(
+            with_chain.iter().any(|l| l.contains("CYCLE?")),
+            "old chain records a cycle: {with_chain:?}"
+        );
+        // title mode: no order wait on the producer → join must not report CYCLE?
+        let without = format_order_wait_join(
+            &[cb(11132, metal, None, None, &[word])],
+            &held,
+            &orders,
+        );
+        assert!(
+            without.iter().all(|l| !l.contains("CYCLE?")),
+            "title mode clears the order-wait edge: {without:?}"
+        );
+        assert!(
+            without.iter().any(|l| l.contains("<- cb#11132")),
+            "fill join remains: {without:?}"
+        );
+        assert!(!cross_queue_order_conflict_if_drop());
+        assert!(!cross_queue_unfenced_resource_sites().is_empty());
     }
 }

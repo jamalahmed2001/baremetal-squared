@@ -2429,16 +2429,26 @@ impl GraphicsBackend for Metal {
         // the pool's set on the queue, the title's buffers), so Metal cannot order them: this
         // command buffer starts after the previous one finished, and each encoder after the one
         // before. `VICTORY_SYNC_MODEL` always chains encoders with an MTLFence (Johnny metal-bridge).
+        // `VICTORY_ORDER_WAIT=title` drops the queue shared-event chain: same-queue order is Metal's
+        // serial commit order; cross-queue order is the title's fences / memory waits only.
         let set_on_queue = queue.1.get();
         let sync_fence = sync_model_fence();
-        // Capture the order-event wait/signal for this submission (first CB waits, last signals).
+        let chain_order = crate::order_wait::encode_queue_order_event(set_on_queue);
+        let queue_id_for_order = Retained::as_ptr(&queue.0) as *const u8 as usize;
         let (submission_order_wait, submission_order_signal) = if set_on_queue {
             let n = queue.3.get();
-            queue.3.set(n + 1);
             if n > 0 {
-                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), n);
+                crate::order_wait::note_check_drop(n, queue_id_for_order);
             }
-            ((n > 0).then_some(n), Some(n + 1))
+            if chain_order {
+                queue.3.set(n + 1);
+                if n > 0 {
+                    cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), n);
+                }
+                ((n > 0).then_some(n), Some(n + 1))
+            } else {
+                (None, None)
+            }
         } else {
             (None, None)
         };
@@ -2598,7 +2608,7 @@ impl GraphicsBackend for Metal {
                 }
             }
         }
-        if set_on_queue {
+        if chain_order {
             cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
         }
         // The refused passes' fills, in the GPU's order: after the passes that ran, before this
@@ -2607,7 +2617,7 @@ impl GraphicsBackend for Metal {
             let _ = self.encode_blit(&cb, &refused_fills, order);
         }
         let mut events = Vec::with_capacity(work.signals.len() + 1);
-        if set_on_queue {
+        if chain_order {
             events.push((queue.2.clone(), queue.3.get()));
         }
         for (f, v) in work.signals {
