@@ -248,12 +248,19 @@ pub(crate) fn classify_heaps(jobs: &[HeapClassifyJob], threads: usize) -> Vec<Ve
     }
 }
 
+/// Completion latch for one classify batch: `left` + panic list live under the same mutex as
+/// `done` (s133: Atomic outside the Condvar lost wakeups; worker panic left the caller hung).
+struct PersistLatch {
+    left: usize,
+    panics: Vec<String>,
+}
+
 /// One classify batch handed to the persistent worker set.
 struct PersistBatch {
     jobs: Arc<Vec<HeapClassifyJob>>,
     next: AtomicUsize,
     out: Mutex<Vec<(usize, Vec<usize>)>>,
-    left: AtomicUsize,
+    latch: Mutex<PersistLatch>,
     done: Condvar,
 }
 
@@ -281,6 +288,33 @@ fn persist_pool() -> &'static PersistPool {
     })
 }
 
+fn persist_finish(batch: &PersistBatch, panic_msg: Option<String>) {
+    let mut g = batch.latch.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(msg) = panic_msg {
+        g.panics.push(msg);
+    }
+    debug_assert!(g.left > 0);
+    g.left -= 1;
+    if g.left == 0 {
+        batch.done.notify_one();
+    }
+}
+
+fn persist_worker_body(batch: &PersistBatch) {
+    loop {
+        let i = batch.next.fetch_add(1, Ordering::Relaxed);
+        if i >= batch.jobs.len() {
+            break;
+        }
+        let v = classify_heap(&batch.jobs[i]);
+        batch
+            .out
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((i, v));
+    }
+}
+
 fn persist_worker(rx: Arc<Mutex<Receiver<PersistMsg>>>) {
     loop {
         let msg = {
@@ -290,21 +324,23 @@ fn persist_worker(rx: Arc<Mutex<Receiver<PersistMsg>>>) {
         let Ok(PersistMsg::Run(batch)) = msg else {
             break;
         };
-        loop {
-            let i = batch.next.fetch_add(1, Ordering::Relaxed);
-            if i >= batch.jobs.len() {
-                break;
-            }
-            let v = classify_heap(&batch.jobs[i]);
-            batch
-                .out
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((i, v));
-        }
-        if batch.left.fetch_sub(1, Ordering::AcqRel) == 1 {
-            batch.done.notify_one();
-        }
+        let panic_msg = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            persist_worker_body(&batch);
+        })) {
+            Ok(()) => None,
+            Err(payload) => Some(persist_panic_message(payload)),
+        };
+        persist_finish(&batch, panic_msg);
+    }
+}
+
+fn persist_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "box Any".to_string()
     }
 }
 
@@ -323,7 +359,10 @@ fn persist_classify(jobs: &[HeapClassifyJob], threads: usize) -> Vec<Vec<usize>>
         jobs: Arc::new(jobs.to_vec()),
         next: AtomicUsize::new(0),
         out: Mutex::new(Vec::with_capacity(jobs.len())),
-        left: AtomicUsize::new(threads),
+        latch: Mutex::new(PersistLatch {
+            left: threads,
+            panics: Vec::new(),
+        }),
         done: Condvar::new(),
     });
     let pool = persist_pool();
@@ -332,25 +371,30 @@ fn persist_classify(jobs: &[HeapClassifyJob], threads: usize) -> Vec<Vec<usize>>
             .send(PersistMsg::Run(Arc::clone(&batch)))
             .expect("victory host pool workers alive");
     }
-    loop {
-        let i = batch.next.fetch_add(1, Ordering::Relaxed);
-        if i >= batch.jobs.len() {
-            break;
+    let caller = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        persist_worker_body(&batch);
+    }));
+    // Join under the latch mutex (s133: completion must not race Condvar wait).
+    {
+        let mut g = batch.latch.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert!(g.left > 0);
+        g.left -= 1;
+        if g.left == 0 {
+            batch.done.notify_one();
+        } else {
+            while g.left != 0 {
+                g = batch.done.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
         }
-        let v = classify_heap(&batch.jobs[i]);
-        batch
-            .out
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((i, v));
+        if !g.panics.is_empty() {
+            panic!(
+                "VICTORY_HOST_POOL=pool: worker panic: {}",
+                g.panics.join("; ")
+            );
+        }
     }
-    if batch.left.fetch_sub(1, Ordering::AcqRel) == 1 {
-        batch.done.notify_one();
-    } else {
-        let mut guard = batch.out.lock().unwrap_or_else(|e| e.into_inner());
-        while batch.left.load(Ordering::Acquire) != 0 {
-            guard = batch.done.wait(guard).unwrap_or_else(|e| e.into_inner());
-        }
+    if let Err(payload) = caller {
+        std::panic::resume_unwind(payload);
     }
     let mut done = std::mem::take(&mut *batch.out.lock().unwrap_or_else(|e| e.into_inner()));
     done.sort_by_key(|&(i, _)| i);
@@ -590,5 +634,18 @@ mod tests {
         assert_eq!(spawn, preferred);
         let inline = map_collect(heaps.len(), 1, |i| classify_heap(&heaps[i]));
         assert_eq!(spawn, inline);
+    }
+
+    #[test]
+    fn persist_classify_stress_no_lost_wakeup() {
+        // s133: Atomic left + Condvar lost wakeups under helper-finishes-first; many iterations.
+        let heaps = model_many_small_heaps(24, 64);
+        let serial = map_collect(heaps.len(), 1, |i| classify_heap(&heaps[i]));
+        for threads in [2usize, 4, 8] {
+            for _ in 0..200 {
+                let pooled = persist_classify(&heaps, threads);
+                assert_eq!(serial, pooled, "threads={threads}");
+            }
+        }
     }
 }
