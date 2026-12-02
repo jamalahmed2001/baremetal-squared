@@ -1475,6 +1475,7 @@ fn submit_now(queue: This, lists: &mut Lists<'_>) {
         let mut snap = None;
         let mut serial: Option<Vec<Vec<super::exec::Effect>>> = None;
         let mut flag_off: Option<Vec<super::exec::FlagOffOp>> = None;
+        let mut flag_off_queues: Option<Vec<(usize, Vec<crate::hold::ItemShape>)>> = None;
         with_title_kind(Metric::HoldSubmit, |t| {
             let qid = queue as usize;
             let mut queues = t.pending_queues();
@@ -1519,6 +1520,11 @@ fn submit_now(queue: This, lists: &mut Lists<'_>) {
                 super::exec::begin_flag_off_record();
                 let _ = t.pump_flag_off_for_check();
                 flag_off = Some(super::exec::end_flag_off_record());
+                flag_off_queues = Some(t.held_queue_shapes());
+                // Clear flag-off leftovers so on-path COMMIT puts into an empty held.
+                for q in t.pending_queues() {
+                    let _ = t.take_queue_fifo(q);
+                }
             }
             let _ = t.host.publish_remirror_snap();
             jobs = Some(taken);
@@ -1540,27 +1546,29 @@ fn submit_now(queue: This, lists: &mut Lists<'_>) {
                 }
             }
         }
-        if let Some(flag_off) = flag_off {
+        if let Some(ref flag_off) = flag_off {
             let flat: Vec<_> = jobs.iter().flat_map(|j| j.effects.iter().cloned()).collect();
-            super::exec::assert_split_matches_flag_off(&flat, &flag_off);
+            super::exec::assert_split_matches_flag_off(&flat, flag_off);
+        }
+        super::exec::with_commit(|| {
             with_title_kind(Metric::HoldSubmit, |t| {
+                for job in &mut jobs {
+                    t.commit_effects(&job.effects, &mut job.fifo);
+                    t.put_queue_fifo(job.queue, std::mem::take(&mut job.fifo));
+                }
+                if let Some(off_q) = flag_off_queues {
+                    let on_q = t.held_queue_shapes();
+                    if on_q != off_q {
+                        panic!(
+                            "VICTORY_EXEC=split-check: held queues after COMMIT ≠ flag-off pump on={on_q:?} off={off_q:?}"
+                        );
+                    }
+                }
                 if let Some(n) = named.take() {
                     t.let_named_go(n);
                 }
             });
-        } else {
-            super::exec::with_commit(|| {
-                with_title_kind(Metric::HoldSubmit, |t| {
-                    for job in jobs {
-                        t.commit_effects(&job.effects);
-                        t.put_queue_fifo(job.queue, job.fifo);
-                    }
-                    if let Some(n) = named.take() {
-                        t.let_named_go(n);
-                    }
-                });
-            });
-        }
+        });
     } else if exec_title_free && !abandoned {
         // TITLE released: per-queue FIFO ownership; guest with_title waits on encoding_active.
         let ptr = PACKET_TITLE.load(Ordering::Acquire);

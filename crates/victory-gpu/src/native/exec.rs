@@ -88,33 +88,25 @@ fn effect_to_flag_off(e: &Effect) -> FlagOffOp {
     }
 }
 
-/// Fail closed when on-path split effects disagree with a recorded flag-off pump.
+/// Fail closed when on-path ExecutePiece effects disagree with a recorded flag-off pump.
+/// Signal/Retire retention is checked via held queue shapes after COMMIT (a failed Present
+/// never records a submit op but must stay on both FIFOs).
 pub(crate) fn assert_split_matches_flag_off(split: &[Effect], flag_off: &[FlagOffOp]) {
-    let mut on: Vec<FlagOffOp> = split.iter().map(effect_to_flag_off).collect();
-    let mut off: Vec<FlagOffOp> = flag_off.to_vec();
-    // Pump may interleave queues; compare submit multisets. RetireWait order differs
-    // (translate inline vs pump batch) — compare retire token sets separately.
-    let on_retire: HashSet<usize> = on
+    let mut on: Vec<FlagOffOp> = split
         .iter()
-        .filter_map(|o| match o {
-            FlagOffOp::Retire { token } => Some(*token),
-            _ => None,
-        })
+        .map(effect_to_flag_off)
+        .filter(|o| matches!(o, FlagOffOp::Piece { .. }))
         .collect();
-    let off_retire: HashSet<usize> = off
+    let mut off: Vec<FlagOffOp> = flag_off
         .iter()
-        .filter_map(|o| match o {
-            FlagOffOp::Retire { token } => Some(*token),
-            _ => None,
-        })
+        .filter(|o| matches!(o, FlagOffOp::Piece { .. }))
+        .cloned()
         .collect();
-    on.retain(|o| !matches!(o, FlagOffOp::Retire { .. }));
-    off.retain(|o| !matches!(o, FlagOffOp::Retire { .. }));
     on.sort();
     off.sort();
-    if on != off || on_retire != off_retire {
+    if on != off {
         panic!(
-            "VICTORY_EXEC=split-check: split≠flag-off pump submit on={on:?} off={off:?} retire_on={on_retire:?} retire_off={off_retire:?}"
+            "VICTORY_EXEC=split-check: split≠flag-off pump pieces on={on:?} off={off:?}"
         );
     }
 }
@@ -920,16 +912,21 @@ pub(crate) fn split_queue(title: &mut Title<Metal>, queue: usize) {
     } else {
         None
     };
-    // Flag-off path: put FIFO clones back, promote_waits+pump (records submit ops).
-    let flag_off = if checking {
+    // Flag-off path: put FIFO clones back, promote_waits+pump (records submit ops + queues).
+    let (flag_off, flag_off_queues) = if checking {
         for j in &jobs {
             title.put_queue_fifo(j.queue, j.fifo.clone());
         }
         begin_flag_off_record();
         let _ = title.pump_flag_off_for_check();
-        Some(end_flag_off_record())
+        let ops = end_flag_off_record();
+        let shapes = title.held_queue_shapes();
+        for q in title.pending_queues() {
+            let _ = title.take_queue_fifo(q);
+        }
+        (Some(ops), Some(shapes))
     } else {
-        None
+        (None, None)
     };
     let _ = title.host.publish_remirror_snap();
     with_translate_gate(|| {
@@ -947,16 +944,22 @@ pub(crate) fn split_queue(title: &mut Title<Metal>, queue: usize) {
             }
         }
     }
-    if let Some(flag_off) = flag_off {
+    if let Some(ref flag_off) = flag_off {
         let flat: Vec<Effect> = jobs.iter().flat_map(|j| j.effects.iter().cloned()).collect();
-        assert_split_matches_flag_off(&flat, &flag_off);
-        // Flag-off pump already committed; leave held leftovers, drop translated remainders.
-        return;
+        assert_split_matches_flag_off(&flat, flag_off);
     }
     with_commit(|| {
-        for job in jobs {
-            title.commit_effects(&job.effects);
-            title.put_queue_fifo(job.queue, job.fifo);
+        for job in &mut jobs {
+            title.commit_effects(&job.effects, &mut job.fifo);
+            title.put_queue_fifo(job.queue, std::mem::take(&mut job.fifo));
+        }
+        if let Some(off_q) = flag_off_queues {
+            let on_q = title.held_queue_shapes();
+            if on_q != off_q {
+                panic!(
+                    "VICTORY_EXEC=split-check: held queues after COMMIT ≠ flag-off pump on={on_q:?} off={off_q:?}"
+                );
+            }
         }
     });
 }
@@ -1395,6 +1398,7 @@ mod tests {
     fn split_check_matches_flag_off_ops_from_effects() {
         let a = Rc::new(NativeList::<Metal>::default());
         let ptr = Rc::as_ptr(&a) as usize;
+        // Piece-only compare; Signal/Retire checked via held queue shapes after COMMIT.
         let effects = vec![
             Effect::ExecutePiece {
                 queue: 1,
@@ -1404,19 +1408,11 @@ mod tests {
                 token: 9,
                 value: 3,
             },
-            Effect::RetireWait { token: 4 },
         ];
-        let flag_off = vec![
-            FlagOffOp::Retire { token: 4 },
-            FlagOffOp::Signal {
-                token: 9,
-                value: 3,
-            },
-            FlagOffOp::Piece {
-                queue: 1,
-                lists: vec![ptr],
-            },
-        ];
+        let flag_off = vec![FlagOffOp::Piece {
+            queue: 1,
+            lists: vec![ptr],
+        }];
         assert_split_matches_flag_off(&effects, &flag_off);
     }
 
@@ -1429,6 +1425,48 @@ mod tests {
             lists: vec![a],
         }];
         assert_split_matches_flag_off(&effects, &[]);
+    }
+
+    #[test]
+    fn split_commit_requeues_failed_signal_at_front() {
+        use crate::hold::{requeue_signal_front, signal_leaves_queue, Item};
+        use std::time::Instant;
+        assert!(!signal_leaves_queue(false));
+        assert!(signal_leaves_queue(true));
+        // Same rev-push order as commit_effects when signal_held returns false.
+        let later = Rc::new(NativeList::<Metal>::default());
+        let mut fifo = crate::hold::Fifo::<Rc<NativeList<Metal>>>::new();
+        let effects_tail = [
+            Effect::Signal {
+                token: 7,
+                value: 0,
+            },
+            Effect::ExecutePiece {
+                queue: 1,
+                lists: vec![later],
+            },
+        ];
+        for effect in effects_tail.iter().rev() {
+            match effect {
+                Effect::Signal { token, value } => {
+                    requeue_signal_front(&mut fifo, *token, *value);
+                }
+                Effect::ExecutePiece { lists, .. } => {
+                    for list in lists.iter().rev() {
+                        fifo.push_front((
+                            Item::Segment(list.clone(), Vec::new()),
+                            Instant::now(),
+                            true,
+                        ));
+                    }
+                }
+                Effect::RetireWait { .. } => {}
+            }
+        }
+        assert!(
+            matches!(fifo.front().map(|(i, ..)| i), Some(Item::Signal(7, 0))),
+            "failed Signal must be FIFO head for retry"
+        );
     }
 
     #[test]

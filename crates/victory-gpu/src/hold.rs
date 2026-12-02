@@ -91,6 +91,44 @@ pub(crate) enum Item<S> {
     FenceWait(usize, u64),
 }
 
+/// Shared rule for serial pump and split COMMIT: a Signal/Present leaves the FIFO
+/// only when the attempt succeeds (`World::signal` / `signal_held`).
+#[inline]
+pub(crate) fn signal_leaves_queue(succeeded: bool) -> bool {
+    succeeded
+}
+
+/// Push a Signal back to the FIFO front (split COMMIT when [`signal_leaves_queue`] is false).
+pub(crate) fn requeue_signal_front<S>(fifo: &mut Fifo<S>, token: usize, value: u64) {
+    fifo.push_front((Item::Signal(token, value), Instant::now(), true));
+}
+
+/// Shape of a held item for split-check queue compares (no segment payload).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ItemShape {
+    Segment { waits: usize },
+    Signal { token: usize, value: u64 },
+    FenceWait { token: usize, value: u64 },
+}
+
+impl<S> Item<S> {
+    pub(crate) fn shape(&self) -> ItemShape {
+        match self {
+            Item::Segment(_, waits) => ItemShape::Segment {
+                waits: waits.len(),
+            },
+            Item::Signal(token, value) => ItemShape::Signal {
+                token: *token,
+                value: *value,
+            },
+            Item::FenceWait(token, value) => ItemShape::FenceWait {
+                token: *token,
+                value: *value,
+            },
+        }
+    }
+}
+
 /// Work completed by a pump.
 #[derive(Default, Debug, PartialEq, Eq)]
 pub(crate) struct Pumped {
@@ -231,6 +269,24 @@ impl<S> Held<S> {
     }
 
     /// Queue ids that currently hold work.
+    /// Per-queue item shapes (sorted by queue id) for split-check queue compares.
+    pub(crate) fn queue_shapes(&self) -> Vec<(usize, Vec<ItemShape>)> {
+        with_fifo_map(|| {
+            self.queues
+                .iter()
+                .map(|(q, items)| {
+                    (
+                        *q,
+                        items
+                            .iter()
+                            .map(|(item, ..)| item.shape())
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect()
+        })
+    }
+
     pub(crate) fn pending_queues(&self) -> Vec<usize> {
         with_fifo_map(|| self.queues.keys().copied().collect())
     }
@@ -402,7 +458,8 @@ fn pump_fifo_limited<S>(queue: usize, items: &mut Fifo<S>, w: &mut World<S>, max
                             break;
                         }
                     }
-                    (w.signal)(*token, *value)
+                    // Pop only when signal succeeds (same rule as split COMMIT re-queue).
+                    signal_leaves_queue((w.signal)(*token, *value))
                 }
                 Some((Item::FenceWait(fence, value), _, fresh)) => {
                     let ok = (w.fence)(*fence) >= *value;

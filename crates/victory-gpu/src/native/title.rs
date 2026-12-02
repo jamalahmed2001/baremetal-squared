@@ -1278,8 +1278,14 @@ impl Title<victory_metal::metal::Metal> {
     }
 
     /// COMMIT: same piece/signal path as serial `pump_held` (epoch/copy-back/pending_writes).
-    pub(crate) fn commit_effects(&mut self, effects: &[super::exec::Effect]) {
+    /// Failed Signal/Present is re-queued at `remainder`'s front (shared [`hold::signal_leaves_queue`] rule).
+    pub(crate) fn commit_effects(
+        &mut self,
+        effects: &[super::exec::Effect],
+        remainder: &mut crate::hold::Fifo<Rc<NativeList<victory_metal::metal::Metal>>>,
+    ) {
         use super::exec::Effect;
+        use crate::hold::{self, Item};
         let needs_prep = effects.iter().any(|e| {
             matches!(e, Effect::ExecutePiece { lists, .. } if !lists.is_empty())
         });
@@ -1287,16 +1293,46 @@ impl Title<victory_metal::metal::Metal> {
             self.host.prep_split_commit();
         }
         let mut apply = || {
-            for effect in effects {
-                match effect {
+            let mut i = 0;
+            while i < effects.len() {
+                match &effects[i] {
                     Effect::ExecutePiece { queue, lists } => {
                         self.execute_held_piece(*queue, lists.clone());
+                        i += 1;
                     }
                     Effect::Signal { token, value } => {
-                        let _ = self.signal_held(*token, *value);
+                        if !hold::signal_leaves_queue(self.signal_held(*token, *value)) {
+                            // Re-queue this Signal and every later effect (serial pump stops here).
+                            for effect in effects[i..].iter().rev() {
+                                match effect {
+                                    Effect::Signal { token, value } => {
+                                        hold::requeue_signal_front(remainder, *token, *value);
+                                    }
+                                    Effect::RetireWait { token } => {
+                                        remainder.push_front((
+                                            Item::FenceWait(*token, 0),
+                                            std::time::Instant::now(),
+                                            true,
+                                        ));
+                                    }
+                                    Effect::ExecutePiece { lists, .. } => {
+                                        for list in lists.iter().rev() {
+                                            remainder.push_front((
+                                                Item::Segment(list.clone(), Vec::new()),
+                                                std::time::Instant::now(),
+                                                true,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        i += 1;
                     }
                     Effect::RetireWait { token } => {
                         self.waiting.remove(token);
+                        i += 1;
                     }
                 }
             }
@@ -1312,6 +1348,17 @@ impl Title<victory_metal::metal::Metal> {
     #[cfg(target_os = "macos")]
     pub(crate) fn pump_flag_off_for_check(&mut self) -> bool {
         self.pump()
+    }
+
+    /// Held FIFO shapes for split-check queue compares.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn held_queue_shapes(&self) -> Vec<(usize, Vec<crate::hold::ItemShape>)> {
+        self.held.queue_shapes()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn pending_len(&self, queue: usize) -> usize {
+        self.held.pending_len(queue)
     }
 }
 
