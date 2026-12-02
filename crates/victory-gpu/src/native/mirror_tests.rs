@@ -2950,6 +2950,8 @@ fn releasing_an_own_buffer_clears_its_heap_entries_and_bypasses_mirror_cache() {
         }
         assert!(!heap.typed_pending.borrow().contains(2), "pending typed bit must be cleared");
         assert!(h.mirror(start + 32).is_err(), "stale CBV into released own_buffer must not replay");
+        // Deferred wraps may still name `own_at` until the host drops; free pages after.
+        drop(h);
         drop(own);
     }
 }
