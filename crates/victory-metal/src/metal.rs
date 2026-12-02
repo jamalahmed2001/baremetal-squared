@@ -11,6 +11,14 @@ use objc2_metal::*;
 use std::ptr::NonNull;
 type Dev = Retained<ProtocolObject<dyn MTLDevice>>;
 
+fn pool_release_hold() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_POOL_RELEASE_HOLD").as_deref() {
+        Ok("1") | Ok("check") => true,
+        _ => false,
+    })
+}
+
 pub struct Metal {
     pub(crate) dev: Dev,
     /// Opened at creation when installed; shader compilation reports the error if absent.
@@ -1024,17 +1032,46 @@ impl ComputeBackend for Metal {
             ptr as usize,
             len,
         );
+        // Under POOL_RELEASE_HOLD, stitched spans stay encoder-named (baremetal `8a5745869`).
+        let pool = !pool_release_hold();
         Ok((
             Buffer {
                 buf,
                 base: ptr,
-                pool: true,
+                pool,
                 gpu: Default::default(),
                 resident: Default::default(),
                 views: Default::default(),
             },
             ptr,
         ))
+    }
+
+    fn wrap_title_alias(&self, ptr: *mut u8, len: usize) -> Result<Buffer, String> {
+        let p = NonNull::new(ptr.cast()).ok_or("null title alias")?;
+        // SAFETY: the caller keeps `ptr..ptr+len` mapped while the buffer and its work live.
+        let buf = unsafe {
+            self.dev
+                .newBufferWithBytesNoCopy_length_options_deallocator(
+                    p,
+                    len,
+                    MTLResourceOptions::StorageModeShared,
+                    None,
+                )
+        }
+        .ok_or("newBufferWithBytesNoCopy refused the alias range (alignment or size)")?;
+        Ok(Buffer {
+            buf,
+            base: ptr,
+            pool: false,
+            gpu: Default::default(),
+            resident: Default::default(),
+            views: Default::default(),
+        })
+    }
+
+    fn reclaim_completed(&self) {
+        self.let_go_of_done();
     }
 
     fn host_buffer(&self, len: usize) -> Result<(Buffer, *mut u8), String> {

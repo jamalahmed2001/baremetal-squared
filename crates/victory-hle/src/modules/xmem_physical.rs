@@ -65,8 +65,9 @@ pub trait Observer: Send + Sync {
     /// A pool was allocated (`XMemAllocatePhysicalPages`), before any page of
     /// it is handed out.
     fn pool_created(&self, _pool: &PoolInfo) {}
-    /// Every page of the pool is freed and unmapped: drop what wraps
-    /// [`PoolInfo::base`], which is unmapped when this returns.
+    /// Every page of the pool is freed and unmapped. Under `VICTORY_POOL_RELEASE_HOLD` the pool's
+    /// own mapping stays live through this call when [`Self::holds_released_pools`] until
+    /// [`let_go_of_pool`].
     fn pool_released(&self, _pool: &PoolInfo) {}
     /// `[at, at + len)` of title memory now shows `[offset, offset + len)` of
     /// the pool (what it showed before is gone, see `unmapped`), before the
@@ -256,8 +257,33 @@ impl Drop for Pool {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.info.id);
+        let hold_first = pool_release_hold();
+        let obs = observer();
+        let will_hold = obs.as_ref().is_some_and(|o| o.holds_released_pools());
+        if hold_first && will_hold {
+            // Insert into HELD before notify so an immediate let_go_of_pool in the callback finds it
+            // (baremetal `ad3d5c799`).
+            #[cfg(target_os = "macos")]
+            if let Some(metal) = self.metal.take() {
+                HELD_METAL
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(self.info.id, metal);
+            }
+            if let Some(mut slot) = self.pool.take() {
+                // SAFETY: `pool` is not used after this.
+                let pool = unsafe { std::mem::ManuallyDrop::take(&mut slot) };
+                HELD.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(self.info.id, pool);
+            }
+            if let Some(observer) = obs {
+                observer.pool_released(&self.info);
+            }
+            return;
+        }
         let mut held = false;
-        if let Some(observer) = observer() {
+        if let Some(observer) = obs {
             observer.pool_released(&self.info);
             held = observer.holds_released_pools();
         }
@@ -281,6 +307,30 @@ impl Drop for Pool {
         }
     }
 }
+
+fn pool_release_hold() -> bool {
+    #[cfg(test)]
+    if let Some(force) = test_pool_release_hold() {
+        return force;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_POOL_RELEASE_HOLD").as_deref() {
+        Ok("1") | Ok("check") => true,
+        _ => false,
+    })
+}
+
+#[cfg(test)]
+fn test_pool_release_hold() -> Option<bool> {
+    match TEST_POOL_RELEASE_HOLD.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+static TEST_POOL_RELEASE_HOLD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Where a page lives, or what a view starts with: a pool and a page index
 /// in it.
@@ -2413,6 +2463,8 @@ mod tests {
         static EVENTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
         /// Whether [`Log`] holds released pools on this thread.
         static HOLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Acknowledge the next release immediately inside `pool_released`.
+        static ACK_ON_RELEASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// Makes [`Log`] the observer (once for every test).
@@ -2429,6 +2481,9 @@ mod tests {
         }
         fn pool_released(&self, pool: &PoolInfo) {
             EVENTS.with(|e| e.borrow_mut().push(format!("released {}", pool.len)));
+            if ACK_ON_RELEASE.with(|ack| ack.replace(false)) {
+                let_go_of_pool(pool.id);
+            }
         }
         fn mapped(&self, at: usize, len: usize, pool: &PoolInfo, offset: usize) {
             EVENTS.with(|e| {
@@ -2442,6 +2497,21 @@ mod tests {
         fn holds_released_pools(&self) -> bool {
             HOLD.with(std::cell::Cell::get)
         }
+    }
+
+    #[test]
+    fn an_immediate_release_acknowledgement_leaves_no_held_pool() {
+        log_observer();
+        TEST_POOL_RELEASE_HOLD.store(2, std::sync::atomic::Ordering::Relaxed);
+        let pool = Pool::new(PAGE).unwrap();
+        let id = pool.info.id;
+        HOLD.with(|hold| hold.set(true));
+        ACK_ON_RELEASE.with(|ack| ack.set(true));
+        drop(pool);
+        HOLD.with(|hold| hold.set(false));
+        TEST_POOL_RELEASE_HOLD.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(!ACK_ON_RELEASE.with(std::cell::Cell::get), "observer saw the release");
+        assert!(!HELD.lock().unwrap().contains_key(&id), "acknowledged pool still held");
     }
 
     /// An observer that holds released pools keeps a pool's own mapping, and its bytes, after the

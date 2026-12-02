@@ -160,6 +160,11 @@ pub trait ComputeBackend {
     fn wrap_title_span(&self, _len: usize, _pieces: &[(usize, *mut u8, usize)]) -> Result<(Self::Buffer, *mut u8), String> {
         Err("this backend wraps single mappings only".into())
     }
+    /// Transient title-address alias; default is [`Self::wrap_title_memory`]. Under
+    /// `VICTORY_POOL_RELEASE_HOLD` Metal keeps these encoder-named (not in `pool_set`).
+    fn wrap_title_alias(&self, ptr: *mut u8, len: usize) -> Result<Self::Buffer, String> {
+        self.wrap_title_memory(ptr, len)
+    }
     /// The bytes of GPU memory the device holds for this process now, where the backend knows
     /// (Metal's `currentAllocatedSize`), for memory measurements.
     fn allocated_bytes(&self) -> u64 {
@@ -175,6 +180,8 @@ pub trait ComputeBackend {
     fn work_done(&self, _mark: u64) -> bool {
         true
     }
+    /// Drop backend objects retained for finished command buffers so deallocators can run.
+    fn reclaim_completed(&self) {}
     /// Whether [`Self::note_fill`] keeps what it is told (`VICTORY_TRACE_GATE=1` on Metal).
     fn traces_fills(&self) -> bool {
         false

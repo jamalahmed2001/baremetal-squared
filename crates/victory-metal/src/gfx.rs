@@ -2607,6 +2607,12 @@ impl ResourceBackend for Metal {
         self.heap_entry(heap, index, [0; 3], None, Metric::MirrorNull);
     }
 
+    fn flush_heap(&self, heap: &Heap) {
+        if heap.dirty.get() {
+            heap.commit_set(self);
+        }
+    }
+
     fn heap_typed_views(&self, heap: &Heap) -> usize {
         heap.typed_views.get()
     }

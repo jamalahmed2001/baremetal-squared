@@ -344,6 +344,8 @@ pub trait ResourceBackend: ComputeBackend {
     /// Offer unused Metal descriptor-heap bytes between title `used_entries` and the null-view
     /// slots (`VICTORY_HEAP_GAP_FREE`). Default: no-op.
     fn free_descriptor_gap(&self, _heap: &Self::Heap, _used_entries: usize) {}
+    /// Reconcile pending retired allocations on `heap` now (without waiting for another bind).
+    fn flush_heap(&self, _heap: &Self::Heap) {}
     /// Entries in `heap` that currently hold a live `texture_buffer` view.
     fn heap_typed_views(&self, _heap: &Self::Heap) -> usize {
         0

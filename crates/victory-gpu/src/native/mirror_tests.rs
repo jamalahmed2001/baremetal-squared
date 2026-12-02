@@ -17,6 +17,8 @@ pub(in crate::native) struct Recording {
     /// Work tracking, when set: the mark of the work submitted so far, and the mark below which
     /// all work has finished.
     work: Cell<Option<(u64, u64)>>,
+    flushes: Cell<u64>,
+    reclaims: Cell<u64>,
 }
 pub(in crate::native) struct RecordedBuffer {
     _memory: Option<Box<[u32]>>,
@@ -90,6 +92,9 @@ impl ComputeBackend for Recording {
     fn work_done(&self, mark: u64) -> bool {
         self.work.get().is_none_or(|(_, done)| mark <= done)
     }
+    fn reclaim_completed(&self) {
+        self.reclaims.set(self.reclaims.get() + 1);
+    }
     fn host_buffer(&self, len: usize) -> Result<(RecordedBuffer, *mut u8), String> {
         let mut memory = vec![0u32; len.div_ceil(4)].into_boxed_slice();
         let ptr = memory.as_mut_ptr().cast();
@@ -160,6 +165,9 @@ impl ResourceBackend for Recording {
         self.writes.set(self.writes.get() + 1);
         h.borrow_mut().insert(i, (0, 0));
         self.detail(h, i, EntryDetail::Clear);
+    }
+    fn flush_heap(&self, _: &Heap) {
+        self.flushes.set(self.flushes.get() + 1);
     }
     fn create_texture(&self, _: &TextureDesc) -> Result<usize, String> {
         self.textures.set(self.textures.get() + 1);
@@ -2685,6 +2693,73 @@ fn inplace_strided_apply_equals_mirror_words() {
     drop(heap);
 }
 
+#[test]
+fn pool_release_hold_clears_pairs_and_flushes_before_unmap() {
+    let mut h = NativeHost::new(Recording::default());
+    h.pool_release_hold = true;
+    h.cache_mirrors = true;
+    h.fast_buffers = false;
+    h.backend.capture_details.set(true);
+    const PAGE: usize = 65536;
+    const VA: usize = 0x23_5000_0000;
+    let pool = PoolInfo { id: 88, base: 0x3000_0000, len: PAGE, memory_entry: None };
+    h.memory.pool_created(&pool);
+    h.memory.mapped(VA, PAGE, &pool, 0);
+    let mut records = vec![0u32; 8 * 4];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+    let _ = h.memory_table(&heap).unwrap();
+    h.write_pairs(&heap).unwrap();
+    let pair_slot = super::addr::pair_index(heap.count as u32, 1) as usize;
+    assert_eq!(heap.heap.borrow()[&pair_slot].0, pool.base);
+    crate::descriptor::record(start, crate::descriptor::View::Constant(VA as u64, 64));
+    crate::descriptor::record(start + 32, crate::descriptor::View::Constant(VA as u64 + 64, 64));
+    assert!(h.mirror(start).unwrap());
+    assert!(h.mirror(start + 32).unwrap());
+    assert_eq!(h.mirror_cache.borrow().len(), 2);
+    crate::native::memory::LET_GO.with(|l| l.borrow_mut().clear());
+    h.memory.pool_released(&pool);
+    h.forget_released();
+    assert!(h.mirror_cache.borrow().is_empty());
+    assert_eq!(heap.heap.borrow()[&pair_slot].1, 0);
+    assert_eq!(heap.heap.borrow()[&(pair_slot + 1)].1, 0);
+    assert!(crate::native::memory::LET_GO.with(|l| l.borrow().is_empty()));
+    records[8..11].fill(0);
+    h.execute(&(), &[], &[], &[]).unwrap();
+    assert!(h.backend.flushes.get() >= 1);
+    assert!(h.backend.reclaims.get() >= 1);
+    assert_eq!(crate::native::memory::LET_GO.with(|l| l.borrow().clone()), [pool.id]);
+}
+
+#[test]
+fn pool_release_hold_keeps_invalidated_aliases_until_work_done() {
+    let mut h = NativeHost::new(Recording::default());
+    h.pool_release_hold = true;
+    h.backend.work.set(Some((5, 0)));
+    const PAGE: usize = 65536;
+    const VA: usize = 0x23_5100_0000;
+    let pool = PoolInfo { id: 89, base: 0x3100_0000, len: 2 * PAGE, memory_entry: None };
+    h.memory.pool_created(&pool);
+    h.memory.mapped(VA, PAGE, &pool, PAGE);
+    h.memory.mapped(VA + PAGE, PAGE, &pool, 0);
+    let alias_weak = {
+        let (buf, _, _) = h.title_alias((VA + PAGE - 16) as u64, 64).expect("alias wrap");
+        Rc::downgrade(&buf)
+    };
+    assert_eq!(h.aliases.borrow().len(), 1);
+    crate::native::memory::LET_GO.with(|l| l.borrow_mut().clear());
+    h.memory.pool_released(&pool);
+    h.execute(&(), &[], &[], &[]).unwrap();
+    assert!(h.aliases.borrow().is_empty());
+    assert!(alias_weak.upgrade().is_some(), "alias held while work 5 in flight");
+    assert!(crate::native::memory::LET_GO.with(|l| l.borrow().is_empty()));
+    h.backend.work.set(Some((6, 5)));
+    h.execute(&(), &[], &[], &[]).unwrap();
+    assert!(alias_weak.upgrade().is_none());
+    assert_eq!(crate::native::memory::LET_GO.with(|l| l.borrow().clone()), [pool.id]);
+}
+
+/// Idle pruning must honor span refs on non-Resource heaps (baremetal `7915e2e09`).
 #[test]
 fn inplace_strided_apply_carries_texture_view_id() {
     use crate::native::inplace_entries::{self, SLOT};
