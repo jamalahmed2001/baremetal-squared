@@ -161,6 +161,8 @@ super::switches! {
         "1: apply the blend description's alpha-to-coverage bit (#397, review by 2026-12-16)";
     ATOMIC_LOCKS: Enum = "auto", Gpu, Experimental, Value,
         "0 or 1 forces 64-bit image atomics under lock words; unset or other: on when the GPU lacks them";
+    AV_FIX: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: pin held uncommitted fills to their hold-time pool pages instead of re-resolving the title VA on pay (#484 soft-list AV)";
     BAKE_SOURCES: Bool = "on", Gpu, KillSwitch, Number,
         "Before draws that index heap textures from constants, makes, shows and reads those textures; 0 turns off";
     BARRIER_FENCE: Enum = "unset", Gpu, Experimental, Value,

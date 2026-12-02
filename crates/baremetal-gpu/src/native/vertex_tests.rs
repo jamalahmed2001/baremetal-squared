@@ -338,6 +338,68 @@ fn the_next_submission_pays_fills_whose_waits_are_reached() {
     assert_eq!(&mem[0x100..0x104], &[0x33; 4], "the next submission paid the held fill");
 }
 
+/// With `BAREMETAL_AV_FIX=1`, a held fill stays on its hold-time pages after the title remaps the
+/// VA onto a soft-list stand-in — re-resolving would zero the soft-list next-link (#484 / AVNULL).
+#[test]
+fn a_held_fill_writes_its_original_pages_after_a_title_remap() {
+    let _fix = super::host::force_av_fix(true);
+    let backend = Capture::default();
+    backend.refuse.replace(Some((false, vec![])));
+    let host = NativeHost::new(backend);
+    let mem = vec![0u8; 0x4000].into_boxed_slice();
+    let alias = aliased_pool(&host, &mem);
+    let gate = Rc::new(host.backend.create_fence(0).unwrap());
+    let mut list = NativeList::default();
+    list.fill(alias + 0x100, 8, 0xAB);
+    assert!(host.execute(&(), &[&list], &[(&gate, 1)], &[]).is_err());
+    assert_eq!(&mem[0x100..0x108], &[0; 8]);
+
+    let soft = vec![0xCDu8; 0x4000].into_boxed_slice();
+    host.memory().unmapped(alias as usize, mem.len());
+    let pool = PoolInfo {
+        id: 2,
+        base: soft.as_ptr() as usize,
+        len: soft.len(),
+        memory_entry: None,
+    };
+    host.memory().mapped(alias as usize, pool.len, &pool, 0);
+
+    host.backend.signal(&gate, 1);
+    assert_eq!(host.pay_held_fills(), (1, 0));
+    assert_eq!(&soft[0x100..0x108], &[0xCD; 8], "remapped soft-list pages were not overwritten");
+    assert_eq!(&mem[0x100..0x108], &[0xAB; 8], "original pool pages received the fill");
+}
+
+/// Flag off keeps main's re-resolve: after a remap the fill lands on the new mapping.
+#[test]
+fn a_held_fill_re_resolves_when_av_fix_is_off() {
+    let _off = super::host::force_av_fix(false);
+    let backend = Capture::default();
+    backend.refuse.replace(Some((false, vec![])));
+    let host = NativeHost::new(backend);
+    let mem = vec![0u8; 0x4000].into_boxed_slice();
+    let alias = aliased_pool(&host, &mem);
+    let gate = Rc::new(host.backend.create_fence(0).unwrap());
+    let mut list = NativeList::default();
+    list.fill(alias + 0x100, 8, 0xAB);
+    assert!(host.execute(&(), &[&list], &[(&gate, 1)], &[]).is_err());
+
+    let soft = vec![0xCDu8; 0x4000].into_boxed_slice();
+    host.memory().unmapped(alias as usize, mem.len());
+    let pool = PoolInfo {
+        id: 2,
+        base: soft.as_ptr() as usize,
+        len: soft.len(),
+        memory_entry: None,
+    };
+    host.memory().mapped(alias as usize, pool.len, &pool, 0);
+
+    host.backend.signal(&gate, 1);
+    assert_eq!(host.pay_held_fills(), (1, 0));
+    assert_eq!(&soft[0x100..0x108], &[0xAB; 8], "flag-off re-resolves onto the remapped pages (main path)");
+    assert_eq!(&mem[0x100..0x108], &[0; 8], "original pages stay untouched without the pin");
+}
+
 #[test]
 fn a_submitted_piece_leaves_its_value_writes_to_the_gpu() {
     let host = NativeHost::new(Capture::default());

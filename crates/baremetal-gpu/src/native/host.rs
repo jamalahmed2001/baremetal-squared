@@ -511,13 +511,51 @@ impl<B: GraphicsBackend> Clone for Prep<B> {
     }
 }
 
-/// The fills of a submission that never committed, held on the CPU until every fence it waited
-/// for reaches its value (#484).
+/// One fill of a submission that never committed (#484).
+struct HeldFill<B: GraphicsBackend> {
+    dst: u64,
+    len: usize,
+    value: u8,
+    /// `BAREMETAL_AV_FIX=1`: hold-time buffer+ptr so pay does not re-resolve after a soft-list remap.
+    pin: Option<(Rc<B::Buffer>, *mut u8)>,
+}
+
+/// Fills of a submission that never committed, held until every fence wait is reached (#484).
 struct HeldFills<B: GraphicsBackend> {
     waits: Vec<(Rc<B::Fence>, u64)>,
-    /// Title address, length and byte value of each fill, in queue order. The address is
-    /// resolved again when the fill is paid: the title may have unmapped it meanwhile.
-    fills: Vec<(u64, usize, u8)>,
+    fills: Vec<HeldFill<B>>,
+}
+
+fn av_fix() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = AV_FIX_FORCE.with(|c| c.get()) {
+        return forced;
+    }
+    baremetal_core::switches::AV_FIX.on()
+}
+
+#[cfg(test)]
+thread_local! {
+    static AV_FIX_FORCE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn force_av_fix(on: bool) -> AvFixForce {
+    AvFixForce {
+        prev: AV_FIX_FORCE.with(|c| c.replace(Some(on))),
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct AvFixForce {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl Drop for AvFixForce {
+    fn drop(&mut self) {
+        AV_FIX_FORCE.with(|c| c.set(self.prev));
+    }
 }
 
 /// What one command resolved to: title addresses are made into buffers here, kept alive until the
@@ -5900,12 +5938,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
             && !f.committed
         {
             let mut fills = Vec::new();
+            let pin = av_fix();
             for group in &groups {
                 let Group::Blit(a, b) = group else { continue };
-                for cmd in &cmds[*a..*b] {
-                    if let Cmd::Fill { dst, len, value } = cmd {
-                        fills.push((*dst, *len, *value));
-                    }
+                for k in *a..*b {
+                    let Cmd::Fill { dst, len, value, .. } = cmds[k] else { continue };
+                    let pinned = if pin {
+                        let (buffer, ptr) = &preps[k].blit[0];
+                        Some((Rc::clone(buffer), (*ptr).cast_mut()))
+                    } else {
+                        None
+                    };
+                    fills.push(HeldFill {
+                        dst: *dst,
+                        len: *len,
+                        value: *value,
+                        pin: pinned,
+                    });
                 }
             }
             if !fills.is_empty() {
@@ -5942,15 +5991,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 break;
             }
             let front = held.pop_front().expect("front exists");
-            for &(dst, len, value) in &front.fills {
-                match self.resolve_or_alias(dst, len as u64) {
-                    Ok((_buffer, ptr)) => {
-                        // SAFETY: the range lies inside title memory mapped now: it resolved.
-                        unsafe { std::ptr::write_bytes(ptr as *mut u8, value, len) };
-                        #[cfg(target_os = "macos")]
-                        super::note_texture_write(dst as usize, len);
+            for fill in &front.fills {
+                if let Some((buffer, ptr)) = &fill.pin {
+                    let _pin = buffer;
+                    // SAFETY: `_pin` keeps the pool pages from hold time mapped; ptr is that range.
+                    unsafe { std::ptr::write_bytes(*ptr, fill.value, fill.len) };
+                    #[cfg(target_os = "macos")]
+                    super::note_texture_write(fill.dst as usize, fill.len);
+                } else {
+                    match self.resolve_or_alias(fill.dst, fill.len as u64) {
+                        Ok((_buffer, ptr)) => {
+                            // SAFETY: the range lies inside title memory mapped now: it resolved.
+                            unsafe { std::ptr::write_bytes(ptr as *mut u8, fill.value, fill.len) };
+                            #[cfg(target_os = "macos")]
+                            super::note_texture_write(fill.dst as usize, fill.len);
+                        }
+                        Err(e) => tracing::warn!("a held value write at {:#x} was dropped: {e}", fill.dst),
                     }
-                    Err(e) => tracing::warn!("a held value write at {dst:#x} was dropped: {e}"),
                 }
             }
             paid += 1;

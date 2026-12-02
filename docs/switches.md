@@ -115,6 +115,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_ALPHA_LIGHT` | float | unset | value | experimental | Scales the alpha-light volume with the ray-tracing builder off: 0 clears it, 1 leaves it alone (#627) |
 | `BAREMETAL_ALPHA_TO_COVERAGE` | bool | off | only 1 | experimental | 1: apply the blend description's alpha-to-coverage bit (#397, review by 2026-12-16) |
 | `BAREMETAL_ATOMIC_LOCKS` | enum | auto | value | experimental | 0 or 1 forces 64-bit image atomics under lock words; unset or other: on when the GPU lacks them |
+| `BAREMETAL_AV_FIX` | bool | off | only 1 | experimental | 1: pin held uncommitted fills to their hold-time pool pages instead of re-resolving the title VA on pay (#484 soft-list AV) |
 | `BAREMETAL_BAKE_SOURCES` | bool | on | number | kill switch | Before draws that index heap textures from constants, makes, shows and reads those textures; 0 turns off |
 | `BAREMETAL_BARRIER_FENCE` | enum | unset | value | experimental | Form of LDS+UAV group barriers: combined, lds or split; unset or empty keeps the translator's own |
 | `BAREMETAL_BARRIER_LEGACY_READ_ONLY` | bool | off | only 1 | experimental | Elides legacy barriers between read-only resource states on the native Metal path (#627) |
