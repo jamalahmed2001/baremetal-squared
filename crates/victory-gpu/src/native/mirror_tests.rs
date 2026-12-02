@@ -2841,6 +2841,7 @@ fn inplace_strided_apply_carries_texture_view_id() {
     let desc = h.backend.descriptor_with_words(&base, words);
     h.backend.write_descriptor(&heap.heap, 0, &desc);
     let record = inplace_entries::classic_record(view_i, generation);
+    h.set_resource_version_for_test(42, 7);
     h.inplace_keeps.borrow_mut().insert(
         (view_i, generation),
         super::InplaceKeep {
@@ -2864,6 +2865,60 @@ fn inplace_strided_apply_carries_texture_view_id() {
         Some((42, 7)),
         "resource stamp must come from keep, not title spare bytes"
     );
+    drop(heap);
+}
+
+#[test]
+fn inplace_apply_falls_back_when_resource_version_changes() {
+    use crate::native::inplace_entries::{self, SLOT};
+    let mut slots = [0u32; 16];
+    let start = slots.as_mut_ptr() as u64;
+    let h = NativeHost::new(Recording::default());
+    let heap = h.heap(HeapKind::Resource, start, 2).unwrap();
+    let old_words = [0x1111_0000, 0xAAAA, 32];
+    let new_words = [0x2222_0000, 0, 64];
+    let view_i = 3u32;
+    let generation = 1u32;
+    h.backend.write_buffer(
+        &heap.heap,
+        0,
+        &RecordedBuffer { _memory: None, release: None },
+        old_words[0] as *const u8,
+        old_words[2] as u32,
+    );
+    let old_desc = h.backend.descriptor_with_words(
+        &h.backend.capture_descriptor(&heap.heap, 0),
+        old_words,
+    );
+    h.backend.write_descriptor(&heap.heap, 0, &old_desc);
+    h.set_resource_version_for_test(99, 1);
+    h.inplace_keeps.borrow_mut().insert(
+        (view_i, generation),
+        super::InplaceKeep {
+            desc: old_desc,
+            resources: Some((99, 1)),
+            record: inplace_entries::classic_record(view_i, generation),
+        },
+    );
+    let packed = inplace_entries::pack_slot(old_words, view_i, generation);
+    unsafe {
+        (start as *mut [u8; SLOT]).write_unaligned(packed);
+    }
+    let slot = unsafe { std::slice::from_raw_parts(start as *const u8, SLOT) };
+    assert!(h.apply_inplace_slot(&heap, 0, slot, 0, 0).is_some());
+    // Resource re-register / version bump: keep must not short-circuit.
+    h.set_resource_version_for_test(99, 2);
+    assert!(
+        h.apply_inplace_slot(&heap, 0, slot, 0, 1).is_none(),
+        "stale keep must fall back to classic remirror"
+    );
+    // Classic path writes the replacement entry the keep would have skipped.
+    let new_desc = h.backend.descriptor_with_words(
+        &h.backend.capture_descriptor(&heap.heap, 0),
+        new_words,
+    );
+    h.backend.write_descriptor(&heap.heap, 0, &new_desc);
+    assert_eq!(h.backend.argument_words(&heap.heap, 0), Some(new_words));
     drop(heap);
 }
 

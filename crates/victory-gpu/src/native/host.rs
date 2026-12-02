@@ -1016,6 +1016,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         heap.mirrored.borrow().get(&index).and_then(|s| s.resources)
     }
 
+    #[cfg(test)]
+    pub(super) fn set_resource_version_for_test(&self, key: usize, version: u64) {
+        self.resource_versions.borrow_mut().insert(key, version);
+    }
+
     pub fn new(backend: B) -> Self {
         Self::with_memory(backend, Arc::new(PoolTable::default()))
     }
@@ -3916,6 +3921,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
+    /// Keep usable only while its stamped resource version still matches (s171).
+    fn inplace_keep_fresh(&self, keep: &InplaceKeep<B::Descriptor>) -> bool {
+        match keep.resources {
+            Some((key, version)) => self.resource_version(key) == version,
+            None => true,
+        }
+    }
+
     /// Lookup-free strided apply for one inplace title slot. `None` → caller falls back.
     fn apply_inplace_slot(
         &self,
@@ -3927,12 +3940,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
     ) -> Option<()> {
         let words = super::inplace_entries::entry_words(slot)?;
         let (view_i, generation) = super::inplace_entries::slot_tag(slot)?;
-        let keep = self.inplace_keeps.borrow().get(&(view_i, generation)).map(|k| {
-            (
+        let keep = self.inplace_keeps.borrow().get(&(view_i, generation)).and_then(|k| {
+            if !self.inplace_keep_fresh(k) {
+                return None;
+            }
+            Some((
                 self.backend.descriptor_with_words(&k.desc, words),
                 k.resources,
                 k.record,
-            )
+            ))
         });
         let Some((desc, resources, record)) = keep else {
             super::inplace_entries::note_fallback(super::inplace_entries::Fallback::Stale);
@@ -3960,6 +3976,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let key = super::inplace_entries::slot_tag(slot)?;
         let keeps = self.inplace_keeps.borrow();
         let keep = keeps.get(&key)?;
+        if !self.inplace_keep_fresh(keep) {
+            return None;
+        }
         let shadow = self.backend.descriptor_with_words(&keep.desc, words);
         Some(self.backend.descriptor_words(&shadow))
     }
@@ -4972,12 +4991,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             if current || pending.get(&index) == Some(&(record, pool_gen, classified)) {
                                 continue;
                             }
-                            // Inplace slots with a keep: no view-table lookup; mirror_entry strided-applies.
+                            // Inplace slots with a *fresh* keep: no view-table lookup; mirror_entry strided-applies.
                             if super::inplace_entries::on() {
                                 let slot = slot_of(index);
-                                if super::inplace_entries::slot_tag(&slot)
-                                    .is_some_and(|k| self.inplace_keeps.borrow().contains_key(&k))
-                                {
+                                if super::inplace_entries::slot_tag(&slot).is_some_and(|k| {
+                                    self.inplace_keeps
+                                        .borrow()
+                                        .get(&k)
+                                        .is_some_and(|keep| self.inplace_keep_fresh(keep))
+                                }) {
                                     quick.push((index, record, Quick::General));
                                     continue;
                                 }
