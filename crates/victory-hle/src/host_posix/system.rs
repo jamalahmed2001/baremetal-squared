@@ -285,7 +285,7 @@ fn check_vcpu_collisions(mask: u64) {
     let ctz = vcpu_from_mask(mask);
     // HANDLES before VCPU_TABLE (same order as store_affinity → publish).
     let mut buckets: HashMap<u32, u32> = HashMap::new();
-    for obj in lock(&super::HANDLES).values() {
+    for obj in super::HANDLES.read().unwrap_or_else(|e| e.into_inner()).values() {
         if let Object::Thread(t) = obj {
             let m = t.affinity.load(Ordering::Relaxed);
             if m != 0 {

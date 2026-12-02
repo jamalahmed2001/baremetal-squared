@@ -137,8 +137,12 @@ where
         for _ in 1..threads {
             let _ = std::thread::Builder::new()
                 .name("victory parallel host".into())
-                .spawn_scoped(s, &work);
+                .spawn_scoped(s, || {
+                    victory_platform::thread::apply_named_host_role("victory parallel host");
+                    work();
+                });
         }
+        victory_platform::thread::apply_named_host_role("victory parallel host");
         work();
     });
     let mut done = done.into_inner().unwrap_or_else(|e| e.into_inner());

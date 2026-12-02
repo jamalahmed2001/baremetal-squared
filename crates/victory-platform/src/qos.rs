@@ -45,8 +45,14 @@ impl ThreadQosMode {
         })
     }
 
+    /// True when map or check is selected (check still wants plan logging).
     pub fn applies(self) -> bool {
         matches!(self, Self::Map | Self::Check)
+    }
+
+    /// True only for `=map` (mutates QoS / joins workgroups).
+    pub fn mutates(self) -> bool {
+        matches!(self, Self::Map)
     }
 }
 
@@ -67,6 +73,16 @@ pub enum HostQosRole {
     Interactive,
     Worker,
     Utility,
+}
+
+impl HostQosRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Interactive => "interactive",
+            Self::Worker => "worker",
+            Self::Utility => "utility",
+        }
+    }
 }
 
 /// High → interactive; normal → initiated; below-normal+ → utility/background.
@@ -92,6 +108,63 @@ pub fn qos_for_host_role(role: HostQosRole) -> QosClass {
         HostQosRole::Worker => QosClass::new(QOS_CLASS_USER_INITIATED, 0),
         HostQosRole::Utility => QosClass::new(QOS_CLASS_UTILITY, 0),
     }
+}
+
+/// Fixed host-thread name → role table. Guest `title-thread` / `title-main` use Win32 priority.
+pub fn host_role_for_thread_name(name: &str) -> Option<HostQosRole> {
+    let n = name;
+    // Frame-critical first (longer / more specific prefixes before shorter ones).
+    if n.starts_with("victory native host")
+        || n.starts_with("victory packet submit")
+        || n.starts_with("victory native submit")
+        || n.starts_with("victory parallel host")
+        || n.starts_with("victory parallel encode")
+        || n.starts_with("victory drawables")
+        || n.starts_with("victory held work")
+        || n.starts_with("victory-window")
+    {
+        return Some(HostQosRole::Interactive);
+    }
+    if n.starts_with("victory XMA decoder") || n.starts_with("xaudio2-callbacks") {
+        return Some(HostQosRole::Worker);
+    }
+    if n.starts_with("dstorage")
+        || n.starts_with("pipeline-compile")
+        || n.starts_with("pipeline-archive")
+        || n.starts_with("shader-prewarm")
+        || n.starts_with("shader-put-off")
+        || n.starts_with("shader-cache-prune")
+        || n.starts_with("victory texture scan")
+        || n.starts_with("victory texture read")
+        || n.starts_with("victory probe read")
+        || n.starts_with("victory-upload")
+        || n.starts_with("victory-caption")
+        || n.starts_with("victory-release")
+        || n.starts_with("victory timing probe")
+        || n.starts_with("stop-on-signal")
+    {
+        return Some(HostQosRole::Utility);
+    }
+    None
+}
+
+/// One-line plan for `=check` (and optional TRACE).
+pub fn format_host_plan(name: &str, role: HostQosRole) -> String {
+    let qos = qos_for_host_role(role);
+    format!(
+        "victory: THREAD_QOS plan host name={name} role={} qos={:#x} rel={}",
+        role.as_str(),
+        qos.class,
+        qos.relative
+    )
+}
+
+pub fn format_win_plan(priority: i32) -> String {
+    let qos = qos_for_win_priority(priority);
+    format!(
+        "victory: THREAD_QOS plan guest priority={priority} qos={:#x} rel={}",
+        qos.class, qos.relative
+    )
 }
 
 #[cfg(test)]
@@ -155,6 +228,9 @@ mod tests {
         assert_eq!(ThreadQosMode::from_env_value(Some("MAP")), ThreadQosMode::Map);
         assert_eq!(ThreadQosMode::from_env_value(Some("check")), ThreadQosMode::Check);
         assert_eq!(ThreadQosMode::from_env_value(Some("1")), ThreadQosMode::Off);
+        assert!(ThreadQosMode::Check.applies());
+        assert!(!ThreadQosMode::Check.mutates());
+        assert!(ThreadQosMode::Map.mutates());
     }
 
     #[test]
@@ -162,5 +238,61 @@ mod tests {
         let qos = qos_for_win_priority(THREAD_PRIORITY_ABOVE_NORMAL);
         assert_ne!(qos.class, QOS_CLASS_DEFAULT);
         assert_eq!(qos.class, QOS_CLASS_USER_INTERACTIVE);
+    }
+
+    #[test]
+    fn host_name_table_puts_frame_threads_interactive() {
+        for name in [
+            "victory native host",
+            "victory packet submit",
+            "victory native submit",
+            "victory parallel host",
+            "victory parallel encode",
+            "victory drawables",
+            "victory held work",
+            "victory-window",
+        ] {
+            assert_eq!(
+                host_role_for_thread_name(name),
+                Some(HostQosRole::Interactive),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_name_table_demotes_background() {
+        for name in [
+            "dstorage 0",
+            "pipeline-compile-3",
+            "pipeline-archive",
+            "shader-prewarm-1",
+            "victory texture scan",
+            "victory-upload",
+            "shader-cache-prune",
+            "stop-on-signal",
+        ] {
+            assert_eq!(
+                host_role_for_thread_name(name),
+                Some(HostQosRole::Utility),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            host_role_for_thread_name("victory XMA decoder"),
+            Some(HostQosRole::Worker)
+        );
+        assert_eq!(host_role_for_thread_name("title-thread"), None);
+        assert_eq!(host_role_for_thread_name("title-main"), None);
+    }
+
+    #[test]
+    fn check_plan_lines_name_role_and_qos() {
+        let line = format_host_plan("victory packet submit", HostQosRole::Interactive);
+        assert!(line.contains("role=interactive"));
+        assert!(line.contains("qos=0x21"));
+        let guest = format_win_plan(THREAD_PRIORITY_HIGHEST);
+        assert!(guest.contains("priority=2"));
+        assert!(guest.contains("qos=0x21"));
     }
 }

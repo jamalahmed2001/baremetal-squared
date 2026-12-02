@@ -247,7 +247,8 @@ pub(crate) fn read_kept(file: &Path) -> Option<Vec<u8>> {
 #[cfg(target_os = "macos")]
 pub(crate) fn lower_priority() {
     if victory_platform::qos::ThreadQosMode::configured().applies() {
-        victory_platform::thread::apply_host_role(victory_platform::qos::HostQosRole::Utility);
+        let thread = std::thread::current();
+        victory_platform::thread::apply_named_host_role(thread.name().unwrap_or("shader-prewarm"));
         return;
     }
     // `QOS_CLASS_DEFAULT` in <sys/qos.h>; -15 is the lowest relative priority it allows.

@@ -709,9 +709,7 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
-                    victory_platform::thread::apply_host_role(
-                        victory_platform::qos::HostQosRole::Worker,
-                    );
+                    victory_platform::thread::apply_named_host_role("victory XMA decoder");
                     loop {
                         if xma().pump() {
                             // A 256-byte output block lasts 2.7 ms at 48 kHz

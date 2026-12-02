@@ -3665,7 +3665,10 @@ impl Metal {
                 let outs = std::sync::Arc::clone(&outs);
                 let _ = std::thread::Builder::new()
                     .name("victory parallel encode".into())
-                    .spawn_scoped(scope, move || run(ctx, &next, &outs));
+                    .spawn_scoped(scope, move || {
+                        victory_platform::thread::apply_named_host_role("victory parallel encode");
+                        run(ctx, &next, &outs);
+                    });
             }
             run(ctx, &next, &outs);
         });

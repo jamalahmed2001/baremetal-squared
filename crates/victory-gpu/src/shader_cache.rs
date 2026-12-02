@@ -68,7 +68,10 @@ pub fn use_native_cache(dir: PathBuf) -> Option<PathBuf> {
             let (keep, current) = (parent.clone(), dir.clone());
             let _ = std::thread::Builder::new()
                 .name("shader-cache-prune".into())
-                .spawn(move || prune(&keep, &current, KEEP_BUILDS));
+                .spawn(move || {
+                    victory_platform::thread::apply_named_host_role("shader-cache-prune");
+                    prune(&keep, &current, KEEP_BUILDS);
+                });
             #[cfg(target_os = "macos")]
             victory_metal::disk::use_dir(dir.join("metal"));
             Some(dir)

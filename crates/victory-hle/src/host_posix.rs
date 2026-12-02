@@ -1020,6 +1020,7 @@ pub extern "system" fn CreateThread(
                 lock(&me.state).port = Some(native::threadctl::ThreadPort::current());
                 // Affinity may have been set on our handle before we ran; publish vcpu for CPUID.
                 system::sync_vcpu_from_thread_affinity();
+                thread::apply_win_priority(me.priority.load(Ordering::Relaxed));
                 // A suspension that came in before the thread was up. The count is read and
                 // `running` set under one lock: a `SuspendThread` in between saw the thread not
                 // running, did not stop it, and it then ran suspended.

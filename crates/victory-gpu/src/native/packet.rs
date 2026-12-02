@@ -108,6 +108,7 @@ fn ensure_worker() {
         let _ = std::thread::Builder::new()
             .name("victory packet submit".into())
             .spawn(|| {
+                victory_platform::thread::apply_named_host_role("victory packet submit");
                 ON_WORKER.with(|c| c.set(true));
                 while !STOP.load(Ordering::Acquire) {
                     let packet = {

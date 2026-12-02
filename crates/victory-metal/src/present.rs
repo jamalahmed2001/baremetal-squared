@@ -373,6 +373,7 @@ impl PresentBackend for Metal {
         let (results, drawables) = std::sync::mpsc::sync_channel(1);
         let layer = AcquisitionLayer(layer);
         std::thread::Builder::new().name("victory drawables".into()).spawn(move || {
+            victory_platform::thread::apply_named_host_role("victory drawables");
             let sdr_format = layer.0.pixelFormat();
             let sdr_colorspace = layer.0.colorspace();
             let sdr_extended = layer.0.wantsExtendedDynamicRangeContent();

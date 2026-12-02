@@ -1503,6 +1503,7 @@ fn start_scanner() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let _ = std::thread::Builder::new().name("victory texture scan".into()).spawn(|| {
+            victory_platform::thread::apply_named_host_role("victory texture scan");
             let mut buf = vec![0u8; 1 << 20];
             loop {
                 let started = std::time::Instant::now();
@@ -3867,6 +3868,7 @@ impl PendingUploads<victory_metal::metal::Metal> {
         let join = std::thread::Builder::new()
             .name("victory-upload".into())
             .spawn(move || {
+                victory_platform::thread::apply_named_host_role("victory-upload");
                 // SAFETY: caller joins before dropping self/backend; BLOCK holds title pump.
                 unsafe {
                     let pending = &*(pending_addr as *const PendingUploads<victory_metal::metal::Metal>);

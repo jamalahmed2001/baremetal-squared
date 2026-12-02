@@ -92,3 +92,5 @@ pub fn apply_win_priority(_priority: i32) -> bool {
 }
 
 pub fn apply_host_role(_role: crate::qos::HostQosRole) {}
+
+pub fn apply_named_host_role(_name: &str) {}

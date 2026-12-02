@@ -1,9 +1,11 @@
 //! pthread implementation of `thread` (through `std::thread`, which wraps
 //! them and takes the stack size).
 
+use std::ffi::c_void;
 use std::io;
 use std::os::unix::thread::JoinHandleExt;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::qos::{self, HostQosRole, QosClass, ThreadQosMode};
@@ -13,6 +15,28 @@ unsafe extern "C" {
     fn pthread_self() -> usize;
     fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
     fn pthread_get_qos_class_np(thread: usize, qos: *mut u32, relative_priority: *mut i32) -> i32;
+    fn os_workgroup_parallel_create(name: *const u8, attr: *mut c_void) -> *mut c_void;
+    fn os_workgroup_join(wg: *mut c_void, token_out: *mut JoinToken) -> i32;
+    fn os_workgroup_leave(wg: *mut c_void, token: *mut JoinToken);
+}
+
+/// `os_workgroup_join_token_opaque_s` on LP64 (`os/workgroup_base.h`).
+#[repr(C)]
+struct JoinToken {
+    sig: u32,
+    opaque: [u8; 36],
+}
+
+struct WorkgroupMembership {
+    wg: usize,
+    token: JoinToken,
+}
+
+impl Drop for WorkgroupMembership {
+    fn drop(&mut self) {
+        // SAFETY: token from a matching join on this thread; leave before thread exit.
+        unsafe { os_workgroup_leave(self.wg as *mut c_void, &mut self.token) };
+    }
 }
 
 /// A thread started by [`spawn`].
@@ -81,9 +105,61 @@ fn set_self_qos(qos: QosClass) -> i32 {
     unsafe { pthread_set_qos_class_self_np(qos.class, qos.relative) }
 }
 
-/// Apply `want` on this thread. In `check` mode, revert to default on mismatch.
+fn frame_workgroup() -> Option<usize> {
+    static WG: OnceLock<usize> = OnceLock::new();
+    let p = *WG.get_or_init(|| {
+        // SAFETY: null attr → default; name is a static C string.
+        let wg = unsafe {
+            os_workgroup_parallel_create(c"victory.frame".as_ptr().cast(), std::ptr::null_mut())
+        };
+        if wg.is_null() {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                eprintln!("victory: os_workgroup_parallel_create(victory.frame) failed");
+            }
+            0
+        } else {
+            wg as usize
+        }
+    });
+    (p != 0).then_some(p)
+}
+
+fn join_frame_workgroup_once() {
+    thread_local! {
+        static MEMBER: std::cell::RefCell<Option<WorkgroupMembership>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    MEMBER.with(|slot| {
+        if slot.borrow().is_some() {
+            return;
+        }
+        let Some(wg) = frame_workgroup() else {
+            return;
+        };
+        let mut token = JoinToken {
+            sig: 0,
+            opaque: [0; 36],
+        };
+        // SAFETY: process-owned workgroup; token filled for a later leave on this thread.
+        let rc = unsafe { os_workgroup_join(wg as *mut c_void, &mut token) };
+        if rc != 0 {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                eprintln!("victory: os_workgroup_join(victory.frame) returned {rc}");
+            }
+            return;
+        }
+        *slot.borrow_mut() = Some(WorkgroupMembership { wg, token });
+    });
+}
+
+/// Apply `want` on this thread when `=map`. `=check` only logs (no mutation).
 pub fn apply_self_qos(want: QosClass, mode: ThreadQosMode) -> bool {
     if !mode.applies() {
+        return false;
+    }
+    if !mode.mutates() {
         return false;
     }
     let rc = set_self_qos(want);
@@ -97,27 +173,19 @@ pub fn apply_self_qos(want: QosClass, mode: ThreadQosMode) -> bool {
         }
         return false;
     }
-    if mode != ThreadQosMode::Check {
-        return true;
-    }
-    let (got, _) = current_qos();
-    if got == want.class {
-        return true;
-    }
-    let _ = set_self_qos(QosClass::new(qos::QOS_CLASS_DEFAULT, 0));
-    static CHECK_WARNED: AtomicBool = AtomicBool::new(false);
-    if !CHECK_WARNED.swap(true, Ordering::Relaxed) {
-        eprintln!(
-            "victory: VICTORY_THREAD_QOS=check mismatch want={:#x} got={got:#x}; reverted",
-            want.class
-        );
-    }
-    false
+    true
 }
 
 /// Apply a Win32 priority mapping on the calling thread when the switch is on.
 pub fn apply_win_priority(priority: i32) -> bool {
     let mode = ThreadQosMode::configured();
+    if !mode.applies() {
+        return false;
+    }
+    if mode == ThreadQosMode::Check {
+        eprintln!("{}", qos::format_win_plan(priority));
+        return false;
+    }
     apply_self_qos(qos::qos_for_win_priority(priority), mode)
 }
 
@@ -131,8 +199,28 @@ pub fn apply_host_role(role: HostQosRole) {
         return;
     }
     DONE.with(|done| {
-        if !done.replace(true) {
-            apply_self_qos(qos::qos_for_host_role(role), mode);
+        if done.replace(true) {
+            return;
+        }
+        if mode == ThreadQosMode::Check {
+            let name = std::thread::current()
+                .name()
+                .unwrap_or(role.as_str())
+                .to_owned();
+            eprintln!("{}", qos::format_host_plan(&name, role));
+            return;
+        }
+        if apply_self_qos(qos::qos_for_host_role(role), mode)
+            && matches!(role, HostQosRole::Interactive | HostQosRole::Worker)
+        {
+            join_frame_workgroup_once();
         }
     });
+}
+
+/// Look up the fixed host table by thread name and apply (or log under `=check`).
+pub fn apply_named_host_role(name: &str) {
+    if let Some(role) = qos::host_role_for_thread_name(name) {
+        apply_host_role(role);
+    }
 }

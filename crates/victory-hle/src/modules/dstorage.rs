@@ -653,7 +653,7 @@ impl Scheduler {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
-    victory_platform::thread::apply_host_role(victory_platform::qos::HostQosRole::Utility);
+    victory_platform::thread::apply_named_host_role("dstorage");
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {

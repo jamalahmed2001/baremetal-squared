@@ -785,17 +785,8 @@ fn compile_pool_for(cores: usize, performance: Option<usize>) -> usize {
 }
 
 fn lower_compile_priority() {
-    if std::env::var("VICTORY_THREAD_QOS")
-        .ok()
-        .as_deref()
-        .is_some_and(|v| v.eq_ignore_ascii_case("map") || v.eq_ignore_ascii_case("check"))
-    {
-        // `QOS_CLASS_UTILITY` — mapped host Utility role when VICTORY_THREAD_QOS=map|check.
-        const QOS_CLASS_UTILITY: u32 = 0x11;
-        unsafe extern "C" {
-            fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
-        }
-        unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
+    if victory_platform::qos::ThreadQosMode::configured().applies() {
+        victory_platform::thread::apply_named_host_role("pipeline-compile");
         return;
     }
     // `QOS_CLASS_DEFAULT`; -15 is the lowest relative priority it allows (same as shader-prewarm).

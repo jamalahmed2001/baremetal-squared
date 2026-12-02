@@ -696,9 +696,7 @@ fn start_timer() {
     let _ = std::thread::Builder::new()
         .name("victory native host".into())
         .spawn(|| {
-            victory_platform::thread::apply_host_role(
-                victory_platform::qos::HostQosRole::Interactive,
-            );
+            victory_platform::thread::apply_named_host_role("victory native host");
             let idle_check = std::env::var("VICTORY_TIMER_IDLE").as_deref() != Ok("0");
             let mut sleep_ms = 1u64;
             loop {
@@ -1915,7 +1913,7 @@ fn trace_present_draw(t: &MetalTitle, l: &MetalList) {
 /// others (`Title::present`). The traces name the first.
 pub(crate) fn present(queue: This, planes: &[This]) {
     let Some(&resource) = planes.first() else { return };
-    victory_platform::thread::apply_host_role(victory_platform::qos::HostQosRole::Interactive);
+    victory_platform::thread::apply_named_host_role("victory native host");
     let _order = SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
     let present = Timer::new(Metric::Present);
     if present_every().is_some() {

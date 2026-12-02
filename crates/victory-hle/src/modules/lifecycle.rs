@@ -285,6 +285,7 @@ fn stand_in(title: HWND, ex_style: u32, style: u32, x: i32, y: i32, width: i32, 
     let spawned = std::thread::Builder::new()
         .name("victory-window".into())
         .spawn(move || {
+            victory_platform::thread::apply_named_host_role("victory-window");
             let window = make_stand_in(&text, ex_style, style, (x, y, width, height), icon);
             let _ = sender.send(window as usize);
             if !window.is_null() {
