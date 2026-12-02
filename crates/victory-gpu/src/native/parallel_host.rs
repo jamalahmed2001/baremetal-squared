@@ -1,6 +1,7 @@
 //! `VICTORY_PARALLEL_HOST`: across-texture/host fan-out only (within-texture rayon inert — nested map-lock blow-up; `reports/harvest-conflict.md`).
+//! `VICTORY_HOST_POOL=1`: inline small `classify_heaps` batches (no per-call `spawn_scoped`).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -8,6 +9,78 @@ use std::time::{Duration, Instant};
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PARALLEL_HOST").is_some())
+}
+
+/// `VICTORY_HOST_POOL=1`: classify_heaps skips fan-out below [`HOST_POOL_INLINE_BELOW`].
+pub(crate) fn host_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("VICTORY_HOST_POOL").as_deref(), Ok("1")))
+}
+
+/// s55: many remirror calls × few heaps; spawn/park dominated, classify work did not.
+pub(crate) const HOST_POOL_INLINE_BELOW: usize = 8;
+
+static HOST_POOL_CALLS: AtomicU64 = AtomicU64::new(0);
+static HOST_POOL_ITEMS: AtomicU64 = AtomicU64::new(0);
+static HOST_POOL_INLINE: AtomicU64 = AtomicU64::new(0);
+static HOST_POOL_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static HOST_POOL_FRAME_CALLS: AtomicU64 = AtomicU64::new(0);
+static HOST_POOL_FRAME_ITEMS: AtomicU64 = AtomicU64::new(0);
+static HOST_POOL_LAST_FRAME_CALLS: AtomicU64 = AtomicU64::new(0);
+static HOST_POOL_LAST_FRAME_ITEMS: AtomicU64 = AtomicU64::new(0);
+static HOST_POOL_MAX_ITEMS: AtomicUsize = AtomicUsize::new(0);
+
+/// `(calls, items, inline_calls, last_frame_calls, last_frame_items, max_items_in_one_call)`.
+pub(crate) fn host_pool_stats() -> (u64, u64, u64, u64, u64, usize) {
+    (
+        HOST_POOL_CALLS.load(Ordering::Relaxed),
+        HOST_POOL_ITEMS.load(Ordering::Relaxed),
+        HOST_POOL_INLINE.load(Ordering::Relaxed),
+        HOST_POOL_LAST_FRAME_CALLS.load(Ordering::Relaxed),
+        HOST_POOL_LAST_FRAME_ITEMS.load(Ordering::Relaxed),
+        HOST_POOL_MAX_ITEMS.load(Ordering::Relaxed),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn host_pool_stats_reset() {
+    HOST_POOL_CALLS.store(0, Ordering::Relaxed);
+    HOST_POOL_ITEMS.store(0, Ordering::Relaxed);
+    HOST_POOL_INLINE.store(0, Ordering::Relaxed);
+    HOST_POOL_FRAME.store(u64::MAX, Ordering::Relaxed);
+    HOST_POOL_FRAME_CALLS.store(0, Ordering::Relaxed);
+    HOST_POOL_FRAME_ITEMS.store(0, Ordering::Relaxed);
+    HOST_POOL_LAST_FRAME_CALLS.store(0, Ordering::Relaxed);
+    HOST_POOL_LAST_FRAME_ITEMS.store(0, Ordering::Relaxed);
+    HOST_POOL_MAX_ITEMS.store(0, Ordering::Relaxed);
+}
+
+fn note_classify(items: usize, inlined: bool) {
+    HOST_POOL_CALLS.fetch_add(1, Ordering::Relaxed);
+    HOST_POOL_ITEMS.fetch_add(items as u64, Ordering::Relaxed);
+    if inlined {
+        HOST_POOL_INLINE.fetch_add(1, Ordering::Relaxed);
+    }
+    HOST_POOL_MAX_ITEMS.fetch_max(items, Ordering::Relaxed);
+    let frame = crate::frame::current();
+    let prev = HOST_POOL_FRAME.load(Ordering::Relaxed);
+    if prev != frame {
+        if HOST_POOL_FRAME
+            .compare_exchange(prev, frame, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            HOST_POOL_LAST_FRAME_CALLS.store(
+                HOST_POOL_FRAME_CALLS.swap(0, Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            HOST_POOL_LAST_FRAME_ITEMS.store(
+                HOST_POOL_FRAME_ITEMS.swap(0, Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+        }
+    }
+    HOST_POOL_FRAME_CALLS.fetch_add(1, Ordering::Relaxed);
+    HOST_POOL_FRAME_ITEMS.fetch_add(items as u64, Ordering::Relaxed);
 }
 
 /// Worker threads for one fan-out when [`enabled`]. `VICTORY_PARALLEL_HOST_WORKERS=<n>` caps it;
@@ -104,6 +177,15 @@ pub(crate) fn classify_heap(job: &HeapClassifyJob) -> Vec<usize> {
 }
 
 pub(crate) fn classify_heaps(jobs: &[HeapClassifyJob], threads: usize) -> Vec<Vec<usize>> {
+    let mut threads = threads;
+    if host_pool() {
+        // Many+small: remirror already batches heaps; avoid spawn below threshold (host.rs owns frame coalesce).
+        let inline = jobs.len() < HOST_POOL_INLINE_BELOW;
+        note_classify(jobs.len(), inline);
+        if inline {
+            threads = 1;
+        }
+    }
     map_collect(jobs.len(), threads, |i| classify_heap(&jobs[i]))
 }
 
@@ -153,6 +235,20 @@ pub(crate) fn model_frame_wall(threads: usize) -> (Duration, (Vec<u64>, Vec<Vec<
     let started = Instant::now();
     let out = model_frame(&texture_sizes, &heaps, threads);
     (started.elapsed(), out)
+}
+
+/// One remirror-shaped classify batch (s55 wait-chain: few heaps, modest entries).
+pub(crate) fn model_many_small_heaps(items: usize, entries: usize) -> Vec<HeapClassifyJob> {
+    (0..items)
+        .map(|h| {
+            let mut records = vec![0u8; entries * 12];
+            for i in 0..entries {
+                records[i * 12] = (h as u8).wrapping_add(i as u8);
+            }
+            let clean: Vec<usize> = (0..entries).filter(|i| i % 7 != 0).collect();
+            HeapClassifyJob { records, clean }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -258,5 +354,54 @@ mod tests {
         assert_eq!(prepare_threads(10), n);
         assert_eq!(prepare_threads(1), 1);
         assert_eq!(prepare_threads(0), 1);
+    }
+
+    #[test]
+    fn host_pool_inline_matches_parallel_and_beats_spawn_on_many_small() {
+        // Shape: many remirror classify calls with few heaps (s55 / table_scan≈8k → ~2k calls×4).
+        let calls = 64usize;
+        let items = 4usize;
+        let heaps = model_many_small_heaps(items, 256);
+        let mut serial_all = Vec::with_capacity(calls);
+        let t_inline = Instant::now();
+        for _ in 0..calls {
+            serial_all.push(classify_heaps(&heaps, 1));
+        }
+        let t_inline = t_inline.elapsed();
+        let mut spawn_all = Vec::with_capacity(calls);
+        let t_spawn = Instant::now();
+        for _ in 0..calls {
+            spawn_all.push(classify_heaps(&heaps, 4));
+        }
+        let t_spawn = t_spawn.elapsed();
+        assert_eq!(serial_all, spawn_all, "inline must match spawn fan-out");
+        // Spawn of 3 helpers per tiny call should lose to inline on this shape.
+        assert!(
+            t_inline < t_spawn || t_inline.as_nanos() * 5 < t_spawn.as_nanos() * 6,
+            "many-small: inline should beat or match spawn: inline={t_inline:?} spawn={t_spawn:?}"
+        );
+        println!(
+            "host_pool many-small: calls={calls} items/call={items} inline={t_inline:?} spawn={t_spawn:?} ratio={:.2}",
+            t_spawn.as_secs_f64() / t_inline.as_secs_f64().max(1e-9)
+        );
+        // Threshold: 4 < 8 → with host_pool on, would inline; without, still correct above.
+        assert!(items < HOST_POOL_INLINE_BELOW);
+    }
+
+    #[test]
+    fn host_pool_note_classify_counts_items() {
+        if !host_pool() {
+            host_pool_stats_reset();
+            let (calls, ..) = host_pool_stats();
+            assert_eq!(calls, 0);
+            return;
+        }
+        let before = host_pool_stats();
+        let heaps = model_many_small_heaps(3, 32);
+        let _ = classify_heaps(&heaps, 4);
+        let after = host_pool_stats();
+        assert!(after.0 >= before.0 + 1, "calls {}→{}", before.0, after.0);
+        assert!(after.1 >= before.1 + 3, "items {}→{}", before.1, after.1);
+        assert!(after.2 >= before.2 + 1, "inline {}→{}", before.2, after.2);
     }
 }

@@ -621,6 +621,34 @@ unsafe fn record_loaded(handle: u64) -> [u8; 12] {
     unsafe { (handle as *const [u8; 12]).read_volatile() }
 }
 
+fn record_load_len() -> usize {
+    if super::inplace_entries::wanted() {
+        super::inplace_entries::SLOT
+    } else {
+        12
+    }
+}
+
+/// Title descriptor record: under `VICTORY_MAPPED_READ`, pin → leaf load → unpin; else
+/// `records_readable` plain load or `safe_read`.
+fn title_record<B: DescriptorBackend>(host: &NativeHost<B>, heap: &NativeHeap<B>, handle: u64) -> [u8; 12] {
+    if super::mapped_read::wanted() {
+        return super::mapped_read::with_pinned_title(
+            &host.memory,
+            handle as usize,
+            record_load_len(),
+            || unsafe { record_loaded(handle) },
+        )
+        .unwrap_or_else(|| record_at(handle));
+    }
+    if host.records_readable(heap) {
+        // SAFETY: records_readable covers the heap.
+        unsafe { record_loaded(handle) }
+    } else {
+        record_at(handle)
+    }
+}
+
 /// Merge overlapping / adjacent `[first, end)` index ranges.
 #[cfg(target_os = "macos")]
 fn coalesce_index_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
@@ -2280,12 +2308,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return None;
         }
         let handle = heap.start + index as u64 * Self::step(heap.kind);
-        let record = if self.records_readable(heap) {
-            // SAFETY: the heap's whole range is readable, and `index` is inside it.
-            unsafe { record_loaded(handle) }
-        } else {
-            record_at(handle)
-        };
+        let record = title_record(self, heap, handle);
         match crate::descriptor::view_record(record)? {
             View::Shader(r, _) => texture_info_of(r).map(|_| (r, None)),
             View::Placed(false, res, d) if res[0] > 1 => {
@@ -2328,12 +2351,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return false;
         }
         let handle = heap.start + index as u64 * Self::step(heap.kind);
-        let record = if self.records_readable(heap) {
-            // SAFETY: the heap's whole range is readable, and `index` is inside it.
-            unsafe { record_loaded(handle) }
-        } else {
-            record_at(handle)
-        };
+        let record = title_record(self, heap, handle);
         let memory = self.memory.generation();
         let epoch = self.resources_epoch.get();
         if self.mirror_current(heap, index, record, memory, epoch) {
@@ -2875,14 +2893,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let Some((heap, index)) = self.heap_at(handle) else { return Ok(false) };
         self.clean_tables.invalidate(heap.start, index, index + 1);
         // Capture before resolving; a concurrent mapping change cannot certify old memory.
-        let record = if self.records_readable(&heap) {
-            // SAFETY: the heap's whole range is readable, and `index` is inside it.
-            unsafe { record_loaded(handle) }
-        } else {
-            #[cfg(target_os = "macos")]
-            let _read = self.trace_mirrors.then(|| Timer::counted(Metric::SafeRead, Metric::SafeReads));
-            record_at(handle)
-        };
+        let record = title_record(self, &heap, handle);
         let memory = self.memory.generation();
         let epoch = self.resources_epoch.get();
         if self.mirror_current(&heap, index, record, memory, epoch) {
@@ -2947,22 +2958,48 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
-    /// Pin a remirror visit span for in-place loads (`VICTORY_MAPPED_READ=1|check`).
-    /// Holding the pin defers physical unmap; no generation TOCTOU on `record_loaded`.
-    fn remirror_mapped_pin(
+    /// Collect remirror slots under a leaf pin when `VICTORY_MAPPED_READ` is on.
+    /// Pin drops before return (no locks/waits while pinned).
+    fn remirror_load_slots_pinned(
         &self,
         heap: &NativeHeap<B>,
         at: usize,
         end: usize,
         step: usize,
-    ) -> Option<super::memory::MappedPin<'_>> {
-        // =check must pin and load too (not only =1); compare keeps safe bytes on mismatch.
-        if !(super::mapped_read::on() || super::mapped_read::checking()) || end <= at {
+    ) -> Option<Vec<[u8; super::inplace_entries::SLOT]>> {
+        if !super::mapped_read::wanted() || end <= at {
             return None;
         }
         let start = (heap.start.saturating_add((at * step) as u64)) as usize;
         let len = (end - at).checked_mul(step)?;
-        self.memory.pin_mapped(start, len)
+        super::mapped_read::with_pinned_title(&self.memory, start, len, || {
+            (at..end)
+                .map(|index| {
+                    let handle = heap.start + (index * step) as u64;
+                    // SAFETY: pin covers [at, end).
+                    unsafe { super::inplace_entries::load_slot(handle) }
+                })
+                .collect()
+        })
+    }
+
+    fn remirror_title_loads_ok(
+        &self,
+        heap: &NativeHeap<B>,
+        pinned: bool,
+    ) -> bool {
+        use super::list::Records;
+        if pinned {
+            return true;
+        }
+        if super::mapped_read::wanted() {
+            // Title-backed: never in-place without pin. Owned heaps are not xmem-unmapped VAs.
+            matches!(heap.records.get(), Records::Owned)
+                && self.record_loads
+                && self.dense_entries
+        } else {
+            self.records_readable(heap)
+        }
     }
 
     /// Whether entries of `heap` may take [`Self::mirror_quick`].
@@ -3496,18 +3533,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 continue;
             }
             let span = Self::table_span(h, slot, *at, binding);
-            // Plain loads where the heap's memory is known readable, as `remirror_tables` does:
-            // no system call a table and dispatch.
-            let loaded = self.records_readable(h);
-            let records = if loaded {
-                Vec::new()
-            } else {
-                #[cfg(target_os = "macos")]
-                let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
-                Self::table_records(h, span.clone())
-            };
             let step = Self::step(h.kind);
-            // Decoded in place under one lock of the view table: only the written keys are kept.
             let views = crate::descriptor::view_records();
             let mut note = |record: [u8; 12]| match views.get(record) {
                 Ok(View::Unordered(r, ..)) => written.push(*r),
@@ -3517,11 +3543,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 _ => {}
             };
-            if loaded {
-                // SAFETY: `records_readable` covers the heap's whole range, which the span is in.
+            let start = (h.start + (span.start as u64) * step) as usize;
+            let len = span.len().saturating_mul(step as usize);
+            let pinned = super::mapped_read::wanted()
+                && super::mapped_read::with_pinned_title(&self.memory, start, len, || {
+                    for index in span.clone() {
+                        // SAFETY: pin covers the visit span.
+                        note(unsafe { record_loaded(h.start + index as u64 * step) });
+                    }
+                })
+                .is_some();
+            if pinned {
+                // noted under pin
+            } else if !super::mapped_read::wanted() && self.records_readable(h) {
+                // SAFETY: records_readable covers the heap's whole range.
                 span.for_each(|index| note(unsafe { record_loaded(h.start + index as u64 * step) }));
             } else {
-                records.into_iter().for_each(note);
+                #[cfg(target_os = "macos")]
+                let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
+                Self::table_records(h, span).into_iter().for_each(note);
             }
         }
         if let Some(back) = self.written.borrow_mut().as_mut() {
@@ -3669,27 +3709,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 return false;
             }
             let step = Self::step(h.kind) as usize;
-            let mapped_pin = self.remirror_mapped_pin(h, *at, end, step);
-            let mut loads = mapped_pin.is_some() || self.records_readable(h);
+            let pinned_slots = self.remirror_load_slots_pinned(h, *at, end, step);
+            let mut loads = self.remirror_title_loads_ok(h, pinned_slots.is_some());
             let mut span = Vec::new();
-            // =check: always take safe_read too; keep safe bytes if direct loads disagree.
-            let whole = if super::mapped_read::checking() && mapped_pin.is_some() {
+            let whole = if super::mapped_read::checking() && pinned_slots.is_some() {
                 span.resize(end.saturating_sub(*at) * step, 0u8);
                 let addr = (h.start + (*at * step) as u64) as *const u8;
                 let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
                 let ok = super::safe_read(addr, &mut span);
                 if ok {
-                    for index in *at..end {
-                        let handle = h.start + (index * step) as u64;
-                        // SAFETY: mapped_pin covers [*at, end).
-                        let direct = unsafe { record_loaded(handle) };
-                        let safe: [u8; 12] = span[(index - *at) * step..][..12]
-                            .try_into()
-                            .expect("12");
-                        if direct != safe {
+                    let direct = pinned_slots.as_ref().unwrap();
+                    for (i, slot) in direct.iter().enumerate() {
+                        let rec = super::inplace_entries::record_from_slot(slot);
+                        let safe: [u8; 12] = span[i * step..][..12].try_into().expect("12");
+                        if rec != safe {
                             tracing::error!(
                                 heap = format_args!("{:#x}", h.start),
-                                index,
+                                index = *at + i,
                                 "VICTORY_MAPPED_READ=check remirror load mismatch; using safe_read"
                             );
                             loads = false;
@@ -3706,7 +3742,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     super::safe_read(addr, &mut span)
                 }
             };
-            let _mapped_pin = mapped_pin;
+            let pinned_slots = pinned_slots.filter(|_| loads);
             if loads && self.trace_mirrors {
                 frame_time::count(Metric::RecordLoads, 1);
             }
@@ -3722,8 +3758,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let mut stamps = mirrored.cursor();
                 for index in *at..end {
                     let handle = h.start + (index * step) as u64;
-                    let record = if loads {
-                        // SAFETY: records_readable or remirror_span_loads covers this index.
+                    let record = if let Some(ref pinned) = pinned_slots {
+                        super::inplace_entries::record_from_slot(&pinned[index - *at])
+                    } else if loads {
+                        // SAFETY: Owned heap (or flag-off records_readable).
                         unsafe { record_loaded(handle) }
                     } else if whole {
                         span[(index - *at) * step..][..12]
@@ -3968,27 +4006,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // Plain loads where the heap's memory is known readable; otherwise the whole span in
             // one read (a system call each), entry by entry only if part of it cannot be read.
             // Dirty-only skips the whole-span read (clean pages stay untouched).
-            let mapped_pin = self.remirror_mapped_pin(h, *at, end, step);
-            let mut loads = mapped_pin.is_some() || self.records_readable(h);
+            let pinned_slots = self.remirror_load_slots_pinned(h, *at, end, step);
+            let mut loads = self.remirror_title_loads_ok(h, pinned_slots.is_some());
             let mut span = Vec::new();
             let whole = !dirty_only
-                && if super::mapped_read::checking() && mapped_pin.is_some() {
+                && if super::mapped_read::checking() && pinned_slots.is_some() {
                     span.resize(end.saturating_sub(*at) * step, 0u8);
                     #[cfg(target_os = "macos")]
                     let _read = Timer::counted(Metric::SafeRead, Metric::SafeReads);
                     let ok = super::safe_read((h.start + (*at * step) as u64) as *const u8, &mut span);
                     if ok {
-                        for index in *at..end {
-                            let handle = h.start + (index * step) as u64;
-                            // SAFETY: mapped_pin covers [*at, end).
-                            let direct = unsafe { record_loaded(handle) };
-                            let safe: [u8; 12] = span[(index - *at) * step..][..12]
-                                .try_into()
-                                .expect("12");
-                            if direct != safe {
+                        let direct = pinned_slots.as_ref().unwrap();
+                        for (i, slot) in direct.iter().enumerate() {
+                            let rec = super::inplace_entries::record_from_slot(slot);
+                            let safe: [u8; 12] = span[i * step..][..12].try_into().expect("12");
+                            if rec != safe {
                                 tracing::error!(
                                     heap = format_args!("{:#x}", h.start),
-                                    index,
+                                    index = *at + i,
                                     "VICTORY_MAPPED_READ=check remirror load mismatch; using safe_read"
                                 );
                                 loads = false;
@@ -4005,10 +4040,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         super::safe_read((h.start + (*at * step) as u64) as *const u8, &mut span)
                     }
                 };
-            let _mapped_pin = mapped_pin;
+            let pinned_slots = pinned_slots.filter(|_| loads);
             #[cfg(target_os = "macos")]
             if loads && self.trace_mirrors { frame_time::count(Metric::RecordLoads, 1); }
             let slot_of = |index: usize| -> [u8; super::inplace_entries::SLOT] {
+                if let Some(ref pinned) = pinned_slots {
+                    return pinned[index - *at];
+                }
                 let handle = h.start + (index * step) as u64;
                 if !super::inplace_entries::wanted() {
                     let mut slot = [0u8; super::inplace_entries::SLOT];
@@ -4037,7 +4075,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     return super::inplace_entries::record_from_slot(&slot_of(index));
                 }
                 let handle = h.start + (index * step) as u64;
-                if loads {
+                if let Some(ref pinned) = pinned_slots {
+                    super::inplace_entries::record_from_slot(&pinned[index - *at])
+                } else if loads {
                     unsafe { record_loaded(handle) }
                 } else if whole {
                     span[(index - *at) * step..][..12].try_into().expect("12 bytes")

@@ -818,8 +818,19 @@ unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
                             "n/a"
                         }
                     };
+                    let mem = {
+                        let fmt = |addr: u64| {
+                            victory_platform::mem::last_mem_event_covering(addr as usize).map_or_else(
+                                || "none".to_string(),
+                                |(e, age_ms)| {
+                                    format!("{}:{:#x}+{:#x}:tid{}:{age_ms}ms", e.op, e.base, e.len, e.tid)
+                                },
+                            )
+                        };
+                        format!("fault={} rcx={}", fmt(fault), fmt(rcx))
+                    };
                     tracing::warn!(
-                        "av-trace image+{:#x} rcx={:#x} rcx_class={} fault={:#x} fault_class={} rcx_plus={:#x} write={} kind={} si_code={} esr={:#x} host_pc={:#x} align4={} prot={}",
+                        "av-trace image+{:#x} rcx={:#x} rcx_class={} fault={:#x} fault_class={} rcx_plus={:#x} write={} kind={} si_code={} esr={:#x} host_pc={:#x} align4={} prot={} mem={}",
                         rip_rva.unwrap_or(c.rip as usize),
                         rcx,
                         classify_av_ptr(rcx, base.map(|b| b as u64)),
@@ -833,6 +844,7 @@ unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
                         host_pc,
                         fault & 3,
                         prot,
+                        mem,
                     );
                     if let Some(base) = base {
                         let chain: Vec<usize> = backtrace(*c, stack_bounds())
