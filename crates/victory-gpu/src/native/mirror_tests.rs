@@ -454,6 +454,59 @@ fn dense_quick_mirrors_match_the_reference_host_through_random_writes() {
     assert!(hosts[0].0.backend.writes.get() > 5_000);
 }
 
+#[test]
+fn texture_census_cache_matches_live_records_after_copy_replacement_and_release() {
+    use crate::descriptor::{self, View};
+    use std::collections::HashSet;
+
+    let h = NativeHost::new(Recording::default());
+    let mut records = [0u32; 4 * 8];
+    let start = records.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+    let mut list = NativeList::default();
+    let pso = Rc::new(ComputePso {
+        pso: (),
+        threads: [1; 3],
+        binding: None,
+    });
+    list.set_compute_pipeline(&pso);
+    list.set_compute_root_table(0, &heap, 0);
+    list.dispatch(1, 1, 1).unwrap();
+    list.set_compute_root_table(0, &heap, 1);
+    list.dispatch(1, 1, 1).unwrap();
+    let census = |cache| NativeHost::<Recording>::resources_named_with_cache(std::iter::once(&list), cache);
+    let check = |expected: &[usize]| {
+        let expected = expected.iter().copied().collect::<HashSet<_>>();
+        assert_eq!(census(false), expected);
+        assert_eq!(census(true), expected);
+        assert_eq!(census(true), expected);
+    };
+
+    let mut description = std::array::from_fn(|index| 11 * index as u32 + 4);
+    let mut view = [0; 16];
+    let original = 0x1_2345_6000u64;
+    view[10] = original as u32;
+    view[11] = (original >> 32) as u32;
+    descriptor::record(start, View::Placed(false, description, view));
+    records.copy_within(..8, 8);
+    let object = 0x5e00_5210;
+    descriptor::record(start + 64, View::Shader(object, None));
+    let key = super::super::textures::placed_key(original, &description);
+    check(&[key, object]);
+
+    // The copied old placement remains a live name until its new record replaces it.
+    description[2] ^= 256;
+    view[10] += 4096;
+    descriptor::record(start, View::Placed(true, description, view));
+    let replacement = super::super::textures::placed_key(original + 4096, &description);
+    assert_ne!(replacement, key);
+    check(&[key, replacement, object]);
+    records.copy_within(..8, 8);
+    descriptor::forget(object);
+    descriptor::record(start + 96, View::Shader(object + 1, None));
+    check(&[replacement, object + 1]);
+}
+
 /// Plain record loads only while the heap's memory is known readable: asked of the kernel once
 /// a preparation for title memory, never after the title released the heap.
 #[test]

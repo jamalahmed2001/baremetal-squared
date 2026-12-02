@@ -1961,13 +1961,37 @@ pub fn placed_key(address: u64, description: &[u32; 14]) -> usize {
         // Words 1 and 13 are padding (stack bytes in the title's records).
         h.update(&(if i == 1 || i == 13 { 0 } else { *w }).to_le_bytes());
     }
-    let b = h.finalize();
-    (u64::from_le_bytes(b.as_bytes()[..8].try_into().expect("8 bytes")) | 1 << 63) as usize
+    tagged_placed_key(h.finalize())
+}
+
+pub(crate) fn placed_key_once(address: u64, description: &[u32; 14]) -> usize {
+    let mut input = [0; 64];
+    input[..8].copy_from_slice(&address.to_le_bytes());
+    for (dest, word) in input[8..].chunks_exact_mut(4).zip(description) {
+        dest.copy_from_slice(&word.to_le_bytes());
+    }
+    // Description words 1 and 13 are padding from the title's view records.
+    input[12..16].fill(0);
+    input[60..64].fill(0);
+    tagged_placed_key(blake3::hash(&input))
+}
+
+fn tagged_placed_key(hash: blake3::Hash) -> usize {
+    (u64::from_le_bytes(hash.as_bytes()[..8].try_into().expect("8 bytes")) | 1 << 63) as usize
 }
 
 /// Whether `key` is a placed view's ([`placed_key`]) and not a resource object's address.
 fn is_placed_key(key: usize) -> bool {
     key >> 63 != 0
+}
+
+#[cfg(test)]
+#[test]
+fn texture_census_cache_hash_matches_the_ordered_stream_hash() {
+    for address in [0, 0x12_3456_789a, u64::MAX] {
+        let words = std::array::from_fn(|index| (index as u32).wrapping_mul(0x915d_013b));
+        assert_eq!(placed_key_once(address, &words), placed_key(address, &words));
+    }
 }
 
 impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
