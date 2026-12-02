@@ -3282,6 +3282,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Reclaims backend objects whose GPU work has completed and prunes released `own_buffer`
     /// wraps once both their work mark has landed and the backend has dropped the buffer.
+    #[cfg(test)]
+    pub(crate) fn refresh_pending_own_for_test(&self) {
+        self.refresh_pending_own();
+        #[cfg(target_os = "macos")]
+        let _ = self.take_ready_memory();
+    }
+
     fn refresh_pending_own(&self) {
         if !defer_own_buffer() {
             return;

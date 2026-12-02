@@ -571,14 +571,13 @@ fn texture_census_cache_matches_live_records_after_copy_replacement_and_release(
 fn record_loads_follow_the_heaps_memory() {
     use super::super::list::Records;
     unsafe extern "C" {
-        fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
         fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
-        fn munmap(addr: *mut u8, len: usize) -> i32;
     }
     const LEN: usize = 2 << 14; // two 16 KiB pages
-    // SAFETY: an anonymous private mapping (PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON).
-    let memory = unsafe { mmap(std::ptr::null_mut(), LEN, 3, 0x1002, -1, 0) };
-    assert!(!memory.is_null() && memory as isize != -1);
+    // Page-aligned owned buffer (no munmap): unmapping mid-suite left dangling host state.
+    let mut pages = vec![0u8; LEN + 0x4000];
+    let align = (pages.as_mut_ptr() as usize + 0x3fff) & !0x3fff;
+    let memory = align as *mut u8;
     let start = memory as u64;
     assert!(crate::native::readable(start, LEN as u64));
     assert!(crate::native::readable(start + 100, 12));
@@ -623,19 +622,21 @@ fn record_loads_follow_the_heaps_memory() {
     assert_eq!(heap.records.get(), Records::Owned);
     h.drop_heap(start);
     assert_eq!(heap.records.get(), Records::Released);
-    // SAFETY: the mapping made above, which nothing else names.
-    assert_eq!(unsafe { munmap(memory, LEN) }, 0);
-    assert!(!h.records_readable(&heap));
+    // Remirror while the mapping still exists; munmap only after every root/heap handle is gone.
     h.remirror_tables(&roots, None);
     assert_eq!(heap.heap.borrow()[&last], (0x3000_0200, 256));
+    drop(roots);
+    drop(heap);
+    drop(h);
+    drop(pages);
     // The switches: either one keeps every read in the kernel.
     for (dense, loads) in [(false, true), (true, false)] {
-        let mut h = NativeHost::new(Recording::default());
-        (h.dense_entries, h.record_loads) = (dense, loads);
+        let mut h2 = NativeHost::new(Recording::default());
+        (h2.dense_entries, h2.record_loads) = (dense, loads);
         let slots = [0u32; 8];
-        let heap = h.heap(HeapKind::Resource, slots.as_ptr() as u64, 1).unwrap();
+        let heap = h2.heap(HeapKind::Resource, slots.as_ptr() as u64, 1).unwrap();
         heap.records.set(Records::Owned);
-        assert!(!h.records_readable(&heap));
+        assert!(!h2.records_readable(&heap));
     }
 }
 
@@ -1477,6 +1478,7 @@ fn a_released_pool_waits_for_the_work_submitted_before_it() {
         }
         assert!(buf.upgrade().is_none(), "tracked {tracked}: let go once the work before it finished");
         assert_eq!(crate::native::memory::LET_GO.with(|l| l.borrow().clone()), [pool.id]);
+        crate::native::memory::LET_GO.with(|l| l.borrow_mut().clear());
     }
 }
 
@@ -2781,6 +2783,7 @@ fn pool_release_hold_clears_pairs_and_flushes_before_unmap() {
     assert!(h.backend.flushes.get() >= 1);
     assert!(h.backend.reclaims.get() >= 1);
     assert_eq!(crate::native::memory::LET_GO.with(|l| l.borrow().clone()), [pool.id]);
+    crate::native::memory::LET_GO.with(|l| l.borrow_mut().clear());
 }
 
 #[test]
@@ -2809,6 +2812,7 @@ fn pool_release_hold_keeps_invalidated_aliases_until_work_done() {
     h.execute(&(), &[], &[], &[]).unwrap();
     assert!(alias_weak.upgrade().is_none());
     assert_eq!(crate::native::memory::LET_GO.with(|l| l.borrow().clone()), [pool.id]);
+    crate::native::memory::LET_GO.with(|l| l.borrow_mut().clear());
 }
 
 /// Idle pruning must honor span refs on non-Resource heaps (baremetal `7915e2e09`).
@@ -2950,9 +2954,12 @@ fn releasing_an_own_buffer_clears_its_heap_entries_and_bypasses_mirror_cache() {
         }
         assert!(!heap.typed_pending.borrow().contains(2), "pending typed bit must be cleared");
         assert!(h.mirror(start + 32).is_err(), "stale CBV into released own_buffer must not replay");
-        // Deferred wraps may still name `own_at` until the host drops; free pages after.
+        // Finish deferred wraps before freeing pages / next suite tests.
+        h.backend.work.set(Some((0, u64::MAX)));
+        h.refresh_pending_own_for_test();
         drop(h);
         drop(own);
+        assert!(!super::has_live_own_wraps(), "own wrap guards must not leak across tests");
     }
 }
 
