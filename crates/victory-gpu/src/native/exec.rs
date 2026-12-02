@@ -773,33 +773,42 @@ fn leave_queue(queue: usize) {
     QUEUE_BUSY[queue_slot(queue)].store(false, Ordering::Release);
 }
 
-/// True while any per-queue encode is in pump_title_free, or split TRANSLATE/COMMIT holds the gate.
+/// True while any per-queue encode is in pump_title_free, or split holds the encode gate.
 pub(crate) fn encoding_active() -> bool {
     ACTIVE_ENCODES.load(Ordering::Acquire) > 0
 }
 
 thread_local! {
-    /// Nesting depth for [`with_translate_gate`] on this thread (skip self-wait in `wait_if_encoding`).
+    /// Nesting for [`EncodeGateGuard`] on this thread (skip self-wait in `wait_if_encoding`).
     static GATE_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
-/// True when this thread owns [`with_translate_gate`] (COMMIT may take TITLE without spinning).
+/// True when this thread owns the encode gate (COMMIT / Drop restore may touch Title without waiting).
 pub(crate) fn holding_encode_gate() -> bool {
     GATE_DEPTH.with(|d| d.get() > 0)
 }
 
-/// Encode gate for split TRANSLATE+COMMIT (guests wait; owner may re-take TITLE for COMMIT).
-pub(crate) fn with_translate_gate<R>(f: impl FnOnce() -> R) -> R {
-    GATE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
-    ACTIVE_ENCODES.fetch_add(1, Ordering::AcqRel);
-    struct Guard;
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            ACTIVE_ENCODES.fetch_sub(1, Ordering::AcqRel);
-            GATE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
-        }
+/// Encode gate: guests wait on [`encoding_active`]. One rule with [`SplitCheckout`].
+pub(crate) struct EncodeGateGuard;
+
+impl EncodeGateGuard {
+    pub(crate) fn enter() -> Self {
+        GATE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        ACTIVE_ENCODES.fetch_add(1, Ordering::AcqRel);
+        Self
     }
-    let _guard = Guard;
+}
+
+impl Drop for EncodeGateGuard {
+    fn drop(&mut self) {
+        ACTIVE_ENCODES.fetch_sub(1, Ordering::AcqRel);
+        GATE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+/// Scoped gate for tests / small windows (prefer [`SplitCheckout`] for split submit).
+pub(crate) fn with_translate_gate<R>(f: impl FnOnce() -> R) -> R {
+    let _guard = EncodeGateGuard::enter();
     f()
 }
 
@@ -936,93 +945,133 @@ pub(crate) fn translate_jobs(
     });
 }
 
-/// TRANSLATE + optional split-check vs serial live / flag-off pump, then COMMIT.
-pub(crate) fn split_queue(title: &mut Title<Metal>, queue: usize) {
-    let threads = exec_threads();
-    let checking = split_checking();
-    let mut queues = title.pending_queues();
-    if !queues.contains(&queue) {
-        queues.push(queue);
-        queues.sort_unstable();
+/// One rule: gate enters in the TITLE section that takes FIFOs; Drop puts remainders back and leaves the gate.
+pub(crate) struct SplitCheckout {
+    _gate: EncodeGateGuard,
+    title: *mut Title<Metal>,
+    jobs: Vec<TranslateJob>,
+    /// When true, Drop restores remainders (success path clears this after put under TITLE).
+    restore: bool,
+}
+
+/// Bake + optional split-check bookkeeping produced under TITLE with [`SplitCheckout`].
+pub(crate) struct SplitPrepare {
+    pub checkout: SplitCheckout,
+    pub snap: super::title::TranslateSnap,
+    pub serial: Option<Vec<Vec<Effect>>>,
+    pub flag_off: Option<Vec<FlagOffOp>>,
+    pub flag_off_queues: Option<Vec<(usize, Vec<crate::hold::ItemShape>)>>,
+}
+
+impl SplitCheckout {
+    /// Under TITLE: enter gate, then take pending FIFOs (no TITLE unlock between).
+    pub(crate) fn take(title: &mut Title<Metal>, submit_queue: usize) -> Self {
+        let gate = EncodeGateGuard::enter();
+        title.promote_waits_for_split();
+        let mut queues = title.pending_queues();
+        if !queues.contains(&submit_queue) {
+            queues.push(submit_queue);
+            queues.sort_unstable();
+        }
+        let mut jobs: Vec<TranslateJob> = queues
+            .into_iter()
+            .map(|q| TranslateJob {
+                queue: q,
+                fifo: title.take_queue_fifo(q),
+                effects: Vec::new(),
+            })
+            .filter(|j| !j.fifo.is_empty() || j.queue == submit_queue)
+            .collect();
+        if jobs.is_empty() {
+            jobs.push(TranslateJob {
+                queue: submit_queue,
+                fifo: Default::default(),
+                effects: Vec::new(),
+            });
+        }
+        Self {
+            _gate: gate,
+            title: title as *mut Title<Metal>,
+            jobs,
+            restore: true,
+        }
     }
-    // Serial pump promotes while work is still held; do the same before take.
-    title.promote_waits_for_split();
-    let mut jobs: Vec<TranslateJob> = queues
-        .into_iter()
-        .map(|q| TranslateJob {
-            queue: q,
-            fifo: title.take_queue_fifo(q),
-            effects: Vec::new(),
-        })
-        .filter(|j| !j.fifo.is_empty() || j.queue == queue)
-        .collect();
-    if jobs.is_empty() {
-        return;
+
+    pub(crate) fn jobs_mut(&mut self) -> &mut Vec<TranslateJob> {
+        &mut self.jobs
     }
-    let refs: Vec<_> = jobs.iter().map(|j| &j.fifo).collect();
-    let snap = title.bake_translate_snap(&refs);
-    let serial = if checking {
-        Some(
-            jobs.iter()
-                .map(|j| {
-                    let mut clone = j.fifo.clone();
-                    title.translate_live(j.queue, &mut clone)
-                })
-                .collect::<Vec<_>>(),
-        )
-    } else {
-        None
-    };
-    // Flag-off path: put FIFO clones back, promote_waits+pump (records submit ops + queues).
-    let (flag_off, flag_off_queues) = if checking {
-        for j in &jobs {
-            title.put_queue_fifo(j.queue, j.fifo.clone());
+
+    pub(crate) fn jobs(&self) -> &[TranslateJob] {
+        &self.jobs
+    }
+
+    /// Remainders restored under TITLE; Drop will only leave the gate.
+    pub(crate) fn put_under_title(&mut self, title: &mut Title<Metal>) {
+        for job in &mut self.jobs {
+            title.put_queue_fifo(job.queue, std::mem::take(&mut job.fifo));
         }
-        begin_flag_off_record();
-        let _ = title.pump_flag_off_for_check();
-        let ops = end_flag_off_record();
-        let shapes = title.held_queue_shapes();
-        for q in title.pending_queues() {
-            let _ = title.take_queue_fifo(q);
-        }
-        (Some(ops), Some(shapes))
-    } else {
-        (None, None)
-    };
-    let _ = title.host.publish_remirror_snap();
-    with_translate_gate(|| {
-        translate_jobs(&mut jobs, &snap, threads);
-        if let Some(serial) = serial {
-            for (job, ser) in jobs.iter().zip(serial) {
-                if job.effects != ser {
-                    panic!(
-                        "VICTORY_EXEC=split-check: split≠serial queue={} split={:?} serial={:?}",
-                        job.queue,
-                        job.effects.iter().map(Effect::kind).collect::<Vec<_>>(),
-                        ser.iter().map(Effect::kind).collect::<Vec<_>>(),
-                    );
-                }
+        self.restore = false;
+    }
+}
+
+impl Drop for SplitCheckout {
+    fn drop(&mut self) {
+        if self.restore && !self.title.is_null() {
+            // SAFETY: gate still held — guests wait on encoding_active; Title lives in process TITLE.
+            let title = unsafe { &mut *self.title };
+            for job in self.jobs.drain(..) {
+                title.put_queue_fifo(job.queue, job.fifo);
             }
+            self.restore = false;
         }
-        if let Some(ref flag_off) = flag_off {
-            let flat: Vec<Effect> = jobs.iter().flat_map(|j| j.effects.iter().cloned()).collect();
-            assert_split_matches_flag_off(&flat, flag_off);
+    }
+}
+
+impl SplitPrepare {
+    /// Under TITLE: gate + take + snap (+ split-check flag-off record when enabled).
+    pub(crate) fn under_title(title: &mut Title<Metal>, submit_queue: usize) -> Self {
+        let mut checkout = SplitCheckout::take(title, submit_queue);
+        let refs: Vec<_> = checkout.jobs.iter().map(|j| &j.fifo).collect();
+        let snap = title.bake_translate_snap(&refs);
+        let checking = split_checking();
+        let serial = if checking {
+            Some(
+                checkout
+                    .jobs
+                    .iter()
+                    .map(|j| {
+                        let mut clone = j.fifo.clone();
+                        title.translate_live(j.queue, &mut clone)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            None
+        };
+        let (flag_off, flag_off_queues) = if checking {
+            for j in &checkout.jobs {
+                title.put_queue_fifo(j.queue, j.fifo.clone());
+            }
+            begin_flag_off_record();
+            let _ = title.pump_flag_off_for_check();
+            let ops = end_flag_off_record();
+            let shapes = title.held_queue_shapes();
+            for q in title.pending_queues() {
+                let _ = title.take_queue_fifo(q);
+            }
+            (Some(ops), Some(shapes))
+        } else {
+            (None, None)
+        };
+        let _ = title.host.publish_remirror_snap();
+        Self {
+            checkout,
+            snap,
+            serial,
+            flag_off,
+            flag_off_queues,
         }
-        with_commit(|| {
-            for job in &mut jobs {
-                title.commit_effects(&job.effects, &mut job.fifo);
-                title.put_queue_fifo(job.queue, std::mem::take(&mut job.fifo));
-            }
-            if let Some(off_q) = flag_off_queues {
-                let on_q = title.held_queue_shapes();
-                if on_q != off_q {
-                    panic!(
-                        "VICTORY_EXEC=split-check: held queues after COMMIT ≠ flag-off pump on={on_q:?} off={off_q:?}"
-                    );
-                }
-            }
-        });
-    });
+    }
 }
 
 #[cfg(test)]
@@ -1171,41 +1220,45 @@ mod tests {
         reset_counters();
     }
 
-    /// q-split-113434 class: gate must cover COMMIT so Signal cannot land on empty held mid-window.
+    /// Gate from take (before TITLE unlock) through translate: guest Signal path must wait.
     #[test]
-    fn split_gate_blocks_guest_across_commit_window() {
+    fn signal_blocked_between_split_take_and_translate() {
         reset_counters();
         with_mode(Mode::Split, || {
+            if crate::native::glue::with_title(|_| ()).is_none() {
+                return;
+            }
             let both_ready = Barrier::new(2);
             let guest_started = AtomicBool::new(false);
             let guest_done = AtomicBool::new(false);
             let saw_guest_blocked = AtomicBool::new(false);
-            let owner_entered_commit = AtomicBool::new(false);
             std::thread::scope(|scope| {
                 scope.spawn(|| {
-                    with_translate_gate(|| {
-                        assert!(holding_encode_gate());
-                        assert!(encoding_active());
-                        both_ready.wait();
-                        while !guest_started.load(Ordering::SeqCst) {
-                            std::thread::yield_now();
-                        }
-                        // Simulate COMMIT under the same gate (owner may call wait_if_encoding).
-                        owner_entered_commit.store(true, Ordering::SeqCst);
-                        super::super::packet::wait_if_encoding();
-                        for _ in 0..64 {
-                            std::thread::yield_now();
-                        }
-                        saw_guest_blocked.store(!guest_done.load(Ordering::SeqCst), Ordering::SeqCst);
-                    });
+                    let checkout = crate::native::glue::with_title(|t| {
+                        t.hold_segments(
+                            42,
+                            vec![(NativeList::<Metal>::default(), Vec::new())],
+                        );
+                        SplitCheckout::take(t, 42)
+                    })
+                    .expect("title for split take");
+                    assert!(encoding_active());
+                    assert!(holding_encode_gate());
+                    both_ready.wait();
+                    while !guest_started.load(Ordering::SeqCst) {
+                        std::thread::yield_now();
+                    }
+                    for _ in 0..64 {
+                        std::thread::yield_now();
+                    }
+                    saw_guest_blocked.store(!guest_done.load(Ordering::SeqCst), Ordering::SeqCst);
+                    drop(checkout);
                 });
                 scope.spawn(|| {
                     both_ready.wait();
                     assert!(encoding_active());
                     guest_started.store(true, Ordering::SeqCst);
-                    while !owner_entered_commit.load(Ordering::SeqCst) {
-                        std::thread::yield_now();
-                    }
+                    // Same wait as Signal / with_title between take and translate.
                     super::super::packet::wait_if_encoding();
                     guest_done.store(true, Ordering::SeqCst);
                     assert!(!encoding_active());
@@ -1213,10 +1266,37 @@ mod tests {
             });
             assert!(
                 saw_guest_blocked.load(Ordering::SeqCst),
-                "guest must wait until split COMMIT releases the translate gate"
+                "guest Signal must not run while FIFOs are checked out before translate"
             );
             assert!(guest_done.load(Ordering::SeqCst));
-            assert!(!holding_encode_gate());
+        });
+        reset_counters();
+    }
+
+    /// Device-failed COMMIT: never put_under_title — Drop restores remainders and leaves the gate.
+    #[test]
+    fn split_checkout_drop_restores_on_device_failed_commit() {
+        reset_counters();
+        with_mode(Mode::Split, || {
+            let Some(()) = crate::native::glue::with_title(|t| {
+                t.hold_segments(
+                    43,
+                    vec![(NativeList::<Metal>::default(), Vec::new())],
+                );
+                assert!(t.pending_len(43) > 0);
+                let checkout = SplitCheckout::take(t, 43);
+                assert_eq!(t.pending_len(43), 0, "taken out of held");
+                assert!(encoding_active());
+                // COMMIT with_title returned None: do not put_under_title.
+                drop(checkout);
+                assert!(
+                    t.pending_len(43) > 0,
+                    "Drop must put remainders back on device failed"
+                );
+                assert!(!encoding_active());
+            }) else {
+                return;
+            };
         });
         reset_counters();
     }

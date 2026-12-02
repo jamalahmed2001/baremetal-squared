@@ -1468,74 +1468,19 @@ fn submit_now(queue: This, lists: &mut Lists<'_>) {
             super::packet::post(p);
         }
     } else if exec_split && !abandoned {
-        // Take all pending FIFOs + immutable snap under TITLE; TRANSLATE gated; COMMIT ordered.
+        // One rule: gate enters with take under TITLE; SplitCheckout::Drop puts back + leaves gate.
         let threads = super::exec::exec_threads();
-        let checking = super::exec::split_checking();
-        let mut jobs: Option<Vec<super::exec::TranslateJob>> = None;
-        let mut snap = None;
-        let mut serial: Option<Vec<Vec<super::exec::Effect>>> = None;
-        let mut flag_off: Option<Vec<super::exec::FlagOffOp>> = None;
-        let mut flag_off_queues: Option<Vec<(usize, Vec<crate::hold::ItemShape>)>> = None;
-        with_title_kind(Metric::HoldSubmit, |t| {
-            let qid = queue as usize;
-            let mut queues = t.pending_queues();
-            if !queues.contains(&qid) {
-                queues.push(qid);
-                queues.sort_unstable();
-            }
-            // Serial pump promotes while work is still held.
-            t.promote_waits_for_split();
-            let mut taken: Vec<super::exec::TranslateJob> = queues
-                .into_iter()
-                .map(|q| super::exec::TranslateJob {
-                    queue: q,
-                    fifo: t.take_queue_fifo(q),
-                    effects: Vec::new(),
-                })
-                .filter(|j| !j.fifo.is_empty() || j.queue == qid)
-                .collect();
-            if taken.is_empty() {
-                taken.push(super::exec::TranslateJob {
-                    queue: qid,
-                    fifo: Default::default(),
-                    effects: Vec::new(),
-                });
-            }
-            let refs: Vec<_> = taken.iter().map(|j| &j.fifo).collect();
-            snap = Some(t.bake_translate_snap(&refs));
-            if checking {
-                serial = Some(
-                    taken
-                        .iter()
-                        .map(|j| {
-                            let mut clone = j.fifo.clone();
-                            t.translate_live(j.queue, &mut clone)
-                        })
-                        .collect(),
-                );
-                // Real flag-off path: clones back into held, promote_waits + pump_held.
-                for j in &taken {
-                    t.put_queue_fifo(j.queue, j.fifo.clone());
-                }
-                super::exec::begin_flag_off_record();
-                let _ = t.pump_flag_off_for_check();
-                flag_off = Some(super::exec::end_flag_off_record());
-                flag_off_queues = Some(t.held_queue_shapes());
-                // Clear flag-off leftovers so on-path COMMIT puts into an empty held.
-                for q in t.pending_queues() {
-                    let _ = t.take_queue_fifo(q);
-                }
-            }
-            let _ = t.host.publish_remirror_snap();
-            jobs = Some(taken);
+        let prepared = with_title_kind(Metric::HoldSubmit, |t| {
+            super::exec::SplitPrepare::under_title(t, queue as usize)
         });
-        let snap = snap.expect("split bake under TITLE");
-        let mut jobs = jobs.expect("split jobs under TITLE");
-        // Gate through COMMIT: empty held + put_fifo replace otherwise races Signal (q-split-113434).
-        super::exec::with_translate_gate(|| {
-            super::exec::translate_jobs(&mut jobs, &snap, threads);
+        if let Some(mut prepared) = prepared {
+            let snap = prepared.snap;
+            let serial = prepared.serial.take();
+            let flag_off = prepared.flag_off.take();
+            let flag_off_queues = prepared.flag_off_queues.take();
+            super::exec::translate_jobs(prepared.checkout.jobs_mut(), &snap, threads);
             if let Some(serial) = serial {
-                for (job, ser) in jobs.iter().zip(serial) {
+                for (job, ser) in prepared.checkout.jobs().iter().zip(serial) {
                     if job.effects != ser {
                         panic!(
                             "VICTORY_EXEC=split-check: split≠serial queue={} split={:?} serial={:?}",
@@ -1547,15 +1492,20 @@ fn submit_now(queue: This, lists: &mut Lists<'_>) {
                 }
             }
             if let Some(ref flag_off) = flag_off {
-                let flat: Vec<_> = jobs.iter().flat_map(|j| j.effects.iter().cloned()).collect();
+                let flat: Vec<_> = prepared
+                    .checkout
+                    .jobs()
+                    .iter()
+                    .flat_map(|j| j.effects.iter().cloned())
+                    .collect();
                 super::exec::assert_split_matches_flag_off(&flat, flag_off);
             }
             super::exec::with_commit(|| {
-                with_title_kind(Metric::HoldSubmit, |t| {
-                    for job in &mut jobs {
+                let committed = with_title_kind(Metric::HoldSubmit, |t| {
+                    for job in prepared.checkout.jobs_mut() {
                         t.commit_effects(&job.effects, &mut job.fifo);
-                        t.put_queue_fifo(job.queue, std::mem::take(&mut job.fifo));
                     }
+                    prepared.checkout.put_under_title(t);
                     if let Some(off_q) = flag_off_queues {
                         let on_q = t.held_queue_shapes();
                         if on_q != off_q {
@@ -1568,8 +1518,10 @@ fn submit_now(queue: This, lists: &mut Lists<'_>) {
                         t.let_named_go(n);
                     }
                 });
+                // Device failed → Drop restores remainders while gate still held.
+                let _ = committed;
             });
-        });
+        }
     } else if exec_title_free && !abandoned {
         // TITLE released: per-queue FIFO ownership; guest with_title waits on encoding_active.
         let ptr = PACKET_TITLE.load(Ordering::Acquire);
