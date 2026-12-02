@@ -53,6 +53,8 @@ pub(crate) mod frame_trace;
 #[cfg(target_os = "macos")]
 pub(crate) mod glue;
 #[cfg(target_os = "macos")]
+pub(crate) mod hold_until_fence;
+#[cfg(target_os = "macos")]
 pub(crate) mod timer_coalesce;
 #[cfg(target_os = "macos")]
 pub mod host_replay;

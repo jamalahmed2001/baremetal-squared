@@ -858,10 +858,12 @@ impl Drop for Memory {
     fn drop(&mut self) {
         let Some(raw) = self.0.take() else { return };
         #[cfg(target_os = "macos")]
-        if crate::native::host::defer_own_buffer() {
+        {
+            // Always through release_memory: DEFER_OWN_BUFFER and HOLD_UNTIL_FENCE gate inside it.
             crate::native::glue::release_memory(raw);
             return;
         }
+        #[cfg(not(target_os = "macos"))]
         drop(raw);
     }
 }

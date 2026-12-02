@@ -112,18 +112,25 @@ struct PendingOwnWrap {
     _guard: OwnWrapGuard,
 }
 
+/// A dropping host-memory allocation held until every overlapping no-copy wrap has finished
+/// and, when it is a pool-backed block retired under `VICTORY_HOLD_UNTIL_FENCE` (#863), until
+/// the work submitted before its release has finished too.
 #[cfg(target_os = "macos")]
 struct HeldMemory {
     memory: crate::resource::RawMemory,
+    /// The work mark of the block's retirement under the pool hold: while it is not done, a
+    /// submission still on the GPU can write the block's pool pages. `None`: no fence to wait for.
+    pool_mark: Option<u64>,
     waits: Vec<(Arc<AtomicBool>, Option<u64>)>,
 }
 
 #[cfg(target_os = "macos")]
 impl HeldMemory {
     fn is_ready(&self, work_done: impl Fn(u64) -> bool) -> bool {
-        self.waits
-            .iter()
-            .all(|(rel, mark)| rel.load(Ordering::Acquire) && pool_may_go(*mark, |m| work_done(m)))
+        pool_may_go(self.pool_mark, |mark| work_done(mark))
+            && self.waits.iter().all(|(rel, mark)| {
+                rel.load(Ordering::Acquire) && pool_may_go(*mark, |mark| work_done(mark))
+            })
     }
 }
 
@@ -135,13 +142,17 @@ struct HeldMemories(Vec<HeldMemory>);
 impl Drop for HeldMemories {
     fn drop(&mut self) {
         for entry in self.0.drain(..) {
-            if entry.waits.iter().all(|(rel, _)| rel.load(Ordering::Acquire)) {
+            // This is the last host field. Without the backend a still-queued pool hold
+            // cannot be proven complete, so returning that memory would permit early reuse.
+            if entry.pool_mark.is_none()
+                && entry.waits.iter().all(|(rel, _)| rel.load(Ordering::Acquire))
+            {
                 drop(entry.memory);
             } else {
                 tracing::warn!(
                     at = format_args!("{:#x}", entry.memory.address()),
                     len = entry.memory.len(),
-                    "native host dropped while GPU still holds a no-copy buffer wrap; keeping pages mapped"
+                    "native host dropped with an unresolved memory hold; keeping pages mapped"
                 );
                 std::mem::forget(entry.memory);
             }
@@ -3345,10 +3356,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Keeps `raw` alive until every overlapping `own_buffer` wrap has been released by the
     /// backend and its submitted GPU work has finished; returns `Some(raw)` immediately if no
     /// wrap overlaps it (the caller drops `raw` outside any host lock).
-    #[cfg(target_os = "macos")]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn defer_or_return_memory(
         &self,
         raw: crate::resource::RawMemory,
+    ) -> Option<crate::resource::RawMemory> {
+        self.defer_or_return_memory_for(raw, false)
+    }
+
+    /// Like [`Self::defer_or_return_memory`], and when `hold_pool` also waits for the work mark
+    /// if `raw`'s pages lie in mapped pool memory (`VICTORY_HOLD_UNTIL_FENCE`, #863).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn defer_or_return_memory_for(
+        &self,
+        raw: crate::resource::RawMemory,
+        hold_pool: bool,
     ) -> Option<crate::resource::RawMemory> {
         self.refresh_pending_own();
         let mem_start = raw.address();
@@ -3370,10 +3392,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 waits.push((w.released.clone(), w.mark));
             }
         }
-        if waits.is_empty() {
-            return Some(raw);
-        }
-        let entry = HeldMemory { memory: raw, waits };
+        let pool_mark = if hold_pool && self.memory.any_mapped(mem_start, raw.len()) {
+            self.backend.work_mark()
+        } else {
+            None
+        };
+        let entry = HeldMemory {
+            memory: raw,
+            waits,
+            pool_mark,
+        };
         if entry.is_ready(|m| self.backend.work_done(m)) {
             return Some(entry.memory);
         }

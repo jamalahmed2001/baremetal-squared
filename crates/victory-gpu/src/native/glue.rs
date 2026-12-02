@@ -2569,20 +2569,24 @@ pub(crate) fn resource_released(res: This) {
 
 
 /// Hands a dropping host-memory allocation to the native host if any live or pending `own_buffer`
-/// wrap overlaps its range; otherwise drops it immediately on the caller's thread.
+/// wrap overlaps its range, or if `VICTORY_HOLD_UNTIL_FENCE` (#863) is on and the block may lie
+/// in pool memory the host must check; otherwise drops it immediately on the caller's thread.
 ///
 /// Never initializes `TITLE` and never holds `TITLE` across `RawMemory::drop` (which may call
 /// the title's `XMemFree` hook).
 #[cfg(target_os = "macos")]
 pub(crate) fn release_memory(raw: crate::resource::RawMemory) {
-    if !super::host::defer_own_buffer() || !super::host::has_live_own_wraps() {
+    let hold_pool = super::hold_until_fence::on();
+    if (!super::host::defer_own_buffer() && !hold_pool)
+        || (!hold_pool && !super::host::has_live_own_wraps())
+    {
         drop(raw);
         return;
     }
     let returned = {
         let mut guard = lock().kind(Metric::HoldResource);
         match guard.as_mut() {
-            Some(t) => t.0.host.defer_or_return_memory(raw),
+            Some(t) => t.0.host.defer_or_return_memory_for(raw, hold_pool),
             None => Some(raw),
         }
     };
