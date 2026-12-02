@@ -144,11 +144,23 @@ impl<S> Held<S> {
 
     /// Runs every queue's heads that may run, until none can (or [`World::max_pieces`]).
     pub(crate) fn pump(&mut self, w: &mut World<S>) -> Pumped {
+        self.pump_filter(w, None)
+    }
+
+    /// Drain only `queue`'s pending FIFO (per-title-queue execute). Other queues stay pending.
+    pub(crate) fn pump_queue(&mut self, queue: usize, w: &mut World<S>) -> Pumped {
+        self.pump_filter(w, Some(queue))
+    }
+
+    fn pump_filter(&mut self, w: &mut World<S>, only: Option<usize>) -> Pumped {
         let mut done = Pumped::default();
         let limit = w.max_pieces.unwrap_or(u32::MAX);
         'outer: loop {
             let mut moved = false;
             for (queue, items) in &mut self.queues {
+                if only.is_some_and(|q| q != *queue) {
+                    continue;
+                }
                 if done.pieces >= limit {
                     break 'outer;
                 }
@@ -228,6 +240,20 @@ impl<S> Held<S> {
         }
         self.queues.retain(|(_, items)| !items.is_empty());
         done
+    }
+
+    /// How many items `queue` still holds (for per-queue pending tests).
+    pub(crate) fn pending_len(&self, queue: usize) -> usize {
+        self.queues
+            .iter()
+            .find(|(q, _)| *q == queue)
+            .map(|(_, items)| items.len())
+            .unwrap_or(0)
+    }
+
+    /// Queue ids that currently hold work.
+    pub(crate) fn pending_queues(&self) -> Vec<usize> {
+        self.queues.iter().map(|(q, _)| *q).collect()
     }
 
     /// The queues still holding work: (queue, items, how long the head
@@ -445,6 +471,35 @@ mod tests {
         ready.set(true);
         held.pump(&mut world);
         assert_eq!(*log.borrow(), ["render", "independent", "present", "after present"]);
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn pump_queue_drains_only_that_queues_pending_fifo() {
+        let mut held = Held::new();
+        held.push(1, Item::Segment("a", vec![]));
+        held.push(1, Item::Segment("b", vec![]));
+        held.push(2, Item::Segment("x", vec![]));
+        held.push(2, Item::Segment("y", vec![]));
+        let log = RefCell::new(Vec::new());
+        let mut run = |q, pieces: Vec<&'static str>| {
+            log.borrow_mut().push(format!("q{q}:{}", pieces.join("+")));
+        };
+        let mut signal = |_, _| true;
+        let mut world = World {
+            read: &|_, _| None,
+            fence: &|_| 0,
+            run: &mut run,
+            signal: &mut signal,
+            flush_each_segment: false,
+            max_pieces: None,
+        };
+        held.pump_queue(1, &mut world);
+        assert_eq!(*log.borrow(), ["q1:a+b"]);
+        assert_eq!(held.pending_len(1), 0);
+        assert_eq!(held.pending_len(2), 2);
+        held.pump_queue(2, &mut world);
+        assert_eq!(*log.borrow(), ["q1:a+b", "q2:x+y"]);
         assert!(held.is_empty());
     }
 

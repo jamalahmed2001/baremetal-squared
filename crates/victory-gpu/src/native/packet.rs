@@ -141,10 +141,17 @@ fn ensure_worker() {
 
 /// Guest host-mutating paths: wait while encode owns the raw title off TITLE.
 pub(crate) fn wait_if_encoding() {
-    if !(handoff_enabled() || super::exec::parallel()) || on_worker() || !encoding() {
+    if on_worker() {
         return;
     }
-    // Block until encode drops SUBMIT (worker or VICTORY_EXEC title-free pump).
+    // Parallel: TITLE may be taken for hold_segments on another queue while encodes run;
+    // only block host-wide packet/submit-owned ENCODING, not per-queue ACTIVE_ENCODES.
+    if super::exec::parallel() {
+        return;
+    }
+    if !handoff_enabled() || !encoding() {
+        return;
+    }
     drop(SUBMIT.lock().unwrap_or_else(|e| e.into_inner()));
 }
 

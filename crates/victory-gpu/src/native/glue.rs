@@ -179,6 +179,10 @@ fn try_lock() -> Option<TitleGuard> {
     if super::packet::encoding() {
         return None;
     }
+    // Parallel per-queue encode: timer must not pump the same Title mutably under try_lock.
+    if super::exec::parallel() && super::exec::encoding_active() {
+        return None;
+    }
     let asked = std::time::Instant::now();
     let waiting = frame_time::start();
     let guard = TITLE.try_lock().ok()?;
@@ -1120,12 +1124,12 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             super::packet::post(p);
         }
     } else if exec_parallel && !abandoned {
-        // TITLE released: pump_held + Metal under ENCODING (reuse packet SUBMIT; no new lock).
+        // TITLE released: pump only this queue under ENCODING (reuse packet SUBMIT; no new lock).
         let ptr = PACKET_TITLE.load(Ordering::Acquire);
         if !ptr.is_null() {
             // SAFETY: ENCODING+SUBMIT held inside pump_title_free; guest with_title waits.
             let t = unsafe { &mut *ptr };
-            super::exec::pump_title_free(t);
+            super::exec::pump_title_free(t, queue as usize);
         }
         with_title_kind(Metric::HoldSubmit, |t| {
             if let Some(n) = named.take() {

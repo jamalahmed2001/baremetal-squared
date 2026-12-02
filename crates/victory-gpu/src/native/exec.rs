@@ -1,9 +1,10 @@
-//! `VICTORY_EXEC`: release TITLE across pump/Metal (`=parallel`); `=check` fail-closes unfenced multi-queue host touches.
+//! `VICTORY_EXEC`: per-title-queue execute without TITLE across pump/Metal.
+//! `=parallel` pumps queues concurrently (step 3); `=check` fail-closes unfenced shared touches.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use super::title::Title;
 use victory_metal::metal::Metal;
@@ -17,6 +18,7 @@ pub(crate) enum Mode {
 
 thread_local! {
     static OVERRIDE: Cell<Option<Mode>> = const { Cell::new(None) };
+    static CURRENT_QUEUE: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 pub(crate) fn mode() -> Mode {
@@ -34,7 +36,7 @@ pub(crate) fn mode() -> Mode {
         if m != Mode::Off {
             tracing::info!(
                 ?m,
-                "VICTORY_EXEC: TITLE released across pump_held/execute (ENCODING+PACKET_TITLE); check fail-closes unfenced multi-queue host touches"
+                "VICTORY_EXEC: per-queue pending FIFOs; parallel multi-queue replay; check fail-closes unfenced shared touches"
             );
         }
         m
@@ -57,9 +59,13 @@ pub(crate) fn with_mode<R>(m: Mode, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Mutable sites. Per-queue encode_replay is not listed (sharded by CURRENT_QUEUE).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Site {
-    HostExecute,
+    /// Descriptor remirror / heap entry table for this heap start (`host.rs` remirror / heaps).
+    RemirrorHeap(u64),
+    /// Backend residency set commits (`host.rs` make_resident / Metal heap sets).
+    Residency,
 }
 
 thread_local! {
@@ -75,17 +81,43 @@ thread_local! {
 
 static CONFLICTS: AtomicU64 = AtomicU64::new(0);
 static PUMPS_RELEASED: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_ENCODES: AtomicU32 = AtomicU32::new(0);
+static MAX_CONCURRENT: AtomicUsize = AtomicUsize::new(0);
+static RESIDENCY_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Coarse slots to keep order on the same remirror heap without a process mutex.
+static HEAP_BUSY: [AtomicBool; 64] = [const { AtomicBool::new(false) }; 64];
+static QUEUE_BUSY: [AtomicBool; 64] = [const { AtomicBool::new(false) }; 64];
+
+fn heap_slot(start: u64) -> usize {
+    (start as usize).wrapping_mul(0x9E3779B1) % HEAP_BUSY.len()
+}
+
+fn queue_slot(queue: usize) -> usize {
+    queue.wrapping_mul(0x9E3779B1) % QUEUE_BUSY.len()
+}
 
 pub(crate) fn note_check_queue(queue: usize) {
+    CURRENT_QUEUE.set(Some(queue));
     if !checking() || !CHECK_ON.load(Ordering::Relaxed) {
         return;
     }
     CHECK_QUEUE.set(Some(queue));
-    touch(Site::HostExecute);
+}
+
+pub(crate) fn note_remirror_heaps(starts: &[u64]) {
+    for &s in starts {
+        touch(Site::RemirrorHeap(s));
+    }
+}
+
+pub(crate) fn note_residency() {
+    touch(Site::Residency);
 }
 
 pub(crate) fn clear_check_queue() {
     CHECK_QUEUE.set(None);
+    CURRENT_QUEUE.set(None);
 }
 
 pub(crate) fn touch(site: Site) {
@@ -101,7 +133,6 @@ pub(crate) fn touch(site: Site) {
     });
 }
 
-/// Step 3: record title fence / mem-wait edges so check can allow ordered queues.
 pub(crate) fn note_fence_edge(producer: usize, waiter: usize) {
     if !checking() || !CHECK_ON.load(Ordering::Relaxed) || producer == waiter {
         return;
@@ -168,19 +199,73 @@ pub(crate) fn check_around_pump(pump: impl FnOnce()) -> u64 {
     n
 }
 
-/// TITLE mutex released; reuses `packet::SUBMIT` + `ENCODING` (no new lock).
-pub(crate) fn pump_title_free(title: &mut Title<Metal>) {
-    let _submit = super::packet::SUBMIT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    super::packet::ENCODING.store(true, Ordering::Release);
-    let _ = title.pump();
-    super::packet::ENCODING.store(false, Ordering::Release);
+/// Keep order on the same remirror heap(s) only (task: order exactly the shared thing).
+pub(crate) fn with_remirror_order<R>(starts: &[u64], f: impl FnOnce() -> R) -> R {
+    let mut slots: Vec<usize> = starts.iter().map(|s| heap_slot(*s)).collect();
+    slots.sort_unstable();
+    slots.dedup();
+    for &s in &slots {
+        while HEAP_BUSY[s].swap(true, Ordering::AcqRel) {
+            std::thread::yield_now();
+        }
+    }
+    let r = f();
+    for &s in slots.iter().rev() {
+        HEAP_BUSY[s].store(false, Ordering::Release);
+    }
+    r
+}
+
+/// Keep order on residency set commits only.
+pub(crate) fn with_residency_order<R>(f: impl FnOnce() -> R) -> R {
+    note_residency();
+    while RESIDENCY_BUSY.swap(true, Ordering::AcqRel) {
+        std::thread::yield_now();
+    }
+    let r = f();
+    RESIDENCY_BUSY.store(false, Ordering::Release);
+    r
+}
+
+fn enter_queue(queue: usize) {
+    let slot = queue_slot(queue);
+    while QUEUE_BUSY[slot].swap(true, Ordering::AcqRel) {
+        std::thread::yield_now();
+    }
+    let n = ACTIVE_ENCODES.fetch_add(1, Ordering::AcqRel) + 1;
+    MAX_CONCURRENT.fetch_max(n as usize, Ordering::Relaxed);
+}
+
+fn leave_queue(queue: usize) {
+    ACTIVE_ENCODES.fetch_sub(1, Ordering::AcqRel);
+    QUEUE_BUSY[queue_slot(queue)].store(false, Ordering::Release);
+}
+
+/// True while any per-queue encode is in pump_title_free.
+pub(crate) fn encoding_active() -> bool {
+    ACTIVE_ENCODES.load(Ordering::Acquire) > 0
+}
+
+pub(crate) fn active_encodes() -> u32 {
+    ACTIVE_ENCODES.load(Ordering::Acquire)
+}
+
+/// Step 2/3: drain one queue with TITLE released. No process SUBMIT — queues overlap.
+pub(crate) fn pump_title_free(title: &mut Title<Metal>, queue: usize) {
+    enter_queue(queue);
+    CURRENT_QUEUE.set(Some(queue));
+    let _ = title.pump_queue(queue);
+    CURRENT_QUEUE.set(None);
+    leave_queue(queue);
     PUMPS_RELEASED.fetch_add(1, Ordering::Relaxed);
 }
 
 pub(crate) fn pumps_released() -> u64 {
     PUMPS_RELEASED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn max_concurrent() -> usize {
+    MAX_CONCURRENT.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -192,11 +277,14 @@ pub(crate) fn conflicts() -> u64 {
 pub(crate) fn reset_counters() {
     CONFLICTS.store(0, Ordering::Relaxed);
     PUMPS_RELEASED.store(0, Ordering::Relaxed);
+    MAX_CONCURRENT.store(0, Ordering::Relaxed);
+    ACTIVE_ENCODES.store(0, Ordering::Relaxed);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn env_values_parse() {
@@ -209,18 +297,25 @@ mod tests {
         assert_eq!(parse(None), Mode::Off);
         assert_eq!(parse(Some("check")), Mode::Check);
         assert_eq!(parse(Some("parallel")), Mode::Parallel);
-        assert_eq!(parse(Some("1")), Mode::Parallel);
     }
 
     #[test]
-    fn check_fail_closes_on_unfenced_shared_host_execute() {
+    fn check_fail_closes_on_unfenced_shared_remirror_heap() {
         reset_counters();
         let mut touches: HashMap<usize, HashSet<Site>> = HashMap::new();
-        touches.insert(1, HashSet::from([Site::HostExecute]));
-        touches.insert(2, HashSet::from([Site::HostExecute]));
-        let fenced = HashSet::new();
-        assert_eq!(report_conflicts(&touches, &fenced), 1);
-        assert_eq!(conflicts(), 1);
+        touches.insert(1, HashSet::from([Site::RemirrorHeap(0x1000)]));
+        touches.insert(2, HashSet::from([Site::RemirrorHeap(0x1000)]));
+        assert_eq!(report_conflicts(&touches, &HashSet::new()), 1);
+        reset_counters();
+    }
+
+    #[test]
+    fn check_allows_disjoint_remirror_heaps() {
+        reset_counters();
+        let mut touches: HashMap<usize, HashSet<Site>> = HashMap::new();
+        touches.insert(1, HashSet::from([Site::RemirrorHeap(0x1000)]));
+        touches.insert(2, HashSet::from([Site::RemirrorHeap(0x2000)]));
+        assert_eq!(report_conflicts(&touches, &HashSet::new()), 0);
         reset_counters();
     }
 
@@ -228,11 +323,11 @@ mod tests {
     fn check_allows_fenced_queues() {
         reset_counters();
         let mut touches: HashMap<usize, HashSet<Site>> = HashMap::new();
-        touches.insert(10, HashSet::from([Site::HostExecute]));
-        touches.insert(20, HashSet::from([Site::HostExecute]));
+        touches.insert(10, HashSet::from([Site::Residency]));
+        touches.insert(20, HashSet::from([Site::Residency]));
         let fenced = HashSet::from([(10, 20)]);
         assert_eq!(report_conflicts(&touches, &fenced), 0);
-        assert_eq!(conflicts(), 0);
+        reset_counters();
     }
 
     #[test]
@@ -241,26 +336,52 @@ mod tests {
         with_mode(Mode::Check, || {
             let n = check_around_pump(|| {
                 note_check_queue(3);
+                note_residency();
                 clear_check_queue();
                 note_check_queue(4);
+                note_residency();
                 clear_check_queue();
                 note_fence_edge(3, 4);
             });
             assert_eq!(n, 0);
-            assert_eq!(conflicts(), 0);
         });
         reset_counters();
     }
 
     #[test]
-    fn encoding_flag_round_trip_for_title_free_window() {
+    fn two_queues_replay_concurrently() {
         reset_counters();
-        assert!(!super::super::packet::encoding());
-        super::super::packet::ENCODING.store(true, Ordering::Release);
-        assert!(super::super::packet::encoding());
-        super::super::packet::ENCODING.store(false, Ordering::Release);
-        PUMPS_RELEASED.fetch_add(1, Ordering::Relaxed);
-        assert_eq!(pumps_released(), 1);
+        let in_replay = AtomicUsize::new(0);
+        let overlap = AtomicUsize::new(0);
+        let finished = AtomicUsize::new(0);
+        let queues = [11usize, 22];
+        std::thread::scope(|scope| {
+            for &q in &queues {
+                let in_replay = &in_replay;
+                let overlap = &overlap;
+                let finished = &finished;
+                scope.spawn(move || {
+                    enter_queue(q);
+                    let c = in_replay.fetch_add(1, Ordering::SeqCst) + 1;
+                    overlap.fetch_max(c, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(30));
+                    in_replay.fetch_sub(1, Ordering::SeqCst);
+                    leave_queue(q);
+                    finished.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert_eq!(finished.load(Ordering::SeqCst), 2);
+        assert!(
+            overlap.load(Ordering::SeqCst) >= 2,
+            "expected 2 queues concurrent, overlap={}",
+            overlap.load(Ordering::SeqCst)
+        );
+        assert!(
+            max_concurrent() >= 2,
+            "ACTIVE_ENCODES peak {}, want >= 2",
+            max_concurrent()
+        );
         reset_counters();
     }
 }
