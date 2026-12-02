@@ -287,6 +287,8 @@ static inline u64 pdep64(u64 src, u64 m) { u64 r = 0; for (u64 b = 1; m; b <<= 1
 static inline u64 pext64(u64 src, u64 m) { u64 r = 0; for (u64 b = 1; m; b <<= 1) { u64 low = m & -m; if (src & low) r |= b; m &= m - 1; } return r; }
 /* Host services for instructions the lifted code cannot do itself. */
 void rt_cpuid(u32 leaf, u32 sub, u32 *a, u32 *b, u32 *c, u32 *d);
+void rt_set_vcpu(u32 id);
+u32 rt_get_vcpu(void);
 u64 rt_xgetbv(u32 index);
 u64 rt_rdtsc(void);
 

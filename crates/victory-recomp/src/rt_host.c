@@ -3,7 +3,9 @@
  * targets) and the imports the host binds. */
 #include "rt.h"
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <signal.h>
@@ -474,16 +476,44 @@ static const u32 F7_EBX = B(0) | B(3) | B(5) | B(7) | B(8) | B(10) | B(18) | B(1
 static const u32 FX1_ECX = 0x75C237FB;
 static const u32 FX1_EDX = 0x2FD3FBFF; /* SYSCALL, NX, MMXEXT, FXSR_OPT, 1G pages, RDTSCP, LM */
 
+/* Per-thread virtual APIC id for VICTORY_CPU_TOPOLOGY=1 (HLE calls rt_set_vcpu).
+ * Without it every leaf returned id 0, so per-core queues all collapsed. */
+static __thread u32 rt_vcpu;
+static __thread int rt_vcpu_set;
+static _Atomic int rt_topo_cached = -1;
+
+static int rt_topo_on(void) {
+  int v = atomic_load(&rt_topo_cached);
+  if (v >= 0) return v;
+  const char *e = getenv("VICTORY_CPU_TOPOLOGY");
+  v = (e && (!strcmp(e, "1") || !strcmp(e, "on"))) ? 1 : 0;
+  atomic_store(&rt_topo_cached, v);
+  return v;
+}
+
+void rt_set_vcpu(u32 id) {
+  rt_vcpu = id & 0xffu;
+  rt_vcpu_set = 1;
+}
+
+u32 rt_get_vcpu(void) {
+  return (rt_topo_on() && rt_vcpu_set) ? rt_vcpu : 0;
+}
+
+static u32 rt_apic_id(void) { return rt_get_vcpu(); }
+
 void rt_cpuid(u32 leaf, u32 sub, u32 *a, u32 *b, u32 *c, u32 *d) {
   static const char brand[48] = "AMD Custom APU (Xbox Series X, Zen 2 emulated)";
+  u32 apic = rt_apic_id();
   *a = *b = *c = *d = 0;
   switch (leaf) {
   case 0: *a = 0x10; *b = 0x68747541; *d = 0x69746e65; *c = 0x444d4163; break; /* "AuthenticAMD" in ebx, edx, ecx */
-  case 1: *a = 0x00870F10; *b = 16u << 16 | 8u << 8; *c = F1_ECX; *d = F1_EDX; break;
+  case 1: *a = 0x00870F10; *b = (apic << 24) | (16u << 16) | (8u << 8); *c = F1_ECX; *d = F1_EDX; break;
   case 6: *a = 4; break; /* ARAT */
   case 7: if (sub == 0) { *b = F7_EBX; *c = B(2) | B(22); } break; /* UMIP, RDPID */
-  case 0xB: /* x2APIC topology: SMT level (2 threads), then core level (16 logical) */
-    if (sub == 0) { *a = 1; *b = 2; *c = 0x100; } else if (sub == 1) { *a = 4; *b = 16; *c = 0x201; }
+  case 0xB: /* x2APIC topology: SMT level (2 threads), then core level (16 logical); edx = x2APIC id */
+    if (sub == 0) { *a = 1; *b = 2; *c = 0x100; *d = apic; }
+    else if (sub == 1) { *a = 4; *b = 16; *c = 0x201; *d = apic; }
     break;
   case 0xD:
     if (sub == 0) { *a = 7; *b = *c = 0x340; } else if (sub == 1) *a = 0xF; /* x87+SSE+AVX state; XSAVEOPT/C, XGETBV1 */
