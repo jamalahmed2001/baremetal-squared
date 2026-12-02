@@ -1470,9 +1470,11 @@ fn submit_now(queue: This, lists: &mut Lists<'_>) {
     } else if exec_split && !abandoned {
         // Take all pending FIFOs + immutable snap under TITLE; TRANSLATE gated; COMMIT ordered.
         let threads = super::exec::exec_threads();
+        let checking = super::exec::split_checking();
         let mut jobs: Option<Vec<super::exec::TranslateJob>> = None;
         let mut snap = None;
         let mut serial: Option<Vec<Vec<super::exec::Effect>>> = None;
+        let mut flag_off: Option<Vec<super::exec::FlagOffOp>> = None;
         with_title_kind(Metric::HoldSubmit, |t| {
             let qid = queue as usize;
             let mut queues = t.pending_queues();
@@ -1480,6 +1482,8 @@ fn submit_now(queue: This, lists: &mut Lists<'_>) {
                 queues.push(qid);
                 queues.sort_unstable();
             }
+            // Serial pump promotes while work is still held.
+            t.promote_waits_for_split();
             let mut taken: Vec<super::exec::TranslateJob> = queues
                 .into_iter()
                 .map(|q| super::exec::TranslateJob {
@@ -1498,7 +1502,7 @@ fn submit_now(queue: This, lists: &mut Lists<'_>) {
             }
             let refs: Vec<_> = taken.iter().map(|j| &j.fifo).collect();
             snap = Some(t.bake_translate_snap(&refs));
-            if super::exec::split_checking() {
+            if checking {
                 serial = Some(
                     taken
                         .iter()
@@ -1508,6 +1512,13 @@ fn submit_now(queue: This, lists: &mut Lists<'_>) {
                         })
                         .collect(),
                 );
+                // Real flag-off path: clones back into held, promote_waits + pump_held.
+                for j in &taken {
+                    t.put_queue_fifo(j.queue, j.fifo.clone());
+                }
+                super::exec::begin_flag_off_record();
+                let _ = t.pump_flag_off_for_check();
+                flag_off = Some(super::exec::end_flag_off_record());
             }
             let _ = t.host.publish_remirror_snap();
             jobs = Some(taken);
@@ -1529,17 +1540,27 @@ fn submit_now(queue: This, lists: &mut Lists<'_>) {
                 }
             }
         }
-        super::exec::with_commit(|| {
+        if let Some(flag_off) = flag_off {
+            let flat: Vec<_> = jobs.iter().flat_map(|j| j.effects.iter().cloned()).collect();
+            super::exec::assert_split_matches_flag_off(&flat, &flag_off);
             with_title_kind(Metric::HoldSubmit, |t| {
-                for job in jobs {
-                    t.commit_effects(&job.effects);
-                    t.put_queue_fifo(job.queue, job.fifo);
-                }
                 if let Some(n) = named.take() {
                     t.let_named_go(n);
                 }
             });
-        });
+        } else {
+            super::exec::with_commit(|| {
+                with_title_kind(Metric::HoldSubmit, |t| {
+                    for job in jobs {
+                        t.commit_effects(&job.effects);
+                        t.put_queue_fifo(job.queue, job.fifo);
+                    }
+                    if let Some(n) = named.take() {
+                        t.let_named_go(n);
+                    }
+                });
+            });
+        }
     } else if exec_title_free && !abandoned {
         // TITLE released: per-queue FIFO ownership; guest with_title waits on encoding_active.
         let ptr = PACKET_TITLE.load(Ordering::Acquire);

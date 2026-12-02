@@ -29,6 +29,94 @@ thread_local! {
     static CURRENT_QUEUE: Cell<Option<usize>> = const { Cell::new(None) };
     /// COMMIT already ran shared prep (follow / remirror / spans); execute skips them.
     static SPLIT_COMMIT_PREPPED: Cell<bool> = const { Cell::new(false) };
+    /// `split-check` records flag-off `pump` submit ops for fail-closed compare.
+    static FLAG_OFF_RECORD: std::cell::RefCell<Option<Vec<FlagOffOp>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Flag-off pump submit op (list identity by `Rc` pointer).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FlagOffOp {
+    Piece { queue: usize, lists: Vec<usize> },
+    Signal { token: usize, value: u64 },
+    Retire { token: usize },
+}
+
+pub(crate) fn begin_flag_off_record() {
+    FLAG_OFF_RECORD.with(|r| *r.borrow_mut() = Some(Vec::new()));
+}
+
+pub(crate) fn end_flag_off_record() -> Vec<FlagOffOp> {
+    FLAG_OFF_RECORD.with(|r| r.borrow_mut().take().unwrap_or_default())
+}
+
+pub(crate) fn note_flag_off_piece(queue: usize, lists: Vec<usize>) {
+    FLAG_OFF_RECORD.with(|r| {
+        if let Some(v) = r.borrow_mut().as_mut() {
+            v.push(FlagOffOp::Piece { queue, lists });
+        }
+    });
+}
+
+pub(crate) fn note_flag_off_signal(token: usize, value: u64) {
+    FLAG_OFF_RECORD.with(|r| {
+        if let Some(v) = r.borrow_mut().as_mut() {
+            v.push(FlagOffOp::Signal { token, value });
+        }
+    });
+}
+
+pub(crate) fn note_flag_off_retire(token: usize) {
+    FLAG_OFF_RECORD.with(|r| {
+        if let Some(v) = r.borrow_mut().as_mut() {
+            v.push(FlagOffOp::Retire { token });
+        }
+    });
+}
+
+fn effect_to_flag_off(e: &Effect) -> FlagOffOp {
+    match e {
+        Effect::ExecutePiece { queue, lists } => FlagOffOp::Piece {
+            queue: *queue,
+            lists: lists.iter().map(|l| Rc::as_ptr(l) as usize).collect(),
+        },
+        Effect::Signal { token, value } => FlagOffOp::Signal {
+            token: *token,
+            value: *value,
+        },
+        Effect::RetireWait { token } => FlagOffOp::Retire { token: *token },
+    }
+}
+
+/// Fail closed when on-path split effects disagree with a recorded flag-off pump.
+pub(crate) fn assert_split_matches_flag_off(split: &[Effect], flag_off: &[FlagOffOp]) {
+    let mut on: Vec<FlagOffOp> = split.iter().map(effect_to_flag_off).collect();
+    let mut off: Vec<FlagOffOp> = flag_off.to_vec();
+    // Pump may interleave queues; compare submit multisets. RetireWait order differs
+    // (translate inline vs pump batch) — compare retire token sets separately.
+    let on_retire: HashSet<usize> = on
+        .iter()
+        .filter_map(|o| match o {
+            FlagOffOp::Retire { token } => Some(*token),
+            _ => None,
+        })
+        .collect();
+    let off_retire: HashSet<usize> = off
+        .iter()
+        .filter_map(|o| match o {
+            FlagOffOp::Retire { token } => Some(*token),
+            _ => None,
+        })
+        .collect();
+    on.retain(|o| !matches!(o, FlagOffOp::Retire { .. }));
+    off.retain(|o| !matches!(o, FlagOffOp::Retire { .. }));
+    on.sort();
+    off.sort();
+    if on != off || on_retire != off_retire {
+        panic!(
+            "VICTORY_EXEC=split-check: split≠flag-off pump submit on={on:?} off={off:?} retire_on={on_retire:?} retire_off={off_retire:?}"
+        );
+    }
 }
 
 /// Process-wide test override so scoped threads see the same `VICTORY_EXEC` mode.
@@ -795,14 +883,17 @@ pub(crate) fn translate_jobs(
     });
 }
 
-/// TRANSLATE + optional split-check vs serial live, then COMMIT under the commit gate.
+/// TRANSLATE + optional split-check vs serial live / flag-off pump, then COMMIT.
 pub(crate) fn split_queue(title: &mut Title<Metal>, queue: usize) {
     let threads = exec_threads();
+    let checking = split_checking();
     let mut queues = title.pending_queues();
     if !queues.contains(&queue) {
         queues.push(queue);
         queues.sort_unstable();
     }
+    // Serial pump promotes while work is still held; do the same before take.
+    title.promote_waits_for_split();
     let mut jobs: Vec<TranslateJob> = queues
         .into_iter()
         .map(|q| TranslateJob {
@@ -817,7 +908,7 @@ pub(crate) fn split_queue(title: &mut Title<Metal>, queue: usize) {
     }
     let refs: Vec<_> = jobs.iter().map(|j| &j.fifo).collect();
     let snap = title.bake_translate_snap(&refs);
-    let serial = if split_checking() {
+    let serial = if checking {
         Some(
             jobs.iter()
                 .map(|j| {
@@ -826,6 +917,17 @@ pub(crate) fn split_queue(title: &mut Title<Metal>, queue: usize) {
                 })
                 .collect::<Vec<_>>(),
         )
+    } else {
+        None
+    };
+    // Flag-off path: put FIFO clones back, promote_waits+pump (records submit ops).
+    let flag_off = if checking {
+        for j in &jobs {
+            title.put_queue_fifo(j.queue, j.fifo.clone());
+        }
+        begin_flag_off_record();
+        let _ = title.pump_flag_off_for_check();
+        Some(end_flag_off_record())
     } else {
         None
     };
@@ -844,6 +946,12 @@ pub(crate) fn split_queue(title: &mut Title<Metal>, queue: usize) {
                 );
             }
         }
+    }
+    if let Some(flag_off) = flag_off {
+        let flat: Vec<Effect> = jobs.iter().flat_map(|j| j.effects.iter().cloned()).collect();
+        assert_split_matches_flag_off(&flat, &flag_off);
+        // Flag-off pump already committed; leave held leftovers, drop translated remainders.
+        return;
     }
     with_commit(|| {
         for job in jobs {
@@ -1281,6 +1389,70 @@ mod tests {
         LOCK.get_or_init(|| Mutex::new(()))
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn split_check_matches_flag_off_ops_from_effects() {
+        let a = Rc::new(NativeList::<Metal>::default());
+        let ptr = Rc::as_ptr(&a) as usize;
+        let effects = vec![
+            Effect::ExecutePiece {
+                queue: 1,
+                lists: vec![a.clone()],
+            },
+            Effect::Signal {
+                token: 9,
+                value: 3,
+            },
+            Effect::RetireWait { token: 4 },
+        ];
+        let flag_off = vec![
+            FlagOffOp::Retire { token: 4 },
+            FlagOffOp::Signal {
+                token: 9,
+                value: 3,
+            },
+            FlagOffOp::Piece {
+                queue: 1,
+                lists: vec![ptr],
+            },
+        ];
+        assert_split_matches_flag_off(&effects, &flag_off);
+    }
+
+    #[test]
+    #[should_panic(expected = "split≠flag-off")]
+    fn split_check_panics_when_flag_off_piece_missing() {
+        let a = Rc::new(NativeList::<Metal>::default());
+        let effects = vec![Effect::ExecutePiece {
+            queue: 1,
+            lists: vec![a],
+        }];
+        assert_split_matches_flag_off(&effects, &[]);
+    }
+
+    #[test]
+    fn flag_off_record_round_trip() {
+        begin_flag_off_record();
+        note_flag_off_piece(2, vec![0xabc]);
+        note_flag_off_signal(7, 1);
+        note_flag_off_retire(7);
+        let got = end_flag_off_record();
+        assert_eq!(
+            got,
+            vec![
+                FlagOffOp::Piece {
+                    queue: 2,
+                    lists: vec![0xabc]
+                },
+                FlagOffOp::Signal {
+                    token: 7,
+                    value: 1
+                },
+                FlagOffOp::Retire { token: 7 },
+            ]
+        );
+        assert!(end_flag_off_record().is_empty());
     }
 
     #[test]

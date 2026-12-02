@@ -849,132 +849,104 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         any
     }
 
-    /// One Held drain: `max_pieces` / `flush_each` control the feed pipeline.
-    fn pump_held(&mut self, only: Option<usize>, max_pieces: Option<u32>, flush_each: bool) -> bool {
-        let Title {
-            host,
-            queues,
-            waiting,
-            held,
-            actions,
-            stats,
-            back,
-            budget,
-            gpu_epoch,
-            queue_fences,
-            requested,
-            pending_gpu_waits,
-            pending_writes,
-            ..
-        } = self;
-        let memory = host.memory();
-        let read = |address: u64, bytes: u8| read_title(&memory, address, bytes);
-        let fence = |f: usize| {
-            waiting
-                .get(&f)
-                .map_or(0, |fence| host.backend.completed(fence))
+    /// Shared by pump and split COMMIT: epoch/copy-back signals, pending_writes, gpu_epoch, back.
+    fn execute_held_piece(&mut self, queue: usize, lists: Vec<Rc<NativeList<B>>>) {
+        #[cfg(target_os = "macos")]
+        super::exec::note_flag_off_piece(
+            queue,
+            lists.iter().map(|l| Rc::as_ptr(l) as usize).collect(),
+        );
+        #[cfg(target_os = "macos")]
+        if super::exec::title_free() {
+            super::exec::note_piece();
+        } else {
+            self.stats.pieces += 1;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.stats.pieces += 1;
+        }
+        let Some(q) = self.queues.get(&queue).cloned() else {
+            return;
         };
-        let track_epoch = budget.limit > 0 || super::frame_depth::frame_depth() >= 2;
-        let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>| {
-            #[cfg(target_os = "macos")]
-            if super::exec::title_free() {
-                super::exec::note_piece();
-            } else {
-                stats.pieces += 1;
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                stats.pieces += 1;
-            }
-            let Some(q) = queues.get(&queue).cloned() else {
-                return;
+        let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
+        let ours = self.back.next(&self.host, queue);
+        let track_epoch = self.budget.limit > 0 || super::frame_depth::frame_depth() >= 2;
+        let epoch_sig = if track_epoch {
+            let entry = match self.queue_fences.entry(queue) {
+                std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
+                std::collections::hash_map::Entry::Vacant(e) => self
+                    .host
+                    .backend
+                    .create_fence(0)
+                    .ok()
+                    .map(|f| e.insert((Rc::new(f), 0))),
             };
-            let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
-            let ours = back.next(host, queue);
-            let epoch_sig = if track_epoch {
-                let entry = match queue_fences.entry(queue) {
-                    std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        host.backend.create_fence(0).ok().map(|f| e.insert((Rc::new(f), 0)))
-                    }
-                };
-                entry.map(|(f, v)| {
-                    *v += 1;
-                    (f.clone(), *v)
-                })
-            } else {
-                None
-            };
-            let mut signals: Vec<(&B::Fence, u64)> = ours.iter().map(|(f, v)| (&**f, *v)).collect();
-            if let Some((f, v)) = &epoch_sig {
-                signals.push((&**f, *v));
-            }
-            let gpu_waits = pending_gpu_waits.remove(&queue).unwrap_or_default();
-            let wait_refs: Vec<(&B::Fence, u64)> =
-                gpu_waits.iter().map(|(f, v)| (&**f, *v)).collect();
-            #[cfg(target_os = "macos")]
-            let heap_starts = {
-                super::exec::note_check_queue(queue);
-                let starts = list_heap_starts(&refs);
-                super::exec::note_remirror_heaps(&starts);
-                starts
-            };
-            #[cfg(not(target_os = "macos"))]
-            let heap_starts: Vec<u64> = Vec::new();
-            let _ = &heap_starts;
-            // Remirror order covers heap tables inside execute; residency is only around make_resident.
-            #[cfg(target_os = "macos")]
-            let ok = if super::exec::title_free() {
-                super::exec::with_remirror_order(&heap_starts, || {
-                    host.execute(&q, &refs, &wait_refs, &signals)
-                })
-            } else {
-                host.execute(&q, &refs, &wait_refs, &signals)
-            };
-            #[cfg(not(target_os = "macos"))]
-            let ok = host.execute(&q, &refs, &wait_refs, &signals);
-            let ok = match ok {
-                Err(e) => {
-                    #[cfg(target_os = "macos")]
-                    if super::exec::title_free() {
-                        super::exec::note_refused();
-                    } else {
-                        stats.refused += 1;
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        stats.refused += 1;
-                    }
-                    tracing::warn!(error = %e, "a piece of title work was refused");
-                    if let Some((f, v)) = &epoch_sig {
-                        host.backend.signal(f, *v);
-                    }
-                    false
+            entry.map(|(f, v)| {
+                *v += 1;
+                (f.clone(), *v)
+            })
+        } else {
+            None
+        };
+        let mut signals: Vec<(&B::Fence, u64)> = ours.iter().map(|(f, v)| (&**f, *v)).collect();
+        if let Some((f, v)) = &epoch_sig {
+            signals.push((&**f, *v));
+        }
+        let gpu_waits = self.pending_gpu_waits.remove(&queue).unwrap_or_default();
+        let wait_refs: Vec<(&B::Fence, u64)> =
+            gpu_waits.iter().map(|(f, v)| (&**f, *v)).collect();
+        #[cfg(target_os = "macos")]
+        let heap_starts = {
+            super::exec::note_check_queue(queue);
+            let starts = list_heap_starts(&refs);
+            super::exec::note_remirror_heaps(&starts);
+            starts
+        };
+        #[cfg(not(target_os = "macos"))]
+        let heap_starts: Vec<u64> = Vec::new();
+        let _ = &heap_starts;
+        // Remirror order covers heap tables inside execute; residency is only around make_resident.
+        #[cfg(target_os = "macos")]
+        let ok = if super::exec::title_free() {
+            super::exec::with_remirror_order(&heap_starts, || {
+                self.host.execute(&q, &refs, &wait_refs, &signals)
+            })
+        } else {
+            self.host.execute(&q, &refs, &wait_refs, &signals)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let ok = self.host.execute(&q, &refs, &wait_refs, &signals);
+        let ok = match ok {
+            Err(e) => {
+                #[cfg(target_os = "macos")]
+                if super::exec::title_free() {
+                    super::exec::note_refused();
+                } else {
+                    self.stats.refused += 1;
                 }
-                Ok(()) => true,
-            };
-            #[cfg(target_os = "macos")]
-            super::exec::clear_check_queue();
-            if ok {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    self.stats.refused += 1;
+                }
+                tracing::warn!(error = %e, "a piece of title work was refused");
                 if let Some((f, v)) = &epoch_sig {
-                    #[cfg(target_os = "macos")]
-                    if super::exec::title_free() {
-                        super::exec::with_pending_writes_order(|| {
-                            for list in &lists {
-                                for &(addr, written, bytes) in &list.value_writes {
-                                    pending_writes.entry(addr).or_default().push((
-                                        f.clone(),
-                                        *v,
-                                        written,
-                                        bytes,
-                                    ));
-                                }
-                            }
-                        });
-                    } else {
+                    self.host.backend.signal(f, *v);
+                }
+                false
+            }
+            Ok(()) => true,
+        };
+        #[cfg(target_os = "macos")]
+        super::exec::clear_check_queue();
+        if ok {
+            if let Some((f, v)) = &epoch_sig {
+                #[cfg(target_os = "macos")]
+                if super::exec::title_free() {
+                    super::exec::with_pending_writes_order(|| {
                         for list in &lists {
                             for &(addr, written, bytes) in &list.value_writes {
-                                pending_writes.entry(addr).or_default().push((
+                                self.pending_writes.entry(addr).or_default().push((
                                     f.clone(),
                                     *v,
                                     written,
@@ -982,11 +954,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                                 ));
                             }
                         }
-                    }
-                    #[cfg(not(target_os = "macos"))]
+                    });
+                } else {
                     for list in &lists {
                         for &(addr, written, bytes) in &list.value_writes {
-                            pending_writes.entry(addr).or_default().push((
+                            self.pending_writes.entry(addr).or_default().push((
                                 f.clone(),
                                 *v,
                                 written,
@@ -995,47 +967,92 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         }
                     }
                 }
+                #[cfg(not(target_os = "macos"))]
+                for list in &lists {
+                    for &(addr, written, bytes) in &list.value_writes {
+                        self.pending_writes.entry(addr).or_default().push((
+                            f.clone(),
+                            *v,
+                            written,
+                            bytes,
+                        ));
+                    }
+                }
             }
-            #[cfg(target_os = "macos")]
-            if super::exec::title_free() {
-                super::exec::note_gpu_epoch();
-            } else {
-                *gpu_epoch += 1;
+        }
+        #[cfg(target_os = "macos")]
+        if super::exec::title_free() {
+            super::exec::note_gpu_epoch();
+        } else {
+            self.gpu_epoch += 1;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.gpu_epoch += 1;
+        }
+        self.back.submitted(&self.host, ours);
+    }
+
+    /// Shared by pump and split COMMIT.
+    fn signal_held(&mut self, n: usize, value: u64) -> bool {
+        match self.actions.get(&n) {
+            Some(QueuedAction::Signal(q, f, signal_value)) => {
+                let q = q.clone();
+                let f = f.clone();
+                let signal_value = *signal_value;
+                if let Err(e) = self.host.execute(&q, &[], &[], &[(&*f, signal_value)]) {
+                    tracing::warn!(error = %e, "a held fence signal was not queued; retaining it for retry");
+                    return false;
+                }
+                #[cfg(target_os = "macos")]
+                super::exec::note_flag_off_signal(n, value);
+                for r in self.requested.values_mut() {
+                    if r.action == n {
+                        r.submitted = true;
+                    }
+                }
             }
-            #[cfg(not(target_os = "macos"))]
-            {
-                *gpu_epoch += 1;
+            Some(QueuedAction::Present(queue, surface, planes)) => {
+                let queue = queue.clone();
+                let surface = surface.clone();
+                let planes = planes.clone();
+                let plane_refs: Vec<&B::Texture> = planes.iter().map(|t| &**t).collect();
+                match self.host.backend.try_present(&queue, &surface, &plane_refs) {
+                    Ok(false) => return false,
+                    Ok(true) => {}
+                    Err(e) => tracing::warn!(error = %e, "a held present was not queued"),
+                }
             }
-            back.submitted(host, ours);
+            None => {}
+        }
+        self.actions.remove(&n);
+        true
+    }
+
+    /// One Held drain: `max_pieces` / `flush_each` control the feed pipeline.
+    fn pump_held(&mut self, only: Option<usize>, max_pieces: Option<u32>, flush_each: bool) -> bool {
+        // `World` callbacks need exclusive field access; route pieces through raw `self`.
+        let title = self as *mut Self;
+        let memory = self.host.memory();
+        let read = |address: u64, bytes: u8| read_title(&memory, address, bytes);
+        let fence = |f: usize| {
+            // SAFETY: `self` is borrowed only for this closure; `pump` does not re-enter Title.
+            let waiting = unsafe { &(*title).waiting };
+            let host = unsafe { &(*title).host };
+            waiting
+                .get(&f)
+                .map_or(0, |fence| host.backend.completed(fence))
         };
-        let mut signal = |n: usize, _: u64| {
-            match actions.get(&n) {
-                Some(QueuedAction::Signal(q, f, value)) => {
-                    if let Err(e) = host.execute(q, &[], &[], &[(&**f, *value)]) {
-                        tracing::warn!(error = %e, "a held fence signal was not queued; retaining it for retry");
-                        return false;
-                    }
-                    for r in requested.values_mut() {
-                        if r.action == n {
-                            r.submitted = true;
-                        }
-                    }
-                }
-                Some(QueuedAction::Present(queue, surface, planes)) => {
-                    let planes: Vec<&B::Texture> = planes.iter().map(|t| &**t).collect();
-                    match host.backend.try_present(queue, surface, &planes) {
-                        Ok(false) => return false,
-                        Ok(true) => {}
-                        Err(e) => tracing::warn!(error = %e, "a held present was not queued"),
-                    }
-                }
-                None => {}
-            }
-            actions.remove(&n);
-            true
+        let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>| {
+            // SAFETY: `held.pump` calls `run` only while `self` is otherwise unused.
+            unsafe { &mut *title }.execute_held_piece(queue, lists);
+        };
+        let mut signal = |n: usize, value: u64| {
+            // SAFETY: same as `run`.
+            unsafe { &mut *title }.signal_held(n, value)
         };
         let done = match only {
-            Some(q) => held.pump_queue(
+            Some(q) => self.held.pump_queue(
                 q,
                 &mut World {
                     read: &read,
@@ -1046,7 +1063,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     max_pieces,
                 },
             ),
-            None => held.pump(&mut World {
+            None => self.held.pump(&mut World {
                 read: &read,
                 fence: &fence,
                 run: &mut run,
@@ -1059,15 +1076,17 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if super::exec::title_free() {
             super::exec::note_waited(done.waited.len() as u64);
         } else {
-            stats.waited += done.waited.len() as u64;
+            self.stats.waited += done.waited.len() as u64;
         }
         #[cfg(not(target_os = "macos"))]
         {
-            stats.waited += done.waited.len() as u64;
+            self.stats.waited += done.waited.len() as u64;
         }
         let retired = done.retired_waits.len();
         for token in done.retired_waits {
-            waiting.remove(&token);
+            #[cfg(target_os = "macos")]
+            super::exec::note_flag_off_retire(token);
+            self.waiting.remove(&token);
         }
         done.advanced || done.pieces > 0 || retired > 0
     }
@@ -1252,10 +1271,15 @@ impl Title<victory_metal::metal::Metal> {
         super::exec::translate_queue_fifo(queue, fifo, &read, &fence)
     }
 
-    /// COMMIT: apply translate effects in order (shared host / Metal).
+    /// Same promote as serial `pump` (call while work is still in `held`, before take).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn promote_waits_for_split(&mut self) {
+        self.promote_waits();
+    }
+
+    /// COMMIT: same piece/signal path as serial `pump_held` (epoch/copy-back/pending_writes).
     pub(crate) fn commit_effects(&mut self, effects: &[super::exec::Effect]) {
         use super::exec::Effect;
-        use victory_metal::metal::Metal;
         let needs_prep = effects.iter().any(|e| {
             matches!(e, Effect::ExecutePiece { lists, .. } if !lists.is_empty())
         });
@@ -1266,44 +1290,10 @@ impl Title<victory_metal::metal::Metal> {
             for effect in effects {
                 match effect {
                     Effect::ExecutePiece { queue, lists } => {
-                        self.stats.pieces += 1;
-                        let Some(q) = self.queues.get(queue).cloned() else {
-                            continue;
-                        };
-                        let refs: Vec<&NativeList<Metal>> = lists.iter().map(|l| &**l).collect();
-                        let gpu_waits = self.pending_gpu_waits.remove(queue).unwrap_or_default();
-                        let wait_refs: Vec<_> = gpu_waits.iter().map(|(f, v)| (&**f, *v)).collect();
-                        super::exec::note_check_queue(*queue);
-                        let result = self.host.execute(&q, &refs, &wait_refs, &[]);
-                        super::exec::clear_check_queue();
-                        if let Err(e) = result {
-                            self.stats.refused += 1;
-                            tracing::warn!(error = %e, "split COMMIT piece refused");
-                        }
-                        self.gpu_epoch += 1;
+                        self.execute_held_piece(*queue, lists.clone());
                     }
-                    Effect::Signal { token, value: _ } => {
-                        match self.actions.remove(token) {
-                            Some(QueuedAction::Signal(q, f, value)) => {
-                                if let Err(e) = self.host.execute(&q, &[], &[], &[(&*f, value)]) {
-                                    tracing::warn!(error = %e, "split COMMIT signal refused");
-                                    self.actions.insert(
-                                        *token,
-                                        QueuedAction::Signal(q, f, value),
-                                    );
-                                    continue;
-                                }
-                                for r in self.requested.values_mut() {
-                                    if r.action == *token {
-                                        r.submitted = true;
-                                    }
-                                }
-                            }
-                            Some(other) => {
-                                self.actions.insert(*token, other);
-                            }
-                            None => {}
-                        }
+                    Effect::Signal { token, value } => {
+                        let _ = self.signal_held(*token, *value);
                     }
                     Effect::RetireWait { token } => {
                         self.waiting.remove(token);
@@ -1316,6 +1306,12 @@ impl Title<victory_metal::metal::Metal> {
         } else {
             apply();
         }
+    }
+
+    /// Flag-off drain used by `split-check`: `promote_waits` + `pump` (records via note_flag_off_*).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn pump_flag_off_for_check(&mut self) -> bool {
+        self.pump()
     }
 }
 
