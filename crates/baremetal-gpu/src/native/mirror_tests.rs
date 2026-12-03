@@ -10,6 +10,8 @@ use std::collections::HashSet;
 pub(in crate::native) struct Recording {
     /// The value of every fence signal submitted (and not refused), in order (#486).
     pub(in crate::native) signalled: RefCell<Vec<u64>>,
+    /// Fence wait values passed to `submit_passes` (`BAREMETAL_MULTI_QUEUE`).
+    pub(in crate::native) waits_seen: RefCell<Vec<u64>>,
     textures: std::cell::Cell<usize>,
     host_buffers: Cell<usize>,
     writes: std::cell::Cell<u64>,
@@ -286,6 +288,9 @@ impl GraphicsBackend for Recording {
     fn submit_passes(&self, _: &(), work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
         if self.refuse_submits.get() {
             return Err(SubmitFailure::uncommitted("refused for the test"));
+        }
+        for &(_, v) in work.waits {
+            self.waits_seen.borrow_mut().push(v);
         }
         for &(f, v) in work.signals {
             self.signalled.borrow_mut().push(v);

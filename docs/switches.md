@@ -328,6 +328,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_METALFX_FRAME_INTERPOLATION` | bool | off | only 1 | experimental | Enables MetalFX frame interpolation scaffolding at 25 real FPS or more (#745; review by 2026-12-16) |
 | `BAREMETAL_MSC_TARGET` | enum | off | value | experimental | 1: shader converter targets this macOS and GPU family. check compares each conversion (#745, expires 2026-12-15) |
 | `BAREMETAL_MSC_UNALIGNED_TYPED` | bool | on | unless 0 | kill switch | 0 converts typed-buffer modules without the unaligned-typed-buffer converter option (pre-27-November path) |
+| `BAREMETAL_MULTI_QUEUE` | bool | off | only 1 | experimental | 1: encode committed cross-queue fence waits as MTLSharedEvent waits so compute/copy overlap graphics; default keeps CPU holds |
 | `BAREMETAL_NO_PIPELINE_ARCHIVE` | bool | off | number | kill switch | Turns off the on-disk Metal binary pipeline archive; the plain library cache still works |
 | `BAREMETAL_PASSES_PER_BUFFER` | int | 0 | value | experimental | Most passes of a submission per command buffer; 0 puts the whole submission in one; bad values give 0 |
 | `BAREMETAL_PASS_TIMING` | bool | off | set, not empty, not 0 | diagnostic | Samples GPU timestamps per pass and logs the slowest passes and programs about every 10 seconds |

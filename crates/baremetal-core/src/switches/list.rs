@@ -573,6 +573,8 @@ super::switches! {
         "1: shader converter targets this macOS and GPU family. check compares each conversion (#745, expires 2026-12-15)";
     MSC_UNALIGNED_TYPED: Bool = "on", Metal, KillSwitch, UnlessZero,
         "0 converts typed-buffer modules without the unaligned-typed-buffer converter option (pre-27-November path)";
+    MULTI_QUEUE: Bool = "off", Metal, Experimental, OnlyOne,
+        "1: encode committed cross-queue fence waits as MTLSharedEvent waits so compute/copy overlap graphics; default keeps CPU holds";
     NO_PIPELINE_ARCHIVE: Bool = "off", Metal, KillSwitch, Number,
         "Turns off the on-disk Metal binary pipeline archive; the plain library cache still works";
     PASSES_PER_BUFFER: Int = "0", Metal, Experimental, Value,

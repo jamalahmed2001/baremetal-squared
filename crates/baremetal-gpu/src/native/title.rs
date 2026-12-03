@@ -9,8 +9,10 @@
 //! visible to the CPU as they land, there is no copy); everything else goes to the GPU at once and
 //! is never waited for. Fence signals that need no CPU decision are encoded on the GPU
 //! (`MTLSharedEvent`); behind held work they are held too, so that they stay in order. Fence
-//! waits stay on the CPU until the backend reports completion. A committed producer can be
-//! delayed or fail asynchronously; submission is not proof that an event will be signalled.
+//! waits stay on the CPU until the backend reports completion, unless `BAREMETAL_MULTI_QUEUE=1`:
+//! then a wait whose producer Signal has already committed becomes an `MTLSharedEvent` wait on the
+//! next submission of that queue, so compute and copy can overlap graphics. A producer that has
+//! not committed yet still holds on the CPU (Metal ends a SharedEvent wait after about 5 s).
 
 use super::host::NativeHost;
 use super::list::{Binding, ComputePso, NativeList};
@@ -178,6 +180,8 @@ pub struct Stats {
     pub waited: u64,
     /// Held waits broken after `BAREMETAL_HOLD_LIMIT` ([`Title::hold_limit`]).
     pub broken: u64,
+    /// Fence waits mapped to GPU SharedEvent waits (`BAREMETAL_MULTI_QUEUE`).
+    pub gpu_fence_waits: u64,
     /// Title textures detiled (again) because their memory changed.
     pub detiles: u64,
     /// Textures whose layout the host cannot detile (counted once per content).
@@ -270,14 +274,15 @@ pub struct Guessed<B: GraphicsBackend> {
 
 /// An operation that must keep its place between list submissions in the held FIFO.
 enum QueuedAction<B: PresentBackend + super::host::DescriptorBackend> {
-    Signal(Rc<B::Queue>, Rc<B::Fence>, u64),
+    /// Title queue, title fence key, backend queue, fence, value.
+    Signal(usize, usize, Rc<B::Queue>, Rc<B::Fence>, u64),
     /// A Signal whose title queue or fence the backend could not make yet: title queue, title
     /// fence (or a ghost key: [`GHOST`]), the fence's initial value, the value. Held until
     /// [`Title::make_unmade`] makes both, it holds its queue as a refused Signal does, and is never
     /// dropped: every waiter on the value would wait forever (#486, #532).
     Unmade(usize, usize, u64, u64),
     #[cfg(target_os = "macos")]
-    Present(Rc<B::Queue>, Rc<B::Surface>, Vec<Rc<B::Texture>>, Option<Lease>),
+    Present(usize, Rc<B::Queue>, Rc<B::Surface>, Vec<Rc<B::Texture>>, Option<Lease>),
 }
 
 /// Queue Signals and Waits, and CPU Signals, whose queue or fence the backend could not make
@@ -303,6 +308,10 @@ struct UnmadeWait {
     initial: u64,
     /// The title fence it was asked for (for the log).
     title: usize,
+    /// The title queue that waits.
+    queue: usize,
+    /// The fence value the queue waits for.
+    want: u64,
 }
 
 /// How long after the backend failed to make a queue or fence the pump asks it again.
@@ -348,11 +357,11 @@ fn warn_once_with(flag: &AtomicBool, what: &str, error: &dyn std::fmt::Display) 
 /// not made ([`Unmade`]).
 fn wait_fence<B: PresentBackend + super::host::DescriptorBackend>(
     backend: &B,
-    waiting: &HashMap<usize, (usize, Rc<B::Fence>)>,
+    waiting: &HashMap<usize, (usize, Rc<B::Fence>, usize, u64)>,
     unmade: &Unmade,
     token: usize,
 ) -> Option<(usize, u64, &'static str)> {
-    if let Some((key, f)) = waiting.get(&token) {
+    if let Some((key, f, _, _)) = waiting.get(&token) {
         return Some((*key, backend.completed(f), ""));
     }
     let w = unmade.waits.get(&token)?;
@@ -499,9 +508,9 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     next_action: usize,
     /// The highest value each fence was told to reach, and when that changed (diagnostics).
     requested: HashMap<usize, (u64, std::time::Instant)>,
-    /// Unique wait tokens retain fence instances independently of title address reuse, with the
-    /// title fence key they were made for (diagnostics).
-    waiting: HashMap<usize, (usize, Rc<B::Fence>)>,
+    /// Unique wait tokens retain fence instances independently of title address reuse: title fence
+    /// key, backend fence, title queue, waited value.
+    waiting: HashMap<usize, (usize, Rc<B::Fence>, usize, u64)>,
     /// What the backend could not make yet (#486).
     unmade: Unmade,
     /// Backend fences of ghost keys ([`GHOST`]): not title fences, so not in `fences`.
@@ -509,6 +518,12 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// How long a queue head may stay held before its wait is broken (`BAREMETAL_HOLD_LIMIT`,
     /// seconds; unset or `0`, the default, never breaks). See [`Self::pump`].
     pub(super) hold_limit: Option<std::time::Duration>,
+    /// `BAREMETAL_MULTI_QUEUE=1`: committed fence waits become GPU SharedEvent waits.
+    pub(super) multi_queue: bool,
+    /// Highest Signal value committed to the GPU per title fence key (`multi_queue`).
+    committed: HashMap<usize, u64>,
+    /// GPU waits to attach to the next submission of a title queue (`multi_queue`).
+    pending_gpu_waits: HashMap<usize, Vec<(Rc<B::Fence>, u64)>>,
     pub stats: Stats,
 }
 
@@ -631,6 +646,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             timer_pump_handoff: Default::default(),
             actions: HashMap::new(),
             next_action: 0,
+            multi_queue: baremetal_core::switch_on!(baremetal_core::switches::MULTI_QUEUE),
+            committed: HashMap::new(),
+            pending_gpu_waits: HashMap::new(),
             stats: Stats::default(),
         }
     }
@@ -759,7 +777,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// `ID3D12Fence::Signal`: the value is reached now; queues waiting for it go on.
     pub fn signal_cpu(&mut self, key: usize, initial: u64, value: u64) {
         match self.fence(key, initial) {
-            Ok(f) => self.host.backend.signal(&f, value),
+            Ok(f) => {
+                self.host.backend.signal(&f, value);
+                if self.multi_queue {
+                    let at = self.committed.entry(key).or_insert(0);
+                    *at = (*at).max(value);
+                }
+            }
             // Kept: the title reads it back, Waits for it go on, the fence is made at it (#486).
             Err(e) => {
                 static LOGGED: AtomicBool = AtomicBool::new(false);
@@ -817,7 +841,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // One the backend cannot make now is held in its place and made at a later pump: dropped,
         // the title waits for the value until its watchdog ends the run (#486).
         let action = match (self.queue(queue), self.fence(fence, initial)) {
-            (Ok(q), Ok(f)) => QueuedAction::Signal(q, f, value),
+            (Ok(q), Ok(f)) => QueuedAction::Signal(queue, fence, q, f, value),
             (Err(e), _) | (_, Err(e)) => {
                 static LOGGED: AtomicBool = AtomicBool::new(false);
                 let what = "a queue Signal's queue or fence could not be made; held until made";
@@ -852,12 +876,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let token = self.next_action;
             self.next_action += 1;
             if let Ok(f) = made {
-                self.waiting.insert(token, (fence, f));
+                self.waiting.insert(token, (fence, f, queue, value));
             } else {
                 let w = UnmadeWait {
                     key: fence,
                     initial,
                     title: fence,
+                    queue,
+                    want: value,
                 };
                 self.unmade.waits.insert(token, w);
             }
@@ -875,25 +901,25 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             else {
                 continue;
             };
-            let queue = match create {
+            let backend = match create {
                 true => self.queue(queue).ok(),
                 false => self.queues.get(&queue).cloned(),
             };
-            let made = (queue, self.unmade_fence(fence, initial, create));
+            let made = (backend, self.unmade_fence(fence, initial, create));
             match made {
                 (Some(q), Some(f)) => {
-                    self.actions.insert(n, QueuedAction::Signal(q, f, value));
+                    self.actions.insert(n, QueuedAction::Signal(queue, fence, q, f, value));
                 }
                 _ => self.unmade.signals.push(n),
             }
         }
-        let waits: Vec<(usize, usize, u64, usize)> = (self.unmade.waits.iter())
-            .map(|(&token, w)| (token, w.key, w.initial, w.title))
+        let waits: Vec<(usize, usize, u64, usize, usize, u64)> = (self.unmade.waits.iter())
+            .map(|(&token, w)| (token, w.key, w.initial, w.title, w.queue, w.want))
             .collect();
-        for (token, key, initial, title) in waits {
+        for (token, key, initial, title, queue, want) in waits {
             if let Some(f) = self.unmade_fence(key, initial, create) {
                 self.unmade.waits.remove(&token);
-                self.waiting.insert(token, (title, f));
+                self.waiting.insert(token, (title, f, queue, want));
             }
         }
         // A ghost's fence and kept CPU value are let go once nothing held refers to it (the bound
@@ -980,12 +1006,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             retired_epoch,
             queue_fences,
             pending_epochs,
+            multi_queue,
+            committed,
+            pending_gpu_waits,
             ..
         } = self;
         let memory = host.memory();
         let read = |address: u64, bytes: u8| read_title(&memory, address, bytes);
         let fence_of =
-            |token: usize, waiting: &HashMap<usize, (usize, Rc<B::Fence>)>, unmade: &Unmade| {
+            |token: usize, waiting: &HashMap<usize, (usize, Rc<B::Fence>, usize, u64)>, unmade: &Unmade| {
                 wait_fence(&host.backend, waiting, unmade, token)
             };
         // A last resort, set by hand, against a wait nothing will satisfy (a GPU that stopped
@@ -1011,15 +1040,38 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 }
             }
         }
-        let fence = |f: usize| match waiting.get(&f) {
-            Some((_, fence)) => host.backend.completed(fence),
+        // RefCell: fence probe is `Fn` while Signal updates committed and pending in the same pump.
+        let pending = std::cell::RefCell::new(std::mem::take(pending_gpu_waits));
+        let committed_cell = std::cell::RefCell::new(std::mem::take(committed));
+        let gpu_wait_adds = std::cell::Cell::new(0u64);
+        let fence = |token: usize| match waiting.get(&token) {
+            Some((key, fence, queue, want)) => {
+                let done = host.backend.completed(fence);
+                if *multi_queue {
+                    let c = committed_cell.borrow().get(key).copied().unwrap_or(0);
+                    if done < *want && c >= *want {
+                        let mut p = pending.borrow_mut();
+                        let entry = p.entry(*queue).or_default();
+                        if !entry.iter().any(|(f, v)| Rc::ptr_eq(f, fence) && *v == *want) {
+                            entry.push((fence.clone(), *want));
+                            gpu_wait_adds.set(gpu_wait_adds.get() + 1);
+                        }
+                    }
+                    done.max(c)
+                } else {
+                    done
+                }
+            }
             // Not made yet ([`Unmade`]): at its initial value or a CPU Signal's.
-            None => unmade.waits.get(&f).map_or(0, |w| unmade.value(w)),
+            None => unmade.waits.get(&token).map_or(0, |w| unmade.value(w)),
         };
         #[cfg(target_os = "macos")]
         let trace_heap = super::textures::bake::tracing_heap_draws();
         #[cfg(target_os = "macos")]
         let mut executed: Vec<Vec<Rc<NativeList<B>>>> = Vec::new();
+        let mut take_waits = |queue: usize| -> Vec<(Rc<B::Fence>, u64)> {
+            pending.borrow_mut().remove(&queue).unwrap_or_default()
+        };
         let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>| {
             stats.pieces += 1;
             // A queue the title released while its work was held, or one that could not be made
@@ -1061,12 +1113,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if let Some((f, v)) = &epoch_sig {
                 signals.push((&**f, *v));
             }
+            let gpu_waits = take_waits(queue);
+            let wait_refs: Vec<(&Rc<B::Fence>, u64)> = gpu_waits.iter().map(|(f, v)| (f, *v)).collect();
             let leases = if frame_overlap::mode() == frame_overlap::Mode::Off {
                 Vec::new()
             } else {
                 lists.iter().flat_map(|l| l.frame_leases.iter().cloned()).collect()
             };
-            match frame_overlap::encode(leases.clone(), || host.execute(&q, &refs, &[], &signals)) {
+            match frame_overlap::encode(leases.clone(), || host.execute(&q, &refs, &wait_refs, &signals)) {
                 Ok(()) => {
                     back.submitted(host, textures, ours, leases);
                     if let Some(named) = executed_named {
@@ -1112,17 +1166,33 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         };
         let mut signal = |n: usize, _: u64| {
             match actions.get(&n) {
-                Some(QueuedAction::Signal(q, f, value)) => {
-                    if let Err(e) = host.execute(q, &[], &[], &[(&**f, *value)]) {
+                Some(QueuedAction::Signal(queue, fence_key, q, f, value)) => {
+                    let gpu_waits = take_waits(*queue);
+                    let wait_refs: Vec<(&Rc<B::Fence>, u64)> =
+                        gpu_waits.iter().map(|(wf, v)| (wf, *v)).collect();
+                    if let Err(e) = host.execute(q, &[], &wait_refs, &[(&**f, *value)]) {
                         tracing::warn!(error = %e, "a held fence signal was not queued; retaining it for retry");
+                        if !gpu_waits.is_empty() {
+                            pending.borrow_mut().entry(*queue).or_default().extend(gpu_waits);
+                        }
                         return false;
+                    }
+                    if *multi_queue {
+                        let mut c = committed_cell.borrow_mut();
+                        let at = c.entry(*fence_key).or_insert(0);
+                        *at = (*at).max(*value);
                     }
                 }
                 #[cfg(target_os = "macos")]
-                Some(QueuedAction::Present(queue, surface, planes, lease)) => {
+                Some(QueuedAction::Present(queue, q, surface, planes, lease)) => {
+                    for (f, v) in take_waits(*queue) {
+                        if host.backend.completed(&f) < v {
+                            let _ = host.backend.wait(&f, v, 5_000);
+                        }
+                    }
                     let planes: Vec<&B::Texture> = planes.iter().map(|t| &**t).collect();
                     match frame_overlap::encode(lease.iter().cloned().collect(), || {
-                        host.backend.try_present(queue, surface, &planes)
+                        host.backend.try_present(q, surface, &planes)
                     }) {
                         Ok(false) => return false,
                         Ok(true) => {}
@@ -1153,9 +1223,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             waited(kind, *held_for);
         }
         if env_set!("BAREMETAL_TRACE_HOLD") {
-            // Value and fence waits each time; a signal or present only once it has been held a
-            // second: a present waits for a drawable most frames, and those lines would bury the
-            // rest (a headless run of 3,200 frames had 3,202 of them against 31 value waits).
             for (queue, kind) in done.held.iter().filter(|(_, k)| !matches!(k, HoldKind::Action { .. })) {
                 let what = hold_text(kind, &read, &|t| fence_of(t, waiting, unmade));
                 tracing::info!("hold: queue {queue:#x} held on {what}");
@@ -1172,6 +1239,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             waiting.remove(&token);
             unmade.waits.remove(&token);
         }
+        stats.gpu_fence_waits += gpu_wait_adds.get();
+        *pending_gpu_waits = pending.into_inner();
+        *committed = committed_cell.into_inner();
         #[cfg(target_os = "macos")]
         if !executed.is_empty() {
             self.trace_heap_draws(&executed);
@@ -1243,7 +1313,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if let Some(surface) = &self.surface {
             let n = self.next_action;
             self.next_action += 1;
-            self.actions.insert(n, QueuedAction::Present(q, surface.clone(), tex, lease));
+            self.actions.insert(n, QueuedAction::Present(queue, q, surface.clone(), tex, lease));
             self.held.push(queue, Item::Signal(n, 0));
         }
         self.pump();
@@ -1334,6 +1404,7 @@ mod scheduling_tests {
     fn a_committed_producer_does_not_put_an_unsatisfied_wait_on_metal() {
         let Some(metal) = baremetal_metal::msc::test_resource(Metal::new()) else { return };
         let mut title = Title::new(metal, Arc::new(PoolTable::default()));
+        title.multi_queue = false;
         let producer = title.queue(1).unwrap();
         title.ensure_queue(2).unwrap();
         let gate = title.fence(10, 0).unwrap();
@@ -1350,6 +1421,48 @@ mod scheduling_tests {
             title.pump();
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+}
+
+#[cfg(test)]
+mod multi_queue_tests {
+    use super::*;
+    use crate::native::host::mirror_tests::Recording;
+    use baremetal_backend::backend::ComputeBackend;
+
+    #[test]
+    fn multi_queue_off_keeps_cpu_fence_holds() {
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        t.multi_queue = false;
+        t.signal_queue(1, 2, 0, 3);
+        assert_eq!(*t.host.backend.signalled.borrow(), [3]);
+        t.wait_queue(2, 2, 0, 3);
+        assert!(t.held.holds_work(2), "default: wait stays on the CPU until completion");
+        assert!(t.host.backend.waits_seen.borrow().is_empty());
+        let fence = t.fence(2, 0).unwrap();
+        t.host.backend.signal(&fence, 3);
+        t.pump();
+        assert!(!t.held.holds_work(2));
+        assert!(t.host.backend.waits_seen.borrow().is_empty());
+        assert_eq!(t.stats.gpu_fence_waits, 0);
+    }
+
+    #[test]
+    fn multi_queue_maps_committed_fence_waits_to_submit_waits() {
+        let mut t = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        t.multi_queue = true;
+        t.signal_queue(1, 2, 0, 3);
+        assert_eq!(t.committed.get(&2).copied(), Some(3));
+        let fence = t.fence(2, 0).unwrap();
+        assert_eq!(t.host.backend.completed(&fence), 0);
+        t.wait_queue(2, 2, 0, 3);
+        t.held
+            .push(2, Item::Segment(Rc::new(NativeList::default()), Vec::new()));
+        t.pump();
+        assert!(!t.held.holds_work(2), "committed wait no longer holds the queue");
+        assert_eq!(*t.host.backend.waits_seen.borrow(), [3]);
+        assert_eq!(t.stats.gpu_fence_waits, 1);
+        assert_eq!(t.stats.pieces, 1);
     }
 }
 
