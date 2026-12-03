@@ -201,6 +201,8 @@ super::switches! {
         "Seconds of real guest time before CLOCK_SLOW scaling starts", requires CLOCK_SLOW;
     COLD_HEAP_EVICT: Bool = "off", Gpu, Experimental, OnlyOne,
         "Over the texture budget, also evicts textures heap entries still name once idle and retired on the GPU";
+    CMD_CACHE: Enum = "off", Gpu, Experimental, Value,
+        "1 reuses Prep for consecutive draw/dispatch with identical fingerprint; check compares roots (s324)";
     CONSOLE_COMPUTE: Bool = "off", Gpu, Experimental, Number,
         "Answers the console compute pipeline method 0x218 even when CONSOLE_PIPELINES=0";
     CONSOLE_PIPELINES: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -389,6 +391,8 @@ super::switches! {
         "Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one";
     SPAN_PRUNE: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: retires idle unreferenced span buffers beyond 64 (#8, expires 2026-12-16)";
+    SUBMIT_COALESCE: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1 merges consecutive owned-frame submits on the same queue until a wait, signal or present (s324)";
     SUBMIT_THREAD: Bool = "off", Gpu, Experimental, OnlyOne,
         "Alias for BAREMETAL_PIPELINE stage A: owned Frame capture plus single render thread";
     SUBMIT_TIMING: Bool = "off", Gpu, Diagnostic, Set,
@@ -427,6 +431,8 @@ super::switches! {
         "0: the 1 ms host timer refreshes on every tick even when nothing is pending";
     TIMER_NONBLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: the 1 ms timer tick blocks on the title lock again instead of leaving the refresh to the lock holder";
+    TRANSLATE_CACHE: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1 caches PIPELINE translate_over_snap results by content hash of cmds+DescSnap (s324)";
     TRACE_BIND: Bool = "off", Gpu, Diagnostic, Set,
         "Logs pipeline binds: each pipeline's first bind, bind counts, and console pipeline state at its draw";
     TRACE_BVH_COPIES: Bool = "off", Gpu, Diagnostic, Number,

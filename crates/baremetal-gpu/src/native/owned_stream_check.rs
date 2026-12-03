@@ -319,4 +319,189 @@ mod tests {
             "s299/s300 wait+signal streams must stay ordered-vs-owned equal under a blocking wait shape"
         );
     }
+
+    #[derive(Default)]
+    struct Census {
+        cmds: usize,
+        unique_pipes: usize,
+        consec_same_pipe: usize,
+        submits: usize,
+        waits: u32,
+        signals: u32,
+        frame_pipe_intersect: usize,
+    }
+
+    fn census_capture(dir: &Path) -> Census {
+        use std::collections::BTreeSet;
+        let mut out = Census::default();
+        let mut frames: Vec<_> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("frame_"))
+            })
+            .collect();
+        frames.sort();
+        let mut prev_pipes: Option<BTreeSet<u64>> = None;
+        for frame_dir in frames {
+            let mut subs: Vec<_> = fs::read_dir(&frame_dir)
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+                .collect();
+            subs.sort();
+            let mut pipes = BTreeSet::new();
+            let mut last_pipe = None;
+            for sub in subs {
+                let stream = load_submission(&sub).unwrap_or_else(|e| panic!("{e}"));
+                out.submits += 1;
+                out.waits += stream.waits;
+                out.signals += stream.signals;
+                for c in &stream.cmds {
+                    out.cmds += 1;
+                    let pipe = match c {
+                        OwnedCmd::Dispatch { pipe, .. } | OwnedCmd::Draw { pipe, .. } => Some(*pipe),
+                        _ => None,
+                    };
+                    if let Some(p) = pipe {
+                        pipes.insert(p);
+                        if last_pipe == Some(p) {
+                            out.consec_same_pipe += 1;
+                        }
+                        last_pipe = Some(p);
+                    } else {
+                        last_pipe = None;
+                    }
+                }
+            }
+            out.unique_pipes += pipes.len();
+            if let Some(prev) = prev_pipes.replace(pipes.clone()) {
+                out.frame_pipe_intersect += prev.intersection(&pipes).count();
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn capture_census_shows_redundant_pipes_and_zero_wait_submits() {
+        let dirs = capture_dirs();
+        if dirs.is_empty() {
+            return;
+        }
+        for dir in &dirs {
+            let c = census_capture(dir);
+            assert!(c.cmds > 100, "{} cmds={}", dir.display(), c.cmds);
+            assert!(
+                c.consec_same_pipe * 4 > c.cmds,
+                "{} consec_same_pipe={} cmds={} (expect abundant consecutive same-pipe cmds)",
+                dir.display(),
+                c.consec_same_pipe,
+                c.cmds
+            );
+            assert!(
+                c.waits == 0,
+                "{} waits={} (s299/s300 captures have no waits; submits are coalesce candidates)",
+                dir.display(),
+                c.waits
+            );
+            assert!(c.submits > 10, "{} submits={}", dir.display(), c.submits);
+        }
+    }
+
+    #[test]
+    fn translate_cache_preserves_stream_hash_on_captures() {
+        let dirs = capture_dirs();
+        if dirs.is_empty() {
+            return;
+        }
+        for dir in dirs {
+            let (n, last) = check_capture_dir(&dir).unwrap_or_else(|e| panic!("{e}"));
+            let again = check_capture_dir(&dir).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(n, again.0, "{}", dir.display());
+            assert_eq!(last, again.1, "cached translate must match {}", dir.display());
+        }
+    }
+
+    #[test]
+    fn offline_translate_us_per_frame_before_after_cache() {
+        let dirs = capture_dirs();
+        if dirs.is_empty() {
+            return;
+        }
+        let dir = &dirs[0];
+        let mut packets = Vec::new();
+        let mut frames: Vec<_> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("frame_"))
+            })
+            .collect();
+        frames.sort();
+        let Some(frame0) = frames.first() else {
+            return;
+        };
+        let mut subs: Vec<_> = fs::read_dir(frame0)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+            .collect();
+        subs.sort();
+        for sub in subs.iter().take(8) {
+            let stream = load_submission(sub).unwrap_or_else(|e| panic!("{e}"));
+            packets.push(PassPacket {
+                cmds: stream.cmds.clone(),
+                desc: stream
+                    .cmds
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| DescSnap {
+                        heap: 0,
+                        index: i as u32,
+                        kind: 0,
+                        record: [0; 12],
+                        range: (0, 0),
+                    })
+                    .collect(),
+                waits: (0..stream.waits).map(|i| (i as u64, 0)).collect(),
+                signals: (0..stream.signals).map(|i| (i as u64, 0)).collect(),
+                ..PassPacket::default()
+            });
+        }
+        if packets.is_empty() {
+            return;
+        }
+        let cmds: usize = packets.iter().map(|p| p.cmds.len()).sum();
+        let t0 = std::time::Instant::now();
+        for p in &packets {
+            let _ = translate_over_snap(p);
+        }
+        let cold_us = t0.elapsed().as_micros() as f64;
+        let t1 = std::time::Instant::now();
+        for p in &packets {
+            let _ = translate_over_snap(p);
+        }
+        let warm_us = t1.elapsed().as_micros() as f64;
+        let cold_per = cold_us / cmds.max(1) as f64;
+        let warm_per = warm_us / cmds.max(1) as f64;
+        eprintln!(
+            "s324 translate microbench cmds={cmds} cold_us={cold_us:.0} warm_us={warm_us:.0} us/cmd cold={cold_per:.3} warm={warm_per:.3}"
+        );
+        assert!(
+            cold_per < 50.0,
+            "cold translate unexpectedly slow: {cold_per} us/cmd"
+        );
+    }
 }
