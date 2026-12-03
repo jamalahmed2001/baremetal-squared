@@ -284,9 +284,7 @@ impl Lower<'_> {
             }
             None => hi,
         };
-        if self.synchronized || self.console_cf {
-            self.s.m.exchange_end(at, start);
-        }
+        if self.synchronized { self.s.m.exchange_end(at, start); }
         Ok((lo, hi))
     }
 
@@ -345,30 +343,17 @@ impl Lower<'_> {
             let there = self.s.m.cmp(c, pred::IULT, lane, k32);
             return Ok(self.s.m.select(c, there, r, z));
         }
-        // Constant named lane whose live reach stays in one host half: a
-        // halves-local WaveReadLaneAt is enough (no TGSM / barriers).
-        if let Some(k) = self.s.m.int_value(lane) {
-            let k = k as u32 & 63;
-            if self.lane_read_stays_in_half(k) {
-                self.s.flags |= flags::WAVE_OPS;
-                let low = self.s.m.i32(k & 31);
-                return Ok(self.read_lane(x, low));
-            }
-        }
         self.exchange_site(self.cur_ir)?;
         self.s.flags |= flags::WAVE_OPS;
         let start = self.s.m.exchange_start(c);
         let f = self.console_flat();
-        // Half-slots when exchanges are batched (communicating / one-wave console flow).
-        let half_slots = self.communicating || self.console_cf;
-        let (slot_index, value) = if half_slots {
+        // One slot per host half: every thread of it stores the same value.
+        let (slot_index, value) = if self.communicating {
             let five = self.s.m.i32(5);
             let low = self.s.m.bin(c, Bin::And, lane, k31);
             let value = self.read_lane(x, low);
             (self.s.m.bin(c, Bin::LShr, f, five), value)
-        } else {
-            (f, x)
-        };
+        } else { (f, x) };
         let slot = self.xchg_slot(c, slot_index);
         self.s.m.store(c, slot, value);
         self.xchg_barrier(c);
@@ -376,71 +361,20 @@ impl Lower<'_> {
         let wave = self.s.m.bin(c, Bin::And, f, not63);
         let lane = self.s.m.bin(c, Bin::And, lane, k63);
         let src = self.s.m.bin(c, Bin::Or, wave, lane);
-        let index = if half_slots {
+        let index = if self.communicating {
             let five = self.s.m.i32(5);
             self.s.m.bin(c, Bin::LShr, src, five)
-        } else {
-            src
-        };
+        } else { src };
         let p = self.xchg_slot(c, index);
         let r = self.s.m.load(c, p);
         self.xchg_barrier(c);
         // Guess: a lane the group lacks reads as 0 (the console reads whatever its VGPR holds).
-        let result = match self.xchg_written(c, src, if half_slots { 5 } else { 0 }) {
+        let result = match self.xchg_written(c, src, 0) {
             Some(there) => self.s.m.select(c, there, r, z),
             None => r,
         };
-        if self.synchronized || self.console_cf {
-            self.s.m.exchange_end(c, start);
-        }
+        if self.synchronized { self.s.m.exchange_end(c, start); }
         Ok(result)
-    }
-
-    /// Whether only the host half that owns `lane` is live here: the other
-    /// half never needs the SGPR, so a halves-local `WaveReadLaneAt` is enough.
-    fn lane_read_stays_in_half(&self, lane: u32) -> bool {
-        let half: u64 = if lane < 32 {
-            0xFFFF_FFFF
-        } else {
-            0xFFFF_FFFF_0000_0000
-        };
-        let live = |b| self.constant_lane_mask(b).is_some_and(|m| m & !half == 0);
-        if live(self.x.st.reach[self.cur_ir]) {
-            return true;
-        }
-        // Console flow runs the scalar in every lane; a constant EXEC with no
-        // other-half bits still leaves that half with nothing on.
-        self.console_cf
-            && self
-                .x
-                .st
-                .execs
-                .get(self.cur_ir)
-                .and_then(|row| row.iter().rev().find_map(|e| *e))
-                .is_some_and(live)
-    }
-
-    /// Lanes where a pure constant-mask Bool holds; `None` if it depends on
-    /// a non-constant atom.
-    fn constant_lane_mask(&self, b: crate::structure::Bool) -> Option<u64> {
-        use crate::structure::{Atom, Bool};
-        if b == Bool::FALSE {
-            return Some(0);
-        }
-        if b == Bool::TRUE {
-            return Some(if self.x.native.wave64 {
-                u64::MAX
-            } else {
-                0xFFFF_FFFF
-            });
-        }
-        let (atom, lo, hi) = self.x.st.bools.node(b)?;
-        let lo = self.constant_lane_mask(lo)?;
-        let hi = self.constant_lane_mask(hi)?;
-        match atom {
-            Atom::Constant(k) => Some((k & hi) | (!k & lo)),
-            _ => None,
-        }
     }
 
     /// The console lane `v_readfirstlane_b32` reads in lockstep (`lockstep.rs`): the lowest bit of
