@@ -26,8 +26,14 @@ typedef struct {
   u64 rip;
 } Cpu;
 
+#if defined(RT_FIXED_BASE) && defined(IMAGE_BASE)
+/* BAREMETAL_LIFT_FIXED_BASE=1: image mapped at preferred ImageBase; H() is the VA, no IMG reload. */
+static u8 *const IMG __attribute__((unused)) = (u8 *)IMAGE_BASE;
+#define H(va) ((u8 *)(va))
+#else
 extern u8 *IMG;      /* host address of RVA 0 */
 #define H(va) ((u8 *)(IMG + ((va) - IMAGE_BASE)))
+#endif
 
 /* ---- Host runtime (rt_host.c) ---- */
 typedef void (*RtFn)(Cpu *);
@@ -142,6 +148,14 @@ static inline void stg(u8 *p, double v) { memcpy(p, &v, 8); }
 RT_ORD(u16, 2, 16) RT_ORD(u32, 4, 32) RT_ORD(u64, 8, 64)
 static inline u8 o_ld8(const u8 *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 static inline void o_st8(u8 *p, u64 v) { __atomic_store_n(p, (u8)v, __ATOMIC_RELEASE); }
+/* BAREMETAL_LIFT_TSO_ALIGN=1: lifter emits ald/ast for addresses proven naturally aligned (no tst/b.ne). */
+#define RT_ALD(T, BITS) static inline T ald##BITS(const u8 *p) { return __atomic_load_n((const T *)p, __ATOMIC_ACQUIRE); }
+#define RT_AST(T, BITS) static inline void ast##BITS(u8 *p, u64 v) { __atomic_store_n((T *)p, (T)v, __ATOMIC_RELEASE); }
+RT_ALD(u8, 8) RT_AST(u8, 8) RT_ALD(u16, 16) RT_AST(u16, 16) RT_ALD(u32, 32) RT_AST(u32, 32) RT_ALD(u64, 64) RT_AST(u64, 64)
+static inline float aldf(const u8 *p) { u32 v = ald32(p); float f; memcpy(&f, &v, 4); return f; }
+static inline double aldg(const u8 *p) { u64 v = ald64(p); double f; memcpy(&f, &v, 8); return f; }
+static inline void astf(u8 *p, float f) { u32 v; memcpy(&v, &f, 4); ast32(p, v); }
+static inline void astg(u8 *p, double f) { u64 v; memcpy(&v, &f, 8); ast64(p, v); }
 /* 128-bit accesses have no LDAR/STLR: a barrier around the plain access. */
 static inline X128 o_ld128(const u8 *p) { X128 v = ld128(p); __atomic_thread_fence(__ATOMIC_ACQUIRE); return v; }
 static inline void o_st128(u8 *p, X128 v) { __atomic_thread_fence(__ATOMIC_RELEASE); st128(p, v); }
@@ -163,6 +177,16 @@ static inline X128 o_ldx64(const u8 *p) { X128 r; r.q[0] = o_ld64(p); r.q[1] = 0
 #define sst64 o_st64
 #define sld128 o_ld128
 #define sst128 o_st128
+/* BAREMETAL_LIFT_TSO=relaxed: lifter rewrites sld128/sst128 to these and inserts RT_FENCE_* only where needed. */
+#define rld128 ld128
+#define rst128 st128
+#if defined(__aarch64__)
+#define RT_FENCE_LD() __asm__ volatile("dmb ishld" ::: "memory")
+#define RT_FENCE_ST() __asm__ volatile("dmb ishst" ::: "memory")
+#else
+#define RT_FENCE_LD() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#define RT_FENCE_ST() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#endif
 #define sldf o_ldf
 #define sldg o_ldg
 #define sstf o_stf
@@ -182,6 +206,22 @@ static inline X128 o_ldx64(const u8 *p) { X128 r; r.q[0] = o_ld64(p); r.q[1] = 0
 #define sst64 st64
 #define sld128 ld128
 #define sst128 st128
+#define rld128 ld128
+#define rst128 st128
+#define RT_FENCE_LD() __asm__ volatile("" ::: "memory")
+#define RT_FENCE_ST() __asm__ volatile("" ::: "memory")
+#define ald8 ld8
+#define ast8 st8
+#define ald16 ld16
+#define ald32 ld32
+#define ald64 ld64
+#define ast16 st16
+#define ast32 st32
+#define ast64 st64
+#define aldf ldf
+#define aldg ldg
+#define astf stf
+#define astg stg
 #define sldf ldf
 #define sldg ldg
 #define sstf stf

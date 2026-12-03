@@ -62,11 +62,24 @@ build_tools() {
       echo "clang did not resolve the host CPU. Using $cpu." >&2
     fi
   fi
-  CFLAGS=(-arch arm64 -O2 -ffp-contract=off "-mcpu=$cpu" -mllvm -disable-machine-sink -mllvm -enable-misched=false -DRT_TSO -Wno-unused -w)
+  # BAREMETAL_LIFT_TSO: default/relaxed use -DRT_TSO; strict orders the stack too (-DRT_TSO_ALL).
+  case ${BAREMETAL_LIFT_TSO:-default} in
+    default | relaxed) defs=(-DRT_TSO) ;;
+    strict) defs=(-DRT_TSO_ALL) ;;
+    *) echo "BAREMETAL_LIFT_TSO must be default, strict or relaxed" >&2; exit 2 ;;
+  esac
+  CFLAGS=(-arch arm64 -O2 -ffp-contract=off "-mcpu=$cpu" -mllvm -disable-machine-sink -mllvm -enable-misched=false "${defs[@]}" -Wno-unused -w)
+  L7_FIXED_BASE=0
+  if [[ ${BAREMETAL_LIFT_FIXED_BASE:-0} == 1 ]]; then L7_FIXED_BASE=1; fi
   compiler_key=$({
     clang --version || exit
     printf '%s\n' "${CFLAGS[@]}"
     if [[ ${BAREMETAL_LIFT_HOST_CPU:-0} == 1 ]]; then printf 'host-cpu=%s\n' "$cpu"; fi
+    if [[ ${BAREMETAL_LIFT_TSO:-default} == relaxed ]]; then printf 'tso=relaxed\n'; fi
+    if [[ ${BAREMETAL_LIFT_FIXED_BASE:-0} == 1 ]]; then printf 'fixed-base=1\n'; fi
+    if [[ ${BAREMETAL_LIFT_MEM_RO_PLAIN:-0} == 1 ]]; then printf 'mem-ro-plain=1\n'; fi
+    if [[ ${BAREMETAL_LIFT_TSO_ALIGN:-0} == 1 ]]; then printf 'tso-align=1\n'; fi
+    if [[ ${BAREMETAL_LIFT_EA_SHIFT:-0} == 1 ]]; then printf 'ea-shift=1\n'; fi
   } | shasum -a 256 | awk '{print $1}')
 }
 
@@ -347,19 +360,30 @@ reuse=false
 if [[ -f "$LIFT/.compiler" && $(cat "$LIFT/.compiler") == "$compiler_key" ]]; then reuse=true; fi
 if ! $reuse; then rm -f "$LIFT/.compiler"; fi
 {
-  for stem in "${stems[@]}"; do
+  for i in "${!stems[@]}"; do
+    stem=${stems[i]}
+    pe=${inputs[i]}
     dir="$LIFT/$stem"
+    fixed_stem=0
+    if [[ $L7_FIXED_BASE == 1 && $pe == "$LIFT/input/"* ]]; then fixed_stem=1; fi
     for c in "$dir"/tu_*.c "$dir/table.c" "$dir/rt_unit.c"; do
       o=${c%.c}.o
       if ! $reuse || [[ ! -f "$o" || ! "$o" -nt "$c" || ! "$o" -nt "$dir/rt.h" ]]; then
-        printf '%s\0' "$c"
+        tag=base
+        if [[ $fixed_stem == 1 && $(basename "$c") != rt_unit.c ]]; then tag=fixed; fi
+        printf '%s\0%s\0' "$tag" "$c"
       fi
     done
   done
-} | xargs -0 -P "$JOBS" -n 1 sh -c '
-  [ "$#" -gt 0 ] || exit 0
-  clang $CF -I "$(dirname "$1")" -c "$1" -o "${1%.c}.o" ||
-    { rm -f "${1%.c}.o"; echo "COMPILE FAILED $1" >&2; exit 255; }
+} | xargs -0 -P "$JOBS" -n 2 sh -c '
+  [ "$#" -eq 2 ] || exit 0
+  tag=$1; src=$2
+  set -- $CF
+  case "$tag" in
+    fixed) set -- "$@" -DRT_FIXED_BASE ;;
+  esac
+  clang "$@" -I "$(dirname "$src")" -c "$src" -o "${src%.c}.o" ||
+    { rm -f "${src%.c}.o"; echo "COMPILE FAILED $src" >&2; exit 255; }
 ' sh
 
 for stem in "${stems[@]}"; do

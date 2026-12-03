@@ -394,7 +394,9 @@ pub unsafe fn attach_unit(unit: &Path, base: *mut u8, len: usize) -> Result<()> 
         bail!("dlopen {}: {}", unit.display(), e.to_string_lossy());
     }
     // SAFETY: lib is a live handle; base..base+len is a mapped image.
-    if let Err(e) = unsafe { check_image_id(lib, base, len) } {
+    let checked = unsafe { check_image_id(lib, base, len) };
+    let checked = checked.and_then(|()| unsafe { check_fixed_base(lib, base) });
+    if let Err(e) = checked {
         // SAFETY: lib is a live handle, and nothing of the unit has been used.
         unsafe { dlclose(lib) };
         return Err(e.context(format!("cannot attach {}", unit.display())));
@@ -410,6 +412,28 @@ pub unsafe fn attach_unit(unit: &Path, base: *mut u8, len: usize) -> Result<()> 
     // SAFETY: `rt_unit` is the RtUnit record of rt_unit.c.
     unsafe { (rt.image_add)(base, len as u64, record) };
     note_image(base as usize, len);
+    Ok(())
+}
+
+/// Checks that a unit built with `-DRT_FIXED_BASE` matches the image's mapped base.
+///
+/// # Safety
+/// `lib` is a live dlopen handle.
+unsafe fn check_fixed_base(lib: *mut c_void, base: *const u8) -> Result<()> {
+    // SAFETY: lib is a live handle.
+    let sym = unsafe { dlsym(lib, c"rt_fixed_base".as_ptr()) };
+    if sym.is_null() {
+        return Ok(());
+    }
+    // SAFETY: `rt_fixed_base` is a `const u64` from table_unit under `-DRT_FIXED_BASE`.
+    let expected = unsafe { sym.cast::<u64>().read() };
+    let actual = base as u64;
+    if actual != expected {
+        bail!(
+            "the unit was lifted for fixed base {expected:#x}, but the image is mapped at {actual:#x}; \
+             relift without BAREMETAL_LIFT_FIXED_BASE=1"
+        );
+    }
     Ok(())
 }
 

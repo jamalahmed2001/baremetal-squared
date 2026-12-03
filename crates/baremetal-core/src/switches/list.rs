@@ -39,6 +39,16 @@ super::switches! {
         "Folder of the recompiled title units (<name>/lib<name>.dylib, rt/librt.dylib) for the arm64 host";
     LIFT_HOST_CPU: Bool = "off", App, Experimental, OnlyOne,
         "1 tunes the lift for this Mac. The default target is apple-m1 (#745, expires 2026-12-16)";
+    LIFT_FIXED_BASE: Bool = "off", App, Experimental, OnlyOne,
+        "Lift the main executable at its preferred ImageBase so H() needs no IMG reload (expires 2027-01-31)";
+    LIFT_MEM_RO_PLAIN: Bool = "off", App, Experimental, OnlyOne,
+        "Rip-relative loads from non-writable PE sections stay plain ld (no TSO) (expires 2027-01-31)";
+    LIFT_TSO_ALIGN: Bool = "off", App, Experimental, OnlyOne,
+        "Naturally aligned rip-rel shared accesses use ald/ast (ordered, no align check) (expires 2027-01-31)";
+    LIFT_EA_SHIFT: Bool = "off", App, Experimental, OnlyOne,
+        "Emit index<<k instead of index*scale for EA forms 2/4/8 (expires 2027-01-31)";
+    LIFT_TSO: Enum = "default", App, Diagnostic, Value,
+        "Lift input: strict orders every access for the TSO check; relaxed fences 128-bit ones less (expires 2027-01-31)";
     LIST_DXIL: Bool = "off", App, Diagnostic, Set,
         "Tool input: translate --list also prints a hash of each translation's DXIL, to compare two builds";
     MESH_PAIRS_OUT: String = "unset", App, Diagnostic, Value,
