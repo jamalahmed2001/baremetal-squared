@@ -620,13 +620,14 @@ impl Metal {
             tracing::warn!("private texture copy skipped: no command queue");
             return;
         };
+        let shared = self.buffer_options(MTLResourceOptions::StorageModeShared);
         let buf = match &stage {
             Stage::Upload(data) => {
                 let Some(ptr) = NonNull::new(data.as_ptr().cast_mut().cast()) else { return };
                 // SAFETY: `data` holds at least `bytes` bytes (`transfer_fits`); Metal copies them.
-                unsafe { self.dev.newBufferWithBytes_length_options(ptr, bytes.min(data.len()), MTLResourceOptions::StorageModeShared) }
+                unsafe { self.dev.newBufferWithBytes_length_options(ptr, bytes.min(data.len()), shared) }
             }
-            Stage::Read(_) => self.dev.newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared),
+            Stage::Read(_) => self.dev.newBufferWithLength_options(bytes, shared),
         };
         let (Some(buf), Some(cb)) = (buf, queue.commandBuffer()) else {
             tracing::warn!(bytes, "private texture copy skipped: no staging buffer or command buffer");
@@ -1354,7 +1355,7 @@ impl Metal {
         self.let_go_of_done();
         let buf = self
             .dev
-            .newBufferWithLength_options(count * ENTRY, MTLResourceOptions::StorageModeShared)
+            .newBufferWithLength_options(count * ENTRY, self.buffer_options(MTLResourceOptions::StorageModeShared))
             .ok_or("descriptor heap allocation failed")?;
         let set = if self.residency_sets {
             let d = MTLResidencySetDescriptor::new();
@@ -1654,7 +1655,7 @@ impl Metal {
             .dev
             .newBufferWithLength_options(
                 l.static_samplers.len() * ENTRY,
-                MTLResourceOptions::StorageModeShared,
+                self.buffer_options(MTLResourceOptions::StorageModeShared),
             )
             .ok_or("no static sampler table")?;
         let mut samplers = Vec::new();
@@ -2026,6 +2027,7 @@ impl ResourceBackend for Metal {
                 td.setWidth(width);
             }
             td.setStorageMode(MTLStorageMode::Shared);
+            self.apply_texture_hazard(&td);
             let mut usage = MTLTextureUsage::ShaderRead;
             if writable {
                 usage |= MTLTextureUsage::ShaderWrite;
@@ -2182,6 +2184,7 @@ impl ResourceBackend for Metal {
         }
         td.setUsage(usage);
         td.setStorageMode(if self.private_target(d) { MTLStorageMode::Private } else { MTLStorageMode::Shared });
+        self.apply_texture_hazard(&td);
         let tex = self
             .dev
             .newTextureWithDescriptor(&td)
@@ -2382,6 +2385,7 @@ impl ResourceBackend for Metal {
             )
         };
         td.setStorageMode(MTLStorageMode::Shared);
+        self.apply_texture_hazard(&td);
         let mut usage = MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView;
         if d.unordered_access {
             usage |= MTLTextureUsage::ShaderWrite;
@@ -2699,11 +2703,16 @@ impl GraphicsBackend for Metal {
         // With residency sets the encoders do not name what they reach through a heap (nor, with
         // the pool's set on the queue, the title's buffers), so Metal cannot order them: this
         // command buffer starts after the previous one finished, and each encoder after the one
-        // before.
+        // before. BAREMETAL_HAZARD_UNTRACKED drops Metal's automatic waits, so the same Order
+        // fences must stay even when residency is off.
         static FENCE_ON_BARRIER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let fence_on_barrier = *FENCE_ON_BARRIER.get_or_init(|| {
-            std::env::var("BAREMETAL_FENCE_ON_BARRIER").as_deref() == Ok("1")
-        });
+        let fence_on_barrier = self.hazard_untracked
+            || *FENCE_ON_BARRIER.get_or_init(|| {
+                std::env::var("BAREMETAL_FENCE_ON_BARRIER").as_deref() == Ok("1")
+            });
+        if self.hazard_untracked && !queue.1.get() {
+            queue.1.set(true);
+        }
         let set_on_queue = queue.1.get();
         let order = set_on_queue.then(|| {
             let n = queue.3.get();
@@ -4577,7 +4586,10 @@ impl Metal {
             BlitOp::CopyDepthPlane { size, row_pitch, .. } => Some(row_pitch.saturating_mul(size[1])),
             _ => None,
         }).max().map(|len| {
-            self.dev.newBufferWithLength_options(len.max(256), MTLResourceOptions::StorageModePrivate)
+            self.dev.newBufferWithLength_options(
+                len.max(256),
+                self.buffer_options(MTLResourceOptions::StorageModePrivate),
+            )
                 .ok_or("no scratch buffer for a depth twin copy")
         }).transpose()?;
         let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
@@ -4701,7 +4713,10 @@ impl Metal {
                         if !fits_region(&dst.tex, *dst_mip, *dst_slice, *dst_origin, d) {
                             continue;
                         }
-                        let Some(scratch) = self.dev.newBufferWithLength_options((row * rows * sz[2]).max(16), MTLResourceOptions::StorageModePrivate) else {
+                        let Some(scratch) = self.dev.newBufferWithLength_options(
+                            (row * rows * sz[2]).max(16),
+                            self.buffer_options(MTLResourceOptions::StorageModePrivate),
+                        ) else {
                             continue;
                         };
                         let pitch = if sz[2] > 1 { row * rows } else { 0 };
@@ -5147,12 +5162,15 @@ impl Metal {
     /// by Metal (unlike the title's pools), so whatever reads it later in the command buffer
     /// waits for the write. One a pass: a buffer a record was most of a gate's encoding time.
     fn gate_buffer(&self, records: usize) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, String> {
+        // Tracing reads the records the GPU used back (`GATED`). Encode-time barriers still order
+        // the gate write before the indirect read when Untracked.
+        let storage = if self.trace_fails {
+            MTLResourceOptions::StorageModeShared
+        } else {
+            MTLResourceOptions::StorageModePrivate
+        };
         self.dev
-            .newBufferWithLength_options(
-                records * GATE_STRIDE,
-                // Tracing reads the records the GPU used back (`GATED`).
-                if self.trace_fails { MTLResourceOptions::StorageModeShared } else { MTLResourceOptions::StorageModePrivate },
-            )
+            .newBufferWithLength_options(records * GATE_STRIDE, self.buffer_options(storage))
             .ok_or_else(|| "no buffer for gated indirect records".into())
     }
 
@@ -5272,7 +5290,7 @@ impl Metal {
                     self.dev.newBufferWithBytes_length_options(
                         NonNull::new(table.as_ptr().cast_mut().cast()).ok_or("no indirect records to gate")?,
                         table.len(),
-                        MTLResourceOptions::StorageModeShared,
+                        self.buffer_options(MTLResourceOptions::StorageModeShared),
                     )
                 }
                 .ok_or("no buffer for a pass's gate table")?,
@@ -5543,6 +5561,7 @@ impl Metal {
         let td = MTLTextureDescriptor::new();
         td.setPixelFormat(target.tex.pixelFormat());
         td.setStorageMode(MTLStorageMode::Private);
+        self.apply_texture_hazard(&td);
         td.setUsage(MTLTextureUsage::RenderTarget);
         // SAFETY: these nonzero dimensions fit the selected view.
         unsafe {
@@ -6857,6 +6876,34 @@ mod render_target_tests {
     #[test]
     fn a_draw_into_a_narrowed_render_target_view_preserves_neighbors() {
         narrowed_view_preserves_neighbors(Metal::new().expect("Metal device"), MTLStorageMode::Shared);
+    }
+
+    /// `BAREMETAL_HAZARD_UNTRACKED`: device buffers/textures are Untracked; flag-off keeps Tracked.
+    #[test]
+    fn hazard_untracked_opt_in_untracks_buffers_and_textures() {
+        let off = Metal::new().expect("Metal device");
+        assert!(!off.hazard_untracked);
+        let heap = off.create_heap(HeapKind::Resource, 1).unwrap();
+        assert_eq!(
+            heap.buf.as_ref().unwrap().hazardTrackingMode(),
+            MTLHazardTrackingMode::Tracked
+        );
+        let tex = off.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
+        assert_eq!(tex.tex.hazardTrackingMode(), MTLHazardTrackingMode::Tracked);
+        let chained = Order::new(&off.dev, false);
+        assert!(chained.single.is_some(), "flag-off keeps the single fence chain");
+
+        let on = Metal::new().expect("Metal device").with_hazard_untracked(true);
+        assert!(on.hazard_untracked);
+        let heap = on.create_heap(HeapKind::Resource, 1).unwrap();
+        assert_eq!(
+            heap.buf.as_ref().unwrap().hazardTrackingMode(),
+            MTLHazardTrackingMode::Untracked
+        );
+        let tex = on.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
+        assert_eq!(tex.tex.hazardTrackingMode(), MTLHazardTrackingMode::Untracked);
+        let waves = Order::new(&on.dev, true);
+        assert!(waves.single.is_none(), "hazard_untracked uses barrier-only fence waves");
     }
 
     /// `BAREMETAL_PRIVATE_TARGETS` (#745 C4.1): the same draw, uploads and readbacks give the same
