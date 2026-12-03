@@ -33,6 +33,8 @@ super::switches! {
         "<dir>,<skip>,<count> or <dir>,<first>-<last>: capture world-frame GPU submissions for offline replay (outside the repo)";
     FRAME_DUMP: String = "unset", App, Diagnostic, Value,
         "<seconds>,<file.ppm>: after that many seconds, logs frame and shader counts and saves the last frame as PPM";
+    GPU_FLOOR: Bool = "off", Gpu, Diagnostic, OnlyOne,
+        "1: frame-replay runs sync-floor modes a-e (baseline, no barriers, pass-alone sum, top programs, dual queue)";
     IDLE_CURSOR_HIDE: Bool = "off", App, Experimental, Number,
         "1 hides the cursor after 1.5 s at rest over the active game window (#845, lead from #812; expires 2026-12-16)";
     LIFT_ABI_SPILL: Bool = "off", App, Experimental, OnlyOne,
