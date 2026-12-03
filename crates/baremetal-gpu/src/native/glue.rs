@@ -10,6 +10,7 @@
 //! work and fence values along.
 
 use super::memory::{PoolObserver, PoolTable};
+use super::pipeline::{Frame, FrameFifo, FramePiece, OwnedSubmit};
 use super::pipeline_trace::{self, Skip, Work};
 use super::state::Graphics;
 use super::title::{why, Guessed, Pipe, TargetFormats, Title, TitleList, Wait};
@@ -69,6 +70,9 @@ struct TitleGuard {
 
 impl TitleGuard {
     fn may_reclaim_memory(&self) -> bool {
+        if ON_SUBMIT_THREAD.with(|on| on.get()) {
+            return false;
+        }
         // Only genuine title D3D12 threads may drop deferred `RawMemory`, since `XMemFree` can
         // invoke a title hook (never run on the background timer thread or the Cocoa UI thread).
         matches!(
@@ -742,6 +746,171 @@ fn the_probe_worker_takes_a_round_without_blocking_and_hands_its_results_back() 
 /// Submission order, also held when an A/B phase changes at a present boundary.
 static SUBMIT_ORDER: Mutex<()> = Mutex::new(());
 
+struct KeptLists(std::collections::HashMap<usize, (u64, MetalList)>);
+
+impl KeptLists {
+    fn store(
+        &mut self,
+        lists: Vec<(usize, u64, Option<MetalList>)>,
+    ) -> (Vec<(usize, u64)>, Vec<MetalList>) {
+        let mut replaced = Vec::new();
+        let keys = lists
+            .into_iter()
+            .map(|(key, generation, recording)| {
+                if let Some(r) = recording {
+                    if let Some((_, old)) = self.0.insert(key, (generation, r)) {
+                        replaced.push(old);
+                    }
+                }
+                (key, generation)
+            })
+            .collect();
+        (keys, replaced)
+    }
+
+    fn forget(&mut self, list: usize, generation: u64) -> Option<MetalList> {
+        match self.0.get(&list) {
+            Some((g, _)) if *g == generation => self.0.remove(&list).map(|(_, t)| t),
+            _ => None,
+        }
+    }
+}
+
+thread_local! {
+    static ON_SUBMIT_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static KEPT_LISTS: std::cell::RefCell<KeptLists> =
+        std::cell::RefCell::new(KeptLists(std::collections::HashMap::new()));
+}
+
+static SUBMIT_LIST_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn note_unimplemented_stages() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if super::pipeline::parallel() {
+            tracing::warn!(
+                "BAREMETAL_PIPELINE_PARALLEL ignored: stage B needs an owned Pass graph (s281)"
+            );
+        }
+        if super::pipeline::dirty() {
+            tracing::warn!(
+                "BAREMETAL_PIPELINE_DIRTY ignored: stage C dirty-driven sync is not wired"
+            );
+        }
+    });
+}
+
+fn render_worker() -> Option<&'static FrameFifo> {
+    static WORKER: OnceLock<Option<FrameFifo>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            if !super::pipeline::owned() {
+                return None;
+            }
+            note_unimplemented_stages();
+            FrameFifo::spawn(|frame| {
+                ON_SUBMIT_THREAD.with(|on| on.set(true));
+                let _busy = Timer::new(Metric::SubmitBusy);
+                let kind = frame.piece.kind();
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_frame(frame))).is_err()
+                {
+                    tracing::error!("the render thread panicked in a {kind} frame: aborting");
+                    std::process::abort();
+                }
+            })
+        })
+        .as_ref()
+}
+
+fn enqueue_frame(w: &FrameFifo, piece: FramePiece) {
+    let timer = Timer::new(Metric::SubmitEnqueue);
+    let frame = Frame {
+        id: super::pipeline::next_frame_id(),
+        piece,
+    };
+    let pushed = w.push(frame);
+    drop(timer);
+    if let Err(frame) = pushed {
+        run_frame(frame);
+    }
+}
+
+fn send_piece(piece: FramePiece) {
+    match render_worker() {
+        Some(w) => enqueue_frame(w, piece),
+        None => run_frame(Frame {
+            id: super::pipeline::next_frame_id(),
+            piece,
+        }),
+    }
+}
+
+fn flush_render(w: &FrameFifo) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if w
+        .push(Frame {
+            id: super::pipeline::next_frame_id(),
+            piece: FramePiece::Flush(tx),
+        })
+        .is_ok()
+    {
+        let _ = rx.recv();
+    }
+}
+
+fn run_frame(frame: Frame) {
+    let _frame_id = frame.id();
+    match frame.piece {
+        FramePiece::Submit(OwnedSubmit { queue, lists, frame }) => KEPT_LISTS.with(|kept| {
+            let mut kept = kept.borrow_mut();
+            let (keys, replaced) = kept.store(lists);
+            replaced.into_iter().for_each(super::list_local::retire_list);
+            let recordings: Vec<&MetalList> = keys
+                .iter()
+                .filter_map(|(k, _)| kept.0.get(k).map(|(_, list)| list))
+                .collect();
+            submit_now(queue as This, &super::list_local::Lists::Owned(&recordings), frame);
+        }),
+        FramePiece::ForgetList { list, generation } => {
+            if let Some(recording) = KEPT_LISTS.with(|kept| kept.borrow_mut().forget(list, generation)) {
+                super::list_local::retire_list(recording);
+            }
+        }
+        FramePiece::Signal { queue, fence, initial, value } => {
+            with_title_kind(Metric::HoldFence, |t| {
+                let _ = t.ensure_queue(queue);
+                t.signal_queue(queue, fence, initial, value);
+            });
+        }
+        FramePiece::Wait { queue, fence, initial, value } => {
+            with_title_kind(Metric::HoldFence, |t| {
+                let _ = t.ensure_queue(queue);
+                t.wait_queue(queue, fence, initial, value);
+            });
+        }
+        FramePiece::QueueReleased(queue) => {
+            with_title_kind(Metric::HoldResource, |t| t.forget_queue(queue));
+        }
+        FramePiece::Present { queue, keys, lease } => {
+            present_now(queue, &keys, lease);
+        }
+        FramePiece::Flush(done) => {
+            let _ = done.send(());
+        }
+    }
+}
+
+fn apply_drew_gpu_written() {
+    let drew = std::mem::take(&mut *DREW.lock().unwrap_or_else(|e| e.into_inner()));
+    if !drew.is_empty() {
+        with_title_kind(Metric::HoldSubmit, |t| {
+            for key in drew {
+                t.gpu_written(key);
+            }
+        });
+    }
+}
+
 /// `ExecuteCommandLists`.
 pub(crate) fn submit(queue: This, lists: &[This], token: u64) {
     let frame = baremetal_core::frame_overlap::submission_leases(token);
@@ -749,6 +918,69 @@ pub(crate) fn submit(queue: This, lists: &[This], token: u64) {
     if env_set!("BAREMETAL_TRACE_WRITES") {
         tracing::warn!("submit to queue {queue:p}: lists {lists:?}");
     }
+    if let Some(w) = render_worker() {
+        let taken = lists
+            .iter()
+            .filter(|l| !l.is_null())
+            .map(|&l| {
+                let mut list = crate::list::native(l).lock().unwrap_or_else(|e| e.into_inner());
+                if list.fast.taken {
+                    frame_time::count(Metric::SubmitReexec, 1);
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| {
+                        tracing::warn!(
+                            "a list executed again without Reset: resubmitting its kept recording"
+                        )
+                    });
+                    return (l as usize, list.fast.submit_generation, None);
+                }
+                let recording = std::mem::take(&mut *list);
+                let generation = SUBMIT_LIST_GEN.fetch_add(1, Ordering::Relaxed);
+                list.fast.taken = true;
+                list.fast.submit_generation = generation;
+                (l as usize, generation, Some(recording))
+            })
+            .collect();
+        apply_drew_gpu_written();
+        enqueue_frame(
+            w,
+            FramePiece::Submit(OwnedSubmit {
+                queue: queue as usize,
+                lists: taken,
+                frame,
+            }),
+        );
+        return;
+    }
+    submit_now(queue, &super::list_local::Lists::Live(lists), frame);
+}
+
+pub(crate) fn forget_submit_list(this: This) {
+    if this.is_null() {
+        return;
+    }
+    let Some(w) = render_worker() else { return };
+    let generation = {
+        let list = crate::list::native(this).lock().unwrap_or_else(|e| e.into_inner());
+        if !list.fast.taken {
+            return;
+        }
+        list.fast.submit_generation
+    };
+    enqueue_frame(
+        w,
+        FramePiece::ForgetList {
+            list: this as usize,
+            generation,
+        },
+    );
+}
+
+fn submit_now(
+    queue: This,
+    lists: &super::list_local::Lists<'_>,
+    frame: Vec<baremetal_core::frame_overlap::Lease>,
+) {
     // One submission at a time, in the order they came: the lock below is let go while the
     // textures are read, and the next submission must not overtake this one meanwhile.
     let order_wait = Timer::new(Metric::OrderWait);
@@ -759,20 +991,32 @@ pub(crate) fn submit(queue: This, lists: &[This], token: u64) {
     // test's submission with textures read but not yet uploaded would upset: there the lock is
     // kept from the probes to the uploads (`Title::submit`).
     let unlocked = !cfg!(test);
-    // The lists' snapshots hold `Rc`s the recording threads share: they are taken and dropped
-    // under the title lock, once here and once for the submission below.
     let segments = |t: &MetalTitle, packets: Option<&mut [Option<super::packet_prep::Packet>]>| {
         let _segments = Timer::new(Metric::Segments);
         let mut packets = packets.map(<[_]>::iter_mut);
         let mut segments = Vec::new();
-        for &l in lists.iter().filter(|l| !l.is_null()) {
-            let list = crate::list::native(l);
-            let list = list.lock().unwrap_or_else(|e| e.into_inner());
-            let packet = packets.as_mut().and_then(Iterator::next).and_then(Option::take);
-            if let Some(prepared) = packet.and_then(|p| p.build(&list)) {
-                segments.extend(prepared);
-            } else {
-                segments.extend(super::list_local::build_segments(t, &list));
+        match lists {
+            super::list_local::Lists::Live(live) => {
+                for &l in live.iter().filter(|l| !l.is_null()) {
+                    let list = crate::list::native(l);
+                    let list = list.lock().unwrap_or_else(|e| e.into_inner());
+                    let packet = packets.as_mut().and_then(Iterator::next).and_then(Option::take);
+                    if let Some(prepared) = packet.and_then(|p| p.build(&list)) {
+                        segments.extend(prepared);
+                    } else {
+                        segments.extend(super::list_local::build_segments(t, &list));
+                    }
+                }
+            }
+            super::list_local::Lists::Owned(owned) => {
+                for list in *owned {
+                    let packet = packets.as_mut().and_then(Iterator::next).and_then(Option::take);
+                    if let Some(prepared) = packet.and_then(|p| p.build(list)) {
+                        segments.extend(prepared);
+                    } else {
+                        segments.extend(super::list_local::build_segments(t, list));
+                    }
+                }
             }
         }
         segments
@@ -846,7 +1090,10 @@ pub(crate) fn submit(queue: This, lists: &[This], token: u64) {
             with_title_kind(Metric::HoldSync, |t| t.sync_apply(prepared));
         }
     }
-    let mut packets = super::packet_prep::prepare(lists);
+    let mut packets = match lists {
+        super::list_local::Lists::Live(live) => super::packet_prep::prepare(live),
+        super::list_local::Lists::Owned(_) => None,
+    };
     handoff.arm();
     with_title_kind(Metric::HoldSubmit, |t| {
         if super::textures::barrier_ownership() {
@@ -891,22 +1138,26 @@ pub(crate) fn submit(queue: This, lists: &[This], token: u64) {
 
 pub(crate) fn queue_signal(queue: This, fence: This, value: u64) {
     let initial = crate::fence::initial(fence);
-    with_title_kind(Metric::HoldFence, |t| {
-        let _ = t.ensure_queue(queue as usize);
-        t.signal_queue(queue as usize, fence as usize, initial, value);
+    send_piece(FramePiece::Signal {
+        queue: queue as usize,
+        fence: fence as usize,
+        initial,
+        value,
     });
 }
 
 pub(crate) fn queue_wait(queue: This, fence: This, value: u64) {
     let initial = crate::fence::initial(fence);
-    with_title_kind(Metric::HoldFence, |t| {
-        let _ = t.ensure_queue(queue as usize);
-        t.wait_queue(queue as usize, fence as usize, initial, value);
+    send_piece(FramePiece::Wait {
+        queue: queue as usize,
+        fence: fence as usize,
+        initial,
+        value,
     });
 }
 
 pub(crate) fn queue_released(queue: This) {
-    with_title_kind(Metric::HoldResource, |t| t.forget_queue(queue as usize));
+    send_piece(FramePiece::QueueReleased(queue as usize));
 }
 
 /// `ID3D12Fence::Signal`.
@@ -932,6 +1183,9 @@ pub(crate) fn fence_poll(fence: This) {
 
 /// `GetCompletedValue` of a fence that has no GPU behind it yet: nothing to ask.
 pub(crate) fn fence_released(fence: This) {
+    if let Some(w) = render_worker() {
+        flush_render(w);
+    }
     with_title_kind(Metric::HoldResource, |t| t.forget_fence(fence as usize));
 }
 
@@ -2024,18 +2278,32 @@ pub(crate) fn present(queue: This, planes: &[This], token: u64) {
     note_present_gap();
     super::exposure::presented();
     pass_present(resource);
+    let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
+    send_piece(FramePiece::Present {
+        queue: queue as usize,
+        keys,
+        lease,
+    });
+    drop(present);
+    super::textures::maybe_log_watch_trace(false);
+}
+
+fn present_now(
+    queue: usize,
+    keys: &[usize],
+    lease: Option<baremetal_core::frame_overlap::Lease>,
+) {
     let mut records = None;
     let shown = with_title(|t| {
         super::ic_trace::present(t);
         records = super::rec_trace::present(t);
-        let _ = t.ensure_queue(queue as usize);
-        let keys = planes.iter().map(|&p| p as usize);
+        let _ = t.ensure_queue(queue);
         if let Some(lease) = &lease {
-            lease.with_present_keys(keys, |keys| {
-                t.present(queue as usize, keys, Some(lease.clone()))
+            lease.with_present_keys(keys.iter().copied(), |keys| {
+                t.present(queue, keys, Some(lease.clone()))
             })
         } else {
-            t.present(queue as usize, &keys.collect::<Vec<_>>(), None)
+            t.present(queue, keys, None)
         }
     });
     if let Some(records) = records {
@@ -2052,8 +2320,6 @@ pub(crate) fn present(queue: This, planes: &[This], token: u64) {
         }
         _ => {}
     }
-    drop(present);
-    super::textures::maybe_log_watch_trace(false);
     super::ab::present(presented, &SUBMIT_ORDER);
 }
 
@@ -6585,6 +6851,7 @@ pub(crate) fn wait_value(this: This, w: Wait) {
 
 /// `Reset`: forgets what was recorded; retired `Rc`s are dropped by the next `TITLE` holder.
 pub(crate) fn reset_list(this: This) {
+    forget_submit_list(this);
     if super::list_local::enabled() {
         with_plain_list(this, |l| super::list_local::retire_list(l.retire_recording()));
         return;

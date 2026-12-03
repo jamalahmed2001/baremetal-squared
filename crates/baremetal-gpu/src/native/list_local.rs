@@ -433,6 +433,10 @@ pub(crate) struct FastState<B: GraphicsBackend> {
     current_targets: u32,
     /// `(segment_index, insert_before_cmd_index, cmd)` in recording order.
     cmds: Vec<(usize, usize, FastCmd<B>)>,
+    /// Recording moved to the render thread; until Reset, another execute uses the kept copy.
+    pub(super) taken: bool,
+    /// Paired with `taken` so a queued forget cannot drop a newer list at a reused pointer.
+    pub(super) submit_generation: u64,
 }
 
 impl<B: GraphicsBackend> Default for FastState<B> {
@@ -445,6 +449,8 @@ impl<B: GraphicsBackend> Default for FastState<B> {
             target_sets: Vec::new(),
             current_targets: u32::MAX,
             cmds: Vec::new(),
+            taken: false,
+            submit_generation: 0,
         }
     }
 }
@@ -631,18 +637,35 @@ pub(super) fn build_segments(
     out
 }
 
+/// Where a submission's lists live: title pointers, or recordings the submit thread owns.
+pub(super) enum Lists<'a> {
+    Live(&'a [This]),
+    Owned(&'a [&'a MetalList]),
+}
+
+impl Lists<'_> {
+    pub(super) fn each(&self, mut f: impl FnMut(&MetalList)) {
+        match self {
+            Lists::Live(lists) => {
+                for &l in lists.iter().filter(|l| !l.is_null()) {
+                    f(&crate::list::native(l).lock().unwrap_or_else(|e| e.into_inner()));
+                }
+            }
+            Lists::Owned(lists) => lists.iter().for_each(|&l| f(l)),
+        }
+    }
+}
+
 /// Scans `lists` and any held segments for heap-reading draws and dispatches without materialising or cloning
 /// `NativeList` segments when `names_wanted()` is false (#230, #268).
-pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This]) {
+pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &Lists<'_>) {
     if !super::textures::switch::on(super::textures::switch::BAKE_SOURCES) {
         return;
     }
     let mut scan = super::textures::bake::HeapDrawScan::new(t.host.memory());
     let mut root_scratch: Vec<Root<Metal>> = Vec::new();
     let mut slots: Vec<usize> = Vec::new();
-    for &raw in lists.iter().filter(|l| !l.is_null()) {
-        let list = crate::list::native(raw);
-        let l = list.lock().unwrap_or_else(|e| e.into_inner());
+    lists.each(|l| {
         for (seg_list, _) in &l.done {
             scan.visit_native_list(t, seg_list);
         }
@@ -687,7 +710,7 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &[This
                 scan.visit_draw(t, b, heap, roots, *indirect);
             }
         }
-    }
+    });
     let held: Vec<Rc<super::list::NativeList<Metal>>> = t.held.segments().cloned().collect();
     for seg in &held {
         scan.visit_native_list(t, seg);

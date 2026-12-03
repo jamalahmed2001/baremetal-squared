@@ -61,6 +61,8 @@ pub(crate) mod ic_trace;
 pub mod list;
 #[cfg(target_os = "macos")]
 pub(crate) mod list_local;
+#[cfg(target_os = "macos")]
+mod pipeline;
 pub mod memory;
 #[cfg(target_os = "macos")]
 mod packet_prep;

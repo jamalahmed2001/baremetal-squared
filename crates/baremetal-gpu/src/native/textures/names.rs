@@ -8,7 +8,6 @@ use baremetal_metal::metal::Metal;
 use super::super::host::DescriptorBackend;
 use super::super::title::Wait;
 use super::{NativeList, Title};
-use crate::object::This;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::native) enum Mode {
@@ -109,7 +108,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
 impl Title<Metal> {
     pub(in crate::native) fn keep_submission_names(
         &mut self,
-        lists: &[This],
+        lists: &super::super::list_local::Lists<'_>,
         build: impl FnOnce(&Self) -> Vec<(NativeList<Metal>, Vec<Wait>)>,
     ) -> HashSet<usize> {
         let mode = mode();

@@ -333,8 +333,16 @@ super::switches! {
         "0 (spaces trimmed) turns off the paired lockstep retry for compute groups of several waves";
     PASS_TIMING_BY_PROGRAM: Bool = "off", Gpu, Diagnostic, Set,
         "Ends a compute pass where the program changes, so pass timing ranks programs, not passes";
+    PIPELINE: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1 enables the owned-frame submit pipeline (stage A render thread; stage B/C need their sub-switches)";
+    PIPELINE_DIRTY: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: dirty-driven guest-memory sync on the owned-frame pipeline (stage C)", requires PIPELINE;
     PIPELINE_LOG: String = "unset", Gpu, Deprecated, Value,
         "File path: logs each pipeline key created, used or built, to compare with the pre-build (Windows host only)";
+    PIPELINE_OWNED: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: owned Frame capture plus single render thread (stage A); also implied by PIPELINE=1", requires PIPELINE;
+    PIPELINE_PARALLEL: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: parallel encode across lists on the owned-frame pipeline (stage B)", requires PIPELINE;
     PLACED_AGAIN: Bool = "off", Gpu, Experimental, OnlyOne,
         "Reads a placed texture description again at the next submission when its memory differs from the host copy";
     PLACED_SHARE: Bool = "off", Gpu, Experimental, Number,
@@ -381,6 +389,8 @@ super::switches! {
         "Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one";
     SPAN_PRUNE: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: retires idle unreferenced span buffers beyond 64 (#8, expires 2026-12-16)";
+    SUBMIT_THREAD: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Alias for BAREMETAL_PIPELINE stage A: owned Frame capture plus single render thread";
     SUBMIT_TIMING: Bool = "off", Gpu, Diagnostic, Set,
         "Logs each submission's CPU time, split into prep and encode+commit";
     SYNC_PROBES_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
