@@ -557,6 +557,8 @@ super::switches! {
         "Isolates clear and blit passes in fence wave mode (#712, expires 2026-12-16)", requires FENCE_ON_BARRIER;
     FENCE_ON_BARRIER: Bool = "off", Metal, Experimental, OnlyOne,
         "Chains passes with two-wave fence lists so compute and render passes with no barrier between them overlap";
+    GPU_NULL: Int = "0", Metal, Experimental, Value,
+        "1: encode then skip commit and complete fences on the CPU; 2: encode then commit empty command buffers";
     HAZARD_UNTRACKED: Bool = "off", Metal, Experimental, OnlyOne,
         "Creates buffers and textures Untracked and uses barrier-only fence waves so independent passes can overlap";
     METAL_FOLD_RENDER_CLEARS: Bool = "off", Metal, Experimental, OnlyOne,

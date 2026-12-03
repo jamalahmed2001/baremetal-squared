@@ -3029,6 +3029,29 @@ impl GraphicsBackend for Metal {
             Owed::of(events, &work.passes[first..], work.signals.len())
         };
         let owed = std::sync::Arc::new(owed);
+        // BAREMETAL_GPU_NULL=1: encode ran; skip commit and complete fences on the CPU.
+        if self.gpu_null == 1 {
+            owed.complete_null();
+            notify_completion();
+            self.committed.set(self.committed.get() + 1);
+            return match first_error {
+                Some(e) => Err(SubmitFailure {
+                    committed: true,
+                    refused,
+                    error: e,
+                }),
+                None => Ok(()),
+            };
+        }
+        // BAREMETAL_GPU_NULL=2: keep encode cost, commit an empty buffer that only raises signals.
+        let empty_cb;
+        let commit_cb: &ProtocolObject<dyn MTLCommandBuffer> = if self.gpu_null == 2 {
+            empty_cb = self.new_command_buffer(queue).map_err(SubmitFailure::uncommitted)?;
+            owed.encode_gpu_signals(&empty_cb);
+            &*empty_cb
+        } else {
+            &*cb
+        };
         flights().push_back(Flight { serial, queue: queue_id, since: std::time::Instant::now(), owed: owed.clone() });
         // Diagnostics (`BAREMETAL_TRACE_INDIRECT_GPU`): the group counts of indirect dispatches as
         // the GPU left them, read when the command buffer completes, by pipeline name.
@@ -3142,7 +3165,7 @@ impl GraphicsBackend for Metal {
             notify_completion();
         });
         // SAFETY: the block is retained by Metal until it has run.
-        unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
+        unsafe { commit_cb.addCompletedHandler(&*failed as *const _ as *mut _) };
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
         if commit.started().is_some() {
             frame_time::maximum(Metric::AllocMib, self.dev.currentAllocatedSize() as u64 >> 20);
@@ -3150,8 +3173,8 @@ impl GraphicsBackend for Metal {
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
         }
-        crate::frame_completion::track(&cb);
-        crate::metal::residency_timed("cb_commit", None, || cb.commit());
+        crate::frame_completion::track(commit_cb);
+        crate::metal::residency_timed("cb_commit", None, || commit_cb.commit());
         drop(commit);
         self.committed.set(self.committed.get() + 1);
         match first_error {
@@ -3355,10 +3378,21 @@ impl Metal {
             let _ = piece;
             false
         };
+        if self.gpu_null == 1 {
+            owed.complete_null();
+            notify_completion();
+            self.committed.set(self.committed.get() + 1);
+            return owed;
+        }
         let empty;
+        let null_empty;
         let cb = if dropped {
             empty = self.new_command_buffer(queue).expect("a command buffer");
             &*empty
+        } else if self.gpu_null == 2 {
+            null_empty = self.new_command_buffer(queue).expect("a command buffer");
+            owed.encode_gpu_signals(&null_empty);
+            &*null_empty
         } else {
             cb
         };
@@ -3887,12 +3921,28 @@ impl Owed {
         }
     }
 
+    /// Encodes this owed's GPU signals onto `cb` (`BAREMETAL_GPU_NULL=2` empty commit path).
+    fn encode_gpu_signals(&self, cb: &ProtocolObject<dyn MTLCommandBuffer>) {
+        for (e, v) in &self.events {
+            cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**e), *v);
+        }
+    }
+
+    /// `BAREMETAL_GPU_NULL=1`: pay fills and signals on the CPU with no failure warning.
+    fn complete_null(&self) {
+        self.pay_cpu(false);
+    }
+
     /// Writes each fill, in order, then raises each event (never lowers it): a waiter that sees
     /// its fence reached reads the values the submission wrote before it. Then pays the refund
     /// (what later pieces that never started owe, [`Self::attach_refund`]) and counts the command
     /// buffer as done, so a later attach pays at once: a command buffer the GPU never reports on
     /// ([`recover_lost`]) or left at a stop has no completion handler to pay it (#10).
     pub(crate) fn recover(&self) {
+        self.pay_cpu(true);
+    }
+
+    fn pay_cpu(&self, warn: bool) {
         self.recovery.call_once(|| {
             static WARNED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             for (buf, off, len, value) in &self.fills {
@@ -3905,7 +3955,7 @@ impl Owed {
                     e.setSignaledValue(*v);
                 }
             }
-            if WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
+            if warn && WARNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
                 tracing::warn!(
                     "metal: a command buffer failed, was lost or was left at a stop; paid {} fence signals and {} value writes on the CPU",
                     self.signals,
@@ -7111,6 +7161,89 @@ mod owed_tests {
     use super::*;
     use crate::backend::ComputeBackend;
     use crate::mem::{Region, page_size};
+
+    /// `BAREMETAL_GPU_NULL`: flag-off commits as usual; 1 skips commit and completes the fence on
+    /// the CPU; 2 encodes then commits an empty buffer that still raises the fence.
+    #[test]
+    fn gpu_null_modes_complete_fences_without_gpu_work() {
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let region = Region::new(page_size(), None).unwrap();
+        // SAFETY: inside the region; no GPU work runs under null 1.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+
+        let off = Metal::new().expect("Metal device");
+        assert_eq!(off.gpu_null, 0);
+        let buf = off.wrap_title_memory(region.ptr, region.len).unwrap();
+        let q = off.create_queue().unwrap();
+        let fence = off.create_fence(0).unwrap();
+        let passes = [Pass::Blit(vec![BlitOp::Fill {
+            dst: (&buf, at(0)),
+            len: 8,
+            value: 0x11,
+        }])];
+        off.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes,
+                signals: &[(&fence, 1)],
+            },
+        )
+        .unwrap();
+        assert!(off.wait(&fence, 1, 5000));
+        // SAFETY: GPU finished the fill.
+        assert_eq!(unsafe { *region.ptr }, 0x11);
+
+        let null1 = Metal::new().expect("Metal device").with_gpu_null(1);
+        assert_eq!(null1.gpu_null, 1);
+        let buf = null1.wrap_title_memory(region.ptr, region.len).unwrap();
+        let q = null1.create_queue().unwrap();
+        let fence = null1.create_fence(0).unwrap();
+        let before = null1.command_buffers();
+        let passes = [Pass::Blit(vec![BlitOp::Fill {
+            dst: (&buf, at(16)),
+            len: 8,
+            value: 0x22,
+        }])];
+        null1
+            .submit_passes(
+                &q,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &passes,
+                    signals: &[(&fence, 1)],
+                },
+            )
+            .unwrap();
+        assert_eq!(null1.command_buffers() - before, 1, "null 1 still counts the finished submit");
+        assert!(null1.wait(&fence, 1, 1), "null 1 completes the fence on the CPU");
+        // SAFETY: recover wrote the fill; no GPU commit.
+        assert_eq!(unsafe { *region.ptr.add(16) }, 0x22);
+
+        let null2 = Metal::new().expect("Metal device").with_gpu_null(2);
+        assert_eq!(null2.gpu_null, 2);
+        let buf = null2.wrap_title_memory(region.ptr, region.len).unwrap();
+        let q = null2.create_queue().unwrap();
+        let fence = null2.create_fence(0).unwrap();
+        let before = null2.command_buffers();
+        let passes = [Pass::Blit(vec![BlitOp::Fill {
+            dst: (&buf, at(32)),
+            len: 8,
+            value: 0x33,
+        }])];
+        null2
+            .submit_passes(
+                &q,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &passes,
+                    signals: &[(&fence, 1)],
+                },
+            )
+            .unwrap();
+        assert_eq!(null2.command_buffers() - before, 1);
+        assert!(null2.wait(&fence, 1, 5000), "null 2 empty commit still raises the fence");
+    }
 
     #[test]
     fn isolated_clears_publish_their_fences_to_the_next_wave() {

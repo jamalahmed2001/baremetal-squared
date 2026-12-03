@@ -44,6 +44,9 @@ pub struct Metal {
     pub(crate) passes_per_buffer: usize,
     /// `BAREMETAL_HAZARD_UNTRACKED=1`: Untracked buffers/textures + barrier-only fence waves.
     pub(crate) hazard_untracked: bool,
+    /// `BAREMETAL_GPU_NULL`: 0 normal; 1 encode then skip commit (CPU completes fences); 2 encode
+    /// then commit empty command buffers. Flag-off keeps the usual commit path.
+    pub(crate) gpu_null: u8,
     /// Fold a full clear into the next render pass when the attachments and ordering permit it.
     pub(crate) fold_render_clears: bool,
     /// `BAREMETAL_METAL_REQUEST_RESIDENCY=1`: each heap's set asks to stay resident between the
@@ -128,6 +131,28 @@ fn private_targets() -> usize {
         tracing::info!(width, "metal: colour render targets this wide or wider use private storage (BAREMETAL_PRIVATE_TARGETS)");
     }
     width
+}
+
+/// `BAREMETAL_GPU_NULL`: 0 off, 1 skip commit, 2 empty commit. Other values warn and stay off.
+fn gpu_null_mode() -> u8 {
+    let Ok(raw) = baremetal_core::switches::GPU_NULL.var() else {
+        return 0;
+    };
+    match raw.trim() {
+        "" | "0" => 0,
+        "1" => {
+            tracing::info!("metal: GPU null 1 (encode, skip commit, CPU fences) (BAREMETAL_GPU_NULL)");
+            1
+        }
+        "2" => {
+            tracing::info!("metal: GPU null 2 (encode, commit empty) (BAREMETAL_GPU_NULL)");
+            2
+        }
+        other => {
+            tracing::warn!(value = %other, "BAREMETAL_GPU_NULL must be 0, 1 or 2: off");
+            0
+        }
+    }
 }
 
 /// `BAREMETAL_SIDE_QUEUE`: the hex hashes listed, lower case; none when unset or empty.
@@ -649,6 +674,7 @@ impl Metal {
                 }
                 on
             },
+            gpu_null: gpu_null_mode(),
             fold_render_clears: baremetal_core::switches::METAL_FOLD_RENDER_CLEARS.on(),
             request_residency: baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
             committed: Default::default(),
@@ -718,6 +744,12 @@ impl Metal {
     /// Untracked buffers/textures and barrier-only fence waves (`BAREMETAL_HAZARD_UNTRACKED`).
     pub fn with_hazard_untracked(mut self, on: bool) -> Metal {
         self.hazard_untracked = on;
+        self
+    }
+
+    /// `BAREMETAL_GPU_NULL` mode (0/1/2), whatever the environment says.
+    pub fn with_gpu_null(mut self, mode: u8) -> Metal {
+        self.gpu_null = mode;
         self
     }
 
