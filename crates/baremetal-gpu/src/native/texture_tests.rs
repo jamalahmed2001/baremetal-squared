@@ -74,6 +74,90 @@ fn read_mip(key: usize, mip: usize, w: usize, h: usize) -> Vec<u8> {
     .unwrap()
 }
 
+/// Bookkeep under TITLE, uploads outside with pump blocked: texels land, uploads counted first.
+#[test]
+fn sync_apply_bookkeep_then_offlock_upload_fills_texture() {
+    let Some(pool) = pool(9130, 8) else { return };
+    let res = crate::resource::test_texture_at(pool.va(0), (64, 64), 1, 28, Swizzle::LINEAR.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    let key = res as usize;
+    pool.write(0, &vec![9u8; info.size]);
+    let (pending, backend) = with_title(|t| {
+        assert!(t.realize(key));
+        let jobs = t.sync_jobs();
+        assert!(jobs.iter().any(|j| j.key == key));
+        let prepared = crate::native::textures::prepare(&jobs);
+        let pending = t.sync_apply_bookkeep(prepared);
+        assert_eq!(t.uploads_of(key), 1, "bookkeep stamps uploads before offlock write");
+        assert!(!pending.is_empty(), "changed texels need a Metal write");
+        (pending, &raw const t.host.backend)
+    })
+    .expect("title");
+    crate::native::BLOCK_TITLE_PUMP.store(true, std::sync::atomic::Ordering::Release);
+    // SAFETY: title Metal lives for the process; test holds no concurrent TITLE use here.
+    let backend = unsafe { &*backend };
+    pending.run_offlock(backend);
+    crate::native::BLOCK_TITLE_PUMP.store(false, std::sync::atomic::Ordering::Release);
+    assert!(read_mip(key, 0, 64, 64).iter().all(|&b| b == 9), "offlock upload wrote title bytes");
+}
+
+/// Unchanged content hash leaves PendingUploads empty (skip); second prepare after rewrite queues.
+#[test]
+fn sync_apply_bookkeep_skips_unchanged_hash() {
+    let Some(pool) = pool(9132, 8) else { return };
+    let res = crate::resource::test_texture_at(pool.va(0), (64, 64), 1, 28, Swizzle::LINEAR.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    let key = res as usize;
+    pool.write(0, &vec![3u8; info.size]);
+    with_title(|t| {
+        assert!(t.realize(key));
+        t.sync_dirty();
+        assert_eq!(t.uploads_of(key), 1);
+        // Force a prepare of this key even when the dirty set is empty.
+        let prepared = crate::native::textures::prepare(&t.jobs(vec![key]));
+        let pending = t.sync_apply_bookkeep(prepared);
+        assert!(pending.is_empty(), "same hash must not re-upload");
+        assert_eq!(t.uploads_of(key), 1);
+        pool.write(0, &vec![4u8; info.size]);
+        let prepared = crate::native::textures::prepare(&t.jobs(vec![key]));
+        let pending = t.sync_apply_bookkeep(prepared);
+        assert!(!pending.is_empty(), "rewrite queues offlock upload");
+        assert_eq!(t.uploads_of(key), 2, "stamp before offlock");
+        pending.run(&t.host.backend);
+    });
+    assert!(read_mip(key, 0, 64, 64).iter().all(|&b| b == 4));
+}
+
+/// Offline split: bookkeep under lock is far cheaper than replaceRegion (ESTIMATE for hold_sync cut).
+#[test]
+fn sync_apply_offlock_bookkeep_cheaper_than_upload_estimate() {
+    let Some(pool) = pool(9133, 64) else { return };
+    let res = crate::resource::test_texture_at(pool.va(0), (512, 512), 1, 28, Swizzle::LINEAR.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    let key = res as usize;
+    pool.write(0, &vec![5u8; info.size]);
+    let (bookkeep_us, upload_us) = with_title(|t| {
+        assert!(t.realize(key));
+        let jobs = t.sync_jobs();
+        let prepared = crate::native::textures::prepare(&jobs);
+        let t0 = std::time::Instant::now();
+        let pending = t.sync_apply_bookkeep(prepared);
+        let bookkeep = t0.elapsed();
+        assert!(!pending.is_empty());
+        let t1 = std::time::Instant::now();
+        pending.run(&t.host.backend);
+        let upload = t1.elapsed();
+        (bookkeep.as_micros(), upload.as_micros())
+    })
+    .expect("title");
+    eprintln!("s325 sync_apply split: bookkeep={bookkeep_us} us upload={upload_us} us (512x512 linear)");
+    // Shared replaceRegion dominates; bookkeep is metadata. Allow noise but require a clear gap.
+    assert!(
+        bookkeep_us < upload_us || upload_us < 500,
+        "bookkeep {bookkeep_us} us should be under upload {upload_us} us (or upload tiny on this host)"
+    );
+}
+
 /// A completed write through another alias updates only the band containing its texels.
 #[test]
 fn texture_write_watch_uploads_dirty_rows_and_preserves_unreported_changes() {

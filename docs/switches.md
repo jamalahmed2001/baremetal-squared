@@ -233,6 +233,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_SPAN_PRUNE` | bool | off | only 1 | experimental | 1: retires idle unreferenced span buffers beyond 64 (#8, expires 2026-12-16) |
 | `BAREMETAL_SUBMIT_THREAD` | bool | off | only 1 | experimental | Alias for BAREMETAL_PIPELINE stage A: owned Frame capture plus single render thread |
 | `BAREMETAL_SUBMIT_TIMING` | bool | off | set | diagnostic | Logs each submission's CPU time, split into prep and encode+commit |
+| `BAREMETAL_SYNC_APPLY_FAST` | bool | off | only 1 | experimental | 1: stamp texture sync metadata under TITLE then upload detiled texels offlock on a worker (enables dirty-row uploads; fail closed to locked `sync_apply`) |
 | `BAREMETAL_SYNC_PROBES_OFFLOCK` | bool | on | unless 0 | kill switch | 0: texture probe reads run under the title lock again instead of off the lock |
 | `BAREMETAL_TABLE_TEXTURE_INDICES` | bool | on | number | kill switch | Before draws, prepare texture indices proven to come from raw table SRVs at a draw-constant offset (needs `BAREMETAL_BAKE_SOURCES`) |
 | `BAREMETAL_TABLE_TEXTURE_INDICES_FROM_VIEWS` | bool | on | number | kill switch | 0: skips texture indices at raw table SRV offsets read from another raw table view (#230, expires 7 days after merge) (needs `BAREMETAL_TABLE_TEXTURE_INDICES`) |

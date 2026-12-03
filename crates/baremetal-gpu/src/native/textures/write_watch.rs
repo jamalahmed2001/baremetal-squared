@@ -48,6 +48,8 @@ pub(in crate::native) fn mode() -> Mode {
         {
             Ok("1") => Mode::On,
             Ok("check") => Mode::Check,
+            // SYNC_APPLY_FAST wants dirty-row uploads without a separate WRITE_WATCH=1.
+            _ if baremetal_core::switches::SYNC_APPLY_FAST.on() => Mode::On,
             _ => Mode::Off,
         }
     })

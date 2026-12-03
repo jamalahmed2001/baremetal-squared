@@ -393,6 +393,8 @@ super::switches! {
         "Alias for BAREMETAL_PIPELINE stage A: owned Frame capture plus single render thread";
     SUBMIT_TIMING: Bool = "off", Gpu, Diagnostic, Set,
         "Logs each submission's CPU time, split into prep and encode+commit";
+    SYNC_APPLY_FAST: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: stamp sync metadata under TITLE then upload detiled texels offlock (worker; dirty rows via write-watch; fail closed to locked sync_apply)";
     SYNC_PROBES_OFFLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: texture probe reads run under the title lock again instead of off the lock";
     TABLE_TEXTURE_INDICES: Bool = "on", Gpu, KillSwitch, Number,
