@@ -177,6 +177,8 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// Whether the title's records of this heap can be read with plain loads
     /// (`NativeHost::records_readable`).
     pub records: std::cell::Cell<Records>,
+    /// Slots whose mirror stamp names a resource key (store-marks reverse index).
+    pub stamp_keys: std::cell::RefCell<StampKeys>,
 }
 
 /// How the host may read a heap's descriptor records (the title's memory at `NativeHeap::start`).
@@ -205,6 +207,50 @@ pub struct Shown {
     gone: std::collections::HashMap<usize, Vec<usize>>,
 }
 
+/// Reverse index: heap entry → resource key named by its last `MirrorStamp`.
+pub struct StampKeys {
+    of: Entries<usize>,
+    by_key: std::collections::HashMap<usize, Vec<usize>>,
+}
+
+impl StampKeys {
+    pub fn new(count: usize, dense: bool) -> Self {
+        Self {
+            of: Entries::new(count, dense),
+            by_key: Default::default(),
+        }
+    }
+
+    pub fn retarget(&mut self, index: usize, key: Option<usize>) {
+        if let Some(old) = self.of.remove(&index) {
+            if let Some(list) = self.by_key.get_mut(&old) {
+                if let Some(at) = list.iter().position(|&i| i == index) {
+                    list.swap_remove(at);
+                }
+                if list.is_empty() {
+                    self.by_key.remove(&old);
+                }
+            }
+        }
+        if let Some(key) = key {
+            self.of.insert(index, key);
+            self.by_key.entry(key).or_default().push(index);
+        }
+    }
+
+    pub fn entries_of(&self, key: usize) -> Vec<usize> {
+        self.by_key
+            .get(&key)
+            .map(|e| {
+                e.iter()
+                    .copied()
+                    .filter(|i| self.of.get(i) == Some(&key))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
 impl Shown {
     pub fn new(count: usize, dense: bool) -> Self {
         Self { of: Entries::new(count, dense), entries: Default::default(), gone: Default::default() }
@@ -228,9 +274,16 @@ impl<B: GraphicsBackend> NativeHeap<B> {
     }
 
     pub fn mark_mirrored(&self, index: usize, stamp: super::host::MirrorStamp) {
+        let key = stamp.resources.map(|(k, _)| k);
+        self.stamp_keys.borrow_mut().retarget(index, key);
         let mut pending = self.pending_mirror.borrow_mut();
         if !pending.is_empty() { pending.remove(&index); }
         self.mirrored.borrow_mut().insert(index, stamp);
+    }
+
+    pub fn clear_stamp(&self, index: usize) {
+        self.stamp_keys.borrow_mut().retarget(index, None);
+        self.mirrored.borrow_mut().remove(&index);
     }
 
     pub fn shown(&self, index: usize) -> Option<usize> {

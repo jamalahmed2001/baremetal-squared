@@ -106,6 +106,8 @@ metrics! {
     MirrorCached => ("mirror_cached", Count),
     MirrorSame => ("mirror_same", Count),
     StampRevalidated => ("stamp_revalidated", Count),
+    StoreMarksVisited => ("store_marks_visited", Count),
+    StoreMarksResourceEpoch => ("store_marks_resource_epoch", Count),
     MirrorBuffer => ("mirror_buffer", Count),
     MirrorTyped => ("mirror_typed", Count),
     MirrorImage => ("mirror_image", Count),

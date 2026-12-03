@@ -2587,3 +2587,210 @@ fn heap_mirror_index_noops_when_stamp_current() {
     assert!(h.mirror_index(&heap, 0), "current stamp must early-out as done");
     assert_eq!(h.backend.writes.get(), writes, "ahead/sync must not remirror a current stamp");
 }
+
+#[cfg(target_os = "macos")]
+fn marks_arm(start: u64, count: usize) {
+    use crate::native::store_sites::{self, Mode};
+    store_sites::test_clear();
+    store_sites::test_set_mode(Some(Mode::Use));
+    store_sites::test_slot_ready(true);
+    store_sites::test_force_use(true);
+    store_sites::test_adopt(start, count);
+}
+
+#[cfg(target_os = "macos")]
+fn marks_prime(h: &NativeHost<Recording>, roots: &[Option<Root<Recording>>]) {
+    h.remirror_tables(roots, None);
+    h.remirror_visited.set(0);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn store_marks_note_store_remirrors_only_told_slots() {
+    use crate::native::store_sites;
+    let h = NativeHost::new(Recording::default());
+    let (tex_a, tex_b) = (Rc::new(11), Rc::new(22));
+    let (key_a, key_b) = (Rc::as_ptr(&tex_a) as usize, Rc::as_ptr(&tex_b) as usize);
+    h.register_texture(key_a, &tex_a);
+    h.register_texture(key_b, &tex_b);
+    let mut slots = [0u32; 8 * 16];
+    let start = slots.as_mut_ptr() as u64;
+    marks_arm(start, 16);
+    let heap = h.heap(HeapKind::Resource, start, 16).unwrap();
+    crate::descriptor::create_srv(std::ptr::null_mut(), key_a as _, std::ptr::null(), start);
+    crate::descriptor::create_srv(std::ptr::null_mut(), key_b as _, std::ptr::null(), start + 32);
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    marks_prime(&h, &roots);
+    assert_eq!(heap.heap.borrow()[&0], (11, u32::MAX));
+    assert_eq!(heap.heap.borrow()[&1], (22, u32::MAX));
+
+    crate::descriptor::create_srv(std::ptr::null_mut(), key_b as _, std::ptr::null(), start);
+    store_sites::note_store(start, 32);
+    h.remirror_visited.set(0);
+    h.remirror_tables(&roots, None);
+    assert_eq!(h.remirror_visited.get(), 1, "only the told slot is visited");
+    assert_eq!(heap.heap.borrow()[&0], (22, u32::MAX));
+    assert_eq!(heap.heap.borrow()[&1], (22, u32::MAX));
+
+    h.remirror_visited.set(0);
+    h.remirror_tables(&roots, None);
+    assert_eq!(h.remirror_visited.get(), 0, "untouched slots are not visited");
+    store_sites::test_clear();
+    crate::descriptor::forget(key_a);
+    crate::descriptor::forget(key_b);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn store_marks_resource_change_remirrors_naming_slots_only() {
+    use crate::native::store_sites;
+    let h = NativeHost::new(Recording::default());
+    let (tex_a, tex_b) = (Rc::new(11), Rc::new(22));
+    let (key_a, key_b) = (Rc::as_ptr(&tex_a) as usize, Rc::as_ptr(&tex_b) as usize);
+    h.register_texture(key_a, &tex_a);
+    h.register_texture(key_b, &tex_b);
+    let mut slots = [0u32; 8 * 16];
+    let start = slots.as_mut_ptr() as u64;
+    marks_arm(start, 16);
+    let heap = h.heap(HeapKind::Resource, start, 16).unwrap();
+    crate::descriptor::create_srv(std::ptr::null_mut(), key_a as _, std::ptr::null(), start);
+    crate::descriptor::create_srv(std::ptr::null_mut(), key_b as _, std::ptr::null(), start + 32);
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    marks_prime(&h, &roots);
+
+    h.remirror_visited.set(0);
+    h.release_resource(key_a);
+    h.remirror_tables(&roots, None);
+    assert_eq!(h.remirror_visited.get(), 1, "only the slot naming the released key");
+    assert_eq!(heap.heap.borrow().get(&0).copied().unwrap_or((0, 0)), (0, 0));
+    assert_eq!(heap.heap.borrow()[&1], (22, u32::MAX));
+    store_sites::test_clear();
+    crate::descriptor::forget(key_a);
+    crate::descriptor::forget(key_b);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn store_marks_fail_closed_full_scans() {
+    use crate::native::store_sites::{self, Mode};
+    let h = NativeHost::new(Recording::default());
+    let tex = Rc::new(11);
+    let key = Rc::as_ptr(&tex) as usize;
+    h.register_texture(key, &tex);
+    let mut slots = [0u32; 8 * 16];
+    let start = slots.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 16).unwrap();
+    crate::descriptor::create_srv(std::ptr::null_mut(), key as _, std::ptr::null(), start);
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    h.remirror_tables(&roots, None);
+
+    marks_arm(start, 16);
+    store_sites::test_slot_ready(false);
+    store_sites::test_force_use(true);
+    h.remirror_visited.set(0);
+    crate::descriptor::create_srv(std::ptr::null_mut(), key as _, std::ptr::null(), start + 32);
+    h.remirror_tables(&roots, None);
+    assert!(h.remirror_visited.get() >= 16, "not-ready falls back to a full span");
+
+    store_sites::test_clear();
+    store_sites::test_set_mode(Some(Mode::Off));
+    h.remirror_visited.set(0);
+    h.remirror_tables(&roots, None);
+    assert!(h.remirror_visited.get() >= 16, "opt-out full-scans");
+
+    marks_arm(start, 16);
+    marks_prime(&h, &roots);
+    store_sites::request_full_scan();
+    h.remirror_visited.set(0);
+    h.remirror_tables(&roots, None);
+    assert!(h.remirror_visited.get() >= 16, "requested full scan visits the span");
+    store_sites::test_clear();
+    crate::descriptor::forget(key);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn store_marks_equivalence_with_full_scan() {
+    use crate::native::store_sites::{self, Mode};
+    use std::collections::BTreeMap;
+
+    fn snapshot(heap: &NativeHeap<Recording>) -> BTreeMap<usize, (usize, u32)> {
+        heap.heap.borrow().iter().map(|(&i, &v)| (i, v)).collect()
+    }
+
+    let seed = 0xC0FFEEu64;
+    let next = |r: &mut u64| -> u64 {
+        *r = r.wrapping_mul(6364136223846793005).wrapping_add(1);
+        *r
+    };
+
+    let run = |marks: bool| -> BTreeMap<usize, (usize, u32)> {
+        store_sites::test_clear();
+        let h = NativeHost::new(Recording::default());
+        let mut slots = [0u32; 8 * 32];
+        let start = slots.as_mut_ptr() as u64;
+        if marks {
+            marks_arm(start, 32);
+        } else {
+            store_sites::test_set_mode(Some(Mode::Off));
+        }
+        let heap = h.heap(HeapKind::Resource, start, 32).unwrap();
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        let mut keys = Vec::new();
+        let mut local = seed;
+        for step in 0..64u64 {
+            let op = next(&mut local) % 5;
+            match op {
+                0 | 1 => {
+                    let idx = (next(&mut local) % 16) as usize;
+                    let tex = Rc::new((next(&mut local) % 1000) as usize + 1);
+                    let key = Rc::as_ptr(&tex) as usize;
+                    h.register_texture(key, &tex);
+                    keys.push(key);
+                    crate::descriptor::create_srv(
+                        std::ptr::null_mut(),
+                        key as _,
+                        std::ptr::null(),
+                        start + idx as u64 * 32,
+                    );
+                    if marks {
+                        store_sites::note_store(start + idx as u64 * 32, 32);
+                    }
+                }
+                2 if !keys.is_empty() => {
+                    let at = (next(&mut local) as usize) % keys.len();
+                    let key = keys.swap_remove(at);
+                    h.release_resource(key);
+                    crate::descriptor::forget(key);
+                }
+                3 => {
+                    h.memory.mapped(
+                        0x7100_0000 + step as usize * 0x1000,
+                        0x1000,
+                        &PoolInfo {
+                            id: 1,
+                            base: 0x3100_0000,
+                            len: 0x100_000,
+                            memory_entry: None,
+                        },
+                        0,
+                    );
+                }
+                _ => {
+                    h.spans_made.set(h.spans_made.get() + 1);
+                }
+            }
+            h.remirror_tables(&roots, None);
+        }
+        let out = snapshot(&heap);
+        for k in keys {
+            crate::descriptor::forget(k);
+        }
+        store_sites::test_clear();
+        out
+    };
+
+    let full = run(false);
+    let marked = run(true);
+    assert_eq!(full, marked, "marks-driven host entries must match a full scan");
+}

@@ -169,6 +169,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Entries [`Self::mirror_quick`] wrote or settled, for tests.
     #[cfg(test)]
     quick_mirrored: Cell<u64>,
+    /// Slot indices [`Self::remirror_tables`] walked, for store-marks tests.
+    #[cfg(test)]
+    remirror_visited: Cell<u64>,
     descriptor_batch: descriptor_batch::Mode,
     table_clean: bool,
     /// Replay a previous command's preparation when its root/PSO/heaps match (`VICTORY_PREP_REUSE=0` off).
@@ -210,6 +213,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// Each live resource key's last change, from `resources_epoch`. Absent keys have version 0;
     /// a re-registration always gets a fresh nonzero version, even at the same title address.
     resource_versions: RefCell<HashMap<usize, u64>>,
+    /// Last `(memory.generation, spans_made)` seen under store-marks; mismatch → one-shot full scan.
+    #[cfg(target_os = "macos")]
+    marks_deps: Cell<(u64, u64)>,
     /// Textures made without their top levels (`VICTORY_TEXTURE_DROP_TOP_MIP`): key to
     /// (levels dropped, levels the host texture has).
     dropped: RefCell<HashMap<usize, (usize, usize)>>,
@@ -706,7 +712,7 @@ pub struct MirrorStamp {
     fixed_null: bool,
     /// The single key this view names and its version. None uses the global epoch instead
     /// (address-only views, samplers, and UAVs with a separate counter resource).
-    resources: Option<(usize, u64)>,
+    pub(crate) resources: Option<(usize, u64)>,
     /// Global epoch when the dependency was last checked, so the usual table scan needs no
     /// descriptor decode or resource-version lookup. Pending mirrors always use this epoch.
     epoch: Cell<u64>,
@@ -769,6 +775,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             quick: RefCell::default(),
             #[cfg(test)]
             quick_mirrored: Cell::new(0),
+            #[cfg(test)]
+            remirror_visited: Cell::new(0),
             fast_buffers: std::env::var("VICTORY_BUFFER_FAST").as_deref() != Ok("0"),
             follow_pool_views: std::env::var("VICTORY_FOLLOW_POOL_VIEWS").as_deref() != Ok("0"),
             follow_changed: std::env::var("VICTORY_FOLLOW_CHANGED").as_deref() != Ok("0"),
@@ -816,6 +824,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             own: RefCell::default(),
             resources_epoch: std::cell::Cell::new(0),
             resource_versions: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            marks_deps: Cell::new((u64::MAX, u64::MAX)),
             dropped: RefCell::default(),
             heaps: RefCell::default(),
             contract: RefCell::default(),
@@ -2124,7 +2134,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             indices.dedup();
             for index in indices {
                 // A cleared entry's stamp may be the one a covered key was given.
-                heap.mirrored.borrow_mut().remove(&index);
+                heap.clear_stamp(index);
                 heap.pending_mirror.borrow_mut().remove(&index);
                 handles.push(heap.start + index as u64 * step);
             }
@@ -2311,7 +2321,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // again: the record the title writes for the new one may equal the old one's.
         for heap in self.heaps.borrow().iter() {
             for index in heap.take_gone(key) {
-                heap.mirrored.borrow_mut().remove(&index);
+                heap.clear_stamp(index);
                 heap.pending_mirror.borrow_mut().remove(&index);
             }
         }
@@ -2359,6 +2369,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             used: Default::default(),
             typed_pending: Default::default(),
             records: Cell::new(super::list::Records::Title(None)),
+            stamp_keys: RefCell::new(super::list::StampKeys::new(count, self.dense_entries)),
         });
         self.heaps.borrow_mut().push(heap.clone());
         #[cfg(target_os = "macos")]
@@ -2463,6 +2474,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         } else {
             versions.remove(&key);
         }
+        #[cfg(target_os = "macos")]
+        if super::store_sites::wanted() {
+            if self.trace_mirrors {
+                frame_time::count(Metric::StoreMarksResourceEpoch, 1);
+            }
+            for heap in self.heaps.borrow().iter() {
+                for index in heap.stamp_keys.borrow().entries_of(key) {
+                    super::store_sites::mark_index(heap.start, index);
+                }
+            }
+        }
     }
 
     fn resource_version(&self, key: usize) -> u64 {
@@ -2521,6 +2543,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if self.trace_mirrors { frame_time::count(Metric::StampRevalidated, 1); }
             return true;
         }
+        // No-key stamps while visiting mark runs: only record + pool gen matter (design c).
+        #[cfg(target_os = "macos")]
+        if stamp.resources.is_none() && super::store_sites::dirty_only() {
+            stamp.epoch.set(epoch);
+            return true;
+        }
         false
     }
 
@@ -2557,7 +2585,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         for heap in self.heaps.borrow().iter() {
             for index in heap.take_entries(key) {
                 if remirror {
-                    heap.mirrored.borrow_mut().remove(&index);
+                    heap.clear_stamp(index);
                     heap.pending_mirror.borrow_mut().remove(&index);
                 }
                 heap.typed_pending.borrow_mut().set(index, false, false);
@@ -2765,7 +2793,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// What the host noted of entry `index` beyond its backend entry, which a new record there
     /// replaces: the first step of every mirror, quick or general.
     fn forget_entry(heap: &NativeHeap<B>, index: usize) {
-        heap.mirrored.borrow_mut().remove(&index);
+        heap.clear_stamp(index);
         Self::forget_views(heap, index);
     }
 
@@ -3079,7 +3107,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         );
                         heap.typed_pending.borrow_mut().set(index, false, false);
                         // The null view has replaced whatever the cached record used to show.
-                        heap.mirrored.borrow_mut().remove(&index);
+                        heap.clear_stamp(index);
                         heap.pending_mirror.borrow_mut().insert(
                             index,
                             (
@@ -3117,7 +3145,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         heap.shows(index, None);
                         heap.typed_pending.borrow_mut().set(index, false, false);
                         heap.pending_mirror.borrow_mut().remove(&index);
-                        heap.mirrored.borrow_mut().insert(index, stamp);
+                        heap.mark_mirrored(index, stamp);
                         return Ok(true);
                     }
                     // Pending (not realized until a table names it) or evicted: ask the next
@@ -3137,7 +3165,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         heap.shows(index, None);
                         heap.typed_pending.borrow_mut().set(index, false, false);
                         heap.pending_mirror.borrow_mut().remove(&index);
-                        heap.mirrored.borrow_mut().insert(index, stamp);
+                        heap.mark_mirrored(index, stamp);
                         return Ok(true);
                     }
                     return Ok(false);
@@ -3632,7 +3660,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let pool_gen = self.memory.generation();
         #[cfg(target_os = "macos")]
-        let use_store_marks = super::store_sites::use_marks();
+        let use_store_marks = {
+            if super::store_sites::wanted() {
+                let deps = (pool_gen, self.spans_made.get());
+                if self.marks_deps.get() != deps {
+                    self.marks_deps.set(deps);
+                    super::store_sites::request_full_scan();
+                }
+            }
+            super::store_sites::use_marks()
+        };
+        #[cfg(target_os = "macos")]
+        struct ClearDirtyOnly;
+        #[cfg(target_os = "macos")]
+        impl Drop for ClearDirtyOnly {
+            fn drop(&mut self) {
+                super::store_sites::set_dirty_only(false);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        let _clear_dirty = ClearDirtyOnly;
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             let (mut checked, mut changed) = (0, 0);
@@ -3651,29 +3698,36 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 memory: pool_gen, resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             };
             let live = !matches!(h.records.get(), super::list::Records::Released);
-            if live && self.clean_tables.contains(table, dependencies) {
-                #[cfg(target_os = "macos")]
+            #[cfg(target_os = "macos")]
+            let (visit, dirty_only) = if use_store_marks {
+                let runs = super::store_sites::take_span(h.start, *at, end);
+                if runs.is_empty() {
+                    continue;
+                }
+                if self.trace_mirrors {
+                    let n: u64 = runs.iter().map(|&(a, b)| b.saturating_sub(a) as u64).sum();
+                    frame_time::count(Metric::StoreMarksVisited, n);
+                    frame_time::count(Metric::TableScan, 1);
+                }
+                super::store_sites::set_dirty_only(true);
+                (runs, true)
+            } else if live && self.clean_tables.contains(table, dependencies) {
                 if self.trace_mirrors {
                     frame_time::count(Metric::TableClean, 1);
                     frame_time::count(Metric::TableEntriesSkipped, end.saturating_sub(*at) as u64);
                 }
                 continue;
-            }
-            #[cfg(target_os = "macos")]
-            let (visit, dirty_only) = if use_store_marks {
-                let runs = super::store_sites::take_span(h.start, *at, end);
-                if runs.is_empty() {
-                    self.remirror_visit_ranges(table, dependencies, h.start, step)
-                } else {
-                    (runs, true)
-                }
             } else {
+                if self.trace_mirrors { frame_time::count(Metric::TableScan, 1); }
                 self.remirror_visit_ranges(table, dependencies, h.start, step)
             };
             #[cfg(not(target_os = "macos"))]
-            let (visit, dirty_only) = self.remirror_visit_ranges(table, dependencies, h.start, step);
-            #[cfg(target_os = "macos")]
-            if self.trace_mirrors { frame_time::count(Metric::TableScan, 1); }
+            let (visit, dirty_only) = {
+                if live && self.clean_tables.contains(table, dependencies) {
+                    continue;
+                }
+                self.remirror_visit_ranges(table, dependencies, h.start, step)
+            };
             let mut complete = true;
             // Plain loads where the heap's memory is known readable; otherwise the whole span in
             // one read (a system call each), entry by entry only if part of it cannot be read.
@@ -3751,6 +3805,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let mut stamps = mirrored.cursor();
                     for &(va, ve) in &visit {
                         for index in va..ve {
+                            #[cfg(test)]
+                            self.remirror_visited.set(self.remirror_visited.get() + 1);
                             let handle = h.start + (index * step) as u64;
                             if !dirty_only
                                 && super::change_proportional::skip_clean_record(handle, step)
@@ -3813,6 +3869,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         if epoch_broke && index < exact_start {
                             continue;
                         }
+                        #[cfg(test)]
+                        self.remirror_visited.set(self.remirror_visited.get() + 1);
                         let handle = h.start + (index * step) as u64;
                         if !dirty_only && !epoch_broke && super::change_proportional::skip_clean_record(handle, step) {
                             let res_gen = self.resources_epoch.get();
@@ -4296,6 +4354,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             used: Default::default(),
             typed_pending: Default::default(),
             records: Cell::new(super::list::Records::Title(None)),
+            stamp_keys: RefCell::new(super::list::StampKeys::new(0, self.dense_entries)),
         });
         self.contract.borrow_mut().heap = Some(heap.clone());
         Ok(heap)
