@@ -336,7 +336,7 @@ super::switches! {
     PIPELINE: Enum = "off", Gpu, Experimental, Value,
         "1: owned Frame + render thread; 2: + owned Pass encode lane; 3: + parallel translate; check compares ordered vs owned";
     PIPELINE_DIRTY: Bool = "off", Gpu, Experimental, OnlyOne,
-        "1: dirty-driven guest-memory sync on the owned-frame pipeline (needs PIPELINE>=1)";
+        "1: dirty-driven guest sync (recording/DS notes; versions fail closed to full remirror; needs PIPELINE>=1)";
     PIPELINE_LOG: String = "unset", Gpu, Deprecated, Value,
         "File path: logs each pipeline key created, used or built, to compare with the pre-build (Windows host only)";
     PIPELINE_OWNED: Bool = "off", Gpu, Experimental, OnlyOne,

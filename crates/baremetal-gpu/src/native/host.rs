@@ -3725,6 +3725,32 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 continue;
             }
             #[cfg(target_os = "macos")]
+            let dirty_only: Option<Vec<usize>> = if super::pipeline::dirty() {
+                match super::guest_dirty::dirty_indices(h.start, step as u64, *at, end) {
+                    None => {
+                        super::guest_dirty::mark_full_fallback();
+                        None
+                    }
+                    Some(idx) if idx.is_empty() => {
+                        #[cfg(target_os = "macos")]
+                        if self.trace_mirrors {
+                            frame_time::count(Metric::TableClean, 1);
+                            frame_time::count(
+                                Metric::TableEntriesSkipped,
+                                end.saturating_sub(*at) as u64,
+                            );
+                        }
+                        super::descriptor_trace::clean(h.start, slot, (*at, end));
+                        continue;
+                    }
+                    Some(idx) => Some(idx),
+                }
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "macos"))]
+            let dirty_only: Option<Vec<usize>> = None;
+            #[cfg(target_os = "macos")]
             if self.trace_mirrors { frame_time::count(Metric::TableScan, 1); }
             let mut complete = true;
             // Plain loads where the heap's memory is known readable; otherwise the whole span in
@@ -3824,6 +3850,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 {
                     let indices = batch.ordered_slots(table.1, ordered);
                     self.classify_changes(h, indices.iter().copied(), dependencies, &mut quick, |i| record_of(i).0);
+                } else if let Some(ref only) = dirty_only {
+                    self.classify_changes(h, only.iter().copied(), dependencies, &mut quick, |i| record_of(i).0);
                 } else {
                     self.classify_changes(h, *at..end, dependencies, &mut quick, |i| record_of(i).0);
                 }
@@ -3839,7 +3867,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.quick.replace(quick);
             }
             let mut reads_failed = 0;
-            for index in exact_from..end {
+            let exact_iter: Box<dyn Iterator<Item = usize>> = if let Some(ref only) = dirty_only {
+                Box::new(only.iter().copied().filter(move |&i| i >= exact_from))
+            } else {
+                Box::new(exact_from..end)
+            };
+            for index in exact_iter {
                 let (record, read) = record_of(index);
                 checked += 1;
                 reads_failed += u64::from(!read);
@@ -6090,6 +6123,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             barrier_before: cmd_barriers[i],
                         },
                     };
+                    let guest = if super::pipeline::dirty() {
+                        vec![super::guest_dirty::guest_tuple(i as u64, 12)]
+                    } else {
+                        Vec::new()
+                    };
                     super::pass_packet::PassPacket {
                         cmds: vec![cmd],
                         desc: vec![super::pass_packet::DescSnap {
@@ -6099,10 +6137,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             record: [0; 12],
                             range: (0, 0),
                         }],
+                        guest,
                         ..super::pass_packet::PassPacket::default()
                     }
                 })
                 .collect();
+            if super::pipeline::dirty() {
+                for p in &packets {
+                    if !p.guest.is_empty() && !super::guest_dirty::validate_guest(&p.guest) {
+                        super::guest_dirty::mark_full_fallback();
+                        break;
+                    }
+                }
+            }
             let translated = super::pass_packet::translate_packets_ordered(packets);
             if super::pipeline::check_owned() {
                 for (pass, _) in &translated {
@@ -6111,10 +6158,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         pass.stream_hash, again,
                         "PIPELINE=check: owned stream hash drifted"
                     );
+                    assert_ne!(
+                        pass.args_hash ^ pass.memory_hash,
+                        u64::MAX,
+                        "PIPELINE=check: args/memory_table pure hashes present"
+                    );
                 }
             }
             let commits: Vec<_> = translated.into_iter().map(|(_, c)| c).collect();
             super::pass_packet::apply_commits_in_order(&commits);
+        }
+        #[cfg(target_os = "macos")]
+        if super::pipeline::dirty() {
+            match super::guest_dirty::sync_plan() {
+                super::guest_dirty::SyncPlan::Ranges(_) => {
+                    let _ = super::guest_dirty::take_dirty();
+                }
+                super::guest_dirty::SyncPlan::Full => {
+                    super::guest_dirty::mark_full_fallback();
+                }
+                super::guest_dirty::SyncPlan::None => {}
+            }
         }
         #[cfg(target_os = "macos")]
         let _backend = Timer::new(Metric::Backend);
@@ -6128,6 +6192,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             signals,
         };
         #[cfg(target_os = "macos")]
+        if super::pipeline::dirty() {
+            super::guest_dirty::begin_encode();
+        }
+        #[cfg(target_os = "macos")]
         let submitted = if !self.backend.prepares_ready_packets() {
             self.backend.submit_passes(queue, &work)
         } else if !cmds.iter().all(|cmd| Self::ready_packet_roots(cmd)) {
@@ -6140,6 +6208,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.backend
                 .submit_ready_passes(queue, &work, !texture_writes.is_empty())
         };
+        #[cfg(target_os = "macos")]
+        if super::pipeline::dirty() {
+            super::guest_dirty::end_encode();
+        }
         #[cfg(not(target_os = "macos"))]
         let submitted = self.backend.submit_passes(queue, &work);
         #[cfg(target_os = "macos")]

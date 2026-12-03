@@ -788,13 +788,12 @@ fn note_unimplemented_stages() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         if super::pipeline::dirty() {
-            tracing::warn!(
-                "BAREMETAL_PIPELINE_DIRTY ignored: dirty-driven guest sync is not wired (s313)"
-            );
+            super::guest_dirty::note_enabled_once();
+            super::guest_dirty::arm_after_scan();
         }
         if super::pipeline::parallel_translate() {
             tracing::info!(
-                "BAREMETAL_PIPELINE=3: parallel translate workers over DescSnap (s313)"
+                "BAREMETAL_PIPELINE=3: parallel translate workers over DescSnap (s313/s317)"
             );
         } else if super::pipeline::encode_lane() {
             tracing::info!(
@@ -2802,6 +2801,17 @@ pub(crate) fn mirror(handle: u64, placement: bool) {
 
 /// Destinations just written by `CopyDescriptorsSimple` or `CopyDescriptors` on this thread.
 pub(crate) fn mirror_copied_ranges(ranges: &[(u64, u32, u64)]) {
+    if super::pipeline::dirty() {
+        for &(start, count, step) in ranges {
+            if count == 0 {
+                continue;
+            }
+            let len = u64::from(count.saturating_sub(1))
+                .saturating_mul(step)
+                .saturating_add(step.max(1));
+            super::guest_dirty::note_write(start, len);
+        }
+    }
     mirror_ranges_inner(ranges, true);
 }
 

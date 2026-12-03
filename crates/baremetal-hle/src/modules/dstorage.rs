@@ -1419,9 +1419,11 @@ fn into_destination(
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
         let written = fill(out);
         #[cfg(target_os = "macos")]
-        baremetal_gpu::native::note_texture_write(
-            request.destination as usize, written.as_ref().copied().unwrap_or(len),
-        );
+        {
+            let n = written.as_ref().copied().unwrap_or(len);
+            baremetal_gpu::native::note_texture_write(request.destination as usize, n);
+            baremetal_gpu::native::note_guest_write(request.destination as usize, n);
+        }
         return written.map(drop);
     }
     let offset = (request.page_offset & 0xffff) as usize;

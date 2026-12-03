@@ -204,7 +204,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_PAIRED_WAVES` | bool | on | value | kill switch | 0 (spaces trimmed) turns off the paired lockstep retry for compute groups of several waves |
 | `BAREMETAL_PASS_TIMING_BY_PROGRAM` | bool | off | set | diagnostic | Ends a compute pass where the program changes, so pass timing ranks programs, not passes |
 | `BAREMETAL_PIPELINE` | enum | off | value | experimental | 1: owned Frame + render thread; 2: + owned Pass encode lane; 3: + parallel translate; check compares ordered vs owned |
-| `BAREMETAL_PIPELINE_DIRTY` | bool | off | only 1 | experimental | 1: dirty-driven guest-memory sync on the owned-frame pipeline (needs PIPELINE&gt;=1) |
+| `BAREMETAL_PIPELINE_DIRTY` | bool | off | only 1 | experimental | 1: dirty-driven guest sync (recording/DS/scan notes; versions fail closed to full remirror; needs PIPELINE&gt;=1) |
 | `BAREMETAL_PIPELINE_LOG` | string | unset | value | deprecated | File path: logs each pipeline key created, used or built, to compare with the pre-build (Windows host only) |
 | `BAREMETAL_PIPELINE_OWNED` | bool | off | only 1 | experimental | 1: owned Frame capture plus single render thread (stage A); also implied by PIPELINE&gt;=1 |
 | `BAREMETAL_PIPELINE_PARALLEL` | bool | off | only 1 | experimental | 1: alias for PIPELINE=2 owned Pass encode lane (stage B) |

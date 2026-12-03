@@ -67,6 +67,8 @@ pub struct CommitEffects {
 pub struct OwnedPass {
     pub cmds: Vec<OwnedCmd>,
     pub stream_hash: u64,
+    pub args_hash: u64,
+    pub memory_hash: u64,
 }
 
 static HOST_MUTATION_OFF_THREAD: AtomicBool = AtomicBool::new(false);
@@ -86,8 +88,17 @@ pub fn translate_over_snap(packet: &PassPacket) -> OwnedPass {
         "translate worker must not see Host mutation"
     );
     let mut cmds = Vec::with_capacity(packet.cmds.len());
+    let mut records = Vec::with_capacity(packet.desc.len());
+    let mut ranges = Vec::with_capacity(packet.desc.len());
     for (i, cmd) in packet.cmds.iter().enumerate() {
         let snap = packet.desc.get(i);
+        if let Some(s) = snap {
+            records.push(s.record);
+            ranges.push(s.range);
+        } else {
+            records.push([0; 12]);
+            ranges.push((0, 0));
+        }
         cmds.push(match cmd {
             OwnedCmd::Dispatch {
                 pipe,
@@ -113,7 +124,13 @@ pub fn translate_over_snap(packet: &PassPacket) -> OwnedPass {
         });
     }
     let stream_hash = stream_hash_cmds(&cmds);
-    OwnedPass { cmds, stream_hash }
+    let (args_hash, memory_hash) = super::guest_dirty::translate_desc_pure(&records, &ranges);
+    OwnedPass {
+        cmds,
+        stream_hash,
+        args_hash,
+        memory_hash,
+    }
 }
 
 pub fn stream_hash_cmds(cmds: &[OwnedCmd]) -> u64 {
@@ -254,7 +271,11 @@ pub fn translate_packets_ordered(packets: Vec<PassPacket>) -> Vec<(OwnedPass, Co
 #[allow(dead_code)]
 pub fn apply_commits_in_order(commits: &[CommitEffects]) {
     for c in commits {
-        let _ = c;
+        for &(addr, len) in &c.note_written {
+            if super::pipeline::dirty() {
+                super::guest_dirty::note_write(addr, u64::from(len));
+            }
+        }
     }
 }
 
@@ -359,5 +380,38 @@ mod tests {
         assert_eq!(packet.waits, vec![(1, 2)]);
         assert_eq!(packet.signals, vec![(3, 4)]);
         assert_eq!(packet.present.as_deref(), Some(&[10, 11][..]));
+    }
+
+    #[test]
+    fn translate_cost_per_command_is_measured() {
+        let n = 2048usize;
+        let packets: Vec<_> = (0..n)
+            .map(|i| PassPacket {
+                cmds: vec![OwnedCmd::Dispatch {
+                    pipe: i as u64,
+                    threads: [64, 1, 1],
+                    groups: [1, 1, 1],
+                    root: vec![1, 2, 3, 4],
+                    barrier_before: false,
+                }],
+                desc: vec![DescSnap {
+                    heap: 1,
+                    index: i as u32,
+                    kind: 1,
+                    record: [i as u8; 12],
+                    range: (0, 8),
+                }],
+                ..PassPacket::default()
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        let out = translate_packets_ordered(packets);
+        let us = start.elapsed().as_micros() as u64;
+        assert_eq!(out.len(), n);
+        let per = us as f64 / n as f64;
+        assert!(per < 50.0, "translate {per:.3} us/cmd too slow ({us} us / {n})");
+        let (tus, tcmds) = translate_cost_us();
+        assert!(tus > 0 && tcmds >= n as u64);
+        eprintln!("s317 translate_cost CONFIRMED {per:.3} us/cmd ({us} us / {n} cmds; pool {tus} us / {tcmds} cmds)");
     }
 }

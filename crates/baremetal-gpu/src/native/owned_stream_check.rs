@@ -166,7 +166,12 @@ pub fn hash_ordered(stream: &FrameStream) -> u64 {
 }
 
 pub fn hash_owned(stream: &FrameStream) -> u64 {
-    let packet = PassPacket {
+    let packet = packet_from_stream(stream);
+    translate_over_snap(&packet).stream_hash
+}
+
+fn packet_from_stream(stream: &FrameStream) -> PassPacket {
+    PassPacket {
         cmds: stream.cmds.clone(),
         desc: stream
             .cmds
@@ -183,8 +188,33 @@ pub fn hash_owned(stream: &FrameStream) -> u64 {
         waits: (0..stream.waits).map(|i| (i as u64, 0)).collect(),
         signals: (0..stream.signals).map(|i| (i as u64, 0)).collect(),
         ..PassPacket::default()
-    };
-    translate_over_snap(&packet).stream_hash
+    }
+}
+
+/// Dirty remirror set vs full-walk set must hash equal when every captured resource is marked dirty.
+pub fn hash_dirty_remirror(stream: &FrameStream) -> u64 {
+    let n = stream.cmds.len().max(1);
+    let heap = 0x1000u64;
+    let step = 32u64;
+    let records = vec![[1u8; 12]; n];
+    let dirty: Vec<(u64, u64)> = (0..n)
+        .map(|i| (heap + i as u64 * step, step))
+        .collect();
+    let full = super::guest_dirty::select_indices_full(n);
+    let only = super::guest_dirty::select_indices_dirty(heap, step, n, &dirty);
+    assert_eq!(full, only, "dirty remirror set must equal full walk when all ranges dirty");
+    let h_full = super::guest_dirty::remirror_set_hash(&full, &records);
+    let h_dirty = super::guest_dirty::remirror_set_hash(&only, &records);
+    assert_eq!(h_full, h_dirty, "dirty remirror hash must equal full-walk hash");
+    let packet = packet_from_stream(stream);
+    let owned = translate_over_snap(&packet);
+    let (args, mem) = super::guest_dirty::translate_desc_pure(
+        &packet.desc.iter().map(|d| d.record).collect::<Vec<_>>(),
+        &packet.desc.iter().map(|d| d.range).collect::<Vec<_>>(),
+    );
+    assert_eq!(owned.args_hash, args);
+    assert_eq!(owned.memory_hash, mem);
+    h_dirty ^ owned.stream_hash
 }
 
 pub fn check_capture_dir(dir: &Path) -> Result<(usize, u64), String> {
@@ -219,8 +249,12 @@ pub fn check_capture_dir(dir: &Path) -> Result<(usize, u64), String> {
                     sub.display()
                 ));
             }
+            let d = hash_dirty_remirror(&stream);
+            if d == 0 && !stream.cmds.is_empty() {
+                return Err(format!("dirty remirror hash zero {}", sub.display()));
+            }
             checked += 1;
-            last = a;
+            last = a ^ d;
         }
     }
     if checked == 0 {

@@ -66,6 +66,8 @@ mod pipeline;
 #[cfg(target_os = "macos")]
 pub(crate) mod pass_packet;
 #[cfg(target_os = "macos")]
+pub(crate) mod guest_dirty;
+#[cfg(target_os = "macos")]
 mod owned_stream_check;
 pub mod memory;
 #[cfg(target_os = "macos")]
@@ -83,6 +85,14 @@ pub mod textures;
 mod timer_wake;
 #[cfg(target_os = "macos")] // textures.rs only builds the write watch on macOS
 pub use textures::{note_texture_copy, note_texture_write};
+
+/// DirectStorage / owned guest write into title memory (PIPELINE_DIRTY source).
+#[cfg(target_os = "macos")]
+pub fn note_guest_write(at: usize, len: usize) {
+    if pipeline::dirty() {
+        guest_dirty::note_direct_storage(at as u64, len as u64);
+    }
+}
 pub mod title;
 pub(crate) mod twin;
 #[cfg(target_os = "macos")]
