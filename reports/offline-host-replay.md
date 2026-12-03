@@ -1,10 +1,12 @@
 # Offline host-mirror replay arbiter
 
-## Status: BLOCKED (game capture) / CONFIRMED (stress A/B)
+## Status: CONFIRMED (stress A/B + real world capture A/B)
 
-Base: `integ/consolidated` tip (`fae31e03`) on branch `fix/offline-host-replay`.
-Bad A/B tree: `fix/offline-host-replay-bad` = same substrate + revert of `1bdfb0dc`
-(restores `cover_title_view_pages` / per-page title-view index from `329c100a`).
+Base: `integ/consolidated` tip (`fae31e03`) on branch `fix/offline-host-replay`
+(tip includes `425d109a` decoded buffer views).
+Bad A/B tree: `fix/offline-host-replay-bad` = same substrate + restore of
+`cover_title_view_pages` / per-page title-view index from `329c100a`
+(`8e8d6fdc`), plus cherry-pick of `425d109a`. Only `host.rs` differs.
 
 ## Capture command (when lock free)
 
@@ -21,12 +23,48 @@ BIN=target-host-replay/x86_64-apple-darwin/release/victory
 
 Replay: `victory replay-host <cap-dir>`
 
-## Blocker (game world capture)
+## World capture A/B — CONFIRMED
 
-Shared `game.lock` held by continuous `wt-30` track-30 proves
-(`target-track30-base` / `target-track30-base-arm`, no `--seconds`). Waiter queued
-at `runs/host-cap-20261130-125522`; capture dir
-`captures/world-host-20261130-125448` still empty. Did not kill a game we did not start.
+Capture: `/Users/jamalahmed/Desktop/Projects/gta6-as-compat/captures/world-host-141833`
+(279541 `host.jsonl` lines, frames 2400–2667). Binaries: arm64 release
+`target-host-replay-good` (branch tip) vs `wt-mirror-bad/target-host-replay-bad`
+(`fix/offline-host-replay-bad` @ `c472c8e1`).
+
+| tree | remirror ms | remirrors | mirrors | mirror_batches | table_scan | table_clean | mirrored_hash |
+|---|---:|---:|---:|---:|---:|---:|---|
+| GOOD (O(1) `set_title_view`) | **3122.169** | 279541 | 10476334 | 355545 | 406707 | 0 | `3888ef159c346adde3026f692c1d3c64b0fe98bf50cc3b9f8512f586e3c9d690` |
+| BAD (per-page `cover_title_view_pages`) | **144242.914** | 279541 | 10476334 | 355545 | 406707 | 0 | `3888ef159c346adde3026f692c1d3c64b0fe98bf50cc3b9f8512f586e3c9d690` |
+
+Pasted:
+
+```
+host-replay: dir=.../world-host-141833 cmds=279541 remirror_calls=279541 remirror=3122.169 remirrors=279541 mirrors=10476334 mirror_batches=355545 table_entries_skipped=0 table_scan=406707 table_clean=0 mirrored_hash=3888ef159c346adde3026f692c1d3c64b0fe98bf50cc3b9f8512f586e3c9d690
+host-replay: dir=.../world-host-141833 cmds=279541 remirror_calls=279541 remirror=144242.914 remirrors=279541 mirrors=10476334 mirror_batches=355545 table_entries_skipped=0 table_scan=406707 table_clean=0 mirrored_hash=3888ef159c346adde3026f692c1d3c64b0fe98bf50cc3b9f8512f586e3c9d690
+```
+
+Direction matches the game (bad higher). Offline ratio ≈ **46×** (vs live ~10×):
+replay forces cold state (`table_clean=0`, mirror cache off, pending_mirror reset
+every command), so the page-index tax is paid fully each remirror. Same
+`mirrored_hash` / mirrors / batches proves the trees remirror the same work;
+only the `set_title_view` cost differs.
+
+### Relative arbiter caveat (honest)
+
+`table_clean=0` / `table_entries_skipped=0` means the replay reconstructs **cold**
+state. It is a **relative** A/B arbiter, not an absolute match to the game's
+counters.
+
+- May conclude: direction (bad remirror ≫ good) and that mirrored payload is
+  identical (`mirrored_hash` equal).
+- May **not** conclude: absolute remirror ms, or that offline remirror equals the
+  live `VICTORY_TRACE_FRAME_TIME` remirror on the same window (live pays cache /
+  clean / warm title-view index state the replay deliberately clears).
+
+## Prior blocker (game world capture) — resolved by capture elsewhere
+
+Earlier waiter on shared `game.lock` (`runs/host-cap-20261130-125522`) was
+superseded; this prove used the existing `world-host-141833` capture (no new
+game run).
 
 ## Stress A/B (same capture, two trees) — CONFIRMED
 
