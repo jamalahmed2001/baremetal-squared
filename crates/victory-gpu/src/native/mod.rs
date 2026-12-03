@@ -45,6 +45,7 @@ pub mod freed;
 mod entries;
 pub(crate) mod feed_ahead;
 pub(crate) mod frame_depth;
+pub(crate) mod frame_pipeline;
 #[cfg(target_os = "macos")]
 pub(crate) mod frame_trace;
 #[cfg(target_os = "macos")]
