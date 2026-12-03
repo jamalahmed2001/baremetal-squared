@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Offline timing of a lifted hot function from a BAREMETAL_LIFT_CAPTURE .bmcl file.
+
+Usage:
+  tools/macos/lift-bench --capture <file.bmcl> --base <lift-dir> [--cand <lift-dir> ...]
+  tools/macos/lift-bench --self-test
+
+Reports median ns/call and an output hash (GPRs + XMM + touched pages). Fl is local to
+lifted functions and is not part of the Win64 Cpu ABI, so the hash covers registers and
+memory only (flags N/A). Correctness: candidate hash must match baseline in the same run.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import hashlib
+import os
+import statistics
+import struct
+import sys
+import tempfile
+import time
+
+PAGE = 4096
+CPU_SIZE = 656  # sizeof(Cpu) on arm64 host
+MAGIC = 0x4C434D42  # BMCL
+RTLD_NOW = 0x2
+RTLD_GLOBAL = 0x8
+MAP_PRIVATE = 0x1000
+MAP_ANON = 0x1000
+MAP_FIXED = 0x10
+PROT_READ = 0x1
+PROT_WRITE = 0x2
+# Darwin MAP_* differ from Linux; use the libc constants via ctypes if needed.
+if sys.platform == "darwin":
+    MAP_PRIVATE = 0x0002
+    MAP_ANON = 0x1000
+    MAP_FIXED = 0x0010
+
+
+class Capture:
+    __slots__ = ("rva", "name", "img", "img_size", "entry", "exit_cpu", "pages")
+
+    def __init__(self, path: str):
+        with open(path, "rb") as f:
+            magic, ver, rva, cpu_sz = struct.unpack("<IIII", f.read(16))
+            if magic != MAGIC:
+                raise SystemExit(f"bad magic in {path}")
+            if ver != 1:
+                raise SystemExit(f"unsupported bmcl version {ver}")
+            if cpu_sz != CPU_SIZE:
+                raise SystemExit(f"cpu size {cpu_sz} != {CPU_SIZE}")
+            name = f.read(64).split(b"\0", 1)[0].decode()
+            img, img_size = struct.unpack("<QQ", f.read(16))
+            entry = f.read(cpu_sz)
+            exit_cpu = f.read(cpu_sz)
+            (npages,) = struct.unpack("<I", f.read(4))
+            pages = []
+            for _ in range(npages):
+                (va,) = struct.unpack("<Q", f.read(8))
+                pages.append((va, f.read(PAGE)))
+        self.rva = rva
+        self.name = name
+        self.img = img
+        self.img_size = img_size
+        self.entry = entry
+        self.exit_cpu = exit_cpu
+        self.pages = pages
+
+
+def restore_pages(pages: list[tuple[int, bytes]]) -> None:
+    libc = ctypes.CDLL(None)
+    mmap = libc.mmap
+    mmap.restype = ctypes.c_void_p
+    mmap.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_longlong,
+    ]
+    for va, data in pages:
+        p = mmap(
+            ctypes.c_void_p(va),
+            PAGE,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANON | MAP_FIXED,
+            -1,
+            0,
+        )
+        if p in (None, 0, 0xFFFFFFFFFFFFFFFF):
+            raise SystemExit(f"MAP_FIXED failed for {va:#x}")
+        ctypes.memmove(p, data, PAGE)
+
+
+def load_lift(lift: str):
+    librt = os.path.join(lift, "rt", "librt.dylib")
+    if not os.path.isfile(librt):
+        raise SystemExit(f"no {librt}")
+    rt = ctypes.CDLL(librt, mode=RTLD_NOW | RTLD_GLOBAL)
+    units = []
+    for name in sorted(os.listdir(lift)):
+        d = os.path.join(lift, name)
+        lib = os.path.join(d, f"lib{name}.dylib")
+        if os.path.isfile(lib) and name != "rt":
+            units.append(ctypes.CDLL(lib, mode=RTLD_NOW | RTLD_GLOBAL))
+    if not units:
+        raise SystemExit(f"no unit dylibs under {lift}")
+    return rt, units
+
+
+def attach_image(rt, units, img: int, img_size: int) -> None:
+    # Prefer game_scarlett_master unit for main image.
+    unit = None
+    for u in units:
+        try:
+            ctypes.c_void_p.in_dll(u, "rt_unit")
+            unit = u
+            # keep searching for game stem if present
+            if hasattr(u, "_name") and "game_scarlett" in getattr(u, "_name", ""):
+                break
+        except ValueError:
+            continue
+    if unit is None:
+        raise SystemExit("no rt_unit in lift dylibs")
+    # Locate any unit that exports the symbol we need later; rt_image_add with first rt_unit.
+    class RtUnit(ctypes.Structure):
+        _fields_ = [
+            ("img", ctypes.POINTER(ctypes.c_void_p)),
+            ("tab", ctypes.c_void_p),
+            ("n", ctypes.POINTER(ctypes.c_uint)),
+        ]
+
+    # dlsym-style: find rt_unit address via CDLL attribute lookup fails for struct.
+    # Use RTLD_DEFAULT.
+    libc = ctypes.CDLL(None)
+    dlsym = libc.dlsym
+    dlsym.restype = ctypes.c_void_p
+    dlsym.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    RTLD_DEFAULT = ctypes.c_void_p(-2)
+    p = dlsym(RTLD_DEFAULT, b"rt_unit")
+    if not p:
+        raise SystemExit("rt_unit not found after loading lift")
+    rt.rt_image_add.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p]
+    rt.rt_image_add.restype = None
+    # Reserve a contiguous span at img for the image mapping if not already covered by pages.
+    # Pages from capture already MAP_FIXED the touched parts; ensure IMG base is mapped.
+    libc.mmap(
+        ctypes.c_void_p(img),
+        min(img_size, PAGE) if img_size else PAGE,
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANON | MAP_FIXED,
+        -1,
+        0,
+    )
+    rt.rt_image_add(ctypes.c_void_p(img), ctypes.c_uint64(img_size or PAGE), ctypes.c_void_p(p))
+
+
+def find_fn(name: str):
+    libc = ctypes.CDLL(None)
+    dlsym = libc.dlsym
+    dlsym.restype = ctypes.c_void_p
+    dlsym.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    RTLD_DEFAULT = ctypes.c_void_p(-2)
+    p = dlsym(RTLD_DEFAULT, name.encode())
+    if not p:
+        raise SystemExit(f"symbol {name} not found in lift")
+    return ctypes.CFUNCTYPE(None, ctypes.c_void_p)(p)
+
+
+def out_hash(cpu: bytes, pages: list[tuple[int, bytes]]) -> str:
+    h = hashlib.sha256()
+    h.update(cpu[: 16 * 8])  # GPRs
+    h.update(cpu[16 * 8 : 16 * 8 + 16 * 16])  # xmm low
+    h.update(cpu[16 * 8 + 16 * 16 : 16 * 8 + 32 * 16])  # xmm high
+    for va, data in sorted(pages, key=lambda x: x[0]):
+        h.update(struct.pack("<Q", va))
+        # current memory at va
+        h.update(ctypes.string_at(va, PAGE))
+    return h.hexdigest()[:16]
+
+
+def bench_one(cap: Capture, lift: str, reps: int, warmup: int) -> tuple[float, str]:
+    restore_pages(cap.pages)
+    rt, units = load_lift(lift)
+    if cap.img:
+        attach_image(rt, units, cap.img, cap.img_size)
+    fn = find_fn(cap.name if cap.name.startswith("f_") else f"f_{cap.rva:x}")
+    buf = (ctypes.c_char * CPU_SIZE).from_buffer_copy(cap.entry)
+
+    for _ in range(warmup):
+        ctypes.memmove(buf, cap.entry, CPU_SIZE)
+        fn(ctypes.addressof(buf))
+
+    samples = []
+    last_hash = ""
+    for _ in range(reps):
+        ctypes.memmove(buf, cap.entry, CPU_SIZE)
+        restore_pages(cap.pages)
+        t0 = time.perf_counter_ns()
+        fn(ctypes.addressof(buf))
+        t1 = time.perf_counter_ns()
+        samples.append(t1 - t0)
+        last_hash = out_hash(bytes(buf), cap.pages)
+    return float(statistics.median(samples)), last_hash
+
+
+def self_test() -> None:
+    # Synthetic capture: empty fn would need a real lift; test format roundtrip only.
+    entry = bytes(CPU_SIZE)
+    exit_cpu = bytes(CPU_SIZE)
+    pages = [(0x200000000, bytes(PAGE))]
+    with tempfile.NamedTemporaryFile(suffix=".bmcl", delete=False) as f:
+        path = f.name
+        f.write(struct.pack("<IIII", MAGIC, 1, 0x1234, CPU_SIZE))
+        f.write(b"f_1234".ljust(64, b"\0"))
+        f.write(struct.pack("<QQ", 0x100000000, 0x1000))
+        f.write(entry)
+        f.write(exit_cpu)
+        f.write(struct.pack("<I", 1))
+        f.write(struct.pack("<Q", pages[0][0]))
+        f.write(pages[0][1])
+    cap = Capture(path)
+    assert cap.rva == 0x1234 and cap.name == "f_1234" and len(cap.pages) == 1
+    os.unlink(path)
+    print("SELF-TEST ok format")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--capture", help=".bmcl capture file")
+    ap.add_argument("--base", help="baseline lift dir")
+    ap.add_argument("--cand", action="append", default=[], help="candidate lift dir (repeatable)")
+    ap.add_argument("--reps", type=int, default=21)
+    ap.add_argument("--warmup", type=int, default=3)
+    ap.add_argument("--self-test", action="store_true")
+    args = ap.parse_args()
+    if args.self_test:
+        self_test()
+        return
+    if not args.capture or not args.base:
+        ap.error("--capture and --base required (or --self-test)")
+    cap = Capture(args.capture)
+    rows = [("base", args.base)] + [(f"cand{i}", p) for i, p in enumerate(args.cand)]
+    print(f"fn={cap.name} rva={cap.rva:#x} pages={len(cap.pages)} reps={args.reps}")
+    base_hash = None
+    for label, lift in rows:
+        ns, h = bench_one(cap, lift, args.reps, args.warmup)
+        if base_hash is None:
+            base_hash = h
+            match = "REF"
+        else:
+            match = "OK" if h == base_hash else "MISMATCH"
+        print(f"{label}\t{lift}\t{ns:.1f} ns/call\thash={h}\t{match}")
+
+
+if __name__ == "__main__":
+    main()

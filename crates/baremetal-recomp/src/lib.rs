@@ -7,6 +7,8 @@ pub mod lift;
 
 /// Files a host needs next to a lifted unit: the runtime header and prototype host.
 pub const RT_HOST_C: &str = include_str!("rt_host.c");
+/// Offline lift-bench capture (BAREMETAL_LIFT_CAPTURE); linked into librt with rt_host.c.
+pub const RT_LIFT_CAPTURE_C: &str = include_str!("rt_lift_capture.c");
 /// For an image built as a dylib of its own (several images in one process): its `IMG` and unit record.
 pub const RT_UNIT_C: &str = include_str!("rt_unit.c");
 pub const HARNESS_H: &str = include_str!("harness.h");
@@ -858,6 +860,13 @@ pub fn check_image(img: &Image, extra: &[u32]) -> Result<CheckReport> {
 mod tests {
     use super::*;
     use iced_x86::code_asm::*;
+
+    #[test]
+    fn lift_capture_is_wired_into_rt_host() {
+        assert!(RT_HOST_C.contains("rt_lift_capture_try"));
+        assert!(RT_LIFT_CAPTURE_C.contains("BAREMETAL_LIFT_CAPTURE"));
+        assert!(lift::RT_HEADER.contains("rt_lift_capture_note"));
+    }
 
     /// A block after a `jmp` that no branch names (an interpreter handler of a table not recovered) is an orphan; one
     /// a branch reaches, and the padding after a `ret`, are not.

@@ -10,6 +10,10 @@
 #include <dlfcn.h>
 #include <sys/ucontext.h>
 
+void rt_lift_capture_note(u8 *base, u64 size);
+void rt_lift_capture_image(u8 *base, u64 size);
+int rt_lift_capture_try(Cpu *c, u64 target, RtFn fn);
+
 #ifndef RT_MULTI
 u8 *IMG; /* one image, compiled into the same dylib as the runtime */
 #endif
@@ -78,13 +82,17 @@ static unsigned image_add(u8 *base, u64 size, const RtEntry *tab, unsigned n, u8
   return at;
 }
 
-void rt_image_add(u8 *base, u64 size, const RtUnit *u) { image_add(base, size, u->tab, *u->n, u->img, 0); }
+void rt_image_add(u8 *base, u64 size, const RtUnit *u) {
+  image_add(base, size, u->tab, *u->n, u->img, 0);
+  rt_lift_capture_image(base, size);
+}
 
 #ifdef RT_MULTI
 void rt_init(u8 *img, u64 size) { (void)img; (void)size; rt_trap("rt_init: this runtime has no unit of its own (rt_image_add)"); }
 #else
 void rt_init(u8 *img, u64 size) {
   image_add(img, size, rt_table, rt_table_n, &IMG, 1);
+  rt_lift_capture_image(img, size);
 }
 #endif
 
@@ -225,7 +233,11 @@ void rt_dispatch(Cpu *c, u64 target) {
     u64 rva = target - (u64)m->base;
     if (__builtin_expect(rva < m->size, 1)) {
       const RtEntry *e = lookup(m, (u32)rva);
-      if (__builtin_expect(e != 0, 1)) { e->fn(c); return; }
+      if (__builtin_expect(e != 0, 1)) {
+        if (rt_lift_capture_try(c, target, e->fn)) return;
+        e->fn(c);
+        return;
+      }
       rt_from = (u64)__builtin_return_address(0);
       rt_unresolved(c, target);
       return;

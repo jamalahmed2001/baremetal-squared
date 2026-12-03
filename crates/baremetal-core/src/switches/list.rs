@@ -35,6 +35,10 @@ super::switches! {
         "<seconds>,<file.ppm>: after that many seconds, logs frame and shader counts and saves the last frame as PPM";
     IDLE_CURSOR_HIDE: Bool = "off", App, Experimental, Number,
         "1 hides the cursor after 1.5 s at rest over the active game window (#845, lead from #812; expires 2026-12-16)";
+    LIFT_CAPTURE: String = "unset", App, Experimental, Value,
+        "Offline lift microbench: <fn>[,<fn>...],<count> captures entry Cpu and touched pages under LIFT_CAPTURE_DIR";
+    LIFT_CAPTURE_DIR: String = "unset", App, Experimental, Value,
+        "Directory for BAREMETAL_LIFT_CAPTURE .bmcl files (default $BAREMETAL_CACHE_DIR/lift-capture); keep outside the repo";
     LIFT_DIR: String = "unset", App, Experimental, Value,
         "Folder of the recompiled title units (<name>/lib<name>.dylib, rt/librt.dylib) for the arm64 host";
     LIFT_HOST_CPU: Bool = "off", App, Experimental, OnlyOne,

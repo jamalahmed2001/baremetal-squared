@@ -155,6 +155,32 @@ static REGION_OWNERS: Mutex<BTreeMap<usize, Owner>> = Mutex::new(BTreeMap::new()
 pub(crate) fn adopt_region(base: usize, len: usize) {
     lock(&REGIONS).insert(base, len);
     region_made(base);
+    lift_capture_note(base, len);
+}
+
+fn lift_capture_note(base: usize, len: usize) {
+    use std::sync::OnceLock;
+    static WANT: OnceLock<bool> = OnceLock::new();
+    if !*WANT.get_or_init(|| std::env::var_os("BAREMETAL_LIFT_CAPTURE").is_some()) {
+        return;
+    }
+    type Note = unsafe extern "C" fn(*mut u8, u64);
+    static NOTE: OnceLock<Option<Note>> = OnceLock::new();
+    let note = NOTE.get_or_init(|| {
+        // SAFETY: librt already loaded; symbol optional when an older lift is used.
+        let p = unsafe {
+            libc::dlsym(libc::RTLD_DEFAULT, c"rt_lift_capture_note".as_ptr())
+        };
+        if p.is_null() {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute::<*mut libc::c_void, Note>(p) })
+        }
+    });
+    if let Some(f) = note {
+        // SAFETY: title reservation range; capture only snapshots pages it faults on.
+        unsafe { f(base as *mut u8, len as u64) };
+    }
 }
 
 pub(crate) fn forget_region(base: usize) {

@@ -316,6 +316,11 @@ typedef struct { u32 timestamp, size_of_image; u64 header_hash; } RtImageId;
 /* The base of the registered image whose lifted code contains the host instruction `pc`, or 0. */
 u64 rt_image_of_pc(u64 pc);
 
+/* Offline lift microbench capture (BAREMETAL_LIFT_CAPTURE); default off. */
+void rt_lift_capture_note(u8 *base, u64 size);
+void rt_lift_capture_image(u8 *base, u64 size);
+int rt_lift_capture_try(Cpu *c, u64 target, RtFn fn);
+
 /* Calls a lifted function by RVA with the Windows x64 convention (tests, host entry). */
 static inline u64 rt_call_win64(u32 rva, u64 a, u64 b, u64 cc, u64 d, double da, double db, double dc, X128 *xmm0) {
   static _Alignas(16) u8 stack[1 << 20];
