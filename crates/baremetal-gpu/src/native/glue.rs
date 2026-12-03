@@ -787,14 +787,18 @@ static SUBMIT_LIST_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 fn note_unimplemented_stages() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        if super::pipeline::parallel() {
-            tracing::warn!(
-                "BAREMETAL_PIPELINE_PARALLEL ignored: stage B needs an owned Pass graph (s281)"
-            );
-        }
         if super::pipeline::dirty() {
             tracing::warn!(
-                "BAREMETAL_PIPELINE_DIRTY ignored: stage C dirty-driven sync is not wired"
+                "BAREMETAL_PIPELINE_DIRTY ignored: dirty-driven guest sync is not wired (s313)"
+            );
+        }
+        if super::pipeline::parallel_translate() {
+            tracing::info!(
+                "BAREMETAL_PIPELINE=3: parallel translate workers over DescSnap (s313)"
+            );
+        } else if super::pipeline::encode_lane() {
+            tracing::info!(
+                "BAREMETAL_PIPELINE=2: owned Pass encode lane (METAL_ENCODE_WORKER)"
             );
         }
     });

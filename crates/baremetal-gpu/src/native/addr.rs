@@ -277,8 +277,19 @@ pub struct Pages<B: ComputeBackend> {
 
 impl<B: ComputeBackend> Pages<B> {
     pub fn new(backend: &B, bytes: usize) -> Result<Pages<B>, String> {
+        Self::allocate(bytes, |len| backend.host_buffer(len))
+    }
+
+    pub(super) fn new_root_table(backend: &B, bytes: usize) -> Result<Pages<B>, String> {
+        Self::allocate(bytes, |len| backend.host_root_table(len))
+    }
+
+    fn allocate(
+        bytes: usize,
+        allocate: impl FnOnce(usize) -> Result<(B::Buffer, *mut u8), String>,
+    ) -> Result<Pages<B>, String> {
         let len = bytes.max(1).next_multiple_of(1 << 14);
-        let (buf, ptr) = backend.host_buffer(len)?;
+        let (buf, ptr) = allocate(len)?;
         Ok(Pages {
             buf: Rc::new(buf),
             ptr,

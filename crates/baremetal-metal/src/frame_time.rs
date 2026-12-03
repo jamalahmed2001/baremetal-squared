@@ -209,6 +209,14 @@ metrics! {
     // on the targets of the render pass before them with other passes between.
     RpSameSubresource => ("rp_same_subresource", Count),
     RpRepeatTargets => ("rp_repeat_targets", Count),
+    EncodeWorker => ("encode_worker", Ms),
+    EncodeWorkerDepth => ("encode_worker_depth", Count),
+    EncodeWorkerStall => ("encode_worker_stall", Ms),
+    EncodeWorkerStalls => ("encode_worker_stalls", Count),
+    EncodeWorkerRefused => ("encode_worker_refused", Count),
+    EncodeWorkerFramePackets => ("encode_worker_frame_packets", Count),
+    EncodePacketChecked => ("encode_packet_checked", Count),
+    EncodePacketDiff => ("encode_packet_diff", Count),
 }
 
 impl Metric {
@@ -587,7 +595,8 @@ pub fn report(phase: Option<Phase>) {
     let unions = intervals().present(host_clock(), phase_tag(phase, now, wall));
     let idle = if idle_enabled() { idle_report() } else { String::new() };
     let line = FrameLine { phase, now, wall, snapshot: &snapshot, unions: unions.as_ref() };
-    tracing::warn!("{line}{idle}");
+    let encode = crate::encode_stats::take();
+    tracing::warn!("{line}{idle}{encode}");
 }
 
 #[cfg(test)]

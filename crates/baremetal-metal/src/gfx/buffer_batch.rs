@@ -3,6 +3,11 @@
 use super::*;
 
 impl Heap {
+    pub fn argument_allocation(&self, index: usize) -> Option<usize> {
+        self.entry_resource(index)
+            .map(|resource| resource.as_ptr().cast::<()>() as usize)
+    }
+
     pub fn argument_words(&self, index: usize) -> [u64; 3] {
         assert!(index < self.count);
         // SAFETY: the checked slot is live and the title excludes writes during use.
@@ -18,6 +23,11 @@ impl Heap {
 }
 
 impl Metal {
+    pub fn buffer_allocation_identity(&self, buffer: &Buffer) -> usize {
+        let allocation = ProtocolObject::from_ref(&*buffer.buf);
+        (allocation as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize
+    }
+
     pub(super) fn bind_dense_buffer(
         &self,
         heap: &Heap,
@@ -64,12 +74,20 @@ impl Metal {
 
     pub(super) fn write_raw_batch(&self, heap: &Heap, entries: &[BufferEntry<Rc<Buffer>>]) {
         const MIN_PARALLEL: usize = 4096;
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
         if entries.len() < MIN_PARALLEL
-            || workers == 1
             || !heap.fast_buffers
             || heap.dense.is_none()
         {
+            for e in entries {
+                self.write_buffer(heap, e.index, &e.buffer, e.address, e.size);
+            }
+            return;
+        }
+        static WORKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let workers = *WORKERS.get_or_init(|| {
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(6))
+        });
+        if workers == 1 {
             for e in entries {
                 self.write_buffer(heap, e.index, &e.buffer, e.address, e.size);
             }

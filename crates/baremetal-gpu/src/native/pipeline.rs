@@ -1,4 +1,4 @@
-//! Owned-frame submit pipeline behind `BAREMETAL_PIPELINE` (s308b stages A/B/C).
+//! Owned-frame submit pipeline behind `BAREMETAL_PIPELINE` (s308b/s313 stages A/B/C).
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -8,14 +8,53 @@ fn env_one(name: &str) -> bool {
     matches!(std::env::var(name).as_deref(), Ok("1") | Ok("on") | Ok("true"))
 }
 
-pub(super) fn pipeline() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        env_one("BAREMETAL_PIPELINE")
-            || baremetal_core::switches::PIPELINE.on()
-            || env_one("BAREMETAL_SUBMIT_THREAD")
-            || baremetal_core::switches::SUBMIT_THREAD.on()
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Stage {
+    Off,
+    Owned,
+    Encode,
+    Translate,
+    Check,
+}
+
+fn stage_token(raw: &str) -> Option<Stage> {
+    match raw.trim() {
+        "1" | "on" | "true" | "owned" => Some(Stage::Owned),
+        "2" | "encode" => Some(Stage::Encode),
+        "3" | "translate" => Some(Stage::Translate),
+        "check" => Some(Stage::Check),
+        "0" | "off" | "false" | "" => Some(Stage::Off),
+        _ => None,
+    }
+}
+
+pub(super) fn stage() -> Stage {
+    static STAGE: OnceLock<Stage> = OnceLock::new();
+    *STAGE.get_or_init(|| {
+        if let Ok(raw) = std::env::var("BAREMETAL_PIPELINE") {
+            if let Some(s) = stage_token(&raw) {
+                return s;
+            }
+        }
+        if let Ok(raw) = baremetal_core::switches::PIPELINE.var() {
+            if let Some(s) = stage_token(&raw) {
+                return s;
+            }
+        }
+        if env_one("BAREMETAL_SUBMIT_THREAD") || baremetal_core::switches::SUBMIT_THREAD.on() {
+            return Stage::Owned;
+        }
+        if env_one("BAREMETAL_PIPELINE_PARALLEL")
+            || baremetal_core::switches::PIPELINE_PARALLEL.on()
+        {
+            return Stage::Encode;
+        }
+        Stage::Off
     })
+}
+
+pub(super) fn pipeline() -> bool {
+    stage() != Stage::Off
 }
 
 pub(super) fn owned() -> bool {
@@ -36,13 +75,20 @@ pub(super) fn owned() -> bool {
     })
 }
 
+pub(super) fn encode_lane() -> bool {
+    matches!(stage(), Stage::Encode | Stage::Translate | Stage::Check)
+}
+
+pub(super) fn parallel_translate() -> bool {
+    matches!(stage(), Stage::Translate)
+}
+
+pub(super) fn check_owned() -> bool {
+    matches!(stage(), Stage::Check)
+}
+
 pub(super) fn parallel() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        owned()
-            && (env_one("BAREMETAL_PIPELINE_PARALLEL")
-                || baremetal_core::switches::PIPELINE_PARALLEL.on())
-    })
+    encode_lane()
 }
 
 pub(super) fn dirty() -> bool {
@@ -197,6 +243,16 @@ mod tests {
     #[test]
     fn env_one_reads_only_truthy_tokens() {
         assert!(!env_one("BAREMETAL_PIPELINE_UNSET_FOR_TEST"));
+    }
+
+    #[test]
+    fn stage_token_maps_pipeline_levels() {
+        assert_eq!(stage_token("1"), Some(Stage::Owned));
+        assert_eq!(stage_token("2"), Some(Stage::Encode));
+        assert_eq!(stage_token("3"), Some(Stage::Translate));
+        assert_eq!(stage_token("check"), Some(Stage::Check));
+        assert_eq!(stage_token("off"), Some(Stage::Off));
+        assert_eq!(stage_token("nope"), None);
     }
 
     #[test]

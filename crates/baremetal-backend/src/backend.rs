@@ -8,10 +8,44 @@
 
 /// How a dispatch's top-level argument buffer is laid out: root constants inline, root SRV/UAV/CBV
 /// as 64-bit GPU addresses, in root-parameter order (what `IRCompiler` makes of a root signature).
-#[derive(Default, Clone, Debug)]
-pub struct RootArgs(pub Vec<u8>);
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct RootArgs(pub Vec<u8>, Vec<RootTable>);
+
+/// A read-only shader table whose host contents can still change after recording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RootTableLayout {
+    Addresses { entries: usize },
+    Strides { entries: usize, plane_words: usize, stride_bits: u32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RootTable {
+    pub argument: usize,
+    pub resource: usize,
+    pub layout: RootTableLayout,
+}
 
 impl RootArgs {
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self(bytes, Vec::new())
+    }
+
+    /// Append the ordered argument and record its source for ready packet publication.
+    pub fn table(self, gpu: u64, resource: usize, layout: RootTableLayout) -> Self {
+        let argument = self.0.len().next_multiple_of(8);
+        let mut root = self.address(gpu);
+        root.1.push(RootTable { argument, resource, layout });
+        root
+    }
+
+    pub fn has_tables(&self) -> bool {
+        !self.1.is_empty()
+    }
+
+    pub fn take_tables(&mut self) -> Vec<RootTable> {
+        std::mem::take(&mut self.1)
+    }
+
     pub fn constants(mut self, words: &[u32]) -> Self {
         self.0.reserve(words.len() * 4);
         words.iter().for_each(|w| self.0.extend_from_slice(&w.to_le_bytes()));
@@ -152,6 +186,9 @@ pub struct Submission<'a, B: ComputeBackend + ?Sized> {
     pub signals: &'a [(&'a B::Fence, u64)],
 }
 
+/// Acquires a pool mapping pin for a ready packet. It fails once the pool is released.
+pub type PinPoolBacking = Box<dyn Fn() -> Option<std::sync::Arc<()>>>;
+
 pub trait ComputeBackend {
     /// `ID3D12CommandQueue`.
     type Queue;
@@ -168,6 +205,9 @@ pub trait ComputeBackend {
     fn create_fence(&self, initial: u64) -> Result<Self::Fence, String>;
     /// Wrap `ptr..ptr+len` (page-aligned) without copying; it stays mapped while the buffer lives.
     fn wrap_title_memory(&self, ptr: *mut u8, len: usize) -> Result<Self::Buffer, String>;
+    /// Publish an on-demand backing pin for this exact native pool buffer. Ready packets hold the
+    /// pin until all their command buffers retire. Backends without ready packets can ignore it.
+    fn register_pool_backing(&self, _buffer: &Self::Buffer, _pin: PinPoolBacking) {}
     /// Like [`Self::wrap_title_memory`], for short-lived host-owned buffer memory: stays
     /// encoder-named rather than joining a queue residency set, and stores `true` into `released`
     /// once the backend and every command buffer, view, or heap referencing it have let go of the
@@ -229,6 +269,10 @@ pub trait ComputeBackend {
     /// while the caller or work submitted with it holds it: memory the GPU reads after the
     /// caller let go (a page table that was replaced) must not be the caller's to free.
     fn host_buffer(&self, len: usize) -> Result<(Self::Buffer, *mut u8), String>;
+    /// Host metadata written by the recording thread and read by GPU shaders.
+    fn host_root_table(&self, len: usize) -> Result<(Self::Buffer, *mut u8), String> {
+        self.host_buffer(len)
+    }
     /// Makes `buffers` resident for everything submitted to `queue` from now on, so that dispatches
     /// and draws need not name them one by one (Metal: an `MTLResidencySet` of the title's pools,
     /// made once, committed when a pool joins, added to each queue once). Idempotent; a buffer

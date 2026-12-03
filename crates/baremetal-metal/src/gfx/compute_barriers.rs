@@ -1,5 +1,5 @@
-use super::Metal;
-use crate::backend::Dispatch;
+use super::{EncoderHeap, EncoderHeaps, Metal, SealedHeaps};
+use crate::backend::{Dispatch, HeapAccess};
 use objc2::rc::Retained;
 use objc2_metal::MTLBuffer;
 
@@ -18,13 +18,16 @@ impl ComputeBufferAccess {
 
 /// Raw and texture-buffer descriptors both store the buffer GPU address and its byte length.
 /// Compare those ranges so that two heap entries for the same memory still order each other.
-fn compute_buffer_accesses(d: &Dispatch<'_, Metal>, out: &mut Vec<ComputeBufferAccess>) {
-    let Some(heap) = d.heaps.resource else { return };
-    let entries = heap.buf().contents().as_ptr().cast::<[u64; 3]>();
-    for range in d.heap_access.ranges {
-        for index in range.start..range.end.min(heap.count) {
-            // SAFETY: the entry lies in this live resource heap. The caller is encoding a
-            // prepared submission and the title excludes descriptor writes during use.
+fn compute_buffer_accesses(
+    heap: Option<EncoderHeap<'_>>,
+    access: HeapAccess<'_>,
+    out: &mut Vec<ComputeBufferAccess>,
+) {
+    let Some(heap) = heap else { return };
+    let entries = heap.buffer().contents().as_ptr().cast::<[u64; 3]>();
+    for range in access.ranges {
+        for index in range.start..range.end.min(heap.count()) {
+            // SAFETY: the entry lies in the heap. TITLE or the generation lease excludes writes.
             let [start, _, metadata] = unsafe { entries.add(index).read_volatile() };
             let size = u64::from(metadata as u32);
             if start != 0 && size != 0 {
@@ -129,26 +132,32 @@ fn same_pipe_free_skips_buffer_conflict_but_keeps_title_barriers() {
 
 /// Drop empty dispatches while carrying their recorded barriers to the next active dispatch.
 /// A barrier before the first dispatch has no earlier work to order in this encoder.
-pub(super) fn plan<'a, 'work>(
+pub(super) fn plan<'a, 'work, const SEALED: bool>(
     dispatches: &'a [Dispatch<'work, Metal>],
+    sealed: &'a [SealedHeaps],
     buffer_barriers: bool,
     same_pipe_free: bool,
-) -> Vec<(&'a Dispatch<'work, Metal>, bool)> {
+) -> Vec<(&'a Dispatch<'work, Metal>, EncoderHeaps<'a>, bool)>
+where
+    'work: 'a,
+{
     let runs = |d: &Dispatch<'_, Metal>| d.indirect.is_some() || !d.groups.contains(&0);
-    let mut active: Vec<(&Dispatch<'_, Metal>, bool)> = Vec::with_capacity(dispatches.len());
+    let mut active: Vec<(&Dispatch<'_, Metal>, EncoderHeaps<'_>, bool)> =
+        Vec::with_capacity(dispatches.len());
     let mut carry_barrier = false;
     let mut wave_buffers: Vec<ComputeBufferAccess> = Vec::new();
     let mut dispatch_buffers = Vec::new();
     let mut last_pipe: Option<usize> = None;
-    for d in dispatches {
+    for (index, d) in dispatches.iter().enumerate() {
         carry_barrier |= d.barrier_before;
         if runs(d) {
+            let heaps = EncoderHeaps::for_command::<SEALED>(&d.heaps, sealed, index);
             let pipe = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
             let same_pipe = last_pipe == Some(pipe);
             let mut barrier = carry_barrier;
             if buffer_barriers {
                 dispatch_buffers.clear();
-                compute_buffer_accesses(d, &mut dispatch_buffers);
+                compute_buffer_accesses(heaps.0[0], d.heap_access, &mut dispatch_buffers);
                 let conflict = ranges_conflict(&wave_buffers, &dispatch_buffers);
                 barrier = barrier_from_buffers(carry_barrier, conflict, same_pipe, same_pipe_free);
                 if barrier {
@@ -157,7 +166,7 @@ pub(super) fn plan<'a, 'work>(
                 wave_buffers.extend_from_slice(&dispatch_buffers);
             }
             carry_barrier = false;
-            active.push((d, barrier && !active.is_empty()));
+            active.push((d, heaps, barrier && !active.is_empty()));
             last_pipe = Some(pipe);
         }
     }

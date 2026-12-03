@@ -333,16 +333,16 @@ super::switches! {
         "0 (spaces trimmed) turns off the paired lockstep retry for compute groups of several waves";
     PASS_TIMING_BY_PROGRAM: Bool = "off", Gpu, Diagnostic, Set,
         "Ends a compute pass where the program changes, so pass timing ranks programs, not passes";
-    PIPELINE: Bool = "off", Gpu, Experimental, OnlyOne,
-        "1 enables the owned-frame submit pipeline (stage A render thread; stage B/C need their sub-switches)";
+    PIPELINE: Enum = "off", Gpu, Experimental, Value,
+        "1: owned Frame + render thread; 2: + owned Pass encode lane; 3: + parallel translate; check compares ordered vs owned";
     PIPELINE_DIRTY: Bool = "off", Gpu, Experimental, OnlyOne,
-        "1: dirty-driven guest-memory sync on the owned-frame pipeline (stage C)", requires PIPELINE;
+        "1: dirty-driven guest-memory sync on the owned-frame pipeline (needs PIPELINE>=1)";
     PIPELINE_LOG: String = "unset", Gpu, Deprecated, Value,
         "File path: logs each pipeline key created, used or built, to compare with the pre-build (Windows host only)";
     PIPELINE_OWNED: Bool = "off", Gpu, Experimental, OnlyOne,
-        "1: owned Frame capture plus single render thread (stage A); also implied by PIPELINE=1", requires PIPELINE;
+        "1: owned Frame capture plus single render thread (stage A); also implied by PIPELINE>=1";
     PIPELINE_PARALLEL: Bool = "off", Gpu, Experimental, OnlyOne,
-        "1: parallel encode across lists on the owned-frame pipeline (stage B)", requires PIPELINE;
+        "1: alias for PIPELINE=2 owned Pass encode lane (stage B)";
     PLACED_AGAIN: Bool = "off", Gpu, Experimental, OnlyOne,
         "Reads a placed texture description again at the next submission when its memory differs from the host copy";
     PLACED_SHARE: Bool = "off", Gpu, Experimental, Number,
@@ -571,6 +571,8 @@ super::switches! {
         "1: encode then skip commit and complete fences on the CPU; 2: encode then commit empty command buffers";
     HAZARD_UNTRACKED: Bool = "off", Metal, Experimental, OnlyOne,
         "Creates buffers and textures Untracked and uses barrier-only fence waves so independent passes can overlap";
+    METAL_ENCODE_WORKER: Enum = "off", Metal, Experimental, Value,
+        "1 admits ready Metal packets; check compares ordered arguments and leases (#745, expires 2026-12-16)";
     METAL_FOLD_RENDER_CLEARS: Bool = "off", Metal, Experimental, OnlyOne,
         "Folds full clears into the next draw pass when attachments and order match (#23, review by 2026-12-15)";
     METAL_REQUEST_RESIDENCY: Bool = "off", Metal, Experimental, Number,

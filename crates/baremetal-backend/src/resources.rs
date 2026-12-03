@@ -1014,6 +1014,12 @@ impl std::fmt::Display for SubmitFailure {
 
 impl std::error::Error for SubmitFailure {}
 
+/// Why a native segment needs ordered encoding.
+#[derive(Clone, Copy)]
+pub enum OrderedSubmit {
+    MutableRootArgs,
+}
+
 pub trait GraphicsBackend: ResourceBackend {
     type RenderPipeline;
 
@@ -1036,6 +1042,28 @@ pub trait GraphicsBackend: ResourceBackend {
         queue: &Self::Queue,
         work: &PassSubmission<'_, Self>,
     ) -> Result<(), SubmitFailure>;
+    /// Whether native preparation needs to classify ready work for an encode packet.
+    fn prepares_ready_packets(&self) -> bool {
+        false
+    }
+    /// Admit translated ready work. If the host tracks GPU writes, return after commit so
+    /// its next work mark includes every command buffer of this submission.
+    fn submit_ready_passes(
+        &self,
+        queue: &Self::Queue,
+        work: &PassSubmission<'_, Self>,
+        _needs_work_mark: bool,
+    ) -> Result<(), SubmitFailure> {
+        self.submit_passes(queue, work)
+    }
+    fn submit_ordered_passes(
+        &self,
+        queue: &Self::Queue,
+        work: &PassSubmission<'_, Self>,
+        _reason: OrderedSubmit,
+    ) -> Result<(), SubmitFailure> {
+        self.submit_passes(queue, work)
+    }
     /// Names a render pipeline for diagnostics (`BAREMETAL_TRACE_GPU_FAILS`); the default does nothing.
     fn name_render_pipeline(&self, _p: &Self::RenderPipeline, _name: &str) {}
     /// Whether `p` was made for no colour and no depth target and the backend can run its draws

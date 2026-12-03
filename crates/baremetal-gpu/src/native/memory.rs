@@ -11,6 +11,8 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+#[cfg(target_os = "macos")]
+use std::sync::{Arc, Weak};
 
 /// The mapped prefix of `[addr, addr + len)` in [`PoolTable`].
 #[derive(Debug, PartialEq, Eq)]
@@ -76,6 +78,8 @@ struct Map {
 #[derive(Default)]
 struct Inner {
     pools: BTreeMap<usize, PoolInfo>,
+    #[cfg(target_os = "macos")]
+    backing_leases: BTreeMap<usize, Weak<()>>,
     /// Title address of a mapping to what it shows; mappings never overlap.
     maps: BTreeMap<usize, Map>,
     /// Pools released since the last [`PoolTable::take_released`]: their GPU buffers must go.
@@ -168,6 +172,49 @@ impl PoolTable {
     /// are not next to each other in the pool is refused: one pointer cannot show it.
     pub fn resolve(&self, addr: u64, len: u64) -> Option<(PoolInfo, *const u8)> {
         self.with_linear_mapping(addr, len, |pool, ptr, _| (pool.clone(), ptr))
+    }
+
+    /// Identify the live physical allocation used to make a Metal pool wrapper.
+    #[cfg(target_os = "macos")]
+    pub(super) fn live_pool(&self, id: usize, base: usize, len: usize) -> Option<PoolInfo> {
+        self.lock()
+            .pools
+            .get(&id)
+            .filter(|pool| pool.base == base && pool.len == len)
+            .cloned()
+    }
+
+    /// Pin the pool's own mapping before creating any reference for sealed GPU work.
+    #[cfg(target_os = "macos")]
+    pub(super) fn pin_backing(&self, pool: &PoolInfo) -> Option<Arc<()>> {
+        let mut g = self.lock();
+        if g.pools.get(&pool.id) != Some(pool) {
+            return None;
+        }
+        let lease = g.backing_leases.entry(pool.id).or_default();
+        if let Some(existing) = lease.upgrade() {
+            return Some(existing);
+        }
+        let backing = Arc::new(());
+        *lease = Arc::downgrade(&backing);
+        Some(backing)
+    }
+
+    /// Call only for released IDs. The observer has removed them, so no new lease can start.
+    #[cfg(target_os = "macos")]
+    pub(super) fn released_backing_idle(&self, ids: &[usize]) -> bool {
+        let mut g = self.lock();
+        if ids.iter().any(|id| {
+            g.backing_leases
+                .get(id)
+                .is_some_and(|lease| lease.strong_count() != 0)
+        }) {
+            return false;
+        }
+        for id in ids {
+            g.backing_leases.remove(id);
+        }
+        true
     }
 
     /// Runs with the mapped pool held stable against observer changes. The mapping version

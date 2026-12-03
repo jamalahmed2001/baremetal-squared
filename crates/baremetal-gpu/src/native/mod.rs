@@ -63,6 +63,10 @@ pub mod list;
 pub(crate) mod list_local;
 #[cfg(target_os = "macos")]
 mod pipeline;
+#[cfg(target_os = "macos")]
+pub(crate) mod pass_packet;
+#[cfg(target_os = "macos")]
+mod owned_stream_check;
 pub mod memory;
 #[cfg(target_os = "macos")]
 mod packet_prep;
