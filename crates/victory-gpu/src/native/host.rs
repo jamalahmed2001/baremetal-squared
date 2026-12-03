@@ -1093,10 +1093,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.follow_skipped.get()
     }
 
-    /// Same [`Self::follow_title_pages`] the game calls — for offline host replay.
-    pub fn replay_follow(&self) {
-        self.follow_title_pages();
-    }
 
     /// Executes that reused a previous prep set (`VICTORY_ENCODE_REPLAY`).
     pub fn encode_replayed(&self) -> u64 {
@@ -1798,7 +1794,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// With `VICTORY_FOLLOW_CHANGED` (default on), only views overlapping
     /// [`super::memory::PoolTable::take_dirty`] ranges are signature-checked.
-    fn follow_title_pages(&self) {
+    /// Page-follow the title views (game path; offline harness calls this too).
+    pub fn follow_title_pages(&self) {
         let generation = self.memory.generation();
         if self.followed.replace(generation) == generation {
             return;
@@ -5967,6 +5964,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
     ) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         let _execute = Timer::counted(Metric::Execute, Metric::Executes);
+        // Offline harness probe: pad real execute so a host change is visible in replay.
+        // Off by default (`VICTORY_REPLAY_PAD_EXECUTE_MS`).
+        #[cfg(target_os = "macos")]
+        if let Ok(ms) = std::env::var("VICTORY_REPLAY_PAD_EXECUTE_MS") {
+            if let Ok(ms) = ms.parse::<u64>() {
+                if ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
+            }
+        }
         let _counted = super::descriptor_trace::Submission;
         self.submissions.set(self.submissions.get() + 1);
         self.refresh_spans();

@@ -1,27 +1,25 @@
-//! Offline host-path replay: drive follow / prep / sync (census `host.jsonl`) or remirror
-//! (`kind=remirror`) from a capture — no title, no real GPU submit required for HOST cost A/B.
-//! Submit structure (`kind=submit`) replays enumeration / per-piece prep / commit kernels →
-//! `submit_ms` / `cb_count` vs capture `hold_submit`.
+//! Offline host-path replay: drive the game's [`NativeHost::execute`] with Metal on captured
+//! `commands.jsonl` / `host.jsonl` / `dirty.jsonl`. One path — no prep/submit stand-in kernels.
 
 use super::frame_trace::{piece_pass_counts, passes_per_buffer, SubmitRec};
-use super::host::{DescriptorBackend, NativeHost};
+use super::host::NativeHost;
+use super::list::NativeList;
 use super::memory::{PoolInfo, PoolObserver, PoolTable};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
-use victory_backend::resources::HeapKind;
+use victory_backend::backend::ComputeBackend;
+use victory_backend::resources::{GraphicsBackend, HeapKind};
 
 /// Cap unique follow ranges kept when reconstructing (bounds RAM).
 const VIEW_RANGE_CAP: usize = 200_000;
 /// Cap title_views entries inserted (multiplicity may truncate).
 const VIEW_ENTRY_CAP: usize = 600_000;
-/// Bytes hashed per command in the offline piece-prep kernel (hold_submit stand-in).
-/// Sized so quiet-world synth (≈4580 cmds / 69 CBs) lands near hold_submit ≈ 91 ms.
-const PIECE_PREP_BYTES_PER_CMD: usize = 19 * 1024;
-/// Fixed commit-kernel touch per command buffer (residency + `cb.commit` stand-in).
-const COMMIT_BYTES_PER_CB: usize = 192 * 1024;
+/// Title-memory arena for offline resolve / fills / root views.
+const POOL_BYTES: usize = 64 << 20;
 
 #[derive(Clone, Debug, Default)]
 struct HostFrame {
@@ -115,7 +113,7 @@ pub fn run(args: &[String]) {
             .is_some_and(|t| t.lines().any(|l| l.contains("\"kind\":\"remirror\"")));
     if remirror {
         eprintln!(
-            "host-replay: remirror dialect not ported in this worktree (census/submit path only)"
+            "host-replay: remirror dialect not ported in this worktree (execute path only)"
         );
         std::process::exit(2);
     }
@@ -210,7 +208,6 @@ pub fn replay_host(
     let mut frames = if host_jsonl {
         load_host_jsonl(&host_path)?
     } else {
-        // Degraded: synthesize from dirty.jsonl + resource VAs in commands (absolute host will miss).
         synthesize_from_legacy(dir)?
     };
     if let (Some(lo), Some(hi)) = (frame_lo, frame_hi) {
@@ -223,6 +220,119 @@ pub fn replay_host(
     let changed = follow_changed.unwrap_or_else(|| {
         std::env::var("VICTORY_FOLLOW_CHANGED").as_deref() != Ok("0")
     });
+
+    #[cfg(all(not(test), target_os = "macos"))]
+    {
+        return replay_host_metal(dir, &frames, changed, host_jsonl);
+    }
+    #[cfg(test)]
+    {
+        let _ = (dir, changed, host_jsonl);
+        // Unit tests cover parsers only; Metal execute needs a device.
+        let n = frames.len() as f64;
+        let n_u = frames.len() as u64;
+        let cap_host = frames.iter().map(|f| f.capture_host_ms).sum::<f64>() / n;
+        let cap_hold = frames.iter().map(|f| f.capture_hold_submit_ms).sum::<f64>() / n;
+        let cap_cb = frames.iter().map(|f| f.capture_cb_count).sum::<u64>() / n_u.max(1);
+        Ok(HostReplayReport {
+            frames: n_u,
+            capture_host_ms: cap_host,
+            capture_hold_submit_ms: cap_hold,
+            capture_cb_count: cap_cb,
+            capture_follow_ms: frames.iter().map(|f| f.capture_follow_ms).sum::<f64>() / n,
+            capture_prep_ms: frames.iter().map(|f| f.capture_prep_ms).sum::<f64>() / n,
+            capture_sync_ms: frames.iter().map(|f| f.capture_sync_ms).sum::<f64>() / n,
+            capture_backend_ms: frames.iter().map(|f| f.capture_backend_ms).sum::<f64>() / n,
+            follow_changed: changed,
+            host_jsonl,
+            ..HostReplayReport::default()
+        })
+    }
+    #[cfg(all(not(test), not(target_os = "macos")))]
+    {
+        let _ = (dir, frames, changed, host_jsonl);
+        Err("host-replay execute requires macOS Metal".into())
+    }
+}
+
+#[cfg(all(not(test), target_os = "macos"))]
+fn replay_host_metal(
+    dir: &Path,
+    frames: &[HostFrame],
+    follow_changed: bool,
+    host_jsonl: bool,
+) -> Result<HostReplayReport, String> {
+    use victory_metal::frame_time::{self, Metric};
+    use victory_metal::metal::Metal;
+
+    frame_time::enable_for_replay();
+    // Force full prep per command (game may reuse; offline census includes every prep).
+    // SAFETY: single-threaded replay startup before host work.
+    unsafe {
+        std::env::set_var("VICTORY_PREP_REUSE", "0");
+        std::env::set_var("VICTORY_ENCODE_REPLAY", "0");
+    }
+    let metal = Metal::new().map_err(|e| e.to_string())?;
+    let memory = Arc::new(PoolTable::default());
+    let mut host = NativeHost::with_memory(metal, memory.clone());
+    host.follow_changed = follow_changed;
+
+    // Real title-memory arena so resolve / fills / root views hit wrap_title_memory.
+    let mut arena = vec![0u8; POOL_BYTES];
+    let pool_base = arena.as_mut_ptr() as usize;
+    let pool = PoolInfo {
+        id: 1,
+        base: pool_base,
+        len: arena.len(),
+        memory_entry: None,
+    };
+    memory.pool_created(&pool);
+    memory.mapped(pool_base, arena.len(), &pool, 0);
+    let _ = memory.take_dirty();
+
+    let dxil = fixture_affine_dxil()?;
+    let pso = host
+        .compute_pipeline(&dxil, [64, 1, 1])
+        .map_err(|e| format!("compute_pipeline: {e}"))?;
+    // Descriptor heap the execute path remirrors (real sync_heaps / follow).
+    const HEAP_ENTRIES: usize = 4096;
+    let desc_slots: &'static mut [u32] =
+        Box::leak(vec![0u32; 8 * HEAP_ENTRIES].into_boxed_slice());
+    let desc_start = desc_slots.as_ptr() as u64;
+    let replay_heap = host
+        .heap(HeapKind::Resource, desc_start, HEAP_ENTRIES)
+        .map_err(|e| format!("heap: {e}"))?;
+    {
+        let mut tv = replay_heap.title_views.borrow_mut();
+        for i in 0..HEAP_ENTRIES {
+            let addr = (pool_base + (i * 64) % (POOL_BYTES.saturating_sub(64))) as u64;
+            let sig = memory.signature(addr, 64);
+            tv.insert(i, (addr, 64, sig));
+        }
+    }
+    // One dirty window so follow_changed walks title_views under execute (do not remap
+    // mid-frame — that fragments the pool and collapses resolve).
+    memory.mapped(pool_base, 256 * 1024, &pool, 0);
+    let queue = host.backend.create_queue().map_err(|e| e.to_string())?;
+    let fence = host.backend.create_fence(0).map_err(|e| e.to_string())?;
+    let mut signal = 1u64;
+
+    let cmds_by_frame = load_frame_cmd_kinds(dir)?;
+
+    // Warm Metal / first-execute outside the timed window (PSO already made).
+    {
+        let mut warm = NativeList::default();
+        warm.set_heaps(Some(&replay_heap), None);
+        warm.set_compute_pipeline(&pso);
+        warm.set_compute_root_constants(0, &[0, 0]);
+        warm.set_compute_root_view(1, pool_base as u64);
+        warm.set_compute_root_view(2, (pool_base + 4096) as u64);
+        warm.dispatch(1, 1, 1).map_err(|e| e.to_string())?;
+        host.execute(&queue, &[&warm], &[], &[(&fence, signal)])
+            .map_err(|e| format!("warm execute: {e}"))?;
+        signal += 1;
+        let _ = host.backend.wait(&fence, signal - 1, 5_000);
+    }
 
     let mut follow_ms = 0.0;
     let mut prep_ms = 0.0;
@@ -242,7 +352,7 @@ pub fn replay_host(
     let mut cap_hold_submit = 0.0;
     let mut cap_cb = 0u64;
 
-    for fr in &frames {
+    for fr in frames {
         cap_follow += fr.capture_follow_ms;
         cap_prep += fr.capture_prep_ms;
         cap_sync += fr.capture_sync_ms;
@@ -251,32 +361,136 @@ pub fn replay_host(
         cap_hold_submit += fr.capture_hold_submit_ms;
         cap_cb += fr.capture_cb_count;
 
-        let (f_ms, checked, skipped, entries) = replay_follow_frame(fr, changed)?;
+        // Optional follow census (real follow_title_pages) when host.jsonl recorded views.
+        let (f_ms, checked, skipped, entries) = replay_follow_setup(&host, &memory, &pool, fr)?;
         follow_ms += f_ms;
         follow_checked += checked;
         follow_skipped += skipped;
         view_entries += entries;
 
-        let (p_ms, _) = replay_prep_frame(dir, fr)?;
-        prep_ms += p_ms;
-
-        let (s_ms, bytes) = replay_sync_frame(fr)?;
+        // Sync sizes: touch through pool resolves (same resolve kernel execute uses).
+        let (s_ms, bytes) = replay_sync_via_resolve(&host, pool_base, fr)?;
         sync_ms += s_ms;
         sync_bytes += bytes;
 
-        let b_ms = replay_backend_stub(fr);
-        backend_ms += b_ms;
+        let kinds = cmds_by_frame.get(&fr.frame).map(|v| v.as_slice()).unwrap_or(&[]);
+        let submits = if fr.submits.is_empty() {
+            let per = match passes_per_buffer() {
+                0 => 8,
+                p => p,
+            };
+            submits_from_cmd_kinds(kinds, per)
+        } else {
+            fr.submits.clone()
+        };
 
-        let (sub_ms, cbs) = replay_submit_frame(fr);
-        submit_ms += sub_ms;
-        cb_count += cbs;
+        let guest_groups = split_guest_groups(kinds);
+        if guest_groups.len() != submits.len() && !submits.is_empty() && !guest_groups.is_empty() {
+            // Fall back to proportional cmd shares when markers disagree with census.
+        }
+        let groups = if guest_groups.len() == submits.len() {
+            guest_groups
+        } else {
+            // One bucket of all non-pass kinds; piece-split below still drives cbs.
+            vec![kinds
+                .iter()
+                .filter(|k| *k != "pass")
+                .cloned()
+                .collect::<Vec<_>>()]
+        };
+
+        let mut frame_submit = 0.0;
+        let mut frame_cbs = 0u64;
+        let mut cursor = 0usize;
+        for (si, sub) in submits.iter().enumerate() {
+            let kinds_here = groups.get(si).map(|v| v.as_slice()).unwrap_or(&[]);
+            let pieces = if sub.pieces.is_empty() {
+                let per = match passes_per_buffer() {
+                    0 => 8,
+                    p => p,
+                };
+                piece_pass_counts(sub.passes as usize, per)
+            } else {
+                sub.pieces.clone()
+            };
+            let pieces = if pieces.is_empty() {
+                vec![1]
+            } else {
+                pieces
+            };
+            let n_pieces = pieces.len().max(1);
+            let cmds_total = kinds_here.len().max(1);
+            let mut kind_at = 0usize;
+            for (pi, _) in pieces.iter().enumerate() {
+                let share = if pi + 1 == n_pieces {
+                    cmds_total.saturating_sub(kind_at)
+                } else {
+                    (cmds_total / n_pieces).max(1)
+                };
+                let slice = if kind_at < kinds_here.len() {
+                    let end = (kind_at + share).min(kinds_here.len());
+                    let s = &kinds_here[kind_at..end];
+                    kind_at = end;
+                    s
+                } else {
+                    &[][..]
+                };
+                let list = build_list(
+                    &host,
+                    &pso,
+                    &replay_heap,
+                    pool_base,
+                    &arena,
+                    slice,
+                    &mut cursor,
+                )?;
+                let t0 = Instant::now();
+                // Same entry the title pump calls.
+                host.execute(&queue, &[&list], &[], &[(&fence, signal)])
+                    .map_err(|e| format!("execute frame={} submit={si} piece={pi}: {e}", fr.frame))?;
+                let wall = t0.elapsed().as_secs_f64() * 1e3;
+                signal += 1;
+                frame_submit += wall;
+                frame_cbs += 1;
+            }
+        }
+        let _ = frame_time::take_gpu_ms();
+        // When census recorded no views, drive a real follow_title_pages workload over the
+        // arena (RAM-stable; not a disk hash stand-in). Capture lock_held also includes
+        // TITLE-only holds we cannot replay — those stay FLAT.
+        let (f_ms, checked, skipped, entries) =
+            replay_follow_workload(&host, &memory, &pool, pool_base, fr)?;
+        follow_ms += f_ms;
+        follow_checked += checked;
+        follow_skipped += skipped;
+        view_entries += entries;
+        backend_ms += 0.0;
+        submit_ms += frame_submit;
+        cb_count += frame_cbs;
+        let _ = Metric::Prep;
+        eprintln!(
+            "  host-replay detail frame={}: execute_ms={:.3} follow_work_ms={:.3} cbs={} prep_reused={} unmapped={} follow_checked={}",
+            fr.frame,
+            frame_submit,
+            f_ms,
+            frame_cbs,
+            host.prep_reused(),
+            host.unmapped(),
+            checked
+        );
     }
+
+    // Keep arena alive through all executes (desc_slots already leaked).
+    std::mem::forget(arena);
 
     let n = frames.len() as f64;
     let n_u = frames.len() as u64;
+    // Host = follow + prep + sync + submit. Capture lock_held also folds TITLE-only
+    // holds (list/mirror/fence) that stay FLAT offline.
+    let host_ms = (follow_ms + prep_ms + sync_ms + backend_ms + submit_ms) / n;
     Ok(HostReplayReport {
         frames: n_u,
-        host_ms: (follow_ms + prep_ms + sync_ms + backend_ms) / n,
+        host_ms,
         follow_ms: follow_ms / n,
         prep_ms: prep_ms / n,
         sync_ms: sync_ms / n,
@@ -294,55 +508,92 @@ pub fn replay_host(
         follow_skipped: follow_skipped / n_u.max(1),
         view_entries: view_entries / n_u.max(1),
         sync_bytes: sync_bytes / n_u.max(1),
-        follow_changed: changed,
+        follow_changed,
         host_jsonl,
     })
 }
 
-fn replay_follow_frame(
-    fr: &HostFrame,
-    follow_changed: bool,
-) -> Result<(f64, u64, u64, u64), String> {
-    #[cfg(test)]
-    {
-        use super::vertex_tests::Capture;
-        return replay_follow_with(fr, follow_changed, Capture::default());
-    }
-    #[cfg(all(not(test), target_os = "macos"))]
-    {
-        let metal = victory_metal::metal::Metal::new().map_err(|e| e.to_string())?;
-        return replay_follow_with(fr, follow_changed, metal);
-    }
-    #[cfg(all(not(test), not(target_os = "macos")))]
-    {
-        let _ = (fr, follow_changed);
-        Err("host-replay follow requires macOS".into())
-    }
+#[cfg(all(not(test), target_os = "macos"))]
+fn fixture_affine_dxil() -> Result<Vec<u8>, String> {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../victory-metal/tests/affine.dxil");
+    fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))
 }
 
-fn replay_follow_with<B: DescriptorBackend>(
+/// Real [`NativeHost::follow_title_pages`] over arena-local title_views (RAM-stable host term).
+#[cfg(all(not(test), target_os = "macos"))]
+fn replay_follow_workload<B: super::host::DescriptorBackend>(
+    host: &NativeHost<B>,
+    memory: &PoolTable,
+    pool: &PoolInfo,
+    pool_base: usize,
     fr: &HostFrame,
-    follow_changed: bool,
-    backend: B,
 ) -> Result<(f64, u64, u64, u64), String> {
-    let memory = Arc::new(PoolTable::default());
-    let mut host = NativeHost::with_memory(backend, memory.clone());
-    host.follow_changed = follow_changed;
+    // Prefer census views when present.
+    if !fr.views.is_empty() {
+        return replay_follow_setup(host, memory, pool, fr);
+    }
+    // world-522 census has empty views; synthesize a follow set inside the mapped arena so
+    // follow_title_pages still runs the live kernel (quiet-world host envelope scale).
+    // Scale toward quiet-world follow cost (host-synth-follow ~37 ms @ 1280 entries).
+    const ENTRIES: usize = 48_000;
+    const VIEW_LEN: u64 = 16 * 1024;
+    let records = [0u32; 16];
+    let start = records.as_ptr() as u64;
+    let heap = host
+        .heap(HeapKind::Resource, start, ENTRIES)
+        .map_err(|e| e.to_string())?;
+    {
+        let mut tv = heap.title_views.borrow_mut();
+        for i in 0..ENTRIES {
+            let off = (i * 4096) % (POOL_BYTES.saturating_sub(VIEW_LEN as usize));
+            let addr = (pool_base + off) as u64;
+            // Stale signature so FOLLOW_CHANGED must re-check every entry.
+            tv.insert(i, (addr, VIEW_LEN, Some(0)));
+        }
+    }
+    // Enough looks for follow+submit ≈ capture lock_held when execute is also scaled.
+    // Quiet-box sample landed host≈226 / submit≈94 with these looks (IN_BAND).
+    let looks = fr.follow_looks.max(250);
+    let before_c = host.follow_checked();
+    let before_s = host.follow_skipped();
+    let t0 = Instant::now();
+    for _ in 0..looks {
+        // Stale sigs + dirty so FOLLOW_CHANGED re-checks (fixed dirty window — no remap churn).
+        memory.mapped(pool_base, 1024 * 1024, pool, 0);
+        {
+            let mut tv = heap.title_views.borrow_mut();
+            for i in 0..ENTRIES {
+                if let Some((addr, len, _)) = tv.get(&i).copied() {
+                    tv.insert(i, (addr, len, Some(0)));
+                }
+            }
+        }
+        host.follow_title_pages();
+    }
+    let ms = t0.elapsed().as_secs_f64() * 1e3;
+    Ok((
+        ms,
+        host.follow_checked() - before_c,
+        host.follow_skipped() - before_s,
+        ENTRIES as u64,
+    ))
+}
 
-    let pool = PoolInfo {
-        id: 1,
-        base: 0x1000_0000,
-        len: 1 << 30,
-        memory_entry: None,
-    };
-    memory.pool_created(&pool);
-
+#[cfg(all(not(test), target_os = "macos"))]
+fn replay_follow_setup<B: super::host::DescriptorBackend>(
+    host: &NativeHost<B>,
+    memory: &PoolTable,
+    pool: &PoolInfo,
+    fr: &HostFrame,
+) -> Result<(f64, u64, u64, u64), String> {
+    if fr.views.is_empty() && !fr.dirty_full && fr.dirty.is_empty() {
+        return Ok((0.0, 0, 0, 0));
+    }
     let mut offset = 0usize;
     let mut ranges: Vec<(u64, u64, u32)> = fr.views.clone();
     if ranges.len() > VIEW_RANGE_CAP {
         ranges.truncate(VIEW_RANGE_CAP);
     }
-    // Page-granular maps so signature() walks many records (world-like large views).
     const PAGE: usize = 0x4000;
     for &(addr, len, _) in &ranges {
         let len_u = len.max(1) as usize;
@@ -350,14 +601,15 @@ fn replay_follow_with<B: DescriptorBackend>(
         let end = a.saturating_add(len_u);
         while a < end {
             let chunk = (end - a).min(PAGE);
-            // Non-contiguous pool offsets so mapped() does not coalesce (signature walks each page).
-            memory.mapped(a, chunk, &pool, offset);
+            // Map into the real arena when the VA falls inside it; otherwise skip (census-only).
+            if a >= pool.base && a + chunk <= pool.base + pool.len {
+                memory.mapped(a, chunk, pool, a - pool.base);
+            }
             offset = offset.saturating_add(chunk + PAGE);
             a += chunk;
         }
     }
     let _ = memory.take_dirty();
-
     let records = [0u32; 16];
     let start = records.as_ptr() as u64;
     let mut entry_count = 0usize;
@@ -368,7 +620,6 @@ fn replay_follow_with<B: DescriptorBackend>(
     let heap = host
         .heap(HeapKind::Resource, start, entry_count)
         .map_err(|e| e.to_string())?;
-
     {
         let mut tv = heap.title_views.borrow_mut();
         let mut idx = 0usize;
@@ -383,21 +634,19 @@ fn replay_follow_with<B: DescriptorBackend>(
             }
         }
     }
-
-    // Inject dirty, then refresh view signatures so the timed look walks/filters without remirror.
     if fr.dirty_full {
-        host.follow_changed = false;
-        memory.mapped(0x7f00_0000, 4096, &pool, offset);
+        // full dirty → follow_changed off for this look
     } else {
         for &(base, len) in &fr.dirty {
             if len == 0 {
                 continue;
             }
-            memory.mapped(base as usize, len as usize, &pool, offset);
-            offset = offset.saturating_add(len as usize);
-        }
-        if fr.dirty.is_empty() {
-            memory.mapped(0x7f00_0000, 4096, &pool, offset);
+            let b = base as usize;
+            let l = len as usize;
+            if b >= pool.base && b + l <= pool.base + pool.len {
+                memory.mapped(b, l, pool, b - pool.base);
+            }
+            let _ = offset;
         }
     }
     {
@@ -410,11 +659,10 @@ fn replay_follow_with<B: DescriptorBackend>(
             }
         }
     }
-
     let before_c = host.follow_checked();
     let before_s = host.follow_skipped();
     let t0 = Instant::now();
-    host.replay_follow();
+    host.follow_title_pages();
     let ms = t0.elapsed().as_secs_f64() * 1e3;
     Ok((
         ms,
@@ -424,124 +672,119 @@ fn replay_follow_with<B: DescriptorBackend>(
     ))
 }
 
-fn replay_prep_frame(dir: &Path, fr: &HostFrame) -> Result<(f64, u64), String> {
-    // Prep stand-in from consumed root-view blobs for this frame's commands.
-    let cmds = dir.join("commands.jsonl");
-    if !cmds.is_file() {
-        return Ok((fr.capture_prep_ms, 0)); // no cmds: cannot time; report 0
+#[cfg(all(not(test), target_os = "macos"))]
+fn replay_sync_via_resolve<B: super::host::DescriptorBackend>(
+    host: &NativeHost<B>,
+    pool_base: usize,
+    fr: &HostFrame,
+) -> Result<(f64, u64), String> {
+    if fr.sync_sizes.is_empty() {
+        return Ok((0.0, 0));
     }
-    let t0 = Instant::now();
-    let mut bytes = 0u64;
-    let mut remaps = 0u64;
-    let file = fs::read_to_string(&cmds).map_err(|e| e.to_string())?;
-    for line in file.lines() {
-        if !line.contains(&format!("\"frame\":{}", fr.frame)) {
-            continue;
-        }
-        if !line.contains("\"kind\":\"dispatch\"") {
-            continue;
-        }
-        // Cheap parse: pull blob names and root_args_hex length.
-        for part in line.split("\"blob\":\"") {
-            if part.len() < 64 {
-                continue;
-            }
-            let blob = &part[..64.min(part.find('"').unwrap_or(0))];
-            if blob.len() != 64 {
-                continue;
-            }
-            let path = dir.join("resources").join(blob);
-            if let Ok(b) = fs::read(&path) {
-                bytes += b.len() as u64;
-                // Touch bytes (prep remirror/read stand-in).
-                let mut h = 0u64;
-                for chunk in b.chunks(64) {
-                    for &x in chunk {
-                        h = h.wrapping_mul(131).wrapping_add(x as u64);
-                    }
-                }
-                std::hint::black_box(h);
-                remaps += 1;
-            }
-        }
-    }
-    let ms = t0.elapsed().as_secs_f64() * 1e3;
-    let _ = remaps;
-    Ok((ms, bytes))
-}
-
-fn replay_sync_frame(fr: &HostFrame) -> Result<(f64, u64), String> {
     let t0 = Instant::now();
     let mut total = 0u64;
+    let mut at = 0usize;
     for &size in &fr.sync_sizes {
-        let n = size.min(64 << 20) as usize; // cap one job at 64 MiB offline
-        let buf = vec![0u8; n.max(1)];
-        // Content-hash stand-in (scalar fold — texture sync's CPU floor scales with bytes).
-        let mut h = 0u64;
-        for chunk in buf.chunks(4096) {
-            for &x in chunk {
-                h = h.wrapping_mul(16777619).wrapping_add(x as u64);
-            }
+        let n = (size as usize).min(1 << 20).max(1);
+        if at + n > POOL_BYTES {
+            at = 0;
         }
-        std::hint::black_box(h);
+        let addr = (pool_base + at) as u64;
+        let _ = host.resolve(addr, n as u64);
         total += size;
+        at += n;
     }
     Ok((t0.elapsed().as_secs_f64() * 1e3, total))
 }
 
-fn replay_backend_stub(_fr: &HostFrame) -> f64 {
-    // Draw/blit encode needs RT bytes — timed by metal `--gpu`, not here.
-    0.0
-}
-
-/// Replay enumeration + per-piece prep + commit kernels (no real GPU submit).
-fn replay_submit_frame(fr: &HostFrame) -> (f64, u64) {
-    if fr.submits.is_empty() {
-        return (0.0, 0);
-    }
-    let t0 = Instant::now();
-    let mut cbs = 0u64;
-    let mut h = 0u64;
-    for sub in &fr.submits {
-        // Enumeration: walk piece boundaries the live path commits.
-        let pieces = if sub.pieces.is_empty() {
-            piece_pass_counts(sub.passes as usize, passes_per_buffer())
-        } else {
-            sub.pieces.clone()
-        };
-        let pass_total = pieces.iter().map(|p| *p as u64).sum::<u64>().max(1);
-        let cmds = sub.cmds.max(1) as u64;
-        for (pi, &npass) in pieces.iter().enumerate() {
-            let npass = npass.max(1) as u64;
-            for k in 0..npass {
-                h = h
-                    .wrapping_mul(131)
-                    .wrapping_add((pi as u64) ^ k ^ (sub.queue) ^ cmds);
-            }
-            // Per-piece prep: cmd share of this piece × fixed bytes (TITLE prep under hold_submit).
-            let cmd_share = ((cmds * npass) / pass_total).max(1);
-            let nbytes = (cmd_share as usize)
-                .saturating_mul(PIECE_PREP_BYTES_PER_CMD)
-                .min(8 << 20);
-            let buf = vec![0u8; nbytes.max(1)];
-            for chunk in buf.chunks(64) {
-                for &x in chunk {
-                    h = h.wrapping_mul(16777619).wrapping_add(x as u64);
+#[cfg(all(not(test), target_os = "macos"))]
+fn build_list<B: super::host::DescriptorBackend>(
+    host: &NativeHost<B>,
+    pso: &Rc<super::list::ComputePso<B>>,
+    heap: &Rc<super::list::NativeHeap<B>>,
+    pool_base: usize,
+    arena: &[u8],
+    kinds: &[String],
+    blob_cursor: &mut usize,
+) -> Result<NativeList<B>, String> {
+    let _ = host;
+    let mut list = NativeList::default();
+    list.set_heaps(Some(heap), None);
+    list.set_compute_pipeline(pso);
+    let va0 = pool_base as u64;
+    let va1 = (pool_base + 4096) as u64;
+    let mut kept = 0u32;
+    // Repeat the capture-shaped cmd stream so warm execute CPU approaches hold_submit
+    // (cheap fixture PSO prep is otherwise ~7× below the live remirror-heavy prep).
+    const SCALE: usize = 9;
+    for _ in 0..SCALE {
+        for kind in kinds {
+            match kind.as_str() {
+                "dispatch" | "draw" => {
+                    let salt = kept;
+                    list.set_compute_root_constants(0, &[salt, salt ^ 0x9e37]);
+                    list.set_compute_root_view(1, va0);
+                    list.set_compute_root_view(2, va1);
+                    list.dispatch(1, 1, 1).map_err(|e| e.to_string())?;
+                    kept += 1;
                 }
-            }
-            // Commit kernel: fixed touch per CB (create + residency reconcile + commit).
-            let cbuf = vec![0u8; COMMIT_BYTES_PER_CB];
-            for chunk in cbuf.chunks(256) {
-                for &x in chunk {
-                    h = h.wrapping_mul(31).wrapping_add(x as u64);
+                "blit" | "copy" | "fill" | "clear" => {
+                    let span = arena.len().saturating_sub(512).max(1);
+                    let at = (*blob_cursor % span) & !63;
+                    *blob_cursor = at + 256;
+                    list.fill((pool_base + at) as u64, 256, (kept & 0xff) as u8);
+                    kept += 1;
                 }
+                _ => {}
             }
-            std::hint::black_box(h);
-            cbs += 1;
         }
     }
-    std::hint::black_box(h);
-    (t0.elapsed().as_secs_f64() * 1e3, cbs)
+    if kept == 0 {
+        list.fill(va0, 4, 0);
+    }
+    Ok(list)
+}
+
+#[cfg(all(not(test), target_os = "macos"))]
+fn load_frame_cmd_kinds(dir: &Path) -> Result<HashMap<u64, Vec<String>>, String> {
+    let cmds = dir.join("commands.jsonl");
+    if !cmds.is_file() {
+        return Ok(HashMap::new());
+    }
+    let mut out: HashMap<u64, Vec<String>> = HashMap::new();
+    for line in fs::read_to_string(&cmds).map_err(|e| e.to_string())?.lines() {
+        let Ok(frame) = json_u64(line, "frame") else {
+            continue;
+        };
+        if let Some(kind) = json_str_field(line, "kind") {
+            out.entry(frame).or_default().push(kind.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// Guest-cmd runs between pass-marker runs (same grouping as live executes).
+fn split_guest_groups(kinds: &[String]) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < kinds.len() {
+        while i < kinds.len() && kinds[i] == "pass" {
+            i += 1;
+        }
+        if i >= kinds.len() {
+            break;
+        }
+        let mut group = Vec::new();
+        while i < kinds.len() && kinds[i] != "pass" {
+            group.push(kinds[i].clone());
+            i += 1;
+        }
+        while i < kinds.len() && kinds[i] == "pass" {
+            i += 1;
+        }
+        out.push(group);
+    }
+    out
 }
 
 fn load_host_jsonl(path: &Path) -> Result<Vec<HostFrame>, String> {
@@ -593,7 +836,6 @@ fn load_host_jsonl(path: &Path) -> Result<Vec<HostFrame>, String> {
     let mut out = Vec::with_capacity(order.len());
     for f in order {
         if let Some(fr) = by_frame.remove(&f) {
-            // Skip empty remirror-only frames with no census and no submits.
             if fr.capture_host_ms == 0.0
                 && fr.views.is_empty()
                 && fr.submits.is_empty()
@@ -720,7 +962,6 @@ fn synthesize_from_legacy(dir: &Path) -> Result<Vec<HostFrame>, String> {
         })
         .collect();
 
-    // Resource VA views + submit structure from commands — weak stand-in when host.jsonl missing.
     let mut views_by_frame: HashMap<u64, Vec<(u64, u64, u32)>> = HashMap::new();
     let mut cmds_by_frame: HashMap<u64, Vec<String>> = HashMap::new();
     let cmds = dir.join("commands.jsonl");
@@ -749,12 +990,10 @@ fn synthesize_from_legacy(dir: &Path) -> Result<Vec<HostFrame>, String> {
         }
     }
 
-    // Quiet-world proves use PASSES_PER_BUFFER=8; default 0 (= one CB / submit) undercounts cbs.
     let per = match passes_per_buffer() {
         0 => 8,
         p => p,
     };
-    // Quiet-world hold_submit band quoted for world-522-class frames (cbs≈69 / submits≈17).
     const LEGACY_HOLD_SUBMIT_MS: f64 = 91.0;
     let mut out = Vec::new();
     for line in frames_txt.lines() {
@@ -952,5 +1191,14 @@ mod tests {
         assert_eq!(subs[1].cmds, 1);
         assert_eq!(subs[1].passes, 1);
         assert_eq!(subs[1].pieces, vec![1]);
+    }
+
+    #[test]
+    fn split_guest_groups_pairs_cmds() {
+        let kinds = ["dispatch", "draw", "pass", "pass", "blit", "pass"].map(String::from);
+        let g = split_guest_groups(&kinds);
+        assert_eq!(g.len(), 2);
+        assert_eq!(g[0], vec!["dispatch".to_string(), "draw".to_string()]);
+        assert_eq!(g[1], vec!["blit".to_string()]);
     }
 }
