@@ -342,6 +342,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     gpu_written: RefCell<std::collections::HashSet<usize>>,
     /// Textures given up under the texture budget (`Title::keep_to_budget`) and not made again.
     evicted: RefCell<std::collections::HashSet<usize>>,
+    #[cfg(target_os = "macos")]
+    texture_give_ups: std::cell::Cell<u64>,
     /// Covered placed copies stay null until the title places them again. Unlike budget
     /// evictions, merely reading or copying an old descriptor cannot revive them.
     covered: RefCell<std::collections::HashSet<usize>>,
@@ -789,6 +791,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             written: Default::default(),
             gpu_written: Default::default(),
             evicted: Default::default(),
+            #[cfg(target_os = "macos")]
+            texture_give_ups: Default::default(),
             covered: Default::default(),
             wanted: Default::default(),
             unordered: Default::default(),
@@ -2717,6 +2721,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub(crate) fn evict_texture(&self, key: usize) {
         self.release_resource_inner(key, true);
         self.evicted.borrow_mut().insert(key);
+        #[cfg(target_os = "macos")]
+        self.texture_give_ups.set(self.texture_give_ups.get().wrapping_add(1));
     }
 
     /// A later placement owns this copy's memory. Keep its records null, including copies of
@@ -2724,6 +2730,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub(crate) fn cover_texture(&self, key: usize) {
         self.release_resource_inner(key, true);
         self.covered.borrow_mut().insert(key);
+        #[cfg(target_os = "macos")]
+        self.texture_give_ups.set(self.texture_give_ups.get().wrapping_add(1));
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn texture_give_ups(&self) -> u64 {
+        self.texture_give_ups.get()
     }
 
     pub(crate) fn is_covered(&self, key: usize) -> bool {

@@ -51,6 +51,8 @@ pub use write_watch::{note_texture_copy, note_texture_write};
 pub(crate) mod helpers;
 #[cfg(target_os = "macos")]
 mod memory_trace;
+#[cfg(target_os = "macos")]
+pub(super) mod names;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
 pub(crate) const HEAP_READ_KEEP: u64 = 64;
@@ -3093,6 +3095,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// lock), so one is given up up to a sweep late (about a second); upgrade to a mark on the
     /// copies whose entries or lists changed if memory is short.
     pub(super) fn give_up_covered(&mut self) {
+        #[cfg(target_os = "macos")]
+        if self.budget.frame_names.in_flight {
+            return;
+        }
         if self.covered_queue.is_empty() {
             self.covered_queue = self.covered.keys().copied().collect();
         }
@@ -4481,6 +4487,8 @@ pub struct Budget {
     /// of those submissions name each: never given up until the submission is handed to its queue
     /// ([`Title::keep_named`], [`Title::let_named_go`]).
     named: HashMap<usize, u32>,
+    #[cfg(target_os = "macos")]
+    frame_names: names::FrameNames,
 }
 
 impl Budget {
@@ -4774,6 +4782,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if !self.names_wanted() {
             return HashSet::new();
         }
+        let named = self.scan_names(lists);
+        self.realize_names(&named);
+        self.pin_names(&named);
+        named
+    }
+
+    fn scan_names<'a>(&self, lists: impl Iterator<Item = &'a NativeList<B>>) -> HashSet<usize>
+    where
+        B: 'a,
+    {
         // shortcut: a record changed after this read (before held work is encoded) still gets the
         // cleared entry and `take_wanted`; reading again at encoding needs the title's state there.
         let since = std::time::Instant::now();
@@ -4784,20 +4802,26 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if lock_traced() {
             SYNC_PHASES[0].fetch_add(since.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         }
-        for &key in &named {
+        named
+    }
+
+    fn realize_names(&mut self, named: &HashSet<usize>) {
+        for &key in named {
             if self.host.is_evicted(key) {
                 self.realize(key);
             }
         }
+    }
+
+    fn pin_names(&mut self, named: &HashSet<usize>) {
         let serial = self.budget.serial;
-        for &key in &named {
+        for &key in named {
             *self.budget.named.entry(key).or_default() += 1;
             let owner = self.owner_of(key);
             if let Some(t) = self.textures.get_mut(&owner) {
                 t.used = serial;
             }
         }
-        named
     }
 
     /// The submission that [`Self::keep_named`] returned `named` for is with its queue: what only
@@ -4822,6 +4846,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.budget.serial += 1;
         if !self.pending_epochs.is_empty() {
             self.retire_gpu_epochs();
+        }
+        #[cfg(target_os = "macos")]
+        if self.budget.frame_names.in_flight {
+            return;
         }
         let serial = self.budget.serial;
         let trace = self.budget.trace_due();

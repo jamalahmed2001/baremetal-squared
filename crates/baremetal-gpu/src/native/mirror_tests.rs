@@ -3,6 +3,8 @@
 use super::super::memory::{PoolInfo, PoolObserver};
 use super::*;
 use baremetal_backend::backend::{ComputeBackend, RootLayout, Submission};
+#[cfg(target_os = "macos")]
+use std::collections::HashSet;
 
 #[derive(Default)]
 pub(in crate::native) struct Recording {
@@ -2456,6 +2458,89 @@ fn covered_clear_keeps_copies_named_by_submissions_in_flight() {
     f.title.sync_dirty();
     assert!(!f.title.host.knows(old));
     assert_eq!(heap.heap.borrow()[&0], (0, 0));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn frame_names_reuse_keeps_the_first_scan_pinned_until_handoff() {
+    use super::super::textures::names::Mode;
+
+    let mut f = CoveredCopies::new();
+    let old = f.place(0, 32);
+    let heap = f.show(old);
+    let list = CoveredCopies::list(&heap);
+    let t = &mut f.title;
+    let first = t.names_for_frame(1, Mode::On, |t| t.host.resources_named(std::iter::once(&list)));
+    assert!(first.contains(&old));
+    t.finish_submission_names(first);
+
+    t.budget.serial += 1;
+    let second = t.names_for_frame(1, Mode::On, |_| panic!("same frame rescanned"));
+    assert!(second.contains(&old));
+    assert_eq!(t.name_pins(old), 1);
+    assert_eq!(t.textures[&old].used, t.budget.serial);
+    t.finish_submission_names(second);
+    assert_eq!(t.name_pins(old), 0);
+    let next = t.names_for_frame(2, Mode::On, |_| HashSet::new());
+    assert!(next.is_empty(), "new frame replaced the cached set");
+    t.finish_submission_names(next);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn frame_names_rescan_after_a_give_up_even_if_the_texture_is_back() {
+    use super::super::textures::names::Mode;
+
+    let mut f = CoveredCopies::new();
+    let key = f.place(0, 32);
+    let t = &mut f.title;
+    let first = t.names_for_frame(1, Mode::On, |_| HashSet::new());
+    t.finish_submission_names(first);
+    t.set_texture_budget(1);
+    t.keep_to_budget();
+    assert!(t.host.is_evicted(key));
+    assert!(t.realize(key));
+    assert!(!t.host.any_evicted());
+    let second = t.names_for_frame(1, Mode::On, |_| HashSet::from([key]));
+    assert_eq!(second, HashSet::from([key]));
+    t.finish_submission_names(second);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cached_frame_names_defer_reclamation_of_newly_named_textures() {
+    use super::super::textures::names::Mode;
+
+    let mut f = CoveredCopies::new();
+    let old = f.place(0, 32);
+    let heap = f.show(old);
+    let idle = f.place(0x4000, 16);
+    f.place(0x800, 16);
+    let list = CoveredCopies::list(&heap);
+    let t = &mut f.title;
+    let first = t.names_for_frame(1, Mode::On, |_| HashSet::new());
+    t.finish_submission_names(first);
+    let second = t.names_for_frame(1, Mode::Verify, |t| {
+        let full = t.host.resources_named(std::iter::once(&list));
+        assert!(full.contains(&old));
+        full
+    });
+    assert!(second.is_empty(), "verify still uses the cached names");
+    t.set_texture_budget(1);
+    t.keep_to_budget();
+    t.give_up_covered();
+    assert!(t.host.knows(idle) && heap.shows_texture(old));
+    t.finish_submission_names(second);
+
+    // The deferred budget check forces a full scan in the same frame.
+    let third = t.names_for_frame(1, Mode::On, |t| t.host.resources_named(std::iter::once(&list)));
+    assert!(third.contains(&old));
+    t.keep_to_budget();
+    t.give_up_covered();
+    assert!(!t.host.knows(idle) && heap.shows_texture(old));
+    t.finish_submission_names(third);
+    t.give_up_covered();
+    assert!(!f.title.host.knows(old));
 }
 
 #[test]

@@ -790,13 +790,7 @@ pub(crate) fn submit(queue: This, lists: &[This], token: u64) {
         let hand_over = worker.is_some_and(ProbeWorker::idle);
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
             take_dispatch_writes(t);
-            if t.names_wanted() {
-                let segs = segments(t, None);
-                named = t.keep_named(segs.iter().map(|(l, _)| l));
-                t.keep_heap_draw_sources(segs.iter().map(|(l, _)| l));
-            } else {
-                super::list_local::keep_heap_draw_sources_for_lists(t, lists);
-            }
+            named = t.keep_submission_names(lists, |t| segments(t, None));
             // BAREMETAL_PROBE_ONCE_A_FRAME=1 (from the Halfwave Metal fork, 0xjohnnydev): only the
             // first submission of a frame takes a round of probes; the others sync what is already
             // known dirty or not loaded (`Title::take_probe_round`).
@@ -886,7 +880,7 @@ pub(crate) fn submit(queue: This, lists: &[This], token: u64) {
         } else {
             t.submit(queue as usize, segments);
         }
-        t.let_named_go(named);
+        t.finish_submission_names(named);
         // `BAREMETAL_TRACE_DESCRIPTORS=sites`: the heaps' pages are closed again for the next
         // interval, so the title's first store into each is seen.
         if super::descriptor_trace::sites() {
