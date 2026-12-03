@@ -837,20 +837,29 @@ impl L<'_> {
             | M::Andnps
             | M::Andnpd => {
                 let d = Self::xreg(i, 0)?;
-                let s = self.x128(i, 1)?;
-                let e = |op: &str, inv: bool| {
-                    format!(
-                        "{{ X128 s = {s}; for (int k = 0; k < 2; k++) {d}.q[k] = {}{d}.q[k] {op} s.q[k]; }}",
-                        if inv { "~" } else { "" }
-                    )
-                };
-                let st = match m {
-                    M::Pxor | M::Xorps | M::Xorpd => e("^", false),
-                    M::Pand | M::Andps | M::Andpd => e("&", false),
-                    M::Por | M::Orps | M::Orpd => e("|", false),
-                    _ => e("&", true),
-                };
-                self.emit(&st);
+                // BAREMETAL_LIFT_XORPS_ZERO=1: xorps/pxor xmm,xmm → xz().
+                if matches!(m, M::Pxor | M::Xorps | M::Xorpd)
+                    && i.op_kind(1) == OpKind::Register
+                    && i.op0_register() == i.op1_register()
+                    && env_on("BAREMETAL_LIFT_XORPS_ZERO")
+                {
+                    self.emit(&format!("{d} = xz();"));
+                } else {
+                    let s = self.x128(i, 1)?;
+                    let e = |op: &str, inv: bool| {
+                        format!(
+                            "{{ X128 s = {s}; for (int k = 0; k < 2; k++) {d}.q[k] = {}{d}.q[k] {op} s.q[k]; }}",
+                            if inv { "~" } else { "" }
+                        )
+                    };
+                    let st = match m {
+                        M::Pxor | M::Xorps | M::Xorpd => e("^", false),
+                        M::Pand | M::Andps | M::Andpd => e("&", false),
+                        M::Por | M::Orps | M::Orpd => e("|", false),
+                        _ => e("&", true),
+                    };
+                    self.emit(&st);
+                }
             }
             _ => return Ok(false),
         }

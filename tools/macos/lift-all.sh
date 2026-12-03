@@ -68,6 +68,8 @@ build_tools() {
     strict) defs=(-DRT_TSO_ALL) ;;
     *) echo "BAREMETAL_LIFT_TSO must be default, strict or relaxed" >&2; exit 2 ;;
   esac
+  # BAREMETAL_LIFT_NEON_HELPERS: bit-exact NEON fast paths for hot vector helpers (rt_vec.h). Default off.
+  if [[ ${BAREMETAL_LIFT_NEON_HELPERS:-0} == 1 ]]; then defs+=(-DRT_NEON_HELPERS); fi
   CFLAGS=(-arch arm64 -O2 -ffp-contract=off "-mcpu=$cpu" -mllvm -disable-machine-sink -mllvm -enable-misched=false "${defs[@]}" -Wno-unused -w)
   L7_FIXED_BASE=0
   if [[ ${BAREMETAL_LIFT_FIXED_BASE:-0} == 1 ]]; then L7_FIXED_BASE=1; fi
@@ -84,6 +86,8 @@ build_tools() {
     if [[ ${BAREMETAL_LIFT_CALL_LIVE:-0} == 1 ]]; then printf 'call-live=1\n'; fi
     if [[ ${BAREMETAL_LIFT_TAIL_CALL:-0} == 1 ]]; then printf 'tail-call=1\n'; fi
     if [[ ${BAREMETAL_LIFT_LIVE_SPILL:-0} == 1 ]]; then printf 'live-spill=1\n'; fi
+    if [[ ${BAREMETAL_LIFT_NEON_HELPERS:-0} == 1 ]]; then printf 'neon-helpers=1\n'; fi
+    if [[ ${BAREMETAL_LIFT_XORPS_ZERO:-0} == 1 ]]; then printf 'xorps-zero=1\n'; fi
   } | shasum -a 256 | awk '{print $1}')
   case ${BAREMETAL_LIFT_ABI_SPILL:-0} in 0|1) ;; *) echo "BAREMETAL_LIFT_ABI_SPILL must be 0 or 1" >&2; exit 2 ;; esac
   case ${BAREMETAL_LIFT_CALL_LIVE:-0} in 0|1) ;; *) echo "BAREMETAL_LIFT_CALL_LIVE must be 0 or 1" >&2; exit 2 ;; esac

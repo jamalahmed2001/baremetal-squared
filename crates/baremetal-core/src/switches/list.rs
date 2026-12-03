@@ -49,6 +49,10 @@ super::switches! {
         "Emit index<<k instead of index*scale for EA forms 2/4/8 (expires 2027-01-31)";
     LIFT_TSO: Enum = "default", App, Diagnostic, Value,
         "Lift input: strict orders every access for the TSO check; relaxed fences 128-bit ones less (expires 2027-01-31)";
+    LIFT_NEON_HELPERS: Bool = "off", App, Experimental, OnlyOne,
+        "1 lifts with bit-exact NEON fast paths for hot vector helpers (FMA, mulss, pshufb)";
+    LIFT_XORPS_ZERO: Bool = "off", App, Experimental, OnlyOne,
+        "1 lifts xorps/pxor-with-self as xz() instead of the vector helper";
     LIST_DXIL: Bool = "off", App, Diagnostic, Set,
         "Tool input: translate --list also prints a hash of each translation's DXIL, to compare two builds";
     MESH_PAIRS_OUT: String = "unset", App, Diagnostic, Value,
