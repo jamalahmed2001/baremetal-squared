@@ -7372,3 +7372,138 @@ mod heap_usage_tests {
         assert_eq!(m.heap_allocations(&plain, &[0]), None);
     }
 }
+
+/// Offline proof: MSC descriptor-table indexing is fixed at 24 bytes, not title stride 32.
+#[cfg(test)]
+mod heap_stride_tests {
+    use super::*;
+    use crate::backend::{ComputeBackend, Dispatch, Heaps, RootArgs, Submission};
+    use crate::mem;
+
+    const N: usize = 4096;
+    const HEAP_RW: &[u8] = include_bytes!("../tests/fixtures/heap_rw.dxil");
+
+    fn run(m: &Metal, work: &[Dispatch<'_, Metal>]) {
+        let q = m.create_queue().unwrap();
+        let f = m.create_fence(0).unwrap();
+        m.submit(
+            &q,
+            &Submission {
+                waits: &[],
+                dispatches: work,
+                signals: &[(&f, 1)],
+            },
+        )
+        .unwrap();
+        assert!(m.wait(&f, 1, 10_000), "GPU did not finish");
+    }
+
+    fn words_at(heap: &Heap, byte: usize) -> [u64; 3] {
+        // SAFETY: `byte..+24` is inside the shared heap buffer the test owns.
+        unsafe {
+            let p = heap.buf.contents().as_ptr().cast::<u64>().add(byte / 8);
+            [p.read_volatile(), p.add(1).read_volatile(), p.add(2).read_volatile()]
+        }
+    }
+
+    fn write_words(heap: &Heap, byte: usize, words: [u64; 3]) {
+        // SAFETY: same live 24-byte window as `words_at`.
+        unsafe {
+            let p = heap.buf.contents().as_ptr().cast::<u64>().add(byte / 8);
+            for (i, w) in words.into_iter().enumerate() {
+                p.add(i).write_volatile(w);
+            }
+        }
+    }
+
+    #[test]
+    fn converter_descriptor_table_stride_is_24_not_32() {
+        // IRDescriptorTableEntry is three u64; IRCompatibilityFlags has no heap-stride knob.
+        assert_eq!(ENTRY, 24);
+        if !std::path::Path::new(crate::msc::DEFAULT_DYLIB).exists()
+            && std::env::var_os("VICTORY_MSC_DYLIB").is_none()
+        {
+            eprintln!("skipped: Metal Shader Converter not installed");
+            return;
+        }
+        let m = Metal::new().unwrap().with_heap_sets();
+        let p = m.create_compute_pipeline(HEAP_RW).unwrap();
+        let pages = (3usize * 16 * 1024).div_ceil(mem::page_size());
+        let region = mem::Region::new(pages * mem::page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let at = |byte: usize| {
+            assert!(byte <= region.len);
+            // SAFETY: inside the region.
+            unsafe { region.ptr.add(byte) }
+        };
+        let write_u32 = |byte: usize, v: &[u32]| unsafe {
+            assert!(byte + std::mem::size_of_val(v) <= region.len);
+            std::ptr::copy_nonoverlapping(v.as_ptr(), at(byte).cast(), v.len());
+        };
+        let read_u32 = |byte: usize, n: usize| -> Vec<u32> {
+            unsafe {
+                assert!(byte + n * 4 <= region.len);
+                std::slice::from_raw_parts(at(byte).cast::<u32>(), n).to_vec()
+            }
+        };
+        let (src, dst, decoy) = (0usize, 16 * 1024, 32 * 1024);
+        write_u32(src, &(0..N as u32).collect::<Vec<_>>());
+        write_u32(dst, &vec![0xdead_beefu32; N]);
+        write_u32(decoy, &vec![0u32; N]);
+
+        // Table at index 5: SRV then UAV. Residency stays on indices 5/6/7; we then paint bytes.
+        let heap = m.create_heap(HeapKind::Resource, 16).unwrap();
+        m.write_buffer(&heap, 5, &buf, at(src), (N * 4) as u32);
+        m.write_buffer(&heap, 6, &buf, at(dst), (N * 4) as u32);
+        m.write_buffer(&heap, 7, &buf, at(decoy), (N * 4) as u32);
+        let dispatch = || {
+            run(
+                &m,
+                &[Dispatch {
+                    pipeline: &p,
+                    root: RootArgs::default()
+                        .constants(&[5, 7])
+                        .address(m.heap_address(&heap, 5)),
+                    resources: vec![],
+                    heaps: Heaps {
+                        resource: Some(&heap),
+                        sampler: None,
+                    },
+                    heap_access: Default::default(),
+                    groups: [N / 64, 1, 1],
+                    threads_per_group: [64, 1, 1],
+                    indirect: None,
+                    count: None,
+                }],
+            );
+        };
+        dispatch();
+        assert!(
+            read_u32(dst, N)
+                .iter()
+                .enumerate()
+                .all(|(i, v)| *v == i as u32 * 5 + 7),
+            "stride-24 baseline"
+        );
+
+        // Title shape: UAV finished entry at base+32; decoy UAV at base+24 (Metal's next slot).
+        let base = 5 * ENTRY;
+        let dst_entry = words_at(&heap, 6 * ENTRY);
+        let decoy_entry = words_at(&heap, 7 * ENTRY);
+        write_words(&heap, base + 24, decoy_entry);
+        write_words(&heap, base + 32, dst_entry);
+        write_u32(dst, &vec![0xdead_beefu32; N]);
+        write_u32(decoy, &vec![0u32; N]);
+        dispatch();
+        let wrote = |buf: usize| {
+            read_u32(buf, N)
+                .iter()
+                .enumerate()
+                .all(|(i, v)| *v == i as u32 * 5 + 7)
+        };
+        assert!(
+            !wrote(dst) && wrote(decoy),
+            "converter read +24 (decoy), not +32 (dst)"
+        );
+    }
+}
