@@ -3889,8 +3889,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         out
     }
 
-    /// Uploads what [`prepare`] detiled, into the textures that are still the ones it read.
-    pub(super) fn sync_apply(&mut self, prepared: Prepared) {
+    /// Bookkeeping for what [`prepare`] detiled: stamps `last`/hot/blank under TITLE and returns
+    /// Metal uploads to run after the HoldSync take (`BAREMETAL_SYNC_APPLY_FAST`).
+    pub(super) fn sync_apply_bookkeep(&mut self, prepared: Prepared) -> PendingUploads<B> {
         let Title {
             host,
             textures,
@@ -3907,6 +3908,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let started = std::time::Instant::now();
         let mut cost = SyncCost { batches: 1, prepare: prepared.took, ..Default::default() };
         let mut read = Vec::new();
+        let mut pending = PendingUploads { items: Vec::new() };
         for r in prepared.ready {
             cost.textures += 1;
             cost.bytes += r.bytes as u64;
@@ -4003,7 +4005,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 };
                 record_watch_upload(key, &t.info, t.uploads, r.blank, reason);
             }
-            upload_levels(&host.backend, &t.texture, &levels);
+            if !levels.is_empty() {
+                pending.items.push((Rc::clone(&t.texture), levels));
+            }
             barrier_mapped.remove(&key);
             t.last = Some(r.hash);
             match detiled {
@@ -4054,6 +4058,75 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             cost.upload = started.elapsed();
             cost.log(self.shared.len());
         }
+        pending
+    }
+
+    /// Bookkeep then upload under the caller's TITLE hold (tests / locked fallback).
+    pub(super) fn sync_apply(&mut self, prepared: Prepared) {
+        let pending = self.sync_apply_bookkeep(prepared);
+        pending.run(&self.host.backend);
+    }
+}
+
+/// Detiled levels claimed under TITLE; [`PendingUploads::run`] / [`PendingUploads::run_offlock`]
+/// write them after the HoldSync bookkeep take.
+pub(super) struct PendingUploads<B: ResourceBackend> {
+    items: Vec<(Rc<B::Texture>, Vec<Level>)>,
+}
+
+impl<B: ResourceBackend> PendingUploads<B> {
+    pub(super) fn empty() -> Self {
+        Self { items: Vec::new() }
+    }
+
+    pub(super) fn run(&self, backend: &B) {
+        for (tex, levels) in &self.items {
+            upload_levels(backend, tex, levels);
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+/// `BAREMETAL_SYNC_APPLY_FAST=1`: encode texture uploads on a joined worker so HoldSync only stamps.
+pub(super) fn sync_apply_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::switches::SYNC_APPLY_FAST.on())
+}
+
+#[cfg(target_os = "macos")]
+impl PendingUploads<baremetal_metal::metal::Metal> {
+    /// Uploads without TITLE; caller sets [`super::BLOCK_TITLE_PUMP`] until this returns.
+    pub(super) fn run_offlock(&self, backend: &baremetal_metal::metal::Metal) {
+        let _t = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::SyncUpload);
+        if self.is_empty() {
+            return;
+        }
+        // Metal / PendingUploads are !Sync. Pass addresses as usize; worker alone touches uploads
+        // while BLOCK_TITLE_PUMP is held; join before the caller clears the block.
+        let pending_addr = self as *const Self as usize;
+        let backend_addr = backend as *const _ as usize;
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = done.clone();
+        let join = std::thread::Builder::new()
+            .name("baremetal-upload".into())
+            .spawn(move || {
+                // SAFETY: caller joins before dropping self/backend; BLOCK holds title pump.
+                unsafe {
+                    let pending = &*(pending_addr as *const PendingUploads<baremetal_metal::metal::Metal>);
+                    let metal = &*(backend_addr as *const baremetal_metal::metal::Metal);
+                    pending.run(metal);
+                }
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            })
+            .expect("baremetal-upload thread");
+        join.join().expect("baremetal-upload join");
+        assert!(
+            done.load(std::sync::atomic::Ordering::Acquire),
+            "upload worker must finish before BLOCK_TITLE_PUMP clears"
+        );
     }
 }
 

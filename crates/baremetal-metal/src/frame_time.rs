@@ -78,6 +78,7 @@ metrics! {
     ProbeReads => ("probe_reads", Count),
     ProbeStale => ("probe_stale", Count),
     SyncPrepare => ("sync_prepare", Ms),
+    SyncUpload => ("sync_upload", Ms),
     Pump => ("pump", Ms),
     Pumps => ("pumps", Count),
     Execute => ("execute", Ms),
@@ -229,7 +230,7 @@ impl Metric {
             self,
             Self::HoldSubmit | Self::HoldSync | Self::HoldTimer | Self::HoldList
                 | Self::HoldMirror | Self::HoldResource | Self::HoldFence
-                | Self::SyncProbe | Self::SyncPrepare | Self::Execute | Self::Backend
+                | Self::SyncProbe | Self::SyncPrepare | Self::SyncUpload | Self::Execute | Self::Backend
         )
     }
 }

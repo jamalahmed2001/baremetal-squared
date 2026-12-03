@@ -27,6 +27,13 @@ macro_rules! env_set {
 /// false unless that variable is set, so every pass-trace line costs one relaxed load otherwise.
 static PASS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// While offlock texture uploads from `BAREMETAL_SYNC_APPLY_FAST` run, skip `Title::pump` so a
+/// deferred Present cannot sample a half-written host texture. Cleared only after the upload
+/// worker joins.
+#[cfg(target_os = "macos")]
+pub(crate) static BLOCK_TITLE_PUMP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub(crate) fn pass_on() -> bool {
     PASS_ON.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -67,6 +74,8 @@ mod pipeline;
 pub(crate) mod pass_packet;
 #[cfg(target_os = "macos")]
 pub(crate) mod guest_dirty;
+#[cfg(target_os = "macos")]
+mod sync_apply_fast;
 #[cfg(target_os = "macos")]
 mod owned_stream_check;
 pub mod memory;
