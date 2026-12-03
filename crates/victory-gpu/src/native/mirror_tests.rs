@@ -2563,6 +2563,9 @@ fn heap_mirror_sync_skips_dirty_outside_live_slots() {
     );
 }
 
+#[path = "remirror_equiv_tests.rs"]
+mod remirror_equiv_tests;
+
 #[test]
 fn heap_mirror_index_noops_when_stamp_current() {
     let h = NativeHost::new(Recording::default());
