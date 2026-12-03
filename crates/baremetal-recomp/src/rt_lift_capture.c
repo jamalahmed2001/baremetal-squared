@@ -285,7 +285,7 @@ fail:
 
 int rt_lift_capture_try(Cpu *c, u64 target, RtFn fn) {
   cap_init();
-  if (!cap_on) return 0;
+  if (!cap_on || cap_active) return 0;
   CapFn *hit = 0;
   for (int i = 0; i < cap_nfn; i++) {
     if (cap_fns[i].left <= 0) continue;
