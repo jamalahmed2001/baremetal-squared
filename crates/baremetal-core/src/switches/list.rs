@@ -29,6 +29,8 @@ super::switches! {
         "On a crash, saves title ranges <rva>:<len>,... (hex) to crash-<rva>.bin in the cache dir (Windows host only)";
     EMIT_DUMP: String = "unset", App, Deprecated, Value,
         "Directory for every emitted DXIL (with --list) and validator failure dumps from translate (Windows host only)";
+    FRAME_CAPTURE: String = "unset", Gpu, Diagnostic, Value,
+        "<dir>,<skip>,<count> or <dir>,<first>-<last>: capture world-frame GPU submissions for offline replay (outside the repo)";
     FRAME_DUMP: String = "unset", App, Diagnostic, Value,
         "<seconds>,<file.ppm>: after that many seconds, logs frame and shader counts and saves the last frame as PPM";
     IDLE_CURSOR_HIDE: Bool = "off", App, Experimental, Number,

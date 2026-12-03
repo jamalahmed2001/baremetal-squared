@@ -165,6 +165,14 @@ enum Command {
     },
     /// Show the resolved configuration and check it.
     Config,
+    /// Load an offline GPU frame capture (`BAREMETAL_FRAME_CAPTURE`) and print timing readiness.
+    FrameReplay {
+        /// Capture directory written outside the repo.
+        dir: PathBuf,
+        /// Repeats for a noise band once resource bytes exist (default 5).
+        #[arg(long, default_value_t = 5)]
+        repeats: u32,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -457,6 +465,14 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Config => show_config(),
+        Command::FrameReplay { dir, repeats } => {
+            for line in baremetal_gpu::native::frame_capture::replay_report(&dir, repeats)
+                .map_err(anyhow::Error::msg)?
+            {
+                println!("{line}");
+            }
+            Ok(())
+        }
     }
 }
 

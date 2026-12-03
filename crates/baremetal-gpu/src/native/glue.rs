@@ -2024,6 +2024,7 @@ pub(crate) fn present(queue: This, planes: &[This], token: u64) {
     note_present_gap();
     super::exposure::presented();
     pass_present(resource);
+    super::frame_capture::on_present(RECORDED.load(Ordering::Relaxed));
     let mut records = None;
     let shown = with_title(|t| {
         super::ic_trace::present(t);
