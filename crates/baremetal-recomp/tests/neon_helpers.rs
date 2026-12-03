@@ -15,7 +15,9 @@ fn build_and_run(opt: &str, extra: &[&str]) -> String {
     let dir = workdir(&format!("neon_helpers{opt}{}", extra.concat()));
     write_runtime(&dir);
     let src = dir.join("neon_helpers.c");
-    std::fs::copy(repo_root().join("crates/baremetal-recomp/tests/fixtures/neon_helpers.c"), &src).unwrap();
+    let fixtures = repo_root().join("crates/baremetal-recomp/tests/fixtures");
+    std::fs::copy(fixtures.join("neon_helpers.c"), &src).unwrap();
+    std::fs::copy(fixtures.join("helper_inputs.h"), dir.join("helper_inputs.h")).unwrap();
     let exe = dir.join("neon_helpers");
     run(Command::new("clang")
         .args(["-arch", "arm64", opt, "-ffp-contract=off", "-mcpu=apple-m1"])

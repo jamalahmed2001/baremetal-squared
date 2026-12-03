@@ -69,7 +69,13 @@ pub fn run_both(dir: &Path, driver: &str, unit: &str, args: &[&str]) -> (String,
 }
 
 /// [`run_both`], with `flags` added to the lifted arm64 build (after [`env_cflags`]).
-pub fn run_both_with(dir: &Path, driver: &str, unit: &str, args: &[&str], flags: &[&str]) -> (String, String) {
+pub fn run_both_with(
+    dir: &Path,
+    driver: &str,
+    unit: &str,
+    args: &[&str],
+    flags: &[&str],
+) -> (String, String) {
     write_runtime(dir);
     let (drv, unit_c) = (dir.join(driver), dir.join(unit));
     run(Command::new("clang")

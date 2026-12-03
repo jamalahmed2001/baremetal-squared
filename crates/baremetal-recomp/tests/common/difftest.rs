@@ -7,11 +7,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use super::*;
-use iced_x86::code_asm::*;
-use iced_x86::{BlockEncoderOptions, Decoder, DecoderOptions};
 use baremetal_recomp::analyze::find_jump_tables_with;
 use baremetal_recomp::image::Func;
 use baremetal_recomp::lift::{Ctx, FuncIn, lift_unit};
+use iced_x86::code_asm::*;
+use iced_x86::{BlockEncoderOptions, Decoder, DecoderOptions};
 
 pub const BASE: u64 = 0x1_4000_0000;
 
@@ -362,7 +362,10 @@ pub fn prepare(
     let starts: std::collections::HashSet<u64> = spans.iter().map(|s| BASE + s.0 as u64).collect();
     let is_func = |va: u64| starts.contains(&va);
     // BAREMETAL_LIFT_ABI_SPILL=1 runs the suite with the ABI spill at calls (#745).
-    let code = |va: u64| blob.get(usize::try_from(va.checked_sub(BASE)?).ok()?..).filter(|b| !b.is_empty());
+    let code = |va: u64| {
+        blob.get(usize::try_from(va.checked_sub(BASE)?).ok()?..)
+            .filter(|b| !b.is_empty())
+    };
     let reads = |va: u64| baremetal_recomp::saved_regs::reads_saved(&code, va);
     let fins: Vec<FuncIn> = decoded
         .iter()
@@ -380,7 +383,8 @@ pub fn prepare(
         &Ctx {
             image_base: BASE,
             is_func: &is_func,
-            saved_reads: baremetal_recomp::abi_spill().then_some(&reads as &(dyn Fn(u64) -> bool + Sync)),
+            saved_reads: baremetal_recomp::abi_spill()
+                .then_some(&reads as &(dyn Fn(u64) -> bool + Sync)),
         },
         &fins,
     );
