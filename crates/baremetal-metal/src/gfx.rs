@@ -198,8 +198,8 @@ const STAGE_IN_ATTRIBUTES: usize = 11;
 
 pub struct Heap {
     buf: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
-    kind: HeapKind,
-    count: usize,
+    pub(crate) kind: HeapKind,
+    pub(crate) count: usize,
     guest: guest::HeapState,
     trace_mirrors: bool,
     fast_buffers: bool,
@@ -417,7 +417,7 @@ impl Heap {
     }
 
     /// The allocation entry `index` names, if any.
-    fn entry_resource(&self, index: usize) -> Option<RawRes> {
+    pub(crate) fn entry_resource(&self, index: usize) -> Option<RawRes> {
         match &self.dense {
             Some(dense) => dense.borrow().get(index).map(|(_, r, _)| NonNull::from(ProtocolObject::from_ref(&**r))),
             None => self.refs.borrow().get(&index).map(|r| NonNull::from(ProtocolObject::from_ref(&*r.0))),
@@ -536,9 +536,9 @@ impl Drop for Heap {
 }
 
 pub struct Texture {
-    tex: Retained<ProtocolObject<dyn MTLTexture>>,
+    pub(crate) tex: Retained<ProtocolObject<dyn MTLTexture>>,
     /// What the pixels are as Metal reads them: sizes the CPU transfers' bounds check.
-    format: Format,
+    pub(crate) format: Format,
     /// Number of addressed layers when this texture is used as a render attachment.
     target_layers: usize,
     /// Present reuses the display-value view instead of allocating an sRGB view each frame.

@@ -12,6 +12,12 @@ use std::time::{Duration, Instant};
 
 static ORIGIN: OnceLock<Instant> = OnceLock::new();
 static INTERVALS: Mutex<Tracker<Option<(u64, bool)>>> = Mutex::new(Tracker::new());
+static GPU_NS_HOOK: OnceLock<fn(u64)> = OnceLock::new();
+
+/// Optional sink for each completed command buffer's GPU time (ns), for frame capture.
+pub fn set_gpu_ns_hook(hook: fn(u64)) {
+    let _ = GPU_NS_HOOK.set(hook);
+}
 
 fn host_clock() -> u64 {
     host_nanos(objc2_quartz_core::CACurrentMediaTime())
@@ -651,8 +657,12 @@ pub(crate) fn completed(
     TOTAL.max(Metric::CbLatencyMax, latency);
     submission.execution(gpu_start, gpu_end);
     if valid_timestamps(gpu_start, gpu_end) {
-        TOTAL.add(Metric::Gpu, ((gpu_end - gpu_start) * 1e9) as u64);
+        let ns = ((gpu_end - gpu_start) * 1e9) as u64;
+        TOTAL.add(Metric::Gpu, ns);
         TOTAL.gpu_range((gpu_start * 1e9) as u64, (gpu_end * 1e9) as u64);
+        if let Some(hook) = GPU_NS_HOOK.get() {
+            hook(ns);
+        }
     }
     if valid_timestamps(kernel_start, kernel_end) {
         TOTAL.add(Metric::Kernel, ((kernel_end - kernel_start) * 1e9) as u64);

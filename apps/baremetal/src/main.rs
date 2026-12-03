@@ -163,6 +163,12 @@ enum Command {
         /// Repeats for a noise band once resource bytes exist (default 5).
         #[arg(long, default_value_t = 5)]
         repeats: u32,
+        /// Apply `NAME=val` pairs before Metal init (`COMPUTE_FUSION=1`).
+        #[arg(long, value_delimiter = ',')]
+        switches: Vec<String>,
+        /// Rank each named switch off then on in this process (comma list).
+        #[arg(long, value_delimiter = ',')]
+        rank_switches: Vec<String>,
     },
 }
 
@@ -451,10 +457,29 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Config => show_config(),
-        Command::FrameReplay { dir, repeats } => {
-            for line in baremetal_gpu::native::frame_capture::replay_report(&dir, repeats)
-                .map_err(anyhow::Error::msg)?
-            {
+        Command::FrameReplay {
+            dir,
+            repeats,
+            switches,
+            rank_switches,
+        } => {
+            for sw in &switches {
+                let (k, v) = sw.split_once('=').unwrap_or((sw.as_str(), "1"));
+                let key = if k.starts_with("BAREMETAL_") {
+                    k.to_string()
+                } else {
+                    format!("BAREMETAL_{k}")
+                };
+                // SAFETY: CLI setup before Metal switch sites initialize.
+                unsafe { std::env::set_var(&key, v) };
+            }
+            let lines = if rank_switches.is_empty() {
+                baremetal_gpu::native::frame_capture::replay_report(&dir, repeats)
+            } else {
+                baremetal_gpu::native::frame_capture::replay_rank_switches(&dir, repeats, &rank_switches)
+            }
+            .map_err(anyhow::Error::msg)?;
+            for line in lines {
                 println!("{line}");
             }
             Ok(())
