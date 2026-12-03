@@ -125,6 +125,14 @@ impl L<'_> {
         let scalar = ty.starts_with('s') && ty != "ps";
         let dbl = ty.ends_with('d');
         let (d, wide) = vreg(i.op0_register())?;
+        // VICTORY_LIFT_NATIVE_FMA=1 → n_fma* (always_inline); default → h_fma*.
+        let pref = if std::env::var_os("VICTORY_LIFT_NATIVE_FMA")
+            .is_some_and(|v| v != "0" && v != "false")
+        {
+            "n_fma"
+        } else {
+            "h_fma"
+        };
         // dst = X, op1 = Y, op2 = Z.
         let pick = |x: &str, y: &str, z: &str| match order {
             "132" => (x.to_string(), z.to_string(), y.to_string()),
@@ -140,7 +148,7 @@ impl L<'_> {
             );
             let (ng, sc) = (op.starts_with("nm") as u32, op.ends_with("sub") as u32);
             self.emit(&format!(
-                "x{d} = h_fma_s{}(x{d}, {a}, {b}, {c}, {ng}, {sc}); xh{d} = xz();",
+                "x{d} = {pref}_s{}(x{d}, {a}, {b}, {c}, {ng}, {sc}); xh{d} = xz();",
                 if dbl { 'd' } else { 's' }
             ));
             return Ok(());
@@ -152,10 +160,10 @@ impl L<'_> {
         let (ahi, bhi, chi) = pick(&format!("xh{d}"), &y.1, &z.1);
         let call = |a: &str, b: &str, c: &str| -> R<String> {
             Ok(if op == "maddsub" || op == "msubadd" {
-                format!("h_fmas_{p}({a}, {b}, {c}, {})", (op == "maddsub") as u32)
+                format!("{pref}s_{p}({a}, {b}, {c}, {})", (op == "maddsub") as u32)
             } else {
                 let (ng, sc) = (op.starts_with("nm") as u32, op.ends_with("sub") as u32);
-                format!("h_fma_{p}({a}, {b}, {c}, {ng}, {sc})")
+                format!("{pref}_{p}({a}, {b}, {c}, {ng}, {sc})")
             })
         };
         let s = Self::vset(d, wide, &call(&alo, &blo, &clo)?, &call(&ahi, &bhi, &chi)?);

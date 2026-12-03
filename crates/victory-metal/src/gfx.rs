@@ -2805,9 +2805,13 @@ impl ResourceBackend for Metal {
         }
         debug_assert_eq!(heap.kind, HeapKind::Resource);
         let id = resource_id(t.tex.gpuResourceID());
-        let keep: Res = ProtocolObject::from_ref(&*t.tex).retain();
+        // Buffer-backed textures: keep the buffer resident (texture size reports the whole pool).
+        let keep = match t.tex.buffer() {
+            Some(b) => (ProtocolObject::from_retained(b), Some(t.tex.clone())),
+            None => (ProtocolObject::from_ref(&*t.tex).retain(), None),
+        };
         // IRDescriptorTableSetTexture(entry, tex, minLODClamp, metadata = 0).
-        self.heap_entry(heap, index, [0, id, min_lod.to_bits() as u64], Some(Rc::new((keep, None))), Metric::MirrorImage);
+        self.heap_entry(heap, index, [0, id, min_lod.to_bits() as u64], Some(Rc::new(keep)), Metric::MirrorImage);
     }
 
     fn write_sampler(&self, heap: &Heap, index: usize, s: &Sampler, lod_bias: f32) {
@@ -2875,6 +2879,10 @@ impl ResourceBackend for Metal {
     }
 
     fn texture_bytes(&self, t: &Texture) -> u64 {
+        // Buffer-backed (title over-memory / RT_ONE_COPY): Metal reports the whole buffer size.
+        if t.tex.buffer().is_some() {
+            return 0;
+        }
         MTLResource::allocatedSize(&*t.tex) as u64
     }
 
@@ -3054,6 +3062,9 @@ impl ResourceBackend for Metal {
         let mut usage = MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView;
         if d.unordered_access {
             usage |= MTLTextureUsage::ShaderWrite;
+        }
+        if d.render_target {
+            usage |= MTLTextureUsage::RenderTarget;
         }
         td.setUsage(usage);
         let offset = title as usize - buffer.base as usize;

@@ -42,6 +42,8 @@ mod attachments;
 pub(crate) mod bake;
 #[cfg(target_os = "macos")]
 pub(super) mod over_memory;
+#[cfg(target_os = "macos")]
+pub(super) mod rt_one_copy;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
 pub(crate) const HEAP_READ_KEEP: u64 = 64;
@@ -1595,6 +1597,9 @@ pub struct Tracked<B: ResourceBackend> {
     pub texture: Rc<B::Texture>,
     #[cfg(target_os = "macos")]
     over_memory: Option<over_memory::Mapping>,
+    /// Pitch when a colour RT is Metal-over-title (`VICTORY_RT_ONE_COPY`); no host copy.
+    #[cfg(target_os = "macos")]
+    rt_one: Option<rt_one_copy::Mapping>,
     pub(super) info: TextureInfo,
     /// Which texture this is: its key (an object's address, a placement) names another one later.
     serial: u64,
@@ -1648,6 +1653,7 @@ impl<B: ResourceBackend> Tracked<B> {
     /// A GPU-written texture keeps its GPU contents.
     fn kept_from_memory(&self) -> bool {
         self.is_over_memory()
+            || self.is_rt_one()
             || (self.gpu_written && (self.uploads > 0 || self.info.render_target()))
     }
 
@@ -1656,6 +1662,26 @@ impl<B: ResourceBackend> Tracked<B> {
         return self.over_memory.is_some();
         #[cfg(not(target_os = "macos"))]
         false
+    }
+
+    fn is_rt_one(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.rt_one.is_some();
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
+    /// `(shared, accounted_bytes, dxgi_format)` for `VICTORY_MEMORY_SUMMARY`.
+    pub(super) fn summary_tex_bytes(&self) -> (bool, u64, u32) {
+        #[cfg(target_os = "macos")]
+        if let Some(mapping) = self.over_memory {
+            return (true, mapping.len() as u64, self.info.format);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(mapping) = self.rt_one {
+            return (true, mapping.len() as u64, self.info.format);
+        }
+        (false, self.host_bytes, self.info.format)
     }
 }
 
@@ -2381,6 +2407,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         } else {
             (None, None)
         };
+        #[cfg(target_os = "macos")]
+        let (direct, over_memory, rt_one) = if direct.is_some() {
+            (direct, over_memory, None)
+        } else if let Some((texture, mapping)) = self.over_title_memory(&info, &desc, dropped) {
+            (Some(texture), None, Some(mapping))
+        } else {
+            (direct, over_memory, None)
+        };
         #[cfg(not(target_os = "macos"))]
         let direct: Option<Rc<B::Texture>> = None;
         let is_direct = direct.is_some();
@@ -2414,26 +2448,36 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // Depth-stencil textures are GPU-written depth targets whose CPU tile layout (e.g.
         // 4-byte or 2-byte plane 0) does not match Metal's combined depth-stencil texel layout,
         // so watching or uploading CPU memory cannot produce valid replaceRegion transfers.
+        #[cfg(target_os = "macos")]
+        let skip_rt_watch = rt_one.is_some();
+        #[cfg(not(target_os = "macos"))]
+        let skip_rt_watch = false;
         if !desc.format.is_depth() && !is_direct {
             start_scanner();
             if info.render_target() {
-                // Render targets are not read at first submission (`unloaded`), so the scanner
-                // takes their baseline directly; what the title (CPU, DMA) writes into their
-                // memory afterwards is uploaded when it changes.
-                let pools = self.host.memory();
-                watch(|w| {
-                    w.entries.insert(key, (info.memory as usize, info.size, true, serial));
-                    w.pools.insert(key, pools);
-                });
-                // Debugging (VICTORY_MAGENTA=1): render targets start magenta, so a frame that
-                // stays so was never drawn into, and a black one was drawn black.
-                if env_set!("VICTORY_MAGENTA") {
-                    let m = &info.layout.mips[0];
-                    let n = info.layout.desc.element_bytes as usize;
-                    let row = m.width as usize * n;
-                    let pixel = [0xffu8, 0, 0xff, 0xff];
-                    let linear: Vec<u8> = (0..row * m.height as usize).map(|i| pixel[i % 4]).collect();
-                    self.host.backend.upload_texture(&tex, 0, 0, &linear, row, row * m.height as usize);
+                // Over-title RTs are that memory (linear); nothing to upload / watch from tiles.
+                if !skip_rt_watch {
+                    let pools = self.host.memory();
+                    watch(|w| {
+                        w.entries.insert(key, (info.memory as usize, info.size, true, serial));
+                        w.pools.insert(key, pools);
+                    });
+                    if env_set!("VICTORY_MAGENTA") {
+                        let m = &info.layout.mips[0];
+                        let n = info.layout.desc.element_bytes as usize;
+                        let row = m.width as usize * n;
+                        let pixel = [0xffu8, 0, 0xff, 0xff];
+                        let linear: Vec<u8> =
+                            (0..row * m.height as usize).map(|i| pixel[i % 4]).collect();
+                        self.host.backend.upload_texture(
+                            &tex,
+                            0,
+                            0,
+                            &linear,
+                            row,
+                            row * m.height as usize,
+                        );
+                    }
                 }
             } else {
                 // Sampled textures enter `WATCH` once their first submission read populates `seen`
@@ -2454,6 +2498,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 texture: tex,
                 #[cfg(target_os = "macos")]
                 over_memory,
+                #[cfg(target_os = "macos")]
+                rt_one,
                 info,
                 serial,
                 last: None,
@@ -2567,6 +2613,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if self.textures.get(&key).is_some_and(Tracked::is_over_memory) {
             let pools = self.host.memory();
             self.refresh_over_memory(key, &pools);
+        }
+        #[cfg(target_os = "macos")]
+        if self.textures.get(&key).is_some_and(Tracked::is_rt_one) {
+            let pools = self.host.memory();
+            self.refresh_rt_one_copy(key, &pools);
         }
         let serial = self.budget.serial;
         let epoch = self.gpu_epoch;
@@ -3566,6 +3617,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.jobs(self.filter_change_proportional(keys_to_sync(&unloaded, &dirty), &unloaded, &confirmed))
     }
 
+    /// Sync without probing (`VICTORY_PROBES_ASYNC` while the probe worker is busy): dirty + unloaded.
+    #[cfg(target_os = "macos")]
+    pub(super) fn dirty_jobs(&mut self) -> Vec<Job> {
+        let dirty = self.begin_sync();
+        let confirmed = dirty.clone();
+        let unloaded = std::mem::take(&mut self.unloaded);
+        self.jobs(self.filter_change_proportional(keys_to_sync(&unloaded, &dirty), &unloaded, &confirmed))
+    }
+
     /// Staging ranges the platform write watch may arm: `(key, start, end)` from watched textures.
     #[cfg(target_os = "macos")]
     pub(crate) fn texture_watch_ranges(&self) -> Vec<(usize, usize, usize)> {
@@ -4135,10 +4195,30 @@ pub(super) struct ProbeJobs {
     serial: u64,
     rounds: [Vec<ProbeJob>; 2],
 }
+
+#[cfg(target_os = "macos")]
+impl ProbeJobs {
+    pub(super) fn empty(memory: Arc<PoolTable>, serial: u64) -> ProbeJobs {
+        ProbeJobs {
+            memory,
+            serial,
+            rounds: [Vec::new(), Vec::new()],
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(super) struct ProbeResults {
     serial: u64,
     rounds: [Vec<(ProbeJob, ProbeSample)>; 2],
+}
+
+#[cfg(target_os = "macos")]
+impl ProbeResults {
+    #[cfg(test)]
+    pub(super) fn serial_for_tests(&self) -> u64 {
+        self.serial
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -4779,6 +4859,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// references are all there are: `Title::textures` and the host's resources).
     fn evictable(&self, key: usize, t: &Tracked<B>) -> bool {
         !t.is_over_memory()
+            && !t.is_rt_one()
             && self.holds_only_memory(key, t)
             && Rc::strong_count(&t.texture) <= 2
             && !self.host.texture_in_use(key)
@@ -5045,6 +5126,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             } else if self.host.texture_in_use(key) {
                 shown += t.host_bytes;
                 if !t.is_over_memory()
+                    && !t.is_rt_one()
                     && self.holds_only_memory(key, t)
                     && Rc::strong_count(&t.texture) <= 2
                     && self.retired_epoch > 0
@@ -6023,6 +6105,8 @@ mod tests {
             texture: Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 4, 4)),
             #[cfg(target_os = "macos")]
             over_memory: None,
+            #[cfg(target_os = "macos")]
+            rt_one: None,
             used: 0,
             info: TextureInfo {
                 dimension: Dimension::Tex2d,
@@ -6186,6 +6270,8 @@ mod tests {
                         texture: Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 128, 128)),
                         #[cfg(target_os = "macos")]
                         over_memory: None,
+                        #[cfg(target_os = "macos")]
+                        rt_one: None,
                         used: 0,
                         info: TextureInfo {
                             dimension: Dimension::Tex2d,
@@ -6445,6 +6531,8 @@ mod offlock_probe_tests {
             texture: Rc::new(key),
             #[cfg(target_os = "macos")]
             over_memory: None,
+            #[cfg(target_os = "macos")]
+            rt_one: None,
             info: TextureInfo {
                 dimension: Dimension::Tex2d, format: 28, width: 4, height: 4, depth_or_layers: 1,
                 flags: 0, layout, memory: memory.as_ptr(), size: memory.len(),

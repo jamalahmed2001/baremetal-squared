@@ -1253,6 +1253,154 @@ fn apply_drew() {
     }
 }
 
+/// `VICTORY_PROBES_ASYNC=1`: off-lock probe reads on a worker so submit never waits for them.
+#[cfg(target_os = "macos")]
+struct ProbeWorker {
+    jobs: Mutex<std::sync::mpsc::Sender<super::textures::ProbeJobs>>,
+    results: Mutex<std::sync::mpsc::Receiver<super::textures::ProbeResults>>,
+    busy: AtomicBool,
+    /// Results/jobs channel died: stop using the worker; submit falls back to sync offlock probes.
+    dead: AtomicBool,
+}
+
+#[cfg(target_os = "macos")]
+impl ProbeWorker {
+    fn alive(&self) -> bool {
+        !self.dead.load(Ordering::Acquire)
+    }
+
+    fn mark_dead(&self) {
+        if !self.dead.swap(true, Ordering::AcqRel) {
+            tracing::warn!("victory probes worker died; falling back to sync off-lock probes");
+        }
+    }
+
+    fn take_finished(&self) -> Option<super::textures::ProbeResults> {
+        use std::sync::mpsc::TryRecvError;
+        match self.results.lock().unwrap_or_else(|e| e.into_inner()).try_recv() {
+            Ok(r) => {
+                self.busy.store(false, Ordering::Release);
+                Some(r)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                // Fail closed: clear busy and stop using this worker (sync offlock path next).
+                self.busy.store(false, Ordering::Release);
+                self.mark_dead();
+                None
+            }
+        }
+    }
+
+    fn idle(&self) -> bool {
+        !self.busy.load(Ordering::Acquire)
+    }
+
+    fn hand_over(&self, jobs: super::textures::ProbeJobs) {
+        self.busy.store(true, Ordering::Release);
+        if self.jobs.lock().unwrap_or_else(|e| e.into_inner()).send(jobs).is_err() {
+            self.busy.store(false, Ordering::Release);
+            self.mark_dead();
+        }
+    }
+
+    fn spawn() -> Option<ProbeWorker> {
+        let (jobs_tx, jobs_rx) = std::sync::mpsc::channel::<super::textures::ProbeJobs>();
+        let (results_tx, results_rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("victory probes".into())
+            .spawn(move || {
+                for jobs in jobs_rx {
+                    let timer = Timer::new(Metric::SyncProbe);
+                    let results = super::textures::read_probes(jobs);
+                    drop(timer);
+                    if results_tx.send(results).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(ProbeWorker {
+            jobs: Mutex::new(jobs_tx),
+            results: Mutex::new(results_rx),
+            busy: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
+        })
+    }
+
+    /// Drop the jobs sender so the worker thread exits and the results channel disconnects.
+    #[cfg(test)]
+    fn kill_for_test(&self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(rx);
+        let old = std::mem::replace(&mut *self.jobs.lock().unwrap_or_else(|e| e.into_inner()), tx);
+        drop(old);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_worker() -> Option<&'static ProbeWorker> {
+    static WORKER: OnceLock<Option<ProbeWorker>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            if cfg!(test) || std::env::var("VICTORY_PROBES_ASYNC").as_deref() != Ok("1") {
+                return None;
+            }
+            ProbeWorker::spawn()
+        })
+        .as_ref()
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn probe_worker_takes_a_round_without_blocking_and_hands_results_back() {
+    let w = ProbeWorker::spawn().expect("worker thread");
+    assert!(w.idle());
+    assert!(w.take_finished().is_none(), "nothing handed over yet");
+    w.hand_over(super::textures::ProbeJobs::empty(pools().clone(), 7));
+    assert!(!w.idle(), "busy until its results are taken");
+    let started = std::time::Instant::now();
+    let results = loop {
+        if let Some(r) = w.take_finished() {
+            break r;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "no results"
+        );
+        std::thread::yield_now();
+    };
+    assert_eq!(results.serial_for_tests(), 7);
+    assert!(w.idle(), "idle again once the results are taken");
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn probe_worker_disconnected_fails_closed_and_clears_busy() {
+    let w = ProbeWorker::spawn().expect("worker thread");
+    w.hand_over(super::textures::ProbeJobs::empty(pools().clone(), 3));
+    assert!(!w.idle(), "busy while a round is in flight");
+    w.kill_for_test();
+    let started = std::time::Instant::now();
+    // In-flight round may still deliver once; after the thread exits, Disconnected marks dead.
+    loop {
+        let _ = w.take_finished();
+        if !w.alive() {
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "worker never marked dead"
+        );
+        std::thread::yield_now();
+    }
+    assert!(w.idle(), "busy cleared on Disconnected");
+    assert!(!w.alive(), "dead worker is not reused");
+    assert!(w.take_finished().is_none());
+    assert!(w.idle());
+    assert!(!w.alive());
+}
+
 fn submit_now(queue: This, lists: &mut Lists<'_>) {
     // One submission at a time; PresentX shares SUBMIT_ORDER so it cannot show a buffer mid-prepare.
     let order_wait = Timer::new(Metric::OrderWait);
@@ -1309,20 +1457,49 @@ fn submit_now(queue: This, lists: &mut Lists<'_>) {
             }
             named = with_title_kind(Metric::HoldSync, |t| t.keep_named_keys(keys)).unwrap_or_default();
         }
+        // VICTORY_PROBES_ASYNC=1 (+ SYNC_PROBES_OFFLOCK): worker reads; apply finished; hand if idle.
+        // Disconnected marks dead inside take_finished; re-filter so that submit uses sync offlock.
+        #[cfg(target_os = "macos")]
+        let worker_slot = offlock_probes.then(probe_worker).flatten();
+        #[cfg(target_os = "macos")]
+        let finished = worker_slot.filter(|w| w.alive()).and_then(ProbeWorker::take_finished);
+        #[cfg(target_os = "macos")]
+        let worker = worker_slot.filter(|w| w.alive());
+        #[cfg(target_os = "macos")]
+        let hand_over = worker.is_some_and(ProbeWorker::idle);
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
-            let jobs = if offlock_probes {
+            #[cfg(target_os = "macos")]
+            let jobs = if let Some(w) = worker {
+                let mut earlier = finished.map(|results| t.apply_probes(results)).unwrap_or_default();
+                let mut next = if hand_over {
+                    let (initial, snapshot) = t.probe_jobs();
+                    w.hand_over(snapshot);
+                    initial
+                } else {
+                    t.dirty_jobs()
+                };
+                earlier.extend(next.drain(..));
+                earlier
+            } else if offlock_probes {
                 let (jobs, snapshot) = t.probe_jobs();
                 probes = Some(snapshot);
                 jobs
             } else {
                 t.sync_jobs()
             };
+            #[cfg(not(target_os = "macos"))]
+            let jobs = t.sync_jobs();
             if jobs.is_empty() && probes.is_none() {
                 handoff.arm();
             }
             jobs
         })
         .unwrap_or_default();
+        #[cfg(target_os = "macos")]
+        if worker.is_some() {
+            let mut keys = std::collections::HashSet::new();
+            jobs.retain(|j| keys.insert(j.key));
+        }
         if let Some(probes) = probes {
             let timer = Timer::new(Metric::SyncProbe);
             let results = super::textures::read_probes(probes);
@@ -3978,6 +4155,13 @@ fn memory_summary_line(presented: u64) {
                     metal_heap_mib = 0u64,
                     metal_heap_gap_mib = 0u64,
                     metal_own_buf_mib = 0u64,
+                    over_mem_mib = 0u64,
+                    copy_tex_mib = 0u64,
+                    over_fmt_mib = "",
+                    copy_fmt_mib = "",
+                    rt_one_refuse_n = 0u64,
+                    rt_one_refuse_mib = 0u64,
+                    rt_one_ok_mib = 0u64,
                     malloc_mib,
                     mirror_cache_n = 0usize,
                     host_own_mib = 0u64,
@@ -4009,8 +4193,25 @@ fn memory_summary_line(presented: u64) {
             let mut metal_tex = 0u64;
             let mut metal_rt = 0u64;
             let mut metal_ml_elig = 0u64;
+            let mut over_mem = 0u64;
+            let mut copy_tex = 0u64;
+            let mut over_by_fmt = std::collections::BTreeMap::<u32, u64>::new();
+            let mut copy_by_fmt = std::collections::BTreeMap::<u32, u64>::new();
+            #[cfg(target_os = "macos")]
+            let (rt_one_refuse_n, rt_one_refuse_mib, rt_one_ok_mib) =
+                super::textures::rt_one_copy::refusal_stats();
+            #[cfg(not(target_os = "macos"))]
+            let (rt_one_refuse_n, rt_one_refuse_mib, rt_one_ok_mib) = (0u64, 0u64, 0u64);
             let mut seen = std::collections::HashSet::new();
             for ttex in t.textures.values() {
+                let (shared, accounted, fmt) = ttex.summary_tex_bytes();
+                if shared {
+                    over_mem += accounted;
+                    *over_by_fmt.entry(fmt).or_default() += accounted;
+                } else {
+                    copy_tex += accounted;
+                    *copy_by_fmt.entry(fmt).or_default() += accounted;
+                }
                 let ptr = std::rc::Rc::as_ptr(&ttex.texture);
                 if !seen.insert(ptr) {
                     continue;
@@ -4032,6 +4233,12 @@ fn memory_summary_line(presented: u64) {
             let metal_tex_mib = metal_tex >> 20;
             let metal_buf_mib = metal_all.saturating_sub(metal_tex) >> 20;
             let (mirror_cache_n, host_own_mib, entry_pages) = t.host.host_memory_counters();
+            let fmt_mib = |m: &std::collections::BTreeMap<u32, u64>| -> String {
+                m.iter()
+                    .map(|(f, b)| format!("{f}:{}", b >> 20))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
             (
                 title_touched_mib,
                 title_resident_mib,
@@ -4047,10 +4254,18 @@ fn memory_summary_line(presented: u64) {
                 mirror_cache_n,
                 host_own_mib,
                 entry_pages,
+                over_mem >> 20,
+                copy_tex >> 20,
+                fmt_mib(&over_by_fmt),
+                fmt_mib(&copy_by_fmt),
+                rt_one_refuse_n,
+                rt_one_refuse_mib,
+                rt_one_ok_mib,
             )
         }
         Err(_) => (
             0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0usize, 0u64, 0usize,
+            0u64, 0u64, String::new(), String::new(), 0u64, 0u64, 0u64,
         ),
     };
     let (
@@ -4068,6 +4283,13 @@ fn memory_summary_line(presented: u64) {
         mirror_cache_n,
         host_own_mib,
         entry_pages,
+        over_mem_mib,
+        copy_tex_mib,
+        over_fmt_mib,
+        copy_fmt_mib,
+        rt_one_refuse_n,
+        rt_one_refuse_mib,
+        rt_one_ok_mib,
     ) = snap;
     tracing::info!(
         presented,
@@ -4083,6 +4305,13 @@ fn memory_summary_line(presented: u64) {
         metal_heap_mib,
         metal_heap_gap_mib,
         metal_own_buf_mib,
+        over_mem_mib,
+        copy_tex_mib,
+        over_fmt_mib = over_fmt_mib.as_str(),
+        copy_fmt_mib = copy_fmt_mib.as_str(),
+        rt_one_refuse_n,
+        rt_one_refuse_mib,
+        rt_one_ok_mib,
         malloc_mib,
         mirror_cache_n,
         host_own_mib,

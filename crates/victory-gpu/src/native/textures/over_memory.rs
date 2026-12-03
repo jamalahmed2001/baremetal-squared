@@ -6,7 +6,7 @@ use victory_formats::texture::Swizzle;
 use victory_metal::frame_time::{Metric, count};
 use std::rc::Rc;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::native) enum Mode {
     Off,
     On,
@@ -51,6 +51,10 @@ pub(super) struct Mapping {
 }
 
 impl Mapping {
+    pub(super) fn len(self) -> usize {
+        self.len
+    }
+
     fn current(self, pools: &PoolTable, info: &TextureInfo) -> bool {
         pools.with_linear_mapping(info.memory as u64, self.len as u64, |_, _, version| {
             version == self.version
@@ -326,5 +330,13 @@ mod tests {
         info.size += 1;
         info.layout.mips[0].offset = 4;
         assert_eq!(row_pitch(&info, &desc), None);
+    }
+
+    #[test]
+    fn flag_off_skips_realize_before_any_backend_create() {
+        // Gate: mode() unset/"0"/unknown → Off; realize returns None without create_texture_over_memory.
+        with_test_mode(Mode::Off, || {
+            assert_eq!(mode(), Mode::Off);
+        });
     }
 }

@@ -341,6 +341,14 @@ static inline X128 h_fma_sd(X128 d, X128 a, X128 b, X128 c, int ng, int sc) { d.
 static inline X128 h_fmas_ps(X128 a, X128 b, X128 c, int sub) { X128 r; LP(4) r.f[k] = fma1f(a.f[k], b.f[k], c.f[k], 0, (k & 1) != sub); return r; }
 static inline X128 h_fmas_pd(X128 a, X128 b, X128 c, int sub) { X128 r; LP(2) r.g[k] = fma1d(a.g[k], b.g[k], c.g[k], 0, (k & 1) != sub); return r; }
 
+/* VICTORY_LIFT_NATIVE_FMA=1: decls only; bodies in librt rt_fma.c (always_inline blew ld64). */
+X128 n_fma_ps(X128 a, X128 b, X128 c, int ng, int sc);
+X128 n_fma_pd(X128 a, X128 b, X128 c, int ng, int sc);
+X128 n_fma_ss(X128 d, X128 a, X128 b, X128 c, int ng, int sc);
+X128 n_fma_sd(X128 d, X128 a, X128 b, X128 c, int ng, int sc);
+X128 n_fmas_ps(X128 a, X128 b, X128 c, int sub);
+X128 n_fmas_pd(X128 a, X128 b, X128 c, int sub);
+
 /* ---- AES-NI, PCLMULQDQ, phminposuw, SSE4a ----
  * On arm64 AES and carry-less multiply are the ARM crypto extensions (the `aes` feature covers
  * PMULL.64). x86 AESENC is ShiftRows/SubBytes/MixColumns then xor key; ARM AESE xors the key first
