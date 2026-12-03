@@ -604,6 +604,48 @@ mod tests {
     use objc2_metal::{MTLDevice, MTLLibrary};
 
     #[test]
+    fn diagnostics_fallback_only_when_trace_fails_is_on() {
+        let Ok(mut metal) = Metal::new() else {
+            crate::msc::skip_or_fail("diagnostics gate test requires Metal");
+            return;
+        };
+        if mode() == Mode::Off {
+            return;
+        }
+        metal.trace_fails = false;
+        metal.pass_timing = None;
+        metal.gate_stats = None;
+        assert!(preparation_enabled(&metal));
+        assert_ne!(ordered_reason(&metal), Fallback::Diagnostics);
+        metal.trace_fails = true;
+        assert!(!preparation_enabled(&metal));
+        assert_eq!(ordered_reason(&metal), Fallback::Diagnostics);
+    }
+
+    #[test]
+    fn encode_lane_records_worker_submissions_when_admitted() {
+        let Ok(metal) = Metal::new() else {
+            crate::msc::skip_or_fail("encode admission test requires Metal");
+            return;
+        };
+        let queue = metal.create_queue().unwrap();
+        let done = metal.create_fence(0).unwrap();
+        let work = PassSubmission {
+            passes: &[],
+            waits: &[],
+            signals: &[(&done, 1)],
+        };
+        let packet = OwnedPassPacket::capture(&work, vec![]).unwrap();
+        encode_worker::enqueue(&metal, &queue, packet, 0, true)
+            .expect("worker admit")
+            .expect("signal packet");
+        assert!(
+            metal.wait(&done, 1, 5_000),
+            "admitted encode lane must submit Signals (encode_worker_submissions > 0)"
+        );
+    }
+
+    #[test]
     fn raw_publisher_checks_leases_and_worker_commits_before_following_signal() {
         let _flight = super::super::FLIGHTS_IN_TESTS
             .read()

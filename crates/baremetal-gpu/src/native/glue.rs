@@ -828,6 +828,9 @@ fn render_worker() -> Option<&'static FrameFifo> {
 
 fn enqueue_frame(w: &FrameFifo, piece: FramePiece) {
     let timer = Timer::new(Metric::SubmitEnqueue);
+    if let FramePiece::Signal { fence, value, .. } = &piece {
+        note_unsubmitted_signal(*fence, *value);
+    }
     let frame = Frame {
         id: super::pipeline::next_frame_id(),
         piece,
@@ -881,9 +884,12 @@ fn run_frame(frame: Frame) {
             }
         }
         FramePiece::Signal { queue, fence, initial, value } => {
+            clear_unsubmitted_signal(fence, value);
             with_title_kind(Metric::HoldFence, |t| {
                 let _ = t.ensure_queue(queue);
                 t.signal_queue(queue, fence, initial, value);
+                let reached = t.fence_value(fence, initial);
+                crate::fence::sync_host(fence as This, reached);
             });
         }
         FramePiece::Wait { queue, fence, initial, value } => {
@@ -1174,17 +1180,19 @@ pub(crate) fn fence_signal(fence: This, value: u64) -> bool {
     .is_some()
 }
 
-/// Syncs fence `fence`'s completed value from the host, queues pumped first.
+/// Syncs fence `fence`'s completed value from the host when TITLE is free.
+/// Never drains the render/encode FIFO: shared fence state is advanced by those threads.
 pub(crate) fn fence_poll(fence: This) {
     frame_time::count(Metric::FencePolls, 1);
-    // s314: drain owned Frame FIFO so a queued Queue::Signal is visible to GetCompletedValue.
-    drain_render_for_fence();
+    warn_if_unsubmitted_wait(fence as usize, crate::fence::completed_value(fence).saturating_add(1));
     let initial = crate::fence::initial(fence);
-    with_title_kind(Metric::HoldFence, |t| {
-        t.pump();
-        let value = t.fence_value(fence as usize, initial);
-        crate::fence::sync_host(fence, value);
-    });
+    if let Some(mut guard) = try_lock_kind(Metric::HoldFence) {
+        if let Some(t) = guard.as_mut() {
+            t.0.pump();
+            let value = t.0.fence_value(fence as usize, initial);
+            crate::fence::sync_host(fence, value);
+        }
+    }
 }
 
 /// `GetCompletedValue` of a fence that has no GPU behind it yet: nothing to ask.
@@ -1195,32 +1203,67 @@ pub(crate) fn fence_released(fence: This) {
     with_title_kind(Metric::HoldResource, |t| t.forget_fence(fence as usize));
 }
 
-/// Blocks until fence `fence` reaches `value` (the title's `SetEventOnCompletion` with no event):
-/// held work keeps moving while it waits. False after `timeout`.
+/// Blocks until fence `fence` reaches `value` (the title's `SetEventOnCompletion` with no event).
+/// Waits on the shared fence object only; does not drain render/encode or require TITLE.
 pub(crate) fn fence_wait(fence: This, value: u64, timeout: std::time::Duration) -> bool {
     let _wait = Timer::counted(Metric::FenceWait, Metric::FenceWaits);
+    warn_if_unsubmitted_wait(fence as usize, value);
     let initial = crate::fence::initial(fence);
     let start = std::time::Instant::now();
-    loop {
-        drain_render_for_fence();
-        match with_title_kind(Metric::HoldFence, |t| t.try_wait(fence as usize, initial, value)) {
-            Some(true) => return true,
-            None => return false,
-            Some(false) => {}
+    // Try-lock only: a blocking TITLE take here would deadlock if render holds TITLE.
+    if let Some(mut guard) = try_lock_kind(Metric::HoldFence) {
+        if let Some(t) = guard.as_mut() {
+            t.0.pump();
+            let now = t.0.fence_value(fence as usize, initial);
+            crate::fence::sync_host(fence, now);
         }
-        if start.elapsed() >= timeout {
-            return false;
+    }
+    if crate::fence::completed_value(fence) >= value {
+        return true;
+    }
+    let left = timeout.saturating_sub(start.elapsed());
+    crate::fence::wait_until(fence, value, left)
+}
+
+fn unsubmitted_signals() -> std::sync::MutexGuard<'static, std::collections::HashMap<usize, Vec<u64>>> {
+    static UNSUBMITTED: OnceLock<Mutex<std::collections::HashMap<usize, Vec<u64>>>> = OnceLock::new();
+    UNSUBMITTED
+        .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn note_unsubmitted_signal(fence: usize, value: u64) {
+    unsubmitted_signals().entry(fence).or_default().push(value);
+}
+
+fn clear_unsubmitted_signal(fence: usize, value: u64) {
+    let mut pending = unsubmitted_signals();
+    if let Some(values) = pending.get_mut(&fence) {
+        if let Some(i) = values.iter().position(|&v| v == value) {
+            values.swap_remove(i);
         }
-        std::thread::sleep(std::time::Duration::from_micros(200));
+        if values.is_empty() {
+            pending.remove(&fence);
+        }
     }
 }
 
-fn drain_render_for_fence() {
-    let Some(w) = render_worker() else {
-        return;
-    };
-    frame_time::count(Metric::FenceFifoDrain, 1);
-    flush_render(w);
+fn warn_if_unsubmitted_wait(fence: usize, value: u64) {
+    let pending = unsubmitted_signals();
+    if pending
+        .get(&fence)
+        .is_some_and(|values| values.iter().any(|&v| v == value))
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::debug!(
+                fence,
+                value,
+                "fence wait while its Queue::Signal is still unsubmitted on the render FIFO"
+            );
+        });
+    }
 }
 
 // --- present ---

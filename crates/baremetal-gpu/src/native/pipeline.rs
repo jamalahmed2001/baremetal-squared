@@ -339,17 +339,21 @@ mod tests {
     }
 
     #[test]
-    fn blocking_wait_requires_fifo_flush_to_see_queued_signal() {
+    fn shared_fence_advances_without_fifo_flush() {
         use std::sync::atomic::{AtomicU64, Ordering};
         let value = Arc::new(AtomicU64::new(0));
-        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let go = Arc::new(Condvar::new());
+        let ready = Arc::new(Mutex::new(false));
         let (started_tx, started_rx) = mpsc::channel::<()>();
         let stored = value.clone();
+        let wake = go.clone();
+        let mark = ready.clone();
         let fifo = FrameFifo::spawn(move |frame| match frame.piece {
             FramePiece::Signal { value: v, .. } => {
                 let _ = started_tx.send(());
-                let _ = release_rx.recv();
                 stored.store(v, Ordering::Release);
+                *mark.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                wake.notify_all();
             }
             FramePiece::Flush(done) => {
                 let _ = done.send(());
@@ -372,26 +376,80 @@ mod tests {
         started_rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("signal reached the render thread");
-        assert_eq!(
-            value.load(Ordering::Acquire),
-            0,
-            "poll without flush must not see a Signal still blocked on the encode lane"
-        );
-        release_tx.send(()).unwrap();
+        let mut done = ready.lock().unwrap_or_else(|e| e.into_inner());
+        let start = std::time::Instant::now();
+        while !*done {
+            let (guard, timed) = go
+                .wait_timeout(done, std::time::Duration::from_secs(2))
+                .unwrap_or_else(|e| e.into_inner());
+            done = guard;
+            assert!(
+                !timed.timed_out() || *done,
+                "shared completion must wake without a FIFO flush"
+            );
+            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        }
+        assert_eq!(value.load(Ordering::Acquire), 7);
+    }
+
+    #[test]
+    fn drain_wait_deadlocks_behind_full_present_depth() {
+        let (block_tx, block_rx) = mpsc::channel::<()>();
+        let (present_started_tx, present_started_rx) = mpsc::channel::<()>();
+        let (flush_started_tx, flush_started_rx) = mpsc::channel::<()>();
+        let fifo = FrameFifo::spawn(move |frame| match frame.piece {
+            FramePiece::Present { .. } => {
+                let _ = present_started_tx.send(());
+                let _ = block_rx.recv();
+            }
+            FramePiece::Flush(done) => {
+                let _ = flush_started_tx.send(());
+                let _ = done.send(());
+            }
+            _ => {}
+        })
+        .expect("worker");
+        for id in 1..=2 {
+            assert!(
+                fifo.push(Frame {
+                    id,
+                    piece: FramePiece::Present {
+                        queue: 0,
+                        keys: vec![],
+                        lease: None,
+                    },
+                })
+                .is_ok()
+            );
+        }
+        present_started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("first present");
         let (tx, rx) = mpsc::channel();
         assert!(
             fifo.push(Frame {
-                id: 2,
+                id: 3,
                 piece: FramePiece::Flush(tx),
             })
             .is_ok()
         );
-        rx.recv_timeout(std::time::Duration::from_secs(2))
-            .expect("flush");
-        assert_eq!(
-            value.load(Ordering::Acquire),
-            7,
-            "flush must drain the queued Signal before a CPU wait returns"
+        assert!(
+            flush_started_rx
+                .recv_timeout(std::time::Duration::from_millis(80))
+                .is_err(),
+            "old drain-behind-present design must stall while present holds the render thread"
         );
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(20))
+                .is_err(),
+            "flush ack must not return while presents block the FIFO"
+        );
+        block_tx.send(()).unwrap();
+        block_tx.send(()).unwrap();
+        flush_started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("flush after presents");
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("flush ack");
     }
 }

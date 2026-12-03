@@ -134,6 +134,15 @@ fn private_targets() -> usize {
     width
 }
 
+/// `BAREMETAL_TRACE_GPU_FAILS=0/off/false` must not open the diagnostics encode gate.
+fn trace_fails_enabled(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        None | Some("") | Some("0") => false,
+        Some(t) if t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("false") => false,
+        Some(_) => true,
+    }
+}
+
 /// `BAREMETAL_GPU_NULL`: 0 off, 1 skip commit, 2 empty commit. Other values warn and stay off.
 fn gpu_null_mode() -> u8 {
     let Ok(raw) = baremetal_core::switches::GPU_NULL.var() else {
@@ -688,9 +697,16 @@ impl Metal {
             compiling_render: Default::default(),
             trace_fails: {
                 since_start();
-                std::env::var_os("BAREMETAL_TRACE_GPU_FAILS").is_some()
+                trace_fails_enabled(std::env::var("BAREMETAL_TRACE_GPU_FAILS").ok().as_deref())
             },
-            encoder_status: std::env::var("BAREMETAL_TRACE_GPU_FAILS").map_or(true, |v| v.trim() != "names"),
+            encoder_status: {
+                let v = std::env::var("BAREMETAL_TRACE_GPU_FAILS").ok();
+                match v.as_deref().map(str::trim) {
+                    None => true,
+                    Some("names") => false,
+                    Some(t) => trace_fails_enabled(Some(t)),
+                }
+            },
             passes_per_buffer: std::env::var("BAREMETAL_PASSES_PER_BUFFER")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -1480,6 +1496,17 @@ mod tests {
         assert!(!super::texbuf_window_on(true, false));
         assert!(!super::texbuf_window_on(false, true));
         assert!(!super::texbuf_window_on(false, false));
+    }
+
+    #[test]
+    fn trace_fails_zero_does_not_trip_diagnostics_gate() {
+        assert!(!super::trace_fails_enabled(None));
+        assert!(!super::trace_fails_enabled(Some("")));
+        assert!(!super::trace_fails_enabled(Some("0")));
+        assert!(!super::trace_fails_enabled(Some("off")));
+        assert!(!super::trace_fails_enabled(Some("false")));
+        assert!(super::trace_fails_enabled(Some("1")));
+        assert!(super::trace_fails_enabled(Some("names")));
     }
 
     /// A compute pipeline's crash memo is apart with a converter target, and as before without

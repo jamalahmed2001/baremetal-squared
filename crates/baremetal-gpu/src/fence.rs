@@ -3,8 +3,9 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -32,12 +33,14 @@ pub(crate) const FENCE_IIDS: [Iid; 5] = [
 struct Fence {
     object: Object,
     /// Titles also read it straight from memory, at the fence's GPU
-    /// address.
+    /// address. Shared completion: render/encode advance this; game waits on it.
     value: AtomicU64,
     flags: u32,
     /// Events to set once the value reaches theirs (handles as integers),
-    /// and since when.
-    waiters: Mutex<Vec<(u64, usize, std::time::Instant)>>,
+    /// and since when. Also the mutex for [`go`].
+    waiters: Mutex<Vec<(u64, usize, Instant)>>,
+    /// Wakes CPU waits when [`value`] advances (owned by neither game nor render).
+    go: Condvar,
     /// The value it was made with: the native host's fence starts there.
     #[cfg(target_os = "macos")]
     initial: u64,
@@ -61,6 +64,7 @@ pub(crate) extern "system" fn create(
         value: AtomicU64::new(initial),
         flags,
         waiters: Mutex::new(Vec::new()),
+        go: Condvar::new(),
         #[cfg(target_os = "macos")]
         initial,
     });
@@ -189,7 +193,39 @@ fn set_if(this: This, wanted: impl Fn(u64) -> bool, value: u64) -> HRESULT {
         }
         !reached
     });
+    fence.go.notify_all();
     S_OK
+}
+
+/// Blocks until the shared completed value reaches `want`, without draining render/encode.
+#[cfg(target_os = "macos")]
+pub(crate) fn wait_until(this: This, want: u64, timeout: Duration) -> bool {
+    let fence = fence(this);
+    let start = Instant::now();
+    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if fence.value.load(Ordering::Acquire) >= want {
+            return true;
+        }
+        let left = timeout.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return false;
+        }
+        let (guard, timed) = fence
+            .go
+            .wait_timeout(waiters, left)
+            .unwrap_or_else(|e| e.into_inner());
+        waiters = guard;
+        if timed.timed_out() && fence.value.load(Ordering::Acquire) < want {
+            return false;
+        }
+    }
+}
+
+/// Current shared completed value (no TITLE, no FIFO drain).
+#[cfg(target_os = "macos")]
+pub(crate) fn completed_value(this: This) -> u64 {
+    fence(this).value.load(Ordering::Acquire)
 }
 
 /// Events the title waited on for a fence value, and their summed waits in
