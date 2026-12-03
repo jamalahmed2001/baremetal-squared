@@ -5,13 +5,14 @@ use super::*;
 /// Native descriptor snapshots, kept here so the platform-neutral backend API need not change.
 /// A snapshot owns everything needed to replay the entry after its original slot is overwritten.
 pub trait DescriptorBackend: GraphicsBackend {
-    type Descriptor;
+    type Descriptor: Clone;
     /// Raw argument words, where the backend exposes the descriptor layout used by batch check.
     fn argument_words(&self, _heap: &Self::Heap, _index: usize) -> Option<[u64; 3]> {
         None
     }
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor;
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor);
+    fn descriptor_with_words(&self, entry: &Self::Descriptor, words: [u64; 3]) -> Self::Descriptor;
 }
 
 #[cfg(target_os = "macos")]
@@ -25,6 +26,9 @@ impl DescriptorBackend for victory_metal::metal::Metal {
     }
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor) {
         self.write_descriptor(heap, index, entry);
+    }
+    fn descriptor_with_words(&self, entry: &Self::Descriptor, words: [u64; 3]) -> Self::Descriptor {
+        entry.with_words(words)
     }
 }
 

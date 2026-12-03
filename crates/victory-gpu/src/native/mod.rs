@@ -55,6 +55,7 @@ pub mod host_replay;
 pub(crate) mod sync_model;
 #[cfg(target_os = "macos")]
 pub(crate) mod heap_mirror;
+pub(crate) mod inplace_entries;
 pub mod host;
 pub mod list;
 pub mod memory;
