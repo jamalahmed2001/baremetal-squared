@@ -17,6 +17,7 @@ mod buffer_batch;
 mod clear_fold;
 mod compute_barriers;
 mod sealed_heap;
+mod transient;
 pub use sealed_heap::SealedHeap;
 use objc2::Message;
 use objc2::rc::Retained;
@@ -2182,8 +2183,18 @@ impl ResourceBackend for Metal {
         if d.render_target {
             usage |= MTLTextureUsage::RenderTarget;
         }
+        let memoryless = self.transient_targets && transient::create_eligible(d);
+        if memoryless {
+            usage = MTLTextureUsage::RenderTarget;
+        }
         td.setUsage(usage);
-        td.setStorageMode(if self.private_target(d) { MTLStorageMode::Private } else { MTLStorageMode::Shared });
+        td.setStorageMode(if memoryless {
+            MTLStorageMode::Memoryless
+        } else if self.private_target(d) {
+            MTLStorageMode::Private
+        } else {
+            MTLStorageMode::Shared
+        });
         self.apply_texture_hazard(&td);
         let tex = self
             .dev
@@ -2193,6 +2204,9 @@ impl ResourceBackend for Metal {
     }
 
     fn create_texture_view(&self, t: &Texture, v: &ViewDesc) -> Result<Texture, String> {
+        if t.tex.storageMode() == MTLStorageMode::Memoryless {
+            return Err("view of a Memoryless render target".into());
+        }
         let src_ty = t.tex.textureType();
         // A depth texture cannot be viewed as a color format (D3D's R32_FLOAT
         // over a depth buffer): it keeps its own, and shaders read it as the
@@ -2848,15 +2862,26 @@ impl GraphicsBackend for Metal {
                 }
                 Pass::Render(rp) => {
                     let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
+                    let rest = &work.passes[n + 1..];
                     if fold_clears
                         && rp.draws.is_empty()
                         && let Some((offset, draw, loads)) = clear_fold::next_draw(&work.passes[n..])
-                        && self.encode_render(&cb, draw, set_on_queue, order, &mut attached_heaps, Some(&loads)).is_ok()
+                        && self
+                            .encode_render(
+                                &cb,
+                                draw,
+                                set_on_queue,
+                                order,
+                                &mut attached_heaps,
+                                Some(&loads),
+                                &work.passes[n + offset + 1..],
+                            )
+                            .is_ok()
                     {
                         first_unfolded_pass = n + offset + 1;
                         Ok(())
                     } else {
-                        self.encode_render(&cb, rp, set_on_queue, order, &mut attached_heaps, None)
+                        self.encode_render(&cb, rp, set_on_queue, order, &mut attached_heaps, None, rest)
                     }
                 }
                 Pass::Blit(ops) => {
@@ -5592,6 +5617,7 @@ impl Metal {
             order,
             attached_heaps,
             None,
+            &[],
         )?;
         let scratch = &scratch;
         let copies: Vec<_> = regions
@@ -5621,6 +5647,7 @@ impl Metal {
         order: Ordering<'_>,
         attached_heaps: &mut Vec<*const Heap>,
         folded: Option<&clear_fold::ClearLoads>,
+        rest: &[Pass<'_, Metal>],
     ) -> Result<(), String> {
         // Attachments must agree in sample count. Their sizes may differ (a 1920x1080 colour
         // target over a 3840x2160 depth target in the title's story load): the console draws into
@@ -5695,18 +5722,33 @@ impl Metal {
             // SAFETY: colour attachment index below 8.
             let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
             a.setTexture(Some(&c.texture.tex));
-            a.setStoreAction(MTLStoreAction::Store);
-            match c.clear.or_else(|| folded.and_then(|loads| loads.color[i])) {
-                Some(v) => {
-                    a.setLoadAction(MTLLoadAction::Clear);
-                    a.setClearColor(MTLClearColor {
-                        red: v[0],
-                        green: v[1],
-                        blue: v[2],
-                        alpha: v[3],
-                    });
+            let memoryless = c.texture.tex.storageMode() == MTLStorageMode::Memoryless;
+            let clear = c.clear.or_else(|| folded.and_then(|loads| loads.color[i]));
+            let discard = memoryless
+                || (self.transient_targets
+                    && !transient::store_needed_later(transient::tex_key(c.texture), Some(i), rest));
+            if memoryless {
+                let (load, store) = transient::memoryless_actions(clear.is_some());
+                a.setLoadAction(load);
+                a.setStoreAction(store);
+            } else {
+                a.setStoreAction(if discard {
+                    MTLStoreAction::DontCare
+                } else {
+                    MTLStoreAction::Store
+                });
+                match clear {
+                    Some(_) => a.setLoadAction(MTLLoadAction::Clear),
+                    None => a.setLoadAction(MTLLoadAction::Load),
                 }
-                None => a.setLoadAction(MTLLoadAction::Load),
+            }
+            if let Some(v) = clear {
+                a.setClearColor(MTLClearColor {
+                    red: v[0],
+                    green: v[1],
+                    blue: v[2],
+                    alpha: v[3],
+                });
             }
         }
         // Indirect draws are gated first, in a compute pass of their own: the count buffer's
@@ -5779,13 +5821,28 @@ impl Metal {
                 a.setStoreAction(MTLStoreAction::DontCare);
             } else {
                 a.setTexture(Some(&dp.texture.tex));
-                a.setStoreAction(MTLStoreAction::Store);
-                match dp.clear.or_else(|| folded.and_then(|loads| loads.depth)) {
-                    Some(v) => {
-                        a.setLoadAction(MTLLoadAction::Clear);
-                        a.setClearDepth(v as f64);
+                let memoryless = dp.texture.tex.storageMode() == MTLStorageMode::Memoryless;
+                let clear = dp.clear.or_else(|| folded.and_then(|loads| loads.depth));
+                let discard = memoryless
+                    || (self.transient_targets
+                        && !transient::store_needed_later(transient::tex_key(dp.texture), None, rest));
+                if memoryless {
+                    let (load, store) = transient::memoryless_actions(clear.is_some());
+                    a.setLoadAction(load);
+                    a.setStoreAction(store);
+                } else {
+                    a.setStoreAction(if discard {
+                        MTLStoreAction::DontCare
+                    } else {
+                        MTLStoreAction::Store
+                    });
+                    match clear {
+                        Some(_) => a.setLoadAction(MTLLoadAction::Clear),
+                        None => a.setLoadAction(MTLLoadAction::Load),
                     }
-                    None => a.setLoadAction(MTLLoadAction::Load),
+                }
+                if let Some(v) = clear {
+                    a.setClearDepth(v as f64);
                 }
             }
             if combined {
@@ -5795,13 +5852,28 @@ impl Metal {
                     a.setStoreAction(MTLStoreAction::DontCare);
                 } else {
                     a.setTexture(Some(&dp.texture.tex));
-                    a.setStoreAction(MTLStoreAction::Store);
-                    match dp.clear_stencil.or_else(|| folded.and_then(|loads| loads.stencil)) {
-                        Some(v) => {
-                            a.setLoadAction(MTLLoadAction::Clear);
-                            a.setClearStencil(u32::from(v));
+                    let memoryless = dp.texture.tex.storageMode() == MTLStorageMode::Memoryless;
+                    let clear_s = dp.clear_stencil.or_else(|| folded.and_then(|loads| loads.stencil));
+                    let discard = memoryless
+                        || (self.transient_targets
+                            && !transient::store_needed_later(transient::tex_key(dp.texture), None, rest));
+                    if memoryless {
+                        let (load, store) = transient::memoryless_actions(clear_s.is_some());
+                        a.setLoadAction(load);
+                        a.setStoreAction(store);
+                    } else {
+                        a.setStoreAction(if discard {
+                            MTLStoreAction::DontCare
+                        } else {
+                            MTLStoreAction::Store
+                        });
+                        match clear_s {
+                            Some(_) => a.setLoadAction(MTLLoadAction::Clear),
+                            None => a.setLoadAction(MTLLoadAction::Load),
                         }
-                        None => a.setLoadAction(MTLLoadAction::Load),
+                    }
+                    if let Some(v) = clear_s {
+                        a.setClearStencil(u32::from(v));
                     }
                 }
             }
@@ -6909,6 +6981,41 @@ mod render_target_tests {
         assert_eq!(tex.tex.hazardTrackingMode(), MTLHazardTrackingMode::Untracked);
         let waves = Order::new(&on.dev, true);
         assert!(waves.single.is_none(), "hazard_untracked uses barrier-only fence waves");
+    }
+
+    /// `BAREMETAL_TRANSIENT_TARGETS`: DENY_SHADER RTs become Memoryless; flag-off stays Shared.
+    #[test]
+    fn transient_targets_make_deny_shader_rts_memoryless() {
+        let off = Metal::new().expect("Metal device");
+        assert!(!off.transient_targets);
+        let mut d = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        d.render_target = true;
+        d.deny_shader_resource = true;
+        let shared = off.create_texture(&d).unwrap();
+        assert_eq!(shared.tex.storageMode(), MTLStorageMode::Shared);
+        assert!(off.create_texture_view(&shared, &ViewDesc {
+            format: Format::Rgba8Unorm,
+            dim: None,
+            mips: (0, 1),
+            slices: (0, 1),
+            swizzle: ViewDesc::IDENTITY,
+        }).is_ok());
+
+        let on = Metal::new().expect("Metal device").with_transient_targets(true);
+        assert!(on.transient_targets);
+        let ml = on.create_texture(&d).unwrap();
+        assert_eq!(ml.tex.storageMode(), MTLStorageMode::Memoryless);
+        assert!(on.create_texture_view(&ml, &ViewDesc {
+            format: Format::Rgba8Unorm,
+            dim: None,
+            mips: (0, 1),
+            slices: (0, 1),
+            swizzle: ViewDesc::IDENTITY,
+        }).is_err());
+        let mut sampled = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        sampled.render_target = true;
+        let kept = on.create_texture(&sampled).unwrap();
+        assert_eq!(kept.tex.storageMode(), MTLStorageMode::Shared);
     }
 
     /// `BAREMETAL_PRIVATE_TARGETS` (#745 C4.1): the same draw, uploads and readbacks give the same

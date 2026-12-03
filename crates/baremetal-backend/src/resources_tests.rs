@@ -82,6 +82,7 @@ fn texture_desc_d2_has_plain_defaults() {
     assert_eq!(d.mips, 1);
     assert!(!d.render_target);
     assert!(!d.unordered_access);
+    assert!(!d.deny_shader_resource);
 }
 
 #[test]

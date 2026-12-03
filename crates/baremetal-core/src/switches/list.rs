@@ -5,6 +5,8 @@
 
 super::switches! {
     // Host
+    ALLOC_STATS: Bool = "off", Host, Diagnostic, OnlyOne,
+        "1: counts host heap bytes allocated and live per call site; prints a table at exit";
     CACHE_DIR: String = "config, else user cache", Host, Stable, Value,
         "Root folder for derived data (shader caches, images); must be outside the repository";
     CONFIG: String = "baremetal.toml", Host, Stable, Value,
@@ -581,6 +583,8 @@ super::switches! {
         "Samples GPU timestamps per pass and logs the slowest passes and programs about every 10 seconds";
     PRIVATE_TARGETS: Int = "0", Metal, Experimental, Value,
         "N: colour render targets N+ pixels wide use private GPU-only storage (#745 C4.1, review by 2026-12-16)";
+    TRANSIENT_TARGETS: Bool = "off", Metal, Experimental, OnlyOne,
+        "1: Memoryless for DENY_SHADER render targets; Store DontCare when a later pass clears the same attachment";
     REQUIRE_GPU: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
         "Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead";
     SIDE_QUEUE: List = "unset", Metal, Experimental, Value,

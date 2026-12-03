@@ -176,6 +176,8 @@ pub struct TextureDesc {
     pub render_target: bool,
     /// `ALLOW_UNORDERED_ACCESS`.
     pub unordered_access: bool,
+    /// `DENY_SHADER_RESOURCE`: attachment-only; eligible for Memoryless when transient targets are on.
+    pub deny_shader_resource: bool,
 }
 
 impl TextureDesc {
@@ -189,6 +191,7 @@ impl TextureDesc {
             mips: 1,
             render_target: false,
             unordered_access: false,
+            deny_shader_resource: false,
         }
     }
 }

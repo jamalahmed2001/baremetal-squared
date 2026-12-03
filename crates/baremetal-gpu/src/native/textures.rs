@@ -34,6 +34,7 @@ use baremetal_formats::texture::{Dimension, Layout};
 const RENDER_TARGET: u32 = 1;
 const DEPTH_STENCIL: u32 = 2;
 const UNORDERED_ACCESS: u32 = 4;
+const DENY_SHADER_RESOURCE: u32 = 8;
 
 #[cfg(target_os = "macos")]
 mod attachments;
@@ -370,6 +371,7 @@ impl TextureInfo {
             mips: self.layout.mips.len().max(1),
             render_target: self.render_target(),
             unordered_access: self.flags & UNORDERED_ACCESS != 0,
+            deny_shader_resource: self.flags & DENY_SHADER_RESOURCE != 0,
         })
     }
 
@@ -4288,7 +4290,23 @@ fn prepare_with(jobs: &[Job], pooled: bool) -> Prepared {
             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let Some(job) = jobs.get(i) else { break };
             let ready = job.read(&mut tiled);
+            #[cfg(target_os = "macos")]
+            {
+                let detile_bytes: usize = ready
+                    .levels
+                    .as_ref()
+                    .map(|(levels, _, _)| levels.iter().map(|l| l.texels.len()).sum())
+                    .unwrap_or(0);
+                crate::alloc_stats::sync_tiled(tiled.capacity());
+                crate::alloc_stats::sync_detile(detile_bytes);
+                crate::alloc_stats::sync_tiled_release(tiled.capacity());
+                crate::alloc_stats::sync_detile_release(detile_bytes);
+            }
             done.lock().unwrap_or_else(|e| e.into_inner()).push((i, ready));
+            tiled.clear();
+            if tiled.capacity() > (64 << 20) {
+                tiled.shrink_to(0);
+            }
         }
     };
     if !(pooled && jobs.len() > 1 && helpers::run(&work)) {
@@ -4626,7 +4644,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             s.1 += host;
             s.2 += title;
         };
-        let (mut all, mut shared, mut targets, mut written, mut unordered, mut memory_only, mut covered, mut covered_used, mut in_use, mut dropped): (Sum, Sum, Sum, Sum, Sum, Sum, Sum, Sum, Sum, Sum) = Default::default();
+        let (mut all, mut shared, mut targets, mut written, mut unordered, mut memory_only, mut covered, mut covered_used, mut in_use, mut dropped, mut never_sampled): (Sum, Sum, Sum, Sum, Sum, Sum, Sum, Sum, Sum, Sum, Sum) = Default::default();
         let mut by_format: HashMap<String, Sum> = HashMap::new();
         let mut by_size: [Sum; 6] = Default::default();
         let mut by_range: HashMap<(usize, usize), Sum> = HashMap::new();
@@ -4650,6 +4668,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 add(&mut unordered, host, title);
             } else {
                 add(&mut memory_only, host, title);
+                if t.uploads > 0 && t.used == 0 {
+                    add(&mut never_sampled, host, title);
+                }
             }
             if self.host.texture_in_use(key) {
                 add(&mut in_use, host, title);
@@ -4700,9 +4721,16 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             .zip(&by_size)
             .map(|(n, s)| format!("{n} MiB: {} {} MiB", s.0, mib(s.1)))
             .collect();
+        #[cfg(target_os = "macos")]
+        crate::alloc_stats::texture_never_sampled_set(never_sampled.1);
+        #[cfg(target_os = "macos")]
+        {
+            let [_, g_bytes, _, c_bytes] = crate::pipeline::held_by_kind();
+            crate::alloc_stats::shader_held_set((g_bytes + c_bytes) as u64);
+        }
         let f = |n: &str, s: Sum| format!("{n} {} ({} MiB host, {} MiB title)", s.0, mib(s.1), mib(s.2));
         format!(
-            "{}; {}; {}, {}, {}, {}; {}; {}, of them in use {}; {}; same title range {} ({} MiB), same start {} ({} MiB), title memory under them {} MiB distinct of {} MiB; identical bytes {} ({} MiB); not made now (given up or never named) {}; formats: {}; sizes: {}",
+            "{}; {}; {}, {}, {}, {}; {}; {}, of them in use {}; {}; {}; same title range {} ({} MiB), same start {} ({} MiB), title memory under them {} MiB distinct of {} MiB; identical bytes {} ({} MiB); not made now (given up or never named) {}; formats: {}; sizes: {}",
             f("copies", all),
             f("keys sharing another's copy", shared),
             f("targets and depth", targets),
@@ -4713,6 +4741,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             f("covered", covered),
             covered_used.0,
             f("without their top level", dropped),
+            f("uploaded never named", never_sampled),
             same_range.0, mib(same_range.1),
             same_start.0, mib(same_start.1),
             mib(distinct), mib(all.2),

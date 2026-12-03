@@ -102,6 +102,8 @@ pub struct Metal {
     /// `BAREMETAL_PRIVATE_TARGETS=N` (#745 C4.1): colour render targets at least `N` pixels wide
     /// are made with private storage, which the GPU may keep compressed; 0 keeps shared storage.
     pub(crate) private_targets: usize,
+    /// `BAREMETAL_TRANSIENT_TARGETS=1`: Memoryless DENY_SHADER targets and Store DontCare when proved.
+    pub(crate) transient_targets: bool,
     /// The queue of the blits that copy the CPU's bytes to and from private textures, made at the
     /// first such copy.
     pub(crate) stage_queue: std::cell::OnceCell<Option<Retained<ProtocolObject<dyn MTLCommandQueue>>>>,
@@ -672,6 +674,15 @@ impl Metal {
             default_depth,
             texbuf_window,
             private_targets: private_targets(),
+            transient_targets: {
+                let on = baremetal_core::switches::TRANSIENT_TARGETS.on();
+                if on {
+                    tracing::info!(
+                        "metal: Memoryless DENY_SHADER targets; Store DontCare when later pass clears (BAREMETAL_TRANSIENT_TARGETS)"
+                    );
+                }
+                on
+            },
             stage_queue: Default::default(),
             side_programs: side_programs(),
             sides: Default::default(),
@@ -712,6 +723,12 @@ impl Metal {
     /// `BAREMETAL_PRIVATE_TARGETS` says.
     pub fn with_private_targets(mut self, width: usize) -> Metal {
         self.private_targets = width;
+        self
+    }
+
+    /// Memoryless DENY_SHADER targets and Store DontCare (`BAREMETAL_TRANSIENT_TARGETS`).
+    pub fn with_transient_targets(mut self, on: bool) -> Metal {
+        self.transient_targets = on;
         self
     }
 

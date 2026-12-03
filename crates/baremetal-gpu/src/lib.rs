@@ -73,6 +73,7 @@ pub mod signature;
 mod switch;
 #[cfg(target_os = "macos")]
 mod variant;
+pub mod alloc_stats;
 pub mod native;
 #[cfg(windows)]
 mod tdr;

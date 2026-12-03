@@ -185,6 +185,7 @@ fn save_pipelines_at_exit() {
     }
     extern "C" fn at_exit() {
         save_pipelines_before_exit();
+        baremetal_gpu::alloc_stats::print_table();
     }
     // SAFETY: libSystem's `atexit` with a function that never unwinds (it only waits on a channel).
     unsafe { atexit(at_exit) };
@@ -240,6 +241,8 @@ fn finish_shutdown(
         drain();
         save();
         flush();
+        #[cfg(target_os = "macos")]
+        baremetal_gpu::alloc_stats::print_table();
     });
 }
 
@@ -338,6 +341,8 @@ fn old_switch_names() {
 fn main() -> Result<()> {
     old_switch_names();
     baremetal_core::logging::init("info");
+    #[cfg(target_os = "macos")]
+    baremetal_gpu::alloc_stats::init();
     #[cfg(target_os = "macos")]
     open_files::raise();
     #[cfg(target_os = "macos")]
