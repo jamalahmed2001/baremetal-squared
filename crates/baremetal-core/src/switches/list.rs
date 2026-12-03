@@ -423,6 +423,8 @@ super::switches! {
         "Coalesces empty pumps and defers one periodic refresh to a submit (#23, expires 14 days after merge)";
     TIMER_COMPLETION_WAKE: Bool = "off", Gpu, Experimental, OnlyOne,
         "Wakes the host progress thread on Metal completion and polls less often for fences alone (#627)";
+    TIMER_FRAME_PUMP: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Pumps at most once per present or on demand; never 1 ms-polls; parks without TITLE while waiting (s326)";
     TIMER_IDLE: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: the 1 ms host timer refreshes on every tick even when nothing is pending";
     TIMER_NONBLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,

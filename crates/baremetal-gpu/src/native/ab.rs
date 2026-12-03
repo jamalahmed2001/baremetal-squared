@@ -294,6 +294,7 @@ mod tests {
             "DESCRIPTOR_BATCH_SYNC=1;60s",
             "AMBIENT_LIST_LOCAL=1;60s",
             "TIMER_COALESCE_PUMP=1;60s",
+            "TIMER_FRAME_PUMP=1;60s",
             "NOT_A_SWITCH=1;60s",
             "TEXTURE_HELPERS=2;60s",
             "TEXTURE_HELPERS=1",

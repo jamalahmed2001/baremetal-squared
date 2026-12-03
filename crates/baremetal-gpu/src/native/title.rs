@@ -768,6 +768,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 self.unmade.cpu.insert(key, value);
             }
         }
+        #[cfg(target_os = "macos")]
+        super::timer_wake::note_demand();
         self.pump();
     }
 
@@ -949,6 +951,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // Value writes of a submission that never committed, held for a fence value (#484).
         self.host.pay_held_fills();
         if self.held.is_empty() {
+            #[cfg(target_os = "macos")]
+            super::timer_wake::note_guest_pump();
             return;
         }
         if !self.unmade.signals.is_empty()
@@ -1176,6 +1180,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if !executed.is_empty() {
             self.trace_heap_draws(&executed);
         }
+        #[cfg(target_os = "macos")]
+        super::timer_wake::note_guest_pump();
     }
 
     /// The backend queue of each title queue made so far.

@@ -507,7 +507,9 @@ fn start_timer() {
                 }
                 if nonblock {
                     let Some(mut guard) = try_lock_kind(Metric::HoldTimer) else {
-                        if pending && !REFRESH_DUE.load(Ordering::Relaxed) {
+                        if super::timer_wake::refresh_due_on_contention(pending)
+                            && !REFRESH_DUE.load(Ordering::Relaxed)
+                        {
                             REFRESH_DUE.store(true, Ordering::Release);
                         }
                         continue;
@@ -540,13 +542,17 @@ fn start_timer() {
 }
 
 fn refresh(t: &mut MetalTitle) {
+    let fills = t.host.holds_fills();
+    let hold_limit = t.hold_limit.is_some() && t.holds();
+    let allow = super::timer_wake::allow_timer_refresh_work(fills, hold_limit);
     // The 8 ms completion fallback is already slower than the periodic timer.
     // Keep its retry cadence even when a submit has announced a handoff.
-    if !super::timer_wake::coalesce_pump()
-        || t.timer_should_pump(
-            !super::timer_wake::enabled() && super::timer_wake::SubmitHandoff::imminent(),
-        )
-    {
+    let should_pump = allow
+        && (!super::timer_wake::coalesce_pump()
+            || t.timer_should_pump(
+                !super::timer_wake::enabled() && super::timer_wake::SubmitHandoff::imminent(),
+            ));
+    if should_pump {
         let _pump = Timer::new(Metric::TimerPump);
         t.pump();
     }
@@ -583,6 +589,9 @@ fn refresh(t: &mut MetalTitle) {
                 }
             }
         }
+    }
+    if !allow {
+        return;
     }
     let _fences = Timer::new(Metric::TimerFences);
     for (fence, value) in t.completed() {
@@ -2341,6 +2350,7 @@ pub(crate) fn present(queue: This, planes: &[This], token: u64) {
     pipeline_trace::present(frame);
     note_present_gap();
     super::exposure::presented();
+    super::timer_wake::note_frame();
     pass_present(resource);
     let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
     send_piece(FramePiece::Present {

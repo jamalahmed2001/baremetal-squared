@@ -248,6 +248,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TEXTURE_WRITE_WATCH` | string | off | value | experimental | 1 tracks completed writes and uploads dirty rows. check reports event and probe overlap (#128, expires 2026-12-15) |
 | `BAREMETAL_TIMER_COALESCE_PUMP` | bool | off | only 1 | experimental | Coalesces empty pumps and defers one periodic refresh to a submit (#23, expires 14 days after merge) |
 | `BAREMETAL_TIMER_COMPLETION_WAKE` | bool | off | only 1 | experimental | Wakes the host progress thread on Metal completion and polls less often for fences alone (#627) |
+| `BAREMETAL_TIMER_FRAME_PUMP` | bool | off | only 1 | experimental | Pumps at most once per present or on demand; never 1 ms-polls; parks without TITLE while waiting (s326) |
 | `BAREMETAL_TIMER_IDLE` | bool | on | unless 0 | kill switch | 0: the 1 ms host timer refreshes on every tick even when nothing is pending |
 | `BAREMETAL_TIMER_NONBLOCK` | bool | on | unless 0 | kill switch | 0: the 1 ms timer tick blocks on the title lock again instead of leaving the refresh to the lock holder |
 | `BAREMETAL_TRACE_BIND` | bool | off | set | diagnostic | Logs pipeline binds: each pipeline's first bind, bind counts, and console pipeline state at its draw |
@@ -434,9 +435,9 @@ Live switches are `BAREMETAL_PROBE_ONCE_A_FRAME`, `BAREMETAL_PLAIN_READS`, and
 `BAREMETAL_TEXTURE_HELPERS`. Started helpers wait idle while off.
 
 `BAREMETAL_TEXTURE_WRITE_WATCH` is launch-only because texture baselines persist.
-`DESCRIPTOR_BATCH_SYNC`, `AMBIENT_LIST_LOCAL`, and `TIMER_COALESCE_PUMP` are
-launch-only on their candidate branches. They affect heap creation, command
-recording, and timer handoffs, respectively.
+`DESCRIPTOR_BATCH_SYNC`, `AMBIENT_LIST_LOCAL`, `TIMER_COALESCE_PUMP`, and
+`TIMER_FRAME_PUMP` are launch-only on their candidate branches. They affect heap
+creation, command recording, and timer handoffs, respectively.
 
 Run `tools/macos/run-summary.sh <log>` for wall time, median frame time, p5 FPS,
 and median CPU terms by phase. The report excludes the first five seconds of
