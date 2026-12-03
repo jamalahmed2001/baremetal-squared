@@ -128,7 +128,12 @@ pub fn log(frame: u64, recorded: u64, encoded: u64) {
     tracing::info!(
         frames = every,
         ms_frame = per_frame,
-        fps = every as f64 / secs,
+        // The title's own frame clock, which free-runs: it starts its next frame at once on the
+        // origin's time-out, so this ticks at the interval rate however slow the work is. It is
+        // NOT the frame rate; use `present_fps` for that.
+        clock_fps = every as f64 / secs,
+        // Frames actually presented in the interval, the honest frame rate.
+        present_fps = present_n as f64 / secs,
         record_ms = record as f64 / 1e6,
         record_n,
         record_us_each = record as f64 / 1e3 / record_n.max(1) as f64,
