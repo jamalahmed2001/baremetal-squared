@@ -5,19 +5,32 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Off,
     Check,
     On,
 }
 
+/// Umbrella `FRAME_OVERLAP` or generation-only `FRAME_GENERATION_OVERLAP` → On/Check/Off.
+pub fn mode_from_env(frame_overlap: Option<&str>, generation: Option<&str>) -> Mode {
+    let values = [frame_overlap, generation];
+    if values.iter().any(|v| *v == Some("1")) {
+        Mode::On
+    } else if values.iter().any(|v| *v == Some("check")) {
+        Mode::Check
+    } else {
+        Mode::Off
+    }
+}
+
 pub fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| match crate::switches::FRAME_GENERATION_OVERLAP.var().as_deref() {
-        Ok("1") => Mode::On,
-        Ok("check") => Mode::Check,
-        _ => Mode::Off,
+    *MODE.get_or_init(|| {
+        mode_from_env(
+            crate::switches::FRAME_OVERLAP.var().ok().as_deref(),
+            crate::switches::FRAME_GENERATION_OVERLAP.var().ok().as_deref(),
+        )
     })
 }
 
@@ -210,6 +223,30 @@ impl Completion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_overlap_umbrella_and_generation_switch_agree() {
+        assert_eq!(mode_from_env(None, None), Mode::Off);
+        assert_eq!(mode_from_env(Some("0"), Some("off")), Mode::Off);
+        assert_eq!(mode_from_env(Some("1"), None), Mode::On);
+        assert_eq!(mode_from_env(None, Some("1")), Mode::On);
+        assert_eq!(mode_from_env(Some("check"), None), Mode::Check);
+        assert_eq!(mode_from_env(None, Some("check")), Mode::Check);
+        assert_eq!(mode_from_env(Some("check"), Some("1")), Mode::On);
+        assert_eq!(mode_from_env(Some("1"), Some("check")), Mode::On);
+    }
+
+    #[test]
+    fn frame_overlap_off_skips_admission_and_leases() {
+        if mode() != Mode::Off {
+            return;
+        }
+        assert!(admit(9001).lead.is_none());
+        assert!(!admit(9001).full);
+        assert!(present_lease(9001).is_none());
+        assert!(submission_leases(9001).is_empty());
+        assert!(encode(Vec::new(), || Completion::for_commit()).is_none());
+    }
 
     #[test]
     fn frame_overlap_waits_for_gpu_and_cpu_use_in_order() {

@@ -263,6 +263,8 @@ super::switches! {
         "0 stops following heap buffer views of a pool run when the title maps other pool pages under them";
     FRAME_GENERATION_OVERLAP: String = "off", Gpu, Experimental, Value,
         "1 caps live frame generations at two. check audits without waiting (#745, expires 2026-12-16)";
+    FRAME_OVERLAP: String = "off", Gpu, Experimental, Value,
+        "1 enables shipped CPU/GPU frame overlap parts (generation pacing today). check audits without waiting (expires 2026-12-16)";
     GFX_PAGE_TABLE: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 refuses described graphics pipelines whose shaders read title memory at computed addresses";
     GPU_TIMING: Bool = "off", Gpu, Deprecated, SetNotZero,
