@@ -17,7 +17,8 @@ Baselines quoted (not re-measured): run **600** gpu **95.5**; `paired2` / covera
 | LDS without lockstep stays unpaired | **CONFIRMED** (EXEC-narrow gather) |
 | Offline wave ratio falls below **1.34** | **CONFIRMED** (**1.34 → 1.27**) |
 | Warm `gpu` falls | **BLOCKED** (shared `game.lock` held) |
-| `split_wave` green; suite 2-failure baseline; corpus 0 regressions | *gates — see §Correctness* |
+| `split_wave` green; suite 2-failure baseline | *Metal — wait for game.lock* |
+| Corpus 0 regressions | **CONFIRMED** |
 | Present 320/320 | **ASSUMED** |
 
 ## Op 1 — `v_cndmask_b32` of a lane-mask SGPR
@@ -94,9 +95,9 @@ Even at ratio 1.0, encode/scheduling residual ≈ **1.7×** (`gpu-structural-gap
 | Gate | Result |
 |---|---|
 | `console_tests` (incl. LDS floor) | **green** (CPU) |
+| Corpus vs coverage tip (`after-coverage.tsv` → `after-ops.tsv`) | **0 REGRESSIONS**; newly translated **5** (were `ds_append`/`ds_consume` refuse); output changed **140** (paired joins / ballot) |
 | `split_wave_tests` | *re-run after Metal free* — prior tip **84 ok** / 0 fail / 1 ignored; op1/op2 claimed green mid-session |
 | Full `victory-gpu` | *re-run* — expect **648/2** baseline |
-| Corpus vs coverage tip (`after-coverage.tsv`) | *re-run* — expect **0 REGRESSIONS** |
 | Present 320/320 | **ASSUMED** |
 
 ## Commits
