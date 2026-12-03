@@ -15,6 +15,7 @@ use super::pipeline_trace::{self, Skip, Work};
 use super::state::Graphics;
 use super::title::{why, Guessed, Pipe, TargetFormats, Title, TitleList, Wait};
 use crate::object::This;
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -826,7 +827,25 @@ fn render_worker() -> Option<&'static FrameFifo> {
         .as_ref()
 }
 
-fn enqueue_frame(w: &FrameFifo, piece: FramePiece) {
+fn submit_coalesce_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        baremetal_core::switch_on!(baremetal_core::switches::SUBMIT_COALESCE)
+    })
+}
+
+thread_local! {
+    static PENDING_SUBMIT: RefCell<Option<OwnedSubmit>> = const { RefCell::new(None) };
+}
+
+fn flush_pending_submit(w: &FrameFifo) {
+    let pending = PENDING_SUBMIT.with(|p| p.borrow_mut().take());
+    if let Some(submit) = pending {
+        push_frame(w, FramePiece::Submit(submit));
+    }
+}
+
+fn push_frame(w: &FrameFifo, piece: FramePiece) {
     let timer = Timer::new(Metric::SubmitEnqueue);
     if let FramePiece::Signal { fence, value, .. } = &piece {
         note_unsubmitted_signal(*fence, *value);
@@ -839,6 +858,36 @@ fn enqueue_frame(w: &FrameFifo, piece: FramePiece) {
     drop(timer);
     if let Err(frame) = pushed {
         run_frame(frame);
+    }
+}
+
+fn enqueue_frame(w: &FrameFifo, piece: FramePiece) {
+    if !submit_coalesce_on() {
+        push_frame(w, piece);
+        return;
+    }
+    match piece {
+        FramePiece::Submit(submit) => {
+            PENDING_SUBMIT.with(|cell| {
+                let mut pend = cell.borrow_mut();
+                match pend.as_mut() {
+                    Some(p) if p.queue == submit.queue => {
+                        p.lists.extend(submit.lists);
+                        p.frame.extend(submit.frame);
+                    }
+                    Some(_) => {
+                        let prev = pend.replace(submit).expect("matched Some");
+                        drop(pend);
+                        push_frame(w, FramePiece::Submit(prev));
+                    }
+                    None => *pend = Some(submit),
+                }
+            });
+        }
+        other => {
+            flush_pending_submit(w);
+            push_frame(w, other);
+        }
     }
 }
 

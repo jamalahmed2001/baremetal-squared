@@ -80,11 +80,87 @@ pub fn host_mutated_off_thread() -> bool {
     HOST_MUTATION_OFF_THREAD.load(Ordering::Acquire)
 }
 
+fn translate_cache_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        baremetal_core::switch_on!(baremetal_core::switches::TRANSLATE_CACHE)
+    })
+}
+
+fn packet_content_hash(packet: &PassPacket) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    packet.cmds.len().hash(&mut h);
+    for c in &packet.cmds {
+        match c {
+            OwnedCmd::Dispatch {
+                pipe,
+                threads,
+                groups,
+                root,
+                barrier_before,
+            } => {
+                1u8.hash(&mut h);
+                pipe.hash(&mut h);
+                threads.hash(&mut h);
+                groups.hash(&mut h);
+                root.hash(&mut h);
+                barrier_before.hash(&mut h);
+            }
+            OwnedCmd::Draw {
+                pipe,
+                root,
+                barrier_before,
+            } => {
+                2u8.hash(&mut h);
+                pipe.hash(&mut h);
+                root.hash(&mut h);
+                barrier_before.hash(&mut h);
+            }
+            OwnedCmd::Blit {
+                kind,
+                barrier_before,
+            } => {
+                3u8.hash(&mut h);
+                kind.hash(&mut h);
+                barrier_before.hash(&mut h);
+            }
+            OwnedCmd::Other { tag, barrier_before } => {
+                4u8.hash(&mut h);
+                tag.hash(&mut h);
+                barrier_before.hash(&mut h);
+            }
+        }
+    }
+    for d in &packet.desc {
+        d.heap.hash(&mut h);
+        d.index.hash(&mut h);
+        d.kind.hash(&mut h);
+        d.record.hash(&mut h);
+        d.range.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn translate_cache() -> Option<&'static Mutex<BTreeMap<u64, OwnedPass>>> {
+    static CACHE: OnceLock<Option<Mutex<BTreeMap<u64, OwnedPass>>>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| translate_cache_on().then(|| Mutex::new(BTreeMap::new())))
+        .as_ref()
+}
+
 pub fn translate_over_snap(packet: &PassPacket) -> OwnedPass {
     debug_assert!(
         !host_mutated_off_thread(),
         "translate worker must not see Host mutation"
     );
+    let key = translate_cache_on().then(|| packet_content_hash(packet));
+    if let (Some(key), Some(cache)) = (key, translate_cache()) {
+        if let Ok(guard) = cache.lock() {
+            if let Some(hit) = guard.get(&key) {
+                return hit.clone();
+            }
+        }
+    }
     let mut cmds = Vec::with_capacity(packet.cmds.len());
     for (i, cmd) in packet.cmds.iter().enumerate() {
         let snap = packet.desc.get(i);
@@ -113,7 +189,16 @@ pub fn translate_over_snap(packet: &PassPacket) -> OwnedPass {
         });
     }
     let stream_hash = stream_hash_cmds(&cmds);
-    OwnedPass { cmds, stream_hash }
+    let owned = OwnedPass { cmds, stream_hash };
+    if let (Some(key), Some(cache)) = (key, translate_cache()) {
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= 4096 {
+                guard.clear();
+            }
+            guard.insert(key, owned.clone());
+        }
+    }
+    owned
 }
 
 pub fn stream_hash_cmds(cmds: &[OwnedCmd]) -> u64 {

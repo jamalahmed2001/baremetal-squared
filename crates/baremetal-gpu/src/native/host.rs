@@ -211,8 +211,10 @@ type TwinPlane<T> = (usize, usize, Rc<T>, [usize; 3]);
 #[cfg(target_os = "macos")]
 type TwinDepth<T> = (usize, Rc<T>, Rc<T>, [usize; 3]);
 
-#[path = "descriptor_batch.rs"]
-mod descriptor_batch;
+    #[path = "descriptor_batch.rs"]
+    mod descriptor_batch;
+    #[path = "cmd_cache.rs"]
+    mod cmd_cache;
 #[path = "mirror_cache.rs"]
 mod mirror_cache;
 #[path = "span_pruning.rs"]
@@ -249,6 +251,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     #[cfg(test)]
     quick_mirrored: Cell<u64>,
     descriptor_batch: descriptor_batch::Mode,
+    cmd_cache_mode: cmd_cache::Mode,
+    cmd_cache: cmd_cache::Cache<B>,
     table_clean: bool,
     clean_tables: table_clean::CleanTables,
     last_pool: PoolHit<B::Buffer>,
@@ -782,6 +786,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             follow_pool_views: std::env::var("BAREMETAL_FOLLOW_POOL_VIEWS").as_deref() != Ok("0"),
             follow_changed: std::env::var("BAREMETAL_FOLLOW_CHANGED").as_deref() != Ok("0"),
             descriptor_batch: descriptor_batch::Mode::from_switch(),
+            cmd_cache_mode: cmd_cache::Mode::from_switch(),
+            cmd_cache: Default::default(),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
             clean_tables: Default::default(),
             last_pool: RefCell::default(),
@@ -5222,6 +5228,46 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     fn prep(&self, cmd: &Cmd<B>, ranges: &mut Vec<HeapRange>, check: &mut descriptor_batch::Check) -> Result<Prep<B>, String> {
+        let cache_key = if self.cmd_cache_mode.enabled() {
+            let pairs_epoch = self.contract.borrow().pairs.epoch;
+            cmd_cache::fingerprint_cmd(cmd, self.memory.generation(), pairs_epoch)
+        } else {
+            None
+        };
+        if let Some(key) = cache_key
+            && matches!(self.cmd_cache_mode, cmd_cache::Mode::On)
+            && let Some(hit) = self.cmd_cache.take(key)
+        {
+            match cmd {
+                Cmd::Dispatch {
+                    root,
+                    pso,
+                    ..
+                } => check.sync_tables(self, root, pso.binding.as_ref()),
+                Cmd::Draw {
+                    root,
+                    binding,
+                    ..
+                } => check.sync_tables(self, root, binding.as_deref()),
+                _ => {}
+            }
+            let range_start = ranges.len();
+            ranges.extend_from_slice(&hit.ranges);
+            return Ok(Prep {
+                root: hit.root,
+                ps_root: hit.ps_root,
+                bufs: hit.bufs,
+                vertex: hit.vertex,
+                index: hit.index,
+                blit: hit.blit,
+                indirect: hit.indirect,
+                count: hit.count,
+                heap: hit.heap,
+                heap_all_stages: hit.heap_all_stages,
+                heap_all_writes: hit.heap_all_writes,
+                heap_ranges: (range_start, ranges.len()),
+            });
+        }
         let range_start = ranges.len();
         let mut p = Prep {
             root: RootArgs::default(),
@@ -5448,6 +5494,37 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Cmd::Ambient { .. } | Cmd::Upscale { .. } => {}
             Cmd::CopyTexture { .. } | Cmd::Clear { .. } | Cmd::Barrier => {}
         }
+        if let Some(key) = cache_key {
+            let entry = cmd_cache::Entry {
+                root: p.root.clone(),
+                ps_root: p.ps_root.clone(),
+                bufs: p.bufs.clone(),
+                vertex: p.vertex.clone(),
+                index: p.index.clone(),
+                blit: p.blit.clone(),
+                indirect: p.indirect.clone(),
+                count: p.count.clone(),
+                heap: p.heap.clone(),
+                heap_all_stages: p.heap_all_stages,
+                heap_all_writes: p.heap_all_writes,
+                ranges: ranges[p.heap_ranges.0..p.heap_ranges.1].to_vec(),
+            };
+            if matches!(self.cmd_cache_mode, cmd_cache::Mode::Check) {
+                if let Some(prev) = self.cmd_cache.take(key) {
+                    let ok = cmd_cache::roots_equal(&prev.root, &entry.root)
+                        && prev.ps_root.as_ref().map(|r| &r.0) == entry.ps_root.as_ref().map(|r| &r.0)
+                        && prev.ranges == entry.ranges;
+                    self.cmd_cache.note_check(ok);
+                    if !ok {
+                        tracing::warn!(
+                            submission = self.submissions.get(),
+                            "BAREMETAL_CMD_CACHE=check: prep root mismatch; using fresh prep"
+                        );
+                    }
+                }
+            }
+            self.cmd_cache.store(key, entry);
+        }
         Ok(p)
     }
 
@@ -5495,6 +5572,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         drop(released);
         let _tables = self.clean_tables.begin(self.table_clean);
+        self.cmd_cache.clear();
         self.prep_scope.set(self.prep_scope.get() + 1);
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
         // refusing the whole piece for it also dropped the piece's value writes, and a queue that

@@ -137,6 +137,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_CLOCK_SLOW` | float | 1.0 | value | diagnostic | Guest clock rate, for example 0.25 for quarter speed; a non-number or a value &lt;= 0 keeps 1.0 |
 | `BAREMETAL_CLOCK_SLOW_AFTER` | float | 0 | value | diagnostic | Seconds of real guest time before CLOCK_SLOW scaling starts (needs `BAREMETAL_CLOCK_SLOW`) |
 | `BAREMETAL_COLD_HEAP_EVICT` | bool | off | only 1 | experimental | Over the texture budget, also evicts textures heap entries still name once idle and retired on the GPU |
+| `BAREMETAL_CMD_CACHE` | enum | off | value | experimental | 1 reuses Prep for consecutive draw/dispatch with identical fingerprint; check compares roots (s324) |
 | `BAREMETAL_CONSOLE_COMPUTE` | bool | off | number | experimental | Answers the console compute pipeline method 0x218 even when CONSOLE_PIPELINES=0 |
 | `BAREMETAL_CONSOLE_PIPELINES` | bool | on | unless 0 | kill switch | Answers the console pipeline methods; 0 returns E_NOTIMPL so the title uses stream pipelines |
 | `BAREMETAL_COPIES_IN_VIDEO_MEMORY` | bool | off | set, not 0 | deprecated | Puts host copies of title memory in CPU-mapped video memory to measure bus reads (Windows host only) |
@@ -231,6 +232,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_SKIP_DRAWS_ALTERNATE` | bool | off | set | diagnostic | Drops the SKIP_DRAWS draws only in frames after an even number of presents (needs `BAREMETAL_SKIP_DRAWS`) |
 | `BAREMETAL_SKIP_PIPELINES` | list | unset | value | diagnostic | Comma list of 16-digit shader hashes; drops every draw and dispatch of a pipeline that uses one |
 | `BAREMETAL_SPAN_PRUNE` | bool | off | only 1 | experimental | 1: retires idle unreferenced span buffers beyond 64 (#8, expires 2026-12-16) |
+| `BAREMETAL_SUBMIT_COALESCE` | bool | off | only 1 | experimental | 1 merges consecutive owned-frame submits on the same queue until a wait, signal or present (s324) |
 | `BAREMETAL_SUBMIT_THREAD` | bool | off | only 1 | experimental | Alias for BAREMETAL_PIPELINE stage A: owned Frame capture plus single render thread |
 | `BAREMETAL_SUBMIT_TIMING` | bool | off | set | diagnostic | Logs each submission's CPU time, split into prep and encode+commit |
 | `BAREMETAL_SYNC_PROBES_OFFLOCK` | bool | on | unless 0 | kill switch | 0: texture probe reads run under the title lock again instead of off the lock |
@@ -250,6 +252,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TIMER_COMPLETION_WAKE` | bool | off | only 1 | experimental | Wakes the host progress thread on Metal completion and polls less often for fences alone (#627) |
 | `BAREMETAL_TIMER_IDLE` | bool | on | unless 0 | kill switch | 0: the 1 ms host timer refreshes on every tick even when nothing is pending |
 | `BAREMETAL_TIMER_NONBLOCK` | bool | on | unless 0 | kill switch | 0: the 1 ms timer tick blocks on the title lock again instead of leaving the refresh to the lock holder |
+| `BAREMETAL_TRANSLATE_CACHE` | bool | off | only 1 | experimental | 1 caches PIPELINE translate_over_snap results by content hash of cmds+DescSnap (s324) |
 | `BAREMETAL_TRACE_BIND` | bool | off | set | diagnostic | Logs pipeline binds: each pipeline's first bind, bind counts, and console pipeline state at its draw |
 | [`BAREMETAL_TRACE_BVH_COPIES`](#baremetal_trace_bvh_copies) | bool | off | number | diagnostic | Logs each ray-tracing structure copy and reported size of the BVH builder, and copies that overlap a structure (needs `BAREMETAL_BVH_BUILDER`) |
 | `BAREMETAL_TRACE_CONTENT` | string | unset | value | diagnostic | &lt;dir&gt;[,&lt;seconds&gt;[,&lt;format&gt;]]: dumps content draws' tables and textures, from that second, one format only |
