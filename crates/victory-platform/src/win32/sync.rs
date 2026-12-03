@@ -52,6 +52,11 @@ impl Event {
         self.1
     }
 
+    /// Peek for diagnostics. Always false here (no non-consuming Win32 query).
+    pub fn is_signalled(&self) -> bool {
+        false
+    }
+
     /// Signals the event. A manual-reset event releases every waiter and
     /// stays set; an auto-reset one releases one and resets.
     pub fn set(&self) {

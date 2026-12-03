@@ -2,9 +2,39 @@
 //! and `os_sync` (macOS 14.4 and later) for wait-on-address.
 
 use std::io;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+/// `VICTORY_JOB_FIX`: fair auto-reset wakes (counting) + yield to waiters after SetEvent.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum JobFix {
+    Off,
+    On,
+    Check,
+}
+
+#[cfg(test)]
+static TEST_JOB_FIX: AtomicU32 = AtomicU32::new(0); // 0=env, 1=off, 2=on, 3=check
+
+fn job_fix() -> JobFix {
+    #[cfg(test)]
+    {
+        match TEST_JOB_FIX.load(Ordering::Relaxed) {
+            1 => return JobFix::Off,
+            2 => return JobFix::On,
+            3 => return JobFix::Check,
+            _ => {}
+        }
+    }
+    static M: OnceLock<JobFix> = OnceLock::new();
+    *M.get_or_init(|| match std::env::var("VICTORY_JOB_FIX").ok().as_deref() {
+        None | Some("" | "0" | "off") => JobFix::Off,
+        Some("check") => JobFix::Check,
+        Some(_) => JobFix::On,
+    })
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -39,10 +69,14 @@ fn wait_until<T>(
 
 /// A Win32-style event: signalled or not, manual or auto reset.
 /// `signalled` is the lock-free try path; `gate` serialises waiters with `cv`.
+/// With `VICTORY_JOB_FIX`, auto-reset uses `pending` wake credits (no coalesce) and
+/// yields after `set` when waiters are parked so helpers claim before the setter steals.
 #[derive(Debug)]
 pub struct Event {
     manual: bool,
     signalled: AtomicBool,
+    pending: AtomicU32,
+    waiters: AtomicU32,
     gate: Mutex<()>,
     cv: Condvar,
 }
@@ -52,6 +86,8 @@ impl Event {
         Ok(Event {
             manual: manual_reset,
             signalled: AtomicBool::new(initial),
+            pending: AtomicU32::new(u32::from(initial && !manual_reset)),
+            waiters: AtomicU32::new(0),
             gate: Mutex::new(()),
             cv: Condvar::new(),
         })
@@ -61,30 +97,90 @@ impl Event {
         self.manual
     }
 
-    /// Lock-free take when already signalled (or observe a clear timeout=0 miss).
-    pub fn try_wait(&self) -> bool {
+    /// Lock-free peek used by diagnostics (`VICTORY_TRACE_JOBGATE`); not a take.
+    pub fn is_signalled(&self) -> bool {
         if self.manual {
             return self.signalled.load(Ordering::Acquire);
         }
+        if job_fix() != JobFix::Off {
+            return self.pending.load(Ordering::Acquire) > 0;
+        }
+        self.signalled.load(Ordering::Acquire)
+    }
+
+    fn take_auto_legacy(&self) -> bool {
         self.signalled
             .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
 
-    /// Signals the event. A manual-reset event releases every waiter and
-    /// stays set; an auto-reset one releases one and resets.
-    pub fn set(&self) {
-        self.signalled.store(true, Ordering::Release);
-        let _g = lock(&self.gate);
+    fn take_auto_fix(&self) -> bool {
+        loop {
+            let p = self.pending.load(Ordering::Acquire);
+            if p == 0 {
+                return false;
+            }
+            if self
+                .pending
+                .compare_exchange(p, p - 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if p == 1 {
+                    self.signalled.store(false, Ordering::Release);
+                }
+                return true;
+            }
+        }
+    }
+
+    /// Lock-free take when already signalled (or observe a clear timeout=0 miss).
+    pub fn try_wait(&self) -> bool {
         if self.manual {
-            self.cv.notify_all();
+            return self.signalled.load(Ordering::Acquire);
+        }
+        if job_fix() == JobFix::Off {
+            self.take_auto_legacy()
         } else {
+            self.take_auto_fix()
+        }
+    }
+
+    /// Signals the event. A manual-reset event releases every waiter and
+    /// stays set; an auto-reset one releases one and resets (or, with JOB_FIX,
+    /// credits one pending wake without coalescing).
+    pub fn set(&self) {
+        if self.manual {
+            self.signalled.store(true, Ordering::Release);
+            let _g = lock(&self.gate);
+            self.cv.notify_all();
+            return;
+        }
+        let fix = job_fix();
+        let had_waiters = self.waiters.load(Ordering::Acquire) > 0;
+        if fix == JobFix::Off {
+            self.signalled.store(true, Ordering::Release);
+            let _g = lock(&self.gate);
             self.cv.notify_one();
+            return;
+        }
+        let _ = fix; // Check and On share the counting path.
+        self.pending.fetch_add(1, Ordering::Release);
+        self.signalled.store(true, Ordering::Release);
+        {
+            let _g = lock(&self.gate);
+            self.cv.notify_one();
+        }
+        // Let a parked helper run before this thread continues guest job self-service.
+        if had_waiters {
+            std::thread::yield_now();
         }
     }
 
     pub fn reset(&self) {
         self.signalled.store(false, Ordering::Release);
+        if job_fix() != JobFix::Off {
+            self.pending.store(0, Ordering::Release);
+        }
     }
 
     /// Waits until signalled; `false` if `timeout` passes first.
@@ -95,17 +191,21 @@ impl Event {
         if self.try_wait() {
             return true;
         }
+        let fix = job_fix() != JobFix::Off && !self.manual;
+        if fix {
+            self.waiters.fetch_add(1, Ordering::AcqRel);
+        }
         let deadline = timeout.map(|t| Instant::now() + t);
         let mut gate = lock(&self.gate);
-        loop {
+        let got = loop {
             if self.try_wait() {
-                return true;
+                break true;
             }
             gate = match deadline {
                 None => self.cv.wait(gate).unwrap_or_else(|e| e.into_inner()),
                 Some(deadline) => {
                     let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                        return false;
+                        break false;
                     };
                     self.cv
                         .wait_timeout(gate, left)
@@ -113,7 +213,11 @@ impl Event {
                         .0
                 }
             };
+        };
+        if fix {
+            self.waiters.fetch_sub(1, Ordering::AcqRel);
         }
+        got
     }
 }
 
@@ -242,10 +346,30 @@ pub fn wake_all(addr: &AtomicU32) {
 
 #[cfg(test)]
 mod tests {
-    use super::Semaphore;
+    use super::{Event, Semaphore, TEST_JOB_FIX};
+    use std::sync::atomic::Ordering;
     use std::sync::{Barrier, mpsc};
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn job_fix_counting_auto_reset_keeps_each_set_as_a_wake() {
+        TEST_JOB_FIX.store(1, Ordering::Relaxed);
+        let legacy = Event::new(false, false).unwrap();
+        legacy.set();
+        legacy.set();
+        assert!(legacy.try_wait());
+        assert!(!legacy.try_wait(), "legacy auto-reset coalesces");
+
+        TEST_JOB_FIX.store(2, Ordering::Relaxed);
+        let fixed = Event::new(false, false).unwrap();
+        fixed.set();
+        fixed.set();
+        assert!(fixed.try_wait());
+        assert!(fixed.try_wait(), "JOB_FIX keeps a wake credit per SetEvent");
+        assert!(!fixed.try_wait());
+        TEST_JOB_FIX.store(0, Ordering::Relaxed);
+    }
 
     #[test]
     fn semaphore_can_release_the_maximum_count_promptly() {

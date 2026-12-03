@@ -1427,6 +1427,7 @@ pub extern "system" fn GetNativeSystemInfo(out: *mut u8) {
         out.add(40).cast::<u32>().write_unaligned(0x1_0000);
         out.add(44).cast::<u16>().write_unaligned(0x17);
     }
+    super::jobgate::note_sysinfo(n.min(64), mask, "GetSystemInfo");
 }
 
 pub extern "system" fn GetSystemInfo(out: *mut u8) {
@@ -1484,6 +1485,7 @@ pub extern "system" fn GetLogicalProcessorInformation(out: *mut u8, length: *mut
         package.add(8).cast::<u32>().write_unaligned(3);
         length.write_unaligned(needed);
     }
+    super::jobgate::note_sysinfo(n, full_affinity_mask(), "GetLogicalProcessorInformation");
     1
 }
 
@@ -1612,6 +1614,14 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
             "SetThreadPriority"
         );
     }
+    let tid = if current {
+        self_tid
+    } else {
+        obj.as_ref()
+            .map(|t| t.tid.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    };
+    super::jobgate::note_priority(tid, priority, apply);
     1
 }
 
@@ -1634,6 +1644,7 @@ pub extern "system" fn SetThreadIdealProcessorEx(
         if u32::from(number) < guest_logical_cpus().min(64) {
             store_affinity(thread, 1u64 << number);
         }
+        super::jobgate::note_ideal(thread::current_id(), number);
     }
     1
 }
@@ -1677,6 +1688,7 @@ pub extern "system" fn SetThreadGroupAffinity(
             "SetThreadGroupAffinity"
         );
     }
+    super::jobgate::note_affinity("SetThreadGroupAffinity", thread::current_id(), mask);
     1
 }
 
@@ -1692,6 +1704,7 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
             "SetThreadAffinityMask"
         );
     }
+    super::jobgate::note_affinity("SetThreadAffinityMask", thread::current_id(), mask as u64);
     previous
 }
 

@@ -28,6 +28,7 @@ use victory_platform::thread;
 mod coreaudio;
 pub(crate) mod fake_dll;
 pub(crate) mod files;
+mod jobgate;
 mod mf;
 mod mixer;
 #[cfg(target_arch = "aarch64")]
@@ -626,9 +627,14 @@ pub extern "system" fn SetEvent(handle: *mut c_void) -> i32 {
         set_error(ERROR_INVALID_HANDLE);
         return 0;
     };
+    let manual = e.is_manual();
+    let already = jobgate::tracing() && !manual && e.is_signalled();
     e.set();
     sync::signalled();
-    jobwake_note(handle as usize, "SetEvent", e.is_manual());
+    jobwake_note(handle as usize, "SetEvent", manual);
+    if jobgate::tracing() {
+        jobgate::note_set(handle as usize, manual, already);
+    }
     1
 }
 
@@ -656,6 +662,9 @@ pub extern "system" fn CreateSemaphoreW(
             let h = new_handle(Object::Semaphore(Arc::new(s)));
             if std::env::var_os("VICTORY_TRACE_HANDLES").is_some() {
                 tracing::warn!("semaphore {h:?} initial {initial} max {max}");
+            }
+            if jobgate::tracing() {
+                jobgate::note_semaphore("create", h as usize, initial, initial, max);
             }
             h
         }
@@ -691,6 +700,9 @@ pub extern "system" fn ReleaseSemaphore(
             if !previous.is_null() {
                 // SAFETY: the title passes a valid pointer or null.
                 unsafe { previous.write(before as i32) };
+            }
+            if jobgate::tracing() {
+                jobgate::note_semaphore("release", handle as usize, before as i32, count, 0);
             }
             1
         }
@@ -799,6 +811,12 @@ pub extern "system" fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32 
         set_error(ERROR_INVALID_HANDLE);
         return WAIT_FAILED;
     };
+    let manual = matches!(&object, Waitable::Event(e) if e.is_manual());
+    let blocking = ms != 0;
+    let is_event = matches!(&object, Waitable::Event(_));
+    if jobgate::tracing() && is_event {
+        jobgate::note_wait_enter(manual, blocking);
+    }
     let got = if ms == 0 {
         object.try_take()
     } else {
@@ -807,13 +825,15 @@ pub extern "system" fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32 
     };
     watched(handle as usize, if got { "wait got it" } else { "wait timed out" }, ms);
     if ms != 0 {
-        let manual = matches!(&object, Waitable::Event(e) if e.is_manual());
         let kind = match &object {
             Waitable::Event(_) => "event",
             Waitable::Semaphore(_) => "sem",
             Waitable::Mutex(_) => "mutex",
         };
         jobwake_wait(handle as usize, kind, manual, got, ms);
+    }
+    if jobgate::tracing() && is_event {
+        jobgate::note_wait_got(handle as usize, manual, blocking, got);
     }
     if got {
         WAIT_OBJECT_0
