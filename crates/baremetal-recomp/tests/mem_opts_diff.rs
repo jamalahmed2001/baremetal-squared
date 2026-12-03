@@ -45,6 +45,7 @@ fn lift_scaled(flag: Option<&str>) -> String {
     let ctx = Ctx {
         image_base: BASE,
         is_func: &|va| va == AT,
+        saved_reads: None,
     };
     let c = lift::lift_function(&ctx, &f).unwrap();
     clear_flags();
@@ -79,6 +80,7 @@ fn lift_const(flag: Option<&str>, ro: bool) -> String {
     let ctx = Ctx {
         image_base: BASE,
         is_func: &|va| va == AT,
+        saved_reads: None,
     };
     let c = lift::lift_function(&ctx, &f).unwrap();
     clear_flags();

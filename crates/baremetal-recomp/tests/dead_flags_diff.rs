@@ -30,6 +30,7 @@ fn lift_snippet(dead: bool, build: impl FnOnce(&mut CodeAssembler) -> Result<(),
     let ctx = Ctx {
         image_base: 0x140000000,
         is_func: &|_| false,
+        saved_reads: None,
     };
     let s = lift::lift_function(&ctx, &f).unwrap();
     unsafe { std::env::remove_var("BAREMETAL_LIFT_DEAD_FLAGS") };
