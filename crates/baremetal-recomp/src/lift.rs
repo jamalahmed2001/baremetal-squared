@@ -124,6 +124,7 @@ pub fn table_unit(image_base: u64, starts: &[u64], pads: &[(u64, u64)]) -> Strin
         let _ = writeln!(c, "  {{ {:#x}, {n}, {pad} }},", va - image_base);
     }
     let _ = writeln!(c, "}};\nconst unsigned rt_table_n = {};", entries.len());
+    let _ = writeln!(c, "#ifdef RT_FIXED_BASE\nconst u64 rt_fixed_base = IMAGE_BASE;\n#endif");
     c
 }
 
@@ -297,11 +298,13 @@ impl L<'_> {
             if !i.memory_index().is_gpr64() {
                 return Err("32-bit address size".into());
             }
-            p.push(format!(
-                "r{}*{}",
-                gpr(i.memory_index())?.0,
-                i.memory_index_scale()
-            ));
+            let (idx, scale) = (gpr(i.memory_index())?.0, i.memory_index_scale());
+            // BAREMETAL_LIFT_EA_SHIFT=1: emit lsl form so clang keeps [base,index,lsl#s].
+            p.push(if env_on("BAREMETAL_LIFT_EA_SHIFT") && matches!(scale, 2 | 4 | 8) {
+                format!("(r{idx}<<{})", scale.trailing_zeros())
+            } else {
+                format!("r{idx}*{scale}")
+            });
         }
         p.push(format!("(u64)(s64){}ll", i.memory_displacement64() as i64));
         let sum = p.join(" + ");
@@ -774,19 +777,39 @@ impl L<'_> {
         Ok(true)
     }
 
-    /// Lifts one instruction. Memory accesses that are not provably thread-local (not based on rsp, not
-    /// `gs:`) are emitted as `sld*`/`sst*`, which the C header turns into acquire/release accesses under
-    /// `-DRT_TSO`; the rest stay plain `ld*`/`st*`.
+    /// Shared mem -> sld/sst (or ald/ast / plain under MEM_RO_PLAIN / TSO_ALIGN); stack and gs: stay plain.
     fn insn(&mut self, i: &Instruction, labels: &BTreeSet<u64>) -> R<()> {
         let start = self.o.len();
         self.insn_inner(i, labels)?;
-        let local = (i.segment_prefix() == Register::GS || i.memory_base() == Register::RSP) && !self.spin.contains(&i.ip());
-        if !local && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory) {
-            let tail = shared_accesses(&self.o[start..]);
+        let has_mem = (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory);
+        if !has_mem {
+            return Ok(());
+        }
+        let local = self.access_local(i);
+        if local {
+            return Ok(());
+        }
+        if env_on("BAREMETAL_LIFT_TSO_ALIGN") && mem_naturally_aligned(i) {
+            let tail = aligned_accesses(&self.o[start..]);
             self.o.truncate(start);
             self.o.push_str(&tail);
+            return Ok(());
         }
+        let tail = shared_accesses(&self.o[start..]);
+        self.o.truncate(start);
+        self.o.push_str(&tail);
         Ok(())
+    }
+
+    fn access_local(&self, i: &Instruction) -> bool {
+        let stack_gs =
+            (i.segment_prefix() == Register::GS || i.memory_base() == Register::RSP) && !self.spin.contains(&i.ip());
+        if stack_gs {
+            return true;
+        }
+        env_on("BAREMETAL_LIFT_MEM_RO_PLAIN")
+            && mem_only_reads(i)
+            && known_mem_va(i).is_some_and(crate::va_is_ro)
     }
 
     fn insn_inner(&mut self, i: &Instruction, labels: &BTreeSet<u64>) -> R<()> {
@@ -1092,9 +1115,12 @@ const ACCESSORS: [&str; 18] = [
     "ldx8", "ldx16", "ldx32", "ldx64",
 ];
 
-/// Renames the accessor calls in `code` to their shared forms, except the implicit stack accesses
-/// (`ld64((u8*)r4)` and friends: push, pop, call, ret).
-fn shared_accesses(code: &str) -> String {
+/// Plain accessors that have an aligned-ordered `ald*`/`ast*` form under `-DRT_TSO`.
+const ALIGNED_ACCESSORS: [&str; 12] = [
+    "ld8", "st8", "ld16", "ld32", "ld64", "st16", "st32", "st64", "ldf", "ldg", "stf", "stg",
+];
+
+fn rename_accessors(code: &str, prefix: char, names: &[&str]) -> String {
     let b = code.as_bytes();
     let mut out = String::with_capacity(code.len() + 16);
     let mut k = 0;
@@ -1107,8 +1133,8 @@ fn shared_accesses(code: &str) -> String {
             }
             let w = &code[k..e];
             let stack = code[e..].starts_with("((u8*)r4");
-            if ACCESSORS.contains(&w) && code[e..].starts_with('(') && !stack {
-                out.push('s');
+            if names.contains(&w) && code[e..].starts_with('(') && !stack {
+                out.push(prefix);
             }
             out.push_str(w);
             k = e;
@@ -1118,6 +1144,40 @@ fn shared_accesses(code: &str) -> String {
         }
     }
     out
+}
+
+/// Renames the accessor calls in `code` to their shared forms, except the implicit stack accesses
+/// (`ld64((u8*)r4)` and friends: push, pop, call, ret).
+fn shared_accesses(code: &str) -> String {
+    rename_accessors(code, 's', &ACCESSORS)
+}
+
+fn aligned_accesses(code: &str) -> String {
+    rename_accessors(code, 'a', &ALIGNED_ACCESSORS)
+}
+
+fn mem_only_reads(i: &Instruction) -> bool {
+    let mut factory = InstructionInfoFactory::new();
+    factory
+        .info(i)
+        .used_memory()
+        .iter()
+        .all(|m| matches!(m.access(), iced_x86::OpAccess::Read | iced_x86::OpAccess::CondRead))
+}
+
+fn known_mem_va(i: &Instruction) -> Option<u64> {
+    if i.is_ip_rel_memory_operand() {
+        return Some(i.ip_rel_memory_address());
+    }
+    if i.memory_base() == Register::None && i.memory_index() == Register::None {
+        return Some(i.memory_displacement64());
+    }
+    None
+}
+
+fn mem_naturally_aligned(i: &Instruction) -> bool {
+    let sz = i.memory_size().size();
+    sz != 0 && known_mem_va(i).is_some_and(|va| va % sz as u64 == 0)
 }
 
 /// VEX instruction that names an xmm/ymm register, or vzeroupper/vzeroall.
@@ -1502,6 +1562,7 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         l.o.push_str("default: rt_trap(\"resume at an address this function has no entry for (continuing after a fault needs landing pads in the function)\"); }\n");
     }
     let mut expect = f.begin_va;
+    let mut spans = Vec::with_capacity(f.ins.len());
     for i in f.ins {
         if i.ip() != expect {
             // Start of a merged part: what falls through the code before it goes on at `expect`, as on x86.
@@ -1517,12 +1578,21 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
             // The barrier keeps the compiler from moving the stores after the access that may fault.
             let _ = writeln!(l.o, "{}; c->rip = (u64)H({:#x}ull); __asm__ volatile(\"\" ::: \"memory\");", l.sp(), i.ip());
         }
-        if let Err(e) = l.insn(i, &labels) {
+        let at = l.o.len();
+        let lifted = l.insn(i, &labels);
+        let shared = !l.access_local(i) && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory);
+        spans.push((at, l.o.len(), shared));
+        if let Err(e) = lifted {
             errs.push(format!("{:#x}: {e}", i.ip() - ctx.image_base));
             if !all {
                 break;
             }
         }
+    }
+    if crate::tso_relaxed() {
+        let mut unknown: Vec<u64> = f.tables.values().flatten().copied().collect();
+        unknown.extend(pads.iter().chain(&resume_points).chain(&entries).chain(&l.jt).copied());
+        l.o = crate::tso_relaxed::relax(&l.o, f.ins, &spans, f.begin_va, &unknown);
     }
     // Falling off the end of a function is only legal after a non-returning call.
     let tail = fall_on(&l, expect, "fell off end of function");
@@ -1800,5 +1870,76 @@ mod tests {
             a.ret()
         });
         assert!(c.contains("__asm__ volatile(\"yield\" ::: \"memory\");"), "{c}");
+    }
+
+    #[test]
+    fn ea_shift_emits_lsl_for_scaled_index() {
+        unsafe { std::env::set_var("BAREMETAL_LIFT_EA_SHIFT", "1") };
+        let c = lifted(|a| {
+            a.mov(eax, dword_ptr(rsi + rcx * 4 + 8))?;
+            a.ret()
+        });
+        unsafe { std::env::remove_var("BAREMETAL_LIFT_EA_SHIFT") };
+        assert!(c.contains("(r1<<2)"), "{c}");
+        assert!(!c.contains("r1*4"), "{c}");
+    }
+
+    #[test]
+    fn tso_align_uses_ald_for_aligned_rip_rel() {
+        const BASE: u64 = 0x1_4000_0000;
+        let at = BASE + 0x1000;
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.mov(rax, qword_ptr(at + 0x2000)).unwrap();
+        a.ret().unwrap();
+        let bytes = a.assemble(at).unwrap();
+        let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
+        let target = known_mem_va(&ins[0]).expect("const ea");
+        assert_eq!(target % 8, 0, "{target:#x}");
+        unsafe { std::env::set_var("BAREMETAL_LIFT_TSO_ALIGN", "1") };
+        let is_func = move |va: u64| va == at;
+        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let f = FuncIn {
+            begin_va: at,
+            end_va: at + bytes.len() as u64,
+            ins: &ins,
+            tables: BTreeMap::new(),
+            extra: vec![],
+            landing_pads: vec![],
+            entries: vec![],
+        };
+        let c = lift_function(&ctx, &f).unwrap();
+        unsafe { std::env::remove_var("BAREMETAL_LIFT_TSO_ALIGN") };
+        assert!(c.contains("ald64("), "{c}");
+        assert!(!c.contains("sld64("), "{c}");
+    }
+
+    #[test]
+    fn mem_ro_plain_keeps_ro_rip_load_as_ld() {
+        const BASE: u64 = 0x1_4000_0000;
+        let at = BASE + 0x1000;
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.mov(eax, dword_ptr(at + 0x3000)).unwrap();
+        a.ret().unwrap();
+        let bytes = a.assemble(at).unwrap();
+        let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
+        let target = known_mem_va(&ins[0]).expect("const ea");
+        crate::set_ro_ranges(vec![(target, target + 4)]);
+        unsafe { std::env::set_var("BAREMETAL_LIFT_MEM_RO_PLAIN", "1") };
+        let is_func = move |va: u64| va == at;
+        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let f = FuncIn {
+            begin_va: at,
+            end_va: at + bytes.len() as u64,
+            ins: &ins,
+            tables: BTreeMap::new(),
+            extra: vec![],
+            landing_pads: vec![],
+            entries: vec![],
+        };
+        let c = lift_function(&ctx, &f).unwrap();
+        unsafe { std::env::remove_var("BAREMETAL_LIFT_MEM_RO_PLAIN") };
+        crate::set_ro_ranges(Vec::new());
+        assert!(c.contains("ld32("), "{c}");
+        assert!(!c.contains("sld32("), "{c}");
     }
 }

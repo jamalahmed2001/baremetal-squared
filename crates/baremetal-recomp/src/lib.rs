@@ -4,6 +4,57 @@ pub mod analyze;
 pub mod discover;
 pub mod image;
 pub mod lift;
+pub mod tso_relaxed;
+
+use std::cell::RefCell;
+
+thread_local! {
+    static RO_RANGES: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Non-writable PE section VA ranges for `BAREMETAL_LIFT_MEM_RO_PLAIN` (set while lifting an image).
+pub fn set_ro_ranges(ranges: Vec<(u64, u64)>) {
+    RO_RANGES.with(|r| *r.borrow_mut() = ranges);
+}
+
+pub(crate) fn va_is_ro(va: u64) -> bool {
+    RO_RANGES.with(|r| r.borrow().iter().any(|&(s, e)| va >= s && va < e))
+}
+
+static TSO_RELAXED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// BAREMETAL_LIFT_TSO=relaxed: 128-bit shared accesses are plain, with a barrier only where TSO needs one.
+pub fn tso_relaxed() -> bool {
+    match TSO_RELAXED.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => std::env::var("BAREMETAL_LIFT_TSO").is_ok_and(|v| v == "relaxed"),
+    }
+}
+
+/// Overrides the environment for [`tso_relaxed`] in this process.
+pub fn set_tso_relaxed(on: bool) {
+    TSO_RELAXED.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn install_ro_ranges(img: &Image) {
+    if !std::env::var_os("BAREMETAL_LIFT_MEM_RO_PLAIN").is_some_and(|v| v != "0" && v != "false") {
+        set_ro_ranges(Vec::new());
+        return;
+    }
+    let base = img.info.image_base;
+    let ranges = img
+        .info
+        .sections
+        .iter()
+        .filter(|s| s.characteristics & image::SCN_WRITE == 0)
+        .map(|s| {
+            let start = base + s.rva as u64;
+            (start, start + s.virtual_size.max(s.file_size) as u64)
+        })
+        .collect();
+    set_ro_ranges(ranges);
+}
 
 /// Files a host needs next to a lifted unit: the runtime header and prototype host.
 pub const RT_HOST_C: &str = include_str!("rt_host.c");
@@ -354,6 +405,7 @@ pub fn lift_image(img: &Image) -> Result<lift::Unit> {
         })
         .collect();
     let is_func = |va: u64| starts.contains(&va);
+    install_ro_ranges(img);
     let mut unit = lift::lift_unit(
         &lift::Ctx {
             image_base: base,
@@ -427,6 +479,7 @@ pub fn lift_image_split(
         .chain(entries.values().flatten().copied())
         .collect();
     let is_func = |va: u64| starts.contains(&va);
+    install_ro_ranges(img);
     let ctx = lift::Ctx {
         image_base: base,
         is_func: &is_func,
@@ -531,6 +584,7 @@ pub fn lift_selected(img: &Image, rvas: &[u32], extra: &[u32]) -> Result<Vec<(u3
         .chain(entries.values().flatten().copied())
         .collect();
     let is_func = |va: u64| starts.contains(&va);
+    install_ro_ranges(img);
     let ctx = lift::Ctx {
         image_base: base,
         is_func: &is_func,
