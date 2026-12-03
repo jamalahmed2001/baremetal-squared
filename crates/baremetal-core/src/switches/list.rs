@@ -289,6 +289,8 @@ super::switches! {
         "A GPU-writable texture made after a submission's sync takes its first upload before that submission's work";
     MAGENTA: Bool = "off", Gpu, Diagnostic, Set,
         "Fills new render targets with magenta, so a target never drawn into stays magenta";
+    MEMORY_TABLE_SHARE: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1 reuses one pool page table buffer across heaps of the same count in a mapping generation";
     MERGE_SAME_TARGETS: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: adjacent draws on one texture level through two view objects share a pass (#745 C1.2, review by 2026-12-16)";
     MESH_FIT: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -341,6 +343,12 @@ super::switches! {
         "A placed view over GPU-written texture memory shows that texture when one host texture can show both";
     PLAIN_READS: Bool = "off", Gpu, Experimental, Number,
         "Read small ranges through the pool's own mapping when possible (#704, review by 2026-12-15)";
+    PREP_PARALLEL: Enum = "off", Gpu, Experimental, Value,
+        "1 loads wide dirty descriptor tables on worker threads before the serial mirror; check compares loads";
+    PREP_REUSE: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1 reuses Prep buffer/vertex/blit vectors across commands in one execute";
+    PREP_SAME_ARGS: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1 reuses the previous command's translated root args when roots and binding are unchanged";
     PRESENT_COMPOSITE: Bool = "off", Gpu, Deprecated, Number,
         "Composites the overlay plane over the picture in a compute pass at present (Windows host only)";
     PRESENT_DELAY_MS: Int = "unset", Gpu, Diagnostic, Value,

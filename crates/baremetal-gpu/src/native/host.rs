@@ -480,6 +480,8 @@ struct Contract<B: GraphicsBackend> {
     locks: Option<Rc<Pages<B>>>,
     /// A resource heap of the host's own, for shaders that need the pairs and the title bound none.
     heap: Option<Rc<NativeHeap<B>>>,
+    /// Shared page tables keyed by (mapping generation, heap entry count).
+    shared_tables: HashMap<(u64, u32), Rc<Pages<B>>>,
 }
 
 impl<B: GraphicsBackend> Default for Contract<B> {
@@ -489,6 +491,7 @@ impl<B: GraphicsBackend> Default for Contract<B> {
             null: None,
             locks: None,
             heap: None,
+            shared_tables: HashMap::new(),
         }
     }
 }
@@ -543,6 +546,108 @@ struct Prep<B: GraphicsBackend> {
     heap_all_stages: u8,
     heap_all_writes: bool,
     heap_ranges: (usize, usize),
+}
+
+fn roots_eq<B: GraphicsBackend>(a: &[Option<Root<B>>], b: &[Option<Root<B>>]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|pair| match pair {
+            (None, None) => true,
+            (Some(Root::View(x)), Some(Root::View(y))) => x == y,
+            (Some(Root::Constants(x)), Some(Root::Constants(y))) => x == y,
+            (Some(Root::Table(hx, ix)), Some(Root::Table(hy, iy))) => {
+                Rc::ptr_eq(hx, hy) && ix == iy
+            }
+            _ => false,
+        })
+}
+
+fn heaps_eq<B: GraphicsBackend>(
+    a: &(Option<Rc<NativeHeap<B>>>, Option<Rc<NativeHeap<B>>>),
+    b: &(Option<Rc<NativeHeap<B>>>, Option<Rc<NativeHeap<B>>>),
+) -> bool {
+    match (&a.0, &b.0) {
+        (None, None) => {}
+        (Some(x), Some(y)) if Rc::ptr_eq(x, y) => {}
+        _ => return false,
+    }
+    match (&a.1, &b.1) {
+        (None, None) => true,
+        (Some(x), Some(y)) => Rc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
+fn same_args_cmd<B: GraphicsBackend>(prev: &Cmd<B>, next: &Cmd<B>) -> bool {
+    match (prev, next) {
+        (
+            Cmd::Dispatch {
+                pso: p0,
+                root: r0,
+                heaps: h0,
+                threads: t0,
+                indirect: i0,
+                count: c0,
+                ..
+            },
+            Cmd::Dispatch {
+                pso: p1,
+                root: r1,
+                heaps: h1,
+                threads: t1,
+                indirect: i1,
+                count: c1,
+                ..
+            },
+        ) => {
+            Rc::ptr_eq(p0, p1)
+                && t0 == t1
+                && i0 == i1
+                && c0 == c1
+                && roots_eq(r0, r1)
+                && heaps_eq(h0, h1)
+        }
+        (
+            Cmd::Draw {
+                pso: p0,
+                binding: b0,
+                root: r0,
+                heaps: h0,
+                vertex: v0,
+                index: i0,
+                indirect: ind0,
+                count: c0,
+                state: s0,
+                ..
+            },
+            Cmd::Draw {
+                pso: p1,
+                binding: b1,
+                root: r1,
+                heaps: h1,
+                vertex: v1,
+                index: i1,
+                indirect: ind1,
+                count: c1,
+                state: s1,
+                ..
+            },
+        ) => {
+            Rc::ptr_eq(p0, p1)
+                && match (b0, b1) {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => Rc::ptr_eq(x, y),
+                    _ => false,
+                }
+                && roots_eq(r0, r1)
+                && heaps_eq(h0, h1)
+                && v0 == v1
+                && i0 == i1
+                && ind0 == ind1
+                && c0 == c1
+                && s0 == s1
+        }
+        _ => false,
+    }
 }
 
 fn push_stage_heap_ranges<B: GraphicsBackend>(
@@ -3804,13 +3909,44 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let mut quick = self.quick.take();
                 quick.clear();
                 let classified = self.resources_epoch.get();
+                let parallel = super::prep_parallel::parallel_loads()
+                    && loads
+                    && end.saturating_sub(*at) >= super::prep_parallel::PARALLEL_LOAD_MIN;
+                let preloaded = parallel.then(|| {
+                    let mut records = vec![[0u8; 12]; end - *at];
+                    super::prep_parallel::load_records(
+                        h.start + (*at as u64 * step as u64),
+                        step as u64,
+                        &mut records,
+                    );
+                    if super::prep_parallel::mode() == super::prep_parallel::Mode::Check {
+                        let mut differences = 0;
+                        for (i, got) in records.iter().enumerate() {
+                            if *got != record_of(*at + i).0 {
+                                differences += 1;
+                            }
+                        }
+                        if differences > 0 {
+                            tracing::warn!(
+                                differences,
+                                span = end - *at,
+                                "PREP_PARALLEL check: parallel load differed from serial"
+                            );
+                        }
+                    }
+                    records
+                });
+                let record = |i: usize| match &preloaded {
+                    Some(records) => records[i - *at],
+                    None => record_of(i).0,
+                };
                 if let Some(batch) = batch
                     && let Some(ordered) = self.clean_tables.ordered_slots(table, dependencies)
                 {
                     let indices = batch.ordered_slots(table.1, ordered);
-                    self.classify_changes(h, indices.iter().copied(), dependencies, &mut quick, |i| record_of(i).0);
+                    self.classify_changes(h, indices.iter().copied(), dependencies, &mut quick, record);
                 } else {
-                    self.classify_changes(h, *at..end, dependencies, &mut quick, |i| record_of(i).0);
+                    self.classify_changes(h, *at..end, dependencies, &mut quick, record);
                 }
                 exact_from = end;
                 for &(index, record, kind) in &quick {
@@ -4158,15 +4294,32 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 heap.count
             ));
         }
+        let generation = self.memory.generation();
         if let Some((g, t)) = &*heap.table.borrow()
-            && *g == self.memory.generation()
+            && *g == generation
         {
             return Ok(t.clone());
+        }
+        let share = super::prep_parallel::memory_table_share();
+        if share {
+            let c = self.contract.borrow();
+            if let Some(shared) = c.shared_tables.get(&(generation, heap.count as u32)) {
+                *heap.table.borrow_mut() = Some((generation, shared.clone()));
+                return Ok(shared.clone());
+            }
         }
         #[cfg(target_os = "macos")]
         let _table = Timer::counted(Metric::MemoryTable, Metric::MemoryTables);
         let (generation, maps) = self.mapping_list();
         let mut c = self.contract.borrow_mut();
+        if share {
+            c.shared_tables.retain(|&(g, _), _| g == generation);
+            if let Some(shared) = c.shared_tables.get(&(generation, heap.count as u32)) {
+                let shared = shared.clone();
+                *heap.table.borrow_mut() = Some((generation, shared.clone()));
+                return Ok(shared);
+            }
+        }
         let words = addr::build(&maps, &mut c.pairs, heap.count as u32);
         // A new generation often leaves the words as they were (a range unmapped and mapped again,
         // a mapping the heap's views do not reach): the current table is kept, as a new buffer for
@@ -4175,12 +4328,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
             && current.holds(&words)
         {
             *g = generation;
+            if share {
+                c.shared_tables
+                    .insert((generation, heap.count as u32), current.clone());
+            }
             return Ok(current.clone());
         }
         let table = Rc::new(Pages::new(&self.backend, words.len() * 4)?);
         table.write(&words);
         // The table it replaces stays with the submissions that read it ([`Pages`]).
         *heap.table.borrow_mut() = Some((generation, table.clone()));
+        if share {
+            c.shared_tables
+                .insert((generation, heap.count as u32), table.clone());
+        }
         Ok(table)
     }
 
@@ -5159,15 +5320,68 @@ impl<B: DescriptorBackend> NativeHost<B> {
             .collect()
     }
 
-    fn prep(&self, cmd: &Cmd<B>, ranges: &mut Vec<HeapRange>, check: &mut descriptor_batch::Check) -> Result<Prep<B>, String> {
+    fn prep(
+        &self,
+        cmd: &Cmd<B>,
+        ranges: &mut Vec<HeapRange>,
+        check: &mut descriptor_batch::Check,
+        spare: Option<(
+            &mut Vec<Vec<Rc<B::Buffer>>>,
+            &mut Vec<Vec<(usize, Rc<B::Buffer>, *const u8)>>,
+            &mut Vec<Vec<(Rc<B::Buffer>, *const u8)>>,
+        )>,
+    ) -> Result<Prep<B>, String> {
         let range_start = ranges.len();
+        let take_bufs = |spare: &mut Option<(
+            &mut Vec<Vec<Rc<B::Buffer>>>,
+            &mut Vec<Vec<(usize, Rc<B::Buffer>, *const u8)>>,
+            &mut Vec<Vec<(Rc<B::Buffer>, *const u8)>>,
+        )>| {
+            spare
+                .as_mut()
+                .and_then(|(bufs, _, _)| bufs.pop())
+                .map(|mut v| {
+                    v.clear();
+                    v
+                })
+                .unwrap_or_default()
+        };
+        let take_vertex = |spare: &mut Option<(
+            &mut Vec<Vec<Rc<B::Buffer>>>,
+            &mut Vec<Vec<(usize, Rc<B::Buffer>, *const u8)>>,
+            &mut Vec<Vec<(Rc<B::Buffer>, *const u8)>>,
+        )>| {
+            spare
+                .as_mut()
+                .and_then(|(_, vertex, _)| vertex.pop())
+                .map(|mut v| {
+                    v.clear();
+                    v
+                })
+                .unwrap_or_default()
+        };
+        let take_blit = |spare: &mut Option<(
+            &mut Vec<Vec<Rc<B::Buffer>>>,
+            &mut Vec<Vec<(usize, Rc<B::Buffer>, *const u8)>>,
+            &mut Vec<Vec<(Rc<B::Buffer>, *const u8)>>,
+        )>| {
+            spare
+                .as_mut()
+                .and_then(|(_, _, blit)| blit.pop())
+                .map(|mut v| {
+                    v.clear();
+                    v
+                })
+                .unwrap_or_default()
+        };
+        let mut spare = spare;
         let mut p = Prep {
             root: RootArgs::default(),
             ps_root: None,
-            bufs: vec![],
-            vertex: vec![],
+            bufs: take_bufs(&mut spare),
+            vertex: take_vertex(&mut spare),
             index: None,
-            blit: vec![],
+            blit: take_blit(&mut spare),
             indirect: None,
             count: None,
             heap: None,
@@ -5471,7 +5685,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let trace = env_set!("BAREMETAL_TRACE_TARGETS");
         let mut cmds: Vec<&Cmd<B>> = Vec::new();
-        let mut preps = Vec::new();
+        let mut preps: Vec<Prep<B>> = Vec::new();
         let mut heap_ranges: Vec<HeapRange> = Vec::new();
         // Whether a pass ends before the kept command of that index, and the commands dropped since
         // the last kept one.
@@ -5479,6 +5693,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut cmd_barriers: Vec<bool> = Vec::new();
         let mut pending_barrier = false;
         let mut dropped: Vec<&Cmd<B>> = Vec::new();
+        let same_args = super::prep_parallel::same_args();
+        let reuse_vecs = super::prep_parallel::reuse();
+        let mut last_kept: Option<usize> = None;
+        let mut spare_bufs: Vec<Vec<Rc<B::Buffer>>> = Vec::new();
+        let mut spare_vertex: Vec<Vec<(usize, Rc<B::Buffer>, *const u8)>> = Vec::new();
+        let mut spare_blit: Vec<Vec<(Rc<B::Buffer>, *const u8)>> = Vec::new();
+        if reuse_vecs {
+            spare_bufs.extend((0..128).map(|_| Vec::with_capacity(16)));
+            spare_vertex.extend((0..128).map(|_| Vec::with_capacity(4)));
+            spare_blit.extend((0..128).map(|_| Vec::with_capacity(2)));
+        }
         #[cfg(target_os = "macos")]
         let prep = Timer::new(Metric::Prep);
         let mut batch_check = self.batch_tables(lists);
@@ -5535,7 +5760,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             // Reported from this one preparation: preparing again for the trace would mirror tables
             // and write view pairs twice.
-            let prepared = self.prep(c, &mut heap_ranges, &mut batch_check);
+            let prepared = if same_args
+                && let Some(prev) = last_kept
+                && same_args_cmd(cmds[prev], c)
+            {
+                let (root, binding) = match c {
+                    Cmd::Dispatch { root, pso, .. } => (root.as_slice(), pso.binding.as_ref()),
+                    Cmd::Draw { root, binding, .. } => (root.as_slice(), binding.as_deref()),
+                    _ => unreachable!(),
+                };
+                batch_check.sync_tables(self, root, binding);
+                Ok::<_, String>(preps[prev].clone())
+            } else {
+                self.prep(c, &mut heap_ranges, &mut batch_check, reuse_vecs.then_some((
+                    &mut spare_bufs,
+                    &mut spare_vertex,
+                    &mut spare_blit,
+                )))
+            };
             #[cfg(target_os = "macos")]
             if noted {
                 self.pass_at_submit(exec, &lists[li].notes, li, ci, c);
@@ -5560,6 +5802,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let more = self.more_records(c, &p);
                     #[cfg(target_os = "macos")]
                     drop(more_timer);
+                    last_kept = Some(cmds.len());
                     cmds.push(c);
                     preps.push(p);
                     for q in more {
@@ -5567,6 +5810,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             Ok(q) => {
                                 cut.push(false);
                                 cmd_barriers.push(false);
+                                last_kept = Some(cmds.len());
                                 cmds.push(c);
                                 preps.push(q);
                             }
@@ -6517,6 +6761,53 @@ mod tests {
         // A view running past its mapping goes to the multi-mapping resolver.
         assert!(h.resolve_pool_followed(0x7000_fff8, 16).unwrap().is_none());
         assert!(h.maps.borrow().is_none());
+    }
+
+    #[test]
+    fn roots_eq_matches_views_tables_and_constants() {
+        let h = NativeHost::new(super::super::vertex_tests::Capture::default());
+        let heap = h.heap(HeapKind::Resource, 0x1000, 8).unwrap();
+        let a = vec![
+            Some(Root::View(1)),
+            Some(Root::Constants(vec![9, 8])),
+            Some(Root::Table(heap.clone(), 2)),
+            None,
+        ];
+        let b = vec![
+            Some(Root::View(1)),
+            Some(Root::Constants(vec![9, 8])),
+            Some(Root::Table(heap, 2)),
+            None,
+        ];
+        assert!(roots_eq(&a, &b));
+        let mut c = b.clone();
+        c[0] = Some(Root::View(2));
+        assert!(!roots_eq(&a, &c));
+    }
+
+    #[test]
+    fn memory_table_share_reuses_pages_across_heaps_of_same_count() {
+        use super::super::memory::{PoolInfo, PoolObserver};
+        // SAFETY: test process; restores the variable before returning.
+        unsafe {
+            std::env::set_var("BAREMETAL_MEMORY_TABLE_SHARE", "1");
+        }
+        let h = NativeHost::new(super::super::vertex_tests::Capture::default());
+        let pool = PoolInfo {
+            id: 1,
+            base: 0x1000_0000,
+            len: 0x10_0000,
+            memory_entry: None,
+        };
+        h.memory().mapped(0x7000_0000, 0x1_0000, &pool, 0);
+        let a = h.heap(HeapKind::Resource, 0x2000, 8).unwrap();
+        let b = h.heap(HeapKind::Resource, 0x3000, 8).unwrap();
+        let ta = h.memory_table(&a).unwrap();
+        let tb = h.memory_table(&b).unwrap();
+        assert!(Rc::ptr_eq(&ta, &tb));
+        unsafe {
+            std::env::remove_var("BAREMETAL_MEMORY_TABLE_SHARE");
+        }
     }
 }
 

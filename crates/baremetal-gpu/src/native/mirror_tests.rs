@@ -2145,7 +2145,7 @@ fn view_addresses_never_dereference_native_resource_keys() {
                 // Force the initial heap walk through dispatch preparation, before any mirror.
                 *heap.addresses.borrow_mut() = None;
                 crate::descriptor::record(start, view.clone());
-                let prepared = h.prep(&list.cmds[0], &mut Vec::new(), &mut descriptor_batch::Check::default()).unwrap();
+                let prepared = h.prep(&list.cmds[0], &mut Vec::new(), &mut descriptor_batch::Check::default(), None).unwrap();
                 let table = heap.addresses.borrow().as_ref().unwrap().clone();
                 assert_eq!(prepared.root.0, (table.ptr() as u64).to_le_bytes());
                 // SAFETY: the CPU backend owns eight initialized dwords; no GPU work is run.
@@ -3678,7 +3678,7 @@ fn prepared_dispatches_and_draws_feed_the_trace_their_tables_and_heap_reads() {
         let c = capture(|| {
             let _submission = Submission;
             for cmd in &list.cmds {
-                h.prep(cmd, &mut Vec::new(), &mut descriptor_batch::Check::default()).unwrap();
+                h.prep(cmd, &mut Vec::new(), &mut descriptor_batch::Check::default(), None).unwrap();
             }
         });
         assert_eq!(
@@ -4347,7 +4347,7 @@ fn a_recorded_root_view_resolves_again_after_its_range_loses_an_idle_span() {
     list.set_compute_pipeline(&Rc::new(ComputePso { pso: (), threads: [1; 3], binding: None }));
     list.set_compute_root_view(0, START as u64);
     list.dispatch(1, 1, 1).unwrap();
-    let prepare = || h.prep(&list.cmds[0], &mut Vec::new(), &mut descriptor_batch::Check::default()).unwrap();
+    let prepare = || h.prep(&list.cmds[0], &mut Vec::new(), &mut descriptor_batch::Check::default(), None).unwrap();
     let prepared = prepare();
     let span = Rc::downgrade(&h.spans.borrow()[&(START, STRIDE)].buf);
     assert_eq!(prepared.root.0, (first.base as u64).to_le_bytes());
