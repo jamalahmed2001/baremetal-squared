@@ -267,6 +267,49 @@ pub use shader::{
 /// The loop limit without an override: 2^14.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 
+/// Nanoseconds spent in the last [`translate`] / lower on this thread, split for benches.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LowerTiming {
+    /// Whole [`lower::Lower::run`] wall time (all retry passes accumulate).
+    pub lower_ns: u64,
+    /// [`lower::Lower::fill_phis`] wall time.
+    pub fill_phis_ns: u64,
+    /// [`lower::Lower::live_edges`] wall time inside `fill_phis`.
+    pub live_edges_ns: u64,
+    /// Times `dead_on_edge` ran while filling data phis.
+    pub dead_on_edge_calls: u64,
+    /// Times `never_taken` ran while filling data phis.
+    pub never_taken_calls: u64,
+}
+
+std::thread_local! {
+    static LAST_LOWER_TIMING: std::cell::Cell<LowerTiming> = const { std::cell::Cell::new(LowerTiming {
+        lower_ns: 0,
+        fill_phis_ns: 0,
+        live_edges_ns: 0,
+        dead_on_edge_calls: 0,
+        never_taken_calls: 0,
+    }) };
+}
+
+pub(crate) fn update_lower_timing(f: impl FnOnce(&mut LowerTiming)) {
+    LAST_LOWER_TIMING.with(|c| {
+        let mut t = c.get();
+        f(&mut t);
+        c.set(t);
+    });
+}
+
+/// Timing of the last lower on this thread. Cleared by [`take_lower_timing`].
+pub fn last_lower_timing() -> LowerTiming {
+    LAST_LOWER_TIMING.with(std::cell::Cell::get)
+}
+
+/// Returns and clears [`last_lower_timing`].
+pub fn take_lower_timing() -> LowerTiming {
+    LAST_LOWER_TIMING.with(|c| c.replace(LowerTiming::default()))
+}
+
 /// The iteration count after which a translated loop is left, per lane and
 /// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
 ///

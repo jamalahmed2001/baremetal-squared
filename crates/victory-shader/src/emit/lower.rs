@@ -7,8 +7,10 @@
 //! program when something with an effect (an export, a branch) needs it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::time::Instant;
 
 use super::UserData;
+use super::update_lower_timing;
 use super::bitcode::{Attr, Bin, Cast, Module, Term, V, pred};
 use super::container::SigElement;
 use super::graphics;
@@ -1772,6 +1774,7 @@ impl<'a> Lower<'a> {
         if let Some(why) = self.refuse {
             return Err(unsupported(0, why));
         }
+        let run_start = Instant::now();
         let p = self.x.p;
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
@@ -1867,7 +1870,12 @@ impl<'a> Lower<'a> {
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
         }
-        self.fill_phis()?;
+        let before_phis = Instant::now();
+        let phis = self.fill_phis();
+        update_lower_timing(|t| {
+            t.fill_phis_ns = t.fill_phis_ns.saturating_add(before_phis.elapsed().as_nanos() as u64);
+        });
+        phis?;
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -1902,7 +1910,7 @@ impl<'a> Lower<'a> {
             }
         }
         let table_entries = self.table_entries.into_iter().collect();
-        Ok(Lowered {
+        let out = Lowered {
             splits,
             table_entries,
             cmp_samplers,
@@ -1948,7 +1956,11 @@ impl<'a> Lower<'a> {
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
-        })
+        };
+        update_lower_timing(|t| {
+            t.lower_ns = t.lower_ns.saturating_add(run_start.elapsed().as_nanos() as u64);
+        });
+        Ok(out)
     }
 
     fn exported_out(&self, b: usize) -> bool {
@@ -14071,8 +14083,14 @@ impl<'a> Lower<'a> {
 
     fn fill_phis(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
+        let live_start = Instant::now();
         let live = self.live_edges();
+        update_lower_timing(|t| {
+            t.live_edges_ns = t.live_edges_ns.saturating_add(live_start.elapsed().as_nanos() as u64);
+        });
         let mut retry = Vec::new();
+        let mut dead_on_edge_calls = 0u64;
+        let mut never_taken_calls = 0u64;
         'phi: for (v, b, i) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
             let bit = phi.reg == Reg::Scc;
@@ -14086,7 +14104,13 @@ impl<'a> Lower<'a> {
                     (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
                     // No lane from this edge reads it, or no lane comes
                     // along it at all: any value will do.
-                    _ if read && (self.never_taken(q, b) || self.dead_on_edge(b, n, phi.reg)) => {
+                    _ if read && {
+                        never_taken_calls += 1;
+                        self.never_taken(q, b) || {
+                            dead_on_edge_calls += 1;
+                            self.dead_on_edge(b, n, phi.reg)
+                        }
+                    } => {
                         if bit {
                             self.s.m.bool(false)
                         } else {
@@ -14267,6 +14291,10 @@ impl<'a> Lower<'a> {
             }
             self.s.m.set_phi(v, incoming);
         }
+        update_lower_timing(|t| {
+            t.dead_on_edge_calls = t.dead_on_edge_calls.saturating_add(dead_on_edge_calls);
+            t.never_taken_calls = t.never_taken_calls.saturating_add(never_taken_calls);
+        });
         Ok(())
     }
 }

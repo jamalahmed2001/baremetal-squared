@@ -21,6 +21,10 @@ diagnostics = []
 name = "guard_runs"
 harness = false
 
+[[bench]]
+name = "translate_phis"
+harness = false
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
 windows = { workspace = true, optional = true, features = [
