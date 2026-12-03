@@ -62,7 +62,10 @@ build_tools() {
       echo "clang did not resolve the host CPU. Using $cpu." >&2
     fi
   fi
-  CFLAGS=(-arch arm64 -O2 -ffp-contract=off "-mcpu=$cpu" -mllvm -disable-machine-sink -mllvm -enable-misched=false -DRT_TSO -Wno-unused -w)
+  defs=(-DRT_TSO)
+  # BAREMETAL_LIFT_NEON_HELPERS: bit-exact NEON fast paths for hot vector helpers (rt_vec.h). Default off.
+  if [[ ${BAREMETAL_LIFT_NEON_HELPERS:-0} == 1 ]]; then defs+=(-DRT_NEON_HELPERS); fi
+  CFLAGS=(-arch arm64 -O2 -ffp-contract=off "-mcpu=$cpu" -mllvm -disable-machine-sink -mllvm -enable-misched=false "${defs[@]}" -Wno-unused -w)
   compiler_key=$({
     clang --version || exit
     printf '%s\n' "${CFLAGS[@]}"

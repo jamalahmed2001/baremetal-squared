@@ -193,6 +193,18 @@ impl L<'_> {
             {
                 self.lane(i, &hn, &[1, 2], &[], None)?
             }
+            // BAREMETAL_LIFT_XORPS_ZERO=1: xor-with-self is xz() (all 127 hot h_vxorps sites).
+            M::Vxorps | M::Vxorpd | M::Vpxor
+                if i.op_count() == 3
+                    && i.op_kind(1) == OpKind::Register
+                    && i.op_kind(2) == OpKind::Register
+                    && i.op_register(1) == i.op_register(2)
+                    && std::env::var_os("BAREMETAL_LIFT_XORPS_ZERO")
+                        .is_some_and(|v| v != "0" && v != "false") =>
+            {
+                let (d, wide) = vreg(i.op0_register())?;
+                self.emit(&Self::vset(d, wide, "xz()", "xz()"));
+            }
             M::Vaddps | M::Vaddpd | M::Vsubps | M::Vsubpd | M::Vmulps | M::Vmulpd | M::Vdivps
             | M::Vdivpd | M::Vminps | M::Vminpd | M::Vmaxps | M::Vmaxpd | M::Vxorps | M::Vxorpd
             | M::Vandps | M::Vandpd | M::Vorps | M::Vorpd | M::Vandnps | M::Vandnpd | M::Vpxor
