@@ -3093,6 +3093,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 && pending.get(&index)
                     != Some(&(record, dependencies.memory, dependencies.resources))
             {
+                #[cfg(target_os = "macos")]
+                if super::pipeline::dirty() {
+                    let handle = heap.start + (index * Self::step(heap.kind) as usize) as u64;
+                    super::guest_dirty::note_scan(handle, Self::step(heap.kind) as u64);
+                }
                 let views = views.get_or_insert_with(crate::descriptor::view_records);
                 quick.push((index, record, Self::classify(views.get(record).as_deref().map_err(|&e| e), &resources)));
             }
@@ -3679,6 +3684,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let _remirror = Timer::counted(Metric::Remirror, Metric::Remirrors);
         let pool_gen = self.memory.generation();
+        #[cfg(target_os = "macos")]
+        let force_full_dirty = {
+            let res_epoch = self.resources_epoch.get();
+            let force = super::pipeline::dirty()
+                && (super::guest_dirty::gens_stale(pool_gen, res_epoch)
+                    || matches!(
+                        super::guest_dirty::sync_plan(),
+                        super::guest_dirty::SyncPlan::Full
+                    ));
+            if force && self.trace_mirrors {
+                frame_time::count(Metric::DirtyFullFallback, 1);
+            }
+            force
+        };
         // `BAREMETAL_TRACE_DESCRIPTORS`: each entry mirrored again counted by why (#15).
         let trace = super::descriptor_trace::on();
         let program = binding.map_or("no binding", |b| &*b.name);
@@ -3725,25 +3744,30 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 continue;
             }
             #[cfg(target_os = "macos")]
-            let dirty_only: Option<Vec<usize>> = if super::pipeline::dirty() {
+            let dirty_only: Option<Vec<usize>> = if super::pipeline::dirty() && !force_full_dirty {
                 match super::guest_dirty::dirty_indices(h.start, step as u64, *at, end) {
-                    None => {
-                        super::guest_dirty::mark_full_fallback();
-                        None
-                    }
+                    None => None,
                     Some(idx) if idx.is_empty() => {
-                        #[cfg(target_os = "macos")]
                         if self.trace_mirrors {
                             frame_time::count(Metric::TableClean, 1);
                             frame_time::count(
                                 Metric::TableEntriesSkipped,
                                 end.saturating_sub(*at) as u64,
                             );
+                            if super::guest_dirty::is_armed() {
+                                frame_time::count(Metric::DirtyArmed, 1);
+                            }
                         }
                         super::descriptor_trace::clean(h.start, slot, (*at, end));
                         continue;
                     }
-                    Some(idx) => Some(idx),
+                    Some(idx) => {
+                        if self.trace_mirrors {
+                            frame_time::count(Metric::DirtyArmed, 1);
+                            frame_time::count(Metric::DirtyEntries, idx.len() as u64);
+                        }
+                        Some(idx)
+                    }
                 }
             } else {
                 None
@@ -6145,7 +6169,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if super::pipeline::dirty() {
                 for p in &packets {
                     if !p.guest.is_empty() && !super::guest_dirty::validate_guest(&p.guest) {
-                        super::guest_dirty::mark_full_fallback();
+                        super::guest_dirty::mark_full_fallback_at(
+                            Some(self.memory.generation()),
+                            Some(self.resources_epoch.get()),
+                        );
                         break;
                     }
                 }
@@ -6170,14 +6197,29 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         #[cfg(target_os = "macos")]
         if super::pipeline::dirty() {
+            let mem = self.memory.generation();
+            let res = self.resources_epoch.get();
             match super::guest_dirty::sync_plan() {
                 super::guest_dirty::SyncPlan::Ranges(_) => {
-                    let _ = super::guest_dirty::take_dirty();
+                    let n = super::guest_dirty::take_dirty_at(Some(mem), Some(res)).len();
+                    if self.trace_mirrors {
+                        frame_time::count(Metric::DirtyArmed, 1);
+                        frame_time::count(Metric::DirtyEntries, n as u64);
+                    }
                 }
                 super::guest_dirty::SyncPlan::Full => {
-                    super::guest_dirty::mark_full_fallback();
+                    super::guest_dirty::mark_full_fallback_at(Some(mem), Some(res));
+                    if self.trace_mirrors {
+                        frame_time::count(Metric::DirtyFullFallback, 1);
+                    }
                 }
-                super::guest_dirty::SyncPlan::None => {}
+                super::guest_dirty::SyncPlan::None => {
+                    // Seal gens after a clean Full/dirty walk so the next submit can stay dirty-only.
+                    let _ = super::guest_dirty::take_dirty_at(Some(mem), Some(res));
+                    if self.trace_mirrors && super::guest_dirty::is_armed() {
+                        frame_time::count(Metric::DirtyArmed, 1);
+                    }
+                }
             }
         }
         #[cfg(target_os = "macos")]

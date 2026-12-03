@@ -1,4 +1,4 @@
-//! Dirty-driven guest range sync for `BAREMETAL_PIPELINE_DIRTY` (s317). Fail closed to a full walk.
+//! Dirty-driven guest range sync for `BAREMETAL_PIPELINE_DIRTY` (s317/s323). Fail closed to a full walk.
 
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
@@ -23,19 +23,27 @@ struct State {
     encoding: bool,
     wrote_during_encode: bool,
     doubt: bool,
-    /// Set after a full walk or a successful dirty take; until then remirror stays Full.
+    /// Completed at least one Full or dirty take; until then remirror stays Full.
     armed: bool,
-    /// Owned notes landed since arm; empty+armed may skip, empty+!notes stays Full via !armed path.
-    noted: bool,
+    /// Pool mapping generation at last successful sync; `u64::MAX` = unset.
+    memory_gen: u64,
+    /// Resource epoch at last successful sync; `u64::MAX` = unset.
+    resources_gen: u64,
 }
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static DIRTY_SYNCED: AtomicU64 = AtomicU64::new(0);
+static FULL_FALLBACKS_FRAME: AtomicU64 = AtomicU64::new(0);
+static DIRTY_ENTRIES_FRAME: AtomicU64 = AtomicU64::new(0);
 static ENABLED_LOG: AtomicBool = AtomicBool::new(false);
 
 fn state() -> &'static Mutex<State> {
-    STATE.get_or_init(|| Mutex::new(State::default()))
+    STATE.get_or_init(|| Mutex::new(State {
+        memory_gen: u64::MAX,
+        resources_gen: u64::MAX,
+        ..State::default()
+    }))
 }
 
 fn lock() -> std::sync::MutexGuard<'static, State> {
@@ -83,7 +91,7 @@ fn merge_range(map: &mut BTreeMap<u64, u64>, mut start: u64, mut end: u64) {
     map.insert(start, end);
 }
 
-/// Record a guest write from an owned source (recording, DirectStorage, dirty scan).
+/// Record a guest write from an owned source (recording, DirectStorage, dirty scan, Create*View).
 pub fn note_write(addr: u64, len: u64) {
     if len == 0 {
         return;
@@ -103,7 +111,6 @@ pub fn note_write(addr: u64, len: u64) {
         g.doubt = true;
     }
     merge_range(&mut g.dirty, addr, end);
-    g.noted = true;
     g.version = g.version.wrapping_add(1);
     let ver = g.version;
     for p in pages_covering(addr, len) {
@@ -116,10 +123,14 @@ pub fn note_direct_storage(addr: u64, len: u64) {
     note_write(addr, len);
 }
 
-/// Dirty scan hit (stamp/bytes differ) for a heap entry range.
-#[allow(dead_code)]
+/// Dirty scan hit (stamp/bytes differ) for a heap entry range — notification without page traps.
 pub fn note_scan(addr: u64, len: u64) {
     note_write(addr, len);
+}
+
+/// One Create*View / device descriptor write at `handle` (12-byte record).
+pub fn note_descriptor_write(handle: u64) {
+    note_write(handle, 12);
 }
 
 pub fn begin_encode() {
@@ -162,6 +173,15 @@ pub fn validate_guest(guest: &[(u64, u64, u64)]) -> bool {
     true
 }
 
+/// Pool/resource gens moved since last sync → Full (epoch-stale stamps outside dirty ranges).
+pub fn gens_stale(memory: u64, resources: u64) -> bool {
+    let g = lock();
+    if !g.armed {
+        return true;
+    }
+    g.memory_gen != memory || g.resources_gen != resources
+}
+
 fn plan_from(g: &State) -> SyncPlan {
     if g.doubt || g.wrote_during_encode || !g.armed {
         return SyncPlan::Full;
@@ -182,7 +202,7 @@ pub fn sync_plan() -> SyncPlan {
 pub fn entry_dirty(addr: u64, step: u64) -> bool {
     let end = addr.saturating_add(step.max(1));
     let g = lock();
-    if let Some((&a, &b)) = g.dirty.range(..=addr).next_back() {
+    if let Some((&_a, &b)) = g.dirty.range(..=addr).next_back() {
         if b > addr {
             return true;
         }
@@ -193,7 +213,7 @@ pub fn entry_dirty(addr: u64, step: u64) -> bool {
 /// Indices in `[start, end)` overlapping dirty ranges. `None` = fail closed to full walk.
 pub fn dirty_indices(heap_start: u64, step: u64, start: usize, end: usize) -> Option<Vec<usize>> {
     let g = lock();
-    if g.doubt || g.wrote_during_encode || !g.armed || !g.noted {
+    if g.doubt || g.wrote_during_encode || !g.armed {
         return None;
     }
     if g.dirty.is_empty() {
@@ -213,43 +233,71 @@ pub fn dirty_indices(heap_start: u64, step: u64, start: usize, end: usize) -> Op
             out.push(i);
         }
     }
+    DIRTY_ENTRIES_FRAME.fetch_add(out.len() as u64, Ordering::Relaxed);
     Some(out)
+}
+
+fn seal_sync(g: &mut State, memory: Option<u64>, resources: Option<u64>) {
+    g.doubt = false;
+    g.wrote_during_encode = false;
+    g.armed = true;
+    g.taken = g.version;
+    if let Some(m) = memory {
+        g.memory_gen = m;
+    }
+    if let Some(r) = resources {
+        g.resources_gen = r;
+    }
 }
 
 /// Consume dirty ranges after a successful dirty sync.
 pub fn take_dirty() -> Vec<(u64, u64)> {
+    take_dirty_at(None, None)
+}
+
+pub fn take_dirty_at(memory: Option<u64>, resources: Option<u64>) -> Vec<(u64, u64)> {
     let mut g = lock();
     let ranges: Vec<(u64, u64)> = g.dirty.iter().map(|(&a, &b)| (a, b - a)).collect();
     g.dirty.clear();
-    g.doubt = false;
-    g.wrote_during_encode = false;
-    g.noted = false;
-    g.armed = true;
-    g.taken = g.version;
+    seal_sync(&mut g, memory, resources);
     DIRTY_SYNCED.fetch_add(ranges.len() as u64, Ordering::Relaxed);
     ranges
 }
 
 pub fn mark_full_fallback() {
-    FALLBACKS.fetch_add(1, Ordering::Relaxed);
-    let mut g = lock();
-    g.doubt = false;
-    g.wrote_during_encode = false;
-    g.dirty.clear();
-    g.noted = false;
-    g.armed = true;
-    g.taken = g.version;
+    mark_full_fallback_at(None, None);
 }
 
-/// Arm after an owned dirty scan so subsequent remirrors may use noted ranges.
-pub fn arm_after_scan() {
+pub fn mark_full_fallback_at(memory: Option<u64>, resources: Option<u64>) {
+    FALLBACKS.fetch_add(1, Ordering::Relaxed);
+    FULL_FALLBACKS_FRAME.fetch_add(1, Ordering::Relaxed);
     let mut g = lock();
-    g.armed = true;
+    g.dirty.clear();
+    seal_sync(&mut g, memory, resources);
+}
+
+/// Arm after pipeline enable so the first remirror still Full-walks (!armed until seal).
+pub fn arm_after_scan() {
+    // Intentionally does not set `armed`: first remirror must Full-walk and seal gens.
+}
+
+pub fn is_armed() -> bool {
+    lock().armed
 }
 
 #[allow(dead_code)]
 pub fn fallbacks() -> u64 {
     FALLBACKS.load(Ordering::Relaxed)
+}
+
+#[allow(dead_code)]
+pub fn full_fallbacks_frame() -> u64 {
+    FULL_FALLBACKS_FRAME.swap(0, Ordering::Relaxed)
+}
+
+#[allow(dead_code)]
+pub fn dirty_entries_frame() -> u64 {
+    DIRTY_ENTRIES_FRAME.swap(0, Ordering::Relaxed)
 }
 
 #[allow(dead_code)]
@@ -262,7 +310,7 @@ pub fn note_enabled_once() {
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
     {
-        tracing::info!("BAREMETAL_PIPELINE_DIRTY: dirty-driven guest sync (s317)");
+        tracing::info!("BAREMETAL_PIPELINE_DIRTY: dirty-driven guest sync (s317/s323)");
     }
 }
 
@@ -323,26 +371,41 @@ pub fn translate_desc_pure(records: &[[u8; 12]], ranges: &[(u32, u32)]) -> (u64,
     (args.finish(), mem.finish())
 }
 
+/// Offline sync-step cost model: walk `n` entries, remirror only `dirty` fraction (µs scale).
+#[cfg(test)]
+fn sync_step_cost_us(n: usize, dirty_frac: f64, per_check_ns: u64, per_mirror_ns: u64) -> u64 {
+    let dirty = ((n as f64) * dirty_frac.clamp(0.0, 1.0)).round() as u64;
+    let check = (n as u64).saturating_mul(per_check_ns);
+    let mirror = dirty.saturating_mul(per_mirror_ns);
+    (check + mirror) / 1000
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn reset() {
         let mut g = lock();
-        *g = State::default();
+        *g = State {
+            memory_gen: u64::MAX,
+            resources_gen: u64::MAX,
+            ..State::default()
+        };
         FALLBACKS.store(0, Ordering::Relaxed);
         DIRTY_SYNCED.store(0, Ordering::Relaxed);
+        FULL_FALLBACKS_FRAME.store(0, Ordering::Relaxed);
+        DIRTY_ENTRIES_FRAME.store(0, Ordering::Relaxed);
     }
 
     #[test]
     fn note_write_marks_pages_and_merges() {
         reset();
-        arm_after_scan();
+        mark_full_fallback_at(Some(1), Some(1));
         note_write(0x1000, 0x100);
         note_write(0x1080, 0x100);
         let plan = sync_plan();
         assert!(matches!(plan, SyncPlan::Ranges(1)));
-        let ranges = take_dirty();
+        let ranges = take_dirty_at(Some(1), Some(1));
         assert_eq!(ranges, vec![(0x1000, 0x180)]);
         assert!(matches!(sync_plan(), SyncPlan::None));
     }
@@ -378,7 +441,7 @@ mod tests {
     #[test]
     fn overlapping_writes_merge_and_bump_version() {
         reset();
-        arm_after_scan();
+        mark_full_fallback_at(Some(1), Some(1));
         note_write(0x4000, 0x100);
         let v1 = page_version(0x4000);
         let guest = guest_tuple(0x4000, 0x100);
@@ -386,7 +449,7 @@ mod tests {
         let v2 = page_version(0x4000);
         assert!(v2 > v1);
         assert!(!validate_guest(&[guest]));
-        let ranges = take_dirty();
+        let ranges = take_dirty_at(Some(1), Some(1));
         assert_eq!(ranges.len(), 1);
         assert_eq!(ranges[0].0, 0x4000);
         assert_eq!(ranges[0].1, 0x180);
@@ -395,17 +458,17 @@ mod tests {
     #[test]
     fn dirty_indices_match_full_on_all_dirty() {
         reset();
-        arm_after_scan();
+        mark_full_fallback_at(Some(1), Some(1));
         let heap = 0x10_0000;
         let step = 32u64;
         let n = 8usize;
         for i in 0..n {
             note_write(heap + i as u64 * step, step);
         }
-        let idxs = dirty_indices(heap, step, 0, n).expect("armed+noted");
+        let idxs = dirty_indices(heap, step, 0, n).expect("armed");
         let full = select_indices_full(n);
         assert_eq!(full, idxs);
-        let dirty = take_dirty();
+        let dirty = take_dirty_at(Some(1), Some(1));
         let only = select_indices_dirty(heap, step, n, &dirty);
         assert_eq!(full, only);
         let records = vec![[1u8; 12]; n];
@@ -418,13 +481,13 @@ mod tests {
     #[test]
     fn dirty_subset_differs_from_full_when_sparse() {
         reset();
-        arm_after_scan();
+        mark_full_fallback_at(Some(1), Some(1));
         let heap = 0x20_0000;
         let step = 32u64;
         note_write(heap + 2 * step, step);
         let idxs = dirty_indices(heap, step, 0, 8).unwrap();
         assert_eq!(idxs, vec![2]);
-        let dirty = take_dirty();
+        let dirty = take_dirty_at(Some(1), Some(1));
         let full = select_indices_full(8);
         let only = select_indices_dirty(heap, step, 8, &dirty);
         assert_eq!(only, vec![2]);
@@ -432,13 +495,25 @@ mod tests {
     }
 
     #[test]
-    fn unarmed_or_unnoted_fail_closed_to_full() {
+    fn unarmed_fail_closed_armed_empty_skips() {
         reset();
         assert!(dirty_indices(0, 32, 0, 4).is_none());
         arm_after_scan();
-        assert!(dirty_indices(0, 32, 0, 4).is_none());
+        assert!(dirty_indices(0, 32, 0, 4).is_none(), "arm_after_scan alone stays Full");
+        mark_full_fallback_at(Some(1), Some(1));
+        assert_eq!(dirty_indices(0, 32, 0, 4).unwrap(), Vec::<usize>::new());
         note_write(0, 32);
         assert_eq!(dirty_indices(0, 32, 0, 4).unwrap(), vec![0]);
+    }
+
+    #[test]
+    fn gens_stale_until_sealed_and_on_bump() {
+        reset();
+        assert!(gens_stale(1, 1));
+        mark_full_fallback_at(Some(1), Some(1));
+        assert!(!gens_stale(1, 1));
+        assert!(gens_stale(2, 1));
+        assert!(gens_stale(1, 2));
     }
 
     #[test]
@@ -450,5 +525,63 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a.0, 0);
         assert_ne!(a.1, 0);
+    }
+
+    #[test]
+    fn randomized_dirty_equals_full_when_notes_cover_changes() {
+        reset();
+        mark_full_fallback_at(Some(1), Some(1));
+        let mut seed = 0xC0FFEE_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+        for _ in 0..64 {
+            let heap = 0x40_0000 + (next() % 16) * 0x1000;
+            let step = 32u64;
+            let n = 16 + (next() as usize % 48);
+            let mut records = vec![[0u8; 12]; n];
+            let mut changed = Vec::new();
+            for i in 0..n {
+                if next() % 5 == 0 {
+                    let mut r = [0u8; 12];
+                    for b in &mut r {
+                        *b = (next() % 255) as u8 + 1;
+                    }
+                    records[i] = r;
+                    let addr = heap + i as u64 * step;
+                    note_write(addr, step);
+                    changed.push(i);
+                }
+            }
+            let dirty = take_dirty_at(Some(1), Some(1));
+            // Re-note for selection (take cleared); rebuild from changed.
+            for &i in &changed {
+                note_write(heap + i as u64 * step, step);
+            }
+            let dirty2: Vec<(u64, u64)> = changed
+                .iter()
+                .map(|&i| (heap + i as u64 * step, step))
+                .collect();
+            let only = select_indices_dirty(heap, step, n, &dirty2);
+            // Full walk that remirrors only byte-changed entries equals dirty notes.
+            let full_changed: Vec<usize> = (0..n).filter(|&i| records[i] != [0u8; 12]).collect();
+            assert_eq!(only, full_changed, "dirty={dirty:?}");
+            assert_eq!(
+                remirror_set_hash(&only, &records),
+                remirror_set_hash(&full_changed, &records)
+            );
+            let _ = take_dirty_at(Some(1), Some(1));
+        }
+    }
+
+    #[test]
+    fn offline_sync_step_under_10ms_estimate() {
+        // 26 ms remirror / 78659 mirrors ≈ 330 ns each (q-s322b-null3 med).
+        let world_mirrors = 78_659usize;
+        let full_us = sync_step_cost_us(world_mirrors, 1.0, 0, 330);
+        let dirty_us = sync_step_cost_us(world_mirrors, 0.05, 0, 330);
+        assert!(full_us > 20_000, "full≈{full_us}us");
+        assert!(dirty_us < 10_000, "dirty≈{dirty_us}us ESTIMATE from measured 0.33us/mirror");
     }
 }

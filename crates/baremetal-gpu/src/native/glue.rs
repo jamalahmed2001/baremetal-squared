@@ -282,9 +282,13 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
         return;
     }
     t.host.begin_mirror_scope();
+    let dirty = super::pipeline::dirty();
     for op in queued {
         match op {
             DeferredOp::Created { handle, record, realize, in_heap } => {
+                if dirty && in_heap {
+                    super::guest_dirty::note_descriptor_write(handle);
+                }
                 apply_realize(t, realize, true);
                 if in_heap {
                     mirror_slot_expected(t, handle, Some(record));
@@ -293,6 +297,9 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
             DeferredOp::Copied { handle, record, in_heap } => {
                 if in_heap && !t.host.slot_matches(handle, record) {
                     continue;
+                }
+                if dirty && in_heap {
+                    super::guest_dirty::note_descriptor_write(handle);
                 }
                 let realize = crate::descriptor::view_records()
                     .get(record)
@@ -2763,6 +2770,9 @@ pub(crate) fn mirror_created(
         enqueue_deferred(DeferredOp::Created { handle, record, realize, in_heap });
         return;
     }
+    if super::pipeline::dirty() && heap_defined(handle) {
+        super::guest_dirty::note_descriptor_write(handle);
+    }
     with_title_kind(Metric::HoldMirror, |t| {
         apply_realize(t, realize, true);
         mirror_slot_expected(t, handle, Some(record));
@@ -2795,6 +2805,9 @@ pub(crate) fn mirror(handle: u64, placement: bool) {
             enqueue_deferred(DeferredOp::Copied { handle, record, in_heap });
         }
         return;
+    }
+    if super::pipeline::dirty() && placement && heap_defined(handle) {
+        super::guest_dirty::note_descriptor_write(handle);
     }
     with_title_kind(Metric::HoldMirror, |t| mirror_in(t, handle, placement));
 }

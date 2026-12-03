@@ -218,6 +218,9 @@ metrics! {
     EncodeWorkerFramePackets => ("encode_worker_frame_packets", Count),
     EncodePacketChecked => ("encode_packet_checked", Count),
     EncodePacketDiff => ("encode_packet_diff", Count),
+    DirtyArmed => ("dirty_armed", Count),
+    DirtyFullFallback => ("dirty_full", Count),
+    DirtyEntries => ("dirty_entries", Count),
 }
 
 impl Metric {
