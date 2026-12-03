@@ -352,3 +352,12 @@ Paused by the owner: Rosetta is the main path. State: the lifted title maps and 
 2. Static lift-time checks: `victory-recomp check <pe>` exists as a first cut (overlaps, undecodable functions, tables with bad cases, untabled `jmp reg`, unresolved direct targets, fall-through); the title reports 4 undecodable functions and 208 that fall through, not triaged. `lift-split` only warns for now.
 3. Content-hash incremental rebuilds: `lift-split` now rewrites only changed files (`write_if_changed`), so make recompiles only changed units; a header change still rebuilds everything.
 Build line used for the title: `clang -O2 -ffp-contract=off -mcpu=apple-m1 -mllvm -disable-machine-sink -mllvm -enable-misched=false -DRT_TSO` (the scheduler flag cut an 11 MB unit from 13+ minutes to 95 s).
+
+Flag reasons (keep unless measured otherwise):
+- `-ffp-contract=off`: correctness — stops clang forming FMAs / contracting FP ops that would diverge from the bit-exact SSE helpers and NaN fix-ups the differential tests require (`docs/recompiler.md` "Risks of C"; tests found LLVM deleting a negative-NaN fix-up when FP was rewritten).
+- `-mllvm -disable-machine-sink`: buildability, not runtime correctness — MachineSink is superlinear on large lifted functions (6.5k-line unit 13.5 s → 3.0 s with the flag; without it fat units hang past 30 minutes).
+- `-mllvm -enable-misched=false`: buildability — an 11 MB unit went from 13+ minutes to 95 s; keep for full-title compiles.
+- `-mcpu=apple-m1`: historical ship target (`apple-a14` on current clang). Retarget with `VICTORY_LIFT_MCPU` via `tools/macos/rebuild-lift-units.sh` (default remains `apple-m1`).
+- `-DRT_TSO`: correctness — shared loads/stores ordered for x86 TSO (see "Memory ordering").
+
+To rebuild an existing lift tree without re-lifting: `tools/macos/rebuild-lift-units.sh <lift-dir>`. Opt-in env (all off / default m1 unless set): `VICTORY_LIFT_MCPU=apple-m3`, `VICTORY_LIFT_LTO=thin`, `VICTORY_LIFT_PGO=generate|use` (+ `VICTORY_LIFT_PROFDATA` for use). If the tree's `rt.h` is runtime-only (no `xz(void)` / missing `rt_vec.h`), the script appends `crates/victory-recomp/src/rt_vec.h` (and declares `rt_note_store_n` if needed) instead of replacing the header, so declarations the units still need (e.g. `RtImageId`) stay.

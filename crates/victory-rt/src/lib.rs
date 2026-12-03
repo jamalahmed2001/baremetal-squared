@@ -329,8 +329,27 @@ pub fn open(dylib: &Path) -> Result<()> {
             callback_context: std::mem::transmute::<*mut c_void, CallbackContext>(sym("rt_callback_context")?),
         }
     };
+    // Fail closed: topology mode needs rt_set_vcpu in the lift's librt (s106).
+    let has_set_vcpu = {
+        let c = CString::new("rt_set_vcpu")?;
+        !unsafe { dlsym(lib, c.as_ptr()) }.is_null()
+    };
+    refuse_stale_librt_topology(
+        std::env::var("VICTORY_CPU_TOPOLOGY").ok().as_deref(),
+        has_set_vcpu,
+    )?;
     if RT.set(rt).is_err() {
         bail!("a host is already loaded in this process");
+    }
+    Ok(())
+}
+
+/// `VICTORY_CPU_TOPOLOGY=1|on` needs `rt_set_vcpu` in the lift's librt.
+fn refuse_stale_librt_topology(topo: Option<&str>, has_set_vcpu: bool) -> Result<()> {
+    if matches!(topo, Some("1" | "on")) && !has_set_vcpu {
+        bail!(
+            "VICTORY_CPU_TOPOLOGY=1 but librt lacks rt_set_vcpu; refusing to start (rebuild the lift runtime)"
+        );
     }
     Ok(())
 }
@@ -688,5 +707,24 @@ impl Host {
 
     pub fn image(&self) -> (*mut u8, usize) {
         (self.img, self.size)
+    }
+}
+
+#[cfg(test)]
+mod topology_guard_tests {
+    use super::refuse_stale_librt_topology;
+
+    #[test]
+    fn refuses_when_topology_on_without_symbol() {
+        assert!(refuse_stale_librt_topology(Some("1"), false).is_err());
+        assert!(refuse_stale_librt_topology(Some("on"), false).is_err());
+    }
+
+    #[test]
+    fn allows_when_symbol_present_or_topology_off() {
+        assert!(refuse_stale_librt_topology(Some("1"), true).is_ok());
+        assert!(refuse_stale_librt_topology(Some("0"), false).is_ok());
+        assert!(refuse_stale_librt_topology(None, false).is_ok());
+        assert!(refuse_stale_librt_topology(Some("check"), false).is_ok());
     }
 }
