@@ -525,6 +525,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             Ok(Some(pso)) => {
                 self.shaders.pipelines += 1;
                 self.host.backend.name_pipeline(&pso, name);
+                self.host.backend.note_frame_capture_compute(&pso, name, &shader.dxil);
                 Pipe::Compute(Rc::new(ComputePso {
                     pso,
                     threads,
@@ -571,6 +572,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     Ok(Some(pso)) => {
                         made += 1;
                         self.host.backend.name_pipeline(&pso, name);
+                        self.host.backend.note_frame_capture_compute(&pso, name, &shader.dxil);
                         self.libraries.compute.insert(key, Pipe::Compute(Rc::new(ComputePso { pso, threads, binding: Some(binding) })));
                         if let Some(digest) = source {
                             self.libraries.prepared_sources.insert(*digest, key);

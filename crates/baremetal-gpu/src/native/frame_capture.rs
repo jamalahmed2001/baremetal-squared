@@ -2,11 +2,12 @@
 //! formatting. Captures stay outside the repo under the configured directory.
 
 use baremetal_backend::resources::{GraphicsBackend, Pass};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-const SCHEMA: u32 = 1;
+const SCHEMA: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -35,6 +36,10 @@ pub fn parse_config(v: &str) -> Config {
 fn config() -> Option<&'static Config> {
     static CFG: OnceLock<Option<Config>> = OnceLock::new();
     CFG.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            baremetal_metal::frame_time::set_gpu_ns_hook(note_live_gpu_ns);
+        }
         std::env::var("BAREMETAL_FRAME_CAPTURE")
             .ok()
             .filter(|v| !v.is_empty())
@@ -49,6 +54,8 @@ static WORLD: AtomicU64 = AtomicU64::new(0);
 static LAST_REC: AtomicU64 = AtomicU64::new(0);
 static FRAME_IDX: AtomicU64 = AtomicU64::new(0);
 static SUB_IDX: AtomicU64 = AtomicU64::new(0);
+static LIVE_GPU_NS: AtomicU64 = AtomicU64::new(0);
+static LIVE_GPU_N: AtomicU64 = AtomicU64::new(0);
 
 static WRITER: Mutex<Option<Writer>> = Mutex::new(None);
 
@@ -82,6 +89,11 @@ pub struct PassRec {
 struct Writer {
     dir: PathBuf,
     frames: Vec<u64>,
+    next_id: u32,
+    ptr_to_id: HashMap<usize, u32>,
+    index_lines: Vec<String>,
+    recipes: Vec<String>,
+    dumped_bytes: u64,
 }
 
 fn json_escape(s: &str) -> String {
@@ -205,14 +217,56 @@ fn parse_submission(text: &str) -> Result<SubmissionFile, String> {
         }
         rest = &rest[i + 6..];
     }
-    Ok(SubmissionFile { frame, sub, waits, signals, passes })
+    Ok(SubmissionFile {
+        frame,
+        sub,
+        waits,
+        signals,
+        passes,
+    })
 }
 
 impl Writer {
     fn open(dir: &Path, skip: u64, count: u64) -> std::io::Result<Self> {
         std::fs::create_dir_all(dir)?;
-        write_manifest(dir.join("manifest.json").as_path(), &Manifest { schema: SCHEMA, skip, count, frames: Vec::new() })?;
-        Ok(Self { dir: dir.to_path_buf(), frames: Vec::new() })
+        std::fs::create_dir_all(dir.join("resources"))?;
+        write_manifest(
+            dir.join("manifest.json").as_path(),
+            &Manifest {
+                schema: SCHEMA,
+                skip,
+                count,
+                frames: Vec::new(),
+            },
+        )?;
+        let _ = std::fs::remove_file(dir.join("resources").join("MISSING"));
+        let _ = std::fs::remove_file(dir.join("resources").join("complete"));
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            frames: Vec::new(),
+            next_id: 1,
+            ptr_to_id: HashMap::new(),
+            index_lines: Vec::new(),
+            recipes: Vec::new(),
+            dumped_bytes: 0,
+        })
+    }
+
+    fn alloc_id(&mut self, ptr: usize) -> Option<u32> {
+        if let Some(&id) = self.ptr_to_id.get(&ptr) {
+            return Some(id);
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.ptr_to_id.insert(ptr, id);
+        Some(id)
+    }
+
+    fn write_blob(&mut self, id: u32, bytes: &[u8]) -> std::io::Result<()> {
+        let path = self.dir.join("resources").join(format!("id_{id:04}.bin"));
+        std::fs::write(path, bytes)?;
+        self.dumped_bytes += bytes.len() as u64;
+        Ok(())
     }
 
     fn write_sub(&mut self, sub: &SubmissionFile) -> std::io::Result<()> {
@@ -234,6 +288,43 @@ impl Writer {
         }
         Ok(())
     }
+
+    fn flush_index(&self) -> std::io::Result<()> {
+        let mut body = String::from("# kind id ...\n");
+        for line in &self.index_lines {
+            body.push_str(line);
+            body.push('\n');
+        }
+        std::fs::write(self.dir.join("resources").join("index.json"), body)
+    }
+
+    fn flush_recipes(&self) -> std::io::Result<()> {
+        let mut body = String::new();
+        for line in &self.recipes {
+            body.push_str(line);
+            body.push('\n');
+        }
+        std::fs::write(self.dir.join("resources").join("recipes.jsonl"), body)
+    }
+
+    fn mark_complete(&self) -> std::io::Result<()> {
+        self.flush_index()?;
+        self.flush_recipes()?;
+        let n = LIVE_GPU_N.load(Ordering::Relaxed);
+        let sum = LIVE_GPU_NS.load(Ordering::Relaxed);
+        if n > 0 {
+            let gpu_ms = (sum as f64 / n as f64) / 1_000_000.0;
+            let _ = std::fs::write(
+                self.dir.join("live_gpu.json"),
+                format!("{{\n  \"gpu_ms\": {gpu_ms:.6},\n  \"samples\": {n}\n}}\n"),
+            );
+        }
+        let _ = std::fs::remove_file(self.dir.join("resources").join("MISSING"));
+        std::fs::write(
+            self.dir.join("resources").join("complete"),
+            format!("ok bytes={} resources={}\n", self.dumped_bytes, self.next_id.saturating_sub(1)),
+        )
+    }
 }
 
 /// True only while the capture window is open.
@@ -246,8 +337,16 @@ pub fn enabled() -> bool {
     config().is_some()
 }
 
+/// Record one live frame's GPU time (ns) while the capture window is open.
+pub fn note_live_gpu_ns(ns: u64) {
+    if !capturing() || ns == 0 {
+        return;
+    }
+    LIVE_GPU_NS.fetch_add(ns, Ordering::Relaxed);
+    LIVE_GPU_N.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Advance the world-present counter and open/close the capture window.
-/// `recorded` is draws recorded since process start (TRACE_PASSES rule: +1 world when >=500 new).
 pub fn on_present(recorded: u64) {
     let Some(cfg) = config() else { return };
     let prev = LAST_REC.swap(recorded, Ordering::Relaxed);
@@ -260,11 +359,6 @@ pub fn on_present(recorded: u64) {
         if world >= cfg.skip {
             match Writer::open(&cfg.dir, cfg.skip, cfg.count) {
                 Ok(w) => {
-                    let _ = std::fs::create_dir_all(cfg.dir.join("resources"));
-                    let _ = std::fs::write(
-                        cfg.dir.join("resources").join("MISSING"),
-                        "resource byte dump not written; touch resources/complete after blobs exist\n",
-                    );
                     *WRITER.lock().unwrap_or_else(|e| e.into_inner()) = Some(w);
                     LEFT.store(cfg.count as i64, Ordering::Relaxed);
                     ACTIVE.store(true, Ordering::Relaxed);
@@ -288,8 +382,20 @@ pub fn on_present(recorded: u64) {
     if next <= 0 {
         ACTIVE.store(false, Ordering::Relaxed);
         LEFT.store(i64::MIN, Ordering::Relaxed);
-        *WRITER.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        tracing::warn!(world, "frame capture window closed");
+        let mut guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = guard.as_mut() {
+            if let Err(e) = w.mark_complete() {
+                tracing::warn!("frame capture complete marker failed: {e}");
+            } else {
+                tracing::warn!(
+                    world,
+                    bytes = w.dumped_bytes,
+                    resources = w.next_id.saturating_sub(1),
+                    "frame capture window closed; resources/complete written"
+                );
+            }
+        }
+        *guard = None;
         return;
     }
     FRAME_IDX.fetch_add(1, Ordering::Relaxed);
@@ -297,7 +403,7 @@ pub fn on_present(recorded: u64) {
 }
 
 /// Record one `submit_passes` submission while the window is open.
-pub fn record_submission<B: GraphicsBackend>(passes: &[Pass<'_, B>], waits: usize, signals: usize) {
+pub fn record_submission<B: GraphicsBackend + ?Sized>(passes: &[Pass<'_, B>], waits: usize, signals: usize) {
     if !capturing() {
         return;
     }
@@ -318,7 +424,285 @@ pub fn record_submission<B: GraphicsBackend>(passes: &[Pass<'_, B>], waits: usiz
     }
 }
 
-fn pass_rec<B: GraphicsBackend>(pass: &Pass<'_, B>) -> PassRec {
+/// Metal path: dump resource bytes, pipeline DXIL, heaps, and a resubmit recipe.
+#[cfg(target_os = "macos")]
+pub fn record_submission_metal(
+    metal: &baremetal_metal::metal::Metal,
+    passes: &[Pass<'_, baremetal_metal::metal::Metal>],
+    waits: usize,
+    signals: usize,
+) {
+    use baremetal_backend::resources::Pass as P;
+    use baremetal_metal::frame_replay as fr;
+    use baremetal_metal::metal::Metal;
+
+    if !capturing() {
+        return;
+    }
+    let frame = FRAME_IDX.load(Ordering::Relaxed);
+    let sub = SUB_IDX.fetch_add(1, Ordering::Relaxed);
+
+    let mut guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(w) = guard.as_mut() else { return };
+
+    let mut recipe = format!("sub waits={waits} signals={signals}");
+    let mut pass_recs = Vec::new();
+
+    for pass in passes {
+        match pass {
+            P::Compute(dispatches) => {
+                let mut pipes = Vec::new();
+                let mut groups = Vec::new();
+                let mut resources = Vec::new();
+                let mut barrier_before = false;
+                for (i, d) in dispatches.iter().enumerate() {
+                    if i == 0 {
+                        barrier_before = d.barrier_before;
+                    }
+                    let pname = fr::pipeline_name(metal, d.pipeline);
+                    pipes.push(pname.clone());
+                    groups.push(d.groups);
+                    let pipe_id = {
+                        let ptr = d.pipeline as *const _ as usize;
+                        if let Some(id) = w.ptr_to_id.get(&ptr).copied() {
+                            id
+                        } else if let Some(id) = w.alloc_id(ptr) {
+                            if let Some((name, dxil)) = fr::pipeline_dxil(d.pipeline) {
+                                let _ = w.write_blob(id, &dxil);
+                                w.index_lines.push(format!("pipe {id} {name}"));
+                            } else {
+                                let _ = w.write_blob(id, &[]);
+                                w.index_lines.push(format!("pipe {id} {pname}"));
+                            }
+                            id
+                        } else {
+                            0
+                        }
+                    };
+                    let mut res_ids = Vec::new();
+                    for b in &d.resources {
+                        let ptr = fr::buffer_id(b);
+                        if let Some(id) = w.ptr_to_id.get(&ptr).copied() {
+                            res_ids.push(id);
+                            resources.push(id as usize);
+                            continue;
+                        }
+                        if let Some(id) = w.alloc_id(ptr) {
+                            let snap = fr::snap_buffer(metal, b);
+                            let _ = w.write_blob(id, &snap.bytes);
+                            w.index_lines
+                                .push(format!("buffer {id} {} {}", snap.gpu, snap.len));
+                            res_ids.push(id);
+                            resources.push(id as usize);
+                        }
+                    }
+                    let mut heap_r = 0u32;
+                    let mut heap_s = 0u32;
+                    if let Some(h) = d.heaps.resource {
+                        heap_r = dump_heap(w, metal, h);
+                    }
+                    if let Some(h) = d.heaps.sampler {
+                        heap_s = dump_heap(w, metal, h);
+                    }
+                    let root_hex = fr::hex_encode(&d.root.0);
+                    recipe.push_str(&format!(
+                        " | pass compute barrier={} pipe={pipe_id} root_hex={root_hex} groups={}x{}x{} threads={}x{}x{} res={} heaps={heap_r},{heap_s}",
+                        if d.barrier_before { 1 } else { 0 },
+                        d.groups[0],
+                        d.groups[1],
+                        d.groups[2],
+                        d.threads_per_group[0],
+                        d.threads_per_group[1],
+                        d.threads_per_group[2],
+                        res_ids.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","),
+                    ));
+                }
+                pass_recs.push(PassRec {
+                    kind: "compute".into(),
+                    count: dispatches.len(),
+                    barrier_before,
+                    pipes,
+                    groups,
+                    resources,
+                });
+            }
+            P::Render(r) => {
+                for t in r.color.iter().map(|c| c.texture).chain(r.depth.as_ref().map(|d| d.texture)) {
+                    let ptr = fr::texture_id(t);
+                    if w.ptr_to_id.contains_key(&ptr) {
+                        continue;
+                    }
+                    if let Some(id) = w.alloc_id(ptr) {
+                        let snap = fr::snap_texture(metal, t);
+                        let _ = w.write_blob(id, &snap.bytes);
+                        w.index_lines.push(format!(
+                            "texture {id} {:?} {} {} {} {}",
+                            snap.format, snap.width, snap.height, snap.depth, snap.row_pitch
+                        ));
+                    }
+                }
+                for d in &r.draws {
+                    for b in &d.resources {
+                        let ptr = fr::buffer_id(b);
+                        if w.ptr_to_id.contains_key(&ptr) {
+                            continue;
+                        }
+                        if let Some(id) = w.alloc_id(ptr) {
+                            let snap = fr::snap_buffer(metal, b);
+                            let _ = w.write_blob(id, &snap.bytes);
+                            w.index_lines
+                                .push(format!("buffer {id} {} {}", snap.gpu, snap.len));
+                        }
+                    }
+                    if let Some(h) = d.heaps.resource {
+                        let _ = dump_heap(w, metal, h);
+                    }
+                }
+                recipe.push_str(&format!(
+                    " | pass render barrier={} count={}",
+                    if r.barrier_before { 1 } else { 0 },
+                    r.draws.len()
+                ));
+                pass_recs.push(PassRec {
+                    kind: "render".into(),
+                    count: r.draws.len(),
+                    barrier_before: r.barrier_before,
+                    pipes: r
+                        .draws
+                        .iter()
+                        .map(|d| format!("{:p}", d.pipeline as *const _))
+                        .collect(),
+                    groups: Vec::new(),
+                    resources: Vec::new(),
+                });
+            }
+            P::Blit(ops) => {
+                let mut blit_bytes = 0usize;
+                for op in ops {
+                    match op {
+                        baremetal_backend::resources::BlitOp::Copy { len, .. }
+                        | baremetal_backend::resources::BlitOp::Fill { len, .. }
+                        | baremetal_backend::resources::BlitOp::CopyBufferToTexture { len, .. }
+                        | baremetal_backend::resources::BlitOp::CopyTextureToBuffer { len, .. } => {
+                            blit_bytes = blit_bytes.saturating_add(*len);
+                        }
+                        _ => {}
+                    }
+                }
+                recipe.push_str(&format!(" | pass blit blit_bytes={blit_bytes} count={}", ops.len()));
+                pass_recs.push(PassRec {
+                    kind: "blit".into(),
+                    count: ops.len(),
+                    barrier_before: false,
+                    pipes: Vec::new(),
+                    groups: Vec::new(),
+                    resources: Vec::new(),
+                });
+            }
+            P::ClearColorRects { target, .. } => {
+                let ptr = fr::texture_id(target);
+                if !w.ptr_to_id.contains_key(&ptr)
+                    && let Some(id) = w.alloc_id(ptr)
+                {
+                    let snap = fr::snap_texture(metal, target);
+                    let _ = w.write_blob(id, &snap.bytes);
+                    w.index_lines.push(format!(
+                        "texture {id} {:?} {} {} {} {}",
+                        snap.format, snap.width, snap.height, snap.depth, snap.row_pitch
+                    ));
+                }
+                recipe.push_str(" | pass clear_rects");
+                pass_recs.push(PassRec {
+                    kind: "clear_rects".into(),
+                    count: 1,
+                    barrier_before: false,
+                    pipes: Vec::new(),
+                    groups: Vec::new(),
+                    resources: Vec::new(),
+                });
+            }
+            P::Ambient(_) => {
+                recipe.push_str(" | pass ambient");
+                pass_recs.push(PassRec {
+                    kind: "ambient".into(),
+                    count: 1,
+                    barrier_before: false,
+                    pipes: Vec::new(),
+                    groups: Vec::new(),
+                    resources: Vec::new(),
+                });
+            }
+            P::Upscale(_) => {
+                recipe.push_str(" | pass upscale");
+                pass_recs.push(PassRec {
+                    kind: "upscale".into(),
+                    count: 1,
+                    barrier_before: false,
+                    pipes: Vec::new(),
+                    groups: Vec::new(),
+                    resources: Vec::new(),
+                });
+            }
+        }
+    }
+    w.recipes.push(recipe);
+    let rec = SubmissionFile {
+        frame,
+        sub,
+        waits,
+        signals,
+        passes: pass_recs,
+    };
+    if let Err(e) = w.write_sub(&rec) {
+        tracing::warn!("frame capture write failed: {e}");
+    }
+    let _ = metal;
+    let _: &Metal = metal;
+}
+
+#[cfg(target_os = "macos")]
+fn dump_heap(
+    w: &mut Writer,
+    metal: &baremetal_metal::metal::Metal,
+    heap: &baremetal_metal::gfx::Heap,
+) -> u32 {
+    use baremetal_metal::frame_replay as fr;
+    let ptr = fr::heap_id(heap);
+    if let Some(&id) = w.ptr_to_id.get(&ptr) {
+        return id;
+    }
+    let Some(id) = w.alloc_id(ptr) else {
+        return 0;
+    };
+    let snap = fr::snap_heap(heap);
+    let kind = match snap.kind {
+        baremetal_backend::resources::HeapKind::Resource => "resource",
+        baremetal_backend::resources::HeapKind::Sampler => "sampler",
+    };
+    w.index_lines
+        .push(format!("heap {id} {kind} {}", snap.count));
+    let mut meta = String::new();
+    for e in &snap.entries {
+        let rid = if let Some(&existing) = w.ptr_to_id.get(&e.resource_ptr) {
+            existing
+        } else {
+            0
+        };
+        // Best-effort: if the named allocation was already dumped as a buffer/texture, link it.
+        meta.push_str(&format!(
+            "entry {} {} {} {} {}\n",
+            e.index, rid, e.words[0], e.words[1], e.words[2]
+        ));
+        let _ = (metal, e.kind);
+    }
+    let _ = std::fs::write(
+        w.dir.join("resources").join(format!("id_{id:04}.meta")),
+        meta,
+    );
+    id
+}
+
+fn pass_rec<B: GraphicsBackend + ?Sized>(pass: &Pass<'_, B>) -> PassRec {
     match pass {
         Pass::Compute(dispatches) => PassRec {
             kind: "compute".into(),
@@ -420,7 +804,7 @@ pub fn load_submissions(dir: &Path) -> Result<Vec<SubmissionFile>, String> {
     Ok(out)
 }
 
-/// Summarise a loaded capture for the replay CLI (counts only, no resource bytes).
+/// Summarise a loaded capture for the replay CLI (counts only).
 pub fn summarise(dir: &Path) -> Result<String, String> {
     let man = load_manifest(dir)?;
     let subs = load_submissions(dir)?;
@@ -460,13 +844,12 @@ pub fn summarise(dir: &Path) -> Result<String, String> {
     ))
 }
 
-/// Resource-byte completeness for the 10% gate. Meta-only captures report missing.
+/// Resource-byte completeness for the 10% gate.
 pub fn resource_bytes_ready(dir: &Path) -> bool {
     dir.join("resources").join("complete").is_file()
 }
 
-/// Replay scoring from a capture directory: prints structure, and when resource bytes exist notes
-/// that Metal resubmit is available. Returns lines for the CLI.
+/// Replay scoring from a capture directory.
 pub fn replay_report(dir: &Path, repeats: u32) -> Result<Vec<String>, String> {
     let summary = summarise(dir)?;
     let mut lines = vec![format!("capture: {summary}")];
@@ -480,7 +863,71 @@ pub fn replay_report(dir: &Path, repeats: u32) -> Result<Vec<String>, String> {
         lines.push(format!("repeats={repeats} skipped (no GPU replay without resource bytes)"));
         return Ok(lines);
     }
-    lines.push(format!("repeats={repeats}: resource bytes present; GPU resubmit path not yet wired in this build"));
+    #[cfg(target_os = "macos")]
+    {
+        match baremetal_metal::frame_replay::replay_gpu(dir, repeats) {
+            Ok(mut gpu_lines) => lines.append(&mut gpu_lines),
+            Err(e) => {
+                lines.push(format!("gate: BLOCKED replay_gpu failed: {e}"));
+            }
+        }
+        return Ok(lines);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        lines.push(format!(
+            "repeats={repeats}: resource bytes present; GPU resubmit needs macOS Metal"
+        ));
+        Ok(lines)
+    }
+}
+
+/// Rank switches on/off via child processes (fresh OnceLock per combo) in one CLI invocation.
+pub fn replay_rank_switches(
+    dir: &Path,
+    repeats: u32,
+    switches: &[String],
+) -> Result<Vec<String>, String> {
+    let mut lines = vec![format!("rank_switches={}", switches.join(","))];
+    if !resource_bytes_ready(dir) {
+        lines.push("gate: BLOCKED missing resources/complete".into());
+        return Ok(lines);
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    for name in switches {
+        let env_name = if name.starts_with("BAREMETAL_") {
+            name.clone()
+        } else {
+            format!("BAREMETAL_{name}")
+        };
+        for (label, val) in [("off", "0"), ("on", "1")] {
+            let out = std::process::Command::new(&exe)
+                .args([
+                    "frame-replay",
+                    &dir.display().to_string(),
+                    "--repeats",
+                    &repeats.to_string(),
+                    "--switches",
+                    &format!("{env_name}={val}"),
+                ])
+                .output()
+                .map_err(|e| e.to_string())?;
+            let text = String::from_utf8_lossy(&out.stdout);
+            let med = text
+                .lines()
+                .find(|l| l.starts_with("frame_gpu_ms"))
+                .unwrap_or("frame_gpu_ms missing");
+            if out.status.success() {
+                lines.push(format!("{env_name}={label}: {med}"));
+            } else {
+                let err = String::from_utf8_lossy(&out.stderr);
+                lines.push(format!(
+                    "{env_name}={label}: ERROR status={} {err}",
+                    out.status
+                ));
+            }
+        }
+    }
     Ok(lines)
 }
 
@@ -493,15 +940,27 @@ mod tests {
     fn parse_skip_count_and_range() {
         assert_eq!(
             parse_config("/tmp/c,120,3"),
-            Config { dir: "/tmp/c".into(), skip: 120, count: 3 }
+            Config {
+                dir: "/tmp/c".into(),
+                skip: 120,
+                count: 3
+            }
         );
         assert_eq!(
             parse_config("/tmp/c,100-102"),
-            Config { dir: "/tmp/c".into(), skip: 100, count: 3 }
+            Config {
+                dir: "/tmp/c".into(),
+                skip: 100,
+                count: 3
+            }
         );
         assert_eq!(
             parse_config("/tmp/c"),
-            Config { dir: "/tmp/c".into(), skip: 100, count: 3 }
+            Config {
+                dir: "/tmp/c".into(),
+                skip: 100,
+                count: 3
+            }
         );
     }
 
@@ -546,13 +1005,20 @@ mod tests {
             }],
         })
         .unwrap();
+        w.index_lines.push("buffer 1 0 16".into());
+        w.write_blob(1, &[0u8; 16]).unwrap();
+        w.recipes.push("sub waits=0 signals=0 | pass compute barrier=1 pipe=1 root_hex=00 groups=1x1x1 threads=1x1x1 res=1 heaps=0,0".into());
+        w.mark_complete().unwrap();
         let summary = summarise(dir.path()).unwrap();
         assert!(summary.contains("frames=1"), "{summary}");
         assert!(summary.contains("submissions=2"), "{summary}");
         assert!(summary.contains("dispatches=4"), "{summary}");
         assert!(summary.contains("draws=2"), "{summary}");
-        assert!(!resource_bytes_ready(dir.path()));
-        let report = replay_report(dir.path(), 5).unwrap();
-        assert!(report.iter().any(|l| l.contains("BLOCKED")), "{report:?}");
+        assert!(resource_bytes_ready(dir.path()));
+        let report = replay_report(dir.path(), 2).unwrap();
+        assert!(
+            report.iter().any(|l| l.contains("resources_complete=true")),
+            "{report:?}"
+        );
     }
 }

@@ -5997,7 +5997,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let texture_writes = super::textures::write_watch::GpuWrites::capture(&self.memory, &cmds);
         if super::frame_capture::capturing() {
-            super::frame_capture::record_submission(&passes, gpu_waits.len(), signals.len());
+            self.backend.record_frame_capture(&passes, gpu_waits.len(), signals.len());
         }
         let submitted = self.backend.submit_passes(
             queue,
