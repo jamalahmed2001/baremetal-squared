@@ -754,30 +754,57 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        // Default keeps up to 32 MiB per thread. `VICTORY_SCRATCH_TRIM=1` keeps 1 MiB;
-        // `=check` would-trim but still keeps 32 MiB (fail closed).
+        // Default / unset: keep up to 32 MiB (perf/next). `=1`: trim to 1 MiB.
+        // `=check`: run the 1 MiB path on a shadow, panic if it disagrees with the prefix
+        // flag-off would keep, then keep the 32 MiB buffer (fail closed).
         const KEEP: usize = 32 << 20;
         const TRIM: usize = 1 << 20;
-        let keep = scratch_keep(KEEP, TRIM);
-        if self.0.len() > KEEP {
-            return;
+        if let Some(kept) = scratch_retain(std::mem::take(&mut self.0), scratch_trim_mode(), KEEP, TRIM) {
+            SCRATCH.set(kept);
         }
-        if self.0.len() > keep {
-            self.0.truncate(keep);
-            self.0.shrink_to(keep);
-        }
-        SCRATCH.set(std::mem::take(&mut self.0));
     }
 }
 
-fn scratch_keep(default_keep: usize, trim_keep: usize) -> usize {
-    scratch_keep_for(scratch_trim_mode(), default_keep, trim_keep)
+/// Apply keep/trim. `None` = drop the buffer (over the hard cap). Check runs On on a shadow.
+fn scratch_retain(buf: Vec<u8>, mode: u8, hard_cap: usize, trim_to: usize) -> Option<Vec<u8>> {
+    if buf.len() > hard_cap {
+        return None;
+    }
+    match mode {
+        1 => Some(scratch_apply_trim(buf, trim_to)),
+        2 => {
+            let on = scratch_apply_trim(buf.clone(), trim_to);
+            scratch_check_agree(&buf, &on, trim_to);
+            Some(buf) // fail closed: live TLS keeps flag-off buffer
+        }
+        _ => Some(buf),
+    }
 }
 
-fn scratch_keep_for(mode: u8, default_keep: usize, trim_keep: usize) -> usize {
-    match mode {
-        1 => trim_keep,
-        _ => default_keep, // off and check both keep the old bound
+fn scratch_apply_trim(mut buf: Vec<u8>, trim_to: usize) -> Vec<u8> {
+    if buf.len() > trim_to {
+        buf.truncate(trim_to);
+        buf.shrink_to(trim_to);
+    }
+    buf
+}
+
+/// On trim must match flag-off's leading `trim_to` bytes; panic otherwise.
+fn scratch_check_agree(off: &[u8], on: &[u8], trim_to: usize) {
+    let off_prefix = &off[..off.len().min(trim_to)];
+    if on != off_prefix {
+        panic!(
+            "VICTORY_SCRATCH_TRIM=check: On trim prefix differs from flag-off (on {} B, off_prefix {} B)",
+            on.len(),
+            off_prefix.len()
+        );
+    }
+    if on.len() != off.len().min(trim_to) {
+        panic!(
+            "VICTORY_SCRATCH_TRIM=check: On len {} != min(off, trim) {}",
+            on.len(),
+            off.len().min(trim_to)
+        );
     }
 }
 
@@ -1107,8 +1134,21 @@ mod tests {
     fn scratch_trim_keeps_one_mib_only_when_use() {
         const KEEP: usize = 32 << 20;
         const TRIM: usize = 1 << 20;
-        assert_eq!(scratch_keep_for(0, KEEP, TRIM), KEEP);
-        assert_eq!(scratch_keep_for(2, KEEP, TRIM), KEEP, "check fails closed");
-        assert_eq!(scratch_keep_for(1, KEEP, TRIM), TRIM);
+        let big = vec![7u8; TRIM + 64];
+        let on = scratch_retain(big.clone(), 1, KEEP, TRIM).unwrap();
+        assert_eq!(on.len(), TRIM);
+        assert_eq!(on.as_slice(), &big[..TRIM]);
+        let off = scratch_retain(big.clone(), 0, KEEP, TRIM).unwrap();
+        assert_eq!(off.len(), big.len(), "flag-off keeps the full buffer");
+        let check = scratch_retain(big.clone(), 2, KEEP, TRIM).unwrap();
+        assert_eq!(check.len(), big.len(), "check fails closed to flag-off length");
+        assert_eq!(check.as_slice(), big.as_slice());
+        assert!(scratch_retain(vec![0u8; KEEP + 1], 1, KEEP, TRIM).is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "VICTORY_SCRATCH_TRIM=check")]
+    fn scratch_trim_check_panics_when_on_prefix_diverges() {
+        scratch_check_agree(&[1, 2, 3, 4], &[9, 2], 2);
     }
 }

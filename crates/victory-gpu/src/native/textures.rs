@@ -4359,6 +4359,47 @@ impl Job {
                 };
             }
         }
+        // Fully non-resident title pages read as zeros; Use fills zeros without fault-in.
+        // Partial residency always takes the read path (mincore-all would wrongly zero a mix).
+        let cold = prepare_resident_fully_cold(self.memory, self.size);
+        let prep_mode = prepare_resident_mode();
+        if cold && prep_mode == PrepareResidentMode::Use {
+            PREPARE_RESIDENT_STATS[0].fetch_add(self.size as u64, std::sync::atomic::Ordering::Relaxed);
+            let hash = prepare_resident_fill_zeros(tiled, self.size);
+            let tiled = &mut tiled[..self.size];
+            let changed = self.last != Some(hash);
+            let blank = changed && self.layout.addressable();
+            let (levels, gpu) = if !changed {
+                (None, None)
+            } else if blank && self.uploaded_mips == 0 {
+                (Some((Vec::new(), 0, Ok(()))), None)
+            } else {
+                (
+                    Some(detile_changed(
+                        &self.layout,
+                        self.dimension,
+                        self.format,
+                        tiled,
+                        self.uploaded_mips,
+                        self.skip,
+                    )),
+                    None,
+                )
+            };
+            return Ready {
+                key: self.key,
+                serial: self.serial,
+                bytes: self.size,
+                hash,
+                memory: wrap.unwrap_or(self.memory),
+                probe: hash,
+                unreadable: false,
+                blank,
+                levels,
+                gpu,
+                cost: [std::time::Duration::ZERO, std::time::Duration::ZERO, started.elapsed()],
+            };
+        }
         // Sampled before the whole read: a write between the two is then a change to the next
         // probe, not part of what it compares with.
         let probe = probe_hash(
@@ -4397,6 +4438,12 @@ impl Job {
         let unreadable = read_into(Some(&self.pools), self.memory, tiled, self.partial);
         let read = started.elapsed();
         let hash = content_hash(tiled);
+        if cold && prep_mode == PrepareResidentMode::Check {
+            PREPARE_RESIDENT_STATS[0].fetch_add(self.size as u64, std::sync::atomic::Ordering::Relaxed);
+            PREPARE_RESIDENT_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Fail closed: keep Off's faulted-in bytes; panic if On's zero fill would disagree.
+            prepare_resident_check_agrees(tiled);
+        }
         let hashed = started.elapsed();
         let changed = self.last != Some(hash);
         let addressable = self.layout.addressable();
@@ -4446,20 +4493,140 @@ impl Job {
     }
 }
 
-/// `VICTORY_SCRATCH_TRIM=1|check`: shrink per-worker prepare scratch to 1 MiB between jobs (default
-/// keeps the largest capacity for the whole batch). `=check` keeps capacity (fail closed).
-fn prepare_scratch_trim() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| matches!(std::env::var("VICTORY_SCRATCH_TRIM").as_deref(), Ok("1")))
+/// `VICTORY_PREPARE_RESIDENT=1|check`: prepare skips title reads when the whole range is
+/// non-resident (`resident_bytes == 0`), filling zeros instead so cold pool pages stay out of the
+/// footprint. Off by default. `=check` still full-reads (fail closed) and panics if that disagrees
+/// with a zero fill. Partial residency always reads (same as off).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PrepareResidentMode {
+    Off,
+    Use,
+    Check,
+}
+
+fn prepare_resident_mode() -> PrepareResidentMode {
+    #[cfg(test)]
+    if let Some(m) = PREPARE_RESIDENT_FORCE.with(|f| f.get()) {
+        return m;
+    }
+    static MODE: std::sync::OnceLock<PrepareResidentMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_PREPARE_RESIDENT").as_deref() {
+        Ok("1") => PrepareResidentMode::Use,
+        Ok("check") => PrepareResidentMode::Check,
+        _ => PrepareResidentMode::Off,
+    })
 }
 
 #[cfg(test)]
-fn prepare_scratch_cap_after(mode_use: bool, capacity: usize) -> usize {
-    const TRIM: usize = 1 << 20;
-    if mode_use && capacity > TRIM {
-        TRIM
+thread_local! {
+    static PREPARE_RESIDENT_FORCE: std::cell::Cell<Option<PrepareResidentMode>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Bytes skipped as fully cold under prepare-resident, and check rounds that exercised On.
+static PREPARE_RESIDENT_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+pub(super) fn prepare_resident_stats_mib() -> (u64, u64) {
+    (
+        PREPARE_RESIDENT_STATS[0].load(std::sync::atomic::Ordering::Relaxed) >> 20,
+        PREPARE_RESIDENT_STATS[1].load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+fn prepare_resident_fully_cold(at: usize, size: usize) -> bool {
+    if prepare_resident_mode() == PrepareResidentMode::Off || size == 0 {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        victory_platform::mem::resident_bytes(at, size) == 0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = at;
+        false
+    }
+}
+
+/// On path for a fully cold range: zero fill without touching title pages.
+fn prepare_resident_fill_zeros(tiled: &mut Vec<u8>, size: usize) -> ContentHash {
+    if tiled.len() < size {
+        tiled.resize(size, 0);
     } else {
-        capacity
+        tiled.truncate(size);
+        tiled.fill(0);
+    }
+    content_hash(&tiled[..size])
+}
+
+/// Check: Off bytes must match On's zero fill; panic otherwise.
+fn prepare_resident_check_agrees(off: &[u8]) {
+    if off.iter().any(|&b| b != 0) {
+        panic!(
+            "VICTORY_PREPARE_RESIDENT=check: On zero-fill disagrees with flag-off read (size {})",
+            off.len()
+        );
+    }
+}
+
+/// `VICTORY_SCRATCH_TRIM=1|check`: shrink per-worker prepare scratch to 1 MiB between jobs (default
+/// keeps the batch peak — perf/next). `=check` runs the On shrink on a shadow and panics if it
+/// fails to reduce capacity, then leaves the live vec untrimmed (fail closed).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ScratchTrimMode {
+    Off,
+    Use,
+    Check,
+}
+
+fn prepare_scratch_trim_mode() -> ScratchTrimMode {
+    static MODE: std::sync::OnceLock<ScratchTrimMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_SCRATCH_TRIM").as_deref() {
+        Ok("1") => ScratchTrimMode::Use,
+        Ok("check") => ScratchTrimMode::Check,
+        _ => ScratchTrimMode::Off,
+    })
+}
+
+const PREPARE_SCRATCH_KEEP: usize = 1 << 20;
+
+fn prepare_scratch_apply_trim(tiled: &mut Vec<u8>) {
+    if tiled.capacity() > PREPARE_SCRATCH_KEEP {
+        tiled.clear();
+        tiled.shrink_to(PREPARE_SCRATCH_KEEP);
+    }
+}
+
+fn prepare_scratch_after_job(tiled: &mut Vec<u8>, mode: ScratchTrimMode) {
+    match mode {
+        ScratchTrimMode::Off => {}
+        ScratchTrimMode::Use => prepare_scratch_apply_trim(tiled),
+        ScratchTrimMode::Check => {
+            let before = tiled.capacity();
+            if before <= PREPARE_SCRATCH_KEEP {
+                return;
+            }
+            let mut shadow = Vec::with_capacity(before);
+            shadow.resize(before.min(PREPARE_SCRATCH_KEEP * 2), 0);
+            prepare_scratch_apply_trim(&mut shadow);
+            // Allocator may leave capacity a little above KEEP; require a real reduction.
+            if shadow.capacity() >= before {
+                panic!(
+                    "VICTORY_SCRATCH_TRIM=check: On shrink did not reduce capacity ({before} -> {})",
+                    shadow.capacity()
+                );
+            }
+            // Fail closed: live prepare scratch stays at flag-off capacity.
+        }
+    }
+}
+
+#[cfg(test)]
+fn prepare_scratch_cap_after(mode: ScratchTrimMode, capacity: usize) -> usize {
+    match mode {
+        ScratchTrimMode::Use if capacity > PREPARE_SCRATCH_KEEP => PREPARE_SCRATCH_KEEP,
+        _ => capacity, // Off and Check leave live capacity (check only shadows)
     }
 }
 
@@ -4471,7 +4638,7 @@ pub(super) fn prepare(jobs: &[Job]) -> Prepared {
     let threads = super::parallel_host::prepare_threads(jobs.len());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::Mutex::new(Vec::with_capacity(jobs.len()));
-    let trim = prepare_scratch_trim();
+    let trim = prepare_scratch_trim_mode();
     let work = || {
         let mut tiled = Vec::new();
         loop {
@@ -4479,13 +4646,7 @@ pub(super) fn prepare(jobs: &[Job]) -> Prepared {
             let Some(job) = jobs.get(i) else { break };
             let ready = job.read(&mut tiled);
             done.lock().unwrap_or_else(|e| e.into_inner()).push((i, ready));
-            if trim {
-                const KEEP: usize = 1 << 20;
-                if tiled.capacity() > KEEP {
-                    tiled.clear();
-                    tiled.shrink_to(KEEP);
-                }
-            }
+            prepare_scratch_after_job(&mut tiled, trim);
         }
     };
     if threads <= 1 || jobs.len() <= 1 {
@@ -5466,9 +5627,61 @@ mod tests {
 
     #[test]
     fn scratch_trim_prepare_cap_drops_to_one_mib() {
-        assert_eq!(prepare_scratch_cap_after(false, 32 << 20), 32 << 20);
-        assert_eq!(prepare_scratch_cap_after(true, 32 << 20), 1 << 20);
-        assert_eq!(prepare_scratch_cap_after(true, 100), 100);
+        assert_eq!(prepare_scratch_cap_after(ScratchTrimMode::Off, 32 << 20), 32 << 20);
+        assert_eq!(prepare_scratch_cap_after(ScratchTrimMode::Use, 32 << 20), 1 << 20);
+        assert_eq!(prepare_scratch_cap_after(ScratchTrimMode::Check, 32 << 20), 32 << 20);
+        assert_eq!(prepare_scratch_cap_after(ScratchTrimMode::Use, 100), 100);
+    }
+
+    #[test]
+    fn scratch_trim_prepare_check_runs_on_shadow_without_trimming_live() {
+        let mut live = Vec::with_capacity(4 << 20);
+        live.resize(2 << 20, 3);
+        let before = live.capacity();
+        prepare_scratch_after_job(&mut live, ScratchTrimMode::Check);
+        assert_eq!(live.capacity(), before, "check fails closed: live capacity unchanged");
+        assert_eq!(live.len(), 2 << 20);
+    }
+
+    #[test]
+    fn scratch_trim_prepare_use_shrinks_live() {
+        let mut live = Vec::with_capacity(4 << 20);
+        live.resize(2 << 20, 3);
+        prepare_scratch_after_job(&mut live, ScratchTrimMode::Use);
+        assert!(live.capacity() <= PREPARE_SCRATCH_KEEP);
+        assert!(live.is_empty());
+    }
+
+    #[test]
+    fn prepare_resident_check_agrees_on_zeros() {
+        prepare_resident_check_agrees(&[0, 0, 0, 0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "VICTORY_PREPARE_RESIDENT=check")]
+    fn prepare_resident_check_panics_on_nonzero() {
+        prepare_resident_check_agrees(&[0, 1, 0]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn prepare_resident_use_zeros_without_faulting() {
+        use victory_platform::mem::{Protect, alloc, release, resident_bytes};
+        let page = victory_platform::mem::page_size();
+        let len = page * 4;
+        // SAFETY: anonymous test mapping.
+        let p = unsafe { alloc(None, len, Protect::READ_WRITE) }.expect("alloc");
+        PREPARE_RESIDENT_FORCE.with(|f| f.set(Some(PrepareResidentMode::Use)));
+        assert!(prepare_resident_fully_cold(p as usize, len));
+        let mut tiled = Vec::new();
+        let hash = prepare_resident_fill_zeros(&mut tiled, len);
+        let after = resident_bytes(p as usize, len);
+        PREPARE_RESIDENT_FORCE.with(|f| f.set(None));
+        // SAFETY: free test mapping.
+        unsafe { release(p, len) }.ok();
+        assert_eq!(after, 0, "Use zero-fill must not fault title pages");
+        assert_eq!(hash, content_hash(&vec![0u8; len]));
+        assert!(tiled.iter().all(|&b| b == 0));
     }
 
     #[cfg(target_os = "macos")]

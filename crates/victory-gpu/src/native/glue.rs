@@ -3931,6 +3931,7 @@ fn memory_summary_line(presented: u64) {
     let malloc_mib = 0usize;
     let (scan_skip_mib, scan_read_mib, scan_check_mismatch) =
         super::textures::scan_resident_stats_mib();
+    let (prep_skip_mib, prep_check_n) = super::textures::prepare_resident_stats_mib();
     // Best-effort snapshot without waiting on TITLE.
     let snap = match TITLE.try_lock() {
         Ok(guard) => {
@@ -3956,6 +3957,8 @@ fn memory_summary_line(presented: u64) {
                     scan_skip_mib,
                     scan_read_mib,
                     scan_check_mismatch,
+                    prep_skip_mib,
+                    prep_check_n,
                     "memory summary"
                 );
                 return;
@@ -4061,6 +4064,8 @@ fn memory_summary_line(presented: u64) {
         scan_skip_mib,
         scan_read_mib,
         scan_check_mismatch,
+        prep_skip_mib,
+        prep_check_n,
         "memory summary"
     );
 }
