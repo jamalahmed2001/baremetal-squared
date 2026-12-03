@@ -235,4 +235,27 @@ mod tests {
         // SAFETY: the retained buffer is mapped and the worker's GPU command has completed.
         assert_eq!(unsafe { address.cast::<u32>().read() }, 0x6a6a_6a6a);
     }
+
+    #[test]
+    fn encode_signal_ack_completes_before_cpu_wait() {
+        let Ok(metal) = Metal::new() else {
+            crate::msc::skip_or_fail("encode signal ack test requires Metal");
+            return;
+        };
+        let queue = metal.create_queue().unwrap();
+        let done = metal.create_fence(0).unwrap();
+        let work = PassSubmission {
+            passes: &[],
+            waits: &[],
+            signals: &[(&done, 1)],
+        };
+        let packet = OwnedPassPacket::capture(&work, vec![]).unwrap();
+        enqueue(&metal, &queue, packet, 0, true)
+            .expect("worker")
+            .expect("signal packet");
+        assert!(
+            metal.wait(&done, 1, 5_000),
+            "acknowledge_commit must encode the Signal before a CPU wait blocks on it"
+        );
+    }
 }

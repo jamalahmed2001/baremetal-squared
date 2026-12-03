@@ -266,4 +266,23 @@ mod tests {
         };
         assert_eq!(hash_ordered(&stream), hash_owned(&stream));
     }
+
+    #[test]
+    fn wait_signal_stream_hashes_match_with_blocking_shape() {
+        let stream = FrameStream {
+            frame: 1,
+            sub: 0,
+            waits: 1,
+            signals: 1,
+            cmds: vec![OwnedCmd::Blit {
+                kind: 1,
+                barrier_before: false,
+            }],
+        };
+        assert_eq!(
+            hash_ordered(&stream),
+            hash_owned(&stream),
+            "s299/s300 wait+signal streams must stay ordered-vs-owned equal under a blocking wait shape"
+        );
+    }
 }

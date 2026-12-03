@@ -177,6 +177,7 @@ metrics! {
     FenceWait => ("fence_wait", Ms),
     FenceWaits => ("fence_waits", Count),
     FencePolls => ("fence_polls", Count),
+    FenceFifoDrain => ("fence_fifo_drain", Count),
     TimerSkipped => ("timer_skipped", Count),
     TimerTicks => ("timer_ticks", Count),
     Segments => ("segments", Ms),

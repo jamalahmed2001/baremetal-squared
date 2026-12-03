@@ -1177,6 +1177,8 @@ pub(crate) fn fence_signal(fence: This, value: u64) -> bool {
 /// Syncs fence `fence`'s completed value from the host, queues pumped first.
 pub(crate) fn fence_poll(fence: This) {
     frame_time::count(Metric::FencePolls, 1);
+    // s314: drain owned Frame FIFO so a queued Queue::Signal is visible to GetCompletedValue.
+    drain_render_for_fence();
     let initial = crate::fence::initial(fence);
     with_title_kind(Metric::HoldFence, |t| {
         t.pump();
@@ -1200,6 +1202,7 @@ pub(crate) fn fence_wait(fence: This, value: u64, timeout: std::time::Duration) 
     let initial = crate::fence::initial(fence);
     let start = std::time::Instant::now();
     loop {
+        drain_render_for_fence();
         match with_title_kind(Metric::HoldFence, |t| t.try_wait(fence as usize, initial, value)) {
             Some(true) => return true,
             None => return false,
@@ -1210,6 +1213,14 @@ pub(crate) fn fence_wait(fence: This, value: u64, timeout: std::time::Duration) 
         }
         std::thread::sleep(std::time::Duration::from_micros(200));
     }
+}
+
+fn drain_render_for_fence() {
+    let Some(w) = render_worker() else {
+        return;
+    };
+    frame_time::count(Metric::FenceFifoDrain, 1);
+    flush_render(w);
 }
 
 // --- present ---

@@ -337,4 +337,61 @@ mod tests {
         }
         assert!(kept.get(&0x100).is_none());
     }
+
+    #[test]
+    fn blocking_wait_requires_fifo_flush_to_see_queued_signal() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let value = Arc::new(AtomicU64::new(0));
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let stored = value.clone();
+        let fifo = FrameFifo::spawn(move |frame| match frame.piece {
+            FramePiece::Signal { value: v, .. } => {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                stored.store(v, Ordering::Release);
+            }
+            FramePiece::Flush(done) => {
+                let _ = done.send(());
+            }
+            _ => {}
+        })
+        .expect("worker");
+        assert!(
+            fifo.push(Frame {
+                id: 1,
+                piece: FramePiece::Signal {
+                    queue: 0,
+                    fence: 0,
+                    initial: 0,
+                    value: 7,
+                },
+            })
+            .is_ok()
+        );
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("signal reached the render thread");
+        assert_eq!(
+            value.load(Ordering::Acquire),
+            0,
+            "poll without flush must not see a Signal still blocked on the encode lane"
+        );
+        release_tx.send(()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        assert!(
+            fifo.push(Frame {
+                id: 2,
+                piece: FramePiece::Flush(tx),
+            })
+            .is_ok()
+        );
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("flush");
+        assert_eq!(
+            value.load(Ordering::Acquire),
+            7,
+            "flush must drain the queued Signal before a CPU wait returns"
+        );
+    }
 }
