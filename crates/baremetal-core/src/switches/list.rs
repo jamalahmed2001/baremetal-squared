@@ -290,7 +290,7 @@ super::switches! {
     MAGENTA: Bool = "off", Gpu, Diagnostic, Set,
         "Fills new render targets with magenta, so a target never drawn into stays magenta";
     MERGE_SAME_TARGETS: Bool = "off", Gpu, Experimental, OnlyOne,
-        "1: adjacent draws on one texture level through two view objects share a pass (#745 C1.2, review by 2026-12-16)";
+        "1: adjacent draws on one texture level through two view objects (or a root and its view) share a pass (#745 C1.2, review by 2026-12-16)";
     MESH_FIT: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 leaves an over-limit linked mesh program as linked, so it is refused as before";
     MESH_OVER_LIMIT: Bool = "off", Gpu, Diagnostic, OnlyOne,
@@ -556,7 +556,9 @@ super::switches! {
     FENCE_ON_BARRIER: Bool = "off", Metal, Experimental, OnlyOne,
         "Chains passes with two-wave fence lists so compute and render passes with no barrier between them overlap";
     METAL_FOLD_RENDER_CLEARS: Bool = "off", Metal, Experimental, OnlyOne,
-        "Folds full clears into the next draw pass when attachments and order match (#23, review by 2026-12-15)";
+        "Folds full clears into the next draw pass when attachments and order match; works with PASSES_PER_BUFFER when clear and draw share a piece (#23, review by 2026-12-15)";
+    METAL_STORE_ELIDE: Bool = "off", Metal, Experimental, OnlyOne,
+        "Store DontCare on a render attachment when the next pass clears that same attachment (#290, review by 2026-12-17)";
     METAL_REQUEST_RESIDENCY: Bool = "off", Metal, Experimental, Number,
         "Each heap's residency set calls requestResidency after each commit instead of being made resident again";
     METAL_RESIDENCY_SETS: Enum = "auto", Metal, Experimental, Value,
