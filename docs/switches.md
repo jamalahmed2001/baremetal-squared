@@ -44,6 +44,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_FRAME_DUMP` | string | unset | value | diagnostic | &lt;seconds&gt;,&lt;file.ppm&gt;: after that many seconds, logs frame and shader counts and saves the last frame as PPM |
 | `BAREMETAL_IDLE_CURSOR_HIDE` | bool | off | number | experimental | 1 hides the cursor after 1.5 s at rest over the active game window (#845, lead from #812; expires 2026-12-16) |
 | `BAREMETAL_LIFT_DIR` | string | unset | value | experimental | Folder of the recompiled title units (&lt;name&gt;/lib&lt;name&gt;.dylib, rt/librt.dylib) for the arm64 host |
+| `BAREMETAL_LIFT_DEAD_FLAGS` | bool | off | only 1 | experimental | 1 skips lazy `Fl` stores when no later reader needs the flags (cross-block liveness); relift required |
 | `BAREMETAL_LIFT_HOST_CPU` | bool | off | only 1 | experimental | 1 tunes the lift for this Mac. The default target is apple-m1 (#745, expires 2026-12-16) |
 | `BAREMETAL_LIFT_FIXED_BASE` | bool | off | only 1 | experimental | Lift the main executable at its preferred ImageBase so H() needs no IMG reload (expires 2027-01-31) |
 | `BAREMETAL_LIFT_MEM_RO_PLAIN` | bool | off | only 1 | experimental | Rip-relative loads from non-writable PE sections stay plain ld (no TSO) (expires 2027-01-31) |

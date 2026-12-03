@@ -11,6 +11,7 @@ pub const RT_HEADER: &str = concat!(include_str!("rt.h"), include_str!("rt_vec.h
 
 mod bits;
 mod call_live;
+mod flags;
 mod legacy;
 mod vex;
 
@@ -209,6 +210,8 @@ struct L<'a> {
     jt: BTreeSet<u64>,
     /// Call-site live masks when BAREMETAL_LIFT_CALL_LIVE (ip → gpr/xmm/xh).
     call_live: std::collections::HashMap<u64, (u16, u16, u16)>,
+    /// Per-insn: emit flag writes (`BAREMETAL_LIFT_DEAD_FLAGS`).
+    flags_need: Vec<bool>,
     /// Index of the instruction currently being lifted.
     i_idx: usize,
 }
@@ -323,6 +326,17 @@ impl L<'_> {
             (false, _) => (self.sp(), self.rl()),
             (true, false) => ("SPILL_CALL()".into(), "RELOAD_CALL()".into()),
             (true, true) => ("SPILLY_CALL()".into(), "RELOADY_CALL()".into()),
+        }
+    }
+    fn flags_live(&self) -> bool {
+        self.flags_need.get(self.i_idx).copied().unwrap_or(true)
+    }
+    /// Flag store statements, or empty when dead-flag elim says they are unused.
+    fn fl(&self, s: &str) -> String {
+        if self.flags_live() {
+            s.into()
+        } else {
+            String::new()
         }
     }
 
@@ -543,8 +557,11 @@ impl L<'_> {
         } else {
             "u64 cin = 0; "
         };
+        let flags = self.fl(&format!(
+            " F.k = {kind}; F.sz = {bits}; F.a = a; F.b = b; F.r = r; F.c = cin;"
+        ));
         self.emit(&format!(
-            "{{ u64 a = {a}, b = {b}; {cin}(void)cin; u64 r = ({expr}) & {m}; {w} F.k = {kind}; F.sz = {bits}; F.a = a; F.b = b; F.r = r; F.c = cin; }}",
+            "{{ u64 a = {a}, b = {b}; {cin}(void)cin; u64 r = ({expr}) & {m}; {w}{flags} }}",
             m = mask(bits)
         ));
         Ok(())
@@ -578,7 +595,8 @@ impl L<'_> {
             ),
             _ => unreachable!(),
         };
-        self.emit(&format!("{{ u64 a = {a}; u64 cnt = {cnt}; u64 r = a; if (cnt) {{ {body} fl_set_raw(&F, {bits}, r, cf, of); }} {w} }}"));
+        let fl = self.fl(&format!(" fl_set_raw(&F, {bits}, r, cf, of);"));
+        self.emit(&format!("{{ u64 a = {a}; u64 cnt = {cnt}; u64 r = a; if (cnt) {{ {body}{fl} }} {w} }}"));
         Ok(())
     }
 
@@ -607,7 +625,8 @@ impl L<'_> {
                 bits.saturating_sub(2)
             )
         };
-        self.emit(&format!("{{ u64 a = {a}; u64 cnt = {cnt}; u64 r = a; if (cnt) {{ {body} fl_set_cfof(&F, cf, of); }} {w} }}"));
+        let fl = self.fl(" fl_set_cfof(&F, cf, of);");
+        self.emit(&format!("{{ u64 a = {a}; u64 cnt = {cnt}; u64 r = a; if (cnt) {{ {body}{fl} }} {w} }}"));
         Ok(())
     }
 
@@ -736,7 +755,7 @@ impl L<'_> {
             M::Ucomiss | M::Comiss | M::Ucomisd | M::Comisd => {
                 let dbl = matches!(m, M::Ucomisd | M::Comisd);
                 let (a, b) = (self.xscalar(i, 0, dbl)?, self.xscalar(i, 1, dbl)?);
-                self.emit(&format!("fl_set_ucomi(&F, (double){a}, (double){b});"));
+                self.emit(&self.fl(&format!("fl_set_ucomi(&F, (double){a}, (double){b});")));
             }
             M::Movss | M::Movsd
                 if i.op0_kind() == OpKind::Register && i.op0_register().is_xmm()
@@ -947,17 +966,25 @@ impl L<'_> {
                 let m_ = mask(bits);
                 let st = match m {
                     M::Inc => format!(
-                        "u64 r = (a + 1) & {m_}; F.c = (u64)fl_cf(&F); F.k = FK_INC; F.sz = {bits}; F.r = r;"
+                        "u64 r = (a + 1) & {m_};{}",
+                        self.fl(&format!(
+                            " F.c = (u64)fl_cf(&F); F.k = FK_INC; F.sz = {bits}; F.r = r;"
+                        ))
                     ),
                     M::Dec => format!(
-                        "u64 r = (a - 1) & {m_}; F.c = (u64)fl_cf(&F); F.k = FK_DEC; F.sz = {bits}; F.r = r;"
+                        "u64 r = (a - 1) & {m_};{}",
+                        self.fl(&format!(
+                            " F.c = (u64)fl_cf(&F); F.k = FK_DEC; F.sz = {bits}; F.r = r;"
+                        ))
                     ),
                     M::Neg => format!(
-                        "u64 r = (0 - a) & {m_}; F.k = FK_SUB; F.sz = {bits}; F.a = 0; F.b = a; F.r = r; F.c = 0;"
+                        "u64 r = (0 - a) & {m_};{}",
+                        self.fl(&format!(
+                            " F.k = FK_SUB; F.sz = {bits}; F.a = 0; F.b = a; F.r = r; F.c = 0;"
+                        ))
                     ),
                     _ => format!("u64 r = ~a & {m_};"),
                 };
-                // The write must come after reading flags but flag fields are independent of it.
                 self.emit(&format!("{{ u64 a = {a}; {st} {w} }}"));
             }
             M::Shl | M::Sal => self.shift(i, "shl")?,
@@ -973,8 +1000,9 @@ impl L<'_> {
                     (self.rd(i, 0, bits)?, self.rd(i, 1, bits)?)
                 };
                 let w = self.wr(i, 0, "r")?;
+                let fl = self.fl(&format!(" fl_set_raw(&F, {bits}, r, ov, ov);"));
                 self.emit(&format!(
-                    "{{ s64 sa = (s64)sx({a}, {bits}), sb = (s64)sx({b}, {bits}); s64 p; int ov = __builtin_mul_overflow(sa, sb, &p); u64 r = (u64)p & {m}; if ({bits} != 64) ov = (s64)sx(r, {bits}) != p; {w} fl_set_raw(&F, {bits}, r, ov, ov); }}",
+                    "{{ s64 sa = (s64)sx({a}, {bits}), sb = (s64)sx({b}, {bits}); s64 p; int ov = __builtin_mul_overflow(sa, sb, &p); u64 r = (u64)p & {m}; if ({bits} != 64) ov = (s64)sx(r, {bits}) != p; {w}{fl} }}",
                     m = mask(bits)
                 ));
             }
@@ -1009,7 +1037,8 @@ impl L<'_> {
                 } else {
                     format!("(p >> {bits}) != 0")
                 };
-                self.emit(&format!("{{ {ty} p = {wide}({av}) * {wide}({sv}); {lo}; {hi}; int ov = {ovf}; fl_set_raw(&F, {bits}, (u64)p, ov, ov); }}"));
+                let fl = self.fl(&format!(" fl_set_raw(&F, {bits}, (u64)p, ov, ov);"));
+                self.emit(&format!("{{ {ty} p = {wide}({av}) * {wide}({sv}); {lo}; {hi}; int ov = {ovf};{fl} }}"));
             }
             M::Div | M::Idiv => {
                 let bits = Self::bits0(i)?;
@@ -1051,7 +1080,8 @@ impl L<'_> {
                 // 32-bit forms); popcnt always writes.
                 let guard = if undef { "if (s) " } else { "" };
                 let _ = cur;
-                self.emit(&format!("{{ u64 s = {s}; u64 res = s ? {expr} : 0; {guard}{{ {w} }} F.k = FK_RAW; F.c = (s == 0) << 1; }}"));
+                let fl = self.fl(" F.k = FK_RAW; F.c = (s == 0) << 1;");
+                self.emit(&format!("{{ u64 s = {s}; u64 res = s ? {expr} : 0; {guard}{{ {w} }}{fl} }}"));
             }
             M::Push => {
                 let v = self.rd(i, 0, 64)?;
@@ -1597,6 +1627,12 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
     } else {
         Default::default()
     };
+    // BAREMETAL_LIFT_DEAD_FLAGS=1 → skip Fl stores with no later reader (cross-block).
+    let flags_need = if env_on("BAREMETAL_LIFT_DEAD_FLAGS") {
+        flags::flags_needed(f.ins, &labels)
+    } else {
+        vec![true; f.ins.len()]
+    };
     let mut l = L {
         ctx,
         f,
@@ -1606,6 +1642,7 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         spin: spin_reads(f.ins),
         jt: BTreeSet::new(),
         call_live,
+        flags_need,
         i_idx: 0,
     };
     let mut errs = vec![];
@@ -1897,6 +1934,44 @@ mod tests {
         });
         assert!(c.contains("FUNC_PROLOGUE()"), "{c}");
         assert!(!c.contains("#undef SPILL"), "{c}");
+    }
+
+    #[test]
+    fn dead_flags_default_keeps_flag_stores() {
+        let c = lifted(|a| {
+            a.mov(eax, 1)?;
+            a.add(eax, 2)?;
+            a.ret()
+        });
+        assert!(c.contains("F.k ="), "{c}");
+    }
+
+    #[test]
+    fn dead_flags_option_omits_unused_flag_writes() {
+        unsafe { std::env::set_var("BAREMETAL_LIFT_DEAD_FLAGS", "1") };
+        let c = lifted(|a| {
+            a.mov(eax, 1)?;
+            a.add(eax, 2)?;
+            a.ret()
+        });
+        unsafe { std::env::remove_var("BAREMETAL_LIFT_DEAD_FLAGS") };
+        assert!(!c.contains("F.k ="), "{c}");
+    }
+
+    #[test]
+    fn dead_flags_option_keeps_flags_before_jcc() {
+        unsafe { std::env::set_var("BAREMETAL_LIFT_DEAD_FLAGS", "1") };
+        let c = lifted(|a| {
+            let mut t = a.create_label();
+            a.add(eax, 1)?;
+            a.je(t)?;
+            a.mov(ebx, 1)?;
+            a.set_label(&mut t)?;
+            a.ret()
+        });
+        unsafe { std::env::remove_var("BAREMETAL_LIFT_DEAD_FLAGS") };
+        assert!(c.contains("F.k ="), "{c}");
+        assert!(c.contains("fl_zf"), "{c}");
     }
 
     #[test]
