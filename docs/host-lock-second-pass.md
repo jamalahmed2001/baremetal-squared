@@ -115,7 +115,7 @@ All changes default on. Each switch below set to `0` restores its reference path
 | `VICTORY_BUFFER_FAST` | Original pool lookup, raw-buffer snapshots, Metal entry ownership path |
 | `VICTORY_TABLE_CLEAN` | Scan every bound table at every remirror |
 | `VICTORY_MIRROR_BATCH` | One acquisition per copied descriptor |
-| `VICTORY_LIST_LOCAL` | All list recording takes `TITLE` |
+| `VICTORY_LIST_LOCAL` | All list recording takes `TITLE` (including warm Dispatch/mesh that would otherwise reuse a list-bound PSO) |
 | `VICTORY_SYNC_PROBES_OFFLOCK` | Probe reads under `TITLE` |
 | `VICTORY_TIMER_IDLE` | Every timer tick acquires `TITLE` |
 | `VICTORY_MIRROR_CACHE` | Disable decoded snapshot replay, including typed snapshots |

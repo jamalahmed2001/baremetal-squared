@@ -70,6 +70,17 @@ pub struct TitleList<B: GraphicsBackend> {
     /// its draw, and the title resources bound as targets (for the target trace).
     pub strides: Vec<u32>,
     pub target_keys: Vec<usize>,
+    /// Host compute PSO on the list matches this title pipeline key (bound under TITLE).
+    pub compute_key: Option<usize>,
+    /// Host graphics PSO last bound under TITLE (draw vs mesh + targets).
+    pub graphics_bound: Option<GraphicsBound>,
+}
+
+/// Draw vs mesh host bind cached on the list after a TITLE resolve.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GraphicsBound {
+    Draw(usize, TargetFormats),
+    Mesh(usize, TargetFormats),
 }
 
 /// The formats of a draw's bound colour and depth targets.
@@ -92,6 +103,8 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
             targets_ready: true,
             strides: Vec::new(),
             target_keys: Vec::new(),
+            compute_key: None,
+            graphics_bound: None,
         }
     }
 }

@@ -1537,6 +1537,7 @@ pub(crate) fn texture_created(res: This) {
 /// `OMSetRenderTargets`: the host textures of the views' resources, in the views' formats.
 pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
     with_list(this, |t, l| {
+        l.graphics_bound = None;
         let views: Vec<_> = color.iter().map(|&h| crate::descriptor::rtv_record(h)).collect();
         let depth_key = crate::descriptor::dsv_record(depth).map(|r| r.resource as usize);
         let depth = depth_key.and_then(|k| t.texture_of(k));
@@ -1890,7 +1891,14 @@ fn mirror_apply(t: &mut MetalTitle, plan: MirrorPlan) {
 // --- list recording ---
 
 pub(crate) fn set_pipeline(this: This, pipeline: This) {
-    with_plain_list(this, |l| l.pipeline = pipeline as usize);
+    with_plain_list(this, |l| {
+        let key = pipeline as usize;
+        if l.pipeline != key {
+            l.compute_key = None;
+            l.graphics_bound = None;
+        }
+        l.pipeline = key;
+    });
 }
 
 /// The host pipeline of title pipeline `key` for a draw into `targets`, made at first use. A
@@ -2655,10 +2663,13 @@ pub(crate) fn install_test_render_pipeline(
 fn dispatch_in(t: &mut MetalTitle, l: &mut MetalList, x: u32, y: u32, z: u32) {
     if skip_builder_dispatches(l.pipeline, 1) {
         flow_snap_compute_missed(l, "dropped (builder policy)");
+        l.compute_key = None;
         return;
     }
     match pipe(t, l.pipeline, &TargetFormats::default(), false) {
-        _ if skipped_dispatch(t, l, &format!("groups [{x}, {y}, {z}]")) => {}
+        _ if skipped_dispatch(t, l, &format!("groups [{x}, {y}, {z}]")) => {
+            l.compute_key = None;
+        }
         Pipe::Compute(pso) => {
             trace_record_dispatch(t, l, "ran");
             if pass_on() {
@@ -2667,18 +2678,61 @@ fn dispatch_in(t: &mut MetalTitle, l: &mut MetalList, x: u32, y: u32, z: u32) {
             trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", &format!("groups [{x}, {y}, {z}]"), None);
             debug_fill_input(t, l);
             l.list.set_compute_pipeline(&pso);
+            l.compute_key = Some(l.pipeline);
             if let Err(e) = flow_snap_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), ![x, y, z].contains(&0), |l| l.list.dispatch(x, y, z)) {
                 tracing::warn!(error = %e, "dispatch");
             }
         }
         p => {
+            l.compute_key = None;
             flow_snap_compute_missed(l, if matches!(p, Pipe::Refused) { "refused" } else { "dropped" });
             dropped_dispatch(t, l, &format!("groups [{x}, {y}, {z}]"), None);
         }
     }
 }
 
+/// Diagnostics that need Title maps: fall back to a TITLE take.
+fn list_record_needs_title() -> bool {
+    pass_on() || flow_capturing() || tracing_record_writers() || std::env::var_os("VICTORY_DEBUG_FILL_INPUT").is_some()
+}
+
+fn list_local_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LIST_LOCAL").as_deref() != Ok("0"))
+}
+
+/// Warm `Dispatch`: host PSO already on the list — record under the list mutex only.
+fn try_dispatch_local(this: This, x: u32, y: u32, z: u32) -> bool {
+    if !list_local_on() {
+        return false;
+    }
+    if list_record_needs_title() {
+        return false;
+    }
+    with_plain_list(this, |l| {
+        if l.list.has_pending_tables() || l.compute_key != Some(l.pipeline) {
+            return false;
+        }
+        if skip_builder_dispatches(l.pipeline, 1) {
+            flow_snap_compute_missed(l, "dropped (builder policy)");
+            return true;
+        }
+        if skipped_pipeline(l.pipeline) {
+            dropped("a dispatch skipped by VICTORY_SKIP_PIPELINES");
+            return true;
+        }
+        if let Err(e) = l.list.dispatch(x, y, z) {
+            tracing::warn!(error = %e, "dispatch");
+        }
+        true
+    })
+    .unwrap_or(false)
+}
+
 pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
+    if try_dispatch_local(this, x, y, z) {
+        return;
+    }
     with_run_list(this, Metric::HoldList, |t, l| dispatch_in(t, l, x, y, z));
 }
 
@@ -2752,6 +2806,48 @@ fn trace_mesh_counts(groups: [u32; 3], record: Option<u64>, count: Option<(u64, 
     }
 }
 
+/// Warm mesh: graphics PSO already bound for this pipeline+targets under TITLE.
+fn try_dispatch_mesh_local(
+    this: This,
+    groups: [u32; 3],
+    record: Option<u64>,
+    count: Option<u64>,
+    (stride, n): (u32, u32),
+    records: u64,
+) -> bool {
+    if !list_local_on() || list_record_needs_title() || n == 0 {
+        return false;
+    }
+    with_plain_list(this, |l| {
+        use super::title::GraphicsBound;
+        if l.list.has_pending_tables() || !l.targets_ready {
+            return false;
+        }
+        match &l.graphics_bound {
+            Some(GraphicsBound::Mesh(key, targets)) if *key == l.pipeline && targets == &l.targets => {}
+            _ => return false,
+        }
+        let [x, y, z] = groups;
+        let result = match record {
+            Some(record) => l.list.indirect_records(record, stride, n, count, |l, r, c| l.dispatch_mesh_indirect(r, c)),
+            None => l.list.dispatch_mesh(x, y, z),
+        };
+        match result {
+            Ok(()) => {
+                ENCODED.fetch_add(records, Ordering::Relaxed);
+                MESH_COUNTS[0].fetch_add(records, Ordering::Relaxed);
+                l.target_keys.iter().for_each(|&k| (0..n).for_each(|_| trace_bump(k, 0)));
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "mesh dispatch");
+                true
+            }
+        }
+    })
+    .unwrap_or(false)
+}
+
 /// A mesh dispatch of `groups`, or with `record` the `n` records of an `ExecuteIndirect` from
 /// that title address on, `stride` bytes apart (`count`: its count buffer); a single indirect
 /// record is `(0, 1)`. The pipeline is found once and the records are one command
@@ -2765,8 +2861,11 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
     for i in 0..n {
         trace_mesh_counts(groups, record.map(|r| r + u64::from(i) * u64::from(stride)), count.map(|c| (c, i)));
     }
+    if try_dispatch_mesh_local(this, groups, record, count, (stride, n), records) {
+        return;
+    }
     with_list(this, |t, l| {
-        use super::title::MeshRefusal;
+        use super::title::{GraphicsBound, MeshRefusal};
         let start = std::time::Instant::now();
         let targets = l.targets.clone();
         // A described mesh stage (a stream pipeline) is made by `pipe`; a guessed pipeline whose
@@ -2782,6 +2881,7 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
                 let split = pso.mesh_passes() > 1;
                 l.list.set_graphics_pipeline(&pso, victory_backend::resources::Topology::Triangles);
                 l.list.set_graphics_binding(binding);
+                l.graphics_bound = Some(GraphicsBound::Mesh(l.pipeline, targets));
                 let found = std::time::Instant::now();
                 let _timed = Defer(|| if record.is_some() { note_indirect(n, start, found) });
                 if pass_on() {
@@ -2805,12 +2905,19 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
                 }
                 MeshRefusal::NoPipeline
             }
-            Pipe::MeshRefused(r) => r,
+            Pipe::MeshRefused(r) => {
+                l.graphics_bound = None;
+                r
+            }
             Pipe::Skipped => {
+                l.graphics_bound = None;
                 warn_once("a mesh dispatch whose guessed 0x1c8 stage registers are undecoded");
                 MeshRefusal::NoPipeline
             }
-            _ => MeshRefusal::NoPipeline,
+            _ => {
+                l.graphics_bound = None;
+                MeshRefusal::NoPipeline
+            }
         };
         // The frame trace's "dropped" of the targets this dispatch would have drawn into.
         if pass_on() {
@@ -3943,11 +4050,13 @@ fn graphics(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<bool> {
 fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<bool> {
     if skipped_pipeline(l.pipeline) {
         dropped("a draw skipped by VICTORY_SKIP_PIPELINES");
+        l.graphics_bound = None;
         trace_drop(l);
         return None;
     }
     if !l.targets_ready {
         dropped("a draw of a pass whose render targets the host cannot make");
+        l.graphics_bound = None;
         trace_drop(l);
         return None;
     }
@@ -3960,6 +4069,7 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<b
         Pipe::Skipped => {
             warn_once("a draw of a guessed pipeline without a vertex stage (a mesh pipeline)");
             trace_reason("a mesh pipeline");
+            l.graphics_bound = None;
             trace_drop(l);
             return None;
         }
@@ -3971,6 +4081,7 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<b
     };
     let Pipe::Render(pso, binding) = made else {
         dropped("a draw without a host render pipeline (refused or not translated)");
+        l.graphics_bound = None;
         trace_drop(l);
         if tracing_targets() {
             trace_drop_pipe(format!("{:?} into {:?}", stage_hashes(l.pipeline), l.targets));
@@ -3979,6 +4090,7 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<b
     };
     if pso.mesh_threads().is_some() != mesh {
         dropped(if mesh { "a mesh dispatch of a vertex pipeline" } else { "a draw of a mesh pipeline" });
+        l.graphics_bound = None;
         trace_drop(l);
         return None;
     }
@@ -3998,12 +4110,18 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<b
             tracing::warn!(topology = l.topology, "a draw dropped for its primitive topology");
         }
         dropped("a draw of a primitive topology the host does not draw");
+        l.graphics_bound = None;
         trace_drop(l);
         return None;
     };
     let heap_reads = binding.as_ref().is_some_and(|b| b.heap || b.ps.as_ref().is_some_and(|p| p.heap));
     l.list.set_graphics_pipeline(&pso, topology);
     l.list.set_graphics_binding(binding);
+    l.graphics_bound = Some(if mesh {
+        super::title::GraphicsBound::Mesh(l.pipeline, l.targets.clone())
+    } else {
+        super::title::GraphicsBound::Draw(l.pipeline, l.targets.clone())
+    });
     if heap_reads && super::textures::switch::on(super::textures::switch::BAKE_SOURCES) {
         heap_draw_sources(t, l);
     }
@@ -4142,15 +4260,47 @@ pub(crate) fn execute_indirect(
             true
         },
         Command::Dispatch => {
+            let local = list_local_on()
+                && !list_record_needs_title()
+                && !flow_snapping()
+                && !crate::list::trace_dispatch_flags()
+                && with_plain_list(this, |l| {
+                    if l.list.has_pending_tables() || l.compute_key != Some(l.pipeline) {
+                        return false;
+                    }
+                    if skip_builder_dispatches(l.pipeline, max) {
+                        if max > 0 {
+                            flow_snap_compute_missed(l, "dropped (builder policy)");
+                        }
+                        return true;
+                    }
+                    if skipped_pipeline(l.pipeline) {
+                        dropped("a dispatch skipped by VICTORY_SKIP_PIPELINES");
+                        return true;
+                    }
+                    let r = l.list.indirect_records(at(0), stride, max, count, |l, r, c| match c {
+                        Some((c, i)) => l.dispatch_indirect_counted(r, c, i),
+                        None => l.dispatch_indirect(r),
+                    });
+                    if let Err(e) = r {
+                        tracing::warn!(error = %e, "indirect dispatch");
+                    }
+                    true
+                }) == Some(true);
+            if local {
+                return true;
+            }
             with_list(this, |t, l| {
                 let start = std::time::Instant::now();
                 if skip_builder_dispatches(l.pipeline, max) {
                     if max > 0 {
                         flow_snap_compute_missed(l, "dropped (builder policy)");
                     }
+                    l.compute_key = None;
                     return;
                 }
                 if skipped_dispatch(t, l, "indirect") {
+                    l.compute_key = None;
                     return;
                 }
                 match pipe(t, l.pipeline, &TargetFormats::default(), false) {
@@ -4163,6 +4313,7 @@ pub(crate) fn execute_indirect(
                         }
                         trace_flow_compute(t, l, pso.binding.as_ref().map(|b| b.table_entries.as_slice()), "encoded", "indirect", Some(records));
                         l.list.set_compute_pipeline(&pso);
+                        l.compute_key = Some(l.pipeline);
                         // The snapshots bracket one record: each is then its own command.
                         let each = flow_snapping();
                         for i in 0..max {
@@ -4210,6 +4361,7 @@ pub(crate) fn execute_indirect(
                         }
                     }
                     p => {
+                        l.compute_key = None;
                         // A zero maximum records no dispatch, so it cannot consume the hash's snapshot.
                         if max > 0 {
                             flow_snap_compute_missed(l, if matches!(p, Pipe::Refused) { "refused" } else { "dropped" });
@@ -5061,6 +5213,32 @@ mod lock_batch_tests {
             let takes = title_lock_takes() - before;
             assert!(takes >= 8, "takes={takes}");
         });
+    }
+
+    #[test]
+    fn warm_dispatch_records_without_title_after_first_bind() {
+        let _serial = serial();
+        let Ok(_) = victory_metal::metal::Metal::new() else { return; };
+        let _ = with_title(|_| ());
+        let pso = crate::pipeline::test_compute(b"lock-shard warm dispatch");
+        let dxil = std::fs::read("tests/affine.dxil").unwrap_or_default();
+        if dxil.is_empty() {
+            return;
+        }
+        install_compute_pipeline(pso as usize, &dxil, [64, 1, 1]).unwrap();
+        let list = crate::list::test_list(true, pso);
+        set_pipeline(list, pso);
+        // First dispatch resolves the host PSO under TITLE.
+        dispatch(list, 1, 1, 1);
+        let before = title_lock_takes();
+        for _ in 0..32u32 {
+            dispatch(list, 1, 1, 1);
+        }
+        assert_eq!(
+            title_lock_takes(),
+            before,
+            "warm Dispatch must not retake TITLE when the list already holds the compute PSO"
+        );
     }
 
     #[test]
