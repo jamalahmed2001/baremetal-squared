@@ -42,6 +42,8 @@ pub struct Metal {
     /// The most passes of a submission in one command buffer (`BAREMETAL_PASSES_PER_BUFFER`;
     /// default 0: no limit).
     pub(crate) passes_per_buffer: usize,
+    /// `BAREMETAL_HAZARD_UNTRACKED=1`: Untracked buffers/textures + barrier-only fence waves.
+    pub(crate) hazard_untracked: bool,
     /// Fold a full clear into the next render pass when the attachments and ordering permit it.
     pub(crate) fold_render_clears: bool,
     /// `BAREMETAL_METAL_REQUEST_RESIDENCY=1`: each heap's set asks to stay resident between the
@@ -638,6 +640,15 @@ impl Metal {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(PASSES_PER_BUFFER),
+            hazard_untracked: {
+                let on = baremetal_core::switches::HAZARD_UNTRACKED.on();
+                if on {
+                    tracing::info!(
+                        "metal: buffers/textures Untracked; barrier-only fence waves (BAREMETAL_HAZARD_UNTRACKED)"
+                    );
+                }
+                on
+            },
             fold_render_clears: baremetal_core::switches::METAL_FOLD_RENDER_CLEARS.on(),
             request_residency: baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
             committed: Default::default(),
@@ -702,6 +713,28 @@ impl Metal {
     pub fn with_private_targets(mut self, width: usize) -> Metal {
         self.private_targets = width;
         self
+    }
+
+    /// Untracked buffers/textures and barrier-only fence waves (`BAREMETAL_HAZARD_UNTRACKED`).
+    pub fn with_hazard_untracked(mut self, on: bool) -> Metal {
+        self.hazard_untracked = on;
+        self
+    }
+
+    /// Resource options for a new buffer: storage bits, plus Untracked when the switch is on.
+    pub(crate) fn buffer_options(&self, storage: MTLResourceOptions) -> MTLResourceOptions {
+        if self.hazard_untracked {
+            storage | MTLResourceOptions::HazardTrackingModeUntracked
+        } else {
+            storage
+        }
+    }
+
+    /// Hazard mode on a texture descriptor when the switch is on (device default is Tracked).
+    pub(crate) fn apply_texture_hazard(&self, td: &MTLTextureDescriptor) {
+        if self.hazard_untracked {
+            td.setHazardTrackingMode(MTLHazardTrackingMode::Untracked);
+        }
     }
 
     /// Compute passes of the programs whose names contain one of `hashes` run on a second queue
@@ -1050,7 +1083,7 @@ impl ComputeBackend for Metal {
                 .newBufferWithBytesNoCopy_length_options_deallocator(
                     p,
                     len,
-                    MTLResourceOptions::StorageModeShared,
+                    self.buffer_options(MTLResourceOptions::StorageModeShared),
                     None,
                 )
         }
@@ -1084,7 +1117,7 @@ impl ComputeBackend for Metal {
                 .newBufferWithBytesNoCopy_length_options_deallocator(
                     p,
                     len,
-                    MTLResourceOptions::StorageModeShared,
+                    self.buffer_options(MTLResourceOptions::StorageModeShared),
                     Some(&dealloc),
                 )
         }
@@ -1116,7 +1149,7 @@ impl ComputeBackend for Metal {
             self.dev.newBufferWithBytesNoCopy_length_options_deallocator(
                 p,
                 len,
-                MTLResourceOptions::StorageModeShared,
+                self.buffer_options(MTLResourceOptions::StorageModeShared),
                 Some(&free),
             )
         };
@@ -1148,7 +1181,7 @@ impl ComputeBackend for Metal {
                 .newBufferWithBytesNoCopy_length_options_deallocator(
                     p,
                     len,
-                    MTLResourceOptions::StorageModeShared,
+                    self.buffer_options(MTLResourceOptions::StorageModeShared),
                     None,
                 )
         }
@@ -1168,7 +1201,7 @@ impl ComputeBackend for Metal {
     fn host_buffer(&self, len: usize) -> Result<(Buffer, *mut u8), String> {
         let buf = self
             .dev
-            .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
+            .newBufferWithLength_options(len, self.buffer_options(MTLResourceOptions::StorageModeShared))
             .ok_or("no host buffer")?;
         let base = buf.contents().as_ptr().cast::<u8>();
         let buffer = Buffer {

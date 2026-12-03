@@ -320,6 +320,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_DUMP_MESH_PAIRS` | string | unset | value | diagnostic | Directory for converted libraries and descriptors of mesh pipelines with a pixel stage, by outcome |
 | `BAREMETAL_FENCE_CLEAR_BLIT_WAVES` | bool | off | only 1 | experimental | Isolates clear and blit passes in fence wave mode (#712, expires 2026-12-16) (needs `BAREMETAL_FENCE_ON_BARRIER`) |
 | `BAREMETAL_FENCE_ON_BARRIER` | bool | off | only 1 | experimental | Chains passes with two-wave fence lists so compute and render passes with no barrier between them overlap |
+| `BAREMETAL_HAZARD_UNTRACKED` | bool | off | only 1 | experimental | Creates buffers and textures Untracked and uses barrier-only fence waves so independent passes can overlap |
 | `BAREMETAL_METAL_FOLD_RENDER_CLEARS` | bool | off | only 1 | experimental | Folds full clears into the next draw pass when attachments and order match (#23, review by 2026-12-15) |
 | `BAREMETAL_METAL_REQUEST_RESIDENCY` | bool | off | number | experimental | Each heap's residency set calls requestResidency after each commit instead of being made resident again |
 | `BAREMETAL_METAL_RESIDENCY_SETS` | enum | auto | value | experimental | 0: per encoder; heap: heap sets; other: +pool &gt;16 GiB. Unset: heap 32 GiB+, pool 48 GiB+ (#530, review by 2026-12-15) |
