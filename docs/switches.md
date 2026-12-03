@@ -230,7 +230,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_SUBMIT_TIMING` | bool | off | set | diagnostic | Logs each submission's CPU time, split into prep and encode+commit |
 | `BAREMETAL_SYNC_PROBES_OFFLOCK` | bool | on | unless 0 | kill switch | 0: texture probe reads run under the title lock again instead of off the lock |
 | `BAREMETAL_TABLE_TEXTURE_INDICES` | bool | on | number | kill switch | Before draws, prepare texture indices proven to come from raw table SRVs at a draw-constant offset (needs `BAREMETAL_BAKE_SOURCES`) |
-| `BAREMETAL_TABLE_TEXTURE_INDICES_FROM_VIEWS` | bool | off | number | experimental | 1 also prepares texture indices at raw table SRV offsets read from another raw table view (#230, expires 2026-12-16) (needs `BAREMETAL_TABLE_TEXTURE_INDICES`) |
+| `BAREMETAL_TABLE_TEXTURE_INDICES_FROM_VIEWS` | bool | on | number | kill switch | 0: skips texture indices at raw table SRV offsets read from another raw table view (#230, expires 7 days after merge) (needs `BAREMETAL_TABLE_TEXTURE_INDICES`) |
 | `BAREMETAL_TABLE_CLEAN` | bool | on | unless 0 | kill switch | 0: disables the check that skips re-reading descriptor tables found clean within one submission |
 | `BAREMETAL_TARGETS_IN_TITLE` | bool | off | number | experimental | #500, expires 14 days after merge: backs single-level 2D colour targets with title memory, without a host copy |
 | `BAREMETAL_TEXTURE_BACK` | enum | unset | value | experimental | Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one |
