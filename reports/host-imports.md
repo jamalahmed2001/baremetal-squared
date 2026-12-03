@@ -1,10 +1,10 @@
 # HOST-IMPORTS — kill the crossing cost
 
 Date: 2026-12-01  
-Branch: `perf/imports-packet` @ `2e52dfe0`  
+Branch: `perf/imports-packet` @ `ba952560a`  
 Device: Apple M3 Max  
 Binary: `target-imports/aarch64-apple-darwin/release/victory` `file`=arm64 sha16=`5350574a05a74ce9`  
-librt: tip `rt_host.c` rebuilt into `$VICTORY_LIFT_DIR/rt/librt.dylib` (1-entry IC + leaf; exports `_rt_store_hook_on`).
+librt: tip `rt_host.c` rebuilt into `$VICTORY_LIFT_DIR/rt/librt.dylib` at 20:21Z (`-DRT_TSO -DRT_MULTI`; strings has `VICTORY_IMPORT_LEAF`; exports `_rt_store_hook_on`). Prior install was **identical** to `librt.dylib.bak-pre-imports-leaf` (LEAF never actually in the dylib until this rebuild).
 
 ## Classification (existing logs — no new run)
 
@@ -52,24 +52,56 @@ No standalone `DIDNT-WORK.md` in-tree; void list from ARCH-30 + lift backup + pa
 
 Offline tests: `victory-platform` conformance (events try_wait) green; `victory-hle` sync tests green.
 
+## Offline gate (world-522) — REQUIRED before box
+
+Harness: `T/opencode/offline-gate.sh` → `victory replay-host captures/world-522`.  
+Class under test: `VICTORY_IMPORT_LEAF=1` + `VICTORY_WFSO_FAST=1`.  
+Not TITLE-held (not lock / hold_submit / frame_depth) — guest import / HLE wait path. host-replay stand-ins do **not** run guest imports, so this is a dead-class reject gate only.
+
+Warmup discarded; 3-run medians (quiet GPU after steal2 exit):
+
+| term | BEFORE (OFF) med | AFTER (LEAF+WFSO) med | ratio |
+|---|---:|---:|---:|
+| host_ms | 220.006 | 218.329 | 1.008× |
+| prep | 219.990 | 218.316 | 1.008× |
+| sync | 0 | 0 | — |
+| backend | 0 | 0 | — |
+| submit_ms (hold_submit stand-in) | 121.139 | 122.552 | 0.988× |
+| mirrors / remirror / table_scan | *absent* | *absent* | — |
+| detile | *absent* | *absent* | — |
+| imports / import_wait | *absent* | *absent* | — |
+
+Band lines (all 3+3 after warmup): `capture_host` **IN_BAND**; `capture_hold_submit` **OUT_OF_BAND** (known dense-frame stand-in, same as portarm/offline-submits); cbs **MATCH** 51.
+
+Paste (AFTER run 3):
+
+```
+host-replay (FOLLOW_CHANGED):
+  capture: host=214.9 follow=0.0 prep=41.4 sync=0.0 backend=0.0 hold_submit=91.0 cb_count=51 host_jsonl=true
+  replay:  host=218.329 follow=0.013 prep=218.316 sync=0.000 backend=0.000 submit_ms=119.891 cb_count=51 frames=1
+  band: capture_host=214.9 replay_host=218.329 tol=±21.5 → IN_BAND
+  band: capture_hold_submit=91.0 replay_submit=119.891 tol=±10.0 → OUT_OF_BAND
+  cbs: capture=51 replay=51 → MATCH
+```
+
+**Offline: FLAT** — no host term moved by a factor (noise ≤1.01×). Target terms `imports` / `import_wait` never appear on this harness. Per offline-first brief: **do not burn a game run**.
+
 ## World-band gate
 
 Target: draws 3000–6000, picture rendering, `imports/frame` DOWN by a **factor**, wall med **and** p90 DOWN.
 
 | | OFF | ON (`IMPORT_LEAF=1` `WFSO_FAST=1`) | Δ |
-|---|---:|---:|---|
+|---|---:|---:|---:|
 | n (band) | — | — | |
 | imports med | — | — | |
 | wall med | — | — | |
 | wall p90 | — | — | |
 | f250 sha16 | — | — | |
 
-**BLOCKED:** shared `game.lock` continuously occupied (g4 → g5 → successive PIDs for ~40+ min). A/B script ready at `runs/host-imports/locked-ab.sh`. First launch attempt hit a missing `_rt_store_hook_on` (fixed in `f07d8742`); subsequent attempts could not acquire a free game slot.
-
-Expected if LEAF works (ASSUMED from classification): imports med ~164k → ~90–100k (math+QPC out of the counter) ≈ **1.6–1.8×**, short of a clean “factor of 2+” unless vtable/audio are attacked next. Wall may stay **FLAT** vs the TITLE/host term.
+**STOPPED — no box.** Offline replay was FLAT; earlier waiters (`runs/host-imports/locked-ab.sh`) aborted on occupied lock and are not re-armed. Guest-import A/B on the live title is outside this gate’s remit (would need a different prove brief that explicitly allows a game run for guest-only classes).
 
 ## Verdict
 
-- **CONFIRMED:** world call-count leaders are CRT math + QPC; WFSO leads wait ms; IC growth voided; leaf + WFSO classes committed; librt exports store-hook ABI again; offline tests pass.
-- **ASSUMED:** LEAF cuts `imports` ~1.6–1.8×; wall win uncertain vs host lock.
-- **BLOCKED:** world A/B band (imports / wall med / p90 / picture) — game lock contention.
+- **CONFIRMED:** world call-count leaders are CRT math + QPC; WFSO leads wait ms; IC growth voided; leaf + WFSO classes committed; librt now actually carries LEAF (rebuilt 20:21Z); offline tests pass.
+- **CONFIRMED FLAT (offline):** host_ms / prep / submit ~1.00× before vs after LEAF+WFSO on world-522; mirrors/detile/imports absent on harness.
+- **STOPPED:** no world band — offline gate rejected a game burn.
