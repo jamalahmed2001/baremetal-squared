@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse, glob, hashlib, json, os, re, statistics, subprocess, sys
 
-DEF_RE = re.compile(r"^void (f_[0-9a-f]+)\(Cpu \*c\) \{", re.M)
+DEF_RE = re.compile(r"^(?:__attribute__\(\(noinline\)\)\s+)?void (f_[0-9a-f]+)\(Cpu \*c\) \{", re.M)
 HELPER_RE = re.compile(r"\b(h_[a-z0-9_]+)\(")
 SPILL_RE = re.compile(r"\bSPILL(?:Y)?\(\)")
 RELOAD_RE = re.compile(r"\bRELOAD(?:Y)?\(\)")
