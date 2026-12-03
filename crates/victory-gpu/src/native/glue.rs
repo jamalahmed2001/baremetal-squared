@@ -278,6 +278,12 @@ pub(crate) fn fence_released(fence: This) {
 
 /// Blocks until fence `fence` reaches `value` (the title's `SetEventOnCompletion` with no event):
 /// held work keeps moving while it waits. False after `timeout`.
+///
+/// The poll takes the host's one lock (the fence's value lives on the title, and `try_wait` pumps
+/// the queues), so the interval is the lock traffic: at 200 µs a waiting thread acquired it about
+/// 5,000 times a second, and a world frame measured 1,575,830 acquisitions at 45.7 µs each
+/// (`VICTORY_TRACE_PERF`'s `lock_n`/`lock_us_each`), more total waiting than the 329 ms frame
+/// took. A millisecond is far below what a frame can tell apart and cuts the traffic fivefold.
 pub(crate) fn fence_wait(fence: This, value: u64, timeout: std::time::Duration) -> bool {
     let initial = crate::fence::initial(fence);
     let start = std::time::Instant::now();
@@ -290,7 +296,7 @@ pub(crate) fn fence_wait(fence: This, value: u64, timeout: std::time::Duration) 
         if start.elapsed() >= timeout {
             return false;
         }
-        std::thread::sleep(std::time::Duration::from_micros(200));
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
 
@@ -932,7 +938,9 @@ pub(crate) fn mirror(handle: u64) {
                     t.texture_placed(address, key, pool.id, info.size);
                     if !t.alias_placed(address, key, &info) {
                         t.texture_created(key, info);
-                        t.realize(key);
+                        let made = t.realize(key);
+                        super::textures::REALIZED_BY[0]
+                            .fetch_add(u64::from(made), Ordering::Relaxed);
                     }
                 }
             }
@@ -1413,7 +1421,7 @@ pub(crate) fn log_draw_counts(frame: u64) {
         && let Some([all, idle, never]) = with_title(|t| t.host.heap_set_report(n)).flatten()
     {
         let mb = |b: u64| b >> 20;
-        tracing::info!(frame, idle_frames = n, textures = all.0, textures_mb = mb(all.1), buffers = all.2, buffers_mb = mb(all.3), idle_textures = idle.0, idle_textures_mb = mb(idle.1), idle_buffers = idle.2, idle_buffers_mb = mb(idle.3), never_textures = never.0, never_textures_mb = mb(never.1), never_buffers = never.2, never_buffers_mb = mb(never.3), "heap set: allocations (once over all heaps) no bound table named for that many frames (idle), or ever (never)");
+        tracing::info!(realized_by_view = super::textures::REALIZED_BY[0].load(Ordering::Relaxed), realized_by_named = super::textures::REALIZED_BY[1].load(Ordering::Relaxed), realized_by_wanted = super::textures::REALIZED_BY[2].load(Ordering::Relaxed), frame, idle_frames = n, textures = all.0, textures_mb = mb(all.1), buffers = all.2, buffers_mb = mb(all.3), idle_textures = idle.0, idle_textures_mb = mb(idle.1), idle_buffers = idle.2, idle_buffers_mb = mb(idle.3), never_textures = never.0, never_textures_mb = mb(never.1), never_buffers = never.2, never_buffers_mb = mb(never.3), "heap set: allocations (once over all heaps) no bound table named for that many frames (idle), or ever (never)");
     }
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *TRACE.get_or_init(|| std::env::var_os("VICTORY_TRACE_SHADER_CACHE").is_some_and(|v| !v.is_empty() && v != "0")) {

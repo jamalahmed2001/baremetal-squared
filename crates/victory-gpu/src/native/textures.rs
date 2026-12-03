@@ -711,6 +711,11 @@ impl<B: ResourceBackend> Tracked<B> {
     }
 }
 
+/// Why a host texture was made, for `VICTORY_TRACE_HEAP_SET`: 0 a view named it, 1 a table the
+/// submission binds named it, 2 the host wanted an entry's texture again (an evicted one).
+pub(crate) static REALIZED_BY: [std::sync::atomic::AtomicU64; 3] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
 /// The other format of an sRGB pair.
 #[cfg(target_os = "macos")]
 fn srgb_twin(f: Format) -> Option<Format> {
@@ -2126,7 +2131,7 @@ impl<B: PresentBackend> Title<B> {
         // idempotent and does nothing for a key that is no title texture, so a buffer or a heap
         // entry costs a lookup.
         for &key in &named {
-            self.realize(key);
+            REALIZED_BY[1].fetch_add(u64::from(self.realize(key)), std::sync::atomic::Ordering::Relaxed);
         }
         for &key in &named {
             *self.budget.named.entry(key).or_default() += 1;
