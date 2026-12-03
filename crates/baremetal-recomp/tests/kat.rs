@@ -421,3 +421,127 @@ fn evex_qword_min_max_known_answers() {
         assert_eq!((l.w[8], l.w[9]), (want, want), "{} {a:#x} {b:#x}", l.name);
     }
 }
+
+/// Locked read-modify-writes on a qword that crosses a 16-byte boundary (a split lock): x86 allows them; arm64
+/// atomics fault there (SIGBUS before the fix: rt.h `RT_SPLITS`). Each form's old value and result are checked.
+#[test]
+fn split_locked_accesses_do_not_fault_and_compute_as_x86() {
+    const START: u64 = 0x1111_2222_3333_4444;
+    const B: u64 = 0x0102_0304_0506_0708;
+    // The qword sits 12 bytes into a 16-byte line of the scratch buffer: bytes 12..20 straddle the boundary.
+    let at = |a: &mut CodeAssembler| -> Result<(), IcedError> {
+        a.lea(rdx, qword_ptr(r8 + 95))?;
+        a.and(rdx, -16i32)?;
+        a.mov(rax, START)?;
+        a.mov(qword_ptr(rdx + 12), rax)?;
+        a.mov(rcx, B)?;
+        Ok(())
+    };
+    let mut v = vec![];
+    type Op = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let ops: [(&str, Op); 7] = [
+        ("add", |a| a.lock().add(qword_ptr(rdx + 12), rcx)),
+        ("xadd", |a| a.lock().xadd(qword_ptr(rdx + 12), rcx)),
+        ("xchg", |a| a.xchg(qword_ptr(rdx + 12), rcx)),
+        ("or", |a| a.lock().or(qword_ptr(rdx + 12), rcx)),
+        ("inc", |a| a.lock().inc(qword_ptr(rdx + 12))),
+        ("not", |a| a.lock().not(qword_ptr(rdx + 12))),
+        ("cmpxchg", |a| {
+            a.mov(rax, START)?;
+            a.lock().cmpxchg(qword_ptr(rdx + 12), rcx)
+        }),
+    ];
+    for (name, op) in ops {
+        v.push(case("split_lock", name.to_string(), Kind::Int, move |a, _| {
+            at(a)?;
+            op(a)?;
+            // w[2]: RCX after (the old value for xadd/xchg), w[1] (done): the qword after.
+            a.mov(qword_ptr(r8 + 16), rcx)?;
+            a.mov(rax, qword_ptr(rdx + 12))?;
+            done(a)
+        }));
+    }
+    let lines = run_arm_only("kat_split_lock", v);
+    let names: std::collections::BTreeSet<&str> = lines.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names.len(), 7, "every form ran: {names:?}");
+    for l in &lines {
+        let (after, rcx_after) = (l.w[1], l.w[2]);
+        let (want, want_rcx) = match l.name.as_str() {
+            "add" => (START.wrapping_add(B), B),
+            "xadd" => (START.wrapping_add(B), START),
+            "xchg" => (B, START),
+            "or" => (START | B, B),
+            "inc" => (START + 1, B),
+            "not" => (!START, B),
+            "cmpxchg" => (B, B),
+            n => panic!("unexpected case {n}"),
+        };
+        assert_eq!(after, want, "{}: the qword after", l.name);
+        assert_eq!(rcx_after, want_rcx, "{}: RCX after", l.name);
+    }
+}
+
+/// The remaining split forms the title's locked instructions come in: the bit tests (whose CF is the old
+/// bit) and a 32-bit operand (the split path is per-width; a qword alone would not show it). Same straddling
+/// setup: the qword at +12 (bit 2 of START set, bit 3 clear), a dword at +13. CF goes to out+0 (w[0]'s low
+/// byte), the new value to rax (w[1], the dword zero-extended).
+#[test]
+fn split_locked_bit_tests_and_widths_do_not_fault_and_compute_as_x86() {
+    const START: u64 = 0x1111_2222_3333_4444;
+    const B: u32 = 0x0506_0708;
+    type Op = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    // The operand is placed 12 (qword) and 13 (dword) bytes into a 16-byte line of the scratch buffer.
+    let set_q: Op = |a| {
+        a.lea(rdx, qword_ptr(r8 + 95))?;
+        a.and(rdx, -16i32)?;
+        a.mov(rax, START)?;
+        a.mov(qword_ptr(rdx + 12), rax)
+    };
+    let set_d: Op = |a| {
+        a.lea(rdx, qword_ptr(r8 + 95))?;
+        a.and(rdx, -16i32)?;
+        a.mov(rax, START as u32 as u64)?;
+        a.mov(dword_ptr(rdx + 13), eax)?;
+        a.mov(ecx, B)
+    };
+    let store_bit: Op = |a| {
+        a.setc(byte_ptr(r8))?;
+        a.mov(rax, qword_ptr(rdx + 12))
+    };
+    let store_d: Op = |a| a.mov(eax, dword_ptr(rdx + 13));
+    let mut v = vec![];
+    for (name, set, op, store) in [
+        ("bts", set_q, (|a: &mut CodeAssembler| a.lock().bts(qword_ptr(rdx + 12), 3)) as Op, store_bit),
+        ("btr", set_q, (|a: &mut CodeAssembler| a.lock().btr(qword_ptr(rdx + 12), 2)) as Op, store_bit),
+        ("btc", set_q, (|a: &mut CodeAssembler| a.lock().btc(qword_ptr(rdx + 12), 3)) as Op, store_bit),
+        ("add32", set_d, (|a: &mut CodeAssembler| a.lock().add(dword_ptr(rdx + 13), ecx)) as Op, store_d),
+    ] {
+        v.push(case("split_lock", name.to_string(), Kind::Int, move |a, _| {
+            set(a)?;
+            op(a)?;
+            store(a)?;
+            done(a)
+        }));
+    }
+    let lines = run_arm_only("kat_split_lock_bts", v);
+    let names: std::collections::BTreeSet<&str> = lines.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names.len(), 4, "every form ran: {names:?}");
+    for l in &lines {
+        match l.name.as_str() {
+            "bts" => {
+                assert_eq!(l.w[1], START | 1 << 3, "the qword after");
+                assert_eq!(l.w[0] & 1, 0, "CF: bit 3 was clear");
+            }
+            "btr" => {
+                assert_eq!(l.w[1], START & !(1 << 2), "the qword after");
+                assert_eq!(l.w[0] & 1, 1, "CF: bit 2 was set");
+            }
+            "btc" => {
+                assert_eq!(l.w[1], START ^ (1 << 3), "the qword after");
+                assert_eq!(l.w[0] & 1, 0, "CF: bit 3 was clear");
+            }
+            "add32" => assert_eq!(l.w[1], (START as u32).wrapping_add(B) as u64, "the dword after"),
+            n => panic!("unexpected case {n}"),
+        }
+    }
+}

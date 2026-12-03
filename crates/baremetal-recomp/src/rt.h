@@ -214,6 +214,23 @@ static inline X128 o_ldx64(const u8 *p) { X128 r; r.q[0] = o_ld64(p); r.q[1] = 0
 #define sldx64 ldx64
 #endif
 
+/* ---- Split locked accesses (#979): the locked RMW whose operand crosses a 16-byte line ---- */
+/* x86 locked read-modify-writes are atomic however their operand lies, and the console's Zen 2 runs one that
+ * straddles a 16-byte boundary (a split lock) atomically, slowly. arm64's LSE atomics are single-copy atomic
+ * only inside one 16-byte line (FEAT_LSE2), so such an operand would fault with SIGBUS. `RT_SPLITS` says when
+ * the lifter must route the access through the host's split lock: a mutex whose critical section holds every
+ * straddling locked access, so split locks serialize against each other as the x86 bus lock serializes them.
+ * The path is cold on purpose: a title that split-locks is already paying x86's bus lock, which stalls the
+ * whole machine. An aligned locked access on an overlapping window stays on LSE and does not join the mutex;
+ * racing two differently-aligned locked ops on the same bytes is not a pattern a title can rely on. */
+#define RT_SPLITS(p, bits) (((uintptr_t)(p) & 15) + ((unsigned)(bits) >> 3) > 16)
+enum { RT_SP_ADD, RT_SP_SUB, RT_SP_SUBR, RT_SP_AND, RT_SP_OR, RT_SP_XOR, RT_SP_XCHG };
+/* The old value of a locked read-modify-write of `bits` bits at `p`, done under the split lock: `op` names the
+ * write-back computed from the old value and `v` (SUBR negates: `v - old`). */
+u64 rt_split_fetch(u8 *p, unsigned bits, int op, u64 v);
+/* As `rt_split_fetch`, with the write-back `want` only when the old value is `exp` (both masked to `bits`). */
+u64 rt_split_cmpxchg(u8 *p, unsigned bits, u64 exp, u64 want);
+
 #define MASK(n) ((n) == 64 ? ~0ull : ((1ull << (n)) - 1))
 static inline u64 sx(u64 v, int bits) { return (u64)((s64)(v << (64 - bits)) >> (64 - bits)); }
 

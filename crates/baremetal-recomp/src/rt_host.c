@@ -223,6 +223,62 @@ static RtDescNote desc_note; /* installed through rt_desc_install; a no-op until
 void rt_desc_install(RtDescNote f) { desc_note = f; }
 void rt_desc_note(Cpu *c, u64 dst, u64 len) { (void)c; if (desc_note) desc_note(dst, len); }
 
+/* ---- split locked accesses (#979): the locked RMW whose operand crosses a 16-byte line ---- */
+
+/* Every straddling locked access runs inside this mutex (rt.h `RT_SPLITS`): the critical section pairs the
+ * plain read with the plain write, so split locks are atomic against each other where no arm64 atomic is
+ * single-copy atomic across a 16-byte line. The fences give the x86 locked instruction's full-barrier
+ * ordering; the mutex's own acquire and release would be enough, but this path is cold and exact is cheap. */
+static pthread_mutex_t split_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* The plain read and write of `bits` bits at `p`: a straddling operand is unaligned but never crosses a page,
+ * so plain accesses are fine — only the atomic forms fault there. */
+static u64 sp_ld(const u8 *p, unsigned bits) {
+  switch (bits) {
+  case 8: return *p;
+  case 16: { u16 v; memcpy(&v, p, 2); return v; }
+  case 32: { u32 v; memcpy(&v, p, 4); return v; }
+  default: { u64 v; memcpy(&v, p, 8); return v; }
+  }
+}
+static void sp_st(u8 *p, unsigned bits, u64 v) {
+  switch (bits) {
+  case 8: *p = (u8)v; break;
+  case 16: { u16 t = (u16)v; memcpy(p, &t, 2); break; }
+  case 32: { u32 t = (u32)v; memcpy(p, &t, 4); break; }
+  default: memcpy(p, &v, 8); break;
+  }
+}
+
+u64 rt_split_fetch(u8 *p, unsigned bits, int op, u64 v) {
+  pthread_mutex_lock(&split_lock);
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  u64 old = sp_ld(p, bits), nw = old;
+  switch (op) {
+  case RT_SP_ADD: nw = old + v; break;
+  case RT_SP_SUB: nw = old - v; break;
+  case RT_SP_SUBR: nw = v - old; break;
+  case RT_SP_AND: nw = old & v; break;
+  case RT_SP_OR: nw = old | v; break;
+  case RT_SP_XOR: nw = old ^ v; break;
+  case RT_SP_XCHG: nw = v; break;
+  default: break; /* an unknown op leaves the memory alone: never emitted */
+  }
+  sp_st(p, bits, nw & MASK(bits));
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  pthread_mutex_unlock(&split_lock);
+  return old;
+}
+
+u64 rt_split_cmpxchg(u8 *p, unsigned bits, u64 exp, u64 want) {
+  pthread_mutex_lock(&split_lock);
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  u64 old = sp_ld(p, bits);
+  if (old == exp) sp_st(p, bits, want & MASK(bits));
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  pthread_mutex_unlock(&split_lock);
+  return old;
+}
 
 void rt_unresolved(Cpu *c, u64 t) {
   pthread_mutex_lock(&seen_lock);

@@ -3,7 +3,10 @@
 //!
 //! Memory model: every `lock`-prefixed or implicitly locked instruction becomes a
 //! `__atomic` builtin with `__ATOMIC_SEQ_CST` (x86 locked operations are full
-//! barriers). Plain loads and stores stay plain; see docs/recompiler.md.
+//! barriers), unless its operand crosses a 16-byte line (a split lock, #979):
+//! arm64's atomics are single-copy atomic only inside one, so that case goes
+//! through the host's split lock (rt.h `RT_SPLITS`). Plain loads and stores stay
+//! plain; see docs/recompiler.md.
 
 use iced_x86::Mnemonic as M;
 
@@ -44,39 +47,53 @@ impl L<'_> {
                     _ => ("xor", "^", "FK_LOGIC"),
                 };
                 let b = self.rd(i, 1, bits)?;
+                let sp = match m {
+                    M::Add => "RT_SP_ADD",
+                    M::Sub => "RT_SP_SUB",
+                    M::And => "RT_SP_AND",
+                    M::Or => "RT_SP_OR",
+                    _ => "RT_SP_XOR",
+                };
                 self.emit(&format!(
-                    "{{ {p} u64 b = {b}; u64 a = (u64)__atomic_fetch_{f}(p, ({t})b, {SC}); u64 r = (a {op} b) & {mk}; F.k = {kind}; F.sz = {bits}; F.a = a; F.b = b; F.r = r; F.c = 0; }}"
+                    "{{ {p} u64 b = {b}; u64 a = RT_SPLITS(p, {bits}) ? rt_split_fetch((u8 *)p, {bits}, {sp}, b) : (u64)__atomic_fetch_{f}(p, ({t})b, {SC}); u64 r = (a {op} b) & {mk}; F.k = {kind}; F.sz = {bits}; F.a = a; F.b = b; F.r = r; F.c = 0; }}"
                 ));
             }
             M::Inc | M::Dec => {
                 let (f, op, kind) = if m == M::Inc { ("add", "+", "FK_INC") } else { ("sub", "-", "FK_DEC") };
+                let sp = if m == M::Inc { "RT_SP_ADD" } else { "RT_SP_SUB" };
                 self.emit(&format!(
-                    "{{ {p} u64 cf = fl_cf(&F); u64 a = (u64)__atomic_fetch_{f}(p, ({t})1, {SC}); u64 r = (a {op} 1) & {mk}; F.k = {kind}; F.sz = {bits}; F.r = r; F.c = cf; }}"
+                    "{{ {p} u64 cf = fl_cf(&F); u64 a = RT_SPLITS(p, {bits}) ? rt_split_fetch((u8 *)p, {bits}, {sp}, 1) : (u64)__atomic_fetch_{f}(p, ({t})1, {SC}); u64 r = (a {op} 1) & {mk}; F.k = {kind}; F.sz = {bits}; F.r = r; F.c = cf; }}"
                 ));
             }
             M::Neg | M::Not => {
-                let (nw, fl) = if m == M::Neg {
-                    ("(u64)(0 - old) & MK", "F.k = FK_SUB; F.sz = BITS; F.a = 0; F.b = old; F.r = nw; F.c = 0;")
+                // The fast path is a CAS loop (no fetch_not/fetch_neg builtin); a split takes
+                // one pass under the host lock, whose section already pairs read with write.
+                let (sp, sv) = if m == M::Neg { ("RT_SP_SUBR", "0") } else { ("RT_SP_XOR", mk.as_str()) };
+                let fast_nw = if m == M::Neg {
+                    format!("(u64)(0 - o) & {mk}")
                 } else {
-                    ("~old & MK", "")
+                    format!("~o & {mk}")
                 };
-                let nw = nw.replace("MK", &mk);
-                let fl = fl.replace("BITS", &bits.to_string());
+                let fl = if m == M::Neg {
+                    format!("F.k = FK_SUB; F.sz = {bits}; F.a = 0; F.b = old; F.r = (0 - old) & {mk}; F.c = 0;")
+                } else {
+                    String::new()
+                };
                 self.emit(&format!(
-                    "{{ {p} {t} old = __atomic_load_n(p, __ATOMIC_RELAXED); u64 nw; do {{ nw = {nw}; }} while (!__atomic_compare_exchange_n(p, &old, ({t})nw, 0, {SC}, {SC})); {fl} }}"
+                    "{{ {p} u64 old; if (RT_SPLITS(p, {bits})) old = rt_split_fetch((u8 *)p, {bits}, {sp}, {sv}); else {{ {t} o = __atomic_load_n(p, __ATOMIC_RELAXED); u64 nw; do {{ nw = {fast_nw}; }} while (!__atomic_compare_exchange_n(p, &o, ({t})nw, 0, {SC}, {SC})); old = o; }} {fl} }}"
                 ));
             }
             M::Xchg => {
                 let r = if i.op0_kind() == OpKind::Memory { 1 } else { 0 };
                 let v = self.rd(i, r, bits)?;
                 let w = self.wr(i, r, "old")?;
-                self.emit(&format!("{{ {p} u64 old = (u64)__atomic_exchange_n(p, ({t})({v}), {SC}); {w} }}"));
+                self.emit(&format!("{{ {p} u64 old = RT_SPLITS(p, {bits}) ? rt_split_fetch((u8 *)p, {bits}, RT_SP_XCHG, (u64)({v})) : (u64)__atomic_exchange_n(p, ({t})({v}), {SC}); {w} }}"));
             }
             M::Xadd => {
                 let b = self.rd(i, 1, bits)?;
                 let w = self.wr(i, 1, "a")?;
                 self.emit(&format!(
-                    "{{ {p} u64 b = {b}; u64 a = (u64)__atomic_fetch_add(p, ({t})b, {SC}); u64 r = (a + b) & {mk}; {w} F.k = FK_ADD; F.sz = {bits}; F.a = a; F.b = b; F.r = r; F.c = 0; }}"
+                    "{{ {p} u64 b = {b}; u64 a = RT_SPLITS(p, {bits}) ? rt_split_fetch((u8 *)p, {bits}, RT_SP_ADD, b) : (u64)__atomic_fetch_add(p, ({t})b, {SC}); u64 r = (a + b) & {mk}; {w} F.k = FK_ADD; F.sz = {bits}; F.a = a; F.b = b; F.r = r; F.c = 0; }}"
                 ));
             }
             M::Cmpxchg => {
@@ -91,7 +108,7 @@ impl L<'_> {
                     _ => "r0 = old;".to_string(),
                 };
                 self.emit(&format!(
-                    "{{ {p} {t} exp = {ax}; {t} want = ({t})({src}); int ok = __atomic_compare_exchange_n(p, &exp, want, 0, {SC}, {SC}); u64 old = exp; u64 a = {ax}; u64 r = (a - old) & {mk}; {setax} F.k = FK_SUB; F.sz = {bits}; F.a = a; F.b = old; F.r = r; F.c = 0; }}"
+                    "{{ {p} {t} exp = {ax}; {t} want = ({t})({src}); u64 old; int ok; if (RT_SPLITS(p, {bits})) {{ old = rt_split_cmpxchg((u8 *)p, {bits}, (u64)exp, (u64)want); ok = old == (u64)exp; }} else {{ ok = __atomic_compare_exchange_n(p, &exp, want, 0, {SC}, {SC}); old = exp; }} u64 a = {ax}; u64 r = (a - old) & {mk}; {setax} F.k = FK_SUB; F.sz = {bits}; F.a = a; F.b = old; F.r = r; F.c = 0; }}"
                 ));
             }
             _ => unreachable!(),
@@ -231,7 +248,14 @@ impl L<'_> {
         let body = if m == M::Bt {
             format!("{t} v; memcpy(&v, p, {}); u64 old = v;", bits / 8)
         } else if i.has_lock_prefix() {
-            format!("u64 bm = 1ull << bit; u64 old = (u64)__atomic_fetch_{atomic}(p, ({t})({}), {SC});", if m == M::Btr { "~bm" } else { "bm" })
+            let (sp, val) = if m == M::Btr {
+                ("RT_SP_AND", "~bm")
+            } else if m == M::Bts {
+                ("RT_SP_OR", "bm")
+            } else {
+                ("RT_SP_XOR", "bm")
+            };
+            format!("u64 bm = 1ull << bit; u64 old = RT_SPLITS(p, {bits}) ? rt_split_fetch((u8 *)p, {bits}, {sp}, (u64)({val})) : (u64)__atomic_fetch_{atomic}(p, ({t})({val}), {SC});")
         } else {
             format!("u64 bm = 1ull << bit; {t} v; memcpy(&v, p, {}); u64 old = v; {t} nv = ({t})({apply}); memcpy(p, &nv, {});", bits / 8, bits / 8)
         };
