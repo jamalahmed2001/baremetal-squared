@@ -2014,6 +2014,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         } else {
             versions.remove(&key);
         }
+        #[cfg(target_os = "macos")]
+        if super::change_proportional::descriptor_signal() {
+            let page = victory_platform::mem::page_size();
+            for heap in self.heaps.borrow().iter() {
+                let step = Self::step(heap.kind) as usize;
+                for index in heap.entries_of(key) {
+                    let handle = heap.start as usize + index * step;
+                    victory_platform::watch::mark_dirty(handle & !(page - 1));
+                }
+            }
+        }
     }
 
     fn resource_version(&self, key: usize) -> u64 {
@@ -2830,7 +2841,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             for (slot, r) in root.iter().enumerate() {
                 let Some(Root::Table(h, at)) = r else { continue };
                 let end = Self::table_span(h, slot, *at, binding).end;
-                if self.persistent_tables.contains((h.start, *at, end), deps) {
+                if self.persistent_tables.contains((h.start, *at, end), deps)
+                    && super::change_proportional::record_heap_armed(h.start as usize)
+                {
                     return false;
                 }
             }
@@ -3067,15 +3080,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         if super::change_proportional::dirty_only_ok()
             && self.persistent_tables.contains(table, dependencies)
+            && super::change_proportional::record_heap_armed(heap_start as usize)
         {
             let page = victory_platform::mem::page_size();
             let dirty = super::change_proportional::sorted_dirty_pages();
-            return (
-                super::change_proportional::dirty_index_ranges(
-                    at, end, heap_start, step, page, &dirty,
-                ),
-                true,
+            let ranges = super::change_proportional::dirty_index_ranges(
+                at, end, heap_start, step, page, &dirty,
             );
+            if self.trace_mirrors {
+                let visited: u64 = ranges.iter().map(|&(a, b)| b.saturating_sub(a) as u64).sum();
+                let span = end.saturating_sub(at) as u64;
+                if span > visited {
+                    frame_time::count(Metric::TableEntriesSkipped, span - visited);
+                }
+            }
+            return (ranges, true);
         }
         (vec![(at, end)], false)
     }

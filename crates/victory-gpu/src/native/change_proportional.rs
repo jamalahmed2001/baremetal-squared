@@ -32,6 +32,8 @@ pub(crate) fn textures_ok() -> bool {
 /// Texture keys whose staging ranges were included in the last [`arm`] call (heaps may have
 /// taken slots first; keys left out are fully dirty next sync).
 static ARMED_TEXTURES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Heap record ranges actually published to the watch (unarmed heaps stay fully dirty).
+static ARMED_HEAPS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 /// Work a remirror or texture sync would do.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -142,6 +144,25 @@ pub(crate) fn dirty_only_ok() -> bool {
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn dirty_only_ok() -> bool {
     false
+}
+
+/// Whether heap `[start, end)` was in the last armed range set (exact start match from [`arm`]).
+pub(crate) fn heap_armed(start: usize, end: usize) -> bool {
+    let armed = ARMED_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    armed.binary_search_by_key(&start, |&(s, _)| s).is_ok_and(|i| armed[i].1 == end)
+}
+
+/// Whether a descriptor handle lies in an armed heap range. Unarmed → must full-check.
+pub(crate) fn record_heap_armed(handle: usize) -> bool {
+    let armed = ARMED_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    match armed.binary_search_by_key(&handle, |&(s, _)| s) {
+        Ok(_) => true,
+        Err(0) => false,
+        Err(i) => {
+            let (s, e) = armed[i - 1];
+            handle >= s && handle < e
+        }
+    }
 }
 
 /// Bytes of `ranges` (`[start, end)` title staging) that overlap `dirty` page bases. With
@@ -320,8 +341,12 @@ pub(crate) fn skip_clean_record(handle: u64, step: usize) -> bool {
     if !victory_platform::watch::armed() || victory_platform::watch::dirty_overflowed() {
         return false;
     }
-    let page = victory_platform::mem::page_size();
     let start = handle as usize;
+    // Unwatched heap ⇒ fully dirty (never assume clean).
+    if !record_heap_armed(start) {
+        return false;
+    }
+    let page = victory_platform::mem::page_size();
     let last = start + step.saturating_sub(1);
     let first_page = start & !(page - 1);
     let last_page = last & !(page - 1);
@@ -356,6 +381,7 @@ pub(crate) fn skip_clean_texture(_key: usize, _base: usize, _size: usize) -> boo
 pub(crate) fn arm(heaps: &[(usize, usize)], textures: &[(usize, usize, usize)]) {
     let cap = victory_platform::watch::RANGES;
     let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(cap);
+    let mut armed_heaps: Vec<(usize, usize)> = Vec::new();
     let mut armed_keys: Vec<usize> = Vec::new();
     for &r in heaps {
         if ranges.len() >= cap {
@@ -366,6 +392,7 @@ pub(crate) fn arm(heaps: &[(usize, usize)], textures: &[(usize, usize, usize)]) 
             continue;
         }
         ranges.push(r);
+        armed_heaps.push(r);
     }
     if textures_ok() {
         for &(key, start, end) in textures {
@@ -379,6 +406,9 @@ pub(crate) fn arm(heaps: &[(usize, usize)], textures: &[(usize, usize, usize)]) 
             armed_keys.push(key);
         }
     }
+    armed_heaps.sort_unstable_by_key(|&(s, _)| s);
+    armed_heaps.dedup_by_key(|r| r.0);
+    *ARMED_HEAPS.lock().unwrap_or_else(|e| e.into_inner()) = armed_heaps;
     armed_keys.sort_unstable();
     armed_keys.dedup();
     *ARMED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()) = armed_keys;
@@ -520,6 +550,17 @@ mod tests {
         let ranges = [(0x50_0000, 0x50_0000 + page)];
         assert_eq!(texture_bytes_key_level(&ranges, page, &[], true), 0);
         assert_eq!(texture_bytes_key_level(&ranges, page, &[], false), page as u64);
+    }
+
+    #[test]
+    fn unarmed_heap_never_skips_and_heap_armed_matches_arm_list() {
+        // Simulate arm's bookkeeping without touching the platform watch.
+        *ARMED_HEAPS.lock().unwrap() = vec![(0x10_0000, 0x10_0000 + 256 * 32)];
+        assert!(heap_armed(0x10_0000, 0x10_0000 + 256 * 32));
+        assert!(record_heap_armed(0x10_0000 + 64));
+        assert!(!record_heap_armed(0x20_0000), "other heap unarmed");
+        assert!(!heap_armed(0x20_0000, 0x20_1000));
+        *ARMED_HEAPS.lock().unwrap() = Vec::new();
     }
 
     #[test]

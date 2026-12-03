@@ -25,8 +25,11 @@ pub(super) struct PersistentTables {
 }
 
 impl PersistentTables {
+    /// Pool + span only: resource epoch thrash must not block dirty-only remirror.
     pub fn contains(&self, table: Table, dependencies: Dependencies) -> bool {
-        self.entries.borrow().get(&table) == Some(&dependencies)
+        self.entries.borrow().get(&table).is_some_and(|d| {
+            d.memory == dependencies.memory && d.spans == dependencies.spans
+        })
     }
 
     pub fn mark(&self, table: Table, dependencies: Dependencies) {
@@ -87,6 +90,12 @@ mod tests {
         p.mark(table, deps);
         assert!(p.contains(table, deps));
         assert!(!p.contains(table, Dependencies { memory: 9, ..deps }));
+        // Resource epoch alone must not kill dirty-only: streaming registrations thrash it.
+        assert!(
+            p.contains(table, Dependencies { resources: 99, ..deps }),
+            "persistent match ignores resources epoch"
+        );
+        assert!(!p.contains(table, Dependencies { spans: 9, ..deps }));
         p.invalidate(100, 5, 6);
         assert!(!p.contains(table, deps));
         p.mark(table, deps);
