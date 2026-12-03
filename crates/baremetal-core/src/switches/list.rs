@@ -393,6 +393,8 @@ super::switches! {
         "0: disables the check that skips re-reading descriptor tables found clean within one submission";
     TARGETS_IN_TITLE: Bool = "off", Gpu, Experimental, Number,
         "#500, expires 14 days after merge: backs single-level 2D colour targets with title memory, without a host copy";
+    TEXDROP_PROBE: Bool = "off", Gpu, Diagnostic, OnlyOne,
+        "After upload of static CPU-written textures, read-protect guest pages and log the first fault per range (diagnostic only; never for measured runs)";
     TEXTURE_BACK: Enum = "unset", Gpu, Experimental, Value,
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,

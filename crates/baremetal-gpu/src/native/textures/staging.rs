@@ -6,6 +6,8 @@ impl Job {
     /// faults in new pages) and detiles it unless it is what the host texture holds.
     pub(super) fn read(&self, tiled: &mut Vec<u8>) -> Ready {
         let started = std::time::Instant::now();
+        #[cfg(target_os = "macos")]
+        super::texdrop_probe::note_host_read(self.key);
         // Sampled before the whole read: a write between the two is then a change to the next
         // probe, not part of what it compares with.
         let probe = probe_hash(

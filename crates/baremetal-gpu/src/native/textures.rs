@@ -53,6 +53,8 @@ pub(crate) mod helpers;
 mod memory_trace;
 #[cfg(target_os = "macos")]
 pub(super) mod names;
+#[cfg(target_os = "macos")]
+mod texdrop_probe;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
 pub(crate) const HEAP_READ_KEEP: u64 = 64;
@@ -1251,6 +1253,8 @@ fn scan_round(watched: &Watched, buf: &mut [u8], targets: bool) -> RoundCount {
         }) else {
             continue;
         };
+        #[cfg(target_os = "macos")]
+        texdrop_probe::note_host_read(key);
         let mut h = crate::native::content_hash::Hasher::new();
         let mut unreadable = false;
         for off in (0..size).step_by(buf.len()) {
@@ -2437,6 +2441,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 watch(|w| w.released(key));
             }
         }
+        #[cfg(target_os = "macos")]
+        texdrop_probe::disarm_key(key);
         if first {
             // A placed view at its memory with a copy of its own shows this texture from now on.
             self.share_late(key);
@@ -2808,6 +2814,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     pub fn texture_released(&mut self, key: usize) {
+        #[cfg(target_os = "macos")]
+        texdrop_probe::disarm_key(key);
         self.barrier_owned.remove(&key);
         self.barrier_mapped.remove(&key);
         let share = switch::on(switch::SHARE);
@@ -4013,6 +4021,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     if !t.info.render_target() && t.info.flags & UNORDERED_ACCESS == 0 {
                         t.uploaded_mips = if r.blank { 0 } else { t.uploaded_mips | detiled_mips };
                     }
+                    #[cfg(target_os = "macos")]
+                    texdrop_probe::after_upload(
+                        key,
+                        &t.info,
+                        t.gpu_written,
+                        t.barrier_owned,
+                        r.blank,
+                        r.unreadable,
+                    );
                 }
                 Err(e) => {
                     stats.undetilable += 1;
@@ -4131,6 +4148,7 @@ const SPREAD_PROBES: usize = 64;
 /// One probe of a hot (`round` 0) or blank (`round` 1) texture.
 #[cfg(target_os = "macos")]
 fn probe_one(memory: &PoolTable, round: usize, job: &ProbeJob, scratch: &mut Vec<u8>) -> ProbeSample {
+    texdrop_probe::note_host_read(job.key);
     if round == 0 {
         ProbeSample::Hot(probe_hash(Some(memory), job.at, job.size, Some(&job.layout), false, job.partial, scratch))
     } else {
@@ -4145,6 +4163,7 @@ fn read_probes_with(jobs: ProbeJobs, spread: bool) -> ProbeResults {
     let mut glyphs = Vec::with_capacity(jobs.glyphs.len());
     let mut elapsed = [std::time::Duration::ZERO; 2];
     for job in jobs.glyphs {
+        texdrop_probe::note_host_read(job.key);
         let t0 = std::time::Instant::now();
         let sample = if job.blank {
             let written = probe_nonzero_whole(Some(&jobs.memory), job.at, job.size, job.partial, &mut scratch);
