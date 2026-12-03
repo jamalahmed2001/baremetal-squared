@@ -542,9 +542,9 @@ super::switches! {
     COMPUTE_BUFFER_BARRIERS: Bool = "off", Metal, Experimental, OnlyOne,
         "Adds a compute wave boundary where known buffer ranges overlap and either dispatch writes", requires CONCURRENT_COMPUTE;
     COMPUTE_DEPGRAPH: Bool = "off", Metal, Experimental, OnlyOne,
-        "1: order concurrent compute only on explicit D3D12 barriers (skip inferred buffer-range hazards)", requires CONCURRENT_COMPUTE;
+        "1: order concurrent compute only on explicit D3D12 barriers (skip inferred buffer-range hazards); no-op under HAZARD_UNTRACKED while buffer barriers stay on (s301)", requires CONCURRENT_COMPUTE;
     COMPUTE_FUSION: Bool = "off", Metal, Experimental, OnlyOne,
-        "1: keep consecutive same-pipeline dispatches in one encoder section (skip buffer-range splits between them; title barriers still split)", requires CONCURRENT_COMPUTE;
+        "1: keep consecutive same-pipeline dispatches in one encoder section (skip buffer-range splits between them; title barriers still split); measurable alone when DEPGRAPH is off or suppressed", requires CONCURRENT_COMPUTE;
     COMPUTE_HAZARD_SAME_PIPE_FREE: Bool = "off", Metal, Experimental, OnlyOne,
         "1: skip compute buffer-range wave splits between consecutive dispatches of the same pipeline (title barriers still split; needs buffer barriers)";
     CONCURRENT_COMPUTE: Bool = "on", Metal, KillSwitch, UnlessZero,

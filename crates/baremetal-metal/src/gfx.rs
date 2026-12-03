@@ -5372,7 +5372,13 @@ impl Metal {
         let fusion = *FUSION.get_or_init(|| {
             baremetal_core::switch_on!(baremetal_core::switches::COMPUTE_FUSION)
         });
-        let hazard = compute_barriers::hazard_mode(buffer_barriers, same_pipe_free, depgraph, fusion);
+        let hazard = compute_barriers::hazard_mode(
+            buffer_barriers,
+            same_pipe_free,
+            depgraph,
+            fusion,
+            self.hazard_untracked,
+        );
         let dispatch_type = if concurrent {
             MTLDispatchType::Concurrent
         } else {

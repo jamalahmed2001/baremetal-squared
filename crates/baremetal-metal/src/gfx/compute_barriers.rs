@@ -266,8 +266,16 @@ fn fusion_runs_group_adjacent_same_pipe_without_title_barrier() {
     );
 }
 
-/// DepGraph (or buffer barriers off) wins; then Fusion; then SamePipeFree; else Inferred.
-pub(super) fn hazard_mode(buffer_barriers: bool, same_pipe_free: bool, depgraph: bool, fusion: bool) -> HazardMode {
+/// Title-only DepGraph under Untracked+buffer-barriers over-concurrentizes (s301: 5.77 vs 6.22)
+/// and recreates #329 white-picture risk; suppress it so Fusion/SamePipeFree stay measurable alone.
+pub(super) fn hazard_mode(
+    buffer_barriers: bool,
+    same_pipe_free: bool,
+    depgraph: bool,
+    fusion: bool,
+    untracked: bool,
+) -> HazardMode {
+    let depgraph = depgraph && !(untracked && buffer_barriers);
     if depgraph || !buffer_barriers {
         return HazardMode::DepGraph;
     }
@@ -283,24 +291,53 @@ pub(super) fn hazard_mode(buffer_barriers: bool, same_pipe_free: bool, depgraph:
 #[test]
 fn hazard_mode_prefers_depgraph_then_fusion_then_same_pipe() {
     assert_eq!(
-        hazard_mode(true, false, true, true),
+        hazard_mode(true, false, true, true, false),
         HazardMode::DepGraph
     );
     assert_eq!(
-        hazard_mode(true, true, false, true),
+        hazard_mode(true, true, false, true, false),
         HazardMode::Fusion
     );
     assert_eq!(
-        hazard_mode(true, true, false, false),
+        hazard_mode(true, true, false, false, false),
         HazardMode::SamePipeFree
     );
     assert_eq!(
-        hazard_mode(true, false, false, false),
+        hazard_mode(true, false, false, false, false),
         HazardMode::Inferred
     );
     assert_eq!(
-        hazard_mode(false, false, false, false),
+        hazard_mode(false, false, false, false, false),
         HazardMode::DepGraph
+    );
+}
+
+#[test]
+fn hazard_mode_suppresses_depgraph_when_untracked_keeps_buffer_barriers() {
+    assert_eq!(
+        hazard_mode(true, false, true, false, true),
+        HazardMode::Inferred,
+        "untracked + buffer barriers: title-only depgraph off"
+    );
+    assert_eq!(
+        hazard_mode(true, false, true, true, true),
+        HazardMode::Fusion,
+        "fusion alone still applies when depgraph is suppressed"
+    );
+    assert_eq!(
+        hazard_mode(true, true, true, false, true),
+        HazardMode::SamePipeFree,
+        "same-pipe free alone still applies when depgraph is suppressed"
+    );
+    assert_eq!(
+        hazard_mode(true, false, true, false, false),
+        HazardMode::DepGraph,
+        "tracked resources may still use title-only depgraph"
+    );
+    assert_eq!(
+        hazard_mode(false, false, true, false, true),
+        HazardMode::DepGraph,
+        "explicit buffer-barriers off still selects depgraph"
     );
 }
 
