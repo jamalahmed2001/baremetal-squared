@@ -1384,6 +1384,20 @@ fn a_span_goes_by_its_mark_or_without_one_by_the_count() {
     assert!(span_may_go(10, None, 10 + SPAN_GRACE, |_| unreachable!()));
 }
 
+/// Queued Create*View stack handles must not be read after the frames return (TITLE unset).
+#[test]
+fn pending_mirrors_without_title_drop_stack_handles_without_reading() {
+    crate::native::glue::with_lock_batch(true, || {
+        for _ in 0..80 {
+            let mut slot = [0u32; 8];
+            crate::descriptor::record(
+                slot.as_mut_ptr() as u64,
+                crate::descriptor::View::Constant(0x1000, 256),
+            );
+        }
+    });
+}
+
 /// The cullers' buffer address includes dword 1's low 16 bits. The root SRV must point to
 /// this table, and a later mirrored descriptor write must update it in place.
 #[test]

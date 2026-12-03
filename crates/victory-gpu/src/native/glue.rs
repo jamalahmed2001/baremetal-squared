@@ -2256,22 +2256,31 @@ fn flush_pending_mirrors() {
         return;
     }
     flush_pending_resources();
-    let raw = std::mem::take(&mut *PENDING_MIRRORS.lock().unwrap_or_else(|e| e.into_inner()));
-    if raw.is_empty() {
-        return;
-    }
-    // Plan offlock (descriptor / placed_info); apply needs TITLE.
-    let batch: Vec<MirrorPlan> = raw.into_iter().map(|(h, p)| mirror_plan(h, p)).collect();
-    frame_time::count(Metric::MirrorBatches, 1);
+    // Plan only with a live title: mirror_plan reads each handle (stack slots in unit tests).
+    let take = || std::mem::take(&mut *PENDING_MIRRORS.lock().unwrap_or_else(|e| e.into_inner()));
+    let plan = |raw: Vec<(u64, bool)>| {
+        frame_time::count(Metric::MirrorBatches, 1);
+        raw.into_iter().map(|(h, p)| mirror_plan(h, p)).collect::<Vec<_>>()
+    };
     let live = HELD_TITLE.get();
     if !live.is_null() {
+        let raw = take();
+        if raw.is_empty() {
+            return;
+        }
         // SAFETY: pointer set only for the duration of run_with_guard on this thread.
-        apply_mirror_batch(unsafe { &mut *live }, batch);
+        apply_mirror_batch(unsafe { &mut *live }, plan(raw));
         return;
     }
     // Same-thread held run already owns TITLE — must not lock() again (deadlock).
     if let Some(mut held) = HELD_RUN.with(|cell| cell.borrow_mut().take()) {
+        let raw = take();
+        if raw.is_empty() {
+            HELD_RUN.with(|cell| *cell.borrow_mut() = Some(held));
+            return;
+        }
         held.guard.kind = Metric::HoldMirror;
+        let batch = plan(raw);
         let _ = run_with_guard(&mut held.guard, |t| apply_mirror_batch(t, batch));
         HELD_RUN.with(|cell| *cell.borrow_mut() = Some(held));
         return;
@@ -2280,8 +2289,15 @@ fn flush_pending_mirrors() {
     let _site = SiteScope::push_named("flush_pending_mirrors", 0);
     let mut guard = lock().kind(Metric::HoldMirror);
     if !ensure_title(&mut guard) {
+        // No host: drop the queue without reading handles (stack slots in Recording tests).
+        let _ = take();
         return;
     }
+    let raw = take();
+    if raw.is_empty() {
+        return;
+    }
+    let batch = plan(raw);
     let _ = run_with_guard(&mut guard, |t| apply_mirror_batch(t, batch));
 }
 
@@ -2489,6 +2505,11 @@ enum MirrorPlan {
 }
 
 fn mirror_plan(handle: u64, placement: bool) -> MirrorPlan {
+    // Queued Create*View handles may be stack slots that finished before flush (unit tests).
+    let mut probe = [0u8; 12];
+    if handle == 0 || !super::safe_read(handle as *const u8, &mut probe) {
+        return MirrorPlan::Nothing(handle);
+    }
     crate::descriptor::with_view(handle, |view| match view {
         Some(crate::descriptor::View::Placed(_, res, d)) if res[0] > 1 => {
             let address = u64::from(d[10]) | u64::from(d[11]) << 32;
@@ -3658,6 +3679,24 @@ fn flow_dxgi_format(format: victory_backend::resources::Format) -> u32 {
         Bgr5a1Unorm => 86,
         Abgr4Unorm => 115,
         Bc6hSigned => 96,
+        // #690 / 7a5b3094a: signed/unsigned texture formats keep their DXGI id.
+        Rgba32Sint => 4,
+        Rgba16Uint => 12,
+        Rgba16Sint => 14,
+        Rg32Sint => 18,
+        Rgb10a2Uint => 25,
+        Rgba8Snorm => 31,
+        Rgba8Sint => 32,
+        Rg16Snorm => 37,
+        Rg16Sint => 38,
+        R32Sint => 43,
+        Rg8Sint => 52,
+        R16Snorm => 58,
+        R16Sint => 59,
+        R8Snorm => 63,
+        R8Sint => 64,
+        Bc4Snorm => 81,
+        Bc5Snorm => 84,
         // Formats only buffer views use have no texture statistics.
         _ => 0,
     }

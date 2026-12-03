@@ -2614,10 +2614,28 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         PLACED_AGAIN[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let pools = self.host.memory();
         let at = t.info.memory as usize;
+        // Dirty-proven uploads store a non-content stamp in `last` (f7d43c7a3). Re-baseline
+        // to a content hash so same-bytes placements are not treated as changes.
+        let stamp = |uploads: u64| dirty_upload_stamp(owner, t.serial, uploads);
+        let last_is_stamp = t.last.is_some_and(|h| h == stamp(t.uploads.saturating_sub(1)) || h == stamp(t.uploads));
         let changed = if t.info.size <= PLACED_WHOLE {
             let mut tiled = vec![0u8; t.info.size];
             let _ = read_into(Some(&pools), at, &mut tiled, t.partial);
-            t.last != Some(content_hash(&tiled))
+            let hash = content_hash(&tiled);
+            if t.last == Some(hash) {
+                false
+            } else if last_is_stamp {
+                t.last = Some(hash);
+                false
+            } else {
+                true
+            }
+        } else if last_is_stamp {
+            let mut tiled = vec![0u8; t.info.size.min(PLACED_WHOLE)];
+            let _ = read_into(Some(&pools), at, &mut tiled, t.partial);
+            t.last = Some(content_hash(&tiled));
+            t.probe = Some(probe_hash(Some(&pools), at, t.info.size, Some(&t.info.layout), false, t.partial, &mut self.probe_buf));
+            false
         } else {
             // Its samples, as at its last whole read ([`probe_read`]).
             t.probe.is_some_and(|p| p != probe_hash(Some(&pools), at, t.info.size, Some(&t.info.layout), false, t.partial, &mut self.probe_buf))
@@ -3321,6 +3339,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 uploads: t.uploads,
                 dirty_proven: proven,
                 seen_hash: seen.get(&key).copied(),
+                // First upload / still-blank: Job::read must hash for blank_keys (not stamp-skip).
+                tracking_blank: t.blank || t.last.is_none(),
             })
         };
         let out: Vec<Job> = keys.into_iter().filter_map(job).collect();
@@ -3774,6 +3794,8 @@ pub(super) struct Job {
     dirty_proven: bool,
     /// Scanner's last whole hash when it marked this key dirty (reuse; skip re-hash).
     seen_hash: Option<ContentHash>,
+    /// First upload or still on `blank_keys`: prepare must read to classify blank vs content.
+    tracking_blank: bool,
 }
 
 /// What a [`Job`]'s memory held when [`prepare`] read it.
@@ -3837,7 +3859,9 @@ impl Job {
             self.seen_hash
                 .filter(|&h| self.last != Some(h))
                 .or_else(|| {
-                    self.dirty_proven.then(|| {
+                    // Stamp-skip hard-codes blank:false; blank_keys needs a real zero check
+                    // (f7d43c7a3 first-upload skip dropped blank planes off the probe list).
+                    (self.dirty_proven && !self.tracking_blank).then(|| {
                         let mut s = dirty_upload_stamp(self.key, self.serial, self.uploads);
                         if self.last == Some(s) {
                             s.1 = s.1.wrapping_add(1);
