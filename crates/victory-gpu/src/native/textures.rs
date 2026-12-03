@@ -1681,10 +1681,17 @@ fn probe_round<B: ResourceBackend>(
             continue;
         }
         let at = t.info.memory as usize;
-        if let (Some(pool_dirty), Some(skip)) = (&pool_dirty, &write_skip) {
-            if !probe_needed(pool_dirty, skip, key, at, t.info.size) {
-                idx += 1;
-                continue;
+        // The dirty oracle may skip a HOT probe; it must never skip a BLANK one. A blank key is
+        // probed until it is written, however long that takes (`Title::blank_keys`, docs
+        // native-host.md "Green movie frames"): a blank movie plane whose write the pool dirty
+        // ranges do not cover was skipped here and stayed blank, so its zero planes converted to
+        // solid green. Only the hot round carries the gate.
+        if hot_serial.is_some() {
+            if let (Some(pool_dirty), Some(skip)) = (&pool_dirty, &write_skip) {
+                if !probe_needed(pool_dirty, skip, key, at, t.info.size) {
+                    idx += 1;
+                    continue;
+                }
             }
         }
         probed += 1;
@@ -3227,12 +3234,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.blank_keys.retain(|key| self.textures.get(key).is_some_and(|t| t.blank && !t.kept_from_memory()));
         let pool_dirty = self.host.memory().dirty();
         let write_skip = super::change_proportional::TextureSkip::capture();
-        let snapshot = |keys: &[usize], cursor: usize| {
+        // `gated`: only the hot round carries the dirty oracle. A blank key is probed until it is
+        // written, however long that takes (a blank movie plane's write the dirty ranges miss).
+        let snapshot = |keys: &[usize], cursor: usize, gated: bool| {
             keys.iter().cycle().skip(if keys.is_empty() { 0 } else { cursor % keys.len() })
                 .take(keys.len().min(PROBE_JOBS)).filter_map(|key| {
                     let t = self.textures.get(key)?;
                     let at = t.info.memory as usize;
-                    if !probe_needed(&pool_dirty, &write_skip, *key, at, t.info.size) {
+                    if gated && !probe_needed(&pool_dirty, &write_skip, *key, at, t.info.size) {
                         return None;
                     }
                     Some(ProbeJob {
@@ -3243,7 +3252,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         };
         let jobs = ProbeJobs {
             memory: self.host.memory(), serial,
-            rounds: [snapshot(&self.hot_keys, self.hot_cursor), snapshot(&self.blank_keys, self.blank_cursor)],
+            rounds: [snapshot(&self.hot_keys, self.hot_cursor, true),
+                     snapshot(&self.blank_keys, self.blank_cursor, false)],
         };
         (initial, jobs)
     }
