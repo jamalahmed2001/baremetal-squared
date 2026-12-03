@@ -18,6 +18,17 @@ mod minidump;
 mod host_posix;
 pub mod modules;
 pub(crate) mod title;
+
+/// Runs the calling thread's FLS callbacks before TLS teardown on macOS.
+/// No-op on Windows, where the OS runs FLS callbacks itself.
+pub(crate) struct FlsExitGuard;
+
+impl Drop for FlsExitGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        host_posix::system::fls_thread_exit();
+    }
+}
 /// The arm64 host's side: threads, imports, objects and callbacks for recompiled title code.
 #[cfg(target_os = "macos")]
 pub use title::arm64;

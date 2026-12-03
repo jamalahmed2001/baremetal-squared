@@ -1866,9 +1866,7 @@ struct FlsThread {
 impl Drop for FlsThread {
     fn drop(&mut self) {
         if !self.cleaned.replace(true) {
-            let _ = std::panic::catch_unwind(|| {
-                drain_fls_thread(self.id, &self.values);
-            });
+            lock(&FLS).threads.remove(&self.id);
         }
     }
 }
@@ -1909,7 +1907,7 @@ fn drain_fls_thread(id: u64, values: &Arc<Mutex<Vec<(u32, usize)>>>) {
             if let Some((cb, value)) = call {
                 ran = true;
                 // SAFETY: `PFLS_CALLBACK_FUNCTION` (`void WINAPI(PVOID)`) in title/bridge ABI.
-                unsafe { native::call_win64(cb, &[value as u64]) };
+                unsafe { crate::title::call(cb, &[value as u64]) };
             }
         }
         if !ran {
@@ -1924,6 +1922,7 @@ pub(crate) fn fls_thread_exit() {
     let _ = FLS_THREAD.try_with(|t| {
         if !t.cleaned.replace(true) {
             drain_fls_thread(t.id, &t.values);
+            t.cleaned.set(true);
         }
     });
 }
@@ -1987,7 +1986,7 @@ pub extern "system" fn FlsFree(index: u32) -> i32 {
     };
     for value in pending {
         // SAFETY: `PFLS_CALLBACK_FUNCTION` (`void WINAPI(PVOID)`) in title/bridge ABI.
-        unsafe { native::call_win64(callback, &[value as u64]) };
+        unsafe { crate::title::call(callback, &[value as u64]) };
     }
     1
 }
@@ -2010,9 +2009,6 @@ pub extern "system" fn FlsGetValue(index: u32) -> usize {
 }
 
 pub extern "system" fn FlsSetValue(index: u32, value: usize) -> i32 {
-    // Ensure the thread's TEB is created before `FLS_THREAD` so TLS teardown runs `FlsThread`
-    // before `ThreadTeb`.
-    let _ = teb::current();
     let generation = {
         let table = lock(&FLS);
         match table.slots.get(index as usize) {
@@ -2096,6 +2092,7 @@ impl WorkPool {
         state.0.push_back((object, ticket));
         if state.0.len() > state.1 {
             let _ = thread::spawn("win32-pool", super::MIN_STACK, move || {
+                let _fls = crate::FlsExitGuard;
                 self.work();
                 0
             });
@@ -2170,6 +2167,7 @@ impl PoolObject {
         // An immediately due callback is queued before the submitting call returns.
         let mut ticket = delay.is_zero().then(|| state.queue_callback());
         let _ = thread::spawn("win32-timer", super::MIN_STACK, move || {
+            let _fls = crate::FlsExitGuard;
             let mut state = lock(&self.state);
             let mut delay = delay.saturating_sub(armed.elapsed());
             loop {
@@ -2200,7 +2198,6 @@ impl PoolObject {
                 delay = period;
             }
             drop(state);
-            fls_thread_exit();
             0
         });
     }
@@ -3411,6 +3408,60 @@ mod tests {
         go.0.send(again).unwrap();
         assert_eq!(other.join().unwrap(), 0);
         assert_eq!(FlsFree(again), 1);
+    }
+
+    #[test]
+    fn fls_exit_guard_runs_chained_callbacks_with_live_teb() {
+        use std::sync::atomic::AtomicUsize;
+
+        static SLOT_B: AtomicU32 = AtomicU32::new(FLS_OUT_OF_INDEXES);
+        static CHAINED_OK: AtomicBool = AtomicBool::new(false);
+        static RESULT: AtomicUsize = AtomicUsize::new(0);
+
+        extern "system" fn cb_a(val: usize) {
+            super::super::SetLastError(0x1234);
+            assert_eq!(super::super::GetLastError(), 0x1234);
+            let slot_b = SLOT_B.load(Ordering::Acquire);
+            CHAINED_OK.store(FlsSetValue(slot_b, val + 10) == 1, Ordering::Release);
+        }
+
+        extern "system" fn cb_b(val: usize) {
+            RESULT.store(val, Ordering::Release);
+        }
+
+        let slot_a = FlsAlloc(cb_a as *const () as usize);
+        let slot_b = FlsAlloc(cb_b as *const () as usize);
+        assert_ne!(slot_a, FLS_OUT_OF_INDEXES);
+        assert_ne!(slot_b, FLS_OUT_OF_INDEXES);
+        SLOT_B.store(slot_b, Ordering::Release);
+        CHAINED_OK.store(false, Ordering::Release);
+        RESULT.store(0, Ordering::Release);
+
+        let before = lock(&FLS).threads.len();
+
+        std::thread::spawn(move || {
+            let _guard = crate::FlsExitGuard;
+            assert_eq!(FlsSetValue(slot_a, 10), 1);
+        })
+        .join()
+        .unwrap();
+
+        assert!(CHAINED_OK.load(Ordering::Acquire));
+        assert_eq!(RESULT.load(Ordering::Acquire), 20);
+        assert_eq!(lock(&FLS).threads.len(), before);
+
+        // An unguarded thread must not run callbacks during TLS teardown, yet still clean up its entry.
+        RESULT.store(0, Ordering::Release);
+        std::thread::spawn(move || {
+            assert_eq!(FlsSetValue(slot_b, 99), 1);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(RESULT.load(Ordering::Acquire), 0);
+        assert_eq!(lock(&FLS).threads.len(), before);
+
+        assert_eq!(FlsFree(slot_a), 1);
+        assert_eq!(FlsFree(slot_b), 1);
     }
 
     const ONE_HOUR_DUE: i64 = -3600 * TICKS_PER_SECOND as i64;

@@ -529,6 +529,7 @@ impl Hub {
         }
         hub.poll();
         std::thread::spawn(move || {
+            let _fls = crate::FlsExitGuard;
             loop {
                 std::thread::sleep(POLL);
                 hub.poll();

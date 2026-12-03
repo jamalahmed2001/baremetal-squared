@@ -33,7 +33,7 @@ mod mf;
 mod mixer;
 mod unwinding;
 mod sync;
-mod system;
+pub(crate) mod system;
 pub(crate) mod ucrt;
 mod winhttp;
 mod winsock;

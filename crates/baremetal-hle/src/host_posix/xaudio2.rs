@@ -374,6 +374,7 @@ fn new_engine(opener: Opener) -> *mut Engine {
     std::thread::Builder::new()
         .name("xaudio2-callbacks".into())
         .spawn(move || {
+            let _fls = crate::FlsExitGuard;
             for e in received {
                 let Some(inner) = weak.upgrade() else { break };
                 let callback = lock(&inner.callbacks)

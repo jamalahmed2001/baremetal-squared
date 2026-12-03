@@ -100,7 +100,10 @@ fn spawn_worker(name: &str, f: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new()
         .name(name.into())
         .stack_size(WORKER_STACK)
-        .spawn(f);
+        .spawn(move || {
+            let _fls = crate::FlsExitGuard;
+            f();
+        });
 }
 
 impl Port {
@@ -1771,5 +1774,54 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(*lock(&EVENTS), ["canceled", "terminated"]);
         XTaskQueueCloseHandle(q);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn xtask_worker_runs_fls_callbacks_before_tls_teardown() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+        use crate::host_posix::{GetLastError, SetLastError, system::{FlsAlloc, FlsFree, FlsSetValue}};
+
+        static SLOT_B: AtomicU32 = AtomicU32::new(u32::MAX);
+        static CHAINED_OK: AtomicBool = AtomicBool::new(false);
+        static RESULT: AtomicUsize = AtomicUsize::new(0);
+        static DONE: Mutex<Option<std::sync::mpsc::Sender<()>>> = Mutex::new(None);
+
+        extern "system" fn cb_a(val: usize) {
+            SetLastError(0x5678);
+            assert_eq!(GetLastError(), 0x5678);
+            let slot_b = SLOT_B.load(Ordering::Acquire);
+            CHAINED_OK.store(FlsSetValue(slot_b, val + 1) == 1, Ordering::Release);
+        }
+
+        extern "system" fn cb_b(val: usize) {
+            RESULT.store(val, Ordering::Release);
+            if let Some(tx) = lock(&DONE).take() {
+                let _ = tx.send(());
+            }
+        }
+
+        let slot_a = FlsAlloc(cb_a as *const () as usize);
+        let slot_b = FlsAlloc(cb_b as *const () as usize);
+        assert_ne!(slot_a, u32::MAX);
+        assert_ne!(slot_b, u32::MAX);
+        SLOT_B.store(slot_b, Ordering::Release);
+        CHAINED_OK.store(false, Ordering::Release);
+        RESULT.store(0, Ordering::Release);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        *lock(&DONE) = Some(tx);
+
+        super::spawn_worker("test-fls-worker", move || {
+            assert_eq!(FlsSetValue(slot_a, 41), 1);
+        });
+
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("FLS callback cb_b did not run before worker exit");
+        assert!(CHAINED_OK.load(Ordering::Acquire));
+        assert_eq!(RESULT.load(Ordering::Acquire), 42);
+
+        assert_eq!(FlsFree(slot_a), 1);
+        assert_eq!(FlsFree(slot_b), 1);
     }
 }
