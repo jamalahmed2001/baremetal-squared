@@ -2404,9 +2404,14 @@ fn heap_of(t: &mut MetalTitle, handle: u64) -> Option<(Rc<super::list::NativeHea
                 heap.records.set(super::list::Records::Owned);
             }
             // What the title wrote before the heap was made.
-            for i in 0..count as u64 {
-                let _ = t.host.mirror(start + i * step);
-            }
+            static UNORDERED_NOW_BYTES: OnceLock<u64> = OnceLock::new();
+            let limit = *UNORDERED_NOW_BYTES.get_or_init(|| {
+                baremetal_core::switches::UNORDERED_NOW_KB.var().ok()
+                    .and_then(|kb| kb.trim().parse::<u64>().ok())
+                    .unwrap_or(0)
+                    .saturating_mul(1024)
+            });
+            t.mirror_heap_contents(&heap, limit);
             super::list_local::publish_heap(t, start, end, step, samplers, &heap);
             t.host.heap_at(handle).or(Some((heap, 0)))
         }

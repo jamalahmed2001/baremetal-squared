@@ -299,6 +299,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TRACE_XMEM_PROTECT` | bool | off | set, not empty, not 0 | diagnostic | Logs XMemVirtualAlloc protections and, every 10 s, range counts by protection |
 | `BAREMETAL_UAV_CLEAR_REGIONS` | bool | on | unless 0 | kill switch | 0: restore whole-level slice-zero UAV clears for render targets only (#528, expires 7 days after merge) |
 | `BAREMETAL_UAV_DECLARED_ONLY` | bool | off | number | experimental | A dispatch marks GPU-written only the table entries its shader declares, not at least 16 |
+| `BAREMETAL_UNORDERED_NOW_KB` | int | unset | value | experimental | Maximum KiB of UAV-only textures realized from existing view-heap records at heap creation; 1024 enables the 1 MiB limit (ported from foxhound, #230, expires 2026-12-16) |
 | `BAREMETAL_VOLUME_UAV_RANGE` | bool | off | only 1 | experimental | 1: bounds Texture3D UAV access to the descriptor W range (#528, expires 14 days after merge) |
 | `BAREMETAL_WRITTEN_BEFORE_SYNC` | bool | off | number | experimental | Textures earlier dispatches wrote stop taking title memory before the next sync, not after it |
 

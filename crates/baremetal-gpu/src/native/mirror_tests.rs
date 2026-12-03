@@ -3710,6 +3710,48 @@ fn the_trace_off_keeps_nothing_of_what_a_submission_needs() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
+fn importing_heap_views_realizes_only_small_uav_only_textures() {
+    use baremetal_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    use crate::descriptor::{self, View};
+    use crate::native::{textures::TextureInfo, title::Title};
+
+    const MIB: u64 = 1 << 20;
+    for (width, height, mips, flags, limit, expected) in [
+        (256, 256, 6, 4, MIB, true),
+        (256, 256, 6, 4, 0, false),
+        (512, 1024, 1, 4, MIB, true),
+        (512, 1024, 2, 4, MIB, false),
+        (256, 256, 6, 0, MIB, false),
+        (256, 256, 6, 5, MIB, false),
+        (256, 256, 6, 6, MIB, false),
+    ] {
+        let mut title = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+        let mut slots = [0u32; 16];
+        let start = slots.as_mut_ptr() as u64;
+        let key = start as usize;
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d, width, height, depth: 1, mips,
+            element_bytes: 2, block: 1, samples: 1, swizzle: Swizzle::LINEAR,
+        }).unwrap();
+        title.texture_created(key, TextureInfo {
+            dimension: Dimension::Tex2d, format: 57, width, height, depth_or_layers: 1,
+            flags, memory: std::ptr::null(), size: layout.size as usize, layout,
+        });
+        // Records already in the title heap when the backend heap is first made.
+        descriptor::record(start, View::Shader(key, None));
+        descriptor::record(start + 32, View::Unordered(key, 0, Some([57, 4, 0, 0, 0, 0, 0, 0, 0, 0])));
+        let heap = title.host.heap(HeapKind::Resource, start, 2).unwrap();
+        title.mirror_heap_contents(&heap, limit);
+        descriptor::forget(key);
+
+        assert_eq!(title.host.knows(key), expected, "{width}x{height}, {mips} mips, flags {flags:#x}, limit {limit}");
+        assert_eq!(heap.shown(0), expected.then_some(key));
+        assert_eq!(heap.shown(1), expected.then_some(key));
+    }
+}
+
+#[test]
 fn register_texture_keeps_gone_entries_until_remirror_shown_rewrites_them() {
     let h = NativeHost::new(Recording::default());
     let records = [0u32; 64];

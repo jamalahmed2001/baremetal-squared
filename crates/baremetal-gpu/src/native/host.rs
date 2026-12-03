@@ -658,6 +658,41 @@ unsafe fn record_loaded(handle: u64) -> [u8; 12] {
     unsafe { (handle as *const [u8; 12]).read_volatile() }
 }
 
+#[cfg(target_os = "macos")]
+impl<B: PresentBackend + DescriptorBackend> super::title::Title<B> {
+    pub(super) fn mirror_heap_contents(&mut self, heap: &NativeHeap<B>, unordered_now_bytes: u64) {
+        use crate::descriptor::View;
+        let step = NativeHost::<B>::step(heap.kind);
+        let eager = unordered_now_bytes > 0 && heap.kind == HeapKind::Resource;
+        for index in 0..heap.count {
+            let handle = heap.start + index as u64 * step;
+            if !matches!(self.host.mirror(handle), Ok(false)) || !eager || self.pending.is_empty() {
+                continue;
+            }
+            // Heap-indexed shaders may be the only users of a UAV-only texture, so no list
+            // names it. Ported from readmet3xt-lab/foxhound (GPL-3.0), commit 86ed737 (#230).
+            let record = if self.host.records_readable(heap) {
+                // SAFETY: the heap's whole range is readable, and `index` is inside it.
+                unsafe { record_loaded(handle) }
+            } else {
+                record_at(handle)
+            };
+            let Some(View::Shader(key, _) | View::Unordered(key, ..)) = crate::descriptor::view_record(record) else {
+                continue;
+            };
+            if self.pending.get(&key).is_some_and(|info| {
+                !info.render_target() && info.desc().is_some_and(|desc| {
+                    desc.unordered_access
+                        && super::textures::host_texture_bytes(&desc)
+                            .saturating_mul(u64::from(info.layout.desc.samples.max(1))) <= unordered_now_bytes
+                })
+            }) && self.realize(key) {
+                let _ = self.host.mirror(handle);
+            }
+        }
+    }
+}
+
 /// Whether two records are the same bytes: two integer compares, not a call.
 #[inline(always)]
 fn same_record(a: &[u8; 12], b: &[u8; 12]) -> bool {
