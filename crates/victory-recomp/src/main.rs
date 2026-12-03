@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
-use victory_recomp::{analyze, coverage, image::Image, lift_image};
+use victory_recomp::{analyze, coverage, image::Image, lift_image, lift_selected};
 
-const USAGE: &str = "usage: victory-recomp analyze <pe> | coverage <pe> | unsupported <pe> | lift <pe> <out.c> | lift-split <pe> <outdir> <funcs-per-unit> | flatten <pe> <out.bin> | exports <pe>";
+const USAGE: &str = "usage: victory-recomp analyze <pe> | coverage <pe> | unsupported <pe> | lift <pe> <out.c> | lift-split <pe> <outdir> <funcs-per-unit> | lift-rvas <pe> <outdir> <rva,rva,...> [seeds] | flatten <pe> <out.bin> | exports <pe>";
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -158,6 +158,43 @@ fn main() -> Result<()> {
             );
             for (va, e) in &u.failed {
                 eprintln!("  stub {:#x}: {e}", va - img.info.image_base);
+            }
+        }
+        "lift-rvas" => {
+            let dir = std::path::PathBuf::from(args.get(3).context(USAGE)?);
+            let list = args.get(4).context(USAGE)?;
+            let rvas: Vec<u32> = list
+                .split(',')
+                .map(|s| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16))
+                .collect::<Result<_, _>>()
+                .context("rva list")?;
+            let extra: Vec<u32> = match args.get(5) {
+                Some(f) => std::fs::read_to_string(f)?
+                    .lines()
+                    .filter_map(|l| u32::from_str_radix(l.trim().trim_start_matches("0x"), 16).ok())
+                    .collect(),
+                None => vec![],
+            };
+            std::fs::create_dir_all(&dir)?;
+            let mut ok = 0usize;
+            let mut bad = 0usize;
+            for (rva, r) in lift_selected(&img, &rvas, &extra)? {
+                match r {
+                    Ok(c) => {
+                        let path = dir.join(format!("f_{rva:x}.c"));
+                        std::fs::write(&path, c)?;
+                        ok += 1;
+                        eprintln!("ok {rva:#x} -> {}", path.display());
+                    }
+                    Err(e) => {
+                        bad += 1;
+                        eprintln!("fail {rva:#x}: {e}");
+                    }
+                }
+            }
+            eprintln!("lift-rvas done ok={ok} fail={bad}");
+            if bad > 0 {
+                bail!("{bad} functions failed");
             }
         }
         "flatten" => {
