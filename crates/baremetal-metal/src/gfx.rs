@@ -5333,6 +5333,7 @@ impl Metal {
         static BATCH_GATES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static CONCURRENT_COMPUTE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static BUFFER_BARRIERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static SAME_PIPE_FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let batch_gates = *BATCH_GATES.get_or_init(|| {
             std::env::var("BAREMETAL_COMPUTE_BATCH_GATES").as_deref() != Ok("0")
         });
@@ -5342,12 +5343,16 @@ impl Metal {
         let buffer_barriers = concurrent && *BUFFER_BARRIERS.get_or_init(|| {
             std::env::var("BAREMETAL_COMPUTE_BUFFER_BARRIERS").as_deref() != Ok("0")
         });
+        // Off by default (= main path); on skips buffer-range splits between same-pipeline dispatches.
+        let same_pipe_free = *SAME_PIPE_FREE.get_or_init(|| {
+            baremetal_core::switch_on!(baremetal_core::switches::COMPUTE_HAZARD_SAME_PIPE_FREE)
+        });
         let dispatch_type = if concurrent {
             MTLDispatchType::Concurrent
         } else {
             MTLDispatchType::Serial
         };
-        let active = compute_barriers::plan(dispatches, buffer_barriers);
+        let active = compute_barriers::plan(dispatches, buffer_barriers, same_pipe_free);
         if active.is_empty() {
             return Ok(());
         }
