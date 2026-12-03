@@ -334,15 +334,25 @@ pub fn abi_spill() -> bool {
     std::env::var("BAREMETAL_LIFT_ABI_SPILL").is_ok_and(|v| v == "1")
 }
 
-/// [`saved_regs::reads_saved`] over the code of `img`, remembered per callee.
+/// BAREMETAL_LIFT_ABI_CHECK=1: fail closed when a callee clobbers an ABI-preserved reg without saving it.
+pub fn abi_check() -> bool {
+    std::env::var("BAREMETAL_LIFT_ABI_CHECK").is_ok_and(|v| v == "1")
+}
+
+/// [`saved_regs::unsafe_for_abi_spill`] over the code of `img`, remembered per callee.
 struct SavedReads<'a> {
     img: &'a Image<'a>,
+    check: bool,
     seen: std::sync::Mutex<HashMap<u64, bool>>,
 }
 
 impl<'a> SavedReads<'a> {
     fn new(img: &'a Image<'a>) -> Self {
-        Self { img, seen: Default::default() }
+        Self {
+            img,
+            check: abi_check(),
+            seen: Default::default(),
+        }
     }
 
     fn get(&self, va: u64) -> bool {
@@ -354,7 +364,7 @@ impl<'a> SavedReads<'a> {
             let rva = u32::try_from(at.checked_sub(base)?).ok()?;
             self.img.is_exec(rva).then(|| self.img.bytes(rva, 16)).flatten()
         };
-        let v = saved_regs::reads_saved(&code, va);
+        let v = saved_regs::unsafe_for_abi_spill(&code, va, self.check);
         self.seen.lock().unwrap().insert(va, v);
         v
     }

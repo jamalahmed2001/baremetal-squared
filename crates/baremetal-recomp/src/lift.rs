@@ -1515,8 +1515,10 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
     };
     let resume_points: BTreeSet<u64> = pads.iter().copied().chain(f.ins.iter().filter(|i| marked(i)).map(|i| i.ip())).collect();
     labels.extend(resume_points.iter().copied());
+    // BAREMETAL_LIFT_INLINE_LEAF=1: tiny (≤32 guest insn) no-pad funcs get live prologue (no full FUNC_PROLOGUE).
+    let leaf = env_on("BAREMETAL_LIFT_INLINE_LEAF") && f.landing_pads.is_empty() && f.ins.len() <= 32;
     // BAREMETAL_LIFT_LIVE_SPILL=1 → live masks; default → full FUNC_PROLOGUE (bit-exact with prior lift).
-    let live = env_on("BAREMETAL_LIFT_LIVE_SPILL");
+    let live = env_on("BAREMETAL_LIFT_LIVE_SPILL") || leaf;
     let (gpr, xmm, xh) = if live {
         live_masks(f.ins)
     } else {
@@ -1527,12 +1529,15 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
     } else {
         f.ins.iter().any(uses_vector)
     };
-    let call_live = if env_on("BAREMETAL_LIFT_CALL_LIVE") {
-        let masks = if live {
-            (gpr, xmm, xh)
-        } else {
-            live_masks(f.ins)
-        };
+    let masks = if live {
+        (gpr, xmm, xh)
+    } else {
+        live_masks(f.ins)
+    };
+    // CROSS_LIVE wins over CALL_LIVE (cross-block RA); either fills call_live for thin spill at calls.
+    let call_live = if env_on("BAREMETAL_LIFT_CROSS_LIVE") {
+        call_live::call_live_masks_cross(f.ins, &labels, masks)
+    } else if env_on("BAREMETAL_LIFT_CALL_LIVE") {
         call_live::call_live_masks(f.ins, &labels, masks)
     } else {
         Default::default()
@@ -1564,10 +1569,21 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
     }
     let mut body_at = 0;
     if pads.is_empty() {
+        if leaf {
+            l.o.push_str("__attribute__((always_inline))\n");
+        }
         if live {
-            let _ = writeln!(l.o, "void {}(Cpu *c) {{\n{prologue};", name(f.begin_va, ctx.image_base));
+            let _ = writeln!(
+                l.o,
+                "void {}(Cpu *c) {{\n{prologue};",
+                name(f.begin_va, ctx.image_base)
+            );
         } else {
-            let _ = writeln!(l.o, "void {}(Cpu *c) {{ {prologue};", name(f.begin_va, ctx.image_base));
+            let _ = writeln!(
+                l.o,
+                "void {}(Cpu *c) {{ {prologue};",
+                name(f.begin_va, ctx.image_base)
+            );
         }
         body_at = l.o.len();
     } else {
@@ -1973,6 +1989,54 @@ mod tests {
         assert!(c.contains("do {"), "{c}");
         assert!(c.contains("c->r[0]=r0"), "{c}");
         assert!(!c.contains("SPILL_CALL()"), "{c}");
+    }
+
+    #[test]
+    fn cross_live_option_emits_thin_spill_at_call() {
+        const BASE: u64 = 0x1_4000_0000;
+        let at = BASE + 0x1000;
+        let mut a = CodeAssembler::new(64).unwrap();
+        let mut callee = a.create_label();
+        a.mov(ebx, 1).unwrap();
+        a.call(callee).unwrap();
+        a.mov(eax, ebx).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut callee).unwrap();
+        a.ret().unwrap();
+        let r = a.assemble_options(at, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS).unwrap();
+        let callee_ip = r.label_ip(&callee).unwrap();
+        let bytes = r.inner.code_buffer;
+        let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
+        let is_func = move |va: u64| va == at || va == callee_ip;
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
+        unsafe { std::env::set_var("BAREMETAL_LIFT_CROSS_LIVE", "1") };
+        let f = FuncIn {
+            begin_va: at,
+            end_va: at + bytes.len() as u64,
+            ins: &ins,
+            tables: BTreeMap::new(),
+            extra: vec![],
+            landing_pads: vec![],
+            entries: vec![],
+        };
+        let c = lift_function(&ctx, &f).unwrap();
+        unsafe { std::env::remove_var("BAREMETAL_LIFT_CROSS_LIVE") };
+        assert!(c.contains("do {"), "{c}");
+        assert!(c.contains("c->r[3]=r3"), "{c}");
+        assert!(!c.contains("SPILL_CALL()"), "{c}");
+    }
+
+    #[test]
+    fn inline_leaf_uses_live_prologue_and_always_inline() {
+        unsafe { std::env::set_var("BAREMETAL_LIFT_INLINE_LEAF", "1") };
+        let c = lifted(|a| {
+            a.mov(eax, 1)?;
+            a.ret()
+        });
+        unsafe { std::env::remove_var("BAREMETAL_LIFT_INLINE_LEAF") };
+        assert!(c.contains("always_inline"), "{c}");
+        assert!(c.contains("r0=c->r[0]"), "{c}");
+        assert!(!c.contains("FUNC_PROLOGUE"), "{c}");
     }
 
     #[test]

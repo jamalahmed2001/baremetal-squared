@@ -125,9 +125,86 @@ pub fn reads_saved<'a>(code: &dyn Fn(u64) -> Option<&'a [u8]>, entry: u64) -> bo
     false
 }
 
+/// BAREMETAL_LIFT_ABI_CHECK: true if a callee writes an ABI-preserved register without first saving it.
+/// Fail closed for ABI_SPILL — such a callee may destroy a value the caller kept only in a C local.
+pub fn clobbers_unsaved<'a>(code: &dyn Fn(u64) -> Option<&'a [u8]>, entry: u64) -> bool {
+    let mut info = InstructionInfoFactory::new();
+    let rsp = gpr_bit(Register::RSP).unwrap_or(4);
+    let (mut saved, mut stack) = (0u64, 1u64 << rsp);
+    let mut va = entry;
+    for _ in 0..LIMIT {
+        let Some(bytes) = code(va) else { return true };
+        let i = Decoder::with_ip(64, bytes, va, DecoderOptions::NONE).decode();
+        if i.is_invalid() {
+            return true;
+        }
+        let save = saves(&i, stack);
+        if save {
+            for u in info.info(&i).used_registers() {
+                if let Some(bit) = saved_bit(u.register()) {
+                    let reads = matches!(
+                        u.access(),
+                        OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+                    );
+                    if reads {
+                        saved |= 1 << bit;
+                    }
+                }
+            }
+        }
+        let used = info.info(&i).used_registers().to_vec();
+        for u in &used {
+            let writes = matches!(
+                u.access(),
+                OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+            );
+            if !writes {
+                continue;
+            }
+            let Some(bit) = saved_bit(u.register()) else { continue };
+            if saved >> bit & 1 == 0 && !save {
+                return true;
+            }
+            saved |= 1 << bit;
+        }
+        for u in &used {
+            let writes = matches!(
+                u.access(),
+                OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+            );
+            if writes {
+                if let Some(b) = gpr_bit(u.register().full_register()).filter(|&b| b != rsp) {
+                    stack &= !(1 << b);
+                }
+            }
+        }
+        let from_rsp = (i.mnemonic() == M::Mov && i.op1_kind() == OpKind::Register && i.op1_register() == Register::RSP)
+            || (i.mnemonic() == M::Lea && i.memory_base() == Register::RSP && i.memory_index() == Register::None);
+        if from_rsp && let Some(b) = gpr_bit(i.op0_register()) {
+            stack |= 1 << b;
+        }
+        match i.flow_control() {
+            FC::Return | FC::Interrupt => return false,
+            FC::UnconditionalBranch if i.op0_kind() == OpKind::NearBranch64 => {
+                va = i.near_branch_target();
+                continue;
+            }
+            FC::UnconditionalBranch | FC::IndirectBranch | FC::Exception => return true,
+            _ => {}
+        }
+        va = i.next_ip();
+    }
+    false
+}
+
+/// ABI_SPILL gate: read-before-write of a saved reg, or (with ABI_CHECK) clobber without a prior save.
+pub fn unsafe_for_abi_spill<'a>(code: &dyn Fn(u64) -> Option<&'a [u8]>, entry: u64, check: bool) -> bool {
+    reads_saved(code, entry) || (check && clobbers_unsaved(code, entry))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::reads_saved;
+    use super::{clobbers_unsaved, reads_saved, unsafe_for_abi_spill};
     use iced_x86::code_asm::*;
 
     fn scan(build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> bool {
@@ -170,5 +247,77 @@ mod tests {
         }));
         // An import thunk: unknown host code.
         assert!(scan(|a| a.jmp(qword_ptr(0x2000))));
+    }
+
+    fn scan_clobber(build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> bool {
+        let mut a = CodeAssembler::new(64).unwrap();
+        build(&mut a).unwrap();
+        let code = a.assemble(0x1000).unwrap();
+        clobbers_unsaved(&|va| code.get(va.checked_sub(0x1000)? as usize..).filter(|b| !b.is_empty()), 0x1000)
+    }
+
+    #[test]
+    fn abi_check_flags_clobber_without_save() {
+        assert!(scan_clobber(|a| {
+            a.xor(ebx, ebx)?;
+            a.ret()
+        }));
+        assert!(!scan_clobber(|a| {
+            a.push(rbx)?;
+            a.xor(ebx, ebx)?;
+            a.pop(rbx)?;
+            a.ret()
+        }));
+        // xor-with-self is a write, not a read-before-write for reads_saved.
+        assert!(!scan(|a| {
+            a.xor(ebx, ebx)?;
+            a.ret()
+        }));
+    }
+
+    #[test]
+    fn abi_check_fuzz_detects_random_clobbers() {
+        for build in [
+            (|a: &mut CodeAssembler| {
+                a.mov(rbx, rax)?;
+                a.ret()
+            }) as fn(&mut CodeAssembler) -> Result<(), IcedError>,
+            |a| {
+                a.mov(rsi, rax)?;
+                a.ret()
+            },
+            |a| {
+                a.mov(rdi, rax)?;
+                a.ret()
+            },
+            |a| {
+                a.mov(r12, rax)?;
+                a.ret()
+            },
+            |a| {
+                a.xor(r14d, r14d)?;
+                a.ret()
+            },
+            |a| {
+                a.push(rbx)?;
+                a.mov(rbx, rax)?;
+                a.pop(rbx)?;
+                a.ret()
+            },
+        ]
+        .into_iter()
+        .zip([true, true, true, true, true, false])
+        {
+            let (build, expect_unsafe) = build;
+            let mut a = CodeAssembler::new(64).unwrap();
+            build(&mut a).unwrap();
+            let code = a.assemble(0x1000).unwrap();
+            let get = |va: u64| code.get(va.checked_sub(0x1000)? as usize..).filter(|b| !b.is_empty());
+            assert_eq!(
+                unsafe_for_abi_spill(&get, 0x1000, true),
+                expect_unsafe,
+                "ABI_CHECK mismatch"
+            );
+        }
     }
 }

@@ -69,11 +69,17 @@ build_tools() {
     if [[ ${BAREMETAL_LIFT_HOST_CPU:-0} == 1 ]]; then printf 'host-cpu=%s\n' "$cpu"; fi
     if [[ ${BAREMETAL_LIFT_ABI_SPILL:-0} == 1 ]]; then printf 'abi-spill=1\n'; fi
     if [[ ${BAREMETAL_LIFT_CALL_LIVE:-0} == 1 ]]; then printf 'call-live=1\n'; fi
+    if [[ ${BAREMETAL_LIFT_CROSS_LIVE:-0} == 1 ]]; then printf 'cross-live=1\n'; fi
+    if [[ ${BAREMETAL_LIFT_INLINE_LEAF:-0} == 1 ]]; then printf 'inline-leaf=1\n'; fi
+    if [[ ${BAREMETAL_LIFT_ABI_CHECK:-0} == 1 ]]; then printf 'abi-check=1\n'; fi
     if [[ ${BAREMETAL_LIFT_TAIL_CALL:-0} == 1 ]]; then printf 'tail-call=1\n'; fi
     if [[ ${BAREMETAL_LIFT_LIVE_SPILL:-0} == 1 ]]; then printf 'live-spill=1\n'; fi
   } | shasum -a 256 | awk '{print $1}')
   case ${BAREMETAL_LIFT_ABI_SPILL:-0} in 0|1) ;; *) echo "BAREMETAL_LIFT_ABI_SPILL must be 0 or 1" >&2; exit 2 ;; esac
   case ${BAREMETAL_LIFT_CALL_LIVE:-0} in 0|1) ;; *) echo "BAREMETAL_LIFT_CALL_LIVE must be 0 or 1" >&2; exit 2 ;; esac
+  case ${BAREMETAL_LIFT_CROSS_LIVE:-0} in 0|1) ;; *) echo "BAREMETAL_LIFT_CROSS_LIVE must be 0 or 1" >&2; exit 2 ;; esac
+  case ${BAREMETAL_LIFT_INLINE_LEAF:-0} in 0|1) ;; *) echo "BAREMETAL_LIFT_INLINE_LEAF must be 0 or 1" >&2; exit 2 ;; esac
+  case ${BAREMETAL_LIFT_ABI_CHECK:-0} in 0|1) ;; *) echo "BAREMETAL_LIFT_ABI_CHECK must be 0 or 1" >&2; exit 2 ;; esac
   case ${BAREMETAL_LIFT_TAIL_CALL:-0} in 0|1) ;; *) echo "BAREMETAL_LIFT_TAIL_CALL must be 0 or 1" >&2; exit 2 ;; esac
 }
 
