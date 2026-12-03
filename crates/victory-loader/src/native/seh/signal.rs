@@ -272,10 +272,8 @@ unsafe extern "C" fn on_signal(signal: i32, info: *mut u8, uc: *mut u8) {
         };
         let at = if fault != 0 { fault as usize } else { si_addr };
         let is_write = err & 2 != 0;
-        if victory_platform::tex_trap::active() && victory_platform::tex_trap::on_fault(at, is_write)
-        {
-            return;
-        }
+        // Title-tex reclaim uses a Mach EXC_BAD_ACCESS port (victory-platform::tex_trap), not
+        // this signal path — Mutex/Metal restore is illegal in signal context.
         if is_write
             && victory_platform::watch::active()
             && victory_platform::watch::on_write_fault(at, rip as usize)
