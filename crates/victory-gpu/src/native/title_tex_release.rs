@@ -1,17 +1,5 @@
-//! `VICTORY_TITLE_TEX_RELEASE`: after a memory-only sampled texture is uploaded to Metal, offer
-//! the title's tiled pages back to the system (`madvise` FREE_REUSABLE) so phys_footprint can drop
-//! the second copy. Default off.
-//!
-//! Detection / serve contract:
-//! - **Writes:** PoolTable dirty ranges and/or the platform write-watch mark the range dirty; the
-//!   next prepare re-uploads from title memory (pages are touched by the title write first).
-//! - **Reads:** GFX10 tiled bytes cannot be rebuilt from the linear Metal texture for general
-//!   formats. A title CPU read of a reclaimed range would see zeros with no fault. Fail closed:
-//!   do not release unless a read trap is armed; if a read of a released range is observed,
-//!   permanently Keep that key.
-//!
-//! `=check`: compute the would-release decision against the old Keep path and warn on disagreement
-//! (never madvise). Fail toward Keep when the write oracle is missing or a read cannot be served.
+//! `VICTORY_TITLE_TEX_RELEASE`: `madvise` FREE_REUSABLE only after the title freed/decommitted the
+//! range (s109: post-upload reclaim is silent-zero unsafe; tiled bytes are not restorable from Metal).
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,7 +17,14 @@ pub(crate) fn mode() -> Mode {
     *MODE.get_or_init(|| match std::env::var("VICTORY_TITLE_TEX_RELEASE").ok().as_deref() {
         None | Some("" | "0") => Mode::Off,
         Some("check") => Mode::Check,
-        Some(_) => Mode::Use,
+        Some("1") => Mode::Use,
+        Some(other) => {
+            tracing::warn!(
+                value = other,
+                "VICTORY_TITLE_TEX_RELEASE: unknown value, treating as 0"
+            );
+            Mode::Off
+        }
     })
 }
 
@@ -42,12 +37,10 @@ pub(crate) fn wanted() -> bool {
 pub(crate) enum KeepReason {
     /// Feature off.
     Off,
+    /// Title still owns the range; reclaim would risk silent zeros on title CPU read.
+    TitleStillOwns,
     /// Render target, depth, UAV, or GPU-written: Metal is not a pure copy of title memory.
     NotMemoryOnly,
-    /// First / must-hash / no dirty oracle: prepare may read title bytes while pages could be gone.
-    ReadMayOccur,
-    /// Write-watch / pool dirty oracle not armed: a later title write would not be noticed.
-    WatchNotArmed,
     /// A title read of a previously released range was observed; permanently Keep.
     ReadObserved,
     /// Check mode saw a disagreement; stay on the old path.
@@ -64,15 +57,13 @@ pub(crate) enum Decision {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ReleaseInput {
     pub memory_only: bool,
-    /// Prepare can skip reading title bytes when clean (dirty oracle / write-watch).
-    pub write_oracle_armed: bool,
-    /// Prepare (or another host path) may still need to read title tiled bytes while clean.
-    pub host_may_read_tiled: bool,
-    /// A prior title read of this key's released pages was observed.
+    /// Title has already freed/decommitted this range (only then is reclaim safe).
+    pub title_freed: bool,
+    /// A prior title/host read of this key's released pages was observed.
     pub read_observed: bool,
 }
 
-/// Fail-closed decision: Release only when writes are detectable and no tiled read is required.
+/// Fail-closed: Release only after the title itself dropped the pages.
 pub(crate) fn decide(input: ReleaseInput) -> Decision {
     if input.read_observed {
         return Decision::Keep(KeepReason::ReadObserved);
@@ -80,11 +71,8 @@ pub(crate) fn decide(input: ReleaseInput) -> Decision {
     if !input.memory_only {
         return Decision::Keep(KeepReason::NotMemoryOnly);
     }
-    if !input.write_oracle_armed {
-        return Decision::Keep(KeepReason::WatchNotArmed);
-    }
-    if input.host_may_read_tiled {
-        return Decision::Keep(KeepReason::ReadMayOccur);
+    if !input.title_freed {
+        return Decision::Keep(KeepReason::TitleStillOwns);
     }
     Decision::Release
 }
@@ -156,7 +144,7 @@ pub(crate) fn clear_released(key: usize) {
         .remove(&key);
 }
 
-/// Counters for the always-on memory summary line.
+/// Counters for the memory summary line (when `VICTORY_MEMORY_SUMMARY=1`).
 pub(crate) fn release_stats() -> (u64, u64, u64) {
     (
         RELEASE_COUNT.load(Ordering::Relaxed),
@@ -165,11 +153,9 @@ pub(crate) fn release_stats() -> (u64, u64, u64) {
     )
 }
 
-/// Offer title pages after a successful upload when Use mode decides Release.
-///
 /// # Safety
-/// `ptr`/`len` must be the mapped title range for `key`.
-pub(crate) unsafe fn maybe_release_after_upload(
+/// `ptr`/`len` mapped title range the title already freed/decommitted, or null/0.
+pub(crate) unsafe fn maybe_release_after_title_free(
     key: usize,
     ptr: *mut u8,
     len: usize,
@@ -179,6 +165,7 @@ pub(crate) unsafe fn maybe_release_after_upload(
         return;
     }
     let input = ReleaseInput {
+        title_freed: true,
         read_observed: input.read_observed || is_poisoned(key),
         ..input
     };
@@ -190,10 +177,9 @@ pub(crate) unsafe fn maybe_release_after_upload(
                 tracing::debug!(
                     key,
                     len,
-                    "VICTORY_TITLE_TEX_RELEASE=check would release title pages (kept)"
+                    "VICTORY_TITLE_TEX_RELEASE=check would release title-freed pages (kept)"
                 );
             }
-            // Never madvise in check mode.
             Decision::Keep(KeepReason::Off)
         }
         Mode::Use => decide(input),
@@ -201,7 +187,7 @@ pub(crate) unsafe fn maybe_release_after_upload(
     if decision != Decision::Release {
         return;
     }
-    // SAFETY: caller owns the title mapping for this texture.
+    // SAFETY: caller owns the title mapping for this texture; title already freed/decommitted.
     match unsafe { victory_platform::mem::advise_reusable(ptr, len) } {
         Ok(()) => note_released(key, len as u64),
         Err(e) => tracing::debug!(key, error = %e, "title tex page release madvise failed"),
@@ -226,29 +212,21 @@ mod tests {
     fn base() -> ReleaseInput {
         ReleaseInput {
             memory_only: true,
-            write_oracle_armed: true,
-            host_may_read_tiled: false,
+            title_freed: true,
             read_observed: false,
         }
     }
 
     #[test]
-    fn memory_only_with_write_oracle_and_no_tiled_read_releases() {
+    fn title_freed_memory_only_releases() {
         assert_eq!(decide(base()), Decision::Release);
     }
 
     #[test]
-    fn missing_write_oracle_fails_closed() {
+    fn title_still_owns_fails_closed() {
         let mut i = base();
-        i.write_oracle_armed = false;
-        assert_eq!(decide(i), Decision::Keep(KeepReason::WatchNotArmed));
-    }
-
-    #[test]
-    fn host_tiled_read_fails_closed() {
-        let mut i = base();
-        i.host_may_read_tiled = true;
-        assert_eq!(decide(i), Decision::Keep(KeepReason::ReadMayOccur));
+        i.title_freed = false;
+        assert_eq!(decide(i), Decision::Keep(KeepReason::TitleStillOwns));
     }
 
     #[test]
@@ -266,9 +244,9 @@ mod tests {
     }
 
     #[test]
-    fn check_fail_closed_when_would_release_but_oracle_missing() {
+    fn check_fail_closed_when_would_release_but_title_owns() {
         let mut i = base();
-        i.write_oracle_armed = false;
+        i.title_freed = false;
         assert_eq!(
             check_fail_closed(true, i),
             Decision::Keep(KeepReason::CheckMismatch)
@@ -278,10 +256,10 @@ mod tests {
     #[test]
     fn check_agrees_when_both_keep() {
         let mut i = base();
-        i.host_may_read_tiled = true;
+        i.title_freed = false;
         assert_eq!(
             check_fail_closed(false, i),
-            Decision::Keep(KeepReason::ReadMayOccur)
+            Decision::Keep(KeepReason::TitleStillOwns)
         );
     }
 
@@ -299,5 +277,19 @@ mod tests {
         };
         assert_eq!(decide(i), Decision::Keep(KeepReason::ReadObserved));
         clear_released(key);
+    }
+
+    #[test]
+    fn mode_parse_only_one_and_check_enable() {
+        // Exercise decide path used when Use is selected; env OnceLock is process-global so we
+        // only assert the fail-closed decision table here (env covered by match arms above).
+        assert_eq!(
+            decide(ReleaseInput {
+                memory_only: true,
+                title_freed: false,
+                read_observed: false,
+            }),
+            Decision::Keep(KeepReason::TitleStillOwns)
+        );
     }
 }

@@ -2533,6 +2533,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.hot_keys.retain(|&k| k != key);
         self.blank_keys.retain(|&k| k != key);
         watch(|w| w.released(key));
+        #[cfg(target_os = "macos")]
+        super::title_tex_release::clear_released(key);
         if let Some(placed) = follow
             && !self.copies_of.iter().any(|(&k, (o, _))| *o == placed && !is_placed_key(k))
         {
@@ -3505,31 +3507,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     if !t.info.render_target() && t.info.flags & UNORDERED_ACCESS == 0 {
                         t.uploaded_mips = if r.blank { 0 } else { t.uploaded_mips | detiled_mips };
                     }
-                    #[cfg(target_os = "macos")]
-                    if super::title_tex_release::wanted() && !r.blank {
-                        // Inline holds_only_memory: `self` is already borrowed as `host`/`textures`.
-                        let memory_only = !t.info.render_target()
-                            && !t.gpu_written
-                            && t.info.desc().is_some_and(|d| !d.format.is_depth())
-                            && !host.ever_unordered(key);
-                        let write_oracle = texture_dirty_on();
-                        let host_may_read_tiled = t.info.format == 115 || !gpu_detile_on();
-                        let input = super::title_tex_release::ReleaseInput {
-                            memory_only,
-                            write_oracle_armed: write_oracle,
-                            host_may_read_tiled,
-                            read_observed: super::title_tex_release::is_poisoned(key),
-                        };
-                        // SAFETY: title texture memory range the upload just read.
-                        unsafe {
-                            super::title_tex_release::maybe_release_after_upload(
-                                key,
-                                t.info.memory.cast_mut(),
-                                t.info.size,
-                                input,
-                            );
-                        }
-                    }
                 }
                 Err(e) => {
                     // Count + stamp last so this content is not retried every frame; never stall.
@@ -3858,19 +3835,26 @@ impl Job {
             .pools
             .resolve(self.memory as u64, self.size as u64)
             .map(|(_, ptr)| ptr as usize);
-        let skip = can_skip_hash_read(self.format, wrap.is_some()).then(|| {
-            self.seen_hash
-                .filter(|&h| self.last != Some(h))
-                .or_else(|| {
-                    self.dirty_proven.then(|| {
-                        let mut s = dirty_upload_stamp(self.key, self.serial, self.uploads);
-                        if self.last == Some(s) {
-                            s.1 = s.1.wrapping_add(1);
-                        }
-                        s
+        // Never dirty-skip / GPU-wrap a key whose title pages were released (s109/s117).
+        #[cfg(target_os = "macos")]
+        let released = super::title_tex_release::is_released(self.key);
+        #[cfg(not(target_os = "macos"))]
+        let released = false;
+        let skip = (!released && can_skip_hash_read(self.format, wrap.is_some()))
+            .then(|| {
+                self.seen_hash
+                    .filter(|&h| self.last != Some(h))
+                    .or_else(|| {
+                        self.dirty_proven.then(|| {
+                            let mut s = dirty_upload_stamp(self.key, self.serial, self.uploads);
+                            if self.last == Some(s) {
+                                s.1 = s.1.wrapping_add(1);
+                            }
+                            s
+                        })
                     })
-                })
-        }).flatten();
+            })
+            .flatten();
         if let Some(hash) = skip {
             let gpu = detile_gpu_plan(
                 &self.layout,

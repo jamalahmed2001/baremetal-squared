@@ -1702,8 +1702,8 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     }
     drop(present);
     let presented = crate::queue::presented();
-    // Always-on one-line memory summary every 600 presents (task_info / atomics; no TITLE lock).
-    if presented > 0 && presented.is_multiple_of(600) {
+    // Opt-in: `VICTORY_MEMORY_SUMMARY=1` (s25 always-on broke flags-off present path; gated s117).
+    if presented > 0 && presented.is_multiple_of(600) && memory_summary_enabled() {
         memory_summary_line(presented);
     }
     if crate::native::frame_trace::configured() {
@@ -2947,8 +2947,12 @@ pub(crate) fn draw_counts() -> (u64, u64, u64, u64) {
 }
 
 
-/// One-line memory summary every 600 presents: `task_info` footprint plus last-known Metal /
-/// title counters (atomics / try-lock; never blocks the present path on TITLE).
+fn memory_summary_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("VICTORY_MEMORY_SUMMARY").as_deref(), Ok("1")))
+}
+
+/// One-line memory summary every 600 presents when `VICTORY_MEMORY_SUMMARY=1`.
 fn memory_summary_line(presented: u64) {
     #[cfg(target_os = "macos")]
     let footprint_mib = victory_platform::mem::footprint() >> 20;
