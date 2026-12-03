@@ -2308,7 +2308,7 @@ impl<'a> Lower<'a> {
             ]
             .concat(),
             #[cfg(test)]
-            values: self.synchronized.then(|| self.s.m.test_program()),
+            values: Some(self.s.m.test_program()),
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -10144,12 +10144,32 @@ impl<'a> Lower<'a> {
                 }
                 // D3D's conversions saturate and give 0 for NaN, as the
                 // hardware does (checked on the RX 6700 XT and WARP).
-                let op = if name == "v_cvt_u32_f32" {
-                    Cast::FpToUi
-                } else {
-                    Cast::FpToSi
-                };
+                let ui = name == "v_cvt_u32_f32";
+                let op = if ui { Cast::FpToUi } else { Cast::FpToSi };
+                // The cast is poison in LLVM for a NaN and for what does not
+                // fit it, and the Metal Shader Converter folds a constant
+                // operand through it and drops the store the result feeds
+                // (#679): the cast is fed 0 for those instead, with the
+                // saturated end selected after, so it never sees a value that
+                // does not fit it. A NaN reads 0, the plain conversions' NaN
+                // result (the floor forms select their own below).
+                let zero = self.s.m.f32(0);
+                let nan = self.s.m.cmp(c, pred::UNO, a, a);
+                a = self.s.m.select(c, nan, zero, a);
+                let lo = self.s.m.f32(if ui { 0.0f32 } else { -2147483648.0f32 }.to_bits());
+                let hi = self.s.m.f32(if ui { 4294967296.0f32 } else { 2147483648.0f32 }.to_bits());
+                let under = self.s.m.cmp(c, pred::OLT, a, lo);
+                a = self.s.m.select(c, under, zero, a);
+                let over = self.s.m.cmp(c, pred::OGE, a, hi);
+                a = self.s.m.select(c, over, zero, a);
                 let mut r = self.s.m.cast(c, op, a, self.s.t.i32);
+                // The saturated end: `u32` clamps above only, the rest both ways.
+                let sat_hi = self.s.m.i32(if ui { 0xFFFF_FFFF } else { 0x7FFF_FFFF });
+                r = self.s.m.select(c, over, sat_hi, r);
+                if !ui {
+                    let sat_lo = self.s.m.i32(0x8000_0000);
+                    r = self.s.m.select(c, under, sat_lo, r);
+                }
                 if floor {
                     // These saturate a NaN by its sign (measured on RDNA2).
                     let xi = self.as_int(x);
@@ -17467,6 +17487,54 @@ mod tests {
             vec![buffer],
         )
         .map(|_| ())
+    }
+
+    #[test]
+    fn a_constant_nan_or_out_of_range_conversion_never_reaches_its_cast() {
+        // #679: `fptoui`/`fptosi` of a constant NaN, infinity or out-of-range
+        // value is poison, and the Metal Shader Converter folds the poison
+        // through the cast and drops the store its result feeds. The cast is
+        // fed 0 for those, with the saturated end selected after.
+        for op in [
+            0x7E04_0EFFu32, // v_cvt_u32_f32_e32 v2, <lit>
+            0x7E04_10FF,    // v_cvt_i32_f32_e32 v2, <lit>
+            0x7E04_1AFF,    // v_cvt_flr_i32_f32_e32 v2, <lit>
+            0x7E04_18FF,    // v_cvt_rpi_i32_f32_e32 v2, <lit>
+        ] {
+            for bits in [
+                0x7FC0_0000u32, // a NaN
+                0xFFC0_0000,    // a negative NaN
+                0x7F80_0000,    // inf
+                0xFF80_0000,    // -inf
+                0x4F80_0000,    // 2^32
+                0xCF80_0000,    // -2^32
+                0x4F00_0000,    // 2^31: fits u32, not i32
+            ] {
+                let body = [
+                    0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+                    0xD834_0000,
+                    0x0000_0001, // ds_write_b32 v1, v0
+                    0xBF8A_0000, // s_barrier
+                    op,
+                    bits, // v_cvt_*_f32_e32 v2, <lit>
+                ];
+                let l = crate::emit::console_tests::lower_body_options(
+                    &body,
+                    128,
+                    512,
+                    crate::emit::Options {
+                        paired_waves: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let values = l.values.as_ref().expect("value harness");
+                assert!(
+                    !values.a_float_to_int_cast_is_fed_a_constant_that_does_not_fit(),
+                    "{op:#010x} of {bits:#010x} feeds the cast the constant"
+                );
+            }
+        }
     }
 
     #[test]

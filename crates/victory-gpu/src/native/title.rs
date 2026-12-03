@@ -70,6 +70,9 @@ pub struct TitleList<B: GraphicsBackend> {
     /// its draw, and the title resources bound as targets (for the target trace).
     pub strides: Vec<u32>,
     pub target_keys: Vec<usize>,
+    /// Bumped on Reset so a packet prepared before Reset is rejected (`VICTORY_PACKET_PREP`).
+    #[cfg(target_os = "macos")]
+    packet_epoch: u64,
 }
 
 /// The formats of a draw's bound colour and depth targets.
@@ -92,6 +95,8 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
             targets_ready: true,
             strides: Vec::new(),
             target_keys: Vec::new(),
+            #[cfg(target_os = "macos")]
+            packet_epoch: 0,
         }
     }
 }
@@ -99,7 +104,41 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
 impl<B: GraphicsBackend> TitleList<B> {
     /// `Reset`.
     pub fn reset(&mut self) {
+        #[cfg(target_os = "macos")]
+        let epoch = self.packet_epoch.wrapping_add(1);
         *self = TitleList::default();
+        #[cfg(target_os = "macos")]
+        {
+            self.packet_epoch = epoch;
+        }
+    }
+
+    /// Returns the previous recording for retirement under TITLE (`VICTORY_PACKET_PREP`).
+    #[cfg(target_os = "macos")]
+    pub(super) fn retire_recording(&mut self) -> Self {
+        let old = std::mem::take(self);
+        self.packet_epoch = old.packet_epoch.wrapping_add(1);
+        old
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn packet_epoch(&self) -> u64 {
+        self.packet_epoch
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn packet_done(&self) -> &[(NativeList<B>, Vec<Wait>)] {
+        &self.done
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn packet_open(&self) -> &NativeList<B> {
+        &self.list
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn packet_waits(&self) -> &[Wait] {
+        &self.waits
     }
 
     /// A wait recorded at the current position: at the start of the segment if it has no commands

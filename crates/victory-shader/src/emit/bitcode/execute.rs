@@ -76,6 +76,47 @@ impl TestProgram {
         assert!(found, "the compiled safety limit must exist");
     }
 
+    /// Whether some float-to-integer cast is fed a constant that does not fit
+    /// it, a NaN included: such a cast is poison, and a consumer that folds
+    /// the constant drops the store it feeds (#679).
+    pub(crate) fn a_float_to_int_cast_is_fed_a_constant_that_does_not_fit(&self) -> bool {
+        self.insts.iter().any(|i| match i.op {
+            Op::Cast(op @ (Cast::FpToUi | Cast::FpToSi), v) => {
+                let Some(x) = self.const_f32(v) else {
+                    return false;
+                };
+                if x.is_nan() {
+                    return true;
+                }
+                match op {
+                    Cast::FpToUi => x <= -1.0 || x >= 4294967296.0,
+                    _ => x <= -2147483649.0 || x >= 2147483648.0,
+                }
+            }
+            _ => false,
+        })
+    }
+
+    fn const_f32(&self, mut v: V) -> Option<f32> {
+        for _ in 0..8 {
+            match v {
+                V::Const(k) => {
+                    return match self.consts[k as usize].1 {
+                        Const::Float(bits) => Some(f32::from_bits(bits)),
+                        Const::Int(x) => Some(f32::from_bits(x as u32)),
+                        _ => None,
+                    }
+                }
+                V::Inst(i) => match self.insts[i as usize].op {
+                    Op::Cast(Cast::Bitcast, x) => v = x,
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+        None
+    }
+
     fn signed(&self, v: V, x: u64) -> i64 {
         let ty = match v {
             V::Inst(i) => self.insts[i as usize].ty,

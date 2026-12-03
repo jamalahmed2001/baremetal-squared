@@ -457,6 +457,10 @@ and came back within 10 s twice in the world, and command buffers later timed ou
 that churn is the stall is a guess this switch tests. The frame line counts nothing for it; the
 start-up residency line logs `request_residency`.
 
+`VICTORY_METAL_COMPLETION_THREAD=1` (off by default) moves CPU fence recovery and Metal resource
+retirement off Metal's completion callback onto one `"victory completion"` thread (BareMetalVI
+#745). Flag off keeps the previous inline pay path.
+
 Not known: how the default does on a Mac with 16 or 18 GB; it was run with 48 GB. The frame line
 (`native draws so far`, every 64 frames) logs `heap_set_mb`, the most bytes one heap's set held
 (pool buffers its entries name count whole), `heap_allocations`, and, to see where the memory is

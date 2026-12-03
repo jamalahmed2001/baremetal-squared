@@ -861,12 +861,19 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             resolve_pending_roots(t, &mut list);
         }
     };
-    let segments = |t: &MetalTitle| {
+    let segments = |t: &MetalTitle, packets: Option<&mut [Option<super::packet_prep::Packet>]>| {
         let _segments = Timer::new(Metric::Segments);
+        let mut packets = packets.map(<[_]>::iter_mut);
         let mut segments = Vec::new();
         for &l in lists.iter().filter(|l| !l.is_null()) {
             let list = crate::list::native(l);
-            segments.extend(list.lock().unwrap_or_else(|e| e.into_inner()).segments(t));
+            let list = list.lock().unwrap_or_else(|e| e.into_inner());
+            let packet = packets.as_mut().and_then(Iterator::next).and_then(Option::take);
+            if let Some(prepared) = packet.and_then(|p| p.build(&list)) {
+                segments.extend(prepared);
+            } else {
+                segments.extend(list.segments(t));
+            }
         }
         segments
     };
@@ -882,7 +889,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         let want_named = with_title_kind(Metric::HoldSync, |t| {
             resolve_lists(t);
             if t.names_wanted() {
-                let snap = segments(t);
+                let snap = segments(t, None);
                 held_for_named = Some(t.held_named_lists());
                 segs = Some(snap);
                 true
@@ -963,6 +970,7 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         }
     }
     handoff.arm();
+    let mut packets = super::packet_prep::prepare(lists);
     // DREW is its own mutex: take it before TITLE so HoldSubmit does not nest the two.
     let drew = std::mem::take(&mut *DREW.lock().unwrap_or_else(|e| e.into_inner()));
     // Watch arming needs only owned ranges; collect under TITLE, arm after release.
@@ -1000,7 +1008,9 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
         if !segs_ready {
             resolve_lists(t);
         }
-        let segments = segs.take().unwrap_or_else(|| segments(t));
+        let segments = segs
+            .take()
+            .unwrap_or_else(|| segments(t, packets.as_deref_mut()));
         if owned_handoff {
             // Publish descriptor twin for heaps this packet touches (shared MTLBuffer / write marks).
             t.host.sync_heaps(None);

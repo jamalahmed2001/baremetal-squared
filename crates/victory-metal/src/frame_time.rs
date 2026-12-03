@@ -197,6 +197,8 @@ metrics! {
     InlineCompileWait => ("inline_compile_wait", Ms),
     SubmitTitleTakes => ("submit_title_takes", Count),
     SubmitTitleMs => ("submit_title_ms", Ms),
+    PacketPrep => ("packet_prep", Ms),
+    PacketCommands => ("packet_commands", Count),
 }
 
 const N: usize = FIELDS.len();

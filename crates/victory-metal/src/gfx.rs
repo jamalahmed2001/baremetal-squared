@@ -10,6 +10,7 @@ use crate::frame_time::{self, Metric, Timer};
 use crate::gpu_passes::{self, PassKind};
 use crate::metal::{Buffer, Metal, Queue};
 use crate::resources::*;
+
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -87,6 +88,7 @@ type RawRes = NonNull<ProtocolObject<dyn MTLResource>>;
 type TextureViewKey = (usize, usize, usize, usize, usize, usize, [u8; 4]);
 
 mod buffer_batch;
+mod completion;
 
 const STAGE_BIT_VERTEX: u8 = 1;
 const STAGE_BIT_MESH: u8 = 2;
@@ -2550,7 +2552,11 @@ impl GraphicsBackend for Metal {
                     refused_fills.clear();
                 }
                 cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), piece);
-                let owed = Owed::of(vec![(event.clone(), piece)], &work.passes[first..=n], 0);
+                let owed = std::sync::Arc::new(Owed::of(
+                    vec![(event.clone(), piece)],
+                    &work.passes[first..=n],
+                    0,
+                ));
                 // The trace names what this piece holds, not the whole submission.
                 let tinfo = self.trace_fails.then(|| {
                     let enc = std::mem::take(&mut *self.trace_enc.borrow_mut()).join(" | ");
@@ -2646,11 +2652,12 @@ impl GraphicsBackend for Metal {
             }
             gpu_passes::completed(serial, done.GPUStartTime(), done.GPUEndTime());
             trace_done(serial, done);
-            landed(serial, queue_id, done.error().is_some());
+            let error = done.error();
+            completion::reported(&owed, serial, queue_id, error.is_some());
             if let Some((s, l, enc)) = &tinfo {
                 let started = IN_FLIGHT.lock().unwrap().remove(s).map(|(t, _)| t);
                 gated_args(*s, true);
-                if done.error().is_none()
+                if error.is_none()
                     && let Some(t) = started
                     && t.elapsed().as_secs_f64() > 1.0
                     && TRACE_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 100
@@ -2663,21 +2670,17 @@ impl GraphicsBackend for Metal {
                     );
                 }
             }
-            if let Some(e) = done.error() {
-                note_command_buffer_failed(&e);
+            if let Some(e) = &error {
+                note_command_buffer_failed(e);
                 if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < if trace { 200 } else { 20 } {
                     if trace {
-                        trace_failure(done, &e);
+                        trace_failure(done, e);
                     } else {
                         eprintln!("metal: command buffer failed: {e:?} ({})", e.localizedDescription());
                     }
                 }
-                owed.recover();
             }
-            // The fills of passes a piece boundary stopped from encoding: paid once this
-            // command buffer's passes have run (completion), failed or not (#80).
-            owed.completed.store(true, std::sync::atomic::Ordering::Release);
-            owed.pay_refund();
+            completion::finish(&owed, serial, queue_id, error.is_some());
         });
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
@@ -2815,12 +2818,11 @@ impl Metal {
         &self,
         queue: &Queue,
         mut cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-        owed: Owed,
+        owed: std::sync::Arc<Owed>,
         piece: u64,
         tinfo: Option<(String, Vec<(String, usize, usize)>)>,
         pass_ids: Vec<u32>,
     ) -> std::sync::Arc<Owed> {
-        let owed = std::sync::Arc::new(owed);
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
         // Tests: a piece the GPU drops, as one it fails (its passes and its event signal not run).
@@ -2864,7 +2866,7 @@ impl Metal {
             gpu_passes::completed(serial, done.GPUStartTime(), done.GPUEndTime());
             trace_done(serial, done);
             let error = done.error();
-            landed(serial, queue_id, dropped || error.is_some());
+            completion::reported(&owed_done, serial, queue_id, dropped || error.is_some());
             // A piece is traced as a whole command buffer is: slow ones, and what a failed one held
             // (a time-out carries no encoder states, so the label alone does not name the pass).
             if let Some(d) = &tinfo {
@@ -2892,11 +2894,7 @@ impl Metal {
                     }
                 }
             }
-            if dropped || error.is_some() {
-                owed_done.recover();
-            }
-            owed_done.completed.store(true, std::sync::atomic::Ordering::Release);
-            owed_done.pay_refund();
+            completion::finish(&owed_done, serial, queue_id, dropped || error.is_some());
         });
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
@@ -3244,9 +3242,12 @@ pub(crate) struct Owed {
     refund: std::sync::Mutex<Vec<(Retained<ProtocolObject<dyn MTLBuffer>>, usize, usize, u8)>>,
     /// Set by the completion handler before it pays a refund: an attach past it pays at once.
     completed: std::sync::atomic::AtomicBool,
+    /// Set when Metal reported completion and payment was handed to the completion thread.
+    reported: std::sync::atomic::AtomicBool,
 }
 
 impl Owed {
+    #[cfg(test)]
     pub(crate) fn new(queue: &Queue, work: &PassSubmission<'_, Metal>, set_on_queue: bool) -> Owed {
         let mut events = Vec::with_capacity(work.signals.len() + 1);
         if set_on_queue {
@@ -3284,6 +3285,7 @@ impl Owed {
             signals,
             refund: std::sync::Mutex::default(),
             completed: std::sync::atomic::AtomicBool::new(false),
+            reported: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -3292,7 +3294,7 @@ impl Owed {
     /// pays at once — its passes have run, so that is the order kept.
     #[allow(clippy::type_complexity)]
     pub(crate) fn attach_refund(
-        &self,
+        self: &std::sync::Arc<Self>,
         refund: Vec<BlitOp<'_, Metal>>,
     ) {
         let fills = refund
@@ -3311,7 +3313,15 @@ impl Owed {
         // The completion handler already ran (the command buffer was done before this call): its
         // passes have run, so paying at once is the console's order. Else the handler pays.
         if self.completed.load(std::sync::atomic::Ordering::Acquire) {
-            self.pay_refund();
+            if completion::worker().is_some() {
+                let owed = self.clone();
+                completion::dispatch(move || {
+                    owed.pay_refund();
+                    notify_completion();
+                });
+            } else {
+                self.pay_refund();
+            }
         }
     }
 
@@ -3417,12 +3427,21 @@ impl Metal {
 
     /// Lets go of what [`Self::keep_until_done`] kept once the work made before it has finished.
     pub(crate) fn let_go_of_done(&self) {
-        let mut kept = self.kept_until_done.borrow_mut();
-        // Marks only grow: the oldest goes first.
-        while kept.front().is_some_and(|(mark, ..)| work_done(*mark)) {
-            kept.pop_front();
+        let mut done = Vec::new();
+        {
+            let mut kept = self.kept_until_done.borrow_mut();
+            // Marks only grow: the oldest goes first.
+            while kept.front().is_some_and(|(mark, ..)| work_done(*mark)) {
+                if let Some((_, resources, views)) = kept.pop_front() {
+                    done.push((resources, views));
+                }
+            }
         }
-        drop(kept);
+        if completion::worker().is_some() {
+            for (resources, views) in done {
+                completion::retire(resources, views);
+            }
+        }
         self.icb_pool.reclaim(work_done);
     }
 }
@@ -3438,6 +3457,19 @@ pub(crate) fn work_mark() -> u64 {
 /// that asks, so none below `mark` is still being encoded.
 pub(crate) fn work_done(mark: u64) -> bool {
     flights().iter().all(|f| f.serial >= mark)
+}
+
+/// Optional wake when a command buffer's CPU payment finishes (timer / fence publishers).
+static COMPLETION_WAKE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+pub fn set_completion_wake(wake: fn()) {
+    let _ = COMPLETION_WAKE.set(wake);
+}
+
+fn notify_completion() {
+    if let Some(wake) = COMPLETION_WAKE.get() {
+        wake();
+    }
 }
 
 /// Metal reported on command buffer `serial` of `queue` (completed, or `failed`).
@@ -3490,8 +3522,9 @@ fn recover_lost_after(behind_a_failure: std::time::Duration, anyway: std::time::
     let lost: Vec<Flight> = {
         let mut flying = flights();
         let is_lost = |f: &Flight| {
-            f.since.elapsed() >= anyway
-                || failures.iter().any(|(q, s, at)| *q == f.queue && f.serial < *s && at.elapsed() >= behind_a_failure)
+            !f.owed.reported.load(std::sync::atomic::Ordering::Acquire)
+                && (f.since.elapsed() >= anyway
+                    || failures.iter().any(|(q, s, at)| *q == f.queue && f.serial < *s && at.elapsed() >= behind_a_failure))
         };
         let (lost, kept): (Vec<Flight>, Vec<Flight>) = flying.drain(..).partition(is_lost);
         *flying = kept.into();
@@ -3640,6 +3673,7 @@ pub fn stop_gpu(wait: std::time::Duration, longest: std::time::Duration) -> (usi
         .filter_map(objc2::rc::Weak::load)
         .collect();
     let drained = wake_and_drain(&events, wait, longest);
+    completion::drain(wait);
     // Then what the residency sets keep resident is given back before the process goes, not left
     // to the driver's teardown: a run that hung the GPU at world entry with ~16 GB in its heaps'
     // sets left 19.7 GB "in use" after it exited (#357). Process exit skips `Heap`'s `Drop`.
