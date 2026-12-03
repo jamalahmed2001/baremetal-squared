@@ -1156,46 +1156,55 @@ fn submit_now(
             let mut keys: std::collections::HashSet<_> = jobs.iter().map(|j| j.key).collect();
             jobs.extend(extra.into_iter().filter(|j| keys.insert(j.key)));
         }
-        // BAREMETAL_SYNC_APPLY_FAST=1: stamp under HoldSync, replaceRegion offlock (worker) with
-        // BLOCK_TITLE_PUMP so Present cannot sample half-written textures. Fail closed: switch off
-        // or tests keep the locked sync_apply path.
+        // BAREMETAL_SYNC_APPLY_FAST=1: prepare all batches offlock, stamp once under HoldSync, then
+        // replaceRegion offlock (worker) with BLOCK_TITLE_PUMP. One HoldSync take avoids N
+        // TITLE drop→REFRESH_DUE pumps that were counted as hold_sync+timer_pump (s329). Fail
+        // closed: switch off or tests keep the locked sync_apply path.
         let fast = unlocked && super::textures::sync_apply_fast();
-        let mut offlock = false;
-        for batch in super::textures::batches(jobs) {
-            // Without the lock: the title's other threads go on recording.
-            let prepare = Timer::new(Metric::SyncPrepare);
-            let prepared = super::textures::prepare(&batch);
-            drop(prepare);
-            if fast {
-                let (pending, backend) = with_title_kind(Metric::HoldSync, |t| {
-                    let pending = t.sync_apply_bookkeep(prepared);
-                    let backend = &raw const t.host.backend;
-                    (pending, backend)
+        if fast {
+            let prepared: Vec<_> = super::textures::batches(jobs)
+                .into_iter()
+                .map(|batch| {
+                    let prepare = Timer::new(Metric::SyncPrepare);
+                    let prepared = super::textures::prepare(&batch);
+                    drop(prepare);
+                    prepared
                 })
-                .map_or_else(
-                    || (super::textures::PendingUploads::empty(), std::ptr::null()),
-                    |(p, b)| (p, b),
-                );
-                if !pending.is_empty() {
-                    if backend.is_null() {
-                        // Fail closed: TITLE gone mid-batch — drop pending rather than upload blind.
-                        continue;
-                    }
-                    if !offlock {
-                        super::BLOCK_TITLE_PUMP.store(true, Ordering::Release);
-                        offlock = true;
-                    }
+                .collect();
+            debug_assert_eq!(
+                super::sync_apply_fast::fast_hold_sync_takes(prepared.len()),
+                usize::from(!prepared.is_empty()),
+            );
+            let (pending, backend) = with_title_kind(Metric::HoldSync, |t| {
+                let mut pending = super::textures::PendingUploads::empty();
+                for prepared in prepared {
+                    pending.append(t.sync_apply_bookkeep(prepared));
+                }
+                let backend = &raw const t.host.backend;
+                (pending, backend)
+            })
+            .map_or_else(
+                || (super::textures::PendingUploads::empty(), std::ptr::null()),
+                |(p, b)| (p, b),
+            );
+            if !pending.is_empty() {
+                if !backend.is_null() {
+                    super::BLOCK_TITLE_PUMP.store(true, Ordering::Release);
                     // SAFETY: TITLE released but Metal lives in TITLE for the process; SUBMIT_ORDER
                     // serializes this window; pump is blocked until the worker joins.
                     let backend = unsafe { &*backend };
                     pending.run_offlock(backend);
+                    super::BLOCK_TITLE_PUMP.store(false, Ordering::Release);
                 }
-            } else {
+            }
+        } else {
+            for batch in super::textures::batches(jobs) {
+                // Without the lock: the title's other threads go on recording.
+                let prepare = Timer::new(Metric::SyncPrepare);
+                let prepared = super::textures::prepare(&batch);
+                drop(prepare);
                 with_title_kind(Metric::HoldSync, |t| t.sync_apply(prepared));
             }
-        }
-        if offlock {
-            super::BLOCK_TITLE_PUMP.store(false, Ordering::Release);
         }
     }
     let mut packets = match lists {

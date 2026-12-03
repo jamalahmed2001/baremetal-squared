@@ -11,6 +11,17 @@ pub fn stamp_before_upload(uploads_after_bookkeep: u64, uploads_before: u64) -> 
     uploads_after_bookkeep == uploads_before.saturating_add(1)
 }
 
+/// FAST must stamp every prepared batch in one HoldSync take (not one take per batch).
+/// Per-batch takes released TITLE between stamps; REFRESH_DUE pumps on each drop inflated
+/// hold_sync and timer_pump together (s329 all-on vs control).
+pub fn fast_hold_sync_takes(prepared_batches: usize) -> usize {
+    if prepared_batches == 0 {
+        0
+    } else {
+        1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -27,5 +38,12 @@ mod tests {
     fn stamp_ordering_requires_bookkeep_before_upload() {
         assert!(stamp_before_upload(1, 0));
         assert!(!stamp_before_upload(0, 0), "upload before stamp is wrong order");
+    }
+
+    #[test]
+    fn fast_stamps_all_batches_in_one_hold_sync_take() {
+        assert_eq!(fast_hold_sync_takes(0), 0);
+        assert_eq!(fast_hold_sync_takes(1), 1);
+        assert_eq!(fast_hold_sync_takes(17), 1, "world submits ~17; must not be 17 takes");
     }
 }

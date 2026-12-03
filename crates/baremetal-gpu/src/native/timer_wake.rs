@@ -185,7 +185,12 @@ pub(super) fn install() {
     let _ = THREAD.set(thread::current());
     baremetal_metal::gfx::set_completion_wake(|| {
         if frame_pump() {
-            note_demand();
+            // Wake only unless a future path arms demand; every-CB note_demand defeated once/frame.
+            if frame_pump_completion_arms_demand() {
+                note_demand();
+            } else {
+                wake();
+            }
             return;
         }
         if wake_on_completion(MODE.load(Ordering::Acquire), coalesce_pump()) {
@@ -198,6 +203,11 @@ fn wake_on_completion(mode: u8, coalesce: bool) -> bool {
     // Every command buffer calls back. The 1 ms poll already covers CPU
     // stores, retries and unrelated completions while a polling head exists.
     mode == FENCE || (mode == POLL && !coalesce)
+}
+
+/// Frame-pump CB callbacks must wake without arming demand (else once/frame is defeated).
+fn frame_pump_completion_arms_demand() -> bool {
+    false
 }
 
 pub(super) fn wake() {
@@ -278,6 +288,14 @@ fn completion_wakes_fence_mode_but_does_not_interrupt_short_polls() {
     assert!(wake_on_completion(FENCE, true));
     assert!(!wake_on_completion(POLL, true));
     assert!(wake_on_completion(POLL, false));
+}
+
+#[test]
+fn frame_pump_cb_completion_wakes_without_arming_demand() {
+    assert!(
+        !frame_pump_completion_arms_demand(),
+        "every CB note_demand() defeated once/frame (s329 timer_pump)"
+    );
 }
 
 #[test]

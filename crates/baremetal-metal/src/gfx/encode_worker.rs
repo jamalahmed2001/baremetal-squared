@@ -6,6 +6,7 @@ use crate::frame_time::{self, Metric, Timer};
 use crate::metal::{Metal, Queue};
 use crate::resources::SubmitFailure;
 use baremetal_core::frame_overlap::{self, Lease};
+use std::cell::Cell;
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, mpsc};
 
 const CAPACITY: usize = 4;
@@ -14,6 +15,27 @@ static ADMISSION: Mutex<()> = Mutex::new(());
 static PENDING: Mutex<usize> = Mutex::new(0);
 static IDLE: Condvar = Condvar::new();
 static WORKER: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
+
+thread_local! {
+    static ORDERED_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+static FORCE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// Nested acquires on the owning thread are no-ops (ADMISSION is not reentrant).
+pub(crate) struct OrderedGuard {
+    held: Option<MutexGuard<'static, ()>>,
+}
+
+impl Drop for OrderedGuard {
+    fn drop(&mut self) {
+        ORDERED_DEPTH.with(|depth| {
+            depth.set(depth.get().saturating_sub(1));
+        });
+        drop(self.held.take());
+    }
+}
 
 struct Pending;
 
@@ -137,14 +159,30 @@ pub(super) fn enqueue(
 }
 
 pub(crate) fn active() -> bool {
+    #[cfg(test)]
+    if FORCE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
     super::ready_packet::worker_enabled() || WORKER.get().is_some_and(Option::is_some)
 }
 
 /// Keep fallback, ordered signals, and present behind admitted packets. This waits for CPU
 /// submission only. The GPU can still be working when the guard is returned.
-pub(crate) fn ordered() -> Option<MutexGuard<'static, ()>> {
+pub(crate) fn ordered() -> Option<OrderedGuard> {
     if !active() {
         return None;
+    }
+    let nested = ORDERED_DEPTH.with(|depth| {
+        let n = depth.get();
+        if n > 0 {
+            depth.set(n + 1);
+            true
+        } else {
+            false
+        }
+    });
+    if nested {
+        return Some(OrderedGuard { held: None });
     }
     let guard = ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
     let pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
@@ -155,7 +193,8 @@ pub(crate) fn ordered() -> Option<MutexGuard<'static, ()>> {
                 .unwrap_or_else(|e| e.into_inner()),
         );
     }
-    Some(guard)
+    ORDERED_DEPTH.with(|depth| depth.set(1));
+    Some(OrderedGuard { held: Some(guard) })
 }
 
 #[cfg(test)]
@@ -257,5 +296,59 @@ mod tests {
             metal.wait(&done, 1, 5_000),
             "acknowledge_commit must encode the Signal before a CPU wait blocks on it"
         );
+    }
+
+    struct ForceActive;
+    impl Drop for ForceActive {
+        fn drop(&mut self) {
+            FORCE_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn ordered_nested_same_thread_does_not_deadlock() {
+        FORCE_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _force = ForceActive;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _outer = ordered();
+            let _inner = ordered();
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "nested ordered() on one thread must return (old code self-deadlocks on ADMISSION)"
+        );
+    }
+
+    #[test]
+    fn ordered_excludes_other_threads() {
+        FORCE_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _force = ForceActive;
+        let hold = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let release = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (tx, rx) = mpsc::channel();
+        let hold_b = hold.clone();
+        let release_b = release.clone();
+        let child = std::thread::spawn(move || {
+            hold_b.wait();
+            let started = Instant::now();
+            let _guard = ordered();
+            let _ = tx.send(started.elapsed());
+            release_b.wait();
+        });
+        let _outer = ordered();
+        hold.wait();
+        std::thread::sleep(Duration::from_millis(150));
+        drop(_outer);
+        let waited = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("other thread must acquire after release");
+        assert!(
+            waited >= Duration::from_millis(100),
+            "cross-thread ordered() must wait for the holder, waited {waited:?}"
+        );
+        release.wait();
+        child.join().unwrap();
     }
 }

@@ -4079,6 +4079,10 @@ impl<B: ResourceBackend> PendingUploads<B> {
         Self { items: Vec::new() }
     }
 
+    pub(super) fn append(&mut self, other: Self) {
+        self.items.extend(other.items);
+    }
+
     pub(super) fn run(&self, backend: &B) {
         for (tex, levels) in &self.items {
             upload_levels(backend, tex, levels);
