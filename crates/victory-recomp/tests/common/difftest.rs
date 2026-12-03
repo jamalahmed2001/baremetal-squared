@@ -367,13 +367,7 @@ pub fn prepare(
             entries: vec![],
         })
         .collect();
-    let unit = lift_unit(
-        &Ctx {
-            image_base: BASE,
-            is_func: &is_func,
-        },
-        &fins,
-    );
+    let unit = lift_unit(&Ctx::basic(BASE, &is_func), &fins);
     let names: HashMap<u64, &str> = cases
         .iter()
         .zip(&spans)

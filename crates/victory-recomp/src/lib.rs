@@ -18,6 +18,35 @@ use image::{Func, Image};
 
 type Tables = BTreeMap<u64, Vec<u64>>;
 
+/// `VICTORY_LIFT_TSO_RELAX`: 0/unset default; 1 = compile with `-DRT_TSO_RELAX=1` (LDAPR); 2/`check` =
+/// also emit plain loads for non-writable RIP-relative targets. `check` matches level 2 for emission
+/// (ordering is not value-checkable; classification is covered by unit tests).
+fn lift_tso_relax_level() -> u8 {
+    match std::env::var("VICTORY_LIFT_TSO_RELAX").ok().as_deref() {
+        None | Some("") | Some("0") => 0,
+        Some("1") => 1,
+        Some("2") | Some("check") => 2,
+        Some(other) => {
+            eprintln!("victory-recomp: unknown VICTORY_LIFT_TSO_RELAX={other}, using 0");
+            0
+        }
+    }
+}
+
+fn lift_tso_relax_ctx<'a>(img: &'a Image<'_>) -> (u8, Option<Box<dyn Fn(u64) -> bool + Sync + 'a>>) {
+    let level = lift_tso_relax_level();
+    if level < 2 {
+        return (level, None);
+    }
+    let base = img.info.image_base;
+    let pred = Box::new(move |va: u64| {
+        let rva = va.wrapping_sub(base) as u32;
+        img.section_of(rva)
+            .is_some_and(|s| s.characteristics & image::SCN_WRITE == 0)
+    });
+    (level, Some(pred))
+}
+
 fn tables_for(img: &Image, f: &Func, ins: &[iced_x86::Instruction]) -> Tables {
     let base = img.info.image_base;
     // A jump may take several tables (an interpreter's dispatch with one per opcode set): their cases together.
@@ -164,10 +193,13 @@ pub fn lift_image(img: &Image) -> Result<lift::Unit> {
         })
         .collect();
     let is_func = |va: u64| starts.contains(&va);
+    let (tso_relax, is_ro) = lift_tso_relax_ctx(img);
     Ok(lift::lift_unit(
         &lift::Ctx {
             image_base: base,
             is_func: &is_func,
+            tso_relax,
+            is_readonly_va: is_ro.as_deref(),
         },
         &fins,
     ))
@@ -221,9 +253,12 @@ pub fn lift_image_split(
         .chain(entries.values().flatten().copied())
         .collect();
     let is_func = |va: u64| starts.contains(&va);
+    let (tso_relax, is_ro) = lift_tso_relax_ctx(img);
     let ctx = lift::Ctx {
         image_base: base,
         is_func: &is_func,
+        tso_relax,
+        is_readonly_va: is_ro.as_deref(),
     };
     std::fs::create_dir_all(dir)?;
     write_if_changed(&dir.join("rt.h"), lift::RT_HEADER)?;
@@ -323,10 +358,7 @@ pub fn coverage(img: &Image) -> Result<Coverage> {
     let base = img.info.image_base;
     let starts: HashSet<u64> = funcs.iter().map(|(f, _)| base + f.begin as u64).collect();
     let is_func = |va: u64| starts.contains(&va);
-    let ctx = lift::Ctx {
-        image_base: base,
-        is_func: &is_func,
-    };
+    let ctx = lift::Ctx::basic(base, &is_func);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let chunk = funcs.len().div_ceil(threads).max(1);
     let mut cov = Coverage::default();

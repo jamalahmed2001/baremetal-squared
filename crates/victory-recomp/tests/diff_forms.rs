@@ -548,7 +548,7 @@ fn every_supported_instruction_form_matches_x86() {
         };
         let starts: std::collections::HashSet<u64> = [BASE + b as u64].into();
         let is_func = |va: u64| starts.contains(&va);
-        victory_recomp::lift::lift_function(&victory_recomp::lift::Ctx { image_base: BASE, is_func: &is_func }, &f).map(|_| ())
+        victory_recomp::lift::lift_function(&victory_recomp::lift::Ctx::basic(BASE, &is_func), &f).map(|_| ())
     };
     for code in Code::values() {
         let mnemonic = format!("{:?}", code.mnemonic()).to_lowercase();

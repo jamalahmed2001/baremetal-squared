@@ -152,18 +152,41 @@ static inline void stg(u8 *p, double v) { memcpy(p, &v, 8); }
  *   -DRT_TSO:     shared loads are acquire (LDAR/LDAPR) and shared stores release (STLR), which gives x86's
  *                 load-load, load-store and store-store ordering; a store may still pass a later load, as on x86.
  *   -DRT_TSO_ALL: every access, stack included (to measure what the thread-local test saves).
+ *   -DRT_TSO_RELAX=N (with RT_TSO): 0/unset = unchanged; >=1 = explicit LDAPR (RCpc) loads instead of
+ *                 __ATOMIC_ACQUIRE (which some toolchains lower to LDAR/RCsc). Level 2 is lift-time only
+ *                 (plain loads from non-writable RIP-rel targets via VICTORY_LIFT_TSO_RELAX=2).
  * Misaligned accesses cannot be LDAR/STLR (alignment fault); they take a plain access plus a barrier. */
 #if defined(RT_TSO) || defined(RT_TSO_ALL)
-#define RT_ORD(T, N, BITS) \
+#ifndef RT_TSO_RELAX
+#define RT_TSO_RELAX 0
+#endif
+#if RT_TSO_RELAX >= 1
+/* Explicit RCpc loads: closer to x86 TSO (store may pass a later load) than STLR+LDAR (RCsc). */
+#define RT_ORD_LD(T, N, BITS, ASM) \
+  static inline T o_ld##BITS(const u8 *p) { \
+    if (__builtin_expect(((uintptr_t)p & (N - 1)) == 0, 1)) { \
+      T v; __asm__ volatile(ASM : "=r"(v) : "r"(p) : "memory"); return v; } \
+    T v; memcpy(&v, p, N); __atomic_thread_fence(__ATOMIC_ACQUIRE); return v; }
+RT_ORD_LD(u16, 2, 16, "ldaprh %w0, [%1]")
+RT_ORD_LD(u32, 4, 32, "ldapr %w0, [%1]")
+RT_ORD_LD(u64, 8, 64, "ldapr %0, [%1]")
+static inline u8 o_ld8(const u8 *p) {
+  u8 v; __asm__ volatile("ldaprb %w0, [%1]" : "=r"(v) : "r"(p) : "memory"); return v;
+}
+#else
+#define RT_ORD_LD_ACQ(T, N, BITS) \
   static inline T o_ld##BITS(const u8 *p) { \
     if (__builtin_expect(((uintptr_t)p & (N - 1)) == 0, 1)) return __atomic_load_n((const T *)p, __ATOMIC_ACQUIRE); \
-    T v; memcpy(&v, p, N); __atomic_thread_fence(__ATOMIC_ACQUIRE); return v; } \
+    T v; memcpy(&v, p, N); __atomic_thread_fence(__ATOMIC_ACQUIRE); return v; }
+RT_ORD_LD_ACQ(u16, 2, 16) RT_ORD_LD_ACQ(u32, 4, 32) RT_ORD_LD_ACQ(u64, 8, 64)
+static inline u8 o_ld8(const u8 *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+#endif
+#define RT_ORD_ST(T, N, BITS) \
   static inline void o_st##BITS(u8 *p, u64 v) { \
     T t = (T)v; \
     if (__builtin_expect(((uintptr_t)p & (N - 1)) == 0, 1)) { __atomic_store_n((T *)p, t, __ATOMIC_RELEASE); return; } \
     __atomic_thread_fence(__ATOMIC_RELEASE); memcpy(p, &t, N); }
-RT_ORD(u16, 2, 16) RT_ORD(u32, 4, 32) RT_ORD(u64, 8, 64)
-static inline u8 o_ld8(const u8 *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+RT_ORD_ST(u16, 2, 16) RT_ORD_ST(u32, 4, 32) RT_ORD_ST(u64, 8, 64)
 static inline void o_st8(u8 *p, u64 v) { __atomic_store_n(p, (u8)v, __ATOMIC_RELEASE); }
 /* 128-bit accesses have no LDAR/STLR: a barrier around the plain access. */
 static inline X128 o_ld128(const u8 *p) { X128 v = ld128(p); __atomic_thread_fence(__ATOMIC_ACQUIRE); return v; }

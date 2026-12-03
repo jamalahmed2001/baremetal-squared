@@ -7,7 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use iced_x86::{ConditionCode, Instruction, InstructionInfoFactory, Mnemonic, OpKind, Register};
+use iced_x86::{
+    ConditionCode, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
+};
 
 pub const RT_HEADER: &str = concat!(include_str!("rt.h"), include_str!("rt_vec.h"));
 
@@ -44,6 +46,22 @@ pub struct Ctx<'a> {
     pub image_base: u64,
     /// Is this VA the start of a function in the unit (direct call target)?
     pub is_func: &'a (dyn Fn(u64) -> bool + Sync),
+    /// Lift-time TSO relax level (`VICTORY_LIFT_TSO_RELAX`). 0 = default; 1 = runtime LDAPR only;
+    /// ≥2 = also keep plain loads from non-writable RIP-relative targets. Default unchanged = 0.
+    pub tso_relax: u8,
+    /// When `tso_relax >= 2`: true if `va` lies in a non-writable PE section (no same-location race).
+    pub is_readonly_va: Option<&'a (dyn Fn(u64) -> bool + Sync)>,
+}
+
+impl<'a> Ctx<'a> {
+    pub fn basic(image_base: u64, is_func: &'a (dyn Fn(u64) -> bool + Sync)) -> Self {
+        Self {
+            image_base,
+            is_func,
+            tso_relax: 0,
+            is_readonly_va: None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -929,12 +947,13 @@ impl L<'_> {
 
     /// Lifts one instruction. Memory accesses that are not provably thread-local (not based on rsp, not
     /// `gs:`) are emitted as `sld*`/`sst*`, which the C header turns into acquire/release accesses under
-    /// `-DRT_TSO`; the rest stay plain `ld*`/`st*`.
+    /// `-DRT_TSO`; the rest stay plain `ld*`/`st*`. With `tso_relax >= 2`, pure loads from a non-writable
+    /// RIP-relative target also stay plain (see `tso_access_class`).
     fn insn(&mut self, i: &Instruction, labels: &BTreeSet<u64>) -> R<()> {
         let start = self.o.len();
         self.insn_inner(i, labels)?;
-        let local = (i.segment_prefix() == Register::GS || i.memory_base() == Register::RSP) && !self.spin.contains(&i.ip());
-        if !local && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory) {
+        let class = tso_access_class(i, self.ctx, &self.spin);
+        if class == TsoClass::Shared && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory) {
             let tail = shared_accesses(&self.o[start..]);
             self.o.truncate(start);
             self.o.push_str(&tail);
@@ -1245,6 +1264,47 @@ const ACCESSORS: [&str; 18] = [
     "ldx8", "ldx16", "ldx32", "ldx64",
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TsoClass {
+    /// Plain `ld*`/`st*`: stack/`gs:` (except spin), or RO RIP-rel load when `tso_relax >= 2`.
+    Local,
+    /// Shared `sld*`/`sst*` under `-DRT_TSO`.
+    Shared,
+}
+
+fn memory_written(i: &Instruction) -> bool {
+    let mut fac = InstructionInfoFactory::new();
+    let info = fac.info(i);
+    (0..i.op_count()).any(|n| {
+        i.op_kind(n) == OpKind::Memory
+            && matches!(
+                info.op_access(n),
+                OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite | OpAccess::ReadCondWrite
+            )
+    })
+}
+
+/// Decides whether this instruction's memory ops stay plain or become shared. Exported logic for unit tests.
+fn tso_access_class(i: &Instruction, ctx: &Ctx<'_>, spin: &std::collections::HashSet<u64>) -> TsoClass {
+    let gs_or_rsp =
+        (i.segment_prefix() == Register::GS || i.memory_base() == Register::RSP) && !spin.contains(&i.ip());
+    if gs_or_rsp {
+        return TsoClass::Local;
+    }
+    // Pure load from a non-writable RIP-rel target: no same-location writer, so x86 TSO cannot be
+    // observed on that location. Cross-location acquire is not required of a constant load.
+    if ctx.tso_relax >= 2
+        && i.is_ip_rel_memory_operand()
+        && !memory_written(i)
+        && ctx
+            .is_readonly_va
+            .is_some_and(|f| f(i.ip_rel_memory_address()))
+    {
+        return TsoClass::Local;
+    }
+    TsoClass::Shared
+}
+
 /// Renames the accessor calls in `code` to their shared forms, except the implicit stack accesses
 /// (`ld64((u8*)r4)` and friends: push, pop, call, ret).
 fn shared_accesses(code: &str) -> String {
@@ -1533,7 +1593,7 @@ mod tests {
         let bytes = r.inner.code_buffer;
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let is_func = move |va: u64| va == at || va == entry;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx::basic(BASE, &is_func);
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1589,7 +1649,7 @@ mod tests {
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let jmp = ins[1].ip();
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx::basic(BASE, &is_func);
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1606,6 +1666,14 @@ mod tests {
     }
 
     fn lifted(build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> String {
+        lifted_with(0, None, build)
+    }
+
+    fn lifted_with(
+        tso_relax: u8,
+        is_readonly_va: Option<&(dyn Fn(u64) -> bool + Sync)>,
+        build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
+    ) -> String {
         const BASE: u64 = 0x1_4000_0000;
         let at = BASE + 0x1000;
         let mut a = CodeAssembler::new(64).unwrap();
@@ -1613,7 +1681,12 @@ mod tests {
         let bytes = a.assemble(at).unwrap();
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx {
+            image_base: BASE,
+            is_func: &is_func,
+            tso_relax,
+            is_readonly_va,
+        };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1681,5 +1754,57 @@ mod tests {
             a.ret()
         });
         assert!(c.contains("__asm__ volatile(\"yield\" ::: \"memory\");"), "{c}");
+    }
+
+    #[test]
+    fn heap_and_rip_loads_are_shared_by_default() {
+        let c = lifted(|a| {
+            a.mov(eax, dword_ptr(rcx))?;
+            a.ret()
+        });
+        assert!(c.contains("sld32("), "{c}");
+        assert!(!c.contains("ld32((u8*)(r1"), "{c}");
+
+        let c = lifted(|a| {
+            a.mov(eax, dword_ptr(rip + 0x2000))?;
+            a.ret()
+        });
+        assert!(c.contains("sld32(H("), "{c}");
+    }
+
+    #[test]
+    fn tso_relax2_plain_loads_from_readonly_rip_keep_writable_and_stores_shared() {
+        let c = lifted_with(2, Some(&|_| true), |a| {
+            a.mov(eax, dword_ptr(rip + 0x2000))?;
+            a.ret()
+        });
+        assert!(c.contains("ld32(H(") && !c.contains("sld32(H("), "{c}");
+
+        let c = lifted_with(2, Some(&|_| true), |a| {
+            a.mov(dword_ptr(rip + 0x2000), eax)?;
+            a.ret()
+        });
+        assert!(c.contains("sst32(H("), "{c}");
+
+        let c = lifted_with(2, Some(&|_| false), |a| {
+            a.mov(eax, dword_ptr(rip + 0x2000))?;
+            a.ret()
+        });
+        assert!(c.contains("sld32(H("), "{c}");
+
+        let c = lifted_with(0, Some(&|_| true), |a| {
+            a.mov(eax, dword_ptr(rip + 0x2000))?;
+            a.ret()
+        });
+        assert!(c.contains("sld32(H("), "{c}");
+    }
+
+    #[test]
+    fn gs_and_stack_stay_local_under_relax() {
+        let c = lifted_with(2, Some(&|_| true), |a| {
+            a.mov(eax, dword_ptr(rsp + 0x20))?;
+            a.ret()
+        });
+        assert!(c.contains("ld32((u8*)(r4") && !c.contains("sld32((u8*)(r4"), "{c}");
     }
 }
