@@ -164,11 +164,15 @@ pub mod arm64 {
         });
     }
 
-    /// Reopen a write-watched page in signal context (aarch64 `rt_host`; x86 uses `seh/signal`).
+    /// Reopen a write-watched page; under the lift map host `pc` to guest function RVA for #43 sites.
     unsafe extern "C" fn on_watch_fault(addr: u64, pc: u64) -> i32 {
+        let rip = match (victory_rt::image_of_pc(pc), lifted_function_at(pc)) {
+            (Some(base), Some(rva)) => base.saturating_add(rva as usize),
+            _ => pc as usize,
+        };
         i32::from(
             victory_platform::watch::active()
-                && victory_platform::watch::on_write_fault(addr as usize, pc as usize),
+                && victory_platform::watch::on_write_fault(addr as usize, rip),
         )
     }
 
