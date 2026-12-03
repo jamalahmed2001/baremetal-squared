@@ -754,6 +754,29 @@ pub(crate) fn submit(queue: This, lists: &[This], token: u64) {
     let order_wait = Timer::new(Metric::OrderWait);
     let _order = SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
     drop(order_wait);
+    // BAREMETAL_GPU_NULL=3: pay value fills only; no sync, mirror, translate, or encode.
+    static DRAIN: OnceLock<bool> = OnceLock::new();
+    let drain = *DRAIN.get_or_init(|| {
+        baremetal_core::switches::GPU_NULL
+            .var()
+            .ok()
+            .is_some_and(|s| s.trim() == "3")
+    });
+    if drain {
+        with_title_kind(Metric::HoldSubmit, |t| {
+            let _ = t.ensure_queue(queue as usize);
+            let mut segments = Vec::new();
+            for &l in lists.iter().filter(|l| !l.is_null()) {
+                let list = crate::list::native(l);
+                let list = list.lock().unwrap_or_else(|e| e.into_inner());
+                segments.extend(super::list_local::build_segments(t, &list));
+            }
+            let refs: Vec<&_> = segments.iter().map(|(l, _)| l).collect();
+            t.host.pay_fills_on_cpu(&refs);
+            let _ = frame;
+        });
+        return;
+    }
     let mut handoff = super::timer_wake::SubmitHandoff::default();
     // Tests share one title and count the uploads of their own `sync_dirty` calls, which another
     // test's submission with textures read but not yet uploaded would upset: there the lock is

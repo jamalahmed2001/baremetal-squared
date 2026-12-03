@@ -1036,6 +1036,10 @@ pub trait GraphicsBackend: ResourceBackend {
         queue: &Self::Queue,
         work: &PassSubmission<'_, Self>,
     ) -> Result<(), SubmitFailure>;
+    /// `BAREMETAL_GPU_NULL=3`: discard list work (no translate/mirror/encode); default off.
+    fn drain_gpu_work(&self) -> bool {
+        false
+    }
     /// Names a render pipeline for diagnostics (`BAREMETAL_TRACE_GPU_FAILS`); the default does nothing.
     fn name_render_pipeline(&self, _p: &Self::RenderPipeline, _name: &str) {}
     /// Whether `p` was made for no colour and no depth target and the backend can run its draws

@@ -45,7 +45,8 @@ pub struct Metal {
     /// `BAREMETAL_HAZARD_UNTRACKED=1`: Untracked buffers/textures + barrier-only fence waves.
     pub(crate) hazard_untracked: bool,
     /// `BAREMETAL_GPU_NULL`: 0 normal; 1 encode then skip commit (CPU completes fences); 2 encode
-    /// then commit empty command buffers. Flag-off keeps the usual commit path.
+    /// then commit empty command buffers; 3 discard submits (no translate/mirror/encode). Flag-off
+    /// keeps the usual commit path.
     pub(crate) gpu_null: u8,
     /// Fold a full clear into the next render pass when the attachments and ordering permit it.
     pub(crate) fold_render_clears: bool,
@@ -133,7 +134,7 @@ fn private_targets() -> usize {
     width
 }
 
-/// `BAREMETAL_GPU_NULL`: 0 off, 1 skip commit, 2 empty commit. Other values warn and stay off.
+/// `BAREMETAL_GPU_NULL`: 0 off, 1 skip commit, 2 empty commit, 3 discard submit. Other values warn and stay off.
 fn gpu_null_mode() -> u8 {
     let Ok(raw) = baremetal_core::switches::GPU_NULL.var() else {
         return 0;
@@ -148,8 +149,14 @@ fn gpu_null_mode() -> u8 {
             tracing::info!("metal: GPU null 2 (encode, commit empty) (BAREMETAL_GPU_NULL)");
             2
         }
+        "3" => {
+            tracing::info!(
+                "metal: GPU null 3 (discard submit, no translate/mirror/encode, CPU fences) (BAREMETAL_GPU_NULL)"
+            );
+            3
+        }
         other => {
-            tracing::warn!(value = %other, "BAREMETAL_GPU_NULL must be 0, 1 or 2: off");
+            tracing::warn!(value = %other, "BAREMETAL_GPU_NULL must be 0, 1, 2 or 3: off");
             0
         }
     }
@@ -747,7 +754,7 @@ impl Metal {
         self
     }
 
-    /// `BAREMETAL_GPU_NULL` mode (0/1/2), whatever the environment says.
+    /// `BAREMETAL_GPU_NULL` mode (0/1/2/3), whatever the environment says.
     pub fn with_gpu_null(mut self, mode: u8) -> Metal {
         self.gpu_null = mode;
         self

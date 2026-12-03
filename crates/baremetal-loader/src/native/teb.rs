@@ -169,12 +169,16 @@ impl ThreadTeb {
         put(OFF_PEB, peb());
         put(OFF_EMERGENCY_BASE, emergency_stack as usize + EMERGENCY_STACK_SIZE);
         put(OFF_EMERGENCY_LIMIT, emergency_stack as usize);
+        let port = super::threadctl::ThreadPort::current();
+        let tid = baremetal_platform::thread::current_id();
+        #[cfg(target_os = "macos")]
+        baremetal_platform::cpu::register_title_thread(tid, port.raw());
         LIVE.lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(LiveThread {
                 teb: teb as usize,
-                port: super::threadctl::ThreadPort::current(),
-                tid: baremetal_platform::thread::current_id(),
+                port,
+                tid,
                 tls_array: tls_array.as_ptr() as usize,
                 late_blocks: Vec::new(),
             });
@@ -194,7 +198,10 @@ impl Drop for ThreadTeb {
         let late_blocks = {
             let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = live.iter().position(|t| t.teb == self.teb as usize) {
-                live.swap_remove(pos).late_blocks
+                let gone = live.swap_remove(pos);
+                #[cfg(target_os = "macos")]
+                baremetal_platform::cpu::unregister_title_thread(gone.tid);
+                gone.late_blocks
             } else {
                 Vec::new()
             }

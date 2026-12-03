@@ -558,7 +558,7 @@ super::switches! {
     FENCE_ON_BARRIER: Bool = "off", Metal, Experimental, OnlyOne,
         "Chains passes with two-wave fence lists so compute and render passes with no barrier between them overlap";
     GPU_NULL: Int = "0", Metal, Experimental, Value,
-        "1: encode then skip commit and complete fences on the CPU; 2: encode then commit empty command buffers";
+        "1: encode then skip commit and complete fences on the CPU; 2: encode then commit empty command buffers; 3: discard submits with no translate/mirror/encode, CPU fences";
     HAZARD_UNTRACKED: Bool = "off", Metal, Experimental, OnlyOne,
         "Creates buffers and textures Untracked and uses barrier-only fence waves so independent passes can overlap";
     METAL_FOLD_RENDER_CLEARS: Bool = "off", Metal, Experimental, OnlyOne,

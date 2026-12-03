@@ -2655,6 +2655,10 @@ impl GraphicsBackend for Metal {
         }
     }
 
+    fn drain_gpu_work(&self) -> bool {
+        self.gpu_null == 3
+    }
+
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
         // First, so it drains last, after every local, on each return.
         let _pool = SubmitPool::push();
@@ -2664,6 +2668,37 @@ impl GraphicsBackend for Metal {
             report_in_flight();
             self.trace_enc.borrow_mut().clear();
             self.trace_args.borrow_mut().clear();
+        }
+        // BAREMETAL_GPU_NULL=3: no encode; pay fills and raise signals on the CPU.
+        if self.gpu_null == 3 {
+            let set_on_queue = queue.1.get();
+            let mut events = Vec::with_capacity(work.signals.len() + 1);
+            if set_on_queue {
+                let n = queue.3.get() + 1;
+                queue.3.set(n);
+                events.push((queue.2.clone(), n));
+            }
+            let mut first_error: Option<String> = None;
+            for (f, v) in work.signals {
+                match f.encode_signal(&self.dev, *v) {
+                    Ok(pairs) => events.extend(pairs),
+                    Err(e) => {
+                        first_error.get_or_insert(e.to_string());
+                    }
+                }
+            }
+            let owed = std::sync::Arc::new(Owed::of(events, work.passes, work.signals.len()));
+            owed.complete_null();
+            notify_completion();
+            self.committed.set(self.committed.get() + 1);
+            return match first_error {
+                Some(e) => Err(SubmitFailure {
+                    committed: true,
+                    refused: Vec::new(),
+                    error: e,
+                }),
+                None => Ok(()),
+            };
         }
         // The piece event of a split submission (see below) is made before anything else: its
         // failure is then a submission that never committed with no queue or fence state touched
@@ -7163,7 +7198,8 @@ mod owed_tests {
     use crate::mem::{Region, page_size};
 
     /// `BAREMETAL_GPU_NULL`: flag-off commits as usual; 1 skips commit and completes the fence on
-    /// the CPU; 2 encodes then commits an empty buffer that still raises the fence.
+    /// the CPU; 2 encodes then commits an empty buffer that still raises the fence; 3 pays fills
+    /// and signals with no encode.
     #[test]
     fn gpu_null_modes_complete_fences_without_gpu_work() {
         let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
@@ -7243,6 +7279,33 @@ mod owed_tests {
             .unwrap();
         assert_eq!(null2.command_buffers() - before, 1);
         assert!(null2.wait(&fence, 1, 5000), "null 2 empty commit still raises the fence");
+
+        let null3 = Metal::new().expect("Metal device").with_gpu_null(3);
+        assert_eq!(null3.gpu_null, 3);
+        assert!(null3.drain_gpu_work());
+        let buf = null3.wrap_title_memory(region.ptr, region.len).unwrap();
+        let q = null3.create_queue().unwrap();
+        let fence = null3.create_fence(0).unwrap();
+        let before = null3.command_buffers();
+        let passes = [Pass::Blit(vec![BlitOp::Fill {
+            dst: (&buf, at(48)),
+            len: 8,
+            value: 0x44,
+        }])];
+        null3
+            .submit_passes(
+                &q,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &passes,
+                    signals: &[(&fence, 1)],
+                },
+            )
+            .unwrap();
+        assert_eq!(null3.command_buffers() - before, 1, "null 3 counts the drained submit");
+        assert!(null3.wait(&fence, 1, 1), "null 3 completes the fence on the CPU");
+        // SAFETY: complete_null wrote the fill; no encode or commit.
+        assert_eq!(unsafe { *region.ptr.add(48) }, 0x44);
     }
 
     #[test]

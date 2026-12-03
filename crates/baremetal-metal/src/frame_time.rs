@@ -569,6 +569,53 @@ fn phase_tag(phase: Option<Phase>, now: Instant, wall: Duration) -> Option<(u64,
     })
 }
 
+/// Title-thread CPU deltas since the last frame (`thread_info`), plus run/block shares of wall.
+fn title_thread_report(wall: Duration) -> String {
+    static PREV: Mutex<Vec<(u32, Duration)>> = Mutex::new(Vec::new());
+    let samples = baremetal_platform::cpu::title_thread_cpu_times();
+    let mut prev = PREV.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sum = Duration::ZERO;
+    let mut max = Duration::ZERO;
+    let mut max_tid = 0u32;
+    let n = samples.len();
+    let mut next = Vec::with_capacity(samples.len());
+    for (tid, total) in &samples {
+        let before = prev
+            .iter()
+            .find(|(t, _)| t == tid)
+            .map(|(_, d)| *d)
+            .unwrap_or(*total);
+        let delta = total.saturating_sub(before);
+        sum = sum.saturating_add(delta);
+        if delta > max {
+            max = delta;
+            max_tid = *tid;
+        }
+        next.push((*tid, *total));
+    }
+    *prev = next;
+    let wall_ms = wall.as_secs_f64() * 1e3;
+    let sum_ms = sum.as_secs_f64() * 1e3;
+    let max_ms = max.as_secs_f64() * 1e3;
+    let run = if wall_ms > 0.0 { (max_ms / wall_ms).min(1.0) } else { 0.0 };
+    let block = (1.0 - run).max(0.0);
+    let lock_wait = TOTAL.values[Metric::LockWait as usize].load(Relaxed) as f64 / 1e6;
+    let fence_wait = TOTAL.values[Metric::FenceWait as usize].load(Relaxed) as f64 / 1e6;
+    let event_wait = if idle_enabled() {
+        WAITS[Wait::Event as usize].load(Relaxed) as f64 / 1e6
+    } else {
+        0.0
+    };
+    let origin_wait = if idle_enabled() {
+        WAITS[Wait::Origin as usize].load(Relaxed) as f64 / 1e6
+    } else {
+        0.0
+    };
+    format!(
+        " title_cpu={sum_ms:.1} title_cpu_max={max_ms:.1} title_cpu_tid={max_tid} title_threads={n} title_run={run:.2} title_block={block:.2} title_lock_wait={lock_wait:.1} title_event_wait={event_wait:.1} title_fence_wait={fence_wait:.1} title_timer_wait={origin_wait:.1}"
+    )
+}
+
 /// One line after the title lock and present timer drop. Report before changing A/B settings.
 pub fn report(phase: Option<Phase>) {
     if !enabled() {
@@ -579,11 +626,12 @@ pub fn report(phase: Option<Phase>) {
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     let wall = now.duration_since(last.replace(now).unwrap_or(*ORIGIN.get().expect("enabled")));
+    let title = title_thread_report(wall);
     let snapshot = TOTAL.snapshot();
     let unions = intervals().present(host_clock(), phase_tag(phase, now, wall));
     let idle = if idle_enabled() { idle_report() } else { String::new() };
     let line = FrameLine { phase, now, wall, snapshot: &snapshot, unions: unions.as_ref() };
-    tracing::warn!("{line}{idle}");
+    tracing::warn!("{line}{title}{idle}");
 }
 
 #[cfg(test)]
@@ -604,6 +652,16 @@ mod tests {
         assert!(line(Some(1), 5015, 16).starts_with("frame time: wall=16.0 ab_phase=1 ab_settled=0 "));
         assert!(line(Some(1), 5016, 16).starts_with("frame time: wall=16.0 ab_phase=1 ab_settled=1 "));
         assert!(line(Some(2), 16, 16).starts_with("frame time: wall=16.0 ab_phase=2 ab_settled=0 "));
+    }
+
+    #[test]
+    fn title_thread_report_names_cpu_and_block_shares() {
+        let line = title_thread_report(Duration::from_millis(100));
+        assert!(line.contains(" title_cpu="), "{line}");
+        assert!(line.contains(" title_run="), "{line}");
+        assert!(line.contains(" title_block="), "{line}");
+        assert!(line.contains(" title_lock_wait="), "{line}");
+        assert!(line.contains(" title_threads="), "{line}");
     }
 
     #[test]

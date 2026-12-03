@@ -35,6 +35,13 @@ Commit times are `CACurrentMediaTime`, the clock of `GPUStartTime`. Off (`1` or 
 atomic load per command buffer and per pump. Test:
 `frame_time::tests::idle_gaps_are_split_into_waiting_for_the_cpu_and_the_gpus_own`.
 
+## Title-thread CPU (`=1` or `=2`)
+
+Also appended: `title_cpu` / `title_cpu_max` / `title_cpu_tid` / `title_threads` from
+`thread_info(THREAD_BASIC_INFO)` on TEB-bearing threads, `title_run` / `title_block` as the hottest
+thread's CPU share of wall, and `title_lock_wait` / `title_event_wait` / `title_fence_wait` /
+`title_timer_wait` for how that wall was blocked.
+
 ## Origin
 
 Frame time breakdown: #23. Idle split: roadmap item B1.2 (#745).

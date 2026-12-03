@@ -21,6 +21,11 @@ impl ThreadPort {
         ThreadPort(unsafe { mach_thread_self() })
     }
 
+    /// Mach send right for `thread_info` / suspend.
+    pub fn raw(self) -> u32 {
+        self.0
+    }
+
     pub fn suspend(&self) -> bool {
         // SAFETY: a thread port of this process.
         unsafe { thread_suspend(self.0) == 0 }

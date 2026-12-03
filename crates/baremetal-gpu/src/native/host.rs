@@ -5403,6 +5403,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
         waits: &[(&Rc<B::Fence>, u64)],
         signals: &[(&B::Fence, u64)],
     ) -> Result<(), String> {
+        // BAREMETAL_GPU_NULL=3: pay fills and raise signals; skip translate/mirror/encode.
+        if self.backend.drain_gpu_work() {
+            #[cfg(target_os = "macos")]
+            let _execute = Timer::counted(Metric::Execute, Metric::Executes);
+            self.submissions.set(self.submissions.get() + 1);
+            self.pay_fills_on_cpu(lists);
+            for (f, v) in signals {
+                self.backend.signal(f, *v);
+            }
+            let _ = (queue, waits);
+            return Ok(());
+        }
         #[cfg(target_os = "macos")]
         let _execute = Timer::counted(Metric::Execute, Metric::Executes);
         let _counted = super::descriptor_trace::Submission;

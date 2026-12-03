@@ -320,7 +320,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_DUMP_MESH_PAIRS` | string | unset | value | diagnostic | Directory for converted libraries and descriptors of mesh pipelines with a pixel stage, by outcome |
 | `BAREMETAL_FENCE_CLEAR_BLIT_WAVES` | bool | off | only 1 | experimental | Isolates clear and blit passes in fence wave mode (#712, expires 2026-12-16) (needs `BAREMETAL_FENCE_ON_BARRIER`) |
 | `BAREMETAL_FENCE_ON_BARRIER` | bool | off | only 1 | experimental | Chains passes with two-wave fence lists so compute and render passes with no barrier between them overlap |
-| `BAREMETAL_GPU_NULL` | int | 0 | value | experimental | 1: encode then skip commit and complete fences on the CPU; 2: encode then commit empty command buffers |
+| `BAREMETAL_GPU_NULL` | int | 0 | value | experimental | 1: encode then skip commit and complete fences on the CPU; 2: encode then commit empty command buffers; 3: discard submits with no translate/mirror/encode, CPU fences |
 | `BAREMETAL_HAZARD_UNTRACKED` | bool | off | only 1 | experimental | Creates buffers and textures Untracked and uses barrier-only fence waves so independent passes can overlap |
 | `BAREMETAL_METAL_FOLD_RENDER_CLEARS` | bool | off | only 1 | experimental | Folds full clears into the next draw pass when attachments and order match (#23, review by 2026-12-15) |
 | `BAREMETAL_METAL_REQUEST_RESIDENCY` | bool | off | number | experimental | Each heap's residency set calls requestResidency after each commit instead of being made resident again |
@@ -931,6 +931,13 @@ completed in the interval (not the presentation buffer), sorted by GPU start:
 Commit times are `CACurrentMediaTime`, the clock of `GPUStartTime`. Off (`1` or unset): one
 atomic load per command buffer and per pump. Test:
 `frame_time::tests::idle_gaps_are_split_into_waiting_for_the_cpu_and_the_gpus_own`.
+
+## Title-thread CPU (`=1` or `=2`)
+
+Also appended: `title_cpu` / `title_cpu_max` / `title_cpu_tid` / `title_threads` from
+`thread_info(THREAD_BASIC_INFO)` on TEB-bearing threads, `title_run` / `title_block` as the hottest
+thread's CPU share of wall, and `title_lock_wait` / `title_event_wait` / `title_fence_wait` /
+`title_timer_wait` for how that wall was blocked.
 
 ## Origin
 

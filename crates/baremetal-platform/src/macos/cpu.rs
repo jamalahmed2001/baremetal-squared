@@ -1,6 +1,7 @@
-//! Mach `HOST_CPU_LOAD_INFO` ticks, `getrusage(RUSAGE_SELF)` process CPU time and `getloadavg`.
+//! Mach `HOST_CPU_LOAD_INFO` ticks, `getrusage(RUSAGE_SELF)` process CPU time, `getloadavg`,
+//! and per-thread `thread_info(THREAD_BASIC_INFO)` CPU time for title threads.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 type KernReturn = i32;
@@ -8,6 +9,8 @@ type MachPort = u32;
 
 const KERN_SUCCESS: KernReturn = 0;
 const HOST_CPU_LOAD_INFO: i32 = 3;
+const THREAD_BASIC_INFO: i32 = 3;
+const THREAD_BASIC_INFO_COUNT: u32 = 10;
 const CPU_STATE_USER: usize = 0;
 const CPU_STATE_SYSTEM: usize = 1;
 const CPU_STATE_IDLE: usize = 2;
@@ -33,12 +36,42 @@ struct Rusage {
 
 const _: () = assert!(std::mem::size_of::<Rusage>() == 144);
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TimeValue {
+    seconds: i32,
+    microseconds: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ThreadBasicInfo {
+    user_time: TimeValue,
+    system_time: TimeValue,
+    cpu_usage: i32,
+    policy: i32,
+    run_state: i32,
+    flags: i32,
+    suspend_count: i32,
+    sleep_time: i32,
+}
+
+const _: () = assert!(std::mem::size_of::<ThreadBasicInfo>() == 40);
+
 unsafe extern "C" {
     fn mach_host_self() -> MachPort;
+    #[cfg(test)]
+    fn mach_thread_self() -> MachPort;
     fn host_statistics(
         host: MachPort,
         flavor: i32,
         info: *mut u32,
+        count: *mut u32,
+    ) -> KernReturn;
+    fn thread_info(
+        target: MachPort,
+        flavor: i32,
+        info: *mut i32,
         count: *mut u32,
     ) -> KernReturn;
     fn getrusage(who: i32, usage: *mut Rusage) -> i32;
@@ -122,6 +155,63 @@ pub fn logical_cores() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
+fn time_value_duration(tv: TimeValue) -> Option<Duration> {
+    let secs = u64::try_from(tv.seconds).ok()?;
+    let usecs = u64::try_from(tv.microseconds).ok()?;
+    Some(Duration::from_secs(secs) + Duration::from_micros(usecs))
+}
+
+/// Cumulative user + system CPU time of Mach thread `port` (`thread_info` / `THREAD_BASIC_INFO`).
+pub fn thread_cpu_time(port: MachPort) -> Option<Duration> {
+    let mut info = ThreadBasicInfo::default();
+    let mut count = THREAD_BASIC_INFO_COUNT;
+    // SAFETY: `info` is a writable `thread_basic_info` of `THREAD_BASIC_INFO_COUNT` ints.
+    let kr = unsafe {
+        thread_info(
+            port,
+            THREAD_BASIC_INFO,
+            (&raw mut info).cast::<i32>(),
+            &mut count,
+        )
+    };
+    if kr != KERN_SUCCESS || count < THREAD_BASIC_INFO_COUNT {
+        return None;
+    }
+    Some(time_value_duration(info.user_time)? + time_value_duration(info.system_time)?)
+}
+
+static TITLE_THREADS: Mutex<Vec<(u32, MachPort)>> = Mutex::new(Vec::new());
+
+/// Record a title (TEB-bearing) thread so frame-time can sample its CPU.
+pub fn register_title_thread(tid: u32, port: MachPort) {
+    let mut live = TITLE_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = live.iter_mut().find(|(t, _)| *t == tid) {
+        slot.1 = port;
+    } else {
+        live.push((tid, port));
+    }
+}
+
+/// Drop a title thread from the sample set when its TEB goes away.
+pub fn unregister_title_thread(tid: u32) {
+    TITLE_THREADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(t, _)| *t != tid);
+}
+
+/// `(tid, cumulative CPU)` for each live title thread that still answers `thread_info`.
+pub fn title_thread_cpu_times() -> Vec<(u32, Duration)> {
+    let ports: Vec<(u32, MachPort)> = TITLE_THREADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    ports
+        .into_iter()
+        .filter_map(|(tid, port)| thread_cpu_time(port).map(|cpu| (tid, cpu)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,5 +257,33 @@ mod tests {
             self_delta >= Duration::from_millis(15) && self_delta < Duration::from_secs(10),
             "unexpected process CPU delta {self_delta:?}"
         );
+    }
+
+    #[test]
+    fn thread_info_cpu_advances_on_this_thread() {
+        // SAFETY: mach_thread_self names the calling thread.
+        let self_port = unsafe { mach_thread_self() };
+        let t0 = thread_cpu_time(self_port).expect("THREAD_BASIC_INFO");
+        let start = Instant::now();
+        let mut acc = 1u64;
+        let t1 = loop {
+            for i in 1..50_000u64 {
+                acc = std::hint::black_box(acc.wrapping_mul(6364136223846793005).wrapping_add(i));
+            }
+            let t1 = thread_cpu_time(self_port).expect("THREAD_BASIC_INFO");
+            if t1.saturating_sub(t0) >= Duration::from_millis(5) || start.elapsed() >= Duration::from_secs(2)
+            {
+                break t1;
+            }
+        };
+        std::hint::black_box(acc);
+        assert!(
+            t1 > t0,
+            "thread CPU did not advance: before={t0:?} after={t1:?}"
+        );
+        register_title_thread(1, self_port);
+        let samples = title_thread_cpu_times();
+        assert!(samples.iter().any(|(tid, _)| *tid == 1));
+        unregister_title_thread(1);
     }
 }
