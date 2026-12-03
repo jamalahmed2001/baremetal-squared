@@ -3038,6 +3038,9 @@ impl GraphicsBackend for Metal {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
             let done = unsafe { done.as_ref() };
+            if done.error().is_none() {
+                crate::frame_replay::note_cb_gpu_secs(done.GPUEndTime() - done.GPUStartTime());
+            }
             if let Some(submission) = completed_commit.as_ref().and_then(|t| t.get()) {
                 frame_time::completed(
                     submission,
@@ -3333,6 +3336,9 @@ impl Metal {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
             let done = unsafe { done.as_ref() };
+            if done.error().is_none() {
+                crate::frame_replay::note_cb_gpu_secs(done.GPUEndTime() - done.GPUStartTime());
+            }
             if let Some(submission) = completed_commit.as_ref().and_then(|t| t.get()) {
                 frame_time::completed(
                     submission,

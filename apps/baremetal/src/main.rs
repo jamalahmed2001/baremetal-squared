@@ -169,6 +169,9 @@ enum Command {
         /// Rank each named switch off then on in this process (comma list).
         #[arg(long, value_delimiter = ',')]
         rank_switches: Vec<String>,
+        /// Run GPU floor modes a-e (`BAREMETAL_GPU_FLOOR=1`).
+        #[arg(long, default_value_t = false)]
+        floor: bool,
     },
 }
 
@@ -462,6 +465,7 @@ fn main() -> Result<()> {
             repeats,
             switches,
             rank_switches,
+            floor,
         } => {
             for sw in &switches {
                 let (k, v) = sw.split_once('=').unwrap_or((sw.as_str(), "1"));
@@ -472,6 +476,10 @@ fn main() -> Result<()> {
                 };
                 // SAFETY: CLI setup before Metal switch sites initialize.
                 unsafe { std::env::set_var(&key, v) };
+            }
+            if floor {
+                // SAFETY: CLI setup before Metal switch sites initialize.
+                unsafe { std::env::set_var("BAREMETAL_GPU_FLOOR", "1") };
             }
             let lines = if rank_switches.is_empty() {
                 baremetal_gpu::native::frame_capture::replay_report(&dir, repeats)

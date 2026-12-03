@@ -54,8 +54,9 @@ static WORLD: AtomicU64 = AtomicU64::new(0);
 static LAST_REC: AtomicU64 = AtomicU64::new(0);
 static FRAME_IDX: AtomicU64 = AtomicU64::new(0);
 static SUB_IDX: AtomicU64 = AtomicU64::new(0);
-static LIVE_GPU_NS: AtomicU64 = AtomicU64::new(0);
-static LIVE_GPU_N: AtomicU64 = AtomicU64::new(0);
+static FRAME_GPU_NS: AtomicU64 = AtomicU64::new(0);
+static FRAMES_GPU_SUM_NS: AtomicU64 = AtomicU64::new(0);
+static FRAMES_N: AtomicU64 = AtomicU64::new(0);
 
 static WRITER: Mutex<Option<Writer>> = Mutex::new(None);
 
@@ -310,13 +311,14 @@ impl Writer {
     fn mark_complete(&self) -> std::io::Result<()> {
         self.flush_index()?;
         self.flush_recipes()?;
-        let n = LIVE_GPU_N.load(Ordering::Relaxed);
-        let sum = LIVE_GPU_NS.load(Ordering::Relaxed);
+        end_frame_gpu();
+        let n = FRAMES_N.load(Ordering::Relaxed);
+        let sum = FRAMES_GPU_SUM_NS.load(Ordering::Relaxed);
         if n > 0 {
             let gpu_ms = (sum as f64 / n as f64) / 1_000_000.0;
             let _ = std::fs::write(
                 self.dir.join("live_gpu.json"),
-                format!("{{\n  \"gpu_ms\": {gpu_ms:.6},\n  \"samples\": {n}\n}}\n"),
+                format!("{{\n  \"gpu_ms\": {gpu_ms:.6},\n  \"frames\": {n}\n}}\n"),
             );
         }
         let _ = std::fs::remove_file(self.dir.join("resources").join("MISSING"));
@@ -337,13 +339,21 @@ pub fn enabled() -> bool {
     config().is_some()
 }
 
-/// Record one live frame's GPU time (ns) while the capture window is open.
+/// Record one live command buffer's GPU time (ns) while the capture window is open.
 pub fn note_live_gpu_ns(ns: u64) {
     if !capturing() || ns == 0 {
         return;
     }
-    LIVE_GPU_NS.fetch_add(ns, Ordering::Relaxed);
-    LIVE_GPU_N.fetch_add(1, Ordering::Relaxed);
+    FRAME_GPU_NS.fetch_add(ns, Ordering::Relaxed);
+}
+
+fn end_frame_gpu() {
+    let ns = FRAME_GPU_NS.swap(0, Ordering::Relaxed);
+    if ns == 0 {
+        return;
+    }
+    FRAMES_GPU_SUM_NS.fetch_add(ns, Ordering::Relaxed);
+    FRAMES_N.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Advance the world-present counter and open/close the capture window.
@@ -398,6 +408,7 @@ pub fn on_present(recorded: u64) {
         *guard = None;
         return;
     }
+    end_frame_gpu();
     FRAME_IDX.fetch_add(1, Ordering::Relaxed);
     SUB_IDX.store(0, Ordering::Relaxed);
 }
@@ -853,6 +864,14 @@ pub fn resource_bytes_ready(dir: &Path) -> bool {
 pub fn replay_report(dir: &Path, repeats: u32) -> Result<Vec<String>, String> {
     let summary = summarise(dir)?;
     let mut lines = vec![format!("capture: {summary}")];
+    #[cfg(target_os = "macos")]
+    {
+        match baremetal_metal::frame_replay::seal_resources_if_ready(dir) {
+            Ok(true) => lines.push("resources: sealed complete marker from index+recipes".into()),
+            Ok(false) => {}
+            Err(e) => lines.push(format!("resources: seal skipped: {e}")),
+        }
+    }
     let ready = resource_bytes_ready(dir);
     lines.push(format!("resources_complete={ready}"));
     if !ready {
@@ -969,6 +988,14 @@ mod tests {
         assert!(config().is_none(), "tests do not set BAREMETAL_FRAME_CAPTURE");
         assert!(!enabled());
         assert!(!capturing());
+    }
+
+    #[test]
+    fn gpu_floor_switch_defaults_off() {
+        assert!(
+            !baremetal_core::switch_on!(baremetal_core::switches::GPU_FLOOR),
+            "BAREMETAL_GPU_FLOOR must default off"
+        );
     }
 
     #[test]

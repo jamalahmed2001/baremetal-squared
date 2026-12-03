@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -11,10 +12,37 @@ use baremetal_backend::resources::{
 };
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLBuffer, MTLResource, MTLTexture};
+use objc2_foundation::NSString;
+use objc2_metal::{
+    MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLComputePipelineState, MTLResource, MTLTexture,
+};
 
 use crate::gfx::{Heap, Texture};
-use crate::metal::{Buffer, Metal, Pipeline};
+use crate::metal::{Buffer, Metal, Pipeline, Queue};
+
+static CB_GPU_NS: AtomicU64 = AtomicU64::new(0);
+static CB_GPU_ON: AtomicBool = AtomicBool::new(false);
+
+pub fn note_cb_gpu_secs(secs: f64) {
+    if !CB_GPU_ON.load(Ordering::Relaxed) || !(secs.is_finite() && secs > 0.0) {
+        return;
+    }
+    let ns = (secs * 1e9) as u64;
+    CB_GPU_NS.fetch_add(ns, Ordering::Relaxed);
+}
+
+fn cb_gpu_enable(on: bool) {
+    CB_GPU_ON.store(on, Ordering::Relaxed);
+    CB_GPU_NS.store(0, Ordering::Relaxed);
+}
+
+fn cb_gpu_take_ms() -> f64 {
+    CB_GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6
+}
+
+pub fn gpu_floor_asked() -> bool {
+    baremetal_core::switch_on!(baremetal_core::switches::GPU_FLOOR)
+}
 
 fn pipe_dxil() -> &'static Mutex<HashMap<usize, PipeBytes>> {
     static PIPE_DXIL: OnceLock<Mutex<HashMap<usize, PipeBytes>>> = OnceLock::new();
@@ -212,6 +240,7 @@ pub struct ReplayHeap {
     pub entries: Vec<(usize, u32, [u64; 3])>,
 }
 
+#[derive(Clone)]
 pub struct ReplayDispatch {
     pub pipe_id: u32,
     pub root: Vec<u8>,
@@ -222,6 +251,7 @@ pub struct ReplayDispatch {
     pub barrier_before: bool,
 }
 
+#[derive(Clone)]
 pub struct ReplayPassOwned {
     pub kind: String,
     pub dispatches: Vec<ReplayDispatch>,
@@ -268,8 +298,45 @@ fn heap_kind_from(s: &str) -> HeapKind {
     }
 }
 
+pub fn seal_resources_if_ready(dir: &Path) -> Result<bool, String> {
+    let res = dir.join("resources");
+    if res.join("complete").is_file() {
+        return Ok(false);
+    }
+    if !res.join("index.json").is_file() || !res.join("recipes.jsonl").is_file() {
+        return Err("resources/index.json or recipes.jsonl missing".into());
+    }
+    let index = std::fs::read_to_string(res.join("index.json")).map_err(|e| e.to_string())?;
+    let mut n = 0u32;
+    for line in index.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let kind = parts.next().unwrap_or("");
+        let id: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        if matches!(kind, "buffer" | "texture" | "pipe") {
+            let bin = res.join(format!("id_{id:04}.bin"));
+            if !bin.is_file() {
+                return Err(format!("missing blob for {kind} {id}"));
+            }
+        }
+        n = n.max(id);
+    }
+    std::fs::write(
+        res.join("complete"),
+        format!("ok sealed_offline resources={n}\n"),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 pub fn load_replay_capture(dir: &Path) -> Result<ReplayCapture, String> {
     let res = dir.join("resources");
+    if !res.join("complete").is_file() {
+        let _ = seal_resources_if_ready(dir)?;
+    }
     if !res.join("complete").is_file() {
         return Err("resources/complete missing".into());
     }
@@ -486,15 +553,19 @@ fn patch_root_args(root: &mut [u8], old_bases: &[(u64, u64, usize)]) {
     }
 }
 
-pub fn replay_gpu(dir: &Path, repeats: u32) -> Result<Vec<String>, String> {
-    let cap = load_replay_capture(dir)?;
-    if cap.submissions.is_empty() {
-        return Err("no recipes.jsonl submissions to replay".into());
-    }
-    // SAFETY: replay process; set before Metal switch sites initialize.
-    unsafe { std::env::set_var("BAREMETAL_PASS_TIMING", "1") };
+struct ReplayBuilt {
+    metal: Metal,
+    buf_map: HashMap<u32, Buffer>,
+    pipe_map: HashMap<u32, Pipeline>,
+    heap_map: HashMap<u32, Heap>,
+    old_bases: Vec<(u64, u64, usize)>,
+    pipe_names: HashMap<u32, String>,
+    compute_passes: Vec<ReplayPassOwned>,
+    skipped_non_compute: HashMap<String, usize>,
+}
+
+fn build_replay(cap: &ReplayCapture) -> Result<ReplayBuilt, String> {
     let metal = Metal::new()?;
-    let queue = metal.create_queue()?;
     let mut buf_map: HashMap<u32, Buffer> = HashMap::new();
     let mut old_bases: Vec<(u64, u64, usize)> = Vec::new();
     for b in &cap.buffers {
@@ -522,7 +593,9 @@ pub fn replay_gpu(dir: &Path, repeats: u32) -> Result<Vec<String>, String> {
         tex_map.insert(t.id, tex);
     }
     let mut pipe_map: HashMap<u32, Pipeline> = HashMap::new();
+    let mut pipe_names: HashMap<u32, String> = HashMap::new();
     for p in &cap.pipes {
+        pipe_names.insert(p.id, p.name.clone());
         if p.dxil.is_empty() {
             continue;
         }
@@ -549,78 +622,204 @@ pub fn replay_gpu(dir: &Path, repeats: u32) -> Result<Vec<String>, String> {
         }
         heap_map.insert(h.id, heap);
     }
-
-    let mut timing = ReplayTiming::default();
-    let repeats = repeats.max(1);
-    for _ in 0..repeats {
-        let mut frame_ms = 0.0f64;
-        for sub in &cap.submissions {
-            let mut owned_roots: Vec<Vec<u8>> = Vec::new();
-            let mut dispatches_store: Vec<Vec<Dispatch<'_, Metal>>> = Vec::new();
-            for p in &sub.passes {
-                if p.kind != "compute" {
-                    continue;
-                }
-                let mut ds = Vec::new();
-                for d in &p.dispatches {
-                    let Some(pipe) = pipe_map.get(&d.pipe_id) else {
-                        continue;
-                    };
-                    let mut root = d.root.clone();
-                    patch_root_args(&mut root, &old_bases);
-                    owned_roots.push(root);
-                    let root_ref = owned_roots.last().unwrap().clone();
-                    let resources: Vec<&Buffer> = d
-                        .resource_ids
-                        .iter()
-                        .filter_map(|id| buf_map.get(id))
-                        .collect();
-                    let heaps = Heaps {
-                        resource: d.heap_ids.0.and_then(|id| heap_map.get(&id)),
-                        sampler: d.heap_ids.1.and_then(|id| heap_map.get(&id)),
-                    };
-                    ds.push(Dispatch {
-                        pipeline: pipe,
-                        root: RootArgs(root_ref),
-                        resources,
-                        heaps,
-                        heap_access: Default::default(),
-                        groups: d.groups,
-                        threads_per_group: d.threads_per_group,
-                        indirect: None,
-                        count: None,
-                        barrier_before: d.barrier_before,
-                    });
-                }
-                if !ds.is_empty() {
-                    dispatches_store.push(ds);
-                }
+    let mut compute_passes = Vec::new();
+    let mut skipped_non_compute: HashMap<String, usize> = HashMap::new();
+    for sub in &cap.submissions {
+        for p in &sub.passes {
+            if p.kind == "compute" {
+                compute_passes.push(p.clone());
+            } else {
+                *skipped_non_compute.entry(p.kind.clone()).or_default() += 1;
             }
-            if dispatches_store.is_empty() {
-                continue;
-            }
-            let passes: Vec<Pass<'_, Metal>> = dispatches_store
-                .iter()
-                .map(|ds| Pass::Compute(ds.as_slice()))
-                .collect();
-            let t0 = std::time::Instant::now();
-            let work = PassSubmission {
-                waits: &[],
-                passes: &passes,
-                signals: &[],
-            };
-            let _ = metal.submit_passes(&queue, &work);
-            std::thread::sleep(Duration::from_millis(2));
-            frame_ms += t0.elapsed().as_secs_f64() * 1000.0;
         }
-        timing.frame_ms.push(frame_ms);
     }
+    Ok(ReplayBuilt {
+        metal,
+        buf_map,
+        pipe_map,
+        heap_map,
+        old_bases,
+        pipe_names,
+        compute_passes,
+        skipped_non_compute,
+    })
+}
 
+fn drain_queue_gpu_ms(queue: &Queue) -> f64 {
+    let Some(cb) = queue.0.commandBuffer() else {
+        std::thread::sleep(Duration::from_millis(2));
+        return cb_gpu_take_ms();
+    };
+    let n = queue.3.get();
+    if n > 0 {
+        cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), n);
+    }
+    cb.setLabel(Some(&NSString::from_str("replay-drain")));
+    cb.commit();
+    cb.waitUntilCompleted();
+    cb_gpu_take_ms()
+}
+
+fn make_dispatch<'a>(
+    built: &'a ReplayBuilt,
+    d: &ReplayDispatch,
+    force_barrier: Option<bool>,
+    owned_roots: &mut Vec<Vec<u8>>,
+) -> Option<Dispatch<'a, Metal>> {
+    let pipe = built.pipe_map.get(&d.pipe_id)?;
+    if d.groups == [0, 0, 0] {
+        return None;
+    }
+    let mut root = d.root.clone();
+    patch_root_args(&mut root, &built.old_bases);
+    owned_roots.push(root);
+    let root_ref = owned_roots.last().unwrap().clone();
+    let resources: Vec<&Buffer> = d
+        .resource_ids
+        .iter()
+        .filter_map(|id| built.buf_map.get(id))
+        .collect();
+    let heaps = Heaps {
+        resource: d.heap_ids.0.and_then(|id| built.heap_map.get(&id)),
+        sampler: d.heap_ids.1.and_then(|id| built.heap_map.get(&id)),
+    };
+    Some(Dispatch {
+        pipeline: pipe,
+        root: RootArgs(root_ref),
+        resources,
+        heaps,
+        heap_access: Default::default(),
+        groups: d.groups,
+        threads_per_group: d.threads_per_group,
+        indirect: None,
+        count: None,
+        barrier_before: force_barrier.unwrap_or(d.barrier_before),
+    })
+}
+
+fn submit_pass_lists(
+    built: &ReplayBuilt,
+    queue: &Queue,
+    pass_lists: &[Vec<ReplayDispatch>],
+    strip_barriers: bool,
+) -> f64 {
+    cb_gpu_enable(true);
+    let _ = cb_gpu_take_ms();
+    let mut owned_roots: Vec<Vec<u8>> = Vec::new();
+    let mut store: Vec<Vec<Dispatch<'_, Metal>>> = Vec::new();
+    for list in pass_lists {
+        let mut ds = Vec::new();
+        for d in list {
+            let force = if strip_barriers { Some(false) } else { None };
+            if let Some(disp) = make_dispatch(built, d, force, &mut owned_roots) {
+                ds.push(disp);
+            }
+        }
+        if !ds.is_empty() {
+            store.push(ds);
+        }
+    }
+    if store.is_empty() {
+        return 0.0;
+    }
+    let passes: Vec<Pass<'_, Metal>> = store.iter().map(|ds| Pass::Compute(ds.as_slice())).collect();
+    let work = PassSubmission {
+        waits: &[],
+        passes: &passes,
+        signals: &[],
+    };
+    let _ = built.metal.submit_passes(queue, &work);
+    drain_queue_gpu_ms(queue)
+}
+
+fn submit_each_pass_alone_sum(
+    built: &ReplayBuilt,
+    queue: &Queue,
+    pass_lists: &[Vec<ReplayDispatch>],
+) -> f64 {
+    cb_gpu_enable(true);
+    let _ = cb_gpu_take_ms();
+    let mut owned_roots: Vec<Vec<u8>> = Vec::new();
+    for list in pass_lists {
+        let mut ds = Vec::new();
+        for d in list {
+            if let Some(disp) = make_dispatch(built, d, None, &mut owned_roots) {
+                ds.push(disp);
+            }
+        }
+        if ds.is_empty() {
+            continue;
+        }
+        let passes = [Pass::Compute(ds.as_slice())];
+        let work = PassSubmission {
+            waits: &[],
+            passes: &passes,
+            signals: &[],
+        };
+        let _ = built.metal.submit_passes(queue, &work);
+    }
+    drain_queue_gpu_ms(queue)
+}
+
+fn pass_lists_as_captured(passes: &[ReplayPassOwned]) -> Vec<Vec<ReplayDispatch>> {
+    passes
+        .iter()
+        .filter(|p| p.kind == "compute")
+        .map(|p| p.dispatches.clone())
+        .filter(|d| !d.is_empty())
+        .collect()
+}
+
+fn flat_dispatches(passes: &[ReplayPassOwned]) -> Vec<ReplayDispatch> {
+    passes
+        .iter()
+        .filter(|p| p.kind == "compute")
+        .flat_map(|p| p.dispatches.iter().cloned())
+        .collect()
+}
+
+fn pipe_occupancy(pipe: &Pipeline) -> (usize, usize) {
+    (
+        pipe.0.maxTotalThreadsPerThreadgroup() as usize,
+        pipe.0.threadExecutionWidth() as usize,
+    )
+}
+
+fn band_line(label: &str, samples: &[f64]) -> String {
+    let (mn, med, mx) = ReplayTiming::noise_band(samples);
+    format!("{label} min={mn:.3} median={med:.3} max={mx:.3} n={}", samples.len())
+}
+
+pub fn replay_gpu(dir: &Path, repeats: u32) -> Result<Vec<String>, String> {
+    if gpu_floor_asked() {
+        return replay_gpu_floor(dir, repeats);
+    }
+    replay_gpu_baseline(dir, repeats)
+}
+
+fn replay_gpu_baseline(dir: &Path, repeats: u32) -> Result<Vec<String>, String> {
+    let cap = load_replay_capture(dir)?;
+    if cap.submissions.is_empty() {
+        return Err("no recipes.jsonl submissions to replay".into());
+    }
+    // SAFETY: replay process; set before Metal switch sites initialize.
+    unsafe { std::env::set_var("BAREMETAL_PASS_TIMING", "1") };
+    let built = build_replay(&cap)?;
+    let queue = built.metal.create_queue()?;
+    let lists = pass_lists_as_captured(&built.compute_passes);
+    let repeats = repeats.max(1);
+    let mut timing = ReplayTiming::default();
+    for _ in 0..repeats {
+        timing.frame_ms.push(submit_pass_lists(&built, &queue, &lists, false));
+    }
     let (fmin, fmed, fmax) = ReplayTiming::noise_band(&timing.frame_ms);
+    let skipped: usize = built.skipped_non_compute.values().sum();
     let mut lines = vec![
         format!(
-            "replay_submissions={} buffers={} textures={} pipes={} heaps={}",
+            "replay_submissions={} compute_passes={} skipped_non_compute={} buffers={} textures={} pipes={} heaps={}",
             cap.submissions.len(),
+            built.compute_passes.len(),
+            skipped,
             cap.buffers.len(),
             cap.textures.len(),
             cap.pipes.len(),
@@ -628,10 +827,22 @@ pub fn replay_gpu(dir: &Path, repeats: u32) -> Result<Vec<String>, String> {
         ),
         format!("repeats={repeats}"),
         format!("frame_gpu_ms min={fmin:.3} median={fmed:.3} max={fmax:.3}"),
+        format!(
+            "coverage: compute-only resubmit; non_compute_passes={:?}",
+            built.skipped_non_compute
+        ),
     ];
     if let Some(live) = cap.live_gpu_ms {
-        let delta = ((fmed - live) / live * 100.0).abs();
-        let gate = if delta <= 10.0 { "PASS" } else { "FAIL" };
+        let delta = if live > 0.0 {
+            ((fmed - live) / live * 100.0).abs()
+        } else {
+            100.0
+        };
+        let gate = if live > 1.0 && delta <= 10.0 {
+            "PASS"
+        } else {
+            "FAIL"
+        };
         lines.push(format!(
             "gate: {gate} replay_median={fmed:.3} live_gpu={live:.3} delta_pct={delta:.2}"
         ));
@@ -641,6 +852,147 @@ pub fn replay_gpu(dir: &Path, repeats: u32) -> Result<Vec<String>, String> {
     for (i, ms) in timing.frame_ms.iter().enumerate() {
         lines.push(format!("repeat[{i}] frame_ms={ms:.3}"));
     }
+    Ok(lines)
+}
+
+/// Modes (a)-(e): baseline, no-sync concurrent, pass-alone sum, top programs, dual queue.
+pub fn replay_gpu_floor(dir: &Path, repeats: u32) -> Result<Vec<String>, String> {
+    let cap = load_replay_capture(dir)?;
+    if cap.submissions.is_empty() {
+        return Err("no recipes.jsonl submissions to replay".into());
+    }
+    // SAFETY: floor suite needs concurrent encoders and no inferred buffer barriers.
+    unsafe {
+        std::env::set_var("BAREMETAL_PASS_TIMING", "1");
+        std::env::set_var("BAREMETAL_CONCURRENT_COMPUTE", "1");
+    }
+    let built = build_replay(&cap)?;
+    let queue = built.metal.create_queue()?;
+    let repeats = repeats.max(1);
+    let lists = pass_lists_as_captured(&built.compute_passes);
+    let flat = flat_dispatches(&built.compute_passes);
+    let direct_n = flat.iter().filter(|d| d.groups != [0, 0, 0]).count();
+    let indirect_n = flat.len().saturating_sub(direct_n);
+    let skipped: usize = built.skipped_non_compute.values().sum();
+
+    let mut lines = vec![
+        format!(
+            "gpu_floor: compute_passes={} direct_dispatches={} skipped_indirect={} skipped_non_compute={:?} live_gpu={:?}",
+            built.compute_passes.len(),
+            direct_n,
+            indirect_n,
+            built.skipped_non_compute,
+            cap.live_gpu_ms
+        ),
+        format!("repeats={repeats}"),
+        "note: render/blit/mesh recipes are meta-only; (a) covers compute GPU work only".into(),
+    ];
+
+    // (a) as captured
+    let mut a_samples = Vec::new();
+    for _ in 0..repeats {
+        a_samples.push(submit_pass_lists(&built, &queue, &lists, false));
+    }
+    lines.push(band_line("a_baseline_ms", &a_samples));
+    let a_med = ReplayTiming::noise_band(&a_samples).1;
+
+    // (b) barriers stripped, one concurrent wave
+    let mut no_sync_lists = vec![flat
+        .iter()
+        .filter(|d| d.groups != [0, 0, 0])
+        .cloned()
+        .map(|mut d| {
+            d.barrier_before = false;
+            d
+        })
+        .collect::<Vec<_>>()];
+    if no_sync_lists[0].is_empty() {
+        no_sync_lists.clear();
+    }
+    let mut b_samples = Vec::new();
+    for _ in 0..repeats {
+        b_samples.push(submit_pass_lists(&built, &queue, &no_sync_lists, true));
+    }
+    lines.push(band_line("b_nosync_concurrent_ms", &b_samples));
+    let b_med = ReplayTiming::noise_band(&b_samples).1;
+
+    // (c) each pass alone, summed (separate CBs, one drain)
+    let mut c_samples = Vec::new();
+    for _ in 0..repeats {
+        c_samples.push(submit_each_pass_alone_sum(&built, &queue, &lists));
+    }
+    lines.push(band_line("c_pass_alone_sum_ms", &c_samples));
+    let c_med = ReplayTiming::noise_band(&c_samples).1;
+    let launch_vs_exec = if c_med > 0.0 {
+        ((c_med - a_med) / c_med * 100.0).max(0.0)
+    } else {
+        0.0
+    };
+    lines.push(format!(
+        "launch_vs_exec: alone_sum={c_med:.3} baseline={a_med:.3} alone_overhead_pct={launch_vs_exec:.1} (higher alone_sum means launch/no-overlap cost)"
+    ));
+
+    // (d) top 10 programs: group dispatches by pipe, replay each program alone
+    let mut by_pipe_disp: HashMap<u32, Vec<ReplayDispatch>> = HashMap::new();
+    for d in &flat {
+        if d.groups == [0, 0, 0] {
+            continue;
+        }
+        by_pipe_disp.entry(d.pipe_id).or_default().push(d.clone());
+    }
+    let mut ranked: Vec<(u32, f64, usize, [usize; 3])> = Vec::new();
+    for (pid, disps) in &by_pipe_disp {
+        let n = disps.len();
+        let threads = disps.first().map(|d| d.threads_per_group).unwrap_or([1, 1, 1]);
+        let ms = submit_pass_lists(&built, &queue, &[disps.clone()], false);
+        ranked.push((*pid, ms, n, threads));
+    }
+    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    lines.push("d_top_programs:".into());
+    for (rank, (pid, ms, n, threads)) in ranked.iter().take(10).enumerate() {
+        let name = built
+            .pipe_names
+            .get(pid)
+            .cloned()
+            .unwrap_or_else(|| format!("pipe{pid}"));
+        let (max_tg, width) = built
+            .pipe_map
+            .get(pid)
+            .map(pipe_occupancy)
+            .unwrap_or((0, 0));
+        let per = if *n > 0 { ms / *n as f64 } else { 0.0 };
+        let tg = threads[0].saturating_mul(threads[1]).saturating_mul(threads[2]);
+        lines.push(format!(
+            "  #{rank} {name} pipe={pid} alone_ms={ms:.3} dispatches={n} ms_per_dispatch={per:.4} threads_per_group={tg} maxTotalThreadsPerThreadgroup={max_tg} threadExecutionWidth={width}"
+        ));
+    }
+
+    // (e) two halves on two queues
+    let mid = lists.len() / 2;
+    let left = lists[..mid].to_vec();
+    let right = lists[mid..].to_vec();
+    let queue2 = built.metal.create_queue()?;
+    let mut e_samples = Vec::new();
+    for _ in 0..repeats {
+        // Dual-queue floor: each half on its own queue; overlapped frame time is max(half).
+        let left_ms = submit_pass_lists(&built, &queue, &left, false);
+        let right_ms = submit_pass_lists(&built, &queue2, &right, false);
+        e_samples.push(left_ms.max(right_ms));
+    }
+    lines.push(band_line("e_dual_queue_maxhalf_ms", &e_samples));
+    let e_med = ReplayTiming::noise_band(&e_samples).1;
+
+    let floor = b_med.min(e_med).min(a_med);
+    lines.push(format!(
+        "table: a_baseline={a_med:.3} b_nosync={b_med:.3} c_alone_sum={c_med:.3} e_dual={e_med:.3} floor={floor:.3}"
+    ));
+    let sync_alone_reaches_33 = b_med > 0.0 && b_med <= 33.0;
+    let needs_shader = !sync_alone_reaches_33;
+    lines.push(format!(
+        "verdict: floor_ms={floor:.3} sync_removal_floor_ms={b_med:.3} launch_overhead_pct={launch_vs_exec:.1} reach_33ms_by_sync_alone={} needs_shader_or_dispatch_cuts={} skipped_non_compute={skipped} (ASSUMED compute dominates live gpu passtime)",
+        if sync_alone_reaches_33 { "yes" } else { "no" },
+        if needs_shader { "yes" } else { "no" }
+    ));
     Ok(lines)
 }
 
@@ -666,5 +1018,23 @@ mod tests {
     fn noise_band_orders() {
         let (mn, med, mx) = ReplayTiming::noise_band(&[3.0, 1.0, 2.0]);
         assert_eq!((mn, med, mx), (1.0, 2.0, 3.0));
+    }
+
+    #[test]
+    fn gpu_floor_off_by_default() {
+        assert!(
+            !gpu_floor_asked(),
+            "BAREMETAL_GPU_FLOOR must default off in tests"
+        );
+    }
+
+    #[test]
+    fn seal_requires_index() {
+        let dir = std::env::temp_dir().join(format!("bm-floor-seal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = seal_resources_if_ready(&dir).unwrap_err();
+        assert!(err.contains("missing"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

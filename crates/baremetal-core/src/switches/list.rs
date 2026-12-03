@@ -33,6 +33,8 @@ super::switches! {
         "<dir>,<skip>,<count> or <dir>,<first>-<last>: capture world-frame GPU submissions for offline replay (outside the repo)";
     FRAME_DUMP: String = "unset", App, Diagnostic, Value,
         "<seconds>,<file.ppm>: after that many seconds, logs frame and shader counts and saves the last frame as PPM";
+    GPU_FLOOR: Bool = "off", Gpu, Diagnostic, OnlyOne,
+        "1: frame-replay runs sync-floor modes a-e (baseline, no barriers, pass-alone sum, top programs, dual queue)";
     LIFT_DIR: String = "unset", App, Experimental, Value,
         "Folder of the recompiled title units (<name>/lib<name>.dylib, rt/librt.dylib) for the arm64 host";
     LIFT_JOBS: Int = "all cores", App, Stable, Value,
