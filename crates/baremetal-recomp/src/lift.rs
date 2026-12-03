@@ -1135,6 +1135,20 @@ fn env_on(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| v != "0" && v != "false")
 }
 
+/// Hot VEX/SSE helpers with a NEON body in librt (`rt_simd.c`) when `BAREMETAL_LIFT_NATIVE_SIMD=1`.
+/// Default stays `h_*` so flag-off C matches today.
+pub(super) fn vec_helper(h_name: &str) -> String {
+    const NATIVE: &[&str] = &[
+        "h_vaddps", "h_vsubps", "h_vmulps", "h_vaddss", "h_vsubss", "h_vmulss", "h_vxorps",
+        "h_vandps", "h_vpxor", "h_vshufps", "h_vblendps", "h_vblendvps", "h_vhaddps",
+    ];
+    if env_on("BAREMETAL_LIFT_NATIVE_SIMD") && NATIVE.iter().any(|&n| n == h_name) {
+        format!("n_{}", &h_name[2..])
+    } else {
+        h_name.to_string()
+    }
+}
+
 /// GPRs, XMM lows, and YMM highs named by the function (bit `i` is `r{i}` / `x{i}` / `xh{i}`).
 fn live_masks(ins: &[Instruction]) -> (u16, u16, u16) {
     use iced_x86::FlowControl as FC;

@@ -11,7 +11,7 @@ lift="$tmp/lift files"
 export fixture="$tmp" PATH="$tmp/bin:$PATH"
 mkdir -p "$repo/tools/macos" "$repo/crates/baremetal-recomp/src" "$dump" "$tmp/bin" "$tmp/target/release/examples"
 cp "$script" "$repo/tools/macos/lift-all.sh"
-touch "$repo/crates/baremetal-recomp/src/"{rt_host.c,rt_unit.c}
+touch "$repo/crates/baremetal-recomp/src/"{rt_host.c,rt_fma.c,rt_simd.c,rt_unit.c}
 touch "$dump"/sample.exe "$dump"/helper.dll
 
 cat > "$tmp/bin/rustup" <<'FIXTURE'

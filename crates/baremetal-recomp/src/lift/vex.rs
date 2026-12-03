@@ -21,9 +21,9 @@ fn vreg(r: Register) -> R<(usize, bool)> {
     }
 }
 
-/// `h_<mnemonic>` in the runtime header.
+/// `h_<mnemonic>` in the runtime header (or `n_*` under BAREMETAL_LIFT_NATIVE_SIMD).
 fn h(m: M) -> String {
-    format!("h_{}", format!("{m:?}").to_lowercase())
+    super::vec_helper(&format!("h_{}", format!("{m:?}").to_lowercase()))
 }
 
 fn imm8(i: &Instruction) -> u32 {
@@ -221,7 +221,7 @@ impl L<'_> {
             | M::Vpblendd | M::Vblendpd | M::Vshufpd | M::Vpclmulqdq | M::Vdpps => {
                 let v = imm();
                 let (helper, lo, hi) = match m {
-                    M::Vblendps | M::Vpblendd => ("h_vblendps".to_string(), v & 15, v >> 4),
+                    M::Vblendps | M::Vpblendd => (super::vec_helper("h_vblendps"), v & 15, v >> 4),
                     M::Vblendpd => (hn, v & 3, v >> 2),
                     M::Vshufpd => (hn, v & 3, v >> 2),
                     _ => (hn, v, v),

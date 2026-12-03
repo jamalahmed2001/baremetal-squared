@@ -347,6 +347,21 @@ X128 n_fma_sd(X128 d, X128 a, X128 b, X128 c, int ng, int sc);
 X128 n_fmas_ps(X128 a, X128 b, X128 c, int sub);
 X128 n_fmas_pd(X128 a, X128 b, X128 c, int sub);
 
+/* BAREMETAL_LIFT_NATIVE_SIMD=1: NEON bodies in librt rt_simd.c; same NaN/sat rules as h_v*. */
+X128 n_vaddps(X128 a, X128 b);
+X128 n_vsubps(X128 a, X128 b);
+X128 n_vmulps(X128 a, X128 b);
+X128 n_vaddss(X128 a, X128 b);
+X128 n_vsubss(X128 a, X128 b);
+X128 n_vmulss(X128 a, X128 b);
+X128 n_vxorps(X128 a, X128 b);
+X128 n_vandps(X128 a, X128 b);
+X128 n_vpxor(X128 a, X128 b);
+X128 n_vshufps(X128 a, X128 b, int m);
+X128 n_vblendps(X128 a, X128 b, int m);
+X128 n_vblendvps(X128 a, X128 b, X128 m);
+X128 n_vhaddps(X128 a, X128 b);
+
 /* ---- AES-NI, PCLMULQDQ, phminposuw, SSE4a ----
  * On arm64 AES and carry-less multiply are the ARM crypto extensions (the `aes` feature covers
  * PMULL.64). x86 AESENC is ShiftRows/SubBytes/MixColumns then xor key; ARM AESE xors the key first

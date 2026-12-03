@@ -298,7 +298,7 @@ trap 'rm -f "$stamp"' EXIT
     rm -f "$stamp.identity"
   else
     printf '%s\n' "$compiler_key"
-    shasum -a 256 "$ROOT/tools/macos/lift-all.sh" "$RECOMP" "$runtime/rt_host.c" "$runtime/rt_fma.c" "$runtime/rt_unit.c" "${inputs[@]}" ${known_files[@]+"${known_files[@]}"}
+    shasum -a 256 "$ROOT/tools/macos/lift-all.sh" "$RECOMP" "$runtime/rt_host.c" "$runtime/rt_fma.c" "$runtime/rt_simd.c" "$runtime/rt_unit.c" "${inputs[@]}" ${known_files[@]+"${known_files[@]}"}
   fi
   if [[ -f "$LIFT/runtime-seeds.txt" ]]; then
     awk 'NF >= 2 { print $1, $2 }' "$LIFT/runtime-seeds.txt" | sort -u
@@ -336,8 +336,9 @@ done
 log "runtime"
 cp "$runtime/rt_host.c" "$LIFT/rt/rt_host.c"
 cp "$runtime/rt_fma.c" "$LIFT/rt/rt_fma.c"
+cp "$runtime/rt_simd.c" "$LIFT/rt/rt_simd.c"
 cp "$LIFT/${stems[0]}/rt.h" "$LIFT/rt/rt.h"
-clang "${CFLAGS[@]}" -DRT_MULTI -dynamiclib "$LIFT/rt/rt_host.c" "$LIFT/rt/rt_fma.c" -o "$LIFT/rt/librt.dylib"
+clang "${CFLAGS[@]}" -DRT_MULTI -dynamiclib "$LIFT/rt/rt_host.c" "$LIFT/rt/rt_fma.c" "$LIFT/rt/rt_simd.c" -o "$LIFT/rt/librt.dylib"
 
 log "compile with $JOBS jobs"
 export CF="${CFLAGS[*]}"

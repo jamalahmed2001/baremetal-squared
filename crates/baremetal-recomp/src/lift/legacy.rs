@@ -141,7 +141,7 @@ const EXT: &[(&str, u32)] = &[
 ];
 
 fn vh(name: &str) -> String {
-    format!("h_v{}", name.to_lowercase())
+    super::vec_helper(&format!("h_v{}", name.to_lowercase()))
 }
 
 impl L<'_> {
