@@ -10,6 +10,7 @@ use iced_x86::{ConditionCode, Instruction, InstructionInfoFactory, Mnemonic, OpK
 pub const RT_HEADER: &str = concat!(include_str!("rt.h"), include_str!("rt_vec.h"));
 
 mod bits;
+mod call_live;
 mod legacy;
 mod vex;
 
@@ -42,6 +43,8 @@ pub struct Ctx<'a> {
     pub image_base: u64,
     /// Is this VA the start of a function in the unit (direct call target)?
     pub is_func: &'a (dyn Fn(u64) -> bool + Sync),
+    /// BAREMETAL_LIFT_ABI_SPILL: true if the callee at that VA may read an ABI-preserved register as data.
+    pub saved_reads: Option<&'a (dyn Fn(u64) -> bool + Sync)>,
 }
 
 #[derive(Default)]
@@ -204,6 +207,10 @@ struct L<'a> {
     spin: std::collections::HashSet<u64>,
     /// The cases of the function's tables of addresses, which its `JT` switch takes.
     jt: BTreeSet<u64>,
+    /// Call-site live masks when BAREMETAL_LIFT_CALL_LIVE (ip → gpr/xmm/xh).
+    call_live: std::collections::HashMap<u64, (u16, u16, u16)>,
+    /// Index of the instruction currently being lifted.
+    i_idx: usize,
 }
 
 type R<T> = Result<T, String>;
@@ -266,11 +273,57 @@ fn mask(bits: u32) -> String {
 }
 
 impl L<'_> {
-    fn sp(&self) -> &'static str {
-        if self.y { "SPILLY()" } else { "SPILL()" }
+    fn sp(&self) -> String {
+        if let Some(&(g, x, h)) = self
+            .f
+            .ins
+            .get(self.i_idx)
+            .and_then(|i| self.call_live.get(&i.ip()))
+        {
+            let (s, _) = call_live::spill_assigns(g, x, if self.y { h } else { 0 });
+            return format!("do {{ {s} }} while (0)");
+        }
+        if self.y {
+            "SPILLY()".into()
+        } else {
+            "SPILL()".into()
+        }
     }
-    fn rl(&self) -> &'static str {
-        if self.y { "RELOADY()" } else { "RELOAD()" }
+    fn rl(&self) -> String {
+        if let Some(&(g, x, h)) = self
+            .f
+            .ins
+            .get(self.i_idx)
+            .and_then(|i| self.call_live.get(&i.ip()))
+        {
+            let (_, r) = call_live::spill_assigns(g, x, if self.y { h } else { 0 });
+            return format!("do {{ {r} }} while (0)");
+        }
+        if self.y {
+            "RELOADY()".into()
+        } else {
+            "RELOAD()".into()
+        }
+    }
+
+    /// Spill/reload around a call. CALL_LIVE (via [`Self::sp`]/[`Self::rl`]) wins; else ABI_SPILL may use SPILL_CALL.
+    fn call_spill(&self, i: &Instruction) -> (String, String) {
+        if self.call_live.contains_key(&i.ip()) {
+            return (self.sp(), self.rl());
+        }
+        let abi = self.ctx.saved_reads.is_some_and(|reads| {
+            self.f.landing_pads.is_empty()
+                && match i.op0_kind() {
+                    OpKind::NearBranch64 => !reads(i.near_branch_target()),
+                    OpKind::Register => true,
+                    _ => !i.is_ip_rel_memory_operand() && i.memory_base() != Register::None,
+                }
+        });
+        match (abi, self.y) {
+            (false, _) => (self.sp(), self.rl()),
+            (true, false) => ("SPILL_CALL()".into(), "RELOAD_CALL()".into()),
+            (true, true) => ("SPILLY_CALL()".into(), "RELOADY_CALL()".into()),
+        }
     }
 
     fn emit(&mut self, s: &str) {
@@ -446,6 +499,18 @@ impl L<'_> {
 
     fn call(&mut self, i: &Instruction) -> R<()> {
         let ret = i.next_ip();
+        let (sp, rl) = self.call_spill(i);
+        // BAREMETAL_LIFT_TAIL_CALL=1: call+ret to a known f_* becomes spill; f(c); return (no push/reload).
+        let tail = env_on("BAREMETAL_LIFT_TAIL_CALL")
+            && self.f.landing_pads.is_empty()
+            && i.op0_kind() == OpKind::NearBranch64
+            && (self.ctx.is_func)(i.near_branch_target())
+            && self.f.ins.get(self.i_idx + 1).is_some_and(|n| n.mnemonic() == Mnemonic::Ret);
+        if tail {
+            let t = i.near_branch_target();
+            self.emit(&format!("{{ {sp}; {}(c); return; }}", name(t, self.ctx.image_base)));
+            return Ok(());
+        }
         let push = format!("r4 -= 8; st64((u8*)r4, (u64)H({ret:#x}ull));");
         match i.op0_kind() {
             OpKind::NearBranch64 => {
@@ -455,15 +520,11 @@ impl L<'_> {
                 } else {
                     format!("rt_dispatch(c, (u64)H({t:#x}ull));")
                 };
-                self.emit(&format!("{{ {push} {}; {callee} {}; }}", self.sp(), self.rl()));
+                self.emit(&format!("{{ {push} {sp}; {callee} {rl}; }}"));
             }
             _ => {
                 let t = self.rd(i, 0, 64)?;
-                self.emit(&format!(
-                    "{{ u64 t = {t}; {push} {}; rt_dispatch(c, t); {}; }}",
-                    self.sp(),
-                    self.rl()
-                ));
+                self.emit(&format!("{{ u64 t = {t}; {push} {sp}; rt_dispatch(c, t); {rl}; }}"));
             }
         }
         Ok(())
@@ -1345,7 +1406,24 @@ fn live_prologue(gpr: u16, xmm: u16, xh: u16) -> String {
     o
 }
 
-const LIVE_UNDEF: &str = "#undef SPILL\n#undef RELOAD\n#undef SPILLY\n#undef RELOADY\n";
+/// Drop live masks then restore the full rt.h spill macros so later functions in the same TU still compile.
+const LIVE_RESTORE: &str = concat!(
+    "#undef SPILL\n#undef RELOAD\n#undef SPILLY\n#undef RELOADY\n",
+    "#define SPILL() do { c->r[0]=r0;c->r[1]=r1;c->r[2]=r2;c->r[3]=r3;c->r[4]=r4;c->r[5]=r5;c->r[6]=r6;c->r[7]=r7; \\\n",
+    "  c->r[8]=r8;c->r[9]=r9;c->r[10]=r10;c->r[11]=r11;c->r[12]=r12;c->r[13]=r13;c->r[14]=r14;c->r[15]=r15; \\\n",
+    "  c->x[0]=x0;c->x[1]=x1;c->x[2]=x2;c->x[3]=x3;c->x[4]=x4;c->x[5]=x5;c->x[6]=x6;c->x[7]=x7; \\\n",
+    "  c->x[8]=x8;c->x[9]=x9;c->x[10]=x10;c->x[11]=x11;c->x[12]=x12;c->x[13]=x13;c->x[14]=x14;c->x[15]=x15; } while (0)\n",
+    "#define RELOAD() do { r0=c->r[0];r1=c->r[1];r2=c->r[2];r3=c->r[3];r4=c->r[4];r5=c->r[5];r6=c->r[6];r7=c->r[7]; \\\n",
+    "  r8=c->r[8];r9=c->r[9];r10=c->r[10];r11=c->r[11];r12=c->r[12];r13=c->r[13];r14=c->r[14];r15=c->r[15]; \\\n",
+    "  x0=c->x[0];x1=c->x[1];x2=c->x[2];x3=c->x[3];x4=c->x[4];x5=c->x[5];x6=c->x[6];x7=c->x[7]; \\\n",
+    "  x8=c->x[8];x9=c->x[9];x10=c->x[10];x11=c->x[11];x12=c->x[12];x13=c->x[13];x14=c->x[14];x15=c->x[15]; } while (0)\n",
+    "#define SPILLY() do { SPILL(); \\\n",
+    "  c->xh[0]=xh0;c->xh[1]=xh1;c->xh[2]=xh2;c->xh[3]=xh3;c->xh[4]=xh4;c->xh[5]=xh5;c->xh[6]=xh6;c->xh[7]=xh7; \\\n",
+    "  c->xh[8]=xh8;c->xh[9]=xh9;c->xh[10]=xh10;c->xh[11]=xh11;c->xh[12]=xh12;c->xh[13]=xh13;c->xh[14]=xh14;c->xh[15]=xh15; } while (0)\n",
+    "#define RELOADY() do { RELOAD(); \\\n",
+    "  xh0=c->xh[0];xh1=c->xh[1];xh2=c->xh[2];xh3=c->xh[3];xh4=c->xh[4];xh5=c->xh[5];xh6=c->xh[6];xh7=c->xh[7]; \\\n",
+    "  xh8=c->xh[8];xh9=c->xh[9];xh10=c->xh[10];xh11=c->xh[11];xh12=c->xh[12];xh13=c->xh[13];xh14=c->xh[14];xh15=c->xh[15]; } while (0)\n",
+);
 
 pub fn lift_function(ctx: &Ctx, f: &FuncIn) -> Result<String, String> {
     let (o, errs) = lift_core(ctx, f, false);
@@ -1509,6 +1587,16 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
     } else {
         f.ins.iter().any(uses_vector)
     };
+    let call_live = if env_on("BAREMETAL_LIFT_CALL_LIVE") {
+        let masks = if live {
+            (gpr, xmm, xh)
+        } else {
+            live_masks(f.ins)
+        };
+        call_live::call_live_masks(f.ins, &labels, masks)
+    } else {
+        Default::default()
+    };
     let mut l = L {
         ctx,
         f,
@@ -1517,6 +1605,8 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         ips: f.ins.iter().map(|i| i.ip()).collect(),
         spin: spin_reads(f.ins),
         jt: BTreeSet::new(),
+        call_live,
+        i_idx: 0,
     };
     let mut errs = vec![];
     let mut prologue = if live {
@@ -1563,7 +1653,8 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
     }
     let mut expect = f.begin_va;
     let mut spans = Vec::with_capacity(f.ins.len());
-    for i in f.ins {
+    for (idx, i) in f.ins.iter().enumerate() {
+        l.i_idx = idx;
         if i.ip() != expect {
             // Start of a merged part: what falls through the code before it goes on at `expect`, as on x86.
             l.o.push_str(&fall_on(&l, expect, "fell into a merged part"));
@@ -1577,6 +1668,17 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         if marked(i) {
             // The barrier keeps the compiler from moving the stores after the access that may fault.
             let _ = writeln!(l.o, "{}; c->rip = (u64)H({:#x}ull); __asm__ volatile(\"\" ::: \"memory\");", l.sp(), i.ip());
+        }
+        // Tail-call form already emitted return; skip the following ret.
+        if env_on("BAREMETAL_LIFT_TAIL_CALL")
+            && idx > 0
+            && i.mnemonic() == Mnemonic::Ret
+            && matches!(f.ins[idx - 1].flow_control(), iced_x86::FlowControl::Call)
+            && f.ins[idx - 1].op0_kind() == OpKind::NearBranch64
+            && (ctx.is_func)(f.ins[idx - 1].near_branch_target())
+            && f.landing_pads.is_empty()
+        {
+            continue;
         }
         let at = l.o.len();
         let lifted = l.insn(i, &labels);
@@ -1599,7 +1701,7 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
     if l.jt.is_empty() {
         if live {
             let _ = write!(l.o, "{tail}\n");
-            l.o.push_str(LIVE_UNDEF);
+            l.o.push_str(LIVE_RESTORE);
             l.o.push_str("}\n");
         } else {
             let _ = writeln!(l.o, "{tail} }}");
@@ -1613,7 +1715,7 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         }
         if live {
             let _ = write!(sw, "default: {{ {}; rt_dispatch(c, jt); return; }} }}\n", l.sp());
-            sw.push_str(LIVE_UNDEF);
+            sw.push_str(LIVE_RESTORE);
             sw.push_str("}\n");
         } else {
             let _ = writeln!(sw, "default: {{ {}; rt_dispatch(c, jt); return; }} }}\n}}", l.sp());
@@ -1687,7 +1789,7 @@ mod tests {
         let bytes = r.inner.code_buffer;
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let is_func = move |va: u64| va == at || va == entry;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1721,12 +1823,12 @@ mod tests {
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let f = FuncIn { begin_va: at, end_va: next, ins: &ins, tables: BTreeMap::new(), extra: vec![], landing_pads: vec![], entries: vec![] };
         let with = move |va: u64| va == at || va == next;
-        let ctx = Ctx { image_base: BASE, is_func: &with };
+        let ctx = Ctx { image_base: BASE, is_func: &with, saved_reads: None };
         let c = lift_function(&ctx, &f).unwrap();
         assert!(c.contains(&format!("f_{:x}(c); return; }}", next - BASE)), "{c}");
         assert!(fall_offs(&ctx, &f).is_empty());
         let without = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &without };
+        let ctx = Ctx { image_base: BASE, is_func: &without, saved_reads: None };
         assert!(lift_function(&ctx, &f).unwrap().contains("rt_trap(\"fell off end of function\")"));
         assert_eq!(fall_offs(&ctx, &f), vec![next]);
     }
@@ -1750,7 +1852,7 @@ mod tests {
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let jmp = ins[1].ip();
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1774,7 +1876,7 @@ mod tests {
         let bytes = a.assemble(at).unwrap();
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1808,11 +1910,10 @@ mod tests {
         unsafe { std::env::remove_var("BAREMETAL_LIFT_LIVE_SPILL") };
         assert!(c.contains("r0=c->r[0]"), "{c}");
         assert!(c.contains("r4=c->r[4]"), "{c}");
-        assert!(c.contains("c->r[0]=r0"), "{c}");
-        assert!(c.contains("c->r[4]=r4"), "{c}");
-        assert!(!c.contains("r15"), "{c}");
-        assert!(!c.contains("c->x["), "{c}");
+        assert!(c.contains("#define SPILL() do { c->r[0]=r0;c->r[4]=r4; } while (0)"), "{c}");
         assert!(!c.contains("FUNC_PROLOGUE"), "{c}");
+        // After the function, full spill macros are restored for later TUs.
+        assert!(c.contains("c->r[15]=r15"), "{c}");
     }
 
     #[test]
@@ -1897,7 +1998,7 @@ mod tests {
         assert_eq!(target % 8, 0, "{target:#x}");
         unsafe { std::env::set_var("BAREMETAL_LIFT_TSO_ALIGN", "1") };
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1926,7 +2027,7 @@ mod tests {
         crate::set_ro_ranges(vec![(target, target + 4)]);
         unsafe { std::env::set_var("BAREMETAL_LIFT_MEM_RO_PLAIN", "1") };
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1941,5 +2042,110 @@ mod tests {
         crate::set_ro_ranges(Vec::new());
         assert!(c.contains("ld32("), "{c}");
         assert!(!c.contains("sld32("), "{c}");
+    }
+
+    #[test]
+    fn abi_spill_keeps_the_full_spill_where_the_callee_may_read_everything() {
+        const BASE: u64 = 0x1_4000_0000;
+        let at = BASE + 0x1000;
+        let (plain, reader) = (BASE + 0x2000, BASE + 0x3000);
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.call(plain).unwrap();
+        a.call(reader).unwrap();
+        a.call(rax).unwrap();
+        let mut slot = a.create_label();
+        a.call(qword_ptr(slot)).unwrap();
+        a.set_label(&mut slot).unwrap();
+        a.ret().unwrap();
+        let bytes = a.assemble(at).unwrap();
+        let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
+        let is_func = move |va: u64| va == at || va == plain || va == reader;
+        let reads = move |va: u64| va == reader;
+        let f = FuncIn {
+            begin_va: at,
+            end_va: at + bytes.len() as u64,
+            ins: &ins,
+            tables: BTreeMap::new(),
+            extra: vec![],
+            landing_pads: vec![],
+            entries: vec![],
+        };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: Some(&reads) };
+        let c = lift_function(&ctx, &f).unwrap();
+        assert_eq!(c.matches("SPILL_CALL();").count(), 2, "{c}");
+        assert_eq!(c.matches("SPILL();").count(), 2 + 1, "{c}");
+        let f = FuncIn { landing_pads: vec![at + bytes.len() as u64 - 1], ..f };
+        let c = lift_function(&ctx, &f).unwrap();
+        assert!(!c.contains("SPILL_CALL()"), "{c}");
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
+        let f = FuncIn { landing_pads: vec![], ..f };
+        assert!(!lift_function(&ctx, &f).unwrap().contains("SPILL_CALL()"));
+    }
+
+    #[test]
+    fn call_live_option_emits_thin_spill_at_call() {
+        const BASE: u64 = 0x1_4000_0000;
+        let at = BASE + 0x1000;
+        let mut a = CodeAssembler::new(64).unwrap();
+        let mut callee = a.create_label();
+        a.mov(eax, 1).unwrap();
+        a.call(callee).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut callee).unwrap();
+        a.ret().unwrap();
+        let r = a.assemble_options(at, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS).unwrap();
+        let callee_ip = r.label_ip(&callee).unwrap();
+        let bytes = r.inner.code_buffer;
+        let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
+        let is_func = move |va: u64| va == at || va == callee_ip;
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
+        unsafe { std::env::set_var("BAREMETAL_LIFT_CALL_LIVE", "1") };
+        let f = FuncIn {
+            begin_va: at,
+            end_va: at + bytes.len() as u64,
+            ins: &ins,
+            tables: BTreeMap::new(),
+            extra: vec![],
+            landing_pads: vec![],
+            entries: vec![],
+        };
+        let c = lift_function(&ctx, &f).unwrap();
+        unsafe { std::env::remove_var("BAREMETAL_LIFT_CALL_LIVE") };
+        assert!(c.contains("do {"), "{c}");
+        assert!(c.contains("c->r[0]=r0"), "{c}");
+        assert!(!c.contains("SPILL_CALL()"), "{c}");
+    }
+
+    #[test]
+    fn tail_call_option_elides_push_and_reload() {
+        const BASE: u64 = 0x1_4000_0000;
+        let at = BASE + 0x1000;
+        let mut a = CodeAssembler::new(64).unwrap();
+        let mut callee = a.create_label();
+        a.call(callee).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut callee).unwrap();
+        a.ret().unwrap();
+        let r = a.assemble_options(at, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS).unwrap();
+        let callee_ip = r.label_ip(&callee).unwrap();
+        let bytes = r.inner.code_buffer;
+        let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
+        let is_func = move |va: u64| va == at || va == callee_ip;
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
+        let f = FuncIn {
+            begin_va: at,
+            end_va: at + bytes.len() as u64,
+            ins: &ins,
+            tables: BTreeMap::new(),
+            extra: vec![],
+            landing_pads: vec![],
+            entries: vec![],
+        };
+        unsafe { std::env::set_var("BAREMETAL_LIFT_TAIL_CALL", "1") };
+        let c = lift_function(&ctx, &f).unwrap();
+        unsafe { std::env::remove_var("BAREMETAL_LIFT_TAIL_CALL") };
+        assert!(c.contains(&format!("f_{:x}(c); return;", callee_ip - BASE)), "{c}");
+        assert!(!c.contains("r4 -= 8"), "{c}");
+        assert!(!c.contains("RELOAD()"), "{c}");
     }
 }

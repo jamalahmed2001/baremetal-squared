@@ -367,10 +367,14 @@ pub fn prepare(
             entries: vec![],
         })
         .collect();
+    // BAREMETAL_LIFT_ABI_SPILL=1: test snippets are ABI-clean; treat every callee as non-reading saved regs.
+    let abi = baremetal_recomp::abi_spill();
+    let reads = |_va: u64| false;
     let unit = lift_unit(
         &Ctx {
             image_base: BASE,
             is_func: &is_func,
+            saved_reads: abi.then_some(&reads as &(dyn Fn(u64) -> bool + Sync)),
         },
         &fins,
     );

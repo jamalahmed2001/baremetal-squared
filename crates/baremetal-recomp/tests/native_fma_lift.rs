@@ -26,6 +26,7 @@ fn lift_vfmadd231ps(native: bool) -> String {
     let ctx = Ctx {
         image_base: 0x140000000,
         is_func: &|_| false,
+        saved_reads: None,
     };
     lift::lift_function(&ctx, &f).unwrap()
 }
