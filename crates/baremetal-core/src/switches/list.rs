@@ -541,6 +541,8 @@ super::switches! {
         "0 gates indirect compute dispatches one by one instead of one batched gate dispatch per wave";
     COMPUTE_BUFFER_BARRIERS: Bool = "off", Metal, Experimental, OnlyOne,
         "Adds a compute wave boundary where known buffer ranges overlap and either dispatch writes", requires CONCURRENT_COMPUTE;
+    COMPUTE_HAZARD_SAME_PIPE_FREE: Bool = "off", Metal, Experimental, OnlyOne,
+        "1: skip compute buffer-range wave splits between consecutive dispatches of the same pipeline (title barriers still split; needs buffer barriers)";
     CONCURRENT_COMPUTE: Bool = "on", Metal, KillSwitch, UnlessZero,
         "0 opens Metal compute encoders as serial instead of concurrent";
     COUNT_GREEN: Bool = "off", Metal, Diagnostic, Set,
