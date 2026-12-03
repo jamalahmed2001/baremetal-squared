@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::paged::Paged;
-use super::{VIEW_TAG, View, texture_words, view_at, views_current};
+use super::{View, texture_words, view_from_words, views_current};
 use crate::host::host;
 
 pub(crate) struct HostHeap {
@@ -24,8 +24,8 @@ pub(crate) struct HostHeap {
     /// where the host takes them, else [`MIN_DYNAMIC`].
     dynamic: u32,
     sampler: bool,
-    /// The record (view index and generation) each slot was last made from.
-    made: Mutex<Vec<u64>>,
+    /// The 12-byte record words each slot was last made from (`[0; 3]` when unmade/null).
+    made: Mutex<Vec<[u32; 3]>>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -207,7 +207,7 @@ impl HostHeap {
             count,
             dynamic: extra,
             sampler,
-            made: Mutex::new(vec![0; count as usize]),
+            made: Mutex::new(vec![[0; 3]; count as usize]),
             kept: Mutex::new(Paged::new((count + extra) as usize)),
             next: Mutex::new((0, vec![false; extra as usize])),
             pairs: Mutex::new((count + extra, Vec::new())),
@@ -569,7 +569,7 @@ impl HostHeap {
             let data = data as usize;
             let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
             for (i, &key) in made.iter().enumerate() {
-                let view = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten();
+                let view = (key != [0; 3]).then(|| view_from_words(key)).flatten();
                 write_address(data, i, view.as_ref());
             }
             // SAFETY: a live buffer.
@@ -665,9 +665,9 @@ impl HostHeap {
             let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
             (first..last)
                 .zip(records.iter().zip(current))
-                .filter(|&(i, (&[_, view, generation], current))| match made.get(i as usize) {
-                    Some(&m) if current => m != u64::from(generation) << 32 | u64::from(view),
-                    Some(&m) => m != 0,
+                .filter(|&(i, (rec, current))| match made.get(i as usize) {
+                    Some(&m) if current => m != *rec,
+                    Some(&m) => m != [0; 3],
                     None => true,
                 })
                 .map(|(i, _)| i)
@@ -702,15 +702,13 @@ impl HostHeap {
         // reads what the title wrote last.
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the handle is a descriptor slot in title memory.
-        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-        // Generations start at 1, so a made slot's key is never 0.
-        let key = u64::from(generation) << 32 | u64::from(i);
-        let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        let record = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let view = view_from_words(record);
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
-            if made[index as usize] != 0 {
-                made[index as usize] = 0;
+            if made[index as usize] != [0; 3] {
+                made[index as usize] = [0; 3];
                 self.make_null(index);
                 self.note_address(index, None);
             }
@@ -724,7 +722,7 @@ impl HostHeap {
                 && is_texture(&view)
                 && self.kept.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize).is_none()
         };
-        if made[index as usize] == key && !lazy() {
+        if made[index as usize] == record && !lazy() {
             return Some(view);
         }
         // Shaders index the heap itself (`crate::bindless`): buffer views
@@ -744,11 +742,11 @@ impl HostHeap {
             // The title may have written another record there meanwhile (and
             // another thread made it): that one is the slot's.
             // SAFETY: as above.
-            if unsafe { (handle as *const [u32; 3]).read_unaligned() } != [tag, i, generation] {
+            if unsafe { (handle as *const [u32; 3]).read_unaligned() } != record {
                 drop(made);
                 return self.mirror(index, handle, for_draw);
             }
-            if made[index as usize] == key && !lazy() {
+            if made[index as usize] == record && !lazy() {
                 return Some(view);
             }
         }
@@ -759,7 +757,7 @@ impl HostHeap {
                 // Made once a shader reads it (`crate::shadow::take_reads`).
                 crate::shadow::forget_read(index);
             }
-            made[index as usize] = key;
+            made[index as usize] = record;
             let (kept, mark) = if later {
                 (None, None)
             } else {
@@ -786,10 +784,10 @@ impl HostHeap {
         // A view the host could not make leaves a null view, its record
         // noted all the same; it keeps no resource.
         let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize).is_some();
-        if key == 0 || (!kept && !self.sampler) {
+        if key == [0; 3] || (!kept && !self.sampler) {
             return Some("null".into());
         }
-        let view = view_at(key as u32, (key >> 32) as u32)?;
+        let view = view_from_words(key)?;
         let mut text: String = format!("{view:?}").chars().take(120).collect();
         if let Some((address, len)) = buffer_range(&view) {
             let host = crate::shadow::find(address, len.max(1)).map(|s| s.gpu(address));
@@ -819,8 +817,8 @@ impl HostHeap {
         };
         let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         for index in slots {
-            let key = made.get(index as usize).copied().unwrap_or(0);
-            let view = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten();
+            let key = made.get(index as usize).copied().unwrap_or([0; 3]);
+            let view = (key != [0; 3]).then(|| view_from_words(key)).flatten();
             match &view {
                 Some(v) => null_for(v, self.cpu(index)),
                 None => null_view(self.cpu(index)),
@@ -847,7 +845,7 @@ impl HostHeap {
     /// host view (made when read).
     pub(crate) fn unmade_placed(&self, index: u32) -> Option<View> {
         let key = *self.made.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize)?;
-        let view = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten()?;
+        let view = (key != [0; 3]).then(|| view_from_words(key)).flatten()?;
         let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize).is_some();
         (is_placed_texture(&view) && !kept).then_some(view)
     }
@@ -855,8 +853,8 @@ impl HostHeap {
     /// A shader read slot `index` through the heap: the texture it views
     /// was used now.
     pub(crate) fn stamp_read(&self, index: u32) {
-        let key = self.made.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize).copied().unwrap_or(0);
-        let Some(view) = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten() else {
+        let key = self.made.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize).copied().unwrap_or([0; 3]);
+        let Some(view) = (key != [0; 3]).then(|| view_from_words(key)).flatten() else {
             return;
         };
         let view = placed_texture(&view).unwrap_or(view);
@@ -870,7 +868,7 @@ impl HostHeap {
     /// Whether slot `index` was made from a record (tests).
     #[cfg(test)]
     pub(crate) fn made(&self, index: u32) -> bool {
-        self.made.lock().unwrap_or_else(|e| e.into_inner())[index as usize] != 0
+        self.made.lock().unwrap_or_else(|e| e.into_inner())[index as usize] != [0; 3]
     }
 
     /// Whether slot `index` holds a host view of a resource (tests).

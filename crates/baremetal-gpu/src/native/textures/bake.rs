@@ -512,12 +512,12 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                         let views = crate::descriptor::view_records();
                         for (k, rec) in records.iter().enumerate() {
                             let Ok(view) = views.get(*rec) else { continue };
-                            match view {
+                            match &*view {
                                 View::Constant(cb_addr, cb_size) if *cb_addr != 0 && *cb_size != 0 => {
                                     found.push(TableSource::Constant(*cb_addr, (*cb_size as usize).min(CBV_BYTES)));
                                 }
                                 _ if is_sbuf_offset(b, slot, k, sbuf_mask) => {
-                                    found.push(TableSource::Parameters(view.clone()));
+                                    found.push(TableSource::Parameters(view.into_owned()));
                                 }
                                 _ => {}
                             }
@@ -1059,7 +1059,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                             let (rec, _) = self.host.entry_mirror_status(heap, idx, None);
                             let kind = if rec == [0; 12] {
                                 "zero"
-                            } else if &rec[..4] == b"vVIE" {
+                            } else if crate::descriptor::is_view_record(rec) {
                                 match crate::descriptor::view_record(rec) {
                                     None => "stale_vvie",
                                     Some(View::Shader(0, _)) => "null_srv",

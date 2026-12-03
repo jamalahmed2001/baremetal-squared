@@ -4419,7 +4419,7 @@ fn the_bake_scan_decodes_a_tables_records_under_one_lock() {
     let mut old = Vec::new();
     for e in 0..16 {
         let (rec, _) = t.host.entry_mirror_status(&heap, e, None);
-        if &rec[..4] != b"vVIE" {
+        if !crate::descriptor::is_view_record(rec) {
             continue;
         }
         if let Some(View::Constant(a, n)) = crate::descriptor::view_record(rec)

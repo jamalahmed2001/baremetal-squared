@@ -5,7 +5,7 @@
 
 use super::super::host::{DescriptorBackend, NativeHost};
 use super::super::title::Title;
-use crate::descriptor::View;
+use crate::descriptor::{PlacedShape, View};
 use baremetal_backend::resources::PresentBackend;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -78,13 +78,10 @@ fn blank<B: PresentBackend + DescriptorBackend>(title: &Title<B>) -> String {
     )
 }
 
-/// The view table's entries by kind, the free ones, and of the views of memory (`Placed`, kept
-/// for the run) how many distinct addresses and descriptions without the address they hold, and
-/// per word of the resource and view descriptions how many distinct values (what makes them
-/// distinct).
-fn census(list: &[(View, u32)], free: usize) -> String {
+/// The view table's entries by kind, the free ones, and the placed shapes (kept for the run,
+/// with addresses stored inline in the descriptor record; CBVs are also inline with 0 table entries).
+fn census(list: &[(View, u32)], free: usize, placed_shapes: &[PlacedShape]) -> String {
     let mut kinds = [0usize; 6];
-    let (mut addresses, mut shapes) = (HashSet::new(), HashSet::new());
     let mut words: Vec<HashSet<u32>> = vec![HashSet::new(); 30];
     for (view, _) in list {
         let k = match view {
@@ -93,18 +90,14 @@ fn census(list: &[(View, u32)], free: usize) -> String {
             View::Unordered(..) => 2,
             View::Sampler(_) => 3,
             View::ConsoleSampler(_) => 4,
-            View::Placed(uav, res, d) => {
-                addresses.insert((d[10], d[11]));
-                let mut shape = *d;
-                (shape[10], shape[11]) = (0, 0);
-                shapes.insert((*uav, *res, shape));
-                for (n, w) in res.iter().chain(d.iter()).enumerate() {
-                    words[n].insert(*w);
-                }
-                5
-            }
+            View::Placed(..) => 5,
         };
         kinds[k] += 1;
+    }
+    for (_, res, d) in placed_shapes {
+        for (n, w) in res.iter().chain(d.iter()).enumerate() {
+            words[n].insert(*w);
+        }
     }
     let spread: Vec<String> = words
         .iter()
@@ -120,7 +113,7 @@ fn census(list: &[(View, u32)], free: usize) -> String {
         })
         .collect();
     format!(
-        "entries {} (constant {}, shader {}, unordered {}, sampler {}, console sampler {}, placed {}), free {free}; placed: {} addresses, {} without the address; distinct values per word: {}",
+        "entries {} (constant {}, shader {}, unordered {}, sampler {}, console sampler {}, placed {}), free {free}; placed shapes: {} (CBVs inline); distinct values per word: {}",
         list.len(),
         kinds[0],
         kinds[1],
@@ -128,8 +121,7 @@ fn census(list: &[(View, u32)], free: usize) -> String {
         kinds[3],
         kinds[4],
         kinds[5],
-        addresses.len(),
-        shapes.len(),
+        placed_shapes.len(),
         spread.join(" "),
     )
 }

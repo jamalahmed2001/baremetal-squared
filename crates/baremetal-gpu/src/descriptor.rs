@@ -535,16 +535,23 @@ pub(crate) enum View {
     Placed(bool, [u32; 14], [u32; 16]),
 }
 
-/// Every distinct view in use; a descriptor holds a tag, an index into it
-/// and the entry's generation, which survive titles copying descriptors as
-/// bytes. A view of a resource lives as long as the resource: when the
-/// title releases it, its entries are freed for reuse under a new
-/// generation, so descriptors (and host slots made from them) naming the
-/// old one go stale instead of naming whatever is made at the same address
-/// next.
-/// shortcut: views without a resource object (constant buffers, memory
-/// views, samplers) are kept for the run; they are bounded by the title's
-/// memory and sampler states.
+pub(crate) type Record = [u8; 12];
+pub(crate) type PlacedShape = (bool, [u32; 14], [u32; 16]);
+
+/// Every distinct view in use; a descriptor holds a 12-byte record (`[u32; 3]`),
+/// which fits inside both 32-byte view slots and 16-byte sampler slots without
+/// touching dword 3, so titles copying descriptors as bytes preserve it.
+///
+/// - `VIEW_TAG` (`[tag, index, generation]`): `Shader`, `Unordered`, `Sampler`,
+///   `ConsoleSampler`, and >48-bit fallback views. A view of a resource lives as
+///   long as the resource: when the title releases it, its entries are freed for
+///   reuse under a new generation.
+/// - `CBV_TAG_16` (`[tag | (addr_hi16 << 16), addr_lo, size]`): 48-bit
+///   `View::Constant`, stored inline in the 12-byte record with no table entry
+///   and no `VIEWS` lock.
+/// - `PLACED_TAG_16` (`[tag | (addr_hi16 << 16), addr_lo, shape_index]`):
+///   48-bit `View::Placed`, interned by its immutable shape (`d[10] = d[11] = 0`)
+///   with the address kept inline in the record.
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
@@ -552,6 +559,9 @@ struct Views {
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
+    /// Reusable shapes for `View::Placed` (with `desc[10..=11]` zeroed).
+    placed_shapes: Vec<PlacedShape>,
+    placed_index: std::collections::BTreeMap<PlacedShape, u32>,
 }
 
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
@@ -559,8 +569,17 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
+    placed_shapes: Vec::new(),
+    placed_index: std::collections::BTreeMap::new(),
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+const CBV_TAG_16: u16 = u16::from_le_bytes(*b"vC");
+const PLACED_TAG_16: u16 = u16::from_le_bytes(*b"vP");
+
+#[cfg(target_os = "macos")]
+pub(crate) fn is_view_record(record: Record) -> bool {
+    &record[..4] == b"vVIE" || matches!(&record[..2], b"vC" | b"vP")
+}
 
 impl View {
     /// The resource objects the view names.
@@ -604,40 +623,66 @@ pub(crate) fn record(handle: u64, view: View) {
     }
     #[cfg(target_os = "macos")]
     let realize = view_realize(&view);
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let i = match views.index.get(&view) {
-        Some(&i) => i,
-        None => {
-            let i = match views.free.pop() {
-                Some(i) => {
-                    views.list[i as usize].0 = view.clone();
+    let words: [u32; 3] = match view {
+        View::Constant(address, size) if address >> 48 == 0 => {
+            [
+                u32::from(CBV_TAG_16) | (((address >> 32) as u32) << 16),
+                address as u32,
+                size,
+            ]
+        }
+        View::Placed(unordered, resource, mut desc) if desc[11] >> 16 == 0 => {
+            let (addr_lo, addr_hi) = (desc[10], desc[11]);
+            (desc[10], desc[11]) = (0, 0);
+            let shape = (unordered, resource, desc);
+            let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let shape_idx = match views.placed_index.get(&shape) {
+                Some(&i) => i,
+                None => {
+                    let i = views.placed_shapes.len() as u32;
+                    views.placed_shapes.push(shape);
+                    views.placed_index.insert(shape, i);
                     i
                 }
+            };
+            [u32::from(PLACED_TAG_16) | (addr_hi << 16), addr_lo, shape_idx]
+        }
+        view => {
+            let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let i = match views.index.get(&view) {
+                Some(&i) => i,
                 None => {
-                    views.list.push((view.clone(), 1));
-                    views.list.len() as u32 - 1
+                    let i = match views.free.pop() {
+                        Some(i) => {
+                            views.list[i as usize].0 = view.clone();
+                            i
+                        }
+                        None => {
+                            views.list.push((view.clone(), 1));
+                            views.list.len() as u32 - 1
+                        }
+                    };
+                    for r in view.resources().into_iter().filter(|&r| r != 0) {
+                        views.by_resource.entry(r).or_default().push(i);
+                    }
+                    views.index.insert(view, i);
+                    i
                 }
             };
-            for r in view.resources().into_iter().filter(|&r| r != 0) {
-                views.by_resource.entry(r).or_default().push(i);
-            }
-            views.index.insert(view, i);
-            i
+            let generation = views.list[i as usize].1;
+            [VIEW_TAG, i, generation]
         }
     };
-    let generation = views.list[i as usize].1;
-    let words = [VIEW_TAG, i, generation];
-    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+    // SAFETY: the handle is a descriptor slot, at least 12 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
-    drop(views);
     #[cfg(windows)]
     mirror(handle);
     #[cfg(target_os = "macos")]
     {
         let mut record = [0u8; 12];
-        record[..4].copy_from_slice(&words[0].to_ne_bytes());
-        record[4..8].copy_from_slice(&words[1].to_ne_bytes());
-        record[8..12].copy_from_slice(&words[2].to_ne_bytes());
+        for (n, word) in words.iter().enumerate() {
+            record[n * 4..][..4].copy_from_slice(&word.to_ne_bytes());
+        }
         crate::native::glue::mirror_created(handle, record, realize);
     }
 }
@@ -671,30 +716,68 @@ pub(crate) fn forget(resource: usize) {
     }
 }
 
-/// `f` over the view table's entries and its count of free ones, under its lock (the memory
-/// trace, `native::textures::memory_trace`).
+/// `f` over the view table's entries, its count of free ones, and its placed shapes, under its
+/// lock (the memory trace, `native::textures::memory_trace`).
 #[cfg(target_os = "macos")]
-pub(crate) fn with_views<R>(f: impl FnOnce(&[(View, u32)], usize) -> R) -> R {
+pub(crate) fn with_views<R>(f: impl FnOnce(&[(View, u32)], usize, &[PlacedShape]) -> R) -> R {
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    f(&views.list, views.free.len())
+    f(&views.list, views.free.len(), &views.placed_shapes)
 }
 
-/// The view of entry `i` if `generation` is still its own.
+fn record_words(record: Record) -> [u32; 3] {
+    std::array::from_fn(|n| {
+        u32::from_le_bytes(record[n * 4..][..4].try_into().expect("record word"))
+    })
+}
+
+fn decode_inline_cbv(record: Record) -> Option<View> {
+    let w = record_words(record);
+    (w[0] as u16 == CBV_TAG_16).then(|| {
+        View::Constant(
+            u64::from(w[1]) | (u64::from(w[0] >> 16) << 32),
+            w[2],
+        )
+    })
+}
+
+/// The view of `words` (`[tag, ..]`) if it is current.
 #[cfg(windows)]
-fn view_at(i: u32, generation: u32) -> Option<View> {
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let (view, current) = views.list.get(i as usize)?;
-    (*current == generation).then(|| view.clone())
+pub(super) fn view_from_words(words: [u32; 3]) -> Option<View> {
+    if words[0] == VIEW_TAG {
+        let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        let (view, current) = views.list.get(words[1] as usize)?;
+        (*current == words[2]).then(|| view.clone())
+    } else if words[0] as u16 == CBV_TAG_16 {
+        Some(View::Constant(
+            u64::from(words[1]) | (u64::from(words[0] >> 16) << 32),
+            words[2],
+        ))
+    } else if words[0] as u16 == PLACED_TAG_16 {
+        let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        let &(unordered, resource, mut desc) = views.placed_shapes.get(words[2] as usize)?;
+        (desc[10], desc[11]) = (words[1], words[0] >> 16);
+        Some(View::Placed(unordered, resource, desc))
+    } else {
+        None
+    }
 }
 
-/// For each record (tag, index, generation): whether it names a view that
-/// is current, as [`view_at`] would find it (one lock for them all).
+/// For each record (`[tag, ..]`): whether it names a view that is current (one lock for them all).
+#[cfg(windows)]
 fn views_current(records: &[[u32; 3]]) -> Vec<bool> {
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     records
         .iter()
-        .map(|&[tag, i, generation]| {
-            tag == VIEW_TAG && views.list.get(i as usize).is_some_and(|(_, current)| *current == generation)
+        .map(|&[w0, w1, w2]| {
+            if w0 == VIEW_TAG {
+                views.list.get(w1 as usize).is_some_and(|(_, current)| *current == w2)
+            } else if w0 as u16 == CBV_TAG_16 {
+                true
+            } else if w0 as u16 == PLACED_TAG_16 {
+                (w2 as usize) < views.placed_shapes.len()
+            } else {
+                false
+            }
         })
         .collect()
 }
@@ -705,20 +788,23 @@ pub(crate) fn view(handle: u64) -> Option<View> {
         return None;
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
-    let record = unsafe { (handle as *const [u8; 12]).read_unaligned() };
+    let record = unsafe { (handle as *const Record).read_unaligned() };
     view_record(record)
 }
 
 /// [`view`] without a copy of the view: `f` reads it in place, under the view table's lock, so
-/// it must not record, forget or look up views itself.
+/// it must not record, forget or look up views itself. Inline CBVs do not lock `VIEWS`.
 #[cfg(target_os = "macos")]
 pub(crate) fn with_view<R>(handle: u64, f: impl FnOnce(Option<&View>) -> R) -> R {
     if handle == 0 {
         return f(None);
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
-    let record = unsafe { (handle as *const [u8; 12]).read_unaligned() };
-    f(view_records().get(record).ok())
+    let record = unsafe { (handle as *const Record).read_unaligned() };
+    if let Some(cbv) = decode_inline_cbv(record) {
+        return f(Some(&cbv));
+    }
+    f(view_records().get(record).ok().as_deref())
 }
 
 /// The view table, locked: the views of many records (a bound table's) are read in place under
@@ -749,26 +835,42 @@ thread_local! {
 }
 
 impl ViewRecords {
-    /// The view `record` (tag, index, generation) names, if it is current.
-    pub(crate) fn get(&self, record: [u8; 12]) -> Result<&View, RecordError> {
-        let [tag, i, generation] = std::array::from_fn(|n| {
-            u32::from_le_bytes(record[n * 4..][..4].try_into().expect("record word"))
-        });
-        if tag != VIEW_TAG {
-            return Err(if record == [0; 12] { RecordError::Empty } else { RecordError::Foreign });
+    /// The view `record` names, if it is current.
+    pub(crate) fn get(&self, record: Record) -> Result<std::borrow::Cow<'_, View>, RecordError> {
+        let [w0, w1, w2] = record_words(record);
+        if w0 == VIEW_TAG {
+            let (view, current) = self.0.list.get(w1 as usize).ok_or(RecordError::Stale)?;
+            if *current != w2 {
+                return Err(RecordError::Stale);
+            }
+            Ok(std::borrow::Cow::Borrowed(view))
+        } else if w0 as u16 == CBV_TAG_16 {
+            Ok(std::borrow::Cow::Owned(View::Constant(
+                u64::from(w1) | (u64::from(w0 >> 16) << 32),
+                w2,
+            )))
+        } else if w0 as u16 == PLACED_TAG_16 {
+            let &(unordered, resource, mut desc) =
+                self.0.placed_shapes.get(w2 as usize).ok_or(RecordError::Stale)?;
+            (desc[10], desc[11]) = (w1, w0 >> 16);
+            Ok(std::borrow::Cow::Owned(View::Placed(unordered, resource, desc)))
+        } else {
+            Err(if record == [0; 12] {
+                RecordError::Empty
+            } else {
+                RecordError::Foreign
+            })
         }
-        let (view, current) = self.0.list.get(i as usize).ok_or(RecordError::Stale)?;
-        if *current != generation {
-            return Err(RecordError::Stale);
-        }
-        Ok(view)
     }
 }
 
 /// Decode the exact record already read by a native table scan. Re-reading the title's slot
 /// here could pair a newer view with the older bytes saved in its mirror stamp.
-pub(crate) fn view_record(record: [u8; 12]) -> Option<View> {
-    view_records().get(record).ok().cloned()
+pub(crate) fn view_record(record: Record) -> Option<View> {
+    if let Some(cbv) = decode_inline_cbv(record) {
+        return Some(cbv);
+    }
+    view_records().get(record).ok().map(std::borrow::Cow::into_owned)
 }
 
 /// A description of `N` words, if the title passes one.
@@ -1442,5 +1544,152 @@ pub(crate) mod tests {
         (uav3d[0], uav3d[1], uav3d[2], uav3d[4]) = (28, 8, 1, u32::MAX);
         let w3d = super::image_words(&res3d, Some(&uav3d), true, 0);
         assert_eq!(((w3d[3] >> 12) & 0xF, (w3d[3] >> 16) & 0xF), (1, 1));
+    }
+
+    #[test]
+    fn inline_cbv_uses_no_table_entries_and_no_view_lock() {
+        let null = std::ptr::null();
+        let mut heap = vec![0u64; 4 * 8];
+        let mut at = |i: usize| heap.as_mut_ptr() as u64 + 32 * i as u64;
+
+        let cbvs = [
+            (0x1_0000_1000u64, 256u32),
+            (0x0000_7fff_dead_beefu64, 4096u32),
+            (0u64, 64u32),
+        ];
+        for (i, &(addr, size)) in cbvs.iter().enumerate() {
+            // SAFETY: `at(i)` points to an initialized 32-byte slot in `heap`.
+            unsafe { *((at(i) + 12) as *mut u32) = 0xdead_0000 | i as u32 };
+            create_cbv(null, &[addr as u32, (addr >> 32) as u32, size, 0], at(i));
+            // SAFETY: `at(i) + 12` is dword 3 of the 32-byte slot in `heap`.
+            let dword3 = unsafe { *((at(i) + 12) as *const u32) };
+            assert_eq!(
+                dword3,
+                0xdead_0000 | i as u32,
+                "create_cbv must not touch dword 3"
+            );
+        }
+
+        {
+            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                views
+                    .list
+                    .iter()
+                    .filter(|(v, _)| matches!(v, View::Constant(a, s) if cbvs.contains(&(*a, *s))))
+                    .count(),
+                0,
+                "48-bit CBVs must not be stored in VIEWS.list"
+            );
+        }
+
+        let locks_before = VIEW_LOCKS.with(std::cell::Cell::get);
+        for (i, &(addr, size)) in cbvs.iter().enumerate() {
+            // SAFETY: `at(i) + 12` is dword 3 of the 32-byte slot in `heap`.
+            unsafe { *((at(i) + 12) as *mut u32) = 0x3000_dead };
+            assert_eq!(view(at(i)), Some(View::Constant(addr, size)));
+            // SAFETY: `at(i)` points to an initialized 32-byte slot in `heap`, and `Record` is `[u8; 12]`.
+            let rec = unsafe { *(at(i) as *const Record) };
+            assert_eq!(view_record(rec), Some(View::Constant(addr, size)));
+            #[cfg(target_os = "macos")]
+            with_view(at(i), |v| assert_eq!(v, Some(&View::Constant(addr, size))));
+        }
+        assert_eq!(
+            VIEW_LOCKS.with(std::cell::Cell::get),
+            locks_before,
+            "decoding inline CBVs must not lock VIEWS"
+        );
+
+        // Byte-copying the slot preserves the inline CBV.
+        copy_simple(null, 1, at(3), at(1), 0);
+        assert_eq!(view(at(3)), Some(View::Constant(cbvs[1].0, cbvs[1].1)));
+        heap[0] = 0;
+    }
+
+    #[test]
+    fn placed_views_intern_by_shape_not_address() {
+        let null = std::ptr::null();
+        let mut heap = vec![0u64; 5 * 8];
+        let mut at = |i: usize| heap.as_mut_ptr() as u64 + 32 * i as u64;
+
+        let mut res = [0u32; 14];
+        res[0] = 1; // BUFFER
+        res[4] = 0xdead_beef; // unique width so concurrent tests don't collide
+        let mut desc = [0u32; 16];
+        desc[0] = 28;
+        desc[1] = 1;
+
+        let addrs = [0x1_0000_1000u64, 0x2_0000_2000, 0x3_0000_3000, 0x4_0000_4000];
+        for (i, &addr) in addrs.iter().enumerate() {
+            let mut d = desc;
+            (d[10], d[11]) = (addr as u32, (addr >> 32) as u32);
+            // SAFETY: `at(i)` points to an initialized 32-byte slot in `heap`.
+            unsafe { *((at(i) + 12) as *mut u32) = 0xbeef_0000 | i as u32 };
+            create_placed_srv(null, &res, &d, at(i));
+            // SAFETY: `at(i) + 12` is dword 3 of the 32-byte slot in `heap`.
+            let dword3 = unsafe { *((at(i) + 12) as *const u32) };
+            assert_eq!(
+                dword3,
+                0xbeef_0000 | i as u32,
+                "create_placed_srv must not touch dword 3"
+            );
+        }
+
+        {
+            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                views.list.iter().filter(|(v, _)| matches!(v, View::Placed(_, r, _) if *r == res)).count(),
+                0,
+                "48-bit placed views must not be stored in VIEWS.list"
+            );
+            assert_eq!(
+                views.placed_shapes.iter().filter(|(_, r, _)| *r == res).count(),
+                1,
+                "same shape with 4 addresses shares 1 placed_shapes entry"
+            );
+        }
+
+        for (i, &addr) in addrs.iter().enumerate() {
+            let mut want = desc;
+            (want[10], want[11]) = (addr as u32, (addr >> 32) as u32);
+            // SAFETY: `at(i) + 12` is dword 3 of the 32-byte slot in `heap`.
+            unsafe { *((at(i) + 12) as *mut u32) = 0x3000_dead };
+            assert_eq!(view(at(i)), Some(View::Placed(false, res, want)));
+        }
+
+        // Different shape (UAV instead of SRV) adds one more shape.
+        let mut d_uav = desc;
+        (d_uav[10], d_uav[11]) = (0x5000_5000, 5);
+        create_placed_uav(null, &res, &d_uav, at(4));
+        {
+            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                views.placed_shapes.iter().filter(|(_, r, _)| *r == res).count(),
+                2
+            );
+        }
+        assert_eq!(view(at(4)), Some(View::Placed(true, res, d_uav)));
+        heap[0] = 0;
+    }
+
+    #[test]
+    fn non_48_bit_addresses_fall_back_to_view_table() {
+        let null = std::ptr::null();
+        let heap = [0u64; 2 * 8];
+        let at = |i: usize| heap.as_ptr() as u64 + 32 * i as u64;
+
+        let addr = 0x7fff_dead_beef_0000u64;
+        create_cbv(null, &[addr as u32, (addr >> 32) as u32, 4096, 0], at(0));
+        assert_eq!(view(at(0)), Some(View::Constant(addr, 4096)));
+
+        let mut res = [0u32; 14];
+        res[0] = 1;
+        res[4] = 0xcafe_babe;
+        let mut desc = [0u32; 16];
+        desc[0] = 28;
+        desc[1] = 1;
+        (desc[10], desc[11]) = (addr as u32, (addr >> 32) as u32);
+        create_placed_srv(null, &res, &desc, at(1));
+        assert_eq!(view(at(1)), Some(View::Placed(false, res, desc)));
     }
 }

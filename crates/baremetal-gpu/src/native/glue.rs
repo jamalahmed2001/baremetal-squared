@@ -293,6 +293,7 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
                 let realize = crate::descriptor::view_records()
                     .get(record)
                     .ok()
+                    .as_deref()
                     .map(crate::descriptor::view_realize)
                     .unwrap_or(crate::descriptor::CreatedRealize::Nothing);
                 apply_realize(t, realize, false);
@@ -2461,6 +2462,7 @@ pub(crate) fn mirror(handle: u64, placement: bool) {
             let realize = crate::descriptor::view_records()
                 .get(record)
                 .ok()
+                .as_deref()
                 .map(crate::descriptor::view_realize)
                 .unwrap_or(crate::descriptor::CreatedRealize::Nothing);
             if !in_heap && matches!(realize, crate::descriptor::CreatedRealize::Nothing) {
