@@ -44,6 +44,10 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_IDLE_CURSOR_HIDE` | bool | off | number | experimental | 1 hides the cursor after 1.5 s at rest over the active game window (#845, lead from #812; expires 2026-12-16) |
 | `BAREMETAL_LIFT_DIR` | string | unset | value | experimental | Folder of the recompiled title units (&lt;name&gt;/lib&lt;name&gt;.dylib, rt/librt.dylib) for the arm64 host |
 | `BAREMETAL_LIFT_DEAD_FLAGS` | bool | off | only 1 | experimental | 1 skips lazy `Fl` stores when no later reader needs the flags (cross-block liveness); relift required |
+| `BAREMETAL_LIFT_FUSE_CC` | bool | off | only 1 | experimental | 1 folds cmp/test/alu + jcc/setcc/cmov into one C compare with no `Fl`; relift required |
+| `BAREMETAL_LIFT_NATIVE_NZCV` | bool | off | only 1 | experimental | 1 packs `Fl` from arm64 NZCV after adds/subs/tst (x86 CF inverted vs C on sub); relift required |
+| `BAREMETAL_LIFT_ALU_PEEP` | bool | off | only 1 | experimental | 1 does lea/imul strength reduction and drops redundant 32→64 movzx; relift required |
+| `BAREMETAL_LIFT_FLAGS_TIGHT` | bool | off | only 1 | experimental | 1 bit-precise flag liveness (and INC/DEC skip when only CF live); implies dead-flag elim; relift required |
 | `BAREMETAL_LIFT_HOST_CPU` | bool | off | only 1 | experimental | 1 tunes the lift for this Mac. The default target is apple-m1 (#745, expires 2026-12-16) |
 | `BAREMETAL_LIST_DXIL` | bool | off | set | diagnostic | Tool input: translate --list also prints a hash of each translation's DXIL, to compare two builds |
 | `BAREMETAL_MESH_PAIRS_OUT` | string | unset | value | diagnostic | Tool input: directory where translate --mesh-pairs also writes the DXIL of every pass and the pixel program |

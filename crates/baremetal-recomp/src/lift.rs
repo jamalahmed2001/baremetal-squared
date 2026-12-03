@@ -11,7 +11,9 @@ pub const RT_HEADER: &str = concat!(include_str!("rt.h"), include_str!("rt_vec.h
 
 mod bits;
 mod flags;
+mod fuse;
 mod legacy;
+mod nzcv;
 mod vex;
 
 pub struct FuncIn<'a> {
@@ -208,6 +210,12 @@ struct L<'a> {
     flags_need: Vec<bool>,
     /// Index of the instruction currently being lifted.
     i_idx: usize,
+    native_nzcv: bool,
+    alu_peep: bool,
+    /// `fuse_skip[i]`: insn emitted as part of a fused pair (producer emits both).
+    fuse_skip: Vec<bool>,
+    /// `fuse_with[prod] = Some(cons)` for `BAREMETAL_LIFT_FUSE_CC`.
+    fuse_with: Vec<Option<(usize, fuse::FuseKind, u32)>>,
 }
 
 type R<T> = Result<T, String>;
@@ -490,6 +498,29 @@ impl L<'_> {
         } else {
             String::new()
         };
+        if let Some((cons, fk, fbits)) = self.fuse_with.get(self.i_idx).copied().flatten() {
+            return self.emit_fused(i, cons, fk, fbits, &a, &b, expr, write);
+        }
+        if self.native_nzcv && !carry && self.flags_live() && nzcv::supported(bits) {
+            let op = match kind {
+                "FK_ADD" => nzcv::Op::Add,
+                "FK_SUB" => nzcv::Op::Sub,
+                "FK_LOGIC" => nzcv::Op::Logic,
+                _ => {
+                    let cin = "u64 cin = 0; ";
+                    let flags = self.fl(&format!(
+                        " F.k = {kind}; F.sz = {bits}; F.a = a; F.b = b; F.r = r; F.c = cin;"
+                    ));
+                    self.emit(&format!(
+                        "{{ u64 a = {a}, b = {b}; {cin}(void)cin; u64 r = ({expr}) & {m}; {w}{flags} }}",
+                        m = mask(bits)
+                    ));
+                    return Ok(());
+                }
+            };
+            self.emit(&nzcv::emit(op, bits, &a, &b, expr, &w, &mask(bits)));
+            return Ok(());
+        }
         let cin = if carry {
             "u64 cin = fl_cf(&F); "
         } else {
@@ -503,6 +534,166 @@ impl L<'_> {
             m = mask(bits)
         ));
         Ok(())
+    }
+
+    /// cmp/test/alu + jcc/setcc/cmov as one C compare (no `Fl`).
+    fn emit_fused(
+        &mut self,
+        prod: &Instruction,
+        cons_idx: usize,
+        kind: fuse::FuseKind,
+        bits: u32,
+        a: &str,
+        b: &str,
+        expr: &str,
+        write: bool,
+    ) -> R<()> {
+        let cons = &self.f.ins[cons_idx];
+        let cc = cons.condition_code();
+        let m = mask(bits);
+        let w = if write {
+            self.wr(prod, 0, "r")?
+        } else {
+            String::new()
+        };
+        if matches!(prod.mnemonic(), Mnemonic::Or | Mnemonic::Xor) {
+            let body = format!("u64 r = ({expr}) & {m}; {w}");
+            let c = fuse::cond_logic(bits, cc, "r")?;
+            let tail = self.fuse_consumer_tail(cons, &c)?;
+            self.emit(&format!("{{ u64 a = {a}, b = {b}; {body}{tail} }}"));
+            return Ok(());
+        }
+        let body = if write {
+            format!("u64 r = ({expr}) & {m}; {w}")
+        } else {
+            String::new()
+        };
+        let c = fuse::cond_ab(kind, bits, cc, "a", "b")?;
+        let tail = self.fuse_consumer_tail(cons, &c)?;
+        self.emit(&format!("{{ u64 a = {a}, b = {b}; {body}{tail} }}"));
+        Ok(())
+    }
+
+    fn fuse_consumer_tail(&self, cons: &Instruction, cond: &str) -> R<String> {
+        use Mnemonic as M;
+        let m = cons.mnemonic();
+        if matches!(cons.flow_control(), iced_x86::FlowControl::ConditionalBranch) {
+            let j = self.jump_to(cons.near_branch_target(), &BTreeSet::new());
+            return Ok(format!("if ({cond}) {j}"));
+        }
+        if matches!(
+            m,
+            M::Setb
+                | M::Setae
+                | M::Sete
+                | M::Setne
+                | M::Setbe
+                | M::Seta
+                | M::Sets
+                | M::Setns
+                | M::Setp
+                | M::Setnp
+                | M::Setl
+                | M::Setge
+                | M::Setle
+                | M::Setg
+                | M::Seto
+                | M::Setno
+        ) {
+            let w = self.wr(cons, 0, &format!("(u64)({cond})"))?;
+            return Ok(w);
+        }
+        let bits = Self::bits0(cons)?;
+        let (s, cur) = (self.rd(cons, 1, bits)?, self.rd(cons, 0, bits)?);
+        let w = self.wr(cons, 0, &format!("({cond}) ? {s} : {cur}"))?;
+        Ok(w)
+    }
+
+    fn imm_op(i: &Instruction) -> Option<i64> {
+        let n = i.op_count();
+        if n < 2 {
+            return None;
+        }
+        let k = if n == 3 { 2 } else { 1 };
+        match i.op_kind(k) {
+            OpKind::Immediate8
+            | OpKind::Immediate16
+            | OpKind::Immediate32
+            | OpKind::Immediate64
+            | OpKind::Immediate8to16
+            | OpKind::Immediate8to32
+            | OpKind::Immediate8to64
+            | OpKind::Immediate32to64 => Some(i.immediate(k) as i64),
+            _ => None,
+        }
+    }
+
+    fn lea_peep(&self, i: &Instruction) -> R<Option<String>> {
+        if i.is_ip_rel_memory_operand() || i.segment_prefix() == Register::GS {
+            return Ok(None);
+        }
+        let base = i.memory_base();
+        let index = i.memory_index();
+        let scale = i.memory_index_scale();
+        let disp = i.memory_displacement64() as i64;
+        if disp != 0 {
+            return Ok(None);
+        }
+        // lea r, [r + r*1] → r<<1; [r + r*2] → r*3; [r*2] → r<<1; [r*4] → r<<2; [r*8] → r<<3
+        let dst_bits = Self::bits0(i)?;
+        if index != Register::None && base == Register::None && matches!(scale, 2 | 4 | 8) {
+            let (idx, _, _) = gpr(index)?;
+            let sh = match scale {
+                2 => 1,
+                4 => 2,
+                8 => 3,
+                _ => return Ok(None),
+            };
+            let w = self.wr(i, 0, &format!("(r{idx} << {sh})"))?;
+            return Ok(Some(w));
+        }
+        if index != Register::None && base != Register::None && base == index {
+            let (bi, _, _) = gpr(base)?;
+            let expr = match scale {
+                1 => format!("(r{bi} << 1)"),
+                2 => format!("(r{bi} + (r{bi} << 1))"),
+                4 => format!("(r{bi} + (r{bi} << 2))"),
+                8 => format!("(r{bi} + (r{bi} << 3))"),
+                _ => return Ok(None),
+            };
+            let _ = dst_bits;
+            let w = self.wr(i, 0, &expr)?;
+            return Ok(Some(w));
+        }
+        Ok(None)
+    }
+
+    fn imul_peep(&self, i: &Instruction, bits: u32, a: &str, imm: i64) -> R<Option<String>> {
+        if imm <= 0 {
+            return Ok(None);
+        }
+        let u = imm as u64;
+        let m = mask(bits);
+        // Power of two → shift (flags still needed: CF/OF from imul).
+        if u.is_power_of_two() && u > 1 {
+            let sh = u.trailing_zeros();
+            let w = self.wr(i, 0, "r")?;
+            let fl = self.fl(&format!(" fl_set_raw(&F, {bits}, r, ov, ov);"));
+            return Ok(Some(format!(
+                "{{ u64 a = {a}; u64 r = (a << {sh}) & {m}; int ov = (s64)sx(r, {bits}) != ((s64)sx(a, {bits}) << {sh}); {w}{fl} }}"
+            )));
+        }
+        let expr = match u {
+            3 => format!("(({a}) + (({a}) << 1)) & {m}"),
+            5 => format!("(({a}) + (({a}) << 2)) & {m}"),
+            9 => format!("(({a}) + (({a}) << 3)) & {m}"),
+            _ => return Ok(None),
+        };
+        let w = self.wr(i, 0, "r")?;
+        let fl = self.fl(&format!(" fl_set_raw(&F, {bits}, r, ov, ov);"));
+        Ok(Some(format!(
+            "{{ u64 a = {a}; u64 r = {expr}; int ov = (s64)sx(r, {bits}) != (s64)sx(a, {bits}) * {imm}; {w}{fl} }}"
+        )))
     }
 
     fn shift(&mut self, i: &Instruction, op: &str) -> R<()> {
@@ -812,6 +1003,9 @@ impl L<'_> {
 
     fn insn_inner(&mut self, i: &Instruction, labels: &BTreeSet<u64>) -> R<()> {
         use Mnemonic as M;
+        if self.fuse_skip.get(self.i_idx).copied().unwrap_or(false) {
+            return Ok(());
+        }
         if i.has_lock_prefix()
             || i.has_rep_prefix()
             || i.has_repe_prefix()
@@ -848,6 +1042,17 @@ impl L<'_> {
                 } else {
                     Self::mem_bits(i)
                 };
+                // 32→64 movzx of the same GPR is a no-op after a 32-bit write (upper already zero).
+                if self.alu_peep
+                    && m == M::Movzx
+                    && sb == 32
+                    && i.op0_kind() == OpKind::Register
+                    && i.op1_kind() == OpKind::Register
+                    && i.op0_register().full_register() == i.op1_register().full_register()
+                    && gpr(i.op0_register())?.1 == 64
+                {
+                    return Ok(());
+                }
                 let v = self.rd(i, 1, sb)?;
                 let v = if m == M::Movzx {
                     v
@@ -859,6 +1064,12 @@ impl L<'_> {
                 self.emit(&w);
             }
             M::Lea => {
+                if self.alu_peep {
+                    if let Some(s) = self.lea_peep(i)? {
+                        self.emit(&s);
+                        return Ok(());
+                    }
+                }
                 let a = self.addr(i)?;
                 let w = self.wr(i, 0, &format!("(u64)({a})"))?;
                 self.emit(&w);
@@ -880,6 +1091,19 @@ impl L<'_> {
             M::Inc | M::Dec | M::Neg | M::Not => {
                 let bits = Self::bits0(i)?;
                 let a = self.rd(i, 0, bits)?;
+                if let Some((cons, fk, fbits)) = self.fuse_with.get(self.i_idx).copied().flatten() {
+                    let (expr, b) = if m == M::Inc {
+                        ("a + b", "1ull")
+                    } else if m == M::Dec {
+                        ("a - b", "1ull")
+                    } else {
+                        // neg/not not fused
+                        ("a", "0ull")
+                    };
+                    if matches!(m, M::Inc | M::Dec) {
+                        return self.emit_fused(i, cons, fk, fbits, &a, b, expr, true);
+                    }
+                }
                 let w = self.wr(i, 0, "r")?;
                 let m_ = mask(bits);
                 let st = match m {
@@ -917,6 +1141,14 @@ impl L<'_> {
                 } else {
                     (self.rd(i, 0, bits)?, self.rd(i, 1, bits)?)
                 };
+                if self.alu_peep {
+                    if let Some(imm) = Self::imm_op(i) {
+                        if let Some(s) = self.imul_peep(i, bits, &a, imm)? {
+                            self.emit(&s);
+                            return Ok(());
+                        }
+                    }
+                }
                 let w = self.wr(i, 0, "r")?;
                 let fl = self.fl(&format!(" fl_set_raw(&F, {bits}, r, ov, ov);"));
                 self.emit(&format!(
@@ -1482,11 +1714,23 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         f.ins.iter().any(uses_vector)
     };
     // BAREMETAL_LIFT_DEAD_FLAGS=1 → skip Fl stores with no later reader (cross-block).
-    let flags_need = if env_on("BAREMETAL_LIFT_DEAD_FLAGS") {
-        flags::flags_needed(f.ins, &labels)
+    // BAREMETAL_LIFT_FLAGS_TIGHT=1 → bit-precise live sets (also implies dead-flag elim).
+    let tight = env_on("BAREMETAL_LIFT_FLAGS_TIGHT");
+    let flags_need = if env_on("BAREMETAL_LIFT_DEAD_FLAGS") || tight {
+        flags::flags_needed_ex(f.ins, &labels, tight)
     } else {
         vec![true; f.ins.len()]
     };
+    let native_nzcv = env_on("BAREMETAL_LIFT_NATIVE_NZCV");
+    let alu_peep = env_on("BAREMETAL_LIFT_ALU_PEEP");
+    let mut fuse_skip = vec![false; f.ins.len()];
+    let mut fuse_with = vec![None; f.ins.len()];
+    if env_on("BAREMETAL_LIFT_FUSE_CC") {
+        for p in fuse::plan(f.ins, &labels) {
+            fuse_with[p.prod] = Some((p.cons, p.kind, p.bits));
+            fuse_skip[p.cons] = true;
+        }
+    }
     let mut l = L {
         ctx,
         f,
@@ -1497,6 +1741,10 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         jt: BTreeSet::new(),
         flags_need,
         i_idx: 0,
+        native_nzcv,
+        alu_peep,
+        fuse_skip,
+        fuse_with,
     };
     let mut errs = vec![];
     let mut prologue = if live {

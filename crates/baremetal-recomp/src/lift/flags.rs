@@ -1,9 +1,10 @@
 //! Dead-flag elimination (`BAREMETAL_LIFT_DEAD_FLAGS`). Default off → same C as before.
 //! Cross-block liveness over CF/ZF/SF/OF/PF; materialise `Fl` only where a later read needs it.
+//! `BAREMETAL_LIFT_FLAGS_TIGHT` uses bit-precise live sets and drops INC/DEC when only CF is live.
 
 use std::collections::BTreeSet;
 
-use iced_x86::{FlowControl, Instruction, OpKind, RflagsBits};
+use iced_x86::{FlowControl, Instruction, Mnemonic, OpKind, RflagsBits};
 
 /// Tracked EFLAGS bits our `Fl` models (AF is not stored).
 const TRACKED: u32 =
@@ -17,18 +18,34 @@ fn writes_flags(i: &Instruction) -> bool {
     i.rflags_modified() & TRACKED != 0
 }
 
+fn read_bits(i: &Instruction) -> u32 {
+    i.rflags_read() & TRACKED
+}
+
+fn write_bits(i: &Instruction) -> u32 {
+    i.rflags_modified() & TRACKED
+}
+
 /// True when the insn redefines every tracked flag (so prior flag state dies).
 fn kills_flags(i: &Instruction) -> bool {
-    let m = i.rflags_modified() & TRACKED;
-    m == TRACKED
+    write_bits(i) == TRACKED
 }
 
 /// Call / return / interrupt: guest code must not rely on flags across them.
 fn clobbers_flags(i: &Instruction) -> bool {
     matches!(
         i.flow_control(),
-        FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return | FlowControl::Interrupt
+        FlowControl::Call
+            | FlowControl::IndirectCall
+            | FlowControl::Return
+            | FlowControl::Interrupt
+            | FlowControl::IndirectBranch
     )
+}
+
+/// INC/DEC preserve CF and rewrite ZF/SF/OF/PF. If only CF is live, skip the store.
+fn preserves_only_cf(i: &Instruction) -> bool {
+    matches!(i.mnemonic(), Mnemonic::Inc | Mnemonic::Dec)
 }
 
 /// Leaders: entry, branch targets in `labels`, and fallthrough after a conditional branch.
@@ -100,7 +117,13 @@ fn successors(
 }
 
 /// Per-instruction: emit flag writes only when a later reader (this block or a successor) needs them.
+#[allow(dead_code)]
 pub fn flags_needed(ins: &[Instruction], labels: &BTreeSet<u64>) -> Vec<bool> {
+    flags_needed_ex(ins, labels, false)
+}
+
+/// Bit-precise liveness + INC/DEC CF-only skip when `tight`.
+pub fn flags_needed_ex(ins: &[Instruction], labels: &BTreeSet<u64>, tight: bool) -> Vec<bool> {
     let n = ins.len();
     let mut need = vec![true; n];
     if n == 0 {
@@ -114,27 +137,72 @@ pub fn flags_needed(ins: &[Instruction], labels: &BTreeSet<u64>) -> Vec<bool> {
         .map(|b| successors(ins, &lead, &ip_to_idx, b))
         .collect();
 
-    // live_in[b]: flags live at start of block b.
-    let mut live_in = vec![false; nb];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in (0..nb).rev() {
+    if !tight {
+        let mut live_in = vec![false; nb];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in (0..nb).rev() {
+                let start = lead[b];
+                let end = lead.get(b + 1).copied().unwrap_or(n);
+                let mut live = succs[b].iter().any(|&s| live_in[s]);
+                for j in (start..end).rev() {
+                    let i = &ins[j];
+                    if reads_flags(i) {
+                        live = true;
+                    }
+                    if clobbers_flags(i) {
+                        live = false;
+                    } else if kills_flags(i) {
+                        live = false;
+                    }
+                }
+                if live != live_in[b] {
+                    live_in[b] = live;
+                    changed = true;
+                }
+            }
+        }
+        for b in 0..nb {
             let start = lead[b];
             let end = lead.get(b + 1).copied().unwrap_or(n);
-            // live_out = OR of successor live_in (exit / unknown → dead: Fl is function-local).
             let mut live = succs[b].iter().any(|&s| live_in[s]);
             for j in (start..end).rev() {
                 let i = &ins[j];
                 if reads_flags(i) {
                     live = true;
                 }
+                if writes_flags(i) {
+                    need[j] = live;
+                }
                 if clobbers_flags(i) {
                     live = false;
                 } else if kills_flags(i) {
                     live = false;
-                } else if writes_flags(i) {
-                    // Partial write: surviving flags may still be live.
+                }
+            }
+        }
+        return need;
+    }
+
+    // tight: live bit sets
+    let mut live_in = vec![0u32; nb];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..nb).rev() {
+            let start = lead[b];
+            let end = lead.get(b + 1).copied().unwrap_or(n);
+            let mut live = 0u32;
+            for &s in &succs[b] {
+                live |= live_in[s];
+            }
+            for j in (start..end).rev() {
+                let i = &ins[j];
+                if clobbers_flags(i) {
+                    live = 0;
+                } else {
+                    live = (live & !write_bits(i)) | read_bits(i);
                 }
             }
             if live != live_in[b] {
@@ -147,19 +215,24 @@ pub fn flags_needed(ins: &[Instruction], labels: &BTreeSet<u64>) -> Vec<bool> {
     for b in 0..nb {
         let start = lead[b];
         let end = lead.get(b + 1).copied().unwrap_or(n);
-        let mut live = succs[b].iter().any(|&s| live_in[s]);
+        let mut live = 0u32;
+        for &s in &succs[b] {
+            live |= live_in[s];
+        }
         for j in (start..end).rev() {
             let i = &ins[j];
-            if reads_flags(i) {
-                live = true;
-            }
             if writes_flags(i) {
-                need[j] = live;
+                let w = write_bits(i);
+                if preserves_only_cf(i) && live & !RflagsBits::CF as u32 == 0 {
+                    need[j] = false;
+                } else {
+                    need[j] = w & live != 0;
+                }
             }
             if clobbers_flags(i) {
-                live = false;
-            } else if kills_flags(i) {
-                live = false;
+                live = 0;
+            } else {
+                live = (live & !write_bits(i)) | read_bits(i);
             }
         }
     }
