@@ -418,6 +418,13 @@ pub mod arm64 {
         if code == seh_context::EXCEPTION_ACCESS_VIOLATION {
             rec.number_parameters = 2;
             rec.information[..2].copy_from_slice(&[write, fault.addr as usize]);
+            // Feeds av-trace kind=maperr|accerr|adraln from RtFault.
+            victory_loader::native::seh::note_av_fault_meta(
+                fault.signo,
+                fault.code,
+                fault.esr,
+                fault.pc,
+            );
         }
         // SAFETY: a context on this thread's guest stack, valid until the thread resumes.
         unsafe { victory_loader::native::seh::raise_record(&raw mut ctx, &raw mut rec) }

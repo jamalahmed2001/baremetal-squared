@@ -41,7 +41,8 @@ mod dispatch;
 pub mod signal;
 
 pub use dispatch::{
-    Handler, add_vectored_handler, backtrace, raise_record, remove_vectored_handler, set_unhandled_filter,
+    Handler, add_vectored_handler, backtrace, note_av_fault_meta, raise_record,
+    remove_vectored_handler, set_unhandled_filter,
 };
 #[cfg(target_arch = "aarch64")]
 pub use dispatch::{
