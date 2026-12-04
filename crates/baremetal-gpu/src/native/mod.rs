@@ -77,6 +77,10 @@ pub(crate) mod guest_dirty;
 #[cfg(target_os = "macos")]
 pub(crate) mod remirror_incremental;
 #[cfg(target_os = "macos")]
+mod remirror_offlock;
+#[cfg(target_os = "macos")]
+mod list_batch;
+#[cfg(target_os = "macos")]
 pub(crate) mod quality_cuts;
 #[cfg(target_os = "macos")]
 pub(crate) mod hist;
@@ -105,7 +109,7 @@ mod timer_wake;
 #[cfg(target_os = "macos")] // textures.rs only builds the write watch on macOS
 pub use textures::{note_texture_copy, note_texture_write};
 
-/// DirectStorage / owned guest write into title memory (PIPELINE_DIRTY / REMIRROR_INCREMENTAL).
+/// DirectStorage / owned guest write into title memory (PIPELINE_DIRTY / REMIRROR_INCREMENTAL / REMIRROR_OFFLOCK).
 #[cfg(target_os = "macos")]
 pub fn note_guest_write(at: usize, len: usize) {
     if pipeline::dirty() {
@@ -113,6 +117,9 @@ pub fn note_guest_write(at: usize, len: usize) {
     }
     if remirror_incremental::enabled() {
         remirror_incremental::note_write(at as u64, len as u64);
+    }
+    if remirror_offlock::enabled() {
+        remirror_offlock::note_desc_dirty(at as u64, len as u64);
     }
 }
 pub mod title;

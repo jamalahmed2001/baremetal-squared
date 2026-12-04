@@ -706,7 +706,7 @@ fn same_record(a: &[u8; 12], b: &[u8; 12]) -> bool {
     words(a) == words(b)
 }
 
-/// Stamp currency without writing `epoch` (pooled remirror select; s332).
+/// Stamp currency without writing `epoch` (pooled remirror select; s332/s347).
 #[cfg(target_os = "macos")]
 fn stamp_current_snap(
     fixed_null: bool,
@@ -717,12 +717,28 @@ fn stamp_current_snap(
     epoch: u64,
     versions: &baremetal_core::fast_hash::HashMap<usize, u64>,
     epoch_drift_ok: bool,
+    offlock: bool,
+    title: Option<(u64, u64)>,
+    changed: Option<&[(usize, usize)]>,
 ) -> bool {
     if fixed_null {
         return true;
     }
     if stamp_memory != memory {
-        return false;
+        if !offlock {
+            return false;
+        }
+        let resource_only = stamp_resources.is_some() && title.is_none();
+        if !super::remirror_offlock::mapping_untouched(
+            stamp_memory,
+            memory,
+            fixed_null,
+            resource_only,
+            title,
+            changed,
+        ) {
+            return false;
+        }
     }
     if stamp_epoch == epoch {
         return true;
@@ -2577,15 +2593,62 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if stamp.record != record {
             return false;
         }
-        self.stamp_current(stamp, memory, epoch)
+        let title = heap.title_views.borrow().get(&index).map(|&(a, l, _)| (a, l));
+        self.stamp_current_with(stamp, memory, epoch, title, None)
     }
 
     fn stamp_current(&self, stamp: &MirrorStamp, memory: u64, epoch: u64) -> bool {
+        self.stamp_current_with(stamp, memory, epoch, None, None)
+    }
+
+    fn stamp_current_with(
+        &self,
+        stamp: &MirrorStamp,
+        memory: u64,
+        epoch: u64,
+        title: Option<(u64, u64)>,
+        changed_log: Option<Option<&[(usize, usize)]>>,
+    ) -> bool {
         if stamp.fixed_null {
             return true;
         }
         if stamp.memory != memory {
-            return false;
+            #[cfg(target_os = "macos")]
+            {
+                if !super::remirror_offlock::enabled() {
+                    return false;
+                }
+                let owned;
+                let changed = match changed_log {
+                    Some(c) => c,
+                    None => {
+                        owned = self.memory.changed_since(stamp.memory);
+                        owned.as_deref()
+                    }
+                };
+                let resource_only = stamp.resources.is_some() && title.is_none();
+                let ok = super::remirror_offlock::mapping_untouched(
+                    stamp.memory,
+                    memory,
+                    stamp.fixed_null,
+                    resource_only,
+                    title,
+                    changed,
+                );
+                // Fail closed: never treat a truncated change log as untouched.
+                super::remirror_offlock::note_stamp_check(!(ok && changed.is_none()));
+                if !ok {
+                    return false;
+                }
+                if self.trace_mirrors {
+                    frame_time::count(Metric::StampRevalidated, 1);
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (title, changed_log);
+                return false;
+            }
         }
         if stamp.epoch.get() == epoch {
             return true;
@@ -3190,12 +3253,38 @@ impl<B: DescriptorBackend> NativeHost<B> {
     ) -> Vec<usize> {
         let mirrored = heap.mirrored.borrow();
         let pending = heap.pending_mirror.borrow();
+        let titles = heap.title_views.borrow();
+        // One changed_since for the select (s336/s347); per-stamp calls blew hold_submit on s335-host.
+        #[cfg(target_os = "macos")]
+        let stamp_changed: Option<Option<Vec<(usize, usize)>>> =
+            super::remirror_offlock::enabled().then(|| {
+                mirrored
+                    .values()
+                    .filter(|s| s.memory != dependencies.memory)
+                    .map(|s| s.memory)
+                    .min()
+                    .map(|since| self.memory.changed_since(since))
+                    .unwrap_or_else(|| Some(Vec::new()))
+            });
         let mut out = Vec::new();
         for (i, (&index, record)) in indices.iter().zip(records.iter()).enumerate() {
             let current = match mirrored.get(&index) {
                 Some(stamp) => {
                     same_record(&stamp.record, record)
-                        && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
+                        && {
+                            let title = titles.get(&index).map(|&(a, l, _)| (a, l));
+                            #[cfg(target_os = "macos")]
+                            let log = stamp_changed.as_ref().map(|c| c.as_deref());
+                            #[cfg(not(target_os = "macos"))]
+                            let log: Option<Option<&[(usize, usize)]>> = None;
+                            self.stamp_current_with(
+                                stamp,
+                                dependencies.memory,
+                                dependencies.resources,
+                                title,
+                                log,
+                            )
+                        }
                 }
                 None => same_record(record, &[0; 12]),
             };
@@ -3204,6 +3293,42 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     != Some(&(*record, dependencies.memory, dependencies.resources))
             {
                 out.push(i);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if super::remirror_offlock::check() {
+            // Recompute with the same restamp inputs; mismatch means non-determinism.
+            let again = {
+                let mut out2 = Vec::new();
+                for (i, (&index, record)) in indices.iter().zip(records.iter()).enumerate() {
+                    let current = match mirrored.get(&index) {
+                        Some(stamp) => {
+                            same_record(&stamp.record, record)
+                                && self.stamp_current_with(
+                                    stamp,
+                                    dependencies.memory,
+                                    dependencies.resources,
+                                    titles.get(&index).map(|&(a, l, _)| (a, l)),
+                                    stamp_changed.as_ref().map(|c| c.as_deref()),
+                                )
+                        }
+                        None => same_record(record, &[0; 12]),
+                    };
+                    if !current
+                        && pending.get(&index)
+                            != Some(&(*record, dependencies.memory, dependencies.resources))
+                    {
+                        out2.push(i);
+                    }
+                }
+                out2
+            };
+            let ok = again == out;
+            super::remirror_offlock::note_select_check(ok);
+            if !ok {
+                tracing::warn!(
+                    "BAREMETAL_REMIRROR_OFFLOCK=check: remirror select mismatch; continuing with first set"
+                );
             }
         }
         out
@@ -3224,9 +3349,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             fixed_null: bool,
             resources: Option<(usize, u64)>,
             epoch: u64,
+            title: Option<(u64, u64)>,
         }
         let snaps: Vec<Option<Snap>> = {
             let mirrored = heap.mirrored.borrow();
+            let titles = heap.title_views.borrow();
             indices
                 .iter()
                 .map(|&index| {
@@ -3236,6 +3363,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         fixed_null: s.fixed_null,
                         resources: s.resources,
                         epoch: s.epoch.get(),
+                        title: titles.get(&index).map(|&(a, l, _)| (a, l)),
                     })
                 })
                 .collect()
@@ -3246,6 +3374,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let versions = self.resource_versions.borrow().clone();
         let epoch_ok = super::remirror_incremental::epoch_drift_ok();
+        let offlock = super::remirror_offlock::enabled();
+        let changed = offlock
+            .then(|| {
+                snaps
+                    .iter()
+                    .flatten()
+                    .filter(|s| s.memory != dependencies.memory)
+                    .map(|s| s.memory)
+                    .min()
+                    .and_then(|since| self.memory.changed_since(since))
+            })
+            .flatten();
         let items: Vec<usize> = (0..indices.len()).collect();
         let chunks = super::persistent_pool::threads().max(1);
         let parts = super::persistent_pool::map_chunks(&items, chunks, |_, slice| {
@@ -3264,6 +3404,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 dependencies.resources,
                                 &versions,
                                 epoch_ok,
+                                offlock,
+                                s.title,
+                                changed.as_deref(),
                             )
                     }
                     None => same_record(record, &[0; 12]),
@@ -5955,6 +6098,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let _tables = self.clean_tables.begin(self.table_clean);
         #[cfg(target_os = "macos")]
         super::remirror_incremental::note_enabled_once();
+        #[cfg(target_os = "macos")]
+        super::remirror_offlock::note_enabled_once();
         self.cmd_cache.clear();
         self.prep_scope.set(self.prep_scope.get() + 1);
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:

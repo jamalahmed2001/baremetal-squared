@@ -325,6 +325,7 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
     t.host.begin_mirror_scope();
     let dirty = super::pipeline::dirty();
     let incr = super::remirror_incremental::enabled();
+    let remirror_off = super::remirror_offlock::enabled();
     for op in queued {
         match op {
             DeferredOp::Created { handle, record, realize, in_heap } => {
@@ -333,6 +334,9 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
                 }
                 if in_heap && incr {
                     super::remirror_incremental::note_descriptor_write(handle);
+                }
+                if in_heap && remirror_off {
+                    super::remirror_offlock::note_descriptor_write(handle);
                 }
                 apply_realize(t, realize, true);
                 if in_heap {
@@ -348,6 +352,9 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
                 }
                 if in_heap && incr {
                     super::remirror_incremental::note_descriptor_write(handle);
+                }
+                if in_heap && remirror_off {
+                    super::remirror_offlock::note_descriptor_write(handle);
                 }
                 let realize = crate::descriptor::view_records()
                     .get(record)
@@ -657,14 +664,31 @@ pub(crate) fn with_list<R>(
     if this.is_null() {
         return None;
     }
+    let key = this as usize;
     with_title_kind(Metric::HoldList, |t| {
+        // LIST_BATCH: always materialize on HoldList (never skip); track nesting for check/tests.
+        super::list_batch::enter_hold(key);
         let list = crate::list::native(this);
         let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
         super::list_local::materialize(t, &mut list);
+        super::list_batch::note_materialize();
         let out = f(t, &mut list);
         super::list_local::dematerialize_state(t, &mut list);
+        super::list_batch::leave_hold();
         out
     })
+}
+
+/// Read-only list path: under `BAREMETAL_LIST_BATCH` skips TITLE (plain list mutex only).
+#[track_caller]
+pub(crate) fn with_list_ro<R>(this: This, f: impl FnOnce(&mut MetalList) -> R) -> Option<R> {
+    if this.is_null() {
+        return None;
+    }
+    if super::list_batch::read_only_offlock() {
+        return with_plain_list_inner(this, f);
+    }
+    with_list(this, |_, l| f(l))
 }
 
 #[track_caller]
@@ -2979,6 +3003,9 @@ pub(crate) fn mirror_created(
         if super::remirror_incremental::enabled() {
             super::remirror_incremental::note_descriptor_write(handle);
         }
+        if super::remirror_offlock::enabled() {
+            super::remirror_offlock::note_descriptor_write(handle);
+        }
     }
     with_title_kind(Metric::HoldMirror, |t| {
         apply_realize(t, realize, true);
@@ -3019,6 +3046,9 @@ pub(crate) fn mirror(handle: u64, placement: bool) {
         }
         if super::remirror_incremental::enabled() {
             super::remirror_incremental::note_descriptor_write(handle);
+        }
+        if super::remirror_offlock::enabled() {
+            super::remirror_offlock::note_descriptor_write(handle);
         }
     }
     with_title_kind(Metric::HoldMirror, |t| mirror_in(t, handle, placement));
@@ -3902,7 +3932,7 @@ fn trace_mesh_refused(l: &MetalList, why: &str, n: u32) {
 /// (`DispatchMeshX` with a payload or unknown flags).
 pub(crate) fn trace_mesh_refused_on(this: This, why: &str) {
     if tracing_targets() {
-        with_list(this, |_, l| trace_mesh_refused(l, why, 1));
+        with_list_ro(this, |l| trace_mesh_refused(l, why, 1));
     }
 }
 
@@ -6306,7 +6336,7 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool, 
 pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
     RECORDED.fetch_add(1, Ordering::Relaxed);
     if !root_trace_hashes().is_empty() {
-        with_list(this, |_, l| trace_draw_arguments(l, [vertices.into(), instances.into(), first.into(), 0, first_instance.into()]));
+        with_list_ro(this, |l| trace_draw_arguments(l, [vertices.into(), instances.into(), first.into(), 0, first_instance.into()]));
     }
     if tracing_targets() {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -6314,7 +6344,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
         let late = START.get_or_init(std::time::Instant::now).elapsed().as_secs() >= 26;
         let n = N.fetch_add(1, Ordering::Relaxed);
         if n < 8 || (late && n % 7 == 0 && n < 4000) {
-            with_list(this, |_, l| {
+            with_list_ro(this, |l| {
                 let mut head = [0u8; 72];
                 let at = l.list.vertex_buffer_address(0);
                 let ok = at.is_some_and(|a| super::safe_read(a as *const u8, &mut head));
@@ -6375,7 +6405,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
 pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
     RECORDED.fetch_add(1, Ordering::Relaxed);
     if !root_trace_hashes().is_empty() {
-        with_list(this, |_, l| trace_draw_arguments(l, [indices.into(), instances.into(), first.into(), base.into(), first_instance.into()]));
+        with_list_ro(this, |l| trace_draw_arguments(l, [indices.into(), instances.into(), first.into(), base.into(), first_instance.into()]));
     }
     if super::list_local::try_draw_indexed(this, indices, instances, first, base, first_instance) {
         return;

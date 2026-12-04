@@ -305,6 +305,8 @@ super::switches! {
         "1: keep retired pool blocks until submitted GPU work finishes (#533, review by 2026-12-16)";
     IMAGE_FORMATS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: disables the additional integer, SNORM and signed BC image formats (#528, expires 7 days after merge)";
+    LIST_BATCH: Enum = "off", Gpu, Experimental, Value,
+        "1: read-only list paths skip TITLE; nested HoldList reuses one materialize; check compares lock_takes (s347)";
     LIST_BINDS_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 records binds under the title lock again instead of in the list-local path";
     LIST_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -401,6 +403,8 @@ super::switches! {
         "0: a texture made again is no longer shown again by every heap entry that showed it";
     REMIRROR_INCREMENTAL: Enum = "off", Gpu, Experimental, Value,
         "1 remirrors only guest descriptor bytes that changed since last seal; check compares to a full byte-change walk (s330)";
+    REMIRROR_OFFLOCK: Enum = "off", Gpu, Experimental, Value,
+        "1: stamp-restamp remirror skip via pool changed_since (true writers); check compares select sets (s347)";
     RTV_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: disables layered and same-family color attachment views (#528, expires 7 days after merge)";
     SAMPLER_REDUCTION: Bool = "off", Gpu, Experimental, OnlyOne,
