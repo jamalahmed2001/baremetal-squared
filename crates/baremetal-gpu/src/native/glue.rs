@@ -284,11 +284,15 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
     }
     t.host.begin_mirror_scope();
     let dirty = super::pipeline::dirty();
+    let incr = super::remirror_incremental::enabled();
     for op in queued {
         match op {
             DeferredOp::Created { handle, record, realize, in_heap } => {
-                if dirty && in_heap {
+                if in_heap && dirty {
                     super::guest_dirty::note_descriptor_write(handle);
+                }
+                if in_heap && incr {
+                    super::remirror_incremental::note_descriptor_write(handle);
                 }
                 apply_realize(t, realize, true);
                 if in_heap {
@@ -299,8 +303,11 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
                 if in_heap && !t.host.slot_matches(handle, record) {
                     continue;
                 }
-                if dirty && in_heap {
+                if in_heap && dirty {
                     super::guest_dirty::note_descriptor_write(handle);
+                }
+                if in_heap && incr {
+                    super::remirror_incremental::note_descriptor_write(handle);
                 }
                 let realize = crate::descriptor::view_records()
                     .get(record)
@@ -2872,8 +2879,13 @@ pub(crate) fn mirror_created(
         enqueue_deferred(DeferredOp::Created { handle, record, realize, in_heap });
         return;
     }
-    if super::pipeline::dirty() && heap_defined(handle) {
-        super::guest_dirty::note_descriptor_write(handle);
+    if heap_defined(handle) {
+        if super::pipeline::dirty() {
+            super::guest_dirty::note_descriptor_write(handle);
+        }
+        if super::remirror_incremental::enabled() {
+            super::remirror_incremental::note_descriptor_write(handle);
+        }
     }
     with_title_kind(Metric::HoldMirror, |t| {
         apply_realize(t, realize, true);
@@ -2908,15 +2920,22 @@ pub(crate) fn mirror(handle: u64, placement: bool) {
         }
         return;
     }
-    if super::pipeline::dirty() && placement && heap_defined(handle) {
-        super::guest_dirty::note_descriptor_write(handle);
+    if placement && heap_defined(handle) {
+        if super::pipeline::dirty() {
+            super::guest_dirty::note_descriptor_write(handle);
+        }
+        if super::remirror_incremental::enabled() {
+            super::remirror_incremental::note_descriptor_write(handle);
+        }
     }
     with_title_kind(Metric::HoldMirror, |t| mirror_in(t, handle, placement));
 }
 
 /// Destinations just written by `CopyDescriptorsSimple` or `CopyDescriptors` on this thread.
 pub(crate) fn mirror_copied_ranges(ranges: &[(u64, u32, u64)]) {
-    if super::pipeline::dirty() {
+    let dirty = super::pipeline::dirty();
+    let incr = super::remirror_incremental::enabled();
+    if dirty || incr {
         for &(start, count, step) in ranges {
             if count == 0 {
                 continue;
@@ -2924,7 +2943,12 @@ pub(crate) fn mirror_copied_ranges(ranges: &[(u64, u32, u64)]) {
             let len = u64::from(count.saturating_sub(1))
                 .saturating_mul(step)
                 .saturating_add(step.max(1));
-            super::guest_dirty::note_write(start, len);
+            if dirty {
+                super::guest_dirty::note_write(start, len);
+            }
+            if incr {
+                super::remirror_incremental::note_write(start, len);
+            }
         }
     }
     mirror_ranges_inner(ranges, true);

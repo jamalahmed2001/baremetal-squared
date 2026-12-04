@@ -222,6 +222,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_RECORD_LOADS` | bool | on | unless 0 | kill switch | 0: reads descriptor table records through kernel calls again instead of plain loads |
 | `BAREMETAL_RECT_STAGE_IN` | bool | on | unless 0 | kill switch | 0: refuses rectangle-list pipelines whose vertex shader takes stage-in attributes, as before |
 | `BAREMETAL_REMIRROR` | bool | on | number | kill switch | 0: a texture made again is no longer shown again by every heap entry that showed it |
+| `BAREMETAL_REMIRROR_INCREMENTAL` | enum | off | value | experimental | 1 remirrors only guest descriptor bytes that changed since last seal; check compares to a full byte-change walk (s330) |
 | `BAREMETAL_RTV_VIEWS` | bool | on | unless 0 | kill switch | 0: disables layered and same-family color attachment views (#528, expires 7 days after merge) |
 | `BAREMETAL_SAMPLER_REDUCTION` | bool | off | only 1 | experimental | 1: Apple10+ min/max reduction for fully linear dynamic samplers (#528, expires 14 days after merge) |
 | `BAREMETAL_SAMPLE_MASK` | bool | off | number | experimental | Applies the console's quad sample mask to Metal fragment shaders (audit tracker #528; review by 2026-12-15) |
@@ -251,7 +252,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_TEXTURE_WRITE_WATCH` | string | off | value | experimental | 1 tracks completed writes and uploads dirty rows. check reports event and probe overlap (#128, expires 2026-12-15) |
 | `BAREMETAL_TIMER_COALESCE_PUMP` | bool | off | only 1 | experimental | Coalesces empty pumps and defers one periodic refresh to a submit (#23, expires 14 days after merge) |
 | `BAREMETAL_TIMER_COMPLETION_WAKE` | bool | off | only 1 | experimental | Wakes the host progress thread on Metal completion and polls less often for fences alone (#627) |
-| `BAREMETAL_TIMER_FRAME_PUMP` | bool | off | only 1 | experimental | Pumps at most once per present or on demand; never 1 ms-polls; parks without TITLE while waiting (s326) |
+| `BAREMETAL_TIMER_FRAME_PUMP` | bool | off | only 1 | experimental | Pumps at most once per present or on demand; never 1 ms-polls; parks without TITLE while waiting; fence-held CB completions arm demand so held work drains (s326/s330) |
 | `BAREMETAL_TIMER_IDLE` | bool | on | unless 0 | kill switch | 0: the 1 ms host timer refreshes on every tick even when nothing is pending |
 | `BAREMETAL_TIMER_NONBLOCK` | bool | on | unless 0 | kill switch | 0: the 1 ms timer tick blocks on the title lock again instead of leaving the refresh to the lock holder |
 | `BAREMETAL_TRANSLATE_CACHE` | bool | off | only 1 | experimental | 1 caches PIPELINE translate_over_snap results by content hash of cmds+DescSnap (s324) |

@@ -371,6 +371,8 @@ super::switches! {
         "0: refuses rectangle-list pipelines whose vertex shader takes stage-in attributes, as before";
     REMIRROR: Bool = "on", Gpu, KillSwitch, Number,
         "0: a texture made again is no longer shown again by every heap entry that showed it";
+    REMIRROR_INCREMENTAL: Enum = "off", Gpu, Experimental, Value,
+        "1 remirrors only guest descriptor bytes that changed since last seal; check compares to a full byte-change walk (s330)";
     RTV_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: disables layered and same-family color attachment views (#528, expires 7 days after merge)";
     SAMPLER_REDUCTION: Bool = "off", Gpu, Experimental, OnlyOne,
@@ -430,7 +432,7 @@ super::switches! {
     TIMER_COMPLETION_WAKE: Bool = "off", Gpu, Experimental, OnlyOne,
         "Wakes the host progress thread on Metal completion and polls less often for fences alone (#627)";
     TIMER_FRAME_PUMP: Bool = "off", Gpu, Experimental, OnlyOne,
-        "Pumps at most once per present or on demand; never 1 ms-polls; parks without TITLE while waiting (s326)";
+        "Pumps at most once per present or on demand; fence-held CB completions arm demand; never 1 ms-polls (s326/s330)";
     TIMER_IDLE: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: the 1 ms host timer refreshes on every tick even when nothing is pending";
     TIMER_NONBLOCK: Bool = "on", Gpu, KillSwitch, UnlessZero,

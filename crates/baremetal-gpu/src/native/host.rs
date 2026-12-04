@@ -2569,6 +2569,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if self.trace_mirrors { frame_time::count(Metric::StampRevalidated, 1); }
             return true;
         }
+        #[cfg(target_os = "macos")]
+        if super::remirror_incremental::epoch_drift_ok() {
+            stamp.epoch.set(epoch);
+            if self.trace_mirrors { frame_time::count(Metric::StampRevalidated, 1); }
+            return true;
+        }
         false
     }
 
@@ -3100,9 +3106,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     != Some(&(record, dependencies.memory, dependencies.resources))
             {
                 #[cfg(target_os = "macos")]
-                if super::pipeline::dirty() {
+                {
                     let handle = heap.start + (index * Self::step(heap.kind) as usize) as u64;
-                    super::guest_dirty::note_scan(handle, Self::step(heap.kind) as u64);
+                    let step = Self::step(heap.kind) as u64;
+                    if super::pipeline::dirty() {
+                        super::guest_dirty::note_scan(handle, step);
+                    }
+                    if super::remirror_incremental::enabled() {
+                        super::remirror_incremental::note_scan(handle, step);
+                    }
                 }
                 let views = views.get_or_insert_with(crate::descriptor::view_records);
                 quick.push((index, record, Self::classify(views.get(record).as_deref().map_err(|&e| e), &resources)));
@@ -3750,8 +3762,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 continue;
             }
             #[cfg(target_os = "macos")]
-            let dirty_only: Option<Vec<usize>> = if super::pipeline::dirty() && !force_full_dirty {
-                match super::guest_dirty::dirty_indices(h.start, step as u64, *at, end) {
+            let dirty_only: Option<Vec<usize>> = {
+                let from_pipeline = if super::pipeline::dirty() && !force_full_dirty {
+                    super::guest_dirty::dirty_indices(h.start, step as u64, *at, end)
+                } else {
+                    None
+                };
+                let from_incr = if from_pipeline.is_none()
+                    && super::remirror_incremental::enabled()
+                    && !super::remirror_incremental::mode().check()
+                {
+                    super::remirror_incremental::dirty_indices(h.start, step as u64, *at, end)
+                } else {
+                    None
+                };
+                match from_pipeline.or(from_incr) {
                     None => None,
                     Some(idx) if idx.is_empty() => {
                         if self.trace_mirrors {
@@ -3760,7 +3785,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 Metric::TableEntriesSkipped,
                                 end.saturating_sub(*at) as u64,
                             );
-                            if super::guest_dirty::is_armed() {
+                            if super::guest_dirty::is_armed()
+                                || super::remirror_incremental::is_armed()
+                            {
                                 frame_time::count(Metric::DirtyArmed, 1);
                             }
                         }
@@ -3775,8 +3802,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         Some(idx)
                     }
                 }
-            } else {
-                None
             };
             #[cfg(not(target_os = "macos"))]
             let dirty_only: Option<Vec<usize>> = None;
@@ -3884,6 +3909,29 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     self.classify_changes(h, only.iter().copied(), dependencies, &mut quick, |i| record_of(i).0);
                 } else {
                     self.classify_changes(h, *at..end, dependencies, &mut quick, |i| record_of(i).0);
+                }
+                #[cfg(target_os = "macos")]
+                if super::remirror_incremental::mode().check() {
+                    let stamps: Vec<Option<[u8; 12]>> = {
+                        let mirrored = h.mirrored.borrow();
+                        (*at..end)
+                            .map(|i| mirrored.get(&i).map(|s| s.record))
+                            .collect()
+                    };
+                    let records: Vec<[u8; 12]> = (*at..end).map(|i| record_of(i).0).collect();
+                    let want = super::remirror_incremental::select_byte_changed(&records, &stamps);
+                    let mut got: Vec<usize> = quick
+                        .iter()
+                        .map(|&(i, _, _)| i.saturating_sub(*at))
+                        .filter(|i| want.binary_search(i).is_ok())
+                        .collect();
+                    got.sort_unstable();
+                    got.dedup();
+                    if !super::remirror_incremental::check_sets_equal(&got, &want) {
+                        tracing::warn!(
+                            "BAREMETAL_REMIRROR_INCREMENTAL=check: remirror set mismatch; continuing with classified set"
+                        );
+                    }
                 }
                 exact_from = end;
                 for &(index, record, kind) in &quick {
@@ -5629,6 +5677,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         drop(released);
         let _tables = self.clean_tables.begin(self.table_clean);
+        #[cfg(target_os = "macos")]
+        super::remirror_incremental::note_enabled_once();
         self.cmd_cache.clear();
         self.prep_scope.set(self.prep_scope.get() + 1);
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
@@ -6391,6 +6441,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     );
                 }
             }
+        }
+        #[cfg(target_os = "macos")]
+        if super::remirror_incremental::enabled() {
+            super::remirror_incremental::seal();
         }
         submitted.map_err(|e| e.to_string())
     }

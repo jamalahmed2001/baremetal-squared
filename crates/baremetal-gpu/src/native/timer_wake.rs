@@ -205,9 +205,10 @@ fn wake_on_completion(mode: u8, coalesce: bool) -> bool {
     mode == FENCE || (mode == POLL && !coalesce)
 }
 
-/// Frame-pump CB callbacks must wake without arming demand (else once/frame is defeated).
+/// Frame-pump CB callbacks arm demand only while fence-held work is pending (s330 hang fix).
+/// Idle once/frame stays wake-only; MODE=FENCE means a held queue waits on GPU progress.
 fn frame_pump_completion_arms_demand() -> bool {
-    false
+    MODE.load(Ordering::Acquire) == FENCE
 }
 
 pub(super) fn wake() {
@@ -291,10 +292,44 @@ fn completion_wakes_fence_mode_but_does_not_interrupt_short_polls() {
 }
 
 #[test]
-fn frame_pump_cb_completion_wakes_without_arming_demand() {
+fn frame_pump_cb_completion_wakes_without_arming_demand_when_idle() {
+    MODE.store(IDLE, Ordering::Release);
     assert!(
         !frame_pump_completion_arms_demand(),
-        "every CB note_demand() defeated once/frame (s329 timer_pump)"
+        "idle CB must not arm demand (s329 timer_pump)"
+    );
+}
+
+#[test]
+fn frame_pump_cb_completion_arms_demand_when_fence_held() {
+    MODE.store(FENCE, Ordering::Release);
+    assert!(
+        frame_pump_completion_arms_demand(),
+        "held fence work must arm demand or it starves (s330)"
+    );
+    MODE.store(IDLE, Ordering::Release);
+}
+
+#[test]
+fn held_work_is_drained_under_frame_pump() {
+    // Once/frame slot consumed; without demand further pumps are skipped → hung held queue.
+    let mut s = FramePumpState {
+        pumped_this_frame: true,
+        demand: false,
+    };
+    assert!(
+        !allow_refresh_work(true, &mut s, false, false),
+        "starves without demand after the frame slot"
+    );
+    // Completion with MODE=FENCE arms demand (see frame_pump_completion_arms_demand).
+    note_demand_state(&mut s);
+    assert!(
+        allow_refresh_work(true, &mut s, false, false),
+        "demand from fence completion drains held work"
+    );
+    assert!(
+        !allow_refresh_work(true, &mut s, false, false),
+        "demand is single-shot"
     );
 }
 
