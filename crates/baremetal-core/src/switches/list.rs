@@ -29,6 +29,8 @@ super::switches! {
         "Scripts: ICNS file the staged app bundle uses; empty uses the default icon for that run";
     EMIT_DUMP: String = "unset", App, Deprecated, Value,
         "Directory for every emitted DXIL (with --list) and validator failure dumps from translate (Windows host only)";
+    FRAME_CAPTURE: String = "unset", Gpu, Diagnostic, Value,
+        "<dir>,<skip>,<count> or <dir>,<first>-<last>: capture world-frame GPU submissions for offline replay (outside the repo)";
     FRAME_DUMP: String = "unset", App, Diagnostic, Value,
         "<seconds>,<file.ppm>: after that many seconds, logs frame and shader counts and saves the last frame as PPM";
     LIFT_DIR: String = "unset", App, Experimental, Value,

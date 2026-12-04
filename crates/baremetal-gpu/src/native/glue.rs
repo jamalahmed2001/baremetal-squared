@@ -2612,6 +2612,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
 }
 
 fn present_now(queue: usize, keys: &[usize]) {
+    super::frame_capture::on_present(RECORDED.load(Ordering::Relaxed));
     let shown = with_title(|t| {
         super::ic_trace::present(t);
         super::rec_trace::present(t);
