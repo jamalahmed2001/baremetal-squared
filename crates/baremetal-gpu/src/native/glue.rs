@@ -1311,10 +1311,18 @@ fn submit_now(queue: This, lists: &Lists) {
     let unlocked = production();
     // The lists' snapshots hold `Rc`s the recording threads share: they are taken and dropped
     // under the title lock, once here and once for the submission below.
-    let segments = |t: &MetalTitle| {
+    let segments = |t: &MetalTitle, packets: Option<&mut [Option<super::packet_prep::Packet>]>| {
         let _segments = Timer::new(Metric::Segments);
+        let mut packets = packets.map(<[_]>::iter_mut);
         let mut segments = Vec::new();
-        lists.each(|l| segments.extend(super::list_local::build_segments(t, l)));
+        lists.each(|l| {
+            let packet = packets.as_mut().and_then(Iterator::next).and_then(Option::take);
+            if let Some(prepared) = packet.and_then(|p| p.build(l)) {
+                segments.extend(prepared);
+            } else {
+                segments.extend(super::list_local::build_segments(t, l));
+            }
+        });
         segments
     };
     let mut named = Default::default();
@@ -1333,7 +1341,7 @@ fn submit_now(queue: This, lists: &Lists) {
             take_dispatch_writes(t);
             {
                 let _named = Timer::new(Metric::SyncNamed);
-                named = t.keep_submission_names(lists, |t| segments(t));
+                named = t.keep_submission_names(lists, |t| segments(t, None));
             }
             // BAREMETAL_PROBE_ONCE_A_FRAME=1 (from the Halfwave Metal fork, 0xjohnnydev): only the
             // first submission of a frame takes a round of probes; the others sync what is already
@@ -1420,6 +1428,11 @@ fn submit_now(queue: This, lists: &Lists) {
             }
         }
     }
+    // A4.1: copy immutable root/vertex payloads outside TITLE (list mutex or owned recordings).
+    let mut packets = match lists {
+        Lists::Live(live) => super::packet_prep::prepare(live),
+        Lists::Owned(owned) => super::packet_prep::prepare_owned(owned),
+    };
     handoff.arm();
     with_title_kind(Metric::HoldSubmit, |t| {
         if super::textures::barrier_ownership() {
@@ -1446,7 +1459,7 @@ fn submit_now(queue: This, lists: &Lists) {
         let _ = t.ensure_queue(queue as usize);
         let segments = {
             let _t = Timer::new(Metric::SubmitPrepTitle);
-            segments(t)
+            segments(t, packets.as_deref_mut())
         };
         if unlocked {
             t.submit_synced(queue as usize, segments);
@@ -2573,7 +2586,22 @@ fn trace_present_draw(t: &MetalTitle, l: &MetalList) {
 /// `PresentX` on title queue `queue`: title textures `planes` over the layer, the first under the
 /// others (`Title::present`). The traces name the first.
 pub(crate) fn present(queue: This, planes: &[This]) {
-    let Some(&resource) = planes.first() else { return };
+    // One ring token per PresentX (not frame::current — that can repeat within a frame).
+    let token = PRESENTS.load(Ordering::Relaxed).wrapping_add(1);
+    let admission = baremetal_core::frame_overlap::admit(token);
+    if admission.lead.is_some() {
+        frame_time::count(Metric::FrameGenAdmit, 1);
+    }
+    if admission.full {
+        frame_time::count(Metric::FrameGenFull, 1);
+    }
+    let lease = baremetal_core::frame_overlap::present_lease(token);
+    let Some(&resource) = planes.first() else {
+        if let Some(lease) = &lease {
+            lease.seal();
+        }
+        return;
+    };
     let present = Timer::new(Metric::Present);
     if present_every().is_some() {
         let mut shown = PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -2606,6 +2634,10 @@ pub(crate) fn present(queue: This, planes: &[This]) {
     pass_present(resource);
     let keys: Vec<usize> = planes.iter().map(|&p| p as usize).collect();
     send(Job::Present { queue: queue as usize, keys });
+    if let Some(lease) = lease {
+        // Depth-2 ring: seal once the present is queued. GPU Completion hooks land with A4.2.
+        lease.seal();
+    }
     drop(present);
     super::textures::maybe_log_watch_trace(false);
     // The frame line is written by `present_now` (`ab::present`), on the submit thread when queued.

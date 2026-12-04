@@ -259,6 +259,8 @@ super::switches! {
         "0 re-tests every heap view over title memory, not only views over ranges the pool table changed";
     FOLLOW_POOL_VIEWS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 stops following heap buffer views of a pool run when the title maps other pool pages under them";
+    FRAME_GENERATION_OVERLAP: String = "off", Gpu, Experimental, Value,
+        "1 caps live frame generations at two. check audits without waiting (#745, expires 2026-12-16)";
     GFX_PAGE_TABLE: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0 refuses described graphics pipelines whose shaders read title memory at computed addresses";
     // Expires 14 days after merge (#46).
@@ -324,6 +326,8 @@ super::switches! {
         "1 skips duplicate unordered key writes per submission. verify compares legacy (#1, expires 2026-12-17)";
     NOTE_WRITTEN_MEMO: Enum = "1", Gpu, Experimental, Value,
         "1 decodes unordered-access keys in place, cached for clean tables; verify compares ordered keys (#537, exp. 2026-12-16)";
+    PACKET_PREP: Enum = "off", Gpu, Experimental, Value,
+        "1 prepares list payloads off the title lock. Check mode compares with the ordered path (#741, expires 2026-12-16)";
     PAIRED_WAVES: Bool = "on", Gpu, KillSwitch, Value,
         "0 (spaces trimmed) turns off the paired lockstep retry for compute groups of several waves";
     PASS_TIMING_BY_PROGRAM: Bool = "off", Gpu, Diagnostic, Set,

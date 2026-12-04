@@ -10,6 +10,7 @@
 
 pub mod config;
 pub mod fast_hash;
+pub mod frame_overlap;
 pub mod logging;
 pub mod policy;
 pub mod switch;
