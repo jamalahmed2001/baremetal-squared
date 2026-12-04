@@ -213,6 +213,8 @@ super::switches! {
         "How copies of title memory run: plain, none (skipped); any other value or unset is guarded (Windows host only)";
     COVERED_CLEAR: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Clears heap entries of a copy a newer placed view covers; 0 keeps them";
+    CUT_ALL: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: ceiling probe — skip every draw/dispatch/copy before prep; use with GPU_NULL=1 for CPU fences (s339)";
     CUT_AMBIENT: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: skip host ambient cmds and title ambient-hash draws/dispatches before prep (s337)";
     CUT_HASHES: List = "unset", Gpu, Experimental, Value,

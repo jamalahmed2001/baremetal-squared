@@ -5548,6 +5548,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !quality_cuts::any_cut_on() {
             return None;
         }
+        // Ceiling probe: every host render/copy cmd before prep (fences still submit; use GPU_NULL=1).
+        if quality_cuts::cut_all() {
+            return match cmd {
+                Cmd::Barrier => None,
+                _ => Some(CutKind::All),
+            };
+        }
         let shadow = quality_cuts::shadow_cut();
         let small = quality_cuts::small_draws_threshold();
         let ambient = quality_cuts::cut_ambient();

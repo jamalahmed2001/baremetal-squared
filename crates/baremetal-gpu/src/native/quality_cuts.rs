@@ -50,6 +50,8 @@ impl AttachShape {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CutKind {
+    /// `BAREMETAL_CUT_ALL`: every draw/dispatch/copy/clear (ceiling probe).
+    All,
     Shadow,
     Small,
     Ambient,
@@ -105,6 +107,16 @@ pub(super) fn cut_ambient_from(raw: Option<&str>) -> bool {
 pub(super) fn cut_ambient() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| cut_ambient_from(baremetal_core::switches::CUT_AMBIENT.var().ok().as_deref()))
+}
+
+pub(super) fn cut_all_from(raw: Option<&str>) -> bool {
+    matches!(raw.map(str::trim), Some("1") | Some("on") | Some("true"))
+}
+
+/// Ceiling probe: drop every host render cmd before prep (`BAREMETAL_CUT_ALL=1`).
+pub(super) fn cut_all() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| cut_all_from(baremetal_core::switches::CUT_ALL.var().ok().as_deref()))
 }
 
 /// Extra mips added to every texture SRV minLOD when `BAREMETAL_CUT_LOD` is set.
@@ -186,7 +198,8 @@ fn ambient_hash_set() -> &'static HashSet<String> {
 }
 
 pub(super) fn any_cut_on() -> bool {
-    !matches!(shadow_cut(), ShadowCut::Off)
+    cut_all()
+        || !matches!(shadow_cut(), ShadowCut::Off)
         || small_draws_threshold().is_some()
         || cut_ambient()
         || lod_bias() > 0.0
@@ -298,6 +311,9 @@ pub(super) fn skip_reason(
     viewport: Option<Viewport>,
     is_clear: bool,
 ) -> Option<CutKind> {
+    if cut_all() {
+        return Some(CutKind::All);
+    }
     if let Some(name) = binding_name
         && binding_in_cut_hashes(name)
     {
@@ -539,5 +555,35 @@ mod tests {
         assert_eq!(small_draws_threshold_from(None), None);
         assert_eq!(small_draws_threshold_from(Some("64")), Some(64));
         assert_eq!(small_draws_threshold_from(Some("0")), None);
+    }
+
+    #[test]
+    fn cut_all_parses() {
+        assert!(!cut_all_from(None));
+        assert!(!cut_all_from(Some("0")));
+        assert!(cut_all_from(Some("1")));
+        assert!(cut_all_from(Some("on")));
+    }
+
+    #[test]
+    fn cut_all_skip_reason_overrides_other_predicates() {
+        // Without CUT_ALL in-process, ambient still wins among ordinary predicates.
+        assert_eq!(
+            skip_reason(
+                ShadowCut::All,
+                Some(64),
+                true,
+                true,
+                Some("546300fd7f197dfe"),
+                Some(AttachShape {
+                    color_count: 0,
+                    depth: Some((Format::D16Unorm, 768, 768)),
+                }),
+                Some(&indexed(8, 1)),
+                None,
+                false,
+            ),
+            Some(CutKind::Ambient)
+        );
     }
 }

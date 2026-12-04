@@ -144,25 +144,39 @@ fn trace_fails_enabled(raw: Option<&str>) -> bool {
 }
 
 /// `BAREMETAL_GPU_NULL`: 0 off, 1 skip commit, 2 empty commit. Other values warn and stay off.
+/// `BAREMETAL_CUT_ALL=1` always forces mode 1 so fences complete on the CPU (ceiling probe).
 fn gpu_null_mode() -> u8 {
-    let Ok(raw) = baremetal_core::switches::GPU_NULL.var() else {
-        return 0;
+    let cut_all = matches!(
+        baremetal_core::switches::CUT_ALL.var().ok().as_deref().map(str::trim),
+        Some("1") | Some("on") | Some("true")
+    );
+    let parsed = match baremetal_core::switches::GPU_NULL.var() {
+        Ok(raw) => match raw.trim() {
+            "" | "0" => 0,
+            "1" => 1,
+            "2" => 2,
+            other => {
+                tracing::warn!(value = %other, "BAREMETAL_GPU_NULL must be 0, 1 or 2: off");
+                0
+            }
+        },
+        Err(_) => 0,
     };
-    match raw.trim() {
-        "" | "0" => 0,
-        "1" => {
+    // Ceiling probe must never hang on guest fence waits: always CPU-complete (null 1).
+    let mode = if cut_all { 1 } else { parsed };
+    match mode {
+        1 if cut_all && parsed != 1 => {
+            tracing::info!("metal: GPU null 1 forced by BAREMETAL_CUT_ALL (CPU fences, no hang)");
+        }
+        1 => {
             tracing::info!("metal: GPU null 1 (encode, skip commit, CPU fences) (BAREMETAL_GPU_NULL)");
-            1
         }
-        "2" => {
+        2 => {
             tracing::info!("metal: GPU null 2 (encode, commit empty) (BAREMETAL_GPU_NULL)");
-            2
         }
-        other => {
-            tracing::warn!(value = %other, "BAREMETAL_GPU_NULL must be 0, 1 or 2: off");
-            0
-        }
+        _ => {}
     }
+    mode
 }
 
 /// `BAREMETAL_SIDE_QUEUE`: the hex hashes listed, lower case; none when unset or empty.
