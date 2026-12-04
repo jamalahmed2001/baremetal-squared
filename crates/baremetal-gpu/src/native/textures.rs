@@ -8,10 +8,10 @@
 //! start empty and are not read from memory. With `BAREMETAL_TEXTURE_BACK=1`, the ocean maps
 //! compute writes are retiled back into title memory ([`Back`]).
 //!
-//! shortcut: the detile runs on the CPU (`Layout::detile`, the code the D3D12 host uses too) and
-//! a thread hashes the memory of every sampled texture round after round (see `Watch`); a compute detile that reads the
-//! pool buffer directly and a per-page change test (what `watch.rs` gives the D3D12 host) are the
-//! next step. A change detiles the whole texture.
+//! shortcut: the detile runs on the CPU (`Layout::detile` + `replaceRegion`) unless
+//! `BAREMETAL_GPU_DETILE=1` plans [`Layout::runs`] and GPU-blits the gather into the host texture.
+//! A thread hashes sampled texture memory round after round (see `Watch`). A change detiles the
+//! whole texture.
 //!
 //! A submission's textures are read, hashed and detiled on a few threads without the host's lock
 //! ([`prepare`]). Probe snapshots (`Title::probe_jobs`) and final uploads/metadata updates
@@ -786,6 +786,66 @@ fn upload_levels<B: ResourceBackend>(backend: &B, tex: &B::Texture, levels: &[Le
     }
 }
 
+fn gpu_detile_mode() -> Option<&'static str> {
+    match std::env::var("BAREMETAL_GPU_DETILE") {
+        Ok(v) if v == "1" || v.eq_ignore_ascii_case("check") => {
+            Some(if v.eq_ignore_ascii_case("check") {
+                "check"
+            } else {
+                "1"
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Plan [`Layout::runs`] and [`ResourceBackend::upload_texture_runs`]. DXGI 115 stays on CPU
+/// (host nibble swap). False: caller uses `Layout::detile` + `upload_texture`.
+fn upload_gpu_runs<B: ResourceBackend>(
+    backend: &B,
+    tex: &B::Texture,
+    info: &TextureInfo,
+    tiled: &[u8],
+    skip: usize,
+) -> Result<bool, String> {
+    if info.format == 115 || !info.layout.addressable() {
+        return Ok(false);
+    }
+    let layout = &info.layout;
+    let slices = if info.dimension == Dimension::Tex3d {
+        1
+    } else {
+        layout.slices
+    };
+    let n = layout.desc.element_bytes as usize;
+    for mip in skip as u32..layout.mips.len() as u32 {
+        let m = &layout.mips[mip as usize];
+        let row = m.width as usize * n;
+        let slice_pitch = row * m.height as usize;
+        let depth = layout.subresource_depth(mip).max(1) as usize;
+        let linear_len = slice_pitch * depth;
+        for slice in 0..slices {
+            let runs = layout
+                .runs(mip, slice, linear_len, row, slice_pitch)
+                .map_err(|e| format!("runs mip {mip} slice {slice}: {e:?}"))?;
+            if !backend.upload_texture_runs(
+                tex,
+                mip as usize - skip,
+                slice as usize,
+                tiled.as_ptr(),
+                tiled.len(),
+                &runs,
+                row,
+                slice_pitch,
+                linear_len,
+            ) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Detiles every mip of every slice of `tiled` (the texture's whole memory) into `tex`.
 pub fn upload<B: ResourceBackend>(
     backend: &B,
@@ -804,6 +864,39 @@ pub fn upload_from<B: ResourceBackend>(
     tiled: &[u8],
     skip: usize,
 ) -> Result<(), String> {
+    let mode = gpu_detile_mode();
+    if mode.is_some() {
+        match upload_gpu_runs(backend, tex, info, tiled, skip)? {
+            true if mode == Some("check") => {
+                let (levels, result) = detile(&info.layout, info.dimension, info.format, tiled, skip);
+                let mut cpu = vec![0u8; levels.iter().map(|l| l.texels.len()).sum()];
+                let mut at = 0;
+                for l in &levels {
+                    cpu[at..at + l.texels.len()].copy_from_slice(&l.texels);
+                    at += l.texels.len();
+                }
+                let mut gpu = vec![0u8; cpu.len()];
+                let mut at = 0;
+                for l in &levels {
+                    backend.read_texture(
+                        tex,
+                        l.mip,
+                        l.slice,
+                        &mut gpu[at..at + l.texels.len()],
+                        l.row,
+                        l.slice_pitch,
+                    );
+                    at += l.texels.len();
+                }
+                if gpu != cpu {
+                    return Err("BAREMETAL_GPU_DETILE=check: GPU runs upload != CPU detile".into());
+                }
+                return result;
+            }
+            true => return Ok(()),
+            false => {}
+        }
+    }
     let (levels, result) = detile(&info.layout, info.dimension, info.format, tiled, skip);
     upload_levels(backend, tex, &levels);
     result

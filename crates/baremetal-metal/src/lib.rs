@@ -14,6 +14,8 @@ mod residency;
 mod dense;
 pub mod disk;
 #[cfg(target_os = "macos")]
+pub mod frame_replay;
+#[cfg(target_os = "macos")]
 pub mod frame_time;
 #[cfg(target_os = "macos")]
 pub mod gfx;

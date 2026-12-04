@@ -1,6 +1,7 @@
 //! Content-addressed mirrors. Only successful decoding publishes an entry; replay retains the
 //! backend allocation and reproduces the host's auxiliary tables and lifetime tracking too.
 use super::*;
+use baremetal_backend::resources::Pass;
 
 pub(super) use super::super::command_verify::PrepMode;
 pub use baremetal_backend::guest_descriptor::{GuestCompactJob, GuestFeedback, GuestJob};
@@ -45,6 +46,12 @@ pub trait DescriptorBackend: GraphicsBackend {
     fn descriptor_with_words(&self, entry: &Self::Descriptor, words: [u64; 3]) -> Self::Descriptor;
     /// Words a captured / shadow descriptor would write (for inplace =check).
     fn descriptor_words(&self, entry: &Self::Descriptor) -> [u64; 3];
+    /// Keep compute DXIL for a later `BAREMETAL_FRAME_CAPTURE` window (default: no-op).
+    fn note_frame_capture_compute(&self, _pso: &Self::Pipeline, _name: &str, _dxil: &[u8]) {}
+    /// Dump resource blobs + meta for offline replay while the capture window is open.
+    fn record_frame_capture(&self, passes: &[Pass<'_, Self>], waits: usize, signals: usize) {
+        crate::native::frame_capture::record_submission(passes, waits, signals);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -80,6 +87,12 @@ impl DescriptorBackend for baremetal_metal::metal::Metal {
     }
     fn descriptor_words(&self, entry: &Self::Descriptor) -> [u64; 3] {
         entry.words()
+    }
+    fn note_frame_capture_compute(&self, pso: &Self::Pipeline, name: &str, dxil: &[u8]) {
+        baremetal_metal::frame_replay::note_compute_dxil(pso, name, dxil);
+    }
+    fn record_frame_capture(&self, passes: &[Pass<'_, Self>], waits: usize, signals: usize) {
+        crate::native::frame_capture::record_submission_metal(self, passes, waits, signals);
     }
 }
 

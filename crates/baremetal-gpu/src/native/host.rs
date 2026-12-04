@@ -7230,6 +7230,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let gpu_waits: Vec<(&B::Fence, u64)> = waits.iter().map(|(f, v)| (&***f, *v)).collect();
         #[cfg(target_os = "macos")]
         let texture_writes = super::textures::write_watch::GpuWrites::capture(&self.memory, &cmds);
+        if super::frame_capture::capturing() {
+            self.backend.record_frame_capture(&passes, gpu_waits.len(), signals.len());
+        }
         let submitted = self.backend.submit_passes(
             queue,
             &PassSubmission {

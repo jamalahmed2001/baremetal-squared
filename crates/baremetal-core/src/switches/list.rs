@@ -29,8 +29,14 @@ super::switches! {
         "Scripts: ICNS file the staged app bundle uses; empty uses the default icon for that run";
     EMIT_DUMP: String = "unset", App, Deprecated, Value,
         "Directory for every emitted DXIL (with --list) and validator failure dumps from translate (Windows host only)";
+    FRAME_CAPTURE: String = "unset", Gpu, Diagnostic, Value,
+        "<dir>,<skip>,<count> or <dir>,<first>-<last>: capture world-frame GPU submissions for offline replay (outside the repo)";
     FRAME_DUMP: String = "unset", App, Diagnostic, Value,
         "<seconds>,<file.ppm>: after that many seconds, logs frame and shader counts and saves the last frame as PPM";
+    GPU_DETILE: Enum = "off", Gpu, Experimental, Value,
+        "1: plan Layout::runs and GPU-blit gather into the host texture (DXGI 115 stays on CPU); check compares to CPU detile";
+    GPU_FLOOR: Bool = "off", Gpu, Diagnostic, OnlyOne,
+        "1: frame-replay runs sync-floor modes a-e (baseline, no barriers, pass-alone sum, top programs, dual queue)";
     LIFT_DIR: String = "unset", App, Experimental, Value,
         "Folder of the recompiled title units (<name>/lib<name>.dylib, rt/librt.dylib) for the arm64 host";
     LIFT_JOBS: Int = "all cores", App, Stable, Value,
