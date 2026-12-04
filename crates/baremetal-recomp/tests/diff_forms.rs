@@ -296,8 +296,8 @@ fn snippet(bytes: Vec<u8>, flag_mask: u32) -> impl Fn(&mut CodeAssembler, &mut E
             a.push(r)?;
         }
         a.sub(rsp, 0xc8)?;
-        for i in 6..16 {
-            a.vmovups(xmmword_ptr(rsp + 0x20 + 16 * (i - 6)), xm[i])?;
+        for (i, &reg) in xm[6..].iter().enumerate() {
+            a.vmovups(xmmword_ptr(rsp + 0x20 + 16 * i as i32), reg)?;
         }
         a.mov(r15, r8)?;
         // Inputs: slot j mixes a (rcx) and b (rdx); the first four are the values themselves, so edge values survive.
@@ -353,8 +353,8 @@ fn snippet(bytes: Vec<u8>, flag_mask: u32) -> impl Fn(&mut CodeAssembler, &mut E
         a.mov(rax, qword_ptr(r15 + 0x3c8))?;
         a.push(rax)?;
         a.popfq()?;
-        for i in 0..16 {
-            a.vmovups(ym[i], ymmword_ptr(r15 + 0x500 + 32 * i as i32))?;
+        for (i, &reg) in ym.iter().enumerate() {
+            a.vmovups(reg, ymmword_ptr(r15 + 0x500 + 32 * i as i32))?;
         }
         a.lea(r14, qword_ptr(r15 + 0x340))?;
         for i in [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13] {
@@ -367,11 +367,11 @@ fn snippet(bytes: Vec<u8>, flag_mask: u32) -> impl Fn(&mut CodeAssembler, &mut E
         for i in [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13] {
             a.mov(qword_ptr(r15 + 8 * i as i32), g[i])?;
         }
-        for i in 0..16 {
-            a.vmovups(ymmword_ptr(r15 + 0x100 + 32 * i as i32), ym[i])?;
+        for (i, &reg) in ym.iter().enumerate() {
+            a.vmovups(ymmword_ptr(r15 + 0x100 + 32 * i as i32), reg)?;
         }
-        for i in 6..16 {
-            a.vmovups(xm[i], xmmword_ptr(rsp + 0x20 + 16 * (i as i32 - 6)))?;
+        for (i, &reg) in xm[6..].iter().enumerate() {
+            a.vmovups(reg, xmmword_ptr(rsp + 0x20 + 16 * i as i32))?;
         }
         a.add(rsp, 0xc8)?;
         for r in [r15, r14, r13, r12, rsi, rdi, rbp, rbx] {
@@ -529,7 +529,6 @@ fn every_supported_instruction_form_matches_x86() {
     // Enumerate, encode, and keep what the lifter takes.
     let mut forms: Vec<Form> = vec![];
     let mut unsupported: BTreeMap<String, usize> = BTreeMap::new();
-    let mut tried_codes = 0usize;
     let info = InstructionInfoFactory::new();
     let ctx_funcs = |bytes: &[u8]| -> Result<(), String> {
         // Lift the snippet alone: `lift_function` says whether the form is supported.
@@ -548,20 +547,19 @@ fn every_supported_instruction_form_matches_x86() {
         };
         let starts: std::collections::HashSet<u64> = [BASE + b as u64].into();
         let is_func = |va: u64| starts.contains(&va);
-        baremetal_recomp::lift::lift_function(&baremetal_recomp::lift::Ctx { image_base: BASE, is_func: &is_func }, &f).map(|_| ())
+        baremetal_recomp::lift::lift_function(&baremetal_recomp::lift::Ctx { image_base: BASE, is_func: &is_func, saved_reads: None }, &f).map(|_| ())
     };
     for code in Code::values() {
         let mnemonic = format!("{:?}", code.mnemonic()).to_lowercase();
         if !pick.is_empty() && !pick.iter().any(|p| mnemonic.contains(p.as_str())) {
             continue;
         }
-        if let Some(l) = &list {
-            if !l.contains(&format!("{code:?}")) {
-                continue;
-            }
+        if let Some(l) = &list
+            && !l.contains(&format!("{code:?}"))
+        {
+            continue;
         }
         for (v, imm, ins) in forms_of(code) {
-            tried_codes += 1;
             let Some(bytes) = encode(&ins) else { continue };
             let undefined = ins.rflags_undefined();
             let mut mask = 0x8d5u32 & !0x10; // OF SF ZF CF PF, never AF
@@ -646,4 +644,41 @@ fn every_supported_instruction_form_matches_x86() {
     eprintln!("{report}");
     assert!(crashes.is_empty(), "snippets crashed: {crashes:?}");
     assert!(mismatches.is_empty(), "{} instruction forms differ from x86 (see the report)", mismatches.len());
+}
+
+/// BAREMETAL_LIFT_WRITE_SPILL=check (#745): `RT_WS_CHECK` reports a register that differs from its `Cpu` slot (all 16
+/// bytes of a vector register), then stores it as the full spill would.
+#[test]
+fn write_spill_check_reports_a_register_that_changed() {
+    if !have_tools() {
+        eprintln!("skipped: needs clang");
+        return;
+    }
+    let dir = workdir("write_spill_check");
+    write_runtime(&dir);
+    std::fs::write(
+        dir.join("probe.c"),
+        r#"#include "rt.h"
+static int seen, last;
+void rt_write_spill_mismatch(const char *fn, int reg) { (void)fn; seen++; last = reg; }
+int main(void) {
+  static Cpu cpu; Cpu *c = &cpu;
+  u64 r3 = 5; X128 x1; memset(&x1, 0, sizeof x1);
+  RT_WS_CHECK(3, c->r[3], r3);
+  RT_WS_CHECK(3, c->r[3], r3);
+  RT_WS_CHECK(17, c->x[1], x1);
+  x1.q[1] = 1; RT_WS_CHECK(17, c->x[1], x1);
+  printf("%d %d %llu %llu\n", seen, last, (unsigned long long)c->r[3], (unsigned long long)c->x[1].q[1]);
+  return 0;
+}
+"#,
+    )
+    .unwrap();
+    run(Command::new("clang")
+        .args(["-arch", "arm64", "-O2", "-w", "-I"])
+        .arg(&dir)
+        .arg(dir.join("probe.c"))
+        .arg("-o")
+        .arg(dir.join("probe")));
+    assert_eq!(run(&mut Command::new(dir.join("probe"))).trim(), "2 17 5 1");
 }

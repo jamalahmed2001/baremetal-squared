@@ -18,6 +18,9 @@ static const Test tests[] = {
   { "SB+mfence", 2, { SBF_0, SBF_1, 0, 0 },             weak_sb,   "forbidden on TSO" },
   { "LB",      2, { LB_0, LB_1, 0, 0 },                 weak_lb,   "forbidden on TSO" },
   { "IRIW",    4, { IRIW_W0, IRIW_W1, IRIW_R0, IRIW_R1 }, weak_iriw, "forbidden on TSO" },
+  { "MP+vec-data", 2, { VMP_W, VMP_R, 0, 0 },          weak_mp,   "forbidden on TSO" },
+  { "MP+vec-flag-load", 2, { MP_W, VLD_R, 0, 0 },      weak_mp,   "forbidden on TSO" },
+  { "MP+vec-flag-store", 2, { VST_W, MP_R, 0, 0 },     weak_mp,   "forbidden on TSO" },
 };
 
 static _Alignas(256) u8 mem[4096];

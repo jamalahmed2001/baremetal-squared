@@ -13,6 +13,7 @@ use iced_x86::{ConditionCode, Instruction, Mnemonic, OpKind, Register};
 pub const RT_HEADER: &str = concat!(include_str!("rt.h"), include_str!("rt_vec.h"));
 
 mod bits;
+mod flags;
 mod legacy;
 mod vex;
 
@@ -45,6 +46,9 @@ pub struct Ctx<'a> {
     pub image_base: u64,
     /// Is this VA the start of a function in the unit (direct call target)?
     pub is_func: &'a (dyn Fn(u64) -> bool + Sync),
+    /// BAREMETAL_LIFT_ABI_SPILL (#745, [`crate::saved_regs`]): set, a call spills only what the ABI lets the callee
+    /// read, unless this says the callee at that address reads a register the ABI preserves. Unset: the full spill.
+    pub saved_reads: Option<&'a (dyn Fn(u64) -> bool + Sync)>,
 }
 
 #[derive(Default)]
@@ -139,6 +143,7 @@ pub fn table_unit(image_base: u64, starts: &[u64], pads: &[(u64, u64)]) -> Strin
         let _ = writeln!(c, "  {{ {:#x}, {n}, {pad} }},", va - image_base);
     }
     let _ = writeln!(c, "}};\nconst unsigned rt_table_n = {};", entries.len());
+    let _ = writeln!(c, "#ifdef RT_FIXED_BASE\nconst u64 rt_fixed_base = IMAGE_BASE;\n#endif");
     c
 }
 
@@ -218,6 +223,10 @@ struct L<'a> {
     spin: std::collections::HashSet<u64>,
     /// The cases of the function's tables of addresses, which its `JT` switch takes.
     jt: BTreeSet<u64>,
+    /// Per-insn: emit flag writes (`BAREMETAL_LIFT_DEAD_FLAGS`).
+    flags_need: Vec<bool>,
+    /// Index of the instruction currently being lifted.
+    i_idx: usize,
 }
 
 type R<T> = Result<T, String>;
@@ -229,6 +238,10 @@ type R<T> = Result<T, String>;
 /// as a plain access clang takes the read as loop-invariant and the loop as endless (`b .`). These are emitted as
 /// shared accesses, which it must repeat (and which order what follows them, as the spin's exit must). (A loop
 /// with `pause` keeps its reads in any case: `pause` is a compiler barrier.)
+fn env_on(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| v != "0" && v != "false")
+}
+
 fn spin_reads(ins: &[Instruction]) -> std::collections::HashSet<u64> {
     use iced_x86::FlowControl as FC;
     let at: std::collections::HashMap<u64, usize> = ins.iter().enumerate().map(|(k, i)| (i.ip(), k)).collect();
@@ -285,6 +298,12 @@ impl L<'_> {
     }
     fn rl(&self) -> &'static str {
         if self.y { "RELOADY()" } else { "RELOAD()" }
+    }
+    fn flags_live(&self) -> bool {
+        self.flags_need.get(self.i_idx).copied().unwrap_or(true)
+    }
+    fn fl(&self, s: &str) -> String {
+        if self.flags_live() { s.into() } else { String::new() }
     }
 
     /// Spill for a reg-pass direct call: skip passed args unless `=check` needs them in `Cpu`.
@@ -470,39 +489,52 @@ impl L<'_> {
         }
     }
 
+    /// The spill and reload around a call ([`Ctx::saved_reads`]). The full ones in a function with landing pads (its
+    /// frame is resumed with what the `Cpu` holds), for a call through memory at a fixed address (an import: host code
+    /// may read every register) and for a callee that reads a register the ABI preserves.
+    fn call_spill(&self, i: &Instruction) -> (&'static str, &'static str) {
+        let abi = self.ctx.saved_reads.is_some_and(|reads| {
+            self.f.landing_pads.is_empty()
+                && match i.op0_kind() {
+                    OpKind::NearBranch64 => !reads(i.near_branch_target()),
+                    OpKind::Register => true,
+                    _ => !i.is_ip_rel_memory_operand() && i.memory_base() != Register::None,
+                }
+        });
+        match (abi, self.y) {
+            (false, _) => (self.sp(), self.rl()),
+            (true, false) => ("SPILL_CALL()", "RELOAD_CALL()"),
+            (true, true) => ("SPILLY_CALL()", "RELOADY_CALL()"),
+        }
+    }
+
     fn call(&mut self, i: &Instruction) -> R<()> {
         let ret = i.next_ip();
         let push = format!("r4 -= 8; st64((u8*)r4, (u64)H({ret:#x}ull));");
+        let (sp, rl) = self.call_spill(i);
         match i.op0_kind() {
             OpKind::NearBranch64 => {
                 let t = i.near_branch_target();
                 if (self.ctx.is_func)(t) {
                     let n = name(t, self.ctx.image_base);
                     if let Some(k) = crate::reg_pass().n() {
+                        let spill = self.sp_call(k);
                         self.emit(&format!(
-                            "{{ {push} {}; {n}_r(c{}); {}; }}",
-                            self.sp_call(k),
-                            crate::reg_pass::call_args(k),
-                            self.rl()
+                            "{{ {push} {spill}; {n}_r(c{}); {rl}; }}",
+                            crate::reg_pass::call_args(k)
                         ));
                     } else {
-                        self.emit(&format!("{{ {push} {}; {n}(c); {}; }}", self.sp(), self.rl()));
+                        self.emit(&format!("{{ {push} {sp}; {n}(c); {rl}; }}"));
                     }
                 } else {
                     self.emit(&format!(
-                        "{{ {push} {}; rt_dispatch(c, (u64)H({t:#x}ull)); {}; }}",
-                        self.sp(),
-                        self.rl()
+                        "{{ {push} {sp}; rt_dispatch(c, (u64)H({t:#x}ull)); {rl}; }}"
                     ));
                 }
             }
             _ => {
                 let t = self.rd(i, 0, 64)?;
-                self.emit(&format!(
-                    "{{ u64 t = {t}; {push} {}; rt_dispatch(c, t); {}; }}",
-                    self.sp(),
-                    self.rl()
-                ));
+                self.emit(&format!("{{ u64 t = {t}; {push} {sp}; rt_dispatch(c, t); {rl}; }}"));
             }
         }
         Ok(())
@@ -521,8 +553,11 @@ impl L<'_> {
         } else {
             "u64 cin = 0; "
         };
+        let flags = self.fl(&format!(
+            " F.k = {kind}; F.sz = {bits}; F.a = a; F.b = b; F.r = r; F.c = cin;"
+        ));
         self.emit(&format!(
-            "{{ u64 a = {a}, b = {b}; {cin}(void)cin; u64 r = ({expr}) & {m}; {w} F.k = {kind}; F.sz = {bits}; F.a = a; F.b = b; F.r = r; F.c = cin; }}",
+            "{{ u64 a = {a}, b = {b}; {cin}(void)cin; u64 r = ({expr}) & {m}; {w}{flags} }}",
             m = mask(bits)
         ));
         Ok(())
@@ -714,7 +749,7 @@ impl L<'_> {
             M::Ucomiss | M::Comiss | M::Ucomisd | M::Comisd => {
                 let dbl = matches!(m, M::Ucomisd | M::Comisd);
                 let (a, b) = (self.xscalar(i, 0, dbl)?, self.xscalar(i, 1, dbl)?);
-                self.emit(&format!("fl_set_ucomi(&F, (double){a}, (double){b});"));
+                self.emit(&self.fl(&format!("fl_set_ucomi(&F, (double){a}, (double){b});")));
             }
             M::Movss | M::Movsd
                 if i.op0_kind() == OpKind::Register && i.op0_register().is_xmm()
@@ -797,19 +832,27 @@ impl L<'_> {
             | M::Andnpd => {
                 let d = Self::xreg(i, 0)?;
                 let s = self.x128(i, 1)?;
-                let e = |op: &str, inv: bool| {
-                    format!(
-                        "{{ X128 s = {s}; for (int k = 0; k < 2; k++) {d}.q[k] = {}{d}.q[k] {op} s.q[k]; }}",
-                        if inv { "~" } else { "" }
-                    )
-                };
-                let st = match m {
-                    M::Pxor | M::Xorps | M::Xorpd => e("^", false),
-                    M::Pand | M::Andps | M::Andpd => e("&", false),
-                    M::Por | M::Orps | M::Orpd => e("|", false),
-                    _ => e("&", true),
-                };
-                self.emit(&st);
+                if matches!(m, M::Pxor | M::Xorps | M::Xorpd)
+                    && i.op_kind(1) == OpKind::Register
+                    && i.op0_register() == i.op1_register()
+                    && env_on("BAREMETAL_LIFT_XORPS_ZERO")
+                {
+                    self.emit(&format!("{d} = xz();"));
+                } else {
+                    let e = |op: &str, inv: bool| {
+                        format!(
+                            "{{ X128 s = {s}; for (int k = 0; k < 2; k++) {d}.q[k] = {}{d}.q[k] {op} s.q[k]; }}",
+                            if inv { "~" } else { "" }
+                        )
+                    };
+                    let st = match m {
+                        M::Pxor | M::Xorps | M::Xorpd => e("^", false),
+                        M::Pand | M::Andps | M::Andpd => e("&", false),
+                        M::Por | M::Orps | M::Orpd => e("|", false),
+                        _ => e("&", true),
+                    };
+                    self.emit(&st);
+                }
             }
             _ => return Ok(false),
         }
@@ -822,11 +865,15 @@ impl L<'_> {
     fn insn(&mut self, i: &Instruction, labels: &BTreeSet<u64>) -> R<()> {
         let start = self.o.len();
         self.insn_inner(i, labels)?;
-        let local = (i.segment_prefix() == Register::GS || i.memory_base() == Register::RSP) && !self.spin.contains(&i.ip());
+        let spin = self.spin.contains(&i.ip());
+        let local = (i.segment_prefix() == Register::GS || i.memory_base() == Register::RSP)
+            && (!spin || crate::spin_plain());
         if !local && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory) {
             let tail = shared_accesses(&self.o[start..]);
             self.o.truncate(start);
             self.o.push_str(&tail);
+        } else if spin && crate::spin_plain() {
+            self.o.push_str("__asm__ volatile(\"\" ::: \"memory\");\n");
         }
         Ok(())
     }
@@ -1196,10 +1243,10 @@ pub fn lift_function(ctx: &Ctx, f: &FuncIn) -> Result<String, String> {
             let (o, errs) = lift_core(ctx, &pruned, false);
             match errs.into_iter().next() {
                 Some(_) => Err(e),
-                None => Ok(o),
+                None => Ok(crate::write_spill::narrow(&o, crate::write_spill())),
             }
         }
-        None => Ok(o),
+        None => Ok(crate::write_spill::narrow(&o, crate::write_spill())),
     }
 }
 
@@ -1324,6 +1371,11 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
     let resume_points: BTreeSet<u64> = pads.iter().copied().chain(f.ins.iter().filter(|i| marked(i)).map(|i| i.ip())).collect();
     labels.extend(resume_points.iter().copied());
     let y = f.ins.iter().any(uses_vector);
+    let flags_need = if env_on("BAREMETAL_LIFT_DEAD_FLAGS") {
+        flags::flags_needed(f.ins, &labels)
+    } else {
+        vec![true; f.ins.len()]
+    };
     let mut l = L {
         ctx,
         f,
@@ -1332,6 +1384,8 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         ips: f.ins.iter().map(|i| i.ip()).collect(),
         spin: spin_reads(f.ins),
         jt: BTreeSet::new(),
+        flags_need,
+        i_idx: 0,
     };
     let mut errs = vec![];
     let rp = crate::reg_pass();
@@ -1377,7 +1431,10 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         l.o.push_str("default: rt_trap(\"resume at an address this function has no entry for (continuing after a fault needs landing pads in the function)\"); }\n");
     }
     let mut expect = f.begin_va;
-    for i in f.ins {
+    // Each instruction's own text and whether it has a shared memory operand, for BAREMETAL_LIFT_TSO=relaxed.
+    let mut spans = Vec::with_capacity(f.ins.len());
+    for (idx, i) in f.ins.iter().enumerate() {
+        l.i_idx = idx;
         if i.ip() != expect {
             // Start of a merged part: what falls through the code before it goes on at `expect`, as on x86.
             l.o.push_str(&fall_on(&l, expect, "fell into a merged part"));
@@ -1392,12 +1449,21 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
             // The barrier keeps the compiler from moving the stores after the access that may fault.
             let _ = writeln!(l.o, "{}; c->rip = (u64)H({:#x}ull); __asm__ volatile(\"\" ::: \"memory\");", l.sp(), i.ip());
         }
-        if let Err(e) = l.insn(i, &labels) {
+        let at = l.o.len();
+        let lifted = l.insn(i, &labels);
+        let local = (i.segment_prefix() == Register::GS || i.memory_base() == Register::RSP) && !l.spin.contains(&i.ip());
+        spans.push((at, l.o.len(), !local && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory)));
+        if let Err(e) = lifted {
             errs.push(format!("{:#x}: {e}", i.ip() - ctx.image_base));
             if !all {
                 break;
             }
         }
+    }
+    if crate::tso_relaxed() {
+        let mut unknown: Vec<u64> = f.tables.values().flatten().copied().collect();
+        unknown.extend(pads.iter().chain(&resume_points).chain(&entries).chain(&l.jt).copied());
+        l.o = crate::tso_relaxed::relax(&l.o, f.ins, &spans, f.begin_va, &unknown);
     }
     // Falling off the end of a function is only legal after a non-returning call.
     let tail = fall_on(&l, expect, "fell off end of function");
@@ -1485,7 +1551,7 @@ mod tests {
         let bytes = r.inner.code_buffer;
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let is_func = move |va: u64| va == at || va == entry;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1508,6 +1574,40 @@ mod tests {
     }
 
     #[test]
+    fn abi_spill_keeps_the_full_spill_where_the_callee_may_read_everything() {
+        const BASE: u64 = 0x1_4000_0000;
+        let at = BASE + 0x1000;
+        let (plain, reader) = (BASE + 0x2000, BASE + 0x3000);
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.call(plain).unwrap();
+        a.call(reader).unwrap();
+        a.call(rax).unwrap();
+        // Through a slot at a fixed address (rip-relative, as an import call is); the slot's bytes do not matter here.
+        let mut slot = a.create_label();
+        a.call(qword_ptr(slot)).unwrap();
+        a.set_label(&mut slot).unwrap();
+        a.ret().unwrap();
+        let bytes = a.assemble(at).unwrap();
+        let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
+        let is_func = move |va: u64| va == at || va == plain || va == reader;
+        let reads = move |va: u64| va == reader;
+        let f = FuncIn { begin_va: at, end_va: at + bytes.len() as u64, ins: &ins, tables: BTreeMap::new(), extra: vec![], landing_pads: vec![], entries: vec![] };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: Some(&reads) };
+        let c = lift_function(&ctx, &f).unwrap();
+        // The plain callee and `call rax`: the ABI spill; the reader and the import (`call [rip+x]`): the full one.
+        assert_eq!(c.matches("SPILL_CALL();").count(), 2, "{c}");
+        assert_eq!(c.matches("SPILL();").count(), 2 + 1, "{c}"); // two calls and the `ret`
+        // A function with landing pads keeps the full spill everywhere.
+        let f = FuncIn { landing_pads: vec![at + bytes.len() as u64 - 1], ..f };
+        let c = lift_function(&ctx, &f).unwrap();
+        assert!(!c.contains("SPILL_CALL()"), "{c}");
+        // Off: no ABI spill at all.
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
+        let f = FuncIn { landing_pads: vec![], ..f };
+        assert!(!lift_function(&ctx, &f).unwrap().contains("SPILL_CALL()"));
+    }
+
+    #[test]
     fn falling_off_the_end_tail_calls_a_function_there_and_traps_otherwise() {
         const BASE: u64 = 0x1_4000_0000;
         let at = BASE + 0x1000;
@@ -1519,12 +1619,12 @@ mod tests {
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let f = FuncIn { begin_va: at, end_va: next, ins: &ins, tables: BTreeMap::new(), extra: vec![], landing_pads: vec![], entries: vec![] };
         let with = move |va: u64| va == at || va == next;
-        let ctx = Ctx { image_base: BASE, is_func: &with };
+        let ctx = Ctx { image_base: BASE, is_func: &with, saved_reads: None };
         let c = lift_function(&ctx, &f).unwrap();
         assert!(c.contains(&format!("f_{:x}(c); return; }}", next - BASE)), "{c}");
         assert!(fall_offs(&ctx, &f).is_empty());
         let without = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &without };
+        let ctx = Ctx { image_base: BASE, is_func: &without, saved_reads: None };
         assert!(lift_function(&ctx, &f).unwrap().contains("rt_trap(\"fell off end of function\")"));
         assert_eq!(fall_offs(&ctx, &f), vec![next]);
     }
@@ -1548,7 +1648,7 @@ mod tests {
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let jmp = ins[1].ip();
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1572,7 +1672,7 @@ mod tests {
         let bytes = a.assemble(at).unwrap();
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1601,6 +1701,19 @@ mod tests {
         assert!(c.contains("r0 = (u32)((u64)sld32((u8*)(r4 + (u64)(s64)72ll)));"), "{c}");
         // Outside the loop, and in one that writes the slot or calls, the stack stays plain.
         assert!(c.contains("ld32((u8*)(r4 + (u64)(s64)80ll))") && !c.contains("sld32((u8*)(r4 + (u64)(s64)80ll))"), "{c}");
+        unsafe { std::env::set_var("BAREMETAL_LIFT_SPIN_PLAIN", "1") };
+        let plain = lifted(|a| {
+            let mut spin = a.create_label();
+            a.mov(dword_ptr(rsp + 0x48), 0)?;
+            a.set_label(&mut spin)?;
+            a.mov(eax, dword_ptr(rsp + 0x48))?;
+            a.cmp(eax, 8)?;
+            a.jne(spin)?;
+            a.ret()
+        });
+        unsafe { std::env::remove_var("BAREMETAL_LIFT_SPIN_PLAIN") };
+        assert!(plain.contains("ld32((u8*)(r4 + (u64)(s64)72ll))") && !plain.contains("sld32((u8*)(r4"), "{plain}");
+        assert!(plain.contains("__asm__ volatile(\"\" ::: \"memory\");"), "{plain}");
         let c = lifted(|a| {
             let mut again = a.create_label();
             a.set_label(&mut again)?;
@@ -1662,7 +1775,7 @@ mod tests {
         let callee_ins: Vec<Instruction> =
             Decoder::with_ip(64, &callee_bytes, callee, DecoderOptions::NONE).iter().collect();
         let is_func = move |va: u64| va == caller || va == callee;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
         let f_caller = FuncIn {
             begin_va: caller,
             end_va: caller + caller_bytes.len() as u64,

@@ -37,7 +37,7 @@ fn lift_pair(reg_pass: Option<&str>) -> (String, String) {
     let callee_ins: Vec<Instruction> =
         Decoder::with_ip(64, &callee_bytes, callee, DecoderOptions::NONE).iter().collect();
     let is_func = move |va: u64| va == caller || va == callee;
-    let ctx = Ctx { image_base: BASE, is_func: &is_func };
+    let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
     let f_caller = FuncIn {
         begin_va: caller,
         end_va: caller + caller_bytes.len() as u64,

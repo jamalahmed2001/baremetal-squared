@@ -90,6 +90,33 @@ fn cases() -> Vec<Case> {
             a.mov(dword_ptr(r8), eax)?;
             a.mov(dword_ptr(r8 + 4), r9d)
         }),
+        // Message passing with 128-bit accesses: vector data, then a vector flag read (VLD_R) or written (VST_W).
+        lit("VMP_W", |a| {
+            a.mov(eax, 1)?;
+            a.movd(xmm0, eax)?;
+            a.movups(xmmword_ptr(rcx), xmm0)?;
+            a.mov(dword_ptr(rdx), 1)
+        }),
+        lit("VMP_R", |a| {
+            a.mov(eax, dword_ptr(rdx))?;
+            a.movups(xmm0, xmmword_ptr(rcx))?;
+            a.movd(r9d, xmm0)?;
+            a.mov(dword_ptr(r8), eax)?;
+            a.mov(dword_ptr(r8 + 4), r9d)
+        }),
+        lit("VLD_R", |a| {
+            a.movups(xmm0, xmmword_ptr(rdx))?;
+            a.mov(r9d, dword_ptr(rcx))?;
+            a.movd(eax, xmm0)?;
+            a.mov(dword_ptr(r8), eax)?;
+            a.mov(dword_ptr(r8 + 4), r9d)
+        }),
+        lit("VST_W", |a| {
+            a.mov(dword_ptr(rcx), 1)?;
+            a.mov(eax, 1)?;
+            a.movd(xmm0, eax)?;
+            a.movups(xmmword_ptr(rdx), xmm0)
+        }),
         // Benchmark kernels (rcx, rdx, r8 = a, b, n).
         lit("BENCH_COPY", |a| {
             let mut l = a.create_label();
@@ -121,6 +148,19 @@ fn cases() -> Vec<Case> {
             a.mov(rcx, qword_ptr(rcx))?;
             a.dec(r8)?;
             a.jne(l)
+        }),
+        // 128-bit copy loop: one barrier per access in the default lift, fewer in the relaxed lift.
+        lit("BENCH_VCOPY", |a| {
+            let mut l = a.create_label();
+            a.xor(r9d, r9d)?;
+            a.set_label(&mut l)?;
+            a.movups(xmm0, xmmword_ptr(rcx + r9))?;
+            a.movups(xmm1, xmmword_ptr(rcx + r9 + 16))?;
+            a.movups(xmmword_ptr(rdx + r9), xmm0)?;
+            a.movups(xmmword_ptr(rdx + r9 + 16), xmm1)?;
+            a.add(r9, 32)?;
+            a.cmp(r9, r8)?;
+            a.jb(l)
         }),
         lit("BENCH_STORE", |a| {
             let mut l = a.create_label();
@@ -160,6 +200,7 @@ fn clang_arm(dir: &std::path::Path, drv: &str, out: &str, flags: &[&str]) {
             "-DLIFTED",
             "-pthread",
         ])
+        .args(env_cflags())
         .args(flags)
         .arg("-I")
         .arg(dir)
@@ -178,18 +219,26 @@ fn litmus_tests_and_ordering_cost() {
     }
     let all = cases();
     let names: Vec<_> = all.iter().map(|c| c.name.clone()).collect();
-    let (dir, spans) = prepare("litmus", &all, 0);
-    write_runtime(&dir);
-    let rvas: String = names
-        .iter()
-        .zip(&spans)
-        .map(|(n, s)| format!("#define {n} {:#x}\n", s.0))
-        .collect();
-    std::fs::write(dir.join("rvas.h"), rvas).unwrap();
-    let fixtures = repo_root().join("crates/baremetal-recomp/tests/fixtures");
-    for f in ["litmus_driver.c", "bench_driver.c"] {
-        std::fs::copy(fixtures.join(f), dir.join(f)).unwrap();
-    }
+    // Lifted as the default lift and with BAREMETAL_LIFT_TSO=relaxed (the setting is process-wide: one test here).
+    let lifted = |label: &str, relaxed: bool| {
+        baremetal_recomp::set_tso_relaxed(relaxed);
+        let (dir, spans) = prepare(label, &all, 0);
+        write_runtime(&dir);
+        let rvas: String = names
+            .iter()
+            .zip(&spans)
+            .map(|(n, s)| format!("#define {n} {:#x}\n", s.0))
+            .collect();
+        std::fs::write(dir.join("rvas.h"), rvas).unwrap();
+        let fixtures = repo_root().join("crates/baremetal-recomp/tests/fixtures");
+        for f in ["litmus_driver.c", "bench_driver.c"] {
+            std::fs::copy(fixtures.join(f), dir.join(f)).unwrap();
+        }
+        dir
+    };
+    let dir = lifted("litmus", false);
+    let rdir = lifted("litmus_relaxed", true);
+    baremetal_recomp::set_tso_relaxed(false);
     let iters = std::env::var("LITMUS_ITERS").unwrap_or_else(|_| "300000".into());
 
     run(std::process::Command::new("clang")
@@ -201,22 +250,25 @@ fn litmus_tests_and_ordering_cost() {
     clang_arm(&dir, "litmus_driver.c", "lit_plain", &[]);
     clang_arm(&dir, "litmus_driver.c", "lit_tso", &["-DRT_TSO"]);
     clang_arm(&dir, "litmus_driver.c", "lit_tso_all", &["-DRT_TSO_ALL"]);
+    clang_arm(&rdir, "litmus_driver.c", "lit_relaxed", &["-DRT_TSO"]);
 
-    let go = |bin: &str| {
+    let go_in = |dir: &std::path::Path, bin: &str| {
         let out = run(std::process::Command::new(dir.join(bin))
             .arg("image.bin")
             .arg(&iters)
-            .current_dir(&dir));
+            .current_dir(dir));
         eprintln!("--- {bin} ({iters} iterations each)\n{out}");
         parse(&out)
     };
+    let go = |bin: &str| go_in(&dir, bin);
     let x86 = go("lit_x86");
     let plain = go("lit_plain");
     let tso = go("lit_tso");
     let tso_all = go("lit_tso_all");
+    let relaxed = go_in(&rdir, "lit_relaxed");
 
     // The compiled code really differs: release stores / acquire loads only in the TSO builds.
-    let asm = |flags: &[&str]| {
+    let asm_in = |dir: &std::path::Path, flags: &[&str]| {
         run(std::process::Command::new("clang")
             .args([
                 "-arch",
@@ -230,9 +282,10 @@ fn litmus_tests_and_ordering_cost() {
             ])
             .args(flags)
             .arg("-I")
-            .arg(&dir)
+            .arg(dir)
             .arg(dir.join("unit.c")))
     };
+    let asm = |flags: &[&str]| asm_in(&dir, flags);
     let count = |s: &str, pat: &[&str]| {
         s.lines()
             .filter(|l| pat.iter().any(|p| l.trim_start().starts_with(p)))
@@ -249,13 +302,23 @@ fn litmus_tests_and_ordering_cost() {
         "TSO build lacks ordered accesses"
     );
 
+    // The relaxed lift has plain 128-bit accesses and fewer barriers than the default lift.
+    let a_relaxed = asm_in(&rdir, &["-DRT_TSO"]);
+    let (dmb_tso, dmb_relaxed) = (count(&a_tso, &["dmb"]), count(&a_relaxed, &["dmb"]));
+    eprintln!("dmb instructions: default lift {dmb_tso}, relaxed lift {dmb_relaxed}");
+    assert!(dmb_relaxed < dmb_tso, "the relaxed lift has no fewer barriers");
+    let unit = std::fs::read_to_string(rdir.join("unit.c")).unwrap();
+    assert!(unit.contains("rld128(") && unit.contains("rst128("), "the relaxed lift has no plain 128-bit access");
+    assert!(unit.contains("RT_FENCE_LD()") && unit.contains("RT_FENCE_ST()"), "the relaxed lift lost a barrier");
+
     // x86 under Rosetta and the TSO builds: the forbidden outcomes never happen.
     for (build, r) in [
         ("x86 (Rosetta)", &x86),
         ("lifted RT_TSO", &tso),
         ("lifted RT_TSO_ALL", &tso_all),
+        ("lifted BAREMETAL_LIFT_TSO=relaxed", &relaxed),
     ] {
-        for t in ["MP", "SB+mfence", "LB", "IRIW"] {
+        for t in ["MP", "SB+mfence", "LB", "IRIW", "MP+vec-data", "MP+vec-flag-load", "MP+vec-flag-store"] {
             assert_eq!(
                 r.get(t).copied(),
                 Some(0),

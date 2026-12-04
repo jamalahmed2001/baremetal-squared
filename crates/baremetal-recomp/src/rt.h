@@ -26,8 +26,15 @@ typedef struct {
   u64 rip;
 } Cpu;
 
+#if defined(RT_FIXED_BASE) && defined(IMAGE_BASE)
+/* Fixed image base: globals and jump-table comparisons fold to constants (no IMG reload).
+ * Checked at attach time against the unit's exported rt_fixed_base. */
+static u8 *const IMG __attribute__((unused)) = (u8 *)IMAGE_BASE;
+#define H(va) ((u8 *)(va))
+#else
 extern u8 *IMG;      /* host address of RVA 0 */
 #define H(va) ((u8 *)(IMG + ((va) - IMAGE_BASE)))
+#endif
 
 /* ---- Host runtime (rt_host.c) ---- */
 typedef void (*RtFn)(Cpu *);
@@ -163,6 +170,17 @@ static inline X128 o_ldx64(const u8 *p) { X128 r; r.q[0] = o_ld64(p); r.q[1] = 0
 #define sst64 o_st64
 #define sld128 o_ld128
 #define sst128 o_st128
+/* BAREMETAL_LIFT_TSO=relaxed (#745): the lifter makes a 128-bit access plain and puts a barrier only where x86
+ * ordering needs one (crates/baremetal-recomp/src/tso_relaxed.rs). */
+#define rld128 ld128
+#define rst128 st128
+#if defined(__aarch64__)
+#define RT_FENCE_LD() __asm__ volatile("dmb ishld" ::: "memory")
+#define RT_FENCE_ST() __asm__ volatile("dmb ishst" ::: "memory")
+#else
+#define RT_FENCE_LD() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#define RT_FENCE_ST() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#endif
 #define sldf o_ldf
 #define sldg o_ldg
 #define sstf o_stf
@@ -182,6 +200,10 @@ static inline X128 o_ldx64(const u8 *p) { X128 r; r.q[0] = o_ld64(p); r.q[1] = 0
 #define sst64 st64
 #define sld128 ld128
 #define sst128 st128
+#define rld128 ld128
+#define rst128 st128
+#define RT_FENCE_LD() __asm__ volatile("" ::: "memory")
+#define RT_FENCE_ST() __asm__ volatile("" ::: "memory")
 #define sldf ldf
 #define sldg ldg
 #define sstf stf
@@ -260,17 +282,58 @@ u64 rt_xgetbv(u32 index);
 u64 rt_rdtsc(void);
 
 /* x86 returns the negative "real indefinite" QNaN for invalid operations; ARM returns a positive one. */
-/* Done on the bit patterns: LLVM treats every NaN as equivalent and would delete a float-typed fix-up. */
+/* Done on the bit patterns: LLVM treats every NaN as equivalent and would delete a float-typed fix-up.
+ * -DRT_FPCR_AH (BAREMETAL_LIFT_FPCR_AH=1, #745): the runtime sets FPCR.AH (FEAT_AFP) while lifted code runs, so the
+ * hardware gives the negative default NaN; only the first-operand NaN check below stays (one compare, cold branch).
+ * -DRT_FPCR_AH_CHECK (=check) keeps them and reports a result they would change: lifted code that ran without AH. */
+#ifdef RT_FPCR_AH
+#define RT_FPCR_AH_BIT 2ull
+static inline u64 rt_fpcr(void) { u64 v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); return v; }
+static inline void rt_set_fpcr(u64 v) { __asm__ volatile("msr fpcr, %0" :: "r"(v) : "memory"); }
+#endif
+/* With AH the hardware propagates the first NaN operand of the instruction, but the compiler may commute an add or a
+ * multiply. x86 returns the first source operand, quieted, when it is a NaN: rt_nan_first restores that order. */
+#ifdef RT_FPCR_AH
+static inline double rt_nan_first_d(double r, double a) {
+  u64 br, ba; memcpy(&br, &r, 8); memcpy(&ba, &a, 8);
+  if (__builtin_expect((ba << 1) > 0xFFE0000000000000ull, 0)) br = ba | 0x0008000000000000ull;
+  memcpy(&r, &br, 8); return r;
+}
+static inline float rt_nan_first_f(float r, float a) {
+  u32 br, ba; memcpy(&br, &r, 4); memcpy(&ba, &a, 4);
+  if (__builtin_expect((ba << 1) > 0xFF000000u, 0)) br = ba | 0x00400000u;
+  memcpy(&r, &br, 4); return r;
+}
+#endif
+#if defined(RT_FPCR_AH) && !defined(RT_FPCR_AH_CHECK)
+static inline double nanfix_d(double r, double a, double b) { (void)b; return rt_nan_first_d(r, a); }
+static inline float nanfix_f(float r, float a, float b) { (void)b; return rt_nan_first_f(r, a); }
+#else
+#ifdef RT_FPCR_AH_CHECK
+void rt_nanfix_mismatch(u64 got, u64 want);
+#define RT_NANFIX(br, want) do { if ((br) != (want)) rt_nanfix_mismatch((br), (want)); (br) = (want); } while (0)
+#else
+#define RT_NANFIX(br, want) ((br) = (want))
+#endif
 static inline double nanfix_d(double r, double a, double b) {
   u64 br, ba, bb; memcpy(&br, &r, 8); memcpy(&ba, &a, 8); memcpy(&bb, &b, 8);
-  if ((br << 1) > 0xFFE0000000000000ull && (ba << 1) <= 0xFFE0000000000000ull && (bb << 1) <= 0xFFE0000000000000ull) br = 0xFFF8000000000000ull;
-  memcpy(&r, &br, 8); return r;
+  if ((br << 1) > 0xFFE0000000000000ull && (ba << 1) <= 0xFFE0000000000000ull && (bb << 1) <= 0xFFE0000000000000ull) RT_NANFIX(br, 0xFFF8000000000000ull);
+  memcpy(&r, &br, 8);
+#ifdef RT_FPCR_AH_CHECK
+  r = rt_nan_first_d(r, a);
+#endif
+  return r;
 }
 static inline float nanfix_f(float r, float a, float b) {
   u32 br, ba, bb; memcpy(&br, &r, 4); memcpy(&ba, &a, 4); memcpy(&bb, &b, 4);
-  if ((br << 1) > 0xFF000000u && (ba << 1) <= 0xFF000000u && (bb << 1) <= 0xFF000000u) br = 0xFFC00000u;
-  memcpy(&r, &br, 4); return r;
+  if ((br << 1) > 0xFF000000u && (ba << 1) <= 0xFF000000u && (bb << 1) <= 0xFF000000u) RT_NANFIX(br, 0xFFC00000u);
+  memcpy(&r, &br, 4);
+#ifdef RT_FPCR_AH_CHECK
+  r = rt_nan_first_f(r, a);
+#endif
+  return r;
 }
+#endif
 
 static inline s64 cvtt64(double v) { return (v != v || v >= 9223372036854775808.0 || v < -9223372036854775808.0) ? INT64_MIN : (s64)v; }
 static inline s32 cvtt32(double v) { return (v != v || v >= 2147483648.0 || v <= -2147483649.0) ? INT32_MIN : (s32)v; }
@@ -290,6 +353,21 @@ static inline s32 cvtt32(double v) { return (v != v || v >= 2147483648.0 || v <=
 #define RELOADY() do { RELOAD(); \
   xh0=c->xh[0];xh1=c->xh[1];xh2=c->xh[2];xh3=c->xh[3];xh4=c->xh[4];xh5=c->xh[5];xh6=c->xh[6];xh7=c->xh[7]; \
   xh8=c->xh[8];xh9=c->xh[9];xh10=c->xh[10];xh11=c->xh[11];xh12=c->xh[12];xh13=c->xh[13];xh14=c->xh[14];xh15=c->xh[15]; } while (0)
+/* BAREMETAL_LIFT_ABI_SPILL (#745, saved_regs.rs): at a call, only what the Windows x64 ABI lets the callee read (rax,
+ * rcx, rdx, rsp, rbp, r8-r11, xmm0-5; rbp for the unwinder's frame pointer), and back only what it may change. The
+ * caller keeps rbx, rsi, rdi, r12-r15 and xmm6-15 in its locals; the ymm upper halves are all volatile. */
+#define SPILL_CALL() do { c->r[0]=r0;c->r[1]=r1;c->r[2]=r2;c->r[4]=r4;c->r[5]=r5;c->r[8]=r8;c->r[9]=r9;c->r[10]=r10;c->r[11]=r11; \
+  c->x[0]=x0;c->x[1]=x1;c->x[2]=x2;c->x[3]=x3;c->x[4]=x4;c->x[5]=x5; } while (0)
+#define RELOAD_CALL() do { r0=c->r[0];r1=c->r[1];r2=c->r[2];r4=c->r[4];r8=c->r[8];r9=c->r[9];r10=c->r[10];r11=c->r[11]; \
+  x0=c->x[0];x1=c->x[1];x2=c->x[2];x3=c->x[3];x4=c->x[4];x5=c->x[5]; } while (0)
+#define SPILLY_CALL() do { SPILL_CALL(); \
+  c->xh[0]=xh0;c->xh[1]=xh1;c->xh[2]=xh2;c->xh[3]=xh3;c->xh[4]=xh4;c->xh[5]=xh5; } while (0)
+#define RELOADY_CALL() do { RELOAD_CALL(); \
+  xh0=c->xh[0];xh1=c->xh[1];xh2=c->xh[2];xh3=c->xh[3];xh4=c->xh[4];xh5=c->xh[5]; } while (0)
+/* BAREMETAL_LIFT_WRITE_SPILL=check (#745, write_spill.rs): a register the function never writes still equals its slot at a
+ * spill; this compares, reports a difference (reg 0-15 r, 16-31 x, 32-47 xh) and stores the register as SPILL does. */
+void rt_write_spill_mismatch(const char *fn, int reg);
+#define RT_WS_CHECK(reg, slot, v) do { if (memcmp(&(slot), &(v), sizeof (v))) rt_write_spill_mismatch(__func__, (reg)); (slot) = (v); } while (0)
 #define FUNC_PROLOGUE_Y() FUNC_PROLOGUE(); \
   X128 xh0=c->xh[0],xh1=c->xh[1],xh2=c->xh[2],xh3=c->xh[3],xh4=c->xh[4],xh5=c->xh[5],xh6=c->xh[6],xh7=c->xh[7], \
        xh8=c->xh[8],xh9=c->xh[9],xh10=c->xh[10],xh11=c->xh[11],xh12=c->xh[12],xh13=c->xh[13],xh14=c->xh[14],xh15=c->xh[15]
@@ -324,7 +402,13 @@ static inline u64 rt_call_win64(u32 rva, u64 a, u64 b, u64 cc, u64 d, double da,
   st64((u8 *)top, 0);
   c.r[4] = top; c.r[1] = a; c.r[2] = b; c.r[8] = cc; c.r[9] = d;
   c.x[0].g[0] = da; c.x[1].g[0] = db; c.x[2].g[0] = dc;
+#ifdef RT_FPCR_AH
+  u64 fp = rt_fpcr(); rt_set_fpcr(fp | RT_FPCR_AH_BIT);
   rt_dispatch(&c, (u64)(IMG + rva));
+  rt_set_fpcr(fp);
+#else
+  rt_dispatch(&c, (u64)(IMG + rva));
+#endif
   if (xmm0) *xmm0 = c.x[0];
   return c.r[0];
 }

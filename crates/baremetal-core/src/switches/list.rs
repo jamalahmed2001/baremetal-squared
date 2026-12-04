@@ -41,6 +41,18 @@ super::switches! {
         "PGO for arm64 lifts: 'generate' instruments (-fprofile-instr-generate), or a .profdata path uses it (-fprofile-instr-use) (#745, expires 2027-01-31)";
     LIFT_REG_PASS: String = "unset", App, Experimental, Value,
         "Lift input: 1..4 passes that many Win64 int/vector args in C params on internal calls; check compares Cpu slots (#745, expires 2027-01-31)";
+    LIFT_ABI_SPILL: Bool = "off", App, Experimental, OnlyOne,
+        "Lift input: 1 spills only ABI-visible registers at calls; full spill where unsafe (#745, expires 2026-12-30)";
+    LIFT_DEAD_FLAGS: Bool = "off", App, Experimental, OnlyOne,
+        "1 skips lazy Fl stores when no later reader needs the flags (cross-block liveness); relift required (#745, expires 2027-01-31)";
+    LIFT_FPCR_AH: Enum = "off", App, Experimental, Value,
+        "Lift input: 1 gets x86 NaN results from FPCR.AH; check also logs fix-up mismatches (#745, expires 2026-12-30)";
+    LIFT_SPIN_PLAIN: Bool = "off", App, Experimental, OnlyOne,
+        "Lift input: 1 keeps polling-loop stack reads as plain loads (+ compiler barrier), not ordered sld (#745, expires 2027-01-31)";
+    LIFT_WRITE_SPILL: Enum = "off", App, Experimental, Value,
+        "Lift input: 1 spills only the registers a function writes; check also logs misses (#745, expires 2026-12-30)";
+    LIFT_XORPS_ZERO: Bool = "off", App, Experimental, OnlyOne,
+        "1 lifts xorps/pxor-with-self as xz() instead of the vector helper (#745, expires 2027-01-31)";
     LIST_DXIL: Bool = "off", App, Diagnostic, Set,
         "Tool input: translate --list also prints a hash of each translation's DXIL, to compare two builds";
     MESH_PAIRS_OUT: String = "unset", App, Diagnostic, Value,

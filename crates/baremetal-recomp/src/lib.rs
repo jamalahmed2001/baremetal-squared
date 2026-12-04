@@ -2,6 +2,7 @@
 
 pub mod analyze;
 pub mod discover;
+pub mod host_lib;
 pub mod image;
 pub mod lift;
 pub mod reg_pass;
@@ -10,6 +11,15 @@ pub mod reg_pass;
 pub fn reg_pass() -> reg_pass::Mode {
     reg_pass::mode()
 }
+
+/// BAREMETAL_LIFT_SPIN_PLAIN=1: polling-loop stack reads stay plain loads (+ compiler barrier).
+pub fn spin_plain() -> bool {
+    std::env::var("BAREMETAL_LIFT_SPIN_PLAIN").is_ok_and(|v| v == "1")
+}
+
+pub mod saved_regs;
+pub mod tso_relaxed;
+pub mod write_spill;
 
 /// Files a host needs next to a lifted unit: the runtime header and prototype host.
 pub const RT_HOST_C: &str = include_str!("rt_host.c");
@@ -334,11 +344,80 @@ pub fn groups(img: &Image, extra: &[u32]) -> Result<Vec<(Func, Vec<Func>)>> {
 /// A stubbed function: its RVA and why it did not lift.
 pub type Stub = (u32, String);
 
+/// BAREMETAL_LIFT_ABI_SPILL=1 (#745): call sites spill only what the Windows x64 ABI lets a callee read
+/// ([`saved_regs`]). Read by the lifter, so `lift-all.sh` puts it in the lift's key.
+pub fn abi_spill() -> bool {
+    std::env::var("BAREMETAL_LIFT_ABI_SPILL").is_ok_and(|v| v == "1")
+}
+
+static TSO_RELAXED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// BAREMETAL_LIFT_TSO=relaxed (#745, L4, [`tso_relaxed`]): 128-bit shared accesses are plain, with a barrier only
+/// where x86 ordering needs one. Read by the lifter, so `lift-all.sh` keys the lift by it.
+pub fn tso_relaxed() -> bool {
+    match TSO_RELAXED.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => std::env::var("BAREMETAL_LIFT_TSO").is_ok_and(|v| v == "relaxed"),
+    }
+}
+
+/// Overrides the environment for [`tso_relaxed`] in this process (the litmus test lifts the same unit both ways).
+pub fn set_tso_relaxed(on: bool) {
+    TSO_RELAXED.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// BAREMETAL_LIFT_WRITE_SPILL (#745, [`write_spill`]): 1 spills only the registers the function writes; check also
+/// compares the others with the `Cpu` and logs a difference. Read by the lifter, so `lift-all.sh` keys the lift by it.
+pub fn write_spill() -> write_spill::Mode {
+    match std::env::var("BAREMETAL_LIFT_WRITE_SPILL").as_deref() {
+        Ok("1") => write_spill::Mode::Narrow,
+        Ok("check") => write_spill::Mode::Check,
+        _ => write_spill::Mode::Full,
+    }
+}
+
+/// [`saved_regs::reads_saved`] over the code of `img`, remembered per callee (the lifting threads share it).
+struct SavedReads<'a> {
+    img: &'a Image<'a>,
+    seen: std::sync::Mutex<HashMap<u64, bool>>,
+}
+
+impl<'a> SavedReads<'a> {
+    fn new(img: &'a Image<'a>) -> Self {
+        Self { img, seen: Default::default() }
+    }
+
+    fn get(&self, va: u64) -> bool {
+        if let Some(&v) = self.seen.lock().unwrap().get(&va) {
+            return v;
+        }
+        let base = self.img.info.image_base;
+        let code = |at: u64| {
+            let rva = u32::try_from(at.checked_sub(base)?).ok()?;
+            self.img.is_exec(rva).then(|| self.img.bytes(rva, 16)).flatten()
+        };
+        let v = saved_regs::reads_saved(&code, va);
+        self.seen.lock().unwrap().insert(va, v);
+        v
+    }
+}
+
 /// Lifts every non-chained `.pdata` function of `img` into one C unit.
 pub fn lift_image(img: &Image) -> Result<lift::Unit> {
+    lift_image_with_host_lib(img, host_lib::HostLibMode::Off)
+}
+
+/// As [`lift_image`], with optional L2 native host replacements (`host_lib`).
+pub fn lift_image_with_host_lib(img: &Image, mode: host_lib::HostLibMode) -> Result<lift::Unit> {
     let funcs = groups(img, &[])?;
     let base = img.info.image_base;
     let starts: HashSet<u64> = funcs.iter().map(|(f, _)| base + f.begin as u64).collect();
+    let hl_matches = if mode == host_lib::HostLibMode::Off {
+        HashMap::new()
+    } else {
+        host_lib::scan(img, &funcs, &HashMap::new())
+    };
     let decoded: Vec<_> = funcs
         .iter()
         .map(|(f, parts)| {
@@ -360,12 +439,17 @@ pub fn lift_image(img: &Image) -> Result<lift::Unit> {
         })
         .collect();
     let is_func = |va: u64| starts.contains(&va);
-    let mut unit = lift::lift_unit(
+    let saved = SavedReads::new(img);
+    let reads = |va: u64| saved.get(va);
+    let mut unit = host_lib::lift_unit(
         &lift::Ctx {
             image_base: base,
             is_func: &is_func,
+            saved_reads: abi_spill().then_some(&reads as &(dyn Fn(u64) -> bool + Sync)),
         },
         &fins,
+        &hl_matches,
+        mode,
     );
     unit.c.push_str(&image_id_of(img)?.c_definition());
     Ok(unit)
@@ -394,8 +478,7 @@ fn write_if_changed(path: &std::path::Path, data: impl AsRef<[u8]>) -> std::io::
 /// Bound the recompiler's parallel work when it shares a machine with other runs.
 fn worker_count() -> usize {
     let available = std::thread::available_parallelism().map_or(1, |n| n.get());
-    baremetal_core::switches::LIFT_JOBS
-        .var()
+    std::env::var("BMVI_LIFT_JOBS")
         .ok()
         .and_then(|value| value.parse::<std::num::NonZeroUsize>().ok())
         .map_or(available, |jobs| jobs.get().min(available))
@@ -411,6 +494,17 @@ pub fn lift_image_split(
     dir: &std::path::Path,
     per_unit: usize,
     extra: &[u32],
+) -> Result<(usize, usize, Vec<Stub>, usize)> {
+    lift_image_split_with_host_lib(img, dir, per_unit, extra, host_lib::HostLibMode::Off)
+}
+
+/// As [`lift_image_split`], with optional L2 native host replacements (`host_lib`).
+pub fn lift_image_split_with_host_lib(
+    img: &Image,
+    dir: &std::path::Path,
+    per_unit: usize,
+    extra: &[u32],
+    host_lib_mode: host_lib::HostLibMode,
 ) -> Result<(usize, usize, Vec<Stub>, usize)> {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     let funcs = groups(img, extra)?;
@@ -434,12 +528,25 @@ pub fn lift_image_split(
         .chain(entries.values().flatten().copied())
         .collect();
     let is_func = |va: u64| starts.contains(&va);
+    let saved = SavedReads::new(img);
+    let reads = |va: u64| saved.get(va);
     let ctx = lift::Ctx {
         image_base: base,
         is_func: &is_func,
+        saved_reads: abi_spill().then_some(&reads as &(dyn Fn(u64) -> bool + Sync)),
+    };
+    let hl_matches = if host_lib_mode == host_lib::HostLibMode::Off {
+        HashMap::new()
+    } else {
+        let m = host_lib::scan(img, &funcs, &entries);
+        eprintln!("host_lib ({host_lib_mode:?}): {} signature-matched functions", m.len());
+        m
     };
     std::fs::create_dir_all(dir)?;
     write_if_changed(&dir.join("rt.h"), lift::RT_HEADER)?;
+    if host_lib_mode != host_lib::HostLibMode::Off {
+        write_if_changed(&dir.join("rt_host_lib.h"), host_lib::RT_HOST_LIB_H)?;
+    }
     write_if_changed(&dir.join("rt_host.c"), RT_HOST_C)?;
     write_if_changed(&dir.join("rt_unit.c"), RT_UNIT_C)?;
     let mut all: Vec<u64> = starts.iter().copied().collect();
@@ -501,7 +608,7 @@ pub fn lift_image_split(
                                 entries: entries.get(&f.begin).cloned().unwrap_or_default(),
                             })
                             .collect();
-                        let u = lift::lift_part(&ctx, &fins);
+                        let u = host_lib::lift_part(&ctx, &fins, &hl_matches, host_lib_mode);
                         lifted.fetch_add(u.lifted.len(), Relaxed);
                         stubbed.lock().unwrap().extend(u.failed.iter().map(|(va, e)| ((va - base) as u32, e.clone())));
                         write_if_changed(&dir.join(format!("{name}.c")), u.c)?;
@@ -551,6 +658,7 @@ pub fn coverage(img: &Image) -> Result<Coverage> {
     let ctx = lift::Ctx {
         image_base: base,
         is_func: &is_func,
+        saved_reads: None,
     };
     let threads = worker_count();
     let chunk = funcs.len().div_ceil(threads).max(1);
@@ -769,7 +877,7 @@ pub fn check_image(img: &Image, extra: &[u32]) -> Result<CheckReport> {
     for &t in extra.iter().filter(|&&t| !is_func(base + t as u64)) {
         r.hard.push((t, "runtime seed with no function or entry".into()));
     }
-    let ctx = lift::Ctx { image_base: base, is_func: &is_func };
+    let ctx = lift::Ctx { image_base: base, is_func: &is_func, saved_reads: None };
     let mut extents: Vec<(u32, u32)> = groups.iter().flat_map(|(f, p)| std::iter::once((f.begin, f.end)).chain(p.iter().map(|p| (p.begin, p.end)))).collect();
     extents.sort_unstable();
     for w in extents.windows(2) {

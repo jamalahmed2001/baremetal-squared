@@ -431,3 +431,67 @@ fn vex_arithmetic_and_integer_match_x86() {
 fn vex_immediate_forms_match_x86() {
     check("vex_imm", imm_cases);
 }
+
+/// Whether this Mac has FEAT_AFP, which the `RT_FPCR_AH` builds need.
+fn have_afp() -> bool {
+    std::process::Command::new("sysctl")
+        .args(["-n", "hw.optional.arm.FEAT_AFP"])
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "1")
+}
+
+/// BAREMETAL_LIFT_FPCR_AH=1 (#745): with FPCR.AH set and no software fix-ups, the hardware's NaN results match x86;
+/// `=check` keeps the fix-ups and must agree too.
+#[test]
+fn vex_arithmetic_with_fpcr_ah_matches_x86() {
+    if !have_tools() || !have_afp() {
+        eprintln!("skipped: needs Rosetta 2, clang and FEAT_AFP");
+        return;
+    }
+    for (label, flags) in [("vex_arith_ah", &["-DRT_FPCR_AH"][..]), ("vex_arith_ah_check", &["-DRT_FPCR_AH", "-DRT_FPCR_AH_CHECK"])] {
+        let mut cases = vec![];
+        arith_cases(&mut cases);
+        run_cases_with(label, cases, 0, flags);
+    }
+}
+
+/// The `=check` build reports a NaN the hardware made without AH and stays quiet with it.
+#[test]
+fn fpcr_ah_check_reports_results_made_without_ah() {
+    if !have_tools() || !have_afp() {
+        eprintln!("skipped: needs clang and FEAT_AFP");
+        return;
+    }
+    let dir = workdir("fpcr_ah_check");
+    write_runtime(&dir);
+    std::fs::write(
+        dir.join("probe.c"),
+        r#"#include "rt.h"
+static int seen;
+void rt_nanfix_mismatch(u64 got, u64 want) { (void)got; (void)want; seen++; }
+__attribute__((noinline)) static float invalid(volatile float *z) { return nanfix_f(*z * __builtin_inff(), *z, __builtin_inff()); }
+int main(void) {
+  volatile float z = 0;
+  u64 fp = rt_fpcr();
+  float off = invalid(&z);
+  int without = seen;
+  rt_set_fpcr(fp | RT_FPCR_AH_BIT);
+  float on = invalid(&z);
+  rt_set_fpcr(fp);
+  u32 a, b; memcpy(&a, &off, 4); memcpy(&b, &on, 4);
+  printf("%d %d %08x %08x\n", without, seen - without, a, b);
+  return 0;
+}
+"#,
+    )
+    .unwrap();
+    run(std::process::Command::new("clang")
+        .args(["-arch", "arm64", "-O2", "-ffp-contract=off", "-w", "-DRT_FPCR_AH", "-DRT_FPCR_AH_CHECK", "-I"])
+        .arg(&dir)
+        .arg(dir.join("probe.c"))
+        .arg("-o")
+        .arg(dir.join("probe")));
+    let out = run(&mut std::process::Command::new(dir.join("probe")));
+    // Without AH the hardware NaN is positive (one report, fixed to x86's); with AH it already is x86's.
+    assert_eq!(out.trim(), "1 0 ffc00000 ffc00000");
+}

@@ -1,5 +1,5 @@
 /* A freestanding Windows x64 DLL that calls real exports of victory-hle through a real import table
- * (kernel32.dll and xgameruntime.dll, import libraries made from kernel32.def and xgameruntime.def).
+ * (kernel32.dll, xgameruntime.dll and xaudio2_9.dll).
  * Own code; built like hostprobe.c. */
 #define X __declspec(dllexport)
 #define I __declspec(dllimport)
@@ -19,6 +19,7 @@ I int IsProcessorFeaturePresent(u32 feature);
 I int QueryPerformanceFrequency(long long *out);
 I int XGameRuntimeInitialize(void);
 I int QueryApiImpl(const void *provider, const void *iid, void **out);
+I int XAudio2Create(void **out, u32 flags, u32 processor);
 
 /* Two reads of the clock, a busy loop apart: never backwards. */
 X u64 guest_ticks(u64 *first, u64 *second) {
@@ -80,6 +81,19 @@ X u64 guest_title_id(u32 *id) {
   if (hr || !title) return (u64)(u32)hr | 1ull << 40;
   typedef int (*GetTitleId)(Object *, u32 *);
   return (u64)(u32)((GetTitleId)title->vtbl[3])(title, id);
+}
+
+X u64 guest_audio_refs(void) {
+  void *engine = 0;
+  if (XAudio2Create(&engine, 0, 0) || !engine) return ~0ull;
+  Object *audio = (Object *)engine;
+  typedef u32 (*Ref)(Object *);
+  Ref add_ref = (Ref)audio->vtbl[1];
+  Ref release = (Ref)audio->vtbl[2];
+  u32 added = add_ref(audio);
+  u32 released = release(audio);
+  u32 freed = release(audio);
+  return ((u64)added << 32) | ((u64)released << 16) | freed;
 }
 
 int DllMain(void *h, u32 r, void *x) {
