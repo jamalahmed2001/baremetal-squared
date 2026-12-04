@@ -1,6 +1,9 @@
 //! x86-64 -> C lifter. Each guest function becomes `void f_<rva>(Cpu *c)`:
 //! registers live in C locals (so clang can allocate them freely), EFLAGS are
 //! lazy (`Fl`), and memory is host memory addressed 1:1. See `docs/recompiler.md`.
+//!
+//! With `BAREMETAL_LIFT_REG_PASS=<N>`, direct calls also use `f_<rva>_r` that takes the
+//! first N Win64 integer/vector args as C parameters ([`crate::reg_pass`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -64,13 +67,16 @@ pub fn lift_part(ctx: &Ctx, funcs: &[FuncIn]) -> Unit {
             }
             Err(e) => {
                 for va in std::iter::once(f.begin_va).chain(f.entries.iter().copied()) {
+                    let n = name(va, ctx.image_base);
                     let _ = writeln!(
                         body,
-                        "void {}(Cpu *c) {{ (void)c; rt_trap(\"unlifted function {:#x}: {}\"); }}",
-                        name(va, ctx.image_base),
+                        "void {n}(Cpu *c) {{ (void)c; rt_trap(\"unlifted function {:#x}: {}\"); }}",
                         f.begin_va - ctx.image_base,
                         e.replace('"', "'")
                     );
+                    if let Some(k) = crate::reg_pass().n() {
+                        body.push_str(&crate::reg_pass::shim_to_cpu(&n, k));
+                    }
                 }
                 body.push_str(&pad_defs(ctx, f));
                 u.failed.push((f.begin_va, e));
@@ -78,6 +84,7 @@ pub fn lift_part(ctx: &Ctx, funcs: &[FuncIn]) -> Unit {
         }
     }
     let mut called = BTreeSet::new();
+    let mut called_r = BTreeSet::new();
     let b = body.as_bytes();
     let mut k = 0;
     while k + 3 < b.len() {
@@ -88,6 +95,8 @@ pub fn lift_part(ctx: &Ctx, funcs: &[FuncIn]) -> Unit {
             }
             if e > k + 2 && body[e..].starts_with("(c)") {
                 called.insert(body[k..e].to_string());
+            } else if e > k + 2 && body[e..].starts_with("_r(c,") {
+                called_r.insert(body[k..e].to_string());
             }
             k = e;
         } else {
@@ -97,6 +106,12 @@ pub fn lift_part(ctx: &Ctx, funcs: &[FuncIn]) -> Unit {
     let _ = writeln!(u.c, "#define IMAGE_BASE {:#x}ull\n#include \"rt.h\"", ctx.image_base);
     for n in &called {
         let _ = writeln!(u.c, "void {n}(Cpu *c);");
+    }
+    if let Some(n) = crate::reg_pass().n() {
+        let params = crate::reg_pass::params(n);
+        for base in &called_r {
+            let _ = writeln!(u.c, "void {base}_r(Cpu *c{params});");
+        }
     }
     u.c.push_str(&body);
     u
@@ -272,6 +287,15 @@ impl L<'_> {
         if self.y { "RELOADY()" } else { "RELOAD()" }
     }
 
+    /// Spill for a reg-pass direct call: skip passed args unless `=check` needs them in `Cpu`.
+    fn sp_call(&self, n: usize) -> String {
+        if crate::reg_pass().check() {
+            self.sp().to_string()
+        } else {
+            crate::reg_pass::spill_except_args(n, self.y)
+        }
+    }
+
     fn emit(&mut self, s: &str) {
         self.o.push_str(s);
         self.o.push('\n');
@@ -431,11 +455,16 @@ impl L<'_> {
         if self.ips.contains(&t) {
             format!("goto L_{t:x};")
         } else if (self.ctx.is_func)(t) {
-            format!(
-                "{{ {}; {}(c); return; }}",
-                self.sp(),
-                name(t, self.ctx.image_base)
-            )
+            let n = name(t, self.ctx.image_base);
+            if let Some(k) = crate::reg_pass().n() {
+                format!(
+                    "{{ {}; {n}_r(c{}); return; }}",
+                    self.sp_call(k),
+                    crate::reg_pass::call_args(k)
+                )
+            } else {
+                format!("{{ {}; {n}(c); return; }}", self.sp())
+            }
         } else {
             format!("{{ {}; rt_dispatch(c, (u64)H({t:#x}ull)); return; }}", self.sp())
         }
@@ -447,12 +476,25 @@ impl L<'_> {
         match i.op0_kind() {
             OpKind::NearBranch64 => {
                 let t = i.near_branch_target();
-                let callee = if (self.ctx.is_func)(t) {
-                    format!("{}(c);", name(t, self.ctx.image_base))
+                if (self.ctx.is_func)(t) {
+                    let n = name(t, self.ctx.image_base);
+                    if let Some(k) = crate::reg_pass().n() {
+                        self.emit(&format!(
+                            "{{ {push} {}; {n}_r(c{}); {}; }}",
+                            self.sp_call(k),
+                            crate::reg_pass::call_args(k),
+                            self.rl()
+                        ));
+                    } else {
+                        self.emit(&format!("{{ {push} {}; {n}(c); {}; }}", self.sp(), self.rl()));
+                    }
                 } else {
-                    format!("rt_dispatch(c, (u64)H({t:#x}ull));")
-                };
-                self.emit(&format!("{{ {push} {}; {callee} {}; }}", self.sp(), self.rl()));
+                    self.emit(&format!(
+                        "{{ {push} {}; rt_dispatch(c, (u64)H({t:#x}ull)); {}; }}",
+                        self.sp(),
+                        self.rl()
+                    ));
+                }
             }
             _ => {
                 let t = self.rd(i, 0, 64)?;
@@ -1292,7 +1334,14 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         jt: BTreeSet::new(),
     };
     let mut errs = vec![];
-    let mut prologue = String::from(if y { "FUNC_PROLOGUE_Y()" } else { "FUNC_PROLOGUE()" });
+    let rp = crate::reg_pass();
+    // Reg-pass body form only for plain functions: pads/entries keep a classic Cpu prologue.
+    let reg_body = rp.n().filter(|_| pads.is_empty() && entries.is_empty());
+    let mut prologue = if let Some(n) = reg_body {
+        crate::reg_pass::prologue(n, y, rp.check())
+    } else {
+        String::from(if y { "FUNC_PROLOGUE_Y()" } else { "FUNC_PROLOGUE()" })
+    };
     // A dispatch through a table of addresses (`jmp [base + 8*idx]`) passes the address to the `JT` switch in `jt`.
     if f.ins.iter().any(|i| {
         i.code() == iced_x86::Code::Jmp_rm64
@@ -1301,9 +1350,18 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
     }) {
         prologue.push_str("; u64 jt = 0; (void)jt");
     }
+    let fname = name(f.begin_va, ctx.image_base);
     let mut body_at = 0;
     if pads.is_empty() {
-        let _ = writeln!(l.o, "void {}(Cpu *c) {{ {prologue};", name(f.begin_va, ctx.image_base));
+        if let Some(n) = reg_body {
+            let _ = writeln!(
+                l.o,
+                "void {fname}_r(Cpu *c{}) {{ {prologue};",
+                crate::reg_pass::params(n)
+            );
+        } else {
+            let _ = writeln!(l.o, "void {fname}(Cpu *c) {{ {prologue};");
+        }
         body_at = l.o.len();
     } else {
         // The body takes `resume`: set when the host unwound to this frame, with the landing pad in
@@ -1388,6 +1446,19 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
             l.o,
             "void {n}(Cpu *c) {{ RtFrame fr; rt_frame_enter(&fr, c); if (_setjmp(fr.jb)) {{ if (rt_resume_call) rt_resume_enter(c); fb_{rva:x}(c, 1); }} else fb_{rva:x}(c, 0); rt_frame_leave(&fr); }}"
         );
+    }
+    // Reg-pass: dispatch wrapper for a body in `_r`, or an `_r` shim into a classic `f(Cpu *)`.
+    if let Some(n) = rp.n() {
+        if reg_body.is_some() {
+            l.o.push_str(&crate::reg_pass::wrapper_from_r(&fname, n));
+        } else {
+            l.o.push_str(&crate::reg_pass::shim_to_cpu(&fname, n));
+            for &e in &entries {
+                if ipset.contains(&e) {
+                    l.o.push_str(&crate::reg_pass::shim_to_cpu(&name(e, ctx.image_base), n));
+                }
+            }
+        }
     }
     l.o.push_str(&pad_defs(ctx, f));
     (l.o, errs)
@@ -1569,5 +1640,58 @@ mod tests {
             a.ret()
         });
         assert!(c.contains("__asm__ volatile(\"yield\" ::: \"memory\");"), "{c}");
+    }
+
+    #[test]
+    fn reg_pass_emits_r_entry_and_skips_arg_stores_at_calls() {
+        const BASE: u64 = 0x1_4000_0000;
+        let caller = BASE + 0x1000;
+        let callee = BASE + 0x1100;
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.mov(rax, rcx).unwrap();
+        a.add(rax, rdx).unwrap();
+        a.call(callee).unwrap();
+        a.ret().unwrap();
+        let caller_bytes = a.assemble(caller).unwrap();
+        let mut b = CodeAssembler::new(64).unwrap();
+        b.lea(rax, ptr(rcx + rdx)).unwrap();
+        b.ret().unwrap();
+        let callee_bytes = b.assemble(callee).unwrap();
+        let caller_ins: Vec<Instruction> =
+            Decoder::with_ip(64, &caller_bytes, caller, DecoderOptions::NONE).iter().collect();
+        let callee_ins: Vec<Instruction> =
+            Decoder::with_ip(64, &callee_bytes, callee, DecoderOptions::NONE).iter().collect();
+        let is_func = move |va: u64| va == caller || va == callee;
+        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let f_caller = FuncIn {
+            begin_va: caller,
+            end_va: caller + caller_bytes.len() as u64,
+            ins: &caller_ins,
+            tables: BTreeMap::new(),
+            extra: vec![],
+            landing_pads: vec![],
+            entries: vec![],
+        };
+        let f_callee = FuncIn {
+            begin_va: callee,
+            end_va: callee + callee_bytes.len() as u64,
+            ins: &callee_ins,
+            tables: BTreeMap::new(),
+            extra: vec![],
+            landing_pads: vec![],
+            entries: vec![],
+        };
+        unsafe { std::env::set_var("BAREMETAL_LIFT_REG_PASS", "4") };
+        let c_caller = lift_function(&ctx, &f_caller).unwrap();
+        let c_callee = lift_function(&ctx, &f_callee).unwrap();
+        unsafe { std::env::remove_var("BAREMETAL_LIFT_REG_PASS") };
+        let cr = format!("f_{:x}_r", callee - BASE);
+        assert!(c_caller.contains(&format!("{cr}(c, r1, r2, r8, r9, x0, x1, x2, x3)")), "{c_caller}");
+        assert!(!c_caller.contains("c->r[1]=r1"), "{c_caller}");
+        assert!(!c_caller.contains("c->r[2]=r2"), "{c_caller}");
+        assert!(c_caller.contains("c->r[4]=r4"), "{c_caller}");
+        assert!(c_callee.contains(&format!("void {cr}(Cpu *c, u64 a_r1, u64 a_r2, u64 a_r8, u64 a_r9, X128 a_x0, X128 a_x1, X128 a_x2, X128 a_x3)")), "{c_callee}");
+        assert!(c_callee.contains("r1=a_r1"), "{c_callee}");
+        assert!(c_callee.contains(&format!("void f_{:x}(Cpu *c) {{ {cr}(c, c->r[1]", callee - BASE)), "{c_callee}");
     }
 }

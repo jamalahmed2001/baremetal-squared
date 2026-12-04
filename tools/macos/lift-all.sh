@@ -44,6 +44,29 @@ CFLAGS=(-arch arm64 -O2 -ffp-contract=off -mcpu=apple-m1 -mllvm -disable-machine
 # BAREMETAL_LIFT_NEON_HELPERS (#894, #912): bit-exact NEON fast paths for the hottest vector helpers
 # (rt_vec.h), on by default; 0 keeps the scalar helpers. Being in CFLAGS, it keys compiler_key.
 if [[ ${BAREMETAL_LIFT_NEON_HELPERS:-1} != 0 ]]; then CFLAGS+=(-DRT_NEON_HELPERS); fi
+# BAREMETAL_LIFT_PGO: generate instruments TUs; a readable .profdata path uses it. Keys compiler_key by
+# mode / content hash (never by path).
+L7_PGO_MODE=off
+L7_PGO_PATH=""
+L7_PGO_SHA=""
+pgo=${BAREMETAL_LIFT_PGO:-}
+if [[ -n $pgo && $pgo != 0 && $pgo != off ]]; then
+  if [[ $pgo == generate ]]; then
+    L7_PGO_MODE=generate
+  else
+    [[ -f $pgo && -r $pgo ]] || { echo "BAREMETAL_LIFT_PGO must be 'generate' or a readable .profdata file: $pgo" >&2; exit 2; }
+    L7_PGO_MODE=use
+    L7_PGO_PATH=$(python3 -c 'import sys; from pathlib import Path; print(Path(sys.argv[1]).resolve())' "$pgo")
+    L7_PGO_SHA=$(shasum -a 256 "$L7_PGO_PATH" | awk '{print $1}')
+  fi
+fi
+# BAREMETAL_LIFT_REG_PASS: read by baremetal-recomp at lift-split time; stamp it so flipping it rebuilds C.
+REG_PASS=${BAREMETAL_LIFT_REG_PASS:-}
+case $REG_PASS in
+  ""|0|off) REG_PASS= ;;
+  check|check:[1-4]|[1-4]) ;;
+  *) echo "BAREMETAL_LIFT_REG_PASS must be unset/0/off, 1..4, check, or check:N" >&2; exit 2 ;;
+esac
 log() { echo "$(date +%H:%M:%S) $*"; }
 mkdir -p "$LIFT/rt" "$LIFT/input"
 shopt -s nullglob
@@ -65,11 +88,17 @@ for pe in "${images[@]}"; do
   fi
   inputs+=("$pe")
 done
-compiler_key=$({ clang --version && printf '%s\n' "${CFLAGS[@]}"; } | shasum -a 256 | awk '{print $1}')
+compiler_key=$({
+  clang --version
+  printf '%s\n' "${CFLAGS[@]}"
+  if [[ $L7_PGO_MODE == generate ]]; then printf 'pgo=generate\n'; fi
+  if [[ $L7_PGO_MODE == use ]]; then printf 'pgo-use=%s\n' "$L7_PGO_SHA"; fi
+} | shasum -a 256 | awk '{print $1}')
 stamp=$(mktemp "$LIFT/.inputs.XXXXXX")
 trap 'rm -f "$stamp"' EXIT
 {
   printf '%s\n' "$compiler_key"
+  if [[ -n $REG_PASS ]]; then printf 'reg-pass=%s\n' "$REG_PASS"; fi
   shasum -a 256 "$ROOT/tools/macos/lift-all.sh" "$RECOMP" "$runtime/rt_host.c" "$runtime/rt_unit.c" "${inputs[@]}" ${known_files[@]+"${known_files[@]}"}
   if [[ -f "$LIFT/runtime-seeds.txt" ]]; then
     awk 'NF >= 2 { print $1, $2 }' "$LIFT/runtime-seeds.txt" | sort -u
@@ -111,7 +140,7 @@ cp "$LIFT/${stems[0]}/rt.h" "$LIFT/rt/rt.h"
 clang "${CFLAGS[@]}" -DRT_MULTI -dynamiclib "$LIFT/rt/rt_host.c" -o "$LIFT/rt/librt.dylib"
 
 log "compile with $JOBS jobs"
-export CF="${CFLAGS[*]}"
+export CF="${CFLAGS[*]}" L7_PGO_MODE L7_PGO_PATH
 # A changed compiler invalidates the objects, including after an interrupted
 # rebuild. Earlier lifts without a compiler stamp also need this one-time rebuild.
 reuse=false
@@ -129,16 +158,26 @@ if ! $reuse; then rm -f "$LIFT/.compiler"; fi
   done
 } | xargs -0 -P "$JOBS" -n 1 sh -c '
   [ "$#" -gt 0 ] || exit 0
-  clang $CF -I "$(dirname "$1")" -c "$1" -o "${1%.c}.o" ||
-    { rm -f "${1%.c}.o"; echo "COMPILE FAILED $1" >&2; exit 255; }
+  src=$1
+  # shellcheck disable=SC2086
+  set -- $CF
+  if [ "$L7_PGO_MODE" = generate ]; then
+    set -- "$@" -fprofile-instr-generate
+  elif [ "$L7_PGO_MODE" = use ]; then
+    set -- "$@" "-fprofile-instr-use=$L7_PGO_PATH" -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date
+  fi
+  clang "$@" -I "$(dirname "$src")" -c "$src" -o "${src%.c}.o" ||
+    { rm -f "${src%.c}.o"; echo "COMPILE FAILED $src" >&2; exit 255; }
 ' sh
 
+link_flags=()
+if [[ $L7_PGO_MODE == generate ]]; then link_flags+=(-fprofile-instr-generate); fi
 for stem in "${stems[@]}"; do
   dir="$LIFT/$stem"
   objects=()
   for c in "$dir"/tu_*.c "$dir/table.c" "$dir/rt_unit.c"; do objects+=("${c%.c}.o"); done
   log "link $stem"
-  clang -arch arm64 -dynamiclib -Wl,-undefined,dynamic_lookup "${objects[@]}" -o "$dir/lib$stem.dylib"
+  clang -arch arm64 -dynamiclib -Wl,-undefined,dynamic_lookup ${link_flags[@]+"${link_flags[@]}"} "${objects[@]}" -o "$dir/lib$stem.dylib"
 done
 printf '%s\n' "$compiler_key" > "$LIFT/.compiler"
 lift_settings > "$LIFT/.settings"
