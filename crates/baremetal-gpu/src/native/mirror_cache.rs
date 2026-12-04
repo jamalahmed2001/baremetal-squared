@@ -96,7 +96,7 @@ pub(super) fn keep_untouched() -> bool {
 
 impl<E> CachedMirror<E> {
     pub(super) fn current_memory(&self, memory: u64) -> bool {
-        self.stamp.fixed_null || self.stamp.memory == memory
+        self.stamp.fixed_null || self.stamp.memory.get() == memory
     }
 
     /// Whether no change of the pool table over `changed` (title ranges, merged and sorted, as
@@ -130,7 +130,7 @@ impl<E> CachedMirror<E> {
 
     /// The snapshot holds for pool-table generation `memory` too ([`Self::untouched`]).
     fn restamp(&mut self, memory: u64) {
-        Rc::make_mut(&mut self.stamp).memory = memory;
+        self.stamp.memory.set(memory);
         self.resign = self.title.is_some();
     }
 }

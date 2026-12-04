@@ -615,11 +615,80 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         for list in lists {
             scan.visit_native_list(self, list);
         }
+        self.scan_held_heap_draws(&mut scan);
+        self.finish_heap_draw_scan(scan);
+    }
+
+    /// Held segments are immutable; cache their index sets on pool + desc-page + resource gens.
+    pub(crate) fn scan_held_heap_draws(&mut self, scan: &mut HeapDrawScan<B>) {
         let held: Vec<Rc<NativeList<B>>> = self.held.segments().cloned().collect();
+        #[cfg(target_os = "macos")]
+        let cache_on = super::super::host_cache::enabled();
+        #[cfg(target_os = "macos")]
+        let (pool_gen, desc_gen, res_gen) = (
+            self.host.memory().generation(),
+            super::super::host_cache::desc_dirty_gen(),
+            self.host.resources_generation(),
+        );
         for list in &held {
+            #[cfg(target_os = "macos")]
+            if cache_on {
+                let ptr = Rc::as_ptr(list) as usize;
+                if let Some(cached) =
+                    super::super::host_cache::held_bake_get(ptr, pool_gen, desc_gen, res_gen)
+                {
+                    if super::super::host_cache::check() {
+                        let mut verify = HeapDrawScan::new(self.host.memory());
+                        verify.visit_native_list(self, list);
+                        let mut fresh = std::collections::HashMap::new();
+                        for (start, (_, idx, _, _)) in
+                            verify.draws.by_heap.iter().chain(verify.dispatches.by_heap.iter())
+                        {
+                            let mut v = idx.clone();
+                            v.sort_unstable();
+                            fresh.insert(*start, v);
+                        }
+                        let ok = fresh == cached;
+                        super::super::host_cache::note_heap_check(ok);
+                        if !ok {
+                            tracing::warn!("BAREMETAL_HOST_CACHE=check: held heap-draw mismatch");
+                            scan.visit_native_list(self, list);
+                            continue;
+                        }
+                    }
+                    if cached.keys().any(|s| !scan.draws.by_heap.contains_key(s)) {
+                        scan.visit_native_list(self, list);
+                    } else {
+                        for (start, indices) in &cached {
+                            if let Some((_, entry_idx, _, _)) = scan.draws.by_heap.get_mut(start) {
+                                for &i in indices {
+                                    if scan.draws.seen_indices.insert((*start, i)) {
+                                        entry_idx.push(i);
+                                    }
+                                }
+                            }
+                        }
+                        if scan.since.is_none() && !cached.is_empty() {
+                            scan.since = Some(std::time::Instant::now());
+                            self.host.begin_mirror_scope();
+                        }
+                    }
+                    continue;
+                }
+                scan.visit_native_list(self, list);
+                let mut by_heap = std::collections::HashMap::new();
+                for (start, (_, idx, _, _)) in
+                    scan.draws.by_heap.iter().chain(scan.dispatches.by_heap.iter())
+                {
+                    let mut v = idx.clone();
+                    v.sort_unstable();
+                    by_heap.insert(*start, v);
+                }
+                super::super::host_cache::held_bake_put(ptr, pool_gen, desc_gen, res_gen, by_heap);
+                continue;
+            }
             scan.visit_native_list(self, list);
         }
-        self.finish_heap_draw_scan(scan);
     }
 
     /// Ensures each texture named by `indices` in `heap` is on the host, mirrored at its current

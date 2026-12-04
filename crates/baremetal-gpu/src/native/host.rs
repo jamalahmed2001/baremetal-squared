@@ -706,7 +706,7 @@ fn same_record(a: &[u8; 12], b: &[u8; 12]) -> bool {
     words(a) == words(b)
 }
 
-/// Stamp currency without writing `epoch` (pooled remirror select; s332).
+/// Stamp currency without writing `epoch` (pooled remirror select; s332/s335).
 #[cfg(target_os = "macos")]
 fn stamp_current_snap(
     fixed_null: bool,
@@ -717,12 +717,28 @@ fn stamp_current_snap(
     epoch: u64,
     versions: &baremetal_core::fast_hash::HashMap<usize, u64>,
     epoch_drift_ok: bool,
+    host_cache_on: bool,
+    title: Option<(u64, u64)>,
+    changed: Option<&[(usize, usize)]>,
 ) -> bool {
     if fixed_null {
         return true;
     }
     if stamp_memory != memory {
-        return false;
+        if !host_cache_on {
+            return false;
+        }
+        let resource_only = stamp_resources.is_some() && title.is_none();
+        if !super::host_cache::mapping_untouched(
+            stamp_memory,
+            memory,
+            fixed_null,
+            resource_only,
+            title,
+            changed,
+        ) {
+            return false;
+        }
     }
     if stamp_epoch == epoch {
         return true;
@@ -740,7 +756,7 @@ fn stamp_current_snap(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MirrorStamp {
     record: [u8; 12],
-    memory: u64,
+    memory: Cell<u64>,
     /// An address-only buffer record naming zero cannot change without a record rewrite.
     fixed_null: bool,
     /// The single key this view names and its version. None uses the global epoch instead
@@ -2546,6 +2562,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.resource_versions.borrow().get(&key).copied().unwrap_or(0)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn resources_generation(&self) -> u64 {
+        self.resources_epoch.get()
+    }
+
     /// Only decode dependencies when actually mirroring, never on an unchanged table scan.
     fn stamp_of(&self, record: [u8; 12], memory: u64, epoch: u64, view: &crate::descriptor::View) -> MirrorStamp {
         use crate::descriptor::View;
@@ -2561,7 +2582,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         MirrorStamp {
             record,
-            memory,
+            memory: Cell::new(memory),
             fixed_null: false,
             resources: key.map(|key| (key, self.resource_version(key))),
             epoch: Cell::new(epoch),
@@ -2577,15 +2598,68 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if stamp.record != record {
             return false;
         }
-        self.stamp_current(stamp, memory, epoch)
+        self.stamp_current_at(heap, index, stamp, memory, epoch)
     }
 
     fn stamp_current(&self, stamp: &MirrorStamp, memory: u64, epoch: u64) -> bool {
+        self.stamp_current_at_no_title(stamp, memory, epoch, None)
+    }
+
+    fn stamp_current_at(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        stamp: &MirrorStamp,
+        memory: u64,
+        epoch: u64,
+    ) -> bool {
+        let title = heap.title_views.borrow().get(&index).map(|&(a, l, _)| (a, l));
+        self.stamp_current_at_no_title(stamp, memory, epoch, title)
+    }
+
+    fn stamp_current_at_no_title(
+        &self,
+        stamp: &MirrorStamp,
+        memory: u64,
+        epoch: u64,
+        title: Option<(u64, u64)>,
+    ) -> bool {
         if stamp.fixed_null {
             return true;
         }
-        if stamp.memory != memory {
-            return false;
+        let stamp_memory = stamp.memory.get();
+        if stamp_memory != memory {
+            #[cfg(target_os = "macos")]
+            {
+                if !super::host_cache::enabled() {
+                    return false;
+                }
+                let changed = self.memory.changed_since(stamp_memory);
+                let resource_only = stamp.resources.is_some() && title.is_none();
+                let ok = super::host_cache::mapping_untouched(
+                    stamp_memory,
+                    memory,
+                    stamp.fixed_null,
+                    resource_only,
+                    title,
+                    changed.as_deref(),
+                );
+                if super::host_cache::check() {
+                    // Fail closed: never treat a truncated change log as untouched.
+                    super::host_cache::note_stamp_check(!(ok && changed.is_none()));
+                }
+                if !ok {
+                    return false;
+                }
+                stamp.memory.set(memory);
+                if self.trace_mirrors {
+                    frame_time::count(Metric::StampRevalidated, 1);
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                return false;
+            }
         }
         if stamp.epoch.get() == epoch {
             return true;
@@ -3195,7 +3269,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let current = match mirrored.get(&index) {
                 Some(stamp) => {
                     same_record(&stamp.record, record)
-                        && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
+                        && self.stamp_current_at(
+                            heap,
+                            index,
+                            stamp,
+                            dependencies.memory,
+                            dependencies.resources,
+                        )
                 }
                 None => same_record(record, &[0; 12]),
             };
@@ -3224,18 +3304,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
             fixed_null: bool,
             resources: Option<(usize, u64)>,
             epoch: u64,
+            title: Option<(u64, u64)>,
         }
         let snaps: Vec<Option<Snap>> = {
             let mirrored = heap.mirrored.borrow();
+            let titles = heap.title_views.borrow();
             indices
                 .iter()
                 .map(|&index| {
                     mirrored.get(&index).map(|s| Snap {
                         record: s.record,
-                        memory: s.memory,
+                        memory: s.memory.get(),
                         fixed_null: s.fixed_null,
                         resources: s.resources,
                         epoch: s.epoch.get(),
+                        title: titles.get(&index).map(|&(a, l, _)| (a, l)),
                     })
                 })
                 .collect()
@@ -3246,6 +3329,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let versions = self.resource_versions.borrow().clone();
         let epoch_ok = super::remirror_incremental::epoch_drift_ok();
+        let host_cache_on = super::host_cache::enabled();
+        let changed = host_cache_on
+            .then(|| {
+                snaps
+                    .iter()
+                    .flatten()
+                    .filter(|s| s.memory != dependencies.memory)
+                    .map(|s| s.memory)
+                    .min()
+                    .and_then(|since| self.memory.changed_since(since))
+            })
+            .flatten();
         let items: Vec<usize> = (0..indices.len()).collect();
         let chunks = super::persistent_pool::threads().max(1);
         let parts = super::persistent_pool::map_chunks(&items, chunks, |_, slice| {
@@ -3264,6 +3359,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 dependencies.resources,
                                 &versions,
                                 epoch_ok,
+                                host_cache_on,
+                                s.title,
+                                changed.as_deref(),
                             )
                     }
                     None => same_record(record, &[0; 12]),
@@ -3338,7 +3436,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 heap.shows(index, None);
                 heap.mark_mirrored(index, MirrorStamp {
                     record,
-                    memory,
+                    memory: Cell::new(memory),
                     fixed_null: false,
                     resources: key.map(|key| (key, self.resource_version(key))),
                     epoch: Cell::new(epoch),
@@ -3528,7 +3626,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             index,
                             (
                                 stamp.record,
-                                stamp.memory,
+                                stamp.memory.get(),
                                 stamp.epoch.get(),
                             ),
                         );
@@ -3861,6 +3959,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let _remirror = Timer::counted(Metric::Remirror, Metric::Remirrors);
         let pool_gen = self.memory.generation();
         #[cfg(target_os = "macos")]
+        super::host_cache::note_enabled_once();
+        #[cfg(target_os = "macos")]
         let force_full_dirty = {
             let res_epoch = self.resources_epoch.get();
             let force = super::pipeline::dirty()
@@ -4138,7 +4238,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mirrored = h.mirrored.borrow();
         let stamp = mirrored.get(&index).map(|s| Stamp {
             record: &s.record,
-            memory_moved: !s.fixed_null && s.memory != memory,
+            memory_moved: !s.fixed_null && s.memory.get() != memory,
             resource_moved: s.resources.map(|(key, version)| self.resource_version(key) != version),
             epoch_moved: s.epoch.get() != epoch,
         });

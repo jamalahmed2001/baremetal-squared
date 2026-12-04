@@ -95,6 +95,8 @@ struct Inner {
     /// from which the log is whole.
     changes: std::collections::VecDeque<(u64, usize, usize)>,
     changes_floor: u64,
+    /// Published mapping list for `BAREMETAL_HOST_CACHE` (rebuilt on each mutation).
+    maps_snap: Option<std::sync::Arc<[(usize, usize, PoolInfo, usize)]>>,
 }
 
 const CHANGES_KEPT: usize = 16_384;
@@ -107,6 +109,19 @@ impl Inner {
             self.changes_floor = g;
         }
         self.changes.push_back((self.generation, start, end));
+    }
+
+    fn rebuild_maps_snap(&mut self) {
+        if !host_cache_maps() {
+            self.maps_snap = None;
+            return;
+        }
+        let maps: Vec<(usize, usize, PoolInfo, usize)> = self
+            .maps
+            .iter()
+            .filter_map(|(&at, m)| Some((at, m.len, self.pools.get(&m.pool)?.clone(), m.offset)))
+            .collect();
+        self.maps_snap = Some(std::sync::Arc::from(maps.into_boxed_slice()));
     }
 
     /// Removes `[at, at + len)` from the mappings, keeping what is left of any it cuts.
@@ -163,6 +178,17 @@ fn pooltable_mode() -> PooltableMode {
 
 fn pooltable_shared() -> bool {
     matches!(pooltable_mode(), PooltableMode::On | PooltableMode::Check)
+}
+
+fn host_cache_maps() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        super::host_cache::enabled()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
 }
 
 /// The title page to pool table. Thread safe: the observer is called from title threads.
@@ -564,6 +590,26 @@ impl PoolTable {
     /// Every mapping, by title address: `(at, len, pool, offset in the pool)`.
     pub fn mappings(&self) -> (u64, Vec<(usize, usize, PoolInfo, usize)>) {
         let g = self.lock_shared();
+        if let Some(snap) = g.maps_snap.as_ref() {
+            #[cfg(target_os = "macos")]
+            if super::host_cache::check() {
+                let fresh: Vec<_> = g
+                    .maps
+                    .iter()
+                    .filter_map(|(&at, m)| Some((at, m.len, g.pools.get(&m.pool)?.clone(), m.offset)))
+                    .collect();
+                let ok = fresh.len() == snap.len()
+                    && fresh.iter().zip(snap.iter()).all(|(a, b)| {
+                        a.0 == b.0 && a.1 == b.1 && a.2.id == b.2.id && a.2.base == b.2.base && a.3 == b.3
+                    });
+                super::host_cache::note_mapping_check(ok);
+                if !ok {
+                    tracing::warn!("BAREMETAL_HOST_CACHE=check: mapping snap mismatch");
+                    return (g.generation, fresh);
+                }
+            }
+            return (g.generation, snap.iter().cloned().collect());
+        }
         let maps = g
             .maps
             .iter()
@@ -751,6 +797,7 @@ impl PoolObserver for PoolTable {
         let mut g = self.lock();
         g.generation += 1;
         g.pools.insert(pool.id, pool.clone());
+        g.rebuild_maps_snap();
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
 
@@ -764,6 +811,7 @@ impl PoolObserver for PoolTable {
         }
         g.maps.retain(|_, m| m.pool != pool.id);
         g.released.push(pool.id);
+        g.rebuild_maps_snap();
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
 
@@ -789,6 +837,7 @@ impl PoolObserver for PoolTable {
                 mapped_at,
             },
         );
+        g.rebuild_maps_snap();
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
 
@@ -796,6 +845,7 @@ impl PoolObserver for PoolTable {
         let mut g = self.lock();
         g.cut(at, len);
         g.note_change(at, at + len);
+        g.rebuild_maps_snap();
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
 }

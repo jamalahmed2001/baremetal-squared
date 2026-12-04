@@ -281,6 +281,8 @@ super::switches! {
         "Seconds a held queue head waits before its wait is broken; unset, 0 or not a number: never";
     HOLD_UNTIL_FENCE: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: keep retired pool blocks until submitted GPU work finishes (#533, review by 2026-12-16)";
+    HOST_CACHE: Enum = "off", Gpu, Experimental, Value,
+        "1: publish pool maps + stamp changed_since restamp + held heap-draw cache; check compares (s335)";
     IMAGE_FORMATS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: disables the additional integer, SNORM and signed BC image formats (#528, expires 7 days after merge)";
     LIST_BINDS_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,
