@@ -561,6 +561,11 @@ struct FrameLine<'a> {
 impl fmt::Display for FrameLine<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "frame time: wall={:.1}", self.wall.as_secs_f64() * 1e3)?;
+        write!(
+            f,
+            " cut_all={}",
+            u8::from(baremetal_core::cut_all_window::active())
+        )?;
         if let Some((phase, settled)) = phase_tag(self.phase, self.now, self.wall) {
             write!(f, " ab_phase={phase} ab_settled={}", u8::from(settled))?;
         }
@@ -621,10 +626,10 @@ mod tests {
             let wall = Duration::from_millis(wall_ms);
             FrameLine { phase, now, wall, snapshot: &snapshot, unions: None }.to_string()
         };
-        assert!(line(None, 0, 16).starts_with("frame time: wall=16.0 lock_held=0.0"));
-        assert!(line(Some(1), 5015, 16).starts_with("frame time: wall=16.0 ab_phase=1 ab_settled=0 "));
-        assert!(line(Some(1), 5016, 16).starts_with("frame time: wall=16.0 ab_phase=1 ab_settled=1 "));
-        assert!(line(Some(2), 16, 16).starts_with("frame time: wall=16.0 ab_phase=2 ab_settled=0 "));
+        assert!(line(None, 0, 16).starts_with("frame time: wall=16.0 cut_all=0 lock_held=0.0"));
+        assert!(line(Some(1), 5015, 16).starts_with("frame time: wall=16.0 cut_all=0 ab_phase=1 ab_settled=0 "));
+        assert!(line(Some(1), 5016, 16).starts_with("frame time: wall=16.0 cut_all=0 ab_phase=1 ab_settled=1 "));
+        assert!(line(Some(2), 16, 16).starts_with("frame time: wall=16.0 cut_all=0 ab_phase=2 ab_settled=0 "));
     }
 
     #[test]
@@ -647,7 +652,7 @@ mod tests {
             unions: Some(&unions),
         }
         .to_string();
-        assert!(line.starts_with("frame time: wall=11.0 ab_phase=2 ab_settled=0 "));
+        assert!(line.starts_with("frame time: wall=11.0 cut_all=0 ab_phase=2 ab_settled=0 "));
         assert!(line.ends_with(
             " union_lag=2 union_wall=10.0 cpu_union=8.0 gpu_union=5.0 cpu_gpu_overlap=4.0 gpu_union_complete=1 union_phase=1 union_settled=1"
         ));

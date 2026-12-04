@@ -391,8 +391,8 @@ impl PresentBackend for Metal {
 
     fn try_present(&self, queue: &Queue, surface: &Surface, sources: &[&Texture]) -> Result<bool, String> {
         let Some(first) = sources.first() else { return Err("nothing to present".into()) };
-        // BAREMETAL_GPU_NULL: skip drawable wait and GPU present; count the frame as shown.
-        if self.gpu_null != 0 {
+        // BAREMETAL_GPU_NULL (or CUT_ALL window): skip drawable wait and GPU present; count as shown.
+        if self.effective_gpu_null() != 0 {
             let _ = (queue, first);
             surface.frames.set(surface.frames.get() + 1);
             if counting_green() {

@@ -5923,6 +5923,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     ) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         let _execute = Timer::counted(Metric::Execute, Metric::Executes);
+        #[cfg(target_os = "macos")]
+        super::quality_cuts::sync_cut_all_window(crate::frame::current());
         let _counted = super::descriptor_trace::Submission;
         self.submissions.set(self.submissions.get() + 1);
         self.pay_held_fills();

@@ -144,12 +144,22 @@ fn trace_fails_enabled(raw: Option<&str>) -> bool {
 }
 
 /// `BAREMETAL_GPU_NULL`: 0 off, 1 skip commit, 2 empty commit. Other values warn and stay off.
-/// `BAREMETAL_CUT_ALL=1` always forces mode 1 so fences complete on the CPU (ceiling probe).
+/// Immediate `BAREMETAL_CUT_ALL` (FROM=0) forces mode 1 at launch; delayed windows switch at runtime.
 fn gpu_null_mode() -> u8 {
     let cut_all = matches!(
         baremetal_core::switches::CUT_ALL.var().ok().as_deref().map(str::trim),
         Some("1") | Some("on") | Some("true")
     );
+    let from = baremetal_core::switches::CUT_ALL_FROM
+        .var()
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    // Only force null-1 at create when the window is open from frame 0 (delayed FROM keeps GPU).
+    let cut_all_now = cut_all && from == 0;
     let parsed = match baremetal_core::switches::GPU_NULL.var() {
         Ok(raw) => match raw.trim() {
             "" | "0" => 0,
@@ -162,10 +172,9 @@ fn gpu_null_mode() -> u8 {
         },
         Err(_) => 0,
     };
-    // Ceiling probe must never hang on guest fence waits: always CPU-complete (null 1).
-    let mode = if cut_all { 1 } else { parsed };
+    let mode = if cut_all_now { 1 } else { parsed };
     match mode {
-        1 if cut_all && parsed != 1 => {
+        1 if cut_all_now && parsed != 1 => {
             tracing::info!("metal: GPU null 1 forced by BAREMETAL_CUT_ALL (CPU fences, no hang)");
         }
         1 => {
@@ -175,6 +184,12 @@ fn gpu_null_mode() -> u8 {
             tracing::info!("metal: GPU null 2 (encode, commit empty) (BAREMETAL_GPU_NULL)");
         }
         _ => {}
+    }
+    if cut_all && from > 0 {
+        tracing::info!(
+            from,
+            "metal: BAREMETAL_CUT_ALL delayed; GPU null 1 while the window is open"
+        );
     }
     mode
 }
@@ -812,6 +827,15 @@ impl Metal {
     pub fn with_gpu_null(mut self, mode: u8) -> Metal {
         self.gpu_null = mode;
         self
+    }
+
+    /// Null mode for this submit: 1 while the CUT_ALL window is open (CPU fences).
+    pub(crate) fn effective_gpu_null(&self) -> u8 {
+        if baremetal_core::cut_all_window::active() {
+            1
+        } else {
+            self.gpu_null
+        }
     }
 
     /// Resource options for a new buffer: storage bits, plus Untracked when the switch is on.

@@ -113,10 +113,80 @@ pub(super) fn cut_all_from(raw: Option<&str>) -> bool {
     matches!(raw.map(str::trim), Some("1") | Some("on") | Some("true"))
 }
 
-/// Ceiling probe: drop every host render cmd before prep (`BAREMETAL_CUT_ALL=1`).
-pub(super) fn cut_all() -> bool {
+/// `BAREMETAL_CUT_ALL` is set (window may still be closed; see [`cut_all`]).
+pub(super) fn cut_all_enabled() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| cut_all_from(baremetal_core::switches::CUT_ALL.var().ok().as_deref()))
+}
+
+pub(super) fn cut_all_from_frame(raw: Option<&str>) -> u64 {
+    raw.map(str::trim)
+        .filter(|v| !v.is_empty())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+pub(super) fn cut_all_for_frames(raw: Option<&str>) -> Option<u64> {
+    let v = raw?.trim();
+    if v.is_empty() {
+        return None;
+    }
+    v.parse().ok().filter(|&n| n > 0)
+}
+
+fn cut_all_window_bounds() -> (u64, Option<u64>) {
+    static V: OnceLock<(u64, Option<u64>)> = OnceLock::new();
+    *V.get_or_init(|| {
+        (
+            cut_all_from_frame(
+                baremetal_core::switches::CUT_ALL_FROM
+                    .var()
+                    .ok()
+                    .as_deref(),
+            ),
+            cut_all_for_frames(
+                baremetal_core::switches::CUT_ALL_FOR
+                    .var()
+                    .ok()
+                    .as_deref(),
+            ),
+        )
+    })
+}
+
+/// Ceiling probe active for this world frame (`BAREMETAL_CUT_ALL` + FROM/FOR window).
+pub(super) fn cut_all() -> bool {
+    baremetal_core::cut_all_window::active()
+}
+
+/// Sync the CUT_ALL window to `frame`; on edge, CPU-complete in-flight fences (s341).
+pub(super) fn sync_cut_all_window(frame: u64) {
+    if !cut_all_enabled() {
+        if baremetal_core::cut_all_window::set_active(false) {
+            #[cfg(target_os = "macos")]
+            {
+                let n = baremetal_metal::gfx::complete_outstanding_flights();
+                tracing::warn!(frame, cut_all = 0u8, flights = n, "BAREMETAL_CUT_ALL off");
+            }
+        }
+        return;
+    }
+    let (from, for_frames) = cut_all_window_bounds();
+    let want = baremetal_core::cut_all_window::active_at(true, from, for_frames, frame);
+    if baremetal_core::cut_all_window::set_active(want) {
+        #[cfg(target_os = "macos")]
+        {
+            let n = baremetal_metal::gfx::complete_outstanding_flights();
+            tracing::warn!(
+                frame,
+                cut_all = u8::from(want),
+                from,
+                for_frames,
+                flights = n,
+                "BAREMETAL_CUT_ALL window"
+            );
+        }
+    }
 }
 
 /// Extra mips added to every texture SRV minLOD when `BAREMETAL_CUT_LOD` is set.
@@ -198,7 +268,7 @@ fn ambient_hash_set() -> &'static HashSet<String> {
 }
 
 pub(super) fn any_cut_on() -> bool {
-    cut_all()
+    cut_all_enabled()
         || !matches!(shadow_cut(), ShadowCut::Off)
         || small_draws_threshold().is_some()
         || cut_ambient()
@@ -563,6 +633,23 @@ mod tests {
         assert!(!cut_all_from(Some("0")));
         assert!(cut_all_from(Some("1")));
         assert!(cut_all_from(Some("on")));
+        assert_eq!(cut_all_from_frame(None), 0);
+        assert_eq!(cut_all_from_frame(Some("3500")), 3500);
+        assert_eq!(cut_all_for_frames(None), None);
+        assert_eq!(cut_all_for_frames(Some("0")), None);
+        assert_eq!(cut_all_for_frames(Some("1500")), Some(1500));
+        assert!(baremetal_core::cut_all_window::active_at(
+            true,
+            3500,
+            Some(1500),
+            4000
+        ));
+        assert!(!baremetal_core::cut_all_window::active_at(
+            true,
+            3500,
+            Some(1500),
+            5000
+        ));
     }
 
     #[test]

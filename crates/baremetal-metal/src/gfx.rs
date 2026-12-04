@@ -3117,8 +3117,9 @@ impl Metal {
             Owed::of(events, &work.passes[first..], work.signals.len())
         };
         let owed = std::sync::Arc::new(owed);
-        // BAREMETAL_GPU_NULL=1: encode ran; skip commit and complete fences on the CPU.
-        if self.gpu_null == 1 {
+        // BAREMETAL_GPU_NULL=1 (or CUT_ALL window): encode ran; skip commit and complete fences on the CPU.
+        let gpu_null = self.effective_gpu_null();
+        if gpu_null == 1 {
             owed.complete_null();
             notify_completion();
             self.committed.set(self.committed.get() + 1);
@@ -3133,7 +3134,7 @@ impl Metal {
         }
         // BAREMETAL_GPU_NULL=2: keep encode cost, commit an empty buffer that only raises signals.
         let empty_cb;
-        let commit_cb: &ProtocolObject<dyn MTLCommandBuffer> = if self.gpu_null == 2 {
+        let commit_cb: &ProtocolObject<dyn MTLCommandBuffer> = if gpu_null == 2 {
             empty_cb = self.new_command_buffer(queue).map_err(SubmitFailure::uncommitted)?;
             owed.encode_gpu_signals(&empty_cb);
             &*empty_cb
@@ -3469,7 +3470,8 @@ impl Metal {
             let _ = piece;
             false
         };
-        if self.gpu_null == 1 {
+        let gpu_null = self.effective_gpu_null();
+        if gpu_null == 1 {
             owed.complete_null();
             notify_completion();
             self.committed.set(self.committed.get() + 1);
@@ -3480,7 +3482,7 @@ impl Metal {
         let cb = if dropped {
             empty = self.new_command_buffer(queue).expect("a command buffer");
             &*empty
-        } else if self.gpu_null == 2 {
+        } else if gpu_null == 2 {
             null_empty = self.new_command_buffer(queue).expect("a command buffer");
             owed.encode_gpu_signals(&null_empty);
             &*null_empty
@@ -4202,6 +4204,19 @@ const LOST_ANYWAY: std::time::Duration = std::time::Duration::from_secs(30);
 /// missing.
 pub fn recover_lost() -> usize {
     recover_lost_after(LOST_BEHIND_A_FAILURE, LOST_ANYWAY)
+}
+
+/// Pay every in-flight command buffer on the CPU (CUT_ALL window on/off, s341).
+pub fn complete_outstanding_flights() -> usize {
+    let left: Vec<Flight> = flights().drain(..).collect();
+    let n = left.len();
+    for f in &left {
+        f.owed.complete_null();
+    }
+    if n > 0 {
+        notify_completion();
+    }
+    n
 }
 
 fn recover_lost_after(behind_a_failure: std::time::Duration, anyway: std::time::Duration) -> usize {
