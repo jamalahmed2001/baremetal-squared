@@ -355,6 +355,8 @@ super::switches! {
         "1 prepares list payloads off the title lock. Check mode compares with the ordered path (#745, expires 2026-12-16)";
     PAIRED_WAVES: Bool = "on", Gpu, KillSwitch, Value,
         "0 (spaces trimmed) turns off the paired lockstep retry for compute groups of several waves";
+    PAR_PREP: Enum = "off", Gpu, Experimental, Value,
+        "<N> or check: parallel list/pass packet prep on a persistent N-thread pool with ordered commit; check compares stream hashes (s349)";
     PASS_TIMING_BY_PROGRAM: Bool = "off", Gpu, Diagnostic, Set,
         "Ends a compute pass where the program changes, so pass timing ranks programs, not passes";
     PIPELINE: Enum = "off", Gpu, Experimental, Value,

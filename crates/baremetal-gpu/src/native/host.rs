@@ -3173,7 +3173,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         dependencies: table_clean::Dependencies,
     ) -> Vec<usize> {
         #[cfg(target_os = "macos")]
-        if super::persistent_pool::enabled() && indices.len() >= 256 {
+        if (super::persistent_pool::enabled() || super::par_prep::enabled()) && indices.len() >= 256 {
             if let Some(parts) = self.select_changed_pooled(heap, indices, records, dependencies) {
                 return parts;
             }
@@ -3247,8 +3247,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let versions = self.resource_versions.borrow().clone();
         let epoch_ok = super::remirror_incremental::epoch_drift_ok();
         let items: Vec<usize> = (0..indices.len()).collect();
-        let chunks = super::persistent_pool::threads().max(1);
-        let parts = super::persistent_pool::map_chunks(&items, chunks, |_, slice| {
+        let map_chunk = |_: usize, slice: &[usize]| {
             let mut local = Vec::new();
             for &i in slice {
                 let record = &records[i];
@@ -3276,7 +3275,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
             local
-        })?;
+        };
+        let parts = if super::par_prep::enabled() {
+            let chunks = super::par_prep::threads().max(1);
+            super::par_prep::map_chunks(&items, chunks, map_chunk)?
+        } else {
+            let chunks = super::persistent_pool::threads().max(1);
+            super::persistent_pool::map_chunks(&items, chunks, map_chunk)?
+        };
         Some(parts.into_iter().flatten().collect())
     }
 
@@ -6526,7 +6532,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         drop(build);
         #[cfg(target_os = "macos")]
-        if super::pipeline::parallel_translate() || super::pipeline::check_owned() {
+        if super::pipeline::parallel_translate()
+            || super::pipeline::check_owned()
+            || super::par_prep::enabled()
+        {
             let packets: Vec<super::pass_packet::PassPacket> = cmds
                 .iter()
                 .enumerate()
@@ -6593,23 +6602,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                 }
             }
-            let translated = super::pass_packet::translate_packets_ordered(packets);
-            if super::pipeline::check_owned() {
-                for (pass, _) in &translated {
-                    let again = super::pass_packet::stream_hash_cmds(&pass.cmds);
-                    assert_eq!(
-                        pass.stream_hash, again,
-                        "PIPELINE=check: owned stream hash drifted"
-                    );
-                    assert_ne!(
-                        pass.args_hash ^ pass.memory_hash,
-                        u64::MAX,
-                        "PIPELINE=check: args/memory_table pure hashes present"
-                    );
+            if super::par_prep::enabled() {
+                let _translated = super::par_prep::prep_packets_ordered(packets);
+            } else {
+                let translated = super::pass_packet::translate_packets_ordered(packets);
+                if super::pipeline::check_owned() {
+                    for (pass, _) in &translated {
+                        let again = super::pass_packet::stream_hash_cmds(&pass.cmds);
+                        assert_eq!(
+                            pass.stream_hash, again,
+                            "PIPELINE=check: owned stream hash drifted"
+                        );
+                        assert_ne!(
+                            pass.args_hash ^ pass.memory_hash,
+                            u64::MAX,
+                            "PIPELINE=check: args/memory_table pure hashes present"
+                        );
+                    }
                 }
+                let commits: Vec<_> = translated.into_iter().map(|(_, c)| c).collect();
+                super::pass_packet::apply_commits_in_order(&commits);
             }
-            let commits: Vec<_> = translated.into_iter().map(|(_, c)| c).collect();
-            super::pass_packet::apply_commits_in_order(&commits);
         }
         #[cfg(target_os = "macos")]
         if super::pipeline::dirty() {
