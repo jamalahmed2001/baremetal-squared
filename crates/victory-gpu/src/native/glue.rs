@@ -683,9 +683,6 @@ fn with_plain_list<R>(this: This, f: impl FnOnce(&mut MetalList) -> R) -> Option
 
 // --- queues and fences ---
 
-/// Shared by `submit` and `present`: PresentX must not run in submit's unlocked prepare window.
-static SUBMIT_ORDER: Mutex<()> = Mutex::new(());
-
 /// `ExecuteCommandLists`.
 pub(crate) fn submit(queue: This, lists: &[This]) {
     frame_time::count(Metric::Submits, 1);
@@ -696,9 +693,11 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
     flush_pending_mirrors();
     // Ops already applied under held runs; release this thread's hold before submit takes TITLE.
     end_held_run();
-    // One submission at a time; PresentX shares SUBMIT_ORDER so it cannot show a buffer mid-prepare.
+    // One submission at a time, in the order they came: the lock below is let go while the
+    // textures are read, and the next submission must not overtake this one meanwhile.
+    static ORDER: Mutex<()> = Mutex::new(());
     let order_wait = Timer::new(Metric::OrderWait);
-    let _order = SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let _order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
     drop(order_wait);
     // Tests share one title and count the uploads of their own `sync_dirty` calls, which another
     // test's submission with textures read but not yet uploaded would upset: there the lock is
@@ -771,8 +770,6 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             let mut keys: std::collections::HashSet<_> = jobs.iter().map(|j| j.key).collect();
             jobs.extend(extra.into_iter().filter(|j| keys.insert(j.key)));
         }
-        // Hold BLOCK across all offlock batches so a deferred Present cannot sample between uploads.
-        let mut offlock = false;
         for batch in super::textures::batches(jobs) {
             // Without the lock: the title's other threads go on recording.
             let prepare = Timer::new(Metric::SyncPrepare);
@@ -782,15 +779,10 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
             let pending = with_title_kind(Metric::HoldSync, |t| t.sync_apply_bookkeep(prepared))
                 .unwrap_or_else(super::textures::PendingUploads::empty);
             if !pending.is_empty() {
-                if !offlock {
-                    super::BLOCK_TITLE_PUMP.store(true, Ordering::Release);
-                    offlock = true;
-                }
+                super::BLOCK_TITLE_PUMP.store(true, Ordering::Release);
                 pending.run_offlock();
+                super::BLOCK_TITLE_PUMP.store(false, Ordering::Release);
             }
-        }
-        if offlock {
-            super::BLOCK_TITLE_PUMP.store(false, Ordering::Release);
         }
     }
     // DREW is its own mutex: take it before TITLE so HoldSubmit does not nest the two.
@@ -1396,7 +1388,6 @@ fn trace_present_draw(t: &MetalTitle, l: &MetalList) {
 /// others (`Title::present`). The traces name the first.
 pub(crate) fn present(queue: This, planes: &[This]) {
     let Some(&resource) = planes.first() else { return };
-    let _order = SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
     let present = Timer::new(Metric::Present);
     if present_every().is_some() {
         let mut shown = PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -5126,34 +5117,6 @@ mod lock_batch_tests {
         crate::native::BLOCK_TITLE_PUMP.store(false, Ordering::Release);
     }
 
-    /// Present shares submit's order lock: a thread holding it blocks PresentX from queueing.
-    #[test]
-    fn present_waits_behind_submit_order() {
-        let _serial = serial();
-        let Ok(_) = victory_metal::metal::Metal::new() else { return; };
-        let _ = with_title(|_| ());
-        let (go, wait) = std::sync::mpsc::channel::<()>();
-        let (ready, started) = std::sync::mpsc::channel::<()>();
-        let holder = std::thread::spawn(move || {
-            let _order = super::SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
-            ready.send(()).ok();
-            wait.recv().ok();
-        });
-        started.recv().expect("holder took SUBMIT_ORDER");
-        let before = std::time::Instant::now();
-        let probe = std::thread::spawn(move || {
-            let _order = super::SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
-            before.elapsed()
-        });
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        go.send(()).ok();
-        let waited = probe.join().expect("probe");
-        holder.join().ok();
-        assert!(
-            waited >= std::time::Duration::from_millis(20),
-            "present/submit order lock did not block: waited {waited:?}"
-        );
-    }
 
     #[test]
     fn mirror_ranges_plans_outside_title_still_one_take() {
