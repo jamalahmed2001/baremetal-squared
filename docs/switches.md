@@ -222,7 +222,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_RECORD_LOADS` | bool | on | unless 0 | kill switch | 0: reads descriptor table records through kernel calls again instead of plain loads |
 | `BAREMETAL_RECT_STAGE_IN` | bool | on | unless 0 | kill switch | 0: refuses rectangle-list pipelines whose vertex shader takes stage-in attributes, as before |
 | `BAREMETAL_REMIRROR` | bool | on | number | kill switch | 0: a texture made again is no longer shown again by every heap entry that showed it |
-| `BAREMETAL_REMIRROR_INCREMENTAL` | enum | off | value | experimental | 1 remirrors only guest descriptor bytes that changed since last seal; check compares to a full byte-change walk (s330) |
+| `BAREMETAL_REMIRROR_INCREMENTAL` | enum | off | value | experimental | 1 skips epoch-only remirrors when guest bytes match (full table scan; no dirty-index skip — s331); check compares to a full byte-change walk |
 | `BAREMETAL_RTV_VIEWS` | bool | on | unless 0 | kill switch | 0: disables layered and same-family color attachment views (#528, expires 7 days after merge) |
 | `BAREMETAL_SAMPLER_REDUCTION` | bool | off | only 1 | experimental | 1: Apple10+ min/max reduction for fully linear dynamic samplers (#528, expires 14 days after merge) |
 | `BAREMETAL_SAMPLE_MASK` | bool | off | number | experimental | Applies the console's quad sample mask to Metal fragment shaders (audit tracker #528; review by 2026-12-15) |

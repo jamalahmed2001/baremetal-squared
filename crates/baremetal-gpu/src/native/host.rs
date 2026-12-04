@@ -2569,8 +2569,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if self.trace_mirrors { frame_time::count(Metric::StampRevalidated, 1); }
             return true;
         }
+        // s331: epoch-only skip only when there is no resource key (version mismatch must remirror).
         #[cfg(target_os = "macos")]
-        if super::remirror_incremental::epoch_drift_ok() {
+        if super::remirror_incremental::epoch_drift_is_current(
+            super::remirror_incremental::epoch_drift_ok(),
+            stamp.resources.as_ref().map(|_| false),
+        ) {
             stamp.epoch.set(epoch);
             if self.trace_mirrors { frame_time::count(Metric::StampRevalidated, 1); }
             return true;
@@ -3763,20 +3767,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             #[cfg(target_os = "macos")]
             let dirty_only: Option<Vec<usize>> = {
+                // s331: REMIRROR_INCREMENTAL must not dirty-skip (untracked plain stores); PIPELINE_DIRTY only.
                 let from_pipeline = if super::pipeline::dirty() && !force_full_dirty {
                     super::guest_dirty::dirty_indices(h.start, step as u64, *at, end)
                 } else {
                     None
                 };
-                let from_incr = if from_pipeline.is_none()
-                    && super::remirror_incremental::enabled()
-                    && !super::remirror_incremental::mode().check()
-                {
-                    super::remirror_incremental::dirty_indices(h.start, step as u64, *at, end)
-                } else {
-                    None
-                };
-                match from_pipeline.or(from_incr) {
+                match from_pipeline {
                     None => None,
                     Some(idx) if idx.is_empty() => {
                         if self.trace_mirrors {
@@ -3785,9 +3782,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 Metric::TableEntriesSkipped,
                                 end.saturating_sub(*at) as u64,
                             );
-                            if super::guest_dirty::is_armed()
-                                || super::remirror_incremental::is_armed()
-                            {
+                            if super::guest_dirty::is_armed() {
                                 frame_time::count(Metric::DirtyArmed, 1);
                             }
                         }

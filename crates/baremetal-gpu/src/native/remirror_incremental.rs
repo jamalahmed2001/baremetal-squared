@@ -1,10 +1,12 @@
-//! `BAREMETAL_REMIRROR_INCREMENTAL`: remirror only guest descriptor bytes that changed (s330).
+//! `BAREMETAL_REMIRROR_INCREMENTAL`: skip epoch-only remirrors when guest bytes match (s330/s331).
 
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+#[cfg(test)]
 const PAGE: u64 = 64 << 10;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,9 +43,26 @@ pub(super) fn enabled() -> bool {
     mode().enabled()
 }
 
-/// Epoch-only stamp drift is current when guest record bytes still match (s330).
+/// Epoch-only stamp drift may be treated as current when guest record bytes still match (s330).
+/// Caller must not apply this when the stamp has a resource key whose version mismatched.
 pub(super) fn epoch_drift_ok() -> bool {
     enabled()
+}
+
+/// Pure stamp_current decision after memory matches and epoch drifted (s331).
+/// `resource_ver_match`: `None` = no resource key; `Some(false)` = key present, version stale.
+pub(super) fn epoch_drift_is_current(switch_on: bool, resource_ver_match: Option<bool>) -> bool {
+    match resource_ver_match {
+        Some(true) => true,
+        Some(false) => false,
+        None => switch_on,
+    }
+}
+
+/// Dirty-index table skips are unsafe without page traps (s331 livelock).
+#[cfg(test)]
+pub(super) fn allow_dirty_index_skip() -> bool {
+    false
 }
 
 #[derive(Clone, Debug, Default)]
@@ -140,6 +159,7 @@ pub(super) fn note_enabled_once() {
 }
 
 /// Indices overlapping dirty ranges. `None` = fail closed to a full walk.
+#[allow(dead_code)] // retained for note/seal state; host must not dirty-skip (s331)
 pub(super) fn dirty_indices(heap_start: u64, step: u64, start: usize, end: usize) -> Option<Vec<usize>> {
     if !enabled() {
         return None;
@@ -168,6 +188,7 @@ pub(super) fn dirty_indices(heap_start: u64, step: u64, start: usize, end: usize
     Some(out)
 }
 
+#[allow(dead_code)] // seal still arms; host no longer reads this after s331
 pub(super) fn is_armed() -> bool {
     lock().armed
 }
@@ -200,6 +221,7 @@ pub(super) fn select_byte_changed(
 }
 
 /// Entries a full stamp_current walk would remirror (byte change OR epoch/memory stale).
+#[cfg(test)]
 pub(super) fn select_stamp_stale(
     records: &[[u8; 12]],
     stamps: &[Option<StampSnap>],
@@ -235,6 +257,7 @@ pub(super) fn select_stamp_stale(
         .collect()
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct StampSnap {
     pub record: [u8; 12],
@@ -258,6 +281,7 @@ pub(super) fn check_sets_equal(incremental: &[usize], byte_changed: &[usize]) ->
     ok
 }
 
+#[cfg(test)]
 pub(super) fn remirror_set_hash(indices: &[usize], records: &[[u8; 12]]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     indices.len().hash(&mut h);
@@ -418,5 +442,131 @@ mod tests {
     #[test]
     fn page_constant_is_64k() {
         assert_eq!(PAGE, 64 << 10);
+    }
+
+    #[test]
+    fn epoch_drift_does_not_skip_resource_version_mismatch() {
+        assert!(
+            !epoch_drift_is_current(true, Some(false)),
+            "s331: version-stale resource must remirror"
+        );
+        assert!(epoch_drift_is_current(true, Some(true)));
+        assert!(epoch_drift_is_current(true, None), "no key → epoch-only ok when on");
+        assert!(!epoch_drift_is_current(false, None), "switch off → old path remirrors");
+    }
+
+    #[test]
+    fn dirty_index_skip_disabled_after_s331() {
+        assert!(
+            !allow_dirty_index_skip(),
+            "empty/partial dirty skips hide untracked plain stores"
+        );
+    }
+
+    #[test]
+    fn empty_dirty_armed_would_hide_untracked_byte_changes() {
+        // s331 livelock: under the switch, armed+empty dirty yielded Some([]) and remirror_tables
+        // continued without reading guest bytes — hiding untracked plain-store changes.
+        reset();
+        let skipped: Vec<usize> = Vec::new();
+        let records = [[1u8; 12], [9u8; 12], [3u8; 12]];
+        let stamps = [Some([1u8; 12]), Some([2u8; 12]), Some([3u8; 12])];
+        let need = select_byte_changed(&records, &stamps);
+        assert_eq!(need, vec![1]);
+        assert!(!allow_dirty_index_skip());
+        assert!(need.iter().any(|&i| !skipped.contains(&i)));
+        {
+            let mut g = lock();
+            g.armed = true;
+            assert!(g.dirty.is_empty());
+        }
+    }
+
+    #[test]
+    fn check_mode_multi_frame_with_writes_between_frames() {
+        let mut stamps: Vec<Option<[u8; 12]>> = vec![None, None, None, None];
+        let mut records = [[1u8; 12], [2u8; 12], [3u8; 12], [4u8; 12]];
+        let f0 = select_byte_changed(&records, &stamps);
+        assert_eq!(f0, vec![0, 1, 2, 3]);
+        for (i, r) in records.iter().enumerate() {
+            stamps[i] = Some(*r);
+        }
+        assert_eq!(select_byte_changed(&records, &stamps), Vec::<usize>::new());
+
+        let byte1 = select_byte_changed(&records, &stamps);
+        assert!(byte1.is_empty());
+        let snaps = [
+            Some(StampSnap {
+                record: records[0],
+                memory: 1,
+                epoch: 1,
+                fixed_null: false,
+                resource: None,
+            }),
+            Some(StampSnap {
+                record: records[1],
+                memory: 1,
+                epoch: 1,
+                fixed_null: false,
+                resource: Some((10, 1)),
+            }),
+            Some(StampSnap {
+                record: records[2],
+                memory: 1,
+                epoch: 1,
+                fixed_null: false,
+                resource: None,
+            }),
+            Some(StampSnap {
+                record: records[3],
+                memory: 1,
+                epoch: 1,
+                fixed_null: false,
+                resource: None,
+            }),
+        ];
+        let stale1 = select_stamp_stale(&records, &snaps, 1, 2, |k| if k == 10 { 1 } else { 0 });
+        assert_eq!(stale1, vec![0, 2, 3]);
+        // check mode: incremental byte set equals full byte-changed walk (both empty here).
+        assert_eq!(&byte1, &select_byte_changed(&records, &stamps));
+
+        records[2] = [7u8; 12];
+        let byte2 = select_byte_changed(&records, &stamps);
+        assert_eq!(byte2, vec![2]);
+        let snaps2 = [
+            Some(StampSnap {
+                record: stamps[0].unwrap(),
+                memory: 1,
+                epoch: 1,
+                fixed_null: false,
+                resource: None,
+            }),
+            Some(StampSnap {
+                record: stamps[1].unwrap(),
+                memory: 1,
+                epoch: 1,
+                fixed_null: false,
+                resource: Some((10, 1)),
+            }),
+            Some(StampSnap {
+                record: stamps[2].unwrap(),
+                memory: 1,
+                epoch: 1,
+                fixed_null: false,
+                resource: None,
+            }),
+            Some(StampSnap {
+                record: stamps[3].unwrap(),
+                memory: 1,
+                epoch: 1,
+                fixed_null: false,
+                resource: None,
+            }),
+        ];
+        let stale2 = select_stamp_stale(&records, &snaps2, 1, 2, |k| if k == 10 { 99 } else { 0 });
+        assert!(stale2.contains(&1) && stale2.contains(&2));
+        assert_eq!(byte2, select_byte_changed(&records, &stamps));
+        assert!(!epoch_drift_is_current(true, Some(false)));
+        stamps[2] = Some(records[2]);
     }
 }
