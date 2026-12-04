@@ -1,0 +1,6 @@
+cargo:rerun-if-changed=src
+cargo:rerun-if-changed=Cargo.toml
+cargo:rerun-if-changed=build.rs
+cargo:rerun-if-changed=lock.rs
+cargo:rerun-if-changed=../../Cargo.lock
+cargo:rustc-env=BAREMETAL_SHADER_SOURCE_HASH=26ca816ff4fdb5cd

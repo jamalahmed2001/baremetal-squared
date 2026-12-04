@@ -1,0 +1,1 @@
+{"rustc":17329007180185699724,"features":"[]","declared_features":"[\"probe\"]","target":15905041499276513677,"profile":8276397230703065960,"path":9334702296734005525,"deps":[],"local":[{"CheckDepInfo":{"dep_info":"release/.fingerprint/opus-pure-64360586fbe01477/dep-lib-opus_pure","checksum":false}}],"rustflags":[],"config":9396254390672932401,"compile_kind":0}
