@@ -183,7 +183,7 @@ fn pooltable_shared() -> bool {
 fn host_cache_maps() -> bool {
     #[cfg(target_os = "macos")]
     {
-        super::host_cache::enabled()
+        super::host_cache::map_enabled()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -592,7 +592,7 @@ impl PoolTable {
         let g = self.lock_shared();
         if let Some(snap) = g.maps_snap.as_ref() {
             #[cfg(target_os = "macos")]
-            if super::host_cache::check() {
+            if super::host_cache::map_check() {
                 let fresh: Vec<_> = g
                     .maps
                     .iter()
@@ -604,11 +604,11 @@ impl PoolTable {
                     });
                 super::host_cache::note_mapping_check(ok);
                 if !ok {
-                    tracing::warn!("BAREMETAL_HOST_CACHE=check: mapping snap mismatch");
+                    tracing::warn!("BAREMETAL_HOST_CACHE_MAP=check: mapping snap mismatch");
                     return (g.generation, fresh);
                 }
             }
-            return (g.generation, snap.iter().cloned().collect());
+            return (g.generation, snap.as_ref().to_vec());
         }
         let maps = g
             .maps

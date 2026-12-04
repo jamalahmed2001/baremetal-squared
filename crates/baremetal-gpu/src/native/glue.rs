@@ -294,7 +294,7 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
                 if in_heap && incr {
                     super::remirror_incremental::note_descriptor_write(handle);
                 }
-                if in_heap && super::host_cache::enabled() {
+                if in_heap && super::host_cache::held_enabled() {
                     super::host_cache::note_desc_dirty(handle, 12);
                 }
                 apply_realize(t, realize, true);
@@ -312,7 +312,7 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
                 if in_heap && incr {
                     super::remirror_incremental::note_descriptor_write(handle);
                 }
-                if in_heap && super::host_cache::enabled() {
+                if in_heap && super::host_cache::held_enabled() {
                     super::host_cache::note_desc_dirty(handle, 12);
                 }
                 let realize = crate::descriptor::view_records()
@@ -2892,7 +2892,7 @@ pub(crate) fn mirror_created(
         if super::remirror_incremental::enabled() {
             super::remirror_incremental::note_descriptor_write(handle);
         }
-        if super::host_cache::enabled() {
+        if super::host_cache::held_enabled() {
             super::host_cache::note_desc_dirty(handle, 12);
         }
     }
@@ -2936,7 +2936,7 @@ pub(crate) fn mirror(handle: u64, placement: bool) {
         if super::remirror_incremental::enabled() {
             super::remirror_incremental::note_descriptor_write(handle);
         }
-        if super::host_cache::enabled() {
+        if super::host_cache::held_enabled() {
             super::host_cache::note_desc_dirty(handle, 12);
         }
     }

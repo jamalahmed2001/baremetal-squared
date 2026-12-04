@@ -620,10 +620,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// Held segments are immutable; cache their index sets on pool + desc-page + resource gens.
+    /// Cache values come from a solo per-list scan (s336): s335 put the shared multi-list scan.
     pub(crate) fn scan_held_heap_draws(&mut self, scan: &mut HeapDrawScan<B>) {
         let held: Vec<Rc<NativeList<B>>> = self.held.segments().cloned().collect();
         #[cfg(target_os = "macos")]
-        let cache_on = super::super::host_cache::enabled();
+        let cache_on = super::super::host_cache::held_enabled();
         #[cfg(target_os = "macos")]
         let (pool_gen, desc_gen, res_gen) = (
             self.host.memory().generation(),
@@ -637,37 +638,37 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 if let Some(cached) =
                     super::super::host_cache::held_bake_get(ptr, pool_gen, desc_gen, res_gen)
                 {
-                    if super::super::host_cache::check() {
-                        let mut verify = HeapDrawScan::new(self.host.memory());
-                        verify.visit_native_list(self, list);
-                        let mut fresh = std::collections::HashMap::new();
-                        for (start, (_, idx, _, _)) in
-                            verify.draws.by_heap.iter().chain(verify.dispatches.by_heap.iter())
-                        {
-                            let mut v = idx.clone();
-                            v.sort_unstable();
-                            fresh.insert(*start, v);
-                        }
+                    if super::super::host_cache::held_check() {
+                        let fresh = Self::solo_held_indices(self, list);
                         let ok = fresh == cached;
                         super::super::host_cache::note_heap_check(ok);
                         if !ok {
-                            tracing::warn!("BAREMETAL_HOST_CACHE=check: held heap-draw mismatch");
+                            let key = super::super::host_cache::held_bake_key_compare(
+                                ptr, pool_gen, desc_gen, res_gen,
+                            );
+                            tracing::warn!(
+                                list_ptr = ptr,
+                                pool_gen,
+                                desc_gen,
+                                res_gen,
+                                ?key,
+                                cached_draws = cached.draws.len(),
+                                fresh_draws = fresh.draws.len(),
+                                cached_dispatch = cached.dispatches.len(),
+                                fresh_dispatch = fresh.dispatches.len(),
+                                "BAREMETAL_HOST_CACHE_HELD=check: held heap-draw mismatch"
+                            );
                             scan.visit_native_list(self, list);
                             continue;
                         }
                     }
-                    if cached.keys().any(|s| !scan.draws.by_heap.contains_key(s)) {
+                    let heaps_ready = cached.heap_starts().all(|s| {
+                        scan.draws.by_heap.contains_key(&s) || scan.dispatches.by_heap.contains_key(&s)
+                    });
+                    if !heaps_ready {
                         scan.visit_native_list(self, list);
                     } else {
-                        for (start, indices) in &cached {
-                            if let Some((_, entry_idx, _, _)) = scan.draws.by_heap.get_mut(start) {
-                                for &i in indices {
-                                    if scan.draws.seen_indices.insert((*start, i)) {
-                                        entry_idx.push(i);
-                                    }
-                                }
-                            }
-                        }
+                        Self::merge_held_indices(scan, &cached);
                         if scan.since.is_none() && !cached.is_empty() {
                             scan.since = Some(std::time::Instant::now());
                             self.host.begin_mirror_scope();
@@ -675,19 +676,52 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     }
                     continue;
                 }
+                let solo = Self::solo_held_indices(self, list);
+                super::super::host_cache::held_bake_put(ptr, pool_gen, desc_gen, res_gen, solo);
                 scan.visit_native_list(self, list);
-                let mut by_heap = std::collections::HashMap::new();
-                for (start, (_, idx, _, _)) in
-                    scan.draws.by_heap.iter().chain(scan.dispatches.by_heap.iter())
-                {
-                    let mut v = idx.clone();
-                    v.sort_unstable();
-                    by_heap.insert(*start, v);
-                }
-                super::super::host_cache::held_bake_put(ptr, pool_gen, desc_gen, res_gen, by_heap);
                 continue;
             }
             scan.visit_native_list(self, list);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn solo_held_indices(title: &Self, list: &NativeList<B>) -> super::super::host_cache::HeldIndices {
+        let mut solo = HeapDrawScan::new(title.host.memory());
+        solo.visit_native_list(title, list);
+        let mut indices = super::super::host_cache::HeldIndices::default();
+        for (start, (_, idx, _, _)) in &solo.draws.by_heap {
+            let mut v = idx.clone();
+            v.sort_unstable();
+            indices.draws.insert(*start, v);
+        }
+        for (start, (_, idx, _, _)) in &solo.dispatches.by_heap {
+            let mut v = idx.clone();
+            v.sort_unstable();
+            indices.dispatches.insert(*start, v);
+        }
+        indices
+    }
+
+    #[cfg(target_os = "macos")]
+    fn merge_held_indices(scan: &mut HeapDrawScan<B>, cached: &super::super::host_cache::HeldIndices) {
+        for (start, indices) in &cached.draws {
+            if let Some((_, entry_idx, _, _)) = scan.draws.by_heap.get_mut(start) {
+                for &i in indices {
+                    if scan.draws.seen_indices.insert((*start, i)) {
+                        entry_idx.push(i);
+                    }
+                }
+            }
+        }
+        for (start, indices) in &cached.dispatches {
+            if let Some((_, entry_idx, _, _)) = scan.dispatches.by_heap.get_mut(start) {
+                for &i in indices {
+                    if scan.dispatches.seen_indices.insert((*start, i)) {
+                        entry_idx.push(i);
+                    }
+                }
+            }
         }
     }
 

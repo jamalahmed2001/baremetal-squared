@@ -1,6 +1,5 @@
-//! `BAREMETAL_HOST_CACHE` (s335): mapping snap, stamp changed_since restamp, held heap-draw cache.
-//! REMIRROR_INCREMENTAL check mismatches were pending_mirror false positives + dirty-index skips
-//! hiding plain stores — this path never skips byte reads; it keys only on tracked writers.
+//! `BAREMETAL_HOST_CACHE_{MAP,STAMP,HELD}` (s336); `HOST_CACHE=1|check` enables all (s335 compat).
+//! Held entries store a solo per-list scan — s335 put the shared multi-list scan (live-list pollution).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,11 +13,13 @@ pub(super) enum Mode {
 }
 
 impl Mode {
-    fn from_switch() -> Self {
-        match baremetal_core::switches::HOST_CACHE.var().as_deref() {
-            Ok("1") => Self::On,
-            Ok("check") => Self::Check,
-            _ => Self::Off,
+    fn parse(raw: Option<&str>) -> Option<Self> {
+        match raw {
+            Some("1") => Some(Self::On),
+            Some("check") => Some(Self::Check),
+            Some("off") | Some("0") | Some("") => Some(Self::Off),
+            None => None,
+            _ => Some(Self::Off),
         }
     }
 
@@ -29,23 +30,99 @@ impl Mode {
     pub(super) fn check(self) -> bool {
         matches!(self, Self::Check)
     }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::On => "1",
+            Self::Check => "check",
+            Self::Off => "off",
+        }
+    }
 }
 
-pub(super) fn mode() -> Mode {
-    static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(Mode::from_switch)
+fn switch_mode(specific: &baremetal_core::switches::Switch) -> Mode {
+    let own = specific
+        .var()
+        .ok()
+        .as_deref()
+        .and_then(|s| Mode::parse(Some(s)));
+    if let Some(m) = own {
+        return m;
+    }
+    match baremetal_core::switches::HOST_CACHE.var().as_deref() {
+        Ok(s) => Mode::parse(Some(s)).unwrap_or(Mode::Off),
+        Err(_) => Mode::Off,
+    }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Features {
+    map: Mode,
+    stamp: Mode,
+    held: Mode,
+}
+
+impl Features {
+    fn from_env() -> Self {
+        Self {
+            map: switch_mode(&baremetal_core::switches::HOST_CACHE_MAP),
+            stamp: switch_mode(&baremetal_core::switches::HOST_CACHE_STAMP),
+            held: switch_mode(&baremetal_core::switches::HOST_CACHE_HELD),
+        }
+    }
+
+    fn any(self) -> bool {
+        self.map.enabled() || self.stamp.enabled() || self.held.enabled()
+    }
+}
+
+fn features() -> Features {
+    static FEAT: OnceLock<Features> = OnceLock::new();
+    *FEAT.get_or_init(Features::from_env)
+}
+
+pub(super) fn map_mode() -> Mode {
+    features().map
+}
+
+pub(super) fn stamp_mode() -> Mode {
+    features().stamp
+}
+
+pub(super) fn held_mode() -> Mode {
+    features().held
+}
+
+pub(super) fn map_enabled() -> bool {
+    map_mode().enabled()
+}
+
+pub(super) fn map_check() -> bool {
+    map_mode().check()
+}
+
+pub(super) fn stamp_enabled() -> bool {
+    stamp_mode().enabled()
+}
+
+pub(super) fn stamp_check() -> bool {
+    stamp_mode().check()
+}
+
+pub(super) fn held_enabled() -> bool {
+    held_mode().enabled()
+}
+
+pub(super) fn held_check() -> bool {
+    held_mode().check()
+}
+
+/// Any host-cache feature on (logging / shared gates).
 pub(super) fn enabled() -> bool {
-    mode().enabled()
+    features().any()
 }
 
-pub(super) fn check() -> bool {
-    mode().check()
-}
-
-/// Descriptor-heap page dirty generation: bumps on Create/Copy view writes and owned guest
-/// writes into title memory. Used to invalidate held heap-draw caches.
+/// Descriptor-heap / title-memory dirty generation for held-cache invalidation.
 static DESC_DIRTY: AtomicU64 = AtomicU64::new(1);
 static MAPPING_MISMATCHES: AtomicU64 = AtomicU64::new(0);
 static MAPPING_CHECKS: AtomicU64 = AtomicU64::new(0);
@@ -60,7 +137,7 @@ pub(super) fn desc_dirty_gen() -> u64 {
 }
 
 pub(super) fn note_desc_dirty(addr: u64, len: u64) {
-    if !enabled() || len == 0 {
+    if !held_enabled() || len == 0 {
         return;
     }
     let _ = addr;
@@ -75,13 +152,12 @@ pub(super) fn note_enabled_once() {
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
     {
+        let f = features();
         tracing::info!(
-            "BAREMETAL_HOST_CACHE={}: mapping snap + stamp changed_since + held heap-draw cache (s335)",
-            match mode() {
-                Mode::On => "1",
-                Mode::Check => "check",
-                Mode::Off => "off",
-            }
+            map = f.map.label(),
+            stamp = f.stamp.label(),
+            held = f.held.label(),
+            "BAREMETAL_HOST_CACHE features (s336)"
         );
     }
 }
@@ -125,7 +201,7 @@ fn range_overlaps(changed: &[(usize, usize)], addr: u64, len: u64) -> bool {
 }
 
 pub(super) fn note_mapping_check(ok: bool) {
-    if !check() {
+    if !map_check() {
         return;
     }
     MAPPING_CHECKS.fetch_add(1, Ordering::Relaxed);
@@ -135,7 +211,7 @@ pub(super) fn note_mapping_check(ok: bool) {
 }
 
 pub(super) fn note_stamp_check(ok: bool) {
-    if !check() {
+    if !stamp_check() {
         return;
     }
     STAMP_CHECKS.fetch_add(1, Ordering::Relaxed);
@@ -145,7 +221,7 @@ pub(super) fn note_stamp_check(ok: bool) {
 }
 
 pub(super) fn note_heap_check(ok: bool) {
-    if !check() {
+    if !held_check() {
         return;
     }
     HEAP_CHECKS.fetch_add(1, Ordering::Relaxed);
@@ -180,10 +256,26 @@ pub(super) fn reset_counters() {
     DESC_DIRTY.store(1, Ordering::Relaxed);
 }
 
-/// Held-segment heap-draw index cache: key = (list identity, pool gen, desc dirty gen).
+/// Per-held-list heap-draw index sets (draws and dispatches kept apart).
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub(super) struct HeldIndices {
+    pub draws: HashMap<u64, Vec<usize>>,
+    pub dispatches: HashMap<u64, Vec<usize>>,
+}
+
+impl HeldIndices {
+    pub(super) fn is_empty(&self) -> bool {
+        self.draws.is_empty() && self.dispatches.is_empty()
+    }
+
+    pub(super) fn heap_starts(&self) -> impl Iterator<Item = u64> + '_ {
+        self.draws.keys().chain(self.dispatches.keys()).copied()
+    }
+}
+
+/// Held-segment heap-draw index cache: key = (list identity, pool gen, desc dirty gen, resources).
 #[derive(Default)]
 pub(super) struct HeldBakeCache {
-    /// `Rc::as_ptr` of the held `NativeList` → cached indices by heap start.
     entries: HashMap<usize, HeldBakeEntry>,
 }
 
@@ -191,8 +283,7 @@ struct HeldBakeEntry {
     pool_gen: u64,
     desc_gen: u64,
     resources: u64,
-    /// heap start → sorted indices
-    by_heap: HashMap<u64, Vec<usize>>,
+    indices: HeldIndices,
 }
 
 impl HeldBakeCache {
@@ -202,10 +293,26 @@ impl HeldBakeCache {
         pool_gen: u64,
         desc_gen: u64,
         resources: u64,
-    ) -> Option<&HashMap<u64, Vec<usize>>> {
+    ) -> Option<&HeldIndices> {
         let e = self.entries.get(&list_ptr)?;
         (e.pool_gen == pool_gen && e.desc_gen == desc_gen && e.resources == resources)
-            .then_some(&e.by_heap)
+            .then_some(&e.indices)
+    }
+
+    /// Which key fields match for check-mode mismatch logs.
+    pub(super) fn key_compare(
+        &self,
+        list_ptr: usize,
+        pool_gen: u64,
+        desc_gen: u64,
+        resources: u64,
+    ) -> Option<(bool, bool, bool)> {
+        let e = self.entries.get(&list_ptr)?;
+        Some((
+            e.pool_gen == pool_gen,
+            e.desc_gen == desc_gen,
+            e.resources == resources,
+        ))
     }
 
     pub(super) fn insert(
@@ -214,7 +321,7 @@ impl HeldBakeCache {
         pool_gen: u64,
         desc_gen: u64,
         resources: u64,
-        by_heap: HashMap<u64, Vec<usize>>,
+        indices: HeldIndices,
     ) {
         if self.entries.len() > 256 {
             self.entries.clear();
@@ -225,7 +332,7 @@ impl HeldBakeCache {
                 pool_gen,
                 desc_gen,
                 resources,
-                by_heap,
+                indices,
             },
         );
     }
@@ -241,8 +348,8 @@ pub(super) fn held_bake_get(
     pool_gen: u64,
     desc_gen: u64,
     resources: u64,
-) -> Option<HashMap<u64, Vec<usize>>> {
-    if !enabled() {
+) -> Option<HeldIndices> {
+    if !held_enabled() {
         return None;
     }
     held_cache()
@@ -252,26 +359,48 @@ pub(super) fn held_bake_get(
         .cloned()
 }
 
+pub(super) fn held_bake_key_compare(
+    list_ptr: usize,
+    pool_gen: u64,
+    desc_gen: u64,
+    resources: u64,
+) -> Option<(bool, bool, bool)> {
+    held_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .key_compare(list_ptr, pool_gen, desc_gen, resources)
+}
+
 pub(super) fn held_bake_put(
     list_ptr: usize,
     pool_gen: u64,
     desc_gen: u64,
     resources: u64,
-    by_heap: HashMap<u64, Vec<usize>>,
+    indices: HeldIndices,
 ) {
-    if !enabled() {
+    if !held_enabled() {
         return;
     }
     held_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(list_ptr, pool_gen, desc_gen, resources, by_heap);
+        .insert(list_ptr, pool_gen, desc_gen, resources, indices);
 }
 
 /// Offline cost model: µs for `n` remirrors at `per_ns` each.
 #[cfg(test)]
 fn remirror_us(n: usize, per_ns: u64) -> u64 {
     (n as u64).saturating_mul(per_ns) / 1000
+}
+
+/// ESTIMATE: per-stamp `changed_since` under remirror select vs one batched log (s336).
+#[cfg(test)]
+fn stamp_select_us(stamps_stale: u64, changed_since_us: u64, batched: bool) -> u64 {
+    if batched {
+        changed_since_us
+    } else {
+        stamps_stale.saturating_mul(changed_since_us)
+    }
 }
 
 #[cfg(test)]
@@ -283,6 +412,9 @@ mod tests {
         assert!(!Mode::Off.enabled());
         assert!(Mode::On.enabled());
         assert!(Mode::Check.check());
+        assert_eq!(Mode::parse(Some("1")), Some(Mode::On));
+        assert_eq!(Mode::parse(Some("check")), Some(Mode::Check));
+        assert_eq!(Mode::parse(Some("off")), Some(Mode::Off));
     }
 
     #[test]
@@ -343,8 +475,6 @@ mod tests {
 
     #[test]
     fn pending_defer_explains_incr_check_false_positive() {
-        // s331-check: byte-changed vs stamp, but pending already holds the new record → classify
-        // omits the index while select_byte_changed still wants it.
         let stamp = [1u8; 12];
         let record = [9u8; 12];
         let pending = Some(record);
@@ -355,11 +485,8 @@ mod tests {
 
     #[test]
     fn offline_host_cache_estimate() {
-        // Sample: remirror 29 ms / ~78k mirrors; mapping_list 13 ms; keep_heap 20 ms.
-        // ASSUME: ~2 pool gen bumps/frame touch ≪1% of followed ranges (mirror_cache #537);
-        // mapping snap removes from_iter; held bake saves ~40% of keep_heap when gens stable.
-        let remirror_full = remirror_us(78_463, 370); // ~29 ms
-        let remirror_stable = remirror_us(78_463 / 50, 370); // ~2% still touched
+        let remirror_full = remirror_us(78_463, 370);
+        let remirror_stable = remirror_us(78_463 / 50, 370);
         let mapping_save = 13_000u64;
         let heap_save = 8_000u64;
         let saved = remirror_full.saturating_sub(remirror_stable) + mapping_save + heap_save;
@@ -370,24 +497,69 @@ mod tests {
     }
 
     #[test]
+    fn offline_stamp_batch_cuts_hold_submit() {
+        // Live s335-host: ~10k stamp_revalidated/frame; each changed_since under remirror.
+        // ASSUME ~15 µs/call → ~150 ms serial; one batched log → ~15 µs.
+        let serial = stamp_select_us(10_558, 15, false);
+        let batched = stamp_select_us(10_558, 15, true);
+        assert!(serial >= 150_000, "serial ESTIMATE {serial} us");
+        assert!(batched <= 100, "batched ESTIMATE {batched} us");
+        assert!(
+            serial.saturating_sub(batched) >= 100_000,
+            "ESTIMATE hold_submit save {} us from stamp batch",
+            serial - batched
+        );
+    }
+
+    #[test]
     fn held_cache_roundtrip() {
         reset_counters();
         let mut c = HeldBakeCache::default();
-        let mut by = HashMap::new();
-        by.insert(0x1000u64, vec![1, 2, 3]);
-        c.insert(0xdead, 7, 3, 1, by.clone());
-        assert_eq!(c.get(0xdead, 7, 3, 1), Some(&by));
+        let mut indices = HeldIndices::default();
+        indices.draws.insert(0x1000u64, vec![1, 2, 3]);
+        c.insert(0xdead, 7, 3, 1, indices.clone());
+        assert_eq!(c.get(0xdead, 7, 3, 1), Some(&indices));
         assert!(c.get(0xdead, 8, 3, 1).is_none());
         assert!(c.get(0xdead, 7, 4, 1).is_none());
+        assert_eq!(c.key_compare(0xdead, 7, 3, 1), Some((true, true, true)));
+        assert_eq!(c.key_compare(0xdead, 8, 3, 1), Some((false, true, true)));
+    }
+
+    #[test]
+    fn held_shared_scan_put_mismatches_solo_verify() {
+        reset_counters();
+        let mut c = HeldBakeCache::default();
+        let mut polluted = HeldIndices::default();
+        polluted.draws.insert(0x1000, vec![10, 20, 40]);
+        c.insert(0xBEEF, 1, 1, 1, polluted);
+        let mut solo = HeldIndices::default();
+        solo.draws.insert(0x1000, vec![40]);
+        let cached = c.get(0xBEEF, 1, 1, 1).unwrap();
+        assert_ne!(cached, &solo);
+        assert_eq!(c.key_compare(0xBEEF, 1, 1, 1), Some((true, true, true)));
+    }
+
+    #[test]
+    fn held_solo_put_matches_solo_verify() {
+        reset_counters();
+        let mut c = HeldBakeCache::default();
+        let mut solo = HeldIndices::default();
+        solo.draws.insert(0x1000, vec![40]);
+        solo.dispatches.insert(0x1000, vec![41]);
+        c.insert(0xBEEF, 1, 1, 1, solo.clone());
+        assert_eq!(c.get(0xBEEF, 1, 1, 1), Some(&solo));
     }
 
     #[test]
     fn check_counters_count_mismatches() {
         reset_counters();
-        // check() reads process-wide OnceLock mode (usually Off in unit tests).
         note_mapping_check(false);
         note_stamp_check(false);
         note_heap_check(true);
-        let _ = (mapping_mismatch_count(), stamp_mismatch_count(), heap_mismatch_count());
+        let _ = (
+            mapping_mismatch_count(),
+            stamp_mismatch_count(),
+            heap_mismatch_count(),
+        );
     }
 }

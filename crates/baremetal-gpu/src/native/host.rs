@@ -2624,6 +2624,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
         epoch: u64,
         title: Option<(u64, u64)>,
     ) -> bool {
+        self.stamp_current_at_no_title_with(stamp, memory, epoch, title, None)
+    }
+
+    fn stamp_current_at_no_title_with(
+        &self,
+        stamp: &MirrorStamp,
+        memory: u64,
+        epoch: u64,
+        title: Option<(u64, u64)>,
+        changed_log: Option<Option<&[(usize, usize)]>>,
+    ) -> bool {
         if stamp.fixed_null {
             return true;
         }
@@ -2631,10 +2642,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if stamp_memory != memory {
             #[cfg(target_os = "macos")]
             {
-                if !super::host_cache::enabled() {
+                if !super::host_cache::stamp_enabled() {
                     return false;
                 }
-                let changed = self.memory.changed_since(stamp_memory);
+                // Prefer a caller-batched change log (one `changed_since` per remirror select).
+                let owned;
+                let changed = match changed_log {
+                    Some(c) => c,
+                    None => {
+                        owned = self.memory.changed_since(stamp_memory);
+                        owned.as_deref()
+                    }
+                };
                 let resource_only = stamp.resources.is_some() && title.is_none();
                 let ok = super::host_cache::mapping_untouched(
                     stamp_memory,
@@ -2642,9 +2661,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     stamp.fixed_null,
                     resource_only,
                     title,
-                    changed.as_deref(),
+                    changed,
                 );
-                if super::host_cache::check() {
+                if super::host_cache::stamp_check() {
                     // Fail closed: never treat a truncated change log as untouched.
                     super::host_cache::note_stamp_check(!(ok && changed.is_none()));
                 }
@@ -2658,6 +2677,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             #[cfg(not(target_os = "macos"))]
             {
+                let _ = changed_log;
                 return false;
             }
         }
@@ -3264,18 +3284,40 @@ impl<B: DescriptorBackend> NativeHost<B> {
     ) -> Vec<usize> {
         let mirrored = heap.mirrored.borrow();
         let pending = heap.pending_mirror.borrow();
+        // One changed_since for the select (s336); per-stamp calls blew hold_submit on s335-host.
+        #[cfg(target_os = "macos")]
+        let stamp_changed: Option<Option<Vec<(usize, usize)>>> =
+            super::host_cache::stamp_enabled().then(|| {
+                mirrored
+                    .values()
+                    .filter(|s| s.memory.get() != dependencies.memory)
+                    .map(|s| s.memory.get())
+                    .min()
+                    .map(|since| self.memory.changed_since(since))
+                    .unwrap_or_else(|| Some(Vec::new()))
+            });
         let mut out = Vec::new();
         for (i, (&index, record)) in indices.iter().zip(records.iter()).enumerate() {
             let current = match mirrored.get(&index) {
                 Some(stamp) => {
                     same_record(&stamp.record, record)
-                        && self.stamp_current_at(
-                            heap,
-                            index,
-                            stamp,
-                            dependencies.memory,
-                            dependencies.resources,
-                        )
+                        && {
+                            let title =
+                                heap.title_views.borrow().get(&index).map(|&(a, l, _)| (a, l));
+                            #[cfg(target_os = "macos")]
+                            let log = stamp_changed
+                                .as_ref()
+                                .map(|c| c.as_deref());
+                            #[cfg(not(target_os = "macos"))]
+                            let log: Option<Option<&[(usize, usize)]>> = None;
+                            self.stamp_current_at_no_title_with(
+                                stamp,
+                                dependencies.memory,
+                                dependencies.resources,
+                                title,
+                                log,
+                            )
+                        }
                 }
                 None => same_record(record, &[0; 12]),
             };
@@ -3329,7 +3371,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let versions = self.resource_versions.borrow().clone();
         let epoch_ok = super::remirror_incremental::epoch_drift_ok();
-        let host_cache_on = super::host_cache::enabled();
+        let host_cache_on = super::host_cache::stamp_enabled();
         let changed = host_cache_on
             .then(|| {
                 snaps

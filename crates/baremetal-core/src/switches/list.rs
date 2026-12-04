@@ -282,7 +282,13 @@ super::switches! {
     HOLD_UNTIL_FENCE: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: keep retired pool blocks until submitted GPU work finishes (#533, review by 2026-12-16)";
     HOST_CACHE: Enum = "off", Gpu, Experimental, Value,
-        "1: publish pool maps + stamp changed_since restamp + held heap-draw cache; check compares (s335)";
+        "1|check: turns HOST_CACHE_MAP+STAMP+HELD on (s335/s336 compat)";
+    HOST_CACHE_HELD: Enum = "off", Gpu, Experimental, Value,
+        "1: held heap-draw index cache; check compares; unset inherits HOST_CACHE (s336)";
+    HOST_CACHE_MAP: Enum = "off", Gpu, Experimental, Value,
+        "1: publish pool mapping snap; check compares; unset inherits HOST_CACHE (s336)";
+    HOST_CACHE_STAMP: Enum = "off", Gpu, Experimental, Value,
+        "1: stamp changed_since restamp; check compares; unset inherits HOST_CACHE (s336)";
     IMAGE_FORMATS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: disables the additional integer, SNORM and signed BC image formats (#528, expires 7 days after merge)";
     LIST_BINDS_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,

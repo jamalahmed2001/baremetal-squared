@@ -110,7 +110,7 @@ pub fn note_guest_write(at: usize, len: usize) {
     if remirror_incremental::enabled() {
         remirror_incremental::note_write(at as u64, len as u64);
     }
-    if host_cache::enabled() {
+    if host_cache::held_enabled() {
         host_cache::note_desc_dirty(at as u64, len as u64);
     }
 }
