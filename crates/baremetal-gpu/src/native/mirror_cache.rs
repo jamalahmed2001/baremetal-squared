@@ -8,7 +8,7 @@ pub use baremetal_backend::guest_descriptor::{GuestCompactJob, GuestFeedback, Gu
 /// Native descriptor snapshots, kept here so the platform-neutral backend API need not change.
 /// A snapshot owns everything needed to replay the entry after its original slot is overwritten.
 pub trait DescriptorBackend: GraphicsBackend {
-    type Descriptor;
+    type Descriptor: Clone;
     /// Collects completed feedback before the host stages this submission's slots.
     fn take_guest_feedback(&self, _heap: &Self::Heap) -> GuestFeedback {
         GuestFeedback::default()
@@ -42,6 +42,9 @@ pub trait DescriptorBackend: GraphicsBackend {
     }
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor;
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor);
+    fn descriptor_with_words(&self, entry: &Self::Descriptor, words: [u64; 3]) -> Self::Descriptor;
+    /// Words a captured / shadow descriptor would write (for inplace =check).
+    fn descriptor_words(&self, entry: &Self::Descriptor) -> [u64; 3];
 }
 
 #[cfg(target_os = "macos")]
@@ -71,6 +74,12 @@ impl DescriptorBackend for baremetal_metal::metal::Metal {
     }
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor) {
         self.write_descriptor(heap, index, entry);
+    }
+    fn descriptor_with_words(&self, entry: &Self::Descriptor, words: [u64; 3]) -> Self::Descriptor {
+        entry.with_words(words)
+    }
+    fn descriptor_words(&self, entry: &Self::Descriptor) -> [u64; 3] {
+        entry.words()
     }
 }
 

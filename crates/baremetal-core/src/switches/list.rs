@@ -274,6 +274,8 @@ super::switches! {
         "Builds slot 0x1c8 pipelines from their shader pieces with guessed state instead of no shaders";
     HOLD_LIMIT: Int = "unset", Gpu, Experimental, Value,
         "Seconds a held queue head waits before its wait is broken; unset, 0 or not a number: never";
+    INPLACE_ENTRIES: Enum = "off", Gpu, Experimental, Value,
+        "1 writes finished 24-byte Metal entries into title 32-byte slots at create/mirror; remirror uses a lookup-free strided 32→24 copy for kept slots. check compares against classic remirror and fails closed on a word mismatch (default off)";
     IMAGE_FORMATS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: disables the additional integer, SNORM and signed BC image formats (#528, expires 7 days after merge)";
     LIST_BINDS_LOCAL: Bool = "on", Gpu, KillSwitch, UnlessZero,
