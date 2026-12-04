@@ -37,6 +37,10 @@ super::switches! {
         "Lift input: most worker threads baremetal-recomp uses; lift-all.sh sets it from its jobs argument";
     LIFT_NEON_HELPERS: Bool = "on", App, KillSwitch, UnlessZero,
         "Lift input: bit-exact NEON fast paths for hot vector helpers; 0 uses scalar (#894, #912, expires 7 days after merge)";
+    LIFT_PGO: String = "unset", App, Experimental, Value,
+        "PGO for arm64 lifts: 'generate' instruments (-fprofile-instr-generate), or a .profdata path uses it (-fprofile-instr-use) (#745, expires 2027-01-31)";
+    LIFT_REG_PASS: String = "unset", App, Experimental, Value,
+        "Lift input: 1..4 passes that many Win64 int/vector args in C params on internal calls; check compares Cpu slots (#745, expires 2027-01-31)";
     LIST_DXIL: Bool = "off", App, Diagnostic, Set,
         "Tool input: translate --list also prints a hash of each translation's DXIL, to compare two builds";
     MESH_PAIRS_OUT: String = "unset", App, Diagnostic, Value,

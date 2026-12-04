@@ -4,6 +4,12 @@ pub mod analyze;
 pub mod discover;
 pub mod image;
 pub mod lift;
+pub mod reg_pass;
+
+/// `BAREMETAL_LIFT_REG_PASS` (#745, s355): see [`reg_pass`].
+pub fn reg_pass() -> reg_pass::Mode {
+    reg_pass::mode()
+}
 
 /// Files a host needs next to a lifted unit: the runtime header and prototype host.
 pub const RT_HOST_C: &str = include_str!("rt_host.c");

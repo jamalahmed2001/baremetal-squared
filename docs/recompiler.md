@@ -353,6 +353,13 @@ Paused by the owner while Rosetta was the main path; resumed when Rosetta suppor
 3. Content-hash incremental rebuilds: `lift-split` now rewrites only changed files (`write_if_changed`), so make recompiles only changed units; a header change still rebuilds everything.
 Build line used for the title: `clang -O2 -ffp-contract=off -mcpu=apple-m1 -mllvm -disable-machine-sink -mllvm -enable-misched=false -DRT_TSO` (the scheduler flag cut an 11 MB unit from 13+ minutes to 95 s).
 
+Optional lift inputs (default off; each keys the stamp in `lift-all.sh`):
+
+| Switch | Effect |
+| --- | --- |
+| `BAREMETAL_LIFT_REG_PASS=<N>` | Direct internal calls pass the first N Win64 int (`rcx,rdx,r8,r9`) and vector (`xmm0..`) args as C parameters on `f_*_r`; `void f_*(Cpu *)` remains the dispatch entry. `=check` compares params to `Cpu` slots. |
+| `BAREMETAL_LIFT_PGO=generate` | Compile/link lifted units with `-fprofile-instr-generate`. Capture with `tools/macos/pgo-capture.sh`, then rebuild with `BAREMETAL_LIFT_PGO=<file.profdata>`. |
+
 ## Running the lifted title on `dev`
 
 The arm64 host was ported from `archive/test/arm64-115` onto `dev` (the crates renamed `baremetal-recomp` and `baremetal-rt`). `baremetal run` serves the arm64 host (`apps/baremetal/src/native_arch.rs`). The Rosetta host (the `x86_64-apple-darwin` build) was removed in #196, and a macOS build for that target now fails. In the native arm64 build (`cargo build --release -p baremetal`) the run:
