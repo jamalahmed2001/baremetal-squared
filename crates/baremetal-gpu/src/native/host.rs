@@ -3173,12 +3173,94 @@ impl<B: DescriptorBackend> NativeHost<B> {
         dependencies: table_clean::Dependencies,
     ) -> Vec<usize> {
         #[cfg(target_os = "macos")]
+        if super::offlock_prep::enabled() {
+            if let Some(changed) = self.select_changed_offlock(heap, indices, records, dependencies) {
+                return changed;
+            }
+        }
+        #[cfg(target_os = "macos")]
         if super::persistent_pool::enabled() && indices.len() >= 256 {
             if let Some(parts) = self.select_changed_pooled(heap, indices, records, dependencies) {
                 return parts;
             }
         }
         self.select_changed_indices_serial(heap, indices, records, dependencies)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn select_changed_offlock(
+        &self,
+        heap: &NativeHeap<B>,
+        indices: &[usize],
+        records: &[[u8; 12]],
+        dependencies: table_clean::Dependencies,
+    ) -> Option<Vec<usize>> {
+        use super::offlock_prep::{StampSnap, select_changed};
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!(
+                "BAREMETAL_OFFLOCK_PREP={}: remirror stamp-select with TITLE released (s334)",
+                if super::offlock_prep::checking() { "check" } else { "1" }
+            );
+        });
+        let stamps: Vec<Option<StampSnap>> = {
+            let mirrored = heap.mirrored.borrow();
+            indices
+                .iter()
+                .map(|&index| {
+                    mirrored.get(&index).map(|s| StampSnap {
+                        record: s.record,
+                        memory: s.memory,
+                        fixed_null: s.fixed_null,
+                        resources: s.resources,
+                        epoch: s.epoch.get(),
+                    })
+                })
+                .collect()
+        };
+        let pending: Vec<(usize, [u8; 12], u64, u64)> = {
+            let p = heap.pending_mirror.borrow();
+            indices
+                .iter()
+                .filter_map(|&index| {
+                    p.get(&index)
+                        .map(|&(rec, mem, res)| (index, rec, mem, res))
+                })
+                .collect()
+        };
+        let mut versions = baremetal_core::fast_hash::HashMap::default();
+        for snap in stamps.iter().flatten() {
+            if let Some((key, _)) = snap.resources {
+                versions.insert(key, self.resource_version(key));
+            }
+        }
+        let epoch_drift_ok = super::remirror_incremental::epoch_drift_ok();
+        let memory = dependencies.memory;
+        let epoch = dependencies.resources;
+        let offlock = super::glue::with_title_unlocked(|| {
+            select_changed(
+                indices,
+                records,
+                &stamps,
+                &pending,
+                memory,
+                epoch,
+                &versions,
+                epoch_drift_ok,
+            )
+        });
+        if super::offlock_prep::checking() {
+            let serial = self.select_changed_indices_serial(heap, indices, records, dependencies);
+            if !super::offlock_prep::check_sets_equal(&offlock, &serial) {
+                tracing::warn!(
+                    offlock = offlock.len(),
+                    serial = serial.len(),
+                    "BAREMETAL_OFFLOCK_PREP=check: remirror select mismatch; using locked select"
+                );
+                return Some(serial);
+            }
+        }
+        Some(offlock)
     }
 
     fn select_changed_indices_serial(

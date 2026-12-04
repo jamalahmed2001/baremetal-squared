@@ -329,6 +329,8 @@ super::switches! {
         "Turns off translating registered shaders ahead of use on the prewarm threads";
     NO_SYNC_LOOPS: Bool = "off", Gpu, KillSwitch, Number,
         "Turns off the translator's synchronized-loop fallback; part of the shader cache key";
+    OFFLOCK_PREP: Enum = "off", Gpu, Experimental, Value,
+        "1: remirror stamp-select (+ encode-ack wait) with TITLE released; check compares select sets (s334)";
     PACKET_PREP: Enum = "off", Gpu, Experimental, Value,
         "1 prepares list payloads off the title lock. Check mode compares with the ordered path (#745, expires 2026-12-16)";
     PAIRED_WAVES: Bool = "on", Gpu, KillSwitch, Value,

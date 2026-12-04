@@ -18,7 +18,7 @@ pub mod metalfx_upscale;
 mod buffer_batch;
 mod clear_fold;
 mod compute_barriers;
-pub(crate) mod encode_worker;
+pub mod encode_worker;
 mod owned_packet;
 mod pass_heaps;
 mod ready_packet;

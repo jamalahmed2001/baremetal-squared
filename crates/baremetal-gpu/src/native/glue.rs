@@ -69,6 +69,11 @@ struct TitleGuard {
     kind: Metric,
 }
 
+thread_local! {
+    static CURRENT_TITLE_GUARD: std::cell::Cell<*mut TitleGuard> =
+        const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
 impl TitleGuard {
     fn may_reclaim_memory(&self) -> bool {
         if ON_SUBMIT_THREAD.with(|on| on.get()) {
@@ -86,6 +91,44 @@ impl TitleGuard {
                 | Metric::HoldSync
         )
     }
+
+    /// Release TITLE without Drop side-effects (no refresh / deferred drain), run `f`, re-take.
+    /// PREP_GATE blocks other `with_title` takes; mid-submit drain skipped (cleanfind SIGABRT).
+    fn unlock_while<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        super::offlock_prep::gate_enter();
+        super::BLOCK_TITLE_PUMP.store(true, Ordering::Release);
+        CURRENT_TITLE_GUARD.with(|c| c.set(std::ptr::null_mut()));
+        let kind = self.kind;
+        if let Some(held) = self.held.take() {
+            frame_time::lock_released(held, kind);
+        }
+        drop(self.guard.take());
+        let r = f();
+        let waiting = frame_time::start();
+        let guard = TITLE.lock().unwrap_or_else(|e| e.into_inner());
+        self.held = waiting.map(|waiting| frame_time::lock_acquired(waiting, kind));
+        self.guard = Some(guard);
+        CURRENT_TITLE_GUARD.with(|c| c.set(std::ptr::from_mut(self)));
+        super::list_local::drain_retired();
+        super::BLOCK_TITLE_PUMP.store(false, Ordering::Release);
+        super::offlock_prep::gate_leave();
+        r
+    }
+}
+
+/// Run `f` with TITLE unlocked when OFFLOCK_PREP is on and this thread holds TITLE.
+pub(crate) fn with_title_unlocked<R>(f: impl FnOnce() -> R) -> R {
+    if !super::offlock_prep::enabled() {
+        return f();
+    }
+    CURRENT_TITLE_GUARD.with(|cell| {
+        let p = cell.get();
+        if p.is_null() {
+            return f();
+        }
+        // SAFETY: set only for the live with_title_untraced stack frame on this thread.
+        unsafe { (*p).unlock_while(f) }
+    })
 }
 
 impl std::ops::Deref for TitleGuard {
@@ -145,6 +188,7 @@ impl Drop for TitleGuard {
 }
 
 fn lock(kind: Metric) -> TitleGuard {
+    super::offlock_prep::wait_gate();
     let waiting = frame_time::start();
     let guard = TITLE.lock().unwrap_or_else(|e| e.into_inner());
     let held = waiting.map(|waiting| frame_time::lock_acquired(waiting, kind));
@@ -337,6 +381,9 @@ fn drain_deferred(guard: &mut TitleGuard) {
 
 /// `TITLE` if no other thread holds it (with the deferred mirrors drained), else `None`.
 fn try_lock_kind(kind: Metric) -> Option<TitleGuard> {
+    if super::offlock_prep::gate_busy() {
+        return None;
+    }
     let waiting = frame_time::start();
     let guard = match TITLE.try_lock() {
         Ok(g) => g,
@@ -445,6 +492,7 @@ fn with_title_kind<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Opt
 
 fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
     if FAILED.load(Ordering::Relaxed) { return None; }
+    super::offlock_prep::wait_gate();
     let mut guard = lock(kind);
     if guard.is_none() {
         if FAILED.load(Ordering::Relaxed) {
@@ -476,6 +524,9 @@ fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) ->
                 *guard = Some(Shared(title));
                 TITLE_READY.store(true, Ordering::Release);
                 start_timer();
+                baremetal_metal::gfx::encode_worker::install_title_unlock(|body| {
+                    with_title_unlocked(|| body());
+                });
             }
             Err(e) => {
                 FAILED.store(true, Ordering::Relaxed);
@@ -484,7 +535,12 @@ fn with_title_untraced<R>(kind: Metric, f: impl FnOnce(&mut MetalTitle) -> R) ->
             }
         }
     }
-    guard.as_mut().map(|t| f(&mut t.0))
+    CURRENT_TITLE_GUARD.with(|cell| {
+        cell.set(std::ptr::from_mut(&mut guard));
+        let r = guard.as_mut().map(|t| f(&mut t.0));
+        cell.set(std::ptr::null_mut());
+        r
+    })
 }
 
 /// Moves held work along and raises the title's copies of fence values as the GPU signals them

@@ -15,6 +15,25 @@ static ADMISSION: Mutex<()> = Mutex::new(());
 static PENDING: Mutex<usize> = Mutex::new(0);
 static IDLE: Condvar = Condvar::new();
 static WORKER: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
+/// Optional TITLE unlock around encode-ack wait (`BAREMETAL_OFFLOCK_PREP`, installed by gpu glue).
+static TITLE_UNLOCK: OnceLock<fn(&dyn Fn())> = OnceLock::new();
+
+pub fn install_title_unlock(hook: fn(&dyn Fn())) {
+    let _ = TITLE_UNLOCK.set(hook);
+}
+
+fn with_title_unlocked(f: impl FnOnce()) {
+    if let Some(hook) = TITLE_UNLOCK.get() {
+        let cell = std::cell::RefCell::new(Some(f));
+        hook(&|| {
+            if let Some(f) = cell.borrow_mut().take() {
+                f();
+            }
+        });
+    } else {
+        f();
+    }
+}
 
 thread_local! {
     static ORDERED_DEPTH: Cell<usize> = const { Cell::new(0) };
@@ -150,9 +169,15 @@ pub(super) fn enqueue(
     drop(admission);
     Ok(if let Some(receive) = receive {
         let _timer = Timer::counted(Metric::EncodeWorkerStall, Metric::EncodeWorkerStalls);
-        receive
-            .recv()
-            .expect("the encode worker lost a packet with an unknown commit result")
+        let mut result = None;
+        with_title_unlocked(|| {
+            result = Some(
+                receive
+                    .recv()
+                    .expect("the encode worker lost a packet with an unknown commit result"),
+            );
+        });
+        result.expect("encode ack wait")
     } else {
         Ok(())
     })
