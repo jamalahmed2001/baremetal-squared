@@ -174,6 +174,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_GRAPHICS_BUDGET_MS` | int | unset | value | experimental | Limits non-screen Metal graphics pipeline waits per frame after frame 300 (milliseconds, #627) |
 | `BAREMETAL_GUESS_GRAPHICS` | bool | off | set | experimental | Builds slot 0x1c8 pipelines from their shader pieces with guessed state instead of no shaders |
 | `BAREMETAL_HOLD_LIMIT` | int | unset | value | experimental | Seconds a held queue head waits before its wait is broken; unset, 0 or not a number: never |
+| `BAREMETAL_INPLACE_ENTRIES` | enum | off | value | experimental | 1 writes finished 24-byte Metal entries into title 32-byte slots at create/mirror; remirror uses a lookup-free strided 32→24 copy for kept slots. check compares against classic remirror and fails closed on a word mismatch (default off) |
 | `BAREMETAL_IMAGE_FORMATS` | bool | on | unless 0 | kill switch | 0: disables the additional integer, SNORM and signed BC image formats (#528, expires 7 days after merge) |
 | `BAREMETAL_LIST_BINDS_LOCAL` | bool | on | unless 0 | kill switch | 0 records binds under the title lock again instead of in the list-local path |
 | `BAREMETAL_LIST_LOCAL` | bool | on | unless 0 | kill switch | 0 restores list recording under the title lock instead of the list-local path |

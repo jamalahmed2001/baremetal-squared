@@ -108,6 +108,8 @@ mod tests {
         fn capture_descriptor(&self, _: &Self::Heap, _: usize) -> Self::Descriptor {}
 
         fn write_descriptor(&self, _: &Self::Heap, _: usize, _: &Self::Descriptor) {}
+        fn descriptor_with_words(&self, _: &Self::Descriptor, _: [u64; 3]) -> Self::Descriptor {}
+        fn descriptor_words(&self, _: &Self::Descriptor) -> [u64; 3] { [0; 3] }
     }
 
     impl ComputeBackend for IndirectCapture {

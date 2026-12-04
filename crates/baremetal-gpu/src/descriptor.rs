@@ -9,7 +9,7 @@
 
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
-use baremetal_backend::guest_descriptor::VIEW_TAG;
+pub(crate) use baremetal_backend::guest_descriptor::VIEW_TAG;
 
 // Also built for tests, which run where `host` cannot.
 pub(crate) mod paged;
@@ -444,14 +444,24 @@ pub(crate) fn with_views<R>(f: impl FnOnce(&[(View, u32)], usize) -> R) -> R {
     f(&views.list, views.free.len())
 }
 
+/// The 12-byte view record at `handle`: classic `[VIEW_TAG, index, generation]`, or the same
+/// reconstructed from an inplace slot's trailing 8-byte tag when `BAREMETAL_INPLACE_ENTRIES` is on.
+fn slot_record(handle: u64) -> [u8; 12] {
+    #[cfg(target_os = "macos")]
+    if crate::native::inplace_entries::wanted() {
+        let slot = crate::native::inplace_entries::read_slot(handle);
+        return crate::native::inplace_entries::record_from_slot(&slot);
+    }
+    // SAFETY: the handle is a descriptor slot the title passes back.
+    unsafe { (handle as *const [u8; 12]).read_unaligned() }
+}
+
 /// The view recorded at `handle`, if one is (and its resource is alive).
 pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
         return None;
     }
-    // SAFETY: the handle is a descriptor slot the title passes back.
-    let record = unsafe { (handle as *const [u8; 12]).read_unaligned() };
-    view_record(record)
+    view_record(slot_record(handle))
 }
 
 /// [`view`] without a copy of the view: `f` reads it in place, under the view table's lock, so
@@ -461,9 +471,7 @@ pub(crate) fn with_view<R>(handle: u64, f: impl FnOnce(Option<&View>) -> R) -> R
     if handle == 0 {
         return f(None);
     }
-    // SAFETY: the handle is a descriptor slot the title passes back.
-    let record = unsafe { (handle as *const [u8; 12]).read_unaligned() };
-    f(view_records().get(record).ok())
+    f(view_records().get(slot_record(handle)).ok())
 }
 
 /// The view table, locked: the views of many records (a bound table's) are read in place under

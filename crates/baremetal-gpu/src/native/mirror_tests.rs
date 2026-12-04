@@ -128,6 +128,12 @@ impl DescriptorBackend for Recording {
         self.replace_slot_buf(heap, index, None);
         if let Some(detail) = &entry.2 { self.detail(heap, index, **detail); }
     }
+    fn descriptor_with_words(&self, entry: &Self::Descriptor, words: [u64; 3]) -> Self::Descriptor {
+        RecordedEntry(words[0] as usize, words[2] as u32, entry.2.clone())
+    }
+    fn descriptor_words(&self, entry: &Self::Descriptor) -> [u64; 3] {
+        [entry.0 as u64, 0, u64::from(entry.1)]
+    }
 }
 
 impl ComputeBackend for Recording {
@@ -4764,4 +4770,147 @@ fn foreign_and_empty_records_fast_path_in_classify_changes() {
     // SAFETY: slot 1's 8 dwords were initialized by Pages::new.
     let addr_words = unsafe { std::slice::from_raw_parts(addresses.as_ref().unwrap().ptr().cast::<u32>().add(8), 8) };
     assert_eq!(addr_words, &[0; 8]);
+}
+
+#[test]
+fn inplace_strided_apply_equals_mirror_words() {
+    use crate::native::inplace_entries::{self, SLOT};
+    let mut slots = [0u32; 16];
+    let start = slots.as_mut_ptr() as u64;
+    let h = NativeHost::new(Recording::default());
+    h.memory.mapped(
+        0x7000_0000,
+        65536,
+        &PoolInfo {
+            id: 1,
+            base: 0x3000_0000,
+            len: 65536,
+            memory_entry: None,
+        },
+        0,
+    );
+    let heap = h.heap(HeapKind::Resource, start, 2).unwrap();
+    crate::descriptor::record(start, crate::descriptor::View::Constant(0x7000_0000, 256));
+    assert!(h.mirror(start).unwrap());
+    let words = h.backend.argument_words(&heap.heap, 0).unwrap();
+    assert_ne!(words, [0; 3]);
+    let [tag, view_i, generation] = unsafe { (start as *const [u32; 3]).read_unaligned() };
+    assert_eq!(tag, crate::descriptor::VIEW_TAG);
+    let desc = h.backend.capture_descriptor(&heap.heap, 0);
+    let record = inplace_entries::classic_record(view_i, generation);
+    h.inplace_keeps.borrow_mut().insert(
+        (view_i, generation),
+        super::InplaceKeep {
+            desc,
+            resources: None,
+            record,
+        },
+    );
+    let packed = inplace_entries::pack_slot(words, view_i, generation);
+    unsafe {
+        (start as *mut [u8; SLOT]).write_unaligned(packed);
+        std::ptr::copy_nonoverlapping(slots.as_ptr(), slots.as_mut_ptr().add(8), 8);
+    }
+    let dest = unsafe { std::slice::from_raw_parts((start + 32) as *const u8, SLOT) };
+    assert!(h.apply_inplace_slot(&heap, 1, dest, 0, 0).is_some());
+    assert_eq!(h.backend.argument_words(&heap.heap, 1), Some(words));
+    assert_eq!(h.shadow_inplace_words(dest), Some(words));
+    let mut bad = packed;
+    bad[0] ^= 0xff;
+    assert_ne!(inplace_entries::entry_words(&bad), Some(words));
+    drop(heap);
+}
+
+#[test]
+fn inplace_strided_apply_carries_texture_view_id() {
+    use crate::native::inplace_entries::{self, SLOT};
+    let mut slots = [0u32; 16];
+    let start = slots.as_mut_ptr() as u64;
+    let h = NativeHost::new(Recording::default());
+    let heap = h.heap(HeapKind::Resource, start, 2).unwrap();
+    let words = [0xDEAD_0000, 0xABCD_EF01, 64];
+    let view_i = 9u32;
+    let generation = 3u32;
+    h.backend.write_buffer(&heap.heap, 0, &RecordedBuffer { _memory: None, release: None }, words[0] as *const u8, words[2] as u32);
+    let base = h.backend.capture_descriptor(&heap.heap, 0);
+    let desc = h.backend.descriptor_with_words(&base, words);
+    h.backend.write_descriptor(&heap.heap, 0, &desc);
+    let record = inplace_entries::classic_record(view_i, generation);
+    h.set_resource_version_for_test(42, 7);
+    h.inplace_keeps.borrow_mut().insert(
+        (view_i, generation),
+        super::InplaceKeep {
+            desc,
+            resources: Some((42, 7)),
+            record,
+        },
+    );
+    let packed = inplace_entries::pack_slot(words, view_i, generation);
+    unsafe {
+        (start as *mut [u8; SLOT]).write_unaligned(packed);
+        std::ptr::copy_nonoverlapping(slots.as_ptr(), slots.as_mut_ptr().add(8), 8);
+    }
+    let dest = unsafe { std::slice::from_raw_parts((start + 32) as *const u8, SLOT) };
+    assert!(h.apply_inplace_slot(&heap, 1, dest, 0, 0).is_some());
+    let got = h.backend.argument_words(&heap.heap, 1).unwrap();
+    assert_eq!(got[0], words[0]);
+    assert_eq!(got[2], words[2]);
+    assert_eq!(
+        h.mirrored_resources_for_test(&heap, 1),
+        Some((42, 7)),
+        "resource stamp must come from keep, not title spare bytes"
+    );
+    drop(heap);
+}
+
+#[test]
+fn inplace_apply_falls_back_when_resource_version_changes() {
+    use crate::native::inplace_entries::{self, SLOT};
+    let mut slots = [0u32; 16];
+    let start = slots.as_mut_ptr() as u64;
+    let h = NativeHost::new(Recording::default());
+    let heap = h.heap(HeapKind::Resource, start, 2).unwrap();
+    let old_words = [0x1111_0000, 0xAAAA, 32];
+    let new_words = [0x2222_0000, 0, 64];
+    let view_i = 3u32;
+    let generation = 1u32;
+    h.backend.write_buffer(
+        &heap.heap,
+        0,
+        &RecordedBuffer { _memory: None, release: None },
+        old_words[0] as *const u8,
+        old_words[2] as u32,
+    );
+    let old_desc = h.backend.descriptor_with_words(
+        &h.backend.capture_descriptor(&heap.heap, 0),
+        old_words,
+    );
+    h.backend.write_descriptor(&heap.heap, 0, &old_desc);
+    h.set_resource_version_for_test(99, 1);
+    h.inplace_keeps.borrow_mut().insert(
+        (view_i, generation),
+        super::InplaceKeep {
+            desc: old_desc,
+            resources: Some((99, 1)),
+            record: inplace_entries::classic_record(view_i, generation),
+        },
+    );
+    let packed = inplace_entries::pack_slot(old_words, view_i, generation);
+    unsafe {
+        (start as *mut [u8; SLOT]).write_unaligned(packed);
+    }
+    let slot = unsafe { std::slice::from_raw_parts(start as *const u8, SLOT) };
+    assert!(h.apply_inplace_slot(&heap, 0, slot, 0, 0).is_some());
+    h.set_resource_version_for_test(99, 2);
+    assert!(
+        h.apply_inplace_slot(&heap, 0, slot, 0, 1).is_none(),
+        "stale keep must fall back to classic remirror"
+    );
+    let new_desc = h.backend.descriptor_with_words(
+        &h.backend.capture_descriptor(&heap.heap, 0),
+        new_words,
+    );
+    h.backend.write_descriptor(&heap.heap, 0, &new_desc);
+    assert_eq!(h.backend.argument_words(&heap.heap, 0), Some(new_words));
+    drop(heap);
 }

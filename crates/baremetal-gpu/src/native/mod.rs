@@ -45,6 +45,7 @@ pub mod descriptors;
 pub(crate) mod dropped_work;
 pub mod freed;
 mod entries;
+pub(crate) mod inplace_entries;
 pub(super) mod exposure;
 #[cfg(target_os = "macos")]
 pub(crate) mod ambient;

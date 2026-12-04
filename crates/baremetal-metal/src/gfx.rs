@@ -294,6 +294,25 @@ pub struct Descriptor {
     can_write: bool,
 }
 
+impl Descriptor {
+    pub fn words(&self) -> [u64; 3] {
+        self.words
+    }
+
+    pub fn with_words(&self, words: [u64; 3]) -> Self {
+        let kind = if self.keep.as_ref().is_some_and(|r| r.1.is_some()) {
+            Metric::MirrorTyped
+        } else if words[1] != 0 {
+            Metric::MirrorImage
+        } else if words[2] == 0 {
+            Metric::MirrorNull
+        } else {
+            Metric::MirrorBuffer
+        };
+        Self { words, keep: self.keep.clone(), kind, can_write: self.can_write }
+    }
+}
+
 impl Heap {
     #[inline]
     fn buf(&self) -> &Retained<ProtocolObject<dyn MTLBuffer>> {

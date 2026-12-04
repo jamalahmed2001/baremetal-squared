@@ -44,6 +44,7 @@ pub(super) struct Capture {
     pub(super) refuse: std::cell::RefCell<Option<(bool, Vec<usize>)>>,
 }
 
+#[derive(Clone)]
 pub(super) enum CapturedDescriptor {
     Buffer(usize, usize, u32),
     Texture(TextureDesc),
@@ -61,6 +62,20 @@ impl super::host::DescriptorBackend for Capture {
         match entry {
             CapturedDescriptor::Buffer(base, ptr, size) => self.write_buffer(heap, index, base, *ptr as *const u8, *size),
             CapturedDescriptor::Texture(t) => self.write_texture(heap, index, t, 0.0),
+        }
+    }
+    fn descriptor_with_words(&self, entry: &Self::Descriptor, words: [u64; 3]) -> Self::Descriptor {
+        match entry {
+            CapturedDescriptor::Buffer(base, _, _) => {
+                CapturedDescriptor::Buffer(*base, words[0] as usize, words[2] as u32)
+            }
+            other => other.clone(),
+        }
+    }
+    fn descriptor_words(&self, entry: &Self::Descriptor) -> [u64; 3] {
+        match entry {
+            CapturedDescriptor::Buffer(_, ptr, size) => [*ptr as u64, 0, u64::from(*size)],
+            CapturedDescriptor::Texture(_) => [0, 1, 0],
         }
     }
 }
