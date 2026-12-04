@@ -213,6 +213,14 @@ super::switches! {
         "How copies of title memory run: plain, none (skipped); any other value or unset is guarded (Windows host only)";
     COVERED_CLEAR: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Clears heap entries of a copy a newer placed view covers; 0 keeps them";
+    CUT_AMBIENT: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: skip host ambient cmds and title ambient-hash draws/dispatches before prep (s337)";
+    CUT_LOD: Float = "unset", Gpu, Experimental, Value,
+        "Add this many mips to every texture SRV minLOD clamp (cheaper sampling, s337)";
+    CUT_SHADOW: Enum = "off", Gpu, Experimental, Value,
+        "1: skip depth-only D16 shadow draws/clears before prep; far: max edge <= 1024 only (s337)";
+    CUT_SMALL_DRAWS: Int = "unset", Gpu, Experimental, Value,
+        "Skip draws whose per-instance index/vertex count or viewport area is under N (s337)";
     D3D12_DEBUG: Bool = "off", Gpu, Deprecated, SetNotZero,
         "Enables the D3D12 debug layer at device creation (Windows host only)";
     D3D12_DRED: Bool = "off", Gpu, Deprecated, SetNotZero,

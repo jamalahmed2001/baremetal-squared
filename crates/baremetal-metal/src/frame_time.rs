@@ -222,6 +222,9 @@ metrics! {
     DirtyArmed => ("dirty_armed", Count),
     DirtyFullFallback => ("dirty_full", Count),
     DirtyEntries => ("dirty_entries", Count),
+    // s337 quality cuts: cmds/draws dropped before prep/remirror.
+    CutSkippedCmds => ("cut_cmds", Count),
+    CutSkippedDraws => ("cut_draws", Count),
 }
 
 impl Metric {

@@ -1,0 +1,417 @@
+//! `BAREMETAL_CUT_*`: skip shadow/small/ambient cmds before prep/remirror (s337).
+
+use baremetal_backend::resources::{DrawCall, Format, Viewport};
+use std::sync::OnceLock;
+
+/// How `BAREMETAL_CUT_SHADOW` selects depth-only D16 work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShadowCut {
+    Off,
+    /// Cascades whose longest edge is at most [`FAR_CASCADE_MAX`].
+    Far,
+    /// Every depth-only D16 draw/clear.
+    All,
+}
+
+/// Longest edge (texels) treated as a far cascade when `CUT_SHADOW=far`.
+pub(super) const FAR_CASCADE_MAX: u32 = 1024;
+
+/// Attachment facts used by the skip predicates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct AttachShape {
+    pub color_count: usize,
+    pub depth: Option<(Format, u32, u32)>,
+}
+
+impl AttachShape {
+    pub(super) fn depth_only_d16(self) -> Option<(u32, u32)> {
+        if self.color_count != 0 {
+            return None;
+        }
+        match self.depth {
+            Some((Format::D16Unorm, w, h)) => Some((w, h)),
+            _ => None,
+        }
+    }
+
+    /// Main colour / G-buffer-like: several colour planes, or colour plus scene depth (D32).
+    pub(super) fn main_colour_or_gbuffer(self) -> bool {
+        if self.color_count >= 2 {
+            return true;
+        }
+        self.color_count >= 1
+            && matches!(
+                self.depth.map(|(f, _, _)| f),
+                Some(Format::D32Float | Format::D32FloatS8)
+            )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CutKind {
+    Shadow,
+    Small,
+    Ambient,
+}
+
+/// Parse `BAREMETAL_CUT_SHADOW`: unset/`0` off, `far` far cascades, anything else on (all).
+pub(super) fn shadow_cut_from(raw: Option<&str>) -> ShadowCut {
+    match raw.map(str::trim) {
+        None | Some("") | Some("0") | Some("off") => ShadowCut::Off,
+        Some(v) if v.eq_ignore_ascii_case("far") => ShadowCut::Far,
+        Some(_) => ShadowCut::All,
+    }
+}
+
+pub(super) fn shadow_cut() -> ShadowCut {
+    static V: OnceLock<ShadowCut> = OnceLock::new();
+    *V.get_or_init(|| {
+        shadow_cut_from(
+            baremetal_core::switches::CUT_SHADOW
+                .var()
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// `BAREMETAL_CUT_SMALL_DRAWS=<N>`: skip draws under N indices/vertices (or viewport area).
+pub(super) fn small_draws_threshold_from(raw: Option<&str>) -> Option<u32> {
+    let v = raw?.trim();
+    if v.is_empty() || v == "0" {
+        return None;
+    }
+    v.parse().ok().filter(|&n| n > 0)
+}
+
+pub(super) fn small_draws_threshold() -> Option<u32> {
+    static V: OnceLock<Option<u32>> = OnceLock::new();
+    *V.get_or_init(|| {
+        small_draws_threshold_from(
+            baremetal_core::switches::CUT_SMALL_DRAWS
+                .var()
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+pub(super) fn cut_ambient_from(raw: Option<&str>) -> bool {
+    matches!(raw.map(str::trim), Some("1") | Some("on") | Some("true"))
+}
+
+pub(super) fn cut_ambient() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| cut_ambient_from(baremetal_core::switches::CUT_AMBIENT.var().ok().as_deref()))
+}
+
+/// Extra mips added to every texture SRV minLOD when `BAREMETAL_CUT_LOD` is set.
+pub(super) fn lod_bias_from(raw: Option<&str>) -> f32 {
+    let Some(v) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return 0.0;
+    };
+    if v == "0" || v.eq_ignore_ascii_case("off") {
+        return 0.0;
+    }
+    v.parse::<f32>()
+        .ok()
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or(0.0)
+}
+
+pub(super) fn lod_bias() -> f32 {
+    static V: OnceLock<f32> = OnceLock::new();
+    *V.get_or_init(|| lod_bias_from(baremetal_core::switches::CUT_LOD.var().ok().as_deref()))
+}
+
+pub(super) fn any_cut_on() -> bool {
+    !matches!(shadow_cut(), ShadowCut::Off)
+        || small_draws_threshold().is_some()
+        || cut_ambient()
+        || lod_bias() > 0.0
+}
+
+/// Whether a depth-only D16 target of size `w`×`h` is cut by `mode`.
+pub(super) fn cut_shadow_extent(mode: ShadowCut, w: u32, h: u32) -> bool {
+    match mode {
+        ShadowCut::Off => false,
+        ShadowCut::All => true,
+        ShadowCut::Far => w.max(h) <= FAR_CASCADE_MAX,
+    }
+}
+
+/// Per-instance mesh size and total shaded primitives for a direct draw.
+pub(super) fn draw_sizes(call: &DrawCall) -> Option<(u32, u32)> {
+    match *call {
+        DrawCall::Arrays {
+            vertex_count,
+            instance_count,
+            ..
+        } => Some((
+            vertex_count,
+            vertex_count.saturating_mul(instance_count.max(1)),
+        )),
+        DrawCall::Indexed {
+            index_count,
+            instance_count,
+            ..
+        } => Some((
+            index_count,
+            index_count.saturating_mul(instance_count.max(1)),
+        )),
+        DrawCall::Mesh { groups } => {
+            let n = groups[0].saturating_mul(groups[1]).saturating_mul(groups[2]);
+            Some((n, n))
+        }
+        DrawCall::Rects | DrawCall::InstancedRect => None,
+    }
+}
+
+fn viewport_area(viewport: Option<Viewport>) -> Option<u32> {
+    let v = viewport?;
+    if !(v.width.is_finite() && v.height.is_finite()) || v.width <= 0.0 || v.height <= 0.0 {
+        return None;
+    }
+    Some((v.width * v.height) as u32)
+}
+
+/// Tiny decoration / far footprint. Never true for large primitives into main colour / G-buffer.
+pub(super) fn cut_small_draw(
+    threshold: u32,
+    attach: AttachShape,
+    call: &DrawCall,
+    viewport: Option<Viewport>,
+) -> bool {
+    let Some((per_instance, total)) = draw_sizes(call) else {
+        return false;
+    };
+    let tiny = per_instance < threshold
+        || total < threshold
+        || viewport_area(viewport).is_some_and(|a| a < threshold);
+    if !tiny {
+        return false;
+    }
+    // Keep large G-buffer / character work even when the viewport happened to be tiny.
+    if attach.main_colour_or_gbuffer() && total >= threshold {
+        return false;
+    }
+    true
+}
+
+/// Known ambient / indirect / sky stand-in hashes (console + stream profiles).
+const AMBIENT_HASHES: &[&str] = &[
+    "546300fd7f197dfe",
+    "34fb51b8a0312e82",
+    "2843d1ad7bad2a96",
+    "6fad2980c2774c90",
+    "816c71f1835ba589",
+    "a7cfe758751c20aa",
+    "0b922bb75dab88ed",
+];
+
+pub(super) fn binding_is_ambient(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    AMBIENT_HASHES.iter().any(|h| lower.contains(h))
+}
+
+/// Why a command is dropped before prep, if at all.
+pub(super) fn skip_reason(
+    shadow: ShadowCut,
+    small: Option<u32>,
+    ambient: bool,
+    is_ambient_cmd: bool,
+    binding_name: Option<&str>,
+    attach: Option<AttachShape>,
+    call: Option<&DrawCall>,
+    viewport: Option<Viewport>,
+    is_clear: bool,
+) -> Option<CutKind> {
+    if ambient && (is_ambient_cmd || binding_name.is_some_and(binding_is_ambient)) {
+        return Some(CutKind::Ambient);
+    }
+    if let Some(shape) = attach
+        && let Some((w, h)) = shape.depth_only_d16()
+        && cut_shadow_extent(shadow, w, h)
+        && (call.is_some() || is_clear)
+    {
+        return Some(CutKind::Shadow);
+    }
+    if let (Some(n), Some(shape), Some(call)) = (small, attach, call)
+        && cut_small_draw(n, shape, call, viewport)
+    {
+        return Some(CutKind::Small);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use baremetal_backend::resources::DrawCall;
+
+    fn indexed(indices: u32, instances: u32) -> DrawCall {
+        DrawCall::Indexed {
+            index_count: indices,
+            instance_count: instances,
+            first_index: 0,
+            base_vertex: 0,
+            first_instance: 0,
+            wide: true,
+        }
+    }
+
+    #[test]
+    fn shadow_cut_parses_off_far_and_all() {
+        assert_eq!(shadow_cut_from(None), ShadowCut::Off);
+        assert_eq!(shadow_cut_from(Some("0")), ShadowCut::Off);
+        assert_eq!(shadow_cut_from(Some("far")), ShadowCut::Far);
+        assert_eq!(shadow_cut_from(Some("FAR")), ShadowCut::Far);
+        assert_eq!(shadow_cut_from(Some("1")), ShadowCut::All);
+        assert_eq!(shadow_cut_from(Some("all")), ShadowCut::All);
+    }
+
+    #[test]
+    fn far_cascade_keeps_near_1536_and_cuts_768() {
+        assert!(!cut_shadow_extent(ShadowCut::Far, 1536, 1536));
+        assert!(cut_shadow_extent(ShadowCut::Far, 768, 768));
+        assert!(cut_shadow_extent(ShadowCut::All, 1536, 1536));
+        assert!(!cut_shadow_extent(ShadowCut::Off, 768, 768));
+    }
+
+    #[test]
+    fn depth_only_d16_is_shadow_shape() {
+        let shadow = AttachShape {
+            color_count: 0,
+            depth: Some((Format::D16Unorm, 768, 768)),
+        };
+        assert_eq!(shadow.depth_only_d16(), Some((768, 768)));
+        let gbuffer = AttachShape {
+            color_count: 3,
+            depth: Some((Format::D32FloatS8, 1280, 720)),
+        };
+        assert!(gbuffer.main_colour_or_gbuffer());
+        assert!(gbuffer.depth_only_d16().is_none());
+    }
+
+    #[test]
+    fn small_draws_skip_decoration_keep_large_gbuffer() {
+        let gbuffer = AttachShape {
+            color_count: 4,
+            depth: Some((Format::D32FloatS8, 1280, 720)),
+        };
+        let deco = indexed(3, 1);
+        assert!(cut_small_draw(64, gbuffer, &deco, None));
+        let body = indexed(5000, 1);
+        assert!(!cut_small_draw(64, gbuffer, &body, None));
+        let instanced = indexed(3, 200);
+        // Per-instance mesh under N → decoration even when instance product is large.
+        assert!(cut_small_draw(64, AttachShape { color_count: 1, depth: None }, &instanced, None));
+    }
+
+    #[test]
+    fn small_draws_use_viewport_footprint() {
+        let attach = AttachShape {
+            color_count: 1,
+            depth: None,
+        };
+        let call = indexed(200, 1);
+        let tiny = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 4.0,
+            height: 4.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        assert!(cut_small_draw(64, attach, &call, Some(tiny)));
+    }
+
+    #[test]
+    fn ambient_hashes_match_known_passes() {
+        assert!(binding_is_ambient("546300fd7f197dfe"));
+        assert!(binding_is_ambient("cs:34fb51b8a0312e82"));
+        assert!(!binding_is_ambient("deadbeefdeadbeef"));
+    }
+
+    #[test]
+    fn skip_reason_orders_ambient_shadow_small() {
+        let shadow_attach = AttachShape {
+            color_count: 0,
+            depth: Some((Format::D16Unorm, 768, 768)),
+        };
+        assert_eq!(
+            skip_reason(
+                ShadowCut::Far,
+                Some(64),
+                true,
+                true,
+                None,
+                Some(shadow_attach),
+                Some(&indexed(3, 1)),
+                None,
+                false,
+            ),
+            Some(CutKind::Ambient)
+        );
+        assert_eq!(
+            skip_reason(
+                ShadowCut::Far,
+                Some(64),
+                false,
+                false,
+                None,
+                Some(shadow_attach),
+                Some(&indexed(9000, 1)),
+                None,
+                false,
+            ),
+            Some(CutKind::Shadow)
+        );
+        assert_eq!(
+            skip_reason(
+                ShadowCut::Off,
+                Some(64),
+                false,
+                false,
+                None,
+                Some(AttachShape {
+                    color_count: 1,
+                    depth: None,
+                }),
+                Some(&indexed(3, 1)),
+                None,
+                false,
+            ),
+            Some(CutKind::Small)
+        );
+        assert_eq!(
+            skip_reason(
+                ShadowCut::All,
+                None,
+                false,
+                false,
+                None,
+                Some(shadow_attach),
+                None,
+                None,
+                true,
+            ),
+            Some(CutKind::Shadow)
+        );
+    }
+
+    #[test]
+    fn lod_bias_parses_positive_mips() {
+        assert_eq!(lod_bias_from(None), 0.0);
+        assert_eq!(lod_bias_from(Some("0")), 0.0);
+        assert_eq!(lod_bias_from(Some("2")), 2.0);
+        assert_eq!(lod_bias_from(Some("-1")), 0.0);
+    }
+
+    #[test]
+    fn small_threshold_parses() {
+        assert_eq!(small_draws_threshold_from(None), None);
+        assert_eq!(small_draws_threshold_from(Some("64")), Some(64));
+        assert_eq!(small_draws_threshold_from(Some("0")), None);
+    }
+}

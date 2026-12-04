@@ -3609,7 +3609,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     _ if plane.is_some() => {
                         let (texture, format) = plane.as_ref().expect("a plane");
                         let v = self.backend.create_texture_view(texture, &twin::plane_view(*format, mips, swizzle))?;
-                        self.backend.write_texture(&heap.heap, index, &v, if twin::preserve_view() { min_lod } else { 0.0 });
+                        #[cfg(target_os = "macos")]
+                        let min_lod = if twin::preserve_view() {
+                            min_lod + super::quality_cuts::lod_bias()
+                        } else {
+                            0.0
+                        };
+                        #[cfg(not(target_os = "macos"))]
+                        let min_lod = if twin::preserve_view() { min_lod } else { 0.0 };
+                        self.backend.write_texture(&heap.heap, index, &v, min_lod);
                     }
                     (Some((first, count)), Some(format)) if count > 0 => {
                         let (dropped, host_mips) = self.dropped.borrow().get(&resource).copied().unwrap_or((0, 0));
@@ -3627,15 +3635,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             },
                         )?;
                         let min_lod = super::descriptors::host_min_lod(min_lod, first, dropped);
+                        #[cfg(target_os = "macos")]
+                        let min_lod = min_lod + super::quality_cuts::lod_bias();
                         self.backend.write_texture(&heap.heap, index, &v, min_lod);
                     }
-                    _ => self.backend.write_texture(&heap.heap, index, tex, min_lod),
+                    _ => {
+                        #[cfg(target_os = "macos")]
+                        let min_lod = min_lod + super::quality_cuts::lod_bias();
+                        self.backend.write_texture(&heap.heap, index, tex, min_lod);
+                    }
                 }
                 heap.typed_pending.borrow_mut().set(index, false, false);
                 heap.shows(index, Some(resource));
             }
             Decoded::Sampler { desc, lod_bias } => {
                 let s = self.backend.create_sampler(&desc)?;
+                #[cfg(target_os = "macos")]
+                let lod_bias = lod_bias + super::quality_cuts::lod_bias();
                 self.backend.write_sampler(&heap.heap, index, &s, lod_bias);
                 heap.typed_pending.borrow_mut().set(index, false, false);
                 heap.shows(index, None);
@@ -5481,6 +5497,75 @@ impl<B: DescriptorBackend> NativeHost<B> {
             .collect()
     }
 
+    #[cfg(target_os = "macos")]
+    fn attach_shape(&self, targets: &Targets<B>) -> super::quality_cuts::AttachShape {
+        let depth = targets
+            .depth
+            .as_ref()
+            .and_then(|t| self.backend.texture_shape(t));
+        super::quality_cuts::AttachShape {
+            color_count: targets.color.len(),
+            depth,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn quality_cut(&self, cmd: &Cmd<B>) -> Option<super::quality_cuts::CutKind> {
+        use super::quality_cuts::{self, CutKind};
+        if !quality_cuts::any_cut_on() {
+            return None;
+        }
+        let shadow = quality_cuts::shadow_cut();
+        let small = quality_cuts::small_draws_threshold();
+        let ambient = quality_cuts::cut_ambient();
+        match cmd {
+            Cmd::Ambient { .. } => quality_cuts::skip_reason(
+                shadow, small, ambient, true, None, None, None, None, false,
+            ),
+            Cmd::Dispatch { pso, .. } => {
+                let name = pso.binding.as_ref().map(|b| b.name.as_ref());
+                quality_cuts::skip_reason(
+                    shadow, small, ambient, false, name, None, None, None, false,
+                )
+            }
+            Cmd::Draw {
+                binding,
+                targets,
+                call,
+                state,
+                ..
+            } => {
+                let name = binding.as_ref().map(|b| b.name.as_ref());
+                quality_cuts::skip_reason(
+                    shadow,
+                    small,
+                    ambient,
+                    false,
+                    name,
+                    Some(self.attach_shape(targets)),
+                    Some(call),
+                    state.viewport,
+                    false,
+                )
+            }
+            Cmd::Clear { color, depth, .. } => {
+                let color_count = usize::from(color.is_some());
+                let depth_shape = depth
+                    .as_ref()
+                    .and_then(|(t, _, _)| self.backend.texture_shape(t));
+                let attach = quality_cuts::AttachShape {
+                    color_count,
+                    depth: depth_shape,
+                };
+                quality_cuts::skip_reason(
+                    shadow, small, ambient, false, None, Some(attach), None, None, true,
+                )
+                .filter(|k| matches!(k, CutKind::Shadow))
+            }
+            _ => None,
+        }
+    }
+
     fn prep(&self, cmd: &Cmd<B>, ranges: &mut Vec<HeapRange>, check: &mut descriptor_batch::Check) -> Result<Prep<B>, String> {
         let cache_key = if self.cmd_cache_mode.enabled() {
             let pairs_epoch = self.contract.borrow().pairs.epoch;
@@ -5925,6 +6010,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     ONCE.call_once(|| {
                         tracing::warn!("native host drops work: a draw or clear with no render target the host represents (first time)");
                     });
+                }
+                dropped.push(c);
+                continue;
+            }
+            // s337 quality cuts: drop before prep so descriptor mirrors never run for the cmd.
+            #[cfg(target_os = "macos")]
+            if self.quality_cut(c).is_some() {
+                frame_time::count(Metric::CutSkippedCmds, 1);
+                if matches!(c, Cmd::Draw { .. }) {
+                    frame_time::count(Metric::CutSkippedDraws, 1);
                 }
                 dropped.push(c);
                 continue;

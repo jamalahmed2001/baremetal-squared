@@ -2154,6 +2154,10 @@ impl ResourceBackend for Metal {
         MTLResource::allocatedSize(&*t.tex) as u64
     }
 
+    fn texture_shape(&self, t: &Texture) -> Option<(Format, u32, u32)> {
+        Some((t.format, t.tex.width() as u32, t.tex.height() as u32))
+    }
+
     fn create_texture(&self, d: &TextureDesc) -> Result<Texture, String> {
         let td = MTLTextureDescriptor::new();
         td.setTextureType(tex_type(d.dim));

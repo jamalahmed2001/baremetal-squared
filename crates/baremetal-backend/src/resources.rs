@@ -388,6 +388,10 @@ pub trait ResourceBackend: ComputeBackend {
     fn texture_bytes(&self, _tex: &Self::Texture) -> u64 {
         0
     }
+    /// Host format and top-level width/height when the backend knows them (quality cuts, s337).
+    fn texture_shape(&self, _tex: &Self::Texture) -> Option<(Format, u32, u32)> {
+        None
+    }
     fn create_texture_view(
         &self,
         tex: &Self::Texture,
