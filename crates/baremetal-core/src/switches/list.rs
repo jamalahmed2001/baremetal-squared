@@ -351,6 +351,10 @@ super::switches! {
         "A placed view over GPU-written texture memory shows that texture when one host texture can show both";
     PLAIN_READS: Bool = "off", Gpu, Experimental, Number,
         "Read small ranges through the pool's own mapping when possible (#704, review by 2026-12-15)";
+    PERSISTENT_POOL: Enum = "off", Gpu, Experimental, Value,
+        "1: kept host workers (perf cores) instead of per-call scoped spawn; check compares pooled vs scoped (s332)";
+    POOLTABLE_RW: Enum = "off", Gpu, Experimental, Value,
+        "1: PoolTable signature/reads take RwLock shared; check compares shared vs exclusive answers (s332)";
     PRESENT_COMPOSITE: Bool = "off", Gpu, Deprecated, Number,
         "Composites the overlay plane over the picture in a compute pass at present (Windows host only)";
     PRESENT_DELAY_MS: Int = "unset", Gpu, Diagnostic, Value,

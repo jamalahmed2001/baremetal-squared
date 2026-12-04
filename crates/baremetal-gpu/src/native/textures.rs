@@ -4368,11 +4368,27 @@ fn prepare_with(jobs: &[Job], pooled: bool) -> Prepared {
             done.lock().unwrap_or_else(|e| e.into_inner()).push((i, ready));
         }
     };
-    if !(pooled && jobs.len() > 1 && helpers::run(&work)) {
+    let helpers = SYNC_THREADS.min(jobs.len()).saturating_sub(1);
+    let ran = if pooled && jobs.len() > 1 && helpers::run(&work) {
+        true
+    } else {
+        #[cfg(target_os = "macos")]
+        {
+            super::persistent_pool::enabled()
+                && jobs.len() > 1
+                && super::persistent_pool::run(&work)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    };
+    if !ran {
         std::thread::scope(|s| {
-            for _ in 1..SYNC_THREADS.min(jobs.len()) {
-                // Without the thread, the others (this one at least) read its share.
-                let _ = std::thread::Builder::new().name("baremetal texture read".into()).spawn_scoped(s, work);
+            for _ in 0..helpers {
+                let _ = std::thread::Builder::new()
+                    .name("baremetal texture read".into())
+                    .spawn_scoped(s, work);
             }
             work();
         });

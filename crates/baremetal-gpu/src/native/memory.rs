@@ -10,7 +10,7 @@
 //! forward per method; this crate does not depend on `baremetal-hle`.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 #[cfg(target_os = "macos")]
 use std::sync::{Arc, Weak};
 
@@ -144,19 +144,68 @@ impl Inner {
     }
 }
 
+/// `BAREMETAL_POOLTABLE_RW`: shared readers for signatures / covering walks (s332).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PooltableMode {
+    Off,
+    On,
+    Check,
+}
+
+fn pooltable_mode() -> PooltableMode {
+    static MODE: OnceLock<PooltableMode> = OnceLock::new();
+    *MODE.get_or_init(|| match baremetal_core::switches::POOLTABLE_RW.var().as_deref() {
+        Ok("1") => PooltableMode::On,
+        Ok("check") => PooltableMode::Check,
+        _ => PooltableMode::Off,
+    })
+}
+
+fn pooltable_shared() -> bool {
+    matches!(pooltable_mode(), PooltableMode::On | PooltableMode::Check)
+}
+
 /// The title page to pool table. Thread safe: the observer is called from title threads.
 #[derive(Default)]
 pub struct PoolTable {
-    inner: Mutex<Inner>,
+    /// Always an `RwLock`. Off: every access takes the write side (Mutex behaviour). On: reads
+    /// share; mutations and signature-cache fills take write.
+    inner: RwLock<Inner>,
     published_generation: std::sync::atomic::AtomicU64,
     #[cfg(target_os = "macos")]
     mapping_hull: [std::sync::atomic::AtomicUsize; 2],
 }
 
 impl PoolTable {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> RwLockWriteGuard<'_, Inner> {
+        self.inner.write().unwrap_or_else(|e| e.into_inner())
     }
+
+    fn lock_shared(&self) -> impl std::ops::Deref<Target = Inner> + '_ {
+        if pooltable_shared() {
+            Shared::Read(self.inner.read().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            Shared::Write(self.lock())
+        }
+    }
+}
+
+enum Shared<'a> {
+    Read(RwLockReadGuard<'a, Inner>),
+    Write(RwLockWriteGuard<'a, Inner>),
+}
+
+impl std::ops::Deref for Shared<'_> {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        match self {
+            Shared::Read(g) => g,
+            Shared::Write(g) => g,
+        }
+    }
+}
+
+impl PoolTable {
 
     #[cfg(target_os = "macos")]
     pub(super) fn may_intersect_mapping(&self, at: usize, len: usize) -> bool {
@@ -226,7 +275,7 @@ impl PoolTable {
             usize::try_from(addr).ok()?,
             usize::try_from(len.max(1)).ok()?,
         );
-        let g = self.lock();
+        let g = self.lock_shared();
         let (&at, m) = g.maps.range(..=addr).next_back()?;
         if addr >= at + m.len {
             return None;
@@ -252,7 +301,7 @@ impl PoolTable {
     /// pool id, the address of those bytes in the pool's own mapping)`. Mappings of pools the
     /// table does not know are left out, as are empty ones.
     pub fn covering(&self, start: usize, end: usize) -> Vec<(usize, usize, usize, usize)> {
-        let g = self.lock();
+        let g = self.lock_shared();
         let first = g
             .maps
             .range(..start)
@@ -287,7 +336,7 @@ impl PoolTable {
         }
         #[cfg(test)]
         POOL_RANGES_ASKED.with(|n| n.set(n.get() + 1));
-        let g = self.lock();
+        let g = self.lock_shared();
         let start_map = g
             .maps
             .range(..addr)
@@ -332,7 +381,7 @@ impl PoolTable {
         if len == 0 {
             return false;
         }
-        let g = self.lock();
+        let g = self.lock_shared();
         if g.maps
             .range(..addr)
             .next_back()
@@ -354,7 +403,7 @@ impl PoolTable {
             usize::try_from(addr).ok()?,
             usize::try_from(len.max(1)).ok()?,
         );
-        let g = self.lock();
+        let g = self.lock_shared();
         let (&at, m) = g.maps.range(..=addr).next_back()?;
         if addr >= at + m.len {
             return None;
@@ -394,14 +443,6 @@ impl PoolTable {
         use std::hash::{Hash, Hasher};
         let (addr, len) = (usize::try_from(addr).ok()?, usize::try_from(len.max(1)).ok()?);
         let end = addr.checked_add(len)?;
-        let mut g = self.lock();
-        let generation = g.generation;
-        if g.signatures.0 != generation {
-            g.signatures = (generation, Default::default());
-        }
-        if let Some(&known) = g.signatures.1.get(&(addr, len)) {
-            return known;
-        }
         let walk = |g: &Inner| -> Option<u64> {
             let (&at, m) = g.maps.range(..=addr).next_back()?;
             if addr >= at + m.len {
@@ -417,6 +458,53 @@ impl PoolTable {
             }
             Some(h.finish())
         };
+        // Shared read: cache hit without exclusive lock. Miss fills under write.
+        if pooltable_shared() {
+            {
+                let g = self.lock_shared();
+                if g.signatures.0 == g.generation
+                    && let Some(&known) = g.signatures.1.get(&(addr, len))
+                {
+                    let walked = if matches!(pooltable_mode(), PooltableMode::Check) {
+                        walk(&g)
+                    } else {
+                        known
+                    };
+                    if matches!(pooltable_mode(), PooltableMode::Check) && walked != known {
+                        tracing::error!(
+                            addr,
+                            len,
+                            ?known,
+                            ?walked,
+                            "BAREMETAL_POOLTABLE_RW=check: signature cache mismatch"
+                        );
+                        std::process::exit(70);
+                    }
+                    return known;
+                }
+            }
+            let mut g = self.lock();
+            let generation = g.generation;
+            if g.signatures.0 != generation {
+                g.signatures = (generation, Default::default());
+            }
+            if let Some(&known) = g.signatures.1.get(&(addr, len)) {
+                return known;
+            }
+            let signature = walk(&g);
+            if g.signatures.1.len() < 1 << 16 {
+                g.signatures.1.insert((addr, len), signature);
+            }
+            return signature;
+        }
+        let mut g = self.lock();
+        let generation = g.generation;
+        if g.signatures.0 != generation {
+            g.signatures = (generation, Default::default());
+        }
+        if let Some(&known) = g.signatures.1.get(&(addr, len)) {
+            return known;
+        }
         let signature = walk(&g);
         if g.signatures.1.len() < 1 << 16 {
             g.signatures.1.insert((addr, len), signature);
@@ -433,7 +521,7 @@ impl PoolTable {
     /// The title ranges whose mappings changed after generation `since` (merged, sorted), or
     /// `None` when the log no longer reaches back that far.
     pub fn changed_since(&self, since: u64) -> Option<Vec<(usize, usize)>> {
-        let g = self.lock();
+        let g = self.lock_shared();
         if since < g.changes_floor {
             return None;
         }
@@ -457,7 +545,7 @@ impl PoolTable {
     /// The mapping containing title address `addr`, if any, without copying the table.
     pub(super) fn mapping_at(&self, addr: u64) -> Option<super::addr::Mapping> {
         let addr_usize = usize::try_from(addr).ok()?;
-        let g = self.lock();
+        let g = self.lock_shared();
         let (&at, m) = g.maps.range(..=addr_usize).next_back()?;
         if addr_usize - at >= m.len {
             return None;
@@ -475,7 +563,7 @@ impl PoolTable {
 
     /// Every mapping, by title address: `(at, len, pool, offset in the pool)`.
     pub fn mappings(&self) -> (u64, Vec<(usize, usize, PoolInfo, usize)>) {
-        let g = self.lock();
+        let g = self.lock_shared();
         let maps = g
             .maps
             .iter()
@@ -486,7 +574,7 @@ impl PoolTable {
 
     /// Whether a pool was released that [`Self::take_released`] has not handed out yet.
     pub fn released_pending(&self) -> bool {
-        !self.lock().released.is_empty()
+        !self.lock_shared().released.is_empty()
     }
 
     /// Pools released since the last call; the host drops their buffers.
@@ -514,7 +602,7 @@ impl PoolTable {
         let mut inline_len = 0usize;
         let mut extra: Vec<(usize, usize)> = Vec::new();
         {
-            let g = self.lock();
+            let g = self.lock_shared();
             let before = g
                 .maps
                 .range(..addr)
@@ -608,7 +696,7 @@ impl PoolTable {
         if len == 0 {
             return 0;
         }
-        let g = self.lock();
+        let g = self.lock_shared();
         let before = g
             .maps
             .range(..addr)
@@ -1233,6 +1321,28 @@ mod plain_read_tests {
                 if t.read_plain(at + off, &mut out) {
                     assert!(out.iter().all(|&b| b == 6));
                 }
+            }
+        });
+    }
+
+    #[test]
+    fn signature_shared_matches_exclusive_walk() {
+        let pool_bytes = vec![7u8; 0x8000];
+        let title_bytes = vec![0u8; 0x8000];
+        let (t, _) = table_over(&pool_bytes, &title_bytes, 0x8000);
+        let at = title_bytes.as_ptr() as u64;
+        let a = t.signature(at, 0x1000);
+        let b = t.signature(at, 0x1000);
+        assert_eq!(a, b);
+        assert!(a.is_some());
+        // Concurrent readers (RwLock path when on; exclusive when off — must not deadlock).
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..200 {
+                        let _ = std::hint::black_box(t.signature(at, 0x2000));
+                    }
+                });
             }
         });
     }

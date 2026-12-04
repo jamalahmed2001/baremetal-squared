@@ -706,6 +706,35 @@ fn same_record(a: &[u8; 12], b: &[u8; 12]) -> bool {
     words(a) == words(b)
 }
 
+/// Stamp currency without writing `epoch` (pooled remirror select; s332).
+#[cfg(target_os = "macos")]
+fn stamp_current_snap(
+    fixed_null: bool,
+    stamp_memory: u64,
+    stamp_epoch: u64,
+    stamp_resources: Option<(usize, u64)>,
+    memory: u64,
+    epoch: u64,
+    versions: &baremetal_core::fast_hash::HashMap<usize, u64>,
+    epoch_drift_ok: bool,
+) -> bool {
+    if fixed_null {
+        return true;
+    }
+    if stamp_memory != memory {
+        return false;
+    }
+    if stamp_epoch == epoch {
+        return true;
+    }
+    if let Some((key, version)) = stamp_resources
+        && versions.get(&key).copied().unwrap_or(0) == version
+    {
+        return true;
+    }
+    super::remirror_incremental::epoch_drift_is_current(epoch_drift_ok, stamp_resources.map(|_| false))
+}
+
 /// Descriptor bytes alone do not identify a GPU view: streaming can remap the
 /// same title address to another pool slice without changing the descriptor.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3091,39 +3120,164 @@ impl<B: DescriptorBackend> NativeHost<B> {
         quick: &mut Vec<(usize, [u8; 12], Quick)>,
         record_of: impl Fn(usize) -> [u8; 12],
     ) {
-        let mirrored = heap.mirrored.borrow();
-        let pending = heap.pending_mirror.borrow();
+        let indices: Vec<usize> = indices.into_iter().collect();
+        if indices.is_empty() {
+            return;
+        }
+        let records: Vec<[u8; 12]> = indices.iter().map(|&i| record_of(i)).collect();
+        let changed = self.select_changed_indices(heap, &indices, &records, dependencies);
+        #[cfg(target_os = "macos")]
+        if super::persistent_pool::mode().check() {
+            let serial = self.select_changed_indices_serial(heap, &indices, &records, dependencies);
+            if serial != changed {
+                tracing::error!(
+                    serial = serial.len(),
+                    pooled = changed.len(),
+                    "BAREMETAL_PERSISTENT_POOL=check: remirror changed-set mismatch"
+                );
+                std::process::exit(70);
+            }
+        }
         let resources = self.resources.borrow();
         let mut views = None;
-        let mut stamps = mirrored.cursor();
-        for index in indices {
-            let record = record_of(index);
-            let current = match stamps.get(index) {
+        for &i in &changed {
+            let index = indices[i];
+            let record = records[i];
+            #[cfg(target_os = "macos")]
+            {
+                let handle = heap.start + (index * Self::step(heap.kind) as usize) as u64;
+                let step = Self::step(heap.kind) as u64;
+                if super::pipeline::dirty() {
+                    super::guest_dirty::note_scan(handle, step);
+                }
+                if super::remirror_incremental::enabled() {
+                    super::remirror_incremental::note_scan(handle, step);
+                }
+            }
+            let views = views.get_or_insert_with(crate::descriptor::view_records);
+            quick.push((
+                index,
+                record,
+                Self::classify(views.get(record).as_deref().map_err(|&e| e), &resources),
+            ));
+        }
+    }
+
+    /// Indices into `indices`/`records` that need remirror (order preserved). Pure stamp/pending
+    /// compare — no `epoch` Cell writes (those stay on the serial stamp_current path).
+    fn select_changed_indices(
+        &self,
+        heap: &NativeHeap<B>,
+        indices: &[usize],
+        records: &[[u8; 12]],
+        dependencies: table_clean::Dependencies,
+    ) -> Vec<usize> {
+        #[cfg(target_os = "macos")]
+        if super::persistent_pool::enabled() && indices.len() >= 256 {
+            if let Some(parts) = self.select_changed_pooled(heap, indices, records, dependencies) {
+                return parts;
+            }
+        }
+        self.select_changed_indices_serial(heap, indices, records, dependencies)
+    }
+
+    fn select_changed_indices_serial(
+        &self,
+        heap: &NativeHeap<B>,
+        indices: &[usize],
+        records: &[[u8; 12]],
+        dependencies: table_clean::Dependencies,
+    ) -> Vec<usize> {
+        let mirrored = heap.mirrored.borrow();
+        let pending = heap.pending_mirror.borrow();
+        let mut out = Vec::new();
+        for (i, (&index, record)) in indices.iter().zip(records.iter()).enumerate() {
+            let current = match mirrored.get(&index) {
                 Some(stamp) => {
-                    same_record(&stamp.record, &record)
+                    same_record(&stamp.record, record)
                         && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
                 }
-                None => same_record(&record, &[0; 12]),
+                None => same_record(record, &[0; 12]),
             };
             if !current
                 && pending.get(&index)
-                    != Some(&(record, dependencies.memory, dependencies.resources))
+                    != Some(&(*record, dependencies.memory, dependencies.resources))
             {
-                #[cfg(target_os = "macos")]
-                {
-                    let handle = heap.start + (index * Self::step(heap.kind) as usize) as u64;
-                    let step = Self::step(heap.kind) as u64;
-                    if super::pipeline::dirty() {
-                        super::guest_dirty::note_scan(handle, step);
-                    }
-                    if super::remirror_incremental::enabled() {
-                        super::remirror_incremental::note_scan(handle, step);
-                    }
-                }
-                let views = views.get_or_insert_with(crate::descriptor::view_records);
-                quick.push((index, record, Self::classify(views.get(record).as_deref().map_err(|&e| e), &resources)));
+                out.push(i);
             }
         }
+        out
+    }
+
+    #[cfg(target_os = "macos")]
+    fn select_changed_pooled(
+        &self,
+        heap: &NativeHeap<B>,
+        indices: &[usize],
+        records: &[[u8; 12]],
+        dependencies: table_clean::Dependencies,
+    ) -> Option<Vec<usize>> {
+        #[derive(Clone, Copy)]
+        struct Snap {
+            record: [u8; 12],
+            memory: u64,
+            fixed_null: bool,
+            resources: Option<(usize, u64)>,
+            epoch: u64,
+        }
+        let snaps: Vec<Option<Snap>> = {
+            let mirrored = heap.mirrored.borrow();
+            indices
+                .iter()
+                .map(|&index| {
+                    mirrored.get(&index).map(|s| Snap {
+                        record: s.record,
+                        memory: s.memory,
+                        fixed_null: s.fixed_null,
+                        resources: s.resources,
+                        epoch: s.epoch.get(),
+                    })
+                })
+                .collect()
+        };
+        let pending: Vec<Option<([u8; 12], u64, u64)>> = {
+            let p = heap.pending_mirror.borrow();
+            indices.iter().map(|&index| p.get(&index).copied()).collect()
+        };
+        let versions = self.resource_versions.borrow().clone();
+        let epoch_ok = super::remirror_incremental::epoch_drift_ok();
+        let items: Vec<usize> = (0..indices.len()).collect();
+        let chunks = super::persistent_pool::threads().max(1);
+        let parts = super::persistent_pool::map_chunks(&items, chunks, |_, slice| {
+            let mut local = Vec::new();
+            for &i in slice {
+                let record = &records[i];
+                let current = match snaps[i] {
+                    Some(s) => {
+                        same_record(&s.record, record)
+                            && stamp_current_snap(
+                                s.fixed_null,
+                                s.memory,
+                                s.epoch,
+                                s.resources,
+                                dependencies.memory,
+                                dependencies.resources,
+                                &versions,
+                                epoch_ok,
+                            )
+                    }
+                    None => same_record(record, &[0; 12]),
+                };
+                if !current
+                    && pending[i]
+                        != Some((*record, dependencies.memory, dependencies.resources))
+                {
+                    local.push(i);
+                }
+            }
+            local
+        })?;
+        Some(parts.into_iter().flatten().collect())
     }
 
     /// [`Self::mirror_record`] for the two kinds a ring heap's fresh entries mostly are, with
