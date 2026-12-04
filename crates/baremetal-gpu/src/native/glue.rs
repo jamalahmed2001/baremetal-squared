@@ -108,13 +108,20 @@ impl Drop for TitleGuard {
         let may_reclaim = self.may_reclaim_memory();
         let mut ready_memory = Vec::new();
         let mut wake_timer = false;
+        let mut offlock_refresh = false;
         if let Some(guard) = self.guard.as_mut() {
             if !std::thread::panicking()
                 && REFRESH_DUE.swap(false, Ordering::AcqRel)
                 && let Some(t) = guard.as_mut()
             {
-                frame_time::count(Metric::TimerTicks, 1);
-                refresh(&mut t.0);
+                if super::pump_offlock::should_defer() {
+                    // s344: charge Hold* without refresh/pump; flush after unlock (or coalesce).
+                    super::pump_offlock::mark_deferred();
+                    offlock_refresh = true;
+                } else {
+                    frame_time::count(Metric::TimerTicks, 1);
+                    refresh(&mut t.0);
+                }
             }
             if !std::thread::panicking()
                 && may_reclaim
@@ -137,10 +144,43 @@ impl Drop for TitleGuard {
         // Unlock `TITLE` before dropping deferred host memory (`XMemFree` must never run under
         // `TITLE`).
         drop(self.guard.take());
+        if offlock_refresh {
+            flush_deferred_pump();
+        }
         if wake_timer {
             super::timer_wake::wake();
         }
         drop(ready_memory);
+    }
+}
+
+/// After TITLE unlock: run one deferred `refresh` under HoldTimer, unless `submit_now` coalesce
+/// still holds the bit for a single end-of-submit flush.
+fn flush_deferred_pump() {
+    if !super::pump_offlock::take_deferred_for_flush() {
+        return;
+    }
+    struct LeaveFlush;
+    impl Drop for LeaveFlush {
+        fn drop(&mut self) {
+            super::pump_offlock::leave_flush();
+        }
+    }
+    super::pump_offlock::enter_flush();
+    let _leave = LeaveFlush;
+    let mut guard = lock(Metric::HoldTimer);
+    if let Some(t) = guard.as_mut() {
+        frame_time::count(Metric::TimerTicks, 1);
+        refresh(&mut t.0);
+    }
+}
+
+/// Coalesce deferred offlock pumps for the duration of [`submit_now`].
+struct SubmitPumpCoalesce;
+impl Drop for SubmitPumpCoalesce {
+    fn drop(&mut self) {
+        super::pump_offlock::end_coalesce();
+        flush_deferred_pump();
     }
 }
 
@@ -550,6 +590,7 @@ fn start_timer() {
 }
 
 fn refresh(t: &mut MetalTitle) {
+    super::pump_offlock::clear_deferred();
     let fills = t.host.holds_fills();
     let hold_limit = t.hold_limit.is_some() && t.holds();
     let allow = super::timer_wake::allow_timer_refresh_work(fills, hold_limit);
@@ -1067,6 +1108,10 @@ fn submit_now(
     let order_wait = Timer::new(Metric::OrderWait);
     let _order = SUBMIT_ORDER.lock().unwrap_or_else(|e| e.into_inner());
     drop(order_wait);
+    // s344: coalesce REFRESH_DUE offlock flushes across HoldSync takes into one end flush
+    // (submit_synced already pumps under HoldSubmit before we return to the guest).
+    super::pump_offlock::begin_coalesce();
+    let _coalesce = SubmitPumpCoalesce;
     let mut handoff = super::timer_wake::SubmitHandoff::default();
     // Tests share one title and count the uploads of their own `sync_dirty` calls, which another
     // test's submission with textures read but not yet uploaded would upset: there the lock is
@@ -1997,6 +2042,8 @@ fn a_contended_timer_refresh_runs_when_the_current_holder_unlocks() {
     impl Drop for ResetRefresh {
         fn drop(&mut self) {
             REFRESH_DUE.store(false, Ordering::Release);
+            super::pump_offlock::set_test_mode(None);
+            super::pump_offlock::clear_deferred();
         }
     }
     let _reset = ResetRefresh;
@@ -2026,6 +2073,52 @@ fn a_contended_timer_refresh_runs_when_the_current_holder_unlocks() {
         crate::fence::value(fence),
         7,
         "TitleGuard::drop must run refresh() and sync completed fence values when REFRESH_DUE was set"
+    );
+    assert_eq!(crate::object::slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn pump_offlock_refresh_after_unlock_still_syncs_fence() {
+    let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if with_title(|_| ()).is_none() {
+        return;
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REFRESH_DUE.store(false, Ordering::Release);
+            super::pump_offlock::set_test_mode(None);
+            super::pump_offlock::clear_deferred();
+        }
+    }
+    let _reset = Reset;
+    super::pump_offlock::set_test_mode(Some(super::pump_offlock::Mode::On));
+    let iid = crate::object::guid(
+        0x0a753dcf,
+        0xc4d8,
+        0x4b91,
+        [0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76],
+    );
+    let mut fence = std::ptr::null();
+    assert_eq!(
+        crate::fence::create(std::ptr::null(), 0, 0, &iid, &mut fence),
+        crate::object::S_OK
+    );
+    with_title(|t| {
+        t.signal_cpu(fence as usize, 0, 11);
+        assert_eq!(crate::fence::value(fence), 0);
+        REFRESH_DUE.store(true, Ordering::Release);
+    });
+    assert!(!REFRESH_DUE.load(Ordering::Acquire));
+    assert!(
+        !super::pump_offlock::deferred(),
+        "offlock flush after unlock must clear deferred"
+    );
+    assert_eq!(
+        crate::fence::value(fence),
+        11,
+        "PUMP_OFFLOCK must sync fences after unlock before returning to the guest"
     );
     assert_eq!(crate::object::slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence), 0);
 }

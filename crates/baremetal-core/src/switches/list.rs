@@ -391,6 +391,8 @@ super::switches! {
         "Texture probes run in the first submission of each frame only; later ones sync known-dirty textures (Halfwave fork)";
     PROBE_PER_FRAME: Bool = "off", Gpu, Experimental, Number,
         "Hot and blank texture probes share one time budget per presented frame instead of per submission";
+    PUMP_OFFLOCK: Enum = "off", Gpu, Experimental, Value,
+        "1: run REFRESH_DUE title pump after releasing TITLE (coalesce one per submit); check compares locked vs offlock order (s344)";
     RECORD_LOADS: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: reads descriptor table records through kernel calls again instead of plain loads";
     RECT_STAGE_IN: Bool = "on", Gpu, KillSwitch, UnlessZero,

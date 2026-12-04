@@ -232,6 +232,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_PROBES_ASYNC` | bool | off | only 1 | experimental | Runs the off-lock texture probe reads on a worker thread so the submitting thread does not wait (needs `BAREMETAL_SYNC_PROBES_OFFLOCK`) |
 | `BAREMETAL_PROBE_ONCE_A_FRAME` | bool | on | number | kill switch | Texture probes run in the first submission of each frame only; later ones sync known-dirty textures (Halfwave fork) |
 | `BAREMETAL_PROBE_PER_FRAME` | bool | off | number | experimental | Hot and blank texture probes share one time budget per presented frame instead of per submission |
+| `BAREMETAL_PUMP_OFFLOCK` | enum | off | value | experimental | 1: run REFRESH_DUE title pump after releasing TITLE (coalesce one per submit); check compares locked vs offlock order (s344) |
 | `BAREMETAL_RECORD_LOADS` | bool | on | unless 0 | kill switch | 0: reads descriptor table records through kernel calls again instead of plain loads |
 | `BAREMETAL_RECT_STAGE_IN` | bool | on | unless 0 | kill switch | 0: refuses rectangle-list pipelines whose vertex shader takes stage-in attributes, as before |
 | `BAREMETAL_REMIRROR` | bool | on | number | kill switch | 0: a texture made again is no longer shown again by every heap entry that showed it |

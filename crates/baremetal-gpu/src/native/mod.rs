@@ -83,6 +83,8 @@ pub(crate) mod hist;
 #[cfg(target_os = "macos")]
 pub(crate) mod persistent_pool;
 #[cfg(target_os = "macos")]
+mod pump_offlock;
+#[cfg(target_os = "macos")]
 mod sync_apply_fast;
 #[cfg(target_os = "macos")]
 mod owned_stream_check;
