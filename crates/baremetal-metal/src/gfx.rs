@@ -14,7 +14,9 @@ pub(crate) mod ambient;
 pub(crate) mod metalfx_check;
 pub mod metalfx_upscale;
 mod buffer_batch;
+mod clear_fold;
 mod compute_barriers;
+mod store_elide;
 pub use compute_barriers::track_compute_hazards;
 pub(crate) mod compute_dependencies;
 mod compute_hazards;
@@ -2652,6 +2654,28 @@ fn mesh_crash_key(d: &RenderPipelineDesc<'_>, m: &MeshPipelineDesc<'_>, target: 
     }
 }
 
+/// Identity of a render attachment subresource: root texture plus relative level/slice and view shape.
+/// A root target and a view of its first level/slice share a key so `BAREMETAL_MERGE_SAME_TARGETS` can merge them.
+fn attachment_key(t: &Texture) -> (usize, u64, u64, u64, u64, u64, u64) {
+    let (root, level, slice) = match t.tex.parentTexture() {
+        Some(p) => (
+            Retained::as_ptr(&p) as usize,
+            t.tex.parentRelativeLevel() as u64,
+            t.tex.parentRelativeSlice() as u64,
+        ),
+        None => (Retained::as_ptr(&t.tex) as usize, 0, 0),
+    };
+    (
+        root,
+        level,
+        slice,
+        t.tex.pixelFormat().0 as u64,
+        t.tex.textureType().0 as u64,
+        t.tex.mipmapLevelCount() as u64,
+        t.tex.arrayLength() as u64,
+    )
+}
+
 impl GraphicsBackend for Metal {
     type RenderPipeline = RenderPipeline;
 
@@ -2677,6 +2701,10 @@ impl GraphicsBackend for Metal {
 
     fn render_pipeline_targetless(&self, p: &RenderPipeline) -> bool {
         p.targetless
+    }
+
+    fn same_attachment(&self, a: &Texture, b: &Texture) -> bool {
+        a.target_layers == b.target_layers && attachment_key(a) == attachment_key(b)
     }
 
     fn name_render_pipeline(&self, p: &RenderPipeline, name: &str) {
@@ -2808,7 +2836,17 @@ impl GraphicsBackend for Metal {
         };
         let mut first = 0;
         let mut wave_has_render = false;
+        // Fold within one command buffer only: with `BAREMETAL_PASSES_PER_BUFFER=N` a clear in
+        // piece k and its draw in piece k+1 must stay separate (different CBs / owed fills).
+        let fold_clears = self.fold_render_clears && !fence_on_barrier
+            && order.is_none_or(|o| o.single.is_some());
+        let store_elide = baremetal_core::switch_on!(baremetal_core::switches::METAL_STORE_ELIDE)
+            .then(|| store_elide::plan(&work.passes));
+        let mut first_unfolded_pass = 0;
         for (n, pass) in work.passes.iter().enumerate() {
+            if n < first_unfolded_pass {
+                continue;
+            }
             compute_barriers::order_before_pass(order, pass, &mut wave_has_render);
             let encoded = match pass {
                 Pass::Compute(dispatches) => {
@@ -2831,7 +2869,28 @@ impl GraphicsBackend for Metal {
                 }
                 Pass::Render(rp) => {
                     let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
-                    self.encode_render(&cb, rp, set_on_queue, order, &mut attached_heaps)
+                    let elide_at = |i: usize| store_elide.as_ref().and_then(|p| p.get(i));
+                    if fold_clears
+                        && rp.draws.is_empty()
+                        && let Some((offset, draw, loads)) = clear_fold::next_draw(&work.passes[n..])
+                        && (per == 0 || n / per == (n + offset) / per)
+                        && self
+                            .encode_render(
+                                &cb,
+                                draw,
+                                set_on_queue,
+                                order,
+                                &mut attached_heaps,
+                                Some(&loads),
+                                elide_at(n + offset),
+                            )
+                            .is_ok()
+                    {
+                        first_unfolded_pass = n + offset + 1;
+                        Ok(())
+                    } else {
+                        self.encode_render(&cb, rp, set_on_queue, order, &mut attached_heaps, None, elide_at(n))
+                    }
                 }
                 Pass::Blit(ops) => {
                     let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);
@@ -5435,6 +5494,8 @@ impl Metal {
             set_on_queue,
             order,
             attached_heaps,
+            None,
+            None,
         )?;
         let scratch = &scratch;
         let copies: Vec<_> = regions
@@ -5463,6 +5524,8 @@ impl Metal {
         set_on_queue: bool,
         order: Ordering<'_>,
         attached_heaps: &mut Vec<*const Heap>,
+        folded: Option<&clear_fold::ClearLoads>,
+        elide: Option<&store_elide::StoreElide>,
     ) -> Result<(), String> {
         // Attachments must agree in sample count. Their sizes may differ (a 1920x1080 colour
         // target over a 3840x2160 depth target in the title's story load): the console draws into
@@ -5537,8 +5600,9 @@ impl Metal {
             // SAFETY: colour attachment index below 8.
             let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
             a.setTexture(Some(&c.texture.tex));
-            a.setStoreAction(MTLStoreAction::Store);
-            match c.clear {
+            let skip_store = elide.is_some_and(|e| e.color.get(i).copied().unwrap_or(false));
+            a.setStoreAction(if skip_store { MTLStoreAction::DontCare } else { MTLStoreAction::Store });
+            match c.clear.or_else(|| folded.and_then(|loads| loads.color[i])) {
                 Some(v) => {
                     a.setLoadAction(MTLLoadAction::Clear);
                     a.setClearColor(MTLClearColor {
@@ -5612,8 +5676,12 @@ impl Metal {
         if let Some(dp) = &rp.depth {
             let a = desc.depthAttachment();
             a.setTexture(Some(&dp.texture.tex));
-            a.setStoreAction(MTLStoreAction::Store);
-            match dp.clear {
+            a.setStoreAction(if elide.is_some_and(|e| e.depth) {
+                MTLStoreAction::DontCare
+            } else {
+                MTLStoreAction::Store
+            });
+            match dp.clear.or_else(|| folded.and_then(|loads| loads.depth)) {
                 Some(v) => {
                     a.setLoadAction(MTLLoadAction::Clear);
                     a.setClearDepth(v as f64);
@@ -5624,8 +5692,12 @@ impl Metal {
             if dp.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8 {
                 let a = desc.stencilAttachment();
                 a.setTexture(Some(&dp.texture.tex));
-                a.setStoreAction(MTLStoreAction::Store);
-                match dp.clear_stencil {
+                a.setStoreAction(if elide.is_some_and(|e| e.stencil) {
+                    MTLStoreAction::DontCare
+                } else {
+                    MTLStoreAction::Store
+                });
+                match dp.clear_stencil.or_else(|| folded.and_then(|loads| loads.stencil)) {
                     Some(v) => {
                         a.setLoadAction(MTLLoadAction::Clear);
                         a.setClearStencil(u32::from(v));
@@ -6636,13 +6708,8 @@ mod render_target_tests {
         }
     }
 
-    /// Draws one pass of `draws` (each a full-viewport triangle) into `target`, and `depth`
-    /// cleared to 1.
-    fn draw_triangles(metal: &Metal, target: &Texture, depth: Option<&Texture>, clear: Option<[f64; 4]>, draws: &[(&RenderPipeline, DrawState)]) {
-        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
-        let queue = metal.create_queue().unwrap();
-        let fence = metal.create_fence(0).unwrap();
-        let passes = [Pass::Render(RenderPass {
+    fn triangle_pass<'a>(target: &'a Texture, depth: Option<&'a Texture>, clear: Option<[f64; 4]>, draws: &[(&'a RenderPipeline, DrawState)]) -> RenderPass<'a, Metal> {
+        RenderPass {
             color: vec![ColorTarget { texture: target, clear }],
             depth: depth.map(|texture| DepthTarget { texture, clear: Some(1.0), clear_stencil: None }),
             draws: draws.iter().map(|&(pipeline, state)| Draw {
@@ -6667,13 +6734,222 @@ mod render_target_tests {
                 count: None,
             }).collect(),
             barrier_before: true,
-        })];
+        }
+    }
+
+    /// Draws one pass of `draws` (each a full-viewport triangle) into `target`, and `depth`
+    /// cleared to 1.
+    fn draw_triangles(metal: &Metal, target: &Texture, depth: Option<&Texture>, clear: Option<[f64; 4]>, draws: &[(&RenderPipeline, DrawState)]) {
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        let passes = [Pass::Render(triangle_pass(target, depth, clear, draws))];
         metal.submit_passes(&queue, &PassSubmission {
             passes: &passes,
             waits: &[],
             signals: &[(&fence, 1)],
         }).expect("draw green triangles");
         assert!(metal.wait(&fence, 1, 2000), "draw did not complete");
+    }
+
+    #[test]
+    fn folding_consecutive_render_clears_preserves_color_and_depth() {
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let mut metal = Metal::new().expect("Metal device").with_pass_timing();
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        let pipeline = green_pipeline(&metal, true, Some(MTLCompareFunction::Less));
+        let texture = |format| {
+            let mut desc = TextureDesc::d2(format, 16, 16);
+            desc.render_target = true;
+            metal.create_texture(&desc).unwrap()
+        };
+        let color = texture(Format::Rgba8Unorm);
+        let depth = texture(Format::D32Float);
+        let mut seed = triangle_pass(&color, Some(&depth), Some([0.0, 0.0, 1.0, 1.0]), &[]);
+        seed.depth.as_mut().unwrap().clear = Some(0.0);
+        let first_color = triangle_pass(&color, None, Some([1.0, 1.0, 0.0, 1.0]), &[]);
+        let mut clear_color = triangle_pass(&color, None, Some([1.0, 0.0, 0.0, 1.0]), &[]);
+        clear_color.barrier_before = false;
+        let mut clear_depth = triangle_pass(&color, Some(&depth), None, &[]);
+        clear_depth.color.clear();
+        clear_depth.barrier_before = false;
+        let state = DrawState { scissor: Some([0, 0, 8, 16]), ..Default::default() };
+        let mut draw = triangle_pass(&color, Some(&depth), None, &[(&pipeline, state)]);
+        draw.depth.as_mut().unwrap().clear = None;
+        assert!(clear_fold::loads([&clear_color, &clear_depth], &draw).is_none(), "honor a recorded barrier");
+        draw.barrier_before = false;
+        assert!(clear_fold::loads([&clear_color, &clear_depth], &draw).is_some());
+        let heap = metal.create_heap(HeapKind::Resource, 1).unwrap();
+        metal.write_texture(&heap, 0, &color, 0.0);
+        let ranges = [crate::backend::HeapRange {
+            start: 0,
+            end: 1,
+            writes: false,
+            fragment: true,
+            pool_pairs: false,
+        }];
+        draw.draws[0].heaps.resource = Some(&heap);
+        draw.draws[0].heap_access = HeapAccess {
+            all_stages: 0,
+            all_writes: false,
+            ranges: &ranges,
+            ranges_complete: true,
+            guest_descriptors: false,
+            buffer_only: false,
+        };
+        assert!(clear_fold::loads([&clear_color, &clear_depth], &draw).is_none(), "a shader can read the cleared attachment");
+        draw.draws[0].heaps.resource = None;
+        draw.draws[0].heap_access = HeapAccess::default();
+        let passes = [
+            Pass::Render(seed),
+            Pass::Render(first_color),
+            Pass::Render(clear_color),
+            Pass::Render(clear_depth),
+            Pass::Render(draw),
+        ];
+        assert!(clear_fold::next_draw(&passes).is_none(), "a barrier cuts the clear run");
+        assert_eq!(clear_fold::next_draw(&passes[1..]).map(|(next, _, _)| next), Some(3));
+        let mut images = [[0u8; 16 * 16 * 4]; 2];
+        let mut clears_before_fold = 0u64;
+        for (i, pixels) in images.iter_mut().enumerate() {
+            metal.fold_render_clears = i > 0;
+            let value = i as u64 + 1;
+            metal.submit_passes(&queue, &PassSubmission {
+                waits: &[], passes: &passes, signals: &[(&fence, value)],
+            }).unwrap();
+            assert!(metal.wait(&fence, value, 2000));
+            if let Some(timing) = &metal.pass_timing {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let keys = loop {
+                    let (keys, buffers) = timing.snapshot();
+                    if buffers == value {
+                        break keys;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "missing timestamps for submission {value}");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                };
+                let clears = keys.iter().find(|(key, _, _)| key == "render 0 draws").map(|(_, n, _)| *n).unwrap_or(0);
+                if i == 0 {
+                    assert!(clears >= 3, "unfolded clears sampled ({clears})");
+                    clears_before_fold = clears;
+                } else {
+                    assert_eq!(clears, clears_before_fold + 1, "folded submission must add only its seed clear");
+                }
+            }
+            metal.read_texture(&color, 0, 0, pixels, 16 * 4, 0);
+        }
+        assert_eq!(images[0], images[1]);
+        for (i, pixel) in images[1].as_chunks::<4>().0.iter().enumerate() {
+            let expected = if i % 16 < 8 { [0, 255, 0, 255] } else { [255, 0, 0, 255] };
+            assert_eq!(*pixel, expected);
+        }
+    }
+
+    #[test]
+    fn folding_render_clears_works_inside_a_passes_per_buffer_piece() {
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let mut metal = Metal::new().expect("Metal device").with_pass_timing().with_passes_per_buffer(8);
+        metal.fold_render_clears = true;
+        let queue = metal.create_queue().unwrap();
+        let fence = metal.create_fence(0).unwrap();
+        let pipeline = green_pipeline(&metal, true, None);
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 16, 16);
+        desc.render_target = true;
+        let color = metal.create_texture(&desc).unwrap();
+        let mut clear = triangle_pass(&color, None, Some([1.0, 0.0, 0.0, 1.0]), &[]);
+        clear.barrier_before = false;
+        let mut draw = triangle_pass(&color, None, None, &[(&pipeline, DrawState::default())]);
+        draw.barrier_before = false;
+        let passes = [Pass::Render(clear), Pass::Render(draw)];
+        assert_eq!(clear_fold::next_draw(&passes).map(|(n, _, _)| n), Some(1));
+        metal
+            .submit_passes(
+                &queue,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &passes,
+                    signals: &[(&fence, 1)],
+                },
+            )
+            .unwrap();
+        assert!(metal.wait(&fence, 1, 2000));
+        if let Some(timing) = &metal.pass_timing {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let keys = loop {
+                let (keys, buffers) = timing.snapshot();
+                if buffers == 1 {
+                    break keys;
+                }
+                assert!(std::time::Instant::now() < deadline, "missing timestamps");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            let clear_only = keys.iter().find(|(key, _, _)| key == "render 0 draws").map(|(_, n, _)| *n).unwrap_or(0);
+            assert_eq!(clear_only, 0, "clear must fold into the draw inside the piece");
+        }
+        let mut pixels = [0u8; 16 * 16 * 4];
+        metal.read_texture(&color, 0, 0, &mut pixels, 16 * 4, 0);
+        assert!(pixels.as_chunks::<4>().0.iter().any(|p| *p == [0, 255, 0, 255]));
+    }
+
+    #[test]
+    fn store_elide_marks_attachment_cleared_by_the_next_pass() {
+        let metal = Metal::new().expect("Metal device");
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        desc.render_target = true;
+        let color = metal.create_texture(&desc).unwrap();
+        let other = metal.create_texture(&desc).unwrap();
+        let draw = triangle_pass(&color, None, None, &[]);
+        let clear = triangle_pass(&color, None, Some([0.0; 4]), &[]);
+        let unrelated = triangle_pass(&other, None, Some([1.0; 4]), &[]);
+        let plan = store_elide::plan(&[
+            Pass::Render(draw),
+            Pass::Render(clear),
+            Pass::Render(unrelated),
+        ]);
+        assert!(plan[0].color[0], "next pass clears this colour");
+        assert!(!plan[1].color[0], "next clear is a different target");
+        assert!(!plan[2].color[0], "last pass has no follower");
+    }
+
+    #[test]
+    fn views_of_the_same_level_are_the_same_attachment() {
+        let metal = Metal::new().expect("Metal device");
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        desc.dim = TexDim::D2Array;
+        desc.depth_or_layers = 2;
+        desc.mips = 2;
+        desc.render_target = true;
+        let texture = metal.create_texture(&desc).unwrap();
+        let other = metal.create_texture(&desc).unwrap();
+        let view = |t: &Texture, mip, slice| {
+            metal.create_texture_view(t, &ViewDesc {
+                format: Format::Rgba8Unorm,
+                dim: None,
+                mips: (mip, 1),
+                slices: (slice, 1),
+                swizzle: ViewDesc::IDENTITY,
+            }).unwrap()
+        };
+        let (a, b) = (view(&texture, 0, 1), view(&texture, 0, 1));
+        assert!(metal.same_attachment(&a, &b), "one level and slice through two views");
+        assert!(metal.same_attachment(&a, &a));
+        assert!(!metal.same_attachment(&a, &view(&texture, 1, 1)), "another level");
+        assert!(!metal.same_attachment(&a, &view(&texture, 0, 0)), "another slice");
+        assert!(!metal.same_attachment(&a, &view(&other, 0, 1)), "another texture");
+        assert!(!metal.same_attachment(&texture, &other));
+        let mut plain = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        plain.render_target = true;
+        let root = metal.create_texture(&plain).unwrap();
+        let root_view = metal.create_texture_view(&root, &ViewDesc {
+            format: Format::Rgba8Unorm,
+            dim: None,
+            mips: (0, 1),
+            slices: (0, 1),
+            swizzle: ViewDesc::IDENTITY,
+        }).unwrap();
+        assert!(metal.same_attachment(&root, &root_view), "root and view of mip0/slice0");
+        assert!(!metal.same_attachment(&texture, &view(&texture, 0, 0)), "full array root vs one slice");
     }
 
     #[test]

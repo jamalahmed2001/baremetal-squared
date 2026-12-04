@@ -1805,14 +1805,15 @@ impl<B: GraphicsBackend> Clone for Targets<B> {
 
 impl<B: GraphicsBackend> Targets<B> {
     pub(super) fn same(&self, o: &Targets<B>) -> bool {
+        self.same_by(o, Rc::ptr_eq)
+    }
+
+    /// [`Targets::same`] with `eq` deciding whether two attachments are the same.
+    pub(super) fn same_by(&self, o: &Targets<B>, eq: impl Fn(&Rc<B::Texture>, &Rc<B::Texture>) -> bool) -> bool {
         self.color.len() == o.color.len()
-            && self
-                .color
-                .iter()
-                .zip(&o.color)
-                .all(|(a, b)| Rc::ptr_eq(a, b))
+            && self.color.iter().zip(&o.color).all(|(a, b)| eq(a, b))
             && match (&self.depth, &o.depth) {
-                (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                (Some(a), Some(b)) => eq(a, b),
                 (None, None) => true,
                 _ => false,
             }

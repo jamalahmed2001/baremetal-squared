@@ -41,6 +41,8 @@ pub struct Metal {
     pub(crate) encoder_status: bool,
     /// An explicit command-buffer pass limit, including 0 for no limit.
     passes_per_buffer: Option<usize>,
+    /// `BAREMETAL_METAL_FOLD_RENDER_CLEARS=1`: fold clear-only render passes into the next draw.
+    pub(crate) fold_render_clears: bool,
     frame_overlap: bool,
     /// `BAREMETAL_METAL_REQUEST_RESIDENCY=1`: each heap's set asks to stay resident between the
     /// command buffers that use it (`requestResidency` after each commit), instead of being made
@@ -605,6 +607,7 @@ impl Metal {
                 .var()
                 .ok()
                 .map(|v| v.parse().unwrap_or(0)),
+            fold_render_clears: baremetal_core::switches::METAL_FOLD_RENDER_CLEARS.on(),
             frame_overlap: baremetal_core::switches::FRAME_OVERLAP.on(),
             request_residency: baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
             committed: Default::default(),

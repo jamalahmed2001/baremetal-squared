@@ -284,6 +284,8 @@ super::switches! {
         "A GPU-writable texture made after a submission's sync takes its first upload before that submission's work";
     MAGENTA: Bool = "off", Gpu, Diagnostic, Set,
         "Fills new render targets with magenta, so a target never drawn into stays magenta";
+    MERGE_SAME_TARGETS: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: adjacent draws on one texture level through two view objects (or a root and its view) share a pass (#745 C1.2, review by 2026-12-16)";
     MEMORY_TABLE_FAST: Enum = "off", Gpu, Experimental, Value,
         "1 builds page tables per mapping run without per-page lookups. verify compares legacy (#1, expires 2026-12-17)";
     MESH_FIT: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -570,10 +572,14 @@ super::switches! {
         "Chains passes with two-wave fence lists so compute and render passes with no barrier between them overlap";
     FRAME_OVERLAP: Bool = "off", Metal, Experimental, OnlyOne,
         "Commit half of a 16+ pass submission before encoding the rest (#23, expires 2026-12-16)";
+    METAL_FOLD_RENDER_CLEARS: Bool = "off", Metal, Experimental, OnlyOne,
+        "Folds full clears into the next draw pass when attachments and order match; works with PASSES_PER_BUFFER when clear and draw share a piece (#23, review by 2026-12-15)";
     METAL_REQUEST_RESIDENCY: Bool = "off", Metal, Experimental, Number,
         "Each heap's residency set calls requestResidency after each commit instead of being made resident again";
     METAL_RESIDENCY_SETS: Enum = "auto", Metal, Experimental, Value,
         "0: per encoder; heap: heap sets; other: +pool >16 GiB. Unset: heap 32 GiB+, pool 48 GiB+ (#530, review by 2026-12-15)";
+    METAL_STORE_ELIDE: Bool = "off", Metal, Experimental, OnlyOne,
+        "Store DontCare on a render attachment when the next pass clears that same attachment (#290, review by 2026-12-17)";
     MSC_DYLIB: String = "/usr/local/lib/libmetalirconverter.dylib", Metal, Stable, Value,
         "Path to the Metal Shader Converter library; unset or empty uses the installed default";
     MSC_TARGET: Enum = "off", Metal, Experimental, Value,
