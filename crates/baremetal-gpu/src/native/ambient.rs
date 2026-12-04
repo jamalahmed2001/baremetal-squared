@@ -359,6 +359,30 @@ pub(super) fn warn_missing(stage: AmbientStage) {
     }
 }
 
+/// Drop title ambient work (+ skip stand-in) when `BAREMETAL_CUT_AMBIENT=1` (s339).
+fn cut_recorded(l: &mut MetalList, previous_len: usize) -> bool {
+    if !super::quality_cuts::cut_ambient() {
+        return false;
+    }
+    let had_draw = l.list.cmds_since_include_draw(previous_len);
+    let removed = l.list.truncate_cmds(previous_len);
+    if removed > 0 {
+        baremetal_metal::frame_time::count(
+            baremetal_metal::frame_time::Metric::CutSkippedCmds,
+            removed as u64,
+        );
+        if had_draw {
+            baremetal_metal::frame_time::count(
+                baremetal_metal::frame_time::Metric::CutSkippedDraws,
+                1,
+            );
+        }
+    }
+    // Stand-in itself is not recorded; count one skipped ambient cmd for visibility.
+    baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::CutSkippedCmds, 1);
+    true
+}
+
 pub(super) fn after(
     l: &mut MetalList,
     previous_len: usize,
@@ -370,6 +394,9 @@ pub(super) fn after(
     };
     if let Role::Alpha(scale) = role {
         if pso.is_some() && !empty_dispatch {
+            if cut_recorded(l, previous_len) {
+                return;
+            }
             l.list.ambient_after(
                 Request {
                     stage: AmbientStage::Alpha,
@@ -425,6 +452,9 @@ pub(super) fn after(
             return warn_missing(stage);
         };
         output = Some((slot, binding.entry));
+    }
+    if cut_recorded(l, previous_len) {
+        return;
     }
     l.list.ambient_after(
         Request {

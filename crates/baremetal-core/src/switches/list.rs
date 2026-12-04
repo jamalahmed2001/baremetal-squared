@@ -215,6 +215,10 @@ super::switches! {
         "Clears heap entries of a copy a newer placed view covers; 0 keeps them";
     CUT_AMBIENT: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: skip host ambient cmds and title ambient-hash draws/dispatches before prep (s337)";
+    CUT_HASHES: List = "unset", Gpu, Experimental, Value,
+        "Comma list of 16-digit shader hashes; skip those draws/dispatches before prep (s339)";
+    CUT_HASHES_FILE: String = "unset", Gpu, Experimental, Value,
+        "File of 16-digit shader hashes (comma/newline); same cut as CUT_HASHES (s339)";
     CUT_LOD: Float = "unset", Gpu, Experimental, Value,
         "Add this many mips to every texture SRV minLOD clamp (cheaper sampling, s337)";
     CUT_SHADOW: Enum = "off", Gpu, Experimental, Value,
@@ -285,6 +289,10 @@ super::switches! {
         "Limits non-screen Metal graphics pipeline waits per frame after frame 300 (milliseconds, #627)";
     GUESS_GRAPHICS: Bool = "off", Gpu, Experimental, Set,
         "Builds slot 0x1c8 pipelines from their shader pieces with guessed state instead of no shaders";
+    HIST: Bool = "off", Gpu, Diagnostic, OnlyOne,
+        "1: print top-40 shader hash histogram at HIST_FRAME and every 1000 frames (s339)";
+    HIST_FRAME: Int = "3000", Gpu, Diagnostic, Value,
+        "Frame token of the first BAREMETAL_HIST table (default 3000)";
     HOLD_LIMIT: Int = "unset", Gpu, Experimental, Value,
         "Seconds a held queue head waits before its wait is broken; unset, 0 or not a number: never";
     HOLD_UNTIL_FENCE: Bool = "off", Gpu, Experimental, OnlyOne,

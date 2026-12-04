@@ -5510,6 +5510,39 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     #[cfg(target_os = "macos")]
+    fn hist_note(&self, cmd: &Cmd<B>) {
+        use super::hist::{self, Kind};
+        if !hist::enabled() {
+            return;
+        }
+        let frame = crate::frame::current();
+        match cmd {
+            Cmd::Dispatch { pso, .. } => {
+                let name = pso.binding.as_ref().map(|b| b.name.as_ref()).unwrap_or("");
+                let hash = hist::primary_hash(name);
+                let (root, cost) = hist::root_table_size(pso.binding.as_ref());
+                hist::note(frame, &hash, Kind::Compute, root, cost, None);
+            }
+            Cmd::Draw {
+                binding, targets, ..
+            } => {
+                let name = binding.as_ref().map(|b| b.name.as_ref()).unwrap_or("");
+                let hash = hist::primary_hash(name);
+                let (root, cost) = hist::root_table_size(binding.as_deref());
+                hist::note(
+                    frame,
+                    &hash,
+                    Kind::Draw,
+                    root,
+                    cost,
+                    Some(self.attach_shape(targets)),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     fn quality_cut(&self, cmd: &Cmd<B>) -> Option<super::quality_cuts::CutKind> {
         use super::quality_cuts::{self, CutKind};
         if !quality_cuts::any_cut_on() {
@@ -6014,7 +6047,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 dropped.push(c);
                 continue;
             }
-            // s337 quality cuts: drop before prep so descriptor mirrors never run for the cmd.
+            #[cfg(target_os = "macos")]
+            self.hist_note(c);
+            // s337/s339 quality cuts: drop before prep so descriptor mirrors never run for the cmd.
             #[cfg(target_os = "macos")]
             if self.quality_cut(c).is_some() {
                 frame_time::count(Metric::CutSkippedCmds, 1);

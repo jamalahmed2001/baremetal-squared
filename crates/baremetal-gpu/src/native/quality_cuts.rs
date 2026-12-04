@@ -1,6 +1,7 @@
-//! `BAREMETAL_CUT_*`: skip shadow/small/ambient cmds before prep/remirror (s337).
+//! `BAREMETAL_CUT_*`: skip shadow/small/ambient/hash cmds before prep/remirror (s337/s339).
 
 use baremetal_backend::resources::{DrawCall, Format, Viewport};
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 /// How `BAREMETAL_CUT_SHADOW` selects depth-only D16 work.
@@ -52,6 +53,7 @@ pub(super) enum CutKind {
     Shadow,
     Small,
     Ambient,
+    Hash,
 }
 
 /// Parse `BAREMETAL_CUT_SHADOW`: unset/`0` off, `far` far cascades, anything else on (all).
@@ -124,11 +126,71 @@ pub(super) fn lod_bias() -> f32 {
     *V.get_or_init(|| lod_bias_from(baremetal_core::switches::CUT_LOD.var().ok().as_deref()))
 }
 
+/// 16-digit hex hashes from a comma list (and optional file).
+pub(super) fn parse_hash_list(raw: &str) -> HashSet<String> {
+    raw.split(|c| c == ',' || c == ';' || c == '\n' || c == ' ')
+        .map(str::trim)
+        .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+fn cut_hashes_load() -> HashSet<String> {
+    let mut set = HashSet::new();
+    if let Ok(v) = baremetal_core::switches::CUT_HASHES.var() {
+        set.extend(parse_hash_list(&v));
+    }
+    if let Ok(path) = baremetal_core::switches::CUT_HASHES_FILE.var() {
+        let path = path.trim();
+        if !path.is_empty()
+            && let Ok(text) = std::fs::read_to_string(path)
+        {
+            set.extend(parse_hash_list(&text));
+        }
+    }
+    set
+}
+
+pub(super) fn cut_hashes() -> &'static HashSet<String> {
+    static V: OnceLock<HashSet<String>> = OnceLock::new();
+    V.get_or_init(cut_hashes_load)
+}
+
+/// Hashes named by `BAREMETAL_AMBIENT_*_PASS` defaults + env (console and stream).
+fn ambient_hash_set() -> &'static HashSet<String> {
+    static V: OnceLock<HashSet<String>> = OnceLock::new();
+    V.get_or_init(|| {
+        // Defaults from docs/switches/BAREMETAL_AMBIENT.md and ambient.rs (both profiles).
+        let mut set = parse_hash_list(
+            "546300fd7f197dfe,34fb51b8a0312e82,2843d1ad7bad2a96,6fad2980c2774c90,\
+             816c71f1835ba589,a7cfe758751c20aa,0b922bb75dab88ed,\
+             bbdaa9795ee289a6,7642806bb14db28e",
+        );
+        for key in [
+            "BAREMETAL_AMBIENT_PASS",
+            "BAREMETAL_AMBIENT_REFLECT_PASS",
+            "BAREMETAL_AMBIENT_SKY_PASS",
+            "BAREMETAL_AMBIENT_RADIANCE_PASS",
+            "BAREMETAL_AMBIENT_AIR_PASS",
+        ] {
+            if let Ok(v) = std::env::var(key) {
+                // `hash` or `hash:table.entry`
+                let hash = v.split(':').next().unwrap_or("").trim();
+                if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    set.insert(hash.to_ascii_lowercase());
+                }
+            }
+        }
+        set
+    })
+}
+
 pub(super) fn any_cut_on() -> bool {
     !matches!(shadow_cut(), ShadowCut::Off)
         || small_draws_threshold().is_some()
         || cut_ambient()
         || lod_bias() > 0.0
+        || !cut_hashes().is_empty()
 }
 
 /// Whether a depth-only D16 target of size `w`×`h` is cut by `mode`.
@@ -175,7 +237,7 @@ fn viewport_area(viewport: Option<Viewport>) -> Option<u32> {
     Some((v.width * v.height) as u32)
 }
 
-/// Tiny decoration / far footprint. Never true for large primitives into main colour / G-buffer.
+/// Tiny mesh always cuts; tiny viewport alone keeps large G-buffer work (s339).
 pub(super) fn cut_small_draw(
     threshold: u32,
     attach: AttachShape,
@@ -185,33 +247,43 @@ pub(super) fn cut_small_draw(
     let Some((per_instance, total)) = draw_sizes(call) else {
         return false;
     };
-    let tiny = per_instance < threshold
-        || total < threshold
-        || viewport_area(viewport).is_some_and(|a| a < threshold);
-    if !tiny {
+    let mesh_tiny = per_instance < threshold || total < threshold;
+    if mesh_tiny {
+        return true;
+    }
+    let viewport_tiny = viewport_area(viewport).is_some_and(|a| a < threshold);
+    if !viewport_tiny {
         return false;
     }
-    // Keep large G-buffer / character work even when the viewport happened to be tiny.
+    // Keep large G-buffer / character work when only the viewport happened to be tiny.
     if attach.main_colour_or_gbuffer() && total >= threshold {
         return false;
     }
     true
 }
 
-/// Known ambient / indirect / sky stand-in hashes (console + stream profiles).
-const AMBIENT_HASHES: &[&str] = &[
-    "546300fd7f197dfe",
-    "34fb51b8a0312e82",
-    "2843d1ad7bad2a96",
-    "6fad2980c2774c90",
-    "816c71f1835ba589",
-    "a7cfe758751c20aa",
-    "0b922bb75dab88ed",
-];
-
 pub(super) fn binding_is_ambient(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    AMBIENT_HASHES.iter().any(|h| lower.contains(h))
+    let set = ambient_hash_set();
+    if set.iter().any(|h| lower.contains(h)) {
+        return true;
+    }
+    // Also accept bare 16-hex tokens (prewarm / multi-stage names).
+    lower
+        .split(|c: char| !c.is_ascii_hexdigit())
+        .any(|tok| tok.len() == 16 && set.contains(tok))
+}
+
+pub(super) fn binding_in_cut_hashes(name: &str) -> bool {
+    let set = cut_hashes();
+    if set.is_empty() {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    set.iter().any(|h| lower.contains(h))
+        || lower
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .any(|tok| tok.len() == 16 && set.contains(tok))
 }
 
 /// Why a command is dropped before prep, if at all.
@@ -226,6 +298,11 @@ pub(super) fn skip_reason(
     viewport: Option<Viewport>,
     is_clear: bool,
 ) -> Option<CutKind> {
+    if let Some(name) = binding_name
+        && binding_in_cut_hashes(name)
+    {
+        return Some(CutKind::Hash);
+    }
     if ambient && (is_ambient_cmd || binding_name.is_some_and(binding_is_ambient)) {
         return Some(CutKind::Ambient);
     }
@@ -294,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn small_draws_skip_decoration_keep_large_gbuffer() {
+    fn small_draws_skip_decoration_including_instanced_gbuffer() {
         let gbuffer = AttachShape {
             color_count: 4,
             depth: Some((Format::D32FloatS8, 1280, 720)),
@@ -304,8 +381,46 @@ mod tests {
         let body = indexed(5000, 1);
         assert!(!cut_small_draw(64, gbuffer, &body, None));
         let instanced = indexed(3, 200);
-        // Per-instance mesh under N → decoration even when instance product is large.
-        assert!(cut_small_draw(64, AttachShape { color_count: 1, depth: None }, &instanced, None));
+        // Per-instance mesh under N → decoration even into G-buffer (s339: old keep hid these).
+        assert!(cut_small_draw(64, gbuffer, &instanced, None));
+        assert!(cut_small_draw(
+            64,
+            AttachShape {
+                color_count: 1,
+                depth: None
+            },
+            &instanced,
+            None
+        ));
+    }
+
+    #[test]
+    fn small_draws_viewport_keep_only_for_large_gbuffer_mesh() {
+        let gbuffer = AttachShape {
+            color_count: 4,
+            depth: Some((Format::D32FloatS8, 1280, 720)),
+        };
+        let body = indexed(5000, 1);
+        let tiny = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 4.0,
+            height: 4.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        // Large mesh + tiny viewport into G-buffer: keep.
+        assert!(!cut_small_draw(64, gbuffer, &body, Some(tiny)));
+        // Same viewport into a non-gbuffer target: cut.
+        assert!(cut_small_draw(
+            64,
+            AttachShape {
+                color_count: 1,
+                depth: None
+            },
+            &body,
+            Some(tiny)
+        ));
     }
 
     #[test]
@@ -327,18 +442,29 @@ mod tests {
     }
 
     #[test]
-    fn ambient_hashes_match_known_passes() {
+    fn ambient_hashes_match_known_passes_and_radiance() {
         assert!(binding_is_ambient("546300fd7f197dfe"));
         assert!(binding_is_ambient("cs:34fb51b8a0312e82"));
+        assert!(binding_is_ambient("compute bbdaa9795ee289a6"));
+        assert!(binding_is_ambient("compute 7642806bb14db28e"));
         assert!(!binding_is_ambient("deadbeefdeadbeef"));
     }
 
     #[test]
-    fn skip_reason_orders_ambient_shadow_small() {
+    fn parse_hash_list_filters_16_hex() {
+        let s = parse_hash_list("546300fd7f197dfe, short, AABBCCDDEEFF0011\nnot-a-hash");
+        assert!(s.contains("546300fd7f197dfe"));
+        assert!(s.contains("aabbccddeeff0011"));
+        assert_eq!(s.len(), 2);
+    }
+
+    #[test]
+    fn skip_reason_orders_hash_ambient_shadow_small() {
         let shadow_attach = AttachShape {
             color_count: 0,
             depth: Some((Format::D16Unorm, 768, 768)),
         };
+        // Hash list empty in unit tests (env unset) — ambient still first among the rest.
         assert_eq!(
             skip_reason(
                 ShadowCut::Far,

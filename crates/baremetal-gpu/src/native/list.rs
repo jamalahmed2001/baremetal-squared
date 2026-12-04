@@ -2231,6 +2231,22 @@ impl<B: GraphicsBackend> NativeList<B> {
         self.cmds.len()
     }
 
+    /// Drop cmds recorded since `len` (CUT_AMBIENT record-time skip, s339).
+    #[cfg(target_os = "macos")]
+    pub(super) fn truncate_cmds(&mut self, len: usize) -> usize {
+        let n = self.cmds.len().saturating_sub(len);
+        self.cmds.truncate(len);
+        n
+    }
+
+    /// Whether the last cmd since `from` is a draw (for cut_draws counting).
+    #[cfg(target_os = "macos")]
+    pub(super) fn cmds_since_include_draw(&self, from: usize) -> bool {
+        self.cmds[from.min(self.cmds.len())..]
+            .iter()
+            .any(|c| matches!(c, Cmd::Draw { .. }))
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn merge_cmds(&mut self, mut insertions: Vec<(usize, Cmd<B>)>) {
         if insertions.is_empty() {

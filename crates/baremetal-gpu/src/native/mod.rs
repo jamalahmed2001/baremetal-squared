@@ -79,6 +79,8 @@ pub(crate) mod remirror_incremental;
 #[cfg(target_os = "macos")]
 pub(crate) mod quality_cuts;
 #[cfg(target_os = "macos")]
+pub(crate) mod hist;
+#[cfg(target_os = "macos")]
 pub(crate) mod persistent_pool;
 #[cfg(target_os = "macos")]
 mod sync_apply_fast;
