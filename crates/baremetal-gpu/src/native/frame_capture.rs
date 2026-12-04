@@ -468,7 +468,7 @@ pub fn record_submission_metal(
                 let mut barrier_before = false;
                 for (i, d) in dispatches.iter().enumerate() {
                     if i == 0 {
-                        barrier_before = d.barrier_before;
+                        barrier_before = d.barrier_before.is_set();
                     }
                     let pname = fr::pipeline_name(metal, d.pipeline);
                     pipes.push(pname.clone());
@@ -518,7 +518,7 @@ pub fn record_submission_metal(
                     let root_hex = fr::hex_encode(&d.root.0);
                     recipe.push_str(&format!(
                         " | pass compute barrier={} pipe={pipe_id} root_hex={root_hex} groups={}x{}x{} threads={}x{}x{} res={} heaps={heap_r},{heap_s}",
-                        if d.barrier_before { 1 } else { 0 },
+                        if d.barrier_before.is_set() { 1 } else { 0 },
                         d.groups[0],
                         d.groups[1],
                         d.groups[2],
@@ -718,7 +718,7 @@ fn pass_rec<B: GraphicsBackend + ?Sized>(pass: &Pass<'_, B>) -> PassRec {
         Pass::Compute(dispatches) => PassRec {
             kind: "compute".into(),
             count: dispatches.len(),
-            barrier_before: dispatches.first().is_some_and(|d| d.barrier_before),
+            barrier_before: dispatches.first().is_some_and(|d| d.barrier_before.is_set()),
             pipes: dispatches
                 .iter()
                 .map(|d| format!("{:p}", d.pipeline as *const _))

@@ -122,6 +122,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | Switch | Kind | Default | Rule | Status | What it does |
 | --- | --- | --- | --- | --- | --- |
 | `BAREMETAL_FRAME_CAPTURE` | string | unset | value | diagnostic | &lt;dir&gt;,&lt;skip&gt;,&lt;count&gt; or &lt;dir&gt;,&lt;first&gt;-&lt;last&gt;: capture world-frame GPU submissions for offline replay (outside the repo) |
+| `BAREMETAL_GPU_DETILE` | enum | off | value | experimental | 1: plan Layout::runs and GPU-blit gather into the host texture (DXGI 115 stays on CPU); check compares to CPU detile |
 | `BAREMETAL_GPU_FLOOR` | bool | off | only 1 | diagnostic | 1: frame-replay runs sync-floor modes a-e (baseline, no barriers, pass-alone sum, top programs, dual queue) |
 | `BAREMETAL_ALPHA_LIGHT` | float | unset | value | experimental | Scales the alpha-light volume with the ray-tracing builder off: 0 clears it, 1 leaves it alone (#627) |
 | `BAREMETAL_ALPHA_TO_COVERAGE` | bool | off | only 1 | experimental | 1: apply the blend description's alpha-to-coverage bit (#397, review by 2026-12-16) |

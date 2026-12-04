@@ -841,6 +841,30 @@ impl Layout {
         )
     }
 
+    /// Contiguous (tiled_offset, linear_offset, length) runs for one mip/slice: what a GPU
+    /// detile copies from tiled bytes into linear texels without the CPU staging the memcpy.
+    pub fn runs(
+        &self,
+        mip: u32,
+        slice: u32,
+        linear_len: usize,
+        row_pitch: usize,
+        depth_pitch: usize,
+    ) -> Result<Vec<(usize, usize, usize)>, Error> {
+        let mut runs = Vec::new();
+        self.walk(
+            self.size as usize,
+            mip,
+            slice,
+            linear_len,
+            row_pitch,
+            depth_pitch,
+            None,
+            |t, l, len| runs.push((t, l, len)),
+        )?;
+        Ok(runs)
+    }
+
     /// Detile block rows of a 2D mip into a buffer whose first row is `rows.start`.
     pub fn detile_rows_band(
         &self, tiled: &[u8], mip: u32, slice: u32, linear: &mut [u8],
@@ -1247,6 +1271,27 @@ impl Texture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runs_match_detile() {
+        let layout = Layout::new(&desc(64, 64, 1, 4, Swizzle::SW_64KB_R_X)).unwrap();
+        let mut tiled = vec![0u8; layout.size as usize];
+        for (i, b) in tiled.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let m = &layout.mips[0];
+        let row = m.width as usize * 4;
+        let slice_pitch = row * m.height as usize;
+        let mut cpu = vec![0u8; slice_pitch];
+        layout.detile(&tiled, 0, 0, &mut cpu, row, slice_pitch).unwrap();
+        let runs = layout.runs(0, 0, slice_pitch, row, slice_pitch).unwrap();
+        let mut via_runs = vec![0u8; slice_pitch];
+        for &(t, l, n) in &runs {
+            via_runs[l..l + n].copy_from_slice(&tiled[t..t + n]);
+        }
+        assert_eq!(via_runs, cpu);
+        assert!(!runs.is_empty());
+    }
 
     #[test]
     fn render_xor_water_matches_both_consoles_with_padded_rows() {

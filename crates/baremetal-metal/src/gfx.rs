@@ -615,6 +615,105 @@ fn transfer_fits_raw(
     false
 }
 
+/// GPU gather of `Layout::runs` from tiled bytes into `tex` (BAREMETAL_GPU_DETILE). Sync one-shot
+/// blit; false leaves the caller on CPU detile + replaceRegion.
+fn gpu_detile_blit(
+    dev: &ProtocolObject<dyn MTLDevice>,
+    t: &Texture,
+    mip: usize,
+    slice: usize,
+    tiled: *const u8,
+    tiled_len: usize,
+    runs: &[(usize, usize, usize)],
+    row_pitch: usize,
+    slice_pitch: usize,
+    linear_len: usize,
+) -> bool {
+    if tiled.is_null() || tiled_len == 0 || linear_len == 0 || runs.is_empty() || runs.len() > 16_384 {
+        return false;
+    }
+    let (w, h, d) = (
+        (t.tex.width() >> mip).max(1),
+        (t.tex.height() >> mip).max(1),
+        (t.tex.depth() >> mip).max(1),
+    );
+    if !transfer_fits_raw(
+        "upload_texture_runs",
+        &t.tex,
+        t.format,
+        mip,
+        [w, h, d],
+        row_pitch,
+        slice_pitch,
+        linear_len,
+    ) {
+        return false;
+    }
+    let Some(q) = dev.newCommandQueue() else {
+        return false;
+    };
+    let Some(cb) = q.commandBuffer() else {
+        return false;
+    };
+    let Some(e) = cb.blitCommandEncoder() else {
+        return false;
+    };
+    let Some(ptr) = NonNull::new(tiled as *mut std::ffi::c_void) else {
+        return false;
+    };
+    // SAFETY: caller keeps `tiled` live until waitUntilCompleted below.
+    let Some(src) = (unsafe {
+        dev.newBufferWithBytesNoCopy_length_options_deallocator(
+            ptr,
+            tiled_len,
+            MTLResourceOptions::StorageModeShared,
+            None,
+        )
+    }) else {
+        return false;
+    };
+    let Some(linear) = dev
+        .newBufferWithLength_options(linear_len.max(16), MTLResourceOptions::StorageModeShared)
+    else {
+        return false;
+    };
+    for &(t_off, l_off, n) in runs {
+        if n == 0 || t_off.saturating_add(n) > tiled_len || l_off.saturating_add(n) > linear_len {
+            e.endEncoding();
+            return false;
+        }
+        // SAFETY: run offsets lie inside the wrapped tiled range and the linear buffer.
+        unsafe {
+            e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                &src,
+                t_off,
+                &linear,
+                l_off,
+                n,
+            );
+        }
+    }
+    let bytes_per_image = if d > 1 { slice_pitch } else { 0 };
+    unsafe {
+        e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
+            &linear,
+            0,
+            row_pitch,
+            bytes_per_image,
+            size([w, h, d]),
+            &t.tex,
+            slice,
+            mip,
+            MTLOrigin { x: 0, y: 0, z: 0 },
+            MTLBlitOption::None,
+        );
+    }
+    e.endEncoding();
+    cb.commit();
+    cb.waitUntilCompleted();
+    true
+}
+
 fn upload_texture_raw(
     tex: &ProtocolObject<dyn MTLTexture>,
     format: Format,
@@ -2542,6 +2641,32 @@ impl ResourceBackend for Metal {
         slice_pitch: usize,
     ) {
         upload_texture_raw(&t.tex, t.format, mip, slice, data, row_pitch, slice_pitch);
+    }
+
+    fn upload_texture_runs(
+        &self,
+        t: &Texture,
+        mip: usize,
+        slice: usize,
+        tiled: *const u8,
+        tiled_len: usize,
+        runs: &[(usize, usize, usize)],
+        row_pitch: usize,
+        slice_pitch: usize,
+        linear_len: usize,
+    ) -> bool {
+        gpu_detile_blit(
+            &self.dev,
+            t,
+            mip,
+            slice,
+            tiled,
+            tiled_len,
+            runs,
+            row_pitch,
+            slice_pitch,
+            linear_len,
+        )
     }
 
     const UPLOAD_TEXTURE_ROWS: bool = true;

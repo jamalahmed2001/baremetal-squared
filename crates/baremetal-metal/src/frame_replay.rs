@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use baremetal_backend::backend::{ComputeBackend, Dispatch, Heaps, RootArgs};
+use baremetal_backend::backend::{BarrierBefore, ComputeBackend, Dispatch, Heaps, RootArgs};
 use baremetal_backend::resources::{
     Format, GraphicsBackend, HeapKind, Pass, PassSubmission, ResourceBackend, TextureDesc,
 };
@@ -564,6 +564,17 @@ struct ReplayBuilt {
     skipped_non_compute: HashMap<String, usize>,
 }
 
+/// How many compute PSOs to compile between pauses. Caps MetalIRConverter peak RSS
+/// (s305 OOM-killed at exit 137 compiling all 715 upfront). Override with
+/// `BAREMETAL_REPLAY_PIPE_BATCH=<n>` (default 16).
+fn pipe_batch_size() -> usize {
+    std::env::var("BAREMETAL_REPLAY_PIPE_BATCH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(16)
+}
+
 fn build_replay(cap: &ReplayCapture) -> Result<ReplayBuilt, String> {
     let metal = Metal::new()?;
     let mut buf_map: HashMap<u32, Buffer> = HashMap::new();
@@ -592,21 +603,70 @@ fn build_replay(cap: &ReplayCapture) -> Result<ReplayBuilt, String> {
         }
         tex_map.insert(t.id, tex);
     }
+    let mut compute_passes = Vec::new();
+    let mut skipped_non_compute: HashMap<String, usize> = HashMap::new();
+    for sub in &cap.submissions {
+        for p in &sub.passes {
+            if p.kind == "compute" {
+                compute_passes.push(p.clone());
+            } else {
+                *skipped_non_compute.entry(p.kind.clone()).or_default() += 1;
+            }
+        }
+    }
+    // Indirect groups=0x0x0 are skipped at replay; only compile pipes a direct dispatch needs.
+    let mut needed: HashMap<u32, ()> = HashMap::new();
+    for pass in &compute_passes {
+        for d in &pass.dispatches {
+            if d.groups != [0, 0, 0] {
+                needed.insert(d.pipe_id, ());
+            }
+        }
+    }
     let mut pipe_map: HashMap<u32, Pipeline> = HashMap::new();
     let mut pipe_names: HashMap<u32, String> = HashMap::new();
+    let batch = pipe_batch_size();
+    let mut since_batch = 0usize;
+    let mut compiled = 0usize;
+    let mut skipped_unused = 0usize;
     for p in &cap.pipes {
         pipe_names.insert(p.id, p.name.clone());
         if p.dxil.is_empty() {
+            continue;
+        }
+        if !needed.contains_key(&p.id) {
+            skipped_unused += 1;
             continue;
         }
         match metal.create_compute_pipeline(&p.dxil) {
             Ok(pipe) => {
                 metal.name_pipeline(&pipe, &p.name);
                 pipe_map.insert(p.id, pipe);
+                compiled += 1;
             }
             Err(e) => tracing::warn!(name = %p.name, error = %e, "frame replay: pipeline create failed"),
         }
+        since_batch += 1;
+        if since_batch >= batch {
+            // Let converter / Metal reclaim IR peak between batches (exit 137 without this).
+            tracing::info!(
+                compiled,
+                batch,
+                needed = needed.len(),
+                "frame replay: pipeline batch pause"
+            );
+            std::thread::sleep(Duration::from_millis(75));
+            since_batch = 0;
+        }
     }
+    tracing::info!(
+        compiled,
+        skipped_unused,
+        needed = needed.len(),
+        capture_pipes = cap.pipes.len(),
+        batch,
+        "frame replay: compute pipelines ready"
+    );
     let mut heap_map: HashMap<u32, Heap> = HashMap::new();
     for h in &cap.heaps {
         let heap = metal.create_heap(h.kind, h.count.max(1))?;
@@ -621,17 +681,6 @@ fn build_replay(cap: &ReplayCapture) -> Result<ReplayBuilt, String> {
             }
         }
         heap_map.insert(h.id, heap);
-    }
-    let mut compute_passes = Vec::new();
-    let mut skipped_non_compute: HashMap<String, usize> = HashMap::new();
-    for sub in &cap.submissions {
-        for p in &sub.passes {
-            if p.kind == "compute" {
-                compute_passes.push(p.clone());
-            } else {
-                *skipped_non_compute.entry(p.kind.clone()).or_default() += 1;
-            }
-        }
     }
     Ok(ReplayBuilt {
         metal,
@@ -683,17 +732,24 @@ fn make_dispatch<'a>(
         resource: d.heap_ids.0.and_then(|id| built.heap_map.get(&id)),
         sampler: d.heap_ids.1.and_then(|id| built.heap_map.get(&id)),
     };
+    let barrier = match force_barrier {
+        Some(false) => BarrierBefore::None,
+        Some(true) => BarrierBefore::Required,
+        None if d.barrier_before => BarrierBefore::Title,
+        None => BarrierBefore::None,
+    };
     Some(Dispatch {
         pipeline: pipe,
         root: RootArgs(root_ref),
         resources,
         heaps,
         heap_access: Default::default(),
+        root_heap_views: None,
         groups: d.groups,
         threads_per_group: d.threads_per_group,
         indirect: None,
         count: None,
-        barrier_before: force_barrier.unwrap_or(d.barrier_before),
+        barrier_before: barrier,
     })
 }
 
@@ -802,8 +858,7 @@ fn replay_gpu_baseline(dir: &Path, repeats: u32) -> Result<Vec<String>, String> 
     if cap.submissions.is_empty() {
         return Err("no recipes.jsonl submissions to replay".into());
     }
-    // SAFETY: replay process; set before Metal switch sites initialize.
-    unsafe { std::env::set_var("BAREMETAL_PASS_TIMING", "1") };
+    // CB GPU ms via note_cb_gpu_secs; avoid PASS_TIMING sample-buffer limits on large captures.
     let built = build_replay(&cap)?;
     let queue = built.metal.create_queue()?;
     let lists = pass_lists_as_captured(&built.compute_passes);
@@ -861,10 +916,12 @@ pub fn replay_gpu_floor(dir: &Path, repeats: u32) -> Result<Vec<String>, String>
     if cap.submissions.is_empty() {
         return Err("no recipes.jsonl submissions to replay".into());
     }
-    // SAFETY: floor suite needs concurrent encoders and no inferred buffer barriers.
+    // SAFETY: concurrent encoders for the sync floor. Do not force PASS_TIMING: large
+    // captured passes exceed the Metal sample-buffer length and can hang waitUntilCompleted
+    // (s354). Frame GPU ms still come from CB GPUStart/GPUEnd via note_cb_gpu_secs.
     unsafe {
-        std::env::set_var("BAREMETAL_PASS_TIMING", "1");
         std::env::set_var("BAREMETAL_CONCURRENT_COMPUTE", "1");
+        std::env::remove_var("BAREMETAL_PASS_TIMING");
     }
     let built = build_replay(&cap)?;
     let queue = built.metal.create_queue()?;

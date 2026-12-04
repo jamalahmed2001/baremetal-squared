@@ -437,6 +437,34 @@ pub trait ResourceBackend: ComputeBackend {
         row_pitch: usize,
         slice_pitch: usize,
     );
+    /// Detile `tiled[0..tiled_len]` into `tex` by copying `runs` of (tiled_off, linear_off, len).
+    /// Default gathers on the CPU then [`Self::upload_texture`]. Metal may blit on the GPU.
+    /// Returns false when the backend refuses (caller falls back to CPU `Layout::detile`).
+    fn upload_texture_runs(
+        &self,
+        tex: &Self::Texture,
+        mip: usize,
+        slice: usize,
+        tiled: *const u8,
+        tiled_len: usize,
+        runs: &[(usize, usize, usize)],
+        row_pitch: usize,
+        slice_pitch: usize,
+        linear_len: usize,
+    ) -> bool {
+        let mut linear = vec![0u8; linear_len];
+        for &(t, l, n) in runs {
+            if n == 0 || t.saturating_add(n) > tiled_len || l.saturating_add(n) > linear_len {
+                continue;
+            }
+            // SAFETY: callers pass a live tiled range covering each run.
+            unsafe {
+                std::ptr::copy_nonoverlapping(tiled.add(t), linear.as_mut_ptr().add(l), n);
+            }
+        }
+        self.upload_texture(tex, mip, slice, &linear, row_pitch, slice_pitch);
+        true
+    }
     /// Whether the backend can replace a subset of rows in a mip.
     const UPLOAD_TEXTURE_ROWS: bool = false;
 
