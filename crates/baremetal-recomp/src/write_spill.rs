@@ -255,4 +255,28 @@ mod tests {
         assert!(n.contains("RT_WS_CHECK(11, c->r[11], r11); RT_WS_CHECK(16, c->x[0], x0); RT_WS_CHECK(17, c->x[1], x1); RT_WS_CHECK(18, c->x[2], x2); c->x[3]=x3;"), "{n}");
         assert!(!n.contains("r[3]") && !n.contains("xh"), "{n}");
     }
+
+    // s333: GPR-only SPILLY loop (f_4d9e570 shape) must drop all xmm/xh stores.
+    #[test]
+    fn gpr_only_loop_spill_drops_all_vector_stores() {
+        let f = "void f_loop(Cpu *c) { FUNC_PROLOGUE_Y();\n\
+                 r12 = (u32)((u64)sld32((u8*)(r2 + (u64)(s64)100ll)));\n\
+                 r6 = r2; r7 = r1; r14 = (u32)(0);\n\
+                 L_1:; r1 = r15;\n\
+                 { r4 -= 8; st64((u8*)r4, (u64)H(0x1ull)); SPILLY(); f_a(c); RELOADY(); }\n\
+                 { r4 -= 8; st64((u8*)r4, (u64)H(0x2ull)); SPILLY(); f_b(c); RELOADY(); }\n\
+                 { r4 -= 8; st64((u8*)r4, (u64)H(0x3ull)); SPILLY(); f_c(c); RELOADY(); }\n\
+                 sst32((u8*)(r13 + r14*4 + (u64)(s64)0ll), x0.d[0]);\n\
+                 r14 = r14 + 1;\n\
+                 if (!fl_zf(&F)) goto L_1;\n\
+                 r4 += 8; SPILLY(); return;\n}\n";
+        let w = writes(f);
+        assert_eq!(w & (X | XH), 0, "x0.d[0] read must not count as an xmm write: {:#x}", w);
+        let n = narrow(f, Mode::Narrow);
+        assert!(!n.contains("c->x["), "{n}");
+        assert!(!n.contains("c->xh["), "{n}");
+        assert!(n.contains("c->r[1]=r1") && n.contains("c->r[14]=r14"), "{n}");
+        // writes: r1,r4,r6,r7,r12,r14 — four SPILLY sites × 6 stores
+        assert_eq!(n.matches("c->r[").count(), 4 * 6, "{n}");
+    }
 }
