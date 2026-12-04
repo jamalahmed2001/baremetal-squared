@@ -621,8 +621,10 @@ super::switches! {
         "0: per encoder; heap: heap sets; other: +pool >16 GiB. Unset: heap 32 GiB+, pool 48 GiB+ (#530, review by 2026-12-15)";
     MSC_DYLIB: String = "/usr/local/lib/libmetalirconverter.dylib", Metal, Stable, Value,
         "Path to the Metal Shader Converter library; unset or empty uses the installed default";
+    INTERP: Enum = "off", Metal, Experimental, Value,
+        "1: MetalFX mid-frame between real presents (upscale colour/depth/motion); blend: 50/50 colour blend; off/unset: none (s346)";
     METALFX_FRAME_INTERPOLATION: Bool = "off", Metal, Experimental, OnlyOne,
-        "Enables MetalFX frame interpolation scaffolding at 25 real FPS or more (#745; review by 2026-12-16)";
+        "Deprecated alias for BAREMETAL_INTERP=1 (#745 scaffolding; prefer INTERP)";
     MSC_TARGET: Enum = "off", Metal, Experimental, Value,
         "1: shader converter targets this macOS and GPU family. check compares each conversion (#745, expires 2026-12-15)";
     MSC_UNALIGNED_TYPED: Bool = "on", Metal, KillSwitch, UnlessZero,

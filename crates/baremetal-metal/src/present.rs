@@ -391,6 +391,7 @@ impl PresentBackend for Metal {
 
     fn try_present(&self, queue: &Queue, surface: &Surface, sources: &[&Texture]) -> Result<bool, String> {
         let Some(first) = sources.first() else { return Err("nothing to present".into()) };
+        crate::metalfx_interpolation::log_enabled();
         // BAREMETAL_GPU_NULL (or CUT_ALL window): skip drawable wait and GPU present; count as shown.
         if self.effective_gpu_null() != 0 {
             let _ = (queue, first);
@@ -408,7 +409,10 @@ impl PresentBackend for Metal {
             }
             return Ok(true);
         }
-        let hdr = hdr_source(reporting_hdr(), first.view_without_srgb(self).pixelFormat());
+        let ready = std::time::Instant::now();
+        let first_view = first.view_without_srgb(self);
+        // Prefer the real plane's colour mode for drawable acquisition (mid matches closely enough).
+        let hdr = hdr_source(reporting_hdr(), first_view.pixelFormat());
         if !surface.acquiring.replace(true) {
             surface.acquisition.send(hdr).map_err(|_| "drawable worker stopped")?;
         }
@@ -426,25 +430,49 @@ impl PresentBackend for Metal {
             Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(false),
             Err(_) => return Err("drawable worker stopped".into()),
         };
+        let phase = {
+            let mut interp = self.metalfx_interp.borrow_mut();
+            interp.begin_present(self, queue, ready, &first_view)
+        };
+        let mid_tex = matches!(phase, Some(crate::metalfx_interpolation::PresentPhase::Mid))
+            .then(|| self.metalfx_interp.borrow_mut().take_mid_texture())
+            .flatten();
         let _cpu = crate::frame_time::CpuScope::new();
         objc2::rc::autoreleasepool(|_| {
             let _ordered = crate::gfx::encode_worker::ordered();
             let target = drawable.texture();
-            // An sRGB source is shown as the bytes it holds when the layer is not sRGB (the title's
-            // swap chain holds display values).
-            let src = first.view_without_srgb(self);
             let pass = MTLRenderPassDescriptor::new();
             // SAFETY: colour attachment 0 always exists.
             let a = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
             a.setTexture(Some(&target));
             a.setLoadAction(MTLLoadAction::DontCare);
             a.setStoreAction(MTLStoreAction::Store);
+            let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
+            if let Some(mid_tex) = mid_tex.as_ref() {
+                let state = pipeline(self, surface, target.pixelFormat(), false)?;
+                let e = Encoding::new(
+                    cb.renderCommandEncoderWithDescriptor(&pass)
+                        .ok_or("no render encoder")?,
+                );
+                e.setRenderPipelineState(&state);
+                // SAFETY: slot 0 takes the generated mid colour.
+                unsafe { e.setFragmentTexture_atIndex(Some(mid_tex), 0) };
+                unsafe {
+                    e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3)
+                };
+                e.end();
+                finish_present(self, surface, &cb, &drawable, target, None)?;
+                // Keep the Present action held so the real frame presents on the next pump.
+                return Ok(false);
+            }
+            // An sRGB source is shown as the bytes it holds when the layer is not sRGB (the title's
+            // swap chain holds display values).
+            let src = first_view;
             // The pipelines are made before the encoder: one that fails returns with no encoder
             // open (#477). The guard ends the encoder on any other way out.
             let states = (0..sources.len())
                 .map(|i| pipeline(self, surface, target.pixelFormat(), i > 0))
                 .collect::<Result<Vec<_>, _>>()?;
-            let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
             let e = Encoding::new(
                 cb.renderCommandEncoderWithDescriptor(&pass)
                     .ok_or("no render encoder")?,
@@ -461,42 +489,60 @@ impl PresentBackend for Metal {
             }
             e.end();
             let probe = if counting_green() { probe_pixels(self, &cb, &src) } else { None };
-            let presentable = ProtocolObject::<dyn MTLDrawable>::from_ref(&*drawable);
-            if FIRST_WINDOW_DRAWABLE.load(Ordering::Relaxed) == AWAITING_DRAWABLE {
-                let presented = block2::RcBlock::new(move |shown: NonNull<ProtocolObject<dyn MTLDrawable>>| {
-                    // SAFETY: Metal gives the callback the drawable it just presented.
-                    if unsafe { shown.as_ref() }.presentedTime() > 0.0 {
-                        FIRST_WINDOW_DRAWABLE.store(DRAWABLE_PRESENTED, Ordering::Relaxed);
-                    }
-                });
-                // SAFETY: Metal copies the block before returning.
-                unsafe { presentable.addPresentedHandler(&*presented as *const _ as *mut _) };
+            finish_present(self, surface, &cb, &drawable, target, probe)?;
+            let presented = std::time::Instant::now();
+            let mut interp = self.metalfx_interp.borrow_mut();
+            if interp.enabled() {
+                interp.note_real_presented(ready, presented);
+                interp.note_present_color(src);
             }
-            cb.presentDrawable(presentable);
-            if let Some(started) = crate::frame_time::start() {
-                let timing = crate::frame_time::GpuSubmission::begin(started);
-                let completed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                    // SAFETY: Metal passes the command buffer that completed.
-                    let done = unsafe { done.as_ref() };
-                    timing.execution(done.GPUStartTime(), done.GPUEndTime());
-                });
-                // SAFETY: Metal retains the completion block until the callback runs.
-                unsafe { cb.addCompletedHandler(&*completed as *const _ as *mut _) };
-            }
-            crate::frame_completion::track(&cb);
-            cb.commit();
-            if counting_green() {
-                let mut g = surface.green.borrow_mut();
-                if let Some((buf, bgra)) = probe {
-                    g.probes.push_back((cb.clone(), buf, bgra));
-                }
-                g.presented();
-            }
-            *surface.last.borrow_mut() = Some(target);
-            surface.frames.set(surface.frames.get() + 1);
             Ok(true)
         })
     }
+}
+
+fn finish_present(
+    _metal: &Metal,
+    surface: &Surface,
+    cb: &Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    drawable: &ProtocolObject<dyn CAMetalDrawable>,
+    target: Retained<ProtocolObject<dyn MTLTexture>>,
+    probe: Option<(Retained<ProtocolObject<dyn MTLBuffer>>, bool)>,
+) -> Result<(), String> {
+    let presentable = ProtocolObject::<dyn MTLDrawable>::from_ref(&*drawable);
+    if FIRST_WINDOW_DRAWABLE.load(Ordering::Relaxed) == AWAITING_DRAWABLE {
+        let presented = block2::RcBlock::new(move |shown: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+            // SAFETY: Metal gives the callback the drawable it just presented.
+            if unsafe { shown.as_ref() }.presentedTime() > 0.0 {
+                FIRST_WINDOW_DRAWABLE.store(DRAWABLE_PRESENTED, Ordering::Relaxed);
+            }
+        });
+        // SAFETY: Metal copies the block before returning.
+        unsafe { presentable.addPresentedHandler(&*presented as *const _ as *mut _) };
+    }
+    cb.presentDrawable(presentable);
+    if let Some(started) = crate::frame_time::start() {
+        let timing = crate::frame_time::GpuSubmission::begin(started);
+        let completed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            // SAFETY: Metal passes the command buffer that completed.
+            let done = unsafe { done.as_ref() };
+            timing.execution(done.GPUStartTime(), done.GPUEndTime());
+        });
+        // SAFETY: Metal retains the completion block until the callback runs.
+        unsafe { cb.addCompletedHandler(&*completed as *const _ as *mut _) };
+    }
+    crate::frame_completion::track(cb);
+    cb.commit();
+    if counting_green() {
+        let mut g = surface.green.borrow_mut();
+        if let Some((buf, bgra)) = probe {
+            g.probes.push_back((cb.clone(), buf, bgra));
+        }
+        g.presented();
+    }
+    *surface.last.borrow_mut() = Some(target);
+    surface.frames.set(surface.frames.get() + 1);
+    Ok(())
 }
 
 /// Copies the nine probe pixels of `src` (8-bit RGBA or BGRA) into a new shared buffer, in `cb`.

@@ -68,6 +68,7 @@ impl Metal {
         pass: &UpscalePass<Rc<Texture>>,
         order: Option<&Order<'_>>,
     ) {
+        self.metalfx_interp.borrow_mut().note_upscale(pass);
         if !pass.replace {
             return self.encode_upscale_check(cb, pass, order);
         }
