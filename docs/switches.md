@@ -43,16 +43,21 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_FRAME_DUMP` | string | unset | value | diagnostic | &lt;seconds&gt;,&lt;file.ppm&gt;: after that many seconds, logs frame and shader counts and saves the last frame as PPM |
 | `BAREMETAL_IDLE_CURSOR_HIDE` | bool | off | number | experimental | 1 hides the cursor after 1.5 s at rest over the active game window (#845, lead from #812; expires 2026-12-16) |
 | `BAREMETAL_LIFT_ABI_SPILL` | bool | off | only 1 | experimental | Lift input: 1 spills only ABI-visible registers at calls; full spill where unsafe (#745, expires 2026-12-30) |
+| `BAREMETAL_LIFT_DEAD_FLAGS` | bool | off | only 1 | experimental | 1 skips lazy `Fl` stores when no later reader needs the flags (cross-block liveness); relift required |
 | `BAREMETAL_LIFT_DIR` | string | unset | value | experimental | Folder of the recompiled title units (&lt;name&gt;/lib&lt;name&gt;.dylib, rt/librt.dylib) for the arm64 host |
+| `BAREMETAL_LIFT_EA_SHIFT` | bool | off | only 1 | experimental | Emit index&lt;&lt;k EA form so clang keeps [base,index,lsl#s] (expires 2027-01-31) |
 | `BAREMETAL_LIFT_FIXED_BASE` | bool | off | only 1 | experimental | Lift the main executable at its preferred ImageBase to avoid IMG reloads (#745, expires 2026-12-16) |
 | `BAREMETAL_LIFT_FPCR_AH` | enum | off | value | experimental | Lift input: 1 gets x86 NaN results from FPCR.AH; check also logs fix-up mismatches (#745, expires 2026-12-30) |
 | `BAREMETAL_LIFT_HOST_CPU` | bool | off | only 1 | experimental | 1 tunes the lift for this Mac. The default target is apple-m1 (#745, expires 2026-12-16) |
 | `BAREMETAL_LIFT_HOST_LIB` | enum | off | value | experimental | 1/on uses signature-matched native code. check traps on host/guest mismatches (#745, expires 2026-12-16) |
+| `BAREMETAL_LIFT_MEM_RO_PLAIN` | bool | off | only 1 | experimental | Rip-relative loads from non-writable PE sections stay plain ld (no TSO) (expires 2027-01-31) |
 | `BAREMETAL_LIFT_NEON_HELPERS` | bool | on | unless 0 | kill switch | Lift input: bit-exact NEON fast paths for hot vector helpers; 0 uses scalar (#894, #912, expires 7 days after merge) |
 | `BAREMETAL_LIFT_ORDER_FILE` | string | unset | value | experimental | Set the arm64 linker symbol order file and retune hot units (#745, expires 2026-12-16) |
 | `BAREMETAL_LIFT_PGO` | string | unset | value | experimental | Instrument arm64 lifts with 'generate', or apply PGO from a .profdata path (#745, expires 2026-12-16) |
 | `BAREMETAL_LIFT_TSO` | enum | default | value | diagnostic | Lift input: strict orders every access for the TSO check; relaxed fences 128-bit ones less (#745, expires 2027-01-31) |
+| `BAREMETAL_LIFT_TSO_ALIGN` | bool | off | only 1 | experimental | Naturally aligned rip-rel shared accesses use ald/ast (ordered, no align check) (expires 2027-01-31) |
 | `BAREMETAL_LIFT_WRITE_SPILL` | enum | off | value | experimental | Lift input: 1 spills only the registers a function writes; check also logs misses (#745, expires 2026-12-30) |
+| `BAREMETAL_LIFT_XORPS_ZERO` | bool | off | only 1 | experimental | 1 lifts xorps/pxor-with-self as xz() instead of the vector helper |
 | `BAREMETAL_LIST_DXIL` | bool | off | set | diagnostic | Tool input: translate --list also prints a hash of each translation's DXIL, to compare two builds |
 | `BAREMETAL_MESH_PAIRS_OUT` | string | unset | value | diagnostic | Tool input: directory where translate --mesh-pairs also writes the DXIL of every pass and the pixel program |
 | `BAREMETAL_NATIVE_NO_APPNAP` | bool | off | number | experimental | Holds a latency-critical activity for the windowed process, including while macOS would apply App Nap (#627) |

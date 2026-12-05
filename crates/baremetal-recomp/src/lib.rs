@@ -9,6 +9,40 @@ pub mod saved_regs;
 pub mod tso_relaxed;
 pub mod write_spill;
 
+use std::cell::RefCell;
+
+thread_local! {
+    static RO_RANGES: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Non-writable PE section VA ranges for `BAREMETAL_LIFT_MEM_RO_PLAIN` (set while lifting an image).
+pub fn set_ro_ranges(ranges: Vec<(u64, u64)>) {
+    RO_RANGES.with(|r| *r.borrow_mut() = ranges);
+}
+
+pub(crate) fn va_is_ro(va: u64) -> bool {
+    RO_RANGES.with(|r| r.borrow().iter().any(|&(s, e)| va >= s && va < e))
+}
+
+fn install_ro_ranges(img: &Image) {
+    if !std::env::var_os("BAREMETAL_LIFT_MEM_RO_PLAIN").is_some_and(|v| v != "0" && v != "false") {
+        set_ro_ranges(Vec::new());
+        return;
+    }
+    let base = img.info.image_base;
+    let ranges = img
+        .info
+        .sections
+        .iter()
+        .filter(|s| s.characteristics & image::SCN_WRITE == 0)
+        .map(|s| {
+            let start = base + s.rva as u64;
+            (start, start + s.virtual_size.max(s.file_size) as u64)
+        })
+        .collect();
+    set_ro_ranges(ranges);
+}
+
 /// Files a host needs next to a lifted unit: the runtime header and prototype host.
 pub const RT_HOST_C: &str = include_str!("rt_host.c");
 /// For an image built as a dylib of its own (several images in one process): its `IMG` and unit record.
@@ -398,6 +432,7 @@ pub fn lift_image(img: &Image) -> Result<lift::Unit> {
 
 /// As [`lift_image`], with optional L2 native host replacements (`host_lib`).
 pub fn lift_image_with_host_lib(img: &Image, mode: host_lib::HostLibMode) -> Result<lift::Unit> {
+    install_ro_ranges(img);
     let funcs = groups(img, &[])?;
     let base = img.info.image_base;
     let starts: HashSet<u64> = funcs.iter().map(|(f, _)| base + f.begin as u64).collect();
@@ -495,6 +530,7 @@ pub fn lift_image_split_with_host_lib(
     host_lib_mode: host_lib::HostLibMode,
 ) -> Result<(usize, usize, Vec<Stub>, usize)> {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    install_ro_ranges(img);
     let funcs = groups(img, extra)?;
     // Functions only the extra seeds found go into units of their own (`tu_x*.c`), so adding seeds to a built title
     // does not move the others between units.

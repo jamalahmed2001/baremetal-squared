@@ -35,8 +35,12 @@ super::switches! {
         "1 hides the cursor after 1.5 s at rest over the active game window (#845, lead from #812; expires 2026-12-16)";
     LIFT_ABI_SPILL: Bool = "off", App, Experimental, OnlyOne,
         "Lift input: 1 spills only ABI-visible registers at calls; full spill where unsafe (#745, expires 2026-12-30)";
+    LIFT_DEAD_FLAGS: Bool = "off", App, Experimental, OnlyOne,
+        "1 skips lazy Fl stores when no later reader needs the flags (cross-block liveness); relift required";
     LIFT_DIR: String = "unset", App, Experimental, Value,
         "Folder of the recompiled title units (<name>/lib<name>.dylib, rt/librt.dylib) for the arm64 host";
+    LIFT_EA_SHIFT: Bool = "off", App, Experimental, OnlyOne,
+        "Emit index<<k EA form so clang keeps [base,index,lsl#s] (expires 2027-01-31)";
     LIFT_FIXED_BASE: Bool = "off", App, Experimental, OnlyOne,
         "Lift the main executable at its preferred ImageBase to avoid IMG reloads (#745, expires 2026-12-16)";
     LIFT_FPCR_AH: Enum = "off", App, Experimental, Value,
@@ -45,6 +49,8 @@ super::switches! {
         "1 tunes the lift for this Mac. The default target is apple-m1 (#745, expires 2026-12-16)";
     LIFT_HOST_LIB: Enum = "off", App, Experimental, Value,
         "1/on uses signature-matched native code. check traps on host/guest mismatches (#745, expires 2026-12-16)";
+    LIFT_MEM_RO_PLAIN: Bool = "off", App, Experimental, OnlyOne,
+        "Rip-relative loads from non-writable PE sections stay plain ld (no TSO) (expires 2027-01-31)";
     LIFT_NEON_HELPERS: Bool = "on", App, KillSwitch, UnlessZero,
         "Lift input: bit-exact NEON fast paths for hot vector helpers; 0 uses scalar (#894, #912, expires 7 days after merge)";
     LIFT_ORDER_FILE: String = "unset", App, Experimental, Value,
@@ -53,8 +59,12 @@ super::switches! {
         "Instrument arm64 lifts with 'generate', or apply PGO from a .profdata path (#745, expires 2026-12-16)";
     LIFT_TSO: Enum = "default", App, Diagnostic, Value,
         "Lift input: strict orders every access for the TSO check; relaxed fences 128-bit ones less (#745, expires 2027-01-31)";
+    LIFT_TSO_ALIGN: Bool = "off", App, Experimental, OnlyOne,
+        "Naturally aligned rip-rel shared accesses use ald/ast (ordered, no align check) (expires 2027-01-31)";
     LIFT_WRITE_SPILL: Enum = "off", App, Experimental, Value,
         "Lift input: 1 spills only the registers a function writes; check also logs misses (#745, expires 2026-12-30)";
+    LIFT_XORPS_ZERO: Bool = "off", App, Experimental, OnlyOne,
+        "1 lifts xorps/pxor-with-self as xz() instead of the vector helper";
     LIST_DXIL: Bool = "off", App, Diagnostic, Set,
         "Tool input: translate --list also prints a hash of each translation's DXIL, to compare two builds";
     MESH_PAIRS_OUT: String = "unset", App, Diagnostic, Value,

@@ -5,11 +5,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use iced_x86::{ConditionCode, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{ConditionCode, Instruction, InstructionInfoFactory, Mnemonic, OpKind, Register};
 
 pub const RT_HEADER: &str = concat!(include_str!("rt.h"), include_str!("rt_vec.h"));
 
 mod bits;
+mod flags;
 mod legacy;
 mod vex;
 
@@ -207,6 +208,10 @@ struct L<'a> {
     spin: std::collections::HashSet<u64>,
     /// The cases of the function's tables of addresses, which its `JT` switch takes.
     jt: BTreeSet<u64>,
+    /// Per-insn: emit flag writes (`BAREMETAL_LIFT_DEAD_FLAGS`).
+    flags_need: Vec<bool>,
+    /// Index of the instruction currently being lifted.
+    i_idx: usize,
 }
 
 type R<T> = Result<T, String>;
@@ -275,6 +280,17 @@ impl L<'_> {
     fn rl(&self) -> &'static str {
         if self.y { "RELOADY()" } else { "RELOAD()" }
     }
+    fn flags_live(&self) -> bool {
+        self.flags_need.get(self.i_idx).copied().unwrap_or(true)
+    }
+    /// Flag store statements, or empty when dead-flag elim says they are unused.
+    fn fl(&self, s: &str) -> String {
+        if self.flags_live() {
+            s.into()
+        } else {
+            String::new()
+        }
+    }
 
     fn emit(&mut self, s: &str) {
         self.o.push_str(s);
@@ -301,11 +317,13 @@ impl L<'_> {
             if !i.memory_index().is_gpr64() {
                 return Err("32-bit address size".into());
             }
-            p.push(format!(
-                "r{}*{}",
-                gpr(i.memory_index())?.0,
-                i.memory_index_scale()
-            ));
+            let (idx, scale) = (gpr(i.memory_index())?.0, i.memory_index_scale());
+            // BAREMETAL_LIFT_EA_SHIFT=1: emit lsl form so clang keeps [base,index,lsl#s].
+            p.push(if env_on("BAREMETAL_LIFT_EA_SHIFT") && matches!(scale, 2 | 4 | 8) {
+                format!("(r{idx}<<{})", scale.trailing_zeros())
+            } else {
+                format!("r{idx}*{scale}")
+            });
         }
         p.push(format!("(u64)(s64){}ll", i.memory_displacement64() as i64));
         let sum = p.join(" + ");
@@ -499,8 +517,11 @@ impl L<'_> {
         } else {
             "u64 cin = 0; "
         };
+        let flags = self.fl(&format!(
+            " F.k = {kind}; F.sz = {bits}; F.a = a; F.b = b; F.r = r; F.c = cin;"
+        ));
         self.emit(&format!(
-            "{{ u64 a = {a}, b = {b}; {cin}(void)cin; u64 r = ({expr}) & {m}; {w} F.k = {kind}; F.sz = {bits}; F.a = a; F.b = b; F.r = r; F.c = cin; }}",
+            "{{ u64 a = {a}, b = {b}; {cin}(void)cin; u64 r = ({expr}) & {m}; {w}{flags} }}",
             m = mask(bits)
         ));
         Ok(())
@@ -534,7 +555,8 @@ impl L<'_> {
             ),
             _ => unreachable!(),
         };
-        self.emit(&format!("{{ u64 a = {a}; u64 cnt = {cnt}; u64 r = a; if (cnt) {{ {body} fl_set_raw(&F, {bits}, r, cf, of); }} {w} }}"));
+        let fl = self.fl(&format!(" fl_set_raw(&F, {bits}, r, cf, of);"));
+        self.emit(&format!("{{ u64 a = {a}; u64 cnt = {cnt}; u64 r = a; if (cnt) {{ {body}{fl} }} {w} }}"));
         Ok(())
     }
 
@@ -563,7 +585,8 @@ impl L<'_> {
                 bits.saturating_sub(2)
             )
         };
-        self.emit(&format!("{{ u64 a = {a}; u64 cnt = {cnt}; u64 r = a; if (cnt) {{ {body} fl_set_cfof(&F, cf, of); }} {w} }}"));
+        let fl = self.fl(" fl_set_cfof(&F, cf, of);");
+        self.emit(&format!("{{ u64 a = {a}; u64 cnt = {cnt}; u64 r = a; if (cnt) {{ {body}{fl} }} {w} }}"));
         Ok(())
     }
 
@@ -692,7 +715,7 @@ impl L<'_> {
             M::Ucomiss | M::Comiss | M::Ucomisd | M::Comisd => {
                 let dbl = matches!(m, M::Ucomisd | M::Comisd);
                 let (a, b) = (self.xscalar(i, 0, dbl)?, self.xscalar(i, 1, dbl)?);
-                self.emit(&format!("fl_set_ucomi(&F, (double){a}, (double){b});"));
+                self.emit(&self.fl(&format!("fl_set_ucomi(&F, (double){a}, (double){b});")));
             }
             M::Movss | M::Movsd
                 if i.op0_kind() == OpKind::Register && i.op0_register().is_xmm()
@@ -775,38 +798,66 @@ impl L<'_> {
             | M::Andnpd => {
                 let d = Self::xreg(i, 0)?;
                 let s = self.x128(i, 1)?;
-                let e = |op: &str, inv: bool| {
-                    format!(
-                        "{{ X128 s = {s}; for (int k = 0; k < 2; k++) {d}.q[k] = {}{d}.q[k] {op} s.q[k]; }}",
-                        if inv { "~" } else { "" }
-                    )
-                };
-                let st = match m {
-                    M::Pxor | M::Xorps | M::Xorpd => e("^", false),
-                    M::Pand | M::Andps | M::Andpd => e("&", false),
-                    M::Por | M::Orps | M::Orpd => e("|", false),
-                    _ => e("&", true),
-                };
-                self.emit(&st);
+                // BAREMETAL_LIFT_XORPS_ZERO=1: xorps/pxor xmm,xmm → xz().
+                if matches!(m, M::Pxor | M::Xorps | M::Xorpd)
+                    && i.op_kind(1) == OpKind::Register
+                    && i.op0_register() == i.op1_register()
+                    && env_on("BAREMETAL_LIFT_XORPS_ZERO")
+                {
+                    self.emit(&format!("{d} = xz();"));
+                } else {
+                    let e = |op: &str, inv: bool| {
+                        format!(
+                            "{{ X128 s = {s}; for (int k = 0; k < 2; k++) {d}.q[k] = {}{d}.q[k] {op} s.q[k]; }}",
+                            if inv { "~" } else { "" }
+                        )
+                    };
+                    let st = match m {
+                        M::Pxor | M::Xorps | M::Xorpd => e("^", false),
+                        M::Pand | M::Andps | M::Andpd => e("&", false),
+                        M::Por | M::Orps | M::Orpd => e("|", false),
+                        _ => e("&", true),
+                    };
+                    self.emit(&st);
+                }
             }
             _ => return Ok(false),
         }
         Ok(true)
     }
 
-    /// Lifts one instruction. Memory accesses that are not provably thread-local (not based on rsp, not
-    /// `gs:`) are emitted as `sld*`/`sst*`, which the C header turns into acquire/release accesses under
-    /// `-DRT_TSO`; the rest stay plain `ld*`/`st*`.
+    /// Shared mem -> sld/sst (or ald/ast / plain under MEM_RO_PLAIN / TSO_ALIGN); stack and gs: stay plain.
     fn insn(&mut self, i: &Instruction, labels: &BTreeSet<u64>) -> R<()> {
         let start = self.o.len();
         self.insn_inner(i, labels)?;
-        let local = (i.segment_prefix() == Register::GS || i.memory_base() == Register::RSP) && !self.spin.contains(&i.ip());
-        if !local && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory) {
-            let tail = shared_accesses(&self.o[start..]);
+        let has_mem = (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory);
+        if !has_mem {
+            return Ok(());
+        }
+        if self.access_local(i) {
+            return Ok(());
+        }
+        if env_on("BAREMETAL_LIFT_TSO_ALIGN") && mem_naturally_aligned(i) {
+            let tail = aligned_accesses(&self.o[start..]);
             self.o.truncate(start);
             self.o.push_str(&tail);
+            return Ok(());
         }
+        let tail = shared_accesses(&self.o[start..]);
+        self.o.truncate(start);
+        self.o.push_str(&tail);
         Ok(())
+    }
+
+    fn access_local(&self, i: &Instruction) -> bool {
+        let stack_gs =
+            (i.segment_prefix() == Register::GS || i.memory_base() == Register::RSP) && !self.spin.contains(&i.ip());
+        if stack_gs {
+            return true;
+        }
+        env_on("BAREMETAL_LIFT_MEM_RO_PLAIN")
+            && mem_only_reads(i)
+            && known_mem_va(i).is_some_and(crate::va_is_ro)
     }
 
     fn insn_inner(&mut self, i: &Instruction, labels: &BTreeSet<u64>) -> R<()> {
@@ -883,17 +934,25 @@ impl L<'_> {
                 let m_ = mask(bits);
                 let st = match m {
                     M::Inc => format!(
-                        "u64 r = (a + 1) & {m_}; F.c = (u64)fl_cf(&F); F.k = FK_INC; F.sz = {bits}; F.r = r;"
+                        "u64 r = (a + 1) & {m_};{}",
+                        self.fl(&format!(
+                            " F.c = (u64)fl_cf(&F); F.k = FK_INC; F.sz = {bits}; F.r = r;"
+                        ))
                     ),
                     M::Dec => format!(
-                        "u64 r = (a - 1) & {m_}; F.c = (u64)fl_cf(&F); F.k = FK_DEC; F.sz = {bits}; F.r = r;"
+                        "u64 r = (a - 1) & {m_};{}",
+                        self.fl(&format!(
+                            " F.c = (u64)fl_cf(&F); F.k = FK_DEC; F.sz = {bits}; F.r = r;"
+                        ))
                     ),
                     M::Neg => format!(
-                        "u64 r = (0 - a) & {m_}; F.k = FK_SUB; F.sz = {bits}; F.a = 0; F.b = a; F.r = r; F.c = 0;"
+                        "u64 r = (0 - a) & {m_};{}",
+                        self.fl(&format!(
+                            " F.k = FK_SUB; F.sz = {bits}; F.a = 0; F.b = a; F.r = r; F.c = 0;"
+                        ))
                     ),
                     _ => format!("u64 r = ~a & {m_};"),
                 };
-                // The write must come after reading flags but flag fields are independent of it.
                 self.emit(&format!("{{ u64 a = {a}; {st} {w} }}"));
             }
             M::Shl | M::Sal => self.shift(i, "shl")?,
@@ -909,8 +968,9 @@ impl L<'_> {
                     (self.rd(i, 0, bits)?, self.rd(i, 1, bits)?)
                 };
                 let w = self.wr(i, 0, "r")?;
+                let fl = self.fl(&format!(" fl_set_raw(&F, {bits}, r, ov, ov);"));
                 self.emit(&format!(
-                    "{{ s64 sa = (s64)sx({a}, {bits}), sb = (s64)sx({b}, {bits}); s64 p; int ov = __builtin_mul_overflow(sa, sb, &p); u64 r = (u64)p & {m}; if ({bits} != 64) ov = (s64)sx(r, {bits}) != p; {w} fl_set_raw(&F, {bits}, r, ov, ov); }}",
+                    "{{ s64 sa = (s64)sx({a}, {bits}), sb = (s64)sx({b}, {bits}); s64 p; int ov = __builtin_mul_overflow(sa, sb, &p); u64 r = (u64)p & {m}; if ({bits} != 64) ov = (s64)sx(r, {bits}) != p; {w}{fl} }}",
                     m = mask(bits)
                 ));
             }
@@ -945,7 +1005,8 @@ impl L<'_> {
                 } else {
                     format!("(p >> {bits}) != 0")
                 };
-                self.emit(&format!("{{ {ty} p = {wide}({av}) * {wide}({sv}); {lo}; {hi}; int ov = {ovf}; fl_set_raw(&F, {bits}, (u64)p, ov, ov); }}"));
+                let fl = self.fl(&format!(" fl_set_raw(&F, {bits}, (u64)p, ov, ov);"));
+                self.emit(&format!("{{ {ty} p = {wide}({av}) * {wide}({sv}); {lo}; {hi}; int ov = {ovf};{fl} }}"));
             }
             M::Div | M::Idiv => {
                 let bits = Self::bits0(i)?;
@@ -987,7 +1048,8 @@ impl L<'_> {
                 // 32-bit forms); popcnt always writes.
                 let guard = if undef { "if (s) " } else { "" };
                 let _ = cur;
-                self.emit(&format!("{{ u64 s = {s}; u64 res = s ? {expr} : 0; {guard}{{ {w} }} F.k = FK_RAW; F.c = (s == 0) << 1; }}"));
+                let fl = self.fl(" F.k = FK_RAW; F.c = (s == 0) << 1;");
+                self.emit(&format!("{{ u64 s = {s}; u64 res = s ? {expr} : 0; {guard}{{ {w} }}{fl} }}"));
             }
             M::Push => {
                 let v = self.rd(i, 0, 64)?;
@@ -1112,9 +1174,12 @@ const ACCESSORS: [&str; 18] = [
     "ldx8", "ldx16", "ldx32", "ldx64",
 ];
 
-/// Renames the accessor calls in `code` to their shared forms, except the implicit stack accesses
-/// (`ld64((u8*)r4)` and friends: push, pop, call, ret).
-fn shared_accesses(code: &str) -> String {
+/// Plain accessors that have an aligned-ordered ald/ast form under -DRT_TSO.
+const ALIGNED_ACCESSORS: [&str; 12] = [
+    "ld8", "st8", "ld16", "ld32", "ld64", "st16", "st32", "st64", "ldf", "ldg", "stf", "stg",
+];
+
+fn rename_accessors(code: &str, prefix: char, names: &[&str]) -> String {
     let b = code.as_bytes();
     let mut out = String::with_capacity(code.len() + 16);
     let mut k = 0;
@@ -1127,8 +1192,8 @@ fn shared_accesses(code: &str) -> String {
             }
             let w = &code[k..e];
             let stack = code[e..].starts_with("((u8*)r4");
-            if ACCESSORS.contains(&w) && code[e..].starts_with('(') && !stack {
-                out.push('s');
+            if names.contains(&w) && code[e..].starts_with('(') && !stack {
+                out.push(prefix);
             }
             out.push_str(w);
             k = e;
@@ -1138,6 +1203,42 @@ fn shared_accesses(code: &str) -> String {
         }
     }
     out
+}
+
+fn shared_accesses(code: &str) -> String {
+    rename_accessors(code, 's', &ACCESSORS)
+}
+
+fn aligned_accesses(code: &str) -> String {
+    rename_accessors(code, 'a', &ALIGNED_ACCESSORS)
+}
+
+fn mem_only_reads(i: &Instruction) -> bool {
+    let mut factory = InstructionInfoFactory::new();
+    factory
+        .info(i)
+        .used_memory()
+        .iter()
+        .all(|m| matches!(m.access(), iced_x86::OpAccess::Read | iced_x86::OpAccess::CondRead))
+}
+
+fn known_mem_va(i: &Instruction) -> Option<u64> {
+    if i.is_ip_rel_memory_operand() {
+        return Some(i.ip_rel_memory_address());
+    }
+    if i.memory_base() == Register::None && i.memory_index() == Register::None {
+        return Some(i.memory_displacement64());
+    }
+    None
+}
+
+fn mem_naturally_aligned(i: &Instruction) -> bool {
+    let sz = i.memory_size().size();
+    sz != 0 && known_mem_va(i).is_some_and(|va| va % sz as u64 == 0)
+}
+
+fn env_on(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| v != "0" && v != "false")
 }
 
 /// VEX instruction that names an xmm/ymm register, or vzeroupper/vzeroall.
@@ -1302,6 +1403,11 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
     let resume_points: BTreeSet<u64> = pads.iter().copied().chain(f.ins.iter().filter(|i| marked(i)).map(|i| i.ip())).collect();
     labels.extend(resume_points.iter().copied());
     let y = f.ins.iter().any(uses_vector);
+    let flags_need = if env_on("BAREMETAL_LIFT_DEAD_FLAGS") {
+        flags::flags_needed(f.ins, &labels)
+    } else {
+        vec![true; f.ins.len()]
+    };
     let mut l = L {
         ctx,
         f,
@@ -1310,6 +1416,8 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         ips: f.ins.iter().map(|i| i.ip()).collect(),
         spin: spin_reads(f.ins),
         jt: BTreeSet::new(),
+        flags_need,
+        i_idx: 0,
     };
     let mut errs = vec![];
     let mut prologue = String::from(if y { "FUNC_PROLOGUE_Y()" } else { "FUNC_PROLOGUE()" });
@@ -1341,7 +1449,8 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
     let mut expect = f.begin_va;
     // Each instruction's own text and whether it has a shared memory operand, for BAREMETAL_LIFT_TSO=relaxed.
     let mut spans = Vec::with_capacity(f.ins.len());
-    for i in f.ins {
+    for (idx, i) in f.ins.iter().enumerate() {
+        l.i_idx = idx;
         if i.ip() != expect {
             // Start of a merged part: what falls through the code before it goes on at `expect`, as on x86.
             l.o.push_str(&fall_on(&l, expect, "fell into a merged part"));
@@ -1358,8 +1467,8 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         }
         let at = l.o.len();
         let lifted = l.insn(i, &labels);
-        let local = (i.segment_prefix() == Register::GS || i.memory_base() == Register::RSP) && !l.spin.contains(&i.ip());
-        spans.push((at, l.o.len(), !local && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory)));
+        let shared = !l.access_local(i) && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory);
+        spans.push((at, l.o.len(), shared));
         if let Err(e) = lifted {
             errs.push(format!("{:#x}: {e}", i.ip() - ctx.image_base));
             if !all {
@@ -1634,5 +1743,114 @@ mod tests {
             a.ret()
         });
         assert!(c.contains("__asm__ volatile(\"yield\" ::: \"memory\");"), "{c}");
+    }
+
+    #[test]
+    fn dead_flags_default_keeps_flag_stores() {
+        let c = lifted(|a| {
+            a.mov(eax, 1)?;
+            a.add(eax, 2)?;
+            a.ret()
+        });
+        assert!(c.contains("F.k ="), "{c}");
+    }
+
+    #[test]
+    fn dead_flags_option_omits_unused_flag_writes() {
+        unsafe { std::env::set_var("BAREMETAL_LIFT_DEAD_FLAGS", "1") };
+        let c = lifted(|a| {
+            a.mov(eax, 1)?;
+            a.add(eax, 2)?;
+            a.ret()
+        });
+        unsafe { std::env::remove_var("BAREMETAL_LIFT_DEAD_FLAGS") };
+        assert!(!c.contains("F.k ="), "{c}");
+    }
+
+    #[test]
+    fn dead_flags_option_keeps_flags_before_jcc() {
+        unsafe { std::env::set_var("BAREMETAL_LIFT_DEAD_FLAGS", "1") };
+        let c = lifted(|a| {
+            let mut t = a.create_label();
+            a.add(eax, 1)?;
+            a.je(t)?;
+            a.mov(ebx, 1)?;
+            a.set_label(&mut t)?;
+            a.ret()
+        });
+        unsafe { std::env::remove_var("BAREMETAL_LIFT_DEAD_FLAGS") };
+        assert!(c.contains("F.k ="), "{c}");
+        assert!(c.contains("fl_zf"), "{c}");
+    }
+
+    #[test]
+    fn ea_shift_emits_lsl_for_scaled_index() {
+        unsafe { std::env::set_var("BAREMETAL_LIFT_EA_SHIFT", "1") };
+        let c = lifted(|a| {
+            a.mov(eax, dword_ptr(rsi + rcx * 4 + 8))?;
+            a.ret()
+        });
+        unsafe { std::env::remove_var("BAREMETAL_LIFT_EA_SHIFT") };
+        assert!(c.contains("(r1<<2)"), "{c}");
+        assert!(!c.contains("r1*4"), "{c}");
+    }
+
+    #[test]
+    fn tso_align_uses_ald_for_aligned_rip_rel() {
+        const BASE: u64 = 0x1_4000_0000;
+        let at = BASE + 0x1000;
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.mov(rax, qword_ptr(at + 0x2000)).unwrap();
+        a.ret().unwrap();
+        let bytes = a.assemble(at).unwrap();
+        let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
+        let target = known_mem_va(&ins[0]).expect("const ea");
+        assert_eq!(target % 8, 0, "{target:#x}");
+        unsafe { std::env::set_var("BAREMETAL_LIFT_TSO_ALIGN", "1") };
+        let is_func = move |va: u64| va == at;
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
+        let f = FuncIn {
+            begin_va: at,
+            end_va: at + bytes.len() as u64,
+            ins: &ins,
+            tables: BTreeMap::new(),
+            extra: vec![],
+            landing_pads: vec![],
+            entries: vec![],
+        };
+        let c = lift_function(&ctx, &f).unwrap();
+        unsafe { std::env::remove_var("BAREMETAL_LIFT_TSO_ALIGN") };
+        assert!(c.contains("ald64("), "{c}");
+        assert!(!c.contains("sld64("), "{c}");
+    }
+
+    #[test]
+    fn mem_ro_plain_keeps_ro_rip_load_as_ld() {
+        const BASE: u64 = 0x1_4000_0000;
+        let at = BASE + 0x1000;
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.mov(eax, dword_ptr(at + 0x3000)).unwrap();
+        a.ret().unwrap();
+        let bytes = a.assemble(at).unwrap();
+        let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
+        let target = known_mem_va(&ins[0]).expect("const ea");
+        crate::set_ro_ranges(vec![(target, target + 4)]);
+        unsafe { std::env::set_var("BAREMETAL_LIFT_MEM_RO_PLAIN", "1") };
+        let is_func = move |va: u64| va == at;
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, saved_reads: None };
+        let f = FuncIn {
+            begin_va: at,
+            end_va: at + bytes.len() as u64,
+            ins: &ins,
+            tables: BTreeMap::new(),
+            extra: vec![],
+            landing_pads: vec![],
+            entries: vec![],
+        };
+        let c = lift_function(&ctx, &f).unwrap();
+        unsafe { std::env::remove_var("BAREMETAL_LIFT_MEM_RO_PLAIN") };
+        crate::set_ro_ranges(Vec::new());
+        assert!(c.contains("ld32("), "{c}");
+        assert!(!c.contains("sld32("), "{c}");
     }
 }

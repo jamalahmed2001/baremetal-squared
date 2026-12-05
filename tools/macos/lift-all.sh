@@ -97,6 +97,11 @@ build_tools() {
     if [[ ${BAREMETAL_LIFT_WRITE_SPILL:-0} != 0 ]]; then printf 'write-spill=%s\n' "$BAREMETAL_LIFT_WRITE_SPILL"; fi
     # BAREMETAL_LIFT_TSO=relaxed: the recompiler reads it as well (the CFLAGS are those of the default).
     if [[ ${BAREMETAL_LIFT_TSO:-default} == relaxed ]]; then printf 'tso=relaxed\n'; fi
+    if [[ ${BAREMETAL_LIFT_XORPS_ZERO:-0} == 1 ]]; then printf 'xorps-zero=1\n'; fi
+    if [[ ${BAREMETAL_LIFT_DEAD_FLAGS:-0} == 1 ]]; then printf 'dead-flags=1\n'; fi
+    if [[ ${BAREMETAL_LIFT_TSO_ALIGN:-0} == 1 ]]; then printf 'tso-align=1\n'; fi
+    if [[ ${BAREMETAL_LIFT_MEM_RO_PLAIN:-0} == 1 ]]; then printf 'mem-ro-plain=1\n'; fi
+    if [[ ${BAREMETAL_LIFT_EA_SHIFT:-0} == 1 ]]; then printf 'ea-shift=1\n'; fi
   } | shasum -a 256 | awk '{print $1}')
   case ${BAREMETAL_LIFT_ABI_SPILL:-0} in
     0 | 1) ;;

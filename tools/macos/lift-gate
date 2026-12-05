@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""Static hot-set lift gate: host/guest, spill/reload, helpers. Counts/hashes only; fail closed."""
+from __future__ import annotations
+
+import argparse, glob, hashlib, json, os, re, statistics, subprocess, sys
+
+DEF_RE = re.compile(r"^(?:__attribute__\(\(noinline\)\) )?void (f_[0-9a-f]+)\(Cpu \*c\) \{", re.M)
+HELPER_RE = re.compile(r"\b(h_[a-z0-9_]+)\(")
+SPILL_RE = re.compile(r"\bSPILL(?:Y)?\(\)")
+RELOAD_RE = re.compile(r"\bRELOAD(?:Y)?\(\)")
+INSN_LINE = re.compile(
+    r"^\s*[0-9a-f]+:\s+[0-9a-f]{2}|^\s*[0-9a-f]+\s+[0-9a-f]{8}\s+\w|^\s+[0-9a-f]+:\t"
+)
+CRIT = ("host", "spill", "reload", "helpers", "host_per_guest")
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def fail(msg: str, code: int = 1) -> None:
+    print(f"FAIL {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def load_hot(path: str) -> list[tuple[str, int]]:
+    rows = []
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or line.startswith("fn"):
+                continue
+            parts = line.split()
+            if len(parts) != 2:
+                fail(f"bad hot line: {line}")
+            rows.append((parts[0], int(parts[1])))
+    if not rows:
+        fail(f"empty hot list {path}")
+    return rows
+
+
+def tu_dir(lift: str) -> str:
+    if glob.glob(os.path.join(lift, "tu_*.c")):
+        return lift
+    gsm = os.path.join(lift, "game_scarlett_master")
+    if glob.glob(os.path.join(gsm, "tu_*.c")):
+        return gsm
+    fail(f"no tu_*.c under {lift}")
+
+
+def find_defs(d: str) -> dict[str, tuple[str, int]]:
+    loc: dict[str, tuple[str, int]] = {}
+    for path in sorted(glob.glob(os.path.join(d, "tu_*.c"))):
+        with open(path, "r", errors="ignore") as f:
+            for i, line in enumerate(f, 1):
+                m = DEF_RE.match(line)
+                if m and m.group(1) not in loc:
+                    loc[m.group(1)] = (path, i)
+    return loc
+
+
+def extract_body(path: str, start: int) -> str:
+    with open(path, "r", errors="ignore") as f:
+        text = "".join(f.readlines()[start - 1 :])
+    brace = text.find("{")
+    if brace < 0:
+        raise RuntimeError(f"no body {path}:{start}")
+    depth = 0
+    for i, ch in enumerate(text[brace:], brace):
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[brace + 1 : i]
+    raise RuntimeError(f"unclosed {path}:{start}")
+
+
+def obj_for(c_path: str) -> str | None:
+    side = c_path[:-2] + ".o"
+    if os.path.isfile(side):
+        return side
+    alt = os.path.join(os.path.dirname(c_path), "obj", os.path.basename(c_path)[:-2] + ".o")
+    return alt if os.path.isfile(alt) else None
+
+
+def host_insns(obj: str, sym: str) -> int | None:
+    for tool, args in (
+        ("llvm-objdump", ["--disassemble-symbols=_" + sym, obj]),
+        ("llvm-objdump", ["--disassemble-symbols=" + sym, obj]),
+        ("otool", ["-tV", obj]),
+    ):
+        try:
+            out = subprocess.check_output([tool, *args], stderr=subprocess.DEVNULL, text=True, errors="ignore")
+        except (FileNotFoundError, subprocess.CalledProcessError):
+            continue
+        chunk = out
+        if tool == "otool":
+            m = re.search(rf"^_{re.escape(sym)}:\n(.*?)(?=^_f_|\Z)", out, re.M | re.S)
+            if not m:
+                continue
+            chunk = m.group(1)
+        n = sum(1 for line in chunk.splitlines() if INSN_LINE.match(line))
+        if n:
+            return n
+    return None
+
+
+def measure_once(lift: str, hot: list[tuple[str, int]], defs: dict[str, tuple[str, int]] | None = None) -> dict:
+    d = tu_dir(lift)
+    defs = defs or find_defs(d)
+    fns, agg = {}, {k: 0 for k in ("host", "guest", "spill", "reload", "helpers")}
+    for fn, guest in hot:
+        if fn not in defs:
+            fail(f"missing {fn} in {d}")
+        path, line = defs[fn]
+        body = extract_body(path, line)
+        obj = obj_for(path)
+        hi = host_insns(obj, fn) if obj else None
+        if hi is None:
+            fail(f"no host disasm for {fn} obj={obj}")
+        spill, reload = len(SPILL_RE.findall(body)), len(RELOAD_RE.findall(body))
+        helpers = len(HELPER_RE.findall(body))
+        hpg = hi / guest if guest else float("inf")
+        hsh = hashlib.sha256(body.encode()).hexdigest()[:16]
+        row = {
+            "host": hi,
+            "guest": guest,
+            "spill": spill,
+            "reload": reload,
+            "helpers": helpers,
+            "host_per_guest": hpg,
+            "hash": hsh,
+        }
+        fns[fn] = row
+        for k in ("host", "guest", "spill", "reload", "helpers"):
+            agg[k] += row[k]
+    agg["host_per_guest"] = agg["host"] / agg["guest"] if agg["guest"] else float("inf")
+    agg["hash"] = hashlib.sha256("".join(fns[fn]["hash"] for fn, _ in hot).encode()).hexdigest()[:16]
+    return {"functions": fns, "aggregate": agg}
+
+
+def median_measure(lift: str, hot: list[tuple[str, int]], n: int) -> tuple[dict, dict]:
+    defs = find_defs(tu_dir(lift))
+    runs = [measure_once(lift, hot, defs) for _ in range(n)]
+    spread, med_fn, med_agg = {}, {}, {}
+    keys = list(CRIT) + ["guest"]
+    for fn, _ in hot:
+        med_fn[fn] = {"hash": runs[0]["functions"][fn]["hash"]}
+        for k in keys:
+            vals = [r["functions"][fn][k] for r in runs]
+            med_fn[fn][k] = statistics.median(vals)
+            spread[f"fn.{fn}.{k}"] = max(vals) - min(vals)
+        if any(r["functions"][fn]["hash"] != runs[0]["functions"][fn]["hash"] for r in runs[1:]):
+            fail(f"non-deterministic body hash {fn}")
+    med_agg["hash"] = runs[0]["aggregate"]["hash"]
+    for k in keys:
+        vals = [r["aggregate"][k] for r in runs]
+        med_agg[k] = statistics.median(vals)
+        spread[f"agg.{k}"] = max(vals) - min(vals)
+    return {"functions": med_fn, "aggregate": med_agg, "n": n}, spread
+
+
+def band(spread: float, eps: float, k: float) -> float:
+    return max(eps, k * spread)
+
+
+def compare(cand: dict, base: dict, spread: dict, eps: float, k: float) -> list[str]:
+    bad = []
+    checks = [("agg", cand["aggregate"], base["aggregate"], "agg")]
+    for fn in cand["functions"]:
+        if fn not in base["functions"]:
+            fail(f"baseline missing {fn}")
+        checks.append((fn, cand["functions"][fn], base["functions"][fn], f"fn.{fn}"))
+    for scope, c, b, pref in checks:
+        for crit in CRIT:
+            lim = b[crit] + band(spread.get(f"{pref}.{crit}", 0.0), eps, k)
+            if c[crit] > lim:
+                bad.append(f"{scope}.{crit}={c[crit]} > baseline+band={lim}")
+    return bad
+
+
+def write_tsv(path: str, base: dict, cand: dict, hot: list[tuple[str, int]]) -> None:
+    lines = ["scope\tfn\thost_a\thost_b\tguest\thpg_a\thpg_b\tspill_a\tspill_b\treload_a\treload_b\thelpers_a\thelpers_b\thash_a\thash_b"]
+    def row(scope, fn, a, b, guest):
+        lines.append(
+            f"{scope}\t{fn}\t{a['host']}\t{b['host']}\t{guest}\t{a['host_per_guest']:.4f}\t{b['host_per_guest']:.4f}\t"
+            f"{a['spill']}\t{b['spill']}\t{a['reload']}\t{b['reload']}\t{a['helpers']}\t{b['helpers']}\t{a['hash']}\t{b['hash']}"
+        )
+    for fn, guest in hot:
+        row("fn", fn, base["functions"][fn], cand["functions"][fn], guest)
+    row("agg", "-", base["aggregate"], cand["aggregate"], int(base["aggregate"]["guest"]))
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--base", required=True, help="lift dir A (baseline source / reference)")
+    ap.add_argument("--cand", default="", help="lift dir B (candidate)")
+    ap.add_argument("--baseline", required=True, help="baseline JSON path (outside repo)")
+    ap.add_argument("--hot", default=os.path.join(HERE, "lift-gate-hot.tsv"))
+    ap.add_argument("--tsv", default="")
+    ap.add_argument("--n", type=int, default=3)
+    ap.add_argument("--eps", type=float, default=0.0)
+    ap.add_argument("--k", type=float, default=3.0)
+    ap.add_argument("--write-baseline", action="store_true")
+    args = ap.parse_args()
+    if args.n < 3:
+        fail("N must be >= 3")
+    hot = load_hot(args.hot)
+    base_m, spread = median_measure(args.base, hot, args.n)
+    if args.write_baseline:
+        os.makedirs(os.path.dirname(os.path.abspath(args.baseline)) or ".", exist_ok=True)
+        payload = {
+            "version": 1,
+            "eps": args.eps,
+            "k": args.k,
+            "n": args.n,
+            "criteria": list(CRIT),
+            "hot": [{"fn": fn, "guest": g} for fn, g in hot],
+            "aggregate": base_m["aggregate"],
+            "functions": base_m["functions"],
+            "spread": spread,
+        }
+        with open(args.baseline, "w") as f:
+            json.dump(payload, f, indent=2, sort_keys=True)
+            f.write("\n")
+        print(
+            f"wrote baseline {args.baseline} agg_host={base_m['aggregate']['host']} "
+            f"hpg={base_m['aggregate']['host_per_guest']:.4f}",
+            flush=True,
+        )
+        if not args.cand:
+            return
+    if not args.cand:
+        fail("need --cand (or --write-baseline alone)")
+    if not os.path.isfile(args.baseline):
+        fail(f"missing baseline {args.baseline}")
+    with open(args.baseline) as f:
+        bl = json.load(f)
+    cand_m, cand_spread = median_measure(args.cand, hot, args.n)
+    use_spread = bl.get("spread") or cand_spread
+    eps, k = float(bl.get("eps", args.eps)), float(bl.get("k", args.k))
+    if args.tsv:
+        write_tsv(args.tsv, base_m, cand_m, hot)
+        print(f"wrote tsv {args.tsv}", flush=True)
+    a, b = base_m["aggregate"], cand_m["aggregate"]
+    print(
+        f"agg base host={a['host']} hpg={a['host_per_guest']:.4f} spill={a['spill']} "
+        f"reload={a['reload']} helpers={a['helpers']} hash={a['hash']}",
+        flush=True,
+    )
+    print(
+        f"agg cand host={b['host']} hpg={b['host_per_guest']:.4f} spill={b['spill']} "
+        f"reload={b['reload']} helpers={b['helpers']} hash={b['hash']}",
+        flush=True,
+    )
+    bad = compare(cand_m, bl, use_spread, eps, k)
+    if bad:
+        for line in bad:
+            print(f"REGRESS {line}", file=sys.stderr, flush=True)
+        fail(f"{len(bad)} criteria beyond baseline+band")
+    print("PASS static lift gate", flush=True)
+
+
+if __name__ == "__main__":
+    main()
