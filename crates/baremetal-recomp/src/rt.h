@@ -171,6 +171,17 @@ static inline X128 o_ldx64(const u8 *p) { X128 r; r.q[0] = o_ld64(p); r.q[1] = 0
 #define sldx16 o_ldx16
 #define sldx32 o_ldx32
 #define sldx64 o_ldx64
+/* BAREMETAL_LIFT_TSO=relaxed: plain 128-bit helpers; the lifter inserts RT_FENCE_LD/ST where x86
+ * ordering needs one (crates/baremetal-recomp/src/tso_relaxed.rs). */
+#define rld128 ld128
+#define rst128 st128
+#ifdef __aarch64__
+#define RT_FENCE_LD() __asm__ volatile("dmb ishld" ::: "memory")
+#define RT_FENCE_ST() __asm__ volatile("dmb ishst" ::: "memory")
+#else
+#define RT_FENCE_LD() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#define RT_FENCE_ST() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#endif
 #else
 #define sld8 ld8
 #define sst8 st8
@@ -190,6 +201,10 @@ static inline X128 o_ldx64(const u8 *p) { X128 r; r.q[0] = o_ld64(p); r.q[1] = 0
 #define sldx16 ldx16
 #define sldx32 ldx32
 #define sldx64 ldx64
+#define rld128 ld128
+#define rst128 st128
+#define RT_FENCE_LD() __asm__ volatile("" ::: "memory")
+#define RT_FENCE_ST() __asm__ volatile("" ::: "memory")
 #endif
 
 #define MASK(n) ((n) == 64 ? ~0ull : ((1ull << (n)) - 1))
@@ -260,17 +275,58 @@ u64 rt_xgetbv(u32 index);
 u64 rt_rdtsc(void);
 
 /* x86 returns the negative "real indefinite" QNaN for invalid operations; ARM returns a positive one. */
-/* Done on the bit patterns: LLVM treats every NaN as equivalent and would delete a float-typed fix-up. */
+/* Done on the bit patterns: LLVM treats every NaN as equivalent and would delete a float-typed fix-up.
+ * -DRT_FPCR_AH (BAREMETAL_LIFT_FPCR_AH=1, #745): the runtime sets FPCR.AH (FEAT_AFP) while lifted code runs, so the
+ * hardware gives the negative default NaN; only the first-operand NaN check below stays (one compare, cold branch).
+ * -DRT_FPCR_AH_CHECK (=check) keeps them and reports a result they would change: lifted code that ran without AH. */
+#ifdef RT_FPCR_AH
+#define RT_FPCR_AH_BIT 2ull
+static inline u64 rt_fpcr(void) { u64 v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); return v; }
+static inline void rt_set_fpcr(u64 v) { __asm__ volatile("msr fpcr, %0" :: "r"(v) : "memory"); }
+#endif
+/* With AH the hardware propagates the first NaN operand of the instruction, but the compiler may commute an add or a
+ * multiply. x86 returns the first source operand, quieted, when it is a NaN: rt_nan_first restores that order. */
+#ifdef RT_FPCR_AH
+static inline double rt_nan_first_d(double r, double a) {
+  u64 br, ba; memcpy(&br, &r, 8); memcpy(&ba, &a, 8);
+  if (__builtin_expect((ba << 1) > 0xFFE0000000000000ull, 0)) br = ba | 0x0008000000000000ull;
+  memcpy(&r, &br, 8); return r;
+}
+static inline float rt_nan_first_f(float r, float a) {
+  u32 br, ba; memcpy(&br, &r, 4); memcpy(&ba, &a, 4);
+  if (__builtin_expect((ba << 1) > 0xFF000000u, 0)) br = ba | 0x00400000u;
+  memcpy(&r, &br, 4); return r;
+}
+#endif
+#if defined(RT_FPCR_AH) && !defined(RT_FPCR_AH_CHECK)
+static inline double nanfix_d(double r, double a, double b) { (void)b; return rt_nan_first_d(r, a); }
+static inline float nanfix_f(float r, float a, float b) { (void)b; return rt_nan_first_f(r, a); }
+#else
+#ifdef RT_FPCR_AH_CHECK
+void rt_nanfix_mismatch(u64 got, u64 want);
+#define RT_NANFIX(br, want) do { if ((br) != (want)) rt_nanfix_mismatch((br), (want)); (br) = (want); } while (0)
+#else
+#define RT_NANFIX(br, want) ((br) = (want))
+#endif
 static inline double nanfix_d(double r, double a, double b) {
   u64 br, ba, bb; memcpy(&br, &r, 8); memcpy(&ba, &a, 8); memcpy(&bb, &b, 8);
-  if ((br << 1) > 0xFFE0000000000000ull && (ba << 1) <= 0xFFE0000000000000ull && (bb << 1) <= 0xFFE0000000000000ull) br = 0xFFF8000000000000ull;
-  memcpy(&r, &br, 8); return r;
+  if ((br << 1) > 0xFFE0000000000000ull && (ba << 1) <= 0xFFE0000000000000ull && (bb << 1) <= 0xFFE0000000000000ull) RT_NANFIX(br, 0xFFF8000000000000ull);
+  memcpy(&r, &br, 8);
+#ifdef RT_FPCR_AH_CHECK
+  r = rt_nan_first_d(r, a);
+#endif
+  return r;
 }
 static inline float nanfix_f(float r, float a, float b) {
   u32 br, ba, bb; memcpy(&br, &r, 4); memcpy(&ba, &a, 4); memcpy(&bb, &b, 4);
-  if ((br << 1) > 0xFF000000u && (ba << 1) <= 0xFF000000u && (bb << 1) <= 0xFF000000u) br = 0xFFC00000u;
-  memcpy(&r, &br, 4); return r;
+  if ((br << 1) > 0xFF000000u && (ba << 1) <= 0xFF000000u && (bb << 1) <= 0xFF000000u) RT_NANFIX(br, 0xFFC00000u);
+  memcpy(&r, &br, 4);
+#ifdef RT_FPCR_AH_CHECK
+  r = rt_nan_first_f(r, a);
+#endif
+  return r;
 }
+#endif
 
 static inline s64 cvtt64(double v) { return (v != v || v >= 9223372036854775808.0 || v < -9223372036854775808.0) ? INT64_MIN : (s64)v; }
 static inline s32 cvtt32(double v) { return (v != v || v >= 2147483648.0 || v <= -2147483649.0) ? INT32_MIN : (s32)v; }
@@ -324,7 +380,13 @@ static inline u64 rt_call_win64(u32 rva, u64 a, u64 b, u64 cc, u64 d, double da,
   st64((u8 *)top, 0);
   c.r[4] = top; c.r[1] = a; c.r[2] = b; c.r[8] = cc; c.r[9] = d;
   c.x[0].g[0] = da; c.x[1].g[0] = db; c.x[2].g[0] = dc;
+#ifdef RT_FPCR_AH
+  u64 fp = rt_fpcr(); rt_set_fpcr(fp | RT_FPCR_AH_BIT);
   rt_dispatch(&c, (u64)(IMG + rva));
+  rt_set_fpcr(fp);
+#else
+  rt_dispatch(&c, (u64)(IMG + rva));
+#endif
   if (xmm0) *xmm0 = c.x[0];
   return c.r[0];
 }

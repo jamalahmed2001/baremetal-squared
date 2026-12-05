@@ -33,10 +33,18 @@ super::switches! {
         "<seconds>,<file.ppm>: after that many seconds, logs frame and shader counts and saves the last frame as PPM";
     LIFT_DIR: String = "unset", App, Experimental, Value,
         "Folder of the recompiled title units (<name>/lib<name>.dylib, rt/librt.dylib) for the arm64 host";
+    LIFT_FPCR_AH: Enum = "off", App, Experimental, Value,
+        "Lift input: 1 gets x86 NaN results from FPCR.AH; check also logs fix-up mismatches (#745, expires 2026-12-30)";
     LIFT_JOBS: Int = "all cores", App, Stable, Value,
         "Lift input: most worker threads baremetal-recomp uses; lift-all.sh sets it from its jobs argument";
     LIFT_NEON_HELPERS: Bool = "on", App, KillSwitch, UnlessZero,
         "Lift input: bit-exact NEON fast paths for hot vector helpers; 0 uses scalar (#894, #912, expires 7 days after merge)";
+    LIFT_SPIN_PLAIN: Bool = "off", App, Experimental, OnlyOne,
+        "Lift input: 1 keeps polling-loop stack reads as plain loads (+ compiler barrier), not ordered sld (#745, expires 2027-01-31)";
+    LIFT_THIN_LTO: Bool = "off", App, Experimental, OnlyOne,
+        "Lift input: 1 compiles and links each title unit with -flto=thin (#745, expires 2027-01-31)";
+    LIFT_TSO: Enum = "default", App, Diagnostic, Value,
+        "Lift input: strict orders every access for the TSO check; relaxed fences 128-bit ones less (#745, expires 2027-01-31)";
     LIST_DXIL: Bool = "off", App, Diagnostic, Set,
         "Tool input: translate --list also prints a hash of each translation's DXIL, to compare two builds";
     MESH_PAIRS_OUT: String = "unset", App, Diagnostic, Value,

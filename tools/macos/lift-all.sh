@@ -40,10 +40,40 @@ cargo build --release --locked -j "$JOBS" --manifest-path "$ROOT/Cargo.toml" -p 
 cargo build --release --locked -j "$JOBS" --manifest-path "$ROOT/Cargo.toml" -p baremetal --example lift_input >&2
 TARGET=$(cargo metadata --manifest-path "$ROOT/Cargo.toml" --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
 RECOMP=$TARGET/release/baremetal-recomp
-CFLAGS=(-arch arm64 -O2 -ffp-contract=off -mcpu=apple-m1 -mllvm -disable-machine-sink -mllvm -enable-misched=false -DRT_TSO -Wno-unused -w)
+# BAREMETAL_LIFT_TSO (#745): strict orders every access including the guest stack (-DRT_TSO_ALL);
+# relaxed: 128-bit shared accesses are plain with selective fences (tso_relaxed.rs).
+case ${BAREMETAL_LIFT_TSO:-default} in
+  default | relaxed) defs=(-DRT_TSO) ;;
+  strict) defs=(-DRT_TSO_ALL) ;;
+  *) echo "BAREMETAL_LIFT_TSO must be default, strict or relaxed" >&2; exit 2 ;;
+esac
+# BAREMETAL_LIFT_FPCR_AH (#745): 1 lifts for FPCR.AH (x86 NaN in hardware); check also keeps fix-ups.
+case ${BAREMETAL_LIFT_FPCR_AH:-0} in
+  0 | off) ;;
+  1 | check)
+    if [[ $(sysctl -n hw.optional.arm.FEAT_AFP 2>/dev/null) == 1 ]]; then
+      defs+=(-DRT_FPCR_AH)
+      if [[ $BAREMETAL_LIFT_FPCR_AH == check ]]; then defs+=(-DRT_FPCR_AH_CHECK); fi
+    else
+      echo "This Mac has no FEAT_AFP: BAREMETAL_LIFT_FPCR_AH is ignored." >&2
+    fi
+    ;;
+  *) echo "BAREMETAL_LIFT_FPCR_AH must be 0, 1 or check" >&2; exit 2 ;;
+esac
 # BAREMETAL_LIFT_NEON_HELPERS (#894, #912): bit-exact NEON fast paths for the hottest vector helpers
 # (rt_vec.h), on by default; 0 keeps the scalar helpers. Being in CFLAGS, it keys compiler_key.
-if [[ ${BAREMETAL_LIFT_NEON_HELPERS:-1} != 0 ]]; then CFLAGS+=(-DRT_NEON_HELPERS); fi
+if [[ ${BAREMETAL_LIFT_NEON_HELPERS:-1} != 0 ]]; then defs+=(-DRT_NEON_HELPERS); fi
+CFLAGS=(-arch arm64 -O2 -ffp-contract=off -mcpu=apple-m1 -mllvm -disable-machine-sink -mllvm -enable-misched=false "${defs[@]}" -Wno-unused -w)
+# BAREMETAL_LIFT_THIN_LTO=1: -flto=thin on each TU compile and the per-image link.
+LTO_LINK=()
+case ${BAREMETAL_LIFT_THIN_LTO:-0} in
+  0 | off) ;;
+  1)
+    CFLAGS+=(-flto=thin)
+    LTO_LINK=(-flto=thin)
+    ;;
+  *) echo "BAREMETAL_LIFT_THIN_LTO must be 0 or 1" >&2; exit 2 ;;
+esac
 log() { echo "$(date +%H:%M:%S) $*"; }
 mkdir -p "$LIFT/rt" "$LIFT/input"
 shopt -s nullglob
@@ -65,7 +95,13 @@ for pe in "${images[@]}"; do
   fi
   inputs+=("$pe")
 done
-compiler_key=$({ clang --version && printf '%s\n' "${CFLAGS[@]}"; } | shasum -a 256 | awk '{print $1}')
+compiler_key=$({
+  clang --version
+  printf '%s\n' "${CFLAGS[@]}"
+  if [[ ${BAREMETAL_LIFT_TSO:-default} == relaxed ]]; then printf 'tso=relaxed\n'; fi
+  if [[ ${BAREMETAL_LIFT_THIN_LTO:-0} == 1 ]]; then printf 'thin-lto=1\n'; fi
+  if [[ ${BAREMETAL_LIFT_SPIN_PLAIN:-0} == 1 ]]; then printf 'spin-plain=1\n'; fi
+} | shasum -a 256 | awk '{print $1}')
 stamp=$(mktemp "$LIFT/.inputs.XXXXXX")
 trap 'rm -f "$stamp"' EXIT
 {
@@ -138,7 +174,7 @@ for stem in "${stems[@]}"; do
   objects=()
   for c in "$dir"/tu_*.c "$dir/table.c" "$dir/rt_unit.c"; do objects+=("${c%.c}.o"); done
   log "link $stem"
-  clang -arch arm64 -dynamiclib -Wl,-undefined,dynamic_lookup "${objects[@]}" -o "$dir/lib$stem.dylib"
+  clang -arch arm64 ${LTO_LINK[@]+"${LTO_LINK[@]}"} -dynamiclib -Wl,-undefined,dynamic_lookup "${objects[@]}" -o "$dir/lib$stem.dylib"
 done
 printf '%s\n' "$compiler_key" > "$LIFT/.compiler"
 lift_settings > "$LIFT/.settings"

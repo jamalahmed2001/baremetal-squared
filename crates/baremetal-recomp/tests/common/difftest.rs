@@ -248,12 +248,17 @@ int main(int argc, char **argv) {
 /// Assembles, lifts and runs `cases` as x86-64 (Rosetta 2) and arm64, and compares every output line.
 /// `tables` is the number of jump tables the cases contain.
 pub fn run_cases(label: &str, cases: Vec<Case>, tables: usize) {
+    run_cases_with(label, cases, tables, &[]);
+}
+
+/// [`run_cases`], with `flags` added to the lifted arm64 build (a lift option's defines).
+pub fn run_cases_with(label: &str, cases: Vec<Case>, tables: usize, flags: &[&str]) {
     if !have_tools() {
         eprintln!("skipped: needs Rosetta 2 and clang");
         return;
     }
     let (dir, spans) = prepare(label, &cases, tables);
-    let (x86, arm) = run_both(&dir, "driver.c", "unit.c", &["image.bin"]);
+    let (x86, arm) = run_both_with(&dir, "driver.c", "unit.c", &["image.bin"], flags);
     compare(label, &cases, &x86, &arm);
 }
 
@@ -277,8 +282,9 @@ pub fn run_arm_only(label: &str, cases: Vec<Case>) -> Vec<Line> {
             "-ffp-contract=off",
             "-Wno-unused",
             "-DLIFTED",
-            "-I",
         ])
+        .args(env_cflags())
+        .arg("-I")
         .arg(&dir)
         .arg(dir.join("driver.c"))
         .arg(dir.join("unit.c"))

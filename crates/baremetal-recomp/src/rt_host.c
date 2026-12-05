@@ -14,6 +14,37 @@ u8 *IMG; /* one image, compiled into the same dylib as the runtime */
 #endif
 
 static __thread u8 *tl_gs, *tl_lo, *tl_hi;
+
+/* FPCR.AH while lifted code runs (-DRT_FPCR_AH, rt.h): set on every entry from the host, cleared for host code
+ * the lifted code calls (imports, the fallback, the fault hook), so the host keeps its usual float behaviour. */
+#ifdef RT_FPCR_AH
+#include <sys/sysctl.h>
+static void fpcr_ah_check(void) {
+  static int ok;
+  if (__atomic_load_n(&ok, __ATOMIC_RELAXED)) return;
+  int afp = 0; size_t n = sizeof afp;
+  if (sysctlbyname("hw.optional.arm.FEAT_AFP", &afp, &n, 0, 0) != 0 || !afp)
+    rt_trap("this lift was built with BAREMETAL_LIFT_FPCR_AH, which needs FEAT_AFP (M2 or later): lift again without it");
+  __atomic_store_n(&ok, 1, __ATOMIC_RELAXED);
+}
+#define GUEST_FP_ENTER() u64 fp_saved = rt_fpcr(); rt_set_fpcr(fp_saved | RT_FPCR_AH_BIT)
+#define HOST_FP_ENTER() u64 fp_saved = rt_fpcr(); rt_set_fpcr(fp_saved & ~RT_FPCR_AH_BIT)
+#define FP_LEAVE() rt_set_fpcr(fp_saved)
+#ifdef RT_FPCR_AH_CHECK
+/* =check: a result the NaN fix-up changed, so lifted code ran without AH. Logs the first few, counts the rest. */
+static u64 nanfix_mismatches;
+void rt_nanfix_mismatch(u64 got, u64 want) {
+  u64 n = __atomic_fetch_add(&nanfix_mismatches, 1, __ATOMIC_RELAXED);
+  if (n < 8 || (n & (n - 1)) == 0)
+    fprintf(stderr, "rt: BAREMETAL_LIFT_FPCR_AH=check: NaN %#llx where x86 gives %#llx (FPCR %#llx; %llu so far)\n",
+            (unsigned long long)got, (unsigned long long)want, (unsigned long long)rt_fpcr(), (unsigned long long)n + 1);
+}
+#endif
+#else
+#define GUEST_FP_ENTER() (void)0
+#define HOST_FP_ENTER() (void)0
+#define FP_LEAVE() (void)0
+#endif
 extern __thread u64 rt_resume_va;
 void rt_trap(const char *why) {
   if (rt_resume_va) fprintf(stderr, "rt_trap: last resume address %#llx\n", (unsigned long long)rt_resume_va);
@@ -138,6 +169,7 @@ static void import_call(Cpu *c, const RtImport *m) {
   const RtImport *saved_imp = rt_cur_imp;
   rt_cur = c;
   rt_cur_imp = m;
+  HOST_FP_ENTER();
   /* BAREMETAL_TRACE_IMPORTS=1 (the switch the Rosetta path's bridge reads, `0` off as there): one line per import
    * call (thread, name, the first four integer arguments, and the result below), the sequence to compare against
    * another host. */
@@ -171,6 +203,7 @@ static void import_call(Cpu *c, const RtImport *m) {
     }
   }
   if (trace) fprintf(stderr, "  = %llx\n", (unsigned long long)c->r[0]);
+  FP_LEAVE();
   rt_cur = saved;
   rt_cur_imp = saved_imp;
   c->r[4] += 8; /* the import's `ret`: pop the return address the call pushed */
@@ -198,7 +231,9 @@ void rt_unresolved(Cpu *c, u64 t) {
             (unsigned long long)(in ? t - (u64)in->base : t));
   }
   if (!fallback) { fprintf(stderr, "rt: no fallback installed\n"); abort(); }
+  HOST_FP_ENTER();
   fallback(c, t);
+  FP_LEAVE();
 }
 
 /* The host address rt_dispatch returns to, set before an unresolved target goes to the fallback. Guest [rsp] is no
@@ -274,6 +309,9 @@ int rt_callback_context(u64 slot, Cpu *regs, u64 *rip, u64 *rsp) {
 
 u64 rt_call_guest(u64 target, const u64 *args, u32 n, u32 fmask, u64 *xmm0) {
   static const u8 reg[4] = { 1, 2, 8, 9 };
+#ifdef RT_FPCR_AH
+  fpcr_ah_check();
+#endif
   thread_defaults();
   Cpu c; memset(&c, 0, sizeof c);
   c.gs_base = (u64)tl_gs;
@@ -294,7 +332,9 @@ u64 rt_call_guest(u64 target, const u64 *args, u32 n, u32 fmask, u64 *xmm0) {
   RtCb cb = { rt_cb_top, sp, saved };
   rt_cb_top = &cb;
   rt_cur = 0; rt_run = &c; /* the callee is the new innermost frame; an import it calls sets rt_cur itself */
+  GUEST_FP_ENTER();
   rt_dispatch(&c, target);
+  FP_LEAVE();
   rt_cur = saved; rt_run = saved_run;
   rt_cb_top = cb.prev;
   if (xmm0) *xmm0 = c.x[0].q[0];
@@ -379,6 +419,9 @@ void rt_resume(const u64 *gpr, const X128 *xmm, u64 rip, u64 ret) {
   memcpy(c->x, xmm, sizeof c->x);
   rt_frames = fr; rt_cur = fr->cur; rt_cur_imp = (const RtImport *)fr->cur_imp; rt_run = c; rt_cb_top = (RtCb *)fr->cb;
   rt_resume_va = rip; rt_resume_ret_va = ret; rt_resume_call = is_function_start(rip);
+#ifdef RT_FPCR_AH
+  rt_set_fpcr(rt_fpcr() | RT_FPCR_AH_BIT);
+#endif
   longjmp(fr->jb, 1);
 }
 
@@ -407,6 +450,9 @@ static void fault_entry(void) {
   below = *fault_info.run;
   below.r[4] -= 0x10000;
   rt_cur = &below; rt_cur_imp = 0;
+#ifdef RT_FPCR_AH
+  rt_set_fpcr(rt_fpcr() & ~RT_FPCR_AH_BIT);
+#endif
   fault_hook(&fault_info);
   fprintf(stderr, "rt: the fault hook returned\n");
   abort();

@@ -353,6 +353,15 @@ Paused by the owner while Rosetta was the main path; resumed when Rosetta suppor
 3. Content-hash incremental rebuilds: `lift-split` now rewrites only changed files (`write_if_changed`), so make recompiles only changed units; a header change still rebuilds everything.
 Build line used for the title: `clang -O2 -ffp-contract=off -mcpu=apple-m1 -mllvm -disable-machine-sink -mllvm -enable-misched=false -DRT_TSO` (the scheduler flag cut an 11 MB unit from 13+ minutes to 95 s).
 
+Optional lift inputs (default off; each keys the compiler stamp in `lift-all.sh`):
+
+| Switch | Effect |
+| --- | --- |
+| `BAREMETAL_LIFT_FPCR_AH=1` | `-DRT_FPCR_AH`: librt sets FPCR.AH (FEAT_AFP) in lifted code; scalar `nanfix_*` keep only the first-operand NaN check. `=check` also logs a result the old fix-up would change. |
+| `BAREMETAL_LIFT_THIN_LTO=1` | `-flto=thin` on each TU compile and the per-image link. |
+| `BAREMETAL_LIFT_SPIN_PLAIN=1` | Polling-loop stack reads stay plain `ld*` plus a compiler barrier instead of ordered `sld*` (`ldapur`/`dmb ishld` under `-DRT_TSO`). |
+| `BAREMETAL_LIFT_TSO=relaxed` | 128-bit shared accesses become plain `rld128`/`rst128`; `tso_relaxed.rs` inserts `RT_FENCE_LD`/`RT_FENCE_ST` only where TSO needs them. |
+
 ## Running the lifted title on `dev`
 
 The arm64 host was ported from `archive/test/arm64-115` onto `dev` (the crates renamed `baremetal-recomp` and `baremetal-rt`). `baremetal run` serves the arm64 host (`apps/baremetal/src/native_arch.rs`). The Rosetta host (the `x86_64-apple-darwin` build) was removed in #196, and a macOS build for that target now fails. In the native arm64 build (`cargo build --release -p baremetal`) the run:

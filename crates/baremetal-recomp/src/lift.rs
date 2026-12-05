@@ -780,11 +780,17 @@ impl L<'_> {
     fn insn(&mut self, i: &Instruction, labels: &BTreeSet<u64>) -> R<()> {
         let start = self.o.len();
         self.insn_inner(i, labels)?;
-        let local = (i.segment_prefix() == Register::GS || i.memory_base() == Register::RSP) && !self.spin.contains(&i.ip());
+        let spin = self.spin.contains(&i.ip());
+        // BAREMETAL_LIFT_SPIN_PLAIN=1: keep spin-loop stack reads as plain loads + a compiler barrier
+        // (avoids ldapur/dmb under RT_TSO) so clang cannot hoist them into an endless loop.
+        let local = (i.segment_prefix() == Register::GS || i.memory_base() == Register::RSP)
+            && (!spin || crate::spin_plain());
         if !local && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory) {
             let tail = shared_accesses(&self.o[start..]);
             self.o.truncate(start);
             self.o.push_str(&tail);
+        } else if spin && crate::spin_plain() {
+            self.o.push_str("__asm__ volatile(\"\" ::: \"memory\");\n");
         }
         Ok(())
     }
@@ -1319,6 +1325,8 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         l.o.push_str("default: rt_trap(\"resume at an address this function has no entry for (continuing after a fault needs landing pads in the function)\"); }\n");
     }
     let mut expect = f.begin_va;
+    // Each instruction's own text and whether it has a shared memory operand, for BAREMETAL_LIFT_TSO=relaxed.
+    let mut spans = Vec::with_capacity(f.ins.len());
     for i in f.ins {
         if i.ip() != expect {
             // Start of a merged part: what falls through the code before it goes on at `expect`, as on x86.
@@ -1334,12 +1342,23 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
             // The barrier keeps the compiler from moving the stores after the access that may fault.
             let _ = writeln!(l.o, "{}; c->rip = (u64)H({:#x}ull); __asm__ volatile(\"\" ::: \"memory\");", l.sp(), i.ip());
         }
-        if let Err(e) = l.insn(i, &labels) {
+        let at = l.o.len();
+        let lifted = l.insn(i, &labels);
+        let spin = l.spin.contains(&i.ip());
+        let local = (i.segment_prefix() == Register::GS || i.memory_base() == Register::RSP)
+            && (!spin || crate::spin_plain());
+        spans.push((at, l.o.len(), !local && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory)));
+        if let Err(e) = lifted {
             errs.push(format!("{:#x}: {e}", i.ip() - ctx.image_base));
             if !all {
                 break;
             }
         }
+    }
+    if crate::tso_relaxed() {
+        let mut unknown: Vec<u64> = f.tables.values().flatten().copied().collect();
+        unknown.extend(pads.iter().chain(&resume_points).chain(&entries).chain(&l.jt).copied());
+        l.o = crate::tso_relaxed::relax(&l.o, f.ins, &spans, f.begin_va, &unknown);
     }
     // Falling off the end of a function is only legal after a non-returning call.
     let tail = fall_on(&l, expect, "fell off end of function");
@@ -1530,6 +1549,19 @@ mod tests {
         assert!(c.contains("r0 = (u32)((u64)sld32((u8*)(r4 + (u64)(s64)72ll)));"), "{c}");
         // Outside the loop, and in one that writes the slot or calls, the stack stays plain.
         assert!(c.contains("ld32((u8*)(r4 + (u64)(s64)80ll))") && !c.contains("sld32((u8*)(r4 + (u64)(s64)80ll))"), "{c}");
+        unsafe { std::env::set_var("BAREMETAL_LIFT_SPIN_PLAIN", "1") };
+        let plain = lifted(|a| {
+            let mut spin = a.create_label();
+            a.mov(dword_ptr(rsp + 0x48), 0)?;
+            a.set_label(&mut spin)?;
+            a.mov(eax, dword_ptr(rsp + 0x48))?;
+            a.cmp(eax, 8)?;
+            a.jne(spin)?;
+            a.ret()
+        });
+        unsafe { std::env::remove_var("BAREMETAL_LIFT_SPIN_PLAIN") };
+        assert!(plain.contains("ld32((u8*)(r4 + (u64)(s64)72ll))") && !plain.contains("sld32((u8*)(r4"), "{plain}");
+        assert!(plain.contains("__asm__ volatile(\"\" ::: \"memory\");"), "{plain}");
         let c = lifted(|a| {
             let mut again = a.create_label();
             a.set_label(&mut again)?;
