@@ -2,12 +2,10 @@
 
 use super::*;
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
 
 /// `BAREMETAL_PAGE_MAP_INCREMENTAL=1` (default off; Track A6).
 pub(in crate::native) fn page_map_incremental() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("BAREMETAL_PAGE_MAP_INCREMENTAL").is_some_and(|v| v == "1"))
+    baremetal_core::switches::PAGE_MAP_INCREMENTAL.on()
 }
 
 const BLOCK_SHIFT: u32 = 28;

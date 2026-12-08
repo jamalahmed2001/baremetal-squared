@@ -25,10 +25,9 @@
 //! changed since it was made. At 64 KiB a page and 8 bytes an entry, 16 GiB of mappings is 2 MiB
 //! of words. A 64 KiB title page that is not wholly inside one
 //! mapping of one pool (mappings of 16 KiB granularity, or a pool boundary) is a null page.
-//! With `BAREMETAL_PAGE_MAP_INCREMENTAL=1`, [`page_map::PageImage`] can refresh only dirty ranges.
+//! With `BAREMETAL_PAGE_MAP_INCREMENTAL=1`, [`page_map::PageImage`] refreshes only dirty ranges.
 
 mod page_map;
-#[allow(unused_imports)] // host wiring lands with PAGE_MAP_INCREMENTAL
 pub(super) use page_map::{ADDRESS_LIMIT, CachedPageTable, PageChange, PageImage, page_map_incremental};
 
 use std::ops::Range;

@@ -154,6 +154,7 @@ metrics! {
     Execute => ("execute", Ms),
     Executes => ("executes", Count),
     Prep => ("prep", Ms),
+    PageMap => ("page_map_ms", Ms),
     Cmds => ("cmds", Count),
     PrepDispatch => ("prep_dispatch", Ms),
     PrepDispatches => ("prep_dispatches", Count),

@@ -9,6 +9,7 @@
 //! observer's shape, so the host implements `PoolObserver` for [`PoolTable`] with a one-line
 //! forward per method; this crate does not depend on `baremetal-hle`.
 
+use super::addr::{ADDRESS_LIMIT, Mapping, PAGE, PageChange};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 #[cfg(target_os = "macos")]
@@ -112,6 +113,26 @@ impl Inner {
             self.changes_floor = g;
         }
         self.changes.push_back((self.generation, start, end));
+    }
+
+    fn changes_since(&self, since: u64) -> Option<impl Iterator<Item = (usize, usize)> + '_> {
+        if since < self.changes_floor {
+            return None;
+        }
+        let first = self.changes.partition_point(|change| change.0 <= since);
+        Some(self.changes.range(first..).map(|&(_, start, end)| (start, end)))
+    }
+
+    fn page_mapping(&self, at: usize, m: &Map) -> Option<Mapping> {
+        let pool = self.pools.get(&m.pool)?;
+        Some(Mapping {
+            at: at as u64,
+            len: m.len as u64,
+            pool: pool.id,
+            base: pool.base,
+            pool_len: pool.len as u64,
+            offset: m.offset as u64,
+        })
     }
 
     /// Removes `[at, at + len)` from the mappings, keeping what is left of any it cuts.
@@ -448,20 +469,53 @@ impl PoolTable {
     /// `None` when the log no longer reaches back that far.
     pub fn changed_since(&self, since: u64) -> Option<Vec<(usize, usize)>> {
         let g = self.lock();
-        if since < g.changes_floor {
-            return None;
-        }
-        let mut r: Vec<(usize, usize)> = g.changes.iter().filter(|c| c.0 > since).map(|c| (c.1, c.2)).collect();
+        let ranges = g.changes_since(since)?.collect();
         drop(g);
-        r.sort_unstable();
-        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(r.len());
-        for (a, b) in r {
-            match merged.last_mut() {
-                Some(last) if a <= last.1 => last.1 = last.1.max(b),
-                _ => merged.push((a, b)),
-            }
-        }
-        Some(merged)
+        Some(merge_ranges(ranges))
+    }
+
+    /// Snapshot the changed GPU pages and only their overlapping mappings, under one lock.
+    /// Align outwards: a change to part of a page can make the whole page unmappable.
+    pub(super) fn page_changes_since(&self, since: u64) -> Option<(u64, Vec<PageChange>)> {
+        let g = self.lock();
+        let ranges = g
+            .changes_since(since)?
+            .filter_map(|(start, end)| {
+                let start = start & !(PAGE as usize - 1);
+                let end = end.min(ADDRESS_LIMIT as usize).next_multiple_of(PAGE as usize);
+                (start < end).then_some((start, end))
+            })
+            .collect();
+        let changes = merge_ranges(ranges)
+            .into_iter()
+            .map(|(start, end)| {
+                let before = g
+                    .maps
+                    .range(..start)
+                    .next_back()
+                    .filter(|&(&at, m)| at + m.len > start);
+                let mappings = before
+                    .into_iter()
+                    .chain(g.maps.range(start..end))
+                    .filter_map(|(&at, m)| g.page_mapping(at, m))
+                    .collect();
+                PageChange {
+                    range: start as u64..end as u64,
+                    mappings,
+                }
+            })
+            .collect();
+        Some((g.generation, changes))
+    }
+
+    pub(super) fn page_mappings(&self) -> (u64, Vec<Mapping>) {
+        let g = self.lock();
+        let maps = g
+            .maps
+            .iter()
+            .filter_map(|(&at, m)| g.page_mapping(at, m))
+            .collect();
+        (g.generation, maps)
     }
 
     fn generation_published(&self) -> u64 {
@@ -469,22 +523,14 @@ impl PoolTable {
     }
 
     /// The mapping containing title address `addr`, if any, without copying the table.
-    pub(super) fn mapping_at(&self, addr: u64) -> Option<super::addr::Mapping> {
+    pub(super) fn mapping_at(&self, addr: u64) -> Option<Mapping> {
         let addr_usize = usize::try_from(addr).ok()?;
         let g = self.lock();
         let (&at, m) = g.maps.range(..=addr_usize).next_back()?;
         if addr_usize - at >= m.len {
             return None;
         }
-        let pool = g.pools.get(&m.pool)?;
-        Some(super::addr::Mapping {
-            at: at as u64,
-            len: m.len as u64,
-            pool: pool.id,
-            base: pool.base,
-            pool_len: pool.len as u64,
-            offset: m.offset as u64,
-        })
+        g.page_mapping(at, m)
     }
 
     /// Every mapping, by title address: `(at, len, pool, offset in the pool)`.
@@ -667,11 +713,35 @@ thread_local! {
     pub(crate) static POOL_RANGES_ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
 impl PoolObserver for PoolTable {
     fn pool_created(&self, pool: &PoolInfo) {
         let mut g = self.lock();
         g.generation += 1;
-        g.pools.insert(pool.id, pool.clone());
+        if g.pools.insert(pool.id, pool.clone()).is_some_and(|old| {
+            old.base != pool.base || old.len != pool.len
+        }) {
+            let changed: Vec<_> = g
+                .maps
+                .iter()
+                .filter(|(_, m)| m.pool == pool.id)
+                .map(|(&at, m)| (at, at + m.len))
+                .collect();
+            for (start, end) in changed {
+                g.note_change(start, end);
+            }
+        }
         self.published_generation.store(g.generation, std::sync::atomic::Ordering::Release);
     }
 
@@ -699,7 +769,13 @@ impl PoolObserver for PoolTable {
         let mut g = self.lock();
         g.pools.entry(pool.id).or_insert_with(|| pool.clone());
         g.cut(at, len);
-        g.note_change(at, at + len);
+        // Inserting a zero-length map can replace the surviving suffix at this key.
+        let changed_len = if len == 0 {
+            g.maps.get(&at).map_or(0, |old| old.len)
+        } else {
+            len
+        };
+        g.note_change(at, at + changed_len);
         let mapped_at = g.generation;
         g.maps.insert(
             at,
