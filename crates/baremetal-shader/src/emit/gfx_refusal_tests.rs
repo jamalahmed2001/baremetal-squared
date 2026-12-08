@@ -1062,6 +1062,89 @@ fn a_join_of_data_with_a_stale_descriptor_dword_translates_with_stale_joins() {
     assert!(made.is_ok(), "{:?}", made.err());
 }
 
+/// [`a_join_of_data_with_a_stale_descriptor_dword_translates_with_stale_joins`]'s join over a
+/// sampler heap's dword: one path leaves `s27` holding dword 3 of a sampler loaded from the
+/// dynamic sampler heap (inferred at `s11` beside the resource heap at `s10`, as the console
+/// compiler places them), the other writes data into the reused register, and it is read after
+/// the join under the condition that guarded the write. The host keeps none of the console's
+/// sampler words, and shader model 6.6's sampler heap hands out sampler objects, not words, so
+/// no program reads the dword's value through the join: a guess (#914, marked in the notes).
+/// The last retry (`lower::SAMPLER_JOINS`) takes it by default, the refusal naming the heap
+/// (`lower::SAMPLER_DWORD`); the same join over a buffer's dword (dword 7 of an eight-dword load
+/// of a table buffer) still refuses, `BAREMETAL_STALE_JOINS=1` still takes it. Only the outcome
+/// is checked: these helpers do not run the program, so the 0 the edge brings is not.
+#[test]
+fn a_join_of_data_with_a_sampler_heaps_dword_translates_and_a_buffers_still_refuses() {
+    use crate::native::tests::{fspx, fspx_resource};
+    // A raw UAV at table dword 0 (the output), the buffer at dword 8 (the second program).
+    let resources = [fspx_resource(3, 3, 0, 0, 4, 0), fspx_resource(0, 3, 8, 0, 4, 0)];
+    // Twelve user SGPRs, so the undeclared heaps at s10 and s11 are inside them and inferred.
+    // The loads stay clear of the two: nothing writes them, and nothing reads them but the
+    // address copies.
+    let container = |tail: &[u32]| {
+        let head = [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0xF408_0902,
+            0xFA00_0000, // s_load_dwordx4 s[36:39], s[4:5], 0 (the output UAV at table dword 0)
+            0xBE8C_030A, // s_mov_b32 s12, s10 (the resource heap at s10, inferred)
+            0xBE8D_0380, // s_mov_b32 s13, 0
+            0xF40C_0406,
+            0xFA00_0000, // s_load_dwordx8 s[16:23], s[12:13], 0 (the image)
+            0xBE8E_030B, // s_mov_b32 s14, s11 (the sampler heap at s11, inferred)
+            0xBE8F_0380, // s_mov_b32 s15, 0
+            0xF408_0607,
+            0xFA00_0010, // s_load_dwordx4 s[24:27], s[14:15], 0x10 (the sampler)
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF09C_0F08,
+            0x00C4_0400, // image_sample_lz v[4:7], v[0:1], s[16:23], s[24:27] dmask:0xf dim:2D
+        ];
+        let code: Vec<u32> = head.iter().chain(tail).copied().collect();
+        let part = fspx(&bytes_of(&code), 12 << 1, [32, 1, 1], true, &resources);
+        crate::dxbc::build(&[(FourCC::ACCC, &part)])
+    };
+    let made = translate_with(&container(&[
+        0xBF06_8010, // s_cmp_eq_u32 s16, 0 (the image's dword 0: a run-time value)
+        0xBF85_0001, // s_cbranch_scc1 past the write
+        0xBE9B_0387, // s_mov_b32 s27, 7 (the register of the sampler's dword 3, reused)
+        0xBF06_8010, // s_cmp_eq_u32 s16, 0
+        0xBF85_0001, // s_cbranch_scc1 past the read
+        0x7E04_021B, // v_mov_b32 v2, s27
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xE070_0000,
+        0x8009_0200, // buffer_store_dword v2, off, s[36:39], 0
+        0xBF81_0000, // s_endpgm
+    ]), Options::default());
+    assert!(made.is_ok(), "{:?}", made.err());
+    // The same join over a buffer's dword: the retry leaves it refused.
+    let refused = &[
+        0xF40C_0702,
+        0xFA00_0020, // s_load_dwordx8 s[28:35], s[4:5], 0x20 (the buffer at table dword 8)
+        0xE030_1000,
+        0x8007_0100, // buffer_load_dword v1, v0, s[28:31], 0 offen
+        0xBF06_8010, // s_cmp_eq_u32 s16, 0
+        0xBF85_0001, // s_cbranch_scc1 past the write
+        0xBEA3_0387, // s_mov_b32 s35, 7 (the register of the buffer's dword 7, reused)
+        0xBF06_8010, // s_cmp_eq_u32 s16, 0
+        0xBF85_0001, // s_cbranch_scc1 past the read
+        0x7E04_0223, // v_mov_b32 v2, s35
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xE070_0000,
+        0x8009_0200, // buffer_store_dword v2, off, s[36:39], 0
+        0xBF81_0000, // s_endpgm
+    ];
+    let err = translate_with(&container(refused), Options::default()).err();
+    assert!(
+        matches!(err, Some(ShaderError::Unsupported { what, .. }) if what.ends_with("a dword outside the descriptor")),
+        "{err:?}"
+    );
+    // The experiment still takes it, as it does the sampler's dword.
+    lower::STALE_JOINS.set(Some(true));
+    let made = translate_with(&container(refused), Options::default());
+    lower::STALE_JOINS.set(None);
+    assert!(made.is_ok(), "{:?}", made.err());
+}
+
 /// `BAREMETAL_STALE_JOINS` at a spill join: a lane one path fills with a descriptor dword that has
 /// no host value (dword 7 of an eight-dword load of buffer A) and the other with a constant
 /// translates with the switch (two variables sharing the lane). Where the other path fills it

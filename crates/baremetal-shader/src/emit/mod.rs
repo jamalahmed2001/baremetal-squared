@@ -1022,19 +1022,47 @@ fn emit_retried(
 }
 
 fn retry_dead_lanes(emit: impl Fn() -> Result<HostShader, ShaderError>) -> Result<HostShader, EmitFailure> {
-    match emit() {
+    let first = emit();
+    // Last (#914), where every other attempt refuses for a sampler heap's dword
+    // (`lower::sampler_dword`): the existing stale-join judgement once more, as
+    // `lower::SAMPLER_JOINS` takes the join of the dword with data as two variables sharing a
+    // register. Only that dword, so buffer, constant buffer and image dwords keep their refusal.
+    let with_sampler_joins = |e: ShaderError, dead_lanes: bool| -> Result<HostShader, EmitFailure> {
+        lower::DEAD_LANES.set(dead_lanes);
+        lower::SAMPLER_JOINS.set(true);
+        let r = emit();
+        lower::SAMPLER_JOINS.set(false);
+        lower::DEAD_LANES.set(false);
+        r.map_err(|later| EmitFailure {
+            // Keep the first diagnostic if mesh spill proof cannot finish the translation.
+            unmade_mask_join: is_unmade_mask_join(&later),
+            error: e,
+        })
+    };
+    match first {
         // Refused for a descriptor dword with no host value: everything again with the
         // demanded-lanes proof (`lower::DEAD_LANES`), so what translated without it keeps its
         // output. Still refused: the earlier reason.
         Err(e @ ShaderError::Unsupported { what, .. }) if lower::no_host_value(what) && !lower::DEAD_LANES.get() => {
             lower::DEAD_LANES.set(true);
             let r = emit();
-            lower::DEAD_LANES.set(false);
-            r.map_err(|later| EmitFailure {
-                // Keep the first diagnostic if mesh spill proof cannot finish the translation.
-                unmade_mask_join: is_unmade_mask_join(&later),
-                error: e,
-            })
+            // The proof's answers hold for the same program, so the last retry below keeps it.
+            let dead_lanes = lower::DEAD_LANES.replace(false);
+            match r {
+                Err(_) if lower::sampler_dword(what) && !lower::SAMPLER_JOINS.get() => {
+                    with_sampler_joins(e, dead_lanes)
+                }
+                r => r.map_err(|later| EmitFailure {
+                    // Keep the first diagnostic if mesh spill proof cannot finish the translation.
+                    unmade_mask_join: is_unmade_mask_join(&later),
+                    error: e,
+                }),
+            }
+        }
+        Err(e @ ShaderError::Unsupported { what, .. })
+            if lower::sampler_dword(what) && !lower::SAMPLER_JOINS.get() =>
+        {
+            with_sampler_joins(e, false)
         }
         r => r.map_err(EmitFailure::from),
     }
