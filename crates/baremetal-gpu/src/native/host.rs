@@ -314,6 +314,14 @@ pub struct NativeHost<B: DescriptorBackend> {
     prep_scope: Cell<u64>,
     /// Scratch of [`Self::remirror_tables`]: each record of the table being scanned and its kind.
     quick: RefCell<Vec<(usize, [u8; 12], Quick)>>,
+    /// Reused across [`Self::remirror_tables_with_batch`] calls: saved view words for `quick_run`.
+    quick_views: RefCell<quick_run::Views>,
+    /// Reused record-span bytes for one kernel read of a table gap.
+    remirror_span: RefCell<Vec<u8>>,
+    /// Cleared [`Prep`] values reused across [`Self::execute`] submissions.
+    prep_pool: RefCell<Vec<Prep<B>>>,
+    /// Spare root-argument byte buffers (fragment roots) retained across submissions.
+    root_buf_pool: RefCell<Vec<Vec<u8>>>,
     /// `BAREMETAL_ENTRY_CACHE`: what [`Self::mirror_quick`] keeps of a buffer view's resolution.
     entry_cache: RefCell<EntryCache<B::Buffer>>,
     entry_mode: Cell<EntryMode>,
@@ -919,6 +927,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             record_loads: std::env::var("BAREMETAL_RECORD_LOADS").as_deref() != Ok("0"),
             prep_scope: Cell::new(0),
             quick: RefCell::default(),
+            quick_views: RefCell::default(),
+            remirror_span: RefCell::default(),
+            prep_pool: RefCell::default(),
+            root_buf_pool: RefCell::default(),
             entry_cache: RefCell::default(),
             entry_mode: Cell::new(match std::env::var("BAREMETAL_ENTRY_CACHE").as_deref() {
                 Ok("1") => EntryMode::On,
@@ -4795,7 +4807,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let program = binding.map_or("no binding", |b| &*b.name);
         let promote_typed = binding
             .is_some_and(|b| b.typed_buffers || b.ps.as_ref().is_some_and(|p| p.typed_buffers));
-        let mut views = quick_run::Views::new();
+        let mut views = self.quick_views.take();
+        views.clear();
+        let mut span = self.remirror_span.take();
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             let mut checked = 0;
@@ -4815,7 +4829,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let needed_end = reach.map_or(end, |n| at.saturating_add(n).min(h.count));
                 super::descriptor_trace::needed(h.start, (*at, needed_end));
             }
-            let mut past = Vec::new();
+            let mut past = trace.then(Vec::new);
             if heap_set_trace().is_some() {
                 let frame = (crate::frame::current() as u32).saturating_add(1);
                 let mut used = h.used.borrow_mut();
@@ -4867,7 +4881,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // Plain loads where the heap's memory is known readable; otherwise the whole span in
             // one read (a system call each), entry by entry only if part of it cannot be read.
             let loads = self.records_readable(h);
-            let mut span = Vec::new();
             let whole = loads || {
                 span.resize(end.saturating_sub(*at) * step, 0u8);
                 #[cfg(target_os = "macos")]
@@ -4886,7 +4899,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 // Asked before the mirror below replaces the stamp or the pending attempt.
                 if trace {
                     causes.add(self.remirror_cause(h, index, read.then_some(record), pool_gen, res_gen));
-                    if past_from.is_some_and(|from| index >= from) {
+                    if past_from.is_some_and(|from| index >= from)
+                        && let Some(past) = past.as_mut()
+                    {
                         past.push(index);
                     }
                 }
@@ -5029,10 +5044,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }) { self.clean_tables.mark(table, dependencies); }
             causes.reads_failed = reads_failed;
             super::descriptor_trace::record(h.start, slot, (*at, end), checked, &causes);
-            if let Some(from) = past_from {
-                super::descriptor_trace::past_bound(h.start, (end - from) as u64, &past);
+            if let (Some(from), Some(past)) = (past_from, past.as_ref()) {
+                super::descriptor_trace::past_bound(h.start, (end - from) as u64, past);
             }
         }
+        self.quick_views.replace(views);
+        self.remirror_span.replace(span);
     }
 
     /// Why `remirror_tables` mirrors entry `index` of `h` again (`BAREMETAL_TRACE_DESCRIPTORS`,
@@ -6775,23 +6792,74 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
-    fn prep(&self, cmd: &Cmd<B>, ranges: &mut Vec<HeapRange>, check: &mut descriptor_batch::Check) -> Result<Prep<B>, PrepError> {
-        let range_start = ranges.len();
-        let mut p = Prep {
-            root: RootArgs::default(),
+    fn acquire_prep(&self, range_start: usize) -> Prep<B> {
+        let mut p = self.prep_pool.borrow_mut().pop().unwrap_or_else(|| Prep {
+            root: RootArgs(Vec::with_capacity(256)),
             ps_root: None,
             bufs: Vec::with_capacity(8),
-            vertex: vec![],
+            vertex: Vec::new(),
             index: None,
-            blit: vec![],
+            blit: Vec::new(),
             indirect: None,
             count: None,
             heap: None,
             heap_all_stages: 0,
             heap_all_writes: false,
-            heap_ranges: (range_start, range_start),
+            heap_ranges: (0, 0),
             heap_ranges_complete: true,
-        };
+        });
+        p.root.0.clear();
+        if let Some(ps) = p.ps_root.take() {
+            let mut buf = ps.0;
+            buf.clear();
+            if buf.capacity() > 0 {
+                self.root_buf_pool.borrow_mut().push(buf);
+            }
+        }
+        p.bufs.clear();
+        p.vertex.clear();
+        p.blit.clear();
+        p.index = None;
+        p.indirect = None;
+        p.count = None;
+        p.heap = None;
+        p.heap_all_stages = 0;
+        p.heap_all_writes = false;
+        p.heap_ranges = (range_start, range_start);
+        p.heap_ranges_complete = true;
+        p
+    }
+
+    fn recycle_preps(&self, preps: Vec<Prep<B>>) {
+        let mut pool = self.prep_pool.borrow_mut();
+        let mut roots = self.root_buf_pool.borrow_mut();
+        for mut p in preps {
+            p.root.0.clear();
+            if let Some(ps) = p.ps_root.take() {
+                let mut buf = ps.0;
+                buf.clear();
+                if buf.capacity() > 0 {
+                    roots.push(buf);
+                }
+            }
+            p.bufs.clear();
+            p.vertex.clear();
+            p.blit.clear();
+            p.index = None;
+            p.indirect = None;
+            p.count = None;
+            p.heap = None;
+            p.heap_all_stages = 0;
+            p.heap_all_writes = false;
+            p.heap_ranges = (0, 0);
+            p.heap_ranges_complete = true;
+            pool.push(p);
+        }
+    }
+
+    fn prep(&self, cmd: &Cmd<B>, ranges: &mut Vec<HeapRange>, check: &mut descriptor_batch::Check) -> Result<Prep<B>, PrepError> {
+        let range_start = ranges.len();
+        let mut p = self.acquire_prep(range_start);
         { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepForget); self.forget_released(); }
         match cmd {
             Cmd::Dispatch {
@@ -6921,6 +6989,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                         if let Some(ps) = &b.ps {
                             let vs_args = std::mem::take(&mut p.root);
+                            p.root = RootArgs(self.root_buf_pool.borrow_mut().pop().unwrap_or_default());
                             {
                                 #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTranslated);
                                 self.translated_args(
@@ -7754,6 +7823,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
         }
+        // Submit no longer borrows prep buffers; reclaim RootArgs capacity for the next execute.
+        drop(passes);
+        drop(compute);
+        drop(buffers);
+        #[cfg(target_os = "macos")]
+        {
+            drop(ambient);
+            drop(upscale);
+        }
+        self.recycle_preps(preps);
         submitted.map_err(|e| e.to_string())
     }
 

@@ -3111,6 +3111,93 @@ fn batch_check_detects_a_plain_rewrite_between_overlapping_tables() {
 }
 
 #[test]
+fn batch_tables_with_guest_on_and_indirect_reports_zero_check_diffs_and_unions_scans() {
+    use crate::descriptor::{View, record};
+    use mirror_cache::PrepMode;
+
+    let mut indirect = [1u32, 1, 1];
+    let indirect_addr = indirect.as_mut_ptr() as u64;
+
+    // Check mode: guest On + overlapping indirect dispatches must predict bit-identical words.
+    {
+        let mut host = NativeHost::new(Recording::default());
+        host.descriptor_batch = descriptor_batch::Mode::Check;
+        host.guest_mode = PrepMode::On;
+        host.backend.accept_guest.set(true);
+        host.table_ranges = false;
+        let mut slots = [0u32; 8 * 32];
+        let heap = constant_views(&host, &mut slots);
+        let mut list = NativeList::default();
+        let pipeline = Rc::new(ComputePso { pso: (), threads: [1; 3], binding: None });
+        list.set_compute_pipeline(&pipeline);
+        for start in [0usize, 8, 0] {
+            list.set_compute_root_table(0, &heap, start);
+            list.dispatch_indirect(indirect_addr).unwrap();
+        }
+        assert!(
+            list.cmds.iter().all(|c| matches!(c, Cmd::Dispatch { indirect: Some(_), .. })),
+            "batch must see indirect dispatches"
+        );
+
+        let _scope = host.clean_tables.begin(true);
+        let mut check = host.batch_tables(&[&list]);
+        for cmd in &list.cmds {
+            let Cmd::Dispatch { root, .. } = cmd else { unreachable!() };
+            check.sync_tables(&host, root, None);
+        }
+        let (compared, differences) = check.results();
+        assert!(
+            compared > 0,
+            "guest On must batch indirect tables so Check mode compares predicted words"
+        );
+        assert_eq!(differences, 0, "DESCRIPTOR_BATCH_SYNC=check must stay bit-identical");
+    }
+
+    // On mode: overlapping indirect spans union into one certified range (fewer table scans).
+    {
+        let mut host = NativeHost::new(Recording::default());
+        host.enable_descriptor_batch_for_test();
+        host.guest_mode = PrepMode::On;
+        host.backend.accept_guest.set(true);
+        let mut slots = [0u32; 8 * 32];
+        let heap = constant_views(&host, &mut slots);
+        let image = heap.start as usize;
+        host.register_texture(image, &Rc::new(42));
+        record(heap.start + 20 * 32, View::Shader(image, None));
+
+        let mut list = NativeList::default();
+        let pipeline = Rc::new(ComputePso { pso: (), threads: [1; 3], binding: None });
+        list.set_compute_pipeline(&pipeline);
+        for start in [0usize, 8, 0] {
+            list.set_compute_root_table(0, &heap, start);
+            list.dispatch_indirect(indirect_addr).unwrap();
+        }
+
+        let _scope = host.clean_tables.begin(true);
+        let before = host.backend.writes.get();
+        host.batch_tables(&[&list]);
+        let batched = host.backend.writes.get() - before;
+        assert!(batched > 0, "guest On batches plain slots from indirect draws");
+        assert!(table_clean_now(&host, &heap, 0, 16), "overlapping union certifies 0..16 once");
+        assert!(!table_clean_now(&host, &heap, 8, 24), "texture slot keeps 8..24 ordered");
+
+        // Remirror of certified tables skips TableScan work (no further plain writes).
+        let writes = host.backend.writes.get();
+        for cmd in &list.cmds {
+            let Cmd::Dispatch { root, .. } = cmd else { unreachable!() };
+            host.remirror_tables(root, None);
+        }
+        assert_eq!(
+            host.backend.writes.get(),
+            writes + 1,
+            "only the ordered texture remirrors; clean spans skip rescans"
+        );
+        assert_eq!(heap.heap.borrow()[&20], (42, u32::MAX));
+        crate::descriptor::forget(image);
+    }
+}
+
+#[test]
 fn batch_sync_keeps_a_materialized_typed_slot_ordered() {
     use crate::descriptor::{View, record};
 

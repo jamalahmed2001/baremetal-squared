@@ -182,7 +182,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     pub(super) fn batch_tables(&self, lists: &[&NativeList<B>]) -> Check {
         let mut check = Check::default();
-        if self.guest_mode != PrepMode::Off || self.descriptor_batch == Mode::Off
+        // Guest Verify keeps the ordered remirror path; Off and On may batch.
+        if !matches!(self.guest_mode, PrepMode::Off | PrepMode::On)
+            || self.descriptor_batch == Mode::Off
             || !self.table_clean
             || super::super::descriptor_trace::on()
             || super::super::silent::on()
@@ -197,20 +199,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut heaps = CacheMap::<*const (), (&NativeHeap<B>, Vec<Range<usize>>)>::default();
         for cmd in lists.iter().flat_map(|list| &list.cmds) {
             let (root, binding) = match cmd {
-                Cmd::Dispatch {
-                    root,
-                    pso,
-                    indirect: None,
-                    count: None,
-                    ..
-                } => (root, pso.binding.as_ref()),
+                Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
                 Cmd::Draw {
                     root,
                     binding,
                     targets,
                     pso,
-                    indirect: None,
-                    count: None,
                     ..
                 } if !targets.color.is_empty()
                     || targets.depth.is_some()
@@ -243,7 +237,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if !self.records_readable(heap) {
                 continue;
             }
-            let step = Self::step(heap.kind);
+            let guest_heap = self.guest_heap(heap);
             let mut blocked = Vec::new();
             let mut ordered = Vec::new();
             let mut writes = Vec::new();
@@ -259,8 +253,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 quick.clear();
                 self.classify_changes(heap, span, dependencies, &mut quick, None, |index| {
-                    // SAFETY: records_readable covers the whole heap, including this slot.
-                    (unsafe { record_loaded(heap.start + index as u64 * step) }, true, None)
+                    // Guest slots are claimed/kept here so batched marks never skip their state.
+                    self.scan_record(heap, index, true, None, guest_heap)
                 });
                 for &(index, record, kind) in &quick {
                     // This slot may still hold a promoted Metal view when its table is used.
