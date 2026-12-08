@@ -4081,6 +4081,59 @@ fn null_view_entries_are_tried_again_only_where_their_memory_changed() {
     drop(own);
 }
 
+/// Remapping one span's pages must invalidate only that span: an untouched neighbour keeps its
+/// buffer and generation bump without a `covering()` walk, and `memory_untouched` ignores a
+/// change log range that does not overlap the stamp.
+#[test]
+fn refresh_spans_skips_untouched_spans_and_invalidates_remapped_ones() {
+    let mut h = NativeHost::new(Recording::default());
+    let page = 1usize << 16;
+    let pool_a = PoolInfo { id: 1, base: 0x1000_0000, len: page, memory_entry: None };
+    let pool_b = PoolInfo { id: 2, base: 0x2000_0000, len: page, memory_entry: None };
+    let pool_c = PoolInfo { id: 3, base: 0x3000_0000, len: page, memory_entry: None };
+    let left = 0x8000_0000usize;
+    let right = left + 2 * page;
+    h.memory.mapped(left, page, &pool_a, 0);
+    h.memory.mapped(left + page, page, &pool_b, 0);
+    h.memory.mapped(right, page, &pool_a, 0);
+    h.memory.mapped(right + page, page, &pool_b, 0);
+    let left_buf = h.resolve(left as u64, (2 * page) as u64).unwrap().0;
+    let right_buf = h.resolve(right as u64, (2 * page) as u64).unwrap().0;
+    let left_key = (left, 2 * page);
+    let right_key = (right, 2 * page);
+    let left_gen = h.spans.borrow()[&left_key].generation;
+    h.refresh_spans();
+    assert_eq!(h.spans.borrow()[&left_key].generation, left_gen);
+
+    // A stamp over the left span stays valid when only the right pages remapped.
+    let stamp = MirrorStamp {
+        record: [0; 12],
+        memory: Cell::new(h.span_generation.get()),
+        fixed_null: false,
+        null_kind: 0,
+        memory_free: false,
+        range: Some((left as u64, (2 * page) as u64)),
+        quick_buffer: false,
+        resources: None,
+        epoch: Cell::new(0),
+    };
+    h.memory.mapped(right + page, page, &pool_c, 0);
+    let generation = h.memory.generation();
+    assert!(h.memory_untouched(&stamp, generation), "left range is outside the remapped page");
+    assert_eq!(stamp.memory.get(), generation);
+
+    h.refresh_spans();
+    {
+        let spans = h.spans.borrow();
+        assert!(spans.contains_key(&left_key), "untouched span stays");
+        assert!(Rc::ptr_eq(&spans[&left_key].buf, &left_buf));
+        assert_eq!(spans[&left_key].generation, generation);
+        assert!(!spans.contains_key(&right_key), "remapped span is dropped as stale");
+    }
+    let replaced = h.resolve(right as u64, (2 * page) as u64).unwrap().0;
+    assert!(!Rc::ptr_eq(&replaced, &right_buf), "remapped pages force a new span buffer");
+}
+
 #[test]
 fn pool_release_clears_pairs_mirror_cache_and_zeroed_title_views_before_unmap() {
     let mut h = NativeHost::new(Recording::default());

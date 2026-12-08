@@ -381,6 +381,7 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// Submission sync serial advanced by `Title::sync_jobs_within`, used to expire `hot_keys`
     /// after `HOT` submissions even when a round-robin probe budget cannot visit all of them.
     pub(super) sync_serial: u64,
+    pub(super) sweep_frame: super::textures::sweep::SweepFrame,
     /// Held segments by address: a weak handle (so the address cannot be reused while listed) and
     /// the `sync_serial` they were last scanned for heap-drawn textures at and what that found (`BAREMETAL_BAKE_RESCAN_AGE`).
     /// What the last full ensure of each heap entry (heap start, index) left (`BAREMETAL_ENSURE_MEMO`).
@@ -489,8 +490,7 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) stale: super::textures::StaleAudit,
     /// Resource objects whose host texture placed views name too: each view's address, key and
     /// description.
-    pub(super) shared: HashMap<usize, Vec<(u64, usize, super::textures::TextureInfo)>>,
-    pub(super) shared_by_view: HashMap<usize, usize>,
+    pub(super) shared: super::textures::shared_views::SharedViews,
     #[cfg(target_os = "macos")]
     pub(super) upload_in_flight: bool,
     queues: HashMap<usize, Rc<B::Queue>>,
@@ -588,6 +588,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             barrier_owned: Default::default(),
             barrier_mapped: Default::default(),
             sync_serial: 0,
+            sweep_frame: Default::default(),
             #[cfg(target_os = "macos")]
             ensure_memo: Default::default(),
             #[cfg(target_os = "macos")]
@@ -619,7 +620,6 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             pending: Default::default(),
             placed: Default::default(),
             shared: Default::default(),
-            shared_by_view: Default::default(),
             #[cfg(target_os = "macos")]
             upload_in_flight: false,
             placed_reach: 0,
@@ -1304,6 +1304,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// `Ok(true)` means accepted (possibly deferred); deferred errors are logged by pump.
     /// `Ok(false)` when there is no surface or the title has none of these textures.
     pub fn present(&mut self, queue: usize, keys: &[usize]) -> Result<bool, String> {
+        self.sweep_frame.presented();
         self.pump();
         if self.surface.is_none() {
             return Ok(false);

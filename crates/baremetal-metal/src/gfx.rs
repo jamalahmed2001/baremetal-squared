@@ -16,6 +16,8 @@ pub mod metalfx_upscale;
 mod buffer_batch;
 mod clear_fold;
 mod compute_barriers;
+#[cfg(test)]
+mod gate_barrier_tests;
 mod store_elide;
 pub use compute_barriers::track_compute_hazards;
 pub(crate) mod compute_dependencies;
@@ -5466,7 +5468,26 @@ struct GateRecord<'a> {
 /// record runs at most, then as many for what it asked for.
 const GATE_STRIDE: usize = 40;
 
+fn gate_output_barrier(
+    e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    output: &ProtocolObject<dyn MTLBuffer>,
+    scoped: bool,
+) {
+    if scoped {
+        let resource = NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(output));
+        // SAFETY: the encoder consumes one pointer to a live buffer from this array.
+        unsafe { e.memoryBarrierWithResources_count(NonNull::from(&resource), 1) };
+    } else {
+        e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+    }
+}
+
 impl Metal {
+    fn scoped_gate_output_barrier(&self) -> bool {
+        self.gate_stats.is_none()
+            && baremetal_core::switch_on!(baremetal_core::switches::COMPUTE_GATE_OUTPUT_BARRIER)
+    }
+
     fn gate_pipeline(&self) -> Result<&ProtocolObject<dyn MTLComputePipelineState>, String> {
         self.gate_kernel(&self.gate, "gate")
     }
@@ -5570,7 +5591,7 @@ impl Metal {
         e.dispatchThreadgroups_threadsPerThreadgroup(size([1, 1, 1]), size([1, 1, 1]));
         frame_time::count(Metric::Dispatches, 1);
         self.gate_dispatches.set(self.gate_dispatches.get() + 1);
-        e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        gate_output_barrier(e, out, self.scoped_gate_output_barrier());
         Ok(())
     }
 
@@ -5662,7 +5683,9 @@ impl Metal {
         e.dispatchThreadgroups_threadsPerThreadgroup(size([records.len().div_ceil(width), 1, 1]), size([width, 1, 1]));
         frame_time::count(Metric::Dispatches, 1);
         self.gate_dispatches.set(self.gate_dispatches.get() + 1);
-        e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        // The compute gate only writes its private argument buffer. The input dependency
+        // remains the full wave barrier before this batch. Render gates keep their scope.
+        gate_output_barrier(e, out, pre_scope.is_none() && self.scoped_gate_output_barrier());
         Ok(())
     }
 
@@ -6166,35 +6189,50 @@ impl Metal {
             (g, merge_scratch, gf)
         };
         if let Some(dp) = &rp.depth {
+            let combined = dp.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8;
+            let single_plane_clear = folded.is_none() && rp.draws.is_empty() && combined
+                && (dp.clear.is_some() != dp.clear_stencil.is_some())
+                && baremetal_core::switch_on!(baremetal_core::switches::DEPTH_CLEAR_SKIP_UNUSED_PLANE);
             let a = desc.depthAttachment();
-            a.setTexture(Some(&dp.texture.tex));
-            a.setStoreAction(if elide.is_some_and(|e| e.depth) {
-                MTLStoreAction::DontCare
+            if single_plane_clear && dp.clear.is_none() {
+                // Leave this plane unbound so its contents remain available to later passes.
+                a.setLoadAction(MTLLoadAction::DontCare);
+                a.setStoreAction(MTLStoreAction::DontCare);
             } else {
-                MTLStoreAction::Store
-            });
-            match dp.clear.or_else(|| folded.and_then(|loads| loads.depth)) {
-                Some(v) => {
-                    a.setLoadAction(MTLLoadAction::Clear);
-                    a.setClearDepth(v as f64);
-                }
-                None => a.setLoadAction(MTLLoadAction::Load),
-            }
-            // A combined depth and stencil texture is attached as both.
-            if dp.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8 {
-                let a = desc.stencilAttachment();
                 a.setTexture(Some(&dp.texture.tex));
-                a.setStoreAction(if elide.is_some_and(|e| e.stencil) {
+                a.setStoreAction(if elide.is_some_and(|e| e.depth) {
                     MTLStoreAction::DontCare
                 } else {
                     MTLStoreAction::Store
                 });
-                match dp.clear_stencil.or_else(|| folded.and_then(|loads| loads.stencil)) {
+                match dp.clear.or_else(|| folded.and_then(|loads| loads.depth)) {
                     Some(v) => {
                         a.setLoadAction(MTLLoadAction::Clear);
-                        a.setClearStencil(u32::from(v));
+                        a.setClearDepth(v as f64);
                     }
                     None => a.setLoadAction(MTLLoadAction::Load),
+                }
+            }
+            // A combined depth and stencil texture is attached as both.
+            if combined {
+                let a = desc.stencilAttachment();
+                if single_plane_clear && dp.clear_stencil.is_none() {
+                    a.setLoadAction(MTLLoadAction::DontCare);
+                    a.setStoreAction(MTLStoreAction::DontCare);
+                } else {
+                    a.setTexture(Some(&dp.texture.tex));
+                    a.setStoreAction(if elide.is_some_and(|e| e.stencil) {
+                        MTLStoreAction::DontCare
+                    } else {
+                        MTLStoreAction::Store
+                    });
+                    match dp.clear_stencil.or_else(|| folded.and_then(|loads| loads.stencil)) {
+                        Some(v) => {
+                            a.setLoadAction(MTLLoadAction::Clear);
+                            a.setClearStencil(u32::from(v));
+                        }
+                        None => a.setLoadAction(MTLLoadAction::Load),
+                    }
                 }
             }
         }

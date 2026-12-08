@@ -414,6 +414,8 @@ super::switches! {
         "0: disables the check that skips re-reading descriptor tables found clean within one submission";
     TABLE_CLEAN_RANGES: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: a descriptor table that overlaps entries already found clean in a submission is read whole again";
+    TEXTURE_ALIAS_OWNER_INDEX: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Use a reverse index for placed texture aliases (Refs #627, expires 2026-12-15)";
     TEXTURE_BACK: Enum = "water", Gpu, Experimental, Value,
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
     TEXTURE_BACK_WATER_ALIGNED: Bool = "off", Gpu, Experimental, Number,
@@ -426,6 +428,8 @@ super::switches! {
         "Keeps a compatible placed texture SRV until its evicted replacement is ready (#627)";
     TEXTURE_SCAN_MBPS: Int = "300", Gpu, Experimental, Value,
         "MiB per second the texture scanner may read; empty means 300; 0 or a non-number means no limit";
+    TEXTURE_SWEEP_PER_FRAME: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Run periodic texture lifetime sweeps once per presented frame (#745, expires 14 days after merge)";
     TEXTURE_SUBRESOURCE_SYNC: Bool = "off", Gpu, Experimental, OnlyOne,
         "1 hashes, uploads and copies back texture memory by mip and array slice, only the changed ones (#14, expires 2026-12-17)";
     TEXTURE_TRIMMED_LOD: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -566,6 +570,8 @@ super::switches! {
         "0 gates indirect compute dispatches one by one instead of one batched gate dispatch per wave";
     COMPUTE_BUFFER_BARRIERS: Bool = "on", Metal, Stable, UnlessZero,
         "0 disables synthetic compute boundaries for overlapping buffer accesses (#526)", requires CONCURRENT_COMPUTE;
+    COMPUTE_GATE_OUTPUT_BARRIER: Bool = "off", Metal, Experimental, OnlyOne,
+        "Restricts each compute gate's output barrier to its indirect arguments buffer", requires CONCURRENT_COMPUTE;
     COMPUTE_DEP_BARRIERS: Enum = "off", Metal, Experimental, Value,
         "1 elides independent compute barriers. verify counts candidates (#681, expires 14 days after merge)";
     COMPUTE_EXACT_HAZARDS: Enum = "off", Metal, Experimental, Value,
@@ -584,6 +590,8 @@ super::switches! {
         "Probes nine pixels per presented frame, counts blank-movie green frames, logs present pacing each second";
     DEBUG_MESH_DEPTH_ONLY: Bool = "off", Metal, Diagnostic, Set,
         "Refuses mesh pipelines that have a pixel stage, so only depth-only mesh passes draw";
+    DEPTH_CLEAR_SKIP_UNUSED_PLANE: Bool = "off", Metal, Experimental, OnlyOne,
+        "Omits the untouched plane in standalone depth/stencil clears (#745, expires 2026-12-16)";
     DUMP_MESH_PAIRS: String = "unset", Metal, Diagnostic, Value,
         "Directory for converted libraries and descriptors of mesh pipelines with a pixel stage, by outcome";
     FENCE_ON_BARRIER: Bool = "off", Metal, Experimental, OnlyOne,

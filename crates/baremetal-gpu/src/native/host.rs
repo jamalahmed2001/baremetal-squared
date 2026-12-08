@@ -1508,24 +1508,76 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             return;
         }
+        // One `changed_since` for the mirror cache, span covering checks, and null-view filter.
+        // Bounds let retain / span loops reject non-overlapping ranges without scanning.
+        const PAGE: usize = 1 << 16;
+        let changed = (since < generation).then(|| self.memory.changed_since(since)).flatten();
+        let changed_bounds = changed.as_ref().and_then(|c| {
+            let &(c_min, _) = c.first()?;
+            let &(_, c_max) = c.last()?;
+            Some((c_min, c_max))
+        });
+        let overlaps_changed = |start: usize, end: usize| match (&changed, changed_bounds) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(c), Some((c_min, c_max))) => {
+                if end <= c_min || start >= c_max {
+                    return false;
+                }
+                let i = c.partition_point(|&(_, r_end)| r_end <= start);
+                c.get(i).is_some_and(|&(r_start, _)| r_start < end)
+            }
+        };
         self.mirror_cache.borrow_mut().retain(|record, c| {
-            let keep = self.memory_untouched(&c.stamp, generation);
+            let keep = if c.stamp.fixed_null || c.stamp.memory_free {
+                true
+            } else if c.stamp.memory.get() == since
+                && let Some(ranges) = changed.as_ref()
+            {
+                let Some((addr, len)) = c.stamp.range else {
+                    return {
+                        self.note_cache_removal(*record, false);
+                        false
+                    };
+                };
+                if len == 0 {
+                    self.note_cache_removal(*record, false);
+                    return false;
+                }
+                let end = addr.saturating_add(len);
+                let untouched = match changed_bounds {
+                    Some((c_min, c_max)) if (end as usize) <= c_min || (addr as usize) >= c_max => true,
+                    Some(_) => {
+                        let i = ranges.partition_point(|&(_, r_end)| (r_end as u64) <= addr);
+                        !ranges.get(i).is_some_and(|&(r_start, _)| (r_start as u64) < end)
+                    }
+                    None => true,
+                };
+                if untouched {
+                    c.stamp.memory.set(generation);
+                }
+                untouched
+            } else {
+                self.memory_untouched(&c.stamp, generation)
+            };
             self.note_cache_removal(*record, keep);
             keep
         });
         // The spans whose range is mapped differently now (their buffers show the old pages).
+        // Skip `covering()` when the change log proves the span's 64 KiB pages were untouched.
         let mut stale: Vec<(usize, usize)> = Vec::new();
-        let mut versions: CacheMap<(usize, usize), u64> = CacheMap::default();
         for (&k, s) in self.spans.borrow_mut().iter_mut() {
             if s.generation != generation {
-                if self.memory.covering(k.0, k.0 + k.1) == s.layout {
+                let a = k.0 & !(PAGE - 1);
+                let b = (k.0 + k.1 + PAGE - 1) & !(PAGE - 1);
+                if !overlaps_changed(a, b) {
+                    s.generation = generation;
+                } else if self.memory.covering(k.0, k.0 + k.1) == s.layout {
                     s.generation = generation;
                 } else {
                     stale.push(k);
-                    continue;
                 }
             }
-            versions.insert(k, s.version);
         }
         // The entries left with the null view are tried again only where the mappings over their
         // range changed since the last look (the pool table's change log,
@@ -1536,18 +1588,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // again as they did. The world remaps some range before nearly every submission, and
         // trying up to 4,096 such entries each time took ~10 ms a world frame under the lock.
         let own = self.own_made.get();
-        let changed = (self.own_seen.replace(own) == own && since < generation)
-            .then(|| self.memory.changed_since(since))
-            .flatten();
-        let touched = |&(addr, len): &(u64, u64)| match &changed {
-            None => true,
-            Some(c) => {
-                const PAGE: u64 = 1 << 16;
-                let a = (addr & !(PAGE - 1)) as usize;
-                let b = addr.saturating_add(len).saturating_add(PAGE - 1) & !(PAGE - 1);
-                let i = c.partition_point(|&(_, end)| end <= a);
-                c.get(i).is_some_and(|&(start, _)| start < b as usize)
+        let own_same = self.own_seen.replace(own) == own;
+        let touched = |&(addr, len): &(u64, u64)| {
+            if !own_same {
+                return true;
             }
+            let a = (addr as usize) & !(PAGE - 1);
+            let b = (addr.saturating_add(len) as usize).saturating_add(PAGE - 1) & !(PAGE - 1);
+            overlaps_changed(a, b)
         };
         // An entry that shows a span names the buffer it was given, and is written again when that
         // is no longer the span's buffer. That takes a span made again (`span`, which counts it in
@@ -1559,6 +1607,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let look = !stale.is_empty() || self.spans_looked.replace(made) != made;
         #[cfg(test)]
         if look { SPANNED_LOOKS.with(|n| n.set(n.get() + 1)); }
+        let versions: CacheMap<(usize, usize), u64> = if look {
+            self.spans
+                .borrow()
+                .iter()
+                .filter(|(_, s)| s.generation == generation)
+                .map(|(&k, s)| (k, s.version))
+                .collect()
+        } else {
+            CacheMap::default()
+        };
         let heaps: Vec<Rc<NativeHeap<B>>> = self.heaps.borrow().clone();
         let mut again = 0usize;
         for heap in heaps.iter().filter(|h| h.kind == HeapKind::Resource) {
@@ -2811,10 +2869,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let Some(ranges) = ranges.as_deref() else {
             return false;
         };
-        for &(r_start, r_end) in ranges {
-            if (r_start as u64) < end && addr < (r_end as u64) {
-                return false;
-            }
+        // `changed_since` ranges are sorted and disjoint: one partition_point finds any overlap.
+        let i = ranges.partition_point(|&(_, r_end)| (r_end as u64) <= addr);
+        if ranges.get(i).is_some_and(|&(r_start, _)| (r_start as u64) < end) {
+            return false;
         }
         stamp.memory.set(memory);
         true

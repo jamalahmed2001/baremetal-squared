@@ -1234,20 +1234,20 @@ fn releasing_a_gpu_written_texture_releases_its_placed_alias() {
     // The view must find and realize a pending object too.
     let key = placed_srv(pool.va(0), &words, handle);
     let old = with_title(|t| {
-        assert!(t.shared.values().flatten().any(|(_, placed, _)| *placed == key));
+        assert!(t.shared.owner(key).is_some());
         assert!(std::rc::Rc::ptr_eq(&t.host.texture_at(key).unwrap(), &t.texture_of(object as usize).unwrap()));
         t.host.texture_at(key).unwrap()
     }).unwrap();
     glue::resource_released(object);
     with_title(|t| {
         assert!(!t.host.knows(key));
-        assert!(!t.shared.values().flatten().any(|(_, placed, _)| *placed == key) && !t.placed.contains_key(&pool.va(0)));
+        assert!(t.shared.owner(key).is_none() && !t.placed.contains_key(&pool.va(0)));
         assert!(t.host.texture_at(key).is_none());
     }).unwrap();
     assert_eq!(placed_srv(pool.va(0), &words, handle), key);
     with_title(|t| {
         assert!(t.host.knows(key) && t.textures.contains_key(&key));
-        assert!(!t.shared.values().flatten().any(|(_, placed, _)| *placed == key));
+        assert!(t.shared.owner(key).is_none());
         // The tests share one title: another test's submission may have uploaded it already.
         if t.unloaded.contains(&key) {
             assert!(!t.texture_watched(key), "sampled copies are watched after their initial upload");
@@ -1374,7 +1374,7 @@ fn a_placed_view_moves_to_an_object_made_after_it() {
     glue::resource_released(newer);
     with_title(|t| {
         assert!(!t.host.knows(key) && !t.host.knows(second), "released with the object");
-        assert!(!t.shared.contains_key(&(newer as usize)) && !t.placed.contains_key(&pool.va(0)));
+        assert!(t.shared.get(&(newer as usize)).is_none() && !t.placed.contains_key(&pool.va(0)));
     }).unwrap();
     glue::resource_released(described);
 }
@@ -1404,7 +1404,7 @@ fn incompatible_placed_views_keep_their_own_texture() {
                 let own = t.texture_of(object as usize).unwrap();
                 let placed = t.host.texture_at(key).unwrap();
                 assert!(!std::rc::Rc::ptr_eq(&own, &placed), "{case}, object first: {object_first}");
-                assert!(t.textures.contains_key(&key) && !t.shared.values().flatten().any(|(_, placed, _)| *placed == key));
+                assert!(t.textures.contains_key(&key) && t.shared.owner(key).is_none());
                 t.host.forget_resource(key);
                 t.texture_released(key);
             }).unwrap();
