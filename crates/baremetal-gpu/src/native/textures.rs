@@ -2138,8 +2138,17 @@ fn apply_probe<B: ResourceBackend>(
 }
 
 /// `BAREMETAL_TEXTURE_CENSUS_CACHE=1` (default off; Track A6).
+#[inline]
 pub(crate) fn texture_census_cache() -> bool {
-    baremetal_core::switches::TEXTURE_CENSUS_CACHE.on()
+    #[cfg(test)]
+    {
+        baremetal_core::switches::TEXTURE_CENSUS_CACHE.on()
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| baremetal_core::switches::TEXTURE_CENSUS_CACHE.on())
+    }
 }
 
 thread_local! {

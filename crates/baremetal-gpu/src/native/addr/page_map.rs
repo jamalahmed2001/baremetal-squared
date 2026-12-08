@@ -4,8 +4,17 @@ use super::*;
 use std::collections::BTreeMap;
 
 /// `BAREMETAL_PAGE_MAP_INCREMENTAL=1` (default off; Track A6).
+#[inline]
 pub(in crate::native) fn page_map_incremental() -> bool {
-    baremetal_core::switches::PAGE_MAP_INCREMENTAL.on()
+    #[cfg(test)]
+    {
+        baremetal_core::switches::PAGE_MAP_INCREMENTAL.on()
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| baremetal_core::switches::PAGE_MAP_INCREMENTAL.on())
+    }
 }
 
 const BLOCK_SHIFT: u32 = 28;
@@ -127,6 +136,7 @@ impl PageImage {
 pub(in crate::native) struct CachedPageTable<B: ComputeBackend> {
     pub generation: u64,
     pub pages: Rc<Pages<B>>,
+    pub gpu: std::cell::Cell<Option<u64>>,
     pub image: Option<PageImage>,
 }
 

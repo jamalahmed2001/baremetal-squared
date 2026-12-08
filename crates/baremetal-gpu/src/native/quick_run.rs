@@ -222,7 +222,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     self.count_quick(record, Some(reason), false);
                 }
-                Quick::Null { fixed, key, words } => {
+                Quick::Null { fixed, key, words: _ } => {
                     // publish_inplace re-borrows mirrored/typed; keep exact equivalence via ordered.
                     if super::super::inplace_entries::wanted() {
                         break;

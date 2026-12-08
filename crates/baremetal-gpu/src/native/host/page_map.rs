@@ -9,10 +9,32 @@ impl<B: DescriptorBackend> NativeHost<B> {
         &self,
         heap: &NativeHeap<B>,
     ) -> Result<Rc<Pages<B>>, String> {
-        self.memory_table_with_incremental(
-            heap,
-            baremetal_core::switches::PAGE_MAP_INCREMENTAL.on(),
-        )
+        self.memory_table_with_incremental(heap, addr::page_map_incremental())
+    }
+
+    /// Same as [`Self::memory_table`], also returning the cached Metal GPU address of the table
+    /// buffer to avoid per-draw Objective-C `gpuAddress` calls in `memory_args`.
+    pub(in crate::native) fn memory_table_with_gpu(
+        &self,
+        heap: &NativeHeap<B>,
+    ) -> Result<(Rc<Pages<B>>, u64), String> {
+        let pages = self.memory_table_with_incremental(heap, addr::page_map_incremental())?;
+        let cached = heap.table.borrow();
+        let gpu = if let Some(table) = &*cached
+            && Rc::ptr_eq(&table.pages, &pages)
+        {
+            match table.gpu.get() {
+                Some(gpu) => gpu,
+                None => {
+                    let gpu = self.backend.gpu_address(&pages.buf, pages.ptr());
+                    table.gpu.set(Some(gpu));
+                    gpu
+                }
+            }
+        } else {
+            self.backend.gpu_address(&pages.buf, pages.ptr())
+        };
+        Ok((pages, gpu))
     }
 
     pub(super) fn memory_table_with_incremental(
@@ -81,12 +103,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             addr::CachedPageTable {
                 generation,
                 pages,
+                gpu: std::cell::Cell::new(None),
                 image: Some(image),
             }
         } else {
             drop(cached);
-            let pages = self.memory_table_full(heap)?;
-            return Ok(pages);
+            return self.memory_table_full(heap);
         };
         let pages = table.pages.clone();
         // Existing submissions retain the Pages buffer they bound and its existing pool leases.
@@ -187,6 +209,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let prev = heap.table.borrow_mut().replace(addr::CachedPageTable {
                 generation,
                 pages: table.clone(),
+                gpu: std::cell::Cell::new(None),
                 image: None,
             });
             self.memory_table_words_len.borrow_mut().insert(heap.start, words_len);
@@ -217,6 +240,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         *heap.table.borrow_mut() = Some(addr::CachedPageTable {
             generation,
             pages: pages.clone(),
+            gpu: std::cell::Cell::new(None),
             image: None,
         });
         Ok(pages)

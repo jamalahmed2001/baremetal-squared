@@ -5777,9 +5777,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Some(h) => h.clone(),
             None => self.host_heap()?,
         };
-        let table = self.memory_table(&heap)?;
+        let (table, gpu) = self.memory_table_with_gpu(&heap)?;
         self.write_pairs(&heap)?;
-        let gpu = self.backend.gpu_address(&table.buf, table.ptr());
         p.bufs.push(table.buf.clone());
         p.root = std::mem::take(&mut p.root).address(gpu);
         p.heap = Some(heap);
@@ -6999,8 +6998,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     if b.memory {
                         { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), &mut p)?; }
-                    } else if let Some(h) = p.heap.clone() {
-                        { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepPairs); self.write_pairs(&h)?; }
+                    } else if let Some(h) = p.heap.as_ref() {
+                        { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepPairs); self.write_pairs(h)?; }
                     }
                     if b.view_addresses {
                         { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), &mut p)?; }
@@ -7100,8 +7099,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             }
                             p.ps_root = Some(std::mem::replace(&mut p.root, vs_args));
                         }
-                        if let Some(h) = p.heap.clone() {
-                            { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepPairs); self.write_pairs(&h)?; }
+                        if let Some(h) = p.heap.as_ref() {
+                            { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepPairs); self.write_pairs(h)?; }
                         }
                     }
                     None => { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRootArgs); self.root_args(root, &mut p)?; }
