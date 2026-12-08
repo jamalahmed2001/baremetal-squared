@@ -417,16 +417,23 @@ pub struct MergedVariant {
 }
 
 impl RenderPipeline {
-    /// Attach a merged-draw variant (`BAREMETAL_MERGE_DRAWS`); non-fatal callers pass `None` on failure.
-    pub fn set_merged(&mut self, merged: RenderPipeline, layout: MergedDrawLayout) {
-        self.merged = Some(Box::new(MergedVariant {
-            pipeline: Box::new(merged),
-            layout,
+    /// Whether merged-draw attachment already ran for this pipeline.
+    pub fn merged_checked(&self) -> bool {
+        self.merged.get().is_some()
+    }
+
+    /// Record a merged-draw variant (or `None` if refused); subsequent calls are no-ops.
+    pub fn set_merged_result(&self, merged: Option<(RenderPipeline, MergedDrawLayout)>) {
+        let _ = self.merged.set(merged.map(|(p, layout)| {
+            Box::new(MergedVariant {
+                pipeline: Box::new(p),
+                layout,
+            })
         }));
     }
 
     pub fn merged(&self) -> Option<&MergedVariant> {
-        self.merged.as_deref()
+        self.merged.get().and_then(|o| o.as_deref())
     }
 }
 

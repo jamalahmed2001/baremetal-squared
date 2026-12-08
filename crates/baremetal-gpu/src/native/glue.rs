@@ -4201,17 +4201,15 @@ fn make_host_pipe(
             (Some(g), Ok(linked)) => {
                 let more: Vec<&baremetal_shader::emit::HostShader> = linked.passes[1..].iter().map(|p| &**p).collect();
                 let pipe_name = format!("mesh {}", mesh.hash);
-                let mut made = t.render_pipe_passes(&linked.passes[0], &more, linked.pixel.as_deref(), g, &pipe_name);
+                let made = t.render_pipe_passes(&linked.passes[0], &more, linked.pixel.as_deref(), g, &pipe_name);
                 if super::shaders::merge_draws()
                     && linked.passes.len() == 1
-                    && let Pipe::Render(ref mut pso, _) = made
-                    && let Some(p) = std::rc::Rc::get_mut(pso)
+                    && let Pipe::Render(ref pso, _) = made
+                    && !t.merged_draw_checked(pso)
                 {
                     let mesh_bytes = mesh.container_again().ok();
                     let ps_bytes = pixel_arc.as_ref().and_then(|ps| ps.container_again().ok());
-                    if let Some(mesh_bytes) = mesh_bytes {
-                        t.attach_merged_draw(p, &mesh_bytes, ps_bytes.as_deref(), g, &pipe_name);
-                    }
+                    t.attach_merged_draw(pso, mesh_bytes.as_deref(), ps_bytes.as_deref(), g, &pipe_name);
                 }
                 made
             }

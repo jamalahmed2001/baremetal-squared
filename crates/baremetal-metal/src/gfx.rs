@@ -967,8 +967,9 @@ pub struct RenderPipeline {
     /// Each stage's static samplers, which the stage's argument buffer points at.
     vs_static: Option<StaticSamplers>,
     ps_static: Option<StaticSamplers>,
-    /// `BAREMETAL_MERGE_DRAWS`: optional merged-draw variant of a mesh pipeline.
-    merged: Option<Box<merge_draws::MergedVariant>>,
+    /// `BAREMETAL_MERGE_DRAWS`: optional merged-draw variant of a mesh pipeline (`OnceCell` so
+    /// cached `Rc<RenderPipeline>` handles attach once and never re-translate).
+    merged: std::cell::OnceCell<Option<Box<merge_draws::MergedVariant>>>,
 }
 
 /// One shader stage's static samplers, as Apple's converter reads them: not built into the
@@ -2990,13 +2991,16 @@ impl GraphicsBackend for Metal {
         a.target_layers == b.target_layers && attachment_key(a) == attachment_key(b)
     }
 
+    fn merged_render_pipeline_checked(&self, base: &RenderPipeline) -> bool {
+        base.merged_checked()
+    }
+
     fn attach_merged_render_pipeline(
         &self,
-        base: &mut RenderPipeline,
-        merged: RenderPipeline,
-        layout: baremetal_backend::backend::MergedDrawLayout,
+        base: &RenderPipeline,
+        merged: Option<(RenderPipeline, baremetal_backend::backend::MergedDrawLayout)>,
     ) {
-        base.set_merged(merged, layout);
+        base.set_merged_result(merged);
     }
 
     fn name_render_pipeline(&self, p: &RenderPipeline, name: &str) {
@@ -3848,7 +3852,7 @@ impl Metal {
             } else {
                 None
             },
-            merged: None,
+            merged: std::cell::OnceCell::new(),
         })
     }
 }
@@ -7298,7 +7302,7 @@ mod render_target_tests {
             object_static: None,
             vs_static: None,
             ps_static: None,
-            merged: None,
+            merged: std::cell::OnceCell::new(),
         }
     }
 

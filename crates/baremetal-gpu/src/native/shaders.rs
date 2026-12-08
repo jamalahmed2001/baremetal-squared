@@ -819,20 +819,30 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
     }
 
+    /// `BAREMETAL_MERGE_DRAWS`: whether merged-draw attachment already ran for `pso`.
+    #[cfg(target_os = "macos")]
+    pub fn merged_draw_checked(&self, pso: &B::RenderPipeline) -> bool {
+        self.host.backend.merged_render_pipeline_checked(pso)
+    }
+
     /// `BAREMETAL_MERGE_DRAWS`: translate mesh+pixel with `merged_draws` and attach a non-fatal
     /// merged pipeline variant. Split mesh programs and translation/compile failures stay `None`.
     #[cfg(target_os = "macos")]
     pub fn attach_merged_draw(
         &mut self,
-        pso: &mut B::RenderPipeline,
-        mesh_container: &[u8],
+        pso: &B::RenderPipeline,
+        mesh_container: Option<&[u8]>,
         pixel_container: Option<&[u8]>,
         g: &Graphics,
         name: &str,
     ) {
-        if !merge_draws() {
+        if !merge_draws() || self.host.backend.merged_render_pipeline_checked(pso) {
             return;
         }
+        let Some(mesh_container) = mesh_container else {
+            self.host.backend.attach_merged_render_pipeline(pso, None);
+            return;
+        };
         let mut options = options();
         options.merged_draws = true;
         options = pixel_container
@@ -842,11 +852,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             Ok(f) => f,
             Err(e) => {
                 tracing::info!(name, error = %e, "merged draws: pair not translated; draws stay unmerged");
+                self.host.backend.attach_merged_render_pipeline(pso, None);
                 return;
             }
         };
         if fitted.passes.len() != 1 {
             tracing::info!(name, passes = fitted.passes.len(), "merged draws: split mesh; not merged");
+            self.host.backend.attach_merged_render_pipeline(pso, None);
             return;
         }
         let ms = &fitted.passes[0];
@@ -855,6 +867,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             && bytes > baremetal_shader::emit::METAL_MESH_OUTPUT_BYTES
         {
             tracing::info!(name, bytes, "merged draws: mesh outputs over Metal's limit; not merged");
+            self.host.backend.attach_merged_render_pipeline(pso, None);
             return;
         }
         let vs_binding = Binding { name: format!("{name} merged").into(), ..Binding::of(ms) };
@@ -863,7 +876,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let ps_layout = ps_full.as_ref().and_then(Binding::layout);
         let (color, depth) = match (g.color_formats(), g.depth_format()) {
             (Ok(c), Ok(d)) => (c, d),
-            _ => return,
+            _ => {
+                self.host.backend.attach_merged_render_pipeline(pso, None);
+                return;
+            }
         };
         let color_state = g.color_state();
         let targets = ps.map_or_else(Vec::new, |p| state::pixel_targets(&p.dxil));
@@ -896,6 +912,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             Ok(p) => p,
             Err(e) => {
                 tracing::info!(name, error = %e, "merged draws: pipeline refused; draws stay unmerged");
+                self.host.backend.attach_merged_render_pipeline(pso, None);
                 return;
             }
         };
@@ -914,7 +931,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             fragment_table_at,
         };
         self.host.backend.name_render_pipeline(&merged, &format!("{name} merged"));
-        self.host.backend.attach_merged_render_pipeline(pso, merged, layout);
+        self.host.backend.attach_merged_render_pipeline(pso, Some((merged, layout)));
         static ATTACHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = ATTACHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n == 1 || n.is_multiple_of(64) {
