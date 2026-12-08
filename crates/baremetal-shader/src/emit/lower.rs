@@ -22232,7 +22232,7 @@ impl<'a> Lower<'a> {
                     // other edges' lanes read from it (their mask here; on the console, where the
                     // region's write is the whole wave's, the data's bits) changes no result.
                     (None, v)
-                        if (self.mask_data == MaskData::Console || self.x.native.stage == HwStage::Ps)
+                        if self.mask_data == MaskData::Console
                             && !self.x.native.wave64
                             && !uniform
                             && self.made_without_masks(arg, 8)
