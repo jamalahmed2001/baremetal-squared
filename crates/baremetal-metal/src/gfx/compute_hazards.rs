@@ -429,6 +429,7 @@ mod tests {
                 ranges_complete: true,
                 guest_descriptors: false,
                 buffer_only: true,
+                writes_textures: false,
             },
             root_heap_views: Some(Vec::new()),
             groups: [1; 3],

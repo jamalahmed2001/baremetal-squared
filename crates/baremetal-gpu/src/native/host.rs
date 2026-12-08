@@ -4904,15 +4904,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.bust_seen_tables();
                 self.seen_deps.set(dependencies);
             }
-            // Ordered batch slots in this span must be settled; never trust a prior clean skip.
-            if let Some(batch) = batch
-                && let Some(ordered) = self.clean_tables.ordered_slots(table, dependencies)
-                && !batch.ordered_slots(table.1, ordered).is_empty()
-            {
-                self.bust_seen_tables();
-            }
+            // Ordered batch slots in this span must be settled; skip the seen_tables shortcut for
+            // this span only without wiping seen_tables for all other clean spans.
+            let has_ordered = batch.is_some_and(|batch| {
+                self.clean_tables
+                    .ordered_slots(table, dependencies)
+                    .is_some_and(|ordered| !batch.ordered_slots(table.1, ordered).is_empty())
+            });
             let seen_key = (Rc::as_ptr(h) as usize, *at, end);
-            if !trace && self.seen_tables.borrow().contains(&seen_key) {
+            if !has_ordered && !trace && self.seen_tables.borrow().contains(&seen_key) {
                 #[cfg(test)]
                 self.seen_table_hits.set(self.seen_table_hits.get() + 1);
                 #[cfg(target_os = "macos")]
@@ -5086,7 +5086,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     && let Some(ordered) = self.clean_tables.ordered_slots(table, dependencies)
                 {
                     let indices = batch.ordered_slots(table.1, ordered);
-                    self.classify_changes(h, indices.iter().copied(), dependencies, &mut quick, saved, record_of);
+                    let lo = indices.partition_point(|&i| i < *at);
+                    let hi = indices.partition_point(|&i| i < end);
+                    self.classify_changes(h, indices[lo..hi].iter().copied(), dependencies, &mut quick, saved, record_of);
                 } else {
                     self.classify_changes(h, *at..end, dependencies, &mut quick, saved, record_of);
                 }
@@ -7626,6 +7628,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 ranges_complete: prep.heap_ranges_complete,
                                 guest_descriptors: false,
                                 buffer_only: pso.binding.as_ref().is_some_and(|b| b.buffer_only),
+                                writes_textures: pso.binding.as_ref().is_none_or(|b| b.writes_textures),
                             },
                             root_heap_views: pso.binding.as_ref().filter(|_| track_hazards)
                                 .and_then(|b| b.heap_access.bound_root_pairs(&prep.root)),
@@ -7871,6 +7874,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                         ranges_complete: prep.heap_ranges_complete,
                                         guest_descriptors: false,
                                         buffer_only: false,
+                                        writes_textures: true,
                                     },
                                     resources: prep.bufs.iter().map(|b| &**b).collect(),
                                     vertex_buffers: prep

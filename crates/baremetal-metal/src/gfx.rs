@@ -6154,7 +6154,7 @@ impl Metal {
                 },
                 None => e.dispatchThreadgroups_threadsPerThreadgroup(size(d.groups), size(d.threads_per_group)),
             }
-            barriers.note_dispatch(d.heap_access.buffer_only);
+            barriers.note_dispatch(d.heap_access.writes_textures);
             barriers.record_dispatch(barrier_before);
         }
         if let Some(o) = order {
@@ -7652,6 +7652,7 @@ mod render_target_tests {
             ranges_complete: true,
             guest_descriptors: false,
             buffer_only: false,
+            writes_textures: true,
         };
         assert!(clear_fold::loads([&clear_color, &clear_depth], &draw).is_none(), "a shader can read the cleared attachment");
         draw.draws[0].heaps.resource = None;

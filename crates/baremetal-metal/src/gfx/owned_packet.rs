@@ -741,6 +741,7 @@ struct Access {
     ranges_complete: bool,
     guest_descriptors: bool,
     buffer_only: bool,
+    writes_textures: bool,
     ranges: SlabSpan,
 }
 
@@ -753,6 +754,7 @@ impl Access {
             ranges_complete: self.ranges_complete,
             guest_descriptors: self.guest_descriptors,
             buffer_only: self.buffer_only,
+            writes_textures: self.writes_textures,
         }
     }
 }
@@ -816,6 +818,7 @@ impl Graph {
                 ranges_complete: access.ranges_complete,
                 guest_descriptors: access.guest_descriptors,
                 buffer_only: access.buffer_only,
+                writes_textures: access.writes_textures,
                 ranges: range_span,
             },
             indirect: indirect

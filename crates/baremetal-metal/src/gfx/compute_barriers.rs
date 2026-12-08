@@ -64,7 +64,7 @@ impl ComputeBarriers {
     ) -> Self {
         let buffer_only = enabled
             && !matches!(mode, Mode::Off)
-            && active.iter().all(|(d, _)| d.heap_access.buffer_only);
+            && active.iter().all(|(d, _)| !d.heap_access.writes_textures);
         Self::for_pass(mode, enabled, buffer_only)
     }
 
@@ -125,8 +125,8 @@ impl ComputeBarriers {
         }
     }
 
-    pub(super) fn note_dispatch(&self, buffer_only: bool) {
-        if !buffer_only {
+    pub(super) fn note_dispatch(&self, writes_textures: bool) {
+        if writes_textures {
             self.textures_dirty.set(true);
         }
     }

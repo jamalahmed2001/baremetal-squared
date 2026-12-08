@@ -187,6 +187,10 @@ pub struct HeapAccess<'a> {
     pub guest_descriptors: bool,
     /// The compute shader is known to use only buffers and samplers, even at dynamic heap indices.
     pub buffer_only: bool,
+    /// The compute shader may write to a texture (texture UAV or unknown handle). Read-only
+    /// texture SRVs keep `writes_textures == false`, so Metal compute barriers only need
+    /// `MTLBarrierScope::Buffers` instead of flushing the entire L2 texture cache.
+    pub writes_textures: bool,
 }
 
 impl Default for HeapAccess<'_> {
@@ -198,6 +202,7 @@ impl Default for HeapAccess<'_> {
             ranges_complete: false,
             guest_descriptors: false,
             buffer_only: false,
+            writes_textures: true,
         }
     }
 }

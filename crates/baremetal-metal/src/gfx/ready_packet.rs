@@ -834,6 +834,7 @@ mod tests {
                 ranges_complete: false,
                 guest_descriptors: false,
                 buffer_only: false,
+                writes_textures: true,
             },
             root_heap_views: None,
             groups: [1; 3],
