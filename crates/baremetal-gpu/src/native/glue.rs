@@ -4263,6 +4263,7 @@ fn make_host_pipe(
         Some(g) if g.is_guessed() => match hosts.iter().find(|h| h.0 == "vertex") {
             Some((_, vs)) => Pipe::Guess(Rc::new(Guessed {
                 vs_source: stages.iter().find(|s| s.0 == "vertex").expect("a vertex stage").1.clone(),
+                ps_source: stages.iter().find(|s| s.0 == "pixel").map(|s| s.1.clone()),
                 vs: vs.clone(),
                 ps: hosts.iter().find(|h| h.0 == "pixel").map(|h| h.1.clone()),
                 name,
@@ -4272,7 +4273,19 @@ fn make_host_pipe(
             None => Pipe::Refused(why::NO_VERTEX),
         },
         Some(g) => match find("vertex") {
-            Some(vs) => t.render_pipe(vs, find("pixel"), &g, &name),
+            Some(vs) => {
+                let made = t.render_pipe(vs, find("pixel"), &g, &name);
+                if super::shaders::merge_draws()
+                    && vs.stage == baremetal_shader::HwStage::Ms
+                    && let Pipe::Render(ref pso, _) = made
+                    && !t.merged_draw_checked(pso)
+                {
+                    let mesh_bytes = stages.iter().find(|s| s.0 == "vertex").and_then(|s| s.1.container_again().ok());
+                    let ps_bytes = stages.iter().find(|s| s.0 == "pixel").and_then(|s| s.1.container_again().ok());
+                    t.attach_merged_draw(pso, mesh_bytes.as_deref(), ps_bytes.as_deref(), &g, &name);
+                }
+                made
+            }
             None => {
                 t.refused_translation(&name, "a graphics pipeline without a vertex shader".into());
                 Pipe::Refused(why::NO_VERTEX)
@@ -6094,6 +6107,15 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool, one:
     t.compile_wait = compile_wait(t);
     let put_off = t.shaders.put_off;
     let made = t.render_pipe(vs, g.ps.as_deref(), &state, &g.name);
+    if super::shaders::merge_draws()
+        && vs.stage == baremetal_shader::HwStage::Ms
+        && let Pipe::Render(ref pso, _) = made
+        && !t.merged_draw_checked(pso)
+    {
+        let mesh_bytes = g.vs_source.container_again().ok();
+        let ps_bytes = g.ps_source.as_ref().and_then(|ps| ps.container_again().ok());
+        t.attach_merged_draw(pso, mesh_bytes.as_deref(), ps_bytes.as_deref(), &state, &g.name);
+    }
     // Put off, it is asked for again at every draw until Metal has made it: logged once made.
     if t.shaders.put_off == put_off {
         tracing::info!(name = %g.name, ?reads, targets = ?l.targets, strides = ?l.strides, "guessed pipeline");

@@ -245,6 +245,9 @@ pub struct Guessed<B: GraphicsBackend> {
     /// The vertex shader's container, translated again for rectangle lists at the first such draw.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) vs_source: Arc<crate::pipeline::Shader>,
+    /// The pixel shader's container, for `BAREMETAL_MERGE_DRAWS` merged mesh+pixel variants.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) ps_source: Option<Arc<crate::pipeline::Shader>>,
     /// By the strides and rectangle-strip flag they were made for.
     pub made: std::cell::RefCell<HashMap<GuessKey, Pipe<B>>>,
 }
