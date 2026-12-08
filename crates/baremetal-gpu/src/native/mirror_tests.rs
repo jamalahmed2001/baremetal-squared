@@ -3062,11 +3062,11 @@ fn batch_sync_handles_overlapping_tables_and_leaves_texture_mirrors_ordered() {
     let _scope = host.clean_tables.begin(true);
     host.batch_tables(&[&list]);
     assert!(table_clean_now(&host, &heap, 0, 16));
-    assert!(table_clean_now(&host, &heap, 8, 24));
+    assert!(!table_clean_now(&host, &heap, 8, 24));
     assert!(table_clean_now(&host, &shorter, 0, 4));
     assert_eq!(shorter.heap.borrow().len(), 4, "shared title address, distinct backend heap");
-    assert_eq!(host.backend.writes.get(), 28, "each slot in each heap union writes once (incl. texture)");
-    assert_eq!(heap.heap.borrow()[&20], (42, u32::MAX), "texture mirrored once in union batch");
+    assert_eq!(host.backend.writes.get(), 27, "each plain slot in each heap union writes once");
+    assert!(!heap.heap.borrow().contains_key(&20), "the changed texture stays ordered");
     for cmd in &list.cmds {
         let Cmd::Dispatch { root, .. } = cmd else { unreachable!() };
         host.remirror_tables(root, None);
@@ -3179,9 +3179,9 @@ fn batch_tables_with_guest_on_and_indirect_reports_zero_check_diffs_and_unions_s
         let batched = host.backend.writes.get() - before;
         assert!(batched > 0, "guest On batches plain slots from indirect draws");
         assert!(table_clean_now(&host, &heap, 0, 16), "overlapping union certifies 0..16 once");
-        assert!(table_clean_now(&host, &heap, 8, 24), "overlapping union mirrors texture once and certifies 8..24");
+        assert!(!table_clean_now(&host, &heap, 8, 24), "texture slot keeps 8..24 ordered");
 
-        // Remirror of certified tables skips TableScan work (zero further writes).
+        // Remirror of certified tables skips TableScan work (no further plain writes).
         let writes = host.backend.writes.get();
         for cmd in &list.cmds {
             let Cmd::Dispatch { root, .. } = cmd else { unreachable!() };
@@ -3189,8 +3189,8 @@ fn batch_tables_with_guest_on_and_indirect_reports_zero_check_diffs_and_unions_s
         }
         assert_eq!(
             host.backend.writes.get(),
-            writes,
-            "all certified spans (including texture) skip rescans"
+            writes + 1,
+            "only the ordered texture remirrors; clean spans skip rescans"
         );
         assert_eq!(heap.heap.borrow()[&20], (42, u32::MAX));
         crate::descriptor::forget(image);
