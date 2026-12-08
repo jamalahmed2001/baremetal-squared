@@ -2,274 +2,6 @@
 //! that need neither new views nor changes to texture or span dependencies.
 use super::*;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
-
-/// Parallel raw-slot pre-scan for `batch_tables` (`BAREMETAL_PARALLEL_BATCH_SCAN`, default on).
-const PARALLEL_WORKERS: usize = 4;
-const PARALLEL_MIN_SLOTS: usize = 512;
-/// Re-certify only gaps at least this long around ordered texture/typed slots.
-const MIN_GAP: usize = 8;
-
-/// 0 = follow env, 1 = force on, 2 = force off (tests).
-static PARALLEL_OVERRIDE: AtomicU8 = AtomicU8::new(0);
-
-fn parallel_batch_scan_enabled() -> bool {
-    match PARALLEL_OVERRIDE.load(Ordering::Relaxed) {
-        1 => true,
-        2 => false,
-        _ => {
-            static ON: OnceLock<bool> = OnceLock::new();
-            *ON.get_or_init(|| match std::env::var("BAREMETAL_PARALLEL_BATCH_SCAN") {
-                Ok(v) if v == "0" => false,
-                _ => true,
-            })
-        }
-    }
-}
-
-#[cfg(test)]
-pub(super) fn force_parallel_batch_scan(on: Option<bool>) {
-    PARALLEL_OVERRIDE.store(
-        match on {
-            None => 0,
-            Some(true) => 1,
-            Some(false) => 2,
-        },
-        Ordering::Relaxed,
-    );
-}
-
-/// Persistent 4-worker pool: read-only raw slot classification, woken once per large span.
-struct ScanPool {
-    state: Mutex<ScanState>,
-    wake: Condvar,
-    done: Condvar,
-    workers: AtomicUsize,
-}
-
-struct ScanState {
-    epoch: u64,
-    job: Option<ScanJob>,
-    running: usize,
-}
-
-type Pending = ([u8; 12], u64, u64);
-
-#[derive(Clone, Copy)]
-struct ScanJob {
-    heap_start: u64,
-    step: usize,
-    start: usize,
-    end: usize,
-    memory: u64,
-    epoch: u64,
-    guest_heap: bool,
-    mirrored: *const super::super::entries::Entries<MirrorStamp>,
-    pending: *const super::super::entries::Entries<Pending>,
-    next: *const AtomicUsize,
-    outs: *mut Vec<usize>,
-}
-
-// SAFETY: `prescan_changed` keeps borrows alive until every worker finishes the job.
-unsafe impl Send for ScanJob {}
-
-fn scan_pool() -> &'static ScanPool {
-    static POOL: OnceLock<&'static ScanPool> = OnceLock::new();
-    *POOL.get_or_init(|| {
-        let pool: &'static ScanPool = Box::leak(Box::new(ScanPool {
-            state: Mutex::new(ScanState {
-                epoch: 0,
-                job: None,
-                running: 0,
-            }),
-            wake: Condvar::new(),
-            done: Condvar::new(),
-            workers: AtomicUsize::new(0),
-        }));
-        let started = (0..PARALLEL_WORKERS)
-            .filter(|&i| {
-                std::thread::Builder::new()
-                    .name(format!("baremetal batch scan {i}"))
-                    .spawn(move || scan_worker(pool, i))
-                    .is_ok()
-            })
-            .count();
-        pool.workers.store(started, Ordering::Release);
-        pool
-    })
-}
-
-fn scan_worker(pool: &'static ScanPool, worker: usize) {
-    let mut seen = 0u64;
-    loop {
-        let job = {
-            let mut s = pool.state.lock().unwrap_or_else(|e| e.into_inner());
-            while s.epoch == seen {
-                s = pool.wake.wait(s).unwrap_or_else(|e| e.into_inner());
-            }
-            seen = s.epoch;
-            s.job
-        };
-        if let Some(job) = job {
-            // SAFETY: owning thread waits on `done` before dropping the pointees.
-            unsafe { prescan_chunk(&job, worker) };
-        }
-        let mut s = pool.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.running = s.running.saturating_sub(1);
-        if s.running == 0 {
-            pool.done.notify_all();
-        }
-    }
-}
-
-/// Read-only: which indices look changed (or guest) and need owner-thread classify/stage.
-unsafe fn prescan_chunk(job: &ScanJob, worker: usize) {
-    let mirrored = unsafe { &*job.mirrored };
-    let pending = unsafe { &*job.pending };
-    let next = unsafe { &*job.next };
-    // One Vec per worker; never form an aliased &mut across workers.
-    let out = unsafe { &mut *job.outs.add(worker) };
-    const STRIPE: usize = 64;
-    loop {
-        let at = next.fetch_add(STRIPE, Ordering::Relaxed);
-        if at >= job.end {
-            break;
-        }
-        let end = (at + STRIPE).min(job.end).max(job.start);
-        let at = at.max(job.start);
-        for index in at..end {
-            if slot_needs_classify(
-                job.heap_start,
-                job.step,
-                index,
-                job.memory,
-                job.epoch,
-                job.guest_heap,
-                mirrored,
-                pending,
-            ) {
-                out.push(index);
-            }
-        }
-    }
-}
-
-#[inline]
-fn slot_needs_classify(
-    heap_start: u64,
-    step: usize,
-    index: usize,
-    memory: u64,
-    epoch: u64,
-    guest_heap: bool,
-    mirrored: &super::super::entries::Entries<MirrorStamp>,
-    pending: &super::super::entries::Entries<Pending>,
-) -> bool {
-    let handle = heap_start + (index * step) as u64;
-    // SAFETY: caller verified `records_readable`; title may store concurrently as on the serial path.
-    let record = unsafe { record_loaded(handle) };
-    if guest_heap && step >= 32 {
-        // SAFETY: readable heap covers the full 32-byte slot.
-        let check = unsafe {
-            let p = (handle as *const u8).add(12);
-            u32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)])
-        };
-        if baremetal_backend::guest_descriptor::is_view_tag_bytes(&record)
-            && check != 0
-        {
-            // Guest slots must hit claim_slot every scan; never filter them out.
-            return true;
-        }
-    }
-    match mirrored.get(&index) {
-        Some(stamp) => {
-            if same_record(&stamp.record, &record) && stamp_likely_current(stamp, memory, epoch) {
-                return false;
-            }
-        }
-        None if record == [0; 12] => return false,
-        None => {}
-    }
-    let pending_current = pending.get(&index).is_some_and(|&(rec, mem, res)| {
-        (!crate::descriptor::is_view_record(rec) && !crate::descriptor::is_view_record(record))
-            || (same_record(&rec, &record) && mem == memory && res == epoch)
-    });
-    !pending_current
-}
-
-/// Conservative read-only stamp check: never mutates `epoch` / changed-since caches.
-#[inline]
-fn stamp_likely_current(stamp: &MirrorStamp, memory: u64, epoch: u64) -> bool {
-    if stamp.fixed_null || stamp.memory_free {
-        return true;
-    }
-    if stamp.memory.get() != memory {
-        return false;
-    }
-    stamp.epoch.get() == epoch
-}
-
-fn prescan_changed(
-    heap_start: u64,
-    step: usize,
-    span: Range<usize>,
-    memory: u64,
-    epoch: u64,
-    guest_heap: bool,
-    mirrored: &super::super::entries::Entries<MirrorStamp>,
-    pending: &super::super::entries::Entries<Pending>,
-) -> Vec<usize> {
-    let len = span.end.saturating_sub(span.start);
-    if len == 0 {
-        return Vec::new();
-    }
-    let pool = scan_pool();
-    let workers = pool.workers.load(Ordering::Acquire);
-    if len < PARALLEL_MIN_SLOTS || !parallel_batch_scan_enabled() || workers == 0 {
-        let mut out = Vec::new();
-        for index in span {
-            if slot_needs_classify(
-                heap_start, step, index, memory, epoch, guest_heap, mirrored, pending,
-            ) {
-                out.push(index);
-            }
-        }
-        return out;
-    }
-    let next = AtomicUsize::new(span.start);
-    let mut outs = vec![Vec::new(); PARALLEL_WORKERS];
-    let job = ScanJob {
-        heap_start,
-        step,
-        start: span.start,
-        end: span.end,
-        memory,
-        epoch,
-        guest_heap,
-        mirrored: mirrored as *const _,
-        pending: pending as *const _,
-        next: &next,
-        outs: outs.as_mut_ptr(),
-    };
-    {
-        let mut s = pool.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.job = Some(job);
-        s.epoch += 1;
-        s.running = workers;
-        pool.wake.notify_all();
-        while s.running > 0 {
-            s = pool.done.wait(s).unwrap_or_else(|e| e.into_inner());
-        }
-        s.job = None;
-    }
-    let mut merged = Vec::new();
-    for part in &mut outs {
-        merged.append(part);
-    }
-    merged.sort_unstable();
-    merged
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -408,31 +140,6 @@ impl Check {
         (self.compared, self.differences)
     }
 
-    #[cfg(test)]
-    pub(super) fn ordered_snapshot(&self) -> Vec<(*const (), Vec<usize>)> {
-        let mut rows: Vec<_> = self
-            .ordered
-            .iter()
-            .map(|(&h, v)| (h, v.clone()))
-            .collect();
-        rows.sort_by_key(|(h, _)| *h as usize);
-        rows
-    }
-
-    #[cfg(test)]
-    pub(super) fn writes_snapshot(&self) -> Vec<(Slot, Words)> {
-        let mut rows: Vec<_> = self.writes.iter().map(|(&k, &v)| (k, v)).collect();
-        rows.sort_by_key(|(k, _)| (k.0 as usize, k.1));
-        rows
-    }
-
-    #[cfg(test)]
-    pub(super) fn covered_snapshot(&self) -> Vec<(table_clean::Table, Range<usize>)> {
-        let mut rows: Vec<_> = self.covered.iter().map(|(&t, r)| (t, r.clone())).collect();
-        rows.sort_by_key(|(t, _)| (t.0, t.1 as usize, t.2, t.3));
-        rows
-    }
-
     pub(super) fn report(self, submission: u64) {
         if self.dependencies.is_some() {
             tracing::info!(
@@ -535,7 +242,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut ordered = Vec::new();
             let mut writes = Vec::new();
             let mut quick = self.quick.take();
-            let step = Self::step(heap.kind) as usize;
             for span in union(&mut spans) {
                 let first = ordered.len();
                 ordered.extend(heap.typed_pending.borrow().batch_ordered(span.clone()));
@@ -546,27 +252,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     frame_time::count(Metric::RecordLoads, 1);
                 }
                 quick.clear();
-                let mirrored = heap.mirrored.borrow();
-                let pending = heap.pending_mirror.borrow();
-                let candidates = prescan_changed(
-                    heap.start,
-                    step,
-                    span.clone(),
-                    dependencies.memory,
-                    dependencies.resources,
-                    guest_heap,
-                    &mirrored,
-                    &pending,
-                );
-                drop((mirrored, pending));
-                self.classify_changes(
-                    heap,
-                    candidates.iter().copied(),
-                    dependencies,
-                    &mut quick,
-                    None,
-                    |index| self.scan_record(heap, index, true, None, guest_heap),
-                );
+                self.classify_changes(heap, span, dependencies, &mut quick, None, |index| {
+                    // Guest slots are claimed/kept here so batched marks never skip their state.
+                    self.scan_record(heap, index, true, None, guest_heap)
+                });
                 for &(index, record, kind) in &quick {
                     // This slot may still hold a promoted Metal view when its table is used.
                     // Read the record then, so a late rewrite can remove the view in order.
@@ -582,7 +271,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         &mut writes,
                         &mut check,
                     ) {
-                        blocked.push(index);
+                        blocked.push(index..index + 1);
                     }
                 }
             }
@@ -593,42 +282,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if self.batch_dependencies() != dependencies {
                 continue;
             }
-            // Texture / General slots stay ordered so remirror revisits only them.
-            if !blocked.is_empty() {
-                ordered.extend_from_slice(&blocked);
-                ordered.sort_unstable();
-                ordered.dedup();
-            }
             for span in spans {
+                let first = blocked.partition_point(|bad| bad.end <= span.start);
+                if blocked.get(first).is_some_and(|bad| bad.start < span.end) {
+                    continue;
+                }
                 let table = (heap.start, identity, span.start, span.end);
-                let lo = ordered.partition_point(|&i| i < span.start);
-                let hi = ordered.partition_point(|&i| i < span.end);
+                let typed = ordered.partition_point(|&i| i < span.start)
+                    ..ordered.partition_point(|&i| i < span.end);
                 if checking {
-                    check.covered.insert(table, lo..hi);
-                    continue;
-                }
-                if lo == hi {
+                    check.covered.insert(table, typed);
+                } else if typed.is_empty() {
                     self.clean_tables.mark(table, dependencies);
-                    continue;
-                }
-                self.clean_tables.mark_partial(table, dependencies, lo..hi);
-                // mark_partial cuts the span; re-certify gaps >= MIN_GAP so overlapping plain
-                // tables stay clean without fragmenting clean_tables on tiny runs.
-                let mut from = span.start;
-                for &index in &ordered[lo..hi] {
-                    if index.saturating_sub(from) >= MIN_GAP {
-                        self.clean_tables.mark(
-                            (heap.start, identity, from, index),
-                            dependencies,
-                        );
-                    }
-                    from = index + 1;
-                }
-                if span.end.saturating_sub(from) >= MIN_GAP {
-                    self.clean_tables.mark(
-                        (heap.start, identity, from, span.end),
-                        dependencies,
-                    );
+                } else {
+                    self.clean_tables.mark_partial(table, dependencies, typed);
                 }
             }
             if !ordered.is_empty() {
