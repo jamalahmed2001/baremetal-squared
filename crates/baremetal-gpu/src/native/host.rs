@@ -1143,17 +1143,40 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if heap.kind != HeapKind::Resource || index >= heap.count {
             return None;
         }
-        let view = self.entry_view_of(heap, index)?;
+        let view = self.entry_view_of(heap, index);
+        let Some(view) = view else {
+            static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !write && !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(slot, entry, index, rec = ?self.entry_record(heap, index), "ambient_image: no view_record");
+            }
+            return None;
+        };
         match &view {
             View::Unordered(..) | View::Placed(true, ..) if write => {}
             View::Shader(..) | View::Placed(false, ..) if !write => {}
-            _ => return None,
+            other => {
+                static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !write && !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!(slot, entry, index, ?other, "ambient_image: wrong view kind");
+                }
+                return None;
+            }
         }
         let resources = self.resources.borrow();
-        let Decoded::Image { resource, mips, slices, dim, format, swizzle, .. } = decode(&view, &resources)? else {
+        let Some(Decoded::Image { resource, mips, slices, dim, format, swizzle, .. }) = decode(&view, &resources) else {
+            static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !write && !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(slot, entry, index, ?view, "ambient_image: decode returned non-image/None");
+            }
             return None;
         };
-        let Res::Texture(texture) = resources.get(&resource)? else { return None };
+        let Some(Res::Texture(texture)) = resources.get(&resource) else {
+            static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !write && !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(slot, entry, index, resource = format_args!("{resource:#x}"), "ambient_image: resource not a texture");
+            }
+            return None;
+        };
         if let Some((plane, format)) = self.twin_plane(resource, texture, &view) {
             let desc = twin::plane_view(format, mips, swizzle);
             return self.backend.create_texture_view(&plane, &desc).ok().map(Rc::new);
@@ -1176,7 +1199,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
             slices: slices.map_or((0, usize::MAX), |(a, b)| (a as usize, b as usize)),
             swizzle,
         };
-        self.backend.create_texture_view(texture, &desc).ok().map(Rc::new)
+        match self.backend.create_texture_view(texture, &desc) {
+            Ok(v) => Some(Rc::new(v)),
+            Err(e) => {
+                static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !write && !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!(slot, entry, index, error = %e, "ambient_image: create_texture_view failed");
+                }
+                None
+            }
+        }
     }
 
     /// Every twin plane there is: its depth texture's key, the plane's index, its texture, and
@@ -3834,8 +3866,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Some(Ok(false))
             }
             Quick::Null { fixed, key, words } => {
-                let already_buffer_null = heap.addresses.borrow().is_none()
-                    && heap.strides.borrow().is_none()
+                // Metal slot already holds the buffer null: refresh the stamp only.
+                // Guests never reach here (classify/claim filter them); pending means incomplete.
+                let already_buffer_null = !heap.pending_mirror.borrow().contains_key(&index)
                     && heap
                         .mirrored
                         .borrow()
@@ -3871,8 +3904,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Some(Ok(true))
             }
             Quick::ImageNull { key } => {
-                let already_image_null = heap.addresses.borrow().is_none()
-                    && heap.strides.borrow().is_none()
+                let already_image_null = !heap.pending_mirror.borrow().contains_key(&index)
                     && heap
                         .mirrored
                         .borrow()
@@ -3883,7 +3915,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     stamp.fixed_null = true;
                     stamp.null_kind = 2;
                     stamp.memory_free = true;
-                    heap.pending_mirror.borrow_mut().remove(&index);
                     heap.mark_mirrored(index, stamp);
                     return Some(Ok(true));
                 }
