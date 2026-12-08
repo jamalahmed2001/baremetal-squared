@@ -36,6 +36,28 @@ fn slab_slice_mut<T>(slab: &mut [T], (off, len): SlabSpan) -> &mut [T] {
     &mut slab[start..start + len as usize]
 }
 
+thread_local! {
+    /// Reusable `RootArgs` byte buffers on the background encode worker so unpacking `root_slab`
+    /// allocates zero per-command `Vec<u8>`s in steady state.
+    static WORKER_ROOT_POOL: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn unpack_root(slab: &[u8], span: SlabSpan, pool: &mut Vec<Vec<u8>>) -> RootArgs {
+    let mut buf = pool.pop().unwrap_or_default();
+    buf.clear();
+    buf.extend_from_slice(slab_slice(slab, span));
+    RootArgs::from_bytes(buf)
+}
+
+#[inline]
+fn recycle_root(mut root: RootArgs, pool: &mut Vec<Vec<u8>>) {
+    if pool.len() < 1024 && root.0.capacity() > 0 && root.0.capacity() <= 4096 {
+        root.0.clear();
+        pool.push(root.0);
+    }
+}
+
 /// A ready packet owns its commands, descriptor generations, and references to Metal objects.
 pub struct OwnedPassPacket {
     objects: Objects,
@@ -428,13 +450,15 @@ impl OwnedPassPacket {
         guest_pending: Vec<super::guest::Pending>,
     ) -> Result<(), SubmitFailure> {
         let objects = &self.objects;
-        let computed: Vec<Vec<Dispatch<'_, Metal>>> = self
+        let mut root_pool = WORKER_ROOT_POOL.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        let mut computed: Vec<Vec<Dispatch<'_, Metal>>> = self
             .passes
             .iter()
             .map(|pass| match pass {
-                OwnedPass::Compute(commands) => {
-                    commands.iter().map(|d| d.dispatch(objects)).collect()
-                }
+                OwnedPass::Compute(commands) => commands
+                    .iter()
+                    .map(|d| d.dispatch(objects, &mut root_pool))
+                    .collect(),
                 _ => Vec::new(),
             })
             .collect();
@@ -454,13 +478,21 @@ impl OwnedPassPacket {
                 _ => None,
             })
             .collect();
-        let passes: Vec<_> = self
+        let mut renders: Vec<Option<RenderPass<'_, Metal>>> = self
+            .passes
+            .iter()
+            .map(|pass| match pass {
+                OwnedPass::Render(render) => Some(render.pass(objects, &mut root_pool)),
+                _ => None,
+            })
+            .collect();
+        let mut passes: Vec<_> = self
             .passes
             .iter()
             .enumerate()
             .map(|(i, pass)| match pass {
                 OwnedPass::Compute(_) => Pass::Compute(&computed[i]),
-                OwnedPass::Render(render) => Pass::Render(render.pass(objects)),
+                OwnedPass::Render(_) => Pass::Render(renders[i].take().expect("owned render pass")),
                 OwnedPass::Blit(ops) => {
                     Pass::Blit(ops.iter().map(|op| op.borrow(objects)).collect())
                 }
@@ -490,7 +522,7 @@ impl OwnedPassPacket {
             .collect();
         let heaps: Vec<_> = self.heaps.iter().map(Vec::as_slice).collect();
         let keep = Arc::new(objects.gpu_lease(self.backing.into_values().collect()));
-        metal.submit_passes_inner::<true>(
+        let res = metal.submit_passes_inner::<true>(
             queue,
             &PassSubmission {
                 waits: &waits,
@@ -500,7 +532,27 @@ impl OwnedPassPacket {
             &heaps,
             Some(&keep),
             guest_pending,
-        )
+        );
+        for pass in passes.drain(..) {
+            if let Pass::Render(rp) = pass {
+                for d in rp.draws {
+                    recycle_root(d.root, &mut root_pool);
+                    if let Some(r) = d.fragment_root {
+                        recycle_root(r, &mut root_pool);
+                    }
+                    if let Some(r) = d.object_root {
+                        recycle_root(r, &mut root_pool);
+                    }
+                }
+            }
+        }
+        for cmds in computed.drain(..) {
+            for d in cmds {
+                recycle_root(d.root, &mut root_pool);
+            }
+        }
+        WORKER_ROOT_POOL.with(|p| *p.borrow_mut() = root_pool);
+        res
     }
 }
 
@@ -810,11 +862,11 @@ struct OwnedDispatch {
 }
 
 impl OwnedDispatch {
-    fn dispatch<'a>(&'a self, objects: &'a Objects) -> Dispatch<'a, Metal> {
+    fn dispatch<'a>(&'a self, objects: &'a Objects, pool: &mut Vec<Vec<u8>>) -> Dispatch<'a, Metal> {
         let args = &self.arguments;
         Dispatch {
             pipeline: &objects.compute[self.pipeline],
-            root: RootArgs::from_bytes(slab_slice(&objects.root_slab, args.root.0).to_vec()),
+            root: unpack_root(&objects.root_slab, args.root.0, pool),
             resources: args.resources(objects),
             heaps: Default::default(),
             heap_access: args.access.borrow(&objects.range_slab),
@@ -841,19 +893,19 @@ struct OwnedDraw {
 }
 
 impl OwnedDraw {
-    fn draw<'a>(&'a self, objects: &'a Objects) -> Draw<'a, Metal> {
+    fn draw<'a>(&'a self, objects: &'a Objects, pool: &mut Vec<Vec<u8>>) -> Draw<'a, Metal> {
         let args = &self.arguments;
         Draw {
             pipeline: &objects.render[self.pipeline],
             topology: self.topology,
             state: self.state,
-            root: RootArgs::from_bytes(slab_slice(&objects.root_slab, args.root.0).to_vec()),
+            root: unpack_root(&objects.root_slab, args.root.0, pool),
             fragment_root: self
                 .fragment_root
-                .map(|s| RootArgs::from_bytes(slab_slice(&objects.root_slab, s.0).to_vec())),
+                .map(|s| unpack_root(&objects.root_slab, s.0, pool)),
             object_root: self
                 .object_root
-                .map(|s| RootArgs::from_bytes(slab_slice(&objects.root_slab, s.0).to_vec())),
+                .map(|s| unpack_root(&objects.root_slab, s.0, pool)),
             heaps: Default::default(),
             heap_access: args.access.borrow(&objects.range_slab),
             resources: args.resources(objects),
@@ -884,7 +936,7 @@ struct OwnedRender {
 }
 
 impl OwnedRender {
-    fn pass<'a>(&'a self, objects: &'a Objects) -> RenderPass<'a, Metal> {
+    fn pass<'a>(&'a self, objects: &'a Objects, pool: &mut Vec<Vec<u8>>) -> RenderPass<'a, Metal> {
         RenderPass {
             color: self
                 .color
@@ -901,7 +953,7 @@ impl OwnedRender {
                     clear,
                     clear_stencil,
                 }),
-            draws: self.draws.iter().map(|draw| draw.draw(objects)).collect(),
+            draws: self.draws.iter().map(|draw| draw.draw(objects, pool)).collect(),
             barrier_before: self.barrier_before,
         }
     }
