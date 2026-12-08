@@ -604,6 +604,8 @@ super::switches! {
         "1 creates Metal buffers/textures Untracked with barrier-only fence waves";
     METAL_FOLD_RENDER_CLEARS: Bool = "off", Metal, Experimental, OnlyOne,
         "Folds full clears into the next draw pass when attachments and order match; works with PASSES_PER_BUFFER when clear and draw share a piece (#23, review by 2026-12-15)";
+    METAL_ENCODE_WORKER: Enum = "off", Metal, Experimental, Value,
+        "1 admits ready Metal packets; check compares ordered arguments and leases (#745, expires 2026-12-16)";
     METAL_REQUEST_RESIDENCY: Bool = "off", Metal, Experimental, Number,
         "Each heap's residency set calls requestResidency after each commit instead of being made resident again";
     METAL_RESIDENCY_SETS: Enum = "auto", Metal, Experimental, Value,
