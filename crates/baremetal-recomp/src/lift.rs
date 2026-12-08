@@ -1319,6 +1319,8 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
         l.o.push_str("default: rt_trap(\"resume at an address this function has no entry for (continuing after a fault needs landing pads in the function)\"); }\n");
     }
     let mut expect = f.begin_va;
+    // Each instruction's own text and whether it has a shared memory operand, for BAREMETAL_LIFT_TSO=relaxed.
+    let mut spans = Vec::with_capacity(f.ins.len());
     for i in f.ins {
         if i.ip() != expect {
             // Start of a merged part: what falls through the code before it goes on at `expect`, as on x86.
@@ -1334,12 +1336,21 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
             // The barrier keeps the compiler from moving the stores after the access that may fault.
             let _ = writeln!(l.o, "{}; c->rip = (u64)H({:#x}ull); __asm__ volatile(\"\" ::: \"memory\");", l.sp(), i.ip());
         }
-        if let Err(e) = l.insn(i, &labels) {
+        let at = l.o.len();
+        let lifted = l.insn(i, &labels);
+        let local = (i.segment_prefix() == Register::GS || i.memory_base() == Register::RSP) && !l.spin.contains(&i.ip());
+        spans.push((at, l.o.len(), !local && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory)));
+        if let Err(e) = lifted {
             errs.push(format!("{:#x}: {e}", i.ip() - ctx.image_base));
             if !all {
                 break;
             }
         }
+    }
+    if crate::tso_relaxed() {
+        let mut unknown: Vec<u64> = f.tables.values().flatten().copied().collect();
+        unknown.extend(pads.iter().chain(&resume_points).chain(&entries).chain(&l.jt).copied());
+        l.o = crate::tso_relaxed::relax(&l.o, f.ins, &spans, f.begin_va, &unknown);
     }
     // Falling off the end of a function is only legal after a non-returning call.
     let tail = fall_on(&l, expect, "fell off end of function");

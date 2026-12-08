@@ -40,7 +40,15 @@ cargo build --release --locked -j "$JOBS" --manifest-path "$ROOT/Cargo.toml" -p 
 cargo build --release --locked -j "$JOBS" --manifest-path "$ROOT/Cargo.toml" -p baremetal --example lift_input >&2
 TARGET=$(cargo metadata --manifest-path "$ROOT/Cargo.toml" --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
 RECOMP=$TARGET/release/baremetal-recomp
-CFLAGS=(-arch arm64 -O2 -ffp-contract=off -mcpu=apple-m1 -mllvm -disable-machine-sink -mllvm -enable-misched=false -DRT_TSO -Wno-unused -w)
+# BAREMETAL_LIFT_TSO (#745, D1.1): strict orders every access, the guest stack included (-DRT_TSO_ALL), for the
+# long-run check against the default lift (docs/recompiler.md, "Checking the TSO lift"). relaxed (L4): the
+# recompiler makes 128-bit accesses plain and fences only where x86 ordering needs it ("Relaxed TSO lift").
+case ${BAREMETAL_LIFT_TSO:-default} in
+  default | relaxed) defs=(-DRT_TSO) ;;
+  strict) defs=(-DRT_TSO_ALL) ;;
+  *) echo "BAREMETAL_LIFT_TSO must be default, strict or relaxed" >&2; exit 2 ;;
+esac
+CFLAGS=(-arch arm64 -O2 -ffp-contract=off -mcpu=apple-m1 -mllvm -disable-machine-sink -mllvm -enable-misched=false "${defs[@]}" -Wno-unused -w)
 # BAREMETAL_LIFT_NEON_HELPERS (#894, #912): bit-exact NEON fast paths for the hottest vector helpers
 # (rt_vec.h), on by default; 0 keeps the scalar helpers. Being in CFLAGS, it keys compiler_key.
 if [[ ${BAREMETAL_LIFT_NEON_HELPERS:-1} != 0 ]]; then CFLAGS+=(-DRT_NEON_HELPERS); fi
@@ -65,7 +73,11 @@ for pe in "${images[@]}"; do
   fi
   inputs+=("$pe")
 done
-compiler_key=$({ clang --version && printf '%s\n' "${CFLAGS[@]}"; } | shasum -a 256 | awk '{print $1}')
+compiler_key=$({
+  clang --version && printf '%s\n' "${CFLAGS[@]}"
+  # BAREMETAL_LIFT_TSO=relaxed: the recompiler reads it as well (the CFLAGS are those of the default).
+  if [[ ${BAREMETAL_LIFT_TSO:-default} == relaxed ]]; then printf 'tso=relaxed\n'; fi
+} | shasum -a 256 | awk '{print $1}')
 stamp=$(mktemp "$LIFT/.inputs.XXXXXX")
 trap 'rm -f "$stamp"' EXIT
 {

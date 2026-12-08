@@ -57,6 +57,7 @@ run_lift() {
   "$repo/tools/macos/lift-all.sh" "$dump" "$lift" 1 > "$tmp/output" 2>&1 ||
     { cat "$tmp/output" >&2; return 1; }
 }
+refute() { if "$@"; then echo "unexpected: $*" >&2; exit 1; fi; }
 
 # Reject an output inside the read-only input before making directories.
 if "$repo/tools/macos/lift-all.sh" "$dump" "$dump/lift" 1 >/dev/null 2>&1; then
@@ -88,4 +89,22 @@ grep -F -- "-c $lift/sample/tu_00000.c" "$tmp/clang.log" >/dev/null
 rm "$tmp/clang.log" "$lift/sample/libsample.dylib"
 run_lift
 [[ -s "$lift/sample/libsample.dylib" ]]
+# BAREMETAL_LIFT_TSO: default and relaxed keep -DRT_TSO; strict uses -DRT_TSO_ALL; each has its own compiler key.
+cp "$lift/.compiler" "$tmp/default.compiler"
+rm -f "$tmp/clang.log"
+BAREMETAL_LIFT_TSO=strict run_lift
+grep -F -- '-DRT_TSO_ALL' "$tmp/clang.log" >/dev/null
+refute grep -F -- '-DRT_TSO ' "$tmp/clang.log"
+refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
+cp "$lift/.compiler" "$tmp/strict.compiler"
+if BAREMETAL_LIFT_TSO=loose run_lift; then echo "unexpected: a bad BAREMETAL_LIFT_TSO was accepted" >&2; exit 1; fi
+# BAREMETAL_LIFT_TSO=relaxed: the default's -DRT_TSO, but its own compiler key (the recompiler reads the switch).
+rm -f "$tmp/clang.log"
+BAREMETAL_LIFT_TSO=relaxed run_lift
+grep -F -- '-DRT_TSO ' "$tmp/clang.log" >/dev/null
+refute grep -F -- '-DRT_TSO_ALL' "$tmp/clang.log"
+refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
+refute cmp -s "$tmp/strict.compiler" "$lift/.compiler"
+BAREMETAL_LIFT_TSO=default run_lift
+cmp -s "$tmp/default.compiler" "$lift/.compiler"
 echo 'lift-all fixture passed'

@@ -127,6 +127,23 @@ Decision (updated with measurements, see "Litmus results" below): a build withou
 
 Where ARM differs from x86-TSO: (1) plain loads and stores let MP and IRIW show forbidden outcomes. The 6 in 5M for MP and 1 in 1M for IRIW are rare on Apple cores but real; other cores will show more. (2) Load buffering never appeared in plain mode on this chip, though ARM allows it. (3) Store buffering is allowed by TSO and shows in all but the ordered builds. The ordered builds never show it: ARM's STLR followed by LDAR is sequentially consistent (RCsc), so they are stricter than x86 here. That is safe for correctness and costs a little. The test asserts zero forbidden outcomes for x86 and both TSO builds, and that the TSO build really contains `stlr` and `ldar`/`ldapr` while the plain build contains none. The test takes `LITMUS_ITERS` (default 300,000 so it is cheap).
 
+#### Checking the TSO lift (#745, D1.1)
+
+The default lift (`-DRT_TSO`) leaves accesses based on `rsp` and `gs:` plain, and also the `rep` string instructions and the masked moves. That is wrong only when another thread reads or writes the same memory: a struct on the stack whose address goes to a worker thread, then a flag in it that the worker waits on. The strict lift (`BAREMETAL_LIFT_TSO=strict`, `-DRT_TSO_ALL`) also orders the stack accesses. The `rep` string instructions and the masked moves stay plain in both builds.
+
+In-game long-run check: lift once by default and once with `BAREMETAL_LIFT_TSO=strict` (each has its own compiler key), run the same scripted session on each for at least 30 minutes, and compare exits, `rt_trap` lines, hangs and fixed-spot pictures. A fault only in the default lift points to stack memory shared between threads.
+
+#### Relaxed TSO lift (#745, L4)
+
+`BAREMETAL_LIFT_TSO=relaxed` keeps the default lift's `-DRT_TSO`, but the recompiler changes the 128-bit shared accesses. Under `-DRT_TSO` they have no LDAR/STLR form: `o_ld128` puts `dmb ishld` after the load and `o_st128` puts `dmb ish` before the store, so vector loops pay one barrier per access. In the relaxed lift a 128-bit access is plain (`rld128`/`rst128`), and a forward pass over each function (`tso_relaxed.rs`) adds a barrier only where TSO needs one that the scalar acquire loads and release stores do not give:
+
+- A vector load followed by a scalar load, an atomic, a call or a return gets `dmb ishld` before the second access (a seqlock reader: the data as vectors, then the sequence number again).
+- A scalar store followed by a vector store gets `dmb ishst` before the vector store (a seqlock writer: the sequence number, then the data).
+
+An acquire load orders every later access and a release store every earlier one, so the other mixed orders need nothing. Not kept: the order of two vector accesses. Code that publishes data with a vector store and polls it with a vector load is not ordered in this lift. An instruction that also makes a scalar shared access keeps the ordered 128-bit form. Jump-table targets, landing pads, resume points and inner entries start with both barriers pending.
+
+Check: the litmus test lifts its unit both ways and adds three vector cases (vector data with a scalar flag, a vector load of the flag, a vector store of the flag). The relaxed build must show no forbidden outcome, must contain both barriers, and must have fewer `dmb` than the default lift. In game, compare the relaxed lift with the default lift and the strict lift as in "Checking the TSO lift", after that check has run.
+
 #### Cost of ordering
 
 Micro-benchmark (`tests/fixtures/bench_driver.c`, best of 5 repetitions, ns per loop iteration, 3 runs agree within 5%):

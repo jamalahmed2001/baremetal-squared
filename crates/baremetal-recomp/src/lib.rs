@@ -4,12 +4,30 @@ pub mod analyze;
 pub mod discover;
 pub mod image;
 pub mod lift;
+pub mod tso_relaxed;
 
 /// Files a host needs next to a lifted unit: the runtime header and prototype host.
 pub const RT_HOST_C: &str = include_str!("rt_host.c");
 /// For an image built as a dylib of its own (several images in one process): its `IMG` and unit record.
 pub const RT_UNIT_C: &str = include_str!("rt_unit.c");
 pub const HARNESS_H: &str = include_str!("harness.h");
+
+static TSO_RELAXED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// BAREMETAL_LIFT_TSO=relaxed (#745, L4, [`tso_relaxed`]): 128-bit shared accesses are plain, with a barrier only
+/// where x86 ordering needs one. Read by the lifter, so `lift-all.sh` keys the lift by it.
+pub fn tso_relaxed() -> bool {
+    match TSO_RELAXED.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => std::env::var("BAREMETAL_LIFT_TSO").is_ok_and(|v| v == "relaxed"),
+    }
+}
+
+/// Overrides the environment for [`tso_relaxed`] in this process (the litmus test lifts the same unit both ways).
+pub fn set_tso_relaxed(on: bool) {
+    TSO_RELAXED.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 

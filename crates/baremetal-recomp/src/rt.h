@@ -163,6 +163,17 @@ static inline X128 o_ldx64(const u8 *p) { X128 r; r.q[0] = o_ld64(p); r.q[1] = 0
 #define sst64 o_st64
 #define sld128 o_ld128
 #define sst128 o_st128
+/* BAREMETAL_LIFT_TSO=relaxed (#745): the lifter makes a 128-bit access plain and puts a barrier only where x86
+ * ordering needs one (crates/baremetal-recomp/src/tso_relaxed.rs). */
+#define rld128 ld128
+#define rst128 st128
+#if defined(__aarch64__)
+#define RT_FENCE_LD() __asm__ volatile("dmb ishld" ::: "memory")
+#define RT_FENCE_ST() __asm__ volatile("dmb ishst" ::: "memory")
+#else
+#define RT_FENCE_LD() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#define RT_FENCE_ST() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#endif
 #define sldf o_ldf
 #define sldg o_ldg
 #define sstf o_stf
@@ -182,6 +193,10 @@ static inline X128 o_ldx64(const u8 *p) { X128 r; r.q[0] = o_ld64(p); r.q[1] = 0
 #define sst64 st64
 #define sld128 ld128
 #define sst128 st128
+#define rld128 ld128
+#define rst128 st128
+#define RT_FENCE_LD() __asm__ volatile("" ::: "memory")
+#define RT_FENCE_ST() __asm__ volatile("" ::: "memory")
 #define sldf ldf
 #define sldg ldg
 #define sstf stf
