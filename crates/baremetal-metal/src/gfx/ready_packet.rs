@@ -4,6 +4,8 @@ use super::{
     Descriptor, Heap, OwnedPassPacket, SealedHeap, SealedHeaps, Texture, encode_worker,
     owned_packet, resource_id,
 };
+#[cfg(test)]
+use crate::backend::BarrierBefore;
 use crate::backend::{ComputeBackend, HeapAccess, Heaps};
 use crate::encode_stats::{self, Fallback};
 use crate::frame_time::{self, Metric};
