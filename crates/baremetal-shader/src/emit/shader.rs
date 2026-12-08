@@ -20,6 +20,12 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// view at index `i`, in 256ths of a mip ([`VIEW_MIN_LOD_STEPS`]; 0 for
 /// none).
 pub const VIEW_STRIDES: u8 = 255;
+/// The root SRV slot (`t254` in [`ROOT_CBV_SPACE`]) of the draw table of a
+/// merged run of draws (`emit::Options::merged_draws`).
+pub const DRAW_TABLE: u8 = 254;
+/// The semantic of the per-primitive element in which a merged mesh
+/// program passes its draw to the pixel program.
+pub const DRAW_SEMANTIC: &str = "BAREMETALDRAW";
 /// The bits of a view-stride table dword holding the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// Steps of a mip in a minimum LOD clamp of the view-stride table.

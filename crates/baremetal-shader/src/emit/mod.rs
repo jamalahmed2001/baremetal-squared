@@ -234,6 +234,8 @@ mod ordered;
 mod mesh;
 #[cfg(test)]
 mod mesh_fit_tests;
+#[cfg(test)]
+mod merged_tests;
 pub use mesh::{
     MESH_SPLIT_PASSES, METAL_MESH_OUTPUT_BYTES, MeshFit, MeshFootprint, MeshSplit, mesh_footprint, mesh_outputs_text,
     metal_mesh_bytes,
@@ -298,8 +300,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use shader::{
-    ATOMIC_LOCKS, ATOMIC_LOCKS_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
-    ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
+    ATOMIC_LOCKS, ATOMIC_LOCKS_AT, DRAW_SEMANTIC, DRAW_TABLE, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE,
+    NULL_BUFFER_VIEW, ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
     VIEW_MIN_LOD_STEPS, VIEW_READS, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS, VIEW_WRITES,
     VIEW_WRITES_BYTES,
 };
@@ -644,6 +646,16 @@ pub struct Options {
     /// room: the program exports those halves and no others, and no `TEXCOORD` the pixel shader
     /// does not read (but those [`Self::copy_params`] copy), so they fit.
     pub pixel_reads: Option<(u32, u64)>,
+    /// A mesh program and its pixel program run as one draw for a run of up to 128 indirect
+    /// draws. The program finds its draw in the draw table, root SRV `t`[`DRAW_TABLE`] in
+    /// [`ROOT_CBV_SPACE`] ([`HostShader::root_srvs`]), by a binary search of seven steps, and
+    /// reads its user data there instead of from `b0`. The table, in dwords: 0 the draws, 1 and
+    /// 2 the mesh program's user-data stride and first dword, 3 and 4 the pixel program's, from
+    /// 8 each draw's first thread group in the merged grid and then the grid's end (one more
+    /// than the draws). The mesh program passes its draw to the pixel program in a
+    /// per-primitive element of its own ([`DRAW_SEMANTIC`]). The merged grid is one-dimensional,
+    /// as every draw's is.
+    pub merged_draws: bool,
 }
 
 /// Translates the vertex, pixel, compute or mesh program of a console
