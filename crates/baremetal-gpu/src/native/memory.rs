@@ -577,12 +577,11 @@ impl PoolTable {
         Some(whole)
     }
 
-    /// Copies `[addr, addr + out.len())` of title memory out of live pools' own mappings when
-    /// every byte is pool-backed (one contiguous run via [`Self::with_linear_mapping`], or several
-    /// adjacent pool spans stitched under one lock). False when any byte is unmapped, a pool has
-    /// no mapping of its own (`base == 0`), or `out` is empty. Longer than [`PLAIN_READ_MAX`] is
-    /// served in chunks of that size so a table-span `safe_read` does not fall back to the kernel
-    /// just for length. A refusal leaves the caller on `safe_read`'s kernel path, as before.
+    /// Copies `[addr, addr + out.len())` of title memory out of the pool's own mapping when one
+    /// pool shows all of it in one contiguous run ([`Self::with_linear_mapping`]); false when it
+    /// does not (unmapped bytes, two pools, a gap), when `out` is empty or longer than
+    /// [`PLAIN_READ_MAX`], or when the pool has no mapping of its own. The caller then reads the
+    /// way it did before (`safe_read`'s kernel call), so a refusal changes nothing.
     ///
     /// Why it is safe without a kernel check: the copy runs while `inner` is held. A pool's own
     /// mapping is never moved, protected or unmapped before `pool_released`, which needs `inner`,
@@ -594,25 +593,10 @@ impl PoolTable {
     /// What differs from the kernel read: a title view the title protected against reads (none is
     /// known) reads as its bytes here, which is what the GPU sees through the pool's buffer.
     pub fn read_plain(&self, addr: usize, out: &mut [u8]) -> bool {
-        if out.is_empty() {
+        if out.is_empty() || out.len() > PLAIN_READ_MAX {
             return false;
         }
-        // Chunk long reads so a remirror table span (often > 64 KiB) still avoids mach_vm_read.
-        // Copy into a scratch first so a mid-range refusal leaves the caller's `out` untouched.
-        if out.len() > PLAIN_READ_MAX {
-            let mut scratch = vec![0u8; out.len()];
-            let mut off = 0;
-            while off < scratch.len() {
-                let n = (scratch.len() - off).min(PLAIN_READ_MAX);
-                if !self.read_plain(addr + off, &mut scratch[off..off + n]) {
-                    return false;
-                }
-                off += n;
-            }
-            out.copy_from_slice(&scratch);
-            return true;
-        }
-        if self.with_linear_mapping(addr as u64, out.len() as u64, |pool, src, _| {
+        self.with_linear_mapping(addr as u64, out.len() as u64, |pool, src, _| {
             if pool.base == 0 {
                 return false;
             }
@@ -624,68 +608,6 @@ impl PoolTable {
             unsafe { copy_volatile(src, out) };
             true
         }) == Some(true)
-        {
-            return true;
-        }
-        // Adjacent pool spans that are not one linear run (different pools or a non-contiguous
-        // offset) still copy from each pool's own mapping under one lock; any gap refuses.
-        self.read_plain_stitched(addr, out)
-    }
-
-    /// Pool-backed copy of `[addr, addr + out.len())` across one or more live mappings. False when
-    /// any byte is unmapped or a covering pool has `base == 0`; a refusal leaves `out` untouched.
-    /// Holds `inner` for the whole copy.
-    fn read_plain_stitched(&self, addr: usize, out: &mut [u8]) -> bool {
-        let Some(end) = addr.checked_add(out.len()) else {
-            return false;
-        };
-        let g = self.lock();
-        let before = g
-            .maps
-            .range(..addr)
-            .next_back()
-            .filter(|&(&a, m)| a.saturating_add(m.len) > addr);
-        // Collect (dst_off, len, src) first so a gap refuses without mutating `out`.
-        let mut parts = [(0usize, 0usize, std::ptr::null()); 8];
-        let mut n_parts = 0usize;
-        let mut extra: Vec<(usize, usize, *const u8)> = Vec::new();
-        let mut cur = addr;
-        for (&a, m) in before.into_iter().chain(g.maps.range(addr..end)) {
-            if m.len == 0 {
-                continue;
-            }
-            let Some(pool) = g.pools.get(&m.pool) else {
-                continue;
-            };
-            if pool.base == 0 {
-                return false;
-            }
-            let start = addr.max(a);
-            let stop = end.min(a.saturating_add(m.len));
-            if start >= stop {
-                continue;
-            }
-            if start != cur {
-                return false;
-            }
-            let src = (pool.base + m.offset + (start - a)) as *const u8;
-            let part = (start - addr, stop - start, src);
-            if n_parts < parts.len() {
-                parts[n_parts] = part;
-                n_parts += 1;
-            } else {
-                extra.push(part);
-            }
-            cur = stop;
-            if cur == end {
-                for &(off, len, src) in parts[..n_parts].iter().chain(extra.iter()) {
-                    // SAFETY: each `src` is inside its pool mapping for `len` bytes; `inner` held.
-                    unsafe { copy_volatile(src, &mut out[off..off + len]) };
-                }
-                return true;
-            }
-        }
-        false
     }
 
     /// Bytes of `[addr, addr + len)` currently mapped in a live pool, coalescing adjacent
@@ -1263,39 +1185,13 @@ mod plain_read_tests {
         // The next mapping continues the pool: one run again.
         t.mapped(at + 0x1000, 0x1000, &pool, 0x1000);
         assert!(t.read_plain(at + 0x1000 - 32, &mut out));
-        // A mapping that does not continue the pool's offset run still stitches when every byte
-        // is pool-backed (different offset; same pool's own mapping).
+        // A mapping that does not continue the pool's run: two runs, refused.
         t.mapped(at + 0x2000, 0x1000, &pool, 0x3000);
-        assert!(t.read_plain(at + 0x2000 - 32, &mut out));
-        assert_eq!(&out[..32], &pool_bytes[0x1000 - 32..0x1000]);
-        assert_eq!(&out[32..], &pool_bytes[0x3000..0x3000 + 32]);
-        // Empty reads still refuse; over-long reads chunk through the plain path.
+        assert!(!t.read_plain(at + 0x2000 - 32, &mut out));
+        // Empty and over-long reads.
         assert!(!t.read_plain(at, &mut []));
         let mut long = vec![0u8; PLAIN_READ_MAX + 1];
-        assert!(t.read_plain(at, &mut long[..0x2000]));
-        assert_eq!(&long[..0x2000], &pool_bytes[..0x2000]);
-    }
-
-    #[test]
-    fn read_plain_stitches_adjacent_pools_and_chunks_over_max() {
-        let a_bytes: Vec<u8> = (0..0x2000u32).map(|i| (i & 0xff) as u8).collect();
-        let b_bytes: Vec<u8> = (0..0x2000u32).map(|i| (0x80 | (i & 0x7f)) as u8).collect();
-        let title = vec![0u8; 0x4000];
-        let t = PoolTable::default();
-        let pa = PoolInfo { id: 1, base: a_bytes.as_ptr() as usize, len: a_bytes.len(), memory_entry: None };
-        let pb = PoolInfo { id: 2, base: b_bytes.as_ptr() as usize, len: b_bytes.len(), memory_entry: None };
-        t.pool_created(&pa);
-        t.pool_created(&pb);
-        let at = title.as_ptr() as usize;
-        t.mapped(at, 0x2000, &pa, 0);
-        t.mapped(at + 0x2000, 0x2000, &pb, 0);
-        let mut out = [0u8; 64];
-        assert!(t.read_plain(at + 0x2000 - 16, &mut out));
-        assert_eq!(&out[..16], &a_bytes[0x2000 - 16..]);
-        assert_eq!(&out[16..], &b_bytes[..48]);
-        // A gap refuses: leave the middle page unmapped and read across it.
-        t.unmapped(at + 0x1000, 0x1000);
-        assert!(!t.read_plain(at + 0x1000 - 16, &mut out));
+        assert!(!t.read_plain(at, &mut long));
     }
 
     #[test]
