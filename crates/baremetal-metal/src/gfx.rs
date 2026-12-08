@@ -242,6 +242,8 @@ pub struct Heap {
     slices_dirty: Cell<bool>,
     /// Residency set holding the heap buffer and everything its entries name.
     set: Option<Retained<ProtocolObject<dyn MTLResidencySet>>>,
+    /// Serializes `Heap::commit_set` against background encode worker `useResidencySet`.
+    pub(super) set_lock: std::sync::Arc<std::sync::Mutex<()>>,
     /// Committed allocations, excluding the heap buffer (which stays until Drop).
     in_set: RefCell<FastSet<usize>>,
     dirty: Cell<bool>,
@@ -358,7 +360,11 @@ impl Heap {
     /// per commit. Deferred entry-level adds/removes preceded an IOGPUGroupMemory kernel panic.
     fn commit_set(&self, metal: &Metal) {
         if let Some(set) = &self.set {
+            // Drain pending worker packets before mutating a live heap's residency set so no
+            // uncommitted worker CB sees an allocation removed before its `useResidencySet`.
+            let _ordered = encode_worker::ordered();
             let Some(_changes) = RESIDENCY.changes() else { return };
+            let _set_guard = self.set_lock.lock().unwrap_or_else(|e| e.into_inner());
             let counts = self.alloc_counts.borrow();
             let mut in_set = self.in_set.borrow_mut();
             let mut retired = self.retired.borrow_mut();
@@ -1778,6 +1784,7 @@ impl Metal {
             slices_dirty: Cell::new(false),
             requested: set.is_some() && self.request_residency,
             set,
+            set_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             in_set: RefCell::default(),
             dirty: Cell::new(false),
             published: Cell::new(false),
@@ -3139,7 +3146,7 @@ impl Metal {
         let _ordered = encode_worker::ordered();
         let _sample =
             crate::encode_stats::Sample::new(Some(reason), || crate::encode_stats::commands(work));
-        self.submit_passes_inner::<false>(queue, work, &[], None)
+        self.submit_passes_inner::<false>(queue, work, &[], None, Vec::new())
     }
 
     /// Encode the ordered passes of a ready packet with its sealed descriptor generations.
@@ -3151,7 +3158,7 @@ impl Metal {
     ) -> Result<(), SubmitFailure> {
         let _ordered = encode_worker::ordered();
         pass_heaps::validate_generations(work.passes, generations)?;
-        self.submit_passes_inner::<true>(queue, work, generations, None)
+        self.submit_passes_inner::<true>(queue, work, generations, None, Vec::new())
     }
 
     fn submit_passes_inner<const SEALED: bool>(
@@ -3160,10 +3167,14 @@ impl Metal {
         work: &PassSubmission<'_, Self>,
         generations: &[&[SealedHeaps]],
         lease: Option<&std::sync::Arc<owned_packet::GpuLease>>,
+        extra_guest: Vec<guest::Pending>,
     ) -> Result<(), SubmitFailure> {
         // First, so it drains last, after every local, on each return.
         let _pool = SubmitPool::push();
-        let guest = self.guest.pending.take();
+        let mut guest = self.guest.pending.take();
+        if !extra_guest.is_empty() {
+            guest.extend(extra_guest);
+        }
         self.let_go_of_done();
         self.log_gate_stats();
         if self.trace_fails {
@@ -4546,23 +4557,38 @@ impl Metal {
 }
 
 /// The serial the next command buffer takes: every command buffer made before this call has a
-/// smaller one (`ComputeBackend::work_mark`).
+/// smaller one (`ComputeBackend::work_mark`). When the background encode worker has packets
+/// queued, pack the pending worker sequence in the upper 32 bits so `work_mark()` never stalls
+/// the title lock waiting for CPU encoding while `work_done()` still waits for those packets' GPU
+/// completion.
 pub(crate) fn work_mark() -> u64 {
-    // Wait for admitted encode-worker packets to commit so the mark includes their serials.
-    let _ordered = encode_worker::ordered();
-    SERIAL.load(std::sync::atomic::Ordering::Relaxed)
+    let enq = encode_worker::enqueued_seq();
+    let serial = SERIAL.load(std::sync::atomic::Ordering::Acquire);
+    if enq == encode_worker::committed_seq() {
+        serial
+    } else {
+        ((enq & 0xFFFF_FFFF) << 32) | (serial & 0xFFFF_FFFF)
+    }
 }
 
 /// Whether Metal has reported on every committed command buffer with a serial below `mark`
-/// (completed, failed, or paid as lost). A command buffer is made and committed on the thread
-/// that asks, so none below `mark` is still being encoded.
+/// (completed, failed, or paid as lost).
 pub(crate) fn work_done(mark: u64) -> bool {
+    let need_seq = mark >> 32;
+    if need_seq != 0 {
+        if encode_worker::committed_seq() < need_seq {
+            return false;
+        }
+        let need_serial = (mark & 0xFFFF_FFFF).max(encode_worker::serial_after(need_seq));
+        return flights().iter().all(|f| f.serial >= need_serial);
+    }
     flights().iter().all(|f| f.serial >= mark)
 }
 
-/// Whether Metal has zero committed command buffers currently in flight across all queues.
+/// Whether Metal has zero committed command buffers currently in flight across all queues and
+/// the background encode worker has no pending packets.
 pub(crate) fn all_work_done() -> bool {
-    flights().is_empty()
+    encode_worker::is_idle() && flights().is_empty()
 }
 
 /// The host may subscribe to command-buffer completion to drive fence publication.

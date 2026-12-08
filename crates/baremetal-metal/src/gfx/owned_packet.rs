@@ -385,13 +385,14 @@ impl OwnedPassPacket {
     /// The caller holds the queue's ordered admission through submission.
     pub fn submit(self, metal: &Metal, queue: &Queue) -> Result<(), SubmitFailure> {
         let _ordered = super::encode_worker::ordered();
-        self.submit_on_worker(metal, queue)
+        self.submit_on_worker(metal, queue, Vec::new())
     }
 
     pub(super) fn submit_on_worker(
         self,
         metal: &Metal,
         queue: &Queue,
+        guest_pending: Vec<super::guest::Pending>,
     ) -> Result<(), SubmitFailure> {
         let objects = &self.objects;
         let computed: Vec<Vec<Dispatch<'_, Metal>>> = self
@@ -465,6 +466,7 @@ impl OwnedPassPacket {
             },
             &heaps,
             Some(&keep),
+            guest_pending,
         )
     }
 }

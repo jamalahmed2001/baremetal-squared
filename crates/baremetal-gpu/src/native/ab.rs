@@ -12,13 +12,15 @@ pub(super) enum Switch {
     ProbeOnce = 0,
     PlainReads,
     TextureHelpers,
+    PacketPrep,
 }
 
 impl Switch {
-    const ALL: [(Self, switches::Switch); 3] = [
+    const ALL: [(Self, switches::Switch); 4] = [
         (Self::ProbeOnce, switches::PROBE_ONCE_A_FRAME),
         (Self::PlainReads, switches::PLAIN_READS),
         (Self::TextureHelpers, switches::TEXTURE_HELPERS),
+        (Self::PacketPrep, switches::PACKET_PREP),
     ];
 
     fn bit(self) -> u8 {

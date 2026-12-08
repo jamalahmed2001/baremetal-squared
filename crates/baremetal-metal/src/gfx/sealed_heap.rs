@@ -38,6 +38,9 @@ struct Generation {
     read_only_resources: Box<[RawRes]>,
     writable_resources: Box<[RawRes]>,
     set: Option<Set>,
+    owns_set: bool,
+    set_lock: Option<Arc<Mutex<()>>>,
+    named_override: Option<(usize, usize)>,
     requested: bool,
     _allocations: Box<[Res]>,
     _views: Box<[TextureObject]>,
@@ -53,6 +56,9 @@ unsafe impl Sync for Generation {}
 
 impl Drop for Generation {
     fn drop(&mut self) {
+        if !self.owns_set {
+            return;
+        }
         let Some(set) = &self.set else { return };
         super::retire_residency_set(set, self.requested);
     }
@@ -164,10 +170,46 @@ impl Metal {
             read_only_resources,
             writable_resources,
             set: heap.set.take(),
+            owns_set: true,
+            set_lock: None,
+            named_override: None,
             requested: heap.requested,
             _allocations: allocations.into_boxed_slice(),
             _views: views.into_boxed_slice(),
             _samplers: samplers,
+            _backing: None,
+        })))
+    }
+
+    /// Zero-copy live heap lease for the background encode worker when residency sets are active.
+    /// Commits any pending set changes on the calling thread and shares `heap.set_lock` so
+    /// `cb.useResidencySet(set)` on the worker never races `Heap::commit_set`.
+    pub(super) fn borrow_live_heap(&self, heap: &Heap) -> Option<SealedHeap> {
+        if heap.set.is_none() || RESIDENCY.changes().is_none() {
+            return None;
+        }
+        if heap.dirty.get() {
+            heap.commit_set(self);
+        } else if heap.views_dirty.get() {
+            heap.flush_retired_views(self);
+        }
+        let buffer = heap.buf().clone();
+        Some(SealedHeap(Arc::new(Generation {
+            gpu_address: buffer.gpuAddress(),
+            buffer,
+            kind: heap.kind,
+            count: heap.count,
+            slots: Box::default(),
+            read_only_resources: Box::default(),
+            writable_resources: Box::default(),
+            set: heap.set.clone(),
+            owns_set: false,
+            set_lock: Some(heap.set_lock.clone()),
+            named_override: Some((heap.named_entries(), heap.named_allocations())),
+            requested: false,
+            _allocations: Box::default(),
+            _views: Box::default(),
+            _samplers: Box::default(),
             _backing: None,
         })))
     }
@@ -239,7 +281,9 @@ impl SealedHeap {
     }
 
     pub(super) fn named_resources(&self) -> (usize, usize) {
-        (self.0.slots.len(), self.0._allocations.len())
+        self.0
+            .named_override
+            .unwrap_or((self.0.slots.len(), self.0._allocations.len()))
     }
 
     pub(super) fn has_residency_set(&self) -> bool {
@@ -270,6 +314,11 @@ impl SealedHeap {
             return Err("Metal residency has shut down");
         };
         if let Some(set) = &self.0.set {
+            let _lock = self
+                .0
+                .set_lock
+                .as_ref()
+                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
             command.useResidencySet(set);
         }
         let keep = Mutex::new(Some(self.clone()));

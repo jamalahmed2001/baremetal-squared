@@ -6,14 +6,19 @@ use crate::frame_time::{self, Metric, Timer};
 use crate::metal::{Metal, Queue};
 use crate::resources::SubmitFailure;
 use baremetal_core::frame_overlap::{self, Lease};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, mpsc};
 
-const CAPACITY: usize = 4;
+const CAPACITY: usize = 32;
 
 static ADMISSION: Mutex<()> = Mutex::new(());
 static PENDING: Mutex<usize> = Mutex::new(0);
 static IDLE: Condvar = Condvar::new();
 static WORKER: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
+static ENQUEUED_SEQ: AtomicU64 = AtomicU64::new(0);
+static COMMITTED_SEQ: AtomicU64 = AtomicU64::new(0);
+static SEQ_SERIALS: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
 
 thread_local! {
     /// True only on the `"baremetal encode"` worker thread so internal `work_mark()` calls never
@@ -53,7 +58,9 @@ impl Drop for Pending {
 }
 
 struct Job {
+    seq: u64,
     packet: OwnedPassPacket,
+    guest_pending: Vec<super::guest::Pending>,
     queue: Queue,
     cut: usize,
     commands: u64,
@@ -62,6 +69,39 @@ struct Job {
     #[cfg(test)]
     refuse_command_buffer: bool,
     _pending: Pending,
+}
+
+fn record_committed(seq: u64) {
+    let serial = super::SERIAL.load(Ordering::Acquire);
+    {
+        let mut ring = SEQ_SERIALS.lock().unwrap_or_else(|e| e.into_inner());
+        ring.push_back((seq, serial));
+        while ring.len() > 256 {
+            ring.pop_front();
+        }
+    }
+    COMMITTED_SEQ.store(seq, Ordering::Release);
+}
+
+pub(super) fn enqueued_seq() -> u64 {
+    ENQUEUED_SEQ.load(Ordering::Acquire)
+}
+
+pub(super) fn committed_seq() -> u64 {
+    COMMITTED_SEQ.load(Ordering::Acquire)
+}
+
+pub(super) fn serial_after(seq: u64) -> u64 {
+    let ring = SEQ_SERIALS.lock().unwrap_or_else(|e| e.into_inner());
+    ring.iter()
+        .rev()
+        .find(|&&(s, _)| s == seq)
+        .map(|&(_, serial)| serial)
+        .unwrap_or_else(|| super::SERIAL.load(Ordering::Acquire))
+}
+
+pub(super) fn is_idle() -> bool {
+    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) == 0
 }
 
 fn start() -> Option<mpsc::SyncSender<Job>> {
@@ -86,9 +126,11 @@ fn start() -> Option<mpsc::SyncSender<Job>> {
                     #[cfg(test)]
                     super::REFUSE_COMMAND_BUFFER.with(|flag| flag.set(job.refuse_command_buffer));
                     frame_overlap::encode(job.frame_leases, || {
-                        job.packet.submit_on_worker(&metal, &job.queue)
+                        job.packet
+                            .submit_on_worker(&metal, &job.queue, job.guest_pending)
                     })
                 };
+                record_committed(job.seq);
                 if let Err(error) = &result {
                     frame_time::count(Metric::EncodeWorkerRefused, 1);
                     tracing::warn!(%error, "a ready encode packet was refused");
@@ -109,6 +151,17 @@ pub(super) fn enqueue(
     commands: u64,
     acknowledge_commit: bool,
 ) -> Result<Result<(), SubmitFailure>, Fallback> {
+    enqueue_with_guest(metal, queue, packet, Vec::new(), commands, acknowledge_commit)
+}
+
+pub(super) fn enqueue_with_guest(
+    metal: &Metal,
+    queue: &Queue,
+    packet: OwnedPassPacket,
+    guest_pending: Vec<super::guest::Pending>,
+    commands: u64,
+    acknowledge_commit: bool,
+) -> Result<Result<(), SubmitFailure>, Fallback> {
     let admission = ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
     let Some(worker) = WORKER.get_or_init(start) else {
         return Err(Fallback::WorkerStopped);
@@ -122,8 +175,11 @@ pub(super) fn enqueue(
     let (pending, depth) = Pending::reserve();
     let frame_leases = frame_overlap::capture_encoding_leases();
     let has_frame = !frame_leases.is_empty();
+    let seq = ENQUEUED_SEQ.load(Ordering::Acquire) + 1;
     let job = Job {
+        seq,
         packet,
+        guest_pending,
         queue: queue.clone(),
         cut: metal.passes_per_buffer.unwrap_or(0),
         commands,
@@ -133,10 +189,18 @@ pub(super) fn enqueue(
         refuse_command_buffer: super::REFUSE_COMMAND_BUFFER.with(|flag| flag.replace(false)),
         _pending: pending,
     };
-    worker.try_send(job).map_err(|error| match error {
-        mpsc::TrySendError::Full(_) => Fallback::QueueFull,
-        mpsc::TrySendError::Disconnected(_) => Fallback::WorkerStopped,
-    })?;
+    if let Err(error) = worker.try_send(job) {
+        // Restore guest_pending to caller Metal if queue rejected the packet.
+        let (returned, fallback) = match error {
+            mpsc::TrySendError::Full(job) => (job.guest_pending, Fallback::QueueFull),
+            mpsc::TrySendError::Disconnected(job) => (job.guest_pending, Fallback::WorkerStopped),
+        };
+        if !returned.is_empty() {
+            metal.guest.pending.borrow_mut().extend(returned);
+        }
+        return Err(fallback);
+    }
+    ENQUEUED_SEQ.store(seq, Ordering::Release);
     frame_time::maximum(Metric::EncodeWorkerDepth, depth as u64);
     if has_frame {
         frame_time::count(Metric::EncodeWorkerFramePackets, 1);

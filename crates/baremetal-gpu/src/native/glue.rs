@@ -1326,10 +1326,18 @@ fn submit_now(queue: This, lists: &Lists) {
     let unlocked = production();
     // The lists' snapshots hold `Rc`s the recording threads share: they are taken and dropped
     // under the title lock, once here and once for the submission below.
-    let segments = |t: &MetalTitle| {
+    let segments = |t: &MetalTitle, packets: Option<&mut [Option<super::packet_prep::Packet>]>| {
         let _segments = Timer::new(Metric::Segments);
+        let mut packets = packets.map(<[_]>::iter_mut);
         let mut segments = Vec::new();
-        lists.each(|l| segments.extend(super::list_local::build_segments(t, l)));
+        lists.each(|l| {
+            let packet = packets.as_mut().and_then(Iterator::next).and_then(Option::take);
+            if let Some(prepared) = packet.and_then(|p| p.build(l)) {
+                segments.extend(prepared);
+            } else {
+                segments.extend(super::list_local::build_segments(t, l));
+            }
+        });
         segments
     };
     let mut named = Default::default();
@@ -1348,7 +1356,7 @@ fn submit_now(queue: This, lists: &Lists) {
             take_dispatch_writes(t);
             {
                 let _named = Timer::new(Metric::SyncNamed);
-                named = t.keep_submission_names(lists, |t| segments(t));
+                named = t.keep_submission_names(lists, |t| segments(t, None));
             }
             // BAREMETAL_PROBE_ONCE_A_FRAME=1 (from the Halfwave Metal fork, 0xjohnnydev): only the
             // first submission of a frame takes a round of probes; the others sync what is already
@@ -1435,6 +1443,11 @@ fn submit_now(queue: This, lists: &Lists) {
             }
         }
     }
+    // A4.1: copy immutable root/vertex payloads outside TITLE (list mutex or owned recordings).
+    let mut packets = match lists {
+        Lists::Live(live) => super::packet_prep::prepare(live),
+        Lists::Owned(owned) => super::packet_prep::prepare_owned(owned),
+    };
     handoff.arm();
     with_title_kind(Metric::HoldSubmit, |t| {
         if super::textures::barrier_ownership() {
@@ -1461,7 +1474,7 @@ fn submit_now(queue: This, lists: &Lists) {
         let _ = t.ensure_queue(queue as usize);
         let segments = {
             let _t = Timer::new(Metric::SubmitPrepTitle);
-            segments(t)
+            segments(t, packets.as_deref_mut())
         };
         if unlocked {
             t.submit_synced(queue as usize, segments);
@@ -7333,7 +7346,7 @@ pub(crate) fn wait_value(this: This, w: Wait) {
 pub(crate) fn reset_list(this: This) {
     forget_list(this);
     if super::list_local::enabled() {
-        with_plain_list(this, |l| super::list_local::retire_list(std::mem::take(l)));
+        with_plain_list(this, |l| super::list_local::retire_list(l.retire_recording()));
         return;
     }
     with_list(this, |_, l| l.reset());

@@ -104,6 +104,10 @@ pub(super) fn admit(
     if !preparation_enabled(metal) {
         return Err(ordered_reason(metal));
     }
+    #[cfg(not(test))]
+    if mode() == Mode::Worker {
+        return admit_live_worker(metal, queue, work);
+    }
     if !metal.guest.pending.borrow().is_empty() {
         return Err(Fallback::Descriptor);
     }
@@ -135,6 +139,176 @@ pub(super) fn admit(
             matches!(pass, Pass::Blit(ops) if ops.iter().any(|op| matches!(op, BlitOp::Fill { .. })))
         });
     encode_worker::enqueue(metal, queue, packet, commands, acknowledge_commit)
+}
+
+/// Fast zero-copy live-heap admission for `BAREMETAL_METAL_ENCODE_WORKER=1`:
+/// - Borrows live residency-set heaps (`borrow_live_heap`) with zero 167k-slot copy or per-submit
+///   `MTLResidencySet` creation (synchronized with `Heap::commit_set` via `set_lock` + ordered drain).
+/// - Admits direct and indirect compute/render/blit/ambient/clear passes WITH `MERGE_DRAWS=1` and
+///   `BAREMETAL_GUEST_DESCRIPTORS=1` (`metal.guest.pending` moved straight to the worker).
+/// - Enqueues asynchronously (`acknowledge_commit = false`) so the calling thread releases the
+///   `TITLE` lock immediately while Metal encodes on the background P-core worker.
+#[allow(dead_code)]
+pub(super) fn admit_live_worker(
+    metal: &Metal,
+    queue: &Queue,
+    work: &PassSubmission<'_, Metal>,
+) -> Result<Result<(), SubmitFailure>, Fallback> {
+    if !metal.residency_sets {
+        return Err(Fallback::Generation);
+    }
+    let mut backing = Backing {
+        metal,
+        leases: HashMap::new(),
+    };
+    let mut live_map: HashMap<HeapKey, SealedHeap> = HashMap::new();
+    let mut borrow_heaps = |heaps: &Heaps<'_, Metal>| -> Result<SealedHeaps, Fallback> {
+        let mut borrow_one = |heap: Option<&Heap>| -> Result<Option<SealedHeap>, Fallback> {
+            let Some(heap) = heap else { return Ok(None) };
+            let key = std::ptr::from_ref(heap);
+            if let Some(existing) = live_map.get(&key) {
+                return Ok(Some(existing.clone()));
+            }
+            let live = metal.borrow_live_heap(heap).ok_or(Fallback::Generation)?;
+            live_map.insert(key, live.clone());
+            Ok(Some(live))
+        };
+        let resource = borrow_one(heaps.resource)?;
+        let sampler = borrow_one(heaps.sampler)?;
+        SealedHeaps::new(resource, sampler).map_err(|_| Fallback::Descriptor)
+    };
+
+    let mut heaps_by_pass: Vec<Vec<SealedHeaps>> = Vec::with_capacity(work.passes.len());
+    for pass in work.passes {
+        match pass {
+            Pass::Compute(cmds) => {
+                let mut per_cmd = Vec::with_capacity(cmds.len());
+                for c in *cmds {
+                    if c.root.has_tables() {
+                        return Err(Fallback::MutableRootArgs);
+                    }
+                    for &buf in &c.resources {
+                        if !backing.buffer(buf) {
+                            return Err(Fallback::Backing);
+                        }
+                    }
+                    if let Some((buf, _)) = c.indirect
+                        && !backing.buffer(buf)
+                    {
+                        return Err(Fallback::Backing);
+                    }
+                    if let Some((buf, _, _)) = c.count
+                        && !backing.buffer(buf)
+                    {
+                        return Err(Fallback::Backing);
+                    }
+                    per_cmd.push(borrow_heaps(&c.heaps)?);
+                }
+                heaps_by_pass.push(per_cmd);
+            }
+            Pass::Render(pass) => {
+                for target in &pass.color {
+                    if !backing.transfer_texture(target.texture) {
+                        return Err(Fallback::Backing);
+                    }
+                }
+                if let Some(depth) = &pass.depth
+                    && !backing.transfer_texture(depth.texture)
+                {
+                    return Err(Fallback::Backing);
+                }
+                let mut per_cmd = Vec::with_capacity(pass.draws.len());
+                for draw in &pass.draws {
+                    if draw.root.has_tables()
+                        || draw.fragment_root.as_ref().is_some_and(|r| r.has_tables())
+                        || draw.object_root.as_ref().is_some_and(|r| r.has_tables())
+                    {
+                        return Err(Fallback::MutableRootArgs);
+                    }
+                    for &(_, buffer, _) in &draw.vertex_buffers {
+                        if !backing.buffer(buffer) {
+                            return Err(Fallback::Backing);
+                        }
+                    }
+                    if let Some((buffer, _)) = draw.index_buffer
+                        && !backing.buffer(buffer)
+                    {
+                        return Err(Fallback::Backing);
+                    }
+                    if let Some((buf, _)) = draw.indirect
+                        && !backing.buffer(buf)
+                    {
+                        return Err(Fallback::Backing);
+                    }
+                    if let Some((buf, _, _)) = draw.count
+                        && !backing.buffer(buf)
+                    {
+                        return Err(Fallback::Backing);
+                    }
+                    for &buf in &draw.resources {
+                        if !backing.buffer(buf) {
+                            return Err(Fallback::Backing);
+                        }
+                    }
+                    per_cmd.push(borrow_heaps(&draw.heaps)?);
+                }
+                heaps_by_pass.push(per_cmd);
+            }
+            Pass::Blit(ops) => {
+                for op in ops {
+                    let ok = match op {
+                        BlitOp::Copy { src, dst, len } => {
+                            backing.range(*src, *len) && backing.range(*dst, *len)
+                        }
+                        BlitOp::Fill { dst, len, .. } => backing.range(*dst, *len),
+                        BlitOp::CopyBufferToTexture { src, dst, len, .. } => {
+                            backing.range(*src, *len) && backing.transfer_texture(dst)
+                        }
+                        BlitOp::CopyTextureToBuffer { src, dst, len, .. } => {
+                            backing.transfer_texture(src) && backing.range(*dst, *len)
+                        }
+                        BlitOp::CopyTexture { src, dst, .. } => {
+                            backing.transfer_texture(src) && backing.transfer_texture(dst)
+                        }
+                        BlitOp::CopyDepthPlane { texture, color, .. } => {
+                            backing.transfer_texture(texture) && backing.transfer_texture(color)
+                        }
+                    };
+                    if !ok {
+                        return Err(Fallback::Backing);
+                    }
+                }
+                heaps_by_pass.push(Vec::new());
+            }
+            Pass::Ambient(a) => {
+                if !backing.transfer_texture(&a.image)
+                    || a.depth
+                        .as_ref()
+                        .is_some_and(|d| !backing.transfer_texture(d))
+                {
+                    return Err(Fallback::Backing);
+                }
+                heaps_by_pass.push(Vec::new());
+            }
+            Pass::ClearColorRects { target, .. } => {
+                if !backing.transfer_texture(target) {
+                    return Err(Fallback::Backing);
+                }
+                heaps_by_pass.push(Vec::new());
+            }
+            Pass::Upscale(_) => return Err(Fallback::PassKind),
+        }
+    }
+
+    let packet = OwnedPassPacket::capture_ready(work, heaps_by_pass, backing.leases)
+        .map_err(|_| Fallback::Backing)?;
+    let guest_pending = metal.guest.pending.take();
+    let commands = if frame_time::enabled() {
+        encode_stats::commands(work)
+    } else {
+        0
+    };
+    encode_worker::enqueue_with_guest(metal, queue, packet, guest_pending, commands, false)
 }
 
 struct Command<'a> {

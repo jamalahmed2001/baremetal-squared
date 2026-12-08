@@ -458,6 +458,9 @@ pub(crate) struct Pending {
     compact: bool,
 }
 
+// SAFETY: Every field is an owned Metal buffer/lease, POD params, or Arc<Mutex<...>>.
+unsafe impl Send for Pending {}
+
 impl Translator {
     fn kernels(&self, metal: &Metal) -> Result<&[Pipeline; 3], &str> {
         self.kernels.get_or_init(|| {
