@@ -284,12 +284,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             // Texture / General slots stay ordered so remirror revisits only them. Foreign and
             // buffer slots already staged here must not force a full-span rescan every draw.
-            blocked.sort_unstable();
-            blocked.dedup();
-            for &index in &blocked {
-                if let Err(at) = ordered.binary_search(&index) {
-                    ordered.insert(at, index);
-                }
+            if !blocked.is_empty() {
+                ordered.extend_from_slice(&blocked);
+                ordered.sort_unstable();
+                ordered.dedup();
             }
             for span in spans {
                 let table = (heap.start, identity, span.start, span.end);
@@ -304,12 +302,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     continue;
                 }
                 self.clean_tables.mark_partial(table, dependencies, lo..hi);
-                // mark_partial cuts the whole span out of clean ranges. Re-certify the gaps
-                // around ordered slots so an overlapping fully-batched table (e.g. 0..16 next to
-                // a texture at 20 in 8..24) stays clean for remirror.
+                // Re-certify only meaningful gaps (>= 8 entries) around ordered slots so
+                // overlapping tables stay clean without fragmenting `clean_tables` with tiny runs.
+                const MIN_GAP: usize = 8;
                 let mut from = span.start;
                 for &index in &ordered[lo..hi] {
-                    if from < index {
+                    if index.saturating_sub(from) >= MIN_GAP {
                         self.clean_tables.mark(
                             (heap.start, identity, from, index),
                             dependencies,
@@ -317,7 +315,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     from = index + 1;
                 }
-                if from < span.end {
+                if span.end.saturating_sub(from) >= MIN_GAP {
                     self.clean_tables.mark((heap.start, identity, from, span.end), dependencies);
                 }
             }

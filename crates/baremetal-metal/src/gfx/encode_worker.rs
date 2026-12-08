@@ -119,25 +119,27 @@ fn start() -> Option<mpsc::SyncSender<Job>> {
                 return;
             }
             for job in receive {
-                let result = {
-                    let _timer = Timer::new(Metric::EncodeWorker);
-                    let _sample = Sample::new(None, || job.commands);
-                    metal.passes_per_buffer = Some(job.cut);
-                    #[cfg(test)]
-                    super::REFUSE_COMMAND_BUFFER.with(|flag| flag.set(job.refuse_command_buffer));
-                    frame_overlap::encode(job.frame_leases, || {
-                        job.packet
-                            .submit_on_worker(&metal, &job.queue, job.guest_pending)
-                    })
-                };
-                record_committed(job.seq);
-                if let Err(error) = &result {
-                    frame_time::count(Metric::EncodeWorkerRefused, 1);
-                    tracing::warn!(%error, "a ready encode packet was refused");
-                }
-                if let Some(reply) = job.reply {
-                    let _ = reply.send(result);
-                }
+                objc2::rc::autoreleasepool(|_| {
+                    let result = {
+                        let _timer = Timer::new(Metric::EncodeWorker);
+                        let _sample = Sample::new(None, || job.commands);
+                        metal.passes_per_buffer = Some(job.cut);
+                        #[cfg(test)]
+                        super::REFUSE_COMMAND_BUFFER.with(|flag| flag.set(job.refuse_command_buffer));
+                        frame_overlap::encode(job.frame_leases, || {
+                            job.packet
+                                .submit_on_worker(&metal, &job.queue, job.guest_pending)
+                        })
+                    };
+                    record_committed(job.seq);
+                    if let Err(error) = &result {
+                        frame_time::count(Metric::EncodeWorkerRefused, 1);
+                        tracing::warn!(%error, "a ready encode packet was refused");
+                    }
+                    if let Some(reply) = job.reply {
+                        let _ = reply.send(result);
+                    }
+                });
             }
         })
         .ok()?;
