@@ -15,6 +15,12 @@ static PENDING: Mutex<usize> = Mutex::new(0);
 static IDLE: Condvar = Condvar::new();
 static WORKER: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
 
+thread_local! {
+    /// True only on the `"baremetal encode"` worker thread so internal `work_mark()` calls never
+    /// self-deadlock waiting for `*PENDING == 0` while the worker itself holds `Pending`.
+    static IN_ENCODE_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 struct Pending;
 
 impl Pending {
@@ -53,6 +59,7 @@ fn start() -> Option<mpsc::SyncSender<Job>> {
     std::thread::Builder::new()
         .name("baremetal encode".into())
         .spawn(move || {
+            IN_ENCODE_WORKER.set(true);
             let Ok(mut metal) = Metal::new() else {
                 let _ = started.send(false);
                 return;
@@ -143,7 +150,7 @@ pub(crate) fn active() -> bool {
 /// Keep fallback, ordered signals, and present behind admitted packets. This waits for CPU
 /// submission only. The GPU can still be working when the guard is returned.
 pub(crate) fn ordered() -> Option<MutexGuard<'static, ()>> {
-    if !active() {
+    if !active() || IN_ENCODE_WORKER.get() {
         return None;
     }
     let guard = ADMISSION.lock().unwrap_or_else(|e| e.into_inner());

@@ -104,6 +104,9 @@ pub(super) fn admit(
     if !preparation_enabled(metal) {
         return Err(ordered_reason(metal));
     }
+    if !metal.guest.pending.borrow().is_empty() {
+        return Err(Fallback::Descriptor);
+    }
     let (packet, compared, differences) = publish(metal, work)?;
     frame_time::count(Metric::EncodePacketChecked, compared);
     frame_time::count(Metric::EncodePacketDiff, differences);

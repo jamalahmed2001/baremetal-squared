@@ -554,7 +554,8 @@ impl Clone for Buffer {
             root_table: self.root_table,
             _compute_pool_range: None,
             gpu: self.gpu.clone(),
-            resident: self.resident.clone(),
+            // Never clone queue residency ownership: only the original Buffer may remove from pool/aux_set.
+            resident: Default::default(),
             views: self.views.clone(),
         }
     }
