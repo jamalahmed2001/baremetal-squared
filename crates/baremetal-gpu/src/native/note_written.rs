@@ -148,9 +148,14 @@ fn unordered_key(view: &View) -> Option<usize> {
 }
 
 fn append_keys(records: impl Iterator<Item = [u8; 12]>, keys: &mut Vec<usize>) {
-    // Decoded in place under one lock of the view table (as origin's note_written does).
-    let views = descriptor::view_records();
+    // Only `vVIE` and `vP` records can name unordered-access views; acquire the global view lock
+    // lazily so empty, foreign, and inline-CBV (`vC`) tables never contend on `VIEWS`.
+    let mut views = None;
     for record in records {
+        if &record[..4] != b"vVIE" && &record[..2] != b"vP" {
+            continue;
+        }
+        let views = views.get_or_insert_with(descriptor::view_records);
         keys.extend(views.get(record).ok().as_deref().and_then(unordered_key));
     }
 }

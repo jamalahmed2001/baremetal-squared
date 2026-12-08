@@ -3821,7 +3821,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     ) {
         let mirrored = heap.mirrored.borrow();
         let pending = heap.pending_mirror.borrow();
-        let resources = self.resources.borrow();
+        let mut resources = None;
+        let mirror_cache = (self.cache_mirrors
+            && !self.keep_placed_srv
+            && !super::inplace_entries::wanted())
+        .then(|| self.mirror_cache.borrow());
         let guest_heap = self.guest_heap(heap);
         let mut guest_state = guest_heap.then(|| heap.guest.borrow_mut());
         let mut views = None;
@@ -3902,10 +3906,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                 } else if let Some((addr, size)) = crate::descriptor::decode_inline_cbv_record(record) {
                     Self::classify_inline_cbv(addr, size, need_tables)
+                } else if let Some(cache) = mirror_cache.as_deref()
+                    && let Some(c) = cache.get(&record)
+                    && c.kind == heap.kind
+                    && self.stamp_current(&c.stamp, dependencies.memory, dependencies.resources)
+                {
+                    // Cached mirror hit: quick_run_prefix replays the cached entry directly without
+                    // contending on the global VIEWS mutex or classifying against resources.
+                    Quick::General
                 } else {
                     let views = views.get_or_insert_with(crate::descriptor::view_records);
+                    let resources = resources.get_or_insert_with(|| self.resources.borrow());
                     let view = views.get(record);
-                    let kind = Self::classify(view.as_deref().map_err(|&e| e), &resources, need_tables);
+                    let kind = Self::classify(view.as_deref().map_err(|&e| e), resources, need_tables);
                     if let Quick::Nothing { words: None, .. } = kind
                         && let (Some(saved), Ok(view)) = (saved.as_deref_mut(), view)
                     {
@@ -3916,7 +3929,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 quick.push((index, record, kind));
             }
         }
-        drop((mirrored, pending, views, guest_state));
+        drop((mirrored, pending, resources, mirror_cache, views, guest_state));
         for &index in &to_clear {
             self.clear_guest_entry(heap, index);
         }
@@ -5147,9 +5160,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 } else {
                     self.classify_changes(h, *at..end, dependencies, &mut quick, saved, record_of);
                 }
-                exact_from = self.run_quick(h, &quick, &views, (pool_gen, classified), mode, promote_typed, |(index, record, kind)| {
-                    mirror_entry(index, record, true, kind, classified);
-                }).unwrap_or(end);
+                exact_from = if quick.is_empty() {
+                    end
+                } else {
+                    self.run_quick(h, &quick, &views, (pool_gen, classified), mode, promote_typed, |(index, record, kind)| {
+                        mirror_entry(index, record, true, kind, classified);
+                    }).unwrap_or(end)
+                };
                 checked += (exact_from - *at) as u64;
                 self.quick.replace(quick);
             }
@@ -5546,7 +5563,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     },
                 };
                 let pages = self.view_strides(&heap_rc)?;
-                let gpu = self.backend.gpu_address(&pages.buf, pages.ptr());
+                let gpu = pages.gpu_address(&self.backend);
                 p.bufs.push(pages.buf.clone());
                 args = args.address(gpu);
                 continue;
@@ -5694,7 +5711,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// What a shader with lock words is given last ([`Binding::atomic_locks`]): their address.
     fn lock_word_args(&self, p: &mut Prep<B>) -> Result<(), String> {
         let locks = self.lock_words()?;
-        let gpu = self.backend.gpu_address(&locks.buf, locks.ptr());
+        let gpu = locks.gpu_address(&self.backend);
         p.bufs.push(locks.buf.clone());
         p.root = std::mem::take(&mut p.root).address(gpu);
         Ok(())
@@ -5793,7 +5810,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             (None, None) => self.host_heap()?,
         };
         let table = self.view_addresses(&heap)?;
-        let gpu = self.backend.gpu_address(&table.buf, table.ptr());
+        let gpu = table.gpu_address(&self.backend);
         p.bufs.push(table.buf.clone());
         p.root = std::mem::take(&mut p.root).address(gpu);
         p.heap = Some(heap);

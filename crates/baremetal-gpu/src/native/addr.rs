@@ -635,6 +635,7 @@ pub struct Pages<B: ComputeBackend> {
     pub buf: Rc<B::Buffer>,
     ptr: *mut u8,
     len: usize,
+    gpu: std::cell::Cell<Option<u64>>,
 }
 
 impl<B: ComputeBackend> Pages<B> {
@@ -645,7 +646,20 @@ impl<B: ComputeBackend> Pages<B> {
             buf: Rc::new(buf),
             ptr,
             len,
+            gpu: std::cell::Cell::new(None),
         })
+    }
+
+    #[inline]
+    pub fn gpu_address(&self, backend: &B) -> u64 {
+        match self.gpu.get() {
+            Some(gpu) => gpu,
+            None => {
+                let gpu = backend.gpu_address(&self.buf, self.ptr);
+                self.gpu.set(Some(gpu));
+                gpu
+            }
+        }
     }
 
     pub fn ptr(&self) -> *mut u8 { self.ptr }
