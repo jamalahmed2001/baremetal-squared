@@ -426,6 +426,8 @@ super::switches! {
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
     TEXTURE_BACK_WATER_ALIGNED: Bool = "off", Gpu, Experimental, Number,
         "Needs 64 KiB alignment for water height copy-back in render XOR layout (from foxhound, #22, expires 2026-12-16)";
+    TEXTURE_CENSUS_CACHE: Bool = "off", Gpu, Experimental, OnlyOne,
+        "Caches placed view identities in the live texture census (#745, expires 2026-12-16)";
     TEXTURE_DROP_TOP_MIP: Enum = "unset", Gpu, Experimental, Value,
         "Host drops top mips of large sampled textures: 1 drops level 0 (side >= 1024), 2 also level 1 (>= 4096)";
     TEXTURE_HELPERS: Bool = "off", Gpu, Experimental, Number,

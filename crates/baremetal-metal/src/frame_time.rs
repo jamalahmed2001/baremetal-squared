@@ -363,6 +363,7 @@ metrics! {
     EncodeWorkerFramePackets => ("encode_worker_frame_packets", Count),
     EncodePacketChecked => ("encode_packet_checked", Count),
     EncodePacketDiff => ("encode_packet_diff", Count),
+    TextureCensus => ("texture_census_ms", Ms),
 }
 
 impl Metric {

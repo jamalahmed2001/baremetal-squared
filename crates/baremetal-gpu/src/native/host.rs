@@ -4710,6 +4710,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
     where
         B: 'a,
     {
+        #[cfg(target_os = "macos")]
+        let _timer = baremetal_metal::frame_time::Timer::new(
+            baremetal_metal::frame_time::Metric::TextureCensus,
+        );
         let mut tables = Vec::new();
         for cmd in lists.flat_map(|l| &l.cmds) {
             let (root, binding) = match cmd {
