@@ -442,6 +442,10 @@ super::switches! {
         "1 hashes, uploads and copies back texture memory by mip and array slice, only the changed ones (#14, expires 2026-12-17)";
     TEXTURE_TRIMMED_LOD: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: keeps the original LOD clamp after trimming mips from a sampled texture (#528, expires 7 days after merge)";
+    TEXTURE_UPLOAD_RING: String = "off", Gpu, Experimental, Value,
+        "1 prefixes queued sampled texture uploads. check compares bytes with replaceRegion (#745, expires 14 days after merge)";
+    TEXTURE_UPLOAD_RING_MIN_BYTES: Int = "131072", Gpu, Experimental, Value,
+        "Minimum bytes per staged upload. 0 accepts every size (#745)", requires TEXTURE_UPLOAD_RING;
     TEXTURE_WRITE_WATCH: String = "off", Gpu, Experimental, Value,
         "1 tracks completed writes and uploads dirty rows. check reports event and probe overlap (#128, expires 2026-12-15)";
     TIMER_COALESCE_PUMP: Bool = "off", Gpu, Experimental, OnlyOne,

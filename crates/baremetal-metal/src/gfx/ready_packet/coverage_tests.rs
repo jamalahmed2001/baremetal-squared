@@ -4,8 +4,10 @@ use crate::backend::{Dispatch, HeapRange, RootArgs};
 use crate::gfx::FLIGHTS_IN_TESTS;
 use crate::metal::Pipeline;
 use crate::resources::{Format, GraphicsBackend, SamplerDesc, TextureDesc};
+use crate::texture_upload::TextureUpload;
+use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
-use objc2_metal::{MTLDevice, MTLLibrary};
+use objc2_metal::{MTLCommandBuffer, MTLCommandQueue, MTLDevice, MTLLibrary, MTLSharedEvent};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -801,4 +803,104 @@ fn work_mark_includes_async_worker_packets() {
     }
     // SAFETY: the worker command buffer completed.
     assert_eq!(unsafe { dst_at.cast::<u32>().read() }, 0x3141_5926);
+}
+
+#[test]
+fn staged_uploads_match_ordered_and_worker_consumers() {
+    let metal = Metal::new().unwrap();
+    if !metal.texture_upload_ring_enabled() || mode() != Mode::Worker {
+        return;
+    }
+    let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+    const WIDTH: usize = 512;
+    const ROW: usize = WIDTH * 4;
+    const ROWS: usize = 66;
+    const IMAGE: usize = ROW * ROWS;
+    let mut results = Vec::new();
+    for worker in [false, true] {
+        let queue = metal.create_queue().unwrap();
+        let source = metal
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, WIDTH, ROWS))
+            .unwrap();
+        let (output, at) = metal.host_buffer(IMAGE).unwrap();
+        let done = metal.create_fence(0).unwrap();
+        let initial = vec![23; IMAGE];
+        metal.upload_texture(&source, 0, 0, &initial, ROW, 0);
+        assert!(metal.stage_texture_upload(
+            &source,
+            &[TextureUpload {
+                mip: 0,
+                slice: 0,
+                rows: Some(1..ROWS - 1),
+                bytes: &vec![174; (ROWS - 2) * ROW],
+                row_pitch: ROW,
+                slice_pitch: 0,
+            }]
+        ));
+        let expected_prefix = metal.upload_prefix_state().0 + 1;
+        // Gate the queue's GPU while CPU encoding runs. Read the ring state before releasing it.
+        let gate = metal.dev.newSharedEvent().unwrap();
+        let blocker = queue.0.commandBuffer().unwrap();
+        blocker.encodeWaitForEvent_value(ProtocolObject::from_ref(&*gate), 1);
+        blocker.commit();
+        let passes = [Pass::Blit(vec![BlitOp::CopyTextureToBuffer {
+            src: &source,
+            src_mip: 0,
+            src_slice: 0,
+            src_origin: [0; 3],
+            size: [WIDTH, ROWS, 1],
+            dst: (&output, at),
+            len: IMAGE,
+            row_pitch: ROW,
+            slice_pitch: IMAGE,
+        }])];
+        let work = PassSubmission {
+            passes: &passes,
+            waits: &[],
+            signals: &[(&done, 1)],
+        };
+        let refused_cleanly = if worker {
+            super::super::REFUSE_COMMAND_BUFFER.with(|flag| flag.set(true));
+            let refused = admit(&metal, &queue, &work, true);
+            matches!(refused, Ok(Err(error)) if !error.committed)
+                && metal.upload_prefix_state() == (expected_prefix - 1, 1, 0)
+                && metal.completed(&done) == 0
+        } else {
+            true
+        };
+        let submitted = if worker {
+            admit(&metal, &queue, &work, true)
+                .map_err(|reason| format!("{reason:?}"))
+                .and_then(|result| result.map_err(|error| error.to_string()))
+        } else {
+            metal
+                .submit_sealed_passes(&queue, &work, &[&[]])
+                .map_err(|error| error.to_string())
+        };
+        let pending_gpu = metal.upload_prefix_state();
+        gate.setSignaledValue(1);
+        blocker.waitUntilCompleted();
+        submitted.expect("the worker must accept the consuming upload packet");
+        assert!(
+            refused_cleanly,
+            "a refused worker packet consumed its staging or signalled its fence"
+        );
+        assert_eq!(pending_gpu, (expected_prefix, 0, 1));
+        assert!(metal.wait(&done, 1, 5_000));
+        let mark = metal.work_mark().expect("Metal work mark");
+        let until = Instant::now() + Duration::from_secs(5);
+        while metal.upload_prefix_state().2 != 0 || !metal.work_done(mark) {
+            assert!(
+                Instant::now() < until,
+                "the consuming buffer never retired its staging page"
+            );
+            std::thread::yield_now();
+        }
+        // SAFETY: the shared output is initialized and its writing command buffer has completed.
+        results.push(unsafe { std::slice::from_raw_parts(at, IMAGE) }.to_vec());
+    }
+    assert_eq!(results[0], results[1]);
+    let mut expected = vec![23; IMAGE];
+    expected[ROW..IMAGE - ROW].fill(174);
+    assert_eq!(results[0], expected);
 }

@@ -41,6 +41,8 @@ mod attachments;
 #[cfg(target_os = "macos")]
 pub(crate) mod bake;
 mod staging;
+#[cfg(target_os = "macos")]
+mod upload_ring;
 mod subresource;
 pub(super) mod sweep;
 
@@ -769,6 +771,7 @@ fn detile(layout: &Layout, dimension: Dimension, format: u32, tiled: &[u8], skip
 
 #[cfg(target_os = "macos")]
 fn upload_levels_target(target: &baremetal_metal::gfx::UploadTarget, levels: &[Level]) {
+    count_texture_upload_bytes(levels);
     for l in levels {
         if let Some(rows) = &l.rows {
             target.upload_texture_rows((l.mip, l.slice), rows.clone(), &l.texels, l.row);
@@ -779,6 +782,7 @@ fn upload_levels_target(target: &baremetal_metal::gfx::UploadTarget, levels: &[L
 }
 
 fn upload_levels<B: ResourceBackend>(backend: &B, tex: &B::Texture, levels: &[Level]) {
+    count_texture_upload_bytes(levels);
     for l in levels {
         if let Some(rows) = &l.rows {
             backend.upload_texture_rows(tex, (l.mip, l.slice), rows.clone(), &l.texels, l.row);
@@ -786,6 +790,16 @@ fn upload_levels<B: ResourceBackend>(backend: &B, tex: &B::Texture, levels: &[Le
             backend.upload_texture(tex, l.mip, l.slice, &l.texels, l.row, l.slice_pitch);
         }
     }
+}
+
+fn count_texture_upload_bytes(levels: &[Level]) {
+    #[cfg(target_os = "macos")]
+    baremetal_metal::frame_time::count(
+        baremetal_metal::frame_time::Metric::TextureUploadBytes,
+        levels.iter().map(|level| level.texels.len() as u64).sum(),
+    );
+    #[cfg(not(target_os = "macos"))]
+    let _ = levels;
 }
 
 fn gpu_detile_mode() -> Option<&'static str> {
@@ -4475,6 +4489,39 @@ impl Title<baremetal_metal::metal::Metal> {
                 cost.unchanged += 1;
                 continue;
             };
+            // Ring on: stage/replace under TITLE; skip offlock for that texture.
+            if upload_ring::try_stage_under_title(
+                &host.backend,
+                &t.texture,
+                t.gpu_written,
+                t.info.render_target(),
+                t.info.flags,
+                &levels,
+            ) {
+                apply_uploaded_metadata(
+                    t,
+                    barrier_mapped,
+                    *sync_serial,
+                    hot_keys,
+                    blank_keys,
+                    glyph_keys,
+                    stats,
+                    write_audit,
+                    &mut cost,
+                    &mut read,
+                    AppliedMetaArgs {
+                        key,
+                        hash: r.hash,
+                        r_probe: r.probe,
+                        unreadable: r.unreadable,
+                        blank: r.blank,
+                        detiled_mips,
+                        detiled,
+                        comparison: r.comparison,
+                    },
+                );
+                continue;
+            }
             let target = baremetal_metal::gfx::upload_target(&t.texture);
             if seen_targets.insert(target.ptr_id()) {
                 uploads.push(PendingUpload {
@@ -4515,6 +4562,9 @@ impl Title<baremetal_metal::metal::Metal> {
                     },
                 );
             }
+        }
+        if host.backend.texture_upload_ring_enabled() {
+            host.backend.commit_texture_uploads();
         }
         if uploads.is_empty() {
             let pools = host.memory();

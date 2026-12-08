@@ -122,6 +122,8 @@ pub struct Metal {
     pub(crate) sides: std::cell::RefCell<std::collections::HashMap<usize, crate::gfx::Side>>,
     pub(crate) side_moves: std::cell::Cell<u64>,
     pub(crate) packet_backing: std::cell::RefCell<crate::packet_backing::Leases>,
+    pub(crate) texture_upload_ring: std::sync::Arc<std::sync::Mutex<Option<crate::texture_upload::Ring>>>,
+    pub(crate) texture_present_reads: std::cell::RefCell<Vec<crate::texture_upload::PresentRead>>,
 }
 
 fn side_programs() -> Vec<String> {
@@ -840,6 +842,8 @@ impl Metal {
             sides: Default::default(),
             side_moves: Default::default(),
             packet_backing: Default::default(),
+            texture_upload_ring: Default::default(),
+            texture_present_reads: Default::default(),
         })
     }
 

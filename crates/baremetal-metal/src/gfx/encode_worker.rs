@@ -5,6 +5,7 @@ use crate::encode_stats::{Fallback, Sample};
 use crate::frame_time::{self, Metric, Timer};
 use crate::metal::{Metal, Queue};
 use crate::resources::SubmitFailure;
+use crate::texture_upload::UploadPrefix;
 use baremetal_core::frame_overlap::{self, Lease};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -61,6 +62,7 @@ struct Job {
     seq: u64,
     packet: OwnedPassPacket,
     guest_pending: Vec<super::guest::Pending>,
+    uploads: Option<UploadPrefix>,
     queue: Queue,
     cut: usize,
     commands: u64,
@@ -150,8 +152,12 @@ fn start() -> Option<mpsc::SyncSender<Job>> {
                         #[cfg(test)]
                         super::REFUSE_COMMAND_BUFFER.with(|flag| flag.set(job.refuse_command_buffer));
                         frame_overlap::encode(job.frame_leases, || {
-                            job.packet
-                                .submit_on_worker(&metal, &job.queue, job.guest_pending)
+                            job.packet.submit_on_worker(
+                                &metal,
+                                &job.queue,
+                                job.guest_pending,
+                                job.uploads,
+                            )
                         })
                     };
                     record_committed(job.seq);
@@ -191,6 +197,10 @@ pub(super) fn enqueue_with_guest(
     let Some(worker) = WORKER.get_or_init(start) else {
         return Err(Fallback::WorkerStopped);
     };
+    let uploads = packet
+        .has_passes()
+        .then(|| metal.capture_upload_prefix())
+        .flatten();
     let (reply, receive) = if acknowledge_commit {
         let (reply, receive) = mpsc::sync_channel(1);
         (Some(reply), Some(receive))
@@ -205,6 +215,7 @@ pub(super) fn enqueue_with_guest(
         seq,
         packet,
         guest_pending,
+        uploads,
         queue: queue.clone(),
         cut: metal.passes_per_buffer.unwrap_or(0),
         commands,

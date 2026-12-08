@@ -39,3 +39,5 @@ pub mod msc;
 mod pass_timing;
 #[cfg(target_os = "macos")]
 pub mod present;
+#[cfg(target_os = "macos")]
+pub mod texture_upload;

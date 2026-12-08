@@ -130,6 +130,10 @@ impl OwnedPassPacket {
         })
     }
 
+    pub(super) fn has_passes(&self) -> bool {
+        !self.passes.is_empty()
+    }
+
     pub(super) fn compare_ready(&self, work: &PassSubmission<'_, Metal>) -> (u64, u64) {
         let mut compared = 1 + self.waits.len() as u64 + self.signals.len() as u64;
         let mut differences = u64::from(
@@ -440,7 +444,11 @@ impl OwnedPassPacket {
     /// The caller holds the queue's ordered admission through submission.
     pub fn submit(self, metal: &Metal, queue: &Queue) -> Result<(), SubmitFailure> {
         let _ordered = super::encode_worker::ordered();
-        self.submit_on_worker(metal, queue, Vec::new())
+        let uploads = self
+            .has_passes()
+            .then(|| metal.capture_upload_prefix())
+            .flatten();
+        self.submit_on_worker(metal, queue, Vec::new(), uploads)
     }
 
     pub(super) fn submit_on_worker(
@@ -448,6 +456,7 @@ impl OwnedPassPacket {
         metal: &Metal,
         queue: &Queue,
         guest_pending: Vec<super::guest::Pending>,
+        uploads: Option<crate::texture_upload::UploadPrefix>,
     ) -> Result<(), SubmitFailure> {
         let objects = &self.objects;
         let mut root_pool = WORKER_ROOT_POOL.with(|p| std::mem::take(&mut *p.borrow_mut()));
@@ -532,6 +541,7 @@ impl OwnedPassPacket {
             &heaps,
             Some(&keep),
             guest_pending,
+            uploads,
         );
         for pass in passes.drain(..) {
             if let Pass::Render(rp) = pass {
@@ -688,6 +698,7 @@ impl Texture {
     fn snapshot(&self) -> Self {
         Self {
             tex: self.tex.clone(),
+            staged_upload: self.staged_upload,
             format: self.format,
             target_layers: self.target_layers,
             present_view: Default::default(),
