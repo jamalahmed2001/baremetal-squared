@@ -374,7 +374,7 @@ fn record_plan_diag(keys: &[DrawMergeKey<'_>], is_mesh: &[bool], runs: &[MergeRu
     if d.total_mesh_draws == 0 {
         return;
     }
-    if prev == 0 || (prev / 10_000) != (next / 10_000) {
+    if prev == 0 || (prev / 1_000_000) != (next / 1_000_000) {
         tracing::info!(
             total_mesh_draws = next,
             no_merged_variant = NO_MERGED.load(Ordering::Relaxed),
@@ -545,7 +545,7 @@ impl Metal {
         let saved: u64 = runs.iter().map(|r| (r.draws.len().saturating_sub(1)) as u64).sum();
         let prev_runs = MERGE_RUNS_LOGGED.fetch_add(runs.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let total_saved = MERGE_DRAWS_SAVED.fetch_add(saved, std::sync::atomic::Ordering::Relaxed) + saved;
-        if prev_runs == 0 || (prev_runs / 5000) != ((prev_runs + runs.len() as u64) / 5000) {
+        if prev_runs == 0 || (prev_runs / 250_000) != ((prev_runs + runs.len() as u64) / 250_000) {
             tracing::info!(
                 runs = prev_runs + runs.len() as u64,
                 draws_saved = total_saved,
