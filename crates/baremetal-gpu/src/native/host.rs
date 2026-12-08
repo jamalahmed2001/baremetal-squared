@@ -3743,7 +3743,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         stale.clear();
         let mut to_clear = std::mem::take(&mut *self.guest_clear.borrow_mut());
         to_clear.clear();
-        let mut promote_nothing = Vec::new();
         let need_tables = heap.addresses.borrow().is_some() || heap.strides.borrow().is_some();
         for index in indices {
             let (record, _, guest) = record_of(index);
@@ -3783,20 +3782,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             let current = match stamps.get(index) {
                 Some(stamp) => {
-                    if same_record(&stamp.record, &record)
+                    same_record(&stamp.record, &record)
                         && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
-                    {
-                        true
-                    } else if stamp.memory_free
-                        && stamp.resources.is_none()
-                        && !crate::descriptor::is_view_record(stamp.record)
-                        && !crate::descriptor::is_view_record(record)
-                    {
-                        // Durable nothing: foreign/empty stays nothing across byte churn and epochs.
-                        true
-                    } else {
-                        false
-                    }
                 }
                 // Empty records with no stamp are current; avoid same_record call + pending lookup.
                 None => !cleared_guest && record == [0; 12],
@@ -3812,10 +3799,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 && res == dependencies.resources)
                     });
                 if pending_current {
-                    // Promote quick_run's pending nothing to a durable stamp once (cursor skip next time).
-                    if !crate::descriptor::is_view_record(record) && stamps.get(index).is_none() {
-                        promote_nothing.push((index, record));
-                    }
                     continue;
                 }
                 let kind = if record == [0; 12] {
@@ -3849,12 +3832,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.clear_guest_entry(heap, index);
         }
         self.forget_guest_stamps(heap, &stale);
-        for &(index, record) in &promote_nothing {
-            let mut stamp = self.quick_stamp(record, dependencies.memory, dependencies.resources, None);
-            stamp.memory_free = true;
-            stamp.fixed_null = true;
-            heap.mark_mirrored(index, stamp);
-        }
         stale.clear();
         to_clear.clear();
         *self.guest_stale.borrow_mut() = stale;
@@ -3912,25 +3889,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     && self.mirror_cache.borrow().contains_key(&record)
                 {
                     return None;
-                }
-                // Foreign/empty: stamp as durable nothing so later scans skip via the stamp cursor
-                // (not pending HashMap) and table certification sees a completed mirror.
-                if !crate::descriptor::is_view_record(record) {
-                    let already = heap.mirrored.borrow().get(&index).is_some_and(|s| {
-                        s.memory_free
-                            && s.resources.is_none()
-                            && !crate::descriptor::is_view_record(s.record)
-                    });
-                    if !already {
-                        Self::forget_entry(heap, index);
-                        tables(words);
-                        self.count_quick(record, Some(kind), false);
-                    }
-                    let mut stamp = self.quick_stamp(record, memory, epoch, None);
-                    stamp.memory_free = true;
-                    stamp.fixed_null = true;
-                    heap.mark_mirrored(index, stamp);
-                    return Some(Ok(true));
                 }
                 Self::forget_entry(heap, index);
                 tables(words);

@@ -271,7 +271,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         &mut writes,
                         &mut check,
                     ) {
-                        blocked.push(index);
+                        blocked.push(index..index + 1);
                     }
                 }
             }
@@ -282,41 +282,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if self.batch_dependencies() != dependencies {
                 continue;
             }
-            // Texture / General slots stay ordered so remirror revisits only them. Foreign and
-            // buffer slots already staged here must not force a full-span rescan every draw.
-            if !blocked.is_empty() {
-                ordered.extend_from_slice(&blocked);
-                ordered.sort_unstable();
-                ordered.dedup();
-            }
             for span in spans {
+                let first = blocked.partition_point(|bad| bad.end <= span.start);
+                if blocked.get(first).is_some_and(|bad| bad.start < span.end) {
+                    continue;
+                }
                 let table = (heap.start, identity, span.start, span.end);
-                let lo = ordered.partition_point(|&i| i < span.start);
-                let hi = ordered.partition_point(|&i| i < span.end);
+                let typed = ordered.partition_point(|&i| i < span.start)
+                    ..ordered.partition_point(|&i| i < span.end);
                 if checking {
-                    check.covered.insert(table, lo..hi);
-                    continue;
-                }
-                if lo == hi {
+                    check.covered.insert(table, typed);
+                } else if typed.is_empty() {
                     self.clean_tables.mark(table, dependencies);
-                    continue;
-                }
-                self.clean_tables.mark_partial(table, dependencies, lo..hi);
-                // Re-certify only meaningful gaps (>= 8 entries) around ordered slots so
-                // overlapping tables stay clean without fragmenting `clean_tables` with tiny runs.
-                const MIN_GAP: usize = 8;
-                let mut from = span.start;
-                for &index in &ordered[lo..hi] {
-                    if index.saturating_sub(from) >= MIN_GAP {
-                        self.clean_tables.mark(
-                            (heap.start, identity, from, index),
-                            dependencies,
-                        );
-                    }
-                    from = index + 1;
-                }
-                if span.end.saturating_sub(from) >= MIN_GAP {
-                    self.clean_tables.mark((heap.start, identity, from, span.end), dependencies);
+                } else {
+                    self.clean_tables.mark_partial(table, dependencies, typed);
                 }
             }
             if !ordered.is_empty() {
