@@ -353,6 +353,7 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
     }
 
     use baremetal_core::fast_hash::{CacheBuildHasher, HashMap, HashSet};
+    use std::cell::RefCell;
     use std::rc::Rc;
     let ops = queued.len();
     let mut cached_heap: Option<(u64, u64, u64, Rc<super::list::NativeHeap<Metal>>, bool)> = None;
@@ -370,9 +371,81 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
         *cache = Some((heap.start, end, step, heap.clone(), readable));
         Some((heap, index, readable))
     };
-    let mut last_for_handle: HashMap<u64, usize> =
-        HashMap::with_capacity_and_hasher(queued.len().min(512), CacheBuildHasher::default());
-    let mut copied_candidates: Vec<(usize, [u8; 12])> = Vec::new();
+    let fast_realize_needed = |record: [u8; 12]| -> bool {
+        crate::descriptor::is_view_record(record)
+            && crate::descriptor::decode_inline_cbv_record(record).is_none()
+    };
+    if ops == 1 {
+        let op = queued.into_iter().next().expect("ops == 1");
+        match op {
+            DeferredOp::Created { handle, record, realize, in_heap } => {
+                apply_realize(t, realize, true);
+                if in_heap
+                    && let Some((heap, index, readable)) = resolve_slot(&t.host, &mut cached_heap, handle)
+                {
+                    let one = [(heap, index, handle, readable, record)];
+                    for (h, e) in t.host.mirror_expected_batch(&one) {
+                        not_mirrored(h, &e);
+                    }
+                }
+            }
+            DeferredOp::Copied { handle, record, in_heap } => {
+                let slot = in_heap.then(|| resolve_slot(&t.host, &mut cached_heap, handle)).flatten();
+                if in_heap {
+                    let cur = if let Some((_, _, readable)) = slot.as_ref()
+                        && *readable
+                    {
+                        // SAFETY: `readable` came from `records_readable` in this scope.
+                        unsafe { super::host::record_loaded(handle) }
+                    } else {
+                        super::host::record_at(handle)
+                    };
+                    if !super::host::same_record(&cur, &record) {
+                        super::fast_trace::drain_deferred(ops, 0);
+                        return;
+                    }
+                }
+                if fast_realize_needed(record) {
+                    let realize = crate::descriptor::view_records()
+                        .get(record)
+                        .ok()
+                        .as_deref()
+                        .map(crate::descriptor::view_realize)
+                        .unwrap_or(crate::descriptor::CreatedRealize::Nothing);
+                    apply_realize(t, realize, false);
+                }
+                if let Some((heap, index, readable)) = slot {
+                    let one = [(heap, index, handle, readable, record)];
+                    for (h, e) in t.host.mirror_expected_batch(&one) {
+                        not_mirrored(h, &e);
+                    }
+                }
+            }
+        }
+        super::fast_trace::drain_deferred(ops, 0);
+        return;
+    }
+
+    thread_local! {
+        static SCRATCH: RefCell<(
+            HashMap<u64, usize>,
+            Vec<(usize, [u8; 12])>,
+            Vec<(usize, crate::descriptor::CreatedRealize)>,
+            HashSet<usize>,
+        )> = RefCell::new((
+            HashMap::with_hasher(CacheBuildHasher::default()),
+            Vec::new(),
+            Vec::new(),
+            HashSet::default(),
+        ));
+    }
+    let (mut last_for_handle, mut copied_candidates, mut copied_realizes, mut seen_objects) =
+        SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    last_for_handle.clear();
+    copied_candidates.clear();
+    copied_realizes.clear();
+    seen_objects.clear();
+
     for (i, op) in queued.iter().enumerate() {
         match *op {
             DeferredOp::Created { handle, in_heap: true, .. }
@@ -382,12 +455,16 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
             _ => {}
         }
     }
+    let mut need_views_lock = false;
     for (i, op) in queued.iter().enumerate() {
         if let DeferredOp::Copied { handle, record, in_heap } = *op {
             if in_heap && last_for_handle.get(&handle) != Some(&i) {
                 continue;
             }
             if !in_heap {
+                if fast_realize_needed(record) {
+                    need_views_lock = true;
+                }
                 copied_candidates.push((i, record));
                 continue;
             }
@@ -400,26 +477,39 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
                 super::host::record_at(handle)
             };
             if super::host::same_record(&cur, &record) {
+                if fast_realize_needed(record) {
+                    need_views_lock = true;
+                }
                 copied_candidates.push((i, record));
             }
         }
     }
-    let mut copied_realizes: HashMap<usize, crate::descriptor::CreatedRealize> =
-        HashMap::with_capacity_and_hasher(copied_candidates.len(), CacheBuildHasher::default());
     if !copied_candidates.is_empty() {
-        let views = crate::descriptor::view_records();
-        for (i, record) in copied_candidates {
-            let realize = views
-                .get(record)
-                .ok()
-                .as_deref()
-                .map(crate::descriptor::view_realize)
-                .unwrap_or(crate::descriptor::CreatedRealize::Nothing);
-            copied_realizes.insert(i, realize);
+        if need_views_lock {
+            let views = crate::descriptor::view_records();
+            for &(i, record) in &copied_candidates {
+                let realize = if fast_realize_needed(record) {
+                    views
+                        .get(record)
+                        .ok()
+                        .as_deref()
+                        .map(crate::descriptor::view_realize)
+                        .unwrap_or(crate::descriptor::CreatedRealize::Nothing)
+                } else {
+                    crate::descriptor::CreatedRealize::Nothing
+                };
+                copied_realizes.push((i, realize));
+            }
+        } else {
+            for &(i, _) in &copied_candidates {
+                copied_realizes.push((i, crate::descriptor::CreatedRealize::Nothing));
+            }
         }
     }
-    let mut seen_objects: HashSet<usize> = Default::default();
     let mut apply_dedup = |t: &mut MetalTitle, realize: crate::descriptor::CreatedRealize, placement: bool| {
+        if matches!(realize, crate::descriptor::CreatedRealize::Nothing) {
+            return;
+        }
         if let crate::descriptor::CreatedRealize::Object(r) = realize
             && !seen_objects.insert(r)
         {
@@ -430,6 +520,7 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
     let mut to_mirror: Vec<(Rc<super::list::NativeHeap<Metal>>, usize, u64, bool, [u8; 12])> =
         Vec::with_capacity(last_for_handle.len());
     let mut skipped = 0u64;
+    let mut realize_cursor = 0usize;
     for (i, op) in queued.into_iter().enumerate() {
         match op {
             DeferredOp::Created { handle, record, realize, in_heap } => {
@@ -449,9 +540,14 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
                     skipped += 1;
                     continue;
                 }
-                let Some(realize) = copied_realizes.get(&i).copied() else {
+                while realize_cursor < copied_realizes.len() && copied_realizes[realize_cursor].0 < i {
+                    realize_cursor += 1;
+                }
+                if copied_realizes.get(realize_cursor).map(|&(idx, _)| idx) != Some(i) {
                     continue;
-                };
+                }
+                let realize = copied_realizes[realize_cursor].1;
+                realize_cursor += 1;
                 apply_dedup(t, realize, false);
                 if in_heap
                     && let Some((heap, index, readable)) = resolve_slot(&t.host, &mut cached_heap, handle)
@@ -461,6 +557,13 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
             }
         }
     }
+    SCRATCH.with(|s| {
+        last_for_handle.clear();
+        copied_candidates.clear();
+        copied_realizes.clear();
+        seen_objects.clear();
+        *s.borrow_mut() = (last_for_handle, copied_candidates, copied_realizes, seen_objects);
+    });
     for (handle, e) in t.host.mirror_expected_batch(&to_mirror) {
         not_mirrored(handle, &e);
     }
