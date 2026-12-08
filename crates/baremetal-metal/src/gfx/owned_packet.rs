@@ -101,6 +101,15 @@ impl OwnedPassPacket {
         heaps: Vec<Vec<SealedHeaps>>,
         backing: HashMap<usize, Lease>,
     ) -> Capture<Self> {
+        Self::capture_ready_with_metal(None, work, heaps, backing)
+    }
+
+    pub(super) fn capture_ready_with_metal(
+        metal: Option<&Metal>,
+        work: &PassSubmission<'_, Metal>,
+        heaps: Vec<Vec<SealedHeaps>>,
+        backing: HashMap<usize, Lease>,
+    ) -> Capture<Self> {
         let mut capture = Graph {
             backing,
             root_slab: Vec::with_capacity(16 * 1024),
@@ -111,7 +120,7 @@ impl OwnedPassPacket {
         let passes = work
             .passes
             .iter()
-            .map(|pass| capture.pass(pass))
+            .map(|pass| capture.pass(metal, pass))
             .collect::<Capture<_>>()?;
         let fences = |fences: &[(&Fence, u64)]| {
             fences
@@ -986,28 +995,66 @@ enum OwnedPass {
 }
 
 impl Graph {
-    fn pass(&mut self, pass: &Pass<'_, Metal>) -> Capture<OwnedPass> {
+    fn pass(&mut self, metal: Option<&Metal>, pass: &Pass<'_, Metal>) -> Capture<OwnedPass> {
         Ok(match pass {
-            Pass::Compute(dispatches) => OwnedPass::Compute(
-                dispatches
-                    .iter()
-                    .map(|d| {
-                        Ok(OwnedDispatch {
-                            pipeline: self.compute.retain(d.pipeline, || d.pipeline.clone()),
-                            arguments: self.arguments(
-                                &d.root,
-                                &d.resources,
-                                d.heap_access,
-                                d.indirect,
-                                d.count,
-                            )?,
-                            groups: d.groups,
-                            threads_per_group: d.threads_per_group,
-                            barrier_before: d.barrier_before,
+            Pass::Compute(dispatches) => {
+                // Elide proven-independent title compute barriers on the calling thread while
+                // `d.heaps.resource` and `guest` descriptor state are live (`GUEST_DESCRIPTORS=1`).
+                let mut elided: Option<Vec<BarrierBefore>> = None;
+                if let Some(metal) = metal
+                    && dispatches.len() > 1
+                    && dispatches
+                        .iter()
+                        .skip(1)
+                        .any(|d| d.barrier_before == BarrierBefore::Title)
+                {
+                    let mut active_indices = Vec::with_capacity(dispatches.len());
+                    let mut active = Vec::with_capacity(dispatches.len());
+                    for (idx, d) in dispatches.iter().enumerate() {
+                        if d.indirect.is_some() || !d.groups.contains(&0) {
+                            active_indices.push(idx);
+                            active.push((d, d.barrier_before));
+                        }
+                    }
+                    if active.len() > 1 {
+                        super::compute_dependencies::plan::<false>(
+                            metal,
+                            &mut active,
+                            dispatches,
+                            &[],
+                        );
+                        let mut out: Vec<BarrierBefore> =
+                            dispatches.iter().map(|d| d.barrier_before).collect();
+                        for (idx, &(_, barrier)) in active_indices.iter().zip(&active) {
+                            out[*idx] = barrier;
+                        }
+                        elided = Some(out);
+                    }
+                }
+                OwnedPass::Compute(
+                    dispatches
+                        .iter()
+                        .enumerate()
+                        .map(|(i, d)| {
+                            Ok(OwnedDispatch {
+                                pipeline: self.compute.retain(d.pipeline, || d.pipeline.clone()),
+                                arguments: self.arguments(
+                                    &d.root,
+                                    &d.resources,
+                                    d.heap_access,
+                                    d.indirect,
+                                    d.count,
+                                )?,
+                                groups: d.groups,
+                                threads_per_group: d.threads_per_group,
+                                barrier_before: elided
+                                    .as_ref()
+                                    .map_or(d.barrier_before, |v| v[i]),
+                            })
                         })
-                    })
-                    .collect::<Capture<_>>()?,
-            ),
+                        .collect::<Capture<_>>()?,
+                )
+            }
             Pass::Render(pass) => OwnedPass::Render(OwnedRender {
                 color: pass
                     .color

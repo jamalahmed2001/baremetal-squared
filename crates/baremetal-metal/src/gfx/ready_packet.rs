@@ -4,7 +4,7 @@ use super::{
     Descriptor, Heap, OwnedPassPacket, SealedHeap, SealedHeaps, Texture, encode_worker,
     owned_packet, resource_id,
 };
-use crate::backend::{BarrierBefore, ComputeBackend, HeapAccess, Heaps};
+use crate::backend::{ComputeBackend, HeapAccess, Heaps};
 use crate::encode_stats::{self, Fallback};
 use crate::frame_time::{self, Metric};
 use crate::metal::{Buffer, Metal, Queue};
@@ -301,7 +301,7 @@ pub(super) fn admit_live_worker(
         }
     }
 
-    let packet = OwnedPassPacket::capture_ready(work, heaps_by_pass, backing.leases)
+    let packet = OwnedPassPacket::capture_ready_with_metal(Some(metal), work, heaps_by_pass, backing.leases)
         .map_err(|_| Fallback::Backing)?;
     let guest_pending = metal.guest.pending.take();
     let commands = if frame_time::enabled() {
