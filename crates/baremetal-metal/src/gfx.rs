@@ -3378,7 +3378,7 @@ impl Metal {
                             .encode_render::<SEALED>(
                                 &cb,
                                 draw,
-                                sealed,
+                                if SEALED { generations[n + offset] } else { &[] },
                                 set_on_queue,
                                 order,
                                 &mut attached_heaps,
