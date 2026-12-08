@@ -22,6 +22,8 @@ use baremetal_backend::resources::{HeapKind};
 use baremetal_metal::frame_time::{self, Metric, Timer};
 use baremetal_metal::metal::Metal;
 
+mod raw_publish;
+
 pub type MetalTitle = Title<Metal>;
 pub type MetalList = TitleList<Metal>;
 
@@ -252,6 +254,9 @@ fn slot_record(handle: u64) -> Option<[u8; 12]> {
 }
 
 fn enqueue_deferred(op: DeferredOp) {
+    if raw_publish::try_publish(std::slice::from_ref(&op)) {
+        return;
+    }
     let flush = {
         let mut q = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
         let prev = q.len();
@@ -271,6 +276,9 @@ fn enqueue_deferred(op: DeferredOp) {
 
 fn enqueue_deferred_many(ops: Vec<DeferredOp>) {
     if ops.is_empty() {
+        return;
+    }
+    if raw_publish::try_publish(&ops) {
         return;
     }
     let flush = {
@@ -311,7 +319,9 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
     }
     t.host.begin_mirror_scope();
     if !drain_deferred_fast_on() {
+        let check = raw_publish::checking();
         for op in queued {
+            let candidate = check.then(|| raw_publish::candidate(&op)).flatten();
             match op {
                 DeferredOp::Created { handle, record, realize, in_heap } => {
                     apply_realize(t, realize, true);
@@ -334,6 +344,9 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
                         mirror_slot_expected(t, handle, Some(record));
                     }
                 }
+            }
+            if let Some((handle, record)) = candidate {
+                raw_publish::compare(t, handle, record);
             }
         }
         return;

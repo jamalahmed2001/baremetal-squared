@@ -46,7 +46,7 @@ pub struct Metal {
     /// the GPU runs the work (the status option hid a hang that untraced runs showed).
     pub(crate) encoder_status: bool,
     /// An explicit command-buffer pass limit, including 0 for no limit.
-    passes_per_buffer: Option<usize>,
+    pub(crate) passes_per_buffer: Option<usize>,
     /// `BAREMETAL_HAZARD_UNTRACKED=1`: Untracked buffers/textures + barrier-only fence waves.
     pub(crate) hazard_untracked: bool,
     /// `BAREMETAL_METAL_FOLD_RENDER_CLEARS=1`: fold clear-only render passes into the next draw.
@@ -121,6 +121,7 @@ pub struct Metal {
     pub(crate) side_programs: Vec<String>,
     pub(crate) sides: std::cell::RefCell<std::collections::HashMap<usize, crate::gfx::Side>>,
     pub(crate) side_moves: std::cell::Cell<u64>,
+    pub(crate) packet_backing: std::cell::RefCell<crate::packet_backing::Leases>,
 }
 
 fn side_programs() -> Vec<String> {
@@ -267,6 +268,12 @@ pub struct ResidencyCounts {
 }
 
 impl Metal {
+    fn remember_packet_backing(&self, buffer: &Buffer) {
+        if self.prepares_ready_packets() {
+            self.packet_backing.borrow_mut().remember(buffer);
+        }
+    }
+
     /// Whether residency sets are in use (macOS 15 and later, unless switched off).
     pub fn residency_sets(&self) -> bool {
         self.residency_sets
@@ -310,11 +317,12 @@ pub(crate) fn queue_made() {
     }
 }
 
+#[derive(Clone)]
 pub struct Queue(
     pub(crate) Retained<ProtocolObject<dyn MTLCommandQueue>>,
     /// Whether the host orders its work: residency sets are in use (the heaps' own, and the
     /// pool's once it was added to the queue).
-    pub(crate) std::cell::Cell<bool>,
+    pub(crate) std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// With sets, encoders no longer name what they reach through a heap or by address, and
     /// Metal's hazard tracking cannot see those accesses: command buffers wait for the one before
     /// through this event (and encoders within one through a fence), counted by `.3`.
@@ -322,7 +330,7 @@ pub struct Queue(
     /// Without sets it counts only submissions that held their signals behind fills Metal would
     /// not re-encode, which the CPU pays (`submit_passes`, #478).
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
-    pub(crate) std::cell::Cell<u64>,
+    pub(crate) std::sync::Arc<AtomicU64>,
 );
 #[derive(Clone)]
 pub struct Fence(
@@ -393,6 +401,22 @@ impl FenceState {
 }
 
 impl Fence {
+    /// Previous worker coverage admitted only waits the ordered encoder would skip.
+    pub(crate) fn packet_wait_ready(&self, want: u64) -> bool {
+        if want == 0 {
+            return true;
+        }
+        let state = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        state.epochs.iter().enumerate().rev()
+            .find_map(|(index, epoch)| epoch.landed_value().map(|value| (index, value)))
+            .is_some_and(|(index, value)| value >= want
+                && state.epochs.iter().skip(index + 1).all(|epoch| epoch.first_target > want))
+    }
+
+    pub(crate) fn same_timeline(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.1, &other.1)
+    }
+
     pub(crate) fn new(
         event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
         initial: u64,
@@ -505,6 +529,8 @@ pub struct Buffer {
     pub(crate) pool: bool,
     /// The Metal retain owns the mapping or its deallocator lease.
     pub(crate) packet_owned: bool,
+    /// Mutable host metadata table copied per ready packet.
+    pub(crate) root_table: bool,
     pub(crate) _compute_pool_range: Option<crate::gfx::compute_dependencies::PoolRange>,
     /// `buf.gpuAddress()`, asked once (0: not yet): fixed for the buffer's life, and a message
     /// send per heap entry otherwise.
@@ -517,6 +543,23 @@ pub struct Buffer {
         (usize, usize, usize, bool), Retained<ProtocolObject<dyn MTLTexture>>,
     >>,
 }
+
+impl Clone for Buffer {
+    fn clone(&self) -> Self {
+        Self {
+            buf: self.buf.clone(),
+            base: self.base,
+            pool: self.pool,
+            packet_owned: self.packet_owned,
+            root_table: self.root_table,
+            _compute_pool_range: None,
+            gpu: self.gpu.clone(),
+            resident: self.resident.clone(),
+            views: self.views.clone(),
+        }
+    }
+}
+
 
 struct RetiredQueueAlloc {
     set: Retained<ProtocolObject<dyn MTLResidencySet>>,
@@ -655,7 +698,7 @@ impl Queue {
     /// with it: equal when every one of them has finished (when the host does not order, 0 and 0
     /// unless a submission held its signals, see `Queue`'s order event).
     pub fn order_state(&self) -> (u64, u64) {
-        (self.2.signaledValue(), self.3.get())
+        (self.2.signaledValue(), self.3.load(Ordering::Relaxed))
     }
 }
 
@@ -794,6 +837,7 @@ impl Metal {
             side_programs: side_programs(),
             sides: Default::default(),
             side_moves: Default::default(),
+            packet_backing: Default::default(),
         })
     }
 
@@ -1285,7 +1329,12 @@ impl ComputeBackend for Metal {
         // With the heaps' sets alone the host orders the queue's work from the start; with the
         // pool's set too, from when that set joins the queue (`make_resident`).
         let ordered = self.residency_sets && !self.pool_sets;
-        Ok(Queue(q, std::cell::Cell::new(ordered), order, std::cell::Cell::new(0)))
+        Ok(Queue(
+            q,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(ordered)),
+            order,
+            std::sync::Arc::new(AtomicU64::new(0)),
+        ))
     }
 
     fn create_fence(&self, initial: u64) -> Result<Fence, String> {
@@ -1340,6 +1389,7 @@ impl ComputeBackend for Metal {
             buf,
             base: ptr,
             pool: true,
+            root_table: false,
             packet_owned: false,
             _compute_pool_range: compute_pool_range,
             gpu: Default::default(),
@@ -1372,19 +1422,22 @@ impl ComputeBackend for Metal {
                 )
         }
         .ok_or("newBufferWithBytesNoCopy refused the range (alignment or size)")?;
-        Ok(Buffer {
+        let buffer = Buffer {
             buf,
             base: ptr,
             // Short-lived host buffers stay encoder-named instead of joining the queue pool set,
             // so each command buffer retains the allocation directly and `Buffer::drop` never
             // mutates `pool_set` while prior work is still in flight.
             pool: false,
+            root_table: false,
             packet_owned: true,
             _compute_pool_range: None,
             gpu: Default::default(),
             resident: Default::default(),
             views: Default::default(),
-        })
+        };
+        self.remember_packet_backing(&buffer);
+        Ok(buffer)
     }
 
     fn wrap_title_span(&self, len: usize, pieces: &[(usize, *mut u8, usize)]) -> Result<(Buffer, *mut u8), String> {
@@ -1410,21 +1463,21 @@ impl ComputeBackend for Metal {
             unsafe { crate::mem::Stitch::free(ptr, len) };
             return Err("newBufferWithBytesNoCopy refused a stitched range".into());
         };
-        Ok((
-            Buffer {
-                buf,
-                base: ptr,
-                // Transient stitched spans stay encoder-named instead of joining `pool_set`, so
-                // each command buffer retains the buffer directly until Metal's Stitch deallocator runs.
-                pool: false,
-                packet_owned: true,
-                _compute_pool_range: None,
-                gpu: Default::default(),
-                resident: Default::default(),
-                views: Default::default(),
-            },
-            ptr,
-        ))
+        let buffer = Buffer {
+            buf,
+            base: ptr,
+            // Transient stitched spans stay encoder-named instead of joining `pool_set`, so
+            // each command buffer retains the buffer directly until Metal's Stitch deallocator runs.
+            pool: false,
+            root_table: false,
+            packet_owned: true,
+            _compute_pool_range: None,
+            gpu: Default::default(),
+            resident: Default::default(),
+            views: Default::default(),
+        };
+        self.remember_packet_backing(&buffer);
+        Ok((buffer, ptr))
     }
 
     fn wrap_title_alias(&self, ptr: *mut u8, len: usize) -> Result<Buffer, String> {
@@ -1446,12 +1499,23 @@ impl ComputeBackend for Metal {
             // Transient virtual-address aliases stay encoder-named instead of joining `pool_set`
             // so `prune_aliases` / `forget_released` never mutate `pool_set` behind in-flight work.
             pool: false,
+            root_table: false,
             packet_owned: false,
             _compute_pool_range: None,
             gpu: Default::default(),
             resident: Default::default(),
             views: Default::default(),
         })
+    }
+
+    fn register_pool_backing(&self, buffer: &Buffer, pin: crate::backend::PinPoolBacking) {
+        self.packet_backing.borrow_mut().remember_pool(buffer, pin);
+    }
+
+    fn host_root_table(&self, len: usize) -> Result<(Buffer, *mut u8), String> {
+        let (mut buffer, address) = self.host_buffer(len)?;
+        buffer.root_table = true;
+        Ok((buffer, address))
     }
 
     fn host_buffer(&self, len: usize) -> Result<(Buffer, *mut u8), String> {
@@ -1464,12 +1528,14 @@ impl ComputeBackend for Metal {
             buf,
             base,
             pool: false,
+            root_table: false,
             packet_owned: true,
             _compute_pool_range: None,
             gpu: Default::default(),
             resident: Default::default(),
             views: Default::default(),
         };
+        self.remember_packet_backing(&buffer);
         self.join_aux(&buffer)?;
         Ok((buffer, base))
     }
@@ -1509,7 +1575,7 @@ impl ComputeBackend for Metal {
                 set.commit();
             }
         }
-        if !queue.1.replace(true) {
+        if !queue.1.swap(true, std::sync::atomic::Ordering::Relaxed) {
             queue.0.addResidencySet(&set);
             self.attach_aux_to_queue(&queue.0);
             self.count(|c| c.queues += 1);

@@ -14,6 +14,10 @@ mod residency;
 mod dense;
 pub mod disk;
 #[cfg(target_os = "macos")]
+mod encode_stats;
+#[cfg(target_os = "macos")]
+mod frame_completion;
+#[cfg(target_os = "macos")]
 pub mod frame_replay;
 #[cfg(target_os = "macos")]
 pub mod frame_time;
@@ -23,6 +27,8 @@ pub mod gfx;
 pub mod mem;
 #[cfg(target_os = "macos")]
 pub mod metal;
+#[cfg(target_os = "macos")]
+mod packet_backing;
 #[cfg(target_os = "macos")]
 pub mod metalfx_temporal;
 #[cfg(target_os = "macos")]

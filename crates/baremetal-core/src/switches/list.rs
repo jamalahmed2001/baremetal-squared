@@ -606,6 +606,12 @@ super::switches! {
         "Folds full clears into the next draw pass when attachments and order match; works with PASSES_PER_BUFFER when clear and draw share a piece (#23, review by 2026-12-15)";
     METAL_ENCODE_WORKER: Enum = "off", Metal, Experimental, Value,
         "1 admits ready Metal packets; check compares ordered arguments and leases (#745, expires 2026-12-16)";
+    RAW_HEAP_GENERATIONS: Enum = "off", Gpu, Experimental, Value,
+        "1 publishes sealed Tier 2 buffer slots. check compares ordered words and allocations (#745, expires 2026-12-15)";
+    RAW_HEAP_PUBLISH: Enum = "off", Gpu, Experimental, Value,
+        "1 publishes idle raw descriptors. check compares ordered Metal bindings (#537, expires 2026-12-15)";
+    DESCRIPTOR_STRIPED_TWIN: Enum = "off", Gpu, Experimental, Value,
+        "1 stripes raw descriptor conversion. check compares words and allocations (#745, expires 2026-12-16)";
     METAL_REQUEST_RESIDENCY: Bool = "off", Metal, Experimental, Number,
         "Each heap's residency set calls requestResidency after each commit instead of being made resident again";
     METAL_RESIDENCY_SETS: Enum = "auto", Metal, Experimental, Value,

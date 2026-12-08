@@ -414,6 +414,7 @@ impl PresentBackend for Metal {
         };
         let _cpu = crate::frame_time::CpuScope::new();
         objc2::rc::autoreleasepool(|_| {
+            let _ordered = crate::gfx::encode_worker::ordered();
             let target = drawable.texture();
             // An sRGB source is shown as the bytes it holds when the layer is not sRGB (the title's
             // swap chain holds display values).

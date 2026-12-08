@@ -14,12 +14,16 @@ pub(crate) mod ambient;
 pub(crate) mod metalfx_check;
 pub mod metalfx_upscale;
 mod buffer_batch;
-mod pass_heaps;
+pub(crate) mod encode_worker;
 mod owned_packet;
+mod pass_heaps;
+mod ready_packet;
 mod sealed_heap;
+#[cfg(test)]
+mod descriptor_twin;
 use pass_heaps::{EncoderHeap, EncoderHeaps};
-pub use pass_heaps::SealedHeaps;
 pub use owned_packet::OwnedPassPacket;
+pub use pass_heaps::SealedHeaps;
 pub use sealed_heap::SealedHeap;
 mod clear_fold;
 mod compute_barriers;
@@ -999,8 +1003,19 @@ impl Clone for RenderPipeline {
             object_static: self.object_static.clone(),
             vs_static: self.vs_static.clone(),
             ps_static: self.ps_static.clone(),
-            // Owned packets encode the base pipeline; MERGE_DRAWS stays on the ordered path.
-            merged: std::cell::OnceCell::new(),
+            // Capture any attached merged-draw variant so sealed encode can MERGE_DRAWS off-lock.
+            merged: {
+                let cell = std::cell::OnceCell::new();
+                if let Some(merged) = self.merged.get() {
+                    let _ = cell.set(merged.as_ref().map(|m| {
+                        Box::new(merge_draws::MergedVariant {
+                            pipeline: Box::new((*m.pipeline).clone()),
+                            layout: m.layout,
+                        })
+                    }));
+                }
+                cell
+            },
         }
     }
 }
@@ -1228,6 +1243,8 @@ pub(crate) type DepthState = Retained<ProtocolObject<dyn MTLDepthStencilState>>;
 std::thread_local! {
     /// Tests: Metal makes no depth-stencil state on this thread (`new_depth_state`).
     static REFUSE_DEPTH_STATE: Cell<bool> = const { Cell::new(false) };
+    /// Tests: the next command-buffer allocation on this thread fails.
+    pub(super) static REFUSE_COMMAND_BUFFER: Cell<bool> = const { Cell::new(false) };
 }
 
 /// A depth-stencil state of `desc`, or `None` when Metal makes none (it may return nil; when
@@ -1777,6 +1794,10 @@ impl Metal {
 
     /// A command buffer of `queue`, with encoder execution status when tracing failures.
     fn new_command_buffer(&self, queue: &Queue) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>, String> {
+        #[cfg(test)]
+        if REFUSE_COMMAND_BUFFER.with(|flag| flag.replace(false)) {
+            return Err("no command buffer (test)".to_owned());
+        }
         if self.trace_fails && self.encoder_status {
             let d = MTLCommandBufferDescriptor::new();
             d.setErrorOptions(MTLCommandBufferErrorOption::EncoderExecutionStatus);
@@ -2281,6 +2302,7 @@ fn emit_scoped_ranges(
 impl ResourceBackend for Metal {
     type Texture = Texture;
     type Sampler = Sampler;
+    const TEXTURE_OVER_MEMORY: bool = true;
 
     fn create_heap(&self, kind: HeapKind, count: usize) -> Result<Heap, String> {
         self.create_heap_as(kind, count, baremetal_core::switch_on!(baremetal_core::switches::DENSE_ENTRIES))
@@ -3074,15 +3096,52 @@ impl GraphicsBackend for Metal {
     }
 
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
-        // Default off: OnceLock mode load then identical ordered path (no sealed work).
-        if let Some(packet) = owned_packet::ready_packet(work) {
-            return packet.submit(self, queue);
+        self.submit_ordered(queue, work, ready_packet::ordered_reason(self))
+    }
+
+    fn prepares_ready_packets(&self) -> bool {
+        ready_packet::preparation_enabled(self)
+    }
+
+    fn submit_ready_passes(
+        &self,
+        queue: &Queue,
+        work: &PassSubmission<'_, Self>,
+        needs_work_mark: bool,
+    ) -> Result<(), SubmitFailure> {
+        match ready_packet::admit(self, queue, work, needs_work_mark) {
+            Ok(result) => result,
+            Err(reason) => self.submit_ordered(queue, work, reason),
         }
-        self.submit_passes_inner::<false>(queue, work, &[], None)
+    }
+
+    fn submit_ordered_passes(
+        &self,
+        queue: &Queue,
+        work: &PassSubmission<'_, Self>,
+        reason: OrderedSubmit,
+    ) -> Result<(), SubmitFailure> {
+        use crate::encode_stats::Fallback;
+        let reason = match reason {
+            OrderedSubmit::MutableRootArgs => Fallback::MutableRootArgs,
+        };
+        self.submit_ordered(queue, work, reason)
     }
 }
 
 impl Metal {
+    fn submit_ordered(
+        &self,
+        queue: &Queue,
+        work: &PassSubmission<'_, Self>,
+        reason: crate::encode_stats::Fallback,
+    ) -> Result<(), SubmitFailure> {
+        let _ordered = encode_worker::ordered();
+        let _sample =
+            crate::encode_stats::Sample::new(Some(reason), || crate::encode_stats::commands(work));
+        self.submit_passes_inner::<false>(queue, work, &[], None)
+    }
+
     /// Encode the ordered passes of a ready packet with its sealed descriptor generations.
     pub fn submit_sealed_passes(
         &self,
@@ -3090,6 +3149,7 @@ impl Metal {
         work: &PassSubmission<'_, Self>,
         generations: &[&[SealedHeaps]],
     ) -> Result<(), SubmitFailure> {
+        let _ordered = encode_worker::ordered();
         pass_heaps::validate_generations(work.passes, generations)?;
         self.submit_passes_inner::<true>(queue, work, generations, None)
     }
@@ -3155,16 +3215,16 @@ impl Metal {
             || *FENCE_ON_BARRIER.get_or_init(|| {
                 std::env::var("BAREMETAL_FENCE_ON_BARRIER").as_deref() == Ok("1")
             });
-        if self.hazard_untracked && !queue.1.get() {
-            queue.1.set(true);
+        if self.hazard_untracked && !queue.1.load(std::sync::atomic::Ordering::Relaxed) {
+            queue.1.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        let set_on_queue = queue.1.get();
+        let set_on_queue = queue.1.load(std::sync::atomic::Ordering::Relaxed);
         let ordered = set_on_queue;
         let order = ordered.then(|| Order::new(&self.dev, fence_on_barrier));
         // An unordered queue's order event is raised only after held refused fills (below), which
         // its next command buffer must follow (#478); until then the count is 0, no wait.
-        if queue.3.get() > 0 {
-            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
+        if queue.3.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.load(std::sync::atomic::Ordering::Relaxed));
         }
         let order = order.as_ref();
         let fuse_guest = !guest.is_empty()
@@ -3179,7 +3239,7 @@ impl Metal {
             self.encode_guest(&cb, order, guest).map_err(SubmitFailure::uncommitted)?;
             Vec::new()
         };
-        if ordered { queue.3.set(queue.3.get() + 1); }
+        if ordered { queue.3.store(queue.3.load(std::sync::atomic::Ordering::Relaxed) + 1, std::sync::atomic::Ordering::Relaxed); }
         // A pass that cannot be encoded must not take the submission's fence signals and
         // bottom-of-pipe value writes with it: the title's compute queues wait for those writes,
         // and a lost one is `Unsignaled CrossQueueBarrier` (the title then dies). The failing pass
@@ -3410,7 +3470,7 @@ impl Metal {
                         // for `recover_lost`, and a fence's waiters until the title's watchdog.
                         let mut events = Vec::with_capacity(work.signals.len() + 1);
                         if ordered {
-                            events.push((queue.2.clone(), queue.3.get()));
+                            events.push((queue.2.clone(), queue.3.load(std::sync::atomic::Ordering::Relaxed)));
                         }
                         let mut error = e;
                         for (f, v) in work.signals {
@@ -3447,16 +3507,16 @@ impl Metal {
         let held =
             !refused_fills.is_empty() && self.encode_blit(&cb, &refused_fills, order).is_err();
         if ordered && !held {
-            cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.get());
+            cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*queue.2), queue.3.load(std::sync::atomic::Ordering::Relaxed));
         }
         let mut events = Vec::with_capacity(work.signals.len() + 1);
         if ordered {
-            events.push((queue.2.clone(), queue.3.get()));
+            events.push((queue.2.clone(), queue.3.load(std::sync::atomic::Ordering::Relaxed)));
         } else if held {
             // An unordered queue: its next command buffer waits for this order event, which the
             // handler raises after the fills (see the top, #478).
-            let n = queue.3.get() + 1;
-            queue.3.set(n);
+            let n = queue.3.load(std::sync::atomic::Ordering::Relaxed) + 1;
+            queue.3.store(n, std::sync::atomic::Ordering::Relaxed);
             events.push((queue.2.clone(), n));
         }
         for (f, v) in work.signals {
@@ -4247,7 +4307,7 @@ impl Owed {
     pub(crate) fn new(queue: &Queue, work: &PassSubmission<'_, Metal>, set_on_queue: bool) -> Owed {
         let mut events = Vec::with_capacity(work.signals.len() + 1);
         if set_on_queue {
-            events.push((queue.2.clone(), queue.3.get()));
+            events.push((queue.2.clone(), queue.3.load(std::sync::atomic::Ordering::Relaxed)));
         }
         events.extend(work.signals.iter().map(|(f, v)| (f.0.clone(), *v)));
         Owed::of(events, work.passes, work.signals.len())
@@ -4407,6 +4467,36 @@ pub(crate) static FLIGHTS_IN_TESTS: std::sync::RwLock<()> = std::sync::RwLock::n
 static FLIGHTS: std::sync::Mutex<std::collections::VecDeque<Flight>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 static FAILURES: std::sync::Mutex<Vec<(usize, u64, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+// Paying a lost buffer can release the queue without proving it stopped reading its heap.
+static UNREPORTED_HEAP_READERS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+impl Metal {
+    /// Query only with submission serialized. Never infer GPU completion from CPU recovery.
+    pub fn can_publish_raw_heap(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.supports_raw_heap_generations()
+            && flights().is_empty()
+            && !UNREPORTED_HEAP_READERS.load(Ordering::Relaxed)
+    }
+
+    pub fn supports_raw_heap_generations(&self) -> bool {
+        self.dev.argumentBuffersSupport() == MTLArgumentBuffersTier::Tier2
+    }
+
+    pub fn raw_heap_binding_matches(
+        &self,
+        heap: &Heap,
+        index: usize,
+        buffer: &Buffer,
+        address: *const u8,
+        size: u32,
+    ) -> bool {
+        let allocation: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&*buffer.buf);
+        heap.argument_words(index) == [self.gpu_address(buffer, address), 0, u64::from(size)]
+            && heap.entry_resource(index).is_some_and(|res| std::ptr::eq(res.as_ptr(), allocation))
+    }
+}
 
 fn flights() -> std::sync::MutexGuard<'static, std::collections::VecDeque<Flight>> {
     FLIGHTS.lock().unwrap_or_else(|e| e.into_inner())
@@ -4458,6 +4548,8 @@ impl Metal {
 /// The serial the next command buffer takes: every command buffer made before this call has a
 /// smaller one (`ComputeBackend::work_mark`).
 pub(crate) fn work_mark() -> u64 {
+    // Wait for admitted encode-worker packets to commit so the mark includes their serials.
+    let _ordered = encode_worker::ordered();
     SERIAL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -4541,6 +4633,9 @@ fn recover_lost_after(behind_a_failure: std::time::Duration, anyway: std::time::
         };
         let (lost, kept): (Vec<Flight>, Vec<Flight>) = flying.drain(..).partition(is_lost);
         *flying = kept.into();
+        if !lost.is_empty() {
+            UNREPORTED_HEAP_READERS.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         lost
     };
     for f in &lost {
@@ -4769,6 +4864,7 @@ impl Metal {
 /// 20 GB "in use" by the GPU driver, owned by no process, until a reboot (#357). Woken first, they
 /// finish and the process exits with nothing pending.
 pub fn stop_gpu(wait: std::time::Duration, longest: std::time::Duration) -> (usize, usize) {
+    let _ordered = encode_worker::ordered();
     let events: Vec<_> = EVENTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -4826,7 +4922,13 @@ fn wake_and_drain(
         );
         drain_until(start + longest);
     }
-    let left: Vec<Flight> = flights().drain(..).collect();
+    let left: Vec<Flight> = {
+        let mut flying = flights();
+        if !flying.is_empty() {
+            UNREPORTED_HEAP_READERS.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        flying.drain(..).collect()
+    };
     for f in &left {
         f.owed.recover();
     }
@@ -6247,12 +6349,9 @@ impl Metal {
         // One buffer holds them all (`encode_gates`): `gates[k]` is where draw `k`'s words are.
         // `BAREMETAL_MERGE_DRAWS`: merged runs skip the gate (merge_runs reads their records) and
         // get one compute dispatch that builds the draw table and merged `{groups,1,1}` args.
-        // Owned sealed packets encode base pipelines only; MERGE_DRAWS stays ordered.
-        let (merge_roles, merge_runs) = if SEALED {
-            (Vec::new(), Vec::new())
-        } else {
-            merge_draws::plan_pass(&rp.draws)
-        };
+        // Sealed packets carry cloned merged pipeline variants when present, so MERGE_DRAWS can
+        // run on the encode worker the same way as the ordered path.
+        let (merge_roles, merge_runs) = merge_draws::plan_pass(&rp.draws);
         let mut gates: Vec<Option<usize>> = Vec::new();
         let mut records = Vec::new();
         for (i, d) in rp.draws.iter().enumerate() {
@@ -6588,8 +6687,8 @@ impl Metal {
                 let mesh_bytes = merge_draws::with_draw_table(&d.root.0, variant.layout.mesh_table_at, table_gpu);
                 let frag_src = d.fragment_root.as_ref().map(|r| r.0.as_slice()).unwrap_or(&d.root.0);
                 let frag_bytes = merge_draws::with_draw_table(frag_src, variant.layout.fragment_table_at, table_gpu);
-                let merged_root = RootArgs(mesh_bytes);
-                let merged_frag = RootArgs(frag_bytes);
+                let merged_root = RootArgs::from_bytes(mesh_bytes);
+                let merged_frag = RootArgs::from_bytes(frag_bytes);
                 let merged_draw = Draw {
                     pipeline: draw_pipe,
                     topology: d.topology,
@@ -7947,7 +8046,7 @@ mod owed_tests {
         // SAFETY: inside the region; the GPU is idle.
         let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
         let q = m.create_queue().unwrap();
-        q.1.set(true); // as with the pool's residency set: the order event is in play
+        q.1.store(true, std::sync::atomic::Ordering::Relaxed); // as with the pool's residency set: the order event is in play
         let fence = m.create_fence(0).unwrap();
         // 12 passes, three pieces of 4: pass n fills its own 8 bytes with n + 1.
         let passes: Vec<_> = (0..12u8)
@@ -7969,7 +8068,7 @@ mod owed_tests {
         for n in 0..12 {
             assert_eq!(&bytes[n * 8..][..8], &[n as u8 + 1; 8], "pass {n}");
         }
-        assert_eq!(q.2.signaledValue(), q.3.get(), "the order event reached what the submission owes");
+        assert_eq!(q.2.signaledValue(), q.3.load(std::sync::atomic::Ordering::Relaxed), "the order event reached what the submission owes");
         // The queue's next command buffer waits for that order value: it runs at once.
         let started = std::time::Instant::now();
         m.submit_passes(&q, &PassSubmission { waits: &[], passes: &[], signals: &[(&fence, 2)] }).unwrap();
@@ -7989,17 +8088,17 @@ mod owed_tests {
         // SAFETY: inside the region; the GPU is idle.
         let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
         let q = m.create_queue().unwrap();
-        q.1.set(true);
+        q.1.store(true, std::sync::atomic::Ordering::Relaxed);
         let fence = m.create_fence(0).unwrap();
         let passes: Vec<_> = (0..8u8)
             .map(|n| Pass::Blit(vec![BlitOp::Fill { dst: (&buf, at(usize::from(n) * 8)), len: 8, value: n + 1 }]))
             .collect();
-        let order = q.3.get();
+        let order = q.3.load(std::sync::atomic::Ordering::Relaxed);
         FAIL_PIECE_EVENT.with(|f| f.set(true));
         let failed = m.submit_passes(&q, &PassSubmission { waits: &[], passes: &passes, signals: &[(&fence, 1)] });
         let failed = failed.unwrap_err();
         assert!(!failed.committed);
-        assert_eq!(q.3.get(), order, "the queue's order value moved for a submission that never committed");
+        assert_eq!(q.3.load(std::sync::atomic::Ordering::Relaxed), order, "the queue's order value moved for a submission that never committed");
         m.submit_passes(&q, &PassSubmission { waits: &[], passes: &[], signals: &[(&fence, 1)] }).unwrap();
         assert!(m.wait(&fence, 1, 5000), "the next submission of the queue was held");
     }
@@ -8017,7 +8116,7 @@ mod owed_tests {
         let region = Region::new(BIG + page_size(), None).unwrap();
         let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
         let q = m.create_queue().unwrap();
-        q.1.set(true); // as with the pool's residency set: the order event is in play
+        q.1.store(true, std::sync::atomic::Ordering::Relaxed); // as with the pool's residency set: the order event is in play
         let fence = m.create_fence(0).unwrap();
         let passes = [Pass::Blit(vec![BlitOp::Fill {
             dst: (&buf, region.ptr as *const u8),
@@ -8039,7 +8138,7 @@ mod owed_tests {
         assert_eq!(failed.refused, [0], "the blit pass was refused");
         // What the queue's next command buffer waits for: as soon as it is reached, the fill's
         // last word is read.
-        let value = q.3.get();
+        let value = q.3.load(std::sync::atomic::Ordering::Relaxed);
         let start = std::time::Instant::now();
         while q.2.signaledValue() < value {
             assert!(
@@ -8076,7 +8175,7 @@ mod owed_tests {
         let region = Region::new(2 * len, None).unwrap();
         let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
         let q = m.create_queue().unwrap();
-        q.1.set(true); // as with the pool's residency set: the order event is in play
+        q.1.store(true, std::sync::atomic::Ordering::Relaxed); // as with the pool's residency set: the order event is in play
         let fence = m.create_fence(0).unwrap();
         let passes = [Pass::Blit(vec![BlitOp::Fill {
             dst: (&buf, region.ptr as *const u8),
@@ -8096,7 +8195,7 @@ mod owed_tests {
         let failed = failed.unwrap_err();
         assert!(failed.committed);
         assert_eq!(failed.refused, [0], "the blit pass was refused");
-        let value = q.3.get();
+        let value = q.3.load(std::sync::atomic::Ordering::Relaxed);
         let start = std::time::Instant::now();
         while q.2.signaledValue() < value {
             assert!(
@@ -8134,7 +8233,7 @@ mod owed_tests {
         // SAFETY: inside the region.
         let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
         let q = m.create_queue().unwrap();
-        q.1.set(true);
+        q.1.store(true, std::sync::atomic::Ordering::Relaxed);
         let fence = m.create_fence(0).unwrap();
         let passes = [
             Pass::Blit(vec![BlitOp::Fill {
@@ -8185,7 +8284,7 @@ mod owed_tests {
         // SAFETY: inside the region.
         let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
         let q = m.create_queue().unwrap();
-        q.1.set(true);
+        q.1.store(true, std::sync::atomic::Ordering::Relaxed);
         let fence = m.create_fence(0).unwrap();
         let passes = [
             Pass::Blit(vec![BlitOp::Fill {
@@ -8246,7 +8345,7 @@ mod owed_tests {
             let at = |o: usize| unsafe { region.ptr.add(o) };
             let (word, copy, other) = (BIG, BIG + page_size(), BIG + 2 * page_size());
             let q = m.create_queue().unwrap();
-            q.1.set(false); // no residency sets: only Metal's hazard tracking orders the queue
+            q.1.store(false, std::sync::atomic::Ordering::Relaxed); // no residency sets: only Metal's hazard tracking orders the queue
             let fill = |o: usize, len: usize, value: u8| BlitOp::Fill {
                 dst: (&buf, at(o) as *const u8),
                 len,
@@ -8334,7 +8433,7 @@ mod owed_tests {
         // SAFETY: inside the region; the GPU is idle.
         let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
         let q = m.create_queue().unwrap();
-        q.1.set(true); // as with the pool's residency set: the order event is in play
+        q.1.store(true, std::sync::atomic::Ordering::Relaxed); // as with the pool's residency set: the order event is in play
         let fence = m.create_fence(0).unwrap();
         // 12 passes, three pieces of 4: pass n fills its own 8 bytes with n + 1.
         let passes: Vec<_> = (0..12u8)
@@ -8382,7 +8481,7 @@ mod owed_tests {
         // SAFETY: inside the region; the GPU is idle.
         let at = |o: usize| unsafe { region.ptr.add(o) };
         let q = m.create_queue().unwrap();
-        q.1.set(true); // as with the pool's residency set: the order event is in play
+        q.1.store(true, std::sync::atomic::Ordering::Relaxed); // as with the pool's residency set: the order event is in play
         let fence = m.create_fence(0).unwrap();
         let passes = [Pass::Blit(vec![
             BlitOp::Fill { dst: (&buf, at(64) as *const u8), len: 8, value: 0xAB },
@@ -8391,7 +8490,7 @@ mod owed_tests {
         let (s5, s7, s9) = ([(&fence, 5)], [(&fence, 7)], [(&fence, 9)]);
         let sub = |signals| PassSubmission { waits: &[], passes: &passes, signals };
         // The recovery a submission signalling the fence to 7 would owe, built as `submit_passes` does.
-        q.3.set(3);
+        q.3.store(3, std::sync::atomic::Ordering::Relaxed);
         let owed = Owed::new(&q, &sub(&s7), true);
         owed.recover();
         // SAFETY: bounds as above.
@@ -9509,7 +9608,7 @@ mod heap_set_tests {
         assert!(host.is_resident(), "stable host buffer joins aux_set");
         assert!(!host.pool);
         m.make_resident(&q, &[&pool]).unwrap();
-        assert!(q.1.get(), "pool+aux sets attach to the queue");
+        assert!(q.1.load(std::sync::atomic::Ordering::Relaxed), "pool+aux sets attach to the queue");
         assert!(m.aux_set.borrow().is_some());
         assert!(!m.names(&host, true), "aux-resident host buffer skips useResource");
         let aux = m.aux_set.borrow().clone().unwrap();

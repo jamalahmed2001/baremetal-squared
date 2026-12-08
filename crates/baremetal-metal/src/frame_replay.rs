@@ -699,7 +699,7 @@ fn drain_queue_gpu_ms(queue: &Queue) -> f64 {
         std::thread::sleep(Duration::from_millis(2));
         return cb_gpu_take_ms();
     };
-    let n = queue.3.get();
+    let n = queue.3.load(std::sync::atomic::Ordering::Relaxed);
     if n > 0 {
         cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), n);
     }
@@ -740,7 +740,7 @@ fn make_dispatch<'a>(
     };
     Some(Dispatch {
         pipeline: pipe,
-        root: RootArgs(root_ref),
+        root: RootArgs::from_bytes(root_ref),
         resources,
         heaps,
         heap_access: Default::default(),

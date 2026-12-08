@@ -266,6 +266,10 @@ type TwinDepth<T> = (usize, Rc<T>, Rc<T>, [usize; 3]);
 
 #[path = "descriptor_batch.rs"]
 mod descriptor_batch;
+#[cfg(target_os = "macos")]
+mod raw_generation;
+#[cfg(target_os = "macos")]
+mod raw_publish;
 #[path = "mirror_cache.rs"]
 mod mirror_cache;
 #[path = "note_written.rs"]
@@ -2029,6 +2033,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     front.flushed = true;
                 }
                 if pool_may_go(front.mark, |m| self.backend.work_done(m)) {
+                    #[cfg(target_os = "macos")]
+                    if !self.memory.released_backing_idle(&front.ids) {
+                        break;
+                    }
                     held.pop_front()
                 } else {
                     None
@@ -2339,9 +2347,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut buffers = self.buffers.borrow_mut();
         Ok(match buffers.entry(id) {
             std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
-            std::collections::hash_map::Entry::Vacant(e) => e
-                .insert(Rc::new(self.backend.wrap_title_memory(base as *mut u8, len)?))
-                .clone(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let buffer = Rc::new(self.backend.wrap_title_memory(base as *mut u8, len)?);
+                #[cfg(target_os = "macos")]
+                if self.backend.prepares_ready_packets()
+                    && let Some(pool) = self.memory.live_pool(id, base, len)
+                {
+                    let memory = Arc::downgrade(&self.memory);
+                    self.backend.register_pool_backing(
+                        &buffer,
+                        Box::new(move || memory.upgrade()?.pin_backing(&pool)),
+                    );
+                }
+                e.insert(buffer).clone()
+            }
         })
     }
 
@@ -6794,7 +6813,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     fn acquire_prep(&self, range_start: usize) -> Prep<B> {
         let mut p = self.prep_pool.borrow_mut().pop().unwrap_or_else(|| Prep {
-            root: RootArgs(Vec::with_capacity(256)),
+            root: RootArgs::from_bytes(Vec::with_capacity(256)),
             ps_root: None,
             bufs: Vec::with_capacity(8),
             vertex: Vec::new(),
@@ -6989,7 +7008,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                         if let Some(ps) = &b.ps {
                             let vs_args = std::mem::take(&mut p.root);
-                            p.root = RootArgs(self.root_buf_pool.borrow_mut().pop().unwrap_or_default());
+                            p.root = RootArgs::from_bytes(self.root_buf_pool.borrow_mut().pop().unwrap_or_default());
                             {
                                 #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTranslated);
                                 self.translated_args(
@@ -7740,6 +7759,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if super::frame_capture::capturing() {
             self.backend.record_frame_capture(&passes, gpu_waits.len(), signals.len());
         }
+        #[cfg(target_os = "macos")]
+        let submitted = if !self.backend.prepares_ready_packets() {
+            self.backend.submit_passes(
+                queue,
+                &PassSubmission {
+                    waits: &gpu_waits,
+                    passes: &passes,
+                    signals,
+                },
+            )
+        } else {
+            self.backend.submit_ready_passes(
+                queue,
+                &PassSubmission {
+                    waits: &gpu_waits,
+                    passes: &passes,
+                    signals,
+                },
+                !texture_writes.is_empty(),
+            )
+        };
+        #[cfg(not(target_os = "macos"))]
         let submitted = self.backend.submit_passes(
             queue,
             &PassSubmission {

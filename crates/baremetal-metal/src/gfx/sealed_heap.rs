@@ -42,6 +42,7 @@ struct Generation {
     _allocations: Box<[Res]>,
     _views: Box<[TextureObject]>,
     _samplers: Box<[SamplerObject]>,
+    _backing: Option<Box<dyn Send + Sync>>,
 }
 
 // SAFETY: The generation contains no Rust state shared with its writable heap. Metal handles
@@ -57,7 +58,40 @@ impl Drop for Generation {
     }
 }
 
+
+/// A fresh, never-published descriptor heap generation populated for a ready packet.
+pub struct WritableHeapGeneration(Heap);
+
+impl WritableHeapGeneration {
+    pub fn heap(&self) -> &Heap {
+        &self.0
+    }
+
+    pub fn into_heap(self) -> Heap {
+        self.0
+    }
+}
+
 impl Metal {
+    /// Allocate fresh storage for a raw descriptor generation before sealing it.
+    pub fn writable_raw_generation(
+        &self,
+        count: usize,
+        entries: &[crate::resources::BufferEntry<std::rc::Rc<crate::metal::Buffer>>],
+    ) -> Result<WritableHeapGeneration, String> {
+        use crate::resources::{HeapKind, ResourceBackend};
+        if count == 0
+            || count.checked_mul(super::ENTRY).is_none()
+            || entries.last().is_some_and(|entry| entry.index >= count)
+            || !entries.windows(2).all(|pair| pair[0].index < pair[1].index)
+        {
+            return Err("invalid writable descriptor generation slots".into());
+        }
+        let heap = self.create_heap_as(HeapKind::Resource, count, true)?;
+        self.write_buffer_batch(&heap, entries);
+        Ok(WritableHeapGeneration(heap))
+    }
+
     /// Consume a writable generation before its first GPU use. An already published heap or a
     /// heap whose residency could not be finalized is returned to the ordered path.
     pub fn seal_heap(&self, mut heap: Heap) -> Result<SealedHeap, Box<Heap>> {
@@ -134,11 +168,25 @@ impl Metal {
             _allocations: allocations.into_boxed_slice(),
             _views: views.into_boxed_slice(),
             _samplers: samplers,
+            _backing: None,
         })))
     }
 }
 
 impl SealedHeap {
+    /// Attach external memory ownership before sharing this generation with any reader.
+    pub fn retain_backing(
+        &mut self,
+        backing: impl Send + Sync + 'static,
+    ) -> Result<(), &'static str> {
+        let generation = Arc::get_mut(&mut self.0).ok_or("descriptor generation is shared")?;
+        if generation._backing.is_some() {
+            return Err("descriptor backing is already attached");
+        }
+        generation._backing = Some(Box::new(backing));
+        Ok(())
+    }
+
     pub fn kind(&self) -> HeapKind {
         self.0.kind
     }
@@ -160,6 +208,13 @@ impl SealedHeap {
     }
 
     /// Identity and read-only access of the allocation a pass can reach through this slot.
+    pub(super) fn retains_sampler(&self, id: u64) -> bool {
+        self.0
+            ._samplers
+            .iter()
+            .any(|sampler| super::resource_id(sampler.gpuResourceID()) == id)
+    }
+
     pub fn slot_allocation(&self, index: usize) -> Option<(usize, bool)> {
         self.entry_resource(index)
             .map(|(allocation, read_only)| (allocation.as_ptr() as usize, read_only))

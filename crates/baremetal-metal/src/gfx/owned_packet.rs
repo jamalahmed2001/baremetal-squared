@@ -3,6 +3,7 @@
 use super::{RenderPipeline, Res, SealedHeaps, Texture, pass_heaps};
 use crate::backend::{BarrierBefore, Dispatch, HeapAccess, HeapRange, RootArgs};
 use crate::metal::{Buffer, Fence, Metal, Pipeline, Queue};
+use crate::packet_backing::{self, Lease};
 use crate::resources::*;
 use objc2::Message;
 use objc2::rc::Retained;
@@ -13,6 +14,8 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+mod root_tables;
+
 type Capture<T> = Result<T, &'static str>;
 type BufferLocation = (usize, usize);
 
@@ -21,55 +24,15 @@ pub struct OwnedPassPacket {
     objects: Objects,
     passes: Vec<OwnedPass>,
     heaps: Vec<Vec<SealedHeaps>>,
+    backing: HashMap<usize, Lease>,
     waits: Vec<(Fence, u64)>,
     signals: Vec<(Fence, u64)>,
 }
 
 // SAFETY: The packet is transferred exclusively. Its Metal objects are retained, its wrapper
 // caches are independent, and the shared fence epoch state is protected by its mutex.
-// Each captured buffer retain keeps its backing allocation or deallocator lease alive.
+// Captured Metal objects and any required native pool pins cover every backing allocation.
 unsafe impl Send for OwnedPassPacket {}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Off,
-    Check,
-    Worker,
-}
-
-fn mode() -> Mode {
-    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match baremetal_core::switches::METAL_ENCODE_WORKER.var().as_deref() {
-        Ok("check") => Mode::Check,
-        Ok("1") => Mode::Worker,
-        _ => Mode::Off,
-    })
-}
-
-pub(super) fn ready_packet(work: &PassSubmission<'_, Metal>) -> Option<OwnedPassPacket> {
-    // Default off: one OnceLock load, then the ordered path unchanged.
-    if mode() == Mode::Off {
-        return None;
-    }
-    // MERGE_DRAWS attaches OnceCell variants on live pipelines; owned packets clone pipelines
-    // without those variants, so fall back to the ordered encoder while that switch is on.
-    if baremetal_core::switches::MERGE_DRAWS.on() {
-        return None;
-    }
-    let heaps = ready_generations(work)?;
-    let packet = OwnedPassPacket::capture(work, heaps).ok()?;
-    // `check` compares when a producer supplies generations; until then stay ordered.
-    if mode() == Mode::Check {
-        return None;
-    }
-    Some(packet)
-}
-
-fn ready_generations(_work: &PassSubmission<'_, Metal>) -> Option<Vec<Vec<SealedHeaps>>> {
-    // A1 supplies these after resolving the ready segment's descriptor words. Until that
-    // producer is installed, the caller keeps its queue position on the ordered path (#745).
-    None
-}
 
 impl OwnedPassPacket {
     pub fn capture(
@@ -79,7 +42,30 @@ impl OwnedPassPacket {
         let slices: Vec<_> = heaps.iter().map(Vec::as_slice).collect();
         pass_heaps::validate_generations(work.passes, &slices)
             .map_err(|_| "invalid ready descriptor generations")?;
-        let mut capture = Graph::default();
+        let annotated = |root: &RootArgs| root.has_tables();
+        if work.passes.iter().any(|pass| match pass {
+            Pass::Compute(commands) => commands.iter().any(|command| annotated(&command.root)),
+            Pass::Render(render) => render.draws.iter().any(|draw| {
+                annotated(&draw.root)
+                    || draw.fragment_root.as_ref().is_some_and(annotated)
+                    || draw.object_root.as_ref().is_some_and(annotated)
+            }),
+            _ => false,
+        }) {
+            return Err("mutable root tables need a ready Metal submission");
+        }
+        Self::capture_ready(work, heaps, HashMap::new())
+    }
+
+    pub(super) fn capture_ready(
+        work: &PassSubmission<'_, Metal>,
+        heaps: Vec<Vec<SealedHeaps>>,
+        backing: HashMap<usize, Lease>,
+    ) -> Capture<Self> {
+        let mut capture = Graph {
+            backing,
+            ..Graph::default()
+        };
         let passes = work
             .passes
             .iter()
@@ -91,17 +77,322 @@ impl OwnedPassPacket {
                 .map(|&(fence, value)| (fence.clone(), value))
                 .collect()
         };
+        let backing = std::mem::take(&mut capture.backing);
         Ok(Self {
             objects: capture.into(),
             passes,
             heaps,
+            backing,
             waits: fences(work.waits),
             signals: fences(work.signals),
         })
     }
 
+    pub(super) fn compare_ready(&self, work: &PassSubmission<'_, Metal>) -> (u64, u64) {
+        let mut compared = 1 + self.waits.len() as u64 + self.signals.len() as u64;
+        let mut differences = u64::from(
+            self.passes.len() != work.passes.len()
+                || self.waits.len() != work.waits.len()
+                || self.signals.len() != work.signals.len()
+                || self
+                    .waits
+                    .iter()
+                    .zip(work.waits)
+                    .chain(self.signals.iter().zip(work.signals))
+                    .any(|((a, av), (b, bv))| !a.same_timeline(b) || av != bv),
+        );
+        let backing_matches = |buffer: &Buffer| {
+            buffer.packet_owned
+                || self
+                    .backing
+                    .contains_key(&packet_backing::allocation_id(&buffer.buf))
+        };
+        let args_match =
+            |args: &Arguments, root: &RootArgs, buffers: &[&Buffer], access: HeapAccess<'_>| {
+                &args.root == root
+                    && args.resources.len() == buffers.len()
+                    && args.resources.iter().zip(buffers).all(|(&id, buffer)| {
+                        let owned = &self.objects.buffers[id];
+                        Retained::as_ptr(&owned.buf) == Retained::as_ptr(&buffer.buf)
+                            && owned.base == buffer.base
+                            && backing_matches(buffer)
+                    })
+                    && args.access.all_stages == access.all_stages
+                    && args.access.all_writes == access.all_writes
+                    && args.access.ranges == access.ranges
+            };
+        let same_texture = |id: usize, texture: &Texture| {
+            Retained::as_ptr(&self.objects.textures[id].tex) == Retained::as_ptr(&texture.tex)
+        };
+        let same_transfer_texture = |id, texture: &Texture| {
+            same_texture(id, texture)
+                && super::ready_packet::texture_buffer(texture.tex.clone()).is_none_or(|backing| {
+                    self.backing
+                        .contains_key(&packet_backing::allocation_id(&backing))
+                })
+        };
+        let same_buffer = |location, (buffer, address): (&Buffer, *const u8)| {
+            let (owned, owned_address) = self.objects.buffer(location);
+            Retained::as_ptr(&owned.buf) == Retained::as_ptr(&buffer.buf)
+                && owned_address == address
+                && backing_matches(buffer)
+        };
+        for (ready, current) in self.passes.iter().zip(work.passes) {
+            compared += 1;
+            let same = match (ready, current) {
+                (OwnedPass::Compute(ready), Pass::Compute(current)) => {
+                    compared += current.len() as u64;
+                    ready.len() == current.len()
+                        && ready.iter().zip(*current).all(|(a, b)| {
+                            args_match(&a.arguments, &b.root, &b.resources, b.heap_access)
+                                && Retained::as_ptr(&self.objects.compute[a.pipeline].0)
+                                    == Retained::as_ptr(&b.pipeline.0)
+                                && a.groups == b.groups
+                                && a.threads_per_group == b.threads_per_group
+                                && a.barrier_before == b.barrier_before
+                        })
+                }
+                (OwnedPass::Render(ready), Pass::Render(current)) => {
+                    compared += current.draws.len() as u64;
+                    ready.barrier_before == current.barrier_before
+                        && ready.color.len() == current.color.len()
+                        && ready
+                            .color
+                            .iter()
+                            .zip(&current.color)
+                            .all(|(&(id, clear), target)| {
+                                same_texture(id, target.texture)
+                                    && clear.map(|c| c.map(f64::to_bits))
+                                        == target.clear.map(|c| c.map(f64::to_bits))
+                            })
+                        && ready.depth.map(|(id, clear, stencil)| {
+                            (
+                                Retained::as_ptr(&self.objects.textures[id].tex),
+                                clear.map(f32::to_bits),
+                                stencil,
+                            )
+                        }) == current.depth.as_ref().map(|d| {
+                            (
+                                Retained::as_ptr(&d.texture.tex),
+                                d.clear.map(f32::to_bits),
+                                d.clear_stencil,
+                            )
+                        })
+                        && ready.draws.len() == current.draws.len()
+                        && ready.draws.iter().zip(&current.draws).all(|(a, b)| {
+                            args_match(&a.arguments, &b.root, &b.resources, b.heap_access)
+                                && a.fragment_root == b.fragment_root
+                                && Retained::as_ptr(&self.objects.render[a.pipeline].pso)
+                                    == Retained::as_ptr(&b.pipeline.pso)
+                                && a.vertex_buffers.len() == b.vertex_buffers.len()
+                                && a.vertex_buffers.iter().zip(&b.vertex_buffers).all(
+                                    |(&(slot, at), &(expected_slot, buffer, address))| {
+                                        let (owned, ptr) = self.objects.buffer(at);
+                                        slot == expected_slot
+                                            && ptr == address
+                                            && backing_matches(buffer)
+                                            && Retained::as_ptr(&owned.buf)
+                                                == Retained::as_ptr(&buffer.buf)
+                                    },
+                                )
+                                && a.index_buffer.map(|at| {
+                                    let (buffer, ptr) = self.objects.buffer(at);
+                                    (Retained::as_ptr(&buffer.buf), ptr)
+                                }) == b
+                                    .index_buffer
+                                    .map(|(buffer, ptr)| (Retained::as_ptr(&buffer.buf), ptr))
+                                && b.index_buffer
+                                    .is_none_or(|(buffer, _)| backing_matches(buffer))
+                        })
+                }
+                (
+                    OwnedPass::Clear {
+                        target,
+                        color,
+                        rects,
+                    },
+                    Pass::ClearColorRects {
+                        target: texture,
+                        color: value,
+                        rects: expected,
+                    },
+                ) => {
+                    same_texture(*target, texture)
+                        && color.map(f64::to_bits) == value.map(f64::to_bits)
+                        && rects.len() == expected.len()
+                        && rects.iter().zip(*expected).all(|(a, b)| {
+                            [a.left, a.top, a.right, a.bottom] == [b.left, b.top, b.right, b.bottom]
+                        })
+                }
+                (OwnedPass::Blit(ready), Pass::Blit(current)) => {
+                    compared += current.len() as u64;
+                    ready.len() == current.len()
+                        && ready.iter().zip(current).all(|(a, b)| match (a, b) {
+                            (
+                                OwnedBlit::Copy { src, dst, len },
+                                BlitOp::Copy {
+                                    src: s,
+                                    dst: d,
+                                    len: n,
+                                },
+                            ) => same_buffer(*src, *s) && same_buffer(*dst, *d) && len == n,
+                            (
+                                OwnedBlit::CopyBufferToTexture {
+                                    src,
+                                    dst,
+                                    len,
+                                    row_pitch,
+                                    slice_pitch,
+                                    size,
+                                    dst_mip,
+                                    dst_slice,
+                                    dst_origin,
+                                },
+                                BlitOp::CopyBufferToTexture {
+                                    src: s,
+                                    dst: d,
+                                    len: n,
+                                    row_pitch: row,
+                                    slice_pitch: slice,
+                                    size: dims,
+                                    dst_mip: mip,
+                                    dst_slice: layer,
+                                    dst_origin: origin,
+                                },
+                            ) => {
+                                same_buffer(*src, *s)
+                                    && same_transfer_texture(*dst, d)
+                                    && (
+                                        len,
+                                        row_pitch,
+                                        slice_pitch,
+                                        size,
+                                        dst_mip,
+                                        dst_slice,
+                                        dst_origin,
+                                    ) == (n, row, slice, dims, mip, layer, origin)
+                            }
+                            (
+                                OwnedBlit::CopyTextureToBuffer {
+                                    src,
+                                    dst,
+                                    len,
+                                    row_pitch,
+                                    slice_pitch,
+                                    size,
+                                    src_mip,
+                                    src_slice,
+                                    src_origin,
+                                },
+                                BlitOp::CopyTextureToBuffer {
+                                    src: s,
+                                    dst: d,
+                                    len: n,
+                                    row_pitch: row,
+                                    slice_pitch: slice,
+                                    size: dims,
+                                    src_mip: mip,
+                                    src_slice: layer,
+                                    src_origin: origin,
+                                },
+                            ) => {
+                                same_transfer_texture(*src, s)
+                                    && same_buffer(*dst, *d)
+                                    && (
+                                        len,
+                                        row_pitch,
+                                        slice_pitch,
+                                        size,
+                                        src_mip,
+                                        src_slice,
+                                        src_origin,
+                                    ) == (n, row, slice, dims, mip, layer, origin)
+                            }
+                            (
+                                OwnedBlit::CopyTexture {
+                                    src,
+                                    src_mip,
+                                    src_slice,
+                                    src_origin,
+                                    size,
+                                    dst,
+                                    dst_mip,
+                                    dst_slice,
+                                    dst_origin,
+                                },
+                                BlitOp::CopyTexture {
+                                    src: s,
+                                    src_mip: sm,
+                                    src_slice: ss,
+                                    src_origin: so,
+                                    size: n,
+                                    dst: d,
+                                    dst_mip: dm,
+                                    dst_slice: ds,
+                                    dst_origin: do_,
+                                },
+                            ) => {
+                                same_transfer_texture(*src, s)
+                                    && same_transfer_texture(*dst, d)
+                                    && (
+                                        src_mip, src_slice, src_origin, size, dst_mip, dst_slice,
+                                        dst_origin,
+                                    ) == (sm, ss, so, n, dm, ds, do_)
+                            }
+                            (
+                                OwnedBlit::Fill { dst, len, value },
+                                BlitOp::Fill {
+                                    dst: d,
+                                    len: n,
+                                    value: v,
+                                },
+                            ) => same_buffer(*dst, *d) && (len, value) == (n, v),
+                            (
+                                OwnedBlit::CopyDepthPlane {
+                                    texture,
+                                    mip,
+                                    stencil,
+                                    to_texture,
+                                    color,
+                                    size,
+                                    row_pitch,
+                                },
+                                BlitOp::CopyDepthPlane {
+                                    texture: t,
+                                    mip: m,
+                                    stencil: s,
+                                    to_texture: to,
+                                    color: c,
+                                    size: sz,
+                                    row_pitch: row,
+                                },
+                            ) => {
+                                same_transfer_texture(*texture, t)
+                                    && same_transfer_texture(*color, c)
+                                    && (mip, stencil, to_texture, size, row_pitch)
+                                        == (m, s, to, sz, row)
+                            }
+                            _ => false,
+                        })
+                }
+                _ => false,
+            };
+            differences += u64::from(!same);
+        }
+        (compared, differences)
+    }
+
     /// The caller holds the queue's ordered admission through submission.
     pub fn submit(self, metal: &Metal, queue: &Queue) -> Result<(), SubmitFailure> {
+        let _ordered = super::encode_worker::ordered();
+        self.submit_on_worker(metal, queue)
+    }
+
+    pub(super) fn submit_on_worker(
+        self,
+        metal: &Metal,
+        queue: &Queue,
+    ) -> Result<(), SubmitFailure> {
         let objects = &self.objects;
         let computed: Vec<Vec<Dispatch<'_, Metal>>> = self
             .passes
@@ -164,7 +455,7 @@ impl OwnedPassPacket {
             .map(|(fence, value)| (fence, *value))
             .collect();
         let heaps: Vec<_> = self.heaps.iter().map(Vec::as_slice).collect();
-        let keep = Arc::new(objects.gpu_lease());
+        let keep = Arc::new(objects.gpu_lease(self.backing.into_values().collect()));
         metal.submit_passes_inner::<true>(
             queue,
             &PassSubmission {
@@ -211,6 +502,7 @@ struct Graph {
     textures: Store<Texture>,
     compute: Store<Pipeline>,
     render: Store<RenderPipeline>,
+    backing: HashMap<usize, Lease>,
 }
 
 struct Objects {
@@ -223,9 +515,10 @@ struct Objects {
 pub(super) struct GpuLease {
     _resources: Vec<Res>,
     _samplers: Vec<Retained<ProtocolObject<dyn MTLSamplerState>>>,
+    _backing: Vec<Lease>,
 }
 
-// SAFETY: The lease only keeps retained Metal objects alive through completion.
+// SAFETY: The lease only keeps retained Metal objects and thread-safe pool pins alive.
 unsafe impl Send for GpuLease {}
 unsafe impl Sync for GpuLease {}
 
@@ -259,7 +552,7 @@ impl Objects {
         (buffer, buffer.base.wrapping_add(offset))
     }
 
-    fn gpu_lease(&self) -> GpuLease {
+    fn gpu_lease(&self, backing: Vec<Lease>) -> GpuLease {
         let mut resources: Vec<Res> = self
             .buffers
             .iter()
@@ -287,6 +580,7 @@ impl Objects {
         GpuLease {
             _resources: resources,
             _samplers: samplers,
+            _backing: backing,
         }
     }
 }
@@ -303,21 +597,30 @@ impl Texture {
     }
 }
 
+pub(super) fn snapshot_buffer(buffer: &Buffer) -> Buffer {
+    Buffer {
+        buf: buffer.buf.clone(),
+        base: buffer.base,
+        pool: false,
+        packet_owned: true,
+        root_table: buffer.root_table,
+        _compute_pool_range: None,
+        gpu: buffer.gpu.clone(),
+        resident: Default::default(),
+        views: Default::default(),
+    }
+}
+
 impl Graph {
     fn buffer(&mut self, buffer: &Buffer) -> Capture<usize> {
-        if !buffer.packet_owned {
+        if !buffer.packet_owned
+            && !self
+                .backing
+                .contains_key(&packet_backing::allocation_id(&buffer.buf))
+        {
             return Err("Metal buffer requires an external backing lease");
         }
-        Ok(self.buffers.retain(buffer, || Buffer {
-            buf: buffer.buf.clone(),
-            base: buffer.buf.contents().as_ptr().cast(),
-            pool: false,
-            _compute_pool_range: None,
-            packet_owned: true,
-            gpu: buffer.gpu.clone(),
-            resident: Default::default(),
-            views: Default::default(),
-        }))
+        Ok(self.buffers.retain(buffer, || snapshot_buffer(buffer)))
     }
 
     fn location(&mut self, buffer: &Buffer, address: *const u8) -> Capture<BufferLocation> {
@@ -337,9 +640,6 @@ struct Access {
     all_stages: u8,
     all_writes: bool,
     ranges: Vec<HeapRange>,
-    ranges_complete: bool,
-    guest_descriptors: bool,
-    buffer_only: bool,
 }
 
 impl From<HeapAccess<'_>> for Access {
@@ -348,9 +648,6 @@ impl From<HeapAccess<'_>> for Access {
             all_stages: access.all_stages,
             all_writes: access.all_writes,
             ranges: access.ranges.to_vec(),
-            ranges_complete: access.ranges_complete,
-            guest_descriptors: access.guest_descriptors,
-            buffer_only: access.buffer_only,
         }
     }
 }
@@ -361,10 +658,10 @@ impl Access {
             all_stages: self.all_stages,
             all_writes: self.all_writes,
             ranges: &self.ranges,
-            ranges_complete: self.ranges_complete,
-            guest_descriptors: self.guest_descriptors,
-            buffer_only: self.buffer_only,
-        }
+         ranges_complete: false,
+                guest_descriptors: false,
+                buffer_only: false,
+            }
     }
 }
 
@@ -677,10 +974,10 @@ enum OwnedBlit {
     },
     CopyDepthPlane {
         texture: usize,
-        color: usize,
         mip: usize,
         stencil: bool,
         to_texture: bool,
+        color: usize,
         size: [usize; 2],
         row_pitch: usize,
     },
@@ -764,18 +1061,18 @@ impl OwnedBlit {
             },
             BlitOp::CopyDepthPlane {
                 texture,
-                color,
                 mip,
                 stencil,
                 to_texture,
+                color,
                 size,
                 row_pitch,
             } => Self::CopyDepthPlane {
                 texture: graph.texture(texture),
-                color: graph.texture(color),
                 mip: *mip,
                 stencil: *stencil,
                 to_texture: *to_texture,
+                color: graph.texture(color),
                 size: *size,
                 row_pitch: *row_pitch,
             },
@@ -859,18 +1156,18 @@ impl OwnedBlit {
             },
             Self::CopyDepthPlane {
                 texture,
-                color,
                 mip,
                 stencil,
                 to_texture,
+                color,
                 size,
                 row_pitch,
             } => BlitOp::CopyDepthPlane {
                 texture: &objects.textures[*texture],
-                color: &objects.textures[*color],
                 mip: *mip,
                 stencil: *stencil,
                 to_texture: *to_texture,
+                color: &objects.textures[*color],
                 size: *size,
                 row_pitch: *row_pitch,
             },
@@ -946,7 +1243,6 @@ mod tests {
             OwnedPassPacket::capture(&work, vec![vec![]]).err(),
             Some("Metal buffer requires an external backing lease")
         );
-        assert!(ready_packet(&work).is_none());
         let queue = metal.create_queue().unwrap();
         metal.submit_passes(&queue, &work).unwrap();
         assert!(metal.wait(&fence, 1, 2_000));

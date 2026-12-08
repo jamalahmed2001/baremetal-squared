@@ -3,6 +3,11 @@
 use super::*;
 
 impl Heap {
+    pub fn argument_allocation(&self, index: usize) -> Option<usize> {
+        self.entry_resource(index)
+            .map(|resource| resource.as_ptr().cast::<()>() as usize)
+    }
+
     pub fn argument_words(&self, index: usize) -> [u64; 3] {
         assert!(index < self.count);
         // SAFETY: the checked slot is live and the title excludes writes during use.
@@ -28,6 +33,11 @@ impl Heap {
 }
 
 impl Metal {
+    pub fn buffer_allocation_identity(&self, buffer: &Buffer) -> usize {
+        let allocation = ProtocolObject::from_ref(&*buffer.buf);
+        (allocation as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize
+    }
+
     pub(super) fn bind_dense_buffer(
         &self,
         heap: &Heap,

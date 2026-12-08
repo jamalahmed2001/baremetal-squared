@@ -303,7 +303,7 @@ mod tests {
         };
         let dispatch = |groups, heaps| Dispatch {
             pipeline: &compute,
-            root: RootArgs(64_u32.to_ne_bytes().to_vec()),
+            root: RootArgs::from_bytes(64_u32.to_ne_bytes().to_vec()),
             resources: vec![],
             heaps,
             heap_access: HeapAccess {
