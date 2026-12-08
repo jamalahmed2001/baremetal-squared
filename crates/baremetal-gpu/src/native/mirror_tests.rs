@@ -4957,13 +4957,19 @@ fn foreign_and_empty_records_fast_path_in_classify_changes() {
     let roots = [Some(Root::Table(heap.clone(), 0))];
     let binding = Binding { table_entries: vec![(0, 4)], ..Binding::default() };
     h.remirror_tables(&roots, Some(&binding));
-    assert!(heap.pending_mirror.borrow().contains_key(&1));
+    // quick_run leaves Foreign pending; the next classify promotes it to a durable nothing stamp.
+    h.remirror_tables(&roots, Some(&binding));
+    assert!(heap.mirrored.borrow().get(&1).is_some_and(|s| s.memory_free && s.fixed_null));
+    assert!(!heap.pending_mirror.borrow().contains_key(&1));
     assert!(!heap.pending_mirror.borrow().contains_key(&2));
 
-    // Overwriting a foreign record with another foreign record leaves zeroed side tables untouched.
+    // Overwriting a foreign record with another foreign record leaves zeroed side tables untouched
+    // and does not remirror (nothing stays nothing).
+    let writes_before = h.backend.writes.get();
     records[1][..3].copy_from_slice(&[0xCAFE_BABE, 1, 2]);
     h.remirror_tables(&roots, Some(&binding));
-    assert_eq!(heap.pending_mirror.borrow().get(&1).map(|p| p.0), Some(record_at(start + 32)));
+    assert_eq!(h.backend.writes.get(), writes_before, "foreign→foreign must not remirror");
+    assert!(heap.mirrored.borrow().contains_key(&1));
     let addresses = heap.addresses.borrow();
     // SAFETY: slot 1's 8 dwords were initialized by Pages::new.
     let addr_words = unsafe { std::slice::from_raw_parts(addresses.as_ref().unwrap().ptr().cast::<u32>().add(8), 8) };

@@ -3743,7 +3743,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         stale.clear();
         let mut to_clear = std::mem::take(&mut *self.guest_clear.borrow_mut());
         to_clear.clear();
-        let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes();
+        let mut promote_nothing = Vec::new();
         let need_tables = heap.addresses.borrow().is_some() || heap.strides.borrow().is_some();
         for index in indices {
             let (record, _, guest) = record_of(index);
@@ -3783,8 +3783,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             let current = match stamps.get(index) {
                 Some(stamp) => {
-                    same_record(&stamp.record, &record)
+                    if same_record(&stamp.record, &record)
                         && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
+                    {
+                        true
+                    } else if stamp.memory_free
+                        && stamp.resources.is_none()
+                        && !crate::descriptor::is_view_record(stamp.record)
+                        && !crate::descriptor::is_view_record(record)
+                    {
+                        // Durable nothing: foreign/empty stays nothing across byte churn and epochs.
+                        true
+                    } else {
+                        false
+                    }
                 }
                 // Empty records with no stamp are current; avoid same_record call + pending lookup.
                 None => !cleared_guest && record == [0; 12],
@@ -3800,6 +3812,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 && res == dependencies.resources)
                     });
                 if pending_current {
+                    // Promote quick_run's pending nothing to a durable stamp once (cursor skip next time).
+                    if !crate::descriptor::is_view_record(record) && stamps.get(index).is_none() {
+                        promote_nothing.push((index, record));
+                    }
                     continue;
                 }
                 let kind = if record == [0; 12] {
@@ -3833,6 +3849,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.clear_guest_entry(heap, index);
         }
         self.forget_guest_stamps(heap, &stale);
+        for &(index, record) in &promote_nothing {
+            let mut stamp = self.quick_stamp(record, dependencies.memory, dependencies.resources, None);
+            stamp.memory_free = true;
+            stamp.fixed_null = true;
+            heap.mark_mirrored(index, stamp);
+        }
         stale.clear();
         to_clear.clear();
         *self.guest_stale.borrow_mut() = stale;
@@ -3890,6 +3912,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     && self.mirror_cache.borrow().contains_key(&record)
                 {
                     return None;
+                }
+                // Foreign/empty: stamp as durable nothing so later scans skip via the stamp cursor
+                // (not pending HashMap) and table certification sees a completed mirror.
+                if !crate::descriptor::is_view_record(record) {
+                    let already = heap.mirrored.borrow().get(&index).is_some_and(|s| {
+                        s.memory_free
+                            && s.resources.is_none()
+                            && !crate::descriptor::is_view_record(s.record)
+                    });
+                    if !already {
+                        Self::forget_entry(heap, index);
+                        tables(words);
+                        self.count_quick(record, Some(kind), false);
+                    }
+                    let mut stamp = self.quick_stamp(record, memory, epoch, None);
+                    stamp.memory_free = true;
+                    stamp.fixed_null = true;
+                    heap.mark_mirrored(index, stamp);
+                    return Some(Ok(true));
                 }
                 Self::forget_entry(heap, index);
                 tables(words);
@@ -5114,6 +5155,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return;
         }
         let memory = self.memory.generation();
+        let resources_epoch = self.resources_epoch.get();
         type TypedSpec = (u64, u32, Format, bool);
         type PendingTyped = (usize, [u8; 12], Option<TypedSpec>);
         // A batch's cache misses, decoded under one lock of the view table (#13), not one lock
@@ -5121,11 +5163,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // most entries hit, so decoding them all cost more than the locks it saved.
         let decode_typed = |h: &NativeHeap<B>, indices: &[usize], out: &mut Vec<PendingTyped>| {
             out.clear();
+            if indices.is_empty() {
+                return;
+            }
+            // One readability check and generation snapshot per heap drain, not per slot.
+            let loads = self.records_readable(h);
+            let step = Self::step(h.kind);
             for &index in indices {
-                // The title supplied this live slot, and must not rewrite it while its command is
-                // being prepared. entry_record bounds the index and reads only a readable heap.
-                let record = self.entry_record(h, index);
-                if self.cached_typed(h, index, record, memory, self.resources_epoch.get()) {
+                let record = if index >= h.count {
+                    [0; 12]
+                } else if loads {
+                    let handle = h.start + index as u64 * step;
+                    // SAFETY: `loads` came from `records_readable` over the whole heap.
+                    unsafe { record_loaded(handle) }
+                } else {
+                    self.entry_record(h, index)
+                };
+                if self.cached_typed(h, index, record, memory, resources_epoch) {
                     self.publish_inplace(
                         h,
                         index,
@@ -5154,7 +5208,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let promote = |h: &NativeHeap<B>, (index, record, typed): PendingTyped| {
             let Some((addr, size, format, writable)) = typed else { return };
-            if self.cached_typed(h, index, record, memory, self.resources_epoch.get()) {
+            if self.cached_typed(h, index, record, memory, resources_epoch) {
                 self.publish_inplace(
                     h,
                     index,
@@ -5250,6 +5304,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 .ok_or_else(|| PrepError::never_set(slot))
         };
         let mut args = std::mem::take(&mut p.root);
+        let _ = args.take_tables();
         // Every draw and dispatch comes here (a draw twice, with its pixel stage): the user data is
         // written in place in one reservation, with no scratch vector, second copy or regrowth
         // for the view addresses after it (about 6.5 ms a world frame went to this loop, #23).
@@ -5405,17 +5460,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return self.root_view(heap, a);
         }
         let key = (a, heap.count);
+        let generation = self.memory.generation();
+        let epoch = self.contract.borrow().pairs.epoch;
         {
             let mut memo = self.args_memo.borrow_mut();
-            memo.revalidate(self.memory.generation(), self.contract.borrow().pairs.epoch);
+            memo.revalidate(generation, epoch);
             if let Some(&hit) = memo.views.get(&key) {
                 return hit;
             }
         }
         let found = self.root_view(heap, a);
         // A new pair slot is taken without an epoch change, so the epoch it is kept under is read after.
+        let generation = self.memory.generation();
+        let epoch = self.contract.borrow().pairs.epoch;
         let mut memo = self.args_memo.borrow_mut();
-        memo.revalidate(self.memory.generation(), self.contract.borrow().pairs.epoch);
+        memo.revalidate(generation, epoch);
         memo.views.insert(key, found);
         found
     }
@@ -6828,11 +6887,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             heap_ranges_complete: true,
         });
         p.root.0.clear();
-        if let Some(ps) = p.ps_root.take() {
-            let mut buf = ps.0;
-            buf.clear();
-            if buf.capacity() > 0 {
-                self.root_buf_pool.borrow_mut().push(buf);
+        let _ = p.root.take_tables();
+        if let Some(mut ps) = p.ps_root.take() {
+            ps.0.clear();
+            let _ = ps.take_tables();
+            if ps.0.capacity() > 0 {
+                self.root_buf_pool.borrow_mut().push(ps.0);
             }
         }
         p.bufs.clear();
@@ -6854,11 +6914,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut roots = self.root_buf_pool.borrow_mut();
         for mut p in preps {
             p.root.0.clear();
-            if let Some(ps) = p.ps_root.take() {
-                let mut buf = ps.0;
-                buf.clear();
-                if buf.capacity() > 0 {
-                    roots.push(buf);
+            let _ = p.root.take_tables();
+            if let Some(mut ps) = p.ps_root.take() {
+                ps.0.clear();
+                let _ = ps.take_tables();
+                if ps.0.capacity() > 0 {
+                    roots.push(ps.0);
                 }
             }
             p.bufs.clear();

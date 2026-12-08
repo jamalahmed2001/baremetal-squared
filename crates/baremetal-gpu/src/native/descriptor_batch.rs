@@ -271,7 +271,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         &mut writes,
                         &mut check,
                     ) {
-                        blocked.push(index..index + 1);
+                        blocked.push(index);
                     }
                 }
             }
@@ -282,20 +282,43 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if self.batch_dependencies() != dependencies {
                 continue;
             }
+            // Texture / General slots stay ordered so remirror revisits only them. Foreign and
+            // buffer slots already staged here must not force a full-span rescan every draw.
+            blocked.sort_unstable();
+            blocked.dedup();
+            for &index in &blocked {
+                if let Err(at) = ordered.binary_search(&index) {
+                    ordered.insert(at, index);
+                }
+            }
             for span in spans {
-                let first = blocked.partition_point(|bad| bad.end <= span.start);
-                if blocked.get(first).is_some_and(|bad| bad.start < span.end) {
+                let table = (heap.start, identity, span.start, span.end);
+                let lo = ordered.partition_point(|&i| i < span.start);
+                let hi = ordered.partition_point(|&i| i < span.end);
+                if checking {
+                    check.covered.insert(table, lo..hi);
                     continue;
                 }
-                let table = (heap.start, identity, span.start, span.end);
-                let typed = ordered.partition_point(|&i| i < span.start)
-                    ..ordered.partition_point(|&i| i < span.end);
-                if checking {
-                    check.covered.insert(table, typed);
-                } else if typed.is_empty() {
+                if lo == hi {
                     self.clean_tables.mark(table, dependencies);
-                } else {
-                    self.clean_tables.mark_partial(table, dependencies, typed);
+                    continue;
+                }
+                self.clean_tables.mark_partial(table, dependencies, lo..hi);
+                // mark_partial cuts the whole span out of clean ranges. Re-certify the gaps
+                // around ordered slots so an overlapping fully-batched table (e.g. 0..16 next to
+                // a texture at 20 in 8..24) stays clean for remirror.
+                let mut from = span.start;
+                for &index in &ordered[lo..hi] {
+                    if from < index {
+                        self.clean_tables.mark(
+                            (heap.start, identity, from, index),
+                            dependencies,
+                        );
+                    }
+                    from = index + 1;
+                }
+                if from < span.end {
+                    self.clean_tables.mark((heap.start, identity, from, span.end), dependencies);
                 }
             }
             if !ordered.is_empty() {
