@@ -42,6 +42,7 @@ struct Generation {
     set_lock: Option<Arc<Mutex<()>>>,
     named_override: Option<(usize, usize)>,
     requested: bool,
+    guest_active: bool,
     _allocations: Box<[Res]>,
     _views: Box<[TextureObject]>,
     _samplers: Box<[SamplerObject]>,
@@ -174,6 +175,7 @@ impl Metal {
             set_lock: None,
             named_override: None,
             requested: heap.requested,
+            guest_active: false,
             _allocations: allocations.into_boxed_slice(),
             _views: views.into_boxed_slice(),
             _samplers: samplers,
@@ -207,6 +209,7 @@ impl Metal {
             set_lock: Some(heap.set_lock.clone()),
             named_override: Some((heap.named_entries(), heap.named_allocations())),
             requested: false,
+            guest_active: heap.guest.has_active(),
             _allocations: Box::default(),
             _views: Box::default(),
             _samplers: Box::default(),
@@ -231,6 +234,14 @@ impl SealedHeap {
 
     pub fn kind(&self) -> HeapKind {
         self.0.kind
+    }
+
+    pub(super) fn count(&self) -> usize {
+        self.0.count
+    }
+
+    pub(super) fn guest_active(&self) -> bool {
+        self.0.guest_active
     }
 
     /// The address used by the ordered recorder remains valid for this generation.

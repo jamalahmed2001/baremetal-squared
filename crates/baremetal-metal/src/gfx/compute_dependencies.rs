@@ -1,30 +1,32 @@
 //! Elide a title barrier only when two waves can run together (#681).
 
+use super::SealedHeaps;
 use super::compute_barriers::{DependencyMode, dependency_mode, track_compute_hazards};
 use crate::backend::{BarrierBefore, ComputeBackend, Dispatch};
 use crate::frame_time::{self, Metric};
 use crate::metal::Metal;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::MTLBuffer;
-use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::rc::{Rc, Weak};
+use std::sync::{LazyLock, RwLock};
 
-type Pools = RefCell<BTreeMap<u64, (u64, u64)>>;
+/// Shared across the main `Metal` instance and the background encode worker's `Metal::new()`
+/// so `BAREMETAL_COMPUTE_DEP_BARRIERS=1` resolves pool ranges when `METAL_ENCODE_WORKER=1`.
+static GLOBAL_POOLS: LazyLock<RwLock<BTreeMap<u64, (u64, u64)>>> =
+    LazyLock::new(|| RwLock::new(BTreeMap::new()));
 
 #[derive(Default)]
-pub(crate) struct PoolRanges(OnceCell<Rc<Pools>>);
+pub(crate) struct PoolRanges;
 
 pub(crate) struct PoolRange {
-    pools: Weak<Pools>,
     gpu: u64,
 }
 
 impl Drop for PoolRange {
     fn drop(&mut self) {
-        if let Some(pools) = self.pools.upgrade() {
-            pools.borrow_mut().remove(&self.gpu);
+        if let Ok(mut pools) = GLOBAL_POOLS.write() {
+            pools.remove(&self.gpu);
         }
     }
 }
@@ -46,19 +48,18 @@ impl PoolRanges {
             return None;
         }
         let end = gpu.checked_add(len as u64)?;
-        let pools = self.0.get_or_init(Rc::default);
-        pools.borrow_mut().insert(gpu, (end, base as u64));
-        Some(PoolRange {
-            pools: Rc::downgrade(pools),
-            gpu,
-        })
+        GLOBAL_POOLS
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(gpu, (end, base as u64));
+        Some(PoolRange { gpu })
     }
 
     pub(super) fn resolve(&self, gpu: u64, len: u64) -> Option<Range<u64>> {
         if len == 0 {
             return None;
         }
-        let pools = self.0.get()?.borrow();
+        let pools = GLOBAL_POOLS.read().unwrap_or_else(|e| e.into_inner());
         let (&base, &(end, backing)) = pools.range(..=gpu).next_back()?;
         if gpu.checked_add(len)? > end {
             return None;
@@ -76,7 +77,13 @@ struct Wave {
 }
 
 impl Wave {
-    fn add_dispatch(&mut self, metal: &Metal, d: &Dispatch<'_, Metal>) -> Option<()> {
+    fn add_dispatch<const SEALED: bool>(
+        &mut self,
+        metal: &Metal,
+        d: &Dispatch<'_, Metal>,
+        dispatches: &[Dispatch<'_, Metal>],
+        sealed: &[SealedHeaps],
+    ) -> Option<()> {
         let access = d.heap_access;
         // Root buffers carry residency, with no read/write classification or view lengths.
         if access.all_writes
@@ -88,8 +95,7 @@ impl Wave {
             return None;
         }
         for range in access.ranges {
-            let heap = d.heaps.resource?;
-            if range.start > range.end || range.end > heap.count || !d.pipeline.2 {
+            if !d.pipeline.2 || range.start > range.end {
                 return None;
             }
             let out = if range.writes {
@@ -97,13 +103,34 @@ impl Wave {
             } else {
                 &mut self.reads
             };
-            for index in range.start..range.end {
-                let [gpu, texture, size] = heap.effective_argument_words(index)?;
-                if texture != 0 || size > u64::from(u32::MAX) {
+            if SEALED {
+                let cmd_idx = dispatches.iter().position(|x| std::ptr::eq(x, d))?;
+                let heap = sealed.get(cmd_idx)?.resource()?;
+                if heap.guest_active() || range.end > heap.count() {
                     return None;
                 }
-                if size != 0 {
-                    out.push(metal.compute_pool_ranges.resolve(gpu, size)?);
+                for index in range.start..range.end {
+                    let [gpu, texture, size] = heap.descriptor_words(index)?;
+                    if texture != 0 || size > u64::from(u32::MAX) {
+                        return None;
+                    }
+                    if size != 0 {
+                        out.push(metal.compute_pool_ranges.resolve(gpu, size)?);
+                    }
+                }
+            } else {
+                let heap = d.heaps.resource?;
+                if range.end > heap.count {
+                    return None;
+                }
+                for index in range.start..range.end {
+                    let [gpu, texture, size] = heap.effective_argument_words(index)?;
+                    if texture != 0 || size > u64::from(u32::MAX) {
+                        return None;
+                    }
+                    if size != 0 {
+                        out.push(metal.compute_pool_ranges.resolve(gpu, size)?);
+                    }
                 }
             }
         }
@@ -147,9 +174,14 @@ impl Wave {
     }
 }
 
-pub(super) fn plan(metal: &Metal, active: &mut [(&Dispatch<'_, Metal>, BarrierBefore)]) {
+pub(super) fn plan<const SEALED: bool>(
+    metal: &Metal,
+    active: &mut [(&Dispatch<'_, Metal>, BarrierBefore)],
+    dispatches: &[Dispatch<'_, Metal>],
+    sealed: &[SealedHeaps],
+) {
     let skippable = plan_waves(dependency_mode(), active, |wave, dispatch| {
-        wave.add_dispatch(metal, dispatch).is_some()
+        wave.add_dispatch::<SEALED>(metal, dispatch, dispatches, sealed).is_some()
     });
     if skippable != 0 {
         frame_time::count(Metric::ComputeBarriersSkippable, skippable);
@@ -267,14 +299,19 @@ mod tests {
 
     #[test]
     fn compute_dependencies_resolve_only_complete_canonical_pool_ranges() {
-        let pools = PoolRanges(OnceCell::from(Rc::new(RefCell::new(BTreeMap::from([
-            (100, (200, 1000)),
-            (400, (500, 1000)),
-        ])))));
+        let saved = {
+            let mut g = GLOBAL_POOLS.write().unwrap_or_else(|e| e.into_inner());
+            let prev = std::mem::take(&mut *g);
+            g.insert(100, (200, 1000));
+            g.insert(400, (500, 1000));
+            prev
+        };
+        let pools = PoolRanges;
         assert_eq!(pools.resolve(110, 10), Some(1010..1020));
         assert_eq!(pools.resolve(410, 10), Some(1010..1020));
         assert_eq!(pools.resolve(190, 11), None);
         assert_eq!(pools.resolve(210, 10), None);
         assert_eq!(pools.resolve(100, 0), None);
+        *GLOBAL_POOLS.write().unwrap_or_else(|e| e.into_inner()) = saved;
     }
 }

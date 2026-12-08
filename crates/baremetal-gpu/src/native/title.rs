@@ -15,7 +15,7 @@
 use super::host::NativeHost;
 use super::list::{Binding, ComputePso, NativeList};
 use super::memory::PoolTable;
-use crate::hold::{Held, HoldKind, Item, ValueWait, World};
+use crate::hold::{CoalescedWorld, Held, HoldKind, Item, ValueWait};
 use baremetal_core::fast_hash::{HashMap, HashSet};
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -1131,29 +1131,46 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let trace_heap = super::textures::bake::tracing_heap_draws();
         #[cfg(target_os = "macos")]
         let mut executed: Vec<Vec<Rc<NativeList<B>>>> = Vec::new();
-        let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>| {
+        let actions_cell = std::cell::RefCell::new(std::mem::take(actions));
+        let queues_cell = std::cell::RefCell::new(std::mem::take(queues));
+        let can_attach_signal = |queue: usize, token: usize| -> bool {
+            let acts = actions_cell.borrow();
+            let Some(QueuedAction::Signal(q_action, _, _)) = acts.get(&token) else {
+                return false;
+            };
+            let qs = queues_cell.borrow();
+            qs.get(&queue).is_some_and(|q| Rc::ptr_eq(q, q_action))
+        };
+        let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>, attached_tokens: &[usize]| -> bool {
             stats.pieces += 1;
             // A queue the title released while its work was held, or one that could not be made
             // when the work came, is made now: dropped, the work lost its value writes (#532).
-            let q = match queues.get(&queue) {
-                Some(q) => q.clone(),
-                None => match host.backend.create_queue() {
-                    Ok(q) => queues.entry(queue).or_insert(Rc::new(q)).clone(),
-                    Err(e) => {
-                        // Never reaches the GPU: paid on the CPU, as a submission that never
-                        // committed is (`NativeHost::execute`).
-                        let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
-                        let paid = host.pay_fills_on_cpu(&refs);
-                        stats.refused += 1;
-                        tracing::warn!(error = %e, paid, "title work has no backend queue; its value writes were paid on the CPU");
-                        return;
-                    }
-                },
+            let q = {
+                let mut qs = queues_cell.borrow_mut();
+                match qs.get(&queue) {
+                    Some(q) => q.clone(),
+                    None => match host.backend.create_queue() {
+                        Ok(q) => qs.entry(queue).or_insert(Rc::new(q)).clone(),
+                        Err(e) => {
+                            // Never reaches the GPU: paid on the CPU, as a submission that never
+                            // committed is (`NativeHost::execute`).
+                            let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
+                            let paid = host.pay_fills_on_cpu(&refs);
+                            stats.refused += 1;
+                            tracing::warn!(error = %e, paid, "title work has no backend queue; its value writes were paid on the CPU");
+                            return false;
+                        }
+                    },
+                }
             };
             let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
-            let track_epochs = *cold_heap_evict && budget.limit > 0;
+            let track_epochs = !refs.is_empty() && *cold_heap_evict && budget.limit > 0;
             let executed_named = track_epochs.then(|| host.resources_named(refs.iter().copied()));
-            let ours = back.next(host, queue);
+            let ours = if refs.is_empty() {
+                None
+            } else {
+                back.next(host, queue)
+            };
             let epoch_sig = if track_epochs {
                 let entry = match queue_fences.entry(queue) {
                     std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
@@ -1168,13 +1185,39 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             } else {
                 None
             };
-            let mut signals: Vec<(&B::Fence, u64)> = ours.iter().map(|(f, v)| (&**f, *v)).collect();
+            let attached_owned: Vec<(Rc<B::Fence>, u64)> = {
+                let acts = actions_cell.borrow();
+                attached_tokens
+                    .iter()
+                    .filter_map(|tok| match acts.get(tok) {
+                        Some(QueuedAction::Signal(_, f, v)) => Some((f.clone(), *v)),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let mut signals: Vec<(&B::Fence, u64)> = Vec::with_capacity(
+                usize::from(ours.is_some()) + usize::from(epoch_sig.is_some()) + attached_owned.len(),
+            );
+            if let Some((f, v)) = &ours {
+                signals.push((&**f, *v));
+            }
             if let Some((f, v)) = &epoch_sig {
+                signals.push((&**f, *v));
+            }
+            for (f, v) in &attached_owned {
                 signals.push((&**f, *v));
             }
             match host.execute(&q, &refs, &[], &signals) {
                 Ok(()) => {
-                    back.submitted(host, textures, ours);
+                    if !attached_tokens.is_empty() {
+                        let mut acts = actions_cell.borrow_mut();
+                        for tok in attached_tokens {
+                            acts.remove(tok);
+                        }
+                    }
+                    if !refs.is_empty() {
+                        back.submitted(host, textures, ours);
+                    }
                     if let Some(named) = executed_named {
                         *gpu_epoch += 1;
                         let epoch = *gpu_epoch;
@@ -1202,9 +1245,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                         }
                     }
                     #[cfg(target_os = "macos")]
-                    if trace_heap {
+                    if trace_heap && !lists.is_empty() {
                         executed.push(lists);
                     }
+                    true
                 }
                 Err(e) => {
                     host.take_written();
@@ -1213,37 +1257,51 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     if let Some((f, v)) = &epoch_sig {
                         host.backend.signal(f, *v);
                     }
+                    false
                 }
             }
         };
         let mut signal = |n: usize, _: u64| {
-            match actions.get(&n) {
-                Some(QueuedAction::Signal(q, f, value)) => {
-                    if let Err(e) = host.execute(q, &[], &[], &[(&**f, *value)]) {
-                        tracing::warn!(error = %e, "a held fence signal was not queued; retaining it for retry");
-                        return false;
+            let ok = {
+                let acts = actions_cell.borrow();
+                match acts.get(&n) {
+                    Some(QueuedAction::Signal(q, f, value)) => {
+                        if let Err(e) = host.execute(q, &[], &[], &[(&**f, *value)]) {
+                            tracing::warn!(error = %e, "a held fence signal was not queued; retaining it for retry");
+                            false
+                        } else {
+                            true
+                        }
                     }
-                }
-                Some(QueuedAction::Present(queue, surface, planes)) => {
-                    let planes: Vec<&B::Texture> = planes.iter().map(|t| &**t).collect();
-                    match host.backend.try_present(queue, surface, &planes) {
-                        Ok(false) => return false,
-                        Ok(true) => {}
-                        Err(e) => tracing::warn!(error = %e, "a held present was not queued"),
+                    Some(QueuedAction::Present(queue, surface, planes)) => {
+                        let planes: Vec<&B::Texture> = planes.iter().map(|t| &**t).collect();
+                        match host.backend.try_present(queue, surface, &planes) {
+                            Ok(false) => false,
+                            Ok(true) => true,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "a held present was not queued");
+                                true
+                            }
+                        }
                     }
+                    Some(QueuedAction::Unmade(..)) => false,
+                    None => true,
                 }
-                Some(QueuedAction::Unmade(..)) => return false,
-                None => {}
+            };
+            if ok {
+                actions_cell.borrow_mut().remove(&n);
             }
-            actions.remove(&n);
-            true
+            ok
         };
-        let done = held.pump(&mut World {
+        let done = held.pump_coalesced(&mut CoalescedWorld {
             read: &read,
             fence: &fence,
+            can_attach_signal: &can_attach_signal,
             run: &mut run,
             signal: &mut signal,
         });
+        *actions = actions_cell.into_inner();
+        *queues = queues_cell.into_inner();
         stats.waited += done.waited.len() as u64;
         #[cfg(target_os = "macos")]
         for (_, kind, held_for) in &done.released {

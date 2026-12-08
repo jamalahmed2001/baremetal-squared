@@ -5983,7 +5983,7 @@ impl Metal {
             }
         });
         if batch_gates || concurrent {
-            compute_dependencies::plan(self, &mut active);
+            compute_dependencies::plan::<SEALED>(self, &mut active, dispatches, sealed);
         }
         let barriers = ComputeBarriers::new(mode, &active, batch_gates || concurrent);
         let timed = self.samples.borrow_mut().as_mut().and_then(|s| {

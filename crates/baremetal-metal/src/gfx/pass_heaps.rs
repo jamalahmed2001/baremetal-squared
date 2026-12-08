@@ -19,6 +19,10 @@ pub struct SealedHeaps {
 }
 
 impl SealedHeaps {
+    pub(super) fn resource(&self) -> Option<&SealedHeap> {
+        self.resource.as_ref()
+    }
+
     pub fn new(
         resource: Option<SealedHeap>,
         sampler: Option<SealedHeap>,
