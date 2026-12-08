@@ -24,6 +24,12 @@ pub struct Metal {
     pub(crate) pool_sets: bool,
     /// The set of the title's pool buffers, made when the first one is.
     pub(crate) pool_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
+    /// `BAREMETAL_AUX_RESIDENCY_SET=1` with heap+pool sets: second small set for stable non-pool host buffers.
+    pub(crate) aux_residency: bool,
+    /// Stable host buffers (scratch / memory tables), never `requestResidency`.
+    pub(crate) aux_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
+    /// Membership changed since the last `commit_aux_if_dirty` before a command-buffer commit.
+    pub(crate) aux_dirty: std::cell::Cell<bool>,
     /// What the encoders did to make buffers resident, for the tests and the frame line.
     pub(crate) counts: std::cell::Cell<ResidencyCounts>,
     /// Compiled pipelines kept across runs, opened at the first pipeline (when the cache folder is set).
@@ -104,6 +110,8 @@ pub struct Metal {
     /// `BAREMETAL_PRIVATE_TARGETS=N` (#745 C4.1): colour render targets at least `N` pixels wide
     /// use private storage so Apple Silicon can keep them compressed in tile/GPU memory.
     pub(crate) private_targets: usize,
+    /// `BAREMETAL_MINIMAL_TEX_USAGE=1`: omit `PixelFormatView` on private float/depth RTs that never need cross-format views.
+    pub(crate) minimal_tex_usage: bool,
     /// Dedicated queue for CPU staging blits to/from private render targets.
     pub(crate) stage_queue: std::cell::OnceCell<Option<Retained<ProtocolObject<dyn MTLCommandQueue>>>>,
     /// `BAREMETAL_SIDE_QUEUE` (#745 C5.1): hex hashes of compute programs moved to a second queue.
@@ -646,12 +654,25 @@ impl Metal {
             baremetal_core::switches::TEXBUF_WINDOW.on(),
             msc.as_ref().is_ok_and(|m| m.converts_unaligned_typed()),
         );
+        let aux_residency = residency_sets
+            && pool_sets
+            && baremetal_core::env_on("BAREMETAL_AUX_RESIDENCY_SET");
+        let minimal_tex_usage = baremetal_core::env_on("BAREMETAL_MINIMAL_TEX_USAGE");
+        if aux_residency {
+            tracing::info!("metal: stable host buffers join an aux residency set on the queues (BAREMETAL_AUX_RESIDENCY_SET)");
+        }
+        if minimal_tex_usage {
+            tracing::info!("metal: private float/depth render targets omit PixelFormatView (BAREMETAL_MINIMAL_TEX_USAGE)");
+        }
         Ok(Metal {
             dev,
             msc,
             residency_sets,
             pool_sets,
             pool_set: Default::default(),
+            aux_residency,
+            aux_set: Default::default(),
+            aux_dirty: Default::default(),
             counts: Default::default(),
             archive: Default::default(),
             compiling: Default::default(),
@@ -705,6 +726,7 @@ impl Metal {
             default_depth,
             texbuf_window,
             private_targets: private_targets(),
+            minimal_tex_usage,
             stage_queue: Default::default(),
             side_programs: side_programs(),
             sides: Default::default(),
@@ -775,6 +797,11 @@ impl Metal {
     pub fn with_residency_sets(mut self, on: bool) -> Metal {
         self.residency_sets = on && sets_supported(&self.dev);
         self.pool_sets = self.residency_sets;
+        if !self.pool_sets {
+            self.aux_residency = false;
+            *self.aux_set.borrow_mut() = None;
+            self.aux_dirty.set(false);
+        }
         self
     }
 
@@ -784,10 +811,24 @@ impl Metal {
         self
     }
 
+    /// Stable non-pool host buffers join a second queue set (`BAREMETAL_AUX_RESIDENCY_SET`).
+    /// Requires heap+pool residency sets. Never calls `requestResidency` on the aux set.
+    pub fn with_aux_residency(mut self, on: bool) -> Metal {
+        self.aux_residency = on && self.residency_sets && self.pool_sets;
+        if !self.aux_residency {
+            *self.aux_set.borrow_mut() = None;
+            self.aux_dirty.set(false);
+        }
+        self
+    }
+
     /// The heaps' sets alone, whatever the Mac's memory: what [`Metal::new`] chooses on a large one.
     pub fn with_heap_sets(mut self) -> Metal {
         self.residency_sets = sets_supported(&self.dev);
         self.pool_sets = false;
+        self.aux_residency = false;
+        *self.aux_set.borrow_mut() = None;
+        self.aux_dirty.set(false);
         self
     }
 
@@ -795,6 +836,64 @@ impl Metal {
     /// resident at once, in bytes (`recommendedMaxWorkingSetSize`).
     pub fn recommended_working_set(&self) -> u64 {
         self.dev.recommendedMaxWorkingSetSize()
+    }
+
+    /// Lazily creates the aux residency set when `BAREMETAL_AUX_RESIDENCY_SET` is active.
+    pub(crate) fn ensure_aux_set(
+        &self,
+    ) -> Result<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>, String> {
+        if !self.aux_residency {
+            return Ok(None);
+        }
+        let mut slot = self.aux_set.borrow_mut();
+        if let Some(s) = slot.as_ref() {
+            return Ok(Some(s.clone()));
+        }
+        let s = crate::gfx::track_residency_set(
+            self.dev
+                .newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new())
+                .map_err(|e| e.localizedDescription().to_string())?,
+        );
+        *slot = Some(s.clone());
+        Ok(Some(s))
+    }
+
+    /// Adds a stable non-pool host buffer to `aux_set` (never aliases, spans, or tracked wraps).
+    fn join_aux(&self, b: &Buffer) -> Result<(), String> {
+        if !self.aux_residency || b.pool || b.is_resident() {
+            return Ok(());
+        }
+        let Some(set) = self.ensure_aux_set()? else {
+            return Ok(());
+        };
+        let Some(_changes) = crate::gfx::RESIDENCY.changes() else {
+            return Err("GPU residency has stopped".into());
+        };
+        set.addAllocation(ProtocolObject::from_ref(&*b.buf));
+        *b.resident.borrow_mut() = Some(set);
+        self.aux_dirty.set(true);
+        Ok(())
+    }
+
+    /// Commits `aux_set` when membership changed; call before every command-buffer commit.
+    /// Never calls `requestResidency` (macOS 26.5 IOGPUGroupMemory panic).
+    pub(crate) fn commit_aux_if_dirty(&self) {
+        if !self.aux_dirty.replace(false) {
+            return;
+        }
+        let Some(set) = self.aux_set.borrow().clone() else {
+            return;
+        };
+        let Some(_changes) = crate::gfx::RESIDENCY.changes() else {
+            return;
+        };
+        residency_timed("aux_commit", Some(&set), || set.commit());
+    }
+
+    pub(crate) fn attach_aux_to_queue(&self, queue: &ProtocolObject<dyn MTLCommandQueue>) {
+        if let Ok(Some(aux)) = self.ensure_aux_set() {
+            queue.addResidencySet(&aux);
+        }
     }
 }
 
@@ -1298,6 +1397,7 @@ impl ComputeBackend for Metal {
             resident: Default::default(),
             views: Default::default(),
         };
+        self.join_aux(&buffer)?;
         Ok((buffer, base))
     }
 
@@ -1335,6 +1435,7 @@ impl ComputeBackend for Metal {
         }
         if !queue.1.replace(true) {
             queue.0.addResidencySet(&set);
+            self.attach_aux_to_queue(&queue.0);
             self.count(|c| c.queues += 1);
         }
         Ok(())

@@ -558,6 +558,8 @@ super::switches! {
     // Metal
     AB_SCHEDULE: String = "unset", Metal, Diagnostic, Value,
         "Alternates live performance switches at presents and traces each phase: SWITCH=0;60s or @file";
+    AUX_RESIDENCY_SET: Bool = "off", Metal, Experimental, Number,
+        "1 puts stable non-pool host buffers in a second queue residency set (no requestResidency) to cut useResource";
     COMPUTE_BATCH_GATES: Bool = "on", Metal, KillSwitch, UnlessZero,
         "0 gates indirect compute dispatches one by one instead of one batched gate dispatch per wave";
     COMPUTE_BUFFER_BARRIERS: Bool = "on", Metal, Stable, UnlessZero,
@@ -596,6 +598,8 @@ super::switches! {
         "0: per encoder; heap: heap sets; other: +pool >16 GiB. Unset: heap 32 GiB+, pool 48 GiB+ (#530, review by 2026-12-15)";
     METAL_STORE_ELIDE: Bool = "off", Metal, Experimental, OnlyOne,
         "Store DontCare on a render attachment when the next pass clears that same attachment (#290, review by 2026-12-17)";
+    MINIMAL_TEX_USAGE: Bool = "off", Metal, Experimental, Number,
+        "1 omits PixelFormatView on private non-UAV float/depth render targets so Apple7-9 lossless TBDR compression stays on";
     MSC_DYLIB: String = "/usr/local/lib/libmetalirconverter.dylib", Metal, Stable, Value,
         "Path to the Metal Shader Converter library; unset or empty uses the installed default";
     MSC_TARGET: Enum = "off", Metal, Experimental, Value,

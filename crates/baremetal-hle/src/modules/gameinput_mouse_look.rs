@@ -52,8 +52,9 @@ impl MouseLook {
         self.last_wheel = wheel;
         PadState {
             buttons: wheel,
-            left_trigger: f32::from(u8::from(buttons & MOUSE_LEFT != 0)),
-            right_trigger: f32::from(u8::from(buttons & MOUSE_RIGHT != 0)),
+            // Left click shoots / accelerates; right click aims / brakes.
+            left_trigger: f32::from(u8::from(buttons & MOUSE_RIGHT != 0)),
+            right_trigger: f32::from(u8::from(buttons & MOUSE_LEFT != 0)),
             right_x: (dx * sensitivity).clamp(-1.0, 1.0) as f32,
             right_y: (-dy * sensitivity).clamp(-1.0, 1.0) as f32,
             ..PadState::default()
@@ -93,17 +94,31 @@ mod tests {
     }
 
     #[test]
+    fn left_click_is_right_trigger_and_right_click_is_left_trigger() {
+        let mut mouse = MouseLook::new();
+        mouse.press(MOUSE_LEFT);
+        assert_eq!(mouse.sample(0, 0.025).right_trigger, 1.0);
+        assert_eq!(mouse.sample(0, 0.025).right_trigger, 0.0);
+
+        mouse.press(MOUSE_RIGHT);
+        let pad = mouse.sample(0, 0.025);
+        assert_eq!(pad.left_trigger, 1.0);
+        assert_eq!(pad.right_trigger, 0.0);
+    }
+
+    #[test]
     fn latches_a_click_and_releases_between_scroll_pulses() {
         let mut mouse = MouseLook::new();
         mouse.press(MOUSE_LEFT);
         mouse.scroll(1.0);
         let pad = mouse.sample(MOUSE_RIGHT, 0.025);
+        // Held right = aim (LT); latched left = shoot (RT).
         assert_eq!((pad.left_trigger, pad.right_trigger), (1.0, 1.0));
         assert_eq!(pad.buttons, LEFT_SHOULDER);
 
         mouse.scroll(1.0);
         let pad = mouse.sample(MOUSE_RIGHT, 0.025);
-        assert_eq!((pad.left_trigger, pad.right_trigger), (0.0, 1.0));
+        assert_eq!((pad.left_trigger, pad.right_trigger), (1.0, 0.0));
         assert_eq!(pad.buttons, 0);
         assert_eq!(mouse.sample(0, 0.025).buttons, LEFT_SHOULDER);
         mouse.scroll(-1.0);

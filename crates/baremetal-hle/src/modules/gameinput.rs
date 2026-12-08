@@ -81,23 +81,28 @@ const HISTORY: usize = 32;
 const POLL: Duration = Duration::from_millis(8);
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
-/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
-const FALLBACK_BUTTONS: [(u8, u32); 16] = [
+/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z (aim) and G (shoot).
+/// GTA-friendly face/shoulder map for MacBook + mouse (menus keep Enter→A).
+const FALLBACK_BUTTONS: [(u8, u32); 20] = [
     (0x09, MENU), // Tab
     (b'V', VIEW),
-    (0x0D, A),    // Enter
-    (0x20, A),    // Space
+    (0x0D, A),    // Enter (confirm / menu)
+    (0x10, A),    // Shift (VK_SHIFT) — sprint
+    (0xA0, A),    // Left Shift (macOS host) — sprint
+    (0x20, X),    // Space — jump / climb
     (0x1B, B),    // Esc
     (0x08, B),    // Backspace
+    (b'R', B),    // Reload / melee
     (b'X', X),
     (b'Y', Y),
+    (b'F', Y), // Enter / exit vehicle
     (0x26, UP), // arrows
     (0x28, DOWN),
     (0x25, LEFT),
     (0x27, RIGHT),
     (b'Q', LEFT_SHOULDER),
     (b'E', RIGHT_SHOULDER),
-    (b'F', LEFT_STICK),
+    (b'C', LEFT_STICK), // Crouch / stealth
     (b'H', RIGHT_STICK),
 ];
 
@@ -177,7 +182,7 @@ fn fallback(keys: &[KeyState]) -> PadState {
             .filter(|(vk, _)| on(*vk) != 0.0)
             .fold(0, |all, (_, bit)| all | bit),
         left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
+        right_trigger: on(b'G'),
         left_x: on(b'D') - on(b'A'),
         left_y: on(b'W') - on(b'S'),
         right_x: on(b'L') - on(b'J'),
@@ -2155,22 +2160,26 @@ mod tests {
         release_live_pad();
         let pad_of = |scripted: Vec<u8>| fallback(&held(scripted));
         set_live_key(b'W', true);
-        set_live_key(0x20, true); // Space
+        set_live_key(0x20, true); // Space -> X (jump)
         set_live_key(0x1B, true); // Esc
         set_live_key(0x09, true); // Tab
         set_live_key(0x27, true); // Right
-        set_live_key(b'C', true);
-        // Enter from the script is A too, together with the live Space.
+        set_live_key(b'C', true); // Crouch (L3)
+        set_live_key(b'G', true); // Shoot (RT)
+        // Enter from the script is A (confirm); Space is X (jump).
         let pad = pad_of(vec![0x0D]);
-        assert_eq!(pad.buttons, A | B | MENU | RIGHT);
+        assert_eq!(pad.buttons, A | B | MENU | RIGHT | X | LEFT_STICK);
         assert_eq!((pad.left_y, pad.right_trigger, pad.left_trigger), (1.0, 1.0, 0.0));
         set_live_key(b'S', true); // W and S cancel
         assert_eq!(pad_of(vec![]).left_y, 0.0);
         set_live_key(0x20, false);
         set_live_key(b'S', false);
-        assert_eq!(pad_of(vec![]).buttons, B | MENU | RIGHT);
+        assert_eq!(pad_of(vec![]).buttons, B | MENU | RIGHT | LEFT_STICK);
         release_live_keys();
         assert_eq!(pad_of(vec![b'X']), PadState { buttons: X, ..Default::default() });
+        assert_eq!(pad_of(vec![0xA0]).buttons, A, "Left Shift sprints");
+        assert_eq!(pad_of(vec![b'F']).buttons, Y, "F enters/exits vehicle");
+        assert_eq!(pad_of(vec![b'R']).buttons, B, "R reloads / melees");
     }
 
     #[test]
@@ -2370,7 +2379,7 @@ mod tests {
         register(hub, KEYBOARD_KIND, 2, &log);
         assert_eq!(*log.lock().unwrap(), [(KEYBOARD, STATUS_CONNECTED, 0)]);
 
-        let keys = vec![key(b'W'), key(0x0D), key(b'L'), key(b'C')];
+        let keys = vec![key(b'W'), key(0x0D), key(b'L'), key(b'G')];
         host.lock().unwrap().keys = keys.clone();
         hub.poll();
         let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
@@ -2527,7 +2536,7 @@ mod tests {
         {
             let mut h = host.lock().unwrap();
             h.pads[1] = Some(physical);
-            h.scripted = vec![key(0x0D), key(b'W'), key(b'C')];
+            h.scripted = vec![key(0x0D), key(b'W'), key(b'G')];
         }
         hub.poll();
 

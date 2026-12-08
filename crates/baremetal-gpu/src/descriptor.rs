@@ -496,14 +496,20 @@ fn record_words(record: Record) -> [u32; 3] {
     })
 }
 
-fn decode_inline_cbv(record: Record) -> Option<View> {
+/// Inline CBV (`"vC"`) `(address, size)` without locking `VIEWS`.
+#[inline]
+pub(crate) fn decode_inline_cbv_record(record: Record) -> Option<(u64, u32)> {
     let w = record_words(record);
     (w[0] as u16 == CBV_TAG_16).then(|| {
-        View::Constant(
+        (
             u64::from(w[1]) | (u64::from(w[0] >> 16) << 32),
             w[2],
         )
     })
+}
+
+fn decode_inline_cbv(record: Record) -> Option<View> {
+    decode_inline_cbv_record(record).map(|(addr, size)| View::Constant(addr, size))
 }
 
 /// The view of `words` (`[tag, ..]`) if it is current.
@@ -1249,6 +1255,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn decode_inline_cbv_record_reads_tag_without_views_lock() {
+        let null = std::ptr::null();
+        let mut heap = vec![0u64; 3 * 8];
+        let mut at = |i: usize| heap.as_mut_ptr() as u64 + 32 * i as u64;
+        let cases = [
+            (0x1_0000_1000u64, 256u32),
+            (0u64, 64u32),
+            (0x0000_7fff_dead_beefu64, 4096u32),
+        ];
+        for (i, &(addr, size)) in cases.iter().enumerate() {
+            create_cbv(null, &[addr as u32, (addr >> 32) as u32, size, 0], at(i));
+        }
+        let locks_before = VIEW_LOCKS.with(std::cell::Cell::get);
+        for (i, &(addr, size)) in cases.iter().enumerate() {
+            // SAFETY: `at(i)` points to an initialized 32-byte slot in `heap`.
+            let rec = unsafe { *(at(i) as *const Record) };
+            assert_eq!(decode_inline_cbv_record(rec), Some((addr, size)));
+            assert!(
+                baremetal_backend::guest_descriptor::is_view_tag_bytes(&rec),
+                "inline CBV remains a view tag for guest mode"
+            );
+        }
+        assert_eq!(
+            VIEW_LOCKS.with(std::cell::Cell::get),
+            locks_before,
+            "decode_inline_cbv_record must not lock VIEWS"
+        );
+        assert_eq!(decode_inline_cbv_record([0; 12]), None);
+        let mut placed = [0u8; 12];
+        placed[..2].copy_from_slice(b"vP");
+        assert_eq!(decode_inline_cbv_record(placed), None);
+        assert!(
+            baremetal_backend::guest_descriptor::is_view_tag_bytes(&placed),
+            "placed \"vP\" remains a view tag"
+        );
+        heap[0] = 0;
+    }
+
+    #[test]
     fn inline_cbv_uses_no_table_entries_and_no_view_lock() {
         let null = std::ptr::null();
         let mut heap = vec![0u64; 4 * 8];
@@ -1292,6 +1337,7 @@ pub(crate) mod tests {
             assert_eq!(view(at(i)), Some(View::Constant(addr, size)));
             // SAFETY: `at(i)` points to an initialized 32-byte slot in `heap`, and `Record` is `[u8; 12]`.
             let rec = unsafe { *(at(i) as *const Record) };
+            assert_eq!(decode_inline_cbv_record(rec), Some((addr, size)));
             assert_eq!(view_record(rec), Some(View::Constant(addr, size)));
             #[cfg(target_os = "macos")]
             with_view(at(i), |v| assert_eq!(v, Some(&View::Constant(addr, size))));

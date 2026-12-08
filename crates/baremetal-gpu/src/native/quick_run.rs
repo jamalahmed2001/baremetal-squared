@@ -190,7 +190,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if !crate::descriptor::is_view_record(record)
                         || !snapshots.as_ref().is_some_and(|c| c.contains_key(&record)) =>
                 {
-                    let previous = mirrored.remove(&index);
+                    // Ring heaps leave mirrored empty while pending foreign/empty slots churn.
+                    let previous = if !mirrored.is_empty() {
+                        mirrored.remove(&index)
+                    } else {
+                        None
+                    };
                     let prev_pending = pending.insert(index, (record, memory, epoch));
                     if has_views && !previous.as_ref().is_some_and(|s| s.quick_buffer) {
                         forget_views(index);

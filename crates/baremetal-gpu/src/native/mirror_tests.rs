@@ -4831,6 +4831,53 @@ fn foreign_and_empty_records_fast_path_in_classify_changes() {
 }
 
 #[test]
+fn inline_cbv_classify_changes_takes_no_view_lock() {
+    use crate::descriptor::{VIEW_LOCKS, View, decode_inline_cbv_record};
+    let h = NativeHost::new(Recording::default());
+    let mut records = [[0u32; 8]; 4];
+    let start = records.as_mut_ptr() as u64;
+    h.memory.mapped(
+        0x7000_0000,
+        65536,
+        &PoolInfo {
+            id: 1,
+            base: 0x3000_0000,
+            len: 65536,
+            memory_entry: None,
+        },
+        0,
+    );
+    let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+    *heap.addresses.borrow_mut() = Some(Rc::new(Pages::new(&h.backend, 4 * 32).unwrap()));
+    *heap.strides.borrow_mut() = Some(Rc::new(Pages::new(&h.backend, baremetal_shader::emit::HEAP_VIEWS as usize * 8).unwrap()));
+
+    crate::descriptor::record(start, View::Constant(0x7000_0100, 256));
+    crate::descriptor::record(start + 32, View::Constant(0, 64));
+    let rec0 = record_at(start);
+    let rec1 = record_at(start + 32);
+    assert_eq!(decode_inline_cbv_record(rec0), Some((0x7000_0100, 256)));
+    assert_eq!(decode_inline_cbv_record(rec1), Some((0, 64)));
+    assert!(baremetal_backend::guest_descriptor::is_view_tag_bytes(&rec0));
+    assert!(baremetal_backend::guest_descriptor::is_view_tag_bytes(&rec1));
+
+    VIEW_LOCKS.set(0);
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    let binding = Binding {
+        table_entries: vec![(0, 4)],
+        ..Binding::default()
+    };
+    h.remirror_tables(&roots, Some(&binding));
+    assert_eq!(VIEW_LOCKS.get(), 0, "inline CBVs must classify/mirror without locking VIEWS");
+    assert!(heap.mirrored.borrow().contains_key(&0));
+    assert!(heap.mirrored.borrow().get(&1).is_some_and(|s| s.null_kind == 1));
+
+    // Second pass: stamps match, still no view-table lock.
+    VIEW_LOCKS.set(0);
+    h.remirror_tables(&roots, Some(&binding));
+    assert_eq!(VIEW_LOCKS.get(), 0);
+}
+
+#[test]
 fn inplace_strided_apply_equals_mirror_words() {
     use crate::native::inplace_entries::{self, SLOT};
     let mut slots = [0u32; 16];

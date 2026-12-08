@@ -3248,11 +3248,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return Ok(true);
         }
         if self.quick_mirrors(&heap) {
-            let quick = {
+            let need_tables = heap.addresses.borrow().is_some() || heap.strides.borrow().is_some();
+            let quick = if let Some((addr, size)) = crate::descriptor::decode_inline_cbv_record(record) {
+                Self::classify_inline_cbv(addr, size, need_tables)
+            } else {
                 let resources = self.resources.borrow();
                 // The view table's lock is held for the decode alone, never across a write.
                 let views = crate::descriptor::view_records();
-                let need_tables = heap.addresses.borrow().is_some() || heap.strides.borrow().is_some();
                 Self::classify(views.get(record).as_deref().map_err(|&e| e), &resources, need_tables)
             };
             if let Some(done) = self.mirror_quick(&heap, index, record, quick, memory, epoch) {
@@ -3406,6 +3408,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 kind: Nothing::Foreign,
                                 words: Some(([0; 8], 0)),
                             }
+                        } else if let Some((addr, size)) =
+                            crate::descriptor::decode_inline_cbv_record(record)
+                        {
+                            Self::classify_inline_cbv(addr, size, true)
                         } else {
                             let views = views.get_or_insert_with(crate::descriptor::view_records);
                             Self::classify(views.get(record).as_deref().map_err(|&e| e), &resources, true)
@@ -3508,6 +3514,37 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Whether entries of `heap` may take [`Self::mirror_quick`].
     fn quick_mirrors(&self, heap: &NativeHeap<B>) -> bool {
         self.dense_entries && self.fast_buffers && heap.kind == HeapKind::Resource
+    }
+
+    /// Address/stride words of an inline CBV without locking the view table.
+    #[inline]
+    fn inline_cbv_words(addr: u64, size: u32) -> ([u32; 8], u32) {
+        let view = crate::descriptor::View::Constant(addr, size);
+        (
+            super::descriptors::buffer_words(&view, |_| None)
+                .map_or([0; 8], |w| [w[0], w[1], w[2], w[3], 0, 0, 0, 0]),
+            4,
+        )
+    }
+
+    /// [`Self::classify`] for an inline `"vC"` record: no `VIEWS` lock and no `Cow<View>`.
+    #[inline]
+    fn classify_inline_cbv(addr: u64, size: u32, need_tables: bool) -> Quick {
+        if addr == 0 {
+            Quick::Null {
+                fixed: true,
+                key: None,
+                words: Some(([0; 8], 0)),
+            }
+        } else {
+            Quick::Buffer {
+                addr,
+                size,
+                key: None,
+                constant: true,
+                words: need_tables.then(|| Self::inline_cbv_words(addr, size)),
+            }
+        }
     }
 
     /// What a record is, from its view (`Err`: none) and the registered resources, with the
@@ -3639,6 +3676,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         kind: Nothing::Foreign,
                         words: Some(([0; 8], 0)),
                     }
+                } else if let Some((addr, size)) = crate::descriptor::decode_inline_cbv_record(record) {
+                    Self::classify_inline_cbv(addr, size, need_tables)
                 } else {
                     let views = views.get_or_insert_with(crate::descriptor::view_records);
                     let view = views.get(record);
@@ -3688,10 +3727,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let (addresses, strides) = (heap.addresses.borrow(), heap.strides.borrow());
             if addresses.is_none() && strides.is_none() { return; }
             let (address, stride) = words.unwrap_or_else(|| {
-                // Read in place (#13): neither takes a lock of the view table.
-                let views = crate::descriptor::view_records();
-                let view = views.get(record).ok();
-                (self.address_words(view.as_deref()), self.stride_word(view.as_deref()))
+                if let Some((addr, size)) = crate::descriptor::decode_inline_cbv_record(record) {
+                    if addr == 0 {
+                        ([0; 8], 0)
+                    } else {
+                        Self::inline_cbv_words(addr, size)
+                    }
+                } else {
+                    // Read in place (#13): neither takes a lock of the view table.
+                    let views = crate::descriptor::view_records();
+                    let view = views.get(record).ok();
+                    (self.address_words(view.as_deref()), self.stride_word(view.as_deref()))
+                }
             });
             if let Some(pages) = &*addresses { pages.write_at(8 * index, &address); }
             // No texture view takes this path: no minimum LOD clamp.
@@ -4555,6 +4602,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if !crate::descriptor::is_view_record(record) {
                         continue;
                     }
+                    // Inline CBVs name no texture; skip the view-table lock.
+                    if crate::descriptor::decode_inline_cbv_record(record).is_some() {
+                        continue;
+                    }
                     if guest_on {
                         let check = u32::from_le_bytes([head[12], head[13], head[14], head[15]]);
                         if check != 0 {
@@ -4578,6 +4629,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             for record in records.chunks_exact(step).filter(|r| r[..12] != [0; 12]) {
                 let record: [u8; 12] = record[..12].try_into().expect("12 bytes");
+                if crate::descriptor::decode_inline_cbv_record(record).is_some() {
+                    continue;
+                }
                 let views = views.get_or_insert_with(crate::descriptor::view_records);
                 if let Ok(v) = views.get(record) {
                     add_view(&v, &mut named);
@@ -6326,9 +6380,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !twins.values().any(Option::is_some) {
             return Vec::new();
         }
-        let of_texture = |t: &Rc<B::Texture>| {
-            twins.values().flatten().find(|w| Rc::ptr_eq(&w.depth, t) || self.backend.is_texture_view_of(t, &w.depth)).cloned()
-        };
+        // Cache texture→twin lookups: the uncached walk was O(twins) per depth/copy use.
+        let mut tex_cache: CacheMap<usize, Option<Rc<Twin<B>>>> = CacheMap::default();
+        let mut plane_cache: CacheMap<usize, Option<Rc<Twin<B>>>> = CacheMap::default();
         let mut pre: Vec<Vec<TwinCopy<B>>> = vec![Vec::new(); cmds.len()];
         for (k, c) in cmds.iter().enumerate() {
             let mut out = Vec::new();
@@ -6341,15 +6395,36 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     t.newer.set(side);
                 }
             };
+            let mut of_texture = |t: &Rc<B::Texture>| -> Option<Rc<Twin<B>>> {
+                tex_cache
+                    .entry(Rc::as_ptr(t) as usize)
+                    .or_insert_with(|| {
+                        twins
+                            .values()
+                            .flatten()
+                            .find(|w| Rc::ptr_eq(&w.depth, t) || self.backend.is_texture_view_of(t, &w.depth))
+                            .cloned()
+                    })
+                    .clone()
+            };
             let (root, binding, target) = match c {
                 Cmd::Dispatch { root, pso, .. } => (Some(root), pso.binding.as_ref(), None),
                 Cmd::Draw { root, binding, targets, .. } => (Some(root), binding.as_deref(), targets.depth.as_ref()),
                 Cmd::Clear { color, depth, .. } => {
                     // An unordered access clear of a depth texture clears a plane of its twin.
                     if let Some((plane, _)) = color
-                        && let Some(t) = twins.values().flatten().find(|w| w.planes.iter().any(|p| Rc::ptr_eq(&p.texture, plane))).cloned()
+                        && let Some(t) = plane_cache
+                            .entry(Rc::as_ptr(plane) as usize)
+                            .or_insert_with(|| {
+                                twins
+                                    .values()
+                                    .flatten()
+                                    .find(|w| w.planes.iter().any(|p| Rc::ptr_eq(&p.texture, plane)))
+                                    .cloned()
+                            })
+                            .as_ref()
                     {
-                        need(&t, twin::TWIN, true);
+                        need(t, twin::TWIN, true);
                     }
                     (None, None, depth.as_ref().map(|d| &d.0))
                 }

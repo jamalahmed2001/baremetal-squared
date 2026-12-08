@@ -2509,7 +2509,27 @@ impl ResourceBackend for Metal {
             });
             td.setMipmapLevelCount(d.mips);
         }
-        let mut usage = MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView;
+        let omit_format_view = self.minimal_tex_usage
+            && d.render_target
+            && !d.unordered_access
+            && self.private_target(d)
+            && matches!(
+                d.format,
+                Format::R16Float
+                    | Format::Rg16Float
+                    | Format::Rgba16Float
+                    | Format::R32Float
+                    | Format::Rg32Float
+                    | Format::Rgba32Float
+                    | Format::Rg11b10Float
+                    | Format::Rgb10a2Unorm
+                    | Format::D32Float
+                    | Format::D16Unorm
+            );
+        let mut usage = MTLTextureUsage::ShaderRead;
+        if !omit_format_view {
+            usage |= MTLTextureUsage::PixelFormatView;
+        }
         if d.unordered_access {
             usage |= MTLTextureUsage::ShaderWrite;
             // Atomics on a texture need Metal's `ShaderAtomic` usage. Without it, an atomic on a
@@ -2559,6 +2579,20 @@ impl ResourceBackend for Metal {
         // heap over a resource object the title has since made anew, with another format.
         if format != source && !stencil && !castable(t.format, v.format) {
             return Err(format!("a {:?} view of a {:?} texture", v.format, t.format));
+        }
+        if format != source && !t.tex.usage().contains(MTLTextureUsage::PixelFormatView) {
+            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(
+                    source = ?t.format,
+                    view = ?v.format,
+                    "texture view needs PixelFormatView but the texture was created without it (BAREMETAL_MINIMAL_TEX_USAGE)"
+                );
+            }
+            return Err(format!(
+                "a {:?} view of a {:?} texture needs PixelFormatView",
+                v.format, t.format
+            ));
         }
         // Metal asserts (it does not return nil) on a range past the texture, which a
         // title view asks for over a texture we made with fewer levels or layers (one
@@ -3463,6 +3497,7 @@ impl GraphicsBackend for Metal {
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
         }
+        self.commit_aux_if_dirty();
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit);
         self.committed.set(self.committed.get() + 1);
@@ -3750,6 +3785,7 @@ impl Metal {
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
         }
+        self.commit_aux_if_dirty();
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit);
         self.committed.set(self.committed.get() + 1);
@@ -4562,6 +4598,7 @@ impl Metal {
             let pool = self.pool_set.borrow();
             let set = pool.as_ref()?;
             side.queue.addResidencySet(set);
+            self.attach_aux_to_queue(&side.queue);
             side.pool.set(true);
         }
         let scb = side.queue.commandBuffer()?;
@@ -4586,6 +4623,7 @@ impl Metal {
         });
         // SAFETY: block retained by Metal until completion.
         unsafe { scb.addCompletedHandler(block2::RcBlock::as_ptr(&handler)) };
+        self.commit_aux_if_dirty();
         scb.commit();
         self.side_moves.set(self.side_moves.get() + 1);
         frame_time::count(Metric::SidePasses, 1);
@@ -9191,6 +9229,71 @@ mod heap_set_tests {
         drop(alias);
         // SAFETY: both Metal buffers have dropped and no command buffer used them.
         unsafe { std::alloc::dealloc(mem, layout) };
+    }
+
+    #[test]
+    fn aux_residency_set_attaches_marks_host_buffers_and_drops_cleanly() {
+        let m = Metal::new().unwrap().with_residency_sets(true).with_aux_residency(true);
+        if !m.aux_residency {
+            eprintln!("skipped: no residency sets on this system");
+            return;
+        }
+        let q = m.create_queue().unwrap();
+        let layout = std::alloc::Layout::from_size_align(65536, 65536).unwrap();
+        // SAFETY: page-aligned title pool; freed after Metal wraps drop.
+        let mem = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!mem.is_null());
+        let pool = m.wrap_title_memory(mem, layout.size()).unwrap();
+        let (host, _) = m.host_buffer(4096).unwrap();
+        assert!(host.is_resident(), "stable host buffer joins aux_set");
+        assert!(!host.pool);
+        m.make_resident(&q, &[&pool]).unwrap();
+        assert!(q.1.get(), "pool+aux sets attach to the queue");
+        assert!(m.aux_set.borrow().is_some());
+        assert!(!m.names(&host, true), "aux-resident host buffer skips useResource");
+        let aux = m.aux_set.borrow().clone().unwrap();
+        let before = aux.allocationCount();
+        let weak = objc2::rc::Weak::from_retained(&host.buf);
+        drop(host);
+        assert!(
+            aux.allocationCount() < before,
+            "Buffer::drop removes the allocation from aux_set"
+        );
+        assert!(weak.load().is_none(), "host buffer must not leak after leaving aux_set");
+        drop(pool);
+        // SAFETY: no Metal buffer remains over the range.
+        unsafe { std::alloc::dealloc(mem, layout) };
+    }
+
+    #[test]
+    fn minimal_tex_usage_omits_pixel_format_view_on_safe_private_rts_only() {
+        let mut m = Metal::new().unwrap();
+        m.minimal_tex_usage = true;
+        m.private_targets = 1;
+        let mut rgba16 = TextureDesc::d2(Format::Rgba16Float, 4, 4);
+        rgba16.render_target = true;
+        let t16 = m.create_texture(&rgba16).unwrap();
+        assert_eq!(t16.tex.storageMode(), MTLStorageMode::Private);
+        assert!(
+            !t16.tex.usage().contains(MTLTextureUsage::PixelFormatView),
+            "Rgba16Float private RT omits PixelFormatView for TBDR compression"
+        );
+
+        let mut rgba8 = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        rgba8.render_target = true;
+        let t8 = m.create_texture(&rgba8).unwrap();
+        assert!(
+            t8.tex.usage().contains(MTLTextureUsage::PixelFormatView),
+            "Rgba8Unorm keeps PixelFormatView for sRGB views"
+        );
+
+        let mut depth = TextureDesc::d2(Format::D32FloatS8, 4, 4);
+        depth.render_target = true;
+        let td = m.create_texture(&depth).unwrap();
+        assert!(
+            td.tex.usage().contains(MTLTextureUsage::PixelFormatView),
+            "Depth32Float_Stencil8 keeps PixelFormatView for stencil views"
+        );
     }
 
     #[test]
