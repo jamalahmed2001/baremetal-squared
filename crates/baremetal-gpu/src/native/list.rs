@@ -364,6 +364,19 @@ impl Shown {
     pub fn new(count: usize, dense: bool) -> Self {
         Self { of: Entries::new(count, dense), entries: Default::default(), gone: Default::default() }
     }
+
+    pub(super) fn set(&mut self, index: usize, resource: Option<usize>) {
+        match resource {
+            Some(r) => {
+                if self.of.insert(index, r) != Some(r) {
+                    self.entries.entry(r).or_default().push(index);
+                }
+            }
+            None => {
+                self.of.remove(&index);
+            }
+        }
+    }
 }
 
 /// The host-memory buffer (`NativeHost::own_buffer`) each heap entry shows (`of`), and each

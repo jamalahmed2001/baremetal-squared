@@ -5090,7 +5090,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 } else {
                     self.classify_changes(h, *at..end, dependencies, &mut quick, saved, record_of);
                 }
-                exact_from = self.run_quick(h, &quick, &views, (pool_gen, classified), mode, |(index, record, kind)| {
+                exact_from = self.run_quick(h, &quick, &views, (pool_gen, classified), mode, promote_typed, |(index, record, kind)| {
                     mirror_entry(index, record, true, kind, classified);
                 }).unwrap_or(end);
                 checked += (exact_from - *at) as u64;
@@ -5765,6 +5765,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Writes the view pairs the table names into `heap`'s reserved entries (those it lacks).
     pub(super) fn write_pairs(&self, heap: &NativeHeap<B>) -> Result<(), String> {
+        {
+            let c = self.contract.borrow();
+            let (epoch, have) = heap.pairs.get();
+            if epoch == c.pairs.epoch && have >= c.pairs.keys.len() + 1 {
+                return Ok(());
+            }
+        }
         let null = self.null_view()?;
         let c = self.contract.borrow();
         let (epoch, have) = heap.pairs.get();

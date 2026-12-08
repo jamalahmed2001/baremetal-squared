@@ -3112,6 +3112,9 @@ impl GraphicsBackend for Metal {
         work: &PassSubmission<'_, Self>,
         needs_work_mark: bool,
     ) -> Result<(), SubmitFailure> {
+        // Drain completed `kept_until_done` entries on the main thread's Metal instance even when
+        // 100% of submissions go through the async encode worker (which has its own Metal instance).
+        self.let_go_of_done();
         match ready_packet::admit(self, queue, work, needs_work_mark) {
             Ok(result) => result,
             Err(reason) => self.submit_ordered(queue, work, reason),
@@ -3194,7 +3197,7 @@ impl Metal {
             None
         };
         let mut cb = self.new_command_buffer(queue).map_err(SubmitFailure::uncommitted)?;
-        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let mut label = String::new();
         if self.trace_fails {
             label = format!(
@@ -3875,7 +3878,7 @@ impl Metal {
         tinfo: Option<(String, Vec<(String, usize, usize)>)>,
     ) -> std::sync::Arc<Owed> {
         let owed = std::sync::Arc::new(owed);
-        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
         // Tests: a piece the GPU drops, as one it fails (its passes and its event signal not run).
         #[cfg(test)]
@@ -4559,10 +4562,14 @@ impl Metal {
 /// completion.
 pub(crate) fn work_mark() -> u64 {
     let enq = encode_worker::enqueued_seq();
-    let serial = SERIAL.load(std::sync::atomic::Ordering::Acquire);
-    if enq == encode_worker::committed_seq() {
-        serial
+    // Must check `committed_seq()` BEFORE loading `SERIAL`: the worker increments `SERIAL` and
+    // pushes its `Flight` before storing `COMMITTED_SEQ` with `Release`. Reading `SERIAL` first
+    // let a concurrent commit make `committed_seq() == enq` while returning a stale `serial <= cb.serial`,
+    // causing `work_done()` to retire live pools/tables/views while that CB was still in flight.
+    if encode_worker::committed_seq() >= enq {
+        SERIAL.load(std::sync::atomic::Ordering::Acquire)
     } else {
+        let serial = SERIAL.load(std::sync::atomic::Ordering::Acquire);
         ((enq & 0xFFFF_FFFF) << 32) | (serial & 0xFFFF_FFFF)
     }
 }

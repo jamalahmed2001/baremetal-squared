@@ -51,11 +51,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
         views: &Views,
         deps: (u64, u64),
         mode: PrepMode,
+        promote_typed: bool,
         mut ordered: impl FnMut(Classified),
     ) -> Option<usize> {
-        while let Some(&(_, _, kind)) = entries.first() {
-            if mode == PrepMode::On && !matches!(kind, Quick::General) {
-                let n = self.quick_run_prefix(heap, entries, views, deps);
+        let can_inline_cached = self.cache_mirrors
+            && !self.keep_placed_srv
+            && !super::super::inplace_entries::on()
+            && !super::super::inplace_entries::checking();
+        while let Some(&(_, first_record, kind)) = entries.first() {
+            let enter = mode == PrepMode::On
+                && (!matches!(kind, Quick::General)
+                    || (can_inline_cached && self.mirror_cache.borrow().contains_key(&first_record)));
+            if enter {
+                let n = self.quick_run_prefix(heap, entries, views, deps, promote_typed, can_inline_cached);
                 if n != 0 && self.resources_epoch.get() != deps.1 {
                     return Some(entries[n - 1].0 + 1);
                 }
@@ -85,6 +93,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         entries: &[Classified],
         views: &Views,
         (memory, epoch): (u64, u64),
+        promote_typed: bool,
+        can_inline_cached: bool,
     ) -> usize {
         let (mut mirrored, mut pending) =
             (heap.mirrored.borrow_mut(), heap.pending_mirror.borrow_mut());
@@ -98,22 +108,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             heap.twin_srvs.borrow_mut(),
             heap.depth_srvs.borrow_mut(),
         );
-        let has_views = !(spanned.is_empty()
+        let mut has_views = !(spanned.is_empty()
             && unmapped.is_empty()
             && own.of.is_empty()
             && uavs.is_empty()
             && srvs.is_empty()
             && depth.is_empty());
-        let mut forget_views = |index| {
-            if has_views {
-                spanned.remove(&index);
-                unmapped.remove(&index);
-                own.of.remove(&index);
-                uavs.remove(&index);
-                srvs.remove(&index);
-                depth.remove(&index);
-            }
-        };
         let tables = |index, kind| {
             if addresses.is_some() || strides.is_some() {
                 let (address, stride) = self.quick_table_words(index, kind, views);
@@ -128,6 +128,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut pool = self.last_pool.borrow_mut();
         let cache = (self.entry_mode.get() == EntryMode::On).then(|| self.entry_cache.borrow());
         let snapshots = self.cache_mirrors.then(|| self.mirror_cache.borrow());
+        let mut spans = None;
         let mut processed = 0;
         for &(index, record, kind) in entries {
             match kind {
@@ -152,8 +153,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     self.count_quick_resolution(buffer.pool_way.is_none());
                     let clean = !mirrored.get(&index).is_some_and(|s| s.quick_buffer);
-                    if clean {
-                        forget_views(index);
+                    if clean && has_views {
+                        spanned.remove(&index);
+                        unmapped.remove(&index);
+                        own.of.remove(&index);
+                        uavs.remove(&index);
+                        srvs.remove(&index);
+                        depth.remove(&index);
                     }
                     tables(index, kind);
                     if let Some(sig) = buffer.sig {
@@ -198,7 +204,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     };
                     let prev_pending = pending.insert(index, (record, memory, epoch));
                     if has_views && !previous.as_ref().is_some_and(|s| s.quick_buffer) {
-                        forget_views(index);
+                        spanned.remove(&index);
+                        unmapped.remove(&index);
+                        own.of.remove(&index);
+                        uavs.remove(&index);
+                        srvs.remove(&index);
+                        depth.remove(&index);
                     }
                     let zero_nothing = matches!(reason, Nothing::Empty | Nothing::Foreign);
                     let already_zeroed = previous.is_none()
@@ -210,6 +221,78 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         tables(index, kind);
                     }
                     self.count_quick(record, Some(reason), false);
+                }
+                Quick::General if can_inline_cached => {
+                    let Some(c) = snapshots.as_ref().and_then(|s| s.get(&record)) else {
+                        break;
+                    };
+                    if c.kind != heap.kind || !self.stamp_current(&c.stamp, memory, epoch) {
+                        break;
+                    }
+                    if let Some((key, version)) = c.span {
+                        let spans_ref = spans.get_or_insert_with(|| self.spans.borrow());
+                        if spans_ref.get(&key).is_none_or(|s| s.version != version) {
+                            break;
+                        }
+                    }
+                    self.observe_cache_record(record);
+                    if has_views {
+                        spanned.remove(&index);
+                        unmapped.remove(&index);
+                        own.of.remove(&index);
+                        uavs.remove(&index);
+                        srvs.remove(&index);
+                        depth.remove(&index);
+                    }
+                    let direct_typed = if promote_typed && let Some((entry, is_typed)) = &c.typed {
+                        self.backend.write_descriptor(&heap.heap, index, entry);
+                        self.typed_views.set(self.typed_views.get() + u64::from(*is_typed));
+                        true
+                    } else {
+                        self.backend.write_descriptor(&heap.heap, index, &c.entry);
+                        false
+                    };
+                    if let Some(pages) = &*addresses {
+                        pages.write_at(8 * index, &c.address);
+                    }
+                    if let Some(pages) = &*strides {
+                        Self::write_stride_words(pages, index, c.stride, c.image_word);
+                    }
+                    if let Some(span) = c.span {
+                        spanned.insert(index, span);
+                        has_views = true;
+                    }
+                    if let Some(t) = c.title {
+                        title.insert(index, t);
+                    } else if !title.is_empty() {
+                        title.remove(&index);
+                    }
+                    if let Some(key) = c.twin_uav {
+                        uavs.insert(index, key);
+                        has_views = true;
+                    }
+                    if let Some(key) = c.twin_srv {
+                        srvs.insert(index, key);
+                        has_views = true;
+                    }
+                    if let Some(key) = c.depth_srv {
+                        depth.insert(index, key);
+                        has_views = true;
+                    }
+                    images.set(index, c.image);
+                    if !direct_typed && (c.pending.0 || c.pending.1) {
+                        typed.set(index, c.pending.0, c.pending.1);
+                    } else if typed.has_slot_metadata(index) {
+                        typed.set(index, false, false);
+                    }
+                    if !pending.is_empty() {
+                        pending.remove(&index);
+                    }
+                    mirrored.insert(index, (*c.stamp).clone());
+                    #[cfg(target_os = "macos")]
+                    if self.trace_mirrors {
+                        frame_time::count(Metric::MirrorCached, 1);
+                    }
                 }
                 _ => break,
             }

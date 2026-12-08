@@ -71,12 +71,14 @@ struct Job {
     _pending: Pending,
 }
 
+const SEQ_SERIAL_RING_CAP: usize = 4096;
+
 fn record_committed(seq: u64) {
     let serial = super::SERIAL.load(Ordering::Acquire);
     {
         let mut ring = SEQ_SERIALS.lock().unwrap_or_else(|e| e.into_inner());
         ring.push_back((seq, serial));
-        while ring.len() > 256 {
+        while ring.len() > SEQ_SERIAL_RING_CAP {
             ring.pop_front();
         }
     }
@@ -93,11 +95,19 @@ pub(super) fn committed_seq() -> u64 {
 
 pub(super) fn serial_after(seq: u64) -> u64 {
     let ring = SEQ_SERIALS.lock().unwrap_or_else(|e| e.into_inner());
-    ring.iter()
-        .rev()
-        .find(|&&(s, _)| s == seq)
-        .map(|&(_, serial)| serial)
-        .unwrap_or_else(|| super::SERIAL.load(Ordering::Acquire))
+    match ring.binary_search_by_key(&seq, |&(s, _)| s) {
+        Ok(idx) => ring[idx].1,
+        Err(idx) => {
+            if let Some(&(_, upper_serial)) = ring.get(idx) {
+                // `seq` committed before `ring[idx].0`, so its completion serial is <= `upper_serial`.
+                // Never fall back to current `SERIAL` for evicted old sequences or `work_done()`
+                // stalls forever and deadlocks every FIFO reclaimer (`kept_until_done`, pools, spans).
+                upper_serial
+            } else {
+                super::SERIAL.load(Ordering::Acquire)
+            }
+        }
+    }
 }
 
 pub(super) fn is_idle() -> bool {
@@ -319,5 +329,22 @@ mod tests {
         frame_overlap::present_lease(6003).unwrap().seal();
         // SAFETY: the retained buffer is mapped and the worker's GPU command has completed.
         assert_eq!(unsafe { address.cast::<u32>().read() }, 0x6a6a_6a6a);
+    }
+
+    #[test]
+    fn serial_after_evicted_sequence_uses_oldest_retained_upper_bound() {
+        let mut ring = SEQ_SERIALS.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::mem::take(&mut *ring);
+        for i in 0..SEQ_SERIAL_RING_CAP {
+            ring.push_back((1000 + i as u64, 5000 + i as u64));
+        }
+        drop(ring);
+        let live_serial = super::super::SERIAL.fetch_add(100_000, Ordering::AcqRel) + 100_000;
+        let evicted = serial_after(42);
+        let exact = serial_after(1005);
+        *SEQ_SERIALS.lock().unwrap_or_else(|e| e.into_inner()) = saved;
+        assert_eq!(exact, 5005);
+        assert_eq!(evicted, 5000);
+        assert!(evicted < live_serial);
     }
 }

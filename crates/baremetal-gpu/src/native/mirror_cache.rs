@@ -132,20 +132,20 @@ impl Drop for MissCounter {
 
 pub(super) struct CachedMirror<E> {
     pub(super) stamp: Rc<MirrorStamp>,
-    kind: HeapKind,
-    entry: E,
-    typed: Option<(E, bool)>,
-    pending: (bool, bool),
-    span: Option<SpanRef>,
-    title: Option<super::super::list::TitleView>,
-    image: Option<usize>,
-    twin_uav: Option<usize>,
-    twin_srv: Option<usize>,
-    depth_srv: Option<usize>,
-    stride: u32,
+    pub(super) kind: HeapKind,
+    pub(super) entry: E,
+    pub(super) typed: Option<(E, bool)>,
+    pub(super) pending: (bool, bool),
+    pub(super) span: Option<SpanRef>,
+    pub(super) title: Option<super::super::list::TitleView>,
+    pub(super) image: Option<usize>,
+    pub(super) twin_uav: Option<usize>,
+    pub(super) twin_srv: Option<usize>,
+    pub(super) depth_srv: Option<usize>,
+    pub(super) stride: u32,
     /// The image metadata word (`descriptors::image_word`).
-    image_word: u32,
-    address: [u32; 8],
+    pub(super) image_word: u32,
+    pub(super) address: [u32; 8],
 }
 
 impl<E> CachedMirror<E> {
@@ -331,7 +331,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if self.trace_mirrors { frame_time::maximum(Metric::CacheEntriesMax, cache.len() as u64); }
     }
 
-    fn observe_cache_record(&self, record: [u8; 12]) {
+    pub(super) fn observe_cache_record(&self, record: [u8; 12]) {
         #[cfg(target_os = "macos")]
         if self.trace_mirrors {
             let frame = crate::frame::current();
