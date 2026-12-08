@@ -43,12 +43,23 @@ type Cb = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 type RawTexture = Retained<ProtocolObject<dyn MTLTexture>>;
 type RawBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 
+struct WarmedScaler(TemporalScaler, RawTexture, RawTexture);
+// SAFETY: Metal textures and scaler are owned exclusively and only sent after warmup CB completion.
+unsafe impl Send for WarmedScaler {}
+
+struct SendDev(Retained<ProtocolObject<dyn MTLDevice>>);
+// SAFETY: `MTLDevice` is thread-safe per Apple Metal documentation.
+unsafe impl Send for SendDev {}
+
 #[derive(Default)]
 pub(crate) struct Upscale {
     /// The scaler and its output and exposure textures; FidelityFX's output seen as RGB9E5Float
     /// (by its address); command buffers the scaler encoded into that have not run; sizes and
     /// formats MetalFX made no scaler for (not tried again).
     scaler: Option<(TemporalScaler, RawTexture, RawTexture)>,
+    /// Background `MTLFXTemporalScaler` creation + 1-dummy-frame warmup so first-frame kernel
+    /// compilation never stalls the `TITLE` lock (#trap-metalfx-first-frame).
+    warming: Option<(TemporalDesc, std::sync::mpsc::Receiver<Result<WarmedScaler, String>>)>,
     view: Option<(usize, RawTexture)>,
     flight: Vec<Cb>,
     refused_desc: Option<TemporalDesc>,
@@ -58,6 +69,81 @@ pub(crate) struct Upscale {
     /// output after the copy, read once their command buffer has run.
     frame: u64,
     probe: Option<(Cb, [RawBuffer; 4])>,
+}
+
+fn spawn_warmup(
+    dev: &ProtocolObject<dyn MTLDevice>,
+    desc: TemporalDesc,
+) -> std::sync::mpsc::Receiver<Result<WarmedScaler, String>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let dev = SendDev(dev.retain());
+    let _ = std::thread::Builder::new()
+        .name("metalfx-warmup".into())
+        .spawn(move || {
+            let res = objc2::rc::autoreleasepool(|_| {
+                let dev = &dev.0;
+                let scaler = TemporalScaler::new(dev, desc)?;
+                let usage = scaler.usage();
+                let make_priv = |fmt: MTLPixelFormat, [w, h]: [usize; 2], u: MTLTextureUsage| -> Result<RawTexture, String> {
+                    // SAFETY: plain 2D private texture descriptor validated by Metal.
+                    let td = unsafe {
+                        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(fmt, w, h, false)
+                    };
+                    td.setStorageMode(MTLStorageMode::Private);
+                    td.setUsage(u | MTLTextureUsage::ShaderRead);
+                    dev.newTextureWithDescriptor(&td).ok_or_else(|| "no metalfx warmup texture".into())
+                };
+                let out_tex = make_priv(desc.output_format, desc.output, usage[3] | MTLTextureUsage::RenderTarget)?;
+                // 1x1 R16Float exposure = 1.0
+                let exp_td = unsafe {
+                    MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                        MTLPixelFormat::R16Float,
+                        1,
+                        1,
+                        false,
+                    )
+                };
+                exp_td.setStorageMode(MTLStorageMode::Shared);
+                exp_td.setUsage(MTLTextureUsage::ShaderRead);
+                let exp_tex = dev.newTextureWithDescriptor(&exp_td).ok_or("no warmup exposure")?;
+                let one = 0x3c00u16;
+                let region = MTLRegion {
+                    origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                    size: MTLSize { width: 1, height: 1, depth: 1 },
+                };
+                unsafe {
+                    exp_tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, NonNull::from(&one).cast(), 2);
+                }
+                // Encode 1 dummy frame on a private queue to pre-compile all MetalFX internal kernels off-lock.
+                if let (Ok(c), Ok(d), Ok(mv), Some(q)) = (
+                    make_priv(desc.color, desc.input, usage[0]),
+                    make_priv(desc.depth, desc.input, usage[1]),
+                    make_priv(desc.motion, desc.input, usage[2]),
+                    dev.newCommandQueue(),
+                ) && let Some(cb) = q.commandBuffer()
+                {
+                    let frame = TemporalFrame {
+                        color: &c,
+                        depth: &d,
+                        motion: &mv,
+                        output: &out_tex,
+                        exposure: Some(&exp_tex),
+                        jitter: [0.0, 0.0],
+                        motion_scale: [1.0, 1.0],
+                        depth_reversed: true,
+                        reset: true,
+                        fence: None,
+                    };
+                    if scaler.encode(&cb, &frame).is_ok() {
+                        cb.commit();
+                        cb.waitUntilCompleted();
+                    }
+                }
+                Ok(WarmedScaler(scaler, out_tex, exp_tex))
+            });
+            let _ = tx.send(res);
+        });
+    rx
 }
 
 impl Metal {
@@ -156,15 +242,46 @@ impl Upscale {
                 return Ok(false);
             }
             self.scaler = None;
-            let made = TemporalScaler::new(&m.dev, desc).and_then(|scaler| {
-                let output = output(m, desc.output, scaler.usage()[3])?;
-                Ok((scaler, output, unit_exposure(m)?))
-            });
-            self.scaler = Some(made.inspect_err(|_| self.refused_desc = Some(desc))?);
-            tracing::info!(
-                ?desc,
-                "metalfx: MetalFX temporal upscaling replaces FidelityFX's"
-            );
+            #[cfg(not(test))]
+            {
+                if self.warming.as_ref().is_none_or(|(d, _)| *d != desc) {
+                    tracing::info!(?desc, "metalfx: warming temporal scaler off-lock");
+                    self.warming = Some((desc, spawn_warmup(&m.dev, desc)));
+                }
+                match self.warming.as_ref().expect("warming").1.try_recv() {
+                    Ok(Ok(WarmedScaler(scaler, out_tex, exp_tex))) => {
+                        self.warming = None;
+                        self.scaler = Some((scaler, out_tex, exp_tex));
+                        tracing::info!(
+                            ?desc,
+                            "metalfx: warmed MetalFX temporal upscaling replaces FidelityFX's"
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        self.warming = None;
+                        self.refused_desc = Some(desc);
+                        return Err(e);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(false),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.warming = None;
+                        self.refused_desc = Some(desc);
+                        return Err("metalfx warmup thread exited".into());
+                    }
+                }
+            }
+            #[cfg(test)]
+            {
+                let made = TemporalScaler::new(&m.dev, desc).and_then(|scaler| {
+                    let output = output(m, desc.output, scaler.usage()[3])?;
+                    Ok((scaler, output, unit_exposure(m)?))
+                });
+                self.scaler = Some(made.inspect_err(|_| self.refused_desc = Some(desc))?);
+                tracing::info!(
+                    ?desc,
+                    "metalfx: MetalFX temporal upscaling replaces FidelityFX's"
+                );
+            }
         }
         let fresh = made != Some(desc);
         // FidelityFX's output seen in MetalFX's format (the host binds it as R32Uint over the same

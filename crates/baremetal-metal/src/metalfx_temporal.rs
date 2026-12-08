@@ -68,6 +68,10 @@ pub struct TemporalScaler {
     desc: TemporalDesc,
 }
 
+// SAFETY: `MTLFXTemporalScaler` is an immutable retained Metal object transferred exclusively
+// from its background warmup thread to the render thread once warmup has completed.
+unsafe impl Send for TemporalScaler {}
+
 impl TemporalScaler {
     /// Makes a scaler for `desc` on `dev`. Fails with the reason when the GPU has no MetalFX
     /// temporal scaling, a size is 0 or over 16384, the output-to-input scale is outside what the
