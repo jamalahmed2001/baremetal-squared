@@ -5301,3 +5301,121 @@ fn translated_args_bit_identical_across_constants_tables_views_and_threads() {
     assert!(first.root.0.len() > expect.0.len(), "root view GPU address appends after dwords");
     assert_eq!(first.bufs.len(), 1);
 }
+
+#[test]
+fn parallel_batch_scan_matches_serial_on_mixed_2048_slot_heap() {
+    use crate::descriptor::{View, record};
+
+    const N: usize = 2048;
+    let build = |parallel: Option<bool>| {
+        descriptor_batch::force_parallel_batch_scan(parallel);
+        let mut host = NativeHost::new(Recording::default());
+        host.enable_descriptor_batch_for_test();
+        host.descriptor_batch = descriptor_batch::Mode::Check;
+        host.memory().mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        let mut slots = vec![0u32; N * 8];
+        let start = slots.as_mut_ptr() as u64;
+        let heap = host.heap(HeapKind::Resource, start, N).unwrap();
+        let image = start as usize;
+        host.register_texture(image, &Rc::new(99));
+        for i in 0..N {
+            let at = start + i as u64 * 32;
+            match i % 7 {
+                0 => record(at, View::Constant(0x7000_0000 + (i as u64 % 200) * 256, 256)),
+                1 => record(at, View::Constant(0x7000_0100, 128)),
+                2 => record(at, View::Shader(image, None)),
+                3 => {
+                    // Foreign non-view bytes.
+                    let p = at as *mut u32;
+                    unsafe {
+                        p.write(0xDEAD_0000 | i as u32);
+                        p.add(1).write(1);
+                        p.add(2).write(2);
+                    }
+                }
+                4 => {} // empty
+                5 => record(at, View::Constant(0, 64)),
+                _ => record(at, View::Constant(0x7000_0200, 64)),
+            }
+        }
+        // A few guest-looking slots with a non-zero check word so claim_slot runs.
+        for &i in &[16usize, 512, 1024, 1500] {
+            let at = start + i as u64 * 32;
+            record(at, View::Constant(0x7000_0300, 64));
+            unsafe {
+                let check = baremetal_backend::guest_descriptor::check_word(
+                    std::slice::from_raw_parts((at + 16) as *const u8, 16),
+                );
+                ((at + 12) as *mut u32).write(check.max(1));
+            }
+        }
+        let mut list = NativeList::default();
+        list.set_compute_pipeline(&Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(Binding {
+                table_entries: vec![(0, N)],
+                ..Binding::default()
+            }),
+        }));
+        list.set_compute_root_table(0, &heap, 0);
+        list.dispatch(1, 1, 1).unwrap();
+        let _scope = host.clean_tables.begin(true);
+        let check = host.batch_tables(&[&list]);
+        let pending: Vec<_> = heap
+            .pending_mirror
+            .borrow()
+            .iter()
+            .map(|(i, &(r, m, e))| (i, r, m, e))
+            .collect();
+        let mirrored: Vec<_> = heap
+            .mirrored
+            .borrow()
+            .iter()
+            .map(|(i, s)| (i, s.record, s.fixed_null, s.memory_free, s.null_kind))
+            .collect();
+        // Drop absolute heap VAs / Rc identities; compare slot-relative batch artefacts only.
+        let ordered: Vec<Vec<usize>> = check.ordered_snapshot().into_iter().map(|(_, v)| v).collect();
+        let predicted: Vec<(usize, [u64; 3])> = check
+            .writes_snapshot()
+            .into_iter()
+            .map(|((_, index), words)| (index, words))
+            .collect();
+        let covered: Vec<(usize, usize, std::ops::Range<usize>)> = check
+            .covered_snapshot()
+            .into_iter()
+            .map(|((_, _, first, end), range)| (first, end, range))
+            .collect();
+        let snap = (
+            ordered,
+            predicted,
+            covered,
+            check.results(),
+            pending,
+            mirrored,
+            host.backend.writes.get(),
+        );
+        descriptor_batch::force_parallel_batch_scan(None);
+        snap
+    };
+
+    let serial = build(Some(false));
+    let parallel = build(Some(true));
+    assert_eq!(serial.0, parallel.0, "ordered");
+    assert_eq!(serial.1, parallel.1, "writes");
+    assert_eq!(serial.2, parallel.2, "covered");
+    assert_eq!(serial.3, parallel.3, "check compared/differences");
+    assert_eq!(serial.4, parallel.4, "pending_mirror");
+    assert_eq!(serial.5, parallel.5, "mirrored stamps");
+    assert_eq!(serial.6, parallel.6, "backend writes");
+}
