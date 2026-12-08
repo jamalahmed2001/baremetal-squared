@@ -23761,6 +23761,74 @@ mod tests {
         );
     }
 
+    /// #1007: `v_perm_b32` with a constant VGPR selector (e.g. `v_mov_b32 v5, 0x01000504`) must
+    /// route to the constant half-word fast path instead of the ~148-op dynamic fallback.
+    #[test]
+    fn perm_constant_vgpr_selector_uses_halfword_fast_path() {
+        let words = [
+            0x7E02_02FF, // v_mov_b32 v1, 0x817F34AB
+            0x817F_34AB,
+            0x7E04_02FF, // v_mov_b32 v2, 0xFE0156CD
+            0xFE01_56CD,
+            0x7E0A_02FF, // v_mov_b32 v5, 0x01000504
+            0x0100_0504,
+            0xD744_0003, // v_perm_b32 v3, v1, v2, v5
+            257 | (258 << 9) | (261 << 18),
+            0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+            0xD834_0000, // ds_write_b32 v4, v3
+            0x0000_0304,
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 256,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 15,
+                threads: [64, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, false, 256).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let emitted = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+            mesh_fit: Default::default(),
+            atomic_locks: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            wave32_host: false,
+            zero_copy_memory: false,
+            volume_uav_range: false,
+            rect_list: false,
+            copy_params: [0; 32],
+            bvh_no_hit: false,
+            builder_fenced: false,
+            view_marks: false,
+        })
+        .unwrap();
+        let prog = emitted.values.expect("test program");
+        assert!(
+            prog.inst_count() < 40,
+            "constant VGPR selector should use the 3-op half-word fast path, got {} insts",
+            prog.inst_count()
+        );
+    }
+
+
     #[test]
     fn a_descriptor_selected_by_scc_picks_its_heap_index() {
         // Two buffer descriptors loaded from the table at s0, one picked by

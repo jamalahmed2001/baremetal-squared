@@ -134,6 +134,9 @@ impl TestProgram {
         None
     }
 
+    pub(crate) fn inst_count(&self) -> usize {
+        self.insts.len()
+    }
     fn signed(&self, v: V, x: u64) -> i64 {
         let ty = match v {
             V::Inst(i) => self.insts[i as usize].ty,
