@@ -19,6 +19,17 @@ thread_local! {
     /// True only on the `"baremetal encode"` worker thread so internal `work_mark()` calls never
     /// self-deadlock waiting for `*PENDING == 0` while the worker itself holds `Pending`.
     static IN_ENCODE_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Re-entrancy depth of `ADMISSION` held by the current thread so `submit_ordered` ->
+    /// `encode_guest`/`keep_until_done` -> `work_mark()` -> `ordered()` never self-deadlocks.
+    static ORDERED_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) struct OrderedGuard(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+impl Drop for OrderedGuard {
+    fn drop(&mut self) {
+        ORDERED_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
 }
 
 struct Pending;
@@ -149,11 +160,12 @@ pub(crate) fn active() -> bool {
 
 /// Keep fallback, ordered signals, and present behind admitted packets. This waits for CPU
 /// submission only. The GPU can still be working when the guard is returned.
-pub(crate) fn ordered() -> Option<MutexGuard<'static, ()>> {
-    if !active() || IN_ENCODE_WORKER.get() {
+pub(crate) fn ordered() -> Option<OrderedGuard> {
+    if !active() || IN_ENCODE_WORKER.get() || ORDERED_DEPTH.get() > 0 {
         return None;
     }
     let guard = ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+    ORDERED_DEPTH.with(|d| d.set(d.get() + 1));
     let pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     if *pending != 0 {
         let _timer = Timer::counted(Metric::EncodeWorkerStall, Metric::EncodeWorkerStalls);
@@ -162,7 +174,7 @@ pub(crate) fn ordered() -> Option<MutexGuard<'static, ()>> {
                 .unwrap_or_else(|e| e.into_inner()),
         );
     }
-    Some(guard)
+    Some(OrderedGuard(guard))
 }
 
 #[cfg(test)]
