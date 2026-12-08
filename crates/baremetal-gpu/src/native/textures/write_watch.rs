@@ -265,15 +265,36 @@ impl Audit {
             for spans in writes.ranges.values_mut() {
                 merge(spans);
             }
+            // Coarse bounds per pool: skip textures that cannot overlap any write span.
+            let bounds: Vec<(Pool, usize, usize)> = writes
+                .ranges
+                .iter()
+                .filter_map(|(&pool, spans)| {
+                    let (lo, hi) = spans.first().map(|&(l, h)| (l, h))?;
+                    let (lo, hi) = spans.iter().fold((lo, hi), |(a, b), &(l, h)| (a.min(l), b.max(h)));
+                    Some((pool, lo, hi))
+                })
+                .collect();
+            let va_bounds = bounds.iter().find(|(p, _, _)| p.is_none()).map(|&(_, lo, hi)| (lo, hi));
             for (&key, t) in textures
                 .iter_mut()
                 .filter(|(_, t)| !t.kept_from_memory() && !t.gpu_written && !t.info.written_kind())
             {
                 let size = t.info.size;
-                let mut hints: Vec<_> =
-                    writes.overlap(None, t.info.memory as usize, size).collect();
+                let base = t.info.memory as usize;
+                let end = base.saturating_add(size);
+                let mut hints = Vec::new();
+                if va_bounds.is_some_and(|(lo, hi)| end > lo && base < hi) {
+                    hints.extend(writes.overlap(None, base, size));
+                }
                 if let Some((id, offset)) = t.pool_origin {
-                    hints.extend(writes.overlap(Some(id), offset as usize, size));
+                    let off = offset as usize;
+                    let pend = off.saturating_add(size);
+                    if bounds.iter().any(|&(pool, lo, hi)| {
+                        pool == Some(id) && pend > lo && off < hi
+                    }) {
+                        hints.extend(writes.overlap(Some(id), off, size));
+                    }
                 }
                 if hints.is_empty() {
                     continue;

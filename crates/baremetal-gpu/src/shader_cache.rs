@@ -368,6 +368,8 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         // shortcut: this key has no options; integer targets are made on the native host only.
         integer_targets: 0,
         pixel_reads: None,
+        // Merged-draw variants are native-host only (`BAREMETAL_MERGE_DRAWS`).
+        merged_draws: false,
     };
     let translate =
         |c: &[u8]| baremetal_shader::emit::translate_with(c, options).map_err(|e| e.to_string());

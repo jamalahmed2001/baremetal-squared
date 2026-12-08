@@ -11,6 +11,53 @@
 #[derive(Default, Clone, Debug)]
 pub struct RootArgs(pub Vec<u8>);
 
+/// Where a merged-draw pipeline's root arguments hold user data and the draw-table address
+/// (`BAREMETAL_MERGE_DRAWS`). `*_table_at == u32::MAX` means that stage has no table slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MergedDrawLayout {
+    pub mesh_user_at: u32,
+    pub mesh_user_dwords: u32,
+    pub fragment_user_at: u32,
+    pub fragment_user_dwords: u32,
+    pub mesh_table_at: u32,
+    pub fragment_table_at: u32,
+}
+
+impl MergedDrawLayout {
+    /// User-data block at the start of a binding-style [`RootLayout`]: `(byte offset, dwords)`.
+    pub fn user_block(layout: &RootLayout) -> (u32, u32) {
+        match layout.params.first() {
+            Some(RootParam::Constants { dwords, .. }) => (0, *dwords),
+            _ => (0, 0),
+        }
+    }
+
+    /// Byte offset of the draw-table GPU address (`t254` in root CBV space), if present.
+    pub fn table_offset(layout: &RootLayout) -> Option<u32> {
+        // DRAW_TABLE = 254, ROOT_CBV_SPACE = 1 (baremetal_shader::emit); kept numeric to avoid
+        // a shader-crate dependency from this seam.
+        const DRAW_TABLE: u32 = 254;
+        const ROOT_CBV_SPACE: u32 = 1;
+        let mut off = 0usize;
+        for p in &layout.params {
+            match *p {
+                RootParam::Constants { dwords, .. } => off += dwords as usize * 4,
+                RootParam::Cbv { .. } | RootParam::Uav { .. } => {
+                    off = off.next_multiple_of(8) + 8;
+                }
+                RootParam::Srv { register, space } => {
+                    off = off.next_multiple_of(8);
+                    if space == ROOT_CBV_SPACE && register == DRAW_TABLE {
+                        return Some(off as u32);
+                    }
+                    off += 8;
+                }
+            }
+        }
+        None
+    }
+}
+
 impl RootArgs {
     pub fn constants(mut self, words: &[u32]) -> Self {
         self.0.reserve(words.len() * 4);

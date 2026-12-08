@@ -21,6 +21,7 @@ pub use compute_barriers::track_compute_hazards;
 pub(crate) mod compute_dependencies;
 mod compute_hazards;
 pub(crate) mod guest;
+pub(crate) mod merge_draws;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -964,6 +965,8 @@ pub struct RenderPipeline {
     /// Each stage's static samplers, which the stage's argument buffer points at.
     vs_static: Option<StaticSamplers>,
     ps_static: Option<StaticSamplers>,
+    /// `BAREMETAL_MERGE_DRAWS`: optional merged-draw variant of a mesh pipeline.
+    merged: Option<Box<merge_draws::MergedVariant>>,
 }
 
 /// One shader stage's static samplers, as Apple's converter reads them: not built into the
@@ -2985,6 +2988,15 @@ impl GraphicsBackend for Metal {
         a.target_layers == b.target_layers && attachment_key(a) == attachment_key(b)
     }
 
+    fn attach_merged_render_pipeline(
+        &self,
+        base: &mut RenderPipeline,
+        merged: RenderPipeline,
+        layout: baremetal_backend::backend::MergedDrawLayout,
+    ) {
+        base.set_merged(merged, layout);
+    }
+
     fn name_render_pipeline(&self, p: &RenderPipeline, name: &str) {
         if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() {
             let key = Retained::as_ptr(&p.pso) as *const u8 as usize;
@@ -3834,6 +3846,7 @@ impl Metal {
             } else {
                 None
             },
+            merged: None,
         })
     }
 }
@@ -6084,9 +6097,16 @@ impl Metal {
         // Indirect draws are gated first, in a compute pass of their own: the count buffer's
         // limit, a rectangle list's record, and the most a record may ask for.
         // One buffer holds them all (`encode_gates`): `gates[k]` is where draw `k`'s words are.
+        // `BAREMETAL_MERGE_DRAWS`: merged runs skip the gate (merge_runs reads their records) and
+        // get one compute dispatch that builds the draw table and merged `{groups,1,1}` args.
+        let (merge_roles, merge_runs) = merge_draws::plan_pass(&rp.draws);
         let mut gates: Vec<Option<usize>> = Vec::new();
         let mut records = Vec::new();
-        for d in &rp.draws {
+        for (i, d) in rp.draws.iter().enumerate() {
+            if matches!(merge_roles.get(i), Some(merge_draws::MergeRole::Head(_) | merge_draws::MergeRole::Member)) {
+                gates.push(None);
+                continue;
+            }
             let words = match d.call {
                 DrawCall::Indexed { .. } | DrawCall::InstancedRect => 5,
                 DrawCall::Arrays { .. } | DrawCall::Rects => 4,
@@ -6106,22 +6126,28 @@ impl Metal {
                 (records.len() - 1) * GATE_STRIDE
             }));
         }
-        let (gated, gate_fence) = if records.is_empty() {
-            (None, None)
+        let (gated, merge_scratch, gate_fence) = if records.is_empty() && merge_runs.is_empty() {
+            (None, None, None)
         } else {
             let c = Encoding(cb.computeCommandEncoder().ok_or("no compute encoder")?);
             if let Some(o) = order {
                 o.wait_compute(&c);
             }
-            let g = self.encode_gates(&c, &records, set_on_queue)?;
-            if self.trace_fails {
-                let at = g.contents().as_ptr() as usize;
-                let mut args = self.trace_args.borrow_mut();
-                for (draw, r) in gates.iter().enumerate().filter_map(|(k, g)| g.map(|_| k)).zip(&records) {
-                    let name = format!("{} {draw}", if r.kind == 2 || r.kind == 4 { "mesh draw" } else { "draw" });
-                    args.push((name, at + gates[draw].unwrap_or(0), r.words as usize));
+            let g = if records.is_empty() {
+                None
+            } else {
+                let g = self.encode_gates(&c, &records, set_on_queue)?;
+                if self.trace_fails {
+                    let at = g.contents().as_ptr() as usize;
+                    let mut args = self.trace_args.borrow_mut();
+                    for (draw, r) in gates.iter().enumerate().filter_map(|(k, g)| g.map(|_| k)).zip(&records) {
+                        let name = format!("{} {draw}", if r.kind == 2 || r.kind == 4 { "mesh draw" } else { "draw" });
+                        args.push((name, at + gates[draw].unwrap_or(0), r.words as usize));
+                    }
                 }
-            }
+                Some(g)
+            };
+            let merge_scratch = self.encode_merge_runs(&c, rp, &merge_runs)?;
             let gf = match order {
                 Some(o) if o.single.is_some() => {
                     o.update_compute(&c);
@@ -6137,7 +6163,7 @@ impl Metal {
                 None => None,
             };
             c.end();
-            (Some(g), gf)
+            (g, merge_scratch, gf)
         };
         if let Some(dp) = &rp.depth {
             let a = desc.depthAttachment();
@@ -6237,6 +6263,13 @@ impl Metal {
         // What this encoder was last given: Metal keeps it across draws and pipeline changes.
         let mut sent = SentRender { held: Held::new(encode_dedup()), ..Default::default() };
         for (k, d) in rp.draws.iter().enumerate() {
+            if matches!(merge_roles.get(k), Some(merge_draws::MergeRole::Member)) {
+                continue;
+            }
+            let merge_head = match merge_roles.get(k) {
+                Some(merge_draws::MergeRole::Head(run)) => Some(*run),
+                _ => None,
+            };
             // The stage that reads the draw's buffers before the pixel shader.
             let first = match (d.pipeline.mesh.is_some(), d.call) {
                 (true, DrawCall::Mesh { .. }) => MTLRenderStages::Mesh,
@@ -6268,8 +6301,12 @@ impl Metal {
             let Some(cull) = d.pipeline.cull else {
                 continue;
             };
-            if set_if_changed(&mut sent.pso, Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize) {
-                e.setRenderPipelineState(&d.pipeline.pso);
+            let draw_pipe = match merge_head.and_then(|r| d.pipeline.merged().map(|m| (r, m))) {
+                Some((_, m)) => &*m.pipeline,
+                None => d.pipeline,
+            };
+            if set_if_changed(&mut sent.pso, Retained::as_ptr(&draw_pipe.pso) as *const u8 as usize) {
+                e.setRenderPipelineState(&draw_pipe.pso);
             }
             if set_if_changed(&mut sent.cull, cull) {
                 e.setCullMode(cull);
@@ -6371,6 +6408,58 @@ impl Metal {
             }
             if set_if_changed(&mut sent.scissor, scissor) {
                 e.setScissorRect(scissor);
+            }
+            // Merged run: bind title roots with the draw-table GPU address patched in, then one
+            // indirect mesh draw of the merged pipeline against merge_runs' argument record.
+            if let (Some(run), Some((scratch, offs)), Some(variant)) =
+                (merge_head, merge_scratch.as_ref(), d.pipeline.merged())
+            {
+                let &(table_off, args_off) = &offs[run];
+                let table_gpu = scratch.gpuAddress() + table_off as u64;
+                let mesh_bytes = merge_draws::with_draw_table(&d.root.0, variant.layout.mesh_table_at, table_gpu);
+                let frag_src = d.fragment_root.as_ref().map(|r| r.0.as_slice()).unwrap_or(&d.root.0);
+                let frag_bytes = merge_draws::with_draw_table(frag_src, variant.layout.fragment_table_at, table_gpu);
+                let merged_root = RootArgs(mesh_bytes);
+                let merged_frag = RootArgs(frag_bytes);
+                let merged_draw = Draw {
+                    pipeline: draw_pipe,
+                    topology: d.topology,
+                    state: d.state,
+                    root: merged_root,
+                    fragment_root: Some(merged_frag),
+                    object_root: d.object_root.clone(),
+                    heaps: Heaps {
+                        resource: d.heaps.resource,
+                        sampler: d.heaps.sampler,
+                    },
+                    heap_access: d.heap_access,
+                    resources: d.resources.clone(),
+                    vertex_buffers: d.vertex_buffers.clone(),
+                    index_buffer: d.index_buffer,
+                    call: d.call,
+                    indirect: d.indirect,
+                    count: d.count,
+                };
+                self.bind_root_render(&e, &merged_draw, &mut sent);
+                let producer = producer_stages(draw_pipe.mesh.as_ref());
+                let r = ProtocolObject::from_ref(&**scratch);
+                if sent.held.use_changed(r, MTLResourceUsage::Read.0, (producer | MTLRenderStages::Fragment).0) {
+                    e.useResource_usage_stages(r, MTLResourceUsage::Read, producer | MTLRenderStages::Fragment);
+                }
+                for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
+                    let (r, stages) = (ProtocolObject::from_ref(&*b.buf), producer | MTLRenderStages::Fragment);
+                    if sent.held.use_changed(r, (MTLResourceUsage::Read | MTLResourceUsage::Write).0, stages.0) {
+                        e.useResource_usage_stages(r, MTLResourceUsage::Read | MTLResourceUsage::Write, stages);
+                    }
+                }
+                let m = draw_pipe.mesh.as_ref().expect("merged mesh pipeline");
+                // SAFETY: merge_runs wrote a live 12-byte {groups,1,1} record at args_off.
+                unsafe {
+                    e.drawMeshThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                        &**scratch, args_off, m.object_threads, m.threads);
+                }
+                frame_time::count(Metric::Draws, 1);
+                continue;
             }
             self.bind_root_render(&e, d, &mut sent);
             let producer = producer_stages(d.pipeline.mesh.as_ref());
@@ -7171,6 +7260,7 @@ mod render_target_tests {
             object_static: None,
             vs_static: None,
             ps_static: None,
+            merged: None,
         }
     }
 

@@ -4705,6 +4705,8 @@ impl Prepared {
 
 /// Threads a submission's textures are read on (the submitting thread is one of them).
 const SYNC_THREADS: usize = 6;
+/// Scope-spawned readers when kept helpers are off: spawn/join tax dominates below 4 jobs.
+const PREPARE_SCOPE_THREADS: usize = 4;
 /// Texture memory read at a time: its detiled copy is held until it is uploaded.
 const SYNC_BATCH: usize = 256 << 20;
 
@@ -4733,20 +4735,32 @@ pub(super) fn prepare(jobs: &[Job]) -> Prepared {
 /// this batch.
 fn prepare_with(jobs: &[Job], pooled: bool) -> Prepared {
     let started = std::time::Instant::now();
+    if jobs.is_empty() {
+        return Prepared { ready: Vec::new(), took: started.elapsed() };
+    }
+    // Small batches: serial avoids thread spawn/join dominating the detile work.
+    if jobs.len() < 4 {
+        let mut tiled = Vec::new();
+        let ready = jobs.iter().map(|job| job.read(&mut tiled)).collect();
+        return Prepared { ready, took: started.elapsed() };
+    }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::Mutex::new(Vec::with_capacity(jobs.len()));
     let work = || {
         let mut tiled = Vec::new();
+        let mut local = Vec::new();
         loop {
             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let Some(job) = jobs.get(i) else { break };
-            let ready = job.read(&mut tiled);
-            done.lock().unwrap_or_else(|e| e.into_inner()).push((i, ready));
+            local.push((i, job.read(&mut tiled)));
         }
+        // One lock per worker, not per texture.
+        done.lock().unwrap_or_else(|e| e.into_inner()).append(&mut local);
     };
-    if !(pooled && jobs.len() > 1 && helpers::run(&work)) {
+    if !(pooled && helpers::run(&work)) {
+        let threads = PREPARE_SCOPE_THREADS.min(jobs.len());
         std::thread::scope(|s| {
-            for _ in 1..SYNC_THREADS.min(jobs.len()) {
+            for _ in 1..threads {
                 // Without the thread, the others (this one at least) read its share.
                 let _ = std::thread::Builder::new().name("baremetal texture read".into()).spawn_scoped(s, work);
             }

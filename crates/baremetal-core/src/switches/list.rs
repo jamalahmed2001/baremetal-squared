@@ -296,6 +296,8 @@ super::switches! {
         "A GPU-writable texture made after a submission's sync takes its first upload before that submission's work";
     MAGENTA: Bool = "off", Gpu, Diagnostic, Set,
         "Fills new render targets with magenta, so a target never drawn into stays magenta";
+    MERGE_DRAWS: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: runs of indirect mesh draws of one pipeline (user data only changing) run as one draw of a merged pipeline (ForjaVI #14 Phase 2)";
     MERGE_SAME_TARGETS: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: adjacent draws on one texture level through two view objects (or a root and its view) share a pass (#745 C1.2, review by 2026-12-16)";
     MEMORY_TABLE_FAST: Enum = "off", Gpu, Experimental, Value,

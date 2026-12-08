@@ -78,6 +78,9 @@ pub struct Metal {
     /// The kernel that gates a render pass's records at once (`Metal::encode_gates`).
     pub(crate) gates:
         std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
+    /// `BAREMETAL_MERGE_DRAWS`: prefix-sum kernel that builds merged draw tables (`gfx::merge_draws`).
+    pub(crate) merge_runs:
+        std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
     pub(crate) guest: crate::gfx::guest::Translator,
     /// Gate dispatches encoded so far ([`Self::gate_dispatches`]).
     pub(crate) gate_dispatches: std::cell::Cell<u64>,
@@ -714,6 +717,7 @@ impl Metal {
             trace_args: Default::default(),
             gate: Default::default(),
             gates: Default::default(),
+            merge_runs: Default::default(),
             guest: Default::default(),
             gate_dispatches: Default::default(),
             gate_stats,

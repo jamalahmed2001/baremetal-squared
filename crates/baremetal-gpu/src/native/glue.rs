@@ -4200,7 +4200,24 @@ fn make_host_pipe(
             // regardless of the stream's stage order or which pixel shader it pairs with.
             (Some(g), Ok(linked)) => {
                 let more: Vec<&baremetal_shader::emit::HostShader> = linked.passes[1..].iter().map(|p| &**p).collect();
-                t.render_pipe_passes(&linked.passes[0], &more, linked.pixel.as_deref(), g, &format!("mesh {}", mesh.hash))
+                let pipe_name = format!("mesh {}", mesh.hash);
+                let mut made = t.render_pipe_passes(&linked.passes[0], &more, linked.pixel.as_deref(), g, &pipe_name);
+                if super::shaders::merge_draws()
+                    && linked.passes.len() == 1
+                    && let Pipe::Render(ref mut pso, _) = made
+                    && let Some(p) = std::rc::Rc::get_mut(pso)
+                {
+                    // Containers are kept on disk by `native_linked` (`shaders::keep`).
+                    let mesh_bytes = crate::prewarm::kept_dir()
+                        .and_then(|d| crate::prewarm::read_kept(&d.join(&mesh.hash)));
+                    let ps_bytes = pixel_arc.as_ref().and_then(|ps| {
+                        crate::prewarm::kept_dir().and_then(|d| crate::prewarm::read_kept(&d.join(&ps.hash)))
+                    });
+                    if let Some(mesh_bytes) = mesh_bytes {
+                        t.attach_merged_draw(p, &mesh_bytes, ps_bytes.as_deref(), g, &pipe_name);
+                    }
+                }
+                made
             }
             (_, Err(e)) => {
                 t.refused_translation(&name, e);

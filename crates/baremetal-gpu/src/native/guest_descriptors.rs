@@ -69,9 +69,19 @@ impl Bits {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum GuestClaim {
+    /// Newly activated as guest, or guest slot bytes changed (may need stamp/pending cleanup).
     Guest,
+    /// Already active with identical slot bytes — skip stamp/pending HashMap work.
+    GuestKept,
     Cpu,
     ClearAndCpu,
+}
+
+impl GuestClaim {
+    #[inline]
+    pub(super) fn is_guest(self) -> bool {
+        matches!(self, Self::Guest | Self::GuestKept)
+    }
 }
 
 #[derive(Default)]
@@ -152,23 +162,27 @@ impl GuestHeap {
     }
 
     #[inline]
-    pub(super) fn claim_slot(&mut self, index: usize, slot: Slot, mode: PrepMode) -> GuestClaim {
+    pub(super) fn claim_slot(&mut self, index: usize, slot: &Slot, mode: PrepMode) -> GuestClaim {
         let tag = u32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]);
         let check = u32::from_le_bytes([slot[12], slot[13], slot[14], slot[15]]);
         if !is_view_tag(tag) || check == 0 {
             return self.claim_non_guest(index, tag, mode);
         }
         if self.fallback_count != 0 && self.fallback_bits.contains(index) {
-            if self.guest_fallback.get(&index) == Some(&slot) {
+            if self.guest_fallback.get(&index).is_some_and(|prev| prev == slot) {
                 return GuestClaim::Cpu;
             }
             self.fallback_count -= 1;
             self.guest_fallback.remove(&index);
             self.fallback_bits.take(index);
         }
-        if self.active.contains(index) && self.last.get(index) == Some(&slot) {
+        // Unchanged active guest: compare two u128 words against `last` — no Option, no Slot copy.
+        if self.active.contains(index)
+            && index < self.last.len()
+            && same_slot(&self.last[index], slot)
+        {
             return if mode == PrepMode::On {
-                GuestClaim::Guest
+                GuestClaim::GuestKept
             } else {
                 GuestClaim::Cpu
             };
@@ -177,7 +191,7 @@ impl GuestHeap {
             if index >= self.last.len() {
                 self.last.resize(index + 1, [0; 32]);
             }
-            self.last[index] = slot;
+            self.last[index] = *slot;
             if self.guest_dirty.set(index) {
                 self.dirty_list.push(index as u32);
             }
@@ -193,6 +207,18 @@ impl GuestHeap {
         self.deactivate(index);
         GuestClaim::Cpu
     }
+}
+
+/// Whether two guest slots are identical: two integer compares, not a byte loop.
+#[inline(always)]
+fn same_slot(a: &Slot, b: &Slot) -> bool {
+    let words = |s: &Slot| {
+        (
+            u128::from_ne_bytes(s[..16].try_into().expect("16 bytes")),
+            u128::from_ne_bytes(s[16..].try_into().expect("16 bytes")),
+        )
+    };
+    words(a) == words(b)
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
@@ -257,10 +283,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let slot = (is_view_tag_bytes(&head[..4]) && head[12..16] != [0; 4]).then(|| {
                     // SAFETY: `index < heap.count` guarantees bytes 16..32 are within the same live slot.
                     let tail = unsafe { ptr.cast::<[u8; 16]>().add(1).read_volatile() };
-                    let mut slot = [0u8; 32];
-                    slot[..16].copy_from_slice(&head);
-                    slot[16..].copy_from_slice(&tail);
-                    slot
+                    let mut slot = std::mem::MaybeUninit::<Slot>::uninit();
+                    // SAFETY: both halves written before assume_init.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(head.as_ptr(), slot.as_mut_ptr().cast(), 16);
+                        std::ptr::copy_nonoverlapping(
+                            tail.as_ptr(),
+                            slot.as_mut_ptr().cast::<u8>().add(16),
+                            16,
+                        );
+                        slot.assume_init()
+                    }
                 });
                 return (record, true, slot);
             } else if let Some(slot) = self.read_guest_slot(heap, index, false) {
@@ -298,12 +331,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let claim = {
             let mut guest = heap.guest.borrow_mut();
             let claim = match slot {
-                Some(slot) => guest.claim_slot(index, slot, self.guest_mode),
+                Some(ref slot) => guest.claim_slot(index, slot, self.guest_mode),
                 None => {
                     let tag = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
                     guest.claim_non_guest(index, tag, self.guest_mode)
                 }
             };
+            // Fresh guest claims only: kept slots already cleared stamps on first claim.
             if claim == GuestClaim::Guest && heap.mirrored.borrow().contains_key(&index) {
                 guest.mark_dirty(index);
             }
@@ -312,7 +346,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if claim == GuestClaim::ClearAndCpu {
             self.clear_guest_entry(heap, index);
         }
-        claim == GuestClaim::Guest
+        claim.is_guest()
     }
 
     pub(super) fn clear_guest_entry(&self, heap: &NativeHeap<B>, index: usize) {

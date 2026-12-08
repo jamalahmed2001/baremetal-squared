@@ -1087,6 +1087,15 @@ pub trait GraphicsBackend: ResourceBackend {
     fn same_attachment(&self, _a: &Self::Texture, _b: &Self::Texture) -> bool {
         false
     }
+    /// `BAREMETAL_MERGE_DRAWS`: attach a merged-draw mesh pipeline variant to `base`. The default
+    /// drops `merged` (backends without merge support).
+    fn attach_merged_render_pipeline(
+        &self,
+        _base: &mut Self::RenderPipeline,
+        _merged: Self::RenderPipeline,
+        _layout: crate::backend::MergedDrawLayout,
+    ) {
+    }
 }
 
 /// Showing a texture of the title in a window, optionally with an overlay.

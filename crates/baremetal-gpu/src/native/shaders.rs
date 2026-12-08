@@ -92,8 +92,23 @@ pub fn options() -> Options {
         // `BAREMETAL_NATIVE_F16=1`: 16-bit multiply-adds as native halves (#708). Part of the
         // options, so of the shader cache key.
         native_f16: baremetal_core::switches::NATIVE_F16.on(),
+        merged_draws: false,
         ..Options::default()
     }
+}
+
+/// `BAREMETAL_MERGE_DRAWS=1` (zero-overhead `OnceLock` when off).
+pub fn merge_draws() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = baremetal_core::switches::MERGE_DRAWS.on();
+        if on {
+            tracing::info!(
+                "BAREMETAL_MERGE_DRAWS=1: mesh pipelines also get a merged-draw variant"
+            );
+        }
+        on
+    })
 }
 
 /// `BAREMETAL_BARRIER_FENCE`: the form of group barriers that fence both LDS and UAVs (`emit`'s
@@ -802,6 +817,105 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 failed(why::CONVERSION)
             }
         }
+    }
+
+    /// `BAREMETAL_MERGE_DRAWS`: translate mesh+pixel with `merged_draws` and attach a non-fatal
+    /// merged pipeline variant. Split mesh programs and translation/compile failures stay `None`.
+    #[cfg(target_os = "macos")]
+    pub fn attach_merged_draw(
+        &mut self,
+        pso: &mut B::RenderPipeline,
+        mesh_container: &[u8],
+        pixel_container: Option<&[u8]>,
+        g: &Graphics,
+        name: &str,
+    ) {
+        if !merge_draws() {
+            return;
+        }
+        let mut options = options();
+        options.merged_draws = true;
+        options = pixel_container
+            .map(|p| crate::native::exposure::configure(p, options))
+            .unwrap_or(options);
+        let fitted = match baremetal_shader::emit::translate_fitted(mesh_container, pixel_container, options) {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::info!(name, error = %e, "merged draws: pair not translated; draws stay unmerged");
+                return;
+            }
+        };
+        if fitted.passes.len() != 1 {
+            tracing::info!(name, passes = fitted.passes.len(), "merged draws: split mesh; not merged");
+            return;
+        }
+        let ms = &fitted.passes[0];
+        let ps = fitted.pixel.as_ref();
+        if let Some(bytes) = baremetal_shader::emit::metal_mesh_bytes(&ms.dxil)
+            && bytes > baremetal_shader::emit::METAL_MESH_OUTPUT_BYTES
+        {
+            tracing::info!(name, bytes, "merged draws: mesh outputs over Metal's limit; not merged");
+            return;
+        }
+        let vs_binding = Binding { name: format!("{name} merged").into(), ..Binding::of(ms) };
+        let ps_full = ps.map(|ps| Binding { name: format!("{name} merged").into(), ..Binding::of(ps) });
+        let vs_layout = vs_binding.layout();
+        let ps_layout = ps_full.as_ref().and_then(Binding::layout);
+        let (color, depth) = match (g.color_formats(), g.depth_format()) {
+            (Ok(c), Ok(d)) => (c, d),
+            _ => return,
+        };
+        let color_state = g.color_state();
+        let targets = ps.map_or_else(Vec::new, |p| state::pixel_targets(&p.dxil));
+        let dual_source = state::dual_source(color.len(), &targets, &color_state);
+        let empty: [Vec<u8>; 0] = [];
+        let desc = RenderPipelineDesc {
+            vs: &[],
+            mesh: Some(MeshPipelineDesc {
+                mesh: &ms.dxil,
+                layout: vs_layout.as_ref(),
+                amplification: None,
+                amplification_layout: None,
+                more: &empty,
+            }),
+            ps: ps.map(|p| p.dxil.as_slice()),
+            vs_layout: vs_layout.as_ref(),
+            ps_layout: ps_layout.as_ref(),
+            attributes: &[],
+            streams: &[],
+            color: &color,
+            depth,
+            depth_test: depth.and(g.depth_test()),
+            cull: g.cull(),
+            color_state: &color_state,
+            dual_source,
+            stencil: depth.and(g.stencil()),
+            raster: g.raster(),
+        };
+        let merged = match self.host.backend.create_render_pipeline(&desc) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::info!(name, error = %e, "merged draws: pipeline refused; draws stay unmerged");
+                return;
+            }
+        };
+        use baremetal_backend::backend::MergedDrawLayout;
+        let (mesh_user_at, mesh_user_dwords) = vs_layout.as_ref().map(MergedDrawLayout::user_block).unwrap_or((0, 0));
+        let (fragment_user_at, fragment_user_dwords) =
+            ps_layout.as_ref().map(MergedDrawLayout::user_block).unwrap_or((0, 0));
+        let mesh_table_at = vs_layout.as_ref().and_then(MergedDrawLayout::table_offset).unwrap_or(u32::MAX);
+        let fragment_table_at = ps_layout.as_ref().and_then(MergedDrawLayout::table_offset).unwrap_or(u32::MAX);
+        let layout = MergedDrawLayout {
+            mesh_user_at,
+            mesh_user_dwords,
+            fragment_user_at,
+            fragment_user_dwords,
+            mesh_table_at,
+            fragment_table_at,
+        };
+        self.host.backend.name_render_pipeline(&merged, &format!("{name} merged"));
+        self.host.backend.attach_merged_render_pipeline(pso, merged, layout);
+        tracing::debug!(name, "merged draws: variant attached");
     }
 
     /// Refuse before converting any stages of an over-limit mesh pipeline.

@@ -3347,7 +3347,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 };
                 if let Some(guest_state) = guest_state.as_deref_mut() {
                     let claim = match guest {
-                        Some(slot) => guest_state.claim_slot(*index, slot, self.guest_mode),
+                        Some(ref slot) => guest_state.claim_slot(*index, slot, self.guest_mode),
                         None => {
                             let tag =
                                 u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
@@ -3355,6 +3355,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                     };
                     match claim {
+                        GuestClaim::GuestKept => continue,
                         GuestClaim::Guest => {
                             if heap.mirrored.borrow().contains_key(index) {
                                 guest_state.mark_dirty(*index);
@@ -3628,13 +3629,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut cleared_guest = false;
             if let Some(guest_state) = guest_state.as_deref_mut() {
                 let claim = match guest {
-                    Some(slot) => guest_state.claim_slot(index, slot, self.guest_mode),
+                    Some(ref slot) => guest_state.claim_slot(index, slot, self.guest_mode),
                     None => {
                         let tag = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
                         guest_state.claim_non_guest(index, tag, self.guest_mode)
                     }
                 };
                 match claim {
+                    // Unchanged active guest: skip pending HashMap; only clean a rare reinserted stamp.
+                    GuestClaim::GuestKept => {
+                        if stamps.get(index).is_some() {
+                            guest_state.mark_dirty(index);
+                            stale.push(index);
+                        }
+                        continue;
+                    }
                     GuestClaim::Guest => {
                         if stamps.get(index).is_some() {
                             guest_state.mark_dirty(index);
@@ -3656,16 +3665,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     same_record(&stamp.record, &record)
                         && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
                 }
-                None => !cleared_guest && same_record(&record, &[0; 12]),
+                // Empty records with no stamp are current; avoid same_record call + pending lookup.
+                None => !cleared_guest && record == [0; 12],
             };
-            let pending_current = !cleared_guest
-                && pending.get(&index).is_some_and(|&(rec, mem, res)| {
-                    (!crate::descriptor::is_view_record(rec) && !crate::descriptor::is_view_record(record))
-                        || (same_record(&rec, &record)
-                            && mem == dependencies.memory
-                            && res == dependencies.resources)
-                });
-            if !current && !pending_current {
+            // Only consult pending when the stamp path is stale — otherwise ~40k+ wasted HashMap gets/frame.
+            if !current {
+                let pending_current = !cleared_guest
+                    && pending.get(&index).is_some_and(|&(rec, mem, res)| {
+                        (!crate::descriptor::is_view_record(rec)
+                            && !crate::descriptor::is_view_record(record))
+                            || (same_record(&rec, &record)
+                                && mem == dependencies.memory
+                                && res == dependencies.resources)
+                    });
+                if pending_current {
+                    continue;
+                }
                 let kind = if record == [0; 12] {
                     Quick::Nothing {
                         kind: Nothing::Empty,
@@ -5154,19 +5169,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     (RootType::Descriptor, Root::View(a))
                         if matches!(u.dword, ROOT_SRV_VIEW | ROOT_UAV_VIEW | ROOT_VIEW_OFFSET) =>
                     {
-                        let heap = match &p.heap {
-                            Some(h) => h.clone(),
-                            None => match heap {
-                                Some(h) => h.clone(),
-                                None => self.host_heap()?,
-                            },
+                        // Resolve the host heap once per Prep; avoid double-cloning Rc every dword.
+                        let heap_ptr = match p.heap.as_ref() {
+                            Some(h) => Rc::as_ptr(h),
+                            None => {
+                                let h = match heap {
+                                    Some(h) => h.clone(),
+                                    None => self.host_heap()?,
+                                };
+                                let ptr = Rc::as_ptr(&h);
+                                p.heap = Some(h);
+                                ptr
+                            }
                         };
-                        p.heap = Some(heap.clone());
+                        let heap = p.heap.as_ref().expect("set above");
                         let (view, offset) = match last_view {
-                            Some((h, at, found)) if std::ptr::eq(h, Rc::as_ptr(&heap)) && at == *a => found,
+                            Some((h, at, found)) if std::ptr::eq(h, heap_ptr) && at == *a => found,
                             _ => {
-                                let found = self.root_view_memo(&heap, *a);
-                                last_view = Some((Rc::as_ptr(&heap), *a, found));
+                                let found = self.root_view_memo(heap, *a);
+                                last_view = Some((heap_ptr, *a, found));
                                 found
                             }
                         };
