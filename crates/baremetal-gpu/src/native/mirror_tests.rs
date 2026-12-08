@@ -5159,3 +5159,145 @@ fn inplace_apply_falls_back_when_resource_version_changes() {
     assert_eq!(h.backend.argument_words(&heap.heap, 0), Some(new_words));
     drop(heap);
 }
+
+#[test]
+fn seen_tables_skips_duplicate_clean_tables_and_busts_on_dependency_change() {
+    use crate::descriptor::{View, record};
+    let h = NativeHost::new(Recording::default());
+    let records = [0u32; 256];
+    let start = records.as_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 32).unwrap();
+    let key = start as usize;
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    h.register_texture(key, &Rc::new(11));
+    record(start, View::Shader(key, None));
+
+    let _scope = h.clean_tables.begin(true);
+    h.bust_seen_tables();
+    h.clear_seen_table_hits_for_test();
+
+    h.remirror_tables(&roots, None);
+    assert!(table_clean_now(&h, &heap, 0, 16));
+    assert!(h.seen_tables_len_for_test() >= 1, "first remirror inserts the clean table");
+    let writes = h.backend.writes.get();
+
+    h.clear_seen_table_hits_for_test();
+    h.remirror_tables(&roots, None);
+    assert_eq!(h.backend.writes.get(), writes, "seen skip does no remirror work");
+    assert!(h.seen_table_hits_for_test() >= 1, "second remirror takes the O(1) seen path");
+
+    // Mid-submission dependency change must bust seen immediately.
+    h.register_buffer(key + 1, 0, 16);
+    assert_eq!(h.seen_tables_len_for_test(), 0, "resources_epoch change clears seen via deps");
+    h.clear_seen_table_hits_for_test();
+    h.remirror_tables(&roots, None);
+    assert_eq!(h.seen_table_hits_for_test(), 0, "after deps change the first remirror rescans");
+    assert!(h.seen_tables_len_for_test() >= 1);
+    h.clear_seen_table_hits_for_test();
+    h.remirror_tables(&roots, None);
+    assert!(h.seen_table_hits_for_test() >= 1, "seen path recovers after re-certify");
+}
+
+#[test]
+fn seen_tables_busts_immediately_on_uav_note_written() {
+    use crate::descriptor::{View, record};
+    let h = NativeHost::new(Recording::default());
+    let mut slots = [0u32; 8 * 16];
+    let start = slots.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 16).unwrap();
+    record(start, View::Unordered(0x5e00_e110, 0, None));
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+
+    let _scope = h.clean_tables.begin(true);
+    h.bust_seen_tables();
+    h.remirror_tables(&roots, None);
+    assert!(h.seen_tables_len_for_test() >= 1);
+    h.clear_seen_table_hits_for_test();
+    h.remirror_tables(&roots, None);
+    assert!(h.seen_table_hits_for_test() >= 1);
+
+    // A dispatch's UAV note must drop seen so the next remirror rechecks.
+    h.note_written(&roots, None);
+    assert_eq!(h.seen_tables_len_for_test(), 0, "UAV note_written busts seen_tables");
+    h.clear_seen_table_hits_for_test();
+    h.remirror_tables(&roots, None);
+    assert_eq!(h.seen_table_hits_for_test(), 0);
+    assert!(h.seen_tables_len_for_test() >= 1);
+}
+
+#[test]
+fn translated_args_bit_identical_across_constants_tables_views_and_threads() {
+    use baremetal_shader::emit::{DISPATCH_THREADS, QUAD_SAMPLE_MASK, ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET, UserData};
+    use baremetal_shader::RootType;
+
+    let h = NativeHost::new(Recording::default());
+    let heap = h.heap(HeapKind::Resource, 0x1000, 8).unwrap();
+    let pool = PoolInfo { id: 1, base: 0x1000_0000, len: 0x10_0000, memory_entry: None };
+    h.memory().mapped(0x7000_0000, 0x1_0000, &pool, 0x2000);
+
+    let root = vec![
+        Some(Root::View(0x7000_0180)),
+        Some(Root::Constants(vec![7, 8, 9])),
+        Some(Root::Table(heap.clone(), 3)),
+    ];
+    let ud = |index, slot, root, dword| UserData { index, slot, root, dword };
+    let b = Binding {
+        dwords: 12,
+        user_data: vec![
+            ud(0, 1, RootType::Constants, 1),
+            ud(1, 0, RootType::Descriptor, ROOT_SRV_VIEW),
+            ud(2, 0, RootType::Descriptor, ROOT_UAV_VIEW),
+            ud(3, 0, RootType::Descriptor, ROOT_VIEW_OFFSET),
+            ud(4, QUAD_SAMPLE_MASK, RootType::Constants, 0),
+            ud(5, 0, RootType::Descriptor, 0),
+            ud(6, 0, RootType::Descriptor, 1),
+            ud(7, DISPATCH_THREADS, RootType::Constants, 0),
+            ud(8, DISPATCH_THREADS, RootType::Constants, 1),
+            ud(9, DISPATCH_THREADS, RootType::Constants, 2),
+            ud(10, 2, RootType::Table, 0),
+            ud(11, baremetal_shader::emit::FRAME_SECONDS, RootType::Constants, 0),
+        ],
+        views: vec![(0, super::super::list::View::Cbv)],
+        ..Binding::default()
+    };
+    let prep = || Prep {
+        root: RootArgs::default(),
+        ps_root: None,
+        bufs: vec![],
+        vertex: vec![],
+        index: None,
+        blit: vec![],
+        indirect: None,
+        count: None,
+        heap: None,
+        heap_all_stages: 0,
+        heap_all_writes: false,
+        heap_ranges: (0, 0),
+        heap_ranges_complete: true,
+    };
+    let mut first = prep();
+    h.translated_args(&root, &b, Some(&heap), [4, 5, 6], Some(0b1010), &mut first).unwrap();
+    let mut second = prep();
+    h.translated_args(&root, &b, Some(&heap), [4, 5, 6], Some(0b1010), &mut second).unwrap();
+    assert_eq!(first.root.0, second.root.0, "repeated translated_args must be bit-identical");
+
+    let view = addr::pair_index(8, 1);
+    let table_offset = 3u32 * 32; // Resource heap step
+    let expect = RootArgs::default().constants(&[
+        8,
+        view,
+        view + 1,
+        0x2180,
+        0b1010,
+        0x7000_0180,
+        0,
+        4,
+        5,
+        6,
+        table_offset,
+        super::super::exposure::step_bits(),
+    ]);
+    assert_eq!(&first.root.0[..expect.0.len()], &expect.0[..]);
+    assert!(first.root.0.len() > expect.0.len(), "root view GPU address appends after dwords");
+    assert_eq!(first.bufs.len(), 1);
+}

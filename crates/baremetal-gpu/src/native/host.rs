@@ -22,7 +22,7 @@ use baremetal_backend::backend::{
     BarrierBefore, Dispatch, HeapAccess, HeapRange, Heaps, RootArgs, STAGE_FIRST, STAGE_FRAGMENT,
 };
 use baremetal_backend::resources::*;
-use baremetal_core::fast_hash::{HashMap as CacheMap, HashSet as CacheSet};
+use baremetal_core::fast_hash::{HashMap as CacheMap, HashSet as CacheSet, HashSet as FastSet};
 
 /// What a table entry names, for `BAREMETAL_TRACE_IC` ([`NativeHost::entry_view`]).
 #[derive(Clone, Debug)]
@@ -350,6 +350,11 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// `BAREMETAL_TABLE_CLEAN_RANGES`: a table overlapping clean entries reads only the rest.
     table_ranges: bool,
     clean_tables: table_clean::CleanTables,
+    /// Per-submission O(1) skip of clean `(heap_ptr, at, end)` under [`Self::seen_deps`].
+    seen_tables: RefCell<FastSet<(usize, usize, usize)>>,
+    seen_deps: Cell<table_clean::Dependencies>,
+    #[cfg(test)]
+    seen_table_hits: Cell<u64>,
     note_written_memo: super::command_verify::PrepMode,
     note_written_fast: super::command_verify::PrepMode,
     note_written_epoch: Cell<u64>,
@@ -911,6 +916,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.resource_versions.borrow_mut().insert(key, version);
     }
 
+    #[cfg(test)]
+    pub(super) fn seen_table_hits_for_test(&self) -> u64 {
+        self.seen_table_hits.get()
+    }
+
+    #[cfg(test)]
+    pub(super) fn seen_tables_len_for_test(&self) -> usize {
+        self.seen_tables.borrow().len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear_seen_table_hits_for_test(&self) {
+        self.seen_table_hits.set(0);
+    }
+
+    pub(super) fn bust_seen_tables(&self) {
+        self.seen_tables.borrow_mut().clear();
+    }
+
     pub fn new(backend: B) -> Self {
         Self::with_memory(backend, Arc::new(PoolTable::default()))
     }
@@ -963,6 +987,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
             table_ranges: std::env::var("BAREMETAL_TABLE_CLEAN_RANGES").as_deref() != Ok("0"),
             clean_tables: Default::default(),
+            seen_tables: RefCell::default(),
+            seen_deps: Cell::new(table_clean::Dependencies {
+                memory: u64::MAX,
+                resources: u64::MAX,
+                spans: u64::MAX,
+            }),
+            #[cfg(test)]
+            seen_table_hits: Cell::new(0),
             note_written_memo: super::command_verify::PrepMode::read(&baremetal_core::switches::NOTE_WRITTEN_MEMO),
             note_written_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::NOTE_WRITTEN_FAST),
             note_written_epoch: Cell::new(1),
@@ -1795,6 +1827,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         pools.dedup();
         let made = self.spans_made.get() + 1;
         self.spans_made.set(made);
+        self.bust_seen_tables();
         if made <= 64 || made.is_power_of_two() {
             tracing::info!(
                 start = format!("{start:#x}"),
@@ -2810,6 +2843,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// The title released the heap whose descriptors start at `start`.
     pub fn drop_heap(&self, start: u64) {
+        self.bust_seen_tables();
         self.clean_tables.invalidate(start, 0, usize::MAX);
         // Lists recorded earlier may still bind it: its memory is the title's to free now.
         self.heaps.borrow_mut().retain(|h| {
@@ -2830,6 +2864,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     fn resources_changed(&self, key: usize) {
+        self.bust_seen_tables();
         let epoch = self.resources_epoch.get().checked_add(1).expect("resource version overflow");
         self.resources_epoch.set(epoch);
         let mut versions = self.resource_versions.borrow_mut();
@@ -3019,6 +3054,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     heap.pending_mirror.borrow_mut().remove(&index);
                     heap.title_views.borrow_mut().remove(&index);
                     heap.typed_pending.borrow_mut().set(index, false, false);
+                    self.bust_seen_tables();
                     self.clean_tables.invalidate(heap.start, index, index + 1);
                     self.backend.clear_entry(&heap.heap, index);
                     self.cleared.set(self.cleared.get() + 1);
@@ -3322,6 +3358,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         let _mirror = self.trace_mirrors.then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
         let Some((heap, index)) = self.heap_at(handle) else { return Ok(false) };
+        self.bust_seen_tables();
         self.clean_tables.invalidate(heap.start, index, index + 1);
         // Capture before resolving; a concurrent mapping change cannot certify old memory.
         let readable = self.records_readable(&heap);
@@ -3420,6 +3457,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 ops[run_start..run_end].iter().enumerate()
             {
                 let op_idx = run_start + offset;
+                self.bust_seen_tables();
                 self.clean_tables.invalidate(heap.start, *index, *index + 1);
                 let (record, guest) = if *readable {
                     if guest_heap && *index < heap.count {
@@ -4630,6 +4668,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.append_table_written_for_note(h, span, &mut written);
         }
         if !written.is_empty() {
+            // UAV binds in this command: drop per-submission clean skips so later draws recheck.
+            self.bust_seen_tables();
             if let Some(back) = self.written.borrow_mut().as_mut() {
                 back.extend(written.iter().copied());
             }
@@ -4860,6 +4900,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let dependencies = table_clean::Dependencies {
                 memory: pool_gen, resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             };
+            if dependencies != self.seen_deps.get() {
+                self.bust_seen_tables();
+                self.seen_deps.set(dependencies);
+            }
+            // Ordered batch slots in this span must be settled; never trust a prior clean skip.
+            if let Some(batch) = batch
+                && let Some(ordered) = self.clean_tables.ordered_slots(table, dependencies)
+                && !batch.ordered_slots(table.1, ordered).is_empty()
+            {
+                self.bust_seen_tables();
+            }
+            let seen_key = (Rc::as_ptr(h) as usize, *at, end);
+            if !trace && self.seen_tables.borrow().contains(&seen_key) {
+                #[cfg(test)]
+                self.seen_table_hits.set(self.seen_table_hits.get() + 1);
+                #[cfg(target_os = "macos")]
+                if self.trace_mirrors {
+                    frame_time::count(Metric::TableClean, 1);
+                    frame_time::count(Metric::TableEntriesSkipped, end.saturating_sub(*at) as u64);
+                }
+                continue;
+            }
             let live = !matches!(h.records.get(), super::list::Records::Released);
             let mut gaps = self.clean_tables.gaps(table, dependencies);
             if !live {
@@ -4877,6 +4939,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if self.trace_mirrors {
                     frame_time::count(Metric::TableClean, 1);
                     frame_time::count(Metric::TableEntriesSkipped, end.saturating_sub(*at) as u64);
+                }
+                if !trace {
+                    self.seen_tables.borrow_mut().insert(seen_key);
                 }
                 super::descriptor_trace::clean(h.start, slot, (*at, end));
                 continue;
@@ -5057,9 +5122,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.clean_tables.recycle(gaps);
             // A UAV can create a twin during this scan; never certify earlier entries against
             // an epoch they were not checked against. Mapping changes likewise force a retry.
-            if live && complete && whole_all && dependencies == (table_clean::Dependencies {
+            let deps_now = table_clean::Dependencies {
                 memory: self.memory.generation(), resources: self.resources_epoch.get(), spans: self.spans_made.get(),
-            }) { self.clean_tables.mark(table, dependencies); }
+            };
+            if deps_now != dependencies {
+                self.bust_seen_tables();
+                self.seen_deps.set(deps_now);
+            } else if live && complete && whole_all {
+                self.clean_tables.mark(table, dependencies);
+                if !trace && reads_failed == 0 {
+                    let pending = h.typed_pending.borrow();
+                    if !(*at..end).any(|i| pending.contains(i)) {
+                        self.seen_tables.borrow_mut().insert(seen_key);
+                    }
+                }
+            }
             causes.reads_failed = reads_failed;
             super::descriptor_trace::record(h.start, slot, (*at, end), checked, &causes);
             if let (Some(from), Some(past)) = (past_from, past.as_ref()) {
@@ -5267,22 +5344,36 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // written in place in one reservation, with no scratch vector, second copy or regrowth
         // for the view addresses after it (about 6.5 ms a world frame went to this loop, #23).
         args.0.reserve(b.dwords * 4 + b.views.len() * 8 + 8);
+        // Hoist pool/pair epochs once; root_view_memo lookups reuse them in the user-data loop.
+        let (mut memo_gen, mut memo_epoch) = if self.args_memo_on {
+            let generation = self.memory.generation();
+            let epoch = self.contract.borrow().pairs.epoch;
+            self.args_memo.borrow_mut().revalidate(generation, epoch);
+            (generation, epoch)
+        } else {
+            (0, 0)
+        };
         if b.dwords > 0 {
-            let block = args.zeroed_dwords(b.dwords);
+            let block = args.0.len();
+            args.0.resize(block + b.dwords * 4, 0);
+            let put = |buf: &mut [u8], index: usize, value: u32| {
+                let from = index * 4;
+                buf[from..from + 4].copy_from_slice(&value.to_le_bytes());
+            };
             // A root view's SRV, UAV and offset dwords name one address: one pair lookup for them.
             // Keyed on the heap too, since the pair index depends on it (`heap.count`).
             let mut last_view: Option<(*const NativeHeap<B>, u64, (u32, u32))> = None;
             for u in &b.user_data {
                 if u.slot == DISPATCH_THREADS {
-                    args.set_dword(block, u.index as usize, threads.get(u.dword as usize).copied().unwrap_or(u32::MAX));
+                    put(&mut args.0[block..], u.index as usize, threads.get(u.dword as usize).copied().unwrap_or(u32::MAX));
                     continue;
                 }
                 if u.slot == baremetal_shader::emit::FRAME_SECONDS {
-                    args.set_dword(block, u.index as usize, super::exposure::step_bits());
+                    put(&mut args.0[block..], u.index as usize, super::exposure::step_bits());
                     continue;
                 }
                 if u.slot == QUAD_SAMPLE_MASK {
-                    args.set_dword(block, u.index as usize, u32::from(quad_sample_mask.unwrap_or(0xf)));
+                    put(&mut args.0[block..], u.index as usize, u32::from(quad_sample_mask.unwrap_or(0xf)));
                     continue;
                 }
                 let value = match (u.root, set(u.slot)?) {
@@ -5324,7 +5415,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let (view, offset) = match last_view {
                             Some((h, at, found)) if std::ptr::eq(h, heap_ptr) && at == *a => found,
                             _ => {
-                                let found = self.root_view_memo(heap, *a);
+                                let found = self.root_view_memo(heap, *a, &mut memo_gen, &mut memo_epoch);
                                 last_view = Some((heap_ptr, *a, found));
                                 found
                             }
@@ -5351,22 +5442,32 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         .into());
                     }
                 };
-                args.set_dword(block, u.index as usize, value);
+                put(&mut args.0[block..], u.index as usize, value);
             }
         }
+        // Resolve the host heap once for view args; avoid per-view RefCell/Rc churn.
+        let mut views_heap = p.heap.clone();
         for &(slot, _) in &b.views {
             // The translator's own table, not a title root parameter: the strides of the views
             // in the heap the shader indexes.
             if slot == baremetal_shader::emit::VIEW_STRIDES {
-                let heap = match (&p.heap, heap) {
-                    (Some(h), _) | (None, Some(h)) => h.clone(),
-                    (None, None) => {
-                        let h = self.host_heap()?;
-                        p.heap = Some(h.clone());
-                        h
-                    }
+                let heap_rc = match views_heap.as_ref() {
+                    Some(h) => h.clone(),
+                    None => match heap {
+                        Some(h) => {
+                            views_heap = Some(h.clone());
+                            p.heap = views_heap.clone();
+                            h.clone()
+                        }
+                        None => {
+                            let h = self.host_heap()?;
+                            views_heap = Some(h.clone());
+                            p.heap = views_heap.clone();
+                            h
+                        }
+                    },
                 };
-                let pages = self.view_strides(&heap)?;
+                let pages = self.view_strides(&heap_rc)?;
                 let gpu = self.backend.gpu_address(&pages.buf, pages.ptr());
                 p.bufs.push(pages.buf.clone());
                 args = args.address(gpu);
@@ -5375,7 +5476,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let Root::View(a) = set(slot)? else {
                 return Err(format!("root parameter {slot} is not a root view").into());
             };
-            let (buf, gpu) = self.root_buffer(*a)?;
+            let (buf, gpu) = self.root_buffer_memo(*a, memo_gen, memo_epoch)?;
             p.bufs.push(buf);
             args = args.address(gpu);
         }
@@ -5385,7 +5486,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// The pool buffer and GPU address of root view `a` ([`Self::resolve`] and `gpu_address`), kept
     /// with `BAREMETAL_ARGS_MEMO` for the next command that binds the same address.
-    fn root_buffer(&self, a: u64) -> Result<(Rc<B::Buffer>, u64), PrepError> {
+    fn root_buffer_memo(&self, a: u64, generation: u64, epoch: u64) -> Result<(Rc<B::Buffer>, u64), PrepError> {
         let gpu = |buf: &Rc<B::Buffer>, ptr| self.backend.gpu_address(buf, ptr);
         if !self.args_memo_on {
             let (buf, ptr) = self.resolve(a, 1)?;
@@ -5394,7 +5495,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         self.forget_released();
         let mut memo = self.args_memo.borrow_mut();
-        memo.revalidate(self.memory.generation(), self.contract.borrow().pairs.epoch);
+        memo.revalidate(generation, epoch);
         if let Some(hit) = memo.bufs.get(&a) {
             return Ok(hit.clone());
         }
@@ -5413,26 +5514,30 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// [`Self::root_view`], kept with `BAREMETAL_ARGS_MEMO` (the pair of a pool is stable until a slot is released or reused).
-    fn root_view_memo(&self, heap: &NativeHeap<B>, a: u64) -> (u32, u32) {
+    fn root_view_memo(
+        &self,
+        heap: &NativeHeap<B>,
+        a: u64,
+        generation: &mut u64,
+        epoch: &mut u64,
+    ) -> (u32, u32) {
         if !self.args_memo_on {
             return self.root_view(heap, a);
         }
         let key = (a, heap.count);
-        let generation = self.memory.generation();
-        let epoch = self.contract.borrow().pairs.epoch;
         {
             let mut memo = self.args_memo.borrow_mut();
-            memo.revalidate(generation, epoch);
+            memo.revalidate(*generation, *epoch);
             if let Some(&hit) = memo.views.get(&key) {
                 return hit;
             }
         }
         let found = self.root_view(heap, a);
         // A new pair slot is taken without an epoch change, so the epoch it is kept under is read after.
-        let generation = self.memory.generation();
-        let epoch = self.contract.borrow().pairs.epoch;
+        *generation = self.memory.generation();
+        *epoch = self.contract.borrow().pairs.epoch;
         let mut memo = self.args_memo.borrow_mut();
-        memo.revalidate(generation, epoch);
+        memo.revalidate(*generation, *epoch);
         memo.views.insert(key, found);
         found
     }
@@ -6898,7 +7003,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn prep(&self, cmd: &Cmd<B>, ranges: &mut Vec<HeapRange>, check: &mut descriptor_batch::Check) -> Result<Prep<B>, PrepError> {
         let range_start = ranges.len();
         let mut p = self.acquire_prep(range_start);
-        { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepForget); self.forget_released(); }
+        // Generation already matches: skip the timer + call (8500 cmds/frame, usually no release).
+        let generation = self.memory.generation();
+        if self.release_generation.get() != generation {
+            #[cfg(target_os = "macos")]
+            let _t = Timer::new(Metric::PrepForget);
+            self.forget_released();
+        }
         match cmd {
             Cmd::Dispatch {
                 root,
@@ -7170,6 +7281,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         drop(released);
         let _tables = self.clean_tables.begin(self.table_clean);
+        self.bust_seen_tables();
+        self.seen_deps.set(table_clean::Dependencies {
+            memory: u64::MAX,
+            resources: u64::MAX,
+            spans: u64::MAX,
+        });
         self.prep_scope.set(self.prep_scope.get() + 1);
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
         // refusing the whole piece for it also dropped the piece's value writes, and a queue that
