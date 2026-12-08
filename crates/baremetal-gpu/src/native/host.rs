@@ -7,6 +7,8 @@
 
 use super::addr::{self, Mapping, Pages, Pairs};
 use super::descriptors::{Decoded, Res, decode, typed_buffer};
+#[cfg(target_os = "macos")]
+type BakeBuffers = std::sync::Arc<HashMap<usize, Res<()>>>;
 use super::list::{
     Binding, Cmd, ComputePso, NativeHeap, NativeList, Root, StageHeapAccess, StageHeapElem, Targets, TitleView,
 };
@@ -411,6 +413,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     own_seen: Cell<u64>,
     /// Counts changes to [`Self::resources`], so unrealized table entries retry once registered.
     resources_epoch: std::cell::Cell<u64>,
+    #[cfg(target_os = "macos")]
+    bake_buffers: RefCell<Option<(u64, BakeBuffers)>>,
     /// Each live resource key's last change, from `resources_epoch`. Absent keys have version 0;
     /// a re-registration always gets a fresh nonzero version, even at the same title address.
     resource_versions: RefCell<CacheMap<usize, u64>>,
@@ -1026,6 +1030,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             own_made: Cell::new(0),
             own_seen: Cell::new(0),
             resources_epoch: std::cell::Cell::new(0),
+            #[cfg(target_os = "macos")]
+            bake_buffers: RefCell::default(),
             resource_versions: RefCell::default(),
             dropped: RefCell::default(),
             heaps: RefCell::default(),
@@ -2869,11 +2875,46 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let epoch = self.resources_epoch.get().checked_add(1).expect("resource version overflow");
         self.resources_epoch.set(epoch);
         let mut versions = self.resource_versions.borrow_mut();
-        if self.resources.borrow().contains_key(&key) {
+        let resources = self.resources.borrow();
+        #[cfg(target_os = "macos")]
+        if let Some((version, buffers)) = self.bake_buffers.borrow_mut().as_mut() {
+            if let Some(Res::Buffer(addr, len)) = resources.get(&key) {
+                std::sync::Arc::make_mut(buffers).insert(key, Res::Buffer(*addr, *len));
+                *version = epoch;
+            } else if buffers.contains_key(&key) {
+                std::sync::Arc::make_mut(buffers).remove(&key);
+                *version = epoch;
+            }
+        }
+        if resources.contains_key(&key) {
             versions.insert(key, epoch);
         } else {
             versions.remove(&key);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn bake_buffer_snapshot(&self) -> (u64, BakeBuffers) {
+        self.bake_buffers
+            .borrow_mut()
+            .get_or_insert_with(|| {
+                let buffers = self
+                    .resources
+                    .borrow()
+                    .iter()
+                    .filter_map(|(&key, value)| match value {
+                        Res::Buffer(addr, len) => Some((key, Res::Buffer(*addr, *len))),
+                        Res::Texture(_) => None,
+                    })
+                    .collect();
+                (self.resources_epoch.get(), std::sync::Arc::new(buffers))
+            })
+            .clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn bake_buffer_epoch(&self) -> Option<u64> {
+        self.bake_buffers.borrow().as_ref().map(|(epoch, _)| *epoch)
     }
 
     pub(crate) fn resource_version(&self, key: usize) -> u64 {

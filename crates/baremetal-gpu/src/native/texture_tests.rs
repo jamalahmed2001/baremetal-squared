@@ -4354,7 +4354,7 @@ fn the_bake_scan_decodes_a_tables_records_under_one_lock() {
     };
     use std::rc::Rc;
 
-    let Some((t, pool)) = budget_title() else { return };
+    let Some((mut t, pool)) = budget_title() else { return };
     let views = vec![0u32; 64 * 8];
     let at = views.as_ptr() as u64;
     let heap = t.host.heap(HeapKind::Resource, at, 64).unwrap();
@@ -4424,6 +4424,7 @@ fn the_bake_scan_decodes_a_tables_records_under_one_lock() {
         ..Default::default()
     })));
     list.draw_instanced(3, 1, 0, 0).unwrap();
+    list.may_bake = true;
 
     // The reading it replaced: each record read with its mirror status, decoded on its own, and
     // a parameter buffer's record read and decoded again.
@@ -4456,6 +4457,17 @@ fn the_bake_scan_decodes_a_tables_records_under_one_lock() {
     assert_eq!(buffers, old, "the same buffers as record by record");
     assert_eq!(indices, [40, 41, 42, 50]);
     assert_eq!(locks, 1, "one lock of the view table for the table's 16 records");
+    let (prepared_indices, prepared_buffers) =
+        crate::native::packet_prep::bake::test_scan(&mut t, &list, 1_000);
+    assert_eq!(prepared_indices, indices);
+    assert_eq!(prepared_buffers, buffers);
+    t.host.release_resource(sb_key);
+    let (after_release, _) = crate::native::packet_prep::bake::test_scan(&mut t, &list, 1);
+    assert_eq!(after_release, [40, 41, 42]);
+    let refreshed = crate::native::packet_prep::bake::test_write_between_bake_capture_and_apply(
+        &mut t, list, || pool.write(0x10010, &43u32.to_le_bytes()),
+    );
+    assert_eq!(refreshed, [41, 42, 43], "locked retry reads the new candidate");
 
     glue::resource_released(texture);
     for key in [sb_key, big] {

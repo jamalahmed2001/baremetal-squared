@@ -1,5 +1,7 @@
 //! Prepare immutable command payloads on helpers. The submitter materializes backend
 //! handles and gives the finished segments to the same ordered queue as the reference path.
+pub(super) mod bake;
+
 use super::glue::MetalList;
 use super::list::{Cmd, NativeList, Root};
 use super::title::Wait;

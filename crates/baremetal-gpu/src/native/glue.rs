@@ -1454,12 +1454,13 @@ fn submit_now(queue: This, lists: &Lists) {
         let worker = offlock_probes.then(probe_worker).flatten();
         let finished = worker.and_then(ProbeWorker::take_finished);
         let hand_over = worker.is_some_and(ProbeWorker::idle);
+        let prepared_bake = super::packet_prep::bake::prepare(lists);
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
             let _t = Timer::new(Metric::SyncJobs);
             take_dispatch_writes(t);
             {
                 let _named = Timer::new(Metric::SyncNamed);
-                named = t.keep_submission_names(lists, |t| segments(t, None));
+                named = t.keep_submission_names(lists, prepared_bake, |t| segments(t, None));
             }
             // BAREMETAL_PROBE_ONCE_A_FRAME=1 (from the Halfwave Metal fork, 0xjohnnydev): only the
             // first submission of a frame takes a round of probes; the others sync what is already

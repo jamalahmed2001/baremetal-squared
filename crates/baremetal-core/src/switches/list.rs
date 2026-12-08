@@ -424,6 +424,8 @@ super::switches! {
         "Use a reverse index for placed texture aliases (Refs #627, expires 2026-12-15)";
     TEXTURE_BACK: Enum = "water", Gpu, Experimental, Value,
         "Copies GPU-written UAV textures back to title memory: 1 or water: four water map shapes; all: every one";
+    TEXTURE_BAKE_RECORD: Enum = "off", Gpu, Experimental, Value,
+        "1 prepares bake reads off-lock. check compares ordered candidates (#745, expires 14 days after merge)", requires BAKE_SOURCES;
     TEXTURE_BACK_WATER_ALIGNED: Bool = "off", Gpu, Experimental, Number,
         "Needs 64 KiB alignment for water height copy-back in render XOR layout (from foxhound, #22, expires 2026-12-16)";
     TEXTURE_CENSUS_CACHE: Bool = "off", Gpu, Experimental, OnlyOne,

@@ -39,11 +39,15 @@ use baremetal_metal::frame_time::{self as ft, Metric};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+#[path = "bake_read.rs"]
+mod bake_read;
+pub(crate) use bake_read::*;
+
 /// Maximum bytes of a constant buffer scanned for candidate indices.
-const CBV_BYTES: usize = 4096;
+pub(super) const CBV_BYTES: usize = 4096;
 /// Maximum bytes of a fragment-stage parameter SRV buffer (`sbuf1.1` = 68 B, `sbuf1.3` = 288 B)
 /// scanned for candidate indices; skips larger geometry/instance buffers.
-const SBUF_BYTES: usize = 512;
+pub(super) const SBUF_BYTES: usize = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum FastMode {
@@ -203,7 +207,56 @@ pub(crate) fn is_heap_draw(b: &Binding) -> bool {
     b.bake_meta().is_heap_draw
 }
 
-fn is_root_cbv(b: &Binding, slot: usize) -> bool {
+pub(crate) fn record_sources() -> bool {
+    record_mode() != RecordMode::Off
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordMode {
+    Off,
+    Check,
+    On,
+}
+
+pub(crate) fn record_mode() -> RecordMode {
+    static RECORD: std::sync::OnceLock<RecordMode> = std::sync::OnceLock::new();
+    *RECORD.get_or_init(|| match baremetal_core::switches::TEXTURE_BAKE_RECORD.var().as_deref() {
+        Ok("1") => RecordMode::On,
+        Ok("check") => RecordMode::Check,
+        _ => RecordMode::Off,
+    })
+}
+
+pub(crate) fn prepare_enabled() -> bool {
+    record_sources() && heap_draw_trace_spec().is_none() && super::switch::on(super::switch::BAKE_SOURCES)
+}
+
+pub(crate) fn lock_timer() -> baremetal_metal::frame_time::Timer {
+    baremetal_metal::frame_time::Timer::new(Metric::HoldBakeScan)
+}
+
+pub(crate) fn finish_prepared_sources<B: PresentBackend + DescriptorBackend>(
+    title: &mut Title<B>,
+    draws: DrawSources,
+    dispatches: DrawSources,
+    heaps: &std::collections::HashMap<HeapRead, Rc<NativeHeap<B>>, baremetal_core::fast_hash::FxBuildHasher>,
+    started: std::time::Instant,
+) {
+    if draws.is_empty() && dispatches.is_empty() {
+        return;
+    }
+    title.host.begin_mirror_scope();
+    for (part, work) in [(draws, Work::Draws), (dispatches, Work::Dispatches)] {
+        for (key, (mut indices, pipeline, n)) in part {
+            let Some(heap) = heaps.get(&key) else { continue };
+            indices.sort_unstable();
+            title.ensure_heap_draw_sources(heap, &indices, &pipeline, n, work);
+        }
+    }
+    BAKE_NS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+}
+
+pub(super) fn is_root_cbv(b: &Binding, slot: usize) -> bool {
     if slot < 64 {
         (b.bake_meta().root_cbv_mask >> slot) & 1 != 0
     } else {
@@ -230,11 +283,11 @@ fn is_ps_bounded_table_sbuf(b: &Binding, slot: usize, offset: usize) -> bool {
 /// [`is_ps_bounded_table_sbuf`] for entry `offset` of a span whose first 64 offsets' answers
 /// `mask` holds ([`ps_sbuf_mask_for_slot`] over the span's length): a bit test there, the list of
 /// bounded accesses only past it.
-fn is_sbuf_offset(b: &Binding, slot: usize, offset: usize, mask: u64) -> bool {
+pub(super) fn is_sbuf_offset(b: &Binding, slot: usize, offset: usize, mask: u64) -> bool {
     if offset < 64 { mask >> offset & 1 != 0 } else { is_ps_bounded_table_sbuf(b, slot, offset) }
 }
 
-fn ps_sbuf_mask_for_slot(b: &Binding, slot: usize, max_len: usize) -> u64 {
+pub(super) fn ps_sbuf_mask_for_slot(b: &Binding, slot: usize, max_len: usize) -> u64 {
     if slot < 16 {
         let raw = b.bake_meta().ps_sbuf_masks[slot];
         if max_len >= 64 {
@@ -546,12 +599,12 @@ fn texture_index_addresses<'a, B: PresentBackend + DescriptorBackend + 'a>(
     texture_index_slots(source).map_while(move |s| texture_index_address(host, memory, s, roots.clone(), None))
 }
 
-fn texture_index(word: [u8; 4]) -> usize {
+pub(super) fn texture_index(word: [u8; 4]) -> usize {
     // The translated handle is (word << 5) >> 5. It discards the five high bits.
     ((u32::from_le_bytes(word) << 5) >> 5) as usize
 }
 
-fn texture_index_sources(b: &Binding) -> impl Iterator<Item = (&'static str, StageTextureIndex)> + '_ {
+pub(super) fn texture_index_sources(b: &Binding) -> impl Iterator<Item = (&'static str, StageTextureIndex)> + '_ {
     let first = b.texture_indices.iter().map(|&index| ("first", index));
     let pixel = b.ps.iter().flat_map(|p| &p.texture_indices).map(|&index| ("pixel", index));
     first.chain(pixel)
@@ -585,7 +638,14 @@ fn table_span_end<B: GraphicsBackend>(b: &Binding, slot: usize, at: usize, th: &
     (at + max_e).min(th.count)
 }
 
-fn read_title_bytes(memory: &PoolTable, addr: u64, out: &mut [u8]) -> bool {
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn read_title_bytes(memory: &PoolTable, addr: u64, out: &mut [u8]) -> bool {
+    #[cfg(test)]
+    TEST_READS.with(|reads| reads.set(reads.get() + 1));
     if out.is_empty() || addr == 0 {
         return false;
     }
@@ -2292,7 +2352,9 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     pub(crate) fn visit_native_list(&mut self, title: &Title<B>, list: &NativeList<B>) {
         for cmd in &list.cmds {
             match cmd {
-                Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), indirect, .. } => {
+                Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), indirect, .. }
+                    if !record_sources() || list.may_bake =>
+                {
                     self.visit_draw(
                         title,
                         b,

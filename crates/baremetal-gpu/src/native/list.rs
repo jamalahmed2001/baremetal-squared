@@ -2240,6 +2240,8 @@ pub(crate) fn capped() -> [u64; 3] {
 pub struct NativeList<B: GraphicsBackend> {
     pub(super) cmds: Vec<Cmd<B>>,
     #[cfg(target_os = "macos")]
+    pub(super) may_bake: bool,
+    #[cfg(target_os = "macos")]
     pub(super) writes_texture_memory: bool,
     /// Pass-trace lines (`BAREMETAL_TRACE_PASSES`), each with the command count when it was recorded;
     /// empty unless the trace's window is open.
@@ -2260,6 +2262,8 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
     fn default() -> Self {
         NativeList {
             cmds: Vec::new(),
+            #[cfg(target_os = "macos")]
+            may_bake: false,
             #[cfg(target_os = "macos")]
             writes_texture_memory: false,
             notes: Vec::new(),
@@ -2436,6 +2440,12 @@ impl<B: GraphicsBackend> NativeList<B> {
         if insertions.is_empty() {
             return;
         }
+        if super::textures::bake::record_sources() && !self.may_bake {
+            self.may_bake = insertions.iter().any(|(_, cmd)| {
+                matches!(cmd, Cmd::Draw { binding: Some(b), heaps: (Some(_), _), .. }
+                    if super::textures::bake::is_heap_draw(b))
+            });
+        }
         if self.cmds.is_empty() {
             self.cmds = insertions.into_iter().map(|(_, cmd)| cmd).collect();
             return;
@@ -2503,6 +2513,8 @@ impl<B: GraphicsBackend> NativeList<B> {
         NativeList {
             cmds: std::mem::take(&mut self.cmds),
             #[cfg(target_os = "macos")]
+            may_bake: std::mem::take(&mut self.may_bake),
+            #[cfg(target_os = "macos")]
             writes_texture_memory: std::mem::take(&mut self.writes_texture_memory),
             notes: std::mem::take(&mut self.notes),
             ..NativeList::default()
@@ -2517,6 +2529,8 @@ impl<B: GraphicsBackend> NativeList<B> {
     pub(super) fn snapshot_using(&self, clone: impl FnMut(&Cmd<B>) -> Cmd<B>) -> NativeList<B> {
         NativeList {
             cmds: self.cmds.iter().map(clone).collect(),
+            #[cfg(target_os = "macos")]
+            may_bake: self.may_bake,
             #[cfg(target_os = "macos")]
             writes_texture_memory: self.writes_texture_memory,
             notes: self.notes.clone(),
@@ -3061,6 +3075,10 @@ impl<B: GraphicsBackend> NativeList<B> {
             .ok_or("draw without a graphics pipeline")?;
         if indirect.is_none() && skip_direct_draw(&call) {
             return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        if super::textures::bake::record_sources() && self.state.heaps.0.is_some() {
+            self.may_bake |= self.state.graphics_binding.as_deref().is_some_and(super::textures::bake::is_heap_draw);
         }
         self.cmds.push(Cmd::Draw {
             pso: pso.clone(),

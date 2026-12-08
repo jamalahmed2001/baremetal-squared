@@ -131,6 +131,7 @@ impl Title<Metal> {
     pub(in crate::native) fn keep_submission_names(
         &mut self,
         lists: &super::super::glue::Lists,
+        prepared_bake: Option<super::super::packet_prep::bake::PreparedBake>,
         _build: impl FnOnce(&Self) -> Vec<(NativeList<Metal>, Vec<Wait>)>,
     ) -> HashSet<usize> {
         let mode = mode();
@@ -153,7 +154,9 @@ impl Title<Metal> {
                 })
             }
         };
-        super::super::list_local::keep_heap_draw_sources_for_lists(self, lists);
+        if !super::super::packet_prep::bake::apply(self, lists, prepared_bake) {
+            super::super::list_local::keep_heap_draw_sources_for_lists(self, lists);
+        }
         named
     }
 }
