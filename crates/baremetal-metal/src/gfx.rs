@@ -4451,6 +4451,7 @@ impl Metal {
             }
         }
         drop(done);
+        crate::metal::drain_retired_queue_buffers();
     }
 }
 
@@ -4465,6 +4466,11 @@ pub(crate) fn work_mark() -> u64 {
 /// that asks, so none below `mark` is still being encoded.
 pub(crate) fn work_done(mark: u64) -> bool {
     flights().iter().all(|f| f.serial >= mark)
+}
+
+/// Whether Metal has zero committed command buffers currently in flight across all queues.
+pub(crate) fn all_work_done() -> bool {
+    flights().is_empty()
 }
 
 /// The host may subscribe to command-buffer completion to drive fence publication.
@@ -4771,6 +4777,7 @@ pub fn stop_gpu(wait: std::time::Duration, longest: std::time::Duration) -> (usi
         .filter_map(objc2::rc::Weak::load)
         .collect();
     let drained = wake_and_drain(&events, wait, longest);
+    crate::metal::drain_retired_queue_buffers();
     // Then what the residency sets keep resident is given back before the process goes, not left
     // to the driver's teardown: a run that hung the GPU at world entry with ~16 GB in its heaps'
     // sets left 19.7 GB "in use" after it exited (#357). Process exit skips `Heap`'s `Drop`.
@@ -9517,6 +9524,40 @@ mod heap_set_tests {
         drop(pool);
         // SAFETY: no Metal buffer remains over the range.
         unsafe { std::alloc::dealloc(mem, layout) };
+    }
+
+    #[test]
+    fn aux_residency_defers_drop_while_command_buffer_in_flight() {
+        let _guard = FLIGHTS_IN_TESTS.write().unwrap();
+        let m = Metal::new().unwrap().with_residency_sets(true).with_aux_residency(true);
+        if !m.aux_residency {
+            eprintln!("skipped: no residency sets on this system");
+            return;
+        }
+        let (host, _) = m.host_buffer(4096).unwrap();
+        let aux = m.aux_set.borrow().clone().unwrap();
+        let before = aux.allocationCount();
+        let weak = objc2::rc::Weak::from_retained(&host.buf);
+        // Simulate an in-flight command buffer on any queue.
+        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        flights().push_back(Flight {
+            serial,
+            queue: 0xdead,
+            since: std::time::Instant::now(),
+            owed: std::sync::Arc::new(Owed::of(Vec::new(), &[], 0)),
+        });
+        drop(host);
+        assert_eq!(
+            aux.allocationCount(),
+            before,
+            "mid-flight Buffer::drop must NOT remove from queue aux_set (avoids IOGPUMemory underflow)"
+        );
+        assert!(weak.load().is_some(), "MTLBuffer must stay retained while in-flight CBs exist");
+        // Retire the simulated flight and drain.
+        flights().retain(|f| f.serial != serial);
+        m.let_go_of_done();
+        assert!(aux.allocationCount() < before, "idle drain removes retired aux buffer");
+        assert!(weak.load().is_none(), "retired aux MTLBuffer drops cleanly once GPU is idle");
     }
 
     #[test]

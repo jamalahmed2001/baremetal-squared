@@ -518,13 +518,68 @@ pub struct Buffer {
     >>,
 }
 
+struct RetiredQueueAlloc {
+    set: Retained<ProtocolObject<dyn MTLResidencySet>>,
+    buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+}
+
+// SAFETY: Metal residency sets and buffers are retained objects serialized under this mutex.
+unsafe impl Send for RetiredQueueAlloc {}
+
+/// Serializes all mutations (`addAllocation`/`removeAllocation`/`commit`) on queue-attached
+/// residency sets (`aux_set` and `pool_set`) and holds dropped buffers until no GPU command
+/// buffers are in flight. Mutating a queue residency set while command buffers are completing
+/// triggers macOS 26.5 `IOGPUMemory::completeMemory() prepare count underflow` panics.
+static QUEUE_RESIDENCY: std::sync::Mutex<Vec<RetiredQueueAlloc>> = std::sync::Mutex::new(Vec::new());
+
+fn retire_queue_buffer(
+    set: Retained<ProtocolObject<dyn MTLResidencySet>>,
+    buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+) {
+    let Some(_changes) = crate::gfx::RESIDENCY.changes() else { return };
+    let mut retired = QUEUE_RESIDENCY.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::gfx::all_work_done() {
+        set.removeAllocation(ProtocolObject::from_ref(&*buf));
+        residency_timed("pool_commit", Some(&set), || set.commit());
+        drop(retired);
+        drop(buf);
+    } else {
+        retired.push(RetiredQueueAlloc { set, buf });
+    }
+}
+
+/// Removes retired `aux_set` / `pool_set` allocations once the GPU has zero in-flight command
+/// buffers, committing each affected set once before dropping the `MTLBuffer` retains.
+pub(crate) fn drain_retired_queue_buffers() {
+    if !crate::gfx::all_work_done() {
+        return;
+    }
+    let Some(_changes) = crate::gfx::RESIDENCY.changes() else { return };
+    let mut retired = QUEUE_RESIDENCY.lock().unwrap_or_else(|e| e.into_inner());
+    if retired.is_empty() || !crate::gfx::all_work_done() {
+        return;
+    }
+    let batch: Vec<RetiredQueueAlloc> = std::mem::take(&mut *retired);
+    let mut sets: Vec<Retained<ProtocolObject<dyn MTLResidencySet>>> = Vec::new();
+    for item in &batch {
+        item.set.removeAllocation(ProtocolObject::from_ref(&*item.buf));
+        let key = Retained::as_ptr(&item.set) as usize;
+        if !sets.iter().any(|s| Retained::as_ptr(s) as usize == key) {
+            sets.push(item.set.clone());
+        }
+    }
+    for set in &sets {
+        residency_timed("pool_commit", Some(set), || set.commit());
+    }
+    drop(retired);
+    drop(batch);
+}
+
 impl Drop for Buffer {
     fn drop(&mut self) {
         self.views.get_mut().clear();
         if let Some(set) = self.resident.get_mut().take() {
-            let Some(_changes) = crate::gfx::RESIDENCY.changes() else { return };
-            set.removeAllocation(ProtocolObject::from_ref(&*self.buf));
-            residency_timed("pool_commit", Some(&set), || set.commit());
+            retire_queue_buffer(set, self.buf.clone());
         }
     }
 }
@@ -867,6 +922,8 @@ impl Metal {
     }
 
     /// Adds a stable non-pool host buffer to `aux_set` (never aliases, spans, or tracked wraps).
+    /// Commits immediately under `QUEUE_RESIDENCY` so a buffer can never be dropped while its add
+    /// is still uncommitted (preventing `IOGPUGroupMemory` `fPendingMemorySet` panics).
     fn join_aux(&self, b: &Buffer) -> Result<(), String> {
         if !self.aux_residency || b.pool || b.is_resident() {
             return Ok(());
@@ -877,15 +934,17 @@ impl Metal {
         let Some(_changes) = crate::gfx::RESIDENCY.changes() else {
             return Err("GPU residency has stopped".into());
         };
+        let _lock = QUEUE_RESIDENCY.lock().unwrap_or_else(|e| e.into_inner());
         set.addAllocation(ProtocolObject::from_ref(&*b.buf));
+        residency_timed("aux_commit", Some(&set), || set.commit());
         *b.resident.borrow_mut() = Some(set);
-        self.aux_dirty.set(true);
         Ok(())
     }
 
-    /// Commits `aux_set` when membership changed; call before every command-buffer commit.
+    /// Commits `aux_set` if marked dirty and drains retired queue-set buffers when GPU is idle.
     /// Never calls `requestResidency` (macOS 26.5 IOGPUGroupMemory panic).
     pub(crate) fn commit_aux_if_dirty(&self) {
+        drain_retired_queue_buffers();
         if !self.aux_dirty.replace(false) {
             return;
         }
@@ -895,6 +954,7 @@ impl Metal {
         let Some(_changes) = crate::gfx::RESIDENCY.changes() else {
             return;
         };
+        let _lock = QUEUE_RESIDENCY.lock().unwrap_or_else(|e| e.into_inner());
         residency_timed("aux_commit", Some(&set), || set.commit());
     }
 
@@ -1436,15 +1496,18 @@ impl ComputeBackend for Metal {
         let Some(_changes) = crate::gfx::RESIDENCY.changes() else {
             return Err("GPU residency has stopped".into());
         };
-        let mut joined = false;
-        for b in buffers.iter().filter(|b| b.pool && !b.is_resident()) {
-            set.addAllocation(ProtocolObject::from_ref(&*b.buf));
-            *b.resident.borrow_mut() = Some(set.clone());
-            self.count(|c| c.added += 1);
-            joined = true;
-        }
-        if joined {
-            set.commit();
+        {
+            let _lock = QUEUE_RESIDENCY.lock().unwrap_or_else(|e| e.into_inner());
+            let mut joined = false;
+            for b in buffers.iter().filter(|b| b.pool && !b.is_resident()) {
+                set.addAllocation(ProtocolObject::from_ref(&*b.buf));
+                *b.resident.borrow_mut() = Some(set.clone());
+                self.count(|c| c.added += 1);
+                joined = true;
+            }
+            if joined {
+                set.commit();
+            }
         }
         if !queue.1.replace(true) {
             queue.0.addResidencySet(&set);
