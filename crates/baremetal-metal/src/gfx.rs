@@ -6147,7 +6147,7 @@ impl Metal {
                 }
                 Some(g)
             };
-            let merge_scratch = self.encode_merge_runs(&c, rp, &merge_runs)?;
+            let merge_scratch = self.encode_merge_runs(&c, rp, &merge_runs, set_on_queue)?;
             let gf = match order {
                 Some(o) if o.single.is_some() => {
                     o.update_compute(&c);

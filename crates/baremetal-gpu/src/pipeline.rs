@@ -638,7 +638,7 @@ impl Shader {
 
     /// The container: kept in memory, read from the kept-containers folder, or read again from
     /// where the title held it (a compute shader's is let go once translated).
-    fn container_again(&self) -> Result<Vec<u8>, String> {
+    pub(crate) fn container_again(&self) -> Result<Vec<u8>, String> {
         self.container_from(crate::prewarm::kept_dir().as_deref())
     }
 

@@ -95,6 +95,8 @@ pub struct DrawMergeKey<'a> {
     pub merged: Option<usize>,
     pub counted: bool,
     pub indirect_mesh: bool,
+    pub state: DrawState,
+    pub heaps: [usize; 2],
     /// Mesh root args of the title (non-merged) pipeline.
     pub mesh_root: &'a [u8],
     pub fragment_root: Option<&'a [u8]>,
@@ -140,7 +142,7 @@ pub fn roots_alike(a: &[u8], b: &[u8], user_at: u32, user_dwords: u32, table_at:
 }
 
 fn keys_alike(a: &DrawMergeKey<'_>, b: &DrawMergeKey<'_>) -> bool {
-    if a.merged != b.merged || a.merged.is_none() {
+    if a.merged != b.merged || a.merged.is_none() || a.state != b.state || a.heaps != b.heaps {
         return false;
     }
     let l = a.layout;
@@ -231,7 +233,10 @@ pub(super) fn plan_pass(draws: &[Draw<'_, Metal>]) -> (Vec<MergeRole>, Vec<Merge
                 indirect_mesh: d.indirect.is_some()
                     && matches!(d.call, DrawCall::Mesh { .. })
                     && d.pipeline.mesh.is_some()
+                    && d.pipeline.cull.is_some()
                     && d.pipeline.mesh_passes() <= 1,
+                state: d.state,
+                heaps: heap_key(&d.heaps),
                 mesh_root: &d.root.0,
                 fragment_root: d.fragment_root.as_ref().map(|r| r.0.as_slice()),
                 layout: merged.map(|m| m.layout).unwrap_or_default(),
@@ -268,6 +273,7 @@ impl Metal {
         c: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         rp: &RenderPass<'_, Metal>,
         runs: &[MergeRun],
+        set_on_queue: bool,
     ) -> Result<Option<(Retained<ProtocolObject<dyn MTLBuffer>>, Vec<(usize, usize)>)>, String> {
         if runs.is_empty() {
             return Ok(None);
@@ -346,6 +352,9 @@ impl Metal {
                         }
                     }
                     let (ab, title) = d.indirect.ok_or("merged draw missing indirect")?;
+                    if self.names(ab, set_on_queue) {
+                        c.useResource_usage(ProtocolObject::from_ref(&*ab.buf), MTLResourceUsage::Read);
+                    }
                     *ad.add(i) = self.gpu_address(ab, title);
                 }
             }
@@ -385,6 +394,18 @@ impl Metal {
                 depth: 1,
             },
         );
+        static MERGE_RUNS_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static MERGE_DRAWS_SAVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let saved: u64 = runs.iter().map(|r| (r.draws.len().saturating_sub(1)) as u64).sum();
+        let prev_runs = MERGE_RUNS_LOGGED.fetch_add(runs.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let total_saved = MERGE_DRAWS_SAVED.fetch_add(saved, std::sync::atomic::Ordering::Relaxed) + saved;
+        if prev_runs == 0 || (prev_runs / 5000) != ((prev_runs + runs.len() as u64) / 5000) {
+            tracing::info!(
+                runs = prev_runs + runs.len() as u64,
+                draws_saved = total_saved,
+                "BAREMETAL_MERGE_DRAWS progress"
+            );
+        }
         Ok(Some((scratch, run_offs)))
     }
 }
@@ -436,6 +457,8 @@ mod tests {
             merged,
             counted,
             indirect_mesh: true,
+            state: DrawState::default(),
+            heaps: [0, 0],
             mesh_root: root,
             fragment_root: frag,
             layout,
@@ -470,6 +493,20 @@ mod tests {
         assert_eq!(roles[4], MergeRole::Alone);
         assert_eq!(roles[5], MergeRole::Alone);
         assert_eq!(roles[6], MergeRole::Alone);
+    }
+
+    #[test]
+    fn plan_runs_splits_on_draw_state_and_heap_change() {
+        let lay = layout(2, u32::MAX);
+        let a = vec![1u8, 0, 0, 0, 2, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0];
+        let mut k0 = key(Some(1), &a, None, false, lay);
+        let mut k1 = key(Some(1), &a, None, false, lay);
+        let mut k2 = key(Some(1), &a, None, false, lay);
+        k0.state.scissor = Some([0, 0, 640, 360]);
+        k1.state.scissor = Some([640, 0, 1280, 360]);
+        k2.heaps = [1, 0];
+        let (_, runs) = plan_runs(&[k0, k1, k2]);
+        assert!(runs.is_empty(), "different scissor/heap must not merge: {runs:?}");
     }
 
     #[test]

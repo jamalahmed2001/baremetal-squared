@@ -4207,12 +4207,8 @@ fn make_host_pipe(
                     && let Pipe::Render(ref mut pso, _) = made
                     && let Some(p) = std::rc::Rc::get_mut(pso)
                 {
-                    // Containers are kept on disk by `native_linked` (`shaders::keep`).
-                    let mesh_bytes = crate::prewarm::kept_dir()
-                        .and_then(|d| crate::prewarm::read_kept(&d.join(&mesh.hash)));
-                    let ps_bytes = pixel_arc.as_ref().and_then(|ps| {
-                        crate::prewarm::kept_dir().and_then(|d| crate::prewarm::read_kept(&d.join(&ps.hash)))
-                    });
+                    let mesh_bytes = mesh.container_again().ok();
+                    let ps_bytes = pixel_arc.as_ref().and_then(|ps| ps.container_again().ok());
                     if let Some(mesh_bytes) = mesh_bytes {
                         t.attach_merged_draw(p, &mesh_bytes, ps_bytes.as_deref(), g, &pipe_name);
                     }

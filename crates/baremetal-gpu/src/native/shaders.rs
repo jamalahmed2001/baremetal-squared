@@ -915,7 +915,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         };
         self.host.backend.name_render_pipeline(&merged, &format!("{name} merged"));
         self.host.backend.attach_merged_render_pipeline(pso, merged, layout);
-        tracing::debug!(name, "merged draws: variant attached");
+        static ATTACHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = ATTACHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n == 1 || n.is_multiple_of(64) {
+            tracing::info!(attached = n, name, "merged draws: variant attached");
+        }
     }
 
     /// Refuse before converting any stages of an over-limit mesh pipeline.
