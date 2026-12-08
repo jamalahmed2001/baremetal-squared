@@ -326,6 +326,17 @@ impl PresentBackend for Metal {
         let (results, drawables) = std::sync::mpsc::sync_channel(1);
         let layer = AcquisitionLayer(layer);
         std::thread::Builder::new().name("baremetal drawables".into()).spawn(move || {
+            #[cfg(target_os = "macos")]
+            {
+                unsafe extern "C" {
+                    fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
+                }
+                const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+                // SAFETY: sets QoS class on the current drawable-acquisition thread only.
+                unsafe {
+                    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+                }
+            }
             let sdr_format = layer.0.pixelFormat();
             let sdr_colorspace = layer.0.colorspace();
             let sdr_extended = layer.0.wantsExtendedDynamicRangeContent();

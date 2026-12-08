@@ -121,6 +121,19 @@ fn start() -> Option<mpsc::SyncSender<Job>> {
         .name("baremetal encode".into())
         .spawn(move || {
             IN_ENCODE_WORKER.set(true);
+            // Match macOS interactive GPU QoS so AGX/BSTGPUPH does not demote worker-committed
+            // command buffers from P13 (1,380 MHz) to P1 (338 MHz) after ~20s of >65% GPU duty.
+            #[cfg(target_os = "macos")]
+            {
+                unsafe extern "C" {
+                    fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
+                }
+                const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+                // SAFETY: sets QoS class on the current worker thread only.
+                unsafe {
+                    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+                }
+            }
             let Ok(mut metal) = Metal::new() else {
                 let _ = started.send(false);
                 return;

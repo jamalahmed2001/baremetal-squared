@@ -718,14 +718,15 @@ impl Metal {
             // Suppress macOS App Nap without claiming UserInteractive QoS so WindowServer
             // and the user's desktop UI stay responsive during headless runs.
             if std::env::var("BAREMETAL_NO_APPNAP").as_deref() != Ok("0") {
-                let opts = NSActivityOptions::UserInitiatedAllowingIdleSystemSleep;
+                let opts = NSActivityOptions::UserInitiatedAllowingIdleSystemSleep
+                    | NSActivityOptions::LatencyCritical;
                 let activity = NSProcessInfo::processInfo().beginActivityWithOptions_reason(
                     opts,
                     &NSString::from_str("BareMetal Metal GPU rendering"),
                 );
                 // Keep the activity assertion alive for the process lifetime.
                 std::mem::forget(activity);
-                tracing::info!("metal: suppressed App Nap (NSActivityUserInitiatedAllowingIdleSystemSleep)");
+                tracing::info!("metal: suppressed App Nap (UserInitiatedAllowingIdleSystemSleep | LatencyCritical)");
             }
             let mode = match (residency_sets, pool_sets) {
                 (false, _) => "useResource per encoder",
