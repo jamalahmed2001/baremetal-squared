@@ -2017,7 +2017,10 @@ fn probe_round<B: ResourceBackend>(
         if wrapped && idx >= start {
             break;
         }
-        if probed >= MIN_SYNC_HOT && until.is_some_and(|until| std::time::Instant::now() >= until || whole >= WHOLE_BUDGET) {
+        // Same break as `now >= until || whole >= budget`, but skip Instant once whole ends the round.
+        if probed >= MIN_SYNC_HOT
+            && until.is_some_and(|until| whole >= WHOLE_BUDGET || std::time::Instant::now() >= until)
+        {
             break;
         }
         let key = keys[idx];
@@ -3183,6 +3186,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if self.budget.frame_names.in_flight {
             return;
         }
+        if self.covered.is_empty() {
+            self.covered_queue.clear();
+            return;
+        }
         if self.covered_queue.is_empty() {
             self.covered_queue = self.covered.keys().copied().collect();
         }
@@ -3603,13 +3610,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             (Some(_), None) => false,
         };
-        // Sequential walk: every at_pool member has pool_origin set, and random lookups cost more.
-        let owner_keys: Vec<usize> = self
-            .textures
-            .iter()
-            .filter(|(_, t)| t.pool_origin.is_some() && touched(&t.info))
-            .map(|(&k, _)| k)
-            .collect();
+        // `at_pool` holds every pool-origin owner; avoid scanning thousands of non-aliased textures.
+        let owner_keys = pool_owners_touched(&self.at_pool, &self.textures, &touched);
         for &key in &owner_keys {
             let (old_origin, new_origin) = {
                 let t = &self.textures[&key];
@@ -3933,6 +3935,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     pub(super) fn jobs(&self, keys: Vec<usize>) -> Vec<Job> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
         let pools = self.host.memory();
         let job = |key| {
             let t = self.textures.get(&key)?;
@@ -5581,7 +5586,31 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 }
 
 fn keys_to_sync(unloaded: &FastSet<usize>, dirty: &FastSet<usize>) -> Vec<usize> {
+    if unloaded.is_empty() {
+        return dirty.iter().copied().collect();
+    }
+    if dirty.is_empty() {
+        return unloaded.iter().copied().collect();
+    }
     unloaded.iter().chain(dirty.difference(unloaded)).copied().collect()
+}
+
+/// Pool-origin owners `touched` selects: same set as `textures` with `pool_origin`, via `at_pool`.
+fn pool_owners_touched<B: ResourceBackend>(
+    at_pool: &FastMap<(usize, u64), Vec<usize>>,
+    textures: &Textures<B>,
+    touched: &impl Fn(&TextureInfo) -> bool,
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    for keys in at_pool.values() {
+        for &key in keys {
+            let Some(t) = textures.get(&key) else { continue };
+            if t.pool_origin.is_some() && touched(&t.info) {
+                out.push(key);
+            }
+        }
+    }
+    out
 }
 
 /// The textures of a title host, by title resource key.

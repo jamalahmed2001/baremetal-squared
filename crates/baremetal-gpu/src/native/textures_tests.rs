@@ -123,6 +123,30 @@ fn sync_keys_include_overlaps_once_and_keep_unloaded_first() {
     assert!(rest.iter().copied().eq(20_000..30_000));
 }
 
+#[test]
+fn sync_keys_empty_and_one_sided_match_full_merge() {
+    let empty = FastSet::default();
+    let dirty: FastSet<usize> = (0..100).collect();
+    let unloaded: FastSet<usize> = (50..150).collect();
+
+    assert!(keys_to_sync(&empty, &empty).is_empty());
+
+    let mut only_dirty = keys_to_sync(&empty, &dirty);
+    only_dirty.sort_unstable();
+    assert!(only_dirty.iter().copied().eq(0..100));
+
+    let mut only_unloaded = keys_to_sync(&unloaded, &empty);
+    only_unloaded.sort_unstable();
+    assert!(only_unloaded.iter().copied().eq(50..150));
+
+    let mut both = keys_to_sync(&unloaded, &dirty);
+    let (first, rest) = both.split_at_mut(unloaded.len());
+    first.sort_unstable();
+    rest.sort_unstable();
+    assert!(first.iter().copied().eq(50..150));
+    assert!(rest.iter().copied().eq(0..50));
+}
+
 fn watched(entries: impl Into<HashMap<usize, (usize, usize, bool, u64)>>) -> Watched {
     Watched::new(Some(Watch {
         entries: entries.into().into_iter().collect(),
@@ -1108,4 +1132,85 @@ fn bench_hot_texture_serial_cooling_under_probe_budget() {
         post_cool_ms / (SUBMISSIONS - u64::from(HOT)) as f64,
     );
     assert_eq!(keys.len(), 0);
+}
+
+#[test]
+fn pool_owners_touched_matches_full_textures_scan() {
+    use crate::native::vertex_tests::Capture;
+    use baremetal_formats::texture::{Desc, Swizzle};
+
+    let layout = Layout::new(&Desc {
+        dimension: Dimension::Tex2d,
+        width: 4,
+        height: 4,
+        depth: 1,
+        mips: 1,
+        element_bytes: 4,
+        block: 1,
+        samples: 1,
+        swizzle: Swizzle::LINEAR,
+    })
+    .unwrap();
+    let mem = [0u8; 64];
+    let make = |pool_origin: Option<(usize, u64)>, memory: usize| Tracked::<Capture> {
+        #[cfg(target_os = "macos")]
+        write_watch: Default::default(),
+        texture: Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 4, 4)),
+        used: 0,
+        info: TextureInfo {
+            dimension: Dimension::Tex2d,
+            format: 28,
+            width: 4,
+            height: 4,
+            depth_or_layers: 1,
+            flags: 0,
+            layout: layout.clone(),
+            memory: memory as *const u8,
+            size: 64,
+        },
+        serial: 1,
+        last: None,
+        parts: Default::default(),
+        uploads: 0,
+        uploaded_mips: 0,
+        hot_until: 0,
+        probe: None,
+        sampled_sees_writes: false,
+        partial_rewrites: 0,
+        unchanged_whole: 0,
+        skipped: 0,
+        partial: false,
+        blank: false,
+        target_views: Vec::new(),
+        gpu_written: false,
+        barrier_owned: false,
+        dropped: 0,
+        host_bytes: 0,
+        pool_origin,
+        last_named_epoch: 0,
+    };
+
+    // Thousands without a pool origin, a few owners indexed in at_pool (and one stale index entry).
+    let mut textures: Textures<Capture> = (0..2_000)
+        .map(|i| (i, make(None, mem.as_ptr() as usize + i)))
+        .collect();
+    textures.insert(2_000, make(Some((7, 0)), mem.as_ptr() as usize));
+    textures.insert(2_001, make(Some((7, 64)), mem.as_ptr() as usize + 16));
+    textures.insert(2_002, make(Some((8, 0)), mem.as_ptr() as usize + 32));
+    let mut at_pool: FastMap<(usize, u64), Vec<usize>> = FastMap::default();
+    at_pool.insert((7, 0), vec![2_000]);
+    at_pool.insert((7, 64), vec![2_001]);
+    at_pool.insert((8, 0), vec![2_002, 9_999]); // 9_999 missing from textures
+
+    let touched = |info: &TextureInfo| info.memory as usize != mem.as_ptr() as usize + 16;
+    let mut via_index = pool_owners_touched(&at_pool, &textures, &touched);
+    let mut via_scan: Vec<usize> = textures
+        .iter()
+        .filter(|(_, t)| t.pool_origin.is_some() && touched(&t.info))
+        .map(|(&k, _)| k)
+        .collect();
+    via_index.sort_unstable();
+    via_scan.sort_unstable();
+    assert_eq!(via_index, via_scan);
+    assert_eq!(via_index, vec![2_000, 2_002]);
 }

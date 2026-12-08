@@ -4073,6 +4073,20 @@ fn a_sync_checks_covered_copies_a_share_at_a_time() {
     assert!(t.covered.is_empty(), "the rest at the next sync");
 }
 
+#[test]
+fn give_up_covered_empty_is_a_noop() {
+    let Some((mut t, _pool)) = budget_title() else { return };
+    t.covered_queue = vec![1, 2, 3];
+    t.give_up_covered();
+    assert!(t.covered.is_empty());
+    assert!(
+        t.covered_queue.is_empty(),
+        "stale queue cleared without allocating a new sweep"
+    );
+    t.give_up_covered();
+    assert!(t.covered_queue.is_empty());
+}
+
 /// Has the one entry of a host heap over `views` show title texture `key` (a mirrored view).
 fn show(t: &mut Title<baremetal_metal::metal::Metal>, views: &[u32], key: usize) {
     let at = views.as_ptr() as u64;
