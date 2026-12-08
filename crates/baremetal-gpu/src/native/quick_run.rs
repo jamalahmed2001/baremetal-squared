@@ -222,6 +222,126 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     self.count_quick(record, Some(reason), false);
                 }
+                Quick::Null { fixed, key, words } => {
+                    // publish_inplace re-borrows mirrored/typed; keep exact equivalence via ordered.
+                    if super::super::inplace_entries::wanted() {
+                        break;
+                    }
+                    // Metal slot already holds the buffer null: refresh the stamp only.
+                    let already_buffer_null = !pending.contains_key(&index)
+                        && mirrored.get(&index).is_some_and(|s| s.null_kind == 1);
+                    if already_buffer_null {
+                        let mut stamp = self.quick_stamp(record, memory, epoch, key);
+                        stamp.fixed_null = fixed;
+                        stamp.null_kind = 1;
+                        if !pending.is_empty() {
+                            pending.remove(&index);
+                        }
+                        mirrored.insert(index, stamp);
+                    } else {
+                        let Ok(null) = self.null_view() else {
+                            break;
+                        };
+                        // Inline skip_quick_buffer_cleanup: mirrored is already borrowed here.
+                        let skip_cleanup = self.quick_buffer_cleanup == PrepMode::On
+                            && mirrored.get(&index).is_some_and(|s| s.quick_buffer);
+                        if !skip_cleanup && has_views {
+                            spanned.remove(&index);
+                            unmapped.remove(&index);
+                            own.of.remove(&index);
+                            uavs.remove(&index);
+                            srvs.remove(&index);
+                            depth.remove(&index);
+                        }
+                        tables(index, kind);
+                        if !title.is_empty() {
+                            title.remove(&index);
+                        }
+                        self.backend.write_buffer(
+                            &heap.heap,
+                            index,
+                            &null.buf,
+                            null.ptr().cast_const(),
+                            0,
+                        );
+                        if !skip_cleanup {
+                            if typed.has_slot_metadata(index) {
+                                typed.set(index, false, false);
+                            }
+                            images.of.remove(&index);
+                        }
+                        let mut stamp = self.quick_stamp(record, memory, epoch, key);
+                        stamp.fixed_null = fixed;
+                        stamp.null_kind = 1;
+                        if !pending.is_empty() {
+                            pending.remove(&index);
+                        }
+                        mirrored.insert(index, stamp);
+                    }
+                }
+                Quick::ImageNull { key } => {
+                    if super::super::inplace_entries::wanted() {
+                        break;
+                    }
+                    let already_image_null = !pending.contains_key(&index)
+                        && mirrored.get(&index).is_some_and(|s| s.null_kind == 2);
+                    if already_image_null {
+                        let mut stamp = self.quick_stamp(record, memory, epoch, key);
+                        stamp.fixed_null = true;
+                        stamp.null_kind = 2;
+                        stamp.memory_free = true;
+                        if !pending.is_empty() {
+                            pending.remove(&index);
+                        }
+                        mirrored.insert(index, stamp);
+                    } else {
+                        let skip_cleanup = self.quick_buffer_cleanup == PrepMode::On
+                            && mirrored.get(&index).is_some_and(|s| s.quick_buffer);
+                        if !skip_cleanup && has_views {
+                            spanned.remove(&index);
+                            unmapped.remove(&index);
+                            own.of.remove(&index);
+                            uavs.remove(&index);
+                            srvs.remove(&index);
+                            depth.remove(&index);
+                        }
+                        // ImageNull has no precomputed words: same as mirror_quick_with tables(None).
+                        if addresses.is_some() || strides.is_some() {
+                            let (address, stride) = {
+                                let locked = crate::descriptor::view_records();
+                                let view = locked.get(record).ok();
+                                (
+                                    self.address_words(view.as_deref()),
+                                    self.stride_word(view.as_deref()),
+                                )
+                            };
+                            if let Some(pages) = &*addresses {
+                                pages.write_at(8 * index, &address);
+                            }
+                            if let Some(pages) = &*strides {
+                                Self::write_stride_words(pages, index, stride, 0);
+                            }
+                        }
+                        if !title.is_empty() {
+                            title.remove(&index);
+                        }
+                        self.backend.clear_entry(&heap.heap, index);
+                        if !skip_cleanup {
+                            if typed.has_slot_metadata(index) {
+                                typed.set(index, false, false);
+                            }
+                            images.of.remove(&index);
+                        }
+                        let mut stamp = self.quick_stamp(record, memory, epoch, key);
+                        stamp.fixed_null = true;
+                        stamp.null_kind = 2;
+                        stamp.memory_free = true;
+                        if !pending.is_empty() {
+                            pending.remove(&index);
+                        }
+                        mirrored.insert(index, stamp);
+                    }
+                }
                 Quick::General if can_inline_cached => {
                     let Some(c) = snapshots.as_ref().and_then(|s| s.get(&record)) else {
                         break;
@@ -405,6 +525,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 words: Some(words), ..
             }
             | Quick::Nothing {
+                words: Some(words), ..
+            }
+            | Quick::Null {
                 words: Some(words), ..
             } => words,
             _ => {

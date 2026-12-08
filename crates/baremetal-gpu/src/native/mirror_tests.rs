@@ -508,6 +508,57 @@ fn quick_run_matches_ordered_mirrors_on_a_mixed_ring() {
     crate::descriptor::forget(key);
 }
 
+/// Null CBV + null image views on a fresh ring (the world's ~13k MirrorNull/frame shape):
+/// measures whether quick_run keeps them inside the single-borrow prefix.
+#[test]
+#[ignore = "CPU benchmark: run --release --ignored --nocapture"]
+fn fresh_null_ring_benchmark() {
+    use crate::descriptor::View;
+    use mirror_cache::PrepMode;
+    use std::hint::black_box;
+    use std::time::Instant;
+    const N: usize = 20_000;
+    let mut samples = [Vec::new(), Vec::new()];
+    for _ in 0..7 {
+        for (samples, mode) in samples.iter_mut().zip([PrepMode::Off, PrepMode::On]) {
+            let mut h = NativeHost::new(Recording::default());
+            h.quick_run = quick_run::Switch::new(mode);
+            let mut records = vec![0u32; N * 8];
+            let start = records.as_mut_ptr() as u64;
+            let heap = h.heap(HeapKind::Resource, start, N).unwrap();
+            for i in 0..N {
+                let at = start + (i * 32) as u64;
+                if i % 2 == 0 {
+                    crate::descriptor::record(at, View::Constant(0, 64));
+                } else {
+                    let mut d = [0u32; 10];
+                    d[1] = 4; // TEXTURE_2D
+                    d[4] = 0;
+                    d[5] = 1;
+                    crate::descriptor::record(at, View::Shader(0, Some(d)));
+                }
+            }
+            let before = Instant::now();
+            for at in (0..N).step_by(NativeHost::<Recording>::TABLE_CHECK) {
+                h.remirror_tables(black_box(&[Some(Root::Table(heap.clone(), at))]), None);
+            }
+            samples.push(before.elapsed().as_nanos() as f64 / N as f64);
+            assert_eq!(
+                heap.mirrored.borrow().len(),
+                N,
+                "every null slot must stamp under quick_run={mode:?}"
+            );
+        }
+    }
+    for (name, mut samples) in ["off", "on"].into_iter().zip(samples) {
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "fresh null ring {name} N={N}: median {:.1} ns/mirror; samples {samples:.1?}",
+            samples[3]
+        );
+    }
+}
+
 /// Fresh ring entries while the title keeps mapping pages elsewhere, as streaming does in the
 /// world: every table is checked under a new pool-table generation, among a few thousand
 /// mappings.
@@ -4941,6 +4992,104 @@ fn cached_typed_mirror_replays_typed_entry_directly() {
     );
     h.materialize_typed_buffers(&[Some(Root::Table(heap.clone(), 2))], Some(&binding_typed), None);
     assert_eq!(h.backend.writes.get(), writes_before + 1, "no second write needed");
+}
+
+#[test]
+fn quick_run_inlines_null_and_image_null_like_ordered() {
+    use crate::descriptor::View;
+    use mirror_cache::PrepMode;
+    const N: usize = 64;
+    let mut records = vec![0u32; N * 8];
+    let start = records.as_mut_ptr() as u64;
+    let hosts = [PrepMode::Off, PrepMode::On, PrepMode::Verify].map(|mode| {
+        let mut h = NativeHost::new(Recording::default());
+        h.quick_run = quick_run::Switch::new(mode);
+        let heap = h.heap(HeapKind::Resource, start, N).unwrap();
+        h.view_addresses(&heap).unwrap();
+        h.view_strides(&heap).unwrap();
+        let root = [Some(Root::Table(heap.clone(), 0))];
+        (h, heap, root)
+    });
+    let binding = Binding {
+        table_entries: vec![(0, N)],
+        ..Binding::default()
+    };
+    for i in 0..N {
+        let at = start + i as u64 * 32;
+        match i % 4 {
+            0 => crate::descriptor::record(at, View::Constant(0, 64)),
+            1 => {
+                let mut d = [0u32; 10];
+                d[1] = 4; // TEXTURE_2D → ImageNull
+                d[4] = 0;
+                d[5] = 1;
+                crate::descriptor::record(at, View::Shader(0, Some(d)));
+            }
+            2 => crate::descriptor::record(at, View::Constant(0, 256)),
+            _ => records[i * 8..][..3].fill(0),
+        }
+    }
+    for (h, _, root) in &hosts {
+        h.remirror_tables(root, Some(&binding));
+    }
+    let (reference, want, _) = &hosts[0];
+    for (h, heap, _) in &hosts[1..] {
+        assert_eq!(h.backend.writes.get(), reference.backend.writes.get());
+        assert_eq!(h.quick_run.differences(), 0);
+        for index in 0..N {
+            let got = heap.mirrored.borrow().get(&index).map(|s| (s.null_kind, s.fixed_null, s.memory_free));
+            let expect = want.mirrored.borrow().get(&index).map(|s| (s.null_kind, s.fixed_null, s.memory_free));
+            assert_eq!(got, expect, "stamp {index}");
+            // Each host's null_view page has its own base pointer; compare presence + size only.
+            let got_e = heap.heap.borrow().get(&index).copied();
+            let want_e = want.heap.borrow().get(&index).copied();
+            match (got_e, want_e) {
+                (Some((_, gsz)), Some((_, wsz))) => assert_eq!(gsz, wsz, "slot {index} size"),
+                (None, None) => {}
+                (a, b) => panic!("slot {index} entry shape {a:?} vs {b:?}"),
+            }
+            assert_eq!(
+                heap.pending_mirror.borrow().contains_key(&index),
+                want.pending_mirror.borrow().contains_key(&index),
+                "pending {index}"
+            );
+        }
+    }
+    // Null slots must carry the exact null_kind the ordered path publishes.
+    assert!(want.mirrored.borrow().get(&0).is_some_and(|s| s.null_kind == 1));
+    assert!(want.mirrored.borrow().get(&1).is_some_and(|s| s.null_kind == 2));
+    // Second pass: already-null stamps refresh without new backend writes.
+    let writes = reference.backend.writes.get();
+    for (h, _, root) in &hosts {
+        h.remirror_tables(root, Some(&binding));
+    }
+    for (h, _, _) in &hosts {
+        assert_eq!(h.backend.writes.get(), writes, "null refresh is stamp-only");
+        assert_eq!(h.quick_run.differences(), 0);
+    }
+}
+
+#[test]
+fn classify_changes_skips_pending_lookup_when_empty() {
+    let h = NativeHost::new(Recording::default());
+    let mut records = [[0u32; 8]; 8];
+    let start = records.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 8).unwrap();
+    // Mix of empty + foreign so classify walks the stale path with an empty pending map.
+    records[1][..3].copy_from_slice(&[0xDEAD_BEEF, 7, 9]);
+    records[3][..3].copy_from_slice(&[0xCAFE_BABE, 1, 2]);
+    assert!(heap.pending_mirror.borrow().is_empty());
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    let binding = Binding {
+        table_entries: vec![(0, 8)],
+        ..Binding::default()
+    };
+    h.remirror_tables(&roots, Some(&binding));
+    assert!(heap.pending_mirror.borrow().contains_key(&1));
+    assert!(heap.pending_mirror.borrow().contains_key(&3));
+    // Empty slots stay unstamped / un-pending.
+    assert!(!heap.pending_mirror.borrow().contains_key(&0));
+    assert!(!heap.mirrored.borrow().contains_key(&0));
 }
 
 #[test]

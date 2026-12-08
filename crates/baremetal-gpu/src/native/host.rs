@@ -3030,14 +3030,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.stamp_current(stamp, memory, epoch)
     }
 
+    #[inline]
     fn stamp_current(&self, stamp: &MirrorStamp, memory: u64, epoch: u64) -> bool {
+        // Fixed null never depends on pool/resource epochs.
         if stamp.fixed_null {
+            return true;
+        }
+        // Hot path: unchanged epoch + (memory_free | same pool generation) — no range walk.
+        let stamp_epoch = stamp.epoch.get();
+        if stamp_epoch == epoch && (stamp.memory_free || stamp.memory.get() == memory) {
             return true;
         }
         if !self.memory_untouched(stamp, memory) {
             return false;
         }
-        if stamp.epoch.get() == epoch {
+        if stamp_epoch == epoch {
             return true;
         }
         if let Some((key, version)) = stamp.resources
@@ -3848,7 +3855,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         if stamps.get(index).is_some() {
                             guest_state.mark_dirty(index);
                             stale.push(index);
-                        } else if pending.get(&index).is_some() {
+                        } else if !pending.is_empty() && pending.get(&index).is_some() {
                             stale.push(index);
                         }
                         continue;
@@ -3869,8 +3876,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 None => !cleared_guest && record == [0; 12],
             };
             // Only consult pending when the stamp path is stale — otherwise ~40k+ wasted HashMap gets/frame.
+            // Skip the get entirely when pending is empty (common after a clean ring drain).
             if !current {
                 let pending_current = !cleared_guest
+                    && !pending.is_empty()
                     && pending.get(&index).is_some_and(|&(rec, mem, res)| {
                         (!crate::descriptor::is_view_record(rec)
                             && !crate::descriptor::is_view_record(record))
@@ -5252,26 +5261,54 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // One readability check and generation snapshot per heap drain, not per slot.
             let loads = self.records_readable(h);
             let step = Self::step(h.kind);
-            for &index in indices {
-                let record = if index >= h.count {
-                    [0; 12]
-                } else if loads {
-                    let handle = h.start + index as u64 * step;
-                    // SAFETY: `loads` came from `records_readable` over the whole heap.
-                    unsafe { record_loaded(handle) }
-                } else {
-                    self.entry_record(h, index)
-                };
-                if self.cached_typed(h, index, record, memory, resources_epoch) {
-                    self.publish_inplace(
+            // Hoist mirror-cache borrow across this table's typed slots; publish after drop.
+            let mut hits = Vec::new();
+            if self.cache_mirrors {
+                let cache = self.mirror_cache.borrow();
+                for &index in indices {
+                    let record = if index >= h.count {
+                        [0; 12]
+                    } else if loads {
+                        let handle = h.start + index as u64 * step;
+                        // SAFETY: `loads` came from `records_readable` over the whole heap.
+                        unsafe { record_loaded(handle) }
+                    } else {
+                        self.entry_record(h, index)
+                    };
+                    if self.cached_typed_with(
+                        &cache,
                         h,
                         index,
                         record,
-                        Some(super::inplace_entries::Published::Typed),
-                    );
-                } else {
+                        memory,
+                        resources_epoch,
+                    ) {
+                        hits.push((index, record));
+                    } else {
+                        out.push((index, record, None));
+                    }
+                }
+            } else {
+                for &index in indices {
+                    let record = if index >= h.count {
+                        [0; 12]
+                    } else if loads {
+                        let handle = h.start + index as u64 * step;
+                        // SAFETY: `loads` came from `records_readable` over the whole heap.
+                        unsafe { record_loaded(handle) }
+                    } else {
+                        self.entry_record(h, index)
+                    };
                     out.push((index, record, None));
                 }
+            }
+            for (index, record) in hits {
+                self.publish_inplace(
+                    h,
+                    index,
+                    record,
+                    Some(super::inplace_entries::Published::Typed),
+                );
             }
             if out.is_empty() {
                 return;
@@ -5289,17 +5326,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 });
             }
         };
+        // Misses from decode_typed already failed cached_typed under a stable cache borrow;
+        // skip the redundant per-slot re-check before resolving.
         let promote = |h: &NativeHeap<B>, (index, record, typed): PendingTyped| {
             let Some((addr, size, format, writable)) = typed else { return };
-            if self.cached_typed(h, index, record, memory, resources_epoch) {
-                self.publish_inplace(
-                    h,
-                    index,
-                    record,
-                    Some(super::inplace_entries::Published::Typed),
-                );
-                return;
-            }
             let resolved = self
                 .resolve_view(addr, u64::from(size))
                 .ok()

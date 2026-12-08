@@ -370,10 +370,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
+    #[allow(dead_code)] // single-shot wrapper; materialize hoists via cached_typed_with
     pub(super) fn cached_typed(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], memory: u64, epoch: u64) -> bool {
         if !self.cache_mirrors { return false; }
-        let mut cache = self.mirror_cache.borrow_mut();
-        let Some(c) = cache.get_mut(&record) else { return false };
+        // Shared borrow: stamp_current only mutates Cell fields inside the Rc stamp.
+        let cache = self.mirror_cache.borrow();
+        self.cached_typed_with(&cache, heap, index, record, memory, epoch)
+    }
+
+    /// [`Self::cached_typed`] with the mirror cache already borrowed across a table's typed slots.
+    pub(super) fn cached_typed_with(
+        &self,
+        cache: &CacheMap<[u8; 12], CachedMirror<B::Descriptor>>,
+        heap: &NativeHeap<B>,
+        index: usize,
+        record: [u8; 12],
+        memory: u64,
+        epoch: u64,
+    ) -> bool {
+        let Some(c) = cache.get(&record) else { return false };
         if !self.stamp_current(&c.stamp, memory, epoch) { return false; }
         let Some((entry, typed)) = &c.typed else { return false };
         self.backend.write_descriptor(&heap.heap, index, entry);

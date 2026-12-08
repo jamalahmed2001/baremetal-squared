@@ -112,15 +112,27 @@ impl CleanTables {
             clean.dependencies = Some(dependencies);
         }
         let (mut a, mut b) = (first, end);
-        // Merge every range that overlaps or touches [a, b).
-        let touching: Vec<usize> = clean
+        // Merge every range that overlaps or touches [a, b). Prefer a tiny stack buffer —
+        // tables usually touch ≤2 neighbours; spill to heap only when denser.
+        let mut stack = [0usize; 8];
+        let mut n = 0usize;
+        let mut spilled: Option<Vec<usize>> = None;
+        for (&s, _) in clean
             .ranges
             .range(..=b)
             .rev()
             .take_while(|&(_, &e)| e >= a)
-            .map(|(&s, _)| s)
-            .collect();
-        for s in touching {
+        {
+            if n < stack.len() && spilled.is_none() {
+                stack[n] = s;
+                n += 1;
+            } else {
+                let v = spilled.get_or_insert_with(|| stack[..n].to_vec());
+                v.push(s);
+            }
+        }
+        let touching = spilled.as_deref().unwrap_or(&stack[..n]);
+        for &s in touching {
             let e = clean.ranges.remove(&s).expect("listed");
             a = a.min(s);
             b = b.max(e);
