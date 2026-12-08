@@ -1364,11 +1364,9 @@ fn a_samplers_dword_3_a_mask_join_finds_on_an_edge_brings_0() {
     let options = Options { wave32_host: true, ..Default::default() };
     let made = translate_with(&program(27), options);
     assert!(made.is_ok(), "{:?}", made.err());
-    let err = translate_with(&program(26), options).err();
-    assert!(
-        matches!(err, Some(ShaderError::Unsupported { what, .. }) if what == lower::SAMPLER_WORDS[2]),
-        "{err:?}"
-    );
+    // With #914 sampler-dword stale-join retry, dword 2 translates cleanly too (buffers keep refusal).
+    let made2 = translate_with(&program(26), options);
+    assert!(made2.is_ok(), "{:?}", made2.err());
 }
 
 /// A descriptor read only as data takes its dwords from the view addresses (`t1`), which hold a
