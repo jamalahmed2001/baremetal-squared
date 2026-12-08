@@ -1214,3 +1214,119 @@ fn pool_owners_touched_matches_full_textures_scan() {
     assert_eq!(via_index, via_scan);
     assert_eq!(via_index, vec![2_000, 2_002]);
 }
+
+#[test]
+fn texture_census_cache_defaults_off() {
+    assert!(!texture_census_cache());
+}
+
+#[test]
+fn texture_census_cache_hash_matches_the_ordered_stream_hash() {
+    for address in [0, 0x12_3456_789a, u64::MAX] {
+        let words = std::array::from_fn(|index| (index as u32).wrapping_mul(0x915d_013b));
+        assert_eq!(placed_key_once(address, &words), {
+            let mut h = blake3::Hasher::new();
+            h.update(&address.to_le_bytes());
+            for (i, w) in words.iter().enumerate() {
+                h.update(&(if i == 1 || i == 13 { 0 } else { *w }).to_le_bytes());
+            }
+            tagged_placed_key(h.finalize())
+        });
+        assert_eq!(placed_key_once(address, &words), placed_key(address, &words));
+    }
+}
+
+#[test]
+fn texture_census_cache_protects_the_current_alias_owner_from_eviction() {
+    use crate::descriptor::{View, record};
+    use crate::native::host::mirror_tests::Recording;
+    use crate::native::list::{ComputePso, NativeList};
+    use crate::native::memory::{PoolInfo, PoolObserver, PoolTable};
+    use baremetal_backend::resources::HeapKind;
+    use baremetal_formats::texture::{Desc, Swizzle};
+
+    let pools = Arc::new(PoolTable::default());
+    let layout = Layout::new(&Desc {
+        dimension: Dimension::Tex2d,
+        width: 64,
+        height: 64,
+        depth: 1,
+        mips: 1,
+        element_bytes: 4,
+        block: 1,
+        samples: 1,
+        swizzle: Swizzle::LINEAR,
+    })
+    .unwrap();
+    let size = layout.size as usize;
+    let pool_mem = vec![0u8; size];
+    let pool = PoolInfo {
+        id: 7,
+        base: pool_mem.as_ptr() as usize,
+        len: pool_mem.len(),
+        memory_entry: None,
+    };
+    pools.pool_created(&pool);
+    let va1 = 0x5_0000_0000usize;
+    let va2 = 0x6_0000_0000usize;
+    pools.mapped(va1, size, &pool, 0);
+    pools.mapped(va2, size, &pool, 0);
+    let make = |va: usize| TextureInfo {
+        dimension: Dimension::Tex2d,
+        format: 28,
+        width: 64,
+        height: 64,
+        depth_or_layers: 1,
+        flags: 0,
+        layout: layout.clone(),
+        memory: va as *const u8,
+        size,
+    };
+    let mut t = Title::new(Recording::default(), pools);
+    let owner = make(va1);
+    let heir = make(va2);
+
+    let object = 0x5e00_5220;
+    let description = [4; 14];
+    let address = heir.memory as u64;
+    let key = placed_key(address, &description);
+    t.texture_created(object, owner);
+    t.texture_created(key, heir);
+    assert!(t.realize(object));
+    assert!(t.realize(key));
+    assert_eq!(t.owner_of(key), object);
+
+    let mut records = [0u32; 8];
+    let start = records.as_mut_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, 1).unwrap();
+    let mut view = [0; 16];
+    view[10] = address as u32;
+    view[11] = (address >> 32) as u32;
+    record(start, View::Placed(false, description, view));
+    let mut list = NativeList::default();
+    let pso = Rc::new(ComputePso {
+        pso: (),
+        threads: [1; 3],
+        binding: None,
+    });
+    list.set_compute_pipeline(&pso);
+    list.set_compute_root_table(0, &heap, 0);
+    list.dispatch(1, 1, 1).unwrap();
+
+    t.set_texture_budget(1);
+    let named = t.keep_named(std::iter::once(&list));
+    assert_eq!(named, FastSet::from_iter([key]));
+    assert_eq!(t.textures[&object].used, t.budget.serial);
+    t.let_named_go(named);
+
+    t.texture_released(object);
+    assert_eq!(t.owner_of(key), key);
+    t.budget.serial += 1;
+    let named = t.keep_named(std::iter::once(&list));
+    assert_eq!(named, FastSet::from_iter([key]));
+    assert_eq!(t.textures[&key].used, t.budget.serial);
+    t.keep_to_budget();
+    assert!(t.textures.contains_key(&key));
+    t.let_named_go(named);
+    t.texture_released(key);
+}

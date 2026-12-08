@@ -22,10 +22,16 @@
 //!   all the host binds besides the heap.
 //!
 //! The table is rebuilt (into a new buffer: the GPU may still read the old one) when the pool table
-//! changed since it was made. shortcut: whole, not incrementally; at 64 KiB a page and 8 bytes an
-//! entry, 16 GiB of mappings is 2 MiB of words. A 64 KiB title page that is not wholly inside one
+//! changed since it was made. At 64 KiB a page and 8 bytes an entry, 16 GiB of mappings is 2 MiB
+//! of words. A 64 KiB title page that is not wholly inside one
 //! mapping of one pool (mappings of 16 KiB granularity, or a pool boundary) is a null page.
+//! With `BAREMETAL_PAGE_MAP_INCREMENTAL=1`, [`page_map::PageImage`] can refresh only dirty ranges.
 
+mod page_map;
+#[allow(unused_imports)] // host wiring lands with PAGE_MAP_INCREMENTAL
+pub(super) use page_map::{ADDRESS_LIMIT, CachedPageTable, PageChange, PageImage, page_map_incremental};
+
+use std::ops::Range;
 use std::rc::Rc;
 use baremetal_backend::backend::ComputeBackend;
 
@@ -143,54 +149,64 @@ pub fn pair_index(first: u32, n: u32) -> u32 {
 
 /// The page table, in dwords: level 1, then the null block 0, then the blocks the mappings reach.
 pub fn build(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
+    if page_map_incremental() {
+        return PageImage::build(maps, pairs, first).to_words(first);
+    }
     let null = pair_index(first, 0);
     let mut words = vec![0u32; LEVEL_1];
     for _ in 0..BLOCK / 2 {
         words.extend([null, 0]);
     }
-    // The pages of a mapping share their pair a chunk (2 GiB) at a time: the last key's pair is
-    // kept instead of searching the list again for every 64 KiB page (a rebuild walks every mapped
-    // page; ~3.7 ms a world frame before). `Pairs::pair` changes nothing for a key it has.
-    let mut last: Option<(PairKey, Option<u32>)> = None;
+    // Pages share their pair a chunk (2 GiB) at a time, including across adjacent mappings.
+    let mut last = None;
     for m in maps {
-        let from = m.at.next_multiple_of(PAGE);
-        let end = (m.at + m.len) & !(PAGE - 1);
-        for page in (from..end).step_by(PAGE as usize) {
-            // Addresses of 40 bits only; the translator sends the rest to block 0.
-            if page >> 40 != 0 {
-                break;
-            }
-            let pool_at = m.offset + (page - m.at);
-            if pool_at + PAGE > m.pool_len {
-                continue;
-            }
-            let key = PairKey {
-                pool: m.pool,
-                base: m.base,
-                len: m.pool_len,
-                chunk: pool_at / CHUNK,
-            };
-            let pair = match last {
-                Some((k, pair)) if k == key => pair,
-                _ => {
-                    let pair = pairs.pair(key);
-                    last = Some((key, pair));
-                    pair
-                }
-            };
-            let Some(pair) = pair else { continue };
+        encode_pages(m, 0..ADDRESS_LIMIT, pairs, first, &mut last, |page, entry| {
             let l1 = (page >> 28) as usize;
             if words[l1] == 0 {
                 words[l1] = (words.len() - LEVEL_1) as u32 / BLOCK as u32;
                 words.extend((0..BLOCK / 2).flat_map(|_| [null, 0]));
             }
             let at = LEVEL_1 + words[l1] as usize * BLOCK + 2 * ((page >> 16) as usize & 0xFFF);
-            let in_view = pool_at - key.chunk * CHUNK;
-            words[at] = pair_index(first, pair);
-            words[at + 1] = (page as u32).wrapping_sub(in_view as u32);
-        }
+            words[at..at + 2].copy_from_slice(&entry);
+        });
     }
     words
+}
+
+/// Encodes only complete pages of one mapping within a page-aligned title range.
+fn encode_pages(
+    m: &Mapping,
+    range: Range<u64>,
+    pairs: &mut Pairs,
+    first: u32,
+    last: &mut Option<(PairKey, Option<u32>)>,
+    mut write: impl FnMut(u64, [u32; 2]),
+) {
+    let from = m.at.max(range.start).next_multiple_of(PAGE);
+    let end = (m.at + m.len).min(range.end) & !(PAGE - 1);
+    for page in (from..end).step_by(PAGE as usize) {
+        let pool_at = m.offset + (page - m.at);
+        if pool_at + PAGE > m.pool_len {
+            continue;
+        }
+        let key = PairKey {
+            pool: m.pool,
+            base: m.base,
+            len: m.pool_len,
+            chunk: pool_at / CHUNK,
+        };
+        let pair = match *last {
+            Some((cached, pair)) if cached == key => pair,
+            _ => {
+                let pair = pairs.pair(key);
+                *last = Some((key, pair));
+                pair
+            }
+        };
+        let Some(pair) = pair else { continue };
+        let in_view = pool_at - key.chunk * CHUNK;
+        write(page, [pair_index(first, pair), (page as u32).wrapping_sub(in_view as u32)]);
+    }
 }
 
 /// Faster [`build`] that fills contiguous `(mapping, 2 GiB chunk, L1 block)` runs in a
@@ -660,9 +676,22 @@ impl<B: ComputeBackend> Pages<B> {
 
     /// Writes `words` from the start.
     pub fn write(&self, words: &[u32]) {
-        assert!(words.len() * 4 <= self.len);
-        // SAFETY: inside the buffer `buf` keeps; the GPU does not read a table before it is bound.
-        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), self.ptr.cast(), words.len()) };
+        self.write_unpublished(0, words);
+    }
+
+    #[cfg(test)]
+    pub(super) fn words(&self) -> &[u32] {
+        // SAFETY: tests only call this on immutable published tables.
+        unsafe { std::slice::from_raw_parts(self.ptr.cast(), self.len / 4) }
+    }
+
+    /// Copies words into a buffer that no GPU work has bound yet.
+    fn write_unpublished(&self, at: usize, words: &[u32]) {
+        assert!((at + words.len()) * 4 <= self.len);
+        // SAFETY: inside the buffer `buf` keeps. The GPU does not read an unpublished table.
+        unsafe {
+            std::ptr::copy_nonoverlapping(words.as_ptr(), self.ptr.cast::<u32>().add(at), words.len())
+        };
     }
 }
 

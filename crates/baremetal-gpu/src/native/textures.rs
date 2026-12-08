@@ -2123,17 +2123,60 @@ fn apply_probe<B: ResourceBackend>(
     }
 }
 
+/// `BAREMETAL_TEXTURE_CENSUS_CACHE=1` (default off; Track A6).
+pub(crate) fn texture_census_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BAREMETAL_TEXTURE_CENSUS_CACHE").is_some_and(|v| v == "1"))
+}
+
+thread_local! {
+    static PLACED_CENSUS_KEYS: std::cell::RefCell<HashMap<[u8; 64], usize>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
 /// The key of a texture a view names by address and description (no resource object): a number no
 /// object address has (the top bit is set).
 pub fn placed_key(address: u64, description: &[u32; 14]) -> usize {
+    if texture_census_cache() {
+        let input = placed_key_input(address, description);
+        return PLACED_CENSUS_KEYS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if let Some(&key) = cache.get(&input) {
+                return key;
+            }
+            let key = tagged_placed_key(blake3::hash(&input));
+            cache.insert(input, key);
+            key
+        });
+    }
     let mut h = blake3::Hasher::new();
     h.update(&address.to_le_bytes());
     for (i, w) in description.iter().enumerate() {
         // Words 1 and 13 are padding (stack bytes in the title's records).
         h.update(&(if i == 1 || i == 13 { 0 } else { *w }).to_le_bytes());
     }
-    let b = h.finalize();
-    (u64::from_le_bytes(b.as_bytes()[..8].try_into().expect("8 bytes")) | 1 << 63) as usize
+    tagged_placed_key(h.finalize())
+}
+
+/// One-shot hash of a placed view (same key as [`placed_key`]; used when the census cache is on).
+pub(crate) fn placed_key_once(address: u64, description: &[u32; 14]) -> usize {
+    tagged_placed_key(blake3::hash(&placed_key_input(address, description)))
+}
+
+fn placed_key_input(address: u64, description: &[u32; 14]) -> [u8; 64] {
+    let mut input = [0; 64];
+    input[..8].copy_from_slice(&address.to_le_bytes());
+    for (dest, word) in input[8..].chunks_exact_mut(4).zip(description) {
+        dest.copy_from_slice(&word.to_le_bytes());
+    }
+    // Description words 1 and 13 are padding from the title's view records.
+    input[12..16].fill(0);
+    input[60..64].fill(0);
+    input
+}
+
+fn tagged_placed_key(hash: blake3::Hash) -> usize {
+    (u64::from_le_bytes(hash.as_bytes()[..8].try_into().expect("8 bytes")) | 1 << 63) as usize
 }
 
 /// Whether `key` is a placed view's ([`placed_key`]) and not a resource object's address.
