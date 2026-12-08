@@ -363,17 +363,28 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
 /// reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
+    thread_local! {
+        static CONSEC_PENDING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
     let pending = status_result(this, index) == E_PENDING;
     if pending {
         // Debugging: a request polled this long is stuck; say where its queue's requests are.
         static POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = POLLS.fetch_add(1, Ordering::Relaxed) + 1;
-        if n & 31 == 0 {
+        let streak = CONSEC_PENDING.get().saturating_add(1);
+        CONSEC_PENDING.set(streak);
+        // Shared-TDP passive backoff: avoid 100% P-core spin loops starving Apple Silicon GPU TDP
+        // and dstorage decode workers while keeping sub-100us wakeup latency.
+        if streak >= 16 {
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        } else if streak >= 4 {
             std::thread::yield_now();
         }
         if n.is_multiple_of(500_000) {
             log_pending(this, index, n);
         }
+    } else {
+        CONSEC_PENDING.set(0);
     }
     !pending
 }
