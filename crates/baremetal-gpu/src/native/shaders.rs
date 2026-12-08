@@ -840,7 +840,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             return;
         }
         let Some(mesh_container) = mesh_container else {
-            self.host.backend.attach_merged_render_pipeline(pso, None);
+            // Don't permanent-refuse: container may appear on a later create after a cache hit.
+            static NO_CONTAINER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if NO_CONTAINER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                tracing::info!(name, "merged draws: mesh container missing; will retry");
+            }
             return;
         };
         let mut options = options();
@@ -877,6 +881,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let (color, depth) = match (g.color_formats(), g.depth_format()) {
             (Ok(c), Ok(d)) => (c, d),
             _ => {
+                static NO_FMT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if NO_FMT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                    tracing::info!(name, "merged draws: color/depth formats unavailable; not merged");
+                }
                 self.host.backend.attach_merged_render_pipeline(pso, None);
                 return;
             }
@@ -934,7 +942,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.host.backend.attach_merged_render_pipeline(pso, Some((merged, layout)));
         static ATTACHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = ATTACHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if n == 1 || n.is_multiple_of(64) {
+        if n == 1 || n == 4 || n == 16 || n.is_multiple_of(64) {
             tracing::info!(attached = n, name, "merged draws: variant attached");
         }
     }

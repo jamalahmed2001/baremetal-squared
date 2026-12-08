@@ -142,19 +142,44 @@ pub fn roots_alike(a: &[u8], b: &[u8], user_at: u32, user_dwords: u32, table_at:
 }
 
 fn keys_alike(a: &DrawMergeKey<'_>, b: &DrawMergeKey<'_>) -> bool {
-    if a.merged != b.merged || a.merged.is_none() || a.state != b.state || a.heaps != b.heaps {
-        return false;
+    join_break(a, b).is_none()
+}
+
+/// Why two eligible keys cannot share a run (`None` = they join).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinBreak {
+    Pipe,
+    State,
+    Heaps,
+    MeshRoot,
+    FragRoot,
+}
+
+fn join_break(a: &DrawMergeKey<'_>, b: &DrawMergeKey<'_>) -> Option<JoinBreak> {
+    if a.merged != b.merged || a.merged.is_none() {
+        return Some(JoinBreak::Pipe);
+    }
+    if a.state != b.state {
+        return Some(JoinBreak::State);
+    }
+    if a.heaps != b.heaps {
+        return Some(JoinBreak::Heaps);
     }
     let l = a.layout;
-    if !roots_alike(a.mesh_root, b.mesh_root, l.mesh_user_at, l.mesh_user_dwords, l.mesh_table_at) {
-        return false;
+    // Title roots lack the draw-table slot (`with_draw_table` inserts it later).
+    if !roots_alike(a.mesh_root, b.mesh_root, l.mesh_user_at, l.mesh_user_dwords, u32::MAX) {
+        return Some(JoinBreak::MeshRoot);
     }
     match (a.fragment_root, b.fragment_root) {
-        (None, None) => true,
+        (None, None) => None,
         (Some(x), Some(y)) => {
-            roots_alike(x, y, l.fragment_user_at, l.fragment_user_dwords, l.fragment_table_at)
+            if roots_alike(x, y, l.fragment_user_at, l.fragment_user_dwords, u32::MAX) {
+                None
+            } else {
+                Some(JoinBreak::FragRoot)
+            }
         }
-        _ => false,
+        _ => Some(JoinBreak::FragRoot),
     }
 }
 
@@ -243,7 +268,128 @@ pub(super) fn plan_pass(draws: &[Draw<'_, Metal>]) -> (Vec<MergeRole>, Vec<Merge
             }
         })
         .collect();
-    plan_runs(&keys)
+    let (roles, runs) = plan_runs(&keys);
+    let mesh = draws
+        .iter()
+        .map(|d| matches!(d.call, DrawCall::Mesh { .. }))
+        .collect::<Vec<_>>();
+    record_plan_diag(&keys, &mesh, &runs);
+    (roles, runs)
+}
+
+/// CPU-side merge-plan counters (`BAREMETAL_MERGE_DRAWS` only).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlanDiag {
+    pub total_mesh_draws: u64,
+    pub no_merged_variant: u64,
+    pub counted: u64,
+    pub not_indirect: u64,
+    pub runs_formed: u64,
+    pub draws_in_runs: u64,
+    pub break_pipe: u64,
+    pub break_state: u64,
+    pub break_heaps: u64,
+    pub break_mesh_root: u64,
+    pub break_frag_root: u64,
+}
+
+/// Classify why mesh draws stayed unmerged / why eligible neighbours did not join.
+pub fn classify_plan(keys: &[DrawMergeKey<'_>], is_mesh: &[bool], runs: &[MergeRun]) -> PlanDiag {
+    debug_assert_eq!(keys.len(), is_mesh.len());
+    let mut d = PlanDiag {
+        runs_formed: runs.len() as u64,
+        draws_in_runs: runs.iter().map(|r| r.draws.len() as u64).sum(),
+        ..PlanDiag::default()
+    };
+    let mut prev_eligible: Option<usize> = None;
+    for (i, k) in keys.iter().enumerate() {
+        if !is_mesh.get(i).copied().unwrap_or(false) {
+            prev_eligible = None;
+            continue;
+        }
+        d.total_mesh_draws += 1;
+        let eligible = k.merged.is_some() && k.indirect_mesh && !k.counted;
+        if k.merged.is_none() {
+            d.no_merged_variant += 1;
+            prev_eligible = None;
+            continue;
+        }
+        if k.counted {
+            d.counted += 1;
+            prev_eligible = None;
+            continue;
+        }
+        if !k.indirect_mesh {
+            d.not_indirect += 1;
+            prev_eligible = None;
+            continue;
+        }
+        if let Some(p) = prev_eligible {
+            if let Some(b) = join_break(&keys[p], k) {
+                match b {
+                    JoinBreak::Pipe => d.break_pipe += 1,
+                    JoinBreak::State => d.break_state += 1,
+                    JoinBreak::Heaps => d.break_heaps += 1,
+                    JoinBreak::MeshRoot => d.break_mesh_root += 1,
+                    JoinBreak::FragRoot => d.break_frag_root += 1,
+                }
+            }
+        }
+        if eligible {
+            prev_eligible = Some(i);
+        } else {
+            prev_eligible = None;
+        }
+    }
+    d
+}
+
+fn record_plan_diag(keys: &[DrawMergeKey<'_>], is_mesh: &[bool], runs: &[MergeRun]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TOTAL_MESH: AtomicU64 = AtomicU64::new(0);
+    static NO_MERGED: AtomicU64 = AtomicU64::new(0);
+    static COUNTED: AtomicU64 = AtomicU64::new(0);
+    static NOT_INDIRECT: AtomicU64 = AtomicU64::new(0);
+    static RUNS: AtomicU64 = AtomicU64::new(0);
+    static DRAWS_IN_RUNS: AtomicU64 = AtomicU64::new(0);
+    static BREAK_PIPE: AtomicU64 = AtomicU64::new(0);
+    static BREAK_STATE: AtomicU64 = AtomicU64::new(0);
+    static BREAK_HEAPS: AtomicU64 = AtomicU64::new(0);
+    static BREAK_MESH_ROOT: AtomicU64 = AtomicU64::new(0);
+    static BREAK_FRAG_ROOT: AtomicU64 = AtomicU64::new(0);
+
+    let d = classify_plan(keys, is_mesh, runs);
+    let prev = TOTAL_MESH.fetch_add(d.total_mesh_draws, Ordering::Relaxed);
+    NO_MERGED.fetch_add(d.no_merged_variant, Ordering::Relaxed);
+    COUNTED.fetch_add(d.counted, Ordering::Relaxed);
+    NOT_INDIRECT.fetch_add(d.not_indirect, Ordering::Relaxed);
+    RUNS.fetch_add(d.runs_formed, Ordering::Relaxed);
+    DRAWS_IN_RUNS.fetch_add(d.draws_in_runs, Ordering::Relaxed);
+    BREAK_PIPE.fetch_add(d.break_pipe, Ordering::Relaxed);
+    BREAK_STATE.fetch_add(d.break_state, Ordering::Relaxed);
+    BREAK_HEAPS.fetch_add(d.break_heaps, Ordering::Relaxed);
+    BREAK_MESH_ROOT.fetch_add(d.break_mesh_root, Ordering::Relaxed);
+    BREAK_FRAG_ROOT.fetch_add(d.break_frag_root, Ordering::Relaxed);
+    let next = prev + d.total_mesh_draws;
+    if d.total_mesh_draws == 0 {
+        return;
+    }
+    if prev == 0 || (prev / 10_000) != (next / 10_000) {
+        tracing::info!(
+            total_mesh_draws = next,
+            no_merged_variant = NO_MERGED.load(Ordering::Relaxed),
+            counted = COUNTED.load(Ordering::Relaxed),
+            not_indirect = NOT_INDIRECT.load(Ordering::Relaxed),
+            runs_formed = RUNS.load(Ordering::Relaxed),
+            draws_in_runs = DRAWS_IN_RUNS.load(Ordering::Relaxed),
+            break_pipe = BREAK_PIPE.load(Ordering::Relaxed),
+            break_state = BREAK_STATE.load(Ordering::Relaxed),
+            break_heaps = BREAK_HEAPS.load(Ordering::Relaxed),
+            break_mesh_root = BREAK_MESH_ROOT.load(Ordering::Relaxed),
+            break_frag_root = BREAK_FRAG_ROOT.load(Ordering::Relaxed),
+            "BAREMETAL_MERGE_DRAWS plan"
+        );
+    }
 }
 
 impl Metal {
@@ -545,6 +691,104 @@ mod tests {
         assert!(roots_alike(&a, &b, 0, 1, 8));
         b[16] = 1;
         assert!(!roots_alike(&a, &b, 0, 1, 8));
+    }
+
+    #[test]
+    fn keys_alike_compares_title_roots_without_skipping_table_slot() {
+        // Merged layout's table_at must not hide a real title binding at that offset.
+        let lay = MergedDrawLayout {
+            mesh_user_at: 0,
+            mesh_user_dwords: 2,
+            fragment_user_at: 0,
+            fragment_user_dwords: 0,
+            mesh_table_at: 8,
+            fragment_table_at: u32::MAX,
+        };
+        let mut a = vec![0u8; 24];
+        a[0..8].copy_from_slice(&[1, 0, 0, 0, 2, 0, 0, 0]);
+        a[8..16].copy_from_slice(&0x1111u64.to_le_bytes());
+        a[16..24].copy_from_slice(&0x2222u64.to_le_bytes());
+        let mut b = a.clone();
+        b[0] = 9;
+        b[8] = 7;
+        let k0 = key(Some(1), &a, None, false, lay);
+        let k1 = key(Some(1), &b, None, false, lay);
+        assert_eq!(join_break(&k0, &k1), Some(JoinBreak::MeshRoot));
+        let (_, runs) = plan_runs(&[k0, k1]);
+        assert!(runs.is_empty(), "title binding mismatch must not merge: {runs:?}");
+    }
+
+    #[test]
+    fn understated_user_dwords_breaks_runs_that_only_differ_in_user_data() {
+        let bad = layout(0, u32::MAX);
+        let good = layout(2, u32::MAX);
+        let a = vec![1u8, 0, 0, 0, 2, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0];
+        let mut b = a.clone();
+        b[0] = 7;
+        let (_, runs_bad) = plan_runs(&[
+            key(Some(1), &a, None, false, bad),
+            key(Some(1), &b, None, false, bad),
+        ]);
+        assert!(runs_bad.is_empty(), "understated user_dwords falsely breaks: {runs_bad:?}");
+        let (_, runs_good) = plan_runs(&[
+            key(Some(1), &a, None, false, good),
+            key(Some(1), &b, None, false, good),
+        ]);
+        assert_eq!(runs_good.len(), 1);
+        assert_eq!(runs_good[0].draws, vec![0, 1]);
+    }
+
+    #[test]
+    fn classify_plan_counts_eligibility_and_join_breaks() {
+        let lay = layout(2, u32::MAX);
+        let a = vec![1u8, 0, 0, 0, 2, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0];
+        let mut root_mismatch = a.clone();
+        root_mismatch[8] = 3;
+        let mut k_state = key(Some(1), &a, None, false, lay);
+        k_state.state.scissor = Some([0, 0, 1, 1]);
+        let mut k_heaps = key(Some(1), &a, None, false, lay);
+        k_heaps.heaps = [1, 0];
+        let frag_a = a.clone();
+        let mut frag_b = a.clone();
+        frag_b[8] = 5;
+        let keys = [
+            key(None, &a, None, false, lay),
+            key(Some(1), &a, None, true, lay),
+            {
+                let mut k = key(Some(1), &a, None, false, lay);
+                k.indirect_mesh = false;
+                k
+            },
+            key(Some(1), &a, None, false, lay),
+            key(Some(1), &a, None, false, lay),
+            key(Some(2), &a, None, false, lay),
+            key(Some(1), &a, None, false, lay),
+            k_state,
+            key(Some(1), &a, None, false, lay),
+            k_heaps,
+            key(Some(1), &a, None, false, lay),
+            key(Some(1), &root_mismatch, None, false, lay),
+            key(Some(1), &a, Some(&frag_a), false, lay),
+            key(Some(1), &a, Some(&frag_b), false, lay),
+        ];
+        let is_mesh = vec![true; keys.len()];
+        let (_, runs) = plan_runs(&keys);
+        let diag = classify_plan(&keys, &is_mesh, &runs);
+        assert_eq!(diag.total_mesh_draws, keys.len() as u64);
+        assert_eq!(diag.no_merged_variant, 1);
+        assert_eq!(diag.counted, 1);
+        assert_eq!(diag.not_indirect, 1);
+        assert_eq!(diag.runs_formed, runs.len() as u64);
+        assert_eq!(
+            diag.draws_in_runs,
+            runs.iter().map(|r| r.draws.len() as u64).sum()
+        );
+        assert!(diag.runs_formed >= 1, "{diag:?}");
+        assert!(diag.break_pipe >= 1, "{diag:?}");
+        assert!(diag.break_state >= 1, "{diag:?}");
+        assert!(diag.break_heaps >= 1, "{diag:?}");
+        assert!(diag.break_mesh_root >= 1, "{diag:?}");
+        assert!(diag.break_frag_root >= 1, "{diag:?}");
     }
 
     #[test]
