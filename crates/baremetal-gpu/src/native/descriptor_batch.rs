@@ -341,17 +341,34 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return false;
         }
         let state = (record, deps.memory, deps.resources);
-        let Some(Ok(mirrored)) =
-            self.mirror_quick_with(heap, index, kind, state, |entry| writes.push(entry))
-        else {
-            return false;
+        let mirrored = match self.mirror_quick_with(heap, index, kind, state, |entry| writes.push(entry)) {
+            Some(Ok(m)) => {
+                #[cfg(target_os = "macos")]
+                if self.trace_mirrors {
+                    frame_time::count(Metric::Mirrors, 1);
+                }
+                m
+            }
+            Some(Err(_)) => return false,
+            None => {
+                // Mirror textures and general views ONCE in the unioned batch span instead of
+                // blocking certification of the entire table and forcing every overlapping draw
+                // to re-scan the whole span. Typed-buffer promotion stays lazy via `typed_pending`.
+                if !self.cache_mirrors {
+                    return false;
+                }
+                #[cfg(target_os = "macos")]
+                let _mirror = self
+                    .trace_mirrors
+                    .then(|| Timer::counted(Metric::Mirror, Metric::Mirrors));
+                match self.mirror_record_typed(heap, index, record, deps.memory, deps.resources, false) {
+                    Ok(m) => m,
+                    Err(_) => return false,
+                }
+            }
         };
         if !mirrored {
             heap.pending_mirror.borrow_mut().insert(index, state);
-        }
-        #[cfg(target_os = "macos")]
-        if self.trace_mirrors {
-            frame_time::count(Metric::Mirrors, 1);
         }
         true
     }
