@@ -138,15 +138,13 @@ impl Title<Metal> {
             let _frame_names = baremetal_metal::frame_time::Timer::new(
                 baremetal_metal::frame_time::Metric::SyncNamedFrameNames,
             );
-            if mode == Mode::Off {
-                if self.names_wanted() {
-                    let keys = super::super::list_local::scan_names_for_lists(self, lists);
-                    self.realize_names(&keys);
-                    self.pin_names(&keys);
-                    keys
-                } else {
-                    HashSet::default()
-                }
+            if !self.names_wanted() {
+                HashSet::default()
+            } else if mode == Mode::Off {
+                let keys = super::super::list_local::scan_names_for_lists(self, lists);
+                self.realize_names(&keys);
+                self.pin_names(&keys);
+                keys
             } else {
                 self.names_for_frame(crate::frame::current(), mode, |t| {
                     super::super::list_local::scan_names_for_lists(t, lists)
