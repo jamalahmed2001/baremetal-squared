@@ -632,6 +632,8 @@ super::switches! {
         "Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead";
     TEXBUF_WINDOW: Bool = "off", Metal, Experimental, Number,
         "Read-only typed views of a 256-element window share a texture (#23; expires 14 days after merge, bench verdict in #23)";
+    ROOT_REPLAY_CACHE: Bool = "off", Metal, Experimental, Number,
+        "Skips repeated inline root argument uploads within a Metal encoder (#23, expires 14 days after merge)";
     TRACE_ARCHIVE: Bool = "off", Metal, Diagnostic, Number,
         "Logs one line per pipeline archive writer round with what was added and what is left";
     TRACE_COMMITS: Bool = "off", Metal, Diagnostic, Number,
