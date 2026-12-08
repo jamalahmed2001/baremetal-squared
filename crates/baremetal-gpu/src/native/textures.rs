@@ -2349,6 +2349,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let dropped = self.host.dropped_count(owner);
             self.host.set_dropped_levels(key, dropped, info.layout.mips.len().max(1) - dropped);
             self.copies_of.insert(key, (owner, info));
+            self.alias_spans_valid = false;
             SHARED_TRACE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if switch::on(switch::REMIRROR) {
                 self.host.remirror_shown(key);
@@ -2369,6 +2370,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.at_memory.entry(info.memory as usize).or_default().push(key);
         if let Some(origin) = pool_origin {
             self.at_pool.entry(origin).or_default().push(key);
+            self.alias_spans_valid = false;
         }
         if dropped > info.dropped_levels() {
             self.trimmed.insert(key);
@@ -2928,6 +2930,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         self.barrier_mapped.remove(&key);
         let share = switch::on(switch::SHARE);
         let was_sharer = self.copies_of.remove(&key).map(|(owner, _)| owner);
+        if was_sharer.is_some() {
+            self.alias_spans_valid = false;
+        }
         self.covered.remove(&key);
         self.full.remove(&key);
         if !self.alias_copies.is_empty() {
@@ -2962,6 +2967,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 if keys.is_empty() {
                     self.at_pool.remove(&origin);
                 }
+                self.alias_spans_valid = false;
             }
             // The copy stays with those that shared it: the first takes it over (their entries
             // show it, so it is neither made nor uploaded again), the others share its.
@@ -2969,6 +2975,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             sharing.sort_unstable();
             if let Some((&first, rest)) = sharing.split_first() {
                 let (_, info) = self.copies_of.remove(&first).expect("listed");
+                self.alias_spans_valid = false;
                 for k in rest {
                     self.copies_of.get_mut(k).expect("listed").0 = first;
                 }
@@ -3011,6 +3018,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 self.at_memory.entry(t.info.memory as usize).or_default().push(placed);
                 if let Some(origin) = t.pool_origin {
                     self.at_pool.entry(origin).or_default().push(placed);
+                    self.alias_spans_valid = false;
                 }
                 if t.dropped > t.info.dropped_levels() {
                     self.trimmed.insert(placed);
@@ -3624,9 +3632,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// far. A texture's pool origin is a function of the mappings over its own range, so the
     /// others' cannot have moved. The world remaps some range at nearly every submission, and
     /// asking every live texture's pool ranges each time took about 11 ms a world frame under the
-    /// title lock.
+    /// title lock. Cached `alias_spans` skip the walk entirely when those remaps miss every
+    /// aliased range (decisions unchanged).
     pub(super) fn refresh_pool_aliases(&mut self) {
         if self.at_pool.is_empty() && self.copies_of.is_empty() {
+            self.alias_spans.clear();
+            self.alias_spans_valid = true;
             return;
         }
         let pools = self.host.memory();
@@ -3639,6 +3650,19 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         if changed.as_ref().is_some_and(|c| c.is_empty()) {
             return;
         }
+        if !self.alias_spans_valid {
+            self.rebuild_alias_spans();
+        }
+        let overlapping = match changed.as_ref() {
+            None => None,
+            Some(c) => {
+                let hit = alias_keys_overlapping(&self.alias_spans, c);
+                if hit.is_empty() {
+                    return;
+                }
+                Some(hit)
+            }
+        };
         let bounds = changed.as_ref().map(|c| (c[0].0, c[c.len() - 1].1));
         let touched = |info: &TextureInfo| match (&changed, bounds) {
             (None, _) => true,
@@ -3653,14 +3677,26 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             (Some(_), None) => false,
         };
-        // `at_pool` holds every pool-origin owner; avoid scanning thousands of non-aliased textures.
-        let owner_keys = pool_owners_touched(&self.at_pool, &self.textures, &touched);
+        let owner_keys = match &overlapping {
+            Some(hit) => hit
+                .iter()
+                .copied()
+                .filter(|&key| {
+                    self.textures
+                        .get(&key)
+                        .is_some_and(|t| t.pool_origin.is_some() && touched(&t.info))
+                })
+                .collect(),
+            None => pool_owners_touched(&self.at_pool, &self.textures, &touched),
+        };
+        let mut origins_moved = false;
         for &key in &owner_keys {
             let (old_origin, new_origin) = {
                 let t = &self.textures[&key];
                 (t.pool_origin, t.info.pool_origin(&pools))
             };
             if old_origin != new_origin {
+                origins_moved = true;
                 if let Some(old) = old_origin
                     && let Some(keys) = self.at_pool.get_mut(&old)
                 {
@@ -3696,12 +3732,37 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 (!still_aliased).then(|| (key, info.clone()))
             })
             .collect();
+        if origins_moved || !stale.is_empty() {
+            self.alias_spans_valid = false;
+        }
         for (key, info) in stale {
             self.copies_of.remove(&key);
             self.host.evict_texture(key);
             self.pending.insert(key, info);
             self.realize(key);
         }
+    }
+
+    fn rebuild_alias_spans(&mut self) {
+        self.alias_spans.clear();
+        for keys in self.at_pool.values() {
+            for &key in keys {
+                let Some(t) = self.textures.get(&key) else { continue };
+                if t.pool_origin.is_none() {
+                    continue;
+                }
+                let start = t.info.memory as usize;
+                self.alias_spans
+                    .push((start, start.saturating_add(t.info.size), key));
+            }
+        }
+        for (&key, (_, info)) in &self.copies_of {
+            let start = info.memory as usize;
+            self.alias_spans
+                .push((start, start.saturating_add(info.size), key));
+        }
+        self.alias_spans.sort_unstable_by_key(|&(start, _, _)| start);
+        self.alias_spans_valid = true;
     }
 
     /// Recreates up to `TRIMMED_CHECKS` trimmed textures per sync whose leading fine mips have
@@ -5650,6 +5711,26 @@ fn pool_owners_touched<B: ResourceBackend>(
             let Some(t) = textures.get(&key) else { continue };
             if t.pool_origin.is_some() && touched(&t.info) {
                 out.push(key);
+            }
+        }
+    }
+    out
+}
+
+/// Keys whose `[start, end)` spans overlap any range in `changed` (`alias_spans`, start-sorted).
+fn alias_keys_overlapping(
+    spans: &[(usize, usize, usize)],
+    changed: &[(usize, usize)],
+) -> FastSet<usize> {
+    let mut out = FastSet::default();
+    if spans.is_empty() || changed.is_empty() {
+        return out;
+    }
+    for &(c0, c1) in changed {
+        let end = spans.partition_point(|&(start, _, _)| start < c1);
+        for &(_, span_end, key) in &spans[..end] {
+            if span_end > c0 {
+                out.insert(key);
             }
         }
     }

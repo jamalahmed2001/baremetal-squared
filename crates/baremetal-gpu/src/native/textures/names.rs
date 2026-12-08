@@ -87,13 +87,28 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         if super::bake::scan_fast_mode() == super::bake::FastMode::On {
             return HashSet::default();
         }
-        let keys = self.budget.frame_names.keys.clone();
+        // Move the cached set out (no clone): pins keep `is_named` true until handoff, and
+        // `finish_submission_names` puts the same set back for the next submission of the frame.
+        let keys = std::mem::take(&mut self.budget.frame_names.keys);
         self.pin_names(&keys);
         keys
     }
 
     pub(in crate::native) fn finish_submission_names(&mut self, named: HashSet<usize>) {
-        if !named.is_empty() {
+        let restore = self.budget.frame_names.keys.is_empty()
+            && self.budget.frame_names.frame != 0
+            && !named.is_empty();
+        if restore {
+            for &key in &named {
+                if let Some(n) = self.budget.named.get_mut(&key) {
+                    *n -= 1;
+                    if *n == 0 {
+                        self.budget.named.remove(&key);
+                    }
+                }
+            }
+            self.budget.frame_names.keys = named;
+        } else if !named.is_empty() {
             self.let_named_go(named);
         }
         self.budget.frame_names.in_flight = false;

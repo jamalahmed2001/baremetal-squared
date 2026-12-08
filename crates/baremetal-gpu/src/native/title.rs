@@ -442,6 +442,9 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) at_pool: HashMap<(usize, u64), Vec<usize>>,
     /// [`PoolTable::generation`] last checked for pool-alias sharing invalidation (`refresh_pool_aliases`).
     pub(super) pool_alias_gen: u64,
+    /// Sorted `(start, end, key)` of pool-alias owners/`copies_of` for `refresh_pool_aliases` skips.
+    pub(super) alias_spans: Vec<(usize, usize, usize)>,
+    pub(super) alias_spans_valid: bool,
     /// Live sampled textures whose leading unmapped fine mips were trimmed on creation, plus the
     /// [`PoolTable::generation`] last checked for newly mapped fine mips (`upgrade_trimmed_textures`).
     pub(super) trimmed: HashSet<usize>,
@@ -630,6 +633,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             at_memory: Default::default(),
             at_pool: Default::default(),
             pool_alias_gen: 0,
+            alias_spans: Vec::new(),
+            alias_spans_valid: true,
             trimmed: Default::default(),
             trimmed_queue: Vec::new(),
             trimmed_pool_gen: 0,

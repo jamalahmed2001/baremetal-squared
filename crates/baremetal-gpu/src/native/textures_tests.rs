@@ -1330,3 +1330,233 @@ fn texture_census_cache_protects_the_current_alias_owner_from_eviction() {
     t.let_named_go(named);
     t.texture_released(key);
 }
+
+#[test]
+fn alias_keys_overlapping_matches_interval_tests() {
+    let spans = vec![
+        (100, 150, 1usize),
+        (200, 250, 2),
+        (300, 400, 3),
+    ];
+    assert!(alias_keys_overlapping(&spans, &[]).is_empty());
+    assert!(alias_keys_overlapping(&spans, &[(0, 50)]).is_empty());
+    assert!(alias_keys_overlapping(&spans, &[(150, 200)]).is_empty());
+    assert!(alias_keys_overlapping(&spans, &[(500, 600)]).is_empty());
+
+    let hit = alias_keys_overlapping(&spans, &[(140, 210)]);
+    assert_eq!(hit, FastSet::from_iter([1, 2]));
+
+    let hit = alias_keys_overlapping(&spans, &[(250, 301)]);
+    assert_eq!(hit, FastSet::from_iter([3]));
+}
+
+/// Pool remaps that miss every aliased span must not ask `pool_ranges` or split shares.
+#[test]
+fn pool_alias_refresh_skips_when_changes_miss_alias_spans() {
+    use crate::native::memory::{POOL_RANGES_ASKED, PoolInfo, PoolObserver, PoolTable};
+    use baremetal_formats::texture::{Desc, Swizzle};
+
+    let pools = Arc::new(PoolTable::default());
+    let layout = Layout::new(&Desc {
+        dimension: Dimension::Tex2d,
+        width: 64,
+        height: 64,
+        depth: 1,
+        mips: 1,
+        element_bytes: 4,
+        block: 1,
+        samples: 1,
+        swizzle: Swizzle::LINEAR,
+    })
+    .unwrap();
+    let size = layout.size as usize;
+    let pool_mem1 = vec![0u8; 4 * size];
+    let pool_mem2 = vec![1u8; size];
+    let pool1 = PoolInfo {
+        id: 7,
+        base: pool_mem1.as_ptr() as usize,
+        len: 4 * size,
+        memory_entry: None,
+    };
+    let pool2 = PoolInfo {
+        id: 8,
+        base: pool_mem2.as_ptr() as usize,
+        len: size,
+        memory_entry: None,
+    };
+    pools.pool_created(&pool1);
+    pools.pool_created(&pool2);
+    let va = |i: usize| 0x5_0000_0000usize + i * 0x1000_0000;
+    pools.mapped(va(1), size, &pool1, 0);
+    pools.mapped(va(2), size, &pool1, 0);
+    let mut t = Title::new(
+        crate::native::host::mirror_tests::Recording::default(),
+        pools.clone(),
+    );
+    let make = |va: usize| TextureInfo {
+        dimension: Dimension::Tex2d,
+        format: 28,
+        width: 64,
+        height: 64,
+        depth_or_layers: 1,
+        flags: 0,
+        layout: layout.clone(),
+        memory: va as *const u8,
+        size,
+    };
+    t.texture_created(1, make(va(1)));
+    t.texture_created(2, make(va(2)));
+    assert!(t.realize(1));
+    assert!(t.realize(2));
+    assert_eq!(t.copies_of.get(&2).map(|&(o, _)| o), Some(1));
+    t.refresh_pool_aliases();
+    assert!(t.alias_spans_valid);
+    assert!(!t.alias_spans.is_empty());
+
+    // Remap far from every aliased span: fast-path skip, share stays, no pool_ranges.
+    pools.mapped(va(9), size, &pool2, 0);
+    let asked = POOL_RANGES_ASKED.with(std::cell::Cell::get);
+    t.refresh_pool_aliases();
+    assert_eq!(
+        POOL_RANGES_ASKED.with(std::cell::Cell::get) - asked,
+        0,
+        "unchanged alias set must not re-resolve pool origins"
+    );
+    assert_eq!(t.copies_of.get(&2).map(|&(o, _)| o), Some(1));
+    assert!(t.alias_spans_valid);
+
+    // Owner pages move: must invalidate the share (no stale alias).
+    pools.mapped(va(1), size, &pool2, 0);
+    t.refresh_pool_aliases();
+    assert!(
+        !t.copies_of.contains_key(&2),
+        "remap of an aliased owner must split the share"
+    );
+    assert!(t.textures.contains_key(&2));
+    assert_eq!(t.textures[&1].pool_origin, Some((8, 0)));
+}
+
+/// Cached frame names move (no clone) on reuse; pins and used stamps stay equivalent.
+#[cfg(target_os = "macos")]
+#[test]
+fn frame_names_cache_hit_moves_keys_without_losing_pins() {
+    use super::names::Mode;
+    use crate::native::host::mirror_tests::CoveredCopies;
+
+    let mut f = CoveredCopies::new();
+    let old = f.place(0, 32);
+    let t = &mut f.title;
+    let first = t.names_for_frame(1, Mode::On, |_| FastSet::from_iter([old]));
+    assert!(first.contains(&old));
+    t.finish_submission_names(first);
+    assert!(t.budget.frame_names.keys.contains(&old));
+
+    t.budget.serial += 1;
+    let second = t.names_for_frame(1, Mode::On, |_| panic!("same frame rescanned"));
+    assert!(second.contains(&old));
+    assert!(
+        t.budget.frame_names.keys.is_empty(),
+        "cache hit moves the set out until handoff"
+    );
+    assert_eq!(t.name_pins(old), 1);
+    assert_eq!(t.textures[&old].used, t.budget.serial);
+    assert!(t.is_named(old));
+    t.finish_submission_names(second);
+    assert_eq!(t.name_pins(old), 0);
+    assert!(
+        t.budget.frame_names.keys.contains(&old),
+        "handoff restores the cached set for the next submission"
+    );
+}
+
+/// A new placement after a miss-span skip must not leave a stale alias_spans index.
+#[test]
+fn alias_spans_invalidate_when_new_pool_alias_arrives() {
+    use crate::native::memory::{PoolInfo, PoolObserver, PoolTable};
+    use baremetal_formats::texture::{Desc, Swizzle};
+
+    let pools = Arc::new(PoolTable::default());
+    let layout = Layout::new(&Desc {
+        dimension: Dimension::Tex2d,
+        width: 64,
+        height: 64,
+        depth: 1,
+        mips: 1,
+        element_bytes: 4,
+        block: 1,
+        samples: 1,
+        swizzle: Swizzle::LINEAR,
+    })
+    .unwrap();
+    let size = layout.size as usize;
+    let pool_mem = vec![0u8; 4 * size];
+    let pool = PoolInfo {
+        id: 3,
+        base: pool_mem.as_ptr() as usize,
+        len: 4 * size,
+        memory_entry: None,
+    };
+    pools.pool_created(&pool);
+    let va = |i: usize| 0x6_0000_0000usize + i * 0x1000_0000;
+    pools.mapped(va(1), size, &pool, 0);
+    pools.mapped(va(2), size, &pool, 0);
+    pools.mapped(va(3), size, &pool, 2 * size);
+    let mut t = Title::new(
+        crate::native::host::mirror_tests::Recording::default(),
+        pools.clone(),
+    );
+    let make = |va: usize| TextureInfo {
+        dimension: Dimension::Tex2d,
+        format: 28,
+        width: 64,
+        height: 64,
+        depth_or_layers: 1,
+        flags: 0,
+        layout: layout.clone(),
+        memory: va as *const u8,
+        size,
+    };
+    t.texture_created(1, make(va(1)));
+    assert!(t.realize(1));
+    t.refresh_pool_aliases();
+    assert!(t.alias_spans_valid);
+
+    t.texture_created(2, make(va(2)));
+    assert!(t.realize(2));
+    assert_eq!(t.copies_of.get(&2).map(|&(o, _)| o), Some(1));
+    assert!(
+        !t.alias_spans_valid,
+        "new share must invalidate the cached span index"
+    );
+
+    // Far remap while spans are stale: rebuild then skip (no false stale split).
+    pools.mapped(va(9), size, &pool, 3 * size);
+    t.refresh_pool_aliases();
+    assert_eq!(t.copies_of.get(&2).map(|&(o, _)| o), Some(1));
+    assert!(t.alias_spans_valid);
+
+    // Remap that hits the new share's owner: split with zero stale alias.
+    pools.mapped(va(1), size, &pool, size);
+    t.refresh_pool_aliases();
+    assert!(!t.copies_of.contains_key(&2));
+    assert!(t.textures.contains_key(&2));
+}
+
+/// `give_up_covered` still reclaims after `refresh_pool_aliases` (including a no-op/miss skip).
+#[cfg(target_os = "macos")]
+#[test]
+fn give_up_covered_still_reclaims_after_alias_refresh() {
+    use crate::native::host::mirror_tests::CoveredCopies;
+
+    let mut f = CoveredCopies::new();
+    let old = f.place(0, 32);
+    let heap = f.show(old);
+    let weak = Rc::downgrade(&f.title.host.texture_at(old).unwrap());
+    f.place(0x800, 16);
+    assert!(f.title.covered.contains_key(&old));
+    f.title.refresh_pool_aliases();
+    assert!(f.title.covered.contains_key(&old));
+    f.title.sync_dirty();
+    assert!(weak.upgrade().is_none() && f.title.host.is_covered(old));
+    assert!(!heap.shows_texture(old));
+}
