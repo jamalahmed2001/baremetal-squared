@@ -992,8 +992,9 @@ pub struct RenderPipeline {
     vs_static: Option<StaticSamplers>,
     ps_static: Option<StaticSamplers>,
     /// `BAREMETAL_MERGE_DRAWS`: optional merged-draw variant of a mesh pipeline (`OnceCell` so
-    /// cached `Rc<RenderPipeline>` handles attach once and never re-translate).
-    merged: std::cell::OnceCell<Option<Box<merge_draws::MergedVariant>>>,
+    /// cached `Rc<RenderPipeline>` handles attach once and never re-translate; `Arc` so cloning
+    /// into `OwnedPassPacket` is one refcount bump instead of recursive Box clones).
+    merged: std::cell::OnceCell<Option<std::sync::Arc<merge_draws::MergedVariant>>>,
 }
 
 impl Clone for RenderPipeline {
@@ -1009,16 +1010,11 @@ impl Clone for RenderPipeline {
             object_static: self.object_static.clone(),
             vs_static: self.vs_static.clone(),
             ps_static: self.ps_static.clone(),
-            // Capture any attached merged-draw variant so sealed encode can MERGE_DRAWS off-lock.
+            // Capture any attached merged-draw variant via cheap Arc::clone.
             merged: {
                 let cell = std::cell::OnceCell::new();
                 if let Some(merged) = self.merged.get() {
-                    let _ = cell.set(merged.as_ref().map(|m| {
-                        Box::new(merge_draws::MergedVariant {
-                            pipeline: Box::new((*m.pipeline).clone()),
-                            layout: m.layout,
-                        })
-                    }));
+                    let _ = cell.set(merged.clone());
                 }
                 cell
             },

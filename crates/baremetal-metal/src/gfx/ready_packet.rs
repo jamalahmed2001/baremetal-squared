@@ -161,7 +161,8 @@ pub(super) fn admit_live_worker(
         metal,
         leases: HashMap::new(),
     };
-    let mut live_map: HashMap<HeapKey, SealedHeap> = HashMap::new();
+    let mut live_map: baremetal_core::fast_hash::HashMap<HeapKey, SealedHeap> =
+        baremetal_core::fast_hash::HashMap::default();
     let mut borrow_heaps = |heaps: &Heaps<'_, Metal>| -> Result<SealedHeaps, Fallback> {
         let mut borrow_one = |heap: Option<&Heap>| -> Result<Option<SealedHeap>, Fallback> {
             let Some(heap) = heap else { return Ok(None) };

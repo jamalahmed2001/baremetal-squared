@@ -1,10 +1,11 @@
 //! Own the ready Metal arguments and resource leases before submitting them from a worker.
 
 use super::{RenderPipeline, Res, SealedHeaps, Texture, pass_heaps};
-use crate::backend::{BarrierBefore, Dispatch, HeapAccess, HeapRange, RootArgs};
+use crate::backend::{BarrierBefore, Dispatch, HeapAccess, HeapRange, RootArgs, RootTable};
 use crate::metal::{Buffer, Fence, Metal, Pipeline, Queue};
 use crate::packet_backing::{self, Lease};
 use crate::resources::*;
+use baremetal_core::fast_hash::HashMap as FastMap;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -18,6 +19,22 @@ mod root_tables;
 
 type Capture<T> = Result<T, &'static str>;
 type BufferLocation = (usize, usize);
+/// `(offset, len)` inside a packet-wide flat arena (`root_slab`, `table_slab`, `range_slab`, `res_slab`).
+type SlabSpan = (u32, u32);
+/// `(root_bytes_span, root_tables_span)` in `Objects`.
+type RootSpan = (SlabSpan, SlabSpan);
+
+#[inline]
+fn slab_slice<T>(slab: &[T], (off, len): SlabSpan) -> &[T] {
+    let start = off as usize;
+    &slab[start..start + len as usize]
+}
+
+#[inline]
+fn slab_slice_mut<T>(slab: &mut [T], (off, len): SlabSpan) -> &mut [T] {
+    let start = off as usize;
+    &mut slab[start..start + len as usize]
+}
 
 /// A ready packet owns its commands, descriptor generations, and references to Metal objects.
 pub struct OwnedPassPacket {
@@ -64,6 +81,9 @@ impl OwnedPassPacket {
     ) -> Capture<Self> {
         let mut capture = Graph {
             backing,
+            root_slab: Vec::with_capacity(16 * 1024),
+            range_slab: Vec::with_capacity(256),
+            res_slab: Vec::with_capacity(64),
             ..Graph::default()
         };
         let passes = work
@@ -107,11 +127,23 @@ impl OwnedPassPacket {
                     .backing
                     .contains_key(&packet_backing::allocation_id(&buffer.buf))
         };
+        let root_matches = |(bytes, tables): RootSpan, root: &RootArgs| {
+            tables.1 == 0
+                && !root.has_tables()
+                && slab_slice(&self.objects.root_slab, bytes) == root.0.as_slice()
+        };
+        let opt_root_matches = |span: Option<RootSpan>, root: &Option<RootArgs>| match (span, root) {
+            (None, None) => true,
+            (Some(s), Some(r)) => root_matches(s, r),
+            _ => false,
+        };
         let args_match =
             |args: &Arguments, root: &RootArgs, buffers: &[&Buffer], access: HeapAccess<'_>| {
-                &args.root == root
-                    && args.resources.len() == buffers.len()
-                    && args.resources.iter().zip(buffers).all(|(&id, buffer)| {
+                let res_ids = slab_slice(&self.objects.res_slab, args.resources);
+                let ranges = slab_slice(&self.objects.range_slab, args.access.ranges);
+                root_matches(args.root, root)
+                    && res_ids.len() == buffers.len()
+                    && res_ids.iter().zip(buffers).all(|(&id, buffer)| {
                         let owned = &self.objects.buffers[id];
                         Retained::as_ptr(&owned.buf) == Retained::as_ptr(&buffer.buf)
                             && owned.base == buffer.base
@@ -119,7 +151,7 @@ impl OwnedPassPacket {
                     })
                     && args.access.all_stages == access.all_stages
                     && args.access.all_writes == access.all_writes
-                    && args.access.ranges == access.ranges
+                    && ranges == access.ranges
             };
         let same_texture = |id: usize, texture: &Texture| {
             Retained::as_ptr(&self.objects.textures[id].tex) == Retained::as_ptr(&texture.tex)
@@ -181,7 +213,8 @@ impl OwnedPassPacket {
                         && ready.draws.len() == current.draws.len()
                         && ready.draws.iter().zip(&current.draws).all(|(a, b)| {
                             args_match(&a.arguments, &b.root, &b.resources, b.heap_access)
-                                && a.fragment_root == b.fragment_root
+                                && opt_root_matches(a.fragment_root, &b.fragment_root)
+                                && opt_root_matches(a.object_root, &b.object_root)
                                 && Retained::as_ptr(&self.objects.render[a.pipeline].pso)
                                     == Retained::as_ptr(&b.pipeline.pso)
                                 && a.vertex_buffers.len() == b.vertex_buffers.len()
@@ -472,14 +505,14 @@ impl OwnedPassPacket {
 }
 
 struct Store<T> {
-    ids: HashMap<usize, usize>,
+    ids: FastMap<usize, usize>,
     objects: Vec<T>,
 }
 
 impl<T> Default for Store<T> {
     fn default() -> Self {
         Self {
-            ids: HashMap::new(),
+            ids: FastMap::default(),
             objects: Vec::new(),
         }
     }
@@ -505,6 +538,10 @@ struct Graph {
     compute: Store<Pipeline>,
     render: Store<RenderPipeline>,
     backing: HashMap<usize, Lease>,
+    root_slab: Vec<u8>,
+    table_slab: Vec<RootTable>,
+    range_slab: Vec<HeapRange>,
+    res_slab: Vec<usize>,
 }
 
 struct Objects {
@@ -512,6 +549,10 @@ struct Objects {
     textures: Vec<Texture>,
     compute: Vec<Pipeline>,
     render: Vec<RenderPipeline>,
+    root_slab: Vec<u8>,
+    table_slab: Vec<RootTable>,
+    range_slab: Vec<HeapRange>,
+    res_slab: Vec<usize>,
 }
 
 pub(super) struct GpuLease {
@@ -544,6 +585,10 @@ impl From<Graph> for Objects {
             textures: graph.textures.objects,
             compute: graph.compute.objects,
             render: graph.render.objects,
+            root_slab: graph.root_slab,
+            table_slab: graph.table_slab,
+            range_slab: graph.range_slab,
+            res_slab: graph.res_slab,
         }
     }
 }
@@ -641,41 +686,59 @@ impl Graph {
 struct Access {
     all_stages: u8,
     all_writes: bool,
-    ranges: Vec<HeapRange>,
+    ranges_complete: bool,
+    guest_descriptors: bool,
+    buffer_only: bool,
+    ranges: SlabSpan,
 }
 
-impl From<HeapAccess<'_>> for Access {
-    fn from(access: HeapAccess<'_>) -> Self {
-        Self {
-            all_stages: access.all_stages,
-            all_writes: access.all_writes,
-            ranges: access.ranges.to_vec(),
+impl Access {
+    fn borrow<'a>(&self, slab: &'a [HeapRange]) -> HeapAccess<'a> {
+        HeapAccess {
+            all_stages: self.all_stages,
+            all_writes: self.all_writes,
+            ranges: slab_slice(slab, self.ranges),
+            ranges_complete: self.ranges_complete,
+            guest_descriptors: self.guest_descriptors,
+            buffer_only: self.buffer_only,
         }
     }
 }
 
-impl Access {
-    fn borrow(&self) -> HeapAccess<'_> {
-        HeapAccess {
-            all_stages: self.all_stages,
-            all_writes: self.all_writes,
-            ranges: &self.ranges,
-         ranges_complete: false,
-                guest_descriptors: false,
-                buffer_only: false,
-            }
-    }
-}
-
 struct Arguments {
-    root: RootArgs,
-    resources: Vec<usize>,
+    root: RootSpan,
+    resources: SlabSpan,
     access: Access,
     indirect: Option<BufferLocation>,
     count: Option<(BufferLocation, u32)>,
 }
 
 impl Graph {
+    #[inline]
+    fn push_root(&mut self, root: &RootArgs) -> RootSpan {
+        let off = self.root_slab.len() as u32;
+        self.root_slab.extend_from_slice(&root.0);
+        let bytes = (off, root.0.len() as u32);
+        let tables = if root.has_tables() {
+            let mut copy = root.clone();
+            let list = copy.take_tables();
+            let toff = self.table_slab.len() as u32;
+            let tlen = list.len() as u32;
+            self.table_slab.extend(list);
+            (toff, tlen)
+        } else {
+            (0, 0)
+        };
+        (bytes, tables)
+    }
+
+    #[inline]
+    fn push_ranges(&mut self, ranges: &[HeapRange]) -> SlabSpan {
+        let off = self.range_slab.len() as u32;
+        self.range_slab.extend_from_slice(ranges);
+        (off, ranges.len() as u32)
+    }
+
     fn arguments(
         &mut self,
         root: &RootArgs,
@@ -684,13 +747,25 @@ impl Graph {
         indirect: Option<(&Buffer, *const u8)>,
         count: Option<(&Buffer, *const u8, u32)>,
     ) -> Capture<Arguments> {
+        let root_span = self.push_root(root);
+        let res_off = self.res_slab.len() as u32;
+        for buffer in resources {
+            let id = self.buffer(buffer)?;
+            self.res_slab.push(id);
+        }
+        let res_span = (res_off, resources.len() as u32);
+        let range_span = self.push_ranges(access.ranges);
         Ok(Arguments {
-            root: root.clone(),
-            resources: resources
-                .iter()
-                .map(|buffer| self.buffer(buffer))
-                .collect::<Capture<_>>()?,
-            access: access.into(),
+            root: root_span,
+            resources: res_span,
+            access: Access {
+                all_stages: access.all_stages,
+                all_writes: access.all_writes,
+                ranges_complete: access.ranges_complete,
+                guest_descriptors: access.guest_descriptors,
+                buffer_only: access.buffer_only,
+                ranges: range_span,
+            },
             indirect: indirect
                 .map(|(buffer, address)| self.location(buffer, address))
                 .transpose()?,
@@ -705,7 +780,10 @@ impl Graph {
 
 impl Arguments {
     fn resources<'a>(&self, objects: &'a Objects) -> Vec<&'a Buffer> {
-        self.resources
+        if self.resources.1 == 0 {
+            return Vec::new();
+        }
+        slab_slice(&objects.res_slab, self.resources)
             .iter()
             .map(|&index| &objects.buffers[index])
             .collect()
@@ -736,10 +814,10 @@ impl OwnedDispatch {
         let args = &self.arguments;
         Dispatch {
             pipeline: &objects.compute[self.pipeline],
-            root: args.root.clone(),
+            root: RootArgs::from_bytes(slab_slice(&objects.root_slab, args.root.0).to_vec()),
             resources: args.resources(objects),
             heaps: Default::default(),
-            heap_access: args.access.borrow(),
+            heap_access: args.access.borrow(&objects.range_slab),
             root_heap_views: None,
             groups: self.groups,
             threads_per_group: self.threads_per_group,
@@ -755,8 +833,8 @@ struct OwnedDraw {
     topology: Topology,
     state: DrawState,
     arguments: Arguments,
-    fragment_root: Option<RootArgs>,
-    object_root: Option<RootArgs>,
+    fragment_root: Option<RootSpan>,
+    object_root: Option<RootSpan>,
     vertex_buffers: Vec<(usize, BufferLocation)>,
     index_buffer: Option<BufferLocation>,
     call: DrawCall,
@@ -769,20 +847,27 @@ impl OwnedDraw {
             pipeline: &objects.render[self.pipeline],
             topology: self.topology,
             state: self.state,
-            root: args.root.clone(),
-            fragment_root: self.fragment_root.clone(),
-            object_root: self.object_root.clone(),
+            root: RootArgs::from_bytes(slab_slice(&objects.root_slab, args.root.0).to_vec()),
+            fragment_root: self
+                .fragment_root
+                .map(|s| RootArgs::from_bytes(slab_slice(&objects.root_slab, s.0).to_vec())),
+            object_root: self
+                .object_root
+                .map(|s| RootArgs::from_bytes(slab_slice(&objects.root_slab, s.0).to_vec())),
             heaps: Default::default(),
-            heap_access: args.access.borrow(),
+            heap_access: args.access.borrow(&objects.range_slab),
             resources: args.resources(objects),
-            vertex_buffers: self
-                .vertex_buffers
-                .iter()
-                .map(|&(slot, at)| {
-                    let (buffer, address) = objects.buffer(at);
-                    (slot, buffer, address)
-                })
-                .collect(),
+            vertex_buffers: if self.vertex_buffers.is_empty() {
+                Vec::new()
+            } else {
+                self.vertex_buffers
+                    .iter()
+                    .map(|&(slot, at)| {
+                        let (buffer, address) = objects.buffer(at);
+                        (slot, buffer, address)
+                    })
+                    .collect()
+            },
             index_buffer: self.index_buffer.map(|at| objects.buffer(at)),
             call: self.call,
             indirect: args.indirect(objects),
@@ -885,8 +970,8 @@ impl Graph {
                                 d.indirect,
                                 d.count,
                             )?,
-                            fragment_root: d.fragment_root.clone(),
-                            object_root: d.object_root.clone(),
+                            fragment_root: d.fragment_root.as_ref().map(|r| self.push_root(r)),
+                            object_root: d.object_root.as_ref().map(|r| self.push_root(r)),
                             vertex_buffers: d
                                 .vertex_buffers
                                 .iter()

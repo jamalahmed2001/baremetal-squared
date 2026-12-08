@@ -571,7 +571,7 @@ impl RenderPipeline {
     /// Record a merged-draw variant (or `None` if refused); subsequent calls are no-ops.
     pub fn set_merged_result(&self, merged: Option<(RenderPipeline, MergedDrawLayout)>) {
         let _ = self.merged.set(merged.map(|(p, layout)| {
-            Box::new(MergedVariant {
+            std::sync::Arc::new(MergedVariant {
                 pipeline: Box::new(p),
                 layout,
             })
