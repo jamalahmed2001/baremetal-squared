@@ -151,7 +151,7 @@ fn append_keys(records: impl Iterator<Item = [u8; 12]>, keys: &mut Vec<usize>) {
     // Decoded in place under one lock of the view table (as origin's note_written does).
     let views = descriptor::view_records();
     for record in records {
-        keys.extend(views.get(record).ok().and_then(unordered_key));
+        keys.extend(views.get(record).ok().as_deref().and_then(unordered_key));
     }
 }
 

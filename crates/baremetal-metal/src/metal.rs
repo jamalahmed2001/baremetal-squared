@@ -6,7 +6,7 @@ use crate::msc::Msc;
 use crate::resources::GraphicsBackend;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-use objc2_foundation::{NSString, NSURL};
+use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString, NSURL};
 use objc2_metal::*;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,7 +23,7 @@ pub struct Metal {
     /// off = named by the encoders that use them.
     pub(crate) pool_sets: bool,
     /// The set of the title's pool buffers, made when the first one is.
-    pool_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
+    pub(crate) pool_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
     /// What the encoders did to make buffers resident, for the tests and the frame line.
     pub(crate) counts: std::cell::Cell<ResidencyCounts>,
     /// Compiled pipelines kept across runs, opened at the first pipeline (when the cache folder is set).
@@ -41,6 +41,8 @@ pub struct Metal {
     pub(crate) encoder_status: bool,
     /// An explicit command-buffer pass limit, including 0 for no limit.
     passes_per_buffer: Option<usize>,
+    /// `BAREMETAL_HAZARD_UNTRACKED=1`: Untracked buffers/textures + barrier-only fence waves.
+    pub(crate) hazard_untracked: bool,
     /// `BAREMETAL_METAL_FOLD_RENDER_CLEARS=1`: fold clear-only render passes into the next draw.
     pub(crate) fold_render_clears: bool,
     frame_overlap: bool,
@@ -99,6 +101,50 @@ pub struct Metal {
     /// `BAREMETAL_TEXBUF_WINDOW=1`: read-only typed views that start in the same window of 256
     /// elements share one texture buffer (`write_typed_buffer`).
     pub(crate) texbuf_window: bool,
+    /// `BAREMETAL_PRIVATE_TARGETS=N` (#745 C4.1): colour render targets at least `N` pixels wide
+    /// use private storage so Apple Silicon can keep them compressed in tile/GPU memory.
+    pub(crate) private_targets: usize,
+    /// Dedicated queue for CPU staging blits to/from private render targets.
+    pub(crate) stage_queue: std::cell::OnceCell<Option<Retained<ProtocolObject<dyn MTLCommandQueue>>>>,
+    /// `BAREMETAL_SIDE_QUEUE` (#745 C5.1): hex hashes of compute programs moved to a second queue.
+    pub(crate) side_programs: Vec<String>,
+    pub(crate) sides: std::cell::RefCell<std::collections::HashMap<usize, crate::gfx::Side>>,
+    pub(crate) side_moves: std::cell::Cell<u64>,
+}
+
+fn side_programs() -> Vec<String> {
+    let Ok(raw) = baremetal_core::switches::SIDE_QUEUE.var() else {
+        return Vec::new();
+    };
+    if raw.trim().eq_ignore_ascii_case("all") {
+        tracing::info!("metal: barrier-free compute passes run on a second queue (BAREMETAL_SIDE_QUEUE=all)");
+        return vec!["*".to_string()];
+    }
+    let list: Vec<String> = raw
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(|h| h.trim().trim_start_matches("0x").to_ascii_lowercase())
+        .filter(|h| h.len() >= 8 && h.chars().all(|c| c.is_ascii_hexdigit()))
+        .collect();
+    if !list.is_empty() {
+        tracing::info!(programs = ?list, "metal: compute passes of these programs run on a second queue until the next barrier (BAREMETAL_SIDE_QUEUE)");
+    } else if !raw.trim().is_empty() {
+        tracing::warn!(value = %raw, "BAREMETAL_SIDE_QUEUE names no hex hash of 8 or more digits: off");
+    }
+    list
+}
+
+fn private_targets() -> usize {
+    let Ok(raw) = baremetal_core::switches::PRIVATE_TARGETS.var() else {
+        return 0;
+    };
+    let width = raw.trim().parse::<usize>().unwrap_or_else(|_| {
+        tracing::warn!(value = %raw, "BAREMETAL_PRIVATE_TARGETS is not a whole number: off");
+        0
+    });
+    if width > 0 {
+        tracing::info!(width, "metal: colour render targets this wide or wider use private storage (BAREMETAL_PRIVATE_TARGETS)");
+    }
+    width
 }
 
 /// `BAREMETAL_TEXBUF_WINDOW` as asked, but off (with a log line) when the converter does not
@@ -555,6 +601,18 @@ impl Metal {
         let (residency_sets, pool_sets) = residency_mode(asked.as_deref(), sets_supported(&dev), memory);
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
+            // Suppress macOS App Nap without claiming UserInteractive QoS so WindowServer
+            // and the user's desktop UI stay responsive during headless runs.
+            if std::env::var("BAREMETAL_NO_APPNAP").as_deref() != Ok("0") {
+                let opts = NSActivityOptions::UserInitiatedAllowingIdleSystemSleep;
+                let activity = NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+                    opts,
+                    &NSString::from_str("BareMetal Metal GPU rendering"),
+                );
+                // Keep the activity assertion alive for the process lifetime.
+                std::mem::forget(activity);
+                tracing::info!("metal: suppressed App Nap (NSActivityUserInitiatedAllowingIdleSystemSleep)");
+            }
             let mode = match (residency_sets, pool_sets) {
                 (false, _) => "useResource per encoder",
                 (true, false) => "a set per heap",
@@ -600,13 +658,27 @@ impl Metal {
             compiling_render: Default::default(),
             trace_fails: {
                 since_start();
-                std::env::var_os("BAREMETAL_TRACE_GPU_FAILS").is_some()
+                std::env::var("BAREMETAL_TRACE_GPU_FAILS")
+                    .ok()
+                    .is_some_and(|v| {
+                        let t = v.trim();
+                        !t.is_empty() && t != "0"
+                    })
             },
             encoder_status: std::env::var("BAREMETAL_TRACE_GPU_FAILS").map_or(true, |v| v.trim() != "names"),
             passes_per_buffer: baremetal_core::switches::PASSES_PER_BUFFER
                 .var()
                 .ok()
                 .map(|v| v.parse().unwrap_or(0)),
+            hazard_untracked: {
+                let on = baremetal_core::switches::HAZARD_UNTRACKED.on();
+                if on {
+                    tracing::info!(
+                        "metal: buffers/textures Untracked; barrier-only fence waves (BAREMETAL_HAZARD_UNTRACKED)"
+                    );
+                }
+                on
+            },
             fold_render_clears: baremetal_core::switches::METAL_FOLD_RENDER_CLEARS.on(),
             frame_overlap: baremetal_core::switches::FRAME_OVERLAP.on(),
             request_residency: baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
@@ -632,7 +704,26 @@ impl Metal {
             samplers: Default::default(),
             default_depth,
             texbuf_window,
+            private_targets: private_targets(),
+            stage_queue: Default::default(),
+            side_programs: side_programs(),
+            sides: Default::default(),
+            side_moves: Default::default(),
         })
+    }
+
+    pub(crate) fn buffer_options(&self, storage: MTLResourceOptions) -> MTLResourceOptions {
+        if self.hazard_untracked {
+            storage | MTLResourceOptions::HazardTrackingModeUntracked
+        } else {
+            storage
+        }
+    }
+
+    pub(crate) fn apply_texture_hazard(&self, td: &MTLTextureDescriptor) {
+        if self.hazard_untracked {
+            td.setHazardTrackingMode(MTLHazardTrackingMode::Untracked);
+        }
     }
 
     /// A test backend with both a Metal device and a working shader converter.
@@ -1005,6 +1096,23 @@ impl ComputeBackend for Metal {
 
     fn create_queue(&self) -> Result<Queue, String> {
         let q = self.dev.newCommandQueue().ok_or("newCommandQueue failed")?;
+        // Keep default Normal GPU priority (`1`) unless explicitly requested via
+        // `BAREMETAL_METAL_GPU_PRIORITY=0` so headless runs never starve macOS WindowServer.
+        if let Ok(prio) = std::env::var("BAREMETAL_METAL_GPU_PRIORITY")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .ok_or(())
+            && prio <= 2
+            && prio != 1
+            && q.respondsToSelector(objc2::sel!(setGPUPriority:))
+        {
+            // SAFETY: private SPI verified via respondsToSelector; 0=High, 1=Normal, 2=Low.
+            let ok: objc2::runtime::Bool = unsafe { objc2::msg_send![&*q, setGPUPriority: prio] };
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                tracing::info!(prio, ok = ok.as_bool(), "metal: setGPUPriority on command queue");
+            });
+        }
         queue_made();
         let order = crate::gfx::track_event(self.dev.newSharedEvent().ok_or("newSharedEvent failed")?);
         // With the heaps' sets alone the host orders the queue's work from the start; with the
@@ -1055,7 +1163,7 @@ impl ComputeBackend for Metal {
                 .newBufferWithBytesNoCopy_length_options_deallocator(
                     p,
                     len,
-                    MTLResourceOptions::StorageModeShared,
+                    self.buffer_options(MTLResourceOptions::StorageModeShared),
                     None,
                 )
         }
@@ -1091,7 +1199,7 @@ impl ComputeBackend for Metal {
                 .newBufferWithBytesNoCopy_length_options_deallocator(
                     p,
                     len,
-                    MTLResourceOptions::StorageModeShared,
+                    self.buffer_options(MTLResourceOptions::StorageModeShared),
                     Some(&dealloc),
                 )
         }
@@ -1124,7 +1232,7 @@ impl ComputeBackend for Metal {
             self.dev.newBufferWithBytesNoCopy_length_options_deallocator(
                 p,
                 len,
-                MTLResourceOptions::StorageModeShared,
+                self.buffer_options(MTLResourceOptions::StorageModeShared),
                 Some(&free),
             )
         };
@@ -1157,7 +1265,7 @@ impl ComputeBackend for Metal {
                 .newBufferWithBytesNoCopy_length_options_deallocator(
                     p,
                     len,
-                    MTLResourceOptions::StorageModeShared,
+                    self.buffer_options(MTLResourceOptions::StorageModeShared),
                     None,
                 )
         }
@@ -1178,7 +1286,7 @@ impl ComputeBackend for Metal {
     fn host_buffer(&self, len: usize) -> Result<(Buffer, *mut u8), String> {
         let buf = self
             .dev
-            .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
+            .newBufferWithLength_options(len, self.buffer_options(MTLResourceOptions::StorageModeShared))
             .ok_or("no host buffer")?;
         let base = buf.contents().as_ptr().cast::<u8>();
         let buffer = Buffer {
@@ -1242,7 +1350,12 @@ impl ComputeBackend for Metal {
     }
 
     fn name_pipeline(&self, p: &Pipeline, name: &str) {
-        if self.trace_fails || self.gate_stats.is_some() || self.pass_timing.is_some() || crate::gfx::indirect_trace().is_some() {
+        if self.trace_fails
+            || self.gate_stats.is_some()
+            || self.pass_timing.is_some()
+            || crate::gfx::indirect_trace().is_some()
+            || !self.side_programs.is_empty()
+        {
             let key = Retained::as_ptr(&p.0) as *const u8 as usize;
             self.pipe_names.borrow_mut().insert(key, name.to_string());
         }

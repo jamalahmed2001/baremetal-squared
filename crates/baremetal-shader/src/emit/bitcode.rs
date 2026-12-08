@@ -12,6 +12,7 @@ use crate::structure::Map;
 mod rect;
 mod synchronized;
 mod exchanges;
+pub(crate) mod opt;
 #[cfg(test)]
 mod execute;
 #[cfg(test)]
@@ -338,6 +339,27 @@ impl Module {
             },
             _ => None,
         }
+    }
+
+    /// The IEEE 754 bits of a constant `f32` (including through a bitcast of an integer constant).
+    pub fn f32_bits(&self, mut v: V) -> Option<u32> {
+        for _ in 0..4 {
+            match v {
+                V::Const(i) => {
+                    return match self.consts[i as usize].1 {
+                        Const::Float(bits) => Some(bits),
+                        Const::Int(x) => Some(x as u32),
+                        _ => None,
+                    };
+                }
+                V::Inst(i) => match self.insts[i as usize].op {
+                    Op::Cast(Cast::Bitcast, x) => v = x,
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// Gives constant `old` the content of `new` (both stay valid).

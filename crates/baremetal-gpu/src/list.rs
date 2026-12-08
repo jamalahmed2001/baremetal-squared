@@ -1509,13 +1509,56 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
             return;
         };
         let ownership = crate::native::textures::barrier_ownership();
+        let filter_enhanced = baremetal_core::switch_on!(baremetal_core::switches::ENHANCED_BARRIER_FILTER);
+        // D3D12_BARRIER_ACCESS read-only bits (everything except COMMON=0 and write bits).
+        const NO_ACCESS: u32 = 0x8000_0000;
+        const READ_ONLY_ACCESS: u32 = 0x002A_5C67;
+        let needs_order = |sync_before: u32, sync_after: u32, access_before: u32, access_after: u32| -> bool {
+            if !filter_enhanced {
+                return true;
+            }
+            if sync_before == 0 || sync_after == 0 {
+                return false;
+            }
+            if access_before == NO_ACCESS || access_after == NO_ACCESS {
+                return false;
+            }
+            let before_read_only = access_before != 0 && (access_before & !READ_ONLY_ACCESS) == 0;
+            let after_read_only = access_after != 0 && (access_after & !READ_ONLY_ACCESS) == 0;
+            !(before_read_only && after_read_only)
+        };
         let mut orders = false;
         for g in groups {
             if g.count == 0 || g.barriers.is_null() {
                 continue;
             }
             match g.kind {
-                GLOBAL_GROUP | BUFFER_GROUP => orders = true,
+                GLOBAL_GROUP => {
+                    if !filter_enhanced {
+                        orders = true;
+                    } else if let Some(gbs) = title_items(g.barriers.cast::<[u32; 4]>(), g.count, BARRIERS_REFUSED) {
+                        for b in gbs {
+                            if needs_order(b[0], b[1], b[2], b[3]) {
+                                orders = true;
+                            }
+                        }
+                    } else {
+                        orders = true;
+                    }
+                }
+                BUFFER_GROUP => {
+                    if !filter_enhanced {
+                        orders = true;
+                    } else if let Some(bbs) = title_items(g.barriers.cast::<[u32; 10]>(), g.count, BARRIERS_REFUSED) {
+                        for b in bbs {
+                            if needs_order(b[0], b[1], b[2], b[3]) {
+                                orders = true;
+                            }
+                        }
+                    } else {
+                        orders = true;
+                    }
+                }
                 TEXTURE_GROUP => {
                     // Its entries unread when refused: ordered on all of them.
                     let Some(tbs) = title_items(g.barriers.cast::<TextureBarrier>(), g.count, BARRIERS_REFUSED)
@@ -1524,7 +1567,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
                         continue;
                     };
                     for tb in tbs {
-                        if tb.sync_before != 0 {
+                        if tb.sync_before != 0 && needs_order(tb.sync_before, tb.sync_after, tb.access_before, tb.access_after) {
                             orders = true;
                         }
                         if ownership && (tb.layout_before == LAYOUT_UNDEFINED || (tb.flags & FLAG_DISCARD) != 0) {

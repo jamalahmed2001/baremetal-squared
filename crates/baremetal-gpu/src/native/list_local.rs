@@ -1149,6 +1149,35 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
     if !super::textures::switch::on(super::textures::switch::BAKE_SOURCES) {
         return;
     }
+    let bake_once = {
+        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| match baremetal_core::switches::BAKE_ONCE_A_FRAME.value().as_str() {
+            "1" => 1,
+            "2" | "frame" => 2,
+            "3" | "4" => 4,
+            _ => 0,
+        })
+    };
+    let mut skip_held = false;
+    if bake_once != 0 {
+        static LAST: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((u64::MAX, u64::MAX));
+        let frame = crate::frame::current();
+        let give_ups = t.host.texture_give_ups();
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let same_window = if bake_once == 4 && frame > 200 {
+            last.1 == give_ups && frame.saturating_sub(last.0) < 4
+        } else {
+            frame != 0 && last.0 == frame && last.1 == give_ups
+        };
+        if same_window {
+            if bake_once >= 2 {
+                return;
+            }
+            skip_held = true;
+        } else {
+            *last = (frame, give_ups);
+        }
+    }
     use super::textures::bake::{FastMode, HeapDrawScan, RootRef, is_heap_draw, scan_fast_mode};
     let fast_mode = scan_fast_mode();
     let mut scan = t.take_bake_scan_scratch(fast_mode == FastMode::On);
@@ -1293,7 +1322,9 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
             }
         }
     }
-    t.scan_held(&mut scan);
+    if !skip_held {
+        t.scan_held(&mut scan);
+    }
     t.finish_heap_draw_scan(scan);
 }
 

@@ -630,6 +630,19 @@ impl Shader {
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        let clean = {
+            static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+            *PASSES.get_or_init(|| {
+                if baremetal_core::switches::SHADER_CLEAN.on() {
+                    super::bitcode::opt::ALL
+                } else {
+                    0
+                }
+            })
+        };
+        if clean != 0 {
+            self.m.optimise(clean);
+        }
         // The instruction graph is final. Adding metadata below can still retain globals.
         let plan = self.m.plan();
         // The flags of what lowering made, as the module writes it: what only

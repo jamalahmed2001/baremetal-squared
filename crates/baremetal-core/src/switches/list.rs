@@ -185,6 +185,8 @@ super::switches! {
         "1: the bake scan reads a held segment once and reuses what it found for 64 submissions; verify: scans all, counts misses";
     BAKE_HELD_WIDE_HASH: Enum = "off", Gpu, Experimental, Value,
         "1 widens held record and buffer hashes. verify compares legacy hashes (#681, expires 14 days after merge)", requires BAKE_HELD_ONCE;
+    BAKE_ONCE_A_FRAME: Enum = "off", Gpu, Experimental, Value,
+        "1 scans held segments once a frame; 2 runs the full bake scan once a frame or on texture give-ups";
     BAKE_SCAN_FAST: Enum = "off", Gpu, Experimental, Value,
         "1 speeds up bindless bake scans and per-frame name checks. verify compares legacy (#1, expires 2026-12-17)";
     ENCODE_DEDUP: Bool = "off", Gpu, Experimental, SetNotZero,
@@ -197,6 +199,8 @@ super::switches! {
         "1: the bake skips a heap entry its last pass left shown and unchanged, for 16 submissions; verify: counts misses";
     BARRIER_FENCE: Enum = "unset", Gpu, Experimental, Value,
         "Form of LDS+UAV group barriers: combined, lds or split; unset or empty keeps the translator's own";
+    ENHANCED_BARRIER_FILTER: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1 drops Enhanced Barrier markers whose sync is NONE, access is NO_ACCESS, or both accesses are read-only";
     BARRIER_LEGACY_READ_ONLY: Bool = "off", Gpu, Experimental, OnlyOne,
         "Elides legacy barriers between read-only resource states on the native Metal path (#627)";
     BARRIER_OWNERSHIP: Bool = "off", Gpu, Experimental, Number,
@@ -570,6 +574,8 @@ super::switches! {
         "1: no buffer-hazard barrier between back-to-back dispatches of one pipeline; picture bisection aid for #329 (#681)";
     CONCURRENT_COMPUTE: Bool = "on", Metal, KillSwitch, UnlessZero,
         "0 opens Metal compute encoders as serial instead of concurrent";
+    DIRECT_INDIRECT_COMPUTE: Bool = "off", Metal, Experimental, OnlyOne,
+        "1 dispatches uncounted indirect compute directly from title buffers without the gate kernel/barrier";
     COUNT_GREEN: Bool = "off", Metal, Diagnostic, Set,
         "Probes nine pixels per presented frame, counts blank-movie green frames, logs present pacing each second";
     DEBUG_MESH_DEPTH_ONLY: Bool = "off", Metal, Diagnostic, Set,
@@ -580,6 +586,8 @@ super::switches! {
         "Chains passes with two-wave fence lists so compute and render passes with no barrier between them overlap";
     FRAME_OVERLAP: Bool = "off", Metal, Experimental, OnlyOne,
         "Commit half of a 16+ pass submission before encoding the rest (#23, expires 2026-12-16)";
+    HAZARD_UNTRACKED: Bool = "off", Metal, Experimental, OnlyOne,
+        "1 creates Metal buffers/textures Untracked with barrier-only fence waves";
     METAL_FOLD_RENDER_CLEARS: Bool = "off", Metal, Experimental, OnlyOne,
         "Folds full clears into the next draw pass when attachments and order match; works with PASSES_PER_BUFFER when clear and draw share a piece (#23, review by 2026-12-15)";
     METAL_REQUEST_RESIDENCY: Bool = "off", Metal, Experimental, Number,
@@ -600,6 +608,10 @@ super::switches! {
         "Most passes of a submission per command buffer; 0 puts the whole submission in one; bad values give 0";
     PASS_TIMING: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
         "Samples GPU timestamps per pass and logs the slowest passes and programs about every 10 seconds";
+    PRIVATE_TARGETS: Int = "0", Metal, Experimental, Value,
+        "N: colour render targets N+ pixels wide use private GPU-only storage (#745 C4.1)";
+    SIDE_QUEUE: List = "unset", Metal, Experimental, Value,
+        "Compute passes of these hex-hash programs run on a second queue until the next barrier (#745 C5.1)";
     REQUIRE_GPU: Bool = "off", Metal, Diagnostic, SetNotEmptyNotZero,
         "Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead";
     TEXBUF_WINDOW: Bool = "off", Metal, Experimental, Number,
@@ -658,6 +670,10 @@ super::switches! {
         "Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384";
     SHADER_OPT: Int = "1024", Shader, Experimental, Value,
         "64 raw loads, 128 quad swaps, 512 LDS wave lockstep first, 1024 declared early depth (#23, #627, #745, review 12-15)";
+    SHADER_CLEAN: Bool = "off", Shader, Experimental, OnlyOne,
+        "1 runs exact DXIL bitcode optimizer passes (DEAD|FOLD|REUSE|FACTS|LOADS) before Metal conversion";
+    FAST_FLOAT: Bool = "off", Shader, Experimental, OnlyOne,
+        "1 lowers legacy_mul, max_min, and med3 to native single-op FMul/FMin/FMax (ForjaVI #13 + MacBox #81)";
     STALE_JOINS: Bool = "off", Shader, Experimental, Number,
         "Treats a join of an unknown descriptor dword with data or a mask as two variables sharing a register";
     TRACE_CONSOLE_FLOW: Bool = "off", Shader, Diagnostic, Set,

@@ -3017,6 +3017,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn texture_placed(&mut self, address: u64, key: usize, pool: usize, size: usize) {
         // Only a title placement reaches here, never a table scan or descriptor copy. A
         // placement at the same address can now reclaim memory covered since the last one.
+        if self.host.is_evicted(key) {
+            self.evicted_placed_again = true;
+        }
         self.host.placed_again(key);
         // Placed again while another placement covers it and its copy is still resident: the
         // title uses both views. The pair is exempt before either is cleared.
@@ -5204,7 +5207,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let over = self.budget.limit > 0
             && self.budget.live > self.budget.limit
             && self.budget.serial.saturating_add(1) >= self.budget.next_check;
-        over || self.host.any_evicted() || self.budget.trace_due()
+        let evicted = self.host.any_evicted()
+            && (self.budget.limit > 0 || self.evicted_placed_again);
+        over || evicted || self.budget.trace_due()
             || (self.covered_clear && self.covered_needs_names())
     }
 
@@ -5265,6 +5270,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     }
 
     fn realize_names(&mut self, named: &FastSet<usize>) {
+        self.evicted_placed_again = false;
         for &key in named {
             if self.host.is_evicted(key) {
                 self.realize(key);

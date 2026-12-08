@@ -58,6 +58,12 @@ fn one_split_wave_with_lds(native: &NativeProgram, p: &Program) -> bool {
 }
 /// The bit of declared early depth.
 pub(super) const EARLY_DEPTH: u32 = 1024;
+/// Scrub NaN-producing `0 * Inf` in 3 ops + fold finite constants (`#1009`).
+pub(super) const SAFE_LEGACY_MUL: u32 = 2048;
+/// Direct IEEE DXIL FMax/FMin + 4-op med3 (`#1009`).
+pub(super) const FAST_MINMAX: u32 = 4096;
+/// Run proven wave64 compute as native 32-lane Metal SIMD waves (`native32.rs`, #745 C3.1).
+pub(super) const NATIVE_WAVE32: u32 = 262144;
 
 /// Whether `bit` of `BAREMETAL_SHADER_OPT` is set; the variable is read once.
 pub(super) fn on(bit: u32) -> bool {

@@ -23,7 +23,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let views = crate::descriptor::view_records();
             for index in first..heap.count.min(first + CHUNK) {
                 if let Ok(view) = views.get(self.entry_record(heap, index)) {
-                    f(index, view);
+                    f(index, &view);
                 }
             }
         }
@@ -37,7 +37,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return Vec::new();
         }
         let views = crate::descriptor::view_records();
-        (at..at + count).map(|index| views.get(self.entry_record(heap, index)).ok().cloned()).collect()
+        (at..at + count).map(|index| views.get(self.entry_record(heap, index)).ok().map(std::borrow::Cow::into_owned)).collect()
     }
 
     /// What each already-read record shows for sampling ([`Self::entry_texture`] before the
@@ -83,7 +83,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 /// placed as memory, an unordered access view, nothing).
 #[cfg(target_os = "macos")]
 pub(super) fn shown(views: &ViewRecords, record: [u8; 12]) -> Option<Shown> {
-    match views.get(record).ok()? {
+    match views.get(record).ok().as_deref()? {
         View::Shader(r, _) => Some(Err(*r)),
         View::Placed(false, res, d) if res[0] > 1 => {
             Some(Ok((u64::from(d[10]) | u64::from(d[11]) << 32, *res)))

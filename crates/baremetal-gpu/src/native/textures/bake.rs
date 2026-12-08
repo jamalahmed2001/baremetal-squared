@@ -286,7 +286,7 @@ fn texture_index_address<'a, B: PresentBackend + DescriptorBackend + 'a>(
             d.records.push((table.clone(), entry, entry + 1, d.hash_mode.records(std::slice::from_ref(&record))));
         }
         // Read in place (#13): `view_buffer` takes no lock of the view table.
-        match crate::descriptor::view_records().get(record).ok()? {
+        match crate::descriptor::view_records().get(record).ok().as_deref()? {
             &View::Constant(address, size) if constant && address != 0 && size != 0 => Some((address, size)),
             view @ (View::Shader(..) | View::Placed(false, ..)) => host.view_buffer(view),
             _ => None,
@@ -466,15 +466,15 @@ fn resolve_texture_index_source<'a, B: PresentBackend + DescriptorBackend + 'a>(
             }
             return None;
         };
-        let (cached_entry, resolved) = match view {
+        let (cached_entry, resolved) = match &*view {
             View::Constant(address, size) if *address != 0 && *size != 0 => (
                 CachedViewBuf::Constant(*address, *size),
                 constant.then_some((*address, *size)),
             ),
             _ => {
                 let resources = host.resources_borrow();
-                let srv = matches!(view, View::Shader(..) | View::Placed(false, ..));
-                match crate::native::host::NativeHost::<B>::view_buffer_with_resources(view, &resources) {
+                let srv = matches!(&*view, View::Shader(..) | View::Placed(false, ..));
+                match crate::native::host::NativeHost::<B>::view_buffer_with_resources(&view, &resources) {
                     Some((addr, size)) => (
                         CachedViewBuf::Buffer { addr, size, srv },
                         srv.then_some((addr, size)),
@@ -2078,14 +2078,14 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                 for &(k, rec) in vvie_records.iter() {
                                     let Some(ticket) = vvie_ticket(&rec) else { continue };
                                     let Ok(view) = views.get(rec) else { continue };
-                                    match view {
+                                    match &*view {
                                         View::Constant(cb_addr, cb_size) if *cb_addr != 0 && *cb_size != 0 => {
                                             record_buf_cache.insert(ticket, CachedViewBuf::Constant(*cb_addr, *cb_size));
                                             found.push(TableSource::Constant(*cb_addr, (*cb_size as usize).min(CBV_BYTES)));
                                         }
                                         _ => {
-                                            let srv = matches!(view, View::Shader(..) | View::Placed(false, ..));
-                                            let cached = match crate::native::host::NativeHost::<B>::view_buffer_with_resources(view, &resources) {
+                                            let srv = matches!(&*view, View::Shader(..) | View::Placed(false, ..));
+                                            let cached = match crate::native::host::NativeHost::<B>::view_buffer_with_resources(&view, &resources) {
                                                 Some((sb_addr, sb_size)) => {
                                                     if is_sbuf_offset(b, slot, k, sbuf_mask)
                                                         && (sb_size as usize) <= SBUF_BYTES
@@ -2110,13 +2110,13 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                     for e in at..end {
                                         // SAFETY: `readable` came from `records_readable` over the whole heap.
                                         let rec = unsafe { crate::native::host::record_loaded(th.start + e as u64 * step) };
-                                        any_vvie |= &rec[..4] == b"vVIE";
+                                        any_vvie |= crate::descriptor::is_view_record(rec);
                                         records.push(rec);
                                     }
                                 } else {
                                     for e in at..end {
                                         let rec = crate::native::host::record_at(th.start + e as u64 * step);
-                                        any_vvie |= &rec[..4] == b"vVIE";
+                                        any_vvie |= crate::descriptor::is_view_record(rec);
                                         records.push(rec);
                                     }
                                 }
@@ -2135,16 +2135,16 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                             if any_vvie {
                                 let views = crate::descriptor::view_records();
                                 for (k, rec) in records.iter().enumerate() {
-                                    if fast && &rec[..4] != b"vVIE" {
+                                    if fast && !crate::descriptor::is_view_record(*rec) {
                                         continue;
                                     }
                                     let Ok(view) = views.get(*rec) else { continue };
-                                    match view {
+                                    match &*view {
                                         View::Constant(cb_addr, cb_size) if *cb_addr != 0 && *cb_size != 0 => {
                                             found.push(TableSource::Constant(*cb_addr, (*cb_size as usize).min(CBV_BYTES)));
                                         }
                                         _ if is_sbuf_offset(b, slot, k, sbuf_mask) => {
-                                            found.push(TableSource::Parameters(view.clone()));
+                                            found.push(TableSource::Parameters(view.into_owned()));
                                         }
                                         _ => {}
                                     }
@@ -3279,7 +3279,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     let views = crate::descriptor::view_records();
                     slow.iter()
                         .map(|&(index, record)| {
-                            let shown = match views.get(record) {
+                            let shown = match views.get(record).as_deref() {
                                 Ok(View::Shader(r, _)) => Some(Err(*r)),
                                 Ok(View::Placed(false, res, d)) if res[0] > 1 => {
                                     Some(Ok((u64::from(d[10]) | u64::from(d[11]) << 32, *res)))
@@ -3502,7 +3502,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         if LOGGED[bucket].fetch_add(1, Relaxed) >= 64 {
             return;
         }
-        let view_mip = match crate::descriptor::view_records().get(record) {
+        let view_mip = match crate::descriptor::view_records().get(record).as_deref() {
             Ok(View::Shader(_, Some(d))) if d[1] == 4 => Some((d[4], d[5])),
             Ok(View::Placed(false, _, d)) if d[1] == 4 => Some((d[4], d[5])),
             _ => None,
@@ -3604,7 +3604,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                                     }
                                     let (rec, _) = self.host.entry_mirror_status(th, e, None);
                                     // Copied out: the view table's lock ends with this statement (#13).
-                                    let cbv = match crate::descriptor::view_records().get(rec) {
+                                    let cbv = match crate::descriptor::view_records().get(rec).as_deref() {
                                         Ok(&View::Constant(cb_addr, cb_size)) => Some((cb_addr, cb_size)),
                                         _ => None,
                                     };
@@ -3746,12 +3746,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                             let (rec, _) = self.host.entry_mirror_status(heap, idx, None);
                             let kind = if rec == [0; 12] {
                                 "zero"
-                            } else if &rec[..4] == b"vVIE" {
-                                match crate::descriptor::view_records().get(rec) {
-                                    Err(_) => "stale_vvie",
-                                    Ok(View::Shader(0, _)) => "null_srv",
-                                    Ok(View::Constant(..)) => "cbv",
-                                    Ok(_) => "buf_or_uav",
+                            } else if crate::descriptor::is_view_record(rec) {
+                                match crate::descriptor::view_record(rec) {
+                                    None => "stale_vvie",
+                                    Some(View::Shader(0, _)) => "null_srv",
+                                    Some(View::Constant(..)) => "cbv",
+                                    Some(_) => "buf_or_uav",
                                 }
                             } else {
                                 "raw"

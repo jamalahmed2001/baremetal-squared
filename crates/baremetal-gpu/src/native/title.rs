@@ -474,6 +474,9 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     /// came with GPU hangs as the opening cutscene starts (docs/native-host.md, "The opening
     /// cutscene's outfit"; "Interior lighting after the merge", cause 2).
     pub(super) covered_clear: bool,
+    /// Set when `texture_placed` re-places a key that was previously evicted, so `names_wanted()`
+    /// runs once even when `budget.limit == 0` (#1008). Cleared in `realize_names()`.
+    pub(super) evicted_placed_again: bool,
     pub(super) covered_history: super::textures::CoveredHistory,
     /// When `BAREMETAL_TRACE_MEMORY` last logged ([`Self::trace_memory`]).
     pub(super) memory_logged: Option<std::time::Instant>,
@@ -638,6 +641,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             covered: Default::default(),
             covered_queue: Default::default(),
             covered_clear: std::env::var("BAREMETAL_COVERED_CLEAR").as_deref() != Ok("0"),
+            evicted_placed_again: false,
             covered_history: Default::default(),
             memory_logged: None,
             reread_placed: std::env::var("BAREMETAL_PLACED_AGAIN").as_deref() == Ok("1"),

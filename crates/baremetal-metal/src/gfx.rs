@@ -735,6 +735,89 @@ fn gpu_detile_blit(
     true
 }
 
+/// Direction of a CPU staging copy to/from a private Metal texture (`BAREMETAL_PRIVATE_TARGETS`).
+enum Stage<'a> {
+    Upload(&'a [u8]),
+    Read(&'a mut [u8]),
+}
+
+fn stage_texture_raw(
+    tex: &ProtocolObject<dyn MTLTexture>,
+    queue_opt: Option<&ProtocolObject<dyn MTLCommandQueue>>,
+    (mip, slice): (usize, usize),
+    origin: [usize; 2],
+    [w, h]: [usize; 2],
+    row_pitch: usize,
+    stage: Stage<'_>,
+) {
+    let _stage = Timer::counted(Metric::PrivateStage, Metric::PrivateStages);
+    let bytes = row_pitch * h;
+    let dev = tex.device();
+    let owned_queue = if queue_opt.is_none() { dev.newCommandQueue() } else { None };
+    let Some(queue) = queue_opt.or(owned_queue.as_deref()) else {
+        tracing::warn!("private texture copy skipped: no command queue");
+        return;
+    };
+    let buf = match &stage {
+        Stage::Upload(data) => {
+            let Some(ptr) = NonNull::new(data.as_ptr().cast_mut().cast()) else { return };
+            // SAFETY: `data` holds at least `bytes` bytes (`transfer_fits_raw`); Metal copies them.
+            unsafe { dev.newBufferWithBytes_length_options(ptr, bytes.min(data.len()), MTLResourceOptions::StorageModeShared) }
+        }
+        Stage::Read(_) => dev.newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared),
+    };
+    let (Some(buf), Some(cb)) = (buf, queue.commandBuffer()) else {
+        tracing::warn!(bytes, "private texture copy skipped: no staging buffer or command buffer");
+        return;
+    };
+    let Some(blit) = cb.blitCommandEncoder() else {
+        tracing::warn!("private texture copy skipped: no blit encoder");
+        return;
+    };
+    let at = MTLOrigin { x: origin[0], y: origin[1], z: 0 };
+    let region = MTLSize { width: w, height: h, depth: 1 };
+    // SAFETY: `buf` holds `h` rows of `row_pitch` bytes validated by `transfer_fits_raw`.
+    unsafe {
+        match stage {
+            Stage::Upload(_) => blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                &buf, 0, row_pitch, bytes, region, tex, slice, mip, at,
+            ),
+            Stage::Read(_) => blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                tex, slice, mip, at, region, &buf, 0, row_pitch, bytes,
+            ),
+        }
+    }
+    blit.endEncoding();
+    cb.commit();
+    cb.waitUntilCompleted();
+    if cb.status() != MTLCommandBufferStatus::Completed {
+        tracing::warn!(status = ?cb.status(), "private texture copy failed");
+        return;
+    }
+    if let Stage::Read(out) = stage {
+        let n = bytes.min(out.len());
+        // SAFETY: completed shared buffer of `bytes` bytes.
+        let src = unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>(), n) };
+        out[..n].copy_from_slice(src);
+    }
+}
+
+impl Metal {
+    pub(crate) fn private_target(&self, d: &TextureDesc) -> bool {
+        self.private_targets != 0
+            && d.render_target
+            && d.width >= self.private_targets
+            && matches!(d.dim, TexDim::D2 | TexDim::D2Array)
+            && !d.format.is_depth()
+            && !is_depth(pixel_format(d.format))
+            && d.format.block().0 == 1
+    }
+
+    fn stage_queue_ref(&self) -> Option<&ProtocolObject<dyn MTLCommandQueue>> {
+        self.stage_queue.get_or_init(|| self.dev.newCommandQueue()).as_deref()
+    }
+}
+
 fn upload_texture_raw(
     tex: &ProtocolObject<dyn MTLTexture>,
     format: Format,
@@ -750,6 +833,10 @@ fn upload_texture_raw(
         (tex.depth() >> mip).max(1),
     );
     if !transfer_fits_raw("upload_texture", tex, format, mip, [w, h, d], row_pitch, slice_pitch, data.len()) {
+        return;
+    }
+    if tex.storageMode() == MTLStorageMode::Private {
+        stage_texture_raw(tex, None, (mip, slice), [0, 0], [w, h], row_pitch, Stage::Upload(data));
         return;
     }
     let region = MTLRegion {
@@ -790,6 +877,10 @@ fn upload_texture_rows_raw(
         || (rows.end != height && !rows.end.is_multiple_of(block))
         || !transfer_fits_raw("upload_texture_rows", tex, format, mip, [width, rows.len(), 1], row_pitch, data.len(), data.len())
     {
+        return;
+    }
+    if tex.storageMode() == MTLStorageMode::Private {
+        stage_texture_raw(tex, None, (mip, slice), [0, rows.start], [width, rows.len()], row_pitch, Stage::Upload(data));
         return;
     }
     let region = MTLRegion {
@@ -1600,7 +1691,7 @@ impl Metal {
         self.let_go_of_done();
         let buf = self
             .dev
-            .newBufferWithLength_options(count * ENTRY, MTLResourceOptions::StorageModeShared)
+            .newBufferWithLength_options(count * ENTRY, self.buffer_options(MTLResourceOptions::StorageModeShared))
             .ok_or("descriptor heap allocation failed")?;
         let set = if self.residency_sets {
             let d = MTLResidencySetDescriptor::new();
@@ -2433,7 +2524,12 @@ impl ResourceBackend for Metal {
             usage |= MTLTextureUsage::RenderTarget;
         }
         td.setUsage(usage);
-        td.setStorageMode(MTLStorageMode::Shared);
+        td.setStorageMode(if self.private_target(d) {
+            MTLStorageMode::Private
+        } else {
+            MTLStorageMode::Shared
+        });
+        self.apply_texture_hazard(&td);
         let tex = self
             .dev
             .newTextureWithDescriptor(&td)
@@ -2716,6 +2812,10 @@ impl ResourceBackend for Metal {
         if !transfer_fits("read_texture", t, mip, [w, h, d], row_pitch, slice_pitch, out.len()) {
             return;
         }
+        if t.tex.storageMode() == MTLStorageMode::Private {
+            stage_texture_raw(&t.tex, self.stage_queue_ref(), (mip, slice), [0, 0], [w, h], row_pitch, Stage::Read(out));
+            return;
+        }
         let region = MTLRegion {
             origin: MTLOrigin { x: 0, y: 0, z: 0 },
             size: size([w, h, d]),
@@ -2909,9 +3009,13 @@ impl GraphicsBackend for Metal {
         // command buffer starts after the previous one finished, and each encoder after the one
         // before.
         static FENCE_ON_BARRIER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let fence_on_barrier = *FENCE_ON_BARRIER.get_or_init(|| {
-            std::env::var("BAREMETAL_FENCE_ON_BARRIER").as_deref() == Ok("1")
-        });
+        let fence_on_barrier = self.hazard_untracked
+            || *FENCE_ON_BARRIER.get_or_init(|| {
+                std::env::var("BAREMETAL_FENCE_ON_BARRIER").as_deref() == Ok("1")
+            });
+        if self.hazard_untracked && !queue.1.get() {
+            queue.1.set(true);
+        }
         let set_on_queue = queue.1.get();
         let ordered = set_on_queue;
         let order = ordered.then(|| Order::new(&self.dev, fence_on_barrier));
@@ -2982,17 +3086,51 @@ impl GraphicsBackend for Metal {
         let mut wave_has_render = false;
         // Fold within one command buffer only: with `BAREMETAL_PASSES_PER_BUFFER=N` a clear in
         // piece k and its draw in piece k+1 must stay separate (different CBs / owed fills).
-        let fold_clears = self.fold_render_clears && !fence_on_barrier
-            && order.is_none_or(|o| o.single.is_some());
+        // Also safe with `fence_on_barrier` as long as folded passes have no intervening barrier.
+        let fold_clears = self.fold_render_clears
+            && (!fence_on_barrier || order.is_some())
+            && order.is_none_or(|o| o.single.is_some() || fence_on_barrier);
         let store_elide = baremetal_core::switch_on!(baremetal_core::switches::METAL_STORE_ELIDE)
             .then(|| store_elide::plan(&work.passes));
         let mut first_unfolded_pass = 0;
+        let side_on = !self.side_programs.is_empty() && pieces.is_none() && self.samples.borrow().is_none();
+        let mut side_wait: Option<u64> = None;
+        let mut side_moved = false;
         for (n, pass) in work.passes.iter().enumerate() {
             if n < first_unfolded_pass {
                 continue;
             }
+            let barrier_before_side = match pass {
+                Pass::Compute(d) => d.first().is_some_and(|x| x.barrier_before.is_set()),
+                Pass::Render(rp) => rp.barrier_before || wave_has_render,
+                Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => true,
+            };
+            if barrier_before_side
+                && let Some(value) = side_wait.take()
+                && let Some(done) = self.side_done(queue)
+            {
+                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*done), value);
+            }
             compute_barriers::order_before_pass(order, pass, &mut wave_has_render);
+            let next_in_wave = || match work.passes.get(n + 1) {
+                Some(Pass::Compute(d)) => !d.first().is_some_and(|x| x.barrier_before.is_set()),
+                Some(Pass::Render(rp)) => !rp.barrier_before && !wave_has_render,
+                _ => false,
+            };
             let encoded = match pass {
+                Pass::Compute(dispatches)
+                    if side_on && n > 0 && next_in_wave() && self.side_program(dispatches) =>
+                {
+                    let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
+                    match self.encode_on_side(queue, &cb, dispatches, set_on_queue) {
+                        Some((value, encoded)) => {
+                            side_wait = Some(value);
+                            side_moved = true;
+                            encoded
+                        }
+                        None => self.encode_compute(&cb, dispatches, set_on_queue, order, &mut attached_heaps, Vec::new()),
+                    }
+                }
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
                     let pass_guest = if n == 0 { std::mem::take(&mut guest) } else { Vec::new() };
@@ -3018,6 +3156,10 @@ impl GraphicsBackend for Metal {
                         && rp.draws.is_empty()
                         && let Some((offset, draw, loads)) = clear_fold::next_draw(&work.passes[n..])
                         && (per == 0 || n / per == (n + offset) / per)
+                        && (!fence_on_barrier
+                            || work.passes[n + 1..=n + offset]
+                                .iter()
+                                .all(|p| !matches!(p, Pass::Render(r) if r.barrier_before)))
                         && self
                             .encode_render(
                                 &cb,
@@ -3145,6 +3287,11 @@ impl GraphicsBackend for Metal {
                 }
             }
         }
+        if let Some(value) = side_wait.take()
+            && let Some(done) = self.side_done(queue)
+        {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*done), value);
+        }
         // The refused passes' fills, in the GPU's order: after the passes that ran (the order
         // fence above orders each encoder after the one before), before the queue's order event
         // and the fence signals, which a next command buffer may wait for alone (#478). If Metal
@@ -3237,6 +3384,9 @@ impl GraphicsBackend for Metal {
             .pass_timing
             .as_ref()
             .and_then(|t| self.samples.borrow_mut().take().map(|s| (t.sink(&self.dev), s)));
+        let side_go = side_moved
+            .then(|| self.sides.borrow().get(&queue_id).map(|s| (s.go.clone(), s.raised.get())))
+            .flatten();
         let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
@@ -3298,6 +3448,9 @@ impl GraphicsBackend for Metal {
                     }
                 }
                 owed.recover();
+                if let Some((go, value)) = &side_go {
+                    raise_at_least(go, *value);
+                }
             }
             // Fills the GPU could not take, then the events behind them, failed or not (#478).
             owed.completed.store(true, std::sync::atomic::Ordering::Release);
@@ -4348,6 +4501,97 @@ fn release_sets(sets: &[Retained<ProtocolObject<dyn MTLResidencySet>>]) -> u64 {
 
 /// A value above any a command buffer waits for: an event raised to it lets every wait on it pass.
 const STOP_VALUE: u64 = 1 << 62;
+
+pub(crate) struct Side {
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    go: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    done: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    raised: Cell<u64>,
+    pool: Cell<bool>,
+}
+
+fn raise_at_least(event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
+    if event.signaledValue() < value {
+        event.setSignaledValue(value);
+    }
+}
+
+impl Metal {
+    fn side_program(&self, dispatches: &[crate::backend::Dispatch<'_, Metal>]) -> bool {
+        if self.side_programs.is_empty() || dispatches.is_empty() {
+            return false;
+        }
+        if self.side_programs.iter().any(|h| h == "*") {
+            return true;
+        }
+        let names = self.pipe_names.borrow();
+        dispatches.iter().any(|d| {
+            let key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
+            names.get(&key).is_some_and(|name| {
+                let name = name.to_ascii_lowercase();
+                self.side_programs.iter().any(|h| name.contains(h.as_str()))
+            })
+        })
+    }
+
+    fn side_done(&self, queue: &Queue) -> Option<Retained<ProtocolObject<dyn MTLSharedEvent>>> {
+        let key = Retained::as_ptr(&queue.0) as *const u8 as usize;
+        self.sides.borrow().get(&key).map(|s| s.done.clone())
+    }
+
+    fn encode_on_side(
+        &self,
+        queue: &Queue,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        dispatches: &[crate::backend::Dispatch<'_, Metal>],
+        set_on_queue: bool,
+    ) -> Option<(u64, Result<(), String>)> {
+        let key = Retained::as_ptr(&queue.0) as *const u8 as usize;
+        let mut sides = self.sides.borrow_mut();
+        let side = match sides.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(Side {
+                queue: self.dev.newCommandQueue()?,
+                go: track_event(self.dev.newSharedEvent()?),
+                done: track_event(self.dev.newSharedEvent()?),
+                raised: Cell::new(0),
+                pool: Cell::new(false),
+            }),
+        };
+        if set_on_queue && self.pool_sets && !side.pool.get() {
+            let pool = self.pool_set.borrow();
+            let set = pool.as_ref()?;
+            side.queue.addResidencySet(set);
+            side.pool.set(true);
+        }
+        let scb = side.queue.commandBuffer()?;
+        let value = side.raised.get() + 1;
+        cb.encodeSignalEvent_value(ProtocolObject::from_ref(&*side.go), value);
+        scb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*side.go), value);
+        let mut heaps = Vec::new();
+        let encoded = self.encode_compute(&scb, dispatches, set_on_queue, None, &mut heaps, Vec::new());
+        scb.encodeSignalEvent_value(ProtocolObject::from_ref(&*side.done), value);
+        side.raised.set(value);
+        let done = side.done.clone();
+        let handler = block2::RcBlock::new(move |b: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            // SAFETY: Metal passes the command buffer that completed.
+            let b = unsafe { b.as_ref() };
+            if let Some(e) = b.error() {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                    eprintln!("metal: second-queue command buffer failed: {e:?} ({})", e.localizedDescription());
+                }
+                raise_at_least(&done, value);
+            }
+        });
+        // SAFETY: block retained by Metal until completion.
+        unsafe { scb.addCompletedHandler(block2::RcBlock::as_ptr(&handler)) };
+        scb.commit();
+        self.side_moves.set(self.side_moves.get() + 1);
+        frame_time::count(Metric::SidePasses, 1);
+        Some((value, encoded))
+    }
+}
 
 /// Stops the process's GPU work cleanly before it exits: raises every shared event a command
 /// buffer may wait on ([`track_event`]), waits up to `wait` for the command buffers in flight to
@@ -5458,9 +5702,31 @@ impl Metal {
                 }
             },
         );
-        // Every indirect record goes through the gate: the count buffer's limit, and the most
-        // groups a record may ask for. Their words share one buffer.
-        let records = active.iter().filter(|(d, _)| d.indirect.is_some()).count();
+        // Uncounted indirect compute dispatches can dispatch directly from the title buffer
+        // without the gate compute shader or its buffer barrier (`BAREMETAL_DIRECT_INDIRECT_COMPUTE=1`).
+        static DIRECT_INDIRECT_COMPUTE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let direct_indirect = *DIRECT_INDIRECT_COMPUTE.get_or_init(|| {
+            baremetal_core::switches::DIRECT_INDIRECT_COMPUTE.on()
+        });
+        fn direct_indirect_arg<'a>(
+            d: &crate::backend::Dispatch<'a, Metal>,
+            enabled: bool,
+        ) -> Option<(&'a Buffer, usize)> {
+            if !enabled || d.count.is_some() {
+                return None;
+            }
+            let (buf, ptr) = d.indirect?;
+            let off = (ptr as usize).checked_sub(buf.base as usize)?;
+            (off % 4 == 0 && off.checked_add(12).is_some_and(|end| end <= buf.buf.length()))
+                .then_some((buf, off))
+        }
+        let direct_on = direct_indirect && self.gate_stats.is_none();
+        // Every remaining indirect record goes through the gate: the count buffer's limit, and the
+        // most groups a record may ask for. Their words share one buffer.
+        let records = active
+            .iter()
+            .filter(|(d, _)| d.indirect.is_some() && direct_indirect_arg(d, direct_on).is_none())
+            .count();
         let gate_out = if records > 0 { Some(self.gate_buffer(records)?) } else { None };
         let mut gates = 0usize;
         let mut wave_end = 0usize;
@@ -5474,27 +5740,38 @@ impl Metal {
             let barrier_before = before.is_set();
             barriers.encode(&e, barrier_before);
             let pso_key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
-            let gated = if batch_gates {
-                if idx >= wave_end {
-                    let mut end = idx + 1;
-                    while end < active.len() && !active[end].1.is_set() {
-                        end += 1;
-                    }
-                    if let Some(out) = &gate_out {
-                        batch_records.clear();
-                        for &(bd, _) in &active[idx..end] {
-                            if let Some(record) = bd.indirect {
-                                let pipe = Retained::as_ptr(&bd.pipeline.0) as *const u8 as usize as u32;
-                                batch_records.push(GateRecord { count: bd.count, record, words: 3, kind: 2, pipe });
-                            }
-                        }
-                        if !batch_records.is_empty() {
-                            self.encode_gates_into(&e, &batch_records, set_on_queue, (out, gates), None)?;
-                            bound_pso = None;
-                        }
-                    }
-                    wave_end = end;
+            let direct = direct_indirect_arg(d, direct_on);
+            if batch_gates && idx >= wave_end {
+                let mut end = idx + 1;
+                while end < active.len() && !active[end].1.is_set() {
+                    end += 1;
                 }
+                if let Some(out) = &gate_out {
+                    batch_records.clear();
+                    for &(bd, _) in &active[idx..end] {
+                        if let Some(record) = bd.indirect
+                            && direct_indirect_arg(bd, direct_on).is_none()
+                        {
+                            let pipe = Retained::as_ptr(&bd.pipeline.0) as *const u8 as usize as u32;
+                            batch_records.push(GateRecord { count: bd.count, record, words: 3, kind: 2, pipe });
+                        }
+                    }
+                    if !batch_records.is_empty() {
+                        self.encode_gates_into(&e, &batch_records, set_on_queue, (out, gates), None)?;
+                        bound_pso = None;
+                    }
+                }
+                wave_end = end;
+            }
+            let gated = if let Some((buf, off)) = direct {
+                if self.names(buf, set_on_queue) {
+                    let r = ProtocolObject::from_ref(&*buf.buf);
+                    if held.use_changed(r, MTLResourceUsage::Read.0, 0) {
+                        e.useResource_usage(r, MTLResourceUsage::Read);
+                    }
+                }
+                Some((&*buf.buf, off))
+            } else if batch_gates {
                 match (d.indirect, &gate_out) {
                     (Some(_), Some(out)) => {
                         let at = gates * GATE_STRIDE;
@@ -5549,6 +5826,7 @@ impl Metal {
                 },
                 None => e.dispatchThreadgroups_threadsPerThreadgroup(size(d.groups), size(d.threads_per_group)),
             }
+            barriers.note_dispatch(d.heap_access.buffer_only);
             barriers.record_dispatch(barrier_before);
         }
         if let Some(o) = order {
@@ -6070,7 +6348,10 @@ impl Metal {
                 // 12-byte dispatch grid. Root arguments for mesh/object/fragment stay at slot 2.
                 let indirect = d.indirect.map(|(ab, title)| {
                     if self.names(ab, set_on_queue) {
-                        e.useResource_usage_stages(ProtocolObject::from_ref(&*ab.buf), MTLResourceUsage::Read, producer);
+                        let r = ProtocolObject::from_ref(&*ab.buf);
+                        if sent.held.use_changed(r, MTLResourceUsage::Read.0, producer.0) {
+                            e.useResource_usage_stages(r, MTLResourceUsage::Read, producer);
+                        }
                     }
                     match (&gated, gates[k]) {
                         (Some(g), Some(at)) => (&**g, at),
@@ -6126,11 +6407,10 @@ impl Metal {
                 // argument record itself is the shader's draw arguments (D3D12's records are
                 // `IRRuntimeDraw(Indexed)Argument`s and Metal's indirect ones, word for word).
                 if self.names(ab, set_on_queue) {
-                    e.useResource_usage_stages(
-                        ProtocolObject::from_ref(&*ab.buf),
-                        MTLResourceUsage::Read,
-                        first,
-                    );
+                    let r = ProtocolObject::from_ref(&*ab.buf);
+                    if sent.held.use_changed(r, MTLResourceUsage::Read.0, first.0) {
+                        e.useResource_usage_stages(r, MTLResourceUsage::Read, first);
+                    }
                 }
                 // A counted record is read from its gate's buffer.
                 let (args, at) = match (&gated, gates[k]) {
@@ -6149,11 +6429,10 @@ impl Metal {
                     (DrawCall::Indexed { wide, .. }, Some((b, title))) => {
                         set_index_type(&e, &mut sent, if wide { 2 } else { 1 });
                         if self.names(b, set_on_queue) {
-                            e.useResource_usage_stages(
-                                ProtocolObject::from_ref(&*b.buf),
-                                MTLResourceUsage::Read,
-                                MTLRenderStages::Vertex,
-                            );
+                            let r = ProtocolObject::from_ref(&*b.buf);
+                            if sent.held.use_changed(r, MTLResourceUsage::Read.0, MTLRenderStages::Vertex.0) {
+                                e.useResource_usage_stages(r, MTLResourceUsage::Read, MTLRenderStages::Vertex);
+                            }
                         }
                         // SAFETY: both buffers are live; the record's start index counts from `title`.
                         unsafe {
@@ -6233,11 +6512,10 @@ impl Metal {
                     ib = if wide { 2 } else { 1 };
                     set_draw_bytes(&e, &mut sent, &dp, ib);
                     if self.names(b, set_on_queue) {
-                        e.useResource_usage_stages(
-                            ProtocolObject::from_ref(&*b.buf),
-                            MTLResourceUsage::Read,
-                            MTLRenderStages::Vertex,
-                        );
+                        let r = ProtocolObject::from_ref(&*b.buf);
+                        if sent.held.use_changed(r, MTLResourceUsage::Read.0, MTLRenderStages::Vertex.0) {
+                            e.useResource_usage_stages(r, MTLResourceUsage::Read, MTLRenderStages::Vertex);
+                        }
                     }
                     // SAFETY: the index buffer is live and holds `index_count` indices at `off`.
                     unsafe {

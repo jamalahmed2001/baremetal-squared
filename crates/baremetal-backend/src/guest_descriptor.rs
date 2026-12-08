@@ -1,9 +1,24 @@
 //! Wire format shared by the host's descriptor writer and its Metal translator (#46).
 
 pub const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+/// Lower 16 bits of inline CBV (`"vC"`) and shape-interned placed view (`"vP"`) records.
+pub const CBV_TAG_16: u16 = u16::from_le_bytes(*b"vC");
+pub const PLACED_TAG_16: u16 = u16::from_le_bytes(*b"vP");
 /// The console constant-buffer format from the GDK reference.
 pub const CONSTANT_DWORD3: u32 = 0x0002_403C;
 pub type Slot = [u8; 32];
+
+/// True when `tag` (first 4 bytes of a descriptor record) is any host view tag.
+#[inline]
+pub const fn is_view_tag(tag: u32) -> bool {
+    tag == VIEW_TAG || (tag as u16) == CBV_TAG_16 || (tag as u16) == PLACED_TAG_16
+}
+
+/// True when the first 4 bytes of `bytes` carry any host view tag.
+#[inline]
+pub const fn is_view_tag_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && is_view_tag(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
 
 pub fn buffer_dword3(raw: bool) -> u32 {
     // Guess (#46): the console uses 32-bit float format and identity channel selects here.
@@ -48,7 +63,7 @@ pub fn checked_words(words: [u32; 4]) -> [u32; 5] {
 pub fn valid_slot(slot: &Slot) -> bool {
     let tag = u32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]);
     let check = u32::from_le_bytes([slot[12], slot[13], slot[14], slot[15]]);
-    tag == VIEW_TAG && check != 0 && check == check_word(&slot[16..])
+    is_view_tag(tag) && check != 0 && check == check_word(&slot[16..])
 }
 
 /// The address and byte length encoded by the V#.

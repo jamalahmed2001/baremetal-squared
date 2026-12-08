@@ -310,6 +310,236 @@ pub fn build_fast_into(maps: &[Mapping], pairs: &mut Pairs, first: u32, words: &
     }
 }
 
+/// Incrementally updates an existing page table `words` (built for `first`) over only the title
+/// address `ranges` reported by `PoolTable::changed_since`, querying mappings on demand without
+/// cloning the full `PoolTable` mapping list. Returns `true` if any word changed.
+pub fn patch_ranges_with_lookup(
+    mut lookup: impl FnMut(u64) -> Option<Mapping>,
+    pairs: &mut Pairs,
+    first: u32,
+    words: &mut Vec<u32>,
+    ranges: &[(usize, usize)],
+) -> bool {
+    if words.len() < LEVEL_1 + BLOCK {
+        return false;
+    }
+    let null = pair_index(first, 0);
+    let mut changed = false;
+    let mut last: Option<(PairKey, Option<u32>)> = None;
+    for &(r_start, r_end) in ranges {
+        if r_start >= r_end {
+            continue;
+        }
+        let from = (r_start as u64) & !(PAGE - 1);
+        let end = (r_end as u64).next_multiple_of(PAGE).min(1u64 << 40);
+        if from >= end {
+            continue;
+        }
+        let mut page = from;
+        while page < end {
+            let (span_end, pair_word, base_word) = if let Some(m) = lookup(page)
+                && page.saturating_add(PAGE) <= m.at.saturating_add(m.len)
+            {
+                let pool_at = m.offset + (page - m.at);
+                let pool_avail = m.pool_len.saturating_sub(pool_at);
+                if pool_avail < PAGE {
+                    (page + PAGE, null, 0)
+                } else {
+                    let chunk = pool_at / CHUNK;
+                    let key = PairKey {
+                        pool: m.pool,
+                        base: m.base,
+                        len: m.pool_len,
+                        chunk,
+                    };
+                    let pair = match last {
+                        Some((k, p)) if k == key => p,
+                        _ => {
+                            let p = pairs.pair(key);
+                            last = Some((key, p));
+                            p
+                        }
+                    };
+                    let next_chunk = (chunk + 1) * CHUNK;
+                    let pages_in_chunk = (next_chunk - pool_at).div_ceil(PAGE);
+                    let max_m_end = (m.at + m.len) & !(PAGE - 1);
+                    let max_p_end = page.saturating_add(pool_avail & !(PAGE - 1));
+                    let se = page
+                        .saturating_add(pages_in_chunk.saturating_mul(PAGE))
+                        .min(max_m_end)
+                        .min(max_p_end)
+                        .min(end)
+                        .max(page + PAGE);
+                    match pair {
+                        Some(p) => (
+                            se,
+                            pair_index(first, p),
+                            (m.at as u32)
+                                .wrapping_add((chunk * CHUNK) as u32)
+                                .wrapping_sub(m.offset as u32),
+                        ),
+                        None => (se, null, 0),
+                    }
+                }
+            } else {
+                (page + PAGE, null, 0)
+            };
+            while page < span_end {
+                let l1 = (page >> 28) as usize;
+                let l1_end = (((l1 as u64) + 1) << 28).min(span_end);
+                if words[l1] == 0 {
+                    if pair_word == null && base_word == 0 {
+                        page = l1_end;
+                        continue;
+                    }
+                    words[l1] = (words.len() - LEVEL_1) as u32 / BLOCK as u32;
+                    let start = words.len();
+                    words.resize(start + BLOCK, 0);
+                    if null != 0 {
+                        for dst in words[start..].chunks_exact_mut(2) {
+                            dst[0] = null;
+                        }
+                    }
+                    changed = true;
+                }
+                let start_slot = (page >> 16) as usize & 0xFFF;
+                let n_pages = ((l1_end - page) >> 16) as usize;
+                let at = LEVEL_1 + words[l1] as usize * BLOCK + 2 * start_slot;
+                for dst in words[at..at + 2 * n_pages].chunks_exact_mut(2) {
+                    if dst[0] != pair_word || dst[1] != base_word {
+                        dst[0] = pair_word;
+                        dst[1] = base_word;
+                        changed = true;
+                    }
+                }
+                page = l1_end;
+            }
+        }
+    }
+    changed
+}
+
+/// Incrementally updates an existing page table `words` (built for `first`) over only the title
+/// address `ranges` reported by `PoolTable::changed_since`. Returns `true` if any word changed.
+pub fn patch_ranges_into(
+    maps: &[Mapping],
+    pairs: &mut Pairs,
+    first: u32,
+    words: &mut Vec<u32>,
+    ranges: &[(usize, usize)],
+) -> bool {
+    if words.len() < LEVEL_1 + BLOCK {
+        build_fast_into(maps, pairs, first, words);
+        return true;
+    }
+    let null = pair_index(first, 0);
+    let mut changed = false;
+    let mut last: Option<(PairKey, Option<u32>)> = None;
+    for &(r_start, r_end) in ranges {
+        if r_start >= r_end {
+            continue;
+        }
+        let from = (r_start as u64) & !(PAGE - 1);
+        let end = (r_end as u64).next_multiple_of(PAGE).min(1u64 << 40);
+        if from >= end {
+            continue;
+        }
+        // Maps are sorted by `at` (from BTreeMap in PoolTable::mappings). Find first overlapping.
+        let mut mi = maps.partition_point(|m| m.at.saturating_add(m.len) <= from);
+        let mut page = from;
+        while page < end {
+            while mi < maps.len() && maps[mi].at.saturating_add(maps[mi].len) <= page {
+                mi += 1;
+            }
+            let (span_end, pair_word, base_word) = if mi < maps.len()
+                && maps[mi].at <= page
+                && page.saturating_add(PAGE) <= maps[mi].at.saturating_add(maps[mi].len)
+            {
+                let m = &maps[mi];
+                let pool_at = m.offset + (page - m.at);
+                let pool_avail = m.pool_len.saturating_sub(pool_at);
+                if pool_avail < PAGE {
+                    (page + PAGE, null, 0)
+                } else {
+                    let chunk = pool_at / CHUNK;
+                    let key = PairKey {
+                        pool: m.pool,
+                        base: m.base,
+                        len: m.pool_len,
+                        chunk,
+                    };
+                    let pair = match last {
+                        Some((k, p)) if k == key => p,
+                        _ => {
+                            let p = pairs.pair(key);
+                            last = Some((key, p));
+                            p
+                        }
+                    };
+                    let next_chunk = (chunk + 1) * CHUNK;
+                    let pages_in_chunk = (next_chunk - pool_at).div_ceil(PAGE);
+                    let max_m_end = (m.at + m.len) & !(PAGE - 1);
+                    let max_p_end = page.saturating_add(pool_avail & !(PAGE - 1));
+                    let se = page
+                        .saturating_add(pages_in_chunk.saturating_mul(PAGE))
+                        .min(max_m_end)
+                        .min(max_p_end)
+                        .min(end)
+                        .max(page + PAGE);
+                    match pair {
+                        Some(p) => (
+                            se,
+                            pair_index(first, p),
+                            (m.at as u32)
+                                .wrapping_add((chunk * CHUNK) as u32)
+                                .wrapping_sub(m.offset as u32),
+                        ),
+                        None => (se, null, 0),
+                    }
+                }
+            } else {
+                let next_at = if mi < maps.len() {
+                    maps[mi].at.next_multiple_of(PAGE).min(end)
+                } else {
+                    end
+                };
+                (next_at.max(page + PAGE), null, 0)
+            };
+            while page < span_end {
+                let l1 = (page >> 28) as usize;
+                let l1_end = (((l1 as u64) + 1) << 28).min(span_end);
+                if words[l1] == 0 {
+                    if pair_word == null && base_word == 0 {
+                        page = l1_end;
+                        continue;
+                    }
+                    words[l1] = (words.len() - LEVEL_1) as u32 / BLOCK as u32;
+                    let start = words.len();
+                    words.resize(start + BLOCK, 0);
+                    if null != 0 {
+                        for dst in words[start..].chunks_exact_mut(2) {
+                            dst[0] = null;
+                        }
+                    }
+                    changed = true;
+                }
+                let start_slot = (page >> 16) as usize & 0xFFF;
+                let n_pages = ((l1_end - page) >> 16) as usize;
+                let at = LEVEL_1 + words[l1] as usize * BLOCK + 2 * start_slot;
+                for dst in words[at..at + 2 * n_pages].chunks_exact_mut(2) {
+                    if dst[0] != pair_word || dst[1] != base_word {
+                        dst[0] = pair_word;
+                        dst[1] = base_word;
+                        changed = true;
+                    }
+                }
+                page = l1_end;
+            }
+        }
+    }
+    changed
+}
+
 /// A root SRV or UAV address as the translator's root views want it (`emit`, "Root SRVs and root
 /// UAVs"): the heap index of the view pair's SRV (the UAV is the next entry) and the byte offset of
 /// the address in the view. The first containing mapping wins. An unmapped address gets the null

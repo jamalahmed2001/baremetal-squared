@@ -181,11 +181,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         images.of.remove(&index);
                     }
                     pending.remove(&index);
-                    mirrored.insert(index, self.quick_stamp(record, memory, epoch, key));
+                    let mut stamp = self.quick_stamp(record, memory, epoch, key);
+                    stamp.range = (size > 0).then_some((addr, u64::from(size)));
+                    mirrored.insert(index, stamp);
                     self.count_quick(record, None, constant);
                 }
                 Quick::Nothing { kind: reason, .. }
-                    if record[..4] != baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes()
+                    if !crate::descriptor::is_view_record(record)
                         || !snapshots.as_ref().is_some_and(|c| c.contains_key(&record)) =>
                 {
                     let previous = mirrored.remove(&index);
@@ -197,7 +199,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let already_zeroed = previous.is_none()
                         && zero_nothing
                         && prev_pending.is_some_and(|(old_record, ..)| {
-                            old_record[..4] != baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes()
+                            !crate::descriptor::is_view_record(old_record)
                         });
                     if !already_zeroed {
                         tables(index, kind);
@@ -338,8 +340,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     ) -> MirrorStamp {
         MirrorStamp {
             record,
-            memory,
+            memory: Cell::new(memory),
             fixed_null: false,
+            null_kind: 0,
+            memory_free: false,
+            range: None,
             quick_buffer: true,
             resources: key.map(|key| (key, self.resource_version(key))),
             epoch: Cell::new(epoch),
@@ -380,7 +385,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let words = b
                     .words
                     .or_else(|| self.backend.buffer_words(&b.buf, b.ptr, size));
-                (words, Some(self.quick_stamp(record, memory, epoch, key)))
+                let mut stamp = self.quick_stamp(record, memory, epoch, key);
+                stamp.range = (size > 0).then_some((addr, u64::from(size)));
+                (words, Some(stamp))
             }
             Quick::Nothing { .. }
                 if !self.cache_mirrors || !self.mirror_cache.borrow().contains_key(&record) =>

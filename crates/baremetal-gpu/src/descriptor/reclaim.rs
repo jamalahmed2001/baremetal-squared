@@ -275,6 +275,8 @@ mod tests {
             by_resource: Default::default(),
             free: Vec::new(),
             reclaim: Marks::new(),
+            placed_shapes: Vec::new(),
+            placed_index: Default::default(),
         };
         for (i, v) in views.iter().enumerate() {
             t.list.push((v.clone(), 1));

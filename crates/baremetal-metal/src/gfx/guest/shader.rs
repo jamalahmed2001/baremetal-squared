@@ -60,7 +60,7 @@ kernel void translate_guest(device const JobEntry *job [[buffer(0)]],
                             uint id [[thread_position_in_grid]]) {
     uint index = job[id].index, stride = 0;
     device const uint *slot = job[id].slot;
-    if (slot[0] != VIEW_TAG || slot[3] != (fnv32((device const uchar *)(slot + 4)) | 1u)) {
+    if ((slot[0] != VIEW_TAG && (slot[0] & 0xFFFFu) != CBV_TAG_16 && (slot[0] & 0xFFFFu) != PLACED_TAG_16) || slot[3] != (fnv32((device const uchar *)(slot + 4)) | 1u)) {
         if (p.flags & 1u) shadow[id] = {};
         return;
     }

@@ -348,6 +348,9 @@ metrics! {
     Texbuf => ("texbuf", Ms),
     CopyBack => ("copy_back", Ms),
     CopyBackBytes => ("copy_back_bytes", Count),
+    PrivateStage => ("private_stage", Ms),
+    PrivateStages => ("private_stages", Count),
+    SidePasses => ("side_passes", Count),
 }
 
 impl Metric {

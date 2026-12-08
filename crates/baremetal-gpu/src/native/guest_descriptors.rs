@@ -5,7 +5,8 @@ use super::*;
 use baremetal_backend::guest_descriptor::GuestDifferenceKind;
 pub(in crate::native) use baremetal_backend::guest_descriptor::Slot;
 use baremetal_backend::guest_descriptor::{
-    GuestCompactEntry, GuestCompactJob, GuestEntry, VIEW_TAG, check_word, view_range,
+    GuestCompactEntry, GuestCompactJob, GuestEntry, check_word, is_view_tag, is_view_tag_bytes,
+    view_range,
 };
 
 #[cfg(all(test, target_os = "macos"))]
@@ -112,7 +113,7 @@ impl GuestHeap {
             self.fallback_count -= 1;
             self.guest_fallback.remove(&index);
         }
-        if self.deactivate(index) && tag != VIEW_TAG && mode == PrepMode::On {
+        if self.deactivate(index) && !is_view_tag(tag) && mode == PrepMode::On {
             return GuestClaim::ClearAndCpu;
         }
         GuestClaim::Cpu
@@ -154,7 +155,7 @@ impl GuestHeap {
     pub(super) fn claim_slot(&mut self, index: usize, slot: Slot, mode: PrepMode) -> GuestClaim {
         let tag = u32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]);
         let check = u32::from_le_bytes([slot[12], slot[13], slot[14], slot[15]]);
-        if tag != VIEW_TAG || check == 0 {
+        if !is_view_tag(tag) || check == 0 {
             return self.claim_non_guest(index, tag, mode);
         }
         if self.fallback_count != 0 && self.fallback_bits.contains(index) {
@@ -239,11 +240,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         guest_heap: bool,
     ) -> ([u8; 12], bool, Option<Slot>) {
         if !loads && let Some(bytes) = span {
-            let view_tag = VIEW_TAG.to_le_bytes();
             return (
                 bytes[..12].try_into().expect("12 bytes"),
                 true,
-                (guest_heap && bytes[..4] == view_tag && bytes[12..16] != [0; 4])
+                (guest_heap && is_view_tag_bytes(&bytes[..4]) && bytes[12..16] != [0; 4])
                     .then(|| bytes.try_into().expect("32 bytes")),
             );
         }
@@ -254,7 +254,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 // SAFETY: caller verified the live heap's readability and `index < heap.count`.
                 let head = unsafe { ptr.cast::<[u8; 16]>().read_volatile() };
                 let record: [u8; 12] = head[..12].try_into().expect("12 bytes");
-                let slot = (head[..4] == VIEW_TAG.to_le_bytes() && head[12..16] != [0; 4]).then(|| {
+                let slot = (is_view_tag_bytes(&head[..4]) && head[12..16] != [0; 4]).then(|| {
                     // SAFETY: `index < heap.count` guarantees bytes 16..32 are within the same live slot.
                     let tail = unsafe { ptr.cast::<[u8; 16]>().add(1).read_volatile() };
                     let mut slot = [0u8; 32];
@@ -264,7 +264,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 });
                 return (record, true, slot);
             } else if let Some(slot) = self.read_guest_slot(heap, index, false) {
-                let is_guest = slot[..4] == VIEW_TAG.to_le_bytes() && slot[12..16] != [0; 4];
+                let is_guest = is_view_tag_bytes(&slot[..4]) && slot[12..16] != [0; 4];
                 return (
                     slot[..12].try_into().expect("12 bytes"),
                     true,
@@ -676,7 +676,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let record = entry.slot[..12].try_into().expect("record");
             let nothing = match views.get(record) {
                 Err(err) => Nothing::of(err),
-                Ok(view) => Nothing::undecoded(view, &resources),
+                Ok(view) => Nothing::undecoded(&view, &resources),
             };
             let index = entry.index as usize;
             match nothing {

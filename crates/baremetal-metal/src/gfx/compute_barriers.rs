@@ -47,9 +47,13 @@ pub(super) enum Mode {
 }
 
 pub(super) struct ComputeBarriers {
+    mode: Mode,
     enabled: bool,
     scope: MTLBarrierScope,
     verify_diff: bool,
+    pass_buffer_only: bool,
+    textures_dirty: std::cell::Cell<bool>,
+    last_scope: std::cell::Cell<MTLBarrierScope>,
 }
 
 impl ComputeBarriers {
@@ -84,16 +88,19 @@ impl ComputeBarriers {
     }
 
     fn for_pass(mode: Mode, enabled: bool, buffer_only: bool) -> Self {
-        // Gates use only buffers. Requiring the entire encoder to use only buffers
-        // also covers reads before later writes and aliases through texture views.
+        let scope = if buffer_only && matches!(mode, Mode::Narrow) {
+            MTLBarrierScope::Buffers
+        } else {
+            MTLBarrierScope::Buffers | MTLBarrierScope::Textures
+        };
         Self {
+            mode,
             enabled,
-            scope: if buffer_only && matches!(mode, Mode::Narrow) {
-                MTLBarrierScope::Buffers
-            } else {
-                MTLBarrierScope::Buffers | MTLBarrierScope::Textures
-            },
+            scope,
             verify_diff: buffer_only && matches!(mode, Mode::Verify),
+            pass_buffer_only: buffer_only,
+            textures_dirty: std::cell::Cell::new(false),
+            last_scope: std::cell::Cell::new(scope),
         }
     }
 
@@ -103,7 +110,24 @@ impl ComputeBarriers {
         before: bool,
     ) {
         if self.enabled && before {
-            encoder.memoryBarrierWithScope(self.scope);
+            let narrow = matches!(self.mode, Mode::Narrow)
+                && (self.pass_buffer_only || !self.textures_dirty.get());
+            let scope = if narrow {
+                MTLBarrierScope::Buffers
+            } else {
+                MTLBarrierScope::Buffers | MTLBarrierScope::Textures
+            };
+            self.last_scope.set(scope);
+            if !narrow {
+                self.textures_dirty.set(false);
+            }
+            encoder.memoryBarrierWithScope(scope);
+        }
+    }
+
+    pub(super) fn note_dispatch(&self, buffer_only: bool) {
+        if !buffer_only {
+            self.textures_dirty.set(true);
         }
     }
 
@@ -114,7 +138,7 @@ impl ComputeBarriers {
         frame_time::count(Metric::Dispatches, 1);
         frame_time::count(Metric::ComputeDispatches, 1);
         if self.enabled && before {
-            let metric = if self.scope.contains(MTLBarrierScope::Textures) {
+            let metric = if self.last_scope.get().contains(MTLBarrierScope::Textures) {
                 Metric::ComputeBarriersFull
             } else {
                 Metric::ComputeBarriersBuffers

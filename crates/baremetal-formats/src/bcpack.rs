@@ -307,39 +307,53 @@ struct Lane {
 }
 
 impl Lane {
-    /// One step: take the latched byte (header, length or payload) and
-    /// decode at most one symbol.
+    #[cfg(test)]
     fn step(&mut self, t: &Tables) -> Result<(), Error> {
-        if self.phase != 3 {
-            let Some(b) = self.latch.take() else {
-                return Ok(());
-            };
-            self.need = true;
-            match self.phase {
-                0 => {
-                    // The top two bits shrink the alphabet; width >= 3.
-                    let group = self.width - (b >> 6);
-                    self.model = group * 16 + (b & 15);
-                    self.reset = b & 0x10 != 0;
-                    self.long = b & 0x20 != 0;
-                    self.left = 0;
-                    self.phase = 1;
-                }
-                1 if self.long => {
-                    self.left = b.into();
-                    self.phase = 2;
-                }
-                1 => {
-                    self.left = u32::from(b) + 1;
-                    self.phase = 3;
-                }
-                _ => {
-                    self.left = (u32::from(b) << 8 | self.left) + 257;
-                    self.phase = 3;
-                }
-            }
-            return Ok(());
+        if self.phase == 3 {
+            self.step_payload(t);
+        } else {
+            self.step_header();
         }
+        Ok(())
+    }
+
+    /// Parses fragment header / length bytes (phases 0..=2).
+    #[cold]
+    #[inline(never)]
+    fn step_header(&mut self) {
+        let Some(b) = self.latch.take() else {
+            return;
+        };
+        self.need = true;
+        match self.phase {
+            0 => {
+                // The top two bits shrink the alphabet; width >= 3.
+                let group = self.width - (b >> 6);
+                self.model = group * 16 + (b & 15);
+                self.reset = b & 0x10 != 0;
+                self.long = b & 0x20 != 0;
+                self.left = 0;
+                self.phase = 1;
+            }
+            1 if self.long => {
+                self.left = b.into();
+                self.phase = 2;
+            }
+            1 => {
+                self.left = u32::from(b) + 1;
+                self.phase = 3;
+            }
+            _ => {
+                self.left = (u32::from(b) << 8 | self.left) + 257;
+                self.phase = 3;
+            }
+        }
+    }
+
+    /// Hot payload step (phase 3): take the latched byte if `x < LOW` and
+    /// decode at most one symbol.
+    #[inline(always)]
+    fn step_payload(&mut self, t: &Tables) {
         let mut x = self.x;
         if x < LOW
             && let Some(b) = self.latch.take()
@@ -349,11 +363,12 @@ impl Lane {
         }
         self.need = self.left != 0 && self.latch.is_none();
         if x > LOW {
-            let freq = &t.freq[usize::from(self.model)];
-            let start = &t.start[usize::from(self.model)];
+            let m = usize::from(self.model);
+            let freq = &t.freq[m];
+            let start = &t.start[m];
             let slot = x & 0xffff;
             // The bucket: starts are ascending, and 65536 past the model's last.
-            let b = bucket_of(t, self.model, slot);
+            let b = bucket_of(t, m, slot);
             // Bucket 0 holds symbol 0, which owns slots 1 .. f[0] - 1 (slot 0
             // is never used). Bucket b > 0 holds 2^(b-1) symbols of frequency
             // f[b] from start[b] on; offset and frequency are below 2^16, where
@@ -362,7 +377,7 @@ impl Lane {
                 (0, freq[0] - 1, slot.wrapping_sub(1))
             } else {
                 let offset = slot - start[b];
-                let q = ((u64::from(offset) * t.recip[usize::from(self.model)][b]) >> 32) as u32;
+                let q = ((u64::from(offset) * t.recip[m][b]) >> 32) as u32;
                 ((1u32 << (b - 1)) + q, freq[b], offset - q * freq[b])
             };
             self.x = (x >> 16).wrapping_mul(f).wrapping_add(rem);
@@ -379,17 +394,16 @@ impl Lane {
                 self.x = 0;
             }
         }
-        Ok(())
     }
 }
 
 /// The bucket holding `slot` (below 65536): the last whose start is at or
 /// below it. The window table gives the bucket of the window's first slot;
 /// later buckets that start inside the window are stepped over.
-#[inline]
-fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
-    let start = &t.start[usize::from(model)];
-    let mut b = usize::from(t.bucket[usize::from(model)][(slot >> 8) as usize]);
+#[inline(always)]
+fn bucket_of(t: &Tables, model: usize, slot: u32) -> usize {
+    let start = &t.start[model];
+    let mut b = usize::from(t.bucket[model][(slot >> 8) as usize]);
     while start[b + 1] <= slot {
         b += 1;
     }
@@ -428,7 +442,11 @@ fn lanes(
             let bit = 1 << j;
             let before = taken;
             if !lane.stalled {
-                lane.step(t)?;
+                if lane.phase == 3 {
+                    lane.step_payload(t);
+                } else {
+                    lane.step_header();
+                }
             }
             let waiting = lane.out.is_some() && done & bit != 0;
             if lane.need && !waiting && taken < ROUND_BYTES {
@@ -1460,7 +1478,7 @@ mod tests {
                 for slot in 0..1u32 << 16 {
                     let scan = start[1..].iter().filter(|&&s| s <= slot).count();
                     assert_eq!(
-                        bucket_of(&t, model, slot),
+                        bucket_of(&t, usize::from(model), slot),
                         scan,
                         "model {model} slot {slot}"
                     );

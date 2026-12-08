@@ -2,8 +2,9 @@
 
 use super::*;
 use baremetal_backend::guest_descriptor::{
-    CONSTANT_DWORD3, GuestCompactEntry, GuestCompactJob, GuestDifference, GuestDifferenceKind,
-    GuestEntry, GuestFeedback, GuestJob, VIEW_TAG, valid_slot,
+    CBV_TAG_16, CONSTANT_DWORD3, GuestCompactEntry, GuestCompactJob, GuestDifference,
+    GuestDifferenceKind, GuestEntry, GuestFeedback, GuestJob, PLACED_TAG_16, VIEW_TAG,
+    is_view_tag_bytes, valid_slot,
 };
 use baremetal_shader::emit::HEAP_VIEWS;
 use objc2_foundation::NSString;
@@ -172,9 +173,8 @@ impl HeapState {
         let mut state = self.state.borrow_mut();
         state.ensure(last.index as usize + 1);
         state.table = Some((table.clone(), first_pair, pair_end));
-        let view_tag = VIEW_TAG.to_le_bytes();
         for entry in entries {
-            if entry.slot[..4] == view_tag && entry.slot[12..16] != [0; 4] {
+            if is_view_tag_bytes(&entry.slot[..4]) && entry.slot[12..16] != [0; 4] {
                 let index = entry.index as usize;
                 let word = index >> 6;
                 let bit = 1u64 << (index & 63);
@@ -462,7 +462,7 @@ impl Translator {
     fn kernels(&self, metal: &Metal) -> Result<&[Pipeline; 3], &str> {
         self.kernels.get_or_init(|| {
             let source = format!(
-                "#define VIEW_TAG {VIEW_TAG}u\n#define CONSTANT_DWORD3 {CONSTANT_DWORD3}u\n#define HEAP_VIEWS {HEAP_VIEWS}u\n{}",
+                "#define VIEW_TAG {VIEW_TAG}u\n#define CBV_TAG_16 {CBV_TAG_16}u\n#define PLACED_TAG_16 {PLACED_TAG_16}u\n#define CONSTANT_DWORD3 {CONSTANT_DWORD3}u\n#define HEAP_VIEWS {HEAP_VIEWS}u\n{}",
                 shader::SOURCE
             );
             let lib = metal.dev.newLibraryWithSource_options_error(&NSString::from_str(&source), None)

@@ -13,6 +13,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !self.span_prune || self.spans.borrow().len() <= IDLE_SPANS {
             return 0;
         }
+        let frame = crate::frame::current();
+        if self.last_span_prune_frame.get() == Some(frame) {
+            return 0;
+        }
+        self.last_span_prune_frame.set(Some(frame));
+        #[cfg(test)]
+        self.span_prune_runs.set(self.span_prune_runs.get() + 1);
 
         // Descriptor entries can keep resolved addresses between submissions. Honor
         // every tracked span reference regardless of the heap kind. Root views instead

@@ -131,7 +131,7 @@ impl Drop for MissCounter {
 }
 
 pub(super) struct CachedMirror<E> {
-    stamp: Rc<MirrorStamp>,
+    pub(super) stamp: Rc<MirrorStamp>,
     kind: HeapKind,
     entry: E,
     typed: Option<(E, bool)>,
@@ -150,7 +150,7 @@ pub(super) struct CachedMirror<E> {
 
 impl<E> CachedMirror<E> {
     pub(super) fn current_memory(&self, memory: u64) -> bool {
-        self.stamp.fixed_null || self.stamp.memory == memory
+        self.stamp.fixed_null || self.stamp.memory_free || self.stamp.memory.get() == memory
     }
 }
 

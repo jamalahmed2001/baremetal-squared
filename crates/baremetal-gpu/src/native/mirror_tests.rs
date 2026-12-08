@@ -2205,6 +2205,30 @@ fn cached_frame_names_defer_reclamation_of_newly_named_textures() {
     assert!(!f.title.host.knows(old));
 }
 
+/// #1008: with `BAREMETAL_COVERED_CLEAR=0` and `budget.limit == 0`, `give_up_covered()` evicting
+/// an unused covered copy must not keep `names_wanted()` permanently true; it only becomes true
+/// again if a previously evicted key is placed again, and resets once `keep_named()` runs.
+#[test]
+fn covered_clear_off_eviction_does_not_pin_names_wanted() {
+    let mut f = CoveredCopies::new();
+    f.title.covered_clear = false;
+    let old = f.place(0, 32);
+    let _new = f.place(0x800, 16);
+    assert!(f.title.covered.contains_key(&old));
+    f.title.give_up_covered();
+    assert!(f.title.host.any_evicted(), "give_up_covered evicted the unused covered copy");
+    assert!(
+        !f.title.names_wanted(),
+        "names_wanted must stay false with covered_clear=false and budget off"
+    );
+
+    // Re-placing the evicted key requests one names pass, which then clears the flag.
+    f.title.texture_placed(f.memory.as_ptr() as u64, old, 1, 32 * 32 * 4);
+    assert!(f.title.names_wanted(), "re-placing an evicted key requests a names pass");
+    let _ = f.title.keep_named(std::iter::empty::<&NativeList<Recording>>());
+    assert!(!f.title.names_wanted(), "flag clears after keep_named runs");
+}
+
 #[test]
 fn covered_clear_keeps_a_copy_held_by_a_recorded_list() {
     let mut f = CoveredCopies::new();
@@ -4638,6 +4662,40 @@ fn idle_span_buffers_prune_oldest_unreferenced_and_leave_mirror_cache() {
     h.submissions.set(3);
     h.refresh_spans();
     assert!(span1_weak.upgrade().is_none(), "retired span and mirror_cache entry are released after work completes");
+}
+
+/// #1005: once `spans.len() > IDLE_SPANS`, repeated `refresh_spans()` calls within the same frame
+/// must not rebuild the shown-span set and scan every span on every refresh.
+#[test]
+fn idle_span_pruning_runs_at_most_once_per_frame() {
+    let mut h = NativeHost::new(Recording::default());
+    h.span_prune = true;
+    let pool_a = PoolInfo { id: 1, base: 0x1000_0000, len: 0x1_0000, memory_entry: None };
+    let pool_b = PoolInfo { id: 2, base: 0x2000_0000, len: 0x1_0000, memory_entry: None };
+    const STRIDE: usize = 0x2_0000;
+    const TOTAL: usize = super::IDLE_SPANS + 4;
+    for i in 0..TOTAL {
+        let va = 0x6_0000_0000usize + i * STRIDE;
+        h.memory.mapped(va, 0x1_0000, &pool_a, 0);
+        h.memory.mapped(va + 0x1_0000, 0x1_0000, &pool_b, 0);
+        // Touch every span in submission 1 so none are eligible to be pruned when `now == 1`.
+        h.submissions.set(1);
+        h.resolve(va as u64, STRIDE as u64).unwrap();
+    }
+    assert!(h.spans.borrow().len() > super::IDLE_SPANS);
+
+    h.refresh_spans();
+    h.refresh_spans();
+    h.refresh_spans();
+    assert_eq!(h.span_prune_runs.get(), 1, "prune_idle_spans must run at most once per frame");
+
+    // Advancing to a new frame allows pruning to run once again.
+    h.last_span_prune_frame
+        .set(Some(crate::frame::current().wrapping_sub(1)));
+    h.submissions.set(2);
+    h.refresh_spans();
+    assert_eq!(h.span_prune_runs.get(), 2, "prune_idle_spans runs again on the next frame");
+    assert_eq!(h.spans.borrow().len(), super::IDLE_SPANS);
 }
 
 #[test]

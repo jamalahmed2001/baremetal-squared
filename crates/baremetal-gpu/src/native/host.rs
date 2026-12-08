@@ -230,6 +230,10 @@ enum Quick {
     /// A plain buffer view (constant buffer or raw / structured view that needs no typed view):
     /// its title range, the resource its stamp follows, and its address and stride words.
     Buffer { addr: u64, size: u32, key: Option<usize>, constant: bool, words: Option<([u32; 8], u32)> },
+    /// A null buffer view (`addr == 0`): writes the shared null view without general-path decode.
+    Null { fixed: bool, key: Option<usize>, words: Option<([u32; 8], u32)> },
+    /// A null image view (`resource == 0`): clears the slot without general-path decode.
+    ImageNull { key: Option<usize> },
 }
 
 /// Why a record decodes to nothing (the kinds of `miss_unknown` before the third pass).
@@ -343,6 +347,10 @@ pub struct NativeHost<B: DescriptorBackend> {
     #[allow(clippy::type_complexity)]
     retired_tables: RefCell<Vec<(u64, Option<u64>, Rc<Pages<B>>)>>,
     memory_table_words_len: RefCell<HashMap<u64, usize>>,
+    /// Per-`memory` generation cache of `PoolTable::changed_since(old_gen)` results,
+    /// avoiding repeated PoolTable lock + Vec allocations when adjacent slots carry different old gens.
+    #[allow(clippy::type_complexity)]
+    changed_since_cache: RefCell<(u64, HashMap<u64, Option<Vec<(usize, usize)>>>)>,
     twin_fast: super::command_verify::PrepMode,
     last_pool: PoolHit<B::Buffer>,
     release_generation: Cell<u64>,
@@ -404,6 +412,11 @@ pub struct NativeHost<B: DescriptorBackend> {
     retired_spans: RefCell<std::collections::VecDeque<RetiredSpan<B::Buffer>>>,
     /// The pool-table generation [`Self::refresh_spans`] last ran for.
     span_generation: std::cell::Cell<u64>,
+    /// The frame [`Self::prune_idle_spans`] last ran in (#1005: avoid re-scanning all heaps on
+    /// every refresh within the same frame once spans exceed `IDLE_SPANS`).
+    pub(super) last_span_prune_frame: std::cell::Cell<Option<u64>>,
+    #[cfg(test)]
+    pub(super) span_prune_runs: std::cell::Cell<u64>,
     /// Span buffers made so far (each gets the next number as its version).
     spans_made: std::cell::Cell<u64>,
     /// [`Self::spans_made`] when [`Self::refresh_spans`] last looked through the entries that show
@@ -774,8 +787,9 @@ impl<B: PresentBackend + DescriptorBackend> super::title::Title<B> {
             } else {
                 record_at(handle)
             };
-            let Ok(&(View::Shader(key, _) | View::Unordered(key, ..))) = crate::descriptor::view_records().get(record) else {
-                continue;
+            let key = match crate::descriptor::view_records().get(record).as_deref() {
+                Ok(&(View::Shader(key, _) | View::Unordered(key, ..))) => key,
+                _ => continue,
             };
             if self.pending.get(&key).is_some_and(|info| {
                 !info.render_target() && info.desc().is_some_and(|desc| {
@@ -804,9 +818,18 @@ pub(crate) fn same_record(a: &[u8; 12], b: &[u8; 12]) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MirrorStamp {
     record: [u8; 12],
-    memory: u64,
+    memory: Cell<u64>,
     /// An address-only buffer record naming zero cannot change without a record rewrite.
     fixed_null: bool,
+    /// Exact null representation currently written in the GPU descriptor slot:
+    /// 0 = non-null/unknown, 1 = buffer null (`null_view`), 2 = cleared image null (`[0; 3]`).
+    null_kind: u8,
+    /// True when the entry does not depend on PoolTable mappings (samplers, null images,
+    /// and non-placed registered textures whose host texture is tracked by `resources`).
+    memory_free: bool,
+    /// Title address range `(addr, len)` when the entry resolves directly through PoolTable,
+    /// so unrelated PoolTable generation bumps revalidate via `changed_since` without remirroring.
+    range: Option<(u64, u64)>,
     /// The quick path cleared the slot's auxiliary view state when publishing this stamp.
     quick_buffer: bool,
     /// The single key this view names and its version. None uses the global epoch instead
@@ -932,6 +955,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             memory_table_scratch: RefCell::default(),
             retired_tables: RefCell::default(),
             memory_table_words_len: RefCell::default(),
+            changed_since_cache: RefCell::new((u64::MAX, HashMap::default())),
             twin_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::TWIN_FAST),
             last_pool: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
@@ -961,6 +985,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             retired_spans: RefCell::default(),
             // Not a generation the table has: the first submission checks.
             span_generation: std::cell::Cell::new(u64::MAX),
+            last_span_prune_frame: std::cell::Cell::new(None),
+            #[cfg(test)]
+            span_prune_runs: std::cell::Cell::new(0),
             spans_made: std::cell::Cell::new(0),
             // Not a count the host has had: the first look goes through them.
             spans_looked: std::cell::Cell::new(u64::MAX),
@@ -1482,7 +1509,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return;
         }
         self.mirror_cache.borrow_mut().retain(|record, c| {
-            let keep = c.current_memory(generation);
+            let keep = self.memory_untouched(&c.stamp, generation);
             self.note_cache_removal(*record, keep);
             keep
         });
@@ -2375,7 +2402,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     #[cfg(target_os = "macos")]
     pub(crate) fn entry_texture(&self, heap: &NativeHeap<B>, index: usize) -> Option<(usize, Option<(u64, [u32; 14])>)> {
         let record = self.entry_record(heap, index);
-        if &record[..4] != b"vVIE" {
+        if !crate::descriptor::is_view_record(record) {
             return None;
         }
         // Read in place (#13): the view table's lock is dropped before the resource is asked.
@@ -2475,10 +2502,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
     #[cfg(target_os = "macos")]
     pub(crate) fn entry_buffer(&self, heap: &NativeHeap<B>, index: usize) -> Option<(u64, u32)> {
         let rec = self.entry_record(heap, index);
-        if &rec[..4] != b"vVIE" {
+        if !crate::descriptor::is_view_record(rec) {
             return None;
         }
-        self.view_buffer(crate::descriptor::view_records().get(rec).ok()?)
+        self.view_buffer(crate::descriptor::view_records().get(rec).ok().as_deref()?)
     }
 
     /// Title address and byte length of the buffer `view` shows ([`Self::entry_buffer`] for a
@@ -2741,12 +2768,56 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         MirrorStamp {
             record,
-            memory,
+            memory: Cell::new(memory),
             fixed_null: false,
+            null_kind: 0,
+            memory_free: false,
+            range: None,
             quick_buffer: false,
             resources: key.map(|key| (key, self.resource_version(key))),
             epoch: Cell::new(epoch),
         }
+    }
+
+    /// True when `stamp`'s PoolTable dependency is still valid at `memory`, revalidating
+    /// range-tracked buffer stamps against the cached `PoolTable::changed_since` log.
+    fn memory_untouched(&self, stamp: &MirrorStamp, memory: u64) -> bool {
+        if stamp.fixed_null || stamp.memory_free {
+            return true;
+        }
+        let old = stamp.memory.get();
+        if old == memory {
+            return true;
+        }
+        let Some((addr, len)) = stamp.range else {
+            return false;
+        };
+        if len == 0 {
+            return false;
+        }
+        let end = addr.saturating_add(len);
+        let mut cache = self.changed_since_cache.borrow_mut();
+        if cache.0 != memory {
+            cache.0 = memory;
+            cache.1.clear();
+        }
+        let ranges = cache.1.entry(old).or_insert_with(|| {
+            if memory == self.memory.generation() {
+                self.memory.changed_since(old)
+            } else {
+                None
+            }
+        });
+        let Some(ranges) = ranges.as_deref() else {
+            return false;
+        };
+        for &(r_start, r_end) in ranges {
+            if (r_start as u64) < end && addr < (r_end as u64) {
+                return false;
+            }
+        }
+        stamp.memory.set(memory);
+        true
     }
 
     /// Fast path shared by device writes and table checks. Keep the pool generation for every
@@ -2765,7 +2836,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if stamp.fixed_null {
             return true;
         }
-        if stamp.memory != memory {
+        if !self.memory_untouched(stamp, memory) {
             return false;
         }
         if stamp.epoch.get() == epoch {
@@ -3149,7 +3220,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if readable {
                 // SAFETY: caller verified heap readability and `index < heap.count`.
                 let head = unsafe { ptr.cast::<[u8; 16]>().read_volatile() };
-                (head[..4] == baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes()
+                (baremetal_backend::guest_descriptor::is_view_tag_bytes(&head[..4])
                     && head[12..16] != [0; 4])
                     .then(|| {
                         // SAFETY: `index < heap.count` guarantees bytes 16..32 are live.
@@ -3181,7 +3252,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let resources = self.resources.borrow();
                 // The view table's lock is held for the decode alone, never across a write.
                 let views = crate::descriptor::view_records();
-                Self::classify(views.get(record), &resources)
+                let need_tables = heap.addresses.borrow().is_some() || heap.strides.borrow().is_some();
+                Self::classify(views.get(record).as_deref().map_err(|&e| e), &resources, need_tables)
             };
             if let Some(done) = self.mirror_quick(&heap, index, record, quick, memory, epoch) {
                 return done;
@@ -3234,7 +3306,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         if !same_record(&record, want) {
                             continue;
                         }
-                        let slot = (head[..4] == view_tag && head[12..16] != [0; 4]).then(|| {
+                        let slot = (baremetal_backend::guest_descriptor::is_view_tag_bytes(&head[..4])
+                            && head[12..16] != [0; 4])
+                            .then(|| {
                             // SAFETY: `*index < heap.count` guarantees bytes 16..32 are live.
                             let tail =
                                 unsafe { (*handle as *const [u8; 16]).add(1).read_volatile() };
@@ -3327,14 +3401,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 kind: Nothing::Empty,
                                 words: Some(([0; 8], 0)),
                             }
-                        } else if record[..4] != view_tag {
+                        } else if !crate::descriptor::is_view_record(record) {
                             Quick::Nothing {
                                 kind: Nothing::Foreign,
                                 words: Some(([0; 8], 0)),
                             }
                         } else {
                             let views = views.get_or_insert_with(crate::descriptor::view_records);
-                            Self::classify(views.get(record), &resources)
+                            Self::classify(views.get(record).as_deref().map_err(|&e| e), &resources, true)
                         }
                     })
                 })
@@ -3444,6 +3518,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn classify(
         view: Result<&crate::descriptor::View, crate::descriptor::RecordError>,
         resources: &CacheMap<usize, Res<Rc<B::Texture>>>,
+        need_tables: bool,
     ) -> Quick {
         let view = match view {
             Ok(view) => view,
@@ -3454,7 +3529,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // `mirror_quick`, outside the lock.
             None => Quick::Nothing { kind: Nothing::undecoded(view, resources), words: None },
             Some(Decoded::Buffer { addr, size }) if addr != 0 && typed_buffer(view, resources).is_none() => {
-                let words = Some((super::descriptors::buffer_words(view, |r| super::descriptors::registered_buffer(resources, r)).map_or([0; 8], |w| [w[0], w[1], w[2], w[3], 0, 0, 0, 0]), super::descriptors::stride_word(view, resources)));
+                let words = need_tables.then(|| (super::descriptors::buffer_words(view, |r| super::descriptors::registered_buffer(resources, r)).map_or([0; 8], |w| [w[0], w[1], w[2], w[3], 0, 0, 0, 0]), super::descriptors::stride_word(view, resources)));
                 use crate::descriptor::View;
                 // As `stamp_of`: a view of a buffer object follows that object's version.
                 let key = match view {
@@ -3462,6 +3537,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     _ => None,
                 };
                 Quick::Buffer { addr, size, key, constant: matches!(view, View::Constant(..)), words }
+            }
+            Some(Decoded::Buffer { addr: 0, .. }) => {
+                use crate::descriptor::View;
+                let key = match view {
+                    View::Shader(r, _) | View::Unordered(r, 0, _) => Some(*r),
+                    _ => None,
+                };
+                Quick::Null {
+                    fixed: matches!(view, View::Constant(..) | View::Placed(..)),
+                    key,
+                    words: Some(([0; 8], 0)),
+                }
+            }
+            Some(Decoded::Image { resource: 0, .. }) => {
+                use crate::descriptor::View;
+                let key = match view {
+                    View::Shader(r, _) | View::Unordered(r, 0, _) => Some(*r),
+                    _ => None,
+                };
+                Quick::ImageNull { key }
             }
             Some(_) => Quick::General,
         }
@@ -3490,8 +3585,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut to_clear = std::mem::take(&mut *self.guest_clear.borrow_mut());
         to_clear.clear();
         let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes();
+        let need_tables = heap.addresses.borrow().is_some() || heap.strides.borrow().is_some();
         for index in indices {
             let (record, _, guest) = record_of(index);
+            let mut cleared_guest = false;
             if let Some(guest_state) = guest_state.as_deref_mut() {
                 let claim = match guest {
                     Some(slot) => guest_state.claim_slot(index, slot, self.guest_mode),
@@ -3510,7 +3607,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                         continue;
                     }
-                    GuestClaim::ClearAndCpu => to_clear.push(index),
+                    GuestClaim::ClearAndCpu => {
+                        to_clear.push(index);
+                        cleared_guest = true;
+                    }
                     GuestClaim::Cpu => {}
                 }
             }
@@ -3519,18 +3619,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     same_record(&stamp.record, &record)
                         && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
                 }
-                None => same_record(&record, &[0; 12]),
+                None => !cleared_guest && same_record(&record, &[0; 12]),
             };
-            if !current
-                && pending.get(&index)
-                    != Some(&(record, dependencies.memory, dependencies.resources))
-            {
+            let pending_current = !cleared_guest
+                && pending.get(&index).is_some_and(|&(rec, mem, res)| {
+                    (!crate::descriptor::is_view_record(rec) && !crate::descriptor::is_view_record(record))
+                        || (same_record(&rec, &record)
+                            && mem == dependencies.memory
+                            && res == dependencies.resources)
+                });
+            if !current && !pending_current {
                 let kind = if record == [0; 12] {
                     Quick::Nothing {
                         kind: Nothing::Empty,
                         words: Some(([0; 8], 0)),
                     }
-                } else if record[..4] != view_tag {
+                } else if !crate::descriptor::is_view_record(record) {
                     Quick::Nothing {
                         kind: Nothing::Foreign,
                         words: Some(([0; 8], 0)),
@@ -3538,11 +3642,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 } else {
                     let views = views.get_or_insert_with(crate::descriptor::view_records);
                     let view = views.get(record);
-                    let kind = Self::classify(view, &resources);
+                    let kind = Self::classify(view.as_deref().map_err(|&e| e), &resources, need_tables);
                     if let Quick::Nothing { words: None, .. } = kind
                         && let (Some(saved), Ok(view)) = (saved.as_deref_mut(), view)
                     {
-                        saved.push((index, view.clone()));
+                        saved.push((index, view.into_owned()));
                     }
                     kind
                 };
@@ -3587,7 +3691,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 // Read in place (#13): neither takes a lock of the view table.
                 let views = crate::descriptor::view_records();
                 let view = views.get(record).ok();
-                (self.address_words(view), self.stride_word(view))
+                (self.address_words(view.as_deref()), self.stride_word(view.as_deref()))
             });
             if let Some(pages) = &*addresses { pages.write_at(8 * index, &address); }
             // No texture view takes this path: no minimum LOD clamp.
@@ -3598,7 +3702,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Quick::Nothing { kind, words } => {
                 // A snapshot of the record replays in the general path (a view whose resource
                 // the title is still releasing).
-                if record[..4] == baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes()
+                if crate::descriptor::is_view_record(record)
                     && self.cache_mirrors
                     && self.mirror_cache.borrow().contains_key(&record)
                 {
@@ -3608,6 +3712,80 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 tables(words);
                 self.count_quick(record, Some(kind), false);
                 Some(Ok(false))
+            }
+            Quick::Null { fixed, key, words } => {
+                let already_buffer_null = heap.addresses.borrow().is_none()
+                    && heap.strides.borrow().is_none()
+                    && heap
+                        .mirrored
+                        .borrow()
+                        .get(&index)
+                        .is_some_and(|s| s.null_kind == 1);
+                if already_buffer_null {
+                    let mut stamp = self.quick_stamp(record, memory, epoch, key);
+                    stamp.fixed_null = fixed;
+                    stamp.null_kind = 1;
+                    heap.mark_mirrored(index, stamp);
+                    return Some(Ok(true));
+                }
+                let Ok(null) = self.null_view() else {
+                    return None;
+                };
+                let skip_cleanup = self.skip_quick_buffer_cleanup(heap, index);
+                if !skip_cleanup {
+                    Self::forget_views(heap, index);
+                }
+                tables(words);
+                heap.title_views.borrow_mut().remove(&index);
+                self.backend
+                    .write_buffer(&heap.heap, index, &null.buf, null.ptr().cast_const(), 0);
+                if !skip_cleanup {
+                    heap.typed_pending.borrow_mut().set(index, false, false);
+                    heap.shows(index, None);
+                }
+                let mut stamp = self.quick_stamp(record, memory, epoch, key);
+                stamp.fixed_null = fixed;
+                stamp.null_kind = 1;
+                heap.mark_mirrored(index, stamp);
+                self.publish_inplace(heap, index, record, Some(super::inplace_entries::Published::Null));
+                Some(Ok(true))
+            }
+            Quick::ImageNull { key } => {
+                let already_image_null = heap.addresses.borrow().is_none()
+                    && heap.strides.borrow().is_none()
+                    && heap
+                        .mirrored
+                        .borrow()
+                        .get(&index)
+                        .is_some_and(|s| s.null_kind == 2);
+                if already_image_null {
+                    let mut stamp = self.quick_stamp(record, memory, epoch, key);
+                    stamp.fixed_null = true;
+                    stamp.null_kind = 2;
+                    stamp.memory_free = true;
+                    heap.pending_mirror.borrow_mut().remove(&index);
+                    heap.mark_mirrored(index, stamp);
+                    return Some(Ok(true));
+                }
+                let skip_cleanup = self.skip_quick_buffer_cleanup(heap, index);
+                if !skip_cleanup {
+                    Self::forget_views(heap, index);
+                }
+                tables(None);
+                heap.title_views.borrow_mut().remove(&index);
+                self.backend.clear_entry(&heap.heap, index);
+                if !skip_cleanup {
+                    heap.typed_pending.borrow_mut().set(index, false, false);
+                    heap.shows(index, None);
+                }
+                let mut stamp = self.quick_stamp(record, memory, epoch, key);
+                stamp.fixed_null = true;
+                stamp.null_kind = 2;
+                stamp.memory_free = true;
+                heap.pending_mirror.borrow_mut().remove(&index);
+                heap.mark_mirrored(index, stamp);
+                self.publish_inplace(heap, index, record, Some(super::inplace_entries::Published::Null));
+                Some(Ok(true))
             }
             Quick::Buffer { addr, size, key, constant, words } => {
                 self.forget_released();
@@ -3629,7 +3807,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     heap.typed_pending.borrow_mut().set(index, false, false);
                     heap.shows(index, None);
                 }
-                heap.mark_mirrored(index, self.quick_stamp(record, memory, epoch, key));
+                let mut stamp = self.quick_stamp(record, memory, epoch, key);
+                stamp.range = (size > 0).then_some((addr, u64::from(size)));
+                heap.mark_mirrored(index, stamp);
                 self.count_quick(record, None, constant);
                 self.publish_inplace(heap, index, record, None);
                 Some(Ok(true))
@@ -3729,9 +3909,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return false;
         }
         let views = crate::descriptor::view_records();
-        let (Ok(View::Placed(false, old_res, old_desc)), Ok(View::Placed(false, res, desc))) =
-            (views.get(stamp.record), views.get(record))
-        else { return false };
+        let (Ok(old_view), Ok(new_view)) = (views.get(stamp.record), views.get(record)) else {
+            return false;
+        };
+        let (View::Placed(false, old_res, old_desc), View::Placed(false, res, desc)) =
+            (old_view.as_ref(), new_view.as_ref())
+        else {
+            return false;
+        };
         // The placed key also ignores resource-description padding.
         if res[0] <= 1 || res[0] != old_res[0] || res[2..13] != old_res[2..13] || desc[..10] != old_desc[..10] {
             return false;
@@ -3862,8 +4047,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             index,
             MirrorStamp {
                 record,
-                memory,
+                memory: Cell::new(memory),
                 fixed_null: words[2] == 0,
+                null_kind: 0,
+                memory_free: false,
+                range: None,
                 quick_buffer: false,
                 resources,
                 epoch: Cell::new(epoch),
@@ -3927,7 +4115,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Err(reason) => reason,
         };
         let (view, nothing) = match crate::descriptor::view_records().get(record) {
-            Ok(view) => (Some(view.clone()), Nothing::Unknown),
+            Ok(view) => (Some(view.into_owned()), Nothing::Unknown),
             Err(e) => (None, Nothing::of(e)),
         };
         if heap.kind == HeapKind::Resource
@@ -3975,6 +4163,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Decoded::Buffer { addr: 0, .. } => {
                 published_kind = Some(super::inplace_entries::Published::Null);
                 stamp.fixed_null = matches!(view, crate::descriptor::View::Constant(..) | crate::descriptor::View::Placed(..));
+                stamp.null_kind = 1;
                 heap.title_views.borrow_mut().remove(&index);
                 let null = self.null_view()?;
                 self.backend.write_buffer(&heap.heap, index, &null.buf, null.ptr().cast_const(), 0);
@@ -4046,7 +4235,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             index,
                             (
                                 stamp.record,
-                                stamp.memory,
+                                stamp.memory.get(),
                                 stamp.epoch.get(),
                             ),
                         );
@@ -4067,6 +4256,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     .borrow_mut()
                     .set(index, is_typed, is_explicit);
                 heap.shows(index, None);
+                if own_key.is_none() && size > 0 {
+                    stamp.range = Some((addr, u64::from(size)));
+                }
                 published_kind = Some(super::inplace_entries::Published::Buffer);
                 heap.shows_own(index, own_key);
             }
@@ -4109,6 +4301,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         heap.shows(index, None);
                         heap.typed_pending.borrow_mut().set(index, false, false);
                         heap.pending_mirror.borrow_mut().remove(&index);
+                        stamp.fixed_null = true;
+                        stamp.null_kind = 2;
+                        stamp.memory_free = true;
                         heap.mirrored.borrow_mut().insert(index, stamp);
                         self.publish_inplace(
                             heap,
@@ -4169,6 +4364,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 heap.typed_pending.borrow_mut().set(index, false, false);
                 heap.shows(index, Some(resource));
+                if !matches!(view, crate::descriptor::View::Placed(..)) {
+                    stamp.memory_free = true;
+                }
                 published_kind = Some(super::inplace_entries::Published::Image);
             }
             Decoded::Sampler { desc, lod_bias } => {
@@ -4176,6 +4374,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.backend.write_sampler(&heap.heap, index, &s, lod_bias);
                 heap.typed_pending.borrow_mut().set(index, false, false);
                 heap.shows(index, None);
+                stamp.memory_free = true;
                 if super::inplace_entries::wanted() {
                     super::inplace_entries::note_fallback(super::inplace_entries::Fallback::Sampler);
                 }
@@ -4352,7 +4551,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let handle = heap + (index * step) as u64;
                     // SAFETY: `readable` came from `records_readable` over the whole heap (32B resource slot).
                     let head = unsafe { (handle as *const [u8; 16]).read_volatile() };
-                    if &head[..4] != b"vVIE" {
+                    let record: [u8; 12] = head[..12].try_into().expect("12 bytes");
+                    if !crate::descriptor::is_view_record(record) {
                         continue;
                     }
                     if guest_on {
@@ -4365,10 +4565,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             }
                         }
                     }
-                    let record: [u8; 12] = head[..12].try_into().expect("12 bytes");
                     let views = views.get_or_insert_with(crate::descriptor::view_records);
                     if let Ok(v) = views.get(record) {
-                        add_view(v, &mut named);
+                        add_view(&v, &mut named);
                     }
                 }
                 return true;
@@ -4381,7 +4580,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let record: [u8; 12] = record[..12].try_into().expect("12 bytes");
                 let views = views.get_or_insert_with(crate::descriptor::view_records);
                 if let Ok(v) = views.get(record) {
-                    add_view(v, &mut named);
+                    add_view(&v, &mut named);
                 }
             }
             true
@@ -4653,7 +4852,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let res_gen = self.resources_epoch.get();
                 if (record == [0; 12] && !h.mirrored.borrow().contains_key(&index))
                     || self.mirror_current(h, index, record, pool_gen, res_gen)
-                    || h.pending_mirror.borrow().get(&index) == Some(&(record, pool_gen, res_gen))
+                    || h.pending_mirror.borrow().get(&index).is_some_and(|&(rec, mem, res)| {
+                        (!crate::descriptor::is_view_record(rec) && !crate::descriptor::is_view_record(record))
+                            || (same_record(&rec, &record) && mem == pool_gen && res == res_gen)
+                    })
                 {
                     continue;
                 }
@@ -4687,7 +4889,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mirrored = h.mirrored.borrow();
         let stamp = mirrored.get(&index).map(|s| Stamp {
             record: &s.record,
-            memory_moved: !s.fixed_null && s.memory != memory,
+            memory_moved: !s.fixed_null && !s.memory_free && s.memory.get() != memory,
             resource_moved: s.resources.map(|(key, version)| self.resource_version(key) != version),
             epoch_moved: s.epoch.get() != epoch,
         });
@@ -4747,7 +4949,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let resources = self.resources.borrow();
             for (_, record, typed) in out.iter_mut() {
                 *typed = views.get(*record).ok().and_then(|view| {
-                    match (decode(view, &resources), typed_buffer(view, &resources)) {
+                    match (decode(&view, &resources), typed_buffer(&view, &resources)) {
                         (Some(Decoded::Buffer { addr, size }), Some((format, writable, _))) => {
                             Some((addr, size, format, writable))
                         }
@@ -5075,28 +5277,78 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 heap.count
             ));
         }
-        if let Some((g, t)) = &*heap.table.borrow()
-            && *g == self.memory.generation()
-        {
-            return Ok(t.clone());
+        if let Some((g, t)) = &mut *heap.table.borrow_mut() {
+            let gen_now = self.memory.generation();
+            if *g == gen_now {
+                return Ok(t.clone());
+            }
+            if let Some(ranges) = self.memory.changed_since(*g)
+                && ranges.is_empty()
+            {
+                *g = gen_now;
+                return Ok(t.clone());
+            }
         }
         #[cfg(target_os = "macos")]
         let _table = Timer::counted(Metric::MemoryTable, Metric::MemoryTables);
-        let (generation, maps) = self.mapping_list();
         let mut c = self.contract.borrow_mut();
         if self.memory_table_fast == super::command_verify::PrepMode::On {
-            super::fast_trace::memory_table_built(false);
-            let mut scratch = self.memory_table_scratch.borrow_mut();
-            addr::build_fast_into(&maps, &mut c.pairs, heap.count as u32, &mut scratch);
-            if self.memory_table_words_len.borrow().get(&heap.start).copied() == Some(scratch.len())
-                && let Some((g, old)) = &mut *heap.table.borrow_mut()
-                && old.words_equal(&scratch)
+            static SHADOW: std::sync::Mutex<Option<std::collections::HashMap<u64, (u64, u32, Vec<u32>)>>> =
+                std::sync::Mutex::new(None);
+            let old_gen = heap.table.borrow().as_ref().map(|(g, _)| *g);
+            let gen_now = self.memory.generation();
+            let changed_ranges = old_gen.and_then(|g| self.memory.changed_since(g));
+            let mut guard = SHADOW.lock().unwrap_or_else(|e| e.into_inner());
+            let map = guard.get_or_insert_with(Default::default);
+            let mut need_full = true;
+            let mut generation = gen_now;
+            if let (Some(og), Some(ranges)) = (old_gen, &changed_ranges)
+                && let Some(entry) = map.get_mut(&heap.start)
+                && entry.0 == og
+                && entry.1 == heap.count as u32
+                && !entry.2.is_empty()
             {
-                *g = generation;
-                super::fast_trace::memory_table_built(true);
-                return Ok(old.clone());
+                let did_change = addr::patch_ranges_with_lookup(
+                    |page| self.memory.mapping_at(page),
+                    &mut c.pairs,
+                    heap.count as u32,
+                    &mut entry.2,
+                    ranges,
+                );
+                let gen_after = self.memory.generation();
+                if gen_after == gen_now {
+                    entry.0 = generation;
+                    if !did_change {
+                        if let Some((g, old)) = &mut *heap.table.borrow_mut() {
+                            *g = generation;
+                            super::fast_trace::memory_table_built(true);
+                            return Ok(old.clone());
+                        }
+                    }
+                    need_full = false;
+                }
             }
-            let need_bytes = scratch.len() * 4;
+            super::fast_trace::memory_table_built(false);
+            let entry = map
+                .entry(heap.start)
+                .or_insert_with(|| (0, heap.count as u32, Vec::new()));
+            if need_full {
+                let (g_full, maps) = self.mapping_list();
+                generation = g_full;
+                addr::build_fast_into(&maps, &mut c.pairs, heap.count as u32, &mut entry.2);
+                entry.0 = generation;
+                entry.1 = heap.count as u32;
+                if self.memory_table_words_len.borrow().get(&heap.start).copied() == Some(entry.2.len())
+                    && let Some((g, old)) = &mut *heap.table.borrow_mut()
+                    && old.words_equal(&entry.2)
+                {
+                    *g = generation;
+                    super::fast_trace::memory_table_built(true);
+                    return Ok(old.clone());
+                }
+            }
+            let words_slice = &entry.2;
+            let need_bytes = words_slice.len() * 4;
             let now = self.submissions.get();
             let max_bytes = need_bytes.max(65536).saturating_mul(2);
             let reused = {
@@ -5114,18 +5366,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
             };
             let table = match reused {
                 Some(t) => {
-                    t.write(&scratch);
+                    t.write(words_slice);
                     super::fast_trace::memory_table_built(true);
                     t
                 }
                 None => {
                     let t = Rc::new(Pages::new(&self.backend, need_bytes)?);
-                    t.write(&scratch);
+                    t.write(words_slice);
                     t
                 }
             };
+            let words_len = words_slice.len();
+            drop(guard);
             let prev = heap.table.borrow_mut().replace((generation, table.clone()));
-            self.memory_table_words_len.borrow_mut().insert(heap.start, scratch.len());
+            self.memory_table_words_len.borrow_mut().insert(heap.start, words_len);
             if let Some((_, old)) = prev {
                 let mut retired = self.retired_tables.borrow_mut();
                 retired.push((now, self.backend.work_mark(), old));
@@ -5135,6 +5389,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             return Ok(table);
         }
+        let (generation, maps) = self.mapping_list();
         let words = match self.memory_table_fast {
             super::command_verify::PrepMode::Off | super::command_verify::PrepMode::On => {
                 addr::build(&maps, &mut c.pairs, heap.count as u32)
@@ -6498,9 +6753,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             }
                             p.ps_root = Some(std::mem::replace(&mut p.root, vs_args));
                         }
-                        if !b.memory && !b.ps.as_ref().is_some_and(|ps| ps.memory)
-                            && let Some(h) = p.heap.clone()
-                        {
+                        if let Some(h) = p.heap.clone() {
                             { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepPairs); self.write_pairs(&h)?; }
                         }
                     }
