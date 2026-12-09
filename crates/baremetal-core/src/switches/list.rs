@@ -124,7 +124,7 @@ super::switches! {
     READ_CACHE: String = "unset", Hle, Experimental, Value,
         "<dir>:<prefix>: keeps 64 KiB DirectStorage read blocks of files under <prefix> in <dir> across runs";
     REPORT_HDR: Bool = "off", Hle, Experimental, OnlyOne,
-        "Reports HDR to the title and presents 10-bit output as PQ/BT.2020";
+        "Reports HDR to the title when the window's screen shows HDR (#951); presents 10-bit output as PQ/BT.2020";
     STICK_DEADZONE: Float = "unset", Hle, Experimental, Value,
         "Stick dead zone share from 0 to below 0.9; empty, 0 or off disables it; other values warn";
     TRACE_DSP: Bool = "off", Hle, Diagnostic, Set,
@@ -217,10 +217,14 @@ super::switches! {
         "Enhanced texture barriers from UNDEFINED or with DISCARD mark the texture GPU-owned, so no stale upload";
     BIAS_AS_GRADIENTS: Enum = "auto", Gpu, Deprecated, Value,
         "0 or 1 forces biased compute samples as gradient samples; unset or other: on under Wine (Windows host only)";
+    BVH_METAL_AS: Enum = "off", Metal, Experimental, Value,
+        "1: rebuild supported BVH snapshots in Metal; check: also validate bounds (#745; review by 2026-12-16)", requires BVH_BUILDER;
     BUFFER_FAST: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "Fast buffer path in the host-lock pass and the Metal heap; 0 restores the old path";
     BVH_BUILDER: Bool = "off", Gpu, Experimental, Number,
         "Runs the title's ray-tracing structure builder, its atomics fenced (#920); off, ray tests use the empty scene fallback";
+    BUILDER_FENCED: Bool = "off", Gpu, Experimental, Number,
+        "1: the ray-tracing structure builder's atomics and coherent (glc/dlc) loads run between global memory fences (#920; review by 2026-12-17); part of the shader cache key", requires BVH_BUILDER;
     CLOCK_SLOW: Float = "1.0", Gpu, Diagnostic, Value,
         "Guest clock rate, for example 0.25 for quarter speed; a non-number or a value <= 0 keeps 1.0";
     CLOCK_SLOW_AFTER: Float = "0", Gpu, Diagnostic, Value,

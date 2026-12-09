@@ -57,25 +57,30 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// Native HDR is opt-in: the presenter tags 10-bit output as PQ/BT.2020.
+/// Native HDR is opt-in, and on only when the window's screen can show it (#951): the presenter
+/// then tags 10-bit output as PQ/BT.2020.
 extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
-    let enabled = baremetal_core::switches::REPORT_HDR.on();
-    tracing::info!(preference, enabled, "HDR mode (BAREMETAL_REPORT_HDR)");
+    let asked = baremetal_core::switches::REPORT_HDR.on();
+    let screen = baremetal_core::display::screen_hdr();
+    let headroom = baremetal_core::display::edr_headroom();
+    if asked && screen.is_none() {
+        tracing::warn!(preference, ?headroom, "HDR mode: off, this screen shows no HDR (BAREMETAL_REPORT_HDR, #951)");
+    } else {
+        tracing::info!(preference, enabled = asked, ?headroom, ?screen, "HDR mode (BAREMETAL_REPORT_HDR)");
+    }
     // SAFETY: the title passes a writable XDisplayHdrModeInfo or null.
-    unsafe { report_hdr(enabled, info) }
+    unsafe { report_hdr(screen.filter(|_| asked), info) }
 }
 
 /// # Safety
 /// `info` is null or writable for three f32 values (XDisplayHdrModeInfo).
-unsafe fn report_hdr(enabled: bool, info: *mut c_void) -> u32 {
-    if !enabled {
-        return 2;
-    }
+unsafe fn report_hdr(hdr: Option<baremetal_core::display::HdrLuminance>, info: *mut c_void) -> u32 {
+    let Some(hdr) = hdr else { return 2 };
     if !info.is_null() {
         // SAFETY: the caller's writable XDisplayHdrModeInfo, possibly unaligned.
         unsafe {
             info.cast::<[f32; 3]>()
-                .write_unaligned([0.0, 1600.0, 1000.0])
+                .write_unaligned([hdr.min, hdr.peak, hdr.full_frame])
         };
     }
     1
@@ -87,19 +92,23 @@ mod hdr_tests {
 
     #[test]
     fn hdr_report_preserves_sdr_and_writes_unaligned_info() {
+        use baremetal_core::display::{HdrLuminance, NO_SCREEN};
         let mut data = [0u8; 13];
         // SAFETY: twelve writable bytes, deliberately unaligned, and null is allowed.
         unsafe {
             let info = data.as_mut_ptr().add(1).cast();
-            assert_eq!(report_hdr(false, info), 2);
+            assert_eq!(report_hdr(None, info), 2);
             assert_eq!(data, [0; 13]);
-            assert_eq!(report_hdr(true, info), 1);
+            assert_eq!(report_hdr(Some(NO_SCREEN), info), 1);
             assert_eq!(
                 info.cast::<[f32; 3]>().read_unaligned(),
                 [0.0, 1600.0, 1000.0]
             );
-            assert_eq!(report_hdr(true, std::ptr::null_mut()), 1);
-            assert_eq!(report_hdr(false, std::ptr::null_mut()), 2);
+            let hdr400 = HdrLuminance { min: 0.0, peak: 400.0, full_frame: 400.0 };
+            assert_eq!(report_hdr(Some(hdr400), info), 1);
+            assert_eq!(info.cast::<[f32; 3]>().read_unaligned(), [0.0, 400.0, 400.0]);
+            assert_eq!(report_hdr(Some(NO_SCREEN), std::ptr::null_mut()), 1);
+            assert_eq!(report_hdr(None, std::ptr::null_mut()), 2);
         }
     }
 }

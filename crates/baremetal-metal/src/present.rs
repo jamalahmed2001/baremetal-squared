@@ -17,7 +17,7 @@ use objc2_core_graphics::{CGColorSpace, kCGColorSpaceITUR_2100_PQ};
 use objc2_foundation::NSSize as CGSize;
 use objc2_foundation::NSString;
 use objc2_metal::*;
-use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+use objc2_quartz_core::{CAEDRMetadata, CAMetalDrawable, CAMetalLayer};
 use std::cell::RefCell;
 use baremetal_core::fast_hash::HashMap;
 use std::ptr::NonNull;
@@ -41,6 +41,30 @@ vertex Out present_vertex(uint i [[vertex_id]]) {
 fragment float4 present_fragment(Out in [[stage_in]], texture2d<float> source [[texture(0)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
     return source.sample(s, in.uv);
+}
+// HDR (#951): an 8-bit sRGB interface plane over the PQ picture already in the drawable, blended
+// in linear light (programmable blending reads the picture back as `below`).
+constant float M1 = 0.1593017578125, M2 = 78.84375, C1 = 0.8359375, C2 = 18.8515625, C3 = 18.6875;
+float3 pq_to_nits(float3 e) {
+    float3 p = pow(max(e, 0.0), 1.0 / M2);
+    return 10000.0 * pow(max(p - C1, 0.0) / (C2 - C3 * p), 1.0 / M1);
+}
+float3 nits_to_pq(float3 n) {
+    float3 y = pow(clamp(n / 10000.0, 0.0, 1.0), M1);
+    return pow((C1 + C2 * y) / (1.0 + C3 * y), M2);
+}
+float3 srgb_to_linear(float3 c) {
+    return select(pow((c + 0.055) / 1.055, 2.4), c / 12.92, c <= 0.04045);
+}
+fragment float4 present_ui_over_pq(Out in [[stage_in]], texture2d<float> source [[texture(0)]],
+                                   constant float& white_nits [[buffer(0)]], float4 below [[color(0)]]) {
+    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);
+    // BT.709 to BT.2020 primaries (ITU-R BT.2087), columns.
+    const float3x3 to2020 = float3x3(float3(0.6274, 0.0691, 0.0164), float3(0.3293, 0.9195, 0.0880),
+                                     float3(0.0433, 0.0114, 0.8956));
+    float4 ui = source.sample(bilinear, in.uv);
+    float3 ui_nits = to2020 * srgb_to_linear(ui.rgb) * white_nits;
+    return float4(nits_to_pq(mix(pq_to_nits(below.rgb), ui_nits, ui.a)), 1.0);
 }
 "#;
 
@@ -118,6 +142,7 @@ impl Pacing {
     }
 }
 
+
 /// Whether the window showing the surfaces is minimised or wholly covered (its event loop says,
 /// [`set_window_hidden`]). macOS then hands out few drawables or none, and a present that waited
 /// for one held the title's presents back until the title stopped (#333). A hidden window's
@@ -166,31 +191,73 @@ fn hdr_source(enabled: bool, format: MTLPixelFormat) -> bool {
     enabled && format == MTLPixelFormat::RGB10A2Unorm
 }
 
-fn reporting_hdr() -> bool {
+/// The plane that holds the PQ picture, if any. With HDR on, the title presents its 4K interface
+/// as 8-bit sRGB in plane 0 and its picture as R10G10B10A2 in plane 1 (#951, measured on
+/// Series S); the interface goes over the picture.
+fn hdr_plane(enabled: bool, formats: &[MTLPixelFormat]) -> Option<usize> {
+    formats.iter().position(|&f| hdr_source(enabled, f))
+}
+
+/// The order and way the planes are drawn: SDR in the title's order, each over the ones before;
+/// HDR the picture first, then every other plane converted to PQ over it.
+fn draw_order(planes: usize, hdr: Option<usize>) -> Vec<(usize, Mode)> {
+    match hdr {
+        Some(picture) => std::iter::once((picture, Mode::Copy))
+            .chain((0..planes).filter(|&i| i != picture).map(|i| (i, Mode::UiOverPq)))
+            .collect(),
+        None => (0..planes).map(|i| (i, if i == 0 { Mode::Copy } else { Mode::Over })).collect(),
+    }
+}
+
+/// How a plane is drawn into the drawable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Mode {
+    Copy,
+    /// Straight alpha over what is there.
+    Over,
+    /// sRGB over a PQ picture, in linear light (#951).
+    UiOverPq,
+}
+
+/// The interface's white in nits over an HDR picture. Guess (#951): ITU-R BT.2408's reference
+/// white; the title's own UI brightness setting is not read.
+const UI_WHITE_NITS: f32 = 203.0;
+
+/// The switch is on and the window's screen shows HDR (#951): the title was told HDR is on
+/// only then, so only then is its 10-bit output PQ.
+fn reporting_hdr() -> Option<baremetal_core::display::HdrLuminance> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_REPORT_HDR").as_deref() == Ok("1"))
+    let on = *ON.get_or_init(|| baremetal_core::switches::REPORT_HDR.on());
+    if on { baremetal_core::display::screen_hdr() } else { None }
 }
 
 /// Apple's direct PQ presentation path: preserve encoded values in a 10-bit
 /// drawable and let Core Animation interpret their BT.2020 primaries and PQ transfer.
-fn enable_hdr(layer: &CAMetalLayer) -> Result<(), String> {
+/// The HDR10 metadata says the content peaks at what the title was told (`peak_nits`), so
+/// Core Animation tone-maps anything above the screen's own peak instead of clipping it (#951).
+fn enable_hdr(layer: &CAMetalLayer, peak_nits: f32) -> Result<(), String> {
     // SAFETY: Core Graphics' immutable system color-space name (macOS 10.15+).
     let colorspace = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceITUR_2100_PQ }))
         .ok_or("PQ/BT.2020 color space unavailable")?;
     layer.setPixelFormat(MTLPixelFormat::BGR10A2Unorm);
     layer.setColorspace(Some(&colorspace));
     layer.setWantsExtendedDynamicRangeContent(true);
+    if CAEDRMetadata::isAvailable() {
+        // 0.005 nits is HDR10's usual mastering black; 100 makes PQ's 100 nits SDR white.
+        let metadata = CAEDRMetadata::HDR10MetadataWithMinLuminance_maxLuminance_opticalOutputScale(0.005, peak_nits, 100.0);
+        layer.setEDRMetadata(Some(&metadata));
+    }
     Ok(())
 }
 
 /// A `CAMetalLayer` presented to.
 pub struct Surface {
-    acquisition: std::sync::mpsc::Sender<bool>,
+    acquisition: std::sync::mpsc::Sender<Option<f32>>,
     drawables: std::sync::mpsc::Receiver<Result<(bool, Option<Drawable>), String>>,
     acquiring: std::cell::Cell<bool>,
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
-    /// The copy pipeline for each drawable format seen, and whether it blends.
-    pipelines: RefCell<HashMap<(usize, bool), Pipeline>>,
+    /// The copy pipeline for each drawable format seen, and how it draws.
+    pipelines: RefCell<HashMap<(usize, Mode), Pipeline>>,
     /// The texture of the last drawable presented, readable when the layer is not frame-buffer
     /// only (the tests read their pixels from it).
     last: RefCell<Option<Retained<ProtocolObject<dyn MTLTexture>>>>,
@@ -314,6 +381,11 @@ impl Surface {
         };
         Some((w, h, out))
     }
+
+    /// The last presented drawable's texture, with its size.
+    pub fn last_texture(&self) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+        self.last.borrow().clone()
+    }
 }
 
 /// A layer made by [`Metal::create_layer`]: its address is what [`Metal::create_surface`] takes,
@@ -348,9 +420,9 @@ fn pipeline(
     m: &Metal,
     surface: &Surface,
     format: MTLPixelFormat,
-    blend: bool,
+    mode: Mode,
 ) -> Result<Pipeline, String> {
-    if let Some(p) = surface.pipelines.borrow().get(&(format.0, blend)) {
+    if let Some(p) = surface.pipelines.borrow().get(&(format.0, mode)) {
         return Ok(p.clone());
     }
     let d = MTLRenderPipelineDescriptor::new();
@@ -359,13 +431,13 @@ fn pipeline(
     d.setFragmentFunction(
         surface
             .library
-            .newFunctionWithName(&name("present_fragment"))
+            .newFunctionWithName(&name(if mode == Mode::UiOverPq { "present_ui_over_pq" } else { "present_fragment" }))
             .as_deref(),
     );
     // SAFETY: colour attachment 0 always exists.
     let a = unsafe { d.colorAttachments().objectAtIndexedSubscript(0) };
     a.setPixelFormat(format);
-    if blend {
+    if mode == Mode::Over {
         // Straight alpha: an overlay plane over the planes under it.
         a.setBlendingEnabled(true);
         a.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
@@ -377,7 +449,7 @@ fn pipeline(
         .dev
         .newRenderPipelineStateWithDescriptor_error(&d)
         .map_err(|e| e.localizedDescription().to_string())?;
-    surface.pipelines.borrow_mut().insert((format.0, blend), p.clone());
+    surface.pipelines.borrow_mut().insert((format.0, mode), p.clone());
     Ok(p)
 }
 
@@ -397,7 +469,7 @@ impl PresentBackend for Metal {
             .dev
             .newLibraryWithSource_options_error(&NSString::from_str(SHADER), None)
             .map_err(|e| e.localizedDescription().to_string())?;
-        let (acquisition, requests) = std::sync::mpsc::channel();
+        let (acquisition, requests) = std::sync::mpsc::channel::<Option<f32>>();
         let (results, drawables) = std::sync::mpsc::sync_channel(1);
         let layer = AcquisitionLayer(layer);
         std::thread::Builder::new().name("baremetal drawables".into()).spawn(move || {
@@ -415,20 +487,22 @@ impl PresentBackend for Metal {
             let sdr_format = layer.0.pixelFormat();
             let sdr_colorspace = layer.0.colorspace();
             let sdr_extended = layer.0.wantsExtendedDynamicRangeContent();
+            let sdr_metadata = layer.0.EDRMetadata();
             let mut hdr = false;
             while let Ok(wanted) = requests.recv() {
                 let drawable = objc2::rc::autoreleasepool(|_| {
                     // Serialized with nextDrawable: no drawable is acquired with
                     // a half-updated format/color space, including SDR/HDR transitions.
-                    if wanted != hdr {
-                        if wanted {
-                            enable_hdr(&layer.0)?;
+                    if wanted.is_some() != hdr {
+                        if let Some(peak) = wanted {
+                            enable_hdr(&layer.0, peak)?;
                         } else {
                             layer.0.setPixelFormat(sdr_format);
                             layer.0.setColorspace(sdr_colorspace.as_deref());
                             layer.0.setWantsExtendedDynamicRangeContent(sdr_extended);
+                            layer.0.setEDRMetadata(sdr_metadata.as_deref());
                         }
-                        hdr = wanted;
+                        hdr = wanted.is_some();
                         tracing::info!(hdr, "Metal presentation color mode changed");
                     }
                     Ok((hdr, layer.next()))
@@ -488,9 +562,28 @@ impl PresentBackend for Metal {
         if !surface.pacing.ready() {
             return Ok(false);
         }
-        let hdr = hdr_source(reporting_hdr(), first.view_without_srgb(self).pixelFormat());
+        let plane_formats: Vec<MTLPixelFormat> = sources.iter().map(|t| t.view_without_srgb(self).pixelFormat()).collect();
+        let screen = reporting_hdr();
+        let picture = screen.and_then(|_| hdr_plane(true, &plane_formats));
+        let peak = picture.and(screen).map(|l| l.peak);
+        let hdr = peak.is_some();
+        // Once per change: the planes the title presents, and which is shown as the HDR picture (#951).
+        static LAST_PLANES: std::sync::Mutex<Vec<(usize, usize, usize)>> = std::sync::Mutex::new(Vec::new());
+        let planes: Vec<(usize, usize, usize)> = sources
+            .iter()
+            .map(|t| {
+                let v = t.view_without_srgb(self);
+                (v.pixelFormat().0, v.width(), v.height())
+            })
+            .collect();
+        let mut last = LAST_PLANES.lock().unwrap_or_else(|e| e.into_inner());
+        if *last != planes {
+            tracing::info!(?planes, hdr_picture = ?picture.filter(|_| hdr), "present: the title's planes (format, width, height)");
+            *last = planes;
+        }
+        drop(last);
         if !surface.acquiring.replace(true) {
-            surface.acquisition.send(hdr).map_err(|_| "drawable worker stopped")?;
+            surface.acquisition.send(peak).map_err(|_| "drawable worker stopped")?;
         }
         let drawable = match surface.drawables.try_recv() {
             Ok(result) => {
@@ -508,10 +601,6 @@ impl PresentBackend for Metal {
         };
         let _cpu = crate::frame_time::CpuScope::new();
         objc2::rc::autoreleasepool(|_| {
-            let _ordered = crate::gfx::encode_worker::ordered();
-            for source in sources {
-                self.wait_texture_uploads(source);
-            }
             let target = drawable.texture();
             // An sRGB source is shown as the bytes it holds when the layer is not sRGB (the title's
             // swap chain holds display values).
@@ -524,19 +613,25 @@ impl PresentBackend for Metal {
             a.setStoreAction(MTLStoreAction::Store);
             // The pipelines are made before the encoder: one that fails returns with no encoder
             // open (#477). The guard ends the encoder on any other way out.
-            let states = (0..sources.len())
-                .map(|i| pipeline(self, surface, target.pixelFormat(), i > 0))
+            let order = draw_order(sources.len(), picture.filter(|_| hdr));
+            let states = order
+                .iter()
+                .map(|&(_, mode)| pipeline(self, surface, target.pixelFormat(), mode))
                 .collect::<Result<Vec<_>, _>>()?;
             let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
             let e = Encoding::new(
                 cb.renderCommandEncoderWithDescriptor(&pass)
                     .ok_or("no render encoder")?,
             );
-            for (i, (source, state)) in sources.iter().zip(&states).enumerate() {
-                let view = if i == 0 { src.clone() } else { source.view_without_srgb(self) };
+            for (&(i, mode), state) in order.iter().zip(&states) {
+                let view = if i == 0 { src.clone() } else { sources[i].view_without_srgb(self) };
                 e.setRenderPipelineState(state);
                 // SAFETY: slot 0 of the fragment stage takes the source texture.
                 unsafe { e.setFragmentTexture_atIndex(Some(&view), 0) };
+                if mode == Mode::UiOverPq {
+                    // SAFETY: four bytes, the shader's `white_nits`.
+                    unsafe { e.setFragmentBytes_length_atIndex(NonNull::from(&UI_WHITE_NITS).cast(), 4, 0) };
+                }
                 // SAFETY: three vertices, no buffers.
                 unsafe {
                     e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3)
@@ -636,10 +731,14 @@ fn probe_pixels(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::backend::ComputeBackend;
-    use crate::resources::{Format, ResourceBackend, TextureDesc};
-
+    #[test]
+    fn pacing_requires_an_explicit_mode() {
+        for value in ["", "off", "0", "1", "unknown"] {
+            assert!(matches!(Pacing::from_switch(value), Pacing::Off));
+        }
+        assert!(matches!(Pacing::from_switch("gpu"), Pacing::Gpu(_)));
+        assert!(matches!(Pacing::from_switch("complete"), Pacing::Complete { .. }));
+    }
     #[test]
     fn gpu_cadence_smooths_and_bounds_consecutive_completions() {
         let mut cadence = GpuCadence::default();
@@ -660,16 +759,6 @@ mod tests {
         cadence.record(7, 3.0);
         assert_eq!(cadence.period, None);
     }
-
-    #[test]
-    fn pacing_requires_an_explicit_mode() {
-        for value in ["", "off", "0", "1", "unknown"] {
-            assert!(matches!(Pacing::from_switch(value), Pacing::Off));
-        }
-        assert!(matches!(Pacing::from_switch("gpu"), Pacing::Gpu(_)));
-        assert!(matches!(Pacing::from_switch("complete"), Pacing::Complete { .. }));
-    }
-
     #[test]
     fn gpu_pacing_measures_blit_completion_and_presents_with_a_period() {
         let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
@@ -698,7 +787,6 @@ mod tests {
         let (_, _, bgra) = surface.read_last().unwrap();
         assert_eq!(&bgra[..4], &[0, 0, 255, 255]);
     }
-
     #[test]
     fn completion_pacing_defers_until_the_previous_blit_finishes() {
         let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
@@ -725,6 +813,90 @@ mod tests {
         metal.present(&queue, &surface, &[&source]).unwrap();
         assert_eq!(surface.frames(), 2);
     }
+    use super::*;
+    use crate::backend::ComputeBackend;
+    use crate::resources::{Format, ResourceBackend, TextureDesc};
+
+    #[test]
+    fn the_ten_bit_plane_is_the_hdr_picture_and_the_interface_goes_over_it() {
+        use MTLPixelFormat as F;
+        // As measured with HDR on (#951): the 4K interface in 8-bit, then the picture in 10-bit.
+        assert_eq!(hdr_plane(true, &[F::RGBA8Unorm, F::RGB10A2Unorm]), Some(1));
+        assert_eq!(hdr_plane(false, &[F::RGBA8Unorm, F::RGB10A2Unorm]), None);
+        assert_eq!(hdr_plane(true, &[F::RGBA8Unorm, F::RGBA8Unorm]), None);
+        assert_eq!(draw_order(2, Some(1)), [(1, Mode::Copy), (0, Mode::UiOverPq)]);
+        assert_eq!(draw_order(2, None), [(0, Mode::Copy), (1, Mode::Over)]);
+        assert_eq!(draw_order(1, Some(0)), [(0, Mode::Copy)]);
+    }
+
+    /// SMPTE ST 2084, for the expected values.
+    fn nits_to_pq(n: f64) -> f64 {
+        let (m1, m2, c1, c2, c3) = (0.1593017578125, 78.84375, 0.8359375, 18.8515625, 18.6875);
+        let y = (n / 10000.0).powf(m1);
+        ((c1 + c2 * y) / (1.0 + c3 * y)).powf(m2)
+    }
+
+    /// The interface over an HDR picture (#951): where it is transparent the picture's PQ values
+    /// stay; where it is opaque white it shows at `UI_WHITE_NITS`, encoded as PQ.
+    #[test]
+    fn an_interface_plane_goes_over_the_pq_picture_in_linear_light() {
+        let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else { return };
+        let layer = metal.create_layer(4, 4);
+        let surface = metal.create_surface(layer.as_ptr()).unwrap();
+        let texture = |format, usage| {
+            // SAFETY: a 2 by 1 texture of a valid format, no mipmaps.
+            let d = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(format, 2, 1, false) };
+            d.setUsage(usage);
+            d.setStorageMode(MTLStorageMode::Shared);
+            metal.dev.newTextureWithDescriptor(&d).unwrap()
+        };
+        let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: 2, height: 1, depth: 1 } };
+        // The picture: 100 nits grey, as PQ in RGB10A2 (red in the low bits), opaque.
+        let grey = (nits_to_pq(100.0) * 1023.0).round() as u32;
+        let picture_px = (3u32 << 30) | (grey << 20) | (grey << 10) | grey;
+        let picture = texture(MTLPixelFormat::RGB10A2Unorm, MTLTextureUsage::ShaderRead);
+        // The interface: transparent on the left, opaque white on the right.
+        let ui = texture(MTLPixelFormat::RGBA8Unorm, MTLTextureUsage::ShaderRead);
+        let target = texture(MTLPixelFormat::BGR10A2Unorm, MTLTextureUsage::RenderTarget);
+        // SAFETY: each upload is one row of two 4-byte pixels.
+        unsafe {
+            picture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, NonNull::from(&[picture_px; 2]).cast(), 8);
+            ui.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, NonNull::from(&[0u8, 0, 0, 0, 255, 255, 255, 255]).cast(), 8);
+        }
+        let queue = metal.dev.newCommandQueue().unwrap();
+        let cb = queue.commandBuffer().unwrap();
+        let pass = MTLRenderPassDescriptor::new();
+        // SAFETY: colour attachment 0 always exists.
+        let a = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+        a.setTexture(Some(&target));
+        a.setLoadAction(MTLLoadAction::DontCare);
+        a.setStoreAction(MTLStoreAction::Store);
+        let e = cb.renderCommandEncoderWithDescriptor(&pass).unwrap();
+        for (source, mode) in [(&picture, Mode::Copy), (&ui, Mode::UiOverPq)] {
+            e.setRenderPipelineState(&pipeline(&metal, &surface, MTLPixelFormat::BGR10A2Unorm, mode).unwrap());
+            // SAFETY: the texture and the four bytes of `white_nits` outlive the encoder.
+            unsafe {
+                e.setFragmentTexture_atIndex(Some(source), 0);
+                e.setFragmentBytes_length_atIndex(NonNull::from(&UI_WHITE_NITS).cast(), 4, 0);
+                e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+            }
+        }
+        e.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        let mut out = [0u32; 2];
+        // SAFETY: two 4-byte pixels into `out`.
+        unsafe { target.getBytes_bytesPerRow_fromRegion_mipmapLevel(NonNull::from(&mut out).cast(), 8, region, 0) };
+        // BGR10A2: blue in the low bits.
+        let channels = |px: u32| [(px >> 20) & 1023, (px >> 10) & 1023, px & 1023];
+        let white = (nits_to_pq(f64::from(UI_WHITE_NITS)) * 1023.0).round() as i64;
+        for (x, want) in [(0, grey as i64), (1, white)] {
+            for c in channels(out[x]) {
+                assert!((c as i64 - want).abs() <= 2, "pixel {x}: {c} against {want} ({out:x?})");
+            }
+        }
+    }
 
     #[test]
     fn hdr_requires_opt_in_and_a_ten_bit_source() {
@@ -733,9 +905,10 @@ mod tests {
         assert!(!hdr_source(true, MTLPixelFormat::BGRA8Unorm));
         assert!(!hdr_source(true, MTLPixelFormat::RGBA16Float));
         let layer = CAMetalLayer::new();
-        enable_hdr(&layer).unwrap();
+        enable_hdr(&layer, 400.0).unwrap();
         assert_eq!(layer.pixelFormat(), MTLPixelFormat::BGR10A2Unorm);
         assert!(layer.wantsExtendedDynamicRangeContent());
+        assert_eq!(layer.EDRMetadata().is_some(), CAEDRMetadata::isAvailable());
         let colorspace = layer.colorspace().unwrap();
         // SAFETY: Core Graphics' immutable system color-space name.
         let expected = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceITUR_2100_PQ })).unwrap();
@@ -849,7 +1022,7 @@ mod tests {
         let queue = metal.create_queue().unwrap();
         let source = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
         // A worker that never hands out a drawable, as macOS does for a minimised window.
-        let (requests, _requests_rx) = std::sync::mpsc::channel();
+        let (requests, _requests_rx) = std::sync::mpsc::channel::<Option<f32>>();
         let (_results, drawables) = std::sync::mpsc::channel();
         surface.acquisition = requests;
         surface.drawables = drawables;
@@ -875,7 +1048,7 @@ mod tests {
         let source = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
         // A connected acquisition worker that never produces a drawable. Disconnect after
         // four seconds as a test watchdog, so removing the deadline fails rather than hangs.
-        let (requests, _requests_rx) = std::sync::mpsc::channel();
+        let (requests, _requests_rx) = std::sync::mpsc::channel::<Option<f32>>();
         let (results, drawables) = std::sync::mpsc::channel();
         surface.acquisition = requests;
         surface.drawables = drawables;

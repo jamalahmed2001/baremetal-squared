@@ -10,6 +10,7 @@
 //! * [`trace_counters`]: counters one crate keeps for another's trace.
 
 pub mod config;
+pub mod display;
 pub mod desc_writes;
 pub mod fast_hash;
 pub mod frame_overlap;

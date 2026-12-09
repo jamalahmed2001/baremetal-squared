@@ -114,6 +114,11 @@ pub fn run<T: Send + 'static>(
     let mute_override = mute_switch.is_set().then(|| mute_switch.on());
     // SAFETY: AppKit calls on the main thread with objects of the right classes.
     let window = unsafe { open(layer, frame_preference.saved) }?;
+    // The title asks for HDR after this; it is told yes only if this screen shows HDR (#951).
+    // SAFETY: AppKit on the main thread, with the window just opened.
+    let headroom = unsafe { screen_edr_headroom(&window) };
+    baremetal_core::display::set_edr_headroom(headroom);
+    tracing::info!(headroom, "window screen: EDR headroom (1.0 shows no HDR)");
     if mute_override.is_none() {
         baremetal_hle::posix::set_windowed_mute(silent_preference.saved);
     }
@@ -304,6 +309,26 @@ unsafe fn open(layer: *mut std::ffi::c_void, remember_frame: bool) -> Result<Ret
             let _: () = msg_send![&*window, toggleFullScreen: std::ptr::null::<AnyObject>()];
         }
         Ok(window)
+    }
+}
+
+
+/// The EDR headroom of the window's screen (the main screen if it has none yet): 1.0 on an SDR
+/// display, 16 on a Liquid Retina XDR panel.
+///
+/// # Safety
+/// Main thread; `window` is an NSWindow.
+unsafe fn screen_edr_headroom(window: &AnyObject) -> f64 {
+    // SAFETY: documented AppKit calls on the main thread (macOS 10.15+ for the headroom).
+    unsafe {
+        let mut screen: *mut AnyObject = msg_send![window, screen];
+        if screen.is_null() {
+            screen = msg_send![class!(NSScreen), mainScreen];
+        }
+        if screen.is_null() {
+            return 1.0;
+        }
+        msg_send![screen, maximumPotentialExtendedDynamicRangeColorComponentValue]
     }
 }
 
