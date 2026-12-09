@@ -2507,6 +2507,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     /// Scans held segments into `scan`. `BAKE_RESCAN_AGE` / `BAKE_HELD_ONCE` cache hits; `=verify` counts misses.
     /// `BAKE_ONCE_A_FRAME≥2`: visit directly (held segments are new each frame; the once-cache never hits).
     pub(crate) fn scan_held(&mut self, scan: &mut HeapDrawScan<B>) {
+        if self.held.is_empty() {
+            return;
+        }
         if bake_once_a_frame() >= 2 {
             self.scan_held_in(scan, None, None, HeldHashMode::Legacy);
             return;

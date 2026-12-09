@@ -3923,10 +3923,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let _begin = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::SyncBegin);
         self.sync_serial = self.sync_serial.wrapping_add(1);
         self.trace_unmapped_levels();
-        {
+        // `refresh_pool_aliases` already no-ops when `pools.generation()` is unchanged; only time
+        // the walk when aliases exist (empty at_pool+copies_of is the common steady path).
+        if !self.at_pool.is_empty() || !self.copies_of.is_empty() {
             #[cfg(target_os = "macos")]
             let _t = baremetal_metal::frame_time::Timer::new(baremetal_metal::frame_time::Metric::SyncPoolAliases);
             self.refresh_pool_aliases();
+        } else {
+            self.alias_spans.clear();
+            self.alias_spans_valid = true;
         }
         self.upgrade_trimmed_textures();
         self.release_placed();
@@ -3969,6 +3974,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub(super) fn dirty_jobs(&mut self) -> Vec<Job> {
         let dirty = self.begin_sync();
         let unloaded = std::mem::take(&mut self.unloaded);
+        if dirty.is_empty() && unloaded.is_empty() {
+            return Vec::new();
+        }
         self.jobs(keys_to_sync(&unloaded, &dirty))
     }
 

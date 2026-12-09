@@ -1246,64 +1246,78 @@ pub(super) fn scan_names_for_lists(
     lists: &glue::Lists,
 ) -> baremetal_core::fast_hash::FxHashSet<usize> {
     // Dedup (heap, at, end) across draws before reading records; readable flag kept from first insert.
-    let mut tables = Vec::new();
-    let mut seen = baremetal_core::fast_hash::FxHashSet::default();
-    let push_heap_table = |tables: &mut Vec<(u64, usize, usize, bool)>,
-                           seen: &mut baremetal_core::fast_hash::FxHashSet<(u64, usize, usize)>,
-                           h: &Rc<NativeHeap<Metal>>,
-                           slot: usize,
-                           at: usize,
-                           binding: Option<&Binding>| {
-        if h.kind == baremetal_backend::resources::HeapKind::Resource {
-            let span = super::host::NativeHost::table_span(h, slot, at, binding);
-            if !span.is_empty() && seen.insert((h.start, span.start, span.end)) {
-                tables.push((h.start, span.start, span.end, t.host.records_readable_heap(h)));
-            }
-        }
-    };
-    let push_list_cmds = |tables: &mut Vec<(u64, usize, usize, bool)>,
-                          seen: &mut baremetal_core::fast_hash::FxHashSet<(u64, usize, usize)>,
-                          list: &super::list::NativeList<Metal>| {
-        for cmd in &list.cmds {
-            let (root, binding) = match cmd {
-                Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
-                Cmd::Draw { root, binding, .. } => (root, binding.as_deref()),
-                _ => continue,
-            };
-            for (slot, r) in root.iter().enumerate() {
-                if let Some(Root::Table(h, at)) = r {
-                    push_heap_table(tables, seen, h, slot, *at, binding);
-                }
-            }
-        }
-    };
-    lists.each(|l| {
-        for (seg_list, _) in &l.done {
-            push_list_cmds(&mut tables, &mut seen, seg_list);
-        }
-        push_list_cmds(&mut tables, &mut seen, &l.list);
-        for record in &l.fast.cmds {
-            let (roots, binding) = match &record.cmd {
-                FastCmd::Draw { pipe, roots, .. } => {
-                    (*roots, l.fast.render_pipes[*pipe as usize].1.as_ref().map(|b| &**b.get(t)))
-                }
-                FastCmd::Dispatch { pso, roots, .. } => {
-                    (*roots, l.fast.compute_pipes[*pso as usize].get(t).binding.as_ref())
-                }
-                _ => continue,
-            };
-            for (slot, &entry) in l.fast.root_entries[roots.range()].iter().enumerate() {
-                if let FastRootEntry::Table(th_slot, at) = entry {
-                    let h = l.fast.heaps[th_slot as usize].get(t);
-                    push_heap_table(&mut tables, &mut seen, h, slot, at, binding);
-                }
-            }
-        }
-    });
-    for list in t.held.segments() {
-        push_list_cmds(&mut tables, &mut seen, list);
+    // Reuse table/seen capacity across submissions (under TITLE; one submitter at a time).
+    thread_local! {
+        static TABLES: std::cell::RefCell<Vec<(u64, usize, usize, bool)>> =
+            std::cell::RefCell::new(Vec::new());
+        static SEEN: std::cell::RefCell<baremetal_core::fast_hash::FxHashSet<(u64, usize, usize)>> =
+            std::cell::RefCell::new(baremetal_core::fast_hash::FxHashSet::default());
     }
-    t.host.resources_named_from_tables(tables)
+    TABLES.with(|tables_cell| {
+        SEEN.with(|seen_cell| {
+            let mut tables = tables_cell.borrow_mut();
+            let mut seen = seen_cell.borrow_mut();
+            tables.clear();
+            seen.clear();
+            let push_heap_table = |tables: &mut Vec<(u64, usize, usize, bool)>,
+                                   seen: &mut baremetal_core::fast_hash::FxHashSet<(u64, usize, usize)>,
+                                   h: &Rc<NativeHeap<Metal>>,
+                                   slot: usize,
+                                   at: usize,
+                                   binding: Option<&Binding>| {
+                if h.kind == baremetal_backend::resources::HeapKind::Resource {
+                    let span = super::host::NativeHost::table_span(h, slot, at, binding);
+                    if !span.is_empty() && seen.insert((h.start, span.start, span.end)) {
+                        tables.push((h.start, span.start, span.end, t.host.records_readable_heap(h)));
+                    }
+                }
+            };
+            let push_list_cmds = |tables: &mut Vec<(u64, usize, usize, bool)>,
+                                  seen: &mut baremetal_core::fast_hash::FxHashSet<(u64, usize, usize)>,
+                                  list: &super::list::NativeList<Metal>| {
+                for cmd in &list.cmds {
+                    let (root, binding) = match cmd {
+                        Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
+                        Cmd::Draw { root, binding, .. } => (root, binding.as_deref()),
+                        _ => continue,
+                    };
+                    for (slot, r) in root.iter().enumerate() {
+                        if let Some(Root::Table(h, at)) = r {
+                            push_heap_table(tables, seen, h, slot, *at, binding);
+                        }
+                    }
+                }
+            };
+            lists.each(|l| {
+                for (seg_list, _) in &l.done {
+                    push_list_cmds(&mut tables, &mut seen, seg_list);
+                }
+                push_list_cmds(&mut tables, &mut seen, &l.list);
+                for record in &l.fast.cmds {
+                    let (roots, binding) = match &record.cmd {
+                        FastCmd::Draw { pipe, roots, .. } => {
+                            (*roots, l.fast.render_pipes[*pipe as usize].1.as_ref().map(|b| &**b.get(t)))
+                        }
+                        FastCmd::Dispatch { pso, roots, .. } => {
+                            (*roots, l.fast.compute_pipes[*pso as usize].get(t).binding.as_ref())
+                        }
+                        _ => continue,
+                    };
+                    for (slot, &entry) in l.fast.root_entries[roots.range()].iter().enumerate() {
+                        if let FastRootEntry::Table(th_slot, at) = entry {
+                            let h = l.fast.heaps[th_slot as usize].get(t);
+                            push_heap_table(&mut tables, &mut seen, h, slot, at, binding);
+                        }
+                    }
+                }
+            });
+            for list in t.held.segments() {
+                push_list_cmds(&mut tables, &mut seen, list);
+            }
+            let owned = std::mem::take(&mut *tables);
+            t.host.resources_named_from_tables(owned)
+        })
+    })
 }
 
 /// Scans `lists` and any held segments for heap-reading draws and dispatches without materialising or cloning
