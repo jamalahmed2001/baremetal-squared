@@ -3720,19 +3720,12 @@ impl<'a> Lower<'a> {
     /// [`stale_joins`]: what each edge of the spill join `v` brings to lane `lane`, where an edge
     /// spilled a descriptor dword with no host value: 0 there when some path into the join brings
     /// a value ([`Self::spill_brings`]), which is what makes it two variables sharing the lane.
-    /// Edges that all bring such dwords, around a loop or not, stay refused — except under
-    /// [`SAMPLER_JOINS`], a loop-header spill whose only non-cycle edges are sampler-heap dwords
-    /// (no host value; SM6.6 sampler objects, #914): those edges bring 0 even when the back edge
-    /// is the join itself (`427988ef` / `7a6e36ee` / `8d077e5f` in docs/native-host-shaders.md).
+    /// Edges that all bring such dwords, around a loop or not, stay refused.
+    /// Sampler-only loop headers (`427988ef` / `7a6e36ee` / `8d077e5f`) stay refused: zeroing them
+    /// translates the program but explodes NaN/Inf bloom when the dword is read (vivid `d375e91c8`).
     fn stale_spills(&mut self, xs: Vec<Result<V, Why>>, v: Value, lane: u32) -> Result<Vec<V>, Why> {
         let stale = xs.iter().any(|x| matches!(x, Err(why) if no_host_value(why)));
-        let sampler_cycle = SAMPLER_JOINS.get()
-            && xs.iter().any(|x| matches!(x, Err(w) if sampler_dword(w)))
-            && xs.iter().all(|x| match x {
-                Ok(_) => true,
-                Err(w) => sampler_dword(w),
-            });
-        let real = stale && (self.spill_brings(v, lane) || sampler_cycle);
+        let real = stale && self.spill_brings(v, lane);
         xs.into_iter()
             .map(|x| match x {
                 Err(why) if real && no_host_value(why) => Ok(self.s.m.i32(0)),
@@ -22316,13 +22309,9 @@ impl<'a> Lower<'a> {
                 }
                 // A descriptor dword with no host value no lane reads a bit of past the join.
                 Err(why) if no_host_value(why) && this.dead_on_edge_with(b, n, phi.reg, true) => Ok(this.s.m.i32(0)),
-                // A sampler dword the register still holds on this edge ([`Self::sampler_word`]),
-                // in the last retry only, so what translated without it keeps its output (#102, #914).
-                Err(why)
-                    if DEAD_LANES.get()
-                        && sampler_dword(why)
-                        && this.sampler_word(arg).is_some_and(|w| why == SAMPLER_WORDS[w as usize]) =>
-                {
+                // A sampler's dword 3 the register still holds on this edge ([`Self::sampler_word`]),
+                // in the last retry only, so what translated without it keeps its output (#102).
+                Err(why) if why == SAMPLER_WORDS[3] && DEAD_LANES.get() && this.sampler_word(arg) == Some(3) => {
                     Ok(this.s.m.i32(0))
                 }
                 r => r,
@@ -22335,8 +22324,7 @@ impl<'a> Lower<'a> {
             }
         }
         if let Some(why) = stale_why
-            && !(self.join_brings(phi.value, |a| self.passed_on(a), |a| self.real_number(a))
-                || SAMPLER_JOINS.get() && sampler_dword(why))
+            && !self.join_brings(phi.value, |a| self.passed_on(a), |a| self.real_number(a))
         {
             return Err(unsupported(offset, why));
         }
@@ -22840,18 +22828,8 @@ impl<'a> Lower<'a> {
                         let _ = word;
                         self.s.m.bool(false)
                     }
-                    // Host wave64: both dwords are numbers and `other` has a safe Phi join, but
-                    // `mask_differs_on_edge` blocked the known arm (12f9: low data / -1, high
-                    // compare / -1 under `and` with outer EXEC). Each lane's bit of the number.
-                    (None, Some(&Val::I32(word)))
-                        if !self.console_lanes
-                            && self.x.native.wave64
-                            && known.is_some_and(|m| self.known_join_mask_ok(m))
-                            && let Some(&Val::I32(hi)) =
-                                high.and_then(|h| self.vals.get(&h.args[n])) =>
-                    {
-                        self.lane_bit(qb, word, Some(hi))
-                    }
+                    // Host lane_bit of arbitrary I32 pairs is not proven when mask_differs blocked
+                    // the known arm (word/hi need not be uniform 0/!0); refuse rather than bloom.
                     (None, Some(Val::I32(_))) if !self.console_lanes => {
                         return Err(unsupported(offset, HOST_LANES));
                     }
@@ -22879,15 +22857,12 @@ impl<'a> Lower<'a> {
                         if let Err(why) = word
                             && (stale_ok(why)
                                 && no_host_value(why)
-                                && (self.join_brings(phi.value, |a| self.passed_on(a), |a| self.real_number(a))
-                                    || SAMPLER_JOINS.get() && sampler_dword(why))
-                                // A sampler dword the register still holds, as in `fill_number`.
-                                || sampler_dword(why)
+                                && self.join_brings(phi.value, |a| self.passed_on(a), |a| self.real_number(a))
+                                // A sampler's dword 3 the register still holds, as in `fill_number`.
+                                || why == SAMPLER_WORDS[3]
                                     && high.is_none()
                                     && DEAD_LANES.get()
-                                    && self
-                                        .sampler_word(arg)
-                                        .is_some_and(|w| why == SAMPLER_WORDS[w as usize]))
+                                    && self.sampler_word(arg) == Some(3))
                         {
                             self.s.m.bool(false)
                         } else {
