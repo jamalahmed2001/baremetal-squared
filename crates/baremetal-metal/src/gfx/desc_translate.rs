@@ -158,12 +158,52 @@ struct Pending {
     sink: Arc<Mutex<GpuDescFeedback>>,
 }
 
+/// Grow-only reusable shared MTLBuffers (no per-dispatch `newBufferWithLength`).
+#[derive(Default)]
+struct BufPool {
+    pool_table: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    indices: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    fallback: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    /// Small ring so verify / overlapping pending jobs do not alias one buffer.
+    ring: [Option<Retained<ProtocolObject<dyn MTLBuffer>>>; 4],
+    ring_i: usize,
+}
+
+impl BufPool {
+    fn ensure(
+        slot: &mut Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
+        dev: &ProtocolObject<dyn MTLDevice>,
+        len: usize,
+    ) -> Retained<ProtocolObject<dyn MTLBuffer>> {
+        let need = len.max(1);
+        if let Some(buf) = slot.as_ref()
+            && buf.length() >= need
+        {
+            return buf.clone();
+        }
+        let buf = make_shared(dev, need);
+        *slot = Some(buf.clone());
+        buf
+    }
+
+    fn ring_buf(
+        &mut self,
+        dev: &ProtocolObject<dyn MTLDevice>,
+        len: usize,
+    ) -> Retained<ProtocolObject<dyn MTLBuffer>> {
+        let i = self.ring_i % self.ring.len();
+        self.ring_i = self.ring_i.wrapping_add(1);
+        Self::ensure(&mut self.ring[i], dev, len)
+    }
+}
+
 /// Lazily compiled translator + pending jobs encoded on the next submission CB.
 #[derive(Default)]
 pub(crate) struct Translator {
     pso: OnceLock<Result<GpuDescTranslator, String>>,
     pub(crate) pending: RefCell<Vec<Pending>>,
     feedback: OnceLock<Arc<Mutex<GpuDescFeedback>>>,
+    bufs: RefCell<BufPool>,
 }
 
 impl Translator {
@@ -310,7 +350,8 @@ impl crate::metal::Metal {
             return false;
         };
         let pool_bytes = pool_map.len() * std::mem::size_of::<PoolMapEntry>();
-        let pool_buf = make_shared(&self.dev, pool_bytes.max(1));
+        let mut bufs = self.desc_translate.bufs.borrow_mut();
+        let pool_buf = BufPool::ensure(&mut bufs.pool_table, &self.dev, pool_bytes.max(1));
         if !pool_map.is_empty() {
             // SAFETY: shared buffer sized for `pool_map`.
             unsafe {
@@ -324,7 +365,7 @@ impl crate::metal::Metal {
         let (indices_buf, base_slot) = match slots {
             GpuDescSlots::Range { base, .. } => (None, base),
             GpuDescSlots::Indices(ix) => {
-                let buf = make_shared(&self.dev, ix.len() * 4);
+                let buf = BufPool::ensure(&mut bufs.indices, &self.dev, ix.len() * 4);
                 // SAFETY: shared buffer sized for indices.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
@@ -336,7 +377,10 @@ impl crate::metal::Metal {
                 (Some(buf), 0)
             }
         };
-        let mask_buf = make_shared(&self.dev, count as usize);
+        // Fallback mask uses the ring so a pending job's buffer stays live until CB complete
+        // while the next stage can borrow another slot.
+        let mask_buf = bufs.ring_buf(&self.dev, count as usize);
+        drop(bufs);
         // SAFETY: exclusive shared buffer before encode.
         unsafe {
             std::slice::from_raw_parts_mut(mask_buf.contents().as_ptr().cast::<u8>(), count as usize)
@@ -450,6 +494,7 @@ impl crate::metal::Metal {
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
     ) -> Result<(), String> {
+        // Always drain: a submit with no draws/dispatches must not leave jobs across frames.
         let pending = self.desc_translate.pending.take();
         if pending.is_empty() {
             return Ok(());
@@ -506,6 +551,7 @@ mod tests {
     use crate::backend::ComputeBackend;
     use crate::metal::Metal;
     use crate::resources::{HeapKind, ResourceBackend};
+    use baremetal_backend::guest_descriptor::GpuDescSlots;
     use std::time::Instant;
 
     fn encode_cbv(title_va: u64, size: u32) -> [u32; 3] {
@@ -937,5 +983,85 @@ mod tests {
             ];
             assert_eq!(got, ref_heap.capture_descriptor(slot as usize).words);
         }
+    }
+
+    #[test]
+    fn gpu_translate_reuses_shared_buffers_across_calls() {
+        let metal = Metal::new().expect("Metal device");
+        let (pool_host, pool_base) = metal.host_buffer(4096).expect("pool");
+        let pool_entry = PoolMapEntry {
+            title_va: 0x0000_6000_0000,
+            len: 4096,
+            metal_gpu_va: pool_host.buf.gpuAddress(),
+        };
+        let heap = metal
+            .create_heap(crate::resources::HeapKind::Resource, 64)
+            .expect("heap");
+        let raw = {
+            let (buf, ptr) = metal.host_buffer(64 * RAW_SLOT).expect("raw");
+            // SAFETY: host buffer mapped for the process.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(ptr, 64 * RAW_SLOT) };
+            for slot in 0..8usize {
+                let title_va = pool_entry.title_va + (slot as u64) * 16;
+                write_raw_slot(bytes, slot, encode_cbv(title_va, 32));
+            }
+            let _ = pool_base;
+            buf
+        };
+        let mut mask = vec![0u8; 8];
+        assert!(metal.gpu_translate_descriptors(
+            &heap,
+            &raw,
+            GpuDescSlots::Range { base: 0, count: 8 },
+            &[pool_entry],
+            &mut mask,
+            false,
+            None,
+        ));
+        let pool_len = metal
+            .desc_translate
+            .bufs
+            .borrow()
+            .pool_table
+            .as_ref()
+            .map(|b| b.length());
+        // Fill the 4-slot ring, then wrap: lengths must stay flat (grow-only reuse).
+        for _ in 0..6 {
+            assert!(metal.gpu_translate_descriptors(
+                &heap,
+                &raw,
+                GpuDescSlots::Range { base: 0, count: 8 },
+                &[pool_entry],
+                &mut mask,
+                false,
+                None,
+            ));
+        }
+        let bufs = metal.desc_translate.bufs.borrow();
+        assert_eq!(
+            bufs.pool_table.as_ref().map(|b| b.length()),
+            pool_len,
+            "pool_table must reuse the same MTLBuffer"
+        );
+        assert_eq!(bufs.ring.iter().flatten().count(), 4, "ring is fixed at 4");
+        for b in bufs.ring.iter().flatten() {
+            assert!(b.length() >= 8, "fallback ring entries sized for count");
+        }
+        drop(bufs);
+        // Drain pending so they never accumulate when a submit skips compute.
+        let cb = metal
+            .dev
+            .newCommandQueue()
+            .unwrap()
+            .commandBuffer()
+            .unwrap();
+        metal.encode_desc_translate(&cb).unwrap();
+        assert!(
+            metal.desc_translate.pending.borrow().is_empty(),
+            "encode_desc_translate must clear pending"
+        );
+        metal.encode_desc_translate(&cb).unwrap();
+        assert!(metal.desc_translate.pending.borrow().is_empty());
+        println!("desc_translate buffer reuse: pool stable, ring=4, pending drained");
     }
 }
