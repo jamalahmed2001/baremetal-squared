@@ -100,6 +100,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         deps: (u64, u64),
         mode: PrepMode,
         promote_typed: bool,
+        gpu_handled: bool,
         mut ordered: impl FnMut(Classified),
     ) -> Option<usize> {
         // OnceLock switches are read once for the whole quick run, not per entry.
@@ -114,7 +115,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 && (!matches!(kind, Quick::General)
                     || (can_inline_cached && self.mirror_cache.borrow().contains_key(&first_record)));
             if enter {
-                let n = self.quick_run_prefix(heap, entries, views, deps, promote_typed, can_inline_cached);
+                let n = self.quick_run_prefix(
+                    heap,
+                    entries,
+                    views,
+                    deps,
+                    promote_typed,
+                    can_inline_cached,
+                    gpu_handled,
+                );
                 if n != 0 && self.resources_epoch.get() != deps.1 {
                     return Some(entries[n - 1].0 + 1);
                 }
@@ -146,6 +155,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         (memory, epoch): (u64, u64),
         promote_typed: bool,
         can_inline_cached: bool,
+        gpu_handled: bool,
     ) -> usize {
         let (mut mirrored, mut pending) =
             (heap.mirrored.borrow_mut(), heap.pending_mirror.borrow_mut());
@@ -220,18 +230,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     } else if !title.is_empty() && title.contains_fast(index) {
                         title.remove(&index);
                     }
-                    // Raw backend writes only touch the backend heap.
-                    if let Some(words) = buffer.words {
-                        self.backend.write_buffer_words(
-                            &heap.heap,
-                            index,
-                            &buffer.buf,
-                            words,
-                            size,
-                        );
-                    } else {
-                        self.backend
-                            .write_buffer(&heap.heap, index, &buffer.buf, buffer.ptr, size);
+                    // GPU translate writes IR entries for staged inline-CBV candidates.
+                    let skip_backend = gpu_handled
+                        && gpu_desc_translate::is_gpu_candidate(record, &kind);
+                    if !skip_backend {
+                        if let Some(words) = buffer.words {
+                            self.backend.write_buffer_words(
+                                &heap.heap,
+                                index,
+                                &buffer.buf,
+                                words,
+                                size,
+                            );
+                        } else {
+                            self.backend
+                                .write_buffer(&heap.heap, index, &buffer.buf, buffer.ptr, size);
+                        }
                     }
                     null_slots.clear(index);
                     if !skip_cleanup {
@@ -279,8 +293,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if !already_zeroed {
                         tables(index, kind);
                     }
+                    let skip_backend = gpu_handled
+                        && gpu_desc_translate::is_gpu_candidate(record, &kind);
                     if zero_nothing && !null_slots.is_set(index) {
-                        self.backend.clear_entry(&heap.heap, index);
+                        if !skip_backend {
+                            self.backend.clear_entry(&heap.heap, index);
+                        }
                         null_slots.set(index);
                     }
                     self.count_quick(record, Some(reason), false);
@@ -330,14 +348,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         if !skip_title && !title.is_empty() && title.contains_fast(index) {
                             title.remove(&index);
                         }
-                        let null_gpu = null.gpu_address(&self.backend);
-                        self.backend.write_buffer_words(
-                            &heap.heap,
-                            index,
-                            &null.buf,
-                            [null_gpu, 0, 0],
-                            0,
-                        );
+                        let skip_backend = gpu_handled
+                            && gpu_desc_translate::is_gpu_candidate(record, &kind);
+                        if !skip_backend {
+                            let null_gpu = null.gpu_address(&self.backend);
+                            self.backend.write_buffer_words(
+                                &heap.heap,
+                                index,
+                                &null.buf,
+                                [null_gpu, 0, 0],
+                                0,
+                            );
+                        }
                         null_slots.clear(index);
                         if !skip_cleanup {
                             if typed.has_slot_metadata(index) {

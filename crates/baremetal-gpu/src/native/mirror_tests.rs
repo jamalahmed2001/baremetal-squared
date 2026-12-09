@@ -3,7 +3,7 @@
 use super::super::memory::{PoolInfo, PoolObserver};
 use super::*;
 use baremetal_backend::backend::{ComputeBackend, RootLayout, Submission};
-use baremetal_backend::guest_descriptor::GuestEntry;
+use baremetal_backend::guest_descriptor::{GuestEntry, GpuDescSlots, PoolMapEntry};
 
 #[derive(Default)]
 pub(in crate::native) struct Recording {
@@ -14,7 +14,7 @@ pub(in crate::native) struct Recording {
     accept_guest: Cell<bool>,
     guest_feedback: RefCell<Option<Vec<(u32, GuestSlot)>>>,
     host_buffers: Cell<usize>,
-    writes: std::cell::Cell<u64>,
+    pub(in crate::native) writes: std::cell::Cell<u64>,
     replays: std::cell::Cell<u64>,
     views: RefCell<Vec<(usize, ViewDesc)>>,
     details: RefCell<HashMap<(usize, usize), EntryDetail>>,
@@ -45,6 +45,8 @@ pub(in crate::native) struct Recording {
     /// that carried passes are counted in `passes_submitted`.
     pub(in crate::native) complete_on_submit: Cell<bool>,
     pub(in crate::native) passes_submitted: Cell<usize>,
+    /// When set, `gpu_translate_descriptors` returns true (stage success without a Metal GPU).
+    pub(in crate::native) gpu_translate: Cell<bool>,
 }
 struct ReleaseToken(Arc<AtomicBool>);
 impl Drop for ReleaseToken {
@@ -97,6 +99,27 @@ impl DescriptorBackend for Recording {
             rejected: self.guest_feedback.borrow_mut().take().unwrap_or_default(),
             ..GuestFeedback::default()
         }
+    }
+
+    fn gpu_translate_descriptors(
+        &self,
+        _: &Heap,
+        _: &RecordedBuffer,
+        _: u64,
+        slots: GpuDescSlots<'_>,
+        _: &[PoolMapEntry],
+        fallback_mask: &mut [u8],
+        _: bool,
+        _: Option<&[[u64; 3]]>,
+    ) -> bool {
+        if !self.gpu_translate.get() {
+            return false;
+        }
+        let n = slots.count() as usize;
+        if fallback_mask.len() >= n {
+            fallback_mask[..n].fill(0);
+        }
+        true
     }
 
     fn translate_guest(&self, _: &Heap, job: &GuestJob<'_, RecordedBuffer>) -> Vec<u32> {

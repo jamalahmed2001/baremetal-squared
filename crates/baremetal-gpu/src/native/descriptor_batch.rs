@@ -347,7 +347,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let state = (record, deps.memory, deps.resources);
         let Some(Ok(mirrored)) =
-            self.mirror_quick_with(heap, index, kind, state, |entry| writes.push(entry))
+            self.mirror_quick_with(heap, index, kind, state, false, |entry| writes.push(entry))
         else {
             return false;
         };

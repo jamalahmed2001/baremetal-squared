@@ -5,11 +5,14 @@ use baremetal_backend::guest_descriptor::GpuDescSlots;
 use baremetal_backend::resources::HeapKind;
 use crate::native::command_verify::PrepMode;
 
+/// Minimum GPU-candidate count before staging a compute translate (tiny tables stay on CPU).
+pub(super) const GPU_DESC_TRANSLATE_MIN_SLOTS: usize = 16;
+
 pub(super) fn mode() -> PrepMode {
     PrepMode::read(&baremetal_core::switches::GPU_DESC_TRANSLATE)
 }
 
-fn is_gpu_candidate(record: [u8; 12], kind: &Quick) -> bool {
+pub(super) fn is_gpu_candidate(record: [u8; 12], kind: &Quick) -> bool {
     match kind {
         Quick::Buffer {
             constant: true,
@@ -27,7 +30,14 @@ fn is_gpu_candidate(record: [u8; 12], kind: &Quick) -> bool {
 
 impl<B: DescriptorBackend> NativeHost<B> {
     pub(super) fn gpu_pool_map(&self) -> Vec<mirror_cache::PoolMapEntry> {
-        let (_gen, maps) = self.memory.mappings();
+        let generation = self.memory.generation();
+        {
+            let cache = self.gpu_pool_map_cache.borrow();
+            if cache.0 == generation {
+                return cache.1.clone();
+            }
+        }
+        let (_maps_gen, maps) = self.memory.mappings();
         let mut gpu_by_pool =
             baremetal_core::fast_hash::FxHashMap::<usize, Option<u64>>::default();
         for (_, _, pool, _) in &maps {
@@ -36,23 +46,36 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Some(self.backend.gpu_address(&buf, pool.base as *const u8))
             });
         }
-        self.memory
-            .gpu_map_entries(|id| gpu_by_pool.get(&id).copied().flatten())
+        let built = self
+            .memory
+            .gpu_map_entries(|id| gpu_by_pool.get(&id).copied().flatten());
+        *self.gpu_pool_map_cache.borrow_mut() = (generation, built.clone());
+        built
+    }
+
+    /// Byte offset of `heap.start` inside the pool MTLBuffer (`resolve` ptr − `pool.base`).
+    fn gpu_raw_byte_offset(&self, heap: &NativeHeap<B>) -> Option<(Rc<B::Buffer>, u64)> {
+        let step = Self::step(heap.kind) as usize;
+        let bytes = heap.count.saturating_mul(step);
+        let (pool, ptr) = self.memory.resolve(heap.start, bytes as u64)?;
+        let offset = (ptr as usize).checked_sub(pool.base)? as u64;
+        let raw = self.pool_buffer(pool.id, pool.base, pool.len).ok()?;
+        Some((raw, offset))
     }
 
     /// Stage GPU translate for `quick` candidates when mode is On (no CPU wait).
-    /// Verify compares after CPU remirror via [`Self::gpu_desc_verify_after`].
+    /// Returns true when GPU will write IR entries for all `is_gpu_candidate` slots (≥16).
     pub(super) fn gpu_desc_stage_on(
         &self,
         heap: &NativeHeap<B>,
         quick: &[(usize, [u8; 12], Quick)],
-    ) {
+    ) -> bool {
         if self.gpu_desc_translate != PrepMode::On
             || heap.kind != HeapKind::Resource
             || quick.is_empty()
             || self.guest_heap(heap)
         {
-            return;
+            return false;
         }
         let indices: Vec<u32> = quick
             .iter()
@@ -62,31 +85,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
             })
             .map(|&(index, _, _)| index as u32)
             .collect();
-        if indices.is_empty() {
-            return;
+        if indices.len() < GPU_DESC_TRANSLATE_MIN_SLOTS {
+            return false;
         }
-        let step = Self::step(heap.kind) as usize;
-        let bytes = heap.count.saturating_mul(step);
-        let Some((pool, _)) = self.memory.resolve(heap.start, bytes as u64) else {
-            return;
-        };
-        let Ok(raw) = self.pool_buffer(pool.id, pool.base, pool.len) else {
-            return;
+        let Some((raw, raw_byte_offset)) = self.gpu_raw_byte_offset(heap) else {
+            return false;
         };
         let pool_map = self.gpu_pool_map();
         if pool_map.is_empty() {
-            return;
+            return false;
         }
         let mut mask = vec![1u8; indices.len()];
-        let _ = self.backend.gpu_translate_descriptors(
+        self.backend.gpu_translate_descriptors(
             &heap.heap,
             &raw,
+            raw_byte_offset,
             GpuDescSlots::Indices(&indices),
             &pool_map,
             &mut mask,
             false,
             None,
-        );
+        )
     }
 
     /// After CPU remirror, GPU-translate candidates and assert IR words match.
@@ -117,12 +136,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if indices.is_empty() {
             return;
         }
-        let step = Self::step(heap.kind) as usize;
-        let bytes = heap.count.saturating_mul(step);
-        let Some((pool, _)) = self.memory.resolve(heap.start, bytes as u64) else {
-            return;
-        };
-        let Ok(raw) = self.pool_buffer(pool.id, pool.base, pool.len) else {
+        let Some((raw, raw_byte_offset)) = self.gpu_raw_byte_offset(heap) else {
             return;
         };
         let pool_map = self.gpu_pool_map();
@@ -130,6 +144,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !self.backend.gpu_translate_descriptors(
             &heap.heap,
             &raw,
+            raw_byte_offset,
             GpuDescSlots::Indices(&indices),
             &pool_map,
             &mut mask,

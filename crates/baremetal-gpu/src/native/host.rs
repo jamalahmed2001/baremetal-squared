@@ -360,6 +360,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     descriptor_batch: descriptor_batch::Mode,
     guest_mode: PrepMode,
     gpu_desc_translate: PrepMode,
+    /// Cached [`Self::gpu_pool_map`] keyed by [`PoolTable::generation`].
+    gpu_pool_map_cache: RefCell<(u64, Vec<mirror_cache::PoolMapEntry>)>,
     guest_stale: RefCell<Vec<usize>>,
     guest_clear: RefCell<Vec<usize>>,
     /// Scratch for remirror index materialization / parallel pre-filter candidates.
@@ -1260,6 +1262,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             #[cfg(not(target_os = "macos"))]
             guest_mode: PrepMode::Off,
             gpu_desc_translate: gpu_desc_translate::mode(),
+            gpu_pool_map_cache: RefCell::new((u64::MAX, Vec::new())),
             guest_stale: RefCell::default(),
             guest_clear: RefCell::default(),
             remirror_candidates: RefCell::default(),
@@ -4757,7 +4760,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// when that path must run (a buffer no single mapping holds: spans, wraps, unmapped memory;
     /// a record with a cached snapshot).
     fn mirror_quick(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], quick: Quick, memory: u64, epoch: u64) -> Option<Result<bool, String>> {
-        self.mirror_quick_with(heap, index, quick, (record, memory, epoch), |entry| {
+        self.mirror_quick_skip(heap, index, record, quick, memory, epoch, false)
+    }
+
+    /// Like [`Self::mirror_quick`], but when `skip_backend` the IR write/clear is left to GPU translate.
+    fn mirror_quick_skip(
+        &self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        record: [u8; 12],
+        quick: Quick,
+        memory: u64,
+        epoch: u64,
+        skip_backend: bool,
+    ) -> Option<Result<bool, String>> {
+        self.mirror_quick_with(heap, index, quick, (record, memory, epoch), skip_backend, |entry| {
             self.backend.write_buffer(&heap.heap, entry.index, &entry.buffer, entry.address, entry.size);
         })
     }
@@ -4768,6 +4785,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         index: usize,
         quick: Quick,
         (record, memory, epoch): ([u8; 12], u64, u64),
+        skip_backend: bool,
         write: impl FnOnce(BufferEntry<Rc<B::Buffer>>),
     ) -> Option<Result<bool, String>> {
         // The heap's address and stride tables, if made, as the general path writes them.
@@ -4808,7 +4826,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 // Only empty/foreign need a cleared Metal null; unregistered/pending views keep
                 // the prior host entry until they resolve.
                 if matches!(kind, Nothing::Empty | Nothing::Foreign) {
-                    self.clear_slot_to_null(heap, index);
+                    if skip_backend {
+                        heap.note_null_written(index);
+                    } else {
+                        self.clear_slot_to_null(heap, index);
+                    }
                 }
                 self.count_quick(record, Some(kind), false);
                 Some(Ok(false))
@@ -4838,8 +4860,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 tables(words);
                 heap.title_views.borrow_mut().remove(&index);
-                self.backend
-                    .write_buffer(&heap.heap, index, &null.buf, null.ptr().cast_const(), 0);
+                if !skip_backend {
+                    self.backend
+                        .write_buffer(&heap.heap, index, &null.buf, null.ptr().cast_const(), 0);
+                }
                 heap.note_non_null_written(index);
                 if !skip_cleanup {
                     heap.typed_pending.borrow_mut().set(index, false, false);
@@ -4899,9 +4923,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Some(sig) => drop(heap.title_views.borrow_mut().insert(index, (addr, u64::from(size), Some(sig)))),
                     None => drop(heap.title_views.borrow_mut().remove(&index)),
                 }
-                match entry {
-                    Some(entry) => self.backend.write_buffer_words(&heap.heap, index, &buf, entry, size),
-                    None => write(BufferEntry { index, buffer: buf, address: ptr, size }),
+                if !skip_backend {
+                    match entry {
+                        Some(entry) => {
+                            self.backend.write_buffer_words(&heap.heap, index, &buf, entry, size)
+                        }
+                        None => write(BufferEntry {
+                            index,
+                            buffer: buf,
+                            address: ptr,
+                            size,
+                        }),
+                    }
                 }
                 heap.note_non_null_written(index);
                 if !skip_cleanup {
@@ -6140,9 +6173,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         note_miss(index);
                     }
                     // Stage-2: queue GPU translate for CBV/null/foreign before CPU remirror writes.
-                    self.gpu_desc_stage_on(h, &quick);
-                    let exact = self.run_quick(h, &quick, &views, (pool_gen, classified), mode, promote_typed, |(index, record, kind)| {
-                        mirror_entry(index, record, true, kind, classified);
+                    let gpu_handled = self.gpu_desc_stage_on(h, &quick);
+                    let exact = self.run_quick(h, &quick, &views, (pool_gen, classified), mode, promote_typed, gpu_handled, |(index, record, kind)| {
+                        if gpu_handled && gpu_desc_translate::is_gpu_candidate(record, &kind) {
+                            // Ordered fallthrough (cold last_pool): stamp only; GPU owns IR words.
+                            let _ = self.mirror_quick_skip(
+                                h, index, record, kind, pool_gen, classified, true,
+                            );
+                        } else {
+                            mirror_entry(index, record, true, kind, classified);
+                        }
                     }).unwrap_or(end);
                     self.gpu_desc_verify_after(h, &quick);
                     exact

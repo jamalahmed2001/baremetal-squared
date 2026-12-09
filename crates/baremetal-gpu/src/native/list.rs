@@ -52,6 +52,11 @@ impl NullSlots {
             *w &= !(1u64 << (index & 63));
         }
     }
+
+    #[cfg(test)]
+    pub fn clear_all(&mut self) {
+        self.bits.fill(0);
+    }
 }
 
 /// Per-entry bitsets of buffer views written by `NativeHost::mirror` that have not yet materialized
