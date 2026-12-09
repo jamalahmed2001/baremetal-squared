@@ -101,17 +101,23 @@ impl SpanGens {
             .count()
     }
 
-    /// Whether the chunk holding entry `index` (`step` bytes an entry) was
+    /// Whether any chunk covering entry `index` (`step` bytes an entry) was
     /// written since `previous` read it; a chunk the earlier scan never read
     /// counts as written (the comparison is only asked of spans that match).
     pub fn wrote_entry_since(&self, previous: &SpanGens, index: usize, step: usize) -> bool {
-        let chunk = index * step / baremetal_core::desc_writes::CHUNK;
-        let now = self.gens.get(chunk.wrapping_sub(self.first_chunk));
-        let was = previous.gens.get(chunk.wrapping_sub(previous.first_chunk));
-        match (now, was) {
-            (Some(now), Some(was)) => now != was,
-            _ => true,
+        let start = index * step;
+        let last_byte = start + step.saturating_sub(1);
+        let first = start / baremetal_core::desc_writes::CHUNK;
+        let last = last_byte / baremetal_core::desc_writes::CHUNK;
+        for chunk in first..=last {
+            let now = self.gens.get(chunk.wrapping_sub(self.first_chunk));
+            let was = previous.gens.get(chunk.wrapping_sub(previous.first_chunk));
+            match (now, was) {
+                (Some(now), Some(was)) if now == was => {}
+                _ => return true,
+            }
         }
+        false
     }
 }
 
@@ -198,6 +204,16 @@ pub fn top_misses() -> Vec<(u64, u16, u64)> {
     out
 }
 
+/// Crisp `check` summary of missed heap offsets (`off/recSIZE×N`).
+pub fn format_misses(misses: &[(u64, u16, u64)], limit: usize) -> String {
+    misses
+        .iter()
+        .take(limit)
+        .map(|(off, size, n)| format!("{off:#x}/rec{size}×{n}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// A scanned table whose generations still held: `1` would have skipped it.
 pub fn note_would_skip() {
     WOULD_SKIP.fetch_add(1, Ordering::Relaxed);
@@ -236,17 +252,12 @@ pub fn report(submission: u64) {
         return;
     }
     if missed > 0 {
-        let top_fmt: Vec<String> = top
-            .iter()
-            .take(5)
-            .map(|(off, size, n)| format!("{off:#x}/rec{size}×{n}"))
-            .collect();
         tracing::warn!(
             submission,
             missed,
             skipped,
             announced,
-            top = %top_fmt.join(", "),
+            top = %format_misses(&top, 5),
             "desc sites check: entries changed without an announce"
         );
     } else {
@@ -329,8 +340,27 @@ mod tests {
         let top = top_misses();
         assert_eq!(top[0], (0x60, 32, 2));
         assert!(top.iter().any(|&(o, s, n)| o == 0xc0 && s == 12 && n == 1));
+        assert_eq!(format_misses(&top, 5), "0x60/rec32×2, 0xc0/rec12×1");
         report(1);
         assert!(top_misses().is_empty());
         assert_eq!(counts().0, 0);
+    }
+
+    #[test]
+    fn wrote_entry_since_checks_every_chunk_an_entry_spans() {
+        // step=48 so an entry can sit across a 4 KiB boundary (4080..4128).
+        let range = range(0x640_0000, 4);
+        let step = 48usize;
+        let index = baremetal_core::desc_writes::CHUNK / step; // starts at 4080
+        assert_eq!(index * step, 4080);
+        let first = SpanGens::new(Some(range.0), 0, index + 2, step as u64).expect("inside");
+        // Announce only the second chunk of that spanning entry.
+        baremetal_core::desc_writes::note_range((0x640_0000 + 4096) as usize, 16);
+        let second = SpanGens::new(Some(range.0), 0, index + 2, step as u64).expect("inside");
+        assert!(
+            second.wrote_entry_since(&first, index, step),
+            "must see a bump on either chunk the entry covers"
+        );
+        assert!(!second.wrote_entry_since(&first, 0, step));
     }
 }

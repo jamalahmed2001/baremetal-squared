@@ -210,6 +210,7 @@ pub(crate) extern "system" fn create_rtv(
     };
     // SAFETY: the handle is a descriptor slot, at least 112 bytes.
     unsafe { (handle as *mut RtvRecord).write_unaligned(record) };
+    baremetal_core::desc_writes::note_range(handle as usize, 128);
 }
 
 /// Device method: a depth view, recorded as render target views are.
@@ -223,6 +224,7 @@ pub(crate) extern "system" fn create_dsv(
     if handle != 0 {
         // SAFETY: just written by `create_rtv`.
         unsafe { (handle as *mut u32).write_unaligned(DSV_TAG) };
+        baremetal_core::desc_writes::note_range(handle as usize, 128);
     }
 }
 const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
@@ -438,6 +440,7 @@ pub(crate) fn record_with_guest(handle: u64, view: View, guest: bool) {
     };
     // SAFETY: the handle is a descriptor slot, at least 12 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
+    baremetal_core::desc_writes::note_range(handle as usize, 32);
     #[cfg(windows)]
     mirror(handle);
     #[cfg(target_os = "macos")]
@@ -769,6 +772,7 @@ fn copy_range(count: u32, dst: u64, src: u64, kind: u32) -> Option<(u64, u32, u6
     if dst != 0 && src != 0 {
         // SAFETY: both ranges are descriptor slots the title owns.
         unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
+        baremetal_core::desc_writes::note_range(dst as usize, len as usize);
         return Some((dst, count, step));
     }
     None
@@ -1439,5 +1443,41 @@ pub(crate) mod tests {
         (desc[10], desc[11]) = (addr as u32, (addr >> 32) as u32);
         create_placed_srv(null, &res, &desc, at(1));
         assert_eq!(view(at(1)), Some(View::Placed(false, res, desc)));
+    }
+
+    #[test]
+    fn record_and_copy_announce_desc_writes() {
+        let null = std::ptr::null();
+        // Two chunks so a multi-descriptor copy can cross a boundary.
+        let mut heap = vec![0u8; 2 * baremetal_core::desc_writes::CHUNK];
+        let start = heap.as_mut_ptr() as u64;
+        let range = baremetal_core::desc_writes::register(start, start + heap.len() as u64)
+            .expect("a free slot");
+        let at = |i: usize| start + 32 * i as u64;
+
+        let before = range.chunk_gen(0);
+        create_cbv(null, &[0x1000, 0, 256, 0], at(0));
+        assert_eq!(range.chunk_gen(0), before + 1, "CreateConstantBufferView must note_range");
+
+        create_cbv(null, &[0x2000, 0, 256, 0], at(1));
+        let before_copy = range.chunk_gen(0);
+        copy_simple(null, 1, at(2), at(1), 0);
+        assert_eq!(
+            range.chunk_gen(0),
+            before_copy + 1,
+            "CopyDescriptorsSimple must note_range"
+        );
+        assert_eq!(view(at(2)), Some(View::Constant(0x2000, 256)));
+
+        // Bulk copy across the chunk boundary bumps both chunks.
+        let boundary = baremetal_core::desc_writes::CHUNK / 32;
+        create_cbv(null, &[0x3000, 0, 64, 0], at(boundary - 1));
+        let (g0, g1) = (range.chunk_gen(0), range.chunk_gen(1));
+        copy_simple(null, 2, at(boundary - 1), at(0), 0);
+        assert_eq!(range.chunk_gen(0), g0 + 1);
+        assert_eq!(range.chunk_gen(1), g1 + 1);
+
+        baremetal_core::desc_writes::unregister(range, start);
+        heap[0] = 0;
     }
 }
