@@ -125,7 +125,7 @@ fn wired_present_path_encodes_midpoint_when_history_and_cadence_allow() {
     ));
     let cb = queue.commandBuffer().unwrap();
     // SAFETY: warm-up finished; no encoder open on `cb`.
-    let encoded = unsafe { ctrl.encode_midpoint(&queue, &cb, Instant::now()) }
+    let encoded = unsafe { ctrl.encode_midpoint(&queue, &cb, ready) }
         .expect("encode")
         .expect("midpoint plan");
     assert!(encoded.1.width() == 64);
@@ -139,7 +139,7 @@ fn wired_present_path_encodes_midpoint_when_history_and_cadence_allow() {
     );
     assert_eq!(ctrl.encoded(), 1);
     assert_eq!(
-        ctrl.decide_unchecked(Instant::now()),
+        ctrl.decide_unchecked(ready),
         MidpointDecision::PassThrough
     );
 }
