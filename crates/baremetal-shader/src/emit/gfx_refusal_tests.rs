@@ -4083,7 +4083,8 @@ fn a_pixel_program_joins_a_loop_mask_of_all_lanes_or_none_on_the_hosts_lanes() {
 /// A register holding data is reused as a mask in an if's then part, and the else part, a block
 /// further down, first clears its own lanes' bits of it (`s_andn2` by EXEC). No lane that skipped
 /// the then part reads the data, so the join needs no bit from that edge. With `s_and` by EXEC
-/// the else lanes read it, and that stays refused.
+/// the else lanes read the data word as a Wave32 mask: each lane's bit of that word (`lane_bit`,
+/// no `hi` half) — exact on Wave32, unlike the Wave64 host path that bloomed (`7fc087980`).
 #[test]
 fn a_pixel_program_joins_data_an_else_part_clears_with_its_exec() {
     let program = |clear: u32| {
@@ -4108,8 +4109,125 @@ fn a_pixel_program_joins_data_an_else_part_clears_with_its_exec() {
     };
     let ps = |code: &[u32]| lower_ps(code, false, vec![], vec![], 0, 0, vec![], false);
     ps(&program(0x8A00_7E00)).unwrap_or_else(|e| panic!("s_andn2: {e}"));
-    let err = ps(&program(0x8700_7E00)).err().expect("s_and keeps the data").to_string();
-    assert!(err.contains("data, on the host's lanes"), "{err}");
+    ps(&program(0x8700_7E00)).unwrap_or_else(|e| panic!("s_and Wave32 lane_bit: {e}"));
+}
+
+/// Wave32 pixel else-edge that keeps data under `s_and` with EXEC: was `HOST_LANES`, now
+/// `lane_bit(word, None)` (Wave32 complete mask). Wave64 of the same shape still refuses.
+#[test]
+fn a_wave32_pixel_data_mask_join_uses_lane_bit_not_host_lanes_refusal() {
+    let program = [
+        0x7E00_0500, // v_readfirstlane_b32 s0, v0
+        0xD404_0001, 0x0002_0300, // v_cmp_gt_f32 s1, v0, v1
+        0xBE82_3C01, // s_and_saveexec_b32 s2, s1
+        0xBF88_0001, // s_cbranch_execz else
+        0xBE80_03C1, // s_mov_b32 s0, -1
+        // else:
+        0x8A7E_7E02, // s_andn2_b32 exec_lo, s2, exec_lo
+        0xBF88_0004, // s_cbranch_execz end
+        0xD401_0003, 0x0002_0500, // v_cmp_lt_f32 s3, v0, v2
+        0x8700_7E00, // s_and_b32 s0, s0, exec_lo
+        0x8800_0300, // s_or_b32 s0, s0, s3
+        // end:
+        0xBEFE_0302, // s_mov_b32 exec_lo, s2
+        0xD501_0001, 0x0002_0300, // v_cndmask_b32 v1, v0, v1, s0
+        0xF800_180F, 0x0101_0101, // exp mrt0 v1, v1, v1, v1 done vm
+        0xBF81_0000, // s_endpgm
+    ];
+    lower_ps(&program, false, vec![], vec![], 0, 0, vec![], false)
+        .unwrap_or_else(|e| panic!("wave32 lane_bit: {e}"));
+    let err = lower_ps(&program, true, vec![], vec![], 0, 0, vec![], false)
+        .err()
+        .expect("wave64 still refuses")
+        .to_string();
+    assert!(
+        err.contains("data, on the host's lanes") || err.contains("high dword is not known") || err.contains("opaque"),
+        "{err}"
+    );
+}
+
+/// Bit-exact Wave32 `lane_bit` (same helper Host Wave32 uses for former `HOST_LANES` joins): a
+/// uniform compare mask `lane < 8` stores 1 iff that lane's bit is set.
+#[test]
+fn wave32_lane_bit_of_a_compare_mask_is_bit_exact() {
+    let words = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0A02,
+        0xFA00_0040, // s_load_dwordx4 s[40:43], s[4:5], 0x40
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x3420_0082, // v_lshlrev_b32 v16, 2, v0
+        0xD4C4_0006,
+        0x0002_0088, // v_cmp_gt_u32 s6, 8, v0
+        0xD501_0003,
+        0x0019_0280, // v_cndmask_b32 v3, 0, 1, s6
+        0xE070_1000,
+        0x800A_0310, // buffer_store_dword v3, v16, s[40:43], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let range = |kind, table_offset_dwords, dwords, stride| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords,
+        lower_bound: 0,
+        stride,
+        dwords,
+        user_data: 0,
+        slot: 0,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 32,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![
+            range(ResourceType::Srv, 0, 8, 0),
+            range(ResourceType::Srv, 8, 4, 16),
+            range(ResourceType::Uav, 16, 4, 0),
+        ],
+        io: StageIo::Cs(ComputeIo { rsrc2: 1 << 1, threads: [32, 1, 1] }),
+        code: bytes_of(&words),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &native).expect("io");
+    let lowered = lower::lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+        mesh_fit: Default::default(),
+        bvh_no_hit: false,
+        builder_fenced: false,
+        builder_coherent: false,
+        atomic_locks: false,
+        bias_as_gradients: false,
+        narrow_waves: false,
+        wave32_host: false,
+        zero_copy_memory: false,
+        volume_uav_range: false,
+        view_marks: false,
+        rect_list: false,
+        copy_params: [0; 32],
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+    let got = lowered.values.as_ref().unwrap().run(32, &[], false);
+    for lane in 0..32u32 {
+        assert_eq!(got.output[lane as usize], u32::from(lane < 8), "lane {lane}");
+    }
 }
 
 /// A WaveActiveProduct butterfly, followed by an optional step before restoring EXEC.
@@ -5268,8 +5386,11 @@ fn a_wave64_relay_skip_on_exec_lo_alone_does_not_make_an_edge_unneeded() {
     assert!(err.contains("lane-mask join") && err.contains("0x48"), "{err:?}");
 }
 
+/// Saved EXEC joined with leftover data on Wave32: was `HOST_LANES`; now `lane_bit` of each
+/// edge's I32 (Wave32 complete mask). Bit-exactness of `lane_bit` is
+/// `wave32_lane_bit_of_a_compare_mask_is_bit_exact`.
 #[test]
-fn a_saved_exec_mask_joined_with_data_names_the_host_lanes_case() {
+fn a_saved_exec_mask_joined_with_data_translates_on_wave32() {
     let mut words = vec![
         0xBE84_0300, // s_mov_b32 s4, s0
         0xBE85_0380, // s_mov_b32 s5, 0
@@ -5290,8 +5411,6 @@ fn a_saved_exec_mask_joined_with_data_names_the_host_lanes_case() {
         0x800A_0310, // buffer_store_dword v3, v16, s[40:43], 0 offen
         0xBF81_0000, // s_endpgm
     ];
-    // The saved EXEC instead of the compare: every lane, so the skipping
-    // lanes' bit would be 1 on the console.
     words[10..12].copy_from_slice(&[0xBE86_0308, 0xBF80_0000]); // s_mov_b32 s6, s8; s_nop 0
     let range = |kind, table_offset_dwords, dwords, stride| UsedResource {
         kind,
@@ -5327,7 +5446,7 @@ fn a_saved_exec_mask_joined_with_data_names_the_host_lanes_case() {
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
     let io = io::raise(&p, &native).expect("io");
-    let r = lower::lower(&Parts {
+    lower::lower(&Parts {
         native: &native,
         p: &p,
         st: &st,
@@ -5350,14 +5469,8 @@ fn a_saved_exec_mask_joined_with_data_names_the_host_lanes_case() {
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
-    });
-    let Err(ShaderError::Unsupported { what, .. }) = r else {
-        panic!("a saved-EXEC mask joined with data translated");
-    };
-    assert!(
-        what == "a lane-mask join of an untracked mask: data, on the host's lanes",
-        "{what}"
-    );
+    })
+    .unwrap_or_else(|e| panic!("wave32 lane_bit of saved EXEC: {e}"));
 }
 
 /// Build a wave32 compute shader that constructs a buffer descriptor around an appended constant

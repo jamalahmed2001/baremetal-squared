@@ -22828,8 +22828,12 @@ impl<'a> Lower<'a> {
                         let _ = word;
                         self.s.m.bool(false)
                     }
-                    // Host lane_bit of arbitrary I32 pairs is not proven when mask_differs blocked
-                    // the known arm (word/hi need not be uniform 0/!0); refuse rather than bloom.
+                    // Host Wave32: the I32 word is the complete 32-lane mask (no `hi` half).
+                    // `lane_bit(qb, word, None)` is bit-exact for that wave size. Host Wave64 still
+                    // refuses here: an arbitrary `hi` pair was taken once and bloomed (`7fc087980`).
+                    (None, Some(&Val::I32(word))) if !self.console_lanes && !self.x.native.wave64 => {
+                        self.lane_bit(qb, word, None)
+                    }
                     (None, Some(Val::I32(_))) if !self.console_lanes => {
                         return Err(unsupported(offset, HOST_LANES));
                     }

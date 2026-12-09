@@ -519,8 +519,8 @@ fn a_mask_joined_with_data_at_a_uniform_loop_is_its_number() {
 
 /// A lane mask a compare makes inside a region the other lanes skip, joined
 /// with data in the same register on the skip edge (a reused register): the
-/// skipping lanes read 0, their bit of the compare, as on the console. A
-/// mask holding lanes outside its edge (the saved EXEC) stays refused.
+/// skipping lanes read 0, their bit of the compare, as on the console. Saved
+/// EXEC on the taken edge is Wave32 `lane_bit` of that word (bit-exact).
 #[test]
 fn a_compare_mask_joined_with_data_on_the_skip_edge_is_0_there() {
     let mut words = vec![
@@ -587,16 +587,9 @@ fn a_compare_mask_joined_with_data_on_the_skip_edge_is_0_there() {
             assert_eq!(out[0], want, "{label}");
         }
     }
-    // The saved EXEC instead (every lane): the skipping lanes' bit would be
-    // 1 on the console.
+    // The saved EXEC instead of the compare: Wave32 `lane_bit` of each edge's I32 (exact).
     words[10..12].copy_from_slice(&[0xBE86_0308, 0xBF80_0000]); // s_mov_b32 s6, s8; s_nop 0
-    let Err(crate::ShaderError::Unsupported { what, .. }) = build(&words) else {
-        panic!("a mask holding lanes off its edge joined with data translated");
-    };
-    assert_eq!(
-        what,
-        "a lane-mask join of an untracked mask: data, on the host's lanes"
-    );
+    build(&words).expect("wave32 lane_bit of saved EXEC");
 }
 
 /// A register array (v3-v14) indexed through M0 in waterfall loops, as
