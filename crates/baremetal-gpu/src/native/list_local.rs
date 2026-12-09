@@ -25,6 +25,7 @@ use super::glue::{self, MetalList, MetalTitle};
 use super::list::{
     Binding, Cmd, ComputePso, NativeHeap, Root, Targets, rect_strip_repeats, skip_direct_dispatch, skip_direct_draw,
 };
+use super::recorded_root::{Input as RootInput, Layout as RootLayout, RecordedArgs};
 use super::title::{why, MeshRefusal, Pipe, TargetFormats, Title};
 use crate::object::This;
 
@@ -141,7 +142,8 @@ pub(super) fn drain_retired() {
 
 /// Wraps a `Title`-owned `Rc<T>` behind an atomic `Arc` so worker threads can retain and drop
 /// references without touching `Rc`'s non-atomic count outside `TITLE`.
-pub(crate) struct TitleOwned<T> {
+pub(crate) struct TitleOwned<T, Metadata = ()> {
+    metadata: Metadata,
     inner: Option<Rc<T>>,
     retire: fn(Rc<T>),
 }
@@ -150,19 +152,20 @@ pub(crate) struct TitleOwned<T> {
 // native host are called only while holding `TITLE` (`PUBLISHED_*` never stores standalone test or
 // `offline` `Title` instances). Outside `TITLE`, worker threads only clone/drop `Arc<TitleOwned<T>>`;
 // `Drop` moves `Rc<T>` by value to `RETIRED` without touching `Rc`'s refcount or `T`.
-unsafe impl<T> Send for TitleOwned<T> {}
+unsafe impl<T, Metadata: Send> Send for TitleOwned<T, Metadata> {}
 // SAFETY: Shared references `&TitleOwned<T>` only expose `inner` when the caller follows the
 // `TITLE`-held convention above. Bake preparation borrows immutable fields while retaining the
 // surrounding Arc. It never touches an Rc count or a mutable field.
-unsafe impl<T> Sync for TitleOwned<T> {}
+unsafe impl<T, Metadata: Sync> Sync for TitleOwned<T, Metadata> {}
 
-impl<T> TitleOwned<T> {
+impl<T, Metadata> TitleOwned<T, Metadata> {
     fn new<P: baremetal_backend::resources::PresentBackend + super::host::DescriptorBackend>(
         _locked: &Title<P>,
         rc: Rc<T>,
         retire: fn(Rc<T>),
+        metadata: Metadata,
     ) -> Arc<Self> {
-        Arc::new(Self { inner: Some(rc), retire })
+        Arc::new(Self { inner: Some(rc), retire, metadata })
     }
 
     fn get<P: baremetal_backend::resources::PresentBackend + super::host::DescriptorBackend>(
@@ -173,7 +176,7 @@ impl<T> TitleOwned<T> {
     }
 }
 
-impl<T> Drop for TitleOwned<T> {
+impl<T, Metadata> Drop for TitleOwned<T, Metadata> {
     fn drop(&mut self) {
         if let Some(rc) = self.inner.take() {
             (self.retire)(rc);
@@ -181,12 +184,16 @@ impl<T> Drop for TitleOwned<T> {
     }
 }
 
+type HeapHandle<B> = Arc<TitleOwned<NativeHeap<B>, u64>>;
+type ComputeHandle<B> = Arc<TitleOwned<ComputePso<B>, Option<RootLayout>>>;
+type BindingHandle = Arc<TitleOwned<Binding, Option<RootLayout>>>;
+
 struct PublishedHeap {
     start: u64,
     end: u64,
     step: u64,
     sampler: bool,
-    heap: Arc<TitleOwned<NativeHeap<Metal>>>,
+    heap: HeapHandle<Metal>,
 }
 
 static PUBLISHED_HEAPS: RwLock<Vec<PublishedHeap>> = RwLock::new(Vec::new());
@@ -208,7 +215,9 @@ pub(super) fn publish_heap(
         end,
         step,
         sampler,
-        heap: TitleOwned::new(t, heap.clone(), retire_heap),
+        heap: TitleOwned::new(
+            t, heap.clone(), retire_heap, super::recorded_root::table_step(heap.kind),
+        ),
     });
     PUBLISHED_HEAPS_GEN.fetch_add(1, Ordering::Release);
 }
@@ -279,12 +288,12 @@ impl CompactStrides {
 #[derive(Clone)]
 enum PublishedPipe {
     Compute {
-        pso: Arc<TitleOwned<ComputePso<Metal>>>,
+        pso: ComputeHandle<Metal>,
         threads: [usize; 3],
     },
     Render {
         pso: Arc<TitleOwned<MetalRenderPipeline>>,
-        binding: Option<Arc<TitleOwned<Binding>>>,
+        binding: Option<BindingHandle>,
         is_mesh: bool,
         mesh_split: bool,
         rect_strip: bool,
@@ -312,15 +321,19 @@ fn convert_pipe(t: &MetalTitle, p: &Pipe<Metal>) -> Option<PublishedPipe> {
     Some(match p {
         Pipe::Compute(pso) => PublishedPipe::Compute {
             threads: pso.threads,
-            pso: TitleOwned::new(t, pso.clone(), retire_compute),
+            pso: TitleOwned::new(
+                t, pso.clone(), retire_compute, pso.binding.as_ref().and_then(RootLayout::publish),
+            ),
         },
         Pipe::Render(pso, binding) => {
             let rect_strip = binding.as_ref().is_some_and(|b| b.rect_strip);
             PublishedPipe::Render {
                 is_mesh: pso.mesh_threads().is_some(),
                 mesh_split: pso.mesh_passes() > 1,
-                pso: TitleOwned::new(t, pso.clone(), retire_render),
-                binding: binding.as_ref().map(|b| TitleOwned::new(t, b.clone(), retire_binding)),
+                pso: TitleOwned::new(t, pso.clone(), retire_render, ()),
+                binding: binding.as_ref().map(|b| {
+                    TitleOwned::new(t, b.clone(), retire_binding, RootLayout::publish(b))
+                }),
                 rect_strip,
             }
         }
@@ -521,13 +534,20 @@ enum FastCmd {
     },
 }
 
-type RenderPipeEntry<B> = (Arc<TitleOwned<<B as GraphicsBackend>::RenderPipeline>>, Option<Arc<TitleOwned<Binding>>>);
+type RenderPipeEntry<B> = (Arc<TitleOwned<<B as GraphicsBackend>::RenderPipeline>>, Option<Arc<TitleOwned<Binding, Option<RootLayout>>>>);
+
+struct FastRecording {
+    segment: usize,
+    position: usize,
+    cmd: FastCmd,
+    args: Option<Arc<RecordedArgs>>,
+}
 
 pub(crate) struct FastState<B: GraphicsBackend> {
-    heaps: Vec<Arc<TitleOwned<NativeHeap<B>>>>,
+    heaps: Vec<HeapHandle<B>>,
     heaps_gen: u64,
     heap_ranges: Vec<CachedHeapRange>,
-    compute_pipes: Vec<Arc<TitleOwned<ComputePso<B>>>>,
+    compute_pipes: Vec<ComputeHandle<B>>,
     render_pipes: Vec<RenderPipeEntry<B>>,
     pipes_gen: u64,
     compute_cache: Vec<((usize, bool), CachedCompute)>,
@@ -546,8 +566,8 @@ pub(crate) struct FastState<B: GraphicsBackend> {
     last_vertex: Option<(u64, Span)>,
     target_sets: Vec<Targets<B>>,
     current_targets: u32,
-    /// `(segment_index, insert_before_cmd_index, cmd)` in recording order.
-    cmds: Vec<(usize, usize, FastCmd)>,
+    /// Pending commands in recording order.
+    cmds: Vec<FastRecording>,
     bake_draws: Vec<usize>,
     /// The recording was moved to the submit thread (`BAREMETAL_SUBMIT_THREAD`); until `Reset`,
     /// another submission of the list takes the synchronous path.
@@ -587,6 +607,19 @@ impl<B: GraphicsBackend> Default for FastState<B> {
 }
 
 impl FastState<Metal> {
+    fn root_input<'a>(&'a self, entry: &'a FastRootEntry) -> Option<RootInput<'a>> {
+        match entry {
+            FastRootEntry::None => None,
+            FastRootEntry::View(_) => Some(RootInput::View),
+            FastRootEntry::Table(h, at) => {
+                Some(RootInput::Table((*at as u64 * self.heaps[*h as usize].metadata) as u32))
+            }
+            FastRootEntry::Constants(span) => {
+                Some(RootInput::Constants(&self.root_words[span.range()]))
+            }
+        }
+    }
+
     fn push_cmd(&mut self, entry: (usize, usize, FastCmd)) {
         let (seg, pos, cmd) = entry;
         if super::textures::bake::record_sources()
@@ -600,7 +633,46 @@ impl FastState<Metal> {
         {
             self.bake_draws.push(self.cmds.len());
         }
-        self.cmds.push((seg, pos, cmd));
+        let args = match &cmd {
+            FastCmd::Dispatch { pso, roots, threads, .. } => {
+                let layout = self.compute_pipes.get(*pso as usize).and_then(|p| p.metadata.as_ref());
+                let roots = *roots;
+                layout.and_then(|layout| {
+                    layout.capture(
+                        |slot| {
+                            self.root_entries
+                                .get(roots.range())
+                                .and_then(|entries| entries.get(usize::from(slot)))
+                                .and_then(|e| self.root_input(e))
+                        },
+                        *threads,
+                        None,
+                    )
+                })
+            }
+            FastCmd::Draw { pipe, roots, state, .. } => {
+                let layout = self
+                    .render_pipes
+                    .get(*pipe as usize)
+                    .and_then(|e| e.1.as_ref())
+                    .and_then(|b| b.metadata.as_ref());
+                let roots = *roots;
+                layout.and_then(|layout| {
+                    layout.capture(
+                        |slot| {
+                            self.root_entries
+                                .get(roots.range())
+                                .and_then(|entries| entries.get(usize::from(slot)))
+                                .and_then(|e| self.root_input(e))
+                        },
+                        [u32::MAX; 3],
+                        state.quad_sample_mask,
+                    )
+                })
+            }
+            FastCmd::Ambient { .. } => None,
+        };
+        self.cmds.push(FastRecording { segment: seg, position: pos, cmd, args });
     }
 
     pub(super) fn bake_draw_count(&self) -> usize {
@@ -619,8 +691,8 @@ impl FastState<Metal> {
             (heap.kind == baremetal_backend::resources::HeapKind::Resource).then(|| HeapRead::new(heap))
         };
         let mut draw_indices = self.bake_draws.iter().copied().peekable();
-        for (index, (_, _, cmd)) in self.cmds.iter().enumerate() {
-            let (scan, binding, roots, h) = match cmd {
+        for (index, record) in self.cmds.iter().enumerate() {
+            let (scan, binding, roots, h) = match &record.cmd {
                 FastCmd::Draw { pipe, roots, heaps: (Some(h), _), .. }
                     if draw_indices.next_if_eq(&index).is_some() =>
                 {
@@ -660,10 +732,10 @@ impl<B: GraphicsBackend> FastState<B> {
     }
 
     pub(super) fn segment_has_cmds(&self, segment: usize) -> bool {
-        self.cmds.iter().rev().take_while(|(s, _, _)| *s >= segment).any(|(s, _, _)| *s == segment)
+        self.cmds.iter().rev().take_while(|r| r.segment >= segment).any(|r| r.segment == segment)
     }
 
-    fn intern_heap(&mut self, heap: Arc<TitleOwned<NativeHeap<B>>>) -> u32 {
+    fn intern_heap(&mut self, heap: HeapHandle<B>) -> u32 {
         if let Some(pos) = self.heaps.iter().position(|h| Arc::ptr_eq(h, &heap)) {
             return pos as u32;
         }
@@ -672,7 +744,7 @@ impl<B: GraphicsBackend> FastState<B> {
         idx
     }
 
-    fn intern_compute_pipe(&mut self, pso: Arc<TitleOwned<ComputePso<B>>>) -> u32 {
+    fn intern_compute_pipe(&mut self, pso: ComputeHandle<B>) -> u32 {
         if let Some(pos) = self.compute_pipes.iter().position(|p| Arc::ptr_eq(p, &pso)) {
             return pos as u32;
         }
@@ -684,7 +756,7 @@ impl<B: GraphicsBackend> FastState<B> {
     fn intern_render_pipe(
         &mut self,
         pso: Arc<TitleOwned<B::RenderPipeline>>,
-        binding: Option<Arc<TitleOwned<Binding>>>,
+        binding: Option<Arc<TitleOwned<Binding, Option<RootLayout>>>>,
     ) -> u32 {
         if let Some(pos) = self.render_pipes.iter().position(|(p, b)| {
             Arc::ptr_eq(p, &pso)
@@ -962,7 +1034,8 @@ impl FastState<Metal> {
             return pos as u32;
         }
         let idx = self.heaps.len() as u32;
-        self.heaps.push(TitleOwned::new(t, rc, retire_heap));
+        let step = super::recorded_root::table_step(rc.kind);
+        self.heaps.push(TitleOwned::new(t, rc, retire_heap, step));
         idx
     }
 
@@ -991,7 +1064,7 @@ impl FastState<Metal> {
     }
 
     fn resolve_heaps(
-        heaps: &[Arc<TitleOwned<NativeHeap<Metal>>>],
+        heaps: &[HeapHandle<Metal>],
         t: &MetalTitle,
         pair: (Option<u32>, Option<u32>),
     ) -> ResolvedHeaps {
@@ -1002,12 +1075,17 @@ impl FastState<Metal> {
     }
 
     pub(super) fn has_cmd_at(&self, seg: usize, pos: usize) -> bool {
-        self.cmds.last().is_some_and(|&(s, p, _)| s == seg && p == pos)
+        self.cmds.last().is_some_and(|r| r.segment == seg && r.position == pos)
     }
 }
 
 impl FastCmd {
-    fn to_cmd(&self, fast: &FastState<Metal>, t: &MetalTitle) -> Option<Cmd<Metal>> {
+    fn to_cmd(
+        &self,
+        fast: &FastState<Metal>,
+        t: &MetalTitle,
+        recorded: Option<Arc<RecordedArgs>>,
+    ) -> Option<Cmd<Metal>> {
         Some(match self {
             FastCmd::Dispatch {
                 pso,
@@ -1020,6 +1098,7 @@ impl FastCmd {
                 records,
             } => Cmd::Dispatch {
                 pso: fast.compute_pipes[*pso as usize].get(t).clone(),
+                recorded,
                 root: fast.resolve_roots_span(t, *roots),
                 heaps: FastState::resolve_heaps(&fast.heaps, t, *heaps),
                 groups: *groups,
@@ -1047,6 +1126,7 @@ impl FastCmd {
                     pso: pso.get(t).clone(),
                     binding: binding.as_ref().map(|b| b.get(t).clone()),
                     topology: *topology,
+                    recorded,
                     root: fast.resolve_roots_span(t, *roots),
                     heaps: FastState::resolve_heaps(&fast.heaps, t, *heaps),
                     targets: if *targets == u32::MAX {
@@ -1133,8 +1213,8 @@ pub(super) fn build_segments(
     // Common case: pure fast-recorded list with no prior segments or locked commands to merge.
     if l.done.is_empty() && l.list.cmds_len() == 0 {
         let mut cmds = Vec::with_capacity(l.fast.cmds.len());
-        for (_, _, fcmd) in &l.fast.cmds {
-            if let Some(cmd) = fcmd.to_cmd(&l.fast, t) {
+        for record in &l.fast.cmds {
+            if let Some(cmd) = record.cmd.to_cmd(&l.fast, t, record.args.clone()) {
                 cmds.push(cmd);
             }
         }
@@ -1142,9 +1222,9 @@ pub(super) fn build_segments(
     }
     let done_len = l.done.len();
     let mut by_seg: Vec<Vec<(usize, Cmd<Metal>)>> = (0..=done_len).map(|_| Vec::new()).collect();
-    for (seg, pos, fcmd) in &l.fast.cmds {
-        if let Some(cmd) = fcmd.to_cmd(&l.fast, t) {
-            by_seg[(*seg).min(done_len)].push((*pos, cmd));
+    for record in &l.fast.cmds {
+        if let Some(cmd) = record.cmd.to_cmd(&l.fast, t, record.args.clone()) {
+            by_seg[record.segment.min(done_len)].push((record.position, cmd));
         }
     }
     let current_ins = by_seg.pop().unwrap_or_default();
@@ -1199,8 +1279,8 @@ pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> barem
             push_list_cmds(&mut tables, &mut seen, seg_list);
         }
         push_list_cmds(&mut tables, &mut seen, &l.list);
-        for (_, _, fcmd) in &l.fast.cmds {
-            let (roots, binding) = match fcmd {
+        for record in &l.fast.cmds {
+            let (roots, binding) = match &record.cmd {
                 FastCmd::Draw { pipe, roots, .. } => {
                     (*roots, l.fast.render_pipes[*pipe as usize].1.as_ref().map(|b| &**b.get(t)))
                 }
@@ -1311,8 +1391,8 @@ pub(super) fn scan_heap_draw_sources(
         }
         let mut recorded_draws = l.fast.bake_draws.iter().copied().peekable();
         let recorded = super::textures::bake::record_sources();
-        for (index, (_, _, fcmd)) in l.fast.cmds.iter().enumerate() {
-            let (b, roots, h_slot, indirect, dispatch) = match fcmd {
+        for (index, record) in l.fast.cmds.iter().enumerate() {
+            let (b, roots, h_slot, indirect, dispatch) = match &record.cmd {
                 FastCmd::Draw {
                     pipe,
                     roots,
@@ -1407,10 +1487,10 @@ pub(super) fn materialize(t: &MetalTitle, l: &mut MetalList) {
     let pending = std::mem::take(&mut l.fast.cmds);
     let done_len = l.done.len();
     let mut by_seg: Vec<Vec<(usize, Cmd<Metal>)>> = (0..=done_len).map(|_| Vec::new()).collect();
-    for (seg, pos, fcmd) in pending {
-        let Some(cmd) = fcmd.to_cmd(&l.fast, t) else { continue };
-        let target_seg = seg.min(done_len);
-        by_seg[target_seg].push((pos, cmd));
+    for FastRecording { segment, position, cmd, args } in pending {
+        let Some(cmd) = cmd.to_cmd(&l.fast, t, args) else { continue };
+        let target_seg = segment.min(done_len);
+        by_seg[target_seg].push((position, cmd));
     }
     l.fast.clear_arenas();
     let current = by_seg.pop().unwrap_or_default();
@@ -2812,7 +2892,7 @@ mod tests {
                     .fast
                     .cmds
                     .iter()
-                    .map(|(_, _, c)| match c {
+                    .map(|r| match &r.cmd {
                         FastCmd::Dispatch { roots, .. } => *roots,
                         _ => panic!("expected dispatch"),
                     })

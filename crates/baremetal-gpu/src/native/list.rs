@@ -1897,6 +1897,7 @@ pub enum Cmd<B: GraphicsBackend> {
     Dispatch {
         pso: Rc<ComputePso<B>>,
         root: Vec<Option<Root<B>>>,
+        recorded: Option<std::sync::Arc<super::recorded_root::RecordedArgs>>,
         heaps: Heaps<B>,
         groups: [usize; 3],
         /// The thread counts of a dispatch that gives them (`DispatchX` with thread dimensions),
@@ -1963,6 +1964,7 @@ pub enum Cmd<B: GraphicsBackend> {
         binding: Option<Rc<Binding>>,
         topology: Topology,
         root: Vec<Option<Root<B>>>,
+        recorded: Option<std::sync::Arc<super::recorded_root::RecordedArgs>>,
         heaps: Heaps<B>,
         targets: Targets<B>,
         vertex: Vec<(usize, u64, u32)>,
@@ -2023,6 +2025,7 @@ impl<B: GraphicsBackend> Cmd<B> {
             Cmd::Dispatch {
                 pso,
                 root,
+                recorded,
                 heaps,
                 groups,
                 threads,
@@ -2032,6 +2035,7 @@ impl<B: GraphicsBackend> Cmd<B> {
             } => Cmd::Dispatch {
                 pso: pso.clone(),
                 root: prepared_root.unwrap_or_else(|| root.clone()),
+                recorded: recorded.clone(),
                 heaps: heaps.clone(),
                 groups: *groups,
                 threads: *threads,
@@ -2122,6 +2126,7 @@ impl<B: GraphicsBackend> Cmd<B> {
                 binding,
                 topology,
                 root,
+                recorded,
                 heaps,
                 targets,
                 vertex,
@@ -2136,6 +2141,7 @@ impl<B: GraphicsBackend> Cmd<B> {
                 binding: binding.clone(),
                 topology: *topology,
                 root: prepared_root.unwrap_or_else(|| root.clone()),
+                recorded: recorded.clone(),
                 heaps: heaps.clone(),
                 targets: targets.clone(),
                 vertex: prepared_vertex.unwrap_or_else(|| vertex.clone()),
@@ -2786,8 +2792,12 @@ impl<B: GraphicsBackend> NativeList<B> {
         if indirect.is_none() && skip_direct_dispatch(groups) {
             return Ok(());
         }
+        let recorded = super::recorded_root::RecordedArgs::capture(
+            pso.binding.as_ref(), &self.state.compute_root, threads, None,
+        );
         self.cmds.push(Cmd::Dispatch {
             pso,
+            recorded,
             root: self.state.compute_root.clone(),
             heaps: self.state.heaps.clone(),
             groups,
@@ -3146,7 +3156,12 @@ impl<B: GraphicsBackend> NativeList<B> {
         if super::textures::bake::record_sources() && self.state.heaps.0.is_some() {
             self.may_bake |= self.state.graphics_binding.as_deref().is_some_and(super::textures::bake::is_heap_draw);
         }
+        let recorded = super::recorded_root::RecordedArgs::capture(
+            self.state.graphics_binding.as_deref(), &self.state.graphics_root,
+            [u32::MAX; 3], self.state.draw.quad_sample_mask,
+        );
         self.cmds.push(Cmd::Draw {
+            recorded,
             pso: pso.clone(),
             binding: self.state.graphics_binding.clone(),
             topology: *topology,

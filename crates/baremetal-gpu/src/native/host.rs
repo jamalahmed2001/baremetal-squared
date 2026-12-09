@@ -3385,7 +3385,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     fn step(kind: HeapKind) -> u64 {
-        u64::from(crate::descriptor::increment(u32::from(kind == HeapKind::Sampler)).unwrap_or(32))
+        super::recorded_root::table_step(kind)
     }
 
     /// The title wrote a view at descriptor `handle` (the call `descriptor::mirror` makes on
@@ -5459,6 +5459,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         threads: [u32; 3],
         quad_sample_mask: Option<u8>,
         p: &mut Prep<B>,
+        replay: super::recorded_root::Replay<'_>,
     ) -> Result<(), PrepError> {
         use baremetal_shader::emit::{DISPATCH_THREADS, QUAD_SAMPLE_MASK, ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET};
         use baremetal_shader::RootType;
@@ -5484,7 +5485,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         if b.dwords > 0 {
             let block = args.0.len();
-            args.0.resize(block + b.dwords * 4, 0);
+            let words = replay.start(&mut args, b.dwords, &b.user_data);
             let put = |buf: &mut [u8], index: usize, value: u32| {
                 let from = index * 4;
                 buf[from..from + 4].copy_from_slice(&value.to_le_bytes());
@@ -5492,7 +5493,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // A root view's SRV, UAV and offset dwords name one address: one pair lookup for them.
             // Keyed on the heap too, since the pair index depends on it (`heap.count`).
             let mut last_view: Option<(*const NativeHeap<B>, u64, (u32, u32))> = None;
-            for u in &b.user_data {
+            for u in words {
                 if u.slot == DISPATCH_THREADS {
                     put(&mut args.0[block..], u.index as usize, threads.get(u.dword as usize).copied().unwrap_or(u32::MAX));
                     continue;
@@ -5573,6 +5574,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 };
                 put(&mut args.0[block..], u.index as usize, value);
             }
+            replay.compare(&b.user_data, &args.0[block..]);
         }
         // Resolve the host heap once for view args; avoid per-view RefCell/Rc churn.
         if p.heap.is_none() {
@@ -6986,6 +6988,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     fn prep(&self, cmd: &Cmd<B>, ranges: &mut Vec<HeapRange>, check: &mut descriptor_batch::Check) -> Result<Prep<B>, PrepError> {
+        use super::recorded_root::Replay;
         let range_start = ranges.len();
         let mut p = self.acquire_prep(range_start);
         // Generation already matches: skip the timer + call (8500 cmds/frame, usually no release).
@@ -6998,6 +7001,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         match cmd {
             Cmd::Dispatch {
                 root,
+                recorded,
                 pso,
                 heaps,
                 groups,
@@ -7036,7 +7040,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Some(b) => {
                     {
                         #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTranslated);
-                        self.translated_args(root, b, heaps.0.as_ref(), *threads, None, &mut p)?;
+                        self.translated_args(
+                            root, b, heaps.0.as_ref(), *threads, None, &mut p,
+                            Replay::for_stage(recorded.as_deref().and_then(|args| args.first.as_ref())),
+                        )?;
                     }
                     if b.memory {
                         { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), &mut p)?; }
@@ -7073,6 +7080,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             },
             Cmd::Draw {
                 root,
+                recorded,
                 binding,
                 heaps,
                 vertex,
@@ -7110,7 +7118,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Some(b) => {
                         {
                             #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTranslated);
-                            self.translated_args(root, b, heaps.0.as_ref(), [u32::MAX; 3], None, &mut p)?;
+                            self.translated_args(
+                                root, b, heaps.0.as_ref(), [u32::MAX; 3], None, &mut p,
+                                Replay::for_stage(recorded.as_deref().and_then(|args| args.first.as_ref())),
+                            )?;
                         }
                         if b.memory {
                             { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), &mut p)?; }
@@ -7128,6 +7139,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTranslated);
                                 self.translated_args(
                                     root, ps, heaps.0.as_ref(), [u32::MAX; 3], state.quad_sample_mask, &mut p,
+                                    Replay::for_stage(recorded.as_deref().and_then(|args| args.fragment.as_ref())),
                                 )?;
                             }
                             if ps.memory {
@@ -8424,10 +8436,27 @@ mod tests {
             heap_ranges_complete: true,
         };
         ROOT_VIEWS.with(|n| n.set(0));
-        h.translated_args(&root, &b, Some(&heap), [4, 5, 6], Some(0b1010), &mut p).unwrap();
+        h.translated_args(&root, &b, Some(&heap), [4, 5, 6], Some(0b1010), &mut p, super::super::recorded_root::Replay::Legacy).unwrap();
         assert_eq!(ROOT_VIEWS.with(Cell::get), 1, "one pair lookup for the root view's three dwords");
         let view = addr::pair_index(8, 1);
         let want = RootArgs::default().constants(&[8, view, view + 1, 0x2180, 0b1010, 0x7000_0180, 0, 5, super::super::exposure::step_bits()]);
+        assert_eq!(p.root.0, want.0);
+
+        use super::super::recorded_root::{Input, Replay, Stage};
+        let stage = Stage::capture(
+            b.dwords, &b.user_data,
+            &|slot| root.get(usize::from(slot))?.as_ref().map(Input::from_root),
+            [4, 5, 6], Some(0b1010),
+        ).unwrap();
+        h.memory().mapped(0x7000_0000, 0x1_0000, &pool, 0x5000);
+        p.root = RootArgs::default();
+        ROOT_VIEWS.with(|n| n.set(0));
+        h.translated_args(
+            &root, &b, Some(&heap), [4, 5, 6], Some(0b1010), &mut p, Replay::Recorded(&stage),
+        ).unwrap();
+        assert_eq!(ROOT_VIEWS.with(Cell::get), 1);
+        let mut want = want;
+        want.set_dword(0, 3, 0x5180);
         assert_eq!(p.root.0, want.0);
     }
 
@@ -8468,7 +8497,7 @@ mod tests {
                 heap_ranges_complete: true,
             };
             ROOT_VIEWS.with(|n| n.set(0));
-            h.translated_args(&[Some(Root::View(a))], &b, Some(&heap), [1; 3], None, &mut p).unwrap();
+            h.translated_args(&[Some(Root::View(a))], &b, Some(&heap), [1; 3], None, &mut p, super::super::recorded_root::Replay::Legacy).unwrap();
             (ROOT_VIEWS.with(Cell::get), p.root.0.clone())
         };
         let (first, args) = run(0x7000_0180);
@@ -8529,6 +8558,7 @@ mod tests {
         let c0 = Cmd::Dispatch {
             pso: pso.clone(),
             root: vec![Some(Root::Table(heap.clone(), 0))],
+            recorded: None,
             heaps: (Some(heap.clone()), None),
             groups: [1, 1, 1],
             threads: [u32::MAX; 3],
@@ -8552,6 +8582,7 @@ mod tests {
         let c4 = Cmd::Dispatch {
             pso,
             root: vec![Some(Root::Table(heap, 1))],
+            recorded: None,
             heaps: (None, None),
             groups: [1, 1, 1],
             threads: [u32::MAX; 3],

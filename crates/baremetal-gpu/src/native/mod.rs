@@ -73,6 +73,7 @@ pub mod list;
 #[cfg(target_os = "macos")]
 pub(crate) mod list_local;
 pub mod memory;
+mod recorded_root;
 pub use memory::set_pool_release_hook;
 #[cfg(target_os = "macos")]
 pub mod offline;

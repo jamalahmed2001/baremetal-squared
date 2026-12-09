@@ -392,6 +392,8 @@ super::switches! {
         "0: disables layered and same-family color attachment views (#528, expires 7 days after merge)";
     SAMPLER_REDUCTION: Bool = "off", Gpu, Experimental, OnlyOne,
         "1: Apple10+ min/max reduction for fully linear dynamic samplers (#528, expires 14 days after merge)";
+    RECORD_ROOT_ARGS: Enum = "off", Gpu, Experimental, Value,
+        "1 replays recorded fixed shader arguments. check compares with submit-time packing (#536, review by 2026-12-15)";
     SAMPLE_MASK: Bool = "off", Gpu, Experimental, Number,
         "Applies the console's quad sample mask to Metal fragment shaders (audit tracker #528; review by 2026-12-15)";
     SHADER_PARTICLE_LOCAL_WAVES: Bool = "off", Gpu, Experimental, Number,

@@ -5486,9 +5486,9 @@ fn translated_args_bit_identical_across_constants_tables_views_and_threads() {
         heap_ranges_complete: true,
     };
     let mut first = prep();
-    h.translated_args(&root, &b, Some(&heap), [4, 5, 6], Some(0b1010), &mut first).unwrap();
+    h.translated_args(&root, &b, Some(&heap), [4, 5, 6], Some(0b1010), &mut first, super::super::recorded_root::Replay::Legacy).unwrap();
     let mut second = prep();
-    h.translated_args(&root, &b, Some(&heap), [4, 5, 6], Some(0b1010), &mut second).unwrap();
+    h.translated_args(&root, &b, Some(&heap), [4, 5, 6], Some(0b1010), &mut second, super::super::recorded_root::Replay::Legacy).unwrap();
     assert_eq!(first.root.0, second.root.0, "repeated translated_args must be bit-identical");
 
     let view = addr::pair_index(8, 1);
