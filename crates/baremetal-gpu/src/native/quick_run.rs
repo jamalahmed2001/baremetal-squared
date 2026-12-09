@@ -43,6 +43,22 @@ struct Buffer<Buf> {
     pool_way: Option<usize>,
 }
 
+/// `(skip_views_typed_images, skip_title_remove)`: fresh or quick_buffer; title can linger on quick_buffer.
+#[inline]
+fn skip_slot_cleanup<T>(
+    mirrored: &crate::native::entries::Entries<MirrorStamp>,
+    pending: &crate::native::entries::Entries<T>,
+    index: usize,
+) -> (bool, bool) {
+    match mirrored.get(&index) {
+        Some(s) => (s.quick_buffer, false),
+        None => {
+            let fresh = pending.is_empty() || !pending.contains_key(&index);
+            (fresh, fresh)
+        }
+    }
+}
+
 impl<B: DescriptorBackend> NativeHost<B> {
     pub(super) fn run_quick(
         &self,
@@ -58,10 +74,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             && !self.keep_placed_srv
             && !super::super::inplace_entries::on()
             && !super::super::inplace_entries::checking();
-        while let Some(&(_, first_record, kind)) = entries.first() {
+        while let Some(&(_, _, kind)) = entries.first() {
+            // General cache hits are resolved inside the prefix via one `snapshots.get`;
+            // avoid a separate mirror_cache contains_key borrow on every entry.
             let enter = mode == PrepMode::On
-                && (!matches!(kind, Quick::General)
-                    || (can_inline_cached && self.mirror_cache.borrow().contains_key(&first_record)));
+                && (!matches!(kind, Quick::General) || can_inline_cached);
             if enter {
                 let n = self.quick_run_prefix(heap, entries, views, deps, promote_typed, can_inline_cached);
                 if n != 0 && self.resources_epoch.get() != deps.1 {
@@ -152,8 +169,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         pool.hits.swap(0, way);
                     }
                     self.count_quick_resolution(buffer.pool_way.is_none());
-                    let clean = !mirrored.get(&index).is_some_and(|s| s.quick_buffer);
-                    if clean && has_views {
+                    let (skip_cleanup, _) = skip_slot_cleanup(&mirrored, &pending, index);
+                    if !skip_cleanup && has_views {
                         spanned.remove(&index);
                         unmapped.remove(&index);
                         own.of.remove(&index);
@@ -180,13 +197,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         self.backend
                             .write_buffer(&heap.heap, index, &buffer.buf, buffer.ptr, size);
                     }
-                    if clean {
+                    if !skip_cleanup {
                         if typed.has_slot_metadata(index) {
                             typed.set(index, false, false);
                         }
                         images.of.remove(&index);
                     }
-                    pending.remove(&index);
+                    if !pending.is_empty() {
+                        pending.remove(&index);
+                    }
                     let mut stamp = self.quick_stamp(record, memory, epoch, key);
                     stamp.range = (size > 0).then_some((addr, u64::from(size)));
                     mirrored.insert(index, stamp);
@@ -203,7 +222,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         None
                     };
                     let prev_pending = pending.insert(index, (record, memory, epoch));
-                    if has_views && !previous.as_ref().is_some_and(|s| s.quick_buffer) {
+                    // Fresh or prior quick_buffer: no aux views. Pending-only (e.g. unmapped) may.
+                    let skip_views = previous.as_ref().is_some_and(|s| s.quick_buffer)
+                        || (previous.is_none() && prev_pending.is_none());
+                    if has_views && !skip_views {
                         spanned.remove(&index);
                         unmapped.remove(&index);
                         own.of.remove(&index);
@@ -227,14 +249,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if super::super::inplace_entries::wanted() {
                         break;
                     }
-                    // Metal slot already holds the buffer null: refresh the stamp only.
-                    let already_buffer_null = !pending.contains_key(&index)
-                        && mirrored.get(&index).is_some_and(|s| s.null_kind == 1);
+                    // One stamp lookup: already-null refresh, or cleanup decision.
+                    let prev = mirrored.get(&index);
+                    let pending_hit = !pending.is_empty() && pending.contains_key(&index);
+                    let already_buffer_null =
+                        !pending_hit && prev.is_some_and(|s| s.null_kind == 1);
                     if already_buffer_null {
                         let mut stamp = self.quick_stamp(record, memory, epoch, key);
                         stamp.fixed_null = fixed;
                         stamp.null_kind = 1;
-                        if !pending.is_empty() {
+                        if pending_hit {
                             pending.remove(&index);
                         }
                         mirrored.insert(index, stamp);
@@ -242,9 +266,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let Ok(null) = self.null_view() else {
                             break;
                         };
-                        // Inline skip_quick_buffer_cleanup: mirrored is already borrowed here.
-                        let skip_cleanup = self.quick_buffer_cleanup == PrepMode::On
-                            && mirrored.get(&index).is_some_and(|s| s.quick_buffer);
+                        let (skip_cleanup, skip_title) = if self.quick_buffer_cleanup == PrepMode::On
+                        {
+                            match prev {
+                                Some(s) if s.quick_buffer => (true, false),
+                                None if !pending_hit => (true, true),
+                                _ => (false, false),
+                            }
+                        } else if prev.is_none() && !pending_hit {
+                            // Fresh ring: aux maps empty even when the prep switch is off.
+                            (true, true)
+                        } else {
+                            (false, false)
+                        };
                         if !skip_cleanup && has_views {
                             spanned.remove(&index);
                             unmapped.remove(&index);
@@ -254,7 +288,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             depth.remove(&index);
                         }
                         tables(index, kind);
-                        if !title.is_empty() {
+                        if !skip_title && !title.is_empty() {
                             title.remove(&index);
                         }
                         let null_gpu = null.gpu_address(&self.backend);
@@ -274,7 +308,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let mut stamp = self.quick_stamp(record, memory, epoch, key);
                         stamp.fixed_null = fixed;
                         stamp.null_kind = 1;
-                        if !pending.is_empty() {
+                        if pending_hit {
                             pending.remove(&index);
                         }
                         mirrored.insert(index, stamp);
@@ -284,20 +318,32 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if super::super::inplace_entries::wanted() {
                         break;
                     }
-                    let already_image_null = !pending.contains_key(&index)
-                        && mirrored.get(&index).is_some_and(|s| s.null_kind == 2);
+                    let prev = mirrored.get(&index);
+                    let pending_hit = !pending.is_empty() && pending.contains_key(&index);
+                    let already_image_null =
+                        !pending_hit && prev.is_some_and(|s| s.null_kind == 2);
                     if already_image_null {
                         let mut stamp = self.quick_stamp(record, memory, epoch, key);
                         stamp.fixed_null = true;
                         stamp.null_kind = 2;
                         stamp.memory_free = true;
-                        if !pending.is_empty() {
+                        if pending_hit {
                             pending.remove(&index);
                         }
                         mirrored.insert(index, stamp);
                     } else {
-                        let skip_cleanup = self.quick_buffer_cleanup == PrepMode::On
-                            && mirrored.get(&index).is_some_and(|s| s.quick_buffer);
+                        let (skip_cleanup, skip_title) = if self.quick_buffer_cleanup == PrepMode::On
+                        {
+                            match prev {
+                                Some(s) if s.quick_buffer => (true, false),
+                                None if !pending_hit => (true, true),
+                                _ => (false, false),
+                            }
+                        } else if prev.is_none() && !pending_hit {
+                            (true, true)
+                        } else {
+                            (false, false)
+                        };
                         if !skip_cleanup && has_views {
                             spanned.remove(&index);
                             unmapped.remove(&index);
@@ -323,7 +369,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 Self::write_stride_words(pages, index, stride, 0);
                             }
                         }
-                        if !title.is_empty() {
+                        if !skip_title && !title.is_empty() {
                             title.remove(&index);
                         }
                         self.backend.clear_entry(&heap.heap, index);
@@ -337,7 +383,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         stamp.fixed_null = true;
                         stamp.null_kind = 2;
                         stamp.memory_free = true;
-                        if !pending.is_empty() {
+                        if pending_hit {
                             pending.remove(&index);
                         }
                         mirrored.insert(index, stamp);
@@ -357,7 +403,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                     }
                     self.observe_cache_record(record);
-                    if has_views {
+                    let (skip_cleanup, skip_title) = skip_slot_cleanup(&mirrored, &pending, index);
+                    if !skip_cleanup && has_views {
                         spanned.remove(&index);
                         unmapped.remove(&index);
                         own.of.remove(&index);
@@ -385,7 +432,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     if let Some(t) = c.title {
                         title.insert(index, t);
-                    } else if !title.is_empty() {
+                    } else if !skip_title && !title.is_empty() {
                         title.remove(&index);
                     }
                     if let Some(key) = c.twin_uav {
@@ -400,10 +447,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         depth.insert(index, key);
                         has_views = true;
                     }
-                    images.set(index, c.image);
+                    if let Some(image) = c.image {
+                        images.set(index, Some(image));
+                    } else if !skip_cleanup {
+                        images.set(index, None);
+                    }
                     if !direct_typed && (c.pending.0 || c.pending.1) {
                         typed.set(index, c.pending.0, c.pending.1);
-                    } else if typed.has_slot_metadata(index) {
+                    } else if !skip_cleanup && typed.has_slot_metadata(index) {
                         typed.set(index, false, false);
                     }
                     if !pending.is_empty() {

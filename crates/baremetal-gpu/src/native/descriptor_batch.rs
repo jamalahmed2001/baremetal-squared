@@ -252,7 +252,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     frame_time::count(Metric::RecordLoads, 1);
                 }
                 quick.clear();
-                self.classify_changes(heap, span, dependencies, &mut quick, None, |index| {
+                let need_tables =
+                    heap.addresses.borrow().is_some() || heap.strides.borrow().is_some();
+                self.classify_changes(heap, span, dependencies, &mut quick, None, need_tables, |index| {
                     // Guest slots are claimed/kept here so batched marks never skip their state.
                     self.scan_record(heap, index, true, None, guest_heap)
                 });

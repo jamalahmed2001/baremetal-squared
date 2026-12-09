@@ -3817,6 +3817,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         dependencies: table_clean::Dependencies,
         quick: &mut Vec<(usize, [u8; 12], Quick)>,
         mut saved: Option<&mut quick_run::Views>,
+        need_tables: bool,
         record_of: impl Fn(usize) -> ([u8; 12], bool, Option<GuestSlot>),
     ) {
         let mirrored = heap.mirrored.borrow();
@@ -3830,11 +3831,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut guest_state = guest_heap.then(|| heap.guest.borrow_mut());
         let mut views = None;
         let mut stamps = mirrored.cursor();
-        let mut stale = std::mem::take(&mut *self.guest_stale.borrow_mut());
-        stale.clear();
-        let mut to_clear = std::mem::take(&mut *self.guest_clear.borrow_mut());
-        to_clear.clear();
-        let need_tables = heap.addresses.borrow().is_some() || heap.strides.borrow().is_some();
+        let (mut stale, mut to_clear) = if guest_heap {
+            let mut stale = std::mem::take(&mut *self.guest_stale.borrow_mut());
+            stale.clear();
+            let mut to_clear = std::mem::take(&mut *self.guest_clear.borrow_mut());
+            to_clear.clear();
+            (stale, to_clear)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         for index in indices {
             let (record, _, guest) = record_of(index);
             let mut cleared_guest = false;
@@ -3930,14 +3935,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         drop((mirrored, pending, resources, mirror_cache, views, guest_state));
-        for &index in &to_clear {
-            self.clear_guest_entry(heap, index);
+        if guest_heap {
+            for &index in &to_clear {
+                self.clear_guest_entry(heap, index);
+            }
+            self.forget_guest_stamps(heap, &stale);
+            stale.clear();
+            to_clear.clear();
+            *self.guest_stale.borrow_mut() = stale;
+            *self.guest_clear.borrow_mut() = to_clear;
         }
-        self.forget_guest_stamps(heap, &stale);
-        stale.clear();
-        to_clear.clear();
-        *self.guest_stale.borrow_mut() = stale;
-        *self.guest_clear.borrow_mut() = to_clear;
     }
 
     /// [`Self::mirror_record`] for the two kinds a ring heap's fresh entries mostly are, with
@@ -5146,17 +5153,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let classified = self.resources_epoch.get();
                 let mode = self.quick_run.mode(trace);
                 views.clear();
-                let saved = (mode != mirror_cache::PrepMode::Off
-                    && (h.addresses.borrow().is_some() || h.strides.borrow().is_some())).then_some(&mut views);
+                let need_tables = h.addresses.borrow().is_some() || h.strides.borrow().is_some();
+                let saved = (mode != mirror_cache::PrepMode::Off && need_tables).then_some(&mut views);
                 if let Some(batch) = batch
                     && let Some(ordered) = self.clean_tables.ordered_slots(table, dependencies)
                 {
                     let indices = batch.ordered_slots(table.1, ordered);
                     let lo = indices.partition_point(|&i| i < *at);
                     let hi = indices.partition_point(|&i| i < end);
-                    self.classify_changes(h, indices[lo..hi].iter().copied(), dependencies, &mut quick, saved, record_of);
+                    self.classify_changes(h, indices[lo..hi].iter().copied(), dependencies, &mut quick, saved, need_tables, record_of);
                 } else {
-                    self.classify_changes(h, *at..end, dependencies, &mut quick, saved, record_of);
+                    self.classify_changes(h, *at..end, dependencies, &mut quick, saved, need_tables, record_of);
                 }
                 exact_from = if quick.is_empty() {
                     end
@@ -5204,7 +5211,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.clean_tables.mark(table, dependencies);
                 if !trace && reads_failed == 0 {
                     let pending = h.typed_pending.borrow();
-                    if !(*at..end).any(|i| pending.contains(i)) {
+                    if !pending.has_any_in(*at..end) {
                         self.seen_tables.borrow_mut().insert(seen_key);
                     }
                 }
@@ -5542,28 +5549,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         // Resolve the host heap once for view args; avoid per-view RefCell/Rc churn.
-        let mut views_heap = p.heap.clone();
+        if p.heap.is_none() {
+            if let Some(h) = heap {
+                p.heap = Some(h.clone());
+            }
+        }
         for &(slot, _) in &b.views {
             // The translator's own table, not a title root parameter: the strides of the views
             // in the heap the shader indexes.
             if slot == baremetal_shader::emit::VIEW_STRIDES {
-                let heap_rc = match views_heap.as_ref() {
-                    Some(h) => h.clone(),
-                    None => match heap {
-                        Some(h) => {
-                            views_heap = Some(h.clone());
-                            p.heap = views_heap.clone();
-                            h.clone()
-                        }
-                        None => {
-                            let h = self.host_heap()?;
-                            views_heap = Some(h.clone());
-                            p.heap = views_heap.clone();
-                            h
-                        }
-                    },
-                };
-                let pages = self.view_strides(&heap_rc)?;
+                if p.heap.is_none() {
+                    p.heap = Some(self.host_heap()?);
+                }
+                let pages = self.view_strides(p.heap.as_ref().expect("set above"))?;
                 let gpu = pages.gpu_address(&self.backend);
                 p.bufs.push(pages.buf.clone());
                 args = args.address(gpu);

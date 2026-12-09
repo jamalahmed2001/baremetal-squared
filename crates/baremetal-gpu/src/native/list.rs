@@ -78,6 +78,26 @@ impl PendingTyped {
             .is_some_and(|w| (w >> (index & 63)) & 1 != 0)
     }
 
+    /// Word-level any-bit test over `range` (`typed` empty → false in O(1)).
+    #[inline]
+    pub fn has_any_in(&self, range: std::ops::Range<usize>) -> bool {
+        let end = range.end.min(self.typed.len().saturating_mul(64));
+        if range.start >= end {
+            return false;
+        }
+        let (first_w, last_w) = (range.start >> 6, (end - 1) >> 6);
+        for w in first_w..=last_w {
+            let lo = if w == first_w { range.start & 63 } else { 0 };
+            let hi = if w == last_w { ((end - 1) & 63) + 1 } else { 64 };
+            let hi_mask = if hi == 64 { u64::MAX } else { (1u64 << hi) - 1 };
+            let mask = hi_mask & !((1u64 << lo) - 1);
+            if self.typed[w] & mask != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn count(&self) -> usize {
         self.typed.iter().map(|w| w.count_ones() as usize).sum()
     }
@@ -142,6 +162,28 @@ impl PendingTyped {
                 out.push(w * 64 + b);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pending_typed_tests {
+    use super::PendingTyped;
+
+    #[test]
+    fn has_any_in_matches_per_index_contains() {
+        let mut p = PendingTyped::new(false);
+        assert!(!p.has_any_in(0..10_000));
+        p.set(0, true, false);
+        p.set(63, true, true);
+        p.set(64, true, false);
+        p.set(200, true, false);
+        p.set(200, false, false);
+        for (start, end) in [(0, 1), (0, 64), (63, 65), (64, 65), (65, 200), (200, 201), (0, 256)] {
+            let slow = (start..end).any(|i| p.contains(i));
+            assert_eq!(p.has_any_in(start..end), slow, "{start}..{end}");
+        }
+        assert!(!p.has_any_in(201..10_000));
+        assert!(!p.has_any_in(0..0));
     }
 }
 

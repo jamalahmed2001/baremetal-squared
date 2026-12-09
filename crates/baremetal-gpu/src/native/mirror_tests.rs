@@ -434,7 +434,7 @@ fn quick_run_matches_ordered_mirrors_on_a_mixed_ring() {
             table_entries: vec![(0, N)],
             ..Binding::default()
         };
-        for pass in 0..3 {
+            for pass in 0..3 {
             for i in 0..N {
                 let at = start + i as u64 * 32;
                 match (i + pass) % 6 {
@@ -454,7 +454,10 @@ fn quick_run_matches_ordered_mirrors_on_a_mixed_ring() {
                     _ => records[i * 8..][..3].fill(0),
                 }
             }
-            for (h, _, root) in &hosts {
+            for (h, heap, root) in &hosts {
+                // Record rewrites are invisible to table_clean; force a full rescan each pass.
+                h.clean_tables.invalidate(heap.start, 0, N);
+                h.bust_seen_tables();
                 h.remirror_tables(root, Some(&binding));
             }
             let (reference, want, _) = &hosts[0];
@@ -497,10 +500,12 @@ fn quick_run_matches_ordered_mirrors_on_a_mixed_ring() {
                 }
             }
             assert!(want.pending_mirror.borrow().len() >= 100);
+            // A Constant slot this pass: (i + pass) % 6 == 1.
+            let constant = (1i32 - pass as i32).rem_euclid(6) as usize;
             assert!(
                 want.mirrored
                     .borrow()
-                    .get(&(6 - pass))
+                    .get(&constant)
                     .is_some_and(|s| s.quick_buffer)
             );
         }
@@ -599,6 +604,62 @@ fn fresh_ring_while_streaming_benchmark() {
     }
     samples.sort_by(f64::total_cmp);
     println!("fresh ring while streaming N={N} M={M} maps={MAPS}: median {:.1} ns/mirror; samples {samples:.1?}", samples[3]);
+}
+
+/// Quick::General cached hits on a fresh ring: one warmed cache entry copied to N new slots.
+#[test]
+#[ignore = "CPU benchmark: run --release --ignored --nocapture"]
+fn fresh_cached_ring_benchmark() {
+    use crate::descriptor::View;
+    use mirror_cache::PrepMode;
+    use std::hint::black_box;
+    use std::time::Instant;
+    const N: usize = 20_000;
+    let mut samples = [Vec::new(), Vec::new()];
+    for (pass, mode) in [PrepMode::Off, PrepMode::On].into_iter().enumerate() {
+        for round in 0..7 {
+            let mut h = NativeHost::new(Recording::default());
+            h.quick_run = quick_run::Switch::new(mode);
+            h.cache_mirrors = true;
+            let tex = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 8, 8)).unwrap();
+            let key = 0x5000_00c0usize + pass * 16 + round;
+            h.register_texture(key, &tex);
+            let mut seed = [0u32; 8];
+            let seed_at = seed.as_mut_ptr() as u64;
+            crate::descriptor::record(seed_at, View::Shader(key, None));
+            let seed_heap = h.heap(HeapKind::Resource, seed_at, 1).unwrap();
+            assert!(h.mirror(seed_at).unwrap());
+            let rec = record_at(seed_at);
+            assert!(h.mirror_cache.borrow().contains_key(&rec));
+            h.drop_heap(seed_at);
+            drop(seed_heap);
+
+            let mut records = vec![0u32; N * 8];
+            for i in 0..N {
+                records[i * 8..i * 8 + 8].copy_from_slice(&seed);
+            }
+            let start = records.as_mut_ptr() as u64;
+            let heap = h.heap(HeapKind::Resource, start, N).unwrap();
+            let before = Instant::now();
+            for at in (0..N).step_by(NativeHost::<Recording>::TABLE_CHECK) {
+                h.remirror_tables(black_box(&[Some(Root::Table(heap.clone(), at))]), None);
+            }
+            samples[pass].push(before.elapsed().as_nanos() as f64 / N as f64);
+            assert_eq!(
+                heap.mirrored.borrow().len(),
+                N,
+                "every cached general slot must stamp under quick_run={mode:?}"
+            );
+            crate::descriptor::forget(key);
+        }
+    }
+    for (name, mut samples) in ["off", "on"].into_iter().zip(samples) {
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "fresh cached ring {name} N={N}: median {:.1} ns/mirror; samples {samples:.1?}",
+            samples[3]
+        );
+    }
 }
 
 /// Stable bound tables between draws, with a first scan at each submission boundary.
