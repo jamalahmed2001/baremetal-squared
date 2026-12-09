@@ -4,15 +4,21 @@
 //!
 //! The descriptor-site map (the static scan credited on #280; per-build data in
 //! `baremetal-game`) names the title's record-copying stores and the bulk-copy
-//! imports they go through. [`install`] rewrites each store with a jump to a
-//! stub that performs the store, then bumps the write generation of the 4 KiB
-//! heap chunk it landed in (`baremetal_core::desc_writes`) when the destination
-//! is inside a registered descriptor heap — the stubs read the same lock-free
-//! range table the Rust side publishes. The bulk imports (`memcpy`,
-//! `memmove`, `memset` of `VCRUNTIME140.dll`) resolve to host wrappers
-//! ([`interposed`]) that copy and announce the range. Nothing is announced
-//! until [`install`] has verified every site's bytes, so another build of the
-//! title keeps the whole feature off and its imports bind as before.
+//! imports they go through. How the instrument reaches the title's code depends
+//! on the host: under Rosetta (x86-64) the loader rewrites each store with a
+//! jump to a stub that performs the store and bumps the write generation of the
+//! 4 KiB heap chunk it landed in ([`install`]); the lift (arm64) compiles the
+//! notes in ahead of time — `examples/lift_input` verifies the map and writes
+//! it for `lift-split --desc-sites`, whose lifted stores call the runtime's
+//! note hook (`rt_desc_note`) right after themselves. Both hosts register each
+//! descriptor heap in `baremetal_core::desc_writes` (the gpu side, unchanged)
+//! and the notes bump the same lock-free range table.
+//!
+//! The bulk imports (`memcpy`, `memmove`, `memset` of `VCRUNTIME140.dll`)
+//! resolve to host wrappers ([`interposed`]) that copy and announce the range,
+//! on both hosts. Nothing is announced until the map has been verified against
+//! the image ([`verify`]), so another build of the title keeps the whole
+//! feature off and its imports bind as before.
 //!
 //! The stub saves `rax`, `rcx`, `rdx` and the flags (the site's code may read
 //! them after the store), executes the original store bytes with the site's
@@ -25,11 +31,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use baremetal_pe::{ImageInfo, ImportSymbol};
-use baremetal_platform::mem::{self, Protect};
 
-use super::image::NativeImage;
 use crate::resolution::{self, Patched, Site};
 use crate::resolve::Resolution;
+
+// The x86-64 install's patching machinery (the arm64 host's lift carries the notes instead).
+#[cfg(target_arch = "x86_64")]
+use super::image::NativeImage;
+#[cfg(target_arch = "x86_64")]
+use baremetal_platform::mem::{self, Protect};
 
 /// The bulk-copy import kind, mirroring the site map's (`baremetal-game`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,7 +83,15 @@ pub fn installed() -> bool {
     INSTALLED.load(Ordering::Relaxed)
 }
 
+/// Marks the instrument installed without the x86-64 patch step ([`install`]):
+/// the arm64 host, whose lifted code carries the notes the lift emitted
+/// (`--desc-sites`, #536) after it has installed the runtime's note hook.
+pub fn set_installed() {
+    INSTALLED.store(true, Ordering::Release);
+}
+
 /// What became of [`install`].
+#[cfg(target_arch = "x86_64")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Installed {
     /// The stubs are in and the bulk imports will announce.
@@ -83,44 +101,70 @@ pub enum Installed {
     Off(&'static str),
 }
 
-/// Installs the site map's store stubs and verifies its bulk imports, all or
-/// nothing: every store's bytes and every thunk are compared before anything is
-/// rewritten, and one mismatch leaves the whole image (and the feature) alone.
-/// `Err` means the host could not place or protect the stubs. Call while the
-/// image is mapped, writable, and running nothing, before `NativeImage::finalize`.
-pub fn install(image: &NativeImage, stores: &[Store], bulk: &[Bulk]) -> Result<Installed> {
-    let base = image.base();
-    let size = image.info().size_of_image as usize;
-    // The bulk imports first: their thunks' bytes and the import table's slot
-    // for each name must match the site map before the by-name interposition
-    // can stand in for it.
+/// Verifies the site map against an image laid out at `base` (the mapped image,
+/// or the lift input's own buffer of it): every store's and every bulk thunk's
+/// bytes, and every bulk import's IAT slot, must match before the map is used,
+/// all or nothing. `Err` names the check that refused. The x86-64 [`install`]
+/// runs this before it rewrites anything; `examples/lift_input` runs it before
+/// writing the map for the lift (#536).
+///
+/// # Safety
+/// `base..base + size` holds the image's bytes at their RVAs, and nothing else
+/// writes them.
+pub unsafe fn verify(
+    base: usize,
+    size: usize,
+    info: &ImageInfo,
+    stores: &[Store],
+    bulk: &[Bulk],
+) -> Result<(), &'static str> {
+    for s in stores {
+        let site = Site {
+            at: s.rva as usize,
+            what: "the descriptor record store",
+            bytes: s.original,
+        };
+        // SAFETY: the caller's promise.
+        if unsafe { resolution::matches(base, size, &site) } != Patched::Done {
+            return Err("a store site's bytes differ");
+        }
+    }
     for b in bulk {
         let site = Site {
             at: b.thunk as usize,
             what: "the bulk import's thunk",
             bytes: b.thunk_original,
         };
-        // SAFETY: the image is mapped, and nothing runs it yet.
+        // SAFETY: the caller's promise.
         if unsafe { resolution::matches(base, size, &site) } != Patched::Done {
-            tracing::warn!(
-                thunk = format!("{:#x}", b.thunk),
-                "descriptor bulk import differs: skipped"
-            );
-            return Ok(Installed::Off("a bulk import's thunk differs"));
+            return Err("a bulk import's thunk differs");
         }
         let name = match b.kind {
             BulkKind::Memcpy => "memcpy",
             BulkKind::Memmove => "memmove",
             BulkKind::Memset => "memset",
         };
-        if !import_slot_is(image.info(), name, b.iat) {
-            tracing::warn!(
-                import = name,
-                iat = format!("{:#x}", b.iat),
-                "descriptor bulk import's slot differs: skipped"
-            );
-            return Ok(Installed::Off("a bulk import's slot differs"));
+        if !import_slot_is(info, name, b.iat) {
+            return Err("a bulk import's slot differs");
         }
+    }
+    Ok(())
+}
+
+/// Installs the site map's store stubs and verifies its bulk imports, all or
+/// nothing: every store's bytes and every thunk are compared before anything is
+/// rewritten, and one mismatch leaves the whole image (and the feature) alone.
+/// `Err` means the host could not place or protect the stubs. Call while the
+/// image is mapped, writable, and running nothing, before `NativeImage::finalize`.
+#[cfg(target_arch = "x86_64")]
+pub fn install(image: &NativeImage, stores: &[Store], bulk: &[Bulk]) -> Result<Installed> {
+    let base = image.base();
+    let size = image.info().size_of_image as usize;
+    // The site map first ([`verify`]; `write_together` compares again before it
+    // writes, so the rewrite below stays all-or-nothing on its own).
+    if let Err(why) = unsafe { verify(base, size, image.info(), stores, bulk) } {
+        tracing::warn!(why, "the descriptor site map differs: descriptor sites stay off");
+        return Ok(Installed::Off(why));
     }
     let (table, live) = baremetal_core::desc_writes::table();
     let page = mem::page_size();
@@ -315,9 +359,95 @@ pub fn store_stub(
     Some(c)
 }
 
+#[cfg(test)]
+mod verify_tests {
+    use super::*;
+
+    /// `ImageInfo` with one named import in one module, at `iat`.
+    fn info_with_import(dll: &str, name: &str, iat: u32) -> ImageInfo {
+        ImageInfo {
+            machine: 0,
+            characteristics: 0,
+            timestamp: 0,
+            subsystem: 0,
+            dll_characteristics: 0,
+            image_base: 0,
+            size_of_image: 0,
+            entry_rva: 0,
+            stack_reserve: 0,
+            stack_commit: 0,
+            sections: vec![],
+            imports: vec![baremetal_pe::ImportModule {
+                dll: dll.to_owned(),
+                entries: vec![baremetal_pe::ImportEntry {
+                    symbol: baremetal_pe::ImportSymbol::Name { hint: 0, name: name.to_owned() },
+                    iat_slot_rva: iat,
+                }],
+            }],
+            delay_imports: vec![],
+            exports: vec![],
+            tls: None,
+            has_relocations: false,
+            has_exception_table: false,
+            has_load_config: false,
+            codeview: None,
+        }
+    }
+
+    const THUNK: &[u8] = &[0xff, 0x25, 0xf2, 0x3d, 0x85, 0x00]; // jmp [rip + 0x853df2]
+    const STORE: &[u8] = &[0xc5, 0xfc, 0x11, 0x04, 0x0a]; // vmovups [rdx+rcx], ymm0
+
+    #[test]
+    fn verify_accepts_a_matching_map_and_refuses_the_first_difference() {
+        // One image: the store at 0x1000, the import thunk at 0x2000.
+        let mut image = vec![0u8; 0x4000];
+        image[0x1000..0x1000 + STORE.len()].copy_from_slice(STORE);
+        image[0x2000..0x2000 + THUNK.len()].copy_from_slice(THUNK);
+        let (base, size) = (image.as_ptr() as usize, image.len());
+        let info = |iat: u32, dll: &str, name: &str| info_with_import(dll, name, iat);
+        // SAFETY: the buffer is ours and holds an image at its RVAs.
+        unsafe {
+            assert!(verify(
+                base,
+                size,
+                &info(0x3000, "VCRUNTIME140.dll", "memcpy"),
+                &[Store { rva: 0x1000, original: STORE, base: 2, index: 1, disp: 0 }],
+                &[Bulk { kind: BulkKind::Memcpy, thunk: 0x2000, thunk_original: THUNK, iat: 0x3000 }]
+            )
+            .is_ok());
+            // A store whose bytes differ (an address outside the map's layout).
+            assert_eq!(
+                verify(base, size, &info(0x3000, "VCRUNTIME140.dll", "memcpy"), &[Store { rva: 0x1000, original: THUNK, base: 2, index: 1, disp: 0 }], &[]),
+                Err("a store site's bytes differ")
+            );
+            // A thunk whose bytes differ.
+            assert_eq!(
+                verify(base, size, &info(0x3000, "VCRUNTIME140.dll", "memcpy"), &[], &[Bulk { kind: BulkKind::Memcpy, thunk: 0x2000, thunk_original: STORE, iat: 0x3000 }]),
+                Err("a bulk import's thunk differs")
+            );
+            // An IAT slot the import table does not hold for this name.
+            assert_eq!(
+                verify(base, size, &info(0x3000, "VCRUNTIME140.dll", "memcpy"), &[], &[Bulk { kind: BulkKind::Memcpy, thunk: 0x2000, thunk_original: THUNK, iat: 0x4000 }]),
+                Err("a bulk import's slot differs")
+            );
+            // The right name under another DLL is not the slot either.
+            assert_eq!(
+                verify(base, size, &info(0x3000, "ucrtbase.dll", "memcpy"), &[], &[Bulk { kind: BulkKind::Memcpy, thunk: 0x2000, thunk_original: THUNK, iat: 0x3000 }]),
+                Err("a bulk import's slot differs")
+            );
+            // The wrong kind (name) against the slot.
+            assert_eq!(
+                verify(base, size, &info(0x3000, "VCRUNTIME140.dll", "memcpy"), &[], &[Bulk { kind: BulkKind::Memset, thunk: 0x2000, thunk_original: THUNK, iat: 0x3000 }]),
+                Err("a bulk import's slot differs")
+            );
+        }
+    }
+}
+
 /// Whether a title DLL's bulk-copy import resolves to the announcing wrapper:
 /// the import resolver calls this with what it found (`WithTitleDlls`), and
-/// only when the store sites are installed ([`install`]) does a
+/// only when the store sites are installed ([`install`] under Rosetta,
+/// [`set_installed`] on the arm64 host, whose lift carries the notes) does a
 /// `VCRUNTIME140.dll` title-DLL `memcpy`/`memmove`/`memset` become the host
 /// wrapper that copies and announces. Everything else passes through.
 pub fn interposed(dll: &str, symbol: &ImportSymbol, found: Resolution) -> Resolution {
@@ -348,7 +478,7 @@ pub fn interposed(dll: &str, symbol: &ImportSymbol, found: Resolution) -> Resolu
     }
 }
 
-extern "C" fn memcpy_wrapped(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
+pub extern "C" fn memcpy_wrapped(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
     // SAFETY: the title called memcpy: `src` and `dst` name `len` bytes that do
     // not overlap.
     unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
@@ -356,7 +486,7 @@ extern "C" fn memcpy_wrapped(dst: *mut u8, src: *const u8, len: usize) -> *mut u
     dst
 }
 
-extern "C" fn memmove_wrapped(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
+pub extern "C" fn memmove_wrapped(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
     // SAFETY: the title called memmove: `src` and `dst` name `len` bytes that
     // may overlap.
     unsafe { std::ptr::copy(src, dst, len) };
@@ -364,7 +494,7 @@ extern "C" fn memmove_wrapped(dst: *mut u8, src: *const u8, len: usize) -> *mut 
     dst
 }
 
-extern "C" fn memset_wrapped(dst: *mut u8, value: i32, len: usize) -> *mut u8 {
+pub extern "C" fn memset_wrapped(dst: *mut u8, value: i32, len: usize) -> *mut u8 {
     // SAFETY: the title called memset: `dst` names `len` writable bytes; the
     // ABI fills with the value's low byte.
     unsafe { std::ptr::write_bytes(dst, value as u8, len) };

@@ -292,6 +292,29 @@ pub fn run(
         // The recompiled code was compiled from the file: patches written into the mapped image do
         // not reach it. They take effect only through a lift of the patched copy (`examples/lift_input`).
         println!("patches below  apply to lifted code only if the lift was made with examples/lift_input");
+        // `BAREMETAL_DESC_SITES` (#536) on the arm64 host: the instrument was compiled in by the
+        // lift (`lift_input` verified the site map, `lift-split --desc-sites` emitted a note per
+        // store site), so installing is reading what the lift carries, not patching the image.
+        // The x86-64 host installs its own patches in the block above.
+        #[cfg(target_arch = "aarch64")]
+        {
+            if matches!(
+                baremetal_core::switches::DESC_SITES.var().as_deref(),
+                Ok("1") | Ok("check")
+            ) {
+                match known.and_then(|b| b.descriptor_sites) {
+                    Some(map) => match crate::native_arch::install_desc_sites(map.stores.len()) {
+                        Ok(()) => println!(
+                            "desc sites     {} stores + {} bulk imports announce writes (lifted)",
+                            map.stores.len(),
+                            map.bulk.len()
+                        ),
+                        Err(why) => println!("desc sites     off: {why}"),
+                    },
+                    None => println!("desc sites     off: this build's site map is not known"),
+                }
+            }
+        }
         // SAFETY: before bind/finalize, TLS callbacks, DllMain and the title entry point.
         unsafe {
             resolution::apply_requested(

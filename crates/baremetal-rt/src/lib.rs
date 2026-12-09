@@ -128,6 +128,7 @@ struct Rt {
     image_of_pc: ImageOfPc,
     callback_context: CallbackContext,
     unresolved_caller: UnresolvedCount,
+    desc_install: DescInstall,
 }
 type ImageAdd = unsafe extern "C" fn(*mut u8, u64, *const c_void);
 type ImageOfPc = unsafe extern "C" fn(u64) -> u64;
@@ -142,6 +143,8 @@ type ThreadInit = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8);
 type SetFallback = unsafe extern "C" fn(unsafe extern "C" fn(*mut Cpu, u64));
 type UnresolvedCount = unsafe extern "C" fn() -> u64;
 type Cpuid = unsafe extern "C" fn(u32, u32, *mut u32, *mut u32, *mut u32, *mut u32);
+/// `rt_desc_install` (rt.h): the note the lifted store sites of `BAREMETAL_DESC_SITES` (#536) call.
+type DescInstall = unsafe extern "C" fn(Option<unsafe extern "C" fn(u64, u64)>);
 
 static RT: OnceLock<Rt> = OnceLock::new();
 
@@ -161,6 +164,16 @@ pub fn set_fallback(f: unsafe extern "C" fn(*mut Cpu, u64)) -> Result<()> {
     let rt = RT.get().context("no host loaded")?;
     // SAFETY: f has the RtFallback signature.
     unsafe { (rt.set_fallback)(f) };
+    Ok(())
+}
+
+/// The note the lifted store sites of `BAREMETAL_DESC_SITES` (#536) call right after their store
+/// (`rt_desc_note` in the runtime, a no-op until this installs it): `f` receives each write's
+/// destination and width in bytes. Needs a loaded host; call before any lifted code runs.
+pub fn install_desc_note(f: unsafe extern "C" fn(u64, u64)) -> Result<()> {
+    let rt = RT.get().context("no host loaded")?;
+    // SAFETY: f has the RtDescNote signature (rt.h).
+    unsafe { (rt.desc_install)(Some(f)) };
     Ok(())
 }
 
@@ -308,6 +321,7 @@ pub fn open(dylib: &Path) -> Result<()> {
             unresolved_caller: std::mem::transmute::<*mut c_void, UnresolvedCount>(sym(
                 "rt_unresolved_caller",
             )?),
+            desc_install: std::mem::transmute::<*mut c_void, DescInstall>(sym("rt_desc_install")?),
         }
     };
     if RT.set(rt).is_err() {
@@ -365,6 +379,29 @@ pub unsafe fn attach_unit(unit: &Path, base: *mut u8, len: usize) -> Result<()> 
     unsafe { (rt.image_add)(base, len as u64, record) };
     note_image(base as usize, len);
     Ok(())
+}
+
+/// The descriptor-site notes the unit's lifted code carries (`BAREMETAL_DESC_SITES`, #536): the
+/// `rt_desc_sites` count the lift records in table.c — 0 when the unit was lifted without the
+/// site map, so the instrument is off for it no matter the run-time switch. The unit must be
+/// attached ([`attach_unit`]) already.
+pub fn desc_sites(unit: &Path) -> Result<u64> {
+    RT.get().context("no host loaded")?;
+    let path = CString::new(unit.to_str().context("unit path")?)?;
+    // SAFETY: the unit is attached: the handle exists, and RTLD_NOLOAD only returns it.
+    // (2 | 4 | 0x10: RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD, as attach_unit loaded it.)
+    let lib = unsafe { dlopen(path.as_ptr(), 2 | 4 | 0x10) };
+    if lib.is_null() {
+        bail!("{} is not attached", unit.display());
+    }
+    // SAFETY: lib is a live handle.
+    let p = unsafe { dlsym(lib, c"rt_desc_sites".as_ptr()) };
+    Ok(if p.is_null() {
+        0
+    } else {
+        // SAFETY: `rt_desc_sites` is the u64 the lift's table.c defines (dlsym returned it).
+        unsafe { p.cast::<u64>().read() }
+    })
 }
 
 /// Checks that the unit `lib` was lifted from the image mapped at `base`: its `rt_image_id` against

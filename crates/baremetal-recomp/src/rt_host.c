@@ -217,6 +217,13 @@ static pthread_mutex_t seen_lock = PTHREAD_MUTEX_INITIALIZER;
 void rt_set_fallback(RtFallback f) { fallback = f; }
 u64 rt_unresolved_count(void) { pthread_mutex_lock(&seen_lock); u64 n = n_seen; pthread_mutex_unlock(&seen_lock); return n; }
 
+/* ---- descriptor-site notes (BAREMETAL_DESC_SITES, #536) ---- */
+
+static RtDescNote desc_note; /* installed through rt_desc_install; a no-op until then */
+void rt_desc_install(RtDescNote f) { desc_note = f; }
+void rt_desc_note(Cpu *c, u64 dst, u64 len) { (void)c; if (desc_note) desc_note(dst, len); }
+
+
 void rt_unresolved(Cpu *c, u64 t) {
   pthread_mutex_lock(&seen_lock);
   int fresh = 1;

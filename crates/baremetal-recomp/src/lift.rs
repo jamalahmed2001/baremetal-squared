@@ -7,6 +7,8 @@ use std::fmt::Write as _;
 
 use iced_x86::{ConditionCode, Instruction, Mnemonic, OpKind, Register};
 
+use crate::desc::DescSites;
+
 pub const RT_HEADER: &str = concat!(include_str!("rt.h"), include_str!("rt_vec.h"));
 
 mod bits;
@@ -42,6 +44,10 @@ pub struct Ctx<'a> {
     pub image_base: u64,
     /// Is this VA the start of a function in the unit (direct call target)?
     pub is_func: &'a (dyn Fn(u64) -> bool + Sync),
+    /// The descriptor-site map of `BAREMETAL_DESC_SITES` (#536), if the lift was given one
+    /// (`--desc-sites`): each mapped store announces its write right after itself, through
+    /// `rt_desc_note` (rt.h). `None` leaves the image's code alone.
+    pub desc_sites: Option<&'a DescSites>,
 }
 
 #[derive(Default)]
@@ -439,6 +445,36 @@ impl L<'_> {
         } else {
             format!("{{ {}; rt_dispatch(c, (u64)H({t:#x}ull)); return; }}", self.sp())
         }
+    }
+
+    /// The note a mapped descriptor store emits right after itself (#536): `rt_desc_note` with the
+    /// store's destination and width in bytes, handed to the host's write generations by the
+    /// hook the runtime's host installs (a no-op until then, so the same lift runs with the
+    /// instrument off). The store's destination must have the site map's form, or the lift
+    /// refuses the site rather than announce a write it cannot name.
+    fn desc_note(&mut self, i: &Instruction, site: &crate::desc::DescSite) -> R<()> {
+        if i.op_kind(0) != OpKind::Memory {
+            return Err("the site map's store is not a store".into());
+        }
+        let form = |r: Register, what: &str| -> R<usize> {
+            if r == Register::None {
+                return Err(format!("the store has no {what} register"));
+            }
+            Ok(gpr(r)?.0)
+        };
+        let (base, index) = (
+            form(i.memory_base(), "base")?,
+            form(i.memory_index(), "index")?,
+        );
+        if base != site.base as usize || index != site.index as usize || i.memory_displacement64() != site.disp as u64 {
+            return Err("the store's destination is not the site map's form".into());
+        }
+        let a = self.addr(i)?;
+        self.emit(&format!(
+            "rt_desc_note(c, (u64)({a}), {});",
+            i.memory_size().size()
+        ));
+        Ok(())
     }
 
     fn call(&mut self, i: &Instruction) -> R<()> {
@@ -1346,6 +1382,22 @@ fn lift_core(ctx: &Ctx, f: &FuncIn, all: bool) -> (String, Vec<String>) {
                 break;
             }
         }
+        // A mapped store announces its write right after itself (#536): the destination is the
+        // store's own, so the note rides the registers the store just used.
+        if let Some(sites) = ctx.desc_sites {
+            let rva = (i.ip() - ctx.image_base) as u32;
+            if let Some(site) = sites.site(rva) {
+                match l.desc_note(i, site) {
+                    Ok(()) => sites.note(rva),
+                    Err(e) => {
+                        errs.push(format!("{rva:#x}: {e}"));
+                        if !all {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
     if crate::tso_relaxed() {
         let mut unknown: Vec<u64> = f.tables.values().flatten().copied().collect();
@@ -1425,7 +1477,7 @@ mod tests {
         let bytes = r.inner.code_buffer;
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let is_func = move |va: u64| va == at || va == entry;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, desc_sites: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1459,12 +1511,12 @@ mod tests {
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let f = FuncIn { begin_va: at, end_va: next, ins: &ins, tables: BTreeMap::new(), extra: vec![], landing_pads: vec![], entries: vec![] };
         let with = move |va: u64| va == at || va == next;
-        let ctx = Ctx { image_base: BASE, is_func: &with };
+        let ctx = Ctx { image_base: BASE, is_func: &with, desc_sites: None };
         let c = lift_function(&ctx, &f).unwrap();
         assert!(c.contains(&format!("f_{:x}(c); return; }}", next - BASE)), "{c}");
         assert!(fall_offs(&ctx, &f).is_empty());
         let without = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &without };
+        let ctx = Ctx { image_base: BASE, is_func: &without, desc_sites: None };
         assert!(lift_function(&ctx, &f).unwrap().contains("rt_trap(\"fell off end of function\")"));
         assert_eq!(fall_offs(&ctx, &f), vec![next]);
     }
@@ -1488,7 +1540,7 @@ mod tests {
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let jmp = ins[1].ip();
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, desc_sites: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1512,7 +1564,7 @@ mod tests {
         let bytes = a.assemble(at).unwrap();
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, desc_sites: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1523,6 +1575,102 @@ mod tests {
             entries: vec![],
         };
         lift_function(&ctx, &f).unwrap()
+    }
+
+    /// The same, with a descriptor-site map (#536): `sites` names the store at rva 0x1000.
+    fn lifted_desc(sites: &crate::desc::DescSites, build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> (String, Vec<String>) {
+        const BASE: u64 = 0x1_4000_0000;
+        let at = BASE + 0x1000;
+        let mut a = CodeAssembler::new(64).unwrap();
+        build(&mut a).unwrap();
+        let bytes = a.assemble(at).unwrap();
+        let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
+        let is_func = move |va: u64| va == at;
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, desc_sites: Some(sites) };
+        let f = FuncIn {
+            begin_va: at,
+            end_va: at + bytes.len() as u64,
+            ins: &ins,
+            tables: BTreeMap::new(),
+            extra: vec![],
+            landing_pads: vec![],
+            entries: vec![],
+        };
+        match lift_function(&ctx, &f) {
+            Ok(c) => (c, vec![]),
+            Err(e) => (String::new(), vec![e]),
+        }
+    }
+
+    #[test]
+    fn a_mapped_store_site_announces_its_write_and_nothing_else_does() {
+        use crate::desc::{DescSite, DescSites};
+        // The site map's store form (docs/switches.md, BAREMETAL_DESC_SITES): `vmovups [rdx+rcx], ymm0`.
+        let map = |rva: u32, base: u8, index: u8, disp: u8| DescSites::new(vec![DescSite { rva, base, index, disp }]);
+        let lifted_site = |sites: &DescSites| {
+            let (c, errs) = lifted_desc(sites, |a| {
+                a.vmovups(ymmword_ptr(rdx + rcx), ymm0)?;
+                a.vmovups(ymmword_ptr(r8 + rcx), ymm1)?;
+                a.ret()
+            });
+            assert!(errs.is_empty(), "{errs:?}");
+            c
+        };
+        let sites = map(0x1000, 2, 1, 0);
+        let c = lifted_site(&sites);
+        // One note, right after its own store: the note names the store's destination (the base
+        // and index the store just used) and its width. A 32-byte store lifts as two 16-byte
+        // halves, so the note must come after both. The other store, not in the map, has none.
+        let note = "rt_desc_note(c, (u64)((u8*)(r2 + r1*1 + (u64)(s64)0ll)), 32);";
+        assert_eq!(c.matches("rt_desc_note").count(), 1, "{c}");
+        let at = c.lines().position(|l| l.contains(note)).unwrap_or_else(|| panic!("the note: {c}"));
+        let halves = c
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains("sst128(") && l.contains("r2 + r1*1"))
+            .map(|(k, _)| k)
+            .collect::<Vec<_>>();
+        assert_eq!(halves.len(), 2, "{c}");
+        assert!(*halves.last().unwrap() < at, "{c}");
+        // The unmapped store's halves: exactly four in all.
+        assert_eq!(c.matches("sst128(").count(), 4, "{c}");
+        // The whole map made it in (what `lift-split` checks a lift against).
+        assert!(sites.unnoted().is_empty());
+        // A displacement the map names, in the same form.
+        let sites = map(0x1000, 2, 1, 0x20);
+        let (c, errs) = lifted_desc(&sites, |a| {
+            a.vmovups(ymmword_ptr(rdx + rcx*1 + 0x20), ymm0)?;
+            a.ret()
+        });
+        assert!(errs.is_empty(), "{errs:?}");
+        assert!(c.contains("rt_desc_note(c, (u64)((u8*)(r2 + r1*1 + (u64)(s64)32ll)), 32);"), "{c}");
+        assert!(sites.unnoted().is_empty());
+        // No map, no note at all.
+        let c = lifted(|a| {
+            a.vmovups(ymmword_ptr(rdx + rcx), ymm0)?;
+            a.ret()
+        });
+        assert!(!c.contains("rt_desc_note"), "{c}");
+        // A store the map got wrong (the map says r8 is the base): the lift refuses the site.
+        let (_, errs) = lifted_desc(&map(0x1000, 8, 1, 0), |a| {
+            a.vmovups(ymmword_ptr(rdx + rcx), ymm0)?;
+            a.ret()
+        });
+        assert!(
+            errs.iter().any(|e| e.contains("the store's destination is not the site map's form")),
+            "{errs:?}"
+        );
+        // A mapped RVA that is not a store at all: refused the same way.
+        let (_, errs) = lifted_desc(&map(0x1000, 2, 1, 0), |a| {
+            a.add(eax, 2)?;
+            a.ret()
+        });
+        assert!(errs.iter().any(|e| e.contains("the site map's store is not a store")), "{errs:?}");
+        // A map RVA no instruction sits at: nothing notes it, which the lift's completeness check
+        // reports (`lift-split` refuses the whole lift).
+        let sites = map(0x2000, 2, 1, 0);
+        let _ = lifted_desc(&sites, |a| a.ret());
+        assert_eq!(sites.unnoted(), vec![DescSite { rva: 0x2000, base: 2, index: 1, disp: 0 }]);
     }
 
     #[test]

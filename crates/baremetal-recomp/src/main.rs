@@ -23,6 +23,18 @@ fn main() -> Result<()> {
         }
         None => Default::default(),
     };
+    // `--desc-sites <file>` (BAREMETAL_DESC_SITES, #536): the store-site map `lift_input` verified
+    // against this image and wrote beside its output; the lifted stores announce their writes.
+    // Empty (or absent) is no map: the lift is made without the instrument.
+    let desc_sites = match args.iter().position(|a| a == "--desc-sites") {
+        Some(k) => {
+            let f = args.get(k + 1).context("--desc-sites needs a file")?.clone();
+            args.drain(k..k + 2);
+            let text = std::fs::read_to_string(&f).with_context(|| format!("reading {f}"))?;
+            baremetal_recomp::desc::parse(&text).map_err(|e| anyhow::anyhow!("{f}: {e}"))?
+        }
+        None => baremetal_recomp::desc::DescSites::new(vec![]),
+    };
     let path = args.get(2).context(USAGE)?;
     let data = std::fs::read(path)?;
     let img = Image::parse(&data)?;
@@ -58,8 +70,9 @@ fn main() -> Result<()> {
             }
         }
         "lift-split" => {
-            // `lift-split <pe> <dir> <per-unit> [seeds] [--known <file>]`. Fails, before writing anything, on a hard
-            // static finding, and after the lift on a stubbed function, unless its RVA is in the known file.
+            // `lift-split <pe> <dir> <per-unit> [seeds] [--known <file>] [--desc-sites <file>]`. Fails, before
+            // writing anything, on a hard static finding, and after the lift on a stubbed function, unless its
+            // RVA is in the known file — and on a site map RVA that was not lifted as a store.
             let dir = std::path::PathBuf::from(args.get(3).context(USAGE)?);
             let per: usize = args.get(4).context(USAGE)?.parse()?;
             // Optional file of extra function starts, one RVA per line (hex with 0x).
@@ -73,7 +86,7 @@ fn main() -> Result<()> {
                 bail!("{} hard findings in the static checks (each traps if reached); fix them or list them with --known", checks.hard_errors(&known));
             }
             let t = std::time::Instant::now();
-            let (n, ok, stub, units) = baremetal_recomp::lift_image_split(&img, &dir, per, &extra)?;
+            let (n, ok, stub, units) = baremetal_recomp::lift_image_split(&img, &dir, per, &extra, &desc_sites)?;
             eprintln!(
                 "{n} functions, {ok} lifted, {} stubbed, {units} units in {:.1}s",
                 stub.len(),

@@ -40,6 +40,13 @@ void rt_trap(const char *why);
 typedef void (*RtFallback)(Cpu *c, u64 target);
 void rt_set_fallback(RtFallback f);
 u64 rt_unresolved_count(void); /* distinct unresolved targets seen so far */
+/* Descriptor-site notes (BAREMETAL_DESC_SITES, #536): a lifted store site calls rt_desc_note right
+ * after its store, with the store's destination and width in bytes. A no-op until the host installs
+ * the note with rt_desc_install; the arm64 host points it at the write generations of the heap
+ * chunks (baremetal_core::desc_writes), so the same lift runs with the instrument on or off. */
+typedef void (*RtDescNote)(u64 dst, u64 len);
+void rt_desc_install(RtDescNote f);
+void rt_desc_note(Cpu *c, u64 dst, u64 len);
 /* Maps the table over an image already placed at `img` (size bytes): builds the lookup hash. */
 void rt_init(u8 *img, u64 size);
 

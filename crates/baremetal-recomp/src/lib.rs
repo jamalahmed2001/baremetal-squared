@@ -1,6 +1,7 @@
 //! Static x86-64 -> ARM64 recompiler foundation. See `docs/recompiler.md`.
 
 pub mod analyze;
+pub mod desc;
 pub mod discover;
 pub mod image;
 pub mod lift;
@@ -376,6 +377,7 @@ pub fn lift_image(img: &Image) -> Result<lift::Unit> {
         &lift::Ctx {
             image_base: base,
             is_func: &is_func,
+            desc_sites: None,
         },
         &fins,
     );
@@ -418,11 +420,18 @@ pub const UNIT_BYTES: usize = 600_000;
 
 /// Writes the whole image as `tu_*.c` files of `per_unit` functions, plus `table.c`, `rt.h` and
 /// `rt_host.c`, into `dir`. Returns (functions, lifted, stubbed, units).
+///
+/// `desc_sites` is the descriptor-site map of `BAREMETAL_DESC_SITES` (#536), when the lift was
+/// given one (`--desc-sites`): every site's store must be lifted as a store with the map's
+/// destination form and be given its announce note, or the lift fails — a lift that would announce
+/// less than the map promises is wrong on its face. The unit records the count as `rt_desc_sites`
+/// (table.c), which the arm64 host reads to know the lift carries the instrument.
 pub fn lift_image_split(
     img: &Image,
     dir: &std::path::Path,
     per_unit: usize,
     extra: &[u32],
+    desc_sites: &desc::DescSites,
 ) -> Result<(usize, usize, Vec<Stub>, usize)> {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     let funcs = groups(img, extra)?;
@@ -449,6 +458,7 @@ pub fn lift_image_split(
     let ctx = lift::Ctx {
         image_base: base,
         is_func: &is_func,
+        desc_sites: (!desc_sites.is_empty()).then_some(desc_sites),
     };
     std::fs::create_dir_all(dir)?;
     write_if_changed(&dir.join("rt.h"), lift::RT_HEADER)?;
@@ -461,6 +471,17 @@ pub fn lift_image_split(
         .flat_map(|(f, _)| landing_pads(img, f).into_iter().map(move |p| (base + f.begin as u64, p)))
         .collect();
     let table = lift::table_unit(base, &all, &pads) + &image_id_of(img)?.c_definition();
+    let table = if desc_sites.is_empty() {
+        table
+    } else {
+        // The arm64 host reads this to know the lift carries the notes (#536): absent, the
+        // instrument is off for the image no matter the run-time switch.
+        table
+            + &format!(
+                "\n/* BAREMETAL_DESC_SITES (#536): the store sites this lift announces. */\nconst u64 rt_desc_sites = {};\n",
+                desc_sites.sites().len()
+            )
+    };
     write_if_changed(&dir.join("table.c"), table)?;
     // Units are `per_unit` functions, further cut so no unit holds more than UNIT_BYTES of x86 code
     // (a few giant functions would otherwise make one unit take far longer than the rest).
@@ -536,6 +557,18 @@ pub fn lift_image_split(
     }
     let mut stubbed = stubbed.into_inner().unwrap();
     stubbed.sort();
+    if !desc_sites.is_empty() {
+        let unnoted = desc_sites.unnoted();
+        if !unnoted.is_empty() {
+            let first: Vec<String> = unnoted.iter().take(8).map(|s| format!("{:#x}", s.rva)).collect();
+            anyhow::bail!(
+                "{} of the site map's store sites were not lifted as stores ({}{}): the map and the image differ",
+                unnoted.len(),
+                first.join(", "),
+                if unnoted.len() > first.len() { ", ..." } else { "" }
+            );
+        }
+    }
     Ok((funcs.len(), lifted.into_inner(), stubbed, chunks.len()))
 }
 
@@ -563,6 +596,7 @@ pub fn coverage(img: &Image) -> Result<Coverage> {
     let ctx = lift::Ctx {
         image_base: base,
         is_func: &is_func,
+        desc_sites: None,
     };
     let threads = worker_count();
     let chunk = funcs.len().div_ceil(threads).max(1);
@@ -781,7 +815,11 @@ pub fn check_image(img: &Image, extra: &[u32]) -> Result<CheckReport> {
     for &t in extra.iter().filter(|&&t| !is_func(base + t as u64)) {
         r.hard.push((t, "runtime seed with no function or entry".into()));
     }
-    let ctx = lift::Ctx { image_base: base, is_func: &is_func };
+    let ctx = lift::Ctx {
+        image_base: base,
+        is_func: &is_func,
+        desc_sites: None,
+    };
     let mut extents: Vec<(u32, u32)> = groups.iter().flat_map(|(f, p)| std::iter::once((f.begin, f.end)).chain(p.iter().map(|p| (p.begin, p.end)))).collect();
     extents.sort_unstable();
     for w in extents.windows(2) {

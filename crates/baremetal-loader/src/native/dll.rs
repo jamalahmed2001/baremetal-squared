@@ -251,19 +251,12 @@ pub struct WithTitleDlls<'a> {
     pub inner: &'a dyn ImportResolver,
 }
 
-/// `BAREMETAL_DESC_SITES` (#536): on the x86-64 host, whose loader instruments
-/// the title's code, the bulk-copy imports resolve to wrappers that announce
-/// the writes that land in the descriptor heaps.
-#[cfg(target_arch = "x86_64")]
+/// `BAREMETAL_DESC_SITES` (#536): when the instrument is installed — the loader's patch step on
+/// the x86-64 host, the lift's emitted notes on arm64 ([`descriptor_sites::set_installed`]) —
+/// the bulk-copy imports resolve to wrappers that announce the writes that land in the
+/// descriptor heaps. Otherwise they bind as before.
 fn announcing(dll: &str, symbol: &ImportSymbol, found: Resolution) -> Resolution {
     super::descriptor_sites::interposed(dll, symbol, found)
-}
-
-/// The recompiled arm64 host runs the title's lifted units, not this code, so
-/// its imports bind as before.
-#[cfg(not(target_arch = "x86_64"))]
-fn announcing(_dll: &str, _symbol: &ImportSymbol, found: Resolution) -> Resolution {
-    found
 }
 
 impl ImportResolver for WithTitleDlls<'_> {

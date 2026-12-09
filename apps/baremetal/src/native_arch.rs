@@ -45,6 +45,35 @@ mod imp {
     /// Attached images, `(base, len, stem)`, for [`unresolved`].
     static IMAGES: std::sync::Mutex<Vec<(u64, u64, String)>> = std::sync::Mutex::new(Vec::new());
 
+    /// The descriptor-site notes of the main image's lift (`BAREMETAL_DESC_SITES`, #536), read
+    /// when it is attached: the store sites the lifted code announces through
+    /// [`install_desc_sites`]. `usize::MAX` until then, 0 for a lift without the site map.
+    static DESC_SITES_IN_LIFT: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+    /// `BAREMETAL_DESC_SITES` on the arm64 host (#536): the lift's store-site notes announce
+    /// through the runtime's hook and the bulk-copy imports resolve to the wrappers. `stores` is
+    /// the build's site map; `Err(why)` leaves the whole feature off, as on the x86-64 host whose
+    /// install refuses a map that does not match.
+    pub fn install_desc_sites(stores: usize) -> Result<(), String> {
+        let lifted = DESC_SITES_IN_LIFT.load(std::sync::atomic::Ordering::Acquire);
+        if lifted == 0 {
+            return Err("the lift was made without the site map (run lift-all.sh with BAREMETAL_DESC_SITES=1 or check)".into());
+        }
+        if lifted != stores {
+            return Err(format!("the lift carries {lifted} store sites, the build's map has {stores}"));
+        }
+        baremetal_rt::install_desc_note(note_desc_write).map_err(|e| e.to_string())?;
+        baremetal_loader::native::descriptor_sites::set_installed();
+        Ok(())
+    }
+
+    /// The runtime's descriptor note (`rt_desc_note`): a store site's write, handed to the host's
+    /// write generations (#536).
+    unsafe extern "C" fn note_desc_write(dst: u64, len: u64) {
+        baremetal_core::desc_writes::note_range(dst as usize, len as usize);
+    }
+
     /// A dispatch target the lifter has no function for. Code there cannot run (no interpreter), so: log it and the
     /// lifted function that dispatched (the runtime's host return address, by symbol), append `<stem> <rva> caller <stem>+<rva>` to `$BAREMETAL_LIFT_DIR/runtime-seeds.txt`
     /// (`lift-all.sh` feeds the file back to `lift-split` as extra seeds) and exit. The lock keeps other threads that
@@ -102,6 +131,12 @@ mod imp {
         // SAFETY: the image is mapped (headers at its base) and stays mapped for the life of the process;
         // `attach_unit` checks that the unit was lifted from it.
         unsafe { baremetal_rt::attach_unit(&unit, image.base() as *mut u8, image.len())? };
+        let first = IMAGES.lock().map_or(true, |m| m.is_empty());
+        // The main image's lift: the descriptor-site notes it carries (#536), for `install_desc_sites`.
+        if first {
+            let noted = baremetal_rt::desc_sites(&unit)? as usize;
+            DESC_SITES_IN_LIFT.store(noted, std::sync::atomic::Ordering::Release);
+        }
         let stem = unit
             .parent()
             .and_then(|p| p.file_name())
