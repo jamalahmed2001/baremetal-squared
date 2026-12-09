@@ -13,6 +13,8 @@ use crate::resources::*;
 pub(crate) mod ambient;
 pub(crate) mod metalfx_check;
 pub mod metalfx_upscale;
+/// Live BVH → Metal AS cache (`BAREMETAL_BVH_METAL_AS`, #745 E3.1). See [`Metal::rebuild_bvh_snapshot`].
+pub use crate::bvh_metal::{BvhMetalCache, Fallback as BvhMetalFallback};
 mod buffer_batch;
 pub(crate) mod encode_worker;
 mod owned_packet;

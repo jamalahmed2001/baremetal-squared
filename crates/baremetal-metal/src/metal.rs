@@ -69,6 +69,8 @@ pub struct Metal {
     pub(crate) metalfx_upscale: std::cell::RefCell<crate::gfx::metalfx_upscale::Upscale>,
     /// `BAREMETAL_METALFX_FRAME_INTERPOLATION=1` present controller (#745 E2.1).
     pub(crate) frame_interpolation: std::cell::RefCell<crate::metalfx_interpolation::PresentInterpolation>,
+    /// `BAREMETAL_BVH_METAL_AS=1|check` acceleration-structure cache (#745 E3.1).
+    pub(crate) bvh_metal: std::cell::RefCell<crate::bvh_metal::BvhMetalCache>,
     pub(crate) pipe_names: std::cell::RefCell<std::collections::HashMap<usize, String>>,
     /// `BAREMETAL_PASS_TIMING=1`: GPU time per pass (`pass_timing.rs`).
     pub(crate) pass_timing: Option<crate::pass_timing::PassTiming>,
@@ -824,6 +826,7 @@ impl Metal {
             metalfx: Default::default(),
             metalfx_upscale: Default::default(),
             frame_interpolation: Default::default(),
+            bvh_metal: Default::default(),
             pipe_names: Default::default(),
             pass_timing,
             samples: Default::default(),

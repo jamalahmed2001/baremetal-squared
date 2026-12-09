@@ -1,6 +1,8 @@
 //! Rebuild Metal primitive and instance acceleration structures from completed RDNA2 BVH
 //! snapshots (#745, E3.1). Callers supply completed snapshots and keep guest data intact.
 //! The node encoding matches baremetal-shader's emit/lower/bvh.rs.
+//!
+//! Live hook: [`BvhMetalCache`] / [`Metal::rebuild_bvh_snapshot`] behind `BAREMETAL_BVH_METAL_AS`.
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -8,6 +10,7 @@ use objc2_foundation::NSArray;
 use objc2_metal::*;
 use std::collections::{HashMap, HashSet};
 use std::ptr::NonNull;
+use std::time::Instant;
 
 const NODE_UNIT: usize = 64;
 // Version 6 layout from the rehydration and DXR work (434d4c3 and 932beb4 by Ahmet-Dedeler).
@@ -60,7 +63,7 @@ impl<'a> Snapshot<'a> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Fallback {
     Disabled,
     UnsupportedDevice,
@@ -347,6 +350,242 @@ pub struct MetalTlas {
     pub structure: AccelerationStructure,
     pub instance_nodes: Vec<u32>,
     pub children: Vec<AccelerationStructure>,
+}
+
+/// Cached Metal acceleration structures keyed by guest VA + content hash (#745 E3.1).
+#[derive(Default)]
+pub struct BvhMetalCache {
+    bottom: HashMap<(u64, u64), MetalBvh>,
+    /// Guest VA → last content hash, so a new hash drops the stale entry.
+    bottom_generation: HashMap<u64, u64>,
+    top: HashMap<(u64, u64), MetalTlas>,
+    top_generation: HashMap<u64, u64>,
+    built: u64,
+    cached: u64,
+    fallback_reason: Option<Fallback>,
+    fallback_counts: HashMap<Fallback, u64>,
+    last_summary: Option<Instant>,
+}
+
+impl BvhMetalCache {
+    pub fn built(&self) -> u64 {
+        self.built
+    }
+
+    pub fn cached(&self) -> u64 {
+        self.cached
+    }
+
+    pub fn fallback_reason(&self) -> Option<Fallback> {
+        self.fallback_reason
+    }
+
+    fn note_fallback(&mut self, reason: Fallback) {
+        self.fallback_reason = Some(reason);
+        *self.fallback_counts.entry(reason).or_default() += 1;
+    }
+
+    /// Rebuild or reuse a bottom-level structure. No-op cost when the switch is off.
+    pub fn rebuild_bottom<'a>(
+        &'a mut self,
+        queue: &CommandQueue,
+        guest_va: u64,
+        content_hash: u64,
+        bytes: &[u8],
+    ) -> Result<&'a MetalBvh, Fallback> {
+        let mode = match requested_mode() {
+            Ok(mode) => mode,
+            Err(reason) => {
+                self.note_fallback(reason);
+                return Err(reason);
+            }
+        };
+        self.rebuild_bottom_with_mode(queue, guest_va, content_hash, bytes, mode)
+    }
+
+    fn rebuild_bottom_with_mode<'a>(
+        &'a mut self,
+        queue: &CommandQueue,
+        guest_va: u64,
+        content_hash: u64,
+        bytes: &[u8],
+        mode: Mode,
+    ) -> Result<&'a MetalBvh, Fallback> {
+        let key = (guest_va, content_hash);
+        if self.bottom.contains_key(&key) {
+            self.cached += 1;
+            self.maybe_log(mode);
+            return Ok(self.bottom.get(&key).expect("contains"));
+        }
+        if let Some(old) = self.bottom_generation.insert(guest_va, content_hash)
+            && old != content_hash
+        {
+            self.bottom.remove(&(guest_va, old));
+        }
+        let builder = match BvhBuilder::with_mode(queue, mode) {
+            Ok(builder) => builder,
+            Err(reason) => {
+                self.note_fallback(reason);
+                return Err(reason);
+            }
+        };
+        let bvh = match builder.build_bottom(bytes) {
+            Ok(bvh) => bvh,
+            Err(reason) => {
+                self.note_fallback(reason);
+                return Err(reason);
+            }
+        };
+        self.built += 1;
+        self.bottom.insert(key, bvh);
+        self.maybe_log(mode);
+        Ok(self.bottom.get(&key).expect("just inserted"))
+    }
+
+    /// Rebuild or reuse a top-level structure. Resolves BLAS entries from this cache by guest VA.
+    pub fn rebuild_top<'a>(
+        &'a mut self,
+        queue: &CommandQueue,
+        guest_va: u64,
+        content_hash: u64,
+        bytes: &[u8],
+        blas_hash: impl Fn(u64) -> Option<u64>,
+    ) -> Result<&'a MetalTlas, Fallback> {
+        let mode = match requested_mode() {
+            Ok(mode) => mode,
+            Err(reason) => {
+                self.note_fallback(reason);
+                return Err(reason);
+            }
+        };
+        self.rebuild_top_with_mode(queue, guest_va, content_hash, bytes, mode, blas_hash)
+    }
+
+    fn rebuild_top_with_mode<'a>(
+        &'a mut self,
+        queue: &CommandQueue,
+        guest_va: u64,
+        content_hash: u64,
+        bytes: &[u8],
+        mode: Mode,
+        blas_hash: impl Fn(u64) -> Option<u64>,
+    ) -> Result<&'a MetalTlas, Fallback> {
+        let key = (guest_va, content_hash);
+        if self.top.contains_key(&key) {
+            self.cached += 1;
+            self.maybe_log(mode);
+            return Ok(self.top.get(&key).expect("contains"));
+        }
+        if let Some(old) = self.top_generation.insert(guest_va, content_hash)
+            && old != content_hash
+        {
+            self.top.remove(&(guest_va, old));
+        }
+        let builder = match BvhBuilder::with_mode(queue, mode) {
+            Ok(builder) => builder,
+            Err(reason) => {
+                self.note_fallback(reason);
+                return Err(reason);
+            }
+        };
+        // Collect BLAS keys first so the resolve closure can look them up without borrowing self
+        // across the build (the map may not grow during resolve).
+        let bottoms = &self.bottom;
+        let tlas = match builder.build_top(bytes, |address| {
+            let hash = blas_hash(address)?;
+            bottoms.get(&(address, hash))
+        }) {
+            Ok(tlas) => tlas,
+            Err(reason) => {
+                self.note_fallback(reason);
+                return Err(reason);
+            }
+        };
+        self.built += 1;
+        self.top.insert(key, tlas);
+        self.maybe_log(mode);
+        Ok(self.top.get(&key).expect("just inserted"))
+    }
+
+    fn maybe_log(&mut self, mode: Mode) {
+        let now = Instant::now();
+        if self
+            .last_summary
+            .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(1))
+        {
+            return;
+        }
+        self.last_summary = Some(now);
+        let check = mode == Mode::Check;
+        tracing::info!(
+            built = self.built,
+            cached = self.cached,
+            bottoms = self.bottom.len(),
+            tops = self.top.len(),
+            fallback = ?self.fallback_reason,
+            check,
+            "bvh_metal: acceleration structure cache"
+        );
+    }
+
+    /// Force a diagnostic summary line (tests / check mode).
+    pub fn log_summary(&mut self, check: bool) {
+        tracing::info!(
+            built = self.built,
+            cached = self.cached,
+            bottoms = self.bottom.len(),
+            tops = self.top.len(),
+            fallback = ?self.fallback_reason,
+            fallbacks = ?self.fallback_counts,
+            check,
+            "bvh_metal: acceleration structure cache"
+        );
+    }
+}
+
+/// Whether the live Metal AS rebuild hook is armed (`BAREMETAL_BVH_BUILDER` + `BAREMETAL_BVH_METAL_AS`).
+pub fn live_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| requested_mode().is_ok())
+}
+
+impl crate::metal::Metal {
+    /// Opt-in rebuild of a completed BLAS snapshot into a cached Metal acceleration structure.
+    /// Returns [`Fallback::Disabled`] immediately when the switches are off.
+    pub fn rebuild_bvh_snapshot(
+        &self,
+        queue: &crate::metal::Queue,
+        guest_va: u64,
+        content_hash: u64,
+        bytes: &[u8],
+    ) -> Result<AccelerationStructure, Fallback> {
+        if !live_enabled() {
+            return Err(Fallback::Disabled);
+        }
+        self.bvh_metal
+            .borrow_mut()
+            .rebuild_bottom(&queue.0, guest_va, content_hash, bytes)
+            .map(|bvh| bvh.structure.clone())
+    }
+
+    /// Opt-in TLAS rebuild. `blas_hash` maps a guest BLAS VA to the content hash used when that
+    /// BLAS was cached via [`Self::rebuild_bvh_snapshot`].
+    pub fn rebuild_bvh_top_snapshot(
+        &self,
+        queue: &crate::metal::Queue,
+        guest_va: u64,
+        content_hash: u64,
+        bytes: &[u8],
+        blas_hash: impl Fn(u64) -> Option<u64>,
+    ) -> Result<AccelerationStructure, Fallback> {
+        if !live_enabled() {
+            return Err(Fallback::Disabled);
+        }
+        self.bvh_metal
+            .borrow_mut()
+            .rebuild_top(&queue.0, guest_va, content_hash, bytes, blas_hash)
+            .map(|tlas| tlas.structure.clone())
+    }
 }
 
 fn instance_record(

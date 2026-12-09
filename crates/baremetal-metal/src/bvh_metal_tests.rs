@@ -55,6 +55,76 @@ fn maps_triangle_and_rejects_unsound_snapshots() {
 }
 
 #[test]
+fn cache_hits_and_invalidates_on_content_hash() {
+    let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+        return;
+    };
+    let queue = metal.dev.newCommandQueue().unwrap();
+    let mut cache = BvhMetalCache::default();
+    let result = cache.rebuild_bottom_with_mode(&queue, 0x1000, 1, &tree(), Mode::Check);
+    if matches!(result, Err(Fallback::UnsupportedDevice)) {
+        eprintln!("hardware ray tracing requires Apple9 or later");
+        return;
+    }
+    let first = result.unwrap().structure.size();
+    assert_eq!(cache.built(), 1);
+    assert_eq!(cache.cached(), 0);
+    assert_eq!(
+        cache
+            .rebuild_bottom_with_mode(&queue, 0x1000, 1, &tree(), Mode::Check)
+            .unwrap()
+            .structure
+            .size(),
+        first
+    );
+    assert_eq!(cache.built(), 1);
+    assert_eq!(cache.cached(), 1);
+    // New content hash for the same guest VA drops the stale entry and rebuilds.
+    cache
+        .rebuild_bottom_with_mode(&queue, 0x1000, 2, &tree(), Mode::Check)
+        .unwrap();
+    assert_eq!(cache.built(), 2);
+    assert_eq!(cache.bottom.len(), 1);
+    cache.log_summary(true);
+    assert_eq!(cache.fallback_reason(), None);
+}
+
+#[test]
+fn check_mode_diagnostics_on_synthetic_snapshot() {
+    let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+        return;
+    };
+    let queue = metal.dev.newCommandQueue().unwrap();
+    let mut cache = BvhMetalCache::default();
+    let mut bad = tree();
+    bad[80..84].copy_from_slice(&1.0f32.to_le_bytes());
+    let err = cache
+        .rebuild_bottom_with_mode(&queue, 0x2000, 1, &bad, Mode::Check)
+        .err();
+    if err == Some(Fallback::UnsupportedDevice) {
+        eprintln!("hardware ray tracing requires Apple9 or later");
+        return;
+    }
+    assert_eq!(err, Some(Fallback::InvalidGeometry));
+    assert_eq!(cache.fallback_reason(), Some(Fallback::InvalidGeometry));
+    cache.log_summary(true);
+}
+
+#[test]
+fn live_hook_disabled_by_default() {
+    use crate::backend::ComputeBackend;
+    assert!(!live_enabled());
+    let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+        return;
+    };
+    let queue = metal.create_queue().unwrap();
+    assert_eq!(
+        metal.rebuild_bvh_snapshot(&queue, 0, 0, &tree()),
+        Err(Fallback::Disabled)
+    );
+}
+
+#[test]
 fn builds_metal_structure_from_synthetic_bvh() {
     let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
         return;
