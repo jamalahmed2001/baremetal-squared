@@ -15,6 +15,7 @@ use super::pipeline_trace::{self, Skip, Work};
 use super::state::Graphics;
 use super::title::{why, Guessed, Pipe, TargetFormats, Title, TitleList, Wait};
 use crate::object::This;
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -3057,12 +3058,19 @@ pub(crate) fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil
 /// owns the descriptor memory (the title did not place it).
 static HEAPS: RwLock<Vec<(u64, u64, bool, usize, bool)>> = RwLock::new(Vec::new());
 
+thread_local! {
+    /// Last heap range that hit [`heap_defined`] on this thread (Create*/Copy* storms).
+    static LAST_HEAP_RANGE: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+}
+
 pub(crate) fn heap_created(start: u64, samplers: bool, count: usize, owned: bool) {
     let step = if samplers { 16 } else { 32 };
+    let end = start + step * count as u64;
     HEAPS
         .write()
         .unwrap_or_else(|e| e.into_inner())
-        .push((start, start + step * count as u64, samplers, count, owned));
+        .push((start, end, samplers, count, owned));
+    LAST_HEAP_RANGE.with(|c| c.set(Some((start, end))));
 }
 
 pub(crate) fn heap_released(start: u64) {
@@ -3070,6 +3078,11 @@ pub(crate) fn heap_released(start: u64) {
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|h| h.0 != start);
+    LAST_HEAP_RANGE.with(|c| {
+        if c.get().is_some_and(|(s, _)| s == start) {
+            c.set(None);
+        }
+    });
     with_title_kind(Metric::HoldResource, |t| {
         super::list_local::forget_heap(start);
         t.host.drop_heap(start);
@@ -3077,11 +3090,21 @@ pub(crate) fn heap_released(start: u64) {
 }
 
 pub(super) fn heap_defined(handle: u64) -> bool {
-    HEAPS
+    if LAST_HEAP_RANGE.with(|c| c.get().is_some_and(|(s, e)| (s..e).contains(&handle))) {
+        return true;
+    }
+    let found = HEAPS
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .any(|h| (h.0..h.1).contains(&handle))
+        .find(|h| (h.0..h.1).contains(&handle))
+        .map(|h| (h.0, h.1));
+    if let Some(range) = found {
+        LAST_HEAP_RANGE.with(|c| c.set(Some(range)));
+        true
+    } else {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -3202,6 +3225,7 @@ fn mirror_ranges_inner(ranges: &[(u64, u32, u64)], trusted_mapped: bool) {
     if FAILED.load(Ordering::Relaxed) || ranges.iter().all(|r| r.1 == 0) {
         return;
     }
+    // OnceLock: never re-enter env inside the per-slot copy loop.
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var("BAREMETAL_MIRROR_BATCH").as_deref() != Ok("0")) {
         for &(start, count, step) in ranges {
