@@ -208,6 +208,7 @@ fn build(
         copy_params: [0; 32],
         bvh_no_hit: false,
         builder_fenced: false,
+        builder_coherent: false,
         view_marks: false,
     })
     .expect("lower");

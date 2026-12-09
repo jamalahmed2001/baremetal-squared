@@ -19,6 +19,7 @@ fn lowered(native: &NativeProgram) -> Result<Lowered, crate::ShaderError> {
         mesh_fit: Default::default(),
         atomic_locks: false,
         builder_fenced: false,
+        builder_coherent: false,
         bias_as_gradients: false,
         narrow_waves: false,
         wave32_host: false,

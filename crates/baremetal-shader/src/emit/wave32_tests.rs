@@ -192,6 +192,7 @@ fn lowered_with(
         copy_params: [0; 32],
         bvh_no_hit: false,
         builder_fenced: false,
+        builder_coherent: false,
         view_marks: false,
     }, false, None, options)?;
     // BAREMETAL_DUMP_DXIL=<dir>: keep the containers, to run Apple's converter on.
@@ -240,6 +241,7 @@ fn lowered_ir(p: &ir::Program, st: &structure::Structured, lanes: u32) -> Result
         copy_params: [0; 32],
         bvh_no_hit: false,
         builder_fenced: false,
+        builder_coherent: false,
         view_marks: false,
     })
 }

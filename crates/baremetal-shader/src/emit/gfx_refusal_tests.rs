@@ -341,6 +341,7 @@ pub(super) fn computed_subword_test_shader(op: u32, bounds: u32) -> super::HostS
         atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
         wave32_host: false, zero_copy_memory: true, volume_uav_range: false, view_marks: false,
         rect_list: false, copy_params: [0; 32], bvh_no_hit: false, builder_fenced: false,
+        builder_coherent: false,
     }).unwrap();
     super::HostShader {
         stage: HwStage::Cs, dxil: l.dxil, splits: l.splits, table_entries: l.table_entries,
@@ -433,6 +434,7 @@ fn lower_ps(
         copy_params: [0; 32],
         bvh_no_hit: false,
         builder_fenced: false,
+        builder_coherent: false,
     })
 }
 
@@ -479,6 +481,7 @@ fn lower_vs(
         copy_params: [0; 32],
         bvh_no_hit: false,
         builder_fenced: false,
+        builder_coherent: false,
     }, true)
 }
 
@@ -1318,8 +1321,7 @@ fn a_stale_descriptor_dword_round_nested_loops_or_with_an_undefined_lane_stays_r
 /// lane mask, joins it with what the skip edge leaves there (the sampler's dword) and spills the
 /// join to a VGPR lane, read back as a mask: the world compute programs' shape (#102). No table
 /// holds a sampler's console words, and HLSL cannot read a sampler's bits as a number, so on the
-/// skip edge the mask is undefined: dword 3 there brings 0 and the program translates. Dword 2
-/// (`s26`) is not served yet and stays refused, by name.
+/// skip edge the mask is undefined: dword 3 (and dword 2 under #914's sampler-join retry) brings 0.
 #[test]
 fn a_samplers_dword_3_a_mask_join_finds_on_an_edge_brings_0() {
     use crate::native::tests::{fspx, fspx_resource};
@@ -1364,11 +1366,9 @@ fn a_samplers_dword_3_a_mask_join_finds_on_an_edge_brings_0() {
     let options = Options { wave32_host: true, ..Default::default() };
     let made = translate_with(&program(27), options);
     assert!(made.is_ok(), "{:?}", made.err());
-    let err = translate_with(&program(26), options).err();
-    assert!(
-        matches!(err, Some(ShaderError::Unsupported { what, .. }) if what == lower::SAMPLER_WORDS[2]),
-        "{err:?}"
-    );
+    // #914's sampler-dword stale-join retry also clears dword 2 (buffers keep their refusal).
+    let made2 = translate_with(&program(26), options);
+    assert!(made2.is_ok(), "{:?}", made2.err());
 }
 
 /// A descriptor read only as data takes its dwords from the view addresses (`t1`), which hold a
@@ -1778,6 +1778,7 @@ fn descriptor_words_at_an_index_translate() {
             atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
             wave32_host: false, zero_copy_memory: false, volume_uav_range: false, view_marks: false,
             rect_list: false, copy_params: [0; 32], bvh_no_hit: false, builder_fenced: false,
+            builder_coherent: false,
         })
         .unwrap_or_else(|e| panic!("{label}: lower: {e:?}"));
         assert!(l.view_addresses, "{label}");
@@ -1869,6 +1870,7 @@ fn a_per_lane_read_of_the_resource_heaps_bytes_takes_the_view_addresses() {
             atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
             wave32_host: false, zero_copy_memory: true, volume_uav_range: false, view_marks: false,
             rect_list: false, copy_params: [0; 32], bvh_no_hit: false, builder_fenced: false,
+            builder_coherent: false,
         })
     };
     let l = lowered(program(&indexed(5), DWORD, 8, &[])).expect("a record count read per lane from the heap translates");
@@ -2935,6 +2937,7 @@ fn store_cs(dwords: u8, setup: &[u32], store: [u32; 2]) -> Result<Lowered, Shade
         copy_params: [0; 32],
         bvh_no_hit: false,
         builder_fenced: false,
+        builder_coherent: false,
     })
 }
 
@@ -3397,6 +3400,7 @@ fn computed_descriptor_cs(computed: bool) -> Result<Lowered, ShaderError> {
         copy_params: [0; 32],
         bvh_no_hit: false,
         builder_fenced: false,
+        builder_coherent: false,
     })
 }
 
@@ -3492,6 +3496,7 @@ fn indexed_srv_cs(stride: u32) -> Result<Lowered, ShaderError> {
         copy_params: [0; 32],
         bvh_no_hit: false,
         builder_fenced: false,
+        builder_coherent: false,
     })
 }
 
@@ -3963,6 +3968,85 @@ fn a_pixel_program_reads_a_lane_of_a_whole_wave_reduction_as_the_reduction() {
         assert!(!l.wave_active_calls.is_empty());
         assert!(l.wave_read_lane_calls.is_empty(), "{:?}", l.wave_read_lane_calls);
     }
+}
+
+/// Wave64 pixel: clear-to-0 on the taken edge and leftover scalar data on the skip edge are
+/// spilled at the join; skippers then overwrite that spill with the prior compare mask before any
+/// restore. The skip edge's bits never reach a mask use (`unneeded_edges` spill-overwrite proof →
+/// `bool(false)`), so the join translates. Without the overwrite the restored spill still holds
+/// the join and stays `HOST_LANES`.
+#[test]
+fn a_wave64_pixel_spill_overwrite_after_mask_join_makes_skip_data_unneeded() {
+    let program = |overwrite: bool| {
+        let mut w = vec![
+            // Compare mask in s[6:7], spilled, and copied for the skippers' overwrite.
+            0xD4C5_0006,
+            0x0202_0080, // v_cmp_ne_u32_e64 s[6:7], 0, v0
+            0xD761_0008,
+            0x0201_0006, // v_writelane_b32 v8, s6, 0
+            0xD761_0008,
+            0x0201_0207, // v_writelane_b32 v8, s7, 1
+            0xBE82_0306, // s_mov_b32 s2, s6
+            0xBE83_0307, // s_mov_b32 s3, s7
+            // Reuse s[0:1] for leftover data (not all-lanes / none), then clear it on the taken edge.
+            0xBE80_03FF,
+            0x1234_5678, // s_mov_b32 s0, 0x12345678
+            0xBE81_03FF,
+            0x9ABC_DEF0, // s_mov_b32 s1, 0x9abcdef0
+            0x7D8A_0280, // v_cmp_ne_u32 vcc, 0, v1
+            0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+            0xBF88_0002, // s_cbranch_execz JOIN
+            0xBE80_0480, // s_mov_b64 s[0:1], 0
+            0xBF82_0000, // s_branch JOIN
+            // JOIN: taken lanes spill the join; skippers spill it too (same slots), then
+            // optionally overwrite with the old compare mask before any restore.
+            0xD761_0008,
+            0x0201_0000, // v_writelane_b32 v8, s0, 0
+            0xD761_0008,
+            0x0201_0201, // v_writelane_b32 v8, s1, 1
+            0x8AFE_7E04, // s_andn2_b64 exec, s[4:5], exec
+            0xD761_0008,
+            0x0201_0000, // v_writelane_b32 v8, s0, 0 (skippers write leftover)
+            0xD761_0008,
+            0x0201_0201, // v_writelane_b32 v8, s1, 1
+        ];
+        if overwrite {
+            w.extend([
+                0xD761_0008,
+                0x0201_0002, // v_writelane_b32 v8, s2, 0
+                0xD761_0008,
+                0x0201_0203, // v_writelane_b32 v8, s3, 1
+            ]);
+        }
+        w.extend([
+            0xBF88_0001, // s_cbranch_execz END
+            0xBF80_0000, // s_nop 0
+            // END: restore spill and use as a mask under the saved EXEC.
+            0xD760_0000,
+            0x0201_0108, // v_readlane_b32 s0, v8, 0
+            0xD760_0001,
+            0x0201_0308, // v_readlane_b32 s1, v8, 1
+            0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+            0xD501_0000,
+            0x0002_0300, // v_cndmask_b32_e64 v0, v0, v1, s[0:1]
+            0xF800_180F,
+            0x0000_0000, // exp mrt0 v0, v0, v0, v0 done vm
+            0xBF81_0000, // s_endpgm
+        ]);
+        w
+    };
+    let ps = |code: &[u32]| lower_ps(code, true, vec![], vec![], 0, 0, vec![], false);
+    ps(&program(true)).unwrap_or_else(|e| panic!("overwrite: {e}"));
+    let err = ps(&program(false))
+        .err()
+        .expect("without overwrite the skip leftover is still needed")
+        .to_string();
+    // Leftover data reaches the restored mask use: either the join is still `HOST_LANES`, or the
+    // restored constant is refused as a lane mask. Either way the overwrite was what made it sound.
+    assert!(
+        err.contains("data, on the host's lanes") || err.contains("constant lane mask"),
+        "expected HOST_LANES or constant-mask refusal without overwrite, got {err}"
+    );
 }
 
 /// A wave64 pixel program's loop carries a mask that is SCC's all-or-nothing on entry and
@@ -5256,6 +5340,7 @@ fn a_saved_exec_mask_joined_with_data_names_the_host_lanes_case() {
         mesh_fit: Default::default(),
         bvh_no_hit: false,
         builder_fenced: false,
+        builder_coherent: false,
         atomic_locks: false,
         bias_as_gradients: false,
         narrow_waves: false,

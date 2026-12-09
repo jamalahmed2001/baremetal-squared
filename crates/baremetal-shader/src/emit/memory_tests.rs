@@ -218,6 +218,7 @@ fn lowered(
         copy_params: [0; 32],
         bvh_no_hit: false,
         builder_fenced: false,
+        builder_coherent: false,
         view_marks: false,
     })
     .expect("lower");
@@ -462,6 +463,7 @@ fn root_views_read_their_copy_and_zeros_past_it() {
         copy_params: [0; 32],
         bvh_no_hit: false,
         builder_fenced: false,
+        builder_coherent: false,
         view_marks: false,
     })
     .expect("lower");
@@ -616,6 +618,7 @@ fn writes_through_views_mark_their_pages() {
         copy_params: [0; 32],
         bvh_no_hit: false,
         builder_fenced: false,
+        builder_coherent: false,
         view_marks: true,
     })
     .expect("lower");
@@ -745,6 +748,7 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
             copy_params: [0; 32],
             bvh_no_hit: false,
             builder_fenced: false,
+            builder_coherent: false,
         })
         .expect("lower")
     };
@@ -999,6 +1003,7 @@ fn raw_root_srv_without_used_resource_lowers() {
         atomic_locks: false,
         bvh_no_hit: false,
         builder_fenced: false,
+        builder_coherent: false,
         bias_as_gradients: false,
         narrow_waves: false,
         wave32_host: true,

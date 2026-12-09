@@ -169,6 +169,8 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// Heap handles made globally coherent (props bit 0x4000).
+    pub coherent_handles: u32,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The thread-group size the host runs, where it is not [`Self::threads`] (the console's):
@@ -242,6 +244,7 @@ impl Shader {
             texture_reads: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
+            coherent_handles: 0,
             threads: None,
             host_threads: None,
             wave_size: None,
@@ -604,6 +607,7 @@ impl Shader {
             flags::RESOURCE_HEAP
         };
         self.nonuniform_handles += u32::from(nonuniform);
+        self.coherent_handles += u32::from(props.0 & 0x4000 != 0);
         // An index past the host's heap faults the device (a console shader
         // reads whatever memory follows its heap): the last slot instead.
         let last = self.m.i32(if sampler { HEAP_SAMPLERS } else { HEAP_VIEWS } - 1);

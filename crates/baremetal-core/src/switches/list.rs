@@ -225,6 +225,8 @@ super::switches! {
         "Runs the title's ray-tracing structure builder, its atomics fenced (#920); off, ray tests use the empty scene fallback";
     BUILDER_FENCED: Bool = "off", Gpu, Experimental, Number,
         "1: the ray-tracing structure builder's atomics and coherent (glc/dlc) loads run between global memory fences (#920; review by 2026-12-17); part of the shader cache key", requires BVH_BUILDER;
+    BUILDER_COHERENT: Bool = "off", Gpu, Experimental, Number,
+        "1: the BVH builder's programs read and write title memory through globally coherent UAVs, with fenced atomics and coherent loads (#227 / #422; review by 2026-12-17); part of the shader cache key", requires BVH_BUILDER;
     CLOCK_SLOW: Float = "1.0", Gpu, Diagnostic, Value,
         "Guest clock rate, for example 0.25 for quarter speed; a non-number or a value <= 0 keeps 1.0";
     CLOCK_SLOW_AFTER: Float = "0", Gpu, Diagnostic, Value,

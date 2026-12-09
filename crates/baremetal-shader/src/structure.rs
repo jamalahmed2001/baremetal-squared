@@ -1782,7 +1782,7 @@ impl<'a> Lanes<'a> {
     }
 
     /// 32-bit constant held by scalar value `v`, following copies and spills.
-    fn const32(&self, mut v: Value) -> Option<u32> {
+    pub(crate) fn const32(&self, mut v: Value) -> Option<u32> {
         for _ in 0..16 {
             if let Some(&c) = self.restored_const.get(&v) {
                 return Some(c);

@@ -118,6 +118,9 @@ pub(crate) struct Lowered {
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
+    /// Heap handles made globally coherent.
+    #[cfg(test)]
+    pub coherent_handles: u32,
     /// Heap handles written.
     #[cfg(test)]
     pub heap_handles: u32,
@@ -194,6 +197,8 @@ pub(crate) struct Parts<'a> {
     pub bvh_no_hit: bool,
     /// See [`Options::builder_fenced`](super::Options).
     pub builder_fenced: bool,
+    /// See [`Options::builder_coherent`](super::Options).
+    pub builder_coherent: bool,
     pub native: &'a NativeProgram,
     pub p: &'a Program,
     pub st: &'a Structured,
@@ -2897,6 +2902,8 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
+            coherent_handles: self.s.coherent_handles,
+            #[cfg(test)]
             heap_handles: self.s.m.written_calls("dx.op.createHandleFromHeap") as u32,
             #[cfg(test)]
             helper_lane_calls: self.s.m.written_calls("dx.op.isHelperLane.i1"),
@@ -3713,10 +3720,19 @@ impl<'a> Lower<'a> {
     /// [`stale_joins`]: what each edge of the spill join `v` brings to lane `lane`, where an edge
     /// spilled a descriptor dword with no host value: 0 there when some path into the join brings
     /// a value ([`Self::spill_brings`]), which is what makes it two variables sharing the lane.
-    /// Edges that all bring such dwords, around a loop or not, stay refused.
+    /// Edges that all bring such dwords, around a loop or not, stay refused — except under
+    /// [`SAMPLER_JOINS`], a loop-header spill whose only non-cycle edges are sampler-heap dwords
+    /// (no host value; SM6.6 sampler objects, #914): those edges bring 0 even when the back edge
+    /// is the join itself (`427988ef` / `7a6e36ee` / `8d077e5f` in docs/native-host-shaders.md).
     fn stale_spills(&mut self, xs: Vec<Result<V, Why>>, v: Value, lane: u32) -> Result<Vec<V>, Why> {
         let stale = xs.iter().any(|x| matches!(x, Err(why) if no_host_value(why)));
-        let real = stale && self.spill_brings(v, lane);
+        let sampler_cycle = SAMPLER_JOINS.get()
+            && xs.iter().any(|x| matches!(x, Err(w) if sampler_dword(w)))
+            && xs.iter().all(|x| match x {
+                Ok(_) => true,
+                Err(w) => sampler_dword(w),
+            });
+        let real = stale && (self.spill_brings(v, lane) || sampler_cycle);
         xs.into_iter()
             .map(|x| match x {
                 Err(why) if real && no_host_value(why) => Ok(self.s.m.i32(0)),
@@ -6563,6 +6579,19 @@ impl<'a> Lower<'a> {
     /// Whether `(lo, hi)` is a host-wave-safe lane mask in `MaskData::Host`
     /// (produces the right per-lane boolean via `lane_bit` on both 32-lane and
     /// 64-lane host waves, without depending on console-wave64 lane layout).
+    /// Whether `m` is safe to take as a known join mask: no Split/Quad, and every Opaque is a
+    /// host-wave-safe number (`is_host_wave_mask`) under `MaskData::Host`.
+    fn known_join_mask_ok(&self, m: Bool) -> bool {
+        self.x.st.bools.support(m).iter().all(|a| match a {
+            Atom::Split(_) | Atom::Quad(_) => false,
+            Atom::Opaque(v) => {
+                self.mask_data == MaskData::Host
+                    && self.is_host_wave_mask(*v, self.pair_high(*v), &mut Set::default())
+            }
+            _ => true,
+        })
+    }
+
     fn is_host_wave_mask(&self, lo: Value, hi: Option<Value>, visited: &mut Set<Value>) -> bool {
         let wave64 = self.x.native.wave64;
         if wave64 && hi.is_none() {
@@ -10319,10 +10348,15 @@ impl<'a> Lower<'a> {
         // Block 0's first entry names the null pair: no copy holds the page.
         let null = self.raw_dword(map, first);
         let miss = self.s.m.cmp(c, pred::EQ, view, null);
-        // Views come in pairs: the raw SRV, then the raw UAV of one copy.
-        let (view, props) = if write {
+        // Views come in pairs: the raw SRV, then the raw UAV of one copy. The builder's
+        // coherent memory (`lower::builder`) takes the UAV, globally coherent, for every access.
+        let coherent = self.x.builder_coherent;
+        let (view, props) = if write || coherent {
             let one = k(self, 1);
-            (self.s.m.bin(c, Bin::Add, view, one), (11 | 0x1000, 0))
+            (
+                self.s.m.bin(c, Bin::Add, view, one),
+                (11 | 0x1000 | if coherent { 0x4000 } else { 0 }, 0),
+            )
         } else {
             (view, (11, 0))
         };
@@ -15497,14 +15531,203 @@ impl<'a> Lower<'a> {
         all
     }
 
+    /// A plain `v_writelane_b32` of an SGPR into a constant VGPR lane (an SGPR spill slot): the
+    /// spilled value, the VGPR, and the lane index.
+    fn writelane_spill_slot(inst: &Inst, wave64: bool) -> Option<(Value, u8, u32)> {
+        if inst.name() != "v_writelane_b32" {
+            return None;
+        }
+        let Fields::Valu(v) = &inst.fields else { return None };
+        if v.sdwa.is_some() || v.dpp.is_some() {
+            return None;
+        }
+        let (Some(Operand::Vector { reg, .. }), [value, at]) = (v.dst, &v.src[..]) else {
+            return None;
+        };
+        let lane = crate::resource::lane_of(*at, wave64)?;
+        let Operand::Scalar { code, .. } = *value else { return None };
+        if code == NULL {
+            return None;
+        }
+        Some((inst.read(Reg::S(code))?, reg, lane))
+    }
+
+    /// A plain `v_readlane_b32` of a constant VGPR lane: the VGPR and lane.
+    fn readlane_spill_slot(inst: &Inst, wave64: bool) -> Option<(u8, u32)> {
+        if inst.name() != "v_readlane_b32" {
+            return None;
+        }
+        let Fields::Valu(v) = &inst.fields else { return None };
+        if v.sdwa.is_some() || v.dpp.is_some() {
+            return None;
+        }
+        let [Operand::Vector { reg, .. }, at] = v.src.as_slice() else {
+            return None;
+        };
+        Some((*reg, crate::resource::lane_of(*at, wave64)?))
+    }
+
+    /// An `s_mov_b32` / `s_mov_b64` that copies SGPR value `v` to another SGPR: the dest value.
+    fn sgpr_copy_of(inst: &Inst, v: Value) -> Option<Value> {
+        let name = inst.name();
+        if name != "s_mov_b32" && name != "s_mov_b64" {
+            return None;
+        }
+        let Fields::Sop { src, .. } = &inst.fields else { return None };
+        let from = match src.first()? {
+            Operand::Scalar { code, .. } if *code != NULL => inst.read(Reg::S(*code))?,
+            _ => return None,
+        };
+        if from != v {
+            return None;
+        }
+        inst.writes.iter().find_map(|&(r, w)| matches!(r, Reg::S(_)).then_some(w))
+    }
+
+    /// Whether `inst` reads SGPR value `v` only as a scalar number (arithmetic, shift, compare
+    /// source), not as a lane mask, EXEC, or spill. Such reads do not make a mask join need the
+    /// edge's bits; the number path still sees the I32.
+    fn sgpr_number_read(inst: &Inst, v: Value) -> bool {
+        if !inst.reads.iter().any(|(_, r)| *r == v) {
+            return false;
+        }
+        let name = inst.name();
+        if name.starts_with("v_cndmask")
+            || name.starts_with("v_writelane")
+            || name.starts_with("v_readlane")
+            || name.contains("saveexec")
+            || name.starts_with("s_and")
+            || name.starts_with("s_or")
+            || name.starts_with("s_xor")
+            || name.starts_with("s_nand")
+            || name.starts_with("s_nor")
+            || name.starts_with("s_xnor")
+            || name.starts_with("s_andn2")
+            || name.starts_with("s_orn2")
+            || name.starts_with("s_not")
+            || name.starts_with("s_mov")
+            || name.starts_with("s_cselect")
+            || name.starts_with("s_bitset")
+            || name.starts_with("s_ff1")
+            || name.starts_with("s_flbit")
+            || name.starts_with("s_bcnt")
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Whether every lane of edge `n` into join block `b` that runs `v_writelane` of join value
+    /// `v` into spill slot `(vgpr, slot)` at `(wb, wi)` has that slot overwritten by another
+    /// `v_writelane` (of a different value) under an EXEC covering those lanes, before any
+    /// `v_readlane` of the same slot that could feed a later mask use. Walks the rest of the
+    /// block, then the unconditional jump or execz fallthrough (`Branch.not_taken`): the title
+    /// spills, `s_andn2`s to the skippers, `s_cbranch_execz`s, and rewrites the slot on the
+    /// nonempty-skipper fallthrough before any restore. Lanes of the edge that never run the
+    /// first writelane need no overwrite.
+    fn spill_join_overwritten_for_edge(
+        &self,
+        v: Value,
+        b: usize,
+        n: usize,
+        wb: usize,
+        wi: usize,
+    ) -> bool {
+        let (p, st) = (self.x.p, self.x.st);
+        let wave64 = p.wave64;
+        let inst = &p.blocks[wb].insts[wi];
+        let Some((src, vgpr, slot)) = Self::writelane_spill_slot(inst, wave64) else {
+            return false;
+        };
+        if src != v {
+            return false;
+        }
+        let on_n = self.lane_edge(p.blocks[b].preds[n], b);
+        let write_guard = st.guards[wb][wi].unwrap_or(Bool::TRUE);
+        // No lane of the edge runs this writelane: the join's bits never enter the spill.
+        let mut wrote = on_n.clone();
+        wrote.push((write_guard, true));
+        if !st.bools.meet(&wrote) {
+            return true;
+        }
+        // Forward from the writelane: rest of its block, then Jump / execz-fallthrough only.
+        let mut bb = wb;
+        let mut start = wi + 1;
+        for _ in 0..8 {
+            if self.on_cycle(bb) && bb != wb {
+                return false;
+            }
+            for (i, later) in p.blocks[bb].insts.iter().enumerate().skip(start) {
+                if let Some((r, lane)) = Self::readlane_spill_slot(later, wave64)
+                    && r == vgpr
+                    && lane == slot
+                {
+                    return false;
+                }
+                let Some((src2, r, lane)) = Self::writelane_spill_slot(later, wave64) else {
+                    continue;
+                };
+                if r != vgpr || lane != slot || src2 == v {
+                    continue;
+                }
+                let over_guard = st.guards[bb][i].unwrap_or(Bool::TRUE);
+                let mut uncovered = on_n.clone();
+                uncovered.push((write_guard, true));
+                uncovered.push((over_guard, false));
+                if !st.bools.meet(&uncovered) {
+                    return true;
+                }
+            }
+            let next = match p.blocks[bb].exit {
+                Exit::Jump(t) if t != bb => t,
+                Exit::Branch { taken, not_taken }
+                    if not_taken != bb && self.execz_branch(bb, taken) =>
+                {
+                    not_taken
+                }
+                _ => return false,
+            };
+            if next == b {
+                return false;
+            }
+            bb = next;
+            start = 0;
+        }
+        false
+    }
+
+    /// Whether block `q`'s branch to `taken` is a `s_cbranch_execz` (kept as that name, or
+    /// rewritten to `s_cmp_eq_* exec, 0` then `s_cbranch_scc1`).
+    fn execz_branch(&self, q: usize, taken: usize) -> bool {
+        let p = self.x.p;
+        let Exit::Branch { taken: t, .. } = p.blocks[q].exit else { return false };
+        if t != taken {
+            return false;
+        }
+        let insts = &p.blocks[q].insts;
+        if insts.last().is_some_and(|i| i.name() == "s_cbranch_execz") {
+            return true;
+        }
+        let [.., cmp, branch] = &insts[..] else { return false };
+        branch.name() == "s_cbranch_scc1"
+            && matches!((cmp.name(), p.wave64), ("s_cmp_eq_u64", _) | ("s_cmp_eq_u32", false))
+            && cmp.write(Reg::Scc).is_some()
+            && branch.read(Reg::Scc) == cmp.write(Reg::Scc)
+            && cmp.read(Reg::S(EXEC)).is_some()
+            && matches!(&cmp.fields, Fields::Sop { src, .. }
+                if src.get(1).copied().and_then(scalar_constant) == Some(0))
+    }
+
     /// Every (join value, edge) whose incoming value no lane of that edge sees, as the greatest
     /// fixpoint: each instruction reading the join is an AND or NAND with EXEC (or an `s_orn2`
     /// by EXEC) with no lane of the edge in that EXEC as the edge brings it, or an `s_andn2` by
     /// EXEC with every lane of the edge in it (those lanes' bits of the result are 0, or 1,
-    /// whatever the join holds for them), in the join's block or where neither runs again; and each
-    /// later join that takes it is on an edge those lanes do not take from the block, or is in
-    /// the set itself (a register the console compiler reuses on a path those lanes skip, as a
-    /// nested if's else part writes it again before any read; a loop passing it round).
+    /// whatever the join holds for them), or a `v_writelane_b32` of the join into a spill slot
+    /// that is overwritten for the edge's lanes before any `v_readlane` of that slot, in the
+    /// join's block or where neither runs again; and each later join that takes it is on an edge
+    /// those lanes do not take from the block, or is in the set itself (a register the console
+    /// compiler reuses on a path those lanes skip, as a nested if's else part writes it again
+    /// before any read; a loop passing it round).
     fn unneeded_edges(&self) -> &Set<(Value, usize)> {
         self.unneeded.get_or_init(|| {
             let (p, st) = (self.x.p, self.x.st);
@@ -15585,51 +15808,157 @@ impl<'a> Lower<'a> {
                 }
                 false
             };
+            // `mid` is an execz stub into `b`: one pred `q` that `s_cbranch_execz`s to `mid`,
+            // `mid` jumps to `b` and writes neither half of EXEC.
+            let execz_stub_pred = |mid: usize, b: usize| -> bool {
+                if p.blocks[mid].exit != Exit::Jump(b) {
+                    return false;
+                }
+                let [q] = p.blocks[mid].preds[..] else {
+                    return false;
+                };
+                p.blocks[mid].insts.iter().all(|i| {
+                    i.write(Reg::S(EXEC)).is_none() && i.write(Reg::S(EXEC + 1)).is_none()
+                }) && self.execz_branch(q, mid)
+            };
             let mut set = Set::default();
+            // Joins with no mask-instruction leaves (unread as a mask, or only number ALU): a
+            // phi relay of one to another is still not a mask use of the producer's bits.
+            let mut number_only: Set<Value> = Set::default();
             let mut read_execs = Vec::new();
+            // `(spill SSA value, block, inst)`: the join or an `s_mov` copy of it spilled.
+            let mut spill_reads = Vec::new();
             for (b, blk) in p.blocks.iter().enumerate() {
                 for phi in blk.phis.iter().filter(|phi| matches!(phi.reg, Reg::S(_))) {
-                    let reads = reads.get(&phi.value).map_or(&[][..], Vec::as_slice);
                     read_execs.clear();
-                    let eligible = reads.iter().all(|&(bb, i)| {
-                        let inst = &p.blocks[bb].insts[i];
-                        // The lanes whose bits of the join the result keeps: EXEC's, or
-                        // (`s_andn2` by EXEC) the others.
-                        let Some(keeps_exec) = keeps_exec_read(inst) else { return false };
-                        // In another block the edge's lanes are the same lanes only where
-                        // neither block runs again (the else part of an if, further down).
-                        let Some(exec) = inst
-                            .read(Reg::S(EXEC))
-                            .filter(|_| bb == b || !on_cycle(b) && !on_cycle(bb))
-                        else {
-                            return false;
-                        };
-                        read_execs.push((exec, keeps_exec));
-                        true
-                    });
-                    if !eligible {
+                    spill_reads.clear();
+                    // Follow `s_mov` copies of the join to the leaves that keep EXEC bits or spill
+                    // it (the title copies a mask SGPR then `v_writelane`s the copy).
+                    let mut pending = vec![phi.value];
+                    let mut seen_vals = Set::default();
+                    let mut ok = true;
+                    let mut leaves = 0u32;
+                    while let Some(cur) = pending.pop() {
+                        if !seen_vals.insert(cur) {
+                            continue;
+                        }
+                        let rd = reads.get(&cur).map_or(&[][..], Vec::as_slice);
+                        if rd.is_empty() {
+                            continue;
+                        }
+                        for &(bb, i) in rd {
+                            let inst = &p.blocks[bb].insts[i];
+                            if let Some(keeps_exec) = keeps_exec_read(inst) {
+                                let Some(exec) = inst
+                                    .read(Reg::S(EXEC))
+                                    .filter(|_| bb == b || !on_cycle(b) && !on_cycle(bb))
+                                else {
+                                    ok = false;
+                                    break;
+                                };
+                                read_execs.push((exec, keeps_exec));
+                                leaves += 1;
+                                continue;
+                            }
+                            if Self::writelane_spill_slot(inst, p.wave64)
+                                .is_some_and(|(src, _, _)| src == cur)
+                                && (bb == b || !on_cycle(b) && !on_cycle(bb))
+                            {
+                                spill_reads.push((cur, bb, i));
+                                leaves += 1;
+                                continue;
+                            }
+                            if let Some(dst) = Self::sgpr_copy_of(inst, cur) {
+                                if seen_vals.len() + pending.len() > 16 {
+                                    ok = false;
+                                    break;
+                                }
+                                pending.push(dst);
+                                continue;
+                            }
+                            // Scalar arithmetic / compares read the join as a number, not as a
+                            // lane mask: they do not make the mask join need this edge's bits.
+                            if Self::sgpr_number_read(inst, cur) {
+                                continue;
+                            }
+                            ok = false;
+                            break;
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                    // No instruction reads the join or its `s_mov` copies: every edge is
+                    // provisionally unneeded (the bits never reach a mask use as this value).
+                    // The fixpoint below drops an edge that a later join still needs.
+                    if !ok {
                         continue;
                     }
                     for n in 0..blk.preds.len() {
-                        let off = read_execs.iter().all(|&(exec, keeps_exec)| {
-                            let joined = self
-                                .phi_at
-                                .get(&exec)
-                                .filter(|&&(pb, _)| pb == b)
-                                .map(|&(_, pi)| &blk.phis[pi]);
-                            let exec = joined.map_or(exec, |ph| ph.args[n]);
-                            // The edge a `s_cbranch_execz` takes brings that EXEC empty: a mask
-                            // ANDed with it keeps no lane, whatever the join brings there.
-                            if keeps_exec && execz_empties(blk.preds[n], b, exec) {
-                                return true;
-                            }
-                            let Some(&m) = st.masks.get(&exec) else { return false };
-                            let mut lanes = self.lane_edge(blk.preds[n], b);
-                            lanes.push((m, keeps_exec));
-                            !st.bools.meet(&lanes)
-                        });
+                        let off = if leaves == 0 {
+                            true
+                        } else {
+                            read_execs.iter().all(|&(exec, keeps_exec)| {
+                                // Same-block `s_mov exec, s[…]` of a phi: the AND sees the mov's
+                                // result, but each edge brings that phi's arg (052ee 2b74: mov
+                                // exec from the saved-exec phi, then `and` the leftover with it).
+                                let mut exec = exec;
+                                for _ in 0..4 {
+                                    if let Some(&(_, pi)) =
+                                        self.phi_at.get(&exec).filter(|&&(pb, _)| pb == b)
+                                    {
+                                        exec = blk.phis[pi].args[n];
+                                        break;
+                                    }
+                                    let Some((db, di)) = self.def_site(exec) else {
+                                        break;
+                                    };
+                                    if db != b {
+                                        break;
+                                    }
+                                    let mov = &p.blocks[db].insts[di];
+                                    let Some(src) = (|| {
+                                        let name = mov.name();
+                                        if name != "s_mov_b32" && name != "s_mov_b64" {
+                                            return None;
+                                        }
+                                        let Fields::Sop { src, .. } = &mov.fields else {
+                                            return None;
+                                        };
+                                        match src.first()? {
+                                            Operand::Scalar { code, .. } if *code != NULL => {
+                                                mov.read(Reg::S(*code))
+                                            }
+                                            _ => None,
+                                        }
+                                    })() else {
+                                        break;
+                                    };
+                                    exec = src;
+                                }
+                                // The edge a `s_cbranch_execz` takes brings that EXEC empty: a mask
+                                // ANDed with it keeps no lane, whatever the join brings there.
+                                if keeps_exec && execz_empties(blk.preds[n], b, exec) {
+                                    return true;
+                                }
+                                // Execz stub pred (q -execz→ mid -Jump→ b): leftover only live with
+                                // empty EXEC or cleared to 0 on the other edge into q (052ee / e677).
+                                if keeps_exec && execz_stub_pred(blk.preds[n], b) {
+                                    return true;
+                                }
+                                let Some(&m) = st.masks.get(&exec) else { return false };
+                                let mut lanes = self.lane_edge(blk.preds[n], b);
+                                lanes.push((m, keeps_exec));
+                                !st.bools.meet(&lanes)
+                            }) && spill_reads.iter().all(|&(spilled, bb, i)| {
+                                self.spill_join_overwritten_for_edge(spilled, b, n, bb, i)
+                            })
+                        };
                         if off {
                             set.insert((phi.value, n));
+                            if leaves == 0 {
+                                number_only.insert(phi.value);
+                            }
                         }
                     }
                 }
@@ -15650,11 +15979,28 @@ impl<'a> Lower<'a> {
             // that is sound: such a read does not depend on the other operand when EXEC is empty.
             // One hop and same-block reads only: nothing is followed further.
             let relayed_to_empty_exec = |b: usize, n: usize, reg: Reg, e: usize, i: usize, k: usize| -> bool {
-                if p.blocks[e].preds[k] != b
-                    || e == b
-                    || p.blocks[b].exit != Exit::Jump(e)
-                    || matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
-                {
+                if e == b || matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
+                    return false;
+                }
+                // Direct: b -Jump-> e, or one hop: b -execz-> mid -Jump-> e (mid writes neither
+                // the register nor EXEC; the title's skip-region join lands in a stub then the
+                // real merge that ANDs the leftover with a restored EXEC).
+                let pred = p.blocks[e].preds[k];
+                let from_b = if pred == b {
+                    p.blocks[b].exit == Exit::Jump(e)
+                } else {
+                    let mid = pred;
+                    matches!(p.blocks[b].exit, Exit::Branch { taken, .. } if taken == mid)
+                        && self.execz_branch(b, mid)
+                        && p.blocks[mid].preds == [b]
+                        && p.blocks[mid].exit == Exit::Jump(e)
+                        && p.blocks[mid].insts.iter().all(|inst| {
+                            inst.write(reg).is_none()
+                                && inst.write(Reg::S(EXEC)).is_none()
+                                && inst.write(Reg::S(EXEC + 1)).is_none()
+                        })
+                };
+                if !from_b {
                     return false;
                 }
                 let ve = p.blocks[e].phis[i].value;
@@ -15700,6 +16046,11 @@ impl<'a> Lower<'a> {
                                 continue;
                             }
                             let next = (p.blocks[e].phis[i].value, k);
+                            // Number-only joins relayed to number-only joins: no mask use of the
+                            // bits along this edge (the consumer is unread as a mask too).
+                            if number_only.contains(&phi.value) && number_only.contains(&next.0) {
+                                continue;
+                            }
                             if !set.contains(&next) {
                                 set.remove(&item);
                                 worklist.push(item);
@@ -15817,13 +16168,129 @@ impl<'a> Lower<'a> {
 
     /// Whether scalar value `v` is data no mask is made of, followed `depth` scalar steps back: a
     /// dword a scalar memory load gives, a program input, or scalar ALU work on such values
-    /// (constants moved in, shifts of a loaded pointer). A tracked mask, EXEC, SCC, a join or a
-    /// lane read (a mask may be read back from VGPR lanes) is not, nor anything made from one (a
-    /// mask XORed with data, say).
+    /// (constants moved in, shifts of a loaded pointer). A tracked mask, EXEC, SCC, or a lane read
+    /// (a mask may be read back from VGPR lanes) is not, nor anything made from one (a mask XORed
+    /// with data, say). Joins count when every edge's value does (a loop counter of constants).
+    /// Peel `st.restored` / mask-free phis then take [`Self::all_or_none`] (slot held 0 / -1).
+    fn restored_edge_all_or_none(&self, lo: Value, hi: Option<Value>) -> Option<bool> {
+        self.restored_edge_all_or_none_seen(lo, hi, 8, &mut Vec::new())
+    }
+
+    fn restored_edge_all_or_none_seen(
+        &self,
+        lo: Value,
+        hi: Option<Value>,
+        depth: u8,
+        seen: &mut Vec<Value>,
+    ) -> Option<bool> {
+        let peel = |mut v: Value| {
+            for _ in 0..8 {
+                match self.x.st.restored.get(&v) {
+                    Some(&r) => v = r,
+                    None => break,
+                }
+            }
+            v
+        };
+        let lo = peel(lo);
+        let hi = hi.map(peel);
+        if seen.contains(&lo) {
+            return None;
+        }
+        if let Some(&Val::I32(word)) = self.vals.get(&lo)
+            && let Some(all) = self.all_or_none(word, hi)
+        {
+            return Some(all);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let &(lb, li) = self.phi_at.get(&lo)?;
+        let lo_phi = &self.x.p.blocks[lb].phis[li];
+        let hi_phi = if self.x.native.wave64 {
+            let h = hi?;
+            let &(hb, hj) = self.phi_at.get(&h)?;
+            if hb != lb {
+                return None;
+            }
+            Some(&self.x.p.blocks[hb].phis[hj])
+        } else {
+            None
+        };
+        // Live restored masks must not be collapsed: only phis of non-mask data.
+        if self.joins_masks(lo, &mut Vec::new()) {
+            return None;
+        }
+        seen.push(lo);
+        let mut found = None;
+        for (k, &alo) in lo_phi.args.iter().enumerate() {
+            let ahi = hi_phi.map(|hp| hp.args[k]);
+            let all = self.restored_edge_all_or_none_seen(alo, ahi, depth - 1, seen)?;
+            if found.is_some_and(|f| f != all) {
+                return None;
+            }
+            found = Some(all);
+        }
+        found
+    }
+
+    /// Whether a restored (or restore-of-phi) value on this edge is unneeded: every peel step's
+    /// join edge that feeds it is in `unneeded_edges`, or the peeled leaf is.
+    fn restored_edge_unneeded(&self, lo: Value, hi: Option<Value>, b: usize, n: usize) -> bool {
+        let unneeded = self.unneeded_edges();
+        let check = |mut v: Value| -> bool {
+            for _ in 0..8 {
+                if let Some(&(pb, pi)) = self.phi_at.get(&v) {
+                    // Same-block edge: the arg on edge `n` when the phi is at `b`.
+                    if pb == b && unneeded.contains(&(self.x.p.blocks[pb].phis[pi].value, n)) {
+                        return true;
+                    }
+                    // Nested phi: every edge must be unneeded (bits never needed as a mask).
+                    let pphi = &self.x.p.blocks[pb].phis[pi];
+                    if (0..pphi.args.len()).all(|k| unneeded.contains(&(pphi.value, k))) {
+                        return true;
+                    }
+                }
+                match self.x.st.restored.get(&v) {
+                    Some(&r) => v = r,
+                    None => {
+                        return self.phi_at.get(&v).is_some_and(|&(pb, pi)| {
+                            let pphi = &self.x.p.blocks[pb].phis[pi];
+                            (0..pphi.args.len()).all(|k| unneeded.contains(&(pphi.value, k)))
+                        });
+                    }
+                }
+            }
+            false
+        };
+        check(lo) && hi.is_none_or(check)
+    }
+
     fn made_without_masks(&self, v: Value, depth: u8) -> bool {
+        self.made_without_masks_seen(v, depth, &mut Vec::new())
+    }
+
+    fn made_without_masks_seen(&self, v: Value, depth: u8, seen: &mut Vec<Value>) -> bool {
         let st = self.x.st;
-        if st.masks.contains_key(&v) || st.highs.contains_key(&v) || st.restored.contains_key(&v) {
+        if st.masks.contains_key(&v) || st.highs.contains_key(&v) {
             return false;
+        }
+        // Mask restores stay false via the source; a data restore follows the spilled SGPR.
+        if let Some(&r) = st.restored.get(&v) {
+            return depth > 0 && self.made_without_masks_seen(r, depth - 1, seen);
+        }
+        if let Some(&(b, i)) = self.phi_at.get(&v) {
+            if seen.contains(&v) {
+                return true;
+            }
+            if depth == 0 {
+                return false;
+            }
+            seen.push(v);
+            return self.x.p.blocks[b].phis[i]
+                .args
+                .iter()
+                .all(|&a| self.made_without_masks_seen(a, depth - 1, seen));
         }
         let Some(inst) = self.def_inst(v) else {
             return self.x.p.inputs.iter().any(|&(reg, x)| x == v && matches!(reg, Reg::S(_)));
@@ -15832,9 +16299,12 @@ impl<'a> Lower<'a> {
             Fields::Smem { .. } => true,
             Fields::Sop { .. } if depth > 0 => inst.reads.iter().all(|&(reg, r)| match reg {
                 Reg::S(c) if c == EXEC || c == EXEC + 1 => false,
-                Reg::S(_) => self.made_without_masks(r, depth - 1),
+                Reg::S(_) => self.made_without_masks_seen(r, depth - 1, seen),
                 _ => false,
             }),
+            // A `v_readlane` of a spill: mask restores are in `st.restored` (rejected above); a
+            // plain data restore is mask-free.
+            _ if inst.name() == "v_readlane_b32" => true,
             _ => false,
         }
     }
@@ -21846,9 +22316,13 @@ impl<'a> Lower<'a> {
                 }
                 // A descriptor dword with no host value no lane reads a bit of past the join.
                 Err(why) if no_host_value(why) && this.dead_on_edge_with(b, n, phi.reg, true) => Ok(this.s.m.i32(0)),
-                // A sampler's dword 3 the register still holds on this edge ([`Self::sampler_word`]),
-                // in the last retry only, so what translated without it keeps its output (#102).
-                Err(why) if why == SAMPLER_WORDS[3] && DEAD_LANES.get() && this.sampler_word(arg) == Some(3) => {
+                // A sampler dword the register still holds on this edge ([`Self::sampler_word`]),
+                // in the last retry only, so what translated without it keeps its output (#102, #914).
+                Err(why)
+                    if DEAD_LANES.get()
+                        && sampler_dword(why)
+                        && this.sampler_word(arg).is_some_and(|w| why == SAMPLER_WORDS[w as usize]) =>
+                {
                     Ok(this.s.m.i32(0))
                 }
                 r => r,
@@ -21861,7 +22335,8 @@ impl<'a> Lower<'a> {
             }
         }
         if let Some(why) = stale_why
-            && !self.join_brings(phi.value, |a| self.passed_on(a), |a| self.real_number(a))
+            && !(self.join_brings(phi.value, |a| self.passed_on(a), |a| self.real_number(a))
+                || SAMPLER_JOINS.get() && sampler_dword(why))
         {
             return Err(unsupported(offset, why));
         }
@@ -22270,12 +22745,11 @@ impl<'a> Lower<'a> {
                     // A lane function the structure knows though no mask tracks it (a constant,
                     // SCC, a join that resolved): each lane's bit of it, unless another edge's
                     // mask may differ from it in the lanes of this one (`mask_differs_on_edge`).
+                    // Host may take Opaque when `is_host_wave_mask` holds; else fall through.
                     (None, _)
                         if let Some(m) = known
                             && agrees(m)
-                            && !self.x.st.bools.support(m).iter().any(|a| {
-                                matches!(a, Atom::Opaque(_) | Atom::Split(_) | Atom::Quad(_))
-                            }) =>
+                            && self.known_join_mask_ok(m) =>
                     {
                         self.boolean(m, qb).map_err(|w| unsupported(offset, w))?
                     }
@@ -22311,16 +22785,29 @@ impl<'a> Lower<'a> {
                     // Guess: the mask was dead where the compiler reused its register, so what the
                     // other edges' lanes read from it (their mask here; on the console, where the
                     // region's write is the whole wave's, the data's bits) changes no result.
+                    // Wave64 (ea803): both halves of the pair must be mask-free data on this edge.
                     (None, v)
-                        if self.mask_data == MaskData::Console
-                            && !self.x.native.wave64
+                        if matches!(self.mask_data, MaskData::Console | MaskData::Host)
                             && !uniform
                             && self.made_without_masks(arg, 8)
-                            && !self.dominates_join(arg, b, &mut idom) =>
+                            && !self.dominates_join(arg, b, &mut idom)
+                            && (!self.x.native.wave64
+                                || high.is_some_and(|h| {
+                                    self.made_without_masks(h.args[n], 8)
+                                        && !self.dominates_join(h.args[n], b, &mut idom)
+                                })) =>
                     {
                         match v {
                             Some(&Val::I32(word)) if self.console_lanes => {
-                                self.lane_bit(qb, word, None)
+                                let hi = if self.x.native.wave64 {
+                                    match high.and_then(|h| self.vals.get(&h.args[n])) {
+                                        Some(&Val::I32(hi)) => Some(hi),
+                                        _ => return Err(unsupported(offset, HIGH)),
+                                    }
+                                } else {
+                                    None
+                                };
+                                self.lane_bit(qb, word, hi)
                             }
                             _ => self.s.m.bool(false),
                         }
@@ -22336,6 +22823,34 @@ impl<'a> Lower<'a> {
                             return Err(unsupported(offset, HOST_LANES));
                         }
                         self.s.m.bool(all)
+                    }
+                    // Restored skip-edge leftover: peel `st.restored` and take all-or-none of the
+                    // spilled number, or bool(false) when that source is unneeded for this edge.
+                    (None, Some(Val::I32(word)))
+                        if !self.console_lanes
+                            && let Some(all) = self.restored_edge_all_or_none(arg, high.map(|h| h.args[n])) =>
+                    {
+                        let _ = word;
+                        self.s.m.bool(all)
+                    }
+                    (None, Some(Val::I32(word)))
+                        if !self.console_lanes
+                            && self.restored_edge_unneeded(arg, high.map(|h| h.args[n]), b, n) =>
+                    {
+                        let _ = word;
+                        self.s.m.bool(false)
+                    }
+                    // Host wave64: both dwords are numbers and `other` has a safe Phi join, but
+                    // `mask_differs_on_edge` blocked the known arm (12f9: low data / -1, high
+                    // compare / -1 under `and` with outer EXEC). Each lane's bit of the number.
+                    (None, Some(&Val::I32(word)))
+                        if !self.console_lanes
+                            && self.x.native.wave64
+                            && known.is_some_and(|m| self.known_join_mask_ok(m))
+                            && let Some(&Val::I32(hi)) =
+                                high.and_then(|h| self.vals.get(&h.args[n])) =>
+                    {
+                        self.lane_bit(qb, word, Some(hi))
                     }
                     (None, Some(Val::I32(_))) if !self.console_lanes => {
                         return Err(unsupported(offset, HOST_LANES));
@@ -22364,12 +22879,15 @@ impl<'a> Lower<'a> {
                         if let Err(why) = word
                             && (stale_ok(why)
                                 && no_host_value(why)
-                                && self.join_brings(phi.value, |a| self.passed_on(a), |a| self.real_number(a))
-                                // A sampler's dword 3 the register still holds, as in `fill_number`.
-                                || why == SAMPLER_WORDS[3]
+                                && (self.join_brings(phi.value, |a| self.passed_on(a), |a| self.real_number(a))
+                                    || SAMPLER_JOINS.get() && sampler_dword(why))
+                                // A sampler dword the register still holds, as in `fill_number`.
+                                || sampler_dword(why)
                                     && high.is_none()
                                     && DEAD_LANES.get()
-                                    && self.sampler_word(arg) == Some(3))
+                                    && self
+                                        .sampler_word(arg)
+                                        .is_some_and(|w| why == SAMPLER_WORDS[w as usize]))
                         {
                             self.s.m.bool(false)
                         } else {
@@ -23230,6 +23748,7 @@ mod tests {
             copy_params: [0; 32],
             bvh_no_hit: false,
             builder_fenced: false,
+            builder_coherent: false,
             view_marks: false,
         })
         .map(|_| ())
@@ -23302,6 +23821,7 @@ mod tests {
             copy_params: [0; 32],
             bvh_no_hit: false,
             builder_fenced: false,
+            builder_coherent: false,
             view_marks: false,
         })
     }
@@ -23500,6 +24020,63 @@ mod tests {
         // `a_mask_joined_with_a_reused_registers_data_lowers`; data made from a mask (XORed with
         // another pair) too: `baremetal-gpu`'s
         // `a_mask_swapped_into_a_pair_by_64_bit_xors_in_a_32_lane_wave_is_that_mask_at_a_join`.
+    }
+
+    /// Wave64 form of [`a_mask_register_reused_for_data_a_region_loads_is_no_mask_for_its_lanes`]:
+    /// both halves of `s[20:21]` are loaded as data in the region, so the join is each lane's bit
+    /// of those numbers (ea803; was refused "data, at a join of several edges" while wave32
+    /// translated).
+    #[test]
+    fn a_wave64_mask_register_reused_for_a_loaded_pair_is_no_mask_for_its_lanes() {
+        let body = |load: [u32; 2]| {
+            let mut w = vec![
+                0xD4C4_0014,
+                0x0202_0280, // v_cmp_ne_u32_e64 s[20:21], 0, v1
+                0x7D8A_0480, // v_cmp_ne_u32 vcc, 0, v2
+                0xBE96_246A, // s_and_saveexec_b64 s[22:23], vcc
+                0xBF88_0003, // s_cbranch_execz JOIN
+            ];
+            w.extend(load);
+            w.extend([
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0xBEFE_0416, // JOIN: s_mov_b64 exec, s[22:23]
+                0xD501_0000,
+                0x0051_0280, // v_cndmask_b32_e64 v0, 0, 1, s20
+            ]);
+            w
+        };
+        let buffer = [0xF424_0504, 0xFA00_0010]; // s_buffer_load_dwordx2 s[20:21], s[8:11], 0x10
+        let table = [0xF404_0502, 0xFA00_0010]; // s_load_dwordx2 s[20:21], s[4:5], 0x10
+        let lowers = |load: [u32; 2]| {
+            let mut words = vec![0xBE85_0380, 0xF408_0202, 0xFA00_0000];
+            words.extend((0..4u32).map(|i| 0x7E00_0200 | (i + 1) << 17 | i));
+            words.extend(body(load));
+            words.extend([0xE070_0000, 0x8002_0000, S_ENDPGM]);
+            let constants = RootParam {
+                sgprs: 4,
+                ..root(RootType::Constants, 0, 0)
+            };
+            let uav = UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            };
+            lower_wave(
+                &words,
+                vec![constants, root(RootType::Table, 4, 1)],
+                vec![uav],
+                true,
+            )
+            .map(|_| ())
+        };
+        for load in [buffer, table] {
+            assert_eq!(refusal(lowers(load)), None, "{load:x?}");
+        }
     }
 
     #[test]
@@ -23736,6 +24313,7 @@ mod tests {
             copy_params: [0; 32],
             bvh_no_hit: false,
             builder_fenced: false,
+            builder_coherent: false,
             view_marks: false,
         })
         .unwrap();
@@ -23817,6 +24395,7 @@ mod tests {
             copy_params: [0; 32],
             bvh_no_hit: false,
             builder_fenced: false,
+            builder_coherent: false,
             view_marks: false,
         })
         .unwrap();
@@ -24200,6 +24779,7 @@ mod tests {
             copy_params: [0; 32],
             bvh_no_hit: false,
             builder_fenced: false,
+            builder_coherent: false,
             view_marks: false,
         })
     }
@@ -25734,6 +26314,7 @@ mod tests {
             copy_params: [0; 32],
             bvh_no_hit: false,
             builder_fenced: false,
+            builder_coherent: false,
             view_marks: false,
         })
         .err()
@@ -26085,6 +26666,7 @@ mod tests {
             copy_params: [0; 32],
             bvh_no_hit: false,
             builder_fenced: false,
+            builder_coherent: false,
             view_marks: false,
         })
         .expect("lower")
@@ -26449,6 +27031,7 @@ mod tests {
                 copy_params: [0; 32],
                 bvh_no_hit: false,
                 builder_fenced: false,
+                builder_coherent: false,
             })
             .unwrap()
         };
@@ -26527,6 +27110,7 @@ mod tests {
             atomic_locks: false,
         bvh_no_hit: false,
         builder_fenced: false,
+        builder_coherent: false,
             bias_as_gradients: false,
             narrow_waves: false,
             wave32_host: true,

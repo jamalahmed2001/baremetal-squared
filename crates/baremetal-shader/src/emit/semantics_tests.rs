@@ -302,6 +302,7 @@ fn lower_program(words: &[u32]) -> Result<HostShader, String> {
         copy_params: [0; 32],
         bvh_no_hit: false,
         builder_fenced: false,
+        builder_coherent: false,
         view_marks: false,
     })
     .map_err(e)?;

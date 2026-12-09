@@ -564,6 +564,12 @@ pub struct Options {
     /// not yet made visible (#920). The native host sets it for the builder's own programs
     /// whenever the builder runs (`BAREMETAL_BVH_BUILDER=1`, #920); part of the cache key.
     pub builder_fenced: bool,
+    /// The ray-tracing structure builder's coherent title memory (`lower::builder`; ported from
+    /// bulbulogludemir's VIctory-Metal fork): every title-memory access goes through the
+    /// globally coherent UAV of its view pair, each buffer or global atomic stands between two
+    /// global fences and each coherent (`glc`/`dlc`) load follows one. The native host sets it
+    /// for the builder's own programs under `BAREMETAL_BUILDER_COHERENT=1`; part of the cache key.
+    pub builder_coherent: bool,
     /// Writes through buffer views mark the pages they write (module notes,
     /// "Write marks"); the host must then bind the view-mark table and the
     /// bitmap ([`HostShader::view_marks`]).
@@ -1287,6 +1293,7 @@ fn emit_fast(
         copy_params: options.copy_params,
         bvh_no_hit: options.bvh_no_hit,
         builder_fenced: options.builder_fenced,
+        builder_coherent: options.builder_coherent,
     };
     let guessed = graphics::is_guessed(c);
     let l = match lower::lower_graphics_pruned(&parts(st, res), guessed, keep, options) {
@@ -2721,6 +2728,7 @@ mod tests {
             copy_params: [0; 32],
             bvh_no_hit: false,
             builder_fenced: false,
+            builder_coherent: false,
             view_marks: false,
         })
         .expect("lower")

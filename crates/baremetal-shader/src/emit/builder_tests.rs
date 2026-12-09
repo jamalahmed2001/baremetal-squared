@@ -1,8 +1,8 @@
-//! The structure builder's fences ([`lower::builder`,
-//! `Options::builder_fenced`]): a coherent load and an atomic at a computed
-//! title address get their fences with the option, and neither without it.
-//! No view changes: the fences-only slice binds title memory exactly as
-//! without it (#920).
+//! The structure builder's fences and coherent title memory (`lower::builder`,
+//! `Options::builder_fenced` / `Options::builder_coherent`): a coherent load and
+//! an atomic at a computed title address get their fences with either option,
+//! and with `builder_coherent` every title-memory access also takes the
+//! globally coherent UAV of its view pair (#920 / #227).
 
 use super::lower;
 use crate::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
@@ -22,7 +22,7 @@ const fn global(op: u32, glc: bool, offset: u32) -> [u32; 2] {
 
 /// A load with `glc` (a builder's poll), an atomic and a store, all at the title address the
 /// root constants s[0:1] hold, lowered for the native host.
-fn lowered(builder_fenced: bool) -> lower::Lowered {
+fn lowered(builder_fenced: bool, builder_coherent: bool) -> lower::Lowered {
     let mut w = vec![V_MOV_V1_ZERO];
     w.extend(global(12, true, 0)); // global_load_dword v2, v1, s[0:1] glc
     w.push(S_WAITCNT_ALL);
@@ -73,6 +73,7 @@ fn lowered(builder_fenced: bool) -> lower::Lowered {
         copy_params: [0; 32],
         bvh_no_hit: false,
         builder_fenced,
+        builder_coherent,
         view_marks: false,
     })
     .expect("lower")
@@ -80,15 +81,24 @@ fn lowered(builder_fenced: bool) -> lower::Lowered {
 
 #[test]
 fn a_builder_programs_coherent_load_and_atomic_are_fenced() {
-    let plain = lowered(false);
+    let plain = lowered(false, false);
     assert!(plain.memory, "the accesses are title memory");
     assert_eq!(plain.barriers, 0, "no fences without the option");
+    #[cfg(test)]
+    assert_eq!(plain.coherent_handles, 0);
 
-    let fenced = lowered(true);
+    let fenced = lowered(true, false);
     // One fence before the glc load, one each side of the atomic.
     assert_eq!(fenced.barriers, 3);
-    // Global memory fences (mode 2) with the compute group's (mode 8).
     assert_eq!(fenced.barrier_modes, vec![10, 10, 10]);
     // The fences-only slice: title memory is bound as without the option.
     assert_eq!(fenced.memory, plain.memory);
+    #[cfg(test)]
+    assert_eq!(fenced.coherent_handles, 0);
+
+    let coherent = lowered(false, true);
+    assert_eq!(coherent.barriers, 3);
+    assert_eq!(coherent.barrier_modes, vec![10, 10, 10]);
+    #[cfg(test)]
+    assert!(coherent.coherent_handles > 0, "title memory uses the coherent UAV");
 }
