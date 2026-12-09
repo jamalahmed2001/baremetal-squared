@@ -20,9 +20,9 @@ pub(crate) struct Ambient {
     dummy: Option<RawTexture>,
     estimate: Option<(RawBuffer, RawBuffer)>,
     libraries: [Option<Result<Library, String>>; 2],
-    pipelines: std::collections::HashMap<(&'static str, bool), Result<State, String>>,
-    reported: std::collections::HashSet<(&'static str, bool)>,
-    refused: std::collections::HashSet<&'static str>,
+    pipelines: baremetal_core::fast_hash::FxHashMap<(&'static str, bool), Result<State, String>>,
+    reported: baremetal_core::fast_hash::FxHashSet<(&'static str, bool)>,
+    refused: baremetal_core::fast_hash::FxHashSet<&'static str>,
 }
 
 impl Ambient {

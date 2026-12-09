@@ -45,7 +45,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSRange;
 use objc2_metal::*;
 use std::cell::{Cell, RefCell};
-use baremetal_core::fast_hash::{HashMap as FastMap, HashSet as FastSet};
+use baremetal_core::fast_hash::{FxHashMap as FastMap, FxHashSet as FastSet};
 #[cfg(test)]
 use std::collections::{HashMap, HashSet};
 use std::ptr::NonNull;
@@ -2644,7 +2644,7 @@ impl ResourceBackend for Metal {
         use objc2_foundation::NSObjectProtocol;
         heap.set.as_ref()?;
         // Each allocation's latest use over the entries naming it.
-        let mut latest = std::collections::HashMap::<usize, u32>::new();
+        let mut latest = baremetal_core::fast_hash::FxHashMap::<usize, u32>::default();
         heap.each_entry(|index, ptr| {
             let used = last_used.get(index).copied().unwrap_or(0);
             let e = latest.entry(ptr).or_insert(0);
@@ -2652,7 +2652,7 @@ impl ResourceBackend for Metal {
         });
         // A view's (or a texture over a buffer's) memory is its parent's: count the allocation under
         // it, once, with the latest use over every object made of it.
-        let mut under = std::collections::HashMap::<usize, HeapAllocation>::new();
+        let mut under = baremetal_core::fast_hash::FxHashMap::<usize, HeapAllocation>::default();
         heap.each_allocation(|id, r| {
             let used = latest.get(&id).copied().unwrap_or(0);
             let texture = r.respondsToSelector(objc2::sel!(textureType));
@@ -6240,7 +6240,7 @@ impl Metal {
         let gate_out = if records > 0 { Some(self.gate_buffer(records)?) } else { None };
         let mut gates = 0usize;
         let mut wave_end = 0usize;
-        let mut batch_records: Vec<GateRecord<'_>> = Vec::new();
+        let mut batch_records: Vec<GateRecord<'_>> = Vec::with_capacity(records.min(64));
         let mut bound_pso: Option<usize> = None;
         let mut bound_heaps: [Option<usize>; 2] = [None, None];
         let mut bound_static: Option<usize> = None;
@@ -6570,8 +6570,8 @@ impl Metal {
         // Sealed packets carry cloned merged pipeline variants when present, so MERGE_DRAWS can
         // run on the encode worker the same way as the ordered path.
         let (merge_roles, merge_runs) = merge_draws::plan_pass(&rp.draws);
-        let mut gates: Vec<Option<usize>> = Vec::new();
-        let mut records = Vec::new();
+        let mut gates: Vec<Option<usize>> = Vec::with_capacity(rp.draws.len());
+        let mut records = Vec::with_capacity(rp.draws.len());
         for (i, d) in rp.draws.iter().enumerate() {
             if matches!(merge_roles.get(i), Some(merge_draws::MergeRole::Head(_) | merge_draws::MergeRole::Member)) {
                 gates.push(None);

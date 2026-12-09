@@ -4,7 +4,7 @@ use super::compute_barriers::{ComputeBarriers, DependencyMode, exact_hazard_mode
 use crate::backend::{BarrierBefore, ComputeBackend, Dispatch};
 use crate::frame_time::{self, Metric};
 use crate::metal::Metal;
-use baremetal_core::fast_hash::HashMap;
+use baremetal_core::fast_hash::FxHashMap as HashMap;
 
 const RAW: u16 = 1 << 0;
 const WAW: u16 = 1 << 1;

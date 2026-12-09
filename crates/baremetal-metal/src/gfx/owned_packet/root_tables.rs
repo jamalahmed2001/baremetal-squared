@@ -5,7 +5,7 @@ use crate::backend::{ComputeBackend, HeapRange, RootTable, RootTableLayout, STAG
 use crate::encode_stats::Fallback;
 use crate::metal::Metal;
 use objc2_metal::MTLBuffer;
-use std::collections::HashMap;
+use baremetal_core::fast_hash::FxHashMap;
 use std::ops::Range;
 
 const MAX_COPIED_BYTES: usize = 4 * 1024 * 1024;
@@ -18,7 +18,7 @@ struct Copies<'a> {
     table_slab: &'a [RootTable],
     range_slab: &'a [HeapRange],
     res_slab: &'a mut [usize],
-    copies: HashMap<(usize, RootTableLayout), usize>,
+    copies: FxHashMap<(usize, RootTableLayout), usize>,
     bytes_left: usize,
     allocation_left: usize,
     compared: u64,
@@ -40,7 +40,7 @@ impl OwnedPassPacket {
             table_slab: &self.objects.table_slab,
             range_slab: &self.objects.range_slab,
             res_slab: &mut self.objects.res_slab,
-            copies: HashMap::new(),
+            copies: FxHashMap::default(),
             bytes_left: MAX_COPIED_BYTES,
             allocation_left: MAX_ALLOCATED_BYTES,
             compared: 0,
@@ -281,7 +281,7 @@ mod tests {
             table_slab: &tables,
             range_slab: &range_slab,
             res_slab: &mut res_slab,
-            copies: HashMap::new(),
+            copies: FxHashMap::default(),
             bytes_left: 64,
             allocation_left: 64,
             compared: 0,

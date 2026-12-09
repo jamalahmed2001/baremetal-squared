@@ -5,12 +5,11 @@ use crate::backend::{BarrierBefore, Dispatch, HeapAccess, HeapRange, RootArgs, R
 use crate::metal::{Buffer, Fence, Metal, Pipeline, Queue};
 use crate::packet_backing::{self, Lease};
 use crate::resources::*;
-use baremetal_core::fast_hash::HashMap as FastMap;
+use baremetal_core::fast_hash::{FxHashMap, HashMap as FastMap};
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLSamplerState};
-use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -63,7 +62,7 @@ pub struct OwnedPassPacket {
     objects: Objects,
     passes: Vec<OwnedPass>,
     heaps: Vec<Vec<SealedHeaps>>,
-    backing: HashMap<usize, Lease>,
+    backing: FxHashMap<usize, Lease>,
     waits: Vec<(Fence, u64)>,
     signals: Vec<(Fence, u64)>,
 }
@@ -93,13 +92,13 @@ impl OwnedPassPacket {
         }) {
             return Err("mutable root tables need a ready Metal submission");
         }
-        Self::capture_ready(work, heaps, HashMap::new())
+        Self::capture_ready(work, heaps, FxHashMap::default())
     }
 
     pub(super) fn capture_ready(
         work: &PassSubmission<'_, Metal>,
         heaps: Vec<Vec<SealedHeaps>>,
-        backing: HashMap<usize, Lease>,
+        backing: FxHashMap<usize, Lease>,
     ) -> Capture<Self> {
         Self::capture_ready_with_metal(None, work, heaps, backing)
     }
@@ -108,7 +107,7 @@ impl OwnedPassPacket {
         metal: Option<&Metal>,
         work: &PassSubmission<'_, Metal>,
         heaps: Vec<Vec<SealedHeaps>>,
-        backing: HashMap<usize, Lease>,
+        backing: FxHashMap<usize, Lease>,
     ) -> Capture<Self> {
         let mut capture = Graph {
             backing,
@@ -608,7 +607,7 @@ struct Graph {
     textures: Store<Texture>,
     compute: Store<Pipeline>,
     render: Store<RenderPipeline>,
-    backing: HashMap<usize, Lease>,
+    backing: FxHashMap<usize, Lease>,
     root_slab: Vec<u8>,
     table_slab: Vec<RootTable>,
     range_slab: Vec<HeapRange>,

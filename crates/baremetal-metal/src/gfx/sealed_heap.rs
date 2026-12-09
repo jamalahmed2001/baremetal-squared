@@ -9,7 +9,7 @@ use objc2_metal::{
     MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLResidencySet, MTLResource,
     MTLSamplerState,
 };
-use std::collections::HashSet;
+use baremetal_core::fast_hash::FxHashSet;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
@@ -122,7 +122,7 @@ impl Metal {
             (Box::default(), Box::default())
         };
         let mut views = Vec::new();
-        let mut seen_views = HashSet::new();
+        let mut seen_views = FxHashSet::default();
         let read_only = heap.read_only.get_mut();
         let mut slot = |index, allocation: &Res, view: Option<&TextureObject>| {
             if let Some(view) = view

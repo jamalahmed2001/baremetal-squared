@@ -18,7 +18,8 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSObjectProtocol;
 use objc2_metal::{MTLBuffer, MTLResource, MTLSamplerState, MTLTexture};
-use std::collections::{BTreeSet, HashMap};
+use baremetal_core::fast_hash::FxHashMap;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -161,10 +162,9 @@ pub(super) fn admit_live_worker(
     }
     let mut backing = Backing {
         metal,
-        leases: HashMap::new(),
+        leases: FxHashMap::default(),
     };
-    let mut live_map: baremetal_core::fast_hash::HashMap<HeapKey, SealedHeap> =
-        baremetal_core::fast_hash::HashMap::default();
+    let mut live_map: FxHashMap<HeapKey, SealedHeap> = FxHashMap::default();
     let mut last_pair: Option<(Option<HeapKey>, Option<HeapKey>, SealedHeaps)> = None;
     let mut borrow_heaps = |heaps: &Heaps<'_, Metal>| -> Result<SealedHeaps, Fallback> {
         let rk = heaps.resource.map(std::ptr::from_ref);
@@ -359,7 +359,7 @@ pub(super) fn texture_buffer(
 
 struct Backing<'a> {
     metal: &'a Metal,
-    leases: HashMap<usize, Lease>,
+    leases: FxHashMap<usize, Lease>,
 }
 
 impl Backing<'_> {
@@ -577,15 +577,15 @@ fn publish(
     }
     let mut backing = Backing {
         metal,
-        leases: HashMap::new(),
+        leases: FxHashMap::default(),
     };
     let commands: Vec<Vec<Command<'_>>> = work
         .passes
         .iter()
         .map(|pass| commands(pass, &mut backing))
         .collect::<Result<_, _>>()?;
-    let mut sources: HashMap<usize, &Buffer> = HashMap::new();
-    let mut plans: HashMap<HeapKey, Generation<'_>> = HashMap::new();
+    let mut sources: FxHashMap<usize, &Buffer> = FxHashMap::default();
+    let mut plans: FxHashMap<HeapKey, Generation<'_>> = FxHashMap::default();
     for command in commands.iter().flatten() {
         if let Some(heap) = command.heaps.sampler {
             if !widened() || heap.kind != HeapKind::Sampler || heap.count > MAX_SAMPLER_HEAP {
@@ -638,7 +638,7 @@ fn publish(
     }
     let mut compared = 0;
     let mut differences = 0;
-    let mut sealed: HashMap<HeapKey, SealedHeap> = HashMap::new();
+    let mut sealed: FxHashMap<HeapKey, SealedHeap> = FxHashMap::default();
     for (key, plan) in plans {
         let mut sampler_ids = Vec::new();
         let generation = if plan.heap.kind == HeapKind::Sampler {
