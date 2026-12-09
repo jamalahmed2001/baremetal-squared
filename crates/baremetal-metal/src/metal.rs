@@ -890,6 +890,18 @@ impl Metal {
         self
     }
 
+    /// Compute passes of the programs whose names contain one of `hashes` run on a second queue
+    /// (`BAREMETAL_SIDE_QUEUE`), whatever the switch says.
+    pub fn with_side_queue(mut self, hashes: &[&str]) -> Metal {
+        self.side_programs = hashes.iter().map(|h| h.to_ascii_lowercase()).collect();
+        self
+    }
+
+    /// Compute passes moved to a second queue so far (`BAREMETAL_SIDE_QUEUE`).
+    pub fn side_passes(&self) -> u64 {
+        self.side_moves.get()
+    }
+
     /// At most `n` passes of a submission in one command buffer (0: no limit).
     pub fn with_passes_per_buffer(mut self, n: usize) -> Metal {
         self.passes_per_buffer = Some(n);
@@ -1900,6 +1912,69 @@ mod tests {
             assert_eq!(mem.get(1, i), mem.get(0, i).wrapping_mul(7).wrapping_add(3));
             assert_eq!(mem.get(1, i), mem.get(2, i));
         }
+    }
+
+    /// `BAREMETAL_SIDE_QUEUE` (#745 C5.1): a compute pass that the next pass does not wait for
+    /// runs on a second queue, beside that pass; the pass after the next barrier reads what it
+    /// wrote, and the submission's fence signal follows it too.
+    ///
+    /// Pass 0 stays on the first queue (guest descriptors); the moved pass is pass 1+.
+    #[test]
+    fn a_pass_on_the_second_queue_is_done_by_the_next_barrier() {
+        use crate::backend::BarrierBefore;
+        use crate::resources::{GraphicsBackend, Pass, PassSubmission};
+        let Some(m) = backend() else { return };
+        let m = m.with_side_queue(&["00000000C51C51C5"]);
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let q = m.create_queue().unwrap();
+        let done = m.create_fence(0).unwrap();
+        let p = m.create_compute_pipeline(AFFINE).unwrap();
+        m.name_pipeline(&p, "compute 00000000c51c51c5 by thread counts");
+        let mem = Mem::new(&m);
+        for round in 0..8u32 {
+            mem.set(0, |i| i as u32 + round);
+            mem.set(1, |_| 0);
+            mem.set(2, |_| 0);
+            // Pass 0 stays: tonight/stack keeps the first compute pass on the submitting queue.
+            let warmup = [step(&m, &p, &mem, (0, 0), (1, 0))];
+            // b = 2a + 1, moved: the next pass is in its wave.
+            let moved = [step(&m, &p, &mem, (0, 1), (2, 1))];
+            // c = 5a, beside it on the first queue; stays, a barrier follows it.
+            let beside = [Dispatch {
+                barrier_before: BarrierBefore::None,
+                ..step(&m, &p, &mem, (0, 2), (5, 0))
+            }];
+            // c = 3b, after the barrier.
+            let after = [step(&m, &p, &mem, (1, 2), (3, 0))];
+            // b = b * 1, alone at the end: nothing after it to run beside, so it stays.
+            let last = [step(&m, &p, &mem, (1, 1), (1, 0))];
+            m.submit_passes(
+                &q,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &[
+                        Pass::Compute(&warmup),
+                        Pass::Compute(&moved),
+                        Pass::Compute(&beside),
+                        Pass::Compute(&after),
+                        Pass::Compute(&last),
+                    ],
+                    signals: &[(&done, u64::from(round) + 1)],
+                },
+            )
+            .unwrap();
+            assert!(m.wait(&done, u64::from(round) + 1, 5000), "round {round} did not complete");
+            for j in 0..N {
+                let a = j as u32 + round;
+                assert_eq!(mem.get(1, j), 2 * a + 1, "round {round}: b[{j}]");
+                assert_eq!(
+                    mem.get(2, j),
+                    3 * (2 * a + 1),
+                    "round {round}: c[{j}] read b before the second queue wrote it"
+                );
+            }
+        }
+        assert_eq!(m.side_passes(), 8, "one pass a round moves");
     }
 
     /// The D3D12 pattern of the title: queue A dispatches and signals fence N; queue B waits for N
