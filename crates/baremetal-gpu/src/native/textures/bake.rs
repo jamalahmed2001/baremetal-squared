@@ -34,7 +34,7 @@ use crate::native::list::{
 use crate::native::memory::PoolTable;
 use crate::native::title::Title;
 use baremetal_backend::resources::{GraphicsBackend, HeapKind, PresentBackend};
-use baremetal_core::fast_hash::{HashMap, HashSet};
+use baremetal_core::fast_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use baremetal_metal::frame_time::{self as ft, Metric};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -3735,7 +3735,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     }
                     let mut tex_items = Vec::new();
                     let mut non_tex_mat = Vec::new();
-                    let mut seen_idx = std::collections::HashSet::new();
+                    let mut seen_idx = HashSet::default();
                     for (src, idx, is_mat) in words {
                         if let Some((key, placed)) = self.host.entry_texture(heap, idx) {
                             if !seen_idx.insert(idx) && !log_named {

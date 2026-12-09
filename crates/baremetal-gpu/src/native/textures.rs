@@ -24,8 +24,7 @@ use super::host::NativeHost;
 use super::memory::PoolTable;
 use super::list::NativeList;
 use super::title::Title;
-use baremetal_core::fast_hash::{HashMap as FastMap, HashSet as FastSet};
-use std::collections::{HashMap, HashSet};
+use baremetal_core::fast_hash::{FxHashMap, FxHashSet, HashMap as FastMap, HashSet as FastSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use baremetal_backend::resources::*;
@@ -1158,7 +1157,7 @@ struct WatchTraceStats {
     f26_853x480_watch_dirty: u64,
     f26_853x480_unloaded: u64,
     total_uploads: u64,
-    by_kind: HashMap<(u32, u32, u32, bool, bool, &'static str), u64>,
+    by_kind: FxHashMap<(u32, u32, u32, bool, bool, &'static str), u64>,
     last_log: Option<std::time::Instant>,
 }
 
@@ -2152,8 +2151,11 @@ pub(crate) fn texture_census_cache() -> bool {
 }
 
 thread_local! {
-    static PLACED_CENSUS_KEYS: std::cell::RefCell<HashMap<[u8; 64], usize>> =
-        std::cell::RefCell::new(HashMap::new());
+    static PLACED_CENSUS_KEYS: std::cell::RefCell<FxHashMap<[u8; 64], usize>> =
+        std::cell::RefCell::new(FxHashMap::default());
+    /// Reused by `upgrade_trimmed_textures` when registering copies/shared views of an upgraded owner.
+    static UPGRADE_REGISTER_KEYS: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The key of a texture a view names by address and description (no resource object): a number no
@@ -3105,7 +3107,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         {
             if env_set!("BAREMETAL_TRACE_TEXTURE_SYNC") {
                 // Whether two descriptions keep taking one address from each other.
-                static WERE: std::sync::Mutex<Option<std::collections::HashSet<(u64, usize)>>> = std::sync::Mutex::new(None);
+                static WERE: std::sync::Mutex<Option<FxHashSet<(u64, usize)>>> = std::sync::Mutex::new(None);
                 let mut were = WERE.lock().unwrap_or_else(|e| e.into_inner());
                 let were = were.get_or_insert_default();
                 were.insert((address, old));
@@ -3834,13 +3836,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     return;
                 }
             } else {
-                self.trimmed_queue = self.trimmed.iter().copied().collect();
+                self.trimmed_queue.clear();
+                self.trimmed_queue.extend(self.trimmed.iter().copied());
             }
         }
-        let keys = self
-            .trimmed_queue
-            .split_off(self.trimmed_queue.len().saturating_sub(TRIMMED_CHECKS));
-        for key in keys {
+        let start = self.trimmed_queue.len().saturating_sub(TRIMMED_CHECKS);
+        for i in start..self.trimmed_queue.len() {
+            let key = self.trimmed_queue[i];
             let Some((new_dropped, floor, new_desc)) = self.textures.get(&key).and_then(|t| {
                 // A fresh host texture would drop the levels the GPU wrote (#528); like a volume
                 // ([`Self::full_levels`] keeps it whole before a copy), it stays as it is.
@@ -3883,18 +3885,23 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             self.blank_keys.retain(|&k| k != key);
             watch(|w| w.released(key));
             self.unloaded.insert(key);
-            let mut keys = vec![key];
-            keys.extend(self.copies_of.iter().filter(|(_, (o, _))| *o == key).map(|(&s, _)| s));
-            keys.extend(self.shared.get(&key).into_iter().flatten().map(|&(_, s, _)| s));
-            for k in keys {
-                self.host.register_texture(k, &new_tex);
-                self.host.set_dropped_levels(k, new_dropped, new_desc.mips);
-                self.host.remirror_shown(k);
-            }
+            UPGRADE_REGISTER_KEYS.with(|keys| {
+                let mut keys = keys.borrow_mut();
+                keys.clear();
+                keys.push(key);
+                keys.extend(self.copies_of.iter().filter(|(_, (o, _))| *o == key).map(|(&s, _)| s));
+                keys.extend(self.shared.get(&key).into_iter().flatten().map(|&(_, s, _)| s));
+                for &k in keys.iter() {
+                    self.host.register_texture(k, &new_tex);
+                    self.host.set_dropped_levels(k, new_dropped, new_desc.mips);
+                    self.host.remirror_shown(k);
+                }
+            });
             if new_dropped <= floor {
                 self.trimmed.remove(&key);
             }
         }
+        self.trimmed_queue.truncate(start);
     }
 
     fn begin_sync(&mut self) -> FastSet<usize> {
@@ -4502,7 +4509,7 @@ impl Title<baremetal_metal::metal::Metal> {
         let mut cost = SyncCost { batches: 1, prepare: prepared.took, ..Default::default() };
         let mut read = Vec::new();
         let mut uploads = Vec::new();
-        let mut seen_targets = HashSet::new();
+        let mut seen_targets = FxHashSet::default();
         for r in prepared.ready {
             cost.textures += 1;
             cost.bytes += r.bytes as u64;
@@ -5278,7 +5285,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     fn memory_breakdown(&self) -> String {
         let mib = |b: u64| b >> 20;
         let pools = self.host.memory();
-        let mut seen: HashSet<*const B::Texture> = HashSet::new();
+        let mut seen: FxHashSet<*const B::Texture> = FxHashSet::default();
         // (count, host bytes, title bytes)
         type Sum = (u64, u64, u64);
         let add = |s: &mut Sum, host: u64, title: u64| {
@@ -5287,11 +5294,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             s.2 += title;
         };
         let (mut all, mut shared, mut targets, mut written, mut unordered, mut memory_only, mut covered, mut covered_used, mut in_use, mut dropped): (Sum, Sum, Sum, Sum, Sum, Sum, Sum, Sum, Sum, Sum) = Default::default();
-        let mut by_format: HashMap<String, Sum> = HashMap::new();
+        let mut by_format: FxHashMap<String, Sum> = FxHashMap::default();
         let mut by_size: [Sum; 6] = Default::default();
-        let mut by_range: HashMap<(usize, usize), Sum> = HashMap::new();
-        let mut by_start: HashMap<usize, (u64, u64)> = HashMap::new();
-        let mut by_hash: HashMap<crate::native::content_hash::Hash, Sum> = HashMap::new();
+        let mut by_range: FxHashMap<(usize, usize), Sum> = FxHashMap::default();
+        let mut by_start: FxHashMap<usize, (u64, u64)> = FxHashMap::default();
+        let mut by_hash: FxHashMap<crate::native::content_hash::Hash, Sum> = FxHashMap::default();
         let mut ranges = Vec::new();
         for (&key, t) in &self.textures {
             let ptr = Rc::as_ptr(&t.texture);
@@ -5654,12 +5661,12 @@ struct Replaced {
 #[derive(Default)]
 pub(super) struct StaleAudit {
     checked: Option<std::time::Instant>,
-    replaced: HashMap<usize, Replaced>,
+    replaced: FxHashMap<usize, Replaced>,
     /// Copies forgotten at their own address so far, and those of them an entry showed.
     forgotten: [u64; 2],
     /// Live copies whose memory read differently from their upload at the last check, with
     /// their upload count then.
-    differed: HashMap<usize, u64>,
+    differed: FxHashMap<usize, u64>,
 }
 
 impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
@@ -5721,7 +5728,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // Live copies filled from memory that entries show: does memory read as it did at upload?
         let (watched, dirty): (FastSet<usize>, FastSet<usize>) = watch(|w| (w.entries.keys().copied().collect(), w.dirty.clone()));
         let (mut live, mut differ, mut late, mut late_bytes, mut unwatched) = (0u32, 0u32, 0u32, 0u64, 0u32);
-        let mut differed = HashMap::new();
+        let mut differed = FxHashMap::default();
         let mut late_examples = Vec::new();
         for (&key, t) in &self.textures {
             if t.info.render_target() || t.kept_from_memory() || t.info.desc().is_none_or(|d| d.format.is_depth()) {

@@ -147,9 +147,9 @@ fn sync_keys_empty_and_one_sided_match_full_merge() {
     assert!(rest.iter().copied().eq(0..50));
 }
 
-fn watched(entries: impl Into<HashMap<usize, (usize, usize, bool, u64)>>) -> Watched {
+fn watched(entries: impl IntoIterator<Item = (usize, (usize, usize, bool, u64))>) -> Watched {
     Watched::new(Some(Watch {
-        entries: entries.into().into_iter().collect(),
+        entries: entries.into_iter().collect(),
         ..Default::default()
     }))
 }
@@ -159,7 +159,7 @@ fn dirty_this_round(watched: &Watched) -> std::collections::HashSet<usize> {
     watch_in(watched, |w| std::mem::take(&mut w.dirty).into_iter().collect())
 }
 
-fn seen(watched: &Watched) -> HashMap<usize, crate::native::content_hash::Hash> {
+fn seen(watched: &Watched) -> FastMap<usize, crate::native::content_hash::Hash> {
     watch_in(watched, |w| w.seen.iter().map(|(&k, &v)| (k, v)).collect())
 }
 
@@ -176,7 +176,7 @@ fn scanner_forgets_removed_keys_and_reports_them_when_they_reappear() {
     assert!(dirty_this_round(&w).is_empty());
     assert_eq!(
         seen(&w),
-        HashMap::from([(2, crate::native::content_hash::hash(&bytes))])
+        FastMap::from_iter([(2, crate::native::content_hash::hash(&bytes))])
     );
 
     watch_in(&w, |w| w.entries.insert(1, entry));
