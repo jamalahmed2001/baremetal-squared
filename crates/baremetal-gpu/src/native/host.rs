@@ -4502,7 +4502,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             );
             quick.push((index, record, kind));
         }
-        drop((mirrored, pending, resources, mirror_cache, views, guest_state));
+        drop((mirrored, pending, null_slots, resources, mirror_cache, views, guest_state));
         for &index in &to_clear {
             self.clear_guest_entry(heap, index);
         }
