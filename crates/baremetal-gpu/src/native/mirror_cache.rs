@@ -40,11 +40,12 @@ pub trait DescriptorBackend: GraphicsBackend {
     }
 
     /// Opt-in GPU remirror of inline-CBV / null / foreign title slots (`BAREMETAL_GPU_DESC_TRANSLATE`).
-    /// Default: not supported (caller CPU-remirrors every candidate).
+    /// `raw_byte_offset` is heap.start's byte offset inside `raw_records`. Default: unsupported.
     fn gpu_translate_descriptors(
         &self,
         _heap: &Self::Heap,
         _raw_records: &Self::Buffer,
+        _raw_byte_offset: u64,
         _slots: GpuDescSlots<'_>,
         _pool_map: &[PoolMapEntry],
         _fallback_mask: &mut [u8],
@@ -101,6 +102,7 @@ impl DescriptorBackend for baremetal_metal::metal::Metal {
         &self,
         heap: &Self::Heap,
         raw_records: &Self::Buffer,
+        raw_byte_offset: u64,
         slots: GpuDescSlots<'_>,
         pool_map: &[PoolMapEntry],
         fallback_mask: &mut [u8],
@@ -111,6 +113,7 @@ impl DescriptorBackend for baremetal_metal::metal::Metal {
         self.gpu_translate_descriptors_inner(
             heap,
             raw_records,
+            raw_byte_offset,
             slots,
             pool_map,
             fallback_mask,

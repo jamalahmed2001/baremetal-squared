@@ -36,6 +36,9 @@ struct TranslateParams {
     uint base_slot;
     uint pool_count;
     uint use_indices;
+    // Byte offset of heap.start inside the raw pool MTLBuffer, in u32 units.
+    // Avoids Metal setBuffer offset alignment limits for arbitrary 4B-aligned heaps.
+    uint raw_base_u32;
 };
 
 struct IRDescriptorTableEntry {
@@ -88,7 +91,8 @@ kernel void translate_descriptor_slots(
     }
     uint slot = params.use_indices != 0 ? slot_indices[tid] : (params.base_slot + tid);
     // 32-byte title slot: 12-byte record at offset 0 → three u32 words, then padding.
-    uint base = slot * 8u; // 32 bytes / 4
+    // raw_base_u32 shifts from pool.base to heap.start inside the same MTLBuffer.
+    uint base = params.raw_base_u32 + slot * 8u; // 32 bytes / 4
     uint w0 = raw_records[base + 0];
     uint w1 = raw_records[base + 1];
     uint w2 = raw_records[base + 2];
@@ -137,6 +141,7 @@ struct TranslateParams {
     base_slot: u32,
     pool_count: u32,
     use_indices: u32,
+    raw_base_u32: u32,
 }
 
 pub struct GpuDescTranslator {
@@ -145,7 +150,11 @@ pub struct GpuDescTranslator {
 
 struct Pending {
     raw: Retained<ProtocolObject<dyn MTLBuffer>>,
+    /// Byte offset of heap.start inside `raw` (multiple of 4).
+    raw_byte_offset: u64,
     indices: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    /// Byte offset of this job's indices inside the shared staging buffer.
+    indices_byte_offset: usize,
     pool_table: Retained<ProtocolObject<dyn MTLBuffer>>,
     out_heap: Retained<ProtocolObject<dyn MTLBuffer>>,
     fallback: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -162,7 +171,13 @@ struct Pending {
 #[derive(Default)]
 struct BufPool {
     pool_table: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
-    indices: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    /// Fingerprint of the last `pool_map` copied into `pool_table` (len ^ first VA).
+    pool_fingerprint: u64,
+    /// Staging ring for slot indices: append within a pending batch, rotate on drain.
+    indices_ring: [Option<Retained<ProtocolObject<dyn MTLBuffer>>>; 4],
+    indices_ring_i: usize,
+    /// Next free byte in the current indices ring slot (reset on drain).
+    indices_offset: usize,
     fallback: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
     /// Small ring so verify / overlapping pending jobs do not alias one buffer.
     ring: [Option<Retained<ProtocolObject<dyn MTLBuffer>>>; 4],
@@ -194,6 +209,36 @@ impl BufPool {
         let i = self.ring_i % self.ring.len();
         self.ring_i = self.ring_i.wrapping_add(1);
         Self::ensure(&mut self.ring[i], dev, len)
+    }
+
+    /// Append `ix` into the current indices staging ring slot; returns (buffer, byte_offset).
+    fn append_indices(
+        &mut self,
+        dev: &ProtocolObject<dyn MTLDevice>,
+        ix: &[u32],
+    ) -> (Retained<ProtocolObject<dyn MTLBuffer>>, usize) {
+        let bytes = ix.len() * 4;
+        let start = self.indices_offset;
+        let need = start + bytes;
+        let slot = self.indices_ring_i % self.indices_ring.len();
+        let buf = Self::ensure(&mut self.indices_ring[slot], dev, need.max(1));
+        // SAFETY: shared buffer grown to `need`; exclusive CPU write before encode.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                ix.as_ptr().cast::<u8>(),
+                buf.contents().as_ptr().cast::<u8>().add(start),
+                bytes,
+            );
+        }
+        self.indices_offset = need;
+        (buf, start)
+    }
+
+    /// Rotate indices staging after draining pending so the next batch cannot overwrite
+    /// an in-flight command buffer's indices.
+    fn rotate_indices_staging(&mut self) {
+        self.indices_ring_i = self.indices_ring_i.wrapping_add(1);
+        self.indices_offset = 0;
     }
 }
 
@@ -248,7 +293,9 @@ impl GpuDescTranslator {
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
         raw_records: &ProtocolObject<dyn MTLBuffer>,
+        raw_byte_offset: u64,
         slot_indices: Option<&ProtocolObject<dyn MTLBuffer>>,
+        indices_byte_offset: usize,
         base_slot: u32,
         count: u32,
         pool_table: &ProtocolObject<dyn MTLBuffer>,
@@ -259,13 +306,27 @@ impl GpuDescTranslator {
         if count == 0 {
             return;
         }
+        debug_assert_eq!(
+            raw_byte_offset % 4,
+            0,
+            "raw_byte_offset must be 4-byte aligned"
+        );
         let encoder = cb.computeCommandEncoder().expect("desc_translate encoder");
         encoder.setComputePipelineState(&self.pso);
-        // SAFETY: buffers outlive the command buffer; offsets are 0.
+        // SAFETY: buffers outlive the command buffer. Raw heap offset is applied via
+        // `raw_base_u32` (alignment-proof); indices use a byte offset into the staging buffer.
         unsafe {
             encoder.setBuffer_offset_atIndex(Some(raw_records), 0, 0);
             // Placeholder bind when indices are unused keeps buffer(1) valid on all drivers.
-            encoder.setBuffer_offset_atIndex(Some(slot_indices.unwrap_or(raw_records)), 0, 1);
+            encoder.setBuffer_offset_atIndex(
+                Some(slot_indices.unwrap_or(raw_records)),
+                if slot_indices.is_some() {
+                    indices_byte_offset
+                } else {
+                    0
+                },
+                1,
+            );
             encoder.setBuffer_offset_atIndex(Some(pool_table), 0, 2);
             encoder.setBuffer_offset_atIndex(Some(out_heap), 0, 3);
             encoder.setBuffer_offset_atIndex(Some(fallback_mask), 0, 4);
@@ -275,6 +336,7 @@ impl GpuDescTranslator {
             base_slot,
             pool_count,
             use_indices: u32::from(slot_indices.is_some()),
+            raw_base_u32: (raw_byte_offset / 4) as u32,
         };
         // SAFETY: setBytes copies `params` before returning.
         unsafe {
@@ -306,12 +368,12 @@ fn make_shared(dev: &ProtocolObject<dyn MTLDevice>, len: usize) -> Retained<Prot
 }
 
 impl crate::metal::Metal {
-    /// Stage or run GPU descriptor translate. Returns false when the path is unavailable.
-    /// On true, `fallback_mask` (length = `slots.count()`) marks candidates needing CPU remirror.
+    /// Stage/run GPU translate. `raw_byte_offset` = heap.start inside the pool MTLBuffer.
     pub fn gpu_translate_descriptors(
         &self,
         heap: &crate::gfx::Heap,
         raw_records: &crate::metal::Buffer,
+        raw_byte_offset: u64,
         slots: GpuDescSlots<'_>,
         pool_map: &[PoolMapEntry],
         fallback_mask: &mut [u8],
@@ -321,6 +383,7 @@ impl crate::metal::Metal {
         self.gpu_translate_descriptors_inner(
             heap,
             raw_records,
+            raw_byte_offset,
             slots,
             pool_map,
             fallback_mask,
@@ -333,6 +396,7 @@ impl crate::metal::Metal {
         &self,
         heap: &crate::gfx::Heap,
         raw_records: &crate::metal::Buffer,
+        raw_byte_offset: u64,
         slots: GpuDescSlots<'_>,
         pool_map: &[PoolMapEntry],
         fallback_mask: &mut [u8],
@@ -346,13 +410,20 @@ impl crate::metal::Metal {
         if fallback_mask.len() < count as usize {
             return false;
         }
+        if raw_byte_offset % 4 != 0 {
+            return false;
+        }
         let Ok(translator) = self.desc_translate.translator(&self.dev) else {
             return false;
         };
         let pool_bytes = pool_map.len() * std::mem::size_of::<PoolMapEntry>();
+        let pool_fingerprint = pool_map
+            .first()
+            .map(|e| e.title_va ^ e.len ^ e.metal_gpu_va ^ (pool_map.len() as u64))
+            .unwrap_or(0);
         let mut bufs = self.desc_translate.bufs.borrow_mut();
         let pool_buf = BufPool::ensure(&mut bufs.pool_table, &self.dev, pool_bytes.max(1));
-        if !pool_map.is_empty() {
+        if !pool_map.is_empty() && bufs.pool_fingerprint != pool_fingerprint {
             // SAFETY: shared buffer sized for `pool_map`.
             unsafe {
                 std::ptr::copy_nonoverlapping(
@@ -361,20 +432,13 @@ impl crate::metal::Metal {
                     pool_bytes,
                 );
             }
+            bufs.pool_fingerprint = pool_fingerprint;
         }
-        let (indices_buf, base_slot) = match slots {
-            GpuDescSlots::Range { base, .. } => (None, base),
+        let (indices_buf, indices_byte_offset, base_slot) = match slots {
+            GpuDescSlots::Range { base, .. } => (None, 0usize, base),
             GpuDescSlots::Indices(ix) => {
-                let buf = BufPool::ensure(&mut bufs.indices, &self.dev, ix.len() * 4);
-                // SAFETY: shared buffer sized for indices.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        ix.as_ptr().cast::<u8>(),
-                        buf.contents().as_ptr().cast::<u8>(),
-                        ix.len() * 4,
-                    );
-                }
-                (Some(buf), 0)
+                let (buf, off) = bufs.append_indices(&self.dev, ix);
+                (Some(buf), off, 0)
             }
         };
         // Fallback mask uses the ring so a pending job's buffer stays live until CB complete
@@ -392,7 +456,9 @@ impl crate::metal::Metal {
             .unwrap_or_default();
         let pending = Pending {
             raw: raw_records.buf.clone(),
+            raw_byte_offset,
             indices: indices_buf,
+            indices_byte_offset,
             pool_table: pool_buf,
             out_heap: heap.buf().clone(),
             fallback: mask_buf.clone(),
@@ -410,7 +476,9 @@ impl crate::metal::Metal {
             translator.encode_translate(
                 &cb,
                 &pending.raw,
+                pending.raw_byte_offset,
                 pending.indices.as_deref(),
+                pending.indices_byte_offset,
                 pending.base_slot,
                 pending.count,
                 &pending.pool_table,
@@ -504,7 +572,9 @@ impl crate::metal::Metal {
             translator.encode_translate(
                 cb,
                 &job.raw,
+                job.raw_byte_offset,
                 job.indices.as_deref(),
+                job.indices_byte_offset,
                 job.base_slot,
                 job.count,
                 &job.pool_table,
@@ -513,6 +583,8 @@ impl crate::metal::Metal {
                 &job.fallback,
             );
         }
+        // Next stage batch appends into a fresh ring slot so in-flight CBs keep their indices.
+        self.desc_translate.bufs.borrow_mut().rotate_indices_staging();
         let pending = Mutex::new(pending);
         let complete =
             block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
@@ -755,7 +827,9 @@ mod tests {
         translator.encode_translate(
             &cb,
             &raw,
+            0,
             None,
+            0,
             0,
             N as u32,
             &pool_buf,
@@ -850,7 +924,9 @@ mod tests {
             translator.encode_translate(
                 &cb,
                 &raw,
+                0,
                 None,
+                0,
                 0,
                 N as u32,
                 &pool_buf,
@@ -871,7 +947,9 @@ mod tests {
             translator.encode_translate(
                 &cb,
                 &raw,
+                0,
                 None,
+                0,
                 0,
                 N as u32,
                 &pool_buf,
@@ -958,7 +1036,9 @@ mod tests {
         translator.encode_translate(
             &cb,
             &raw,
+            0,
             Some(&idx_buf),
+            0,
             0,
             indices.len() as u32,
             &pool_buf,
@@ -1012,6 +1092,7 @@ mod tests {
         assert!(metal.gpu_translate_descriptors(
             &heap,
             &raw,
+            0,
             GpuDescSlots::Range { base: 0, count: 8 },
             &[pool_entry],
             &mut mask,
@@ -1030,6 +1111,7 @@ mod tests {
             assert!(metal.gpu_translate_descriptors(
                 &heap,
                 &raw,
+                0,
                 GpuDescSlots::Range { base: 0, count: 8 },
                 &[pool_entry],
                 &mut mask,
@@ -1063,5 +1145,124 @@ mod tests {
         metal.encode_desc_translate(&cb).unwrap();
         assert!(metal.desc_translate.pending.borrow().is_empty());
         println!("desc_translate buffer reuse: pool stable, ring=4, pending drained");
+    }
+
+    #[test]
+    fn gpu_translates_nonzero_raw_offset_and_multiple_pending_batches() {
+        let metal = Metal::new().expect("Metal device");
+        let (pool_host, pool_base) = metal.host_buffer(16 * 1024).expect("pool");
+        let pool_entry = PoolMapEntry {
+            title_va: 0x0000_7000_0000,
+            len: 16 * 1024,
+            metal_gpu_va: pool_host.buf.gpuAddress(),
+        };
+
+        // Raw pool buffer with heaps at non-zero offsets (0x300 and 0x1004).
+        const RAW_LEN: usize = 0x1004 + 64 * RAW_SLOT;
+        let (raw_buf, raw_ptr) = metal.host_buffer(RAW_LEN).expect("raw");
+        // SAFETY: exclusive host buffer before encode.
+        let raw_bytes = unsafe { std::slice::from_raw_parts_mut(raw_ptr, RAW_LEN) };
+        raw_bytes.fill(0xCD);
+
+        let batches: [(u64, [u32; 4]); 3] = [
+            (0x300, [0, 2, 5, 7]),
+            (0x1004, [1, 3, 4, 6]),
+            (0x300, [8, 9, 10, 11]),
+        ];
+        let heap = metal
+            .create_heap(HeapKind::Resource, 64)
+            .expect("heap");
+        // Sentinel so untouched slots are detectable.
+        {
+            let words = unsafe {
+                std::slice::from_raw_parts_mut(heap.contents_ptr().cast::<u64>(), 64 * 3)
+            };
+            words.fill(0xDEAD_BEEF_DEAD_BEEF);
+        }
+
+        for (raw_off, slots) in &batches {
+            for &slot in slots {
+                let title_va = pool_entry.title_va + u64::from(slot) * 64;
+                write_raw_slot(
+                    &mut raw_bytes[(*raw_off as usize)..],
+                    slot as usize,
+                    encode_cbv(title_va, 64),
+                );
+            }
+        }
+
+        let mut masks: Vec<Vec<u8>> = batches.iter().map(|(_, s)| vec![0xFFu8; s.len()]).collect();
+        for (i, (raw_off, slots)) in batches.iter().enumerate() {
+            assert!(
+                metal.gpu_translate_descriptors(
+                    &heap,
+                    &raw_buf,
+                    *raw_off,
+                    GpuDescSlots::Indices(slots),
+                    &[pool_entry],
+                    &mut masks[i],
+                    false,
+                    None,
+                ),
+                "batch {i} must stage"
+            );
+        }
+        // One CB encodes all three pending jobs — proves indices staging does not overwrite.
+        let cb = metal
+            .dev
+            .newCommandQueue()
+            .unwrap()
+            .commandBuffer()
+            .unwrap();
+        metal.encode_desc_translate(&cb).unwrap();
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "{:?}", cb.error());
+
+        let ref_heap = metal.create_heap(HeapKind::Resource, 64).expect("ref");
+        for (raw_off, slots) in &batches {
+            for &slot in slots {
+                let title = unsafe { pool_base.add(slot as usize * 64) };
+                metal.write_buffer(&ref_heap, slot as usize, &pool_host, title, 64);
+                let want = ref_heap.capture_descriptor(slot as usize).words;
+                let got = unsafe {
+                    let p = heap.contents_ptr().add(slot as usize).cast::<u64>();
+                    [*p, *p.add(1), *p.add(2)]
+                };
+                assert_eq!(
+                    got, want,
+                    "raw_off={raw_off:#x} slot={slot}: GPU entry must match write_buffer"
+                );
+            }
+        }
+        // Also prove a misaligned-looking but 4B-aligned offset (0x1004) via verify path.
+        let mut mask = vec![0xFFu8; 4];
+        let cpu: Vec<[u64; 3]> = batches[1]
+            .1
+            .iter()
+            .map(|&s| ref_heap.capture_descriptor(s as usize).words)
+            .collect();
+        // Clear GPU heap slots then re-verify at 0x1004.
+        for &slot in &batches[1].1 {
+            unsafe {
+                let p = heap.contents_ptr().add(slot as usize).cast::<u64>();
+                *p = 0;
+                *p.add(1) = 0;
+                *p.add(2) = 0;
+            }
+        }
+        assert!(metal.gpu_translate_descriptors(
+            &heap,
+            &raw_buf,
+            0x1004,
+            GpuDescSlots::Indices(&batches[1].1),
+            &[pool_entry],
+            &mut mask,
+            true,
+            Some(&cpu),
+        ));
+        assert_eq!(metal.take_gpu_desc_feedback().differs, 0);
+        let _ = pool_base;
+        println!("desc_translate nonzero offset + 3 pending batches: ok");
     }
 }
