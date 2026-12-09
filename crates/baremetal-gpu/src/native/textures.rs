@@ -3801,8 +3801,41 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if pool_gen == self.trimmed_pool_gen {
                 return;
             }
+            let prev_gen = self.trimmed_pool_gen;
             self.trimmed_pool_gen = pool_gen;
-            self.trimmed_queue = self.trimmed.iter().copied().collect();
+            if prev_gen != 0
+                && let Some(changed) = pools.changed_since(prev_gen)
+            {
+                if changed.is_empty() && self.full.is_empty() {
+                    return;
+                }
+                let min_start = changed.first().map_or(usize::MAX, |&(s, _)| s);
+                let max_end = changed.last().map_or(0, |&(_, e)| e);
+                for &key in &self.trimmed {
+                    let check = self.full.contains(&key)
+                        || match self.textures.get(&key) {
+                            None => true,
+                            Some(t) => {
+                                let start = t.info.memory as usize;
+                                let end = start.saturating_add(t.info.size);
+                                end > min_start
+                                    && start < max_end
+                                    && {
+                                        let i = changed.partition_point(|&(_, e)| e <= start);
+                                        changed.get(i).is_some_and(|&(s, _)| s < end)
+                                    }
+                            }
+                        };
+                    if check {
+                        self.trimmed_queue.push(key);
+                    }
+                }
+                if self.trimmed_queue.is_empty() {
+                    return;
+                }
+            } else {
+                self.trimmed_queue = self.trimmed.iter().copied().collect();
+            }
         }
         let keys = self
             .trimmed_queue
