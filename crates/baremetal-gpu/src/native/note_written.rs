@@ -39,31 +39,50 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let first = written.len();
         let table = (heap.start, Rc::as_ptr(heap).cast(), span.start, span.end);
         let fast_mode = if dedup_submission { self.note_written_fast } else { PrepMode::Off };
+        let deps = self.batch_dependencies();
+        let inplace_wanted = super::super::inplace_entries::wanted();
         if readable
             && !span.is_empty()
-            && let Some(mut memo) = self.clean_tables.written(table, self.batch_dependencies())
+            && let Some(mut memo) = self.clean_tables.written(table, deps)
         {
             let epoch = self.note_written_epoch.get();
             let table_clean::Written { records, keys, written_epoch } = &mut *memo;
+            let (start, step) = (heap.start, Self::step(heap.kind));
             let matched = if fast_mode != PrepMode::Off {
-                records.len() == span.len() && {
-                    let (start, step) = (heap.start, Self::step(heap.kind));
+                records.len() == span.len() && if inplace_wanted {
+                    records.iter().enumerate().all(|(i, prev)| {
+                        // SAFETY: records_readable + inplace slot size covered by the heap range.
+                        let cur = unsafe {
+                            record_loaded_with(start + (span.start + i) as u64 * step, true)
+                        };
+                        same_record(prev, &cur)
+                    })
+                } else {
                     records.iter().enumerate().all(|(i, prev)| {
                         // SAFETY: `records_readable` covers the heap's entire range, including this span.
-                        let cur = unsafe { record_loaded(start + (span.start + i) as u64 * step) };
-                        same_record(prev, &cur)
+                        unsafe {
+                            record_eq(
+                                (start + (span.start + i) as u64 * step) as *const u8,
+                                prev,
+                            )
+                        }
                     })
                 }
             } else {
                 // SAFETY: records_readable covers the heap's entire range, including this span.
-                let loaded = unsafe { Self::load_written_records(heap, span.clone()) };
+                let loaded = unsafe { Self::load_written_records_with(heap, span.clone(), inplace_wanted) };
                 loaded.eq(records.iter().copied())
             };
             if !matched {
-                // SAFETY: records_readable covers the heap's entire range, including this span.
-                let loaded = unsafe { Self::load_written_records(heap, span.clone()) };
+                // Reuse one load into `records` (avoid a second span walk after a failed compare).
                 records.clear();
-                records.extend(loaded);
+                records.reserve(span.len());
+                for index in span.clone() {
+                    // SAFETY: records_readable covers the heap's entire range, including this span.
+                    records.push(unsafe {
+                        record_loaded_with(start + index as u64 * step, inplace_wanted)
+                    });
+                }
                 keys.clear();
                 append_keys(records.iter().copied(), keys);
                 *written_epoch = 0;
@@ -128,10 +147,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
         heap: &NativeHeap<B>,
         span: Range<usize>,
     ) -> impl Iterator<Item = [u8; 12]> + Clone + use<B> {
+        // SAFETY: same contract; probes inplace OnceLock once for the iterator.
+        unsafe { Self::load_written_records_with(heap, span, super::super::inplace_entries::wanted()) }
+    }
+
+    /// [`load_written_records`] with a hoisted inplace switch.
+    unsafe fn load_written_records_with(
+        heap: &NativeHeap<B>,
+        span: Range<usize>,
+        inplace_wanted: bool,
+    ) -> impl Iterator<Item = [u8; 12]> + Clone + use<B> {
         let (start, step) = (heap.start, Self::step(heap.kind));
         span.map(move |index| {
             // SAFETY: the caller guarantees this slot is readable.
-            unsafe { record_loaded(start + index as u64 * step) }
+            unsafe { record_loaded_with(start + index as u64 * step, inplace_wanted) }
         })
     }
 }
