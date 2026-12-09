@@ -17,9 +17,9 @@ fn the_bulk_copy_wrappers_get_import_thunks() {
     // What the host does at start: record the wrappers' signatures, then bind imports through them.
     arm64::install();
     for wrapper in [
-        descriptor_sites::memcpy_wrapped as usize,
-        descriptor_sites::memmove_wrapped as usize,
-        descriptor_sites::memset_wrapped as usize,
+        descriptor_sites::memcpy_wrapped as *const () as usize,
+        descriptor_sites::memmove_wrapped as *const () as usize,
+        descriptor_sites::memset_wrapped as *const () as usize,
     ] {
         assert_eq!(
             baremetal_hle::abi::sig_of(wrapper),

@@ -14,16 +14,16 @@
 //! of the writes that reached it, never reset, so no announce can be lost to a
 //! race — a consumer that reads a generation before it reads the records picks
 //! up every write whose bump it has seen, and one whose bump lands too early
-//! (the store order in the stubs is bytes first, bump second) is seen by the
-//! next submission. False dirt (a bump for bytes a scan then finds unchanged, or
-//! a write racing a scan) only costs a rescan, which is what the unannounced
-//! path always does.
+//! (the notes store bytes first, bump second) is seen by the next submission.
+//! False dirt (a bump for bytes a scan then finds unchanged, or a write racing
+//! a scan) only costs a rescan, which is what the unannounced path always does.
 //!
-//! Producers: the loader's store-site stubs (which read [`table`]'s raw
-//! addresses) and its `memcpy`/`memmove`/`memset` wrappers ([`note_range`]).
-//! Consumer: the GPU host's mirroring path ([`Range::snapshot`],
-//! [`Range::chunk_gen`]). Registration happens under the host's lock when a
-//! heap is made; the stubs read the table lock-free.
+//! Producers: the lift's store-site notes (which reach
+//! [`note_range`] through the note hook the host installs) and the
+//! `memcpy`/`memmove`/`memset` wrappers. Consumer: the GPU host's mirroring
+//! path ([`Range::snapshot`], [`Range::chunk_gen`]). Registration happens under
+//! the host's lock when a heap is made; the producers read the table
+//! lock-free.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 

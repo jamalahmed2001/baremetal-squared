@@ -120,9 +120,9 @@ pub mod arm64 {
         // or a pointer (there is no `p`), so all three wrappers are three integers and an integer
         // result.
         for (f, sig) in [
-            (baremetal_loader::native::descriptor_sites::memcpy_wrapped as usize, "iii>i"),
-            (baremetal_loader::native::descriptor_sites::memmove_wrapped as usize, "iii>i"),
-            (baremetal_loader::native::descriptor_sites::memset_wrapped as usize, "iii>i"),
+            (baremetal_loader::native::descriptor_sites::memcpy_wrapped as *const () as usize, "iii>i"),
+            (baremetal_loader::native::descriptor_sites::memmove_wrapped as *const () as usize, "iii>i"),
+            (baremetal_loader::native::descriptor_sites::memset_wrapped as *const () as usize, "iii>i"),
         ] {
             abi::record(f, sig);
         }

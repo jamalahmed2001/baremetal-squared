@@ -6,11 +6,10 @@ by rescanning every bound descriptor table at submission time (#536).
 `check` keeps every rescan and counts what the announces would have
 missed. Any other value (and unset) leaves the path as it is.
 
-On the arm64 host the instrument is compiled in by the lift, so the
-switch must be set when `tools/macos/lift-all.sh` runs, with the same
-value as the runs (as for `BAREMETAL_UPSCALER`): a lift made without it
-stays uninstrumented, and a run's switch cannot turn it on after the
-fact. Under Rosetta the switch is read at run time, as always.
+The instrument is compiled in by the lift, so the switch must be set
+when `tools/macos/lift-all.sh` runs, with the same value as the runs (as
+for `BAREMETAL_UPSCALER`): a lift made without it stays uninstrumented,
+and a run's switch cannot turn it on after the fact.
 
 ## What it instruments
 
@@ -23,22 +22,18 @@ record-copying stores of the known build's descriptor manager and
 table-swap helper (the descriptor-site map of #280, verified against the
 build's bytes first; a build whose bytes differ keeps the whole feature
 off) perform the store and bump the write generation of the 4 KiB heap
-chunk it landed in (`baremetal_core::desc_writes`). How the note reaches
-the store depends on the host:
-
-- Under Rosetta, the loader rewrites each mapped store with a jump to a
-  stub that performs the store and bumps the generation.
-- On arm64, `examples/lift_input` byte-verifies the site map and writes
-  it (`<out.exe>.desc-sites`) for `lift-split --desc-sites`: the lifter
-  emits a call to the runtime's note hook (`rt_desc_note`) right after
-  each lifted store, so the recompiled code carries the instrument — the
-  mapped image's bytes are never executed. No bytes are patched, so the
-  map keeps the image's own x86 RVAs. The arm64 host installs the hook
-  (and refuses a lift that was made without the map, leaving the whole
-  feature off).
+chunk it landed in (`baremetal_core::desc_writes`). The note reaches the
+store through the lift: `examples/lift_input` byte-verifies the site map
+and writes it (`<out.exe>.desc-sites`) for `lift-split --desc-sites`,
+whose lifter emits a call to the runtime's note hook (`rt_desc_note`)
+right after each lifted store, so the recompiled code carries the
+instrument — the mapped image's bytes are never executed. No bytes are
+patched, so the map keeps the image's own x86 RVAs. The host installs
+the hook (and refuses a lift that was made without the map, leaving the
+whole feature off).
 
 The three bulk-copy imports of `VCRUNTIME140.dll` resolve to host
-wrappers that copy and announce the range, on both hosts. Device-side
+wrappers that copy and announce the range. Device-side
 writes (`Create*View`, `CopyDescriptors`) keep their own invalidations.
 
 ## What the mirroring does with it
@@ -78,8 +73,8 @@ is the frame-time evidence for the switch (issue #536's acceptance).
 
 - `crates/baremetal-core/src/desc_writes.rs`: the write generations and
   the lock-free range table the stubs read.
-- `crates/baremetal-loader/src/native/descriptor_sites.rs`: the store
-  stubs and the bulk-copy wrappers.
+- `crates/baremetal-loader/src/native/descriptor_sites.rs`: the site-map
+  verification and the bulk-copy wrappers.
 - `crates/baremetal-game/src/lib.rs`: the per-build site map.
 - `crates/baremetal-gpu/src/native/desc_sites.rs` and `table_clean.rs`:
   the mirroring side.

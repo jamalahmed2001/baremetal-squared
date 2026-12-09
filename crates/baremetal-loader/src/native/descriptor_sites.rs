@@ -83,9 +83,9 @@ pub fn installed() -> bool {
     INSTALLED.load(Ordering::Relaxed)
 }
 
-/// Marks the instrument installed without the x86-64 patch step ([`install`]):
-/// the arm64 host, whose lifted code carries the notes the lift emitted
-/// (`--desc-sites`, #536) after it has installed the runtime's note hook.
+/// Marks the instrument installed: the arm64 host calls it after it has
+/// installed the runtime's note hook, since the lifted code carries the notes
+/// the lift emitted (`--desc-sites`, #536).
 pub fn set_installed() {
     INSTALLED.store(true, Ordering::Release);
 }
