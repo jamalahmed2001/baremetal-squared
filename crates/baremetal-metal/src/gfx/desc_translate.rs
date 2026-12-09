@@ -1,12 +1,14 @@
 //! GPU translate of inline-CBV / null title records into 24-byte Metal descriptor entries.
 
-#![allow(dead_code)] // Stage 1: compiled + tested, not wired into remirror yet.
-
+pub use baremetal_backend::guest_descriptor::PoolMapEntry;
+use baremetal_backend::guest_descriptor::{GpuDescFeedback, GpuDescSlots};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::*;
+use std::cell::RefCell;
 use std::ptr::NonNull;
+use std::sync::{Arc, Mutex, OnceLock};
 
 const CBV_TAG_16: u16 = u16::from_le_bytes(*b"vC");
 const PLACED_TAG_16: u16 = u16::from_le_bytes(*b"vP");
@@ -129,14 +131,6 @@ kernel void translate_descriptor_slots(
 "#;
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PoolMapEntry {
-    pub title_va: u64,
-    pub len: u64,
-    pub metal_gpu_va: u64,
-}
-
-#[repr(C)]
 #[derive(Clone, Copy)]
 struct TranslateParams {
     count: u32,
@@ -147,6 +141,51 @@ struct TranslateParams {
 
 pub struct GpuDescTranslator {
     pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+}
+
+struct Pending {
+    raw: Retained<ProtocolObject<dyn MTLBuffer>>,
+    indices: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    pool_table: Retained<ProtocolObject<dyn MTLBuffer>>,
+    out_heap: Retained<ProtocolObject<dyn MTLBuffer>>,
+    fallback: Retained<ProtocolObject<dyn MTLBuffer>>,
+    base_slot: u32,
+    count: u32,
+    pool_count: u32,
+    verify: bool,
+    /// CPU reference words for verify (count × 3 u64), or empty.
+    cpu_words: Vec<u64>,
+    sink: Arc<Mutex<GpuDescFeedback>>,
+}
+
+/// Lazily compiled translator + pending jobs encoded on the next submission CB.
+#[derive(Default)]
+pub(crate) struct Translator {
+    pso: OnceLock<Result<GpuDescTranslator, String>>,
+    pub(crate) pending: RefCell<Vec<Pending>>,
+    feedback: OnceLock<Arc<Mutex<GpuDescFeedback>>>,
+}
+
+impl Translator {
+    fn translator(&self, device: &ProtocolObject<dyn MTLDevice>) -> Result<&GpuDescTranslator, String> {
+        match self.pso.get_or_init(|| GpuDescTranslator::new(device)) {
+            Ok(t) => Ok(t),
+            Err(e) => Err(e.clone()),
+        }
+    }
+
+    pub(crate) fn feedback_sink(&self) -> Arc<Mutex<GpuDescFeedback>> {
+        self.feedback
+            .get_or_init(|| Arc::new(Mutex::new(GpuDescFeedback::default())))
+            .clone()
+    }
+
+    pub(crate) fn take_feedback(&self) -> GpuDescFeedback {
+        self.feedback
+            .get()
+            .map(|s| std::mem::take(&mut *s.lock().unwrap_or_else(|e| e.into_inner())))
+            .unwrap_or_default()
+    }
 }
 
 impl GpuDescTranslator {
@@ -218,6 +257,246 @@ impl GpuDescTranslator {
         };
         encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, tg);
         encoder.endEncoding();
+    }
+}
+
+fn make_shared(dev: &ProtocolObject<dyn MTLDevice>, len: usize) -> Retained<ProtocolObject<dyn MTLBuffer>> {
+    dev.newBufferWithLength_options(len.max(1), MTLResourceOptions::StorageModeShared)
+        .expect("shared buffer")
+}
+
+impl crate::metal::Metal {
+    /// Stage or run GPU descriptor translate. Returns false when the path is unavailable.
+    /// On true, `fallback_mask` (length = `slots.count()`) marks candidates needing CPU remirror.
+    pub fn gpu_translate_descriptors(
+        &self,
+        heap: &crate::gfx::Heap,
+        raw_records: &crate::metal::Buffer,
+        slots: GpuDescSlots<'_>,
+        pool_map: &[PoolMapEntry],
+        fallback_mask: &mut [u8],
+        verify: bool,
+        cpu_words: Option<&[[u64; 3]]>,
+    ) -> bool {
+        self.gpu_translate_descriptors_inner(
+            heap,
+            raw_records,
+            slots,
+            pool_map,
+            fallback_mask,
+            verify,
+            cpu_words,
+        )
+    }
+
+    pub fn gpu_translate_descriptors_inner(
+        &self,
+        heap: &crate::gfx::Heap,
+        raw_records: &crate::metal::Buffer,
+        slots: GpuDescSlots<'_>,
+        pool_map: &[PoolMapEntry],
+        fallback_mask: &mut [u8],
+        verify: bool,
+        cpu_words: Option<&[[u64; 3]]>,
+    ) -> bool {
+        let count = slots.count();
+        if count == 0 || heap.kind != crate::resources::HeapKind::Resource {
+            return false;
+        }
+        if fallback_mask.len() < count as usize {
+            return false;
+        }
+        let Ok(translator) = self.desc_translate.translator(&self.dev) else {
+            return false;
+        };
+        let pool_bytes = pool_map.len() * std::mem::size_of::<PoolMapEntry>();
+        let pool_buf = make_shared(&self.dev, pool_bytes.max(1));
+        if !pool_map.is_empty() {
+            // SAFETY: shared buffer sized for `pool_map`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    pool_map.as_ptr().cast::<u8>(),
+                    pool_buf.contents().as_ptr().cast::<u8>(),
+                    pool_bytes,
+                );
+            }
+        }
+        let (indices_buf, base_slot) = match slots {
+            GpuDescSlots::Range { base, .. } => (None, base),
+            GpuDescSlots::Indices(ix) => {
+                let buf = make_shared(&self.dev, ix.len() * 4);
+                // SAFETY: shared buffer sized for indices.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        ix.as_ptr().cast::<u8>(),
+                        buf.contents().as_ptr().cast::<u8>(),
+                        ix.len() * 4,
+                    );
+                }
+                (Some(buf), 0)
+            }
+        };
+        let mask_buf = make_shared(&self.dev, count as usize);
+        // SAFETY: exclusive shared buffer before encode.
+        unsafe {
+            std::slice::from_raw_parts_mut(mask_buf.contents().as_ptr().cast::<u8>(), count as usize)
+                .fill(0xFF);
+        }
+        let sink = self.desc_translate.feedback_sink();
+        let cpu_flat: Vec<u64> = cpu_words
+            .map(|w| w.iter().flat_map(|e| e.iter().copied()).collect())
+            .unwrap_or_default();
+        let pending = Pending {
+            raw: raw_records.buf.clone(),
+            indices: indices_buf,
+            pool_table: pool_buf,
+            out_heap: heap.buf().clone(),
+            fallback: mask_buf.clone(),
+            base_slot,
+            count,
+            pool_count: pool_map.len() as u32,
+            verify,
+            cpu_words: cpu_flat,
+            sink,
+        };
+        if verify {
+            // Verify needs the mask (and optional word compare) before remirror continues.
+            let queue = self.dev.newCommandQueue().expect("desc_translate verify queue");
+            let cb = queue.commandBuffer().expect("desc_translate verify cb");
+            translator.encode_translate(
+                &cb,
+                &pending.raw,
+                pending.indices.as_deref(),
+                pending.base_slot,
+                pending.count,
+                &pending.pool_table,
+                pending.pool_count,
+                &pending.out_heap,
+                &pending.fallback,
+            );
+            cb.commit();
+            cb.waitUntilCompleted();
+            if cb.status() != MTLCommandBufferStatus::Completed {
+                return false;
+            }
+            // SAFETY: GPU finished; shared fallback buffer.
+            let mask = unsafe {
+                std::slice::from_raw_parts(mask_buf.contents().as_ptr().cast::<u8>(), count as usize)
+            };
+            fallback_mask[..count as usize].copy_from_slice(mask);
+            let mut feedback = GpuDescFeedback::default();
+            for (tid, &bit) in mask.iter().enumerate() {
+                if bit != 0 {
+                    feedback.fallback.push(tid as u32);
+                }
+            }
+            if !pending.cpu_words.is_empty() {
+                // SAFETY: heap contents idle after wait.
+                let got = unsafe {
+                    std::slice::from_raw_parts(heap.contents_ptr().cast::<u64>(), heap.count * 3)
+                };
+                match slots {
+                    GpuDescSlots::Range { base, count } => {
+                        for tid in 0..count as usize {
+                            if mask[tid] != 0 {
+                                continue;
+                            }
+                            let slot = base as usize + tid;
+                            let want = &pending.cpu_words[tid * 3..tid * 3 + 3];
+                            let have = &got[slot * 3..slot * 3 + 3];
+                            if have == want {
+                                feedback.matched += 1;
+                            } else {
+                                feedback.differs += 1;
+                            }
+                        }
+                    }
+                    GpuDescSlots::Indices(ix) => {
+                        for (tid, &slot) in ix.iter().enumerate() {
+                            if mask[tid] != 0 {
+                                continue;
+                            }
+                            let want = &pending.cpu_words[tid * 3..tid * 3 + 3];
+                            let have = &got[slot as usize * 3..slot as usize * 3 + 3];
+                            if have == want {
+                                feedback.matched += 1;
+                            } else {
+                                feedback.differs += 1;
+                            }
+                        }
+                    }
+                }
+                debug_assert_eq!(
+                    feedback.differs, 0,
+                    "GPU_DESC_TRANSLATE=verify: {} word mismatches",
+                    feedback.differs
+                );
+            }
+            *pending.sink.lock().unwrap_or_else(|e| e.into_inner()) = feedback;
+            true
+        } else {
+            // Production path: encode on the next submission CB (no CPU wait).
+            fallback_mask[..count as usize].fill(0);
+            self.desc_translate.pending.borrow_mut().push(pending);
+            true
+        }
+    }
+
+    pub fn take_gpu_desc_feedback(&self) -> GpuDescFeedback {
+        self.desc_translate.take_feedback()
+    }
+
+    pub(crate) fn encode_desc_translate(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> Result<(), String> {
+        let pending = self.desc_translate.pending.take();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let translator = self.desc_translate.translator(&self.dev)?;
+        for job in &pending {
+            translator.encode_translate(
+                cb,
+                &job.raw,
+                job.indices.as_deref(),
+                job.base_slot,
+                job.count,
+                &job.pool_table,
+                job.pool_count,
+                &job.out_heap,
+                &job.fallback,
+            );
+        }
+        let pending = Mutex::new(pending);
+        let complete =
+            block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                objc2::rc::autoreleasepool(|_| {
+                    // SAFETY: Metal supplies the completed command buffer.
+                    let ok = unsafe { done.as_ref() }.status() == MTLCommandBufferStatus::Completed;
+                    for job in std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner())) {
+                        if !ok {
+                            continue;
+                        }
+                        // SAFETY: GPU finished; shared fallback buffer.
+                        let mask = unsafe {
+                            std::slice::from_raw_parts(
+                                job.fallback.contents().as_ptr().cast::<u8>(),
+                                job.count as usize,
+                            )
+                        };
+                        let mut fb = job.sink.lock().unwrap_or_else(|e| e.into_inner());
+                        for (tid, &bit) in mask.iter().enumerate() {
+                            if bit != 0 {
+                                fb.fallback.push(tid as u32);
+                            }
+                        }
+                    }
+                });
+            });
+        // SAFETY: Metal retains the block until the CB finishes.
+        unsafe { cb.addCompletedHandler(&*complete as *const _ as *mut _) };
+        Ok(())
     }
 }
 

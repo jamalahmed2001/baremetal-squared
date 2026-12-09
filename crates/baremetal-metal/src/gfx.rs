@@ -28,7 +28,7 @@ pub use owned_packet::OwnedPassPacket;
 pub use pass_heaps::SealedHeaps;
 pub use sealed_heap::SealedHeap;
 mod clear_fold;
-mod desc_translate;
+pub(crate) mod desc_translate;
 mod compute_barriers;
 #[cfg(test)]
 mod gate_barrier_tests;
@@ -3470,6 +3470,8 @@ impl Metal {
             self.encode_guest(&cb, order, guest).map_err(SubmitFailure::uncommitted)?;
             Vec::new()
         };
+        // Stage-2 title-heap descriptor translate: same CB, before draws/dispatches.
+        self.encode_desc_translate(&cb).map_err(SubmitFailure::uncommitted)?;
         if ordered { queue.3.store(queue.3.load(std::sync::atomic::Ordering::Relaxed) + 1, std::sync::atomic::Ordering::Relaxed); }
         // A pass that cannot be encoded must not take the submission's fence signals and
         // bottom-of-pipe value writes with it: the title's compute queues wait for those writes,

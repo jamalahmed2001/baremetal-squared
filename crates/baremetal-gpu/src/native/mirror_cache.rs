@@ -4,7 +4,9 @@ use super::*;
 use baremetal_backend::resources::Pass;
 
 pub(super) use super::super::command_verify::PrepMode;
-pub use baremetal_backend::guest_descriptor::{GuestCompactJob, GuestFeedback, GuestJob};
+pub use baremetal_backend::guest_descriptor::{
+    GuestCompactJob, GuestFeedback, GuestJob, GpuDescFeedback, GpuDescSlots, PoolMapEntry,
+};
 
 /// Native descriptor snapshots, kept here so the platform-neutral backend API need not change.
 /// A snapshot owns everything needed to replay the entry after its original slot is overwritten.
@@ -35,6 +37,25 @@ pub trait DescriptorBackend: GraphicsBackend {
         for &index in indices {
             self.clear_entry(heap, index);
         }
+    }
+
+    /// Opt-in GPU remirror of inline-CBV / null / foreign title slots (`BAREMETAL_GPU_DESC_TRANSLATE`).
+    /// Default: not supported (caller CPU-remirrors every candidate).
+    fn gpu_translate_descriptors(
+        &self,
+        _heap: &Self::Heap,
+        _raw_records: &Self::Buffer,
+        _slots: GpuDescSlots<'_>,
+        _pool_map: &[PoolMapEntry],
+        _fallback_mask: &mut [u8],
+        _verify: bool,
+        _cpu_words: Option<&[[u64; 3]]>,
+    ) -> bool {
+        false
+    }
+
+    fn take_gpu_desc_feedback(&self) -> GpuDescFeedback {
+        GpuDescFeedback::default()
     }
 
     /// Raw argument words, where the backend exposes the descriptor layout used by batch check.
@@ -75,6 +96,30 @@ impl DescriptorBackend for baremetal_metal::metal::Metal {
     }
     fn release_entries(&self, heap: &Self::Heap, indices: &[usize]) {
         baremetal_metal::metal::Metal::release_entries(self, heap, indices);
+    }
+    fn gpu_translate_descriptors(
+        &self,
+        heap: &Self::Heap,
+        raw_records: &Self::Buffer,
+        slots: GpuDescSlots<'_>,
+        pool_map: &[PoolMapEntry],
+        fallback_mask: &mut [u8],
+        verify: bool,
+        cpu_words: Option<&[[u64; 3]]>,
+    ) -> bool {
+        // Distinct inherent name: trait method and `Metal::gpu_translate_descriptors` share a name.
+        self.gpu_translate_descriptors_inner(
+            heap,
+            raw_records,
+            slots,
+            pool_map,
+            fallback_mask,
+            verify,
+            cpu_words,
+        )
+    }
+    fn take_gpu_desc_feedback(&self) -> GpuDescFeedback {
+        baremetal_metal::metal::Metal::take_gpu_desc_feedback(self)
     }
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor {
         heap.capture_descriptor(index)

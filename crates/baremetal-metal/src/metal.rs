@@ -88,6 +88,7 @@ pub struct Metal {
     pub(crate) merge_runs:
         std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
     pub(crate) guest: crate::gfx::guest::Translator,
+    pub(crate) desc_translate: crate::gfx::desc_translate::Translator,
     /// Gate dispatches encoded so far ([`Self::gate_dispatches`]).
     pub(crate) gate_dispatches: std::cell::Cell<u64>,
     /// `BAREMETAL_TRACE_GATE=1`: the gates of dispatch records also keep, in this shared buffer, the
@@ -848,6 +849,7 @@ impl Metal {
             gates: Default::default(),
             merge_runs: Default::default(),
             guest: Default::default(),
+            desc_translate: Default::default(),
             gate_dispatches: Default::default(),
             gate_stats,
             cb_pipes: Default::default(),
