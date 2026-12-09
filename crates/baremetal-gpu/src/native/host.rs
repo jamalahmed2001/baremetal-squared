@@ -9750,7 +9750,7 @@ mod tests {
 
     #[test]
     fn prep_has_root_buffers_tracks_title_roots_not_host_metadata() {
-        use super::super::memory::PoolInfo;
+        use super::super::memory::{PoolInfo, PoolObserver};
         use baremetal_shader::emit::VIEW_STRIDES;
         let h = NativeHost::new(crate::native::host::mirror_tests::Recording::default());
         let heap = h.heap(HeapKind::Resource, 0x1000, 8).unwrap();
