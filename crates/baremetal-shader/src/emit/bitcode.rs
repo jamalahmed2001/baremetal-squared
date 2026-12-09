@@ -978,6 +978,27 @@ impl Module {
         plan
     }
 
+    /// Whether a named struct type was declared (RayQuery emitter / tests).
+    pub fn has_named_struct(&self, name: &str) -> bool {
+        self.types
+            .iter()
+            .any(|t| matches!(t, TypeDef::Struct(Some(n), _) if n == name))
+    }
+
+    /// Whether a function with this exact name was declared.
+    pub fn has_function(&self, name: &str) -> bool {
+        self.func_ids.contains_key(name)
+    }
+
+    /// Whether an i32 constant with this bit pattern exists.
+    pub fn has_i32_const(&self, bits: u32) -> bool {
+        let want = i64::from(bits as i32);
+        self.consts.iter().any(|(ty, c)| {
+            matches!(self.types[ty.0 as usize], TypeDef::Int(32))
+                && matches!(c, Const::Int(v) if *v == want)
+        })
+    }
+
     #[cfg(test)]
     pub fn write(&self) -> Vec<u8> {
         self.write_with_plan(self.plan())

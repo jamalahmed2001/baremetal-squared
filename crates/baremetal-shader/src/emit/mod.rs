@@ -218,6 +218,7 @@
 //!   console never exports them).
 
 mod bitcode;
+mod rayquery;
 #[cfg(all(test, windows))]
 mod bvh_tests;
 #[cfg(test)]

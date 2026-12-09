@@ -91,6 +91,8 @@ pub(crate) mod flags {
     pub const BARYCENTRICS: u64 = 1 << 22;
     /// The 16-bit types are native (`half`, `i16`), not minimum precision.
     pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
+    /// Inline ray queries (`RaytracingTier1_1`).
+    pub const RAYTRACING_1_1: u64 = 1 << 25;
     pub const ATOMIC64_TYPED: u64 = 1 << 27;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
@@ -1057,6 +1059,9 @@ impl Shader {
         }
         if self.flags & flags::ATOMIC64_HEAP != 0 {
             features |= 0x1000_0000;
+        }
+        if self.flags & flags::RAYTRACING_1_1 != 0 {
+            features |= 0x10_0000;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = container::signature(&self.inputs, true);
