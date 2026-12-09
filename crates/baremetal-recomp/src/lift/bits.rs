@@ -199,10 +199,33 @@ impl L<'_> {
             }
             _ => "",
         };
+        let announce = self.ctx.desc_sites.is_some() && matches!(name, "movs" | "stos");
         if i.has_rep_prefix() || i.has_repe_prefix() || i.has_repne_prefix() {
-            self.emit(&format!("while (r1) {{ {{ {one} }} r1--; {cond} }}"));
+            if name == "movs" {
+                let note = if announce { " rt_desc_note(c, _d, _n);" } else { "" };
+                self.emit(&format!(
+                    "if (r1) {{ u64 _d = r7; u64 _n = r1 * {sz}ull; if (r7 > r6 && r7 < r6 + _n) {{ while (r1) {{ {{ {one} }} r1--; }} }} else {{ memcpy((u8*)r7, (u8*)r6, (size_t)_n); r6 += _n; r7 += _n; r1 = 0; }}{note} }}"
+                ));
+            } else if name == "stos" && sz == 1 {
+                let note = if announce { " rt_desc_note(c, _d, _n);" } else { "" };
+                self.emit(&format!(
+                    "if (r1) {{ u64 _d = r7; u64 _n = r1; memset((u8*)r7, (int)(u8)r0, (size_t)_n); r7 += _n; r1 = 0;{note} }}"
+                ));
+            } else if name == "stos" {
+                let note = if announce { " rt_desc_note(c, _d, _n);" } else { "" };
+                self.emit(&format!(
+                    "if (r1) {{ u64 _d = r7; u64 _n = r1 * {sz}ull; while (r1) {{ {{ {one} }} r1--; }}{note} }}"
+                ));
+            } else {
+                self.emit(&format!("while (r1) {{ {{ {one} }} r1--; {cond} }}"));
+            }
         } else {
-            self.emit(&format!("{{ {one} }}"));
+            let note = if announce {
+                format!(" rt_desc_note(c, r7 - {sz}ull, {sz}ull);")
+            } else {
+                String::new()
+            };
+            self.emit(&format!("{{ {one}{note} }}"));
         }
         Ok(())
     }
