@@ -76,6 +76,16 @@ impl TestProgram {
         assert!(found, "the compiled safety limit must exist");
     }
 
+    pub(crate) fn has_float_mul(&self) -> bool {
+        self.blocks.iter().any(|b| {
+            b.body.iter().any(|&id| {
+                let inst = &self.insts[id as usize];
+                self.types[inst.ty.0 as usize] == TypeDef::Float
+                    && matches!(inst.op, Op::Bin(Bin::Mul, _, _))
+            })
+        })
+    }
+
     /// Whether some float-to-integer cast is fed a constant that does not fit
     /// it, a NaN included: such a cast is poison, and a consumer that folds
     /// the constant drops the store it feeds (#679). A cast fed any other
@@ -272,39 +282,79 @@ impl TestProgram {
                     let n = |v| g(v)[0];
                     let mut value = match &inst.op {
                         Op::Bin(op, a, b) => {
-                            let (sa, sb) = (self.signed(*a, n(*a)), self.signed(*b, n(*b)));
-                            let (a, b) = (n(*a), n(*b));
-                            vec![match op {
-                                Bin::Add => a.wrapping_add(b),
-                                Bin::Sub => a.wrapping_sub(b),
-                                Bin::Mul => a.wrapping_mul(b),
-                                Bin::And => a & b,
-                                Bin::Or => a | b,
-                                Bin::Xor => a ^ b,
-                                Bin::Shl => a.wrapping_shl(b as u32),
-                                Bin::LShr => a.wrapping_shr(b as u32),
-                                Bin::AShr => sa.wrapping_shr(b as u32) as u64,
-                                Bin::UDiv => a.checked_div(b).unwrap_or(0),
-                                Bin::URem => a.checked_rem(b).unwrap_or(0),
-                                Bin::SDiv => sa.checked_div(sb).unwrap_or(0) as u64,
-                            }]
+                            if self.types[inst.ty.0 as usize] == TypeDef::Float {
+                                let (fa, fb) = (
+                                    f32::from_bits(n(*a) as u32),
+                                    f32::from_bits(n(*b) as u32),
+                                );
+                                let r = match op {
+                                    Bin::Add => fa + fb,
+                                    Bin::Sub => fa - fb,
+                                    Bin::Mul => fa * fb,
+                                    _ => panic!("float bin op {op:?}"),
+                                };
+                                vec![r.to_bits() as u64]
+                            } else {
+                                let (sa, sb) = (self.signed(*a, n(*a)), self.signed(*b, n(*b)));
+                                let (a, b) = (n(*a), n(*b));
+                                vec![match op {
+                                    Bin::Add => a.wrapping_add(b),
+                                    Bin::Sub => a.wrapping_sub(b),
+                                    Bin::Mul => a.wrapping_mul(b),
+                                    Bin::And => a & b,
+                                    Bin::Or => a | b,
+                                    Bin::Xor => a ^ b,
+                                    Bin::Shl => a.wrapping_shl(b as u32),
+                                    Bin::LShr => a.wrapping_shr(b as u32),
+                                    Bin::AShr => sa.wrapping_shr(b as u32) as u64,
+                                    Bin::UDiv => a.checked_div(b).unwrap_or(0),
+                                    Bin::URem => a.checked_rem(b).unwrap_or(0),
+                                    Bin::SDiv => sa.checked_div(sb).unwrap_or(0) as u64,
+                                }]
+                            }
                         }
                         Op::Cmp(p, a, b) => {
-                            let (sa, sb) = (self.signed(*a, n(*a)), self.signed(*b, n(*b)));
-                            let (a, b) = (n(*a), n(*b));
-                            vec![u64::from(match *p {
-                                pred::EQ => a == b,
-                                pred::NE => a != b,
-                                pred::IULT => a < b,
-                                pred::IULE => a <= b,
-                                pred::IUGT => a > b,
-                                pred::IUGE => a >= b,
-                                pred::SLT => sa < sb,
-                                pred::SLE => sa <= sb,
-                                pred::SGT => sa > sb,
-                                pred::SGE => sa >= sb,
-                                _ => panic!("comparison {p}"),
-                            })]
+                            if *p <= pred::TRUE {
+                                let (fa, fb) = (
+                                    f32::from_bits(n(*a) as u32),
+                                    f32::from_bits(n(*b) as u32),
+                                );
+                                let ord = !fa.is_nan() && !fb.is_nan();
+                                vec![u64::from(match *p {
+                                    pred::FALSE => false,
+                                    pred::OEQ => fa == fb,
+                                    pred::OGT => fa > fb,
+                                    pred::OGE => fa >= fb,
+                                    pred::OLT => fa < fb,
+                                    pred::OLE => fa <= fb,
+                                    pred::ORD => ord,
+                                    pred::UNO => !ord,
+                                    pred::UEQ => !ord || fa == fb,
+                                    pred::UGT => !ord || fa > fb,
+                                    pred::UGE => !ord || fa >= fb,
+                                    pred::ULT => !ord || fa < fb,
+                                    pred::ULE => !ord || fa <= fb,
+                                    pred::UNE => !ord || fa != fb,
+                                    pred::TRUE => true,
+                                    _ => panic!("float comparison {p}"),
+                                })]
+                            } else {
+                                let (sa, sb) = (self.signed(*a, n(*a)), self.signed(*b, n(*b)));
+                                let (a, b) = (n(*a), n(*b));
+                                vec![u64::from(match *p {
+                                    pred::EQ => a == b,
+                                    pred::NE => a != b,
+                                    pred::IULT => a < b,
+                                    pred::IULE => a <= b,
+                                    pred::IUGT => a > b,
+                                    pred::IUGE => a >= b,
+                                    pred::SLT => sa < sb,
+                                    pred::SLE => sa <= sb,
+                                    pred::SGT => sa > sb,
+                                    pred::SGE => sa >= sb,
+                                    _ => panic!("comparison {p}"),
+                                })]
+                            }
                         }
                         Op::Cast(Cast::SExt, a) => vec![self.signed(*a, n(*a)) as u64],
                         Op::Cast(Cast::Bitcast | Cast::Trunc | Cast::ZExt, a) => g(*a),
@@ -431,6 +481,20 @@ impl TestProgram {
                                     out.atomics.push((at, old));
                                     vec![old as u64]
                                 }
+                                "dx.op.unary.f32" => match a[0] {
+                                    6 => vec![f32::from_bits(a[1] as u32).abs().to_bits() as u64],
+                                    _ => panic!("unary.f32 opcode {}", a[0]),
+                                },
+                                "dx.op.tertiary.f32" => match a[0] {
+                                    46 => vec![f32::from_bits(a[1] as u32)
+                                        .mul_add(
+                                            f32::from_bits(a[2] as u32),
+                                            f32::from_bits(a[3] as u32),
+                                        )
+                                        .to_bits()
+                                        as u64],
+                                    _ => panic!("tertiary.f32 opcode {}", a[0]),
+                                },
                                 "dx.op.unaryBits.i32" => {
                                     let x = a[1] as u32;
                                     vec![match a[0] {

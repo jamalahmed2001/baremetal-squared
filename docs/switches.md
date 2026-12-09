@@ -401,7 +401,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | [`BAREMETAL_PROVE_DESCRIPTOR_RELAYS`](#baremetal_prove_descriptor_relays) | bool | on | number | kill switch | Carries a lockstep branch's mask proof through single-entry jumps when a descriptor dword has no host value |
 | `BAREMETAL_PROVE_MESH_SPILL_COPIES` | bool | on | number | kill switch | Retries an unmade Wave64 mesh mask join after proving its spill arms copied one scalar dword (#11, remove 2026-12-08) |
 | `BAREMETAL_SHADER_LOOP_LIMIT` | int | 16384 | value | diagnostic | Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384 |
-| [`BAREMETAL_SHADER_OPT`](#baremetal_shader_opt) | int | 1024 | value | experimental | 64 raw loads, 128 quad swaps, 512 LDS wave lockstep first, 1024 declared early depth (#23, #627, #745, review 12-15) |
+| [`BAREMETAL_SHADER_OPT`](#baremetal_shader_opt) | int | 1024 | value | experimental | bitmask: 64/128/256/512/1024/2048/4096/16384/32768/65536/131072/262144 (#745, #870, #885, #901, #907, #1009) |
 | `BAREMETAL_SHADER_CLEAN` | bool | off | only 1 | experimental | 1 runs exact DXIL bitcode optimizer passes (DEAD\|FOLD\|REUSE\|FACTS\|LOADS) before Metal conversion |
 | `BAREMETAL_FAST_FLOAT` | bool | off | only 1 | experimental | 1 lowers legacy_mul, max_min, and med3 to native single-op FMul/FMin/FMax (ForjaVI #13 + MacBox #81) |
 | `BAREMETAL_STALE_JOINS` | bool | off | number | experimental | Treats a join of an unknown descriptor dword with data or a mask as two variables sharing a register |
@@ -835,10 +835,18 @@ The synthetic shader test checks a direct branch, a branch through a jump block,
 |---|---|---|
 | 64 | The dwords of one console load (`s_buffer_load_dwordx2` to `x16` from a raw view, `global_load_dwordx2` to `x4`) are read by one `rawBufferLoad` for every four, where the offset is a constant whose bytes lie below 2^32. Elsewhere each dword is one call, as before. Each dword still comes from the next title page where it lies there (`tail_pick`). | 64bitMango `759c4d6b`, carried by the Halfwave fork line (0xjohnnydev/VIctory-macOS-halfwave50, `VICTORY_SHADER_OPT=64` in its launcher). |
 | 128 | A constant quad permutation in a pixel or mesh program (DPP `quad_perm`, `ds_swizzle_b32` in its quad mode or in a bit-mask mode that stays in the quad) is one quad operation when it is the identity (no read), a broadcast (one `QuadReadLaneAt`) or a swap across X, Y or the diagonal (one `QuadReadAcross*`). Other patterns keep the four `QuadReadLaneAt`s and selects. | notmytempo's `quad_pick` (credit ryriiiigh), carried by the same fork as `VICTORY_QUAD_SWAP=1`. |
+| 256 | Try paired lowering first for two profiled wave64 compute programs. | #732 |
 | 512 | A wave64 compute group of one console wave (33 to 64 threads) that uses LDS and no atomic is translated both in lockstep and as before, and the lockstep program is kept where it writes strictly fewer group barriers. On a 32-lane host the fast path runs the wave as two host waves that meet at group barriers with UAV fences; lockstep, already the translation of such programs when the fast path refuses them, needs fewer for some programs and more for others. On a 21,571-program corpus it is kept for 47 programs: group barriers 2,769 → 1,794, fences 1,571 → 586, branches +1.5%. Where lockstep refuses or has as many barriers or more, the output is as before. | #745 (B3.3). |
 | 1024 | Use `ForceEarlyDepthStencil` for pixel programs that explicitly declare depth-before-shader and have compatible inputs and outputs. Guessed shaders and rasterizer-ordered views keep their ordinary path. | Halfwave's early-depth lowering, restricted to the declared order (#757, bulbulogludemir). |
+| 2048 | Safe legacy mul/FMA (`SAFE_LEGACY_MUL`). | #1009 |
+| 4096 | Direct IEEE FMax/FMin + 4-op med3 (`FAST_MINMAX`). | #1009 |
+| 16384 | Guarded scalar raw loads inside a bound view. | #885 |
+| 32768 | Saturating float-to-int casts. | #870 |
+| 65536 | Correct signed zero once for dynamic min3/max3. | #907 |
+| 131072 | Share a barrier between consecutive split-wave LDS reads. | #901 |
+| 262144 | Native 32-lane Metal SIMD for proven wave64 compute. | #745 C3.1 |
 
-Bits 64 and 128 read the same bytes and the same lanes as the lowering without them. Only the number of operations changes. Bit 512 chooses between two existing translations of the same program. Bit 1024 only adds the early-depth flag. Code: `crates/baremetal-shader/src/emit/lower/shader_opt.rs`.
+Bits 64 and 128 read the same bytes and the same lanes as the lowering without them. Code: `crates/baremetal-shader/src/emit/lower/shader_opt.rs`.
 
 ## How to judge it
 

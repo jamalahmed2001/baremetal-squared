@@ -717,7 +717,7 @@ super::switches! {
     SHADER_LOOP_LIMIT: Int = "16384", Shader, Diagnostic, Value,
         "Iterations per entry before a translated loop stops and kills the lane; decimal or 0x hex; 0 or bad = 16384";
     SHADER_OPT: Int = "1024", Shader, Experimental, Value,
-        "64 raw loads, 128 quad swaps, 512 LDS wave lockstep first, 1024 declared early depth (#23, #627, #745, review 12-15)";
+        "64/128/256/512/1024/2048/4096/16384/32768/65536/131072/262144 exact translator bits (#745, #870, #885, #901, #907, #1009)";
     SHADER_CLEAN: Bool = "off", Shader, Experimental, OnlyOne,
         "1 runs exact DXIL bitcode optimizer passes (DEAD|FOLD|REUSE|FACTS|LOADS) before Metal conversion";
     FAST_FLOAT: Bool = "off", Shader, Experimental, OnlyOne,

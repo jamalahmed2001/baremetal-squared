@@ -43,7 +43,7 @@ mod early_depth;
 mod early_depth_tests;
 mod shader_opt;
 mod builder;
-pub(in crate::emit) use shader_opt::lockstep_first;
+pub(in crate::emit) use shader_opt::{lockstep_first, prefer_paired_hot};
 mod native32;
 #[cfg(test)]
 pub(crate) use shader_opt::BITS as SHADER_OPT_BITS;
@@ -2953,7 +2953,7 @@ impl<'a> Lower<'a> {
             ]
             .concat(),
             #[cfg(test)]
-            values: (self.synchronized || self.paired || self.lds_first_init).then(|| self.s.m.test_program()),
+            values: Some(self.s.m.test_program()),
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -5279,6 +5279,56 @@ impl<'a> Lower<'a> {
         Ok(f)
     }
 
+    /// Raw 32-bit float source bits with `abs`/`neg` as sign-bit ops so sNaN and denormals stay.
+    fn fsrc_bits(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let op = *v.src.get(k).ok_or("a missing operand")?;
+        let selected = Self::sdwa_src(inst, k);
+        let mut x = match op {
+            _ if selected.is_some() => {
+                let (sel, sext) = selected.expect("checked");
+                let high = matches!(sel, 2 | 3 | 5);
+                let x = match self
+                    .half16_src(inst, k, high)
+                    .filter(|_| !(k == 0 && self.src0.is_some()))
+                {
+                    Some(x) => x,
+                    None if k == 0 && self.src0.is_some() => self.src0.expect("checked"),
+                    None => self.operand(inst, &op)?,
+                };
+                self.select_bits(x, sel, sext)
+            }
+            _ if k == 0 && self.src0.is_some() => self.src0.expect("checked"),
+            Operand::Vector { reg, .. } | Operand::Scalar { code: reg, .. }
+                if !matches!(op, Operand::Scalar { code: NULL, .. }) =>
+            {
+                let r = if matches!(op, Operand::Vector { .. }) {
+                    Reg::V(reg)
+                } else {
+                    Reg::S(reg)
+                };
+                let val = inst.read(r).ok_or("an unread operand")?;
+                match self.floats.get(&val) {
+                    Some(&f) => self.as_int(f),
+                    None => self.i32_of(val)?,
+                }
+            }
+            _ => self.operand(inst, &op)?,
+        };
+        let c = self.cur;
+        if v.abs >> k & 1 != 0 {
+            let mask = self.s.m.i32(0x7FFF_FFFF);
+            x = self.s.m.bin(c, Bin::And, x, mask);
+        }
+        if v.neg >> k & 1 != 0 {
+            let sign = self.s.m.i32(0x8000_0000);
+            x = self.s.m.bin(c, Bin::Xor, x, sign);
+        }
+        Ok(x)
+    }
+
     fn src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
@@ -5932,12 +5982,19 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
-    /// `v_fma_legacy_f32` and `v_fmac_legacy_f32`, RDNA2's encodings of what GFX10.1 had as
-    /// `v_mad_legacy_f32` and `v_mac_legacy_f32`: one rounding, with DX9's rule that a zero
-    /// factor makes the product +0 against anything (both factors made 0, so `0 * 0 + c`).
-    /// Denormals, unknown: whether the console reads a denormal factor as 0 here is not measured
-    /// (`semantics_tests` guesses it does, as measured for `v_mul_legacy_f32`); this keeps it, as
-    /// `legacy_mul` does, and the host keeps denormals (#323).
+    fn either_zero_or_denormal(&mut self, a: V, b: V) -> V {
+        let c = self.cur;
+        let exp = self.s.m.i32(0x7F80_0000);
+        let zero = self.s.m.i32(0);
+        let (ab, bb) = (self.as_int(a), self.as_int(b));
+        let ae = self.s.m.bin(c, Bin::And, ab, exp);
+        let be = self.s.m.bin(c, Bin::And, bb, exp);
+        let az = self.s.m.cmp(c, pred::EQ, ae, zero);
+        let bz = self.s.m.cmp(c, pred::EQ, be, zero);
+        self.s.m.bin(c, Bin::Or, az, bz)
+    }
+
+    /// `v_fma_legacy_f32` / `v_fmac_legacy_f32`: DX9 zero-factor rule; denormals flush via exponent bits.
     fn legacy_fma(&mut self, a: V, b: V, cc: V) -> V {
         let c = self.cur;
         let zero = self.s.m.f32(0);
@@ -5959,15 +6016,13 @@ impl<'a> Lower<'a> {
             let m = self.legacy_mul(a, b);
             return self.s.m.bin(c, Bin::Add, m, cc);
         }
-        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
-        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
-        let z = self.s.m.bin(c, Bin::Or, az, bz);
+        let z = self.either_zero_or_denormal(a, b);
         let a = self.s.m.select(c, z, zero, a);
         let b = self.s.m.select(c, z, zero, b);
         self.fmad(a, b, cc)
     }
 
-    /// `0 × anything = 0`, as in D3D9.
+    /// `0 × anything = 0`, as in D3D9 (denormals read as zero via exponent bits).
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
         if shader_opt::on(shader_opt::SAFE_LEGACY_MUL) {
@@ -5996,9 +6051,7 @@ impl<'a> Lower<'a> {
             return m;
         }
         let zero = self.s.m.f32(0);
-        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
-        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
-        let z = self.s.m.bin(c, Bin::Or, az, bz);
+        let z = self.either_zero_or_denormal(a, b);
         self.s.m.select(c, z, zero, m)
     }
 
@@ -7681,7 +7734,19 @@ impl<'a> Lower<'a> {
         if self.s.lds_dwords == 0 {
             return Err("LDS the program does not allocate");
         }
-        if self.console_cf && self.halves && !self.synchronized { self.group_barrier(self.writes_uavs); }
+        if self.console_cf && self.halves && !self.synchronized {
+            // Adjacent plain reads in the same block cannot change LDS; the first read waits.
+            let follows_read = shader_opt::on(shader_opt::ADJACENT_LDS_READS)
+                && i != 0
+                && [i - 1, i].into_iter().all(|index| {
+                    let load = &self.x.p.blocks[b].insts[index];
+                    matches!(load.fields, Fields::Ds { gds: false, .. })
+                        && matches!(load.name(), "ds_read_b32" | "ds_read2_b32")
+                });
+            if !follows_read {
+                self.group_barrier(self.writes_uavs);
+            }
+        }
         if matches!(name, "ds_append" | "ds_consume" | "ds_read_addtid_b32" | "ds_write_addtid_b32")
         {
             return self.ds_by_m0(inst, guard, offset, dst_reg);
@@ -9138,9 +9203,23 @@ impl<'a> Lower<'a> {
         if srv || root_uav {
             let tail = self.raw_view_tail(src, addr, 4 * count, false);
             let (h, addr) = self.raw_view(site, src, addr, 4 * count, (11, 0), false, None)?;
-            // `BAREMETAL_SHADER_OPT` bit 64: the dwords of the load four a call.
-            if count > 1 && shader_opt::on(shader_opt::WIDE_LOADS) {
-                for (k, x) in self.wide_dwords(h, addr, count, tail).into_iter().enumerate() {
+            let grouped = if count > 1
+                && shader_opt::on(shader_opt::GUARDED_SCALAR_LOADS)
+                && srv
+                && tail.is_none()
+                && !self.x.native.wave64
+                && matches!(&self.x.native.io, StageIo::Cs(_))
+                && self.root_address(src).is_none()
+                && self.s.m.int_value(addr).is_none()
+            {
+                Some(self.guarded_scalar_dwords(h, addr, count))
+            } else if count > 1 && shader_opt::on(shader_opt::WIDE_LOADS) {
+                Some(self.wide_dwords(h, addr, count, tail))
+            } else {
+                None
+            };
+            if let Some(words) = grouped {
+                for (k, x) in words.into_iter().enumerate() {
                     self.write(inst, Reg::S(code + k as u8), x, None);
                 }
                 return Ok(());
@@ -12495,9 +12574,13 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_mov_b32" => {
-                if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 {
+                if v.clamp || v.omod != 0 {
                     let a = f(self, 0)?;
                     return float(self, a);
+                }
+                if v.abs != 0 || v.neg != 0 {
+                    let a = self.fsrc_bits(inst, 0)?;
+                    return int(self, a);
                 }
                 match s(self, 0) {
                     Ok(a) => {
@@ -12603,14 +12686,7 @@ impl<'a> Lower<'a> {
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let r = match name {
-                    "v_max3_f32" => {
-                        let t = self.max_min(true, a, bb);
-                        self.max_min(true, t, cc)
-                    }
-                    "v_min3_f32" => {
-                        let t = self.max_min(false, a, bb);
-                        self.max_min(false, t, cc)
-                    }
+                    "v_max3_f32" | "v_min3_f32" => self.min_max3(name == "v_max3_f32", a, bb, cc),
                     _ => self.med3(a, bb, cc),
                 };
                 float(self, r)
@@ -12670,30 +12746,35 @@ impl<'a> Lower<'a> {
                 // hardware does (checked on the RX 6700 XT and WARP).
                 let ui = name == "v_cvt_u32_f32";
                 let op = if ui { Cast::FpToUi } else { Cast::FpToSi };
-                // The cast is poison in LLVM for a NaN and for what does not
-                // fit it, and the Metal Shader Converter folds a constant
-                // operand through it and drops the store the result feeds
-                // (#679): the cast is fed 0 for those instead, with the
-                // saturated end selected after, so it never sees a value that
-                // does not fit it. A NaN reads 0, the plain conversions' NaN
-                // result (the floor forms select their own below).
-                let zero = self.s.m.f32(0);
-                let nan = self.s.m.cmp(c, pred::UNO, a, a);
-                a = self.s.m.select(c, nan, zero, a);
-                let lo = self.s.m.f32(if ui { 0.0f32 } else { -2147483648.0f32 }.to_bits());
-                let hi = self.s.m.f32(if ui { 4294967296.0f32 } else { 2147483648.0f32 }.to_bits());
-                let under = self.s.m.cmp(c, pred::OLT, a, lo);
-                a = self.s.m.select(c, under, zero, a);
-                let over = self.s.m.cmp(c, pred::OGE, a, hi);
-                a = self.s.m.select(c, over, zero, a);
-                let mut r = self.s.m.cast(c, op, a, self.s.t.i32);
-                // The saturated end: `u32` clamps above only, the rest both ways.
-                let sat_hi = self.s.m.i32(if ui { 0xFFFF_FFFF } else { 0x7FFF_FFFF });
-                r = self.s.m.select(c, over, sat_hi, r);
-                if !ui {
-                    let sat_lo = self.s.m.i32(0x8000_0000);
-                    r = self.s.m.select(c, under, sat_lo, r);
-                }
+                let mut r = if shader_opt::on(shader_opt::SATURATING_CASTS) {
+                    self.saturating_float_cast(op, a)
+                } else {
+                    // The cast is poison in LLVM for a NaN and for what does not
+                    // fit it, and the Metal Shader Converter folds a constant
+                    // operand through it and drops the store the result feeds
+                    // (#679): the cast is fed 0 for those instead, with the
+                    // saturated end selected after, so it never sees a value that
+                    // does not fit it. A NaN reads 0, the plain conversions' NaN
+                    // result (the floor forms select their own below).
+                    let zero = self.s.m.f32(0);
+                    let nan = self.s.m.cmp(c, pred::UNO, a, a);
+                    a = self.s.m.select(c, nan, zero, a);
+                    let lo = self.s.m.f32(if ui { 0.0f32 } else { -2147483648.0f32 }.to_bits());
+                    let hi =
+                        self.s.m.f32(if ui { 4294967296.0f32 } else { 2147483648.0f32 }.to_bits());
+                    let under = self.s.m.cmp(c, pred::OLT, a, lo);
+                    a = self.s.m.select(c, under, zero, a);
+                    let over = self.s.m.cmp(c, pred::OGE, a, hi);
+                    a = self.s.m.select(c, over, zero, a);
+                    let mut r = self.s.m.cast(c, op, a, self.s.t.i32);
+                    let sat_hi = self.s.m.i32(if ui { 0xFFFF_FFFF } else { 0x7FFF_FFFF });
+                    r = self.s.m.select(c, over, sat_hi, r);
+                    if !ui {
+                        let sat_lo = self.s.m.i32(0x8000_0000);
+                        r = self.s.m.select(c, under, sat_lo, r);
+                    }
+                    r
+                };
                 if floor {
                     // These saturate a NaN by its sign (measured on RDNA2).
                     let xi = self.as_int(x);
@@ -14925,8 +15006,7 @@ impl<'a> Lower<'a> {
                     }
                     h
                 } else {
-                    let x = self.fsrc(inst, 0)?;
-                    self.as_int(x)
+                    self.fsrc_bits(inst, 0)?
                 };
                 let mask = self.src(inst, 1)?;
                 let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -26094,6 +26174,31 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_lds_reads_remove_only_their_middle_barrier() {
+        let mut body = vec![V_LSHLREV_V1_2_V0];
+        body.extend(DS_WRITE_V1_V0);
+        body.extend(DS_READ_V2_V1_4);
+        body.extend([0xD8D8_0000, 0x0300_0001]); // ds_read_b32 v3, v1
+        body.extend(DS_WRITE_V1_V0);
+        body.extend(DS_READ_V2_V1_4);
+        super::super::console_tests::with_body_parts(&body, 64, 512, |parts| {
+            let st = structure::structure_console(parts.p).unwrap();
+            let mut converted = parts.clone();
+            converted.st = &st;
+            let lower = |bits| super::shader_opt::BITS.with(|enabled| {
+                let previous = enabled.replace(Some(bits));
+                let result = super::lower_program(&converted, false, super::Flow::Console, None);
+                enabled.set(previous);
+                result.unwrap()
+            });
+            let before = lower(0);
+            let after = lower(super::shader_opt::ADJACENT_LDS_READS);
+            assert!(!before.synchronized && !after.synchronized);
+            assert_eq!(after.barriers + 1, before.barriers);
+        }).unwrap();
+    }
+
+    #[test]
     fn a_divergent_write_syncs_at_the_join_before_the_read() {
         // 34d88edf583f3778's shape: lanes with v0 = 0 write, all read.
         let mut w = vec![V_LSHLREV_V1_2_V0, SAVE_EXEC, CMPX_V0_EQ_0, skip(2)];
@@ -26533,7 +26638,16 @@ mod tests {
     /// read, lowered with `BAREMETAL_SHADER_OPT` bit 64 = `wide`: the raw buffer loads, as their
     /// offset and mask (after 64bitMango 759c4d6b's test).
     fn scalar_load_raw_loads(count: u32, offset: i32, wide: bool) -> Vec<(u32, u32)> {
+        let bits = if wide { super::shader_opt::WIDE_LOADS } else { 0 };
+        scalar_load_calls(count, offset, false, bits)
+            .into_iter()
+            .map(|(at, mask)| (at.unwrap(), mask))
+            .collect()
+    }
+
+    fn scalar_load_calls(count: u32, offset: i32, dynamic: bool, bits: u32) -> Vec<(Option<u32>, u32)> {
         let op = match count {
+            2 => 9,
             4 => 10,
             8 => 11,
             16 => 12,
@@ -26548,7 +26662,7 @@ mod tests {
             0xFA00_0010, // s_load_dwordx4 s[12:15], s[4:5], 0x10
             0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
             0xF400_0404 | (op << 18),
-            0xFA00_0000 | (offset as u32 & 0x1F_FFFF), // s_buffer_load_dword<x4|x8|x16> s[16:..], s[8:11], <offset>
+            (if dynamic { 0x0200_0000 } else { 0xFA00_0000 }) | (offset as u32 & 0x1F_FFFF),
             0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
         ];
         for k in 0..count {
@@ -26569,10 +26683,14 @@ mod tests {
             user_data: 0,
             slot: 0,
         };
-        super::shader_opt::BITS.set(Some(if wide { super::shader_opt::WIDE_LOADS } else { 0 }));
+        let mut layout = vec![root(RootType::Table, 0, 0)];
+        if dynamic {
+            layout.push(root(RootType::Constants, 1, 1));
+        }
+        super::shader_opt::BITS.set(Some(bits));
         let l = lower_wave(
             &words,
-            vec![root(RootType::Table, 0, 0)],
+            layout,
             vec![view(ResourceType::Srv, 0), view(ResourceType::Uav, 4)],
             false,
         );
@@ -26580,7 +26698,7 @@ mod tests {
         l.unwrap()
             .raw_loads
             .iter()
-            .map(|(_, args)| (args[2].unwrap() as u32, args[4].unwrap() as u32))
+            .map(|(_, args)| (args[2].map(|value| value as u32), args[4].unwrap() as u32))
             .collect()
     }
 
@@ -26624,6 +26742,31 @@ mod tests {
         // Its last dword at 0xffff_fffc, its bytes below 2^32: one call.
         assert_eq!(scalar_load_raw_loads(4, -16, true), [(0xffff_fff0, 0xF)]);
     }
+
+    #[test]
+    fn a_dynamic_scalar_load_keeps_its_per_word_path_for_wrap() {
+        for count in [2, 4, 8, 16] {
+            let narrow = scalar_load_calls(count, 0, true, 0);
+            assert_eq!(narrow, vec![(None, 1); count as usize]);
+            let fast_mask = (1 << count.min(4)) - 1;
+            for bits in [
+                super::shader_opt::GUARDED_SCALAR_LOADS,
+                super::shader_opt::GUARDED_SCALAR_LOADS | super::shader_opt::WIDE_LOADS,
+            ] {
+                let grouped = scalar_load_calls(count, 0, true, bits);
+                assert!(grouped.iter().all(|(offset, _)| offset.is_none()));
+                assert_eq!(
+                    grouped.iter().filter(|&&(_, mask)| mask == fast_mask).count(),
+                    count.div_ceil(4) as usize
+                );
+                assert_eq!(
+                    grouped.iter().filter(|&&(_, mask)| mask == 1).count(),
+                    count as usize
+                );
+            }
+        }
+    }
+
 
     /// `BAREMETAL_SHADER_OPT`'s bits, decimal or hex; none when unset or unreadable.
     #[test]
@@ -26776,5 +26919,129 @@ mod narrow16_tests {
     #[ignore]
     fn denormal_halves_by_one_add_match_the_bit_rounding_everywhere() {
         check(1);
+    }
+
+    fn load_v4_v7_prologue() -> [u32; 4] {
+        [
+            0x3406_0084, // v_lshlrev_b32 v3, 4, v0
+            0xE038_1000, // buffer_load_dwordx4 v[4:7], v3, s[4:7], 0 offen
+            0x8001_0403,
+            0xBF8C_0F70, // s_waitcnt vmcnt(0)
+        ]
+    }
+
+    #[test]
+    fn legacy_mul_flushes_denormal_operands_to_zero() {
+        let mut body = load_v4_v7_prologue().to_vec();
+        body.push(0x0E04_0B04); // v_mul_legacy_f32 v2, v4, v5
+        let lowered = crate::emit::console_tests::lower_body(&body, 64, false).unwrap();
+        let cases = [
+            (0x0000_0001u32, 0x7F80_0000u32, 0x0000_0000u32),
+            (0x807F_FFFF, 0xFF80_0000, 0x0000_0000),
+            (0x0000_0001, 0x7FC0_0001, 0x0000_0000),
+            (0x7FC0_0001, 0x8000_0001, 0x0000_0000),
+            (0x0000_0001, 0x7F7F_FFFF, 0x0000_0000),
+            (0x8000_0000, 0x7F80_0000, 0x0000_0000),
+            (0x3F80_0000, 0x4000_0000, 0x4000_0000),
+        ];
+        let mut input = vec![0u32; 64 * 4];
+        for (lane, &(a, b, _)) in cases.iter().enumerate() {
+            input[lane * 4] = a;
+            input[lane * 4 + 1] = b;
+        }
+        let exec = lowered.values.as_ref().unwrap().run(64, &input, false);
+        for (lane, &(a, b, want)) in cases.iter().enumerate() {
+            assert_eq!(
+                exec.output[lane], want,
+                "v_mul_legacy_f32({a:#010x}, {b:#010x}) = {:#010x}, want {want:#010x}",
+                exec.output[lane]
+            );
+        }
+
+        let mut lit_body = load_v4_v7_prologue().to_vec();
+        lit_body.extend([0x0E04_08FF, 0x0000_0001]); // v_mul_legacy_f32 v2, 0x0000_0001, v4
+        let lit_lowered = crate::emit::console_tests::lower_body(&lit_body, 64, false).unwrap();
+        let lit_prog = lit_lowered.values.as_ref().unwrap();
+        let mut lit_input = vec![0u32; 64 * 4];
+        lit_input[0] = 0x7FC0_0001;
+        lit_input[4] = 0x7F80_0000;
+        let lit_exec = lit_prog.run(64, &lit_input, false);
+        assert_eq!(lit_exec.output[0], 0x0000_0000);
+        assert_eq!(lit_exec.output[1], 0x0000_0000);
+    }
+
+    #[test]
+    fn legacy_fma_flushes_denormal_factors_to_zero() {
+        let cases = [
+            (0x0000_0001u32, 0x7F80_0000u32, 1.0f32.to_bits(), 1.0f32.to_bits()),
+            (0x807F_FFFF, 0x7FC0_0001, (-2.5f32).to_bits(), (-2.5f32).to_bits()),
+            (2.0f32.to_bits(), 3.0f32.to_bits(), 1.0f32.to_bits(), 7.0f32.to_bits()),
+        ];
+        let mut input = vec![0u32; 64 * 4];
+        for (lane, &(a, b, c, _)) in cases.iter().enumerate() {
+            input[lane * 4] = a;
+            input[lane * 4 + 1] = b;
+            input[lane * 4 + 2] = c;
+        }
+
+        let mut fma_body = load_v4_v7_prologue().to_vec();
+        fma_body.extend([0xD540_0002, (262 << 18) | (261 << 9) | 260]);
+        let fma_lowered = crate::emit::console_tests::lower_body(&fma_body, 64, false).unwrap();
+        let fma_exec = fma_lowered.values.as_ref().unwrap().run(64, &input, false);
+        for (lane, &(a, b, c, want)) in cases.iter().enumerate() {
+            assert_eq!(
+                fma_exec.output[lane], want,
+                "v_fma_legacy_f32({a:#010x}, {b:#010x}, {c:#010x}) = {:#010x}, want {want:#010x}",
+                fma_exec.output[lane]
+            );
+        }
+
+        let mut fmac_body = load_v4_v7_prologue().to_vec();
+        fmac_body.extend([
+            0x7E04_0306, // v_mov_b32 v2, v6
+            0x0C04_0B04, // v_fmac_legacy_f32 v2, v4, v5
+        ]);
+        let fmac_lowered = crate::emit::console_tests::lower_body(&fmac_body, 64, false).unwrap();
+        let fmac_exec = fmac_lowered.values.as_ref().unwrap().run(64, &input, false);
+        for (lane, &(a, b, c, want)) in cases.iter().enumerate() {
+            assert_eq!(
+                fmac_exec.output[lane], want,
+                "v_fmac_legacy_f32({a:#010x}, {b:#010x}, {c:#010x}) = {:#010x}, want {want:#010x}",
+                fmac_exec.output[lane]
+            );
+        }
+    }
+
+    #[test]
+    fn v_cmp_class_f32_modifiers_preserve_signalling_nan() {
+        let run_case = |abs: u32, neg: u32, mov_neg: bool, x: u32, mask: u32| -> u32 {
+            let mut body = load_v4_v7_prologue().to_vec();
+            if mov_neg {
+                body.extend([
+                    0xD581_0004, // v_mov_b32_e64 v4, -v4
+                    (1 << 29) | 260,
+                ]);
+            }
+            body.extend([
+                0xD488_000A | ((abs & 1) << 8),
+                ((neg & 1) << 29) | (261 << 9) | 260,
+                0xD501_0002,
+                (10 << 18) | (129 << 9) | 128,
+            ]);
+            let lowered = crate::emit::console_tests::lower_body(&body, 64, false).unwrap();
+            let mut input = vec![0u32; 64 * 4];
+            input[0] = x;
+            input[1] = mask;
+            lowered.values.as_ref().unwrap().run(64, &input, false).output[0]
+        };
+
+        assert_eq!(run_case(0, 1, false, 0x7F80_0001, 1 << 0), 1, "NEG(+sNaN) is sNaN");
+        assert_eq!(run_case(0, 1, false, 0x7F80_0001, 1 << 1), 0, "NEG(+sNaN) is not qNaN");
+        assert_eq!(run_case(0, 1, false, 0xFF80_0001, 1 << 0), 1, "NEG(-sNaN) is sNaN");
+        assert_eq!(run_case(1, 0, false, 0xFF80_0001, 1 << 0), 1, "ABS(-sNaN) is sNaN");
+        assert_eq!(run_case(1, 1, false, 0x7F80_0001, 1 << 0), 1, "-ABS(+sNaN) is sNaN");
+        assert_eq!(run_case(0, 1, false, 0x0000_0001, 1 << 4), 1, "NEG(+denorm) is -denorm");
+        assert_eq!(run_case(1, 0, false, 0x8000_0001, 1 << 7), 1, "ABS(-denorm) is +denorm");
+        assert_eq!(run_case(0, 0, true, 0x7F80_0001, 1 << 0), 1, "v_mov_b32 -(+sNaN) is sNaN");
     }
 }

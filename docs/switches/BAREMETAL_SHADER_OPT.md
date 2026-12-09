@@ -6,10 +6,18 @@
 |---|---|---|
 | 64 | The dwords of one console load (`s_buffer_load_dwordx2` to `x16` from a raw view, `global_load_dwordx2` to `x4`) are read by one `rawBufferLoad` for every four, where the offset is a constant whose bytes lie below 2^32. Elsewhere each dword is one call, as before. Each dword still comes from the next title page where it lies there (`tail_pick`). | 64bitMango `759c4d6b`, carried by the Halfwave fork line (0xjohnnydev/VIctory-macOS-halfwave50, `VICTORY_SHADER_OPT=64` in its launcher). |
 | 128 | A constant quad permutation in a pixel or mesh program (DPP `quad_perm`, `ds_swizzle_b32` in its quad mode or in a bit-mask mode that stays in the quad) is one quad operation when it is the identity (no read), a broadcast (one `QuadReadLaneAt`) or a swap across X, Y or the diagonal (one `QuadReadAcross*`). Other patterns keep the four `QuadReadLaneAt`s and selects. | notmytempo's `quad_pick` (credit ryriiiigh), carried by the same fork as `VICTORY_QUAD_SWAP=1`. |
-| 512 | A wave64 compute group of one console wave (33 to 64 threads) that uses LDS and no atomic is translated both in lockstep and as before, and the lockstep program is kept where it writes strictly fewer group barriers. On a 32-lane host the fast path runs the wave as two host waves that meet at group barriers with UAV fences; lockstep, already the translation of such programs when the fast path refuses them, needs fewer for some programs and more for others. On a 21,571-program corpus it is kept for 47 programs: group barriers 2,769 → 1,794, fences 1,571 → 586, branches +1.5%. Where lockstep refuses or has as many barriers or more, the output is as before. | #745 (B3.3). |
-| 1024 | Use `ForceEarlyDepthStencil` for pixel programs that explicitly declare depth-before-shader and have compatible inputs and outputs. Guessed shaders and rasterizer-ordered views keep their ordinary path. | Halfwave's early-depth lowering, restricted to the declared order (#757, bulbulogludemir). |
+| 256 | Try paired lowering first for two profiled wave64 compute programs (16x16 and 8x16) with many exchange barriers. | #732 |
+| 512 | A wave64 compute group of one console wave (33 to 64 threads) that uses LDS and no atomic is translated both in lockstep and as before, and the lockstep program is kept where it writes strictly fewer group barriers. | #745 (B3.3). |
+| 1024 | Use `ForceEarlyDepthStencil` for pixel programs that explicitly declare depth-before-shader and have compatible inputs and outputs. | #757 |
+| 2048 | Safe legacy mul/FMA: scrub NaN-producing `0 * Inf` with fewer ops (`SAFE_LEGACY_MUL`). | #1009 |
+| 4096 | Direct IEEE DXIL FMax/FMin + 4-op med3 (`FAST_MINMAX`). | #1009 |
+| 16384 | Group a wave32 scalar raw load only when its complete span is aligned and inside one bound raw view. | #885 |
+| 32768 | Saturating float-to-int casts keep out-of-range floats away from LLVM poison. | #870 |
+| 65536 | Correct the sign of dynamic min3/max3 results once. | #907 |
+| 131072 | Share one barrier between consecutive split-wave plain LDS reads. | #901 |
+| 262144 | Proven wave64 compute as native 32-lane Metal SIMD waves. | #745 C3.1 |
 
-Bits 64 and 128 read the same bytes and the same lanes as the lowering without them. Only the number of operations changes. Bit 512 chooses between two existing translations of the same program. Bit 1024 only adds the early-depth flag. Code: `crates/baremetal-shader/src/emit/lower/shader_opt.rs`.
+Bits 64 and 128 read the same bytes and the same lanes as the lowering without them. Code: `crates/baremetal-shader/src/emit/lower/shader_opt.rs`.
 
 ## How to judge it
 
