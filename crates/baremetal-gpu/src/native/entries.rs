@@ -18,6 +18,8 @@ pub struct Entries<T> {
     occupied: usize,
     page_mode: PrepMode,
     page_live: Vec<u16>,
+    /// 1 bit per `0..slots` index: occupied without touching `Option<T>` pages.
+    present: Vec<u64>,
 }
 
 impl<T> Entries<T> {
@@ -41,6 +43,7 @@ impl<T> Entries<T> {
             occupied: 0,
             page_mode,
             page_live,
+            present: vec![0; count.div_ceil(64)],
         }
     }
 
@@ -55,6 +58,37 @@ impl<T> Entries<T> {
 
     #[inline]
     pub fn contains_key(&self, index: &usize) -> bool { self.get(index).is_some() }
+
+    /// Occupied without loading an `Option<T>` page (L2 bitset for remirror probes).
+    #[inline(always)]
+    pub(crate) fn contains_fast(&self, index: usize) -> bool {
+        if self.occupied == 0 {
+            return false;
+        }
+        if index < self.slots {
+            let word = index / 64;
+            return self
+                .present
+                .get(word)
+                .is_some_and(|&w| (w & (1u64 << (index % 64))) != 0);
+        }
+        self.sparse.contains_key(&index)
+    }
+
+    #[inline]
+    fn set_present(&mut self, index: usize, occupied: bool) {
+        if index >= self.slots {
+            return;
+        }
+        let bit = 1u64 << (index % 64);
+        let word = &mut self.present[index / 64];
+        if occupied {
+            *word |= bit;
+        } else {
+            *word &= !bit;
+        }
+    }
+
     #[inline]
     pub fn is_empty(&self) -> bool { self.occupied == 0 }
     pub fn len(&self) -> usize { self.occupied }
@@ -71,7 +105,10 @@ impl<T> Entries<T> {
             }
             None => self.sparse.insert(index, value),
         };
-        self.occupied += usize::from(old.is_none());
+        if old.is_none() {
+            self.occupied += 1;
+            self.set_present(index, true);
+        }
         old
     }
 
@@ -88,7 +125,10 @@ impl<T> Entries<T> {
             }
             _ => self.sparse.remove(index),
         };
-        self.occupied -= usize::from(old.is_some());
+        if old.is_some() {
+            self.occupied -= 1;
+            self.set_present(*index, false);
+        }
         old
     }
 
@@ -99,6 +139,7 @@ impl<T> Entries<T> {
         self.sparse.clear();
         self.occupied = 0;
         self.page_live.fill(0);
+        self.present.fill(0);
     }
 
     /// Reads of neighbouring entries (a table's span) that find a dense page once.
@@ -166,6 +207,11 @@ pub struct Cursor<'a, T> {
 }
 
 impl<'a, T> Cursor<'a, T> {
+    #[inline(always)]
+    pub(crate) fn contains_fast(&self, index: usize) -> bool {
+        self.entries.contains_fast(index)
+    }
+
     #[inline]
     pub fn get(&mut self, index: usize) -> Option<&'a T> {
         let entries = self.entries;
@@ -255,6 +301,75 @@ mod tests {
             let mut visits = Vec::new();
             entries.for_each_in(PAGE - 1..3 * PAGE + 2, |i, &v| visits.push((i, v)));
             assert_eq!(visits, [(PAGE - 1, PAGE - 1), (3 * PAGE, 3 * PAGE), (3 * PAGE + 1, 3 * PAGE + 1)]);
+        }
+    }
+
+    #[test]
+    fn contains_fast_tracks_insert_remove_clear_in_dense_and_sparse() {
+        for dense in [true, false] {
+            let n = 2 * PAGE + 3;
+            let mut entries = Entries::with_mode(n, dense, PrepMode::On);
+            assert!(!entries.contains_fast(0));
+            assert!(!entries.cursor().contains_fast(0));
+            assert_eq!(entries.contains_fast(0), entries.get(&0).is_some());
+
+            entries.insert(0, 10u32);
+            entries.insert(PAGE + 1, 11);
+            entries.insert(n + 2, 12); // past end → sparse only
+            assert!(entries.contains_fast(0));
+            assert!(entries.contains_fast(PAGE + 1));
+            assert!(entries.contains_fast(n + 2));
+            assert!(!entries.contains_fast(1));
+            assert_eq!(entries.contains_fast(0), entries.get(&0).is_some());
+            assert_eq!(entries.contains_fast(n + 2), entries.get(&(n + 2)).is_some());
+            assert!(entries.cursor().contains_fast(PAGE + 1));
+            assert!(!entries.cursor().contains_fast(2));
+
+            assert_eq!(entries.remove(&(PAGE + 1)), Some(11));
+            assert!(!entries.contains_fast(PAGE + 1));
+            assert_eq!(entries.contains_fast(PAGE + 1), entries.get(&(PAGE + 1)).is_some());
+
+            entries.insert(PAGE + 1, 99);
+            entries.clear();
+            assert!(entries.is_empty());
+            for i in [0, PAGE + 1, n + 2, n - 1] {
+                assert!(!entries.contains_fast(i), "cleared {i}");
+                assert_eq!(entries.contains_fast(i), entries.get(&i).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn contains_fast_matches_get_under_random_dense_and_sparse_ops() {
+        const N: usize = 512;
+        for dense in [true, false] {
+            let mut entries = Entries::with_mode(N, dense, PrepMode::On);
+            let mut seed = 0x9e3779b97f4a7c15u64;
+            for n in 0..20_000u64 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let i = match seed % 10 {
+                    0 => N + (seed >> 8) as usize % 4,
+                    _ => (seed >> 8) as usize % N,
+                };
+                match (seed >> 40) % 5 {
+                    0 => {
+                        entries.remove(&i);
+                    }
+                    1 if n % 4000 == 0 => entries.clear(),
+                    _ => {
+                        entries.insert(i, n);
+                    }
+                }
+                assert_eq!(
+                    entries.contains_fast(i),
+                    entries.get(&i).is_some(),
+                    "dense={dense} i={i} n={n}"
+                );
+                let mut cursor = entries.cursor();
+                assert_eq!(cursor.contains_fast(i), entries.get(&i).is_some());
+            }
         }
     }
 
