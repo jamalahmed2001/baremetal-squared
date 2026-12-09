@@ -229,7 +229,7 @@ const ENTRY_CACHE_LIMIT: usize = 1 << 18;
 
 /// What a table scan found a record to be before mirroring it, decoded under one lock of the
 /// view table for the whole table ([`NativeHost::classify`]).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Quick {
     /// A kind only the general path writes (images, samplers, null and typed buffer views).
     General,
@@ -900,38 +900,178 @@ pub(crate) unsafe fn record_loaded_with(handle: u64, inplace_wanted: bool) -> [u
 
 /// Descriptor bytes alone do not identify a GPU view: streaming can remap the
 /// same title address to another pool slice without changing the descriptor.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Packed: `Option<MirrorStamp>` is 56 bytes (was 80).
+#[derive(Clone, Debug)]
 pub struct MirrorStamp {
-    record: [u8; 12],
-    memory: Cell<u64>,
-    /// An address-only buffer record naming zero cannot change without a record rewrite.
-    fixed_null: bool,
-    /// Exact null representation currently written in the GPU descriptor slot:
-    /// 0 = non-null/unknown, 1 = buffer null (`null_view`), 2 = cleared image null (`[0; 3]`).
-    null_kind: u8,
-    /// True when the entry does not depend on PoolTable mappings (samplers, null images,
-    /// and non-placed registered textures whose host texture is tracked by `resources`).
-    memory_free: bool,
-    /// Title address range `(addr, len)` when the entry resolves directly through PoolTable,
-    /// so unrelated PoolTable generation bumps revalidate via `changed_since` without remirroring.
-    range: Option<(u64, u64)>,
-    /// The quick path cleared the slot's auxiliary view state when publishing this stamp.
-    quick_buffer: bool,
-    /// The single key this view names and its version. None uses the global epoch instead
-    /// (address-only views, samplers, and UAVs with a separate counter resource).
-    resources: Option<(usize, u64)>,
-    /// Global epoch when the dependency was last checked, so the usual table scan needs no
-    /// descriptor decode or resource-version lookup. Pending mirrors always use this epoch.
-    epoch: Cell<u64>,
+    pub(crate) record: [u8; 12],
+    pub(crate) memory: Cell<u64>,
+    /// Global epoch when the dependency was last checked.
+    pub(crate) epoch: Cell<u64>,
+    range_addr: u64,
+    /// 0 = no PoolTable range dependency (`range` was `None`).
+    range_len: u32,
+    res_key: usize,
+    res_version: u32,
+    /// bit0 fixed_null, bit1 memory_free, bit2 quick_buffer, bits3-4 null_kind, bit5 has_resources.
+    flags: u8,
+    /// Always 1 — niche so `Option<MirrorStamp>` matches `MirrorStamp` size.
+    _niche: std::num::NonZeroU8,
+}
+
+impl PartialEq for MirrorStamp {
+    fn eq(&self, other: &Self) -> bool {
+        same_record(&self.record, &other.record)
+            && self.memory.get() == other.memory.get()
+            && self.epoch.get() == other.epoch.get()
+            && self.range() == other.range()
+            && self.resources() == other.resources()
+            && self.flags == other.flags
+    }
+}
+impl Eq for MirrorStamp {}
+
+impl MirrorStamp {
+    const FIXED_NULL: u8 = 1 << 0;
+    const MEMORY_FREE: u8 = 1 << 1;
+    const QUICK_BUFFER: u8 = 1 << 2;
+    const HAS_RESOURCES: u8 = 1 << 5;
+
+    #[inline]
+    pub(crate) fn new(
+        record: [u8; 12],
+        memory: u64,
+        epoch: u64,
+        resources: Option<(usize, u64)>,
+        quick_buffer: bool,
+    ) -> Self {
+        let mut stamp = Self {
+            record,
+            memory: Cell::new(memory),
+            epoch: Cell::new(epoch),
+            range_addr: 0,
+            range_len: 0,
+            res_key: 0,
+            res_version: 0,
+            flags: 0,
+            _niche: std::num::NonZeroU8::new(1).expect("nonzero"),
+        };
+        if quick_buffer {
+            stamp.flags |= Self::QUICK_BUFFER;
+        }
+        stamp.set_resources(resources);
+        stamp
+    }
+
+    #[inline]
+    pub(crate) fn range(&self) -> Option<(u64, u64)> {
+        (self.range_len != 0).then_some((self.range_addr, u64::from(self.range_len)))
+    }
+
+    #[inline]
+    pub(crate) fn set_range(&mut self, range: Option<(u64, u64)>) {
+        match range {
+            Some((addr, len)) if len != 0 => {
+                debug_assert!(len <= u64::from(u32::MAX));
+                self.range_addr = addr;
+                self.range_len = len as u32;
+            }
+            _ => {
+                self.range_addr = 0;
+                self.range_len = 0;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn resources(&self) -> Option<(usize, u64)> {
+        (self.flags & Self::HAS_RESOURCES != 0)
+            .then_some((self.res_key, u64::from(self.res_version)))
+    }
+
+    #[inline]
+    pub(crate) fn set_resources(&mut self, resources: Option<(usize, u64)>) {
+        match resources {
+            Some((key, version)) => {
+                debug_assert!(version <= u64::from(u32::MAX));
+                self.res_key = key;
+                self.res_version = version as u32;
+                self.flags |= Self::HAS_RESOURCES;
+            }
+            None => {
+                self.res_key = 0;
+                self.res_version = 0;
+                self.flags &= !Self::HAS_RESOURCES;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn fixed_null(&self) -> bool {
+        self.flags & Self::FIXED_NULL != 0
+    }
+
+    #[inline]
+    pub(crate) fn set_fixed_null(&mut self, v: bool) {
+        if v {
+            self.flags |= Self::FIXED_NULL;
+        } else {
+            self.flags &= !Self::FIXED_NULL;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn memory_free(&self) -> bool {
+        self.flags & Self::MEMORY_FREE != 0
+    }
+
+    #[inline]
+    pub(crate) fn set_memory_free(&mut self, v: bool) {
+        if v {
+            self.flags |= Self::MEMORY_FREE;
+        } else {
+            self.flags &= !Self::MEMORY_FREE;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn quick_buffer(&self) -> bool {
+        self.flags & Self::QUICK_BUFFER != 0
+    }
+
+    #[inline]
+    pub(crate) fn set_quick_buffer(&mut self, v: bool) {
+        if v {
+            self.flags |= Self::QUICK_BUFFER;
+        } else {
+            self.flags &= !Self::QUICK_BUFFER;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn null_kind(&self) -> u8 {
+        (self.flags >> 3) & 0b11
+    }
+
+    #[inline]
+    pub(crate) fn set_null_kind(&mut self, kind: u8) {
+        debug_assert!(kind <= 2);
+        self.flags = (self.flags & !(0b11 << 3)) | ((kind & 0b11) << 3);
+    }
 }
 
 #[cfg(target_os = "macos")]
 impl MirrorStamp {
     #[inline]
     pub(crate) fn carries(&self, record: &[u8; 12], key: usize, version: u64) -> bool {
-        same_record(&self.record, record) && self.resources == Some((key, version))
+        same_record(&self.record, record) && self.resources() == Some((key, version))
     }
 }
+
+#[cfg(test)]
+const _: () = {
+    assert!(std::mem::size_of::<Option<MirrorStamp>>() <= 56);
+    assert!(std::mem::size_of::<MirrorStamp>() <= 56);
+};
 
 impl Nothing {
     fn of(e: crate::descriptor::RecordError) -> Self {
@@ -976,7 +1116,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         heap: &NativeHeap<B>,
         index: usize,
     ) -> Option<(usize, u64)> {
-        heap.mirrored.borrow().get(&index).and_then(|s| s.resources)
+        heap.mirrored.borrow().get(&index).and_then(|s| s.resources())
     }
 
     #[cfg(test)]
@@ -997,6 +1137,53 @@ impl<B: DescriptorBackend> NativeHost<B> {
     #[cfg(test)]
     pub(super) fn clear_seen_table_hits_for_test(&self) {
         self.seen_table_hits.set(0);
+    }
+
+    /// Run one classify path for parity tests; returns quick `(index, record)` rows plus guest actives.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn classify_guest_span_for_test(
+        &self,
+        heap: &NativeHeap<B>,
+        end: usize,
+        guest_loaded: bool,
+    ) -> (Vec<(usize, [u8; 12], String)>, Vec<u32>, usize) {
+        let deps = table_clean::Dependencies {
+            memory: self.memory.generation(),
+            resources: self.resources_epoch.get(),
+            spans: self.spans_made.get(),
+        };
+        let need_tables = heap.addresses.borrow().is_some() || heap.strides.borrow().is_some();
+        let mut quick = Vec::new();
+        if guest_loaded {
+            self.classify_changes_guest_loaded(
+                heap,
+                0..end,
+                deps,
+                &mut quick,
+                None,
+                need_tables,
+                heap.start,
+                32,
+            );
+        } else {
+            self.classify_changes(
+                heap,
+                0..end,
+                deps,
+                &mut quick,
+                None,
+                need_tables,
+                |index| self.scan_record(heap, index, true, None, true),
+            );
+        }
+        let rows = quick
+            .into_iter()
+            .map(|(i, r, k)| (i, r, format!("{k:?}")))
+            .collect();
+        let guest = heap.guest.borrow();
+        let active = guest.active_indices_for_test();
+        let count = guest.active_count();
+        (rows, active, count)
     }
 
     pub(super) fn bust_seen_tables(&self) {
@@ -1688,12 +1875,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         };
         self.mirror_cache.borrow_mut().retain(|record, c| {
-            let keep = if c.stamp.fixed_null || c.stamp.memory_free {
+            let keep = if c.stamp.fixed_null() || c.stamp.memory_free() {
                 true
             } else if c.stamp.memory.get() == since
                 && let Some(ranges) = changed.as_ref()
             {
-                let Some((addr, len)) = c.stamp.range else {
+                let Some((addr, len)) = c.stamp.range() else {
                     return {
                         self.note_cache_removal(*record, false);
                         false
@@ -2671,7 +2858,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Some(st) if st.record != rec => "mir=rec_stale",
             Some(st)
                 if key.is_some_and(|k| {
-                    st.resources.is_some_and(|(rk, rv)| rk != k || rv != self.resource_version(k))
+                    st.resources().is_some_and(|(rk, rv)| rk != k || rv != self.resource_version(k))
                 }) =>
             {
                 "mir=ver_stale"
@@ -2684,7 +2871,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Whether the mirror of entry `index` of `heap` was made from `record` and texture `key` at `version`.
     #[cfg(target_os = "macos")]
     pub(crate) fn mirror_carries(&self, heap: &NativeHeap<B>, index: usize, record: &[u8; 12], key: usize, version: u64) -> bool {
-        heap.mirrored.borrow().get(&index).is_some_and(|st| st.record == *record && st.resources == Some((key, version)))
+        heap.mirrored.borrow().get(&index).is_some_and(|st| st.record == *record && st.resources() == Some((key, version)))
     }
 
     /// The title's 12-byte record in entry `index` of `heap` (`[0; 12]` when unreadable or past
@@ -3056,30 +3243,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // the record. Address-only views and samplers have no single resource key.
             _ => None,
         };
-        MirrorStamp {
+        MirrorStamp::new(
             record,
-            memory: Cell::new(memory),
-            fixed_null: false,
-            null_kind: 0,
-            memory_free: false,
-            range: None,
-            quick_buffer: false,
-            resources: key.map(|key| (key, self.resource_version(key))),
-            epoch: Cell::new(epoch),
-        }
+            memory,
+            epoch,
+            key.map(|key| (key, self.resource_version(key))),
+            false,
+        )
     }
 
     /// True when `stamp`'s PoolTable dependency is still valid at `memory`, revalidating
     /// range-tracked buffer stamps against the cached `PoolTable::changed_since` log.
     fn memory_untouched(&self, stamp: &MirrorStamp, memory: u64) -> bool {
-        if stamp.fixed_null || stamp.memory_free {
+        if stamp.fixed_null() || stamp.memory_free() {
             return true;
         }
         let old = stamp.memory.get();
         if old == memory {
             return true;
         }
-        let Some((addr, len)) = stamp.range else {
+        let Some((addr, len)) = stamp.range() else {
             return false;
         };
         if len == 0 {
@@ -3125,12 +3308,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
     #[inline]
     fn stamp_current(&self, stamp: &MirrorStamp, memory: u64, epoch: u64) -> bool {
         // Fixed null never depends on pool/resource epochs.
-        if stamp.fixed_null {
+        if stamp.fixed_null() {
             return true;
         }
         // Hot path: unchanged epoch + (memory_free | same pool generation) — no range walk.
         let stamp_epoch = stamp.epoch.get();
-        if stamp_epoch == epoch && (stamp.memory_free || stamp.memory.get() == memory) {
+        if stamp_epoch == epoch && (stamp.memory_free() || stamp.memory.get() == memory) {
             return true;
         }
         if !self.memory_untouched(stamp, memory) {
@@ -3139,7 +3322,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if stamp_epoch == epoch {
             return true;
         }
-        if let Some((key, version)) = stamp.resources
+        if let Some((key, version)) = stamp.resources()
             && self.resource_version(key) == version
         {
             stamp.epoch.set(epoch);
@@ -3436,7 +3619,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mirrored = heap.mirrored.borrow();
             for (index, key) in heap.shown_entries() {
                 shown += 1;
-                let version = match mirrored.get(&index).and_then(|s| s.resources) {
+                let version = match mirrored.get(&index).and_then(|s| s.resources()) {
                     Some((k, v)) if k == key => v,
                     _ => continue,
                 };
@@ -4044,14 +4227,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 match claim {
                     // Unchanged active guest: skip pending HashMap; only clean a rare reinserted stamp.
                     GuestClaim::GuestKept => {
-                        if stamps.get(index).is_some() {
+                        if stamps.contains_fast(index) {
                             guest_state.mark_dirty(index);
                             stale.push(index);
                         }
                         continue;
                     }
                     GuestClaim::Guest => {
-                        if stamps.get(index).is_some() {
+                        if stamps.contains_fast(index) {
                             guest_state.mark_dirty(index);
                             stale.push(index);
                         } else if !pending.is_empty() && pending.get(&index).is_some() {
@@ -4161,6 +4344,152 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
+    /// Hot path for `loads && guest_heap && !inplace`: 16-byte head reads, bitset stamp probes,
+    /// same claims/clears/quick as [`Self::classify_changes`].
+    fn classify_changes_guest_loaded(
+        &self,
+        heap: &NativeHeap<B>,
+        indices: impl IntoIterator<Item = usize>,
+        dependencies: table_clean::Dependencies,
+        quick: &mut Vec<(usize, [u8; 12], Quick)>,
+        mut saved: Option<&mut quick_run::Views>,
+        need_tables: bool,
+        heap_start: u64,
+        step: u64,
+    ) {
+        debug_assert_eq!(step, 32, "resource guest heaps use 32-byte slots");
+        let mirrored = heap.mirrored.borrow();
+        let pending = heap.pending_mirror.borrow();
+        let mut resources = None;
+        let mirror_cache = (self.cache_mirrors && !self.keep_placed_srv)
+            .then(|| self.mirror_cache.borrow());
+        let mut views = None;
+        let mut stamps = mirrored.cursor();
+        let pending_empty = pending.is_empty();
+        let mut guest_state = heap.guest.borrow_mut();
+        let mut stale = std::mem::take(&mut *self.guest_stale.borrow_mut());
+        stale.clear();
+        let mut to_clear = std::mem::take(&mut *self.guest_clear.borrow_mut());
+        to_clear.clear();
+        let mode = self.guest_mode;
+        for index in indices {
+            let ptr = (heap_start + index as u64 * step) as *const u8;
+            // SAFETY: `loads` from records_readable; guest_heap implies index < count.
+            let head = unsafe { ptr.cast::<[u8; 16]>().read_volatile() };
+            let record: [u8; 12] = head[..12].try_into().expect("12 bytes");
+            let is_guest = baremetal_backend::guest_descriptor::is_view_tag_bytes(&head[..4])
+                && head[12..16] != [0; 4];
+            let mut cleared_guest = false;
+            if is_guest {
+                // SAFETY: guest slot; bytes 16..32 lie in the same live heap entry.
+                let tail = unsafe { ptr.cast::<[u8; 16]>().add(1).read_volatile() };
+                let mut slot = std::mem::MaybeUninit::<GuestSlot>::uninit();
+                // SAFETY: both halves written before assume_init.
+                let slot = unsafe {
+                    std::ptr::copy_nonoverlapping(head.as_ptr(), slot.as_mut_ptr().cast(), 16);
+                    std::ptr::copy_nonoverlapping(
+                        tail.as_ptr(),
+                        slot.as_mut_ptr().cast::<u8>().add(16),
+                        16,
+                    );
+                    slot.assume_init()
+                };
+                match guest_state.claim_slot(index, &slot, mode) {
+                    GuestClaim::GuestKept => {
+                        if stamps.contains_fast(index) {
+                            guest_state.mark_dirty(index);
+                            stale.push(index);
+                        }
+                        continue;
+                    }
+                    GuestClaim::Guest => {
+                        if stamps.contains_fast(index) {
+                            guest_state.mark_dirty(index);
+                            stale.push(index);
+                        } else if !pending_empty && pending.get(&index).is_some() {
+                            stale.push(index);
+                        }
+                        continue;
+                    }
+                    GuestClaim::ClearAndCpu => {
+                        to_clear.push(index);
+                        cleared_guest = true;
+                    }
+                    GuestClaim::Cpu => {}
+                }
+            } else if guest_state.needs_non_guest_claim(index) {
+                let tag = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
+                match guest_state.claim_non_guest(index, tag, mode) {
+                    GuestClaim::ClearAndCpu => {
+                        to_clear.push(index);
+                        cleared_guest = true;
+                    }
+                    GuestClaim::Cpu => {}
+                    GuestClaim::GuestKept | GuestClaim::Guest => unreachable!("non-guest claim"),
+                }
+            }
+            if !stamps.contains_fast(index) {
+                if !cleared_guest && is_zero_record(&record) && heap.slot_is_null(index) {
+                    continue;
+                }
+                if !cleared_guest
+                    && !pending_empty
+                    && pending.get(&index).is_some_and(|&(rec, mem, res)| {
+                        (!crate::descriptor::is_view_record(rec)
+                            && !crate::descriptor::is_view_record(record))
+                            || (same_record(&rec, &record)
+                                && mem == dependencies.memory
+                                && res == dependencies.resources)
+                    })
+                {
+                    continue;
+                }
+                if Self::skip_redundant_null(heap, index, record, &pending, cleared_guest) {
+                    continue;
+                }
+            } else if let Some(stamp) = stamps.get(index) {
+                if same_record(&stamp.record, &record)
+                    && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
+                {
+                    continue;
+                }
+                if !cleared_guest
+                    && !pending_empty
+                    && pending.get(&index).is_some_and(|&(rec, mem, res)| {
+                        (!crate::descriptor::is_view_record(rec)
+                            && !crate::descriptor::is_view_record(record))
+                            || (same_record(&rec, &record)
+                                && mem == dependencies.memory
+                                && res == dependencies.resources)
+                    })
+                {
+                    continue;
+                }
+            }
+            let kind = self.classify_miss_kind(
+                heap,
+                index,
+                record,
+                dependencies,
+                &mirror_cache,
+                &mut resources,
+                &mut views,
+                &mut saved,
+                need_tables,
+            );
+            quick.push((index, record, kind));
+        }
+        drop((mirrored, pending, resources, mirror_cache, views, guest_state));
+        for &index in &to_clear {
+            self.clear_guest_entry(heap, index);
+        }
+        self.forget_guest_stamps(heap, &stale);
+        stale.clear();
+        to_clear.clear();
+        *self.guest_stale.borrow_mut() = stale;
+        *self.guest_clear.borrow_mut() = to_clear;
+    }
+
     /// Stamp / pending / miss classification for one slot after its 12-byte record is known.
     /// Returns true when the slot is current (or pending-current) and should not enter `quick`.
     #[inline(always)]
@@ -4180,15 +4509,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         need_tables: bool,
         quick: &mut Vec<(usize, [u8; 12], Quick)>,
     ) -> bool {
-        let stamp = stamps.get(index);
-        let has_stamp = stamp.is_some();
-        let current = match stamp {
-            Some(stamp) => {
-                same_record(&stamp.record, &record)
-                    && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
-            }
+        let has_stamp = stamps.contains_fast(index);
+        let current = if has_stamp {
+            let stamp = stamps.get(index).expect("present bit");
+            same_record(&stamp.record, &record)
+                && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
+        } else {
             // Empty + host already null: current. Empty without null bit falls through to write once.
-            None => !cleared_guest && is_zero_record(&record) && heap.slot_is_null(index),
+            !cleared_guest && is_zero_record(&record) && heap.slot_is_null(index)
         };
         if current {
             return true;
@@ -4342,11 +4670,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         .mirrored
                         .borrow()
                         .get(&index)
-                        .is_some_and(|s| s.null_kind == 1);
+                        .is_some_and(|s| s.null_kind() == 1);
                 if already_buffer_null {
                     let mut stamp = self.quick_stamp(record, memory, epoch, key);
-                    stamp.fixed_null = fixed;
-                    stamp.null_kind = 1;
+                    stamp.set_fixed_null(fixed);
+                    stamp.set_null_kind(1);
                     heap.mark_mirrored(index, stamp);
                     return Some(Ok(true));
                 }
@@ -4367,8 +4695,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     heap.shows(index, None);
                 }
                 let mut stamp = self.quick_stamp(record, memory, epoch, key);
-                stamp.fixed_null = fixed;
-                stamp.null_kind = 1;
+                stamp.set_fixed_null(fixed);
+                stamp.set_null_kind(1);
                 heap.mark_mirrored(index, stamp);
                 self.publish_inplace(heap, index, record, Some(super::inplace_entries::Published::Null));
                 Some(Ok(true))
@@ -4379,12 +4707,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         .mirrored
                         .borrow()
                         .get(&index)
-                        .is_some_and(|s| s.null_kind == 2);
+                        .is_some_and(|s| s.null_kind() == 2);
                 if already_image_null {
                     let mut stamp = self.quick_stamp(record, memory, epoch, key);
-                    stamp.fixed_null = true;
-                    stamp.null_kind = 2;
-                    stamp.memory_free = true;
+                    stamp.set_fixed_null(true);
+                    stamp.set_null_kind(2);
+                    stamp.set_memory_free(true);
                     heap.mark_mirrored(index, stamp);
                     return Some(Ok(true));
                 }
@@ -4400,9 +4728,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     heap.shows(index, None);
                 }
                 let mut stamp = self.quick_stamp(record, memory, epoch, key);
-                stamp.fixed_null = true;
-                stamp.null_kind = 2;
-                stamp.memory_free = true;
+                stamp.set_fixed_null(true);
+                stamp.set_null_kind(2);
+                stamp.set_memory_free(true);
                 heap.pending_mirror.borrow_mut().remove(&index);
                 heap.mark_mirrored(index, stamp);
                 self.publish_inplace(heap, index, record, Some(super::inplace_entries::Published::Null));
@@ -4430,7 +4758,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     heap.shows(index, None);
                 }
                 let mut stamp = self.quick_stamp(record, memory, epoch, key);
-                stamp.range = (size > 0).then_some((addr, u64::from(size)));
+                stamp.set_range((size > 0).then_some((addr, u64::from(size))));
                 heap.mark_mirrored(index, stamp);
                 self.count_quick(record, None, constant);
                 self.publish_inplace(heap, index, record, None);
@@ -4527,7 +4855,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let Some(old) = heap.shown(index) else { return false };
         let mirrored = heap.mirrored.borrow();
         let Some(stamp) = mirrored.get(&index) else { return false };
-        if stamp.resources != Some((old, self.resource_version(old))) || !self.knows(old) {
+        if stamp.resources() != Some((old, self.resource_version(old))) || !self.knows(old) {
             return false;
         }
         let views = crate::descriptor::view_records();
@@ -4603,7 +4931,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             .mirrored
             .borrow()
             .get(&index)
-            .and_then(|s| s.resources);
+            .and_then(|s| s.resources());
         let classic = inplace_entries::classic_record(view_i, generation);
         self.inplace_keeps.borrow_mut().insert(
             (view_i, generation),
@@ -4668,16 +4996,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         heap.note_non_null_written(index);
         heap.mark_mirrored(
             index,
-            MirrorStamp {
-                record,
-                memory: Cell::new(memory),
-                fixed_null: words[2] == 0,
-                null_kind: 0,
-                memory_free: false,
-                range: None,
-                quick_buffer: false,
-                resources,
-                epoch: Cell::new(epoch),
+            {
+                let mut stamp = MirrorStamp::new(record, memory, epoch, resources, false);
+                stamp.set_fixed_null(words[2] == 0);
+                stamp
             },
         );
         heap.pending_mirror.borrow_mut().remove(&index);
@@ -4788,8 +5110,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // streaming makes all the time. Not a view whose title pages are followed either.
             Decoded::Buffer { addr: 0, .. } => {
                 published_kind = Some(super::inplace_entries::Published::Null);
-                stamp.fixed_null = matches!(view, crate::descriptor::View::Constant(..) | crate::descriptor::View::Placed(..));
-                stamp.null_kind = 1;
+                stamp.set_fixed_null(matches!(view, crate::descriptor::View::Constant(..) | crate::descriptor::View::Placed(..)));
+                stamp.set_null_kind(1);
                 heap.title_views.borrow_mut().remove(&index);
                 let null = self.null_view()?;
                 self.backend.write_buffer(&heap.heap, index, &null.buf, null.ptr().cast_const(), 0);
@@ -4886,7 +5208,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     .set(index, is_typed, is_explicit);
                 heap.shows(index, None);
                 if own_key.is_none() && size > 0 {
-                    stamp.range = Some((addr, u64::from(size)));
+                    stamp.set_range(Some((addr, u64::from(size))));
                 }
                 published_kind = Some(super::inplace_entries::Published::Buffer);
                 heap.shows_own(index, own_key);
@@ -4930,9 +5252,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         heap.shows(index, None);
                         heap.typed_pending.borrow_mut().set(index, false, false);
                         heap.pending_mirror.borrow_mut().remove(&index);
-                        stamp.fixed_null = true;
-                        stamp.null_kind = 2;
-                        stamp.memory_free = true;
+                        stamp.set_fixed_null(true);
+                        stamp.set_null_kind(2);
+                        stamp.set_memory_free(true);
                         heap.mirrored.borrow_mut().insert(index, stamp);
                         self.publish_inplace(
                             heap,
@@ -4995,7 +5317,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 heap.typed_pending.borrow_mut().set(index, false, false);
                 heap.shows(index, Some(resource));
                 if !matches!(view, crate::descriptor::View::Placed(..)) {
-                    stamp.memory_free = true;
+                    stamp.set_memory_free(true);
                 }
                 published_kind = Some(super::inplace_entries::Published::Image);
             }
@@ -5005,7 +5327,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 heap.note_non_null_written(index);
                 heap.typed_pending.borrow_mut().set(index, false, false);
                 heap.shows(index, None);
-                stamp.memory_free = true;
+                stamp.set_memory_free(true);
                 if super::inplace_entries::wanted() {
                     super::inplace_entries::note_fallback(super::inplace_entries::Fallback::Sampler);
                 }
@@ -5586,7 +5908,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let indices = batch.ordered_slots(table.1, ordered);
                     let lo = indices.partition_point(|&i| i < *at);
                     let hi = indices.partition_point(|&i| i < end);
-                    if loads && !guest_heap {
+                    if loads && guest_heap && !inplace_wanted {
+                        self.classify_changes_guest_loaded(
+                            h,
+                            indices[lo..hi].iter().copied(),
+                            dependencies,
+                            &mut quick,
+                            saved,
+                            need_tables,
+                            heap_start,
+                            step_u64,
+                        );
+                    } else if loads && !guest_heap {
                         self.classify_changes_loaded(
                             h,
                             indices[lo..hi].iter().copied(),
@@ -5609,6 +5942,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             record_of,
                         );
                     }
+                } else if loads && guest_heap && !inplace_wanted {
+                    self.classify_changes_guest_loaded(
+                        h,
+                        *at..end,
+                        dependencies,
+                        &mut quick,
+                        saved,
+                        need_tables,
+                        heap_start,
+                        step_u64,
+                    );
                 } else if loads && !guest_heap {
                     self.classify_changes_loaded(
                         h,
@@ -5777,8 +6121,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mirrored = h.mirrored.borrow();
         let stamp = mirrored.get(&index).map(|s| Stamp {
             record: &s.record,
-            memory_moved: !s.fixed_null && !s.memory_free && s.memory.get() != memory,
-            resource_moved: s.resources.map(|(key, version)| self.resource_version(key) != version),
+            memory_moved: !s.fixed_null() && !s.memory_free() && s.memory.get() != memory,
+            resource_moved: s.resources().map(|(key, version)| self.resource_version(key) != version),
             epoch_moved: s.epoch.get() != epoch,
         });
         why(record.as_ref(), pending.as_ref(), stamp, after_unreadable)

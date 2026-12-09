@@ -52,7 +52,7 @@ fn skip_slot_cleanup<T>(
     index: usize,
 ) -> (bool, bool) {
     match mirrored.get(&index) {
-        Some(s) => (s.quick_buffer, false),
+        Some(s) => (s.quick_buffer(), false),
         None => {
             let fresh = pending.is_empty() || !pending.contains_key(&index);
             (fresh, fresh)
@@ -213,7 +213,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         pending.remove(&index);
                     }
                     let mut stamp = self.quick_stamp(record, memory, epoch, key);
-                    stamp.range = (size > 0).then_some((addr, u64::from(size)));
+                    stamp.set_range((size > 0).then_some((addr, u64::from(size))));
                     mirrored.insert(index, stamp);
                     self.count_quick(record, None, constant);
                 }
@@ -229,7 +229,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     };
                     let prev_pending = pending.insert(index, (record, memory, epoch));
                     // Fresh or prior quick_buffer: no aux views. Pending-only (e.g. unmapped) may.
-                    let skip_views = previous.as_ref().is_some_and(|s| s.quick_buffer)
+                    let skip_views = previous.as_ref().is_some_and(|s| s.quick_buffer())
                         || (previous.is_none() && prev_pending.is_none());
                     if has_views && !skip_views {
                         spanned.remove(&index);
@@ -263,11 +263,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let prev = mirrored.get(&index);
                     let pending_hit = !pending.is_empty() && pending.contains_key(&index);
                     let already_buffer_null =
-                        !pending_hit && prev.is_some_and(|s| s.null_kind == 1);
+                        !pending_hit && prev.is_some_and(|s| s.null_kind() == 1);
                     if already_buffer_null {
                         let mut stamp = self.quick_stamp(record, memory, epoch, key);
-                        stamp.fixed_null = fixed;
-                        stamp.null_kind = 1;
+                        stamp.set_fixed_null(fixed);
+                        stamp.set_null_kind(1);
                         if pending_hit {
                             pending.remove(&index);
                         }
@@ -279,7 +279,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let (skip_cleanup, skip_title) = if self.quick_buffer_cleanup == PrepMode::On
                         {
                             match prev {
-                                Some(s) if s.quick_buffer => (true, false),
+                                Some(s) if s.quick_buffer() => (true, false),
                                 None if !pending_hit => (true, true),
                                 _ => (false, false),
                             }
@@ -317,8 +317,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             images.of.remove(&index);
                         }
                         let mut stamp = self.quick_stamp(record, memory, epoch, key);
-                        stamp.fixed_null = fixed;
-                        stamp.null_kind = 1;
+                        stamp.set_fixed_null(fixed);
+                        stamp.set_null_kind(1);
                         if pending_hit {
                             pending.remove(&index);
                         }
@@ -332,12 +332,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let prev = mirrored.get(&index);
                     let pending_hit = !pending.is_empty() && pending.contains_key(&index);
                     let already_image_null =
-                        !pending_hit && prev.is_some_and(|s| s.null_kind == 2);
+                        !pending_hit && prev.is_some_and(|s| s.null_kind() == 2);
                     if already_image_null {
                         let mut stamp = self.quick_stamp(record, memory, epoch, key);
-                        stamp.fixed_null = true;
-                        stamp.null_kind = 2;
-                        stamp.memory_free = true;
+                        stamp.set_fixed_null(true);
+                        stamp.set_null_kind(2);
+                        stamp.set_memory_free(true);
                         if pending_hit {
                             pending.remove(&index);
                         }
@@ -346,7 +346,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let (skip_cleanup, skip_title) = if self.quick_buffer_cleanup == PrepMode::On
                         {
                             match prev {
-                                Some(s) if s.quick_buffer => (true, false),
+                                Some(s) if s.quick_buffer() => (true, false),
                                 None if !pending_hit => (true, true),
                                 _ => (false, false),
                             }
@@ -394,9 +394,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             images.of.remove(&index);
                         }
                         let mut stamp = self.quick_stamp(record, memory, epoch, key);
-                        stamp.fixed_null = true;
-                        stamp.null_kind = 2;
-                        stamp.memory_free = true;
+                        stamp.set_fixed_null(true);
+                        stamp.set_null_kind(2);
+                        stamp.set_memory_free(true);
                         if pending_hit {
                             pending.remove(&index);
                         }
@@ -616,17 +616,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         epoch: u64,
         key: Option<usize>,
     ) -> MirrorStamp {
-        MirrorStamp {
+        MirrorStamp::new(
             record,
-            memory: Cell::new(memory),
-            fixed_null: false,
-            null_kind: 0,
-            memory_free: false,
-            range: None,
-            quick_buffer: true,
-            resources: key.map(|key| (key, self.resource_version(key))),
-            epoch: Cell::new(epoch),
-        }
+            memory,
+            epoch,
+            key.map(|key| (key, self.resource_version(key))),
+            true,
+        )
     }
 }
 
@@ -664,7 +660,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     .words
                     .or_else(|| self.backend.buffer_words(&b.buf, b.ptr, size));
                 let mut stamp = self.quick_stamp(record, memory, epoch, key);
-                stamp.range = (size > 0).then_some((addr, u64::from(size)));
+                stamp.set_range((size > 0).then_some((addr, u64::from(size))));
                 (words, Some(stamp))
             }
             Quick::Nothing { kind: reason, .. }

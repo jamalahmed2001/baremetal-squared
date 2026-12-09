@@ -107,6 +107,28 @@ impl GuestHeap {
         }
     }
 
+    #[inline(always)]
+    pub(super) fn is_active(&self, index: usize) -> bool {
+        self.active_count != 0 && self.active.contains(index)
+    }
+
+    #[inline]
+    pub(super) fn active_count(&self) -> usize {
+        self.active_count
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_indices_for_test(&self) -> Vec<u32> {
+        self.active.indices().collect()
+    }
+
+    /// True when [`Self::claim_non_guest`] may mutate state or return [`GuestClaim::ClearAndCpu`].
+    #[inline(always)]
+    pub(super) fn needs_non_guest_claim(&self, index: usize) -> bool {
+        self.is_active(index)
+            || (self.fallback_count != 0 && self.fallback_bits.contains(index))
+    }
+
     fn deactivate(&mut self, index: usize) -> bool {
         if self.active_count == 0 || !self.active.take(index) {
             return false;
@@ -373,7 +395,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let had_pending = pending.remove(&index).is_some();
                 if let Some(stamp) = prev {
                     released.push(index);
-                    if !stamp.quick_buffer {
+                    if !stamp.quick_buffer() {
                         need_cleanup.push(index);
                     }
                 } else if !had_pending {

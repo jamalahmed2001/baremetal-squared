@@ -508,7 +508,7 @@ fn quick_run_matches_ordered_mirrors_on_a_mixed_ring() {
                 want.mirrored
                     .borrow()
                     .get(&constant)
-                    .is_some_and(|s| s.quick_buffer)
+                    .is_some_and(|s| s.quick_buffer())
             );
         }
     }
@@ -780,7 +780,7 @@ fn dense_quick_mirrors_match_the_reference_host_through_random_writes() {
         let pending = heap.typed_pending.borrow();
         let notes: Vec<_> = (0..N).map(|i| (
             // The optimization hint describes how the stamp was written, not its dependencies.
-            heap.mirrored.borrow().get(&i).map(|stamp| MirrorStamp { quick_buffer: false, ..stamp.clone() }),
+            heap.mirrored.borrow().get(&i).map(|stamp| { let mut s = stamp.clone(); s.set_quick_buffer(false); s }),
             heap.pending_mirror.borrow().get(&i).copied(),
             heap.title_views.borrow().get(&i).copied(),
             heap.spanned.borrow().get(&i).copied(),
@@ -2452,6 +2452,60 @@ fn guest_test_view(addr: u64) -> crate::descriptor::View {
     (desc[0], desc[1], desc[6], desc[8]) = (39, 1, 16, 1);
     (desc[10], desc[11]) = (addr as u32, (addr >> 32) as u32);
     crate::descriptor::View::Placed(false, res, desc)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn classify_changes_guest_loaded_matches_classify_changes() {
+    use crate::descriptor::{View, record_with_guest};
+    for mode in [PrepMode::On, PrepMode::Verify] {
+        let mut records_a = [[0u32; 8]; 8];
+        let mut records_b = [[0u32; 8]; 8];
+        let (mut host_a, heap_a) = guest_test_heap(&mut records_a);
+        let (mut host_b, heap_b) = guest_test_heap(&mut records_b);
+        host_a.guest_mode = mode;
+        host_b.guest_mode = mode;
+        records_a[1][..3].copy_from_slice(&[0xDEAD_BEEF, 7, 9]);
+        records_b[1][..3].copy_from_slice(&[0xDEAD_BEEF, 7, 9]);
+        record_with_guest(heap_a.start + 64, guest_test_view(0x7000_0100), true);
+        record_with_guest(heap_b.start + 64, guest_test_view(0x7000_0100), true);
+        let key = 0x601;
+        host_a.register_texture(key, &Rc::new(9));
+        host_b.register_texture(key, &Rc::new(9));
+        record_with_guest(heap_a.start + 96, View::Shader(key, None), false);
+        record_with_guest(heap_b.start + 96, View::Shader(key, None), false);
+        let roots_a = [Some(Root::Table(heap_a.clone(), 0))];
+        let roots_b = [Some(Root::Table(heap_b.clone(), 0))];
+        host_a.remirror_tables(&roots_a, None);
+        host_b.remirror_tables(&roots_b, None);
+        let (quick_a, active_a, count_a) = host_a.classify_guest_span_for_test(&heap_a, 8, false);
+        let (quick_b, active_b, count_b) = host_b.classify_guest_span_for_test(&heap_b, 8, true);
+        assert_eq!(quick_a, quick_b, "quick must match in {mode:?}");
+        assert_eq!(active_a, active_b, "active guests must match in {mode:?}");
+        assert_eq!(count_a, count_b, "active_count must match in {mode:?}");
+        for i in 0..8 {
+            assert_eq!(heap_a.slot_is_null(i), heap_b.slot_is_null(i), "null {i} {mode:?}");
+            assert_eq!(
+                heap_a.mirrored.borrow().contains_key(&i),
+                heap_b.mirrored.borrow().contains_key(&i),
+                "stamp {i} {mode:?}"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mirror_stamp_option_fits_in_56_bytes() {
+    assert!(
+        std::mem::size_of::<Option<MirrorStamp>>() <= 56,
+        "Option<MirrorStamp>={}",
+        std::mem::size_of::<Option<MirrorStamp>>()
+    );
+    assert_eq!(
+        std::mem::size_of::<Option<MirrorStamp>>(),
+        std::mem::size_of::<MirrorStamp>()
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -4358,17 +4412,8 @@ fn refresh_spans_skips_untouched_spans_and_invalidates_remapped_ones() {
     assert_eq!(h.spans.borrow()[&left_key].generation, left_gen);
 
     // A stamp over the left span stays valid when only the right pages remapped.
-    let stamp = MirrorStamp {
-        record: [0; 12],
-        memory: Cell::new(h.span_generation.get()),
-        fixed_null: false,
-        null_kind: 0,
-        memory_free: false,
-        range: Some((left as u64, (2 * page) as u64)),
-        quick_buffer: false,
-        resources: None,
-        epoch: Cell::new(0),
-    };
+    let mut stamp = MirrorStamp::new([0; 12], h.span_generation.get(), 0, None, false);
+    stamp.set_range(Some((left as u64, (2 * page) as u64)));
     h.memory.mapped(right + page, page, &pool_c, 0);
     let generation = h.memory.generation();
     assert!(h.memory_untouched(&stamp, generation), "left range is outside the remapped page");
@@ -5151,8 +5196,8 @@ fn quick_run_inlines_null_and_image_null_like_ordered() {
         assert_eq!(h.backend.writes.get(), reference.backend.writes.get());
         assert_eq!(h.quick_run.differences(), 0);
         for index in 0..N {
-            let got = heap.mirrored.borrow().get(&index).map(|s| (s.null_kind, s.fixed_null, s.memory_free));
-            let expect = want.mirrored.borrow().get(&index).map(|s| (s.null_kind, s.fixed_null, s.memory_free));
+            let got = heap.mirrored.borrow().get(&index).map(|s| (s.null_kind(), s.fixed_null(), s.memory_free()));
+            let expect = want.mirrored.borrow().get(&index).map(|s| (s.null_kind(), s.fixed_null(), s.memory_free()));
             assert_eq!(got, expect, "stamp {index}");
             // Each host's null_view page has its own base pointer; compare presence + size only.
             let got_e = heap.heap.borrow().get(&index).copied();
@@ -5170,8 +5215,8 @@ fn quick_run_inlines_null_and_image_null_like_ordered() {
         }
     }
     // Null slots must carry the exact null_kind the ordered path publishes.
-    assert!(want.mirrored.borrow().get(&0).is_some_and(|s| s.null_kind == 1));
-    assert!(want.mirrored.borrow().get(&1).is_some_and(|s| s.null_kind == 2));
+    assert!(want.mirrored.borrow().get(&0).is_some_and(|s| s.null_kind() == 1));
+    assert!(want.mirrored.borrow().get(&1).is_some_and(|s| s.null_kind() == 2));
     // Second pass: already-null stamps refresh without new backend writes.
     let writes = reference.backend.writes.get();
     for (h, _, root) in &hosts {
@@ -5352,7 +5397,7 @@ fn inline_cbv_classify_changes_takes_no_view_lock() {
     h.remirror_tables(&roots, Some(&binding));
     assert_eq!(VIEW_LOCKS.get(), 0, "inline CBVs must classify/mirror without locking VIEWS");
     assert!(heap.mirrored.borrow().contains_key(&0));
-    assert!(heap.mirrored.borrow().get(&1).is_some_and(|s| s.null_kind == 1));
+    assert!(heap.mirrored.borrow().get(&1).is_some_and(|s| s.null_kind() == 1));
 
     // Second pass: stamps match, still no view-table lock.
     VIEW_LOCKS.set(0);

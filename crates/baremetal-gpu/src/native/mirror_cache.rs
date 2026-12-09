@@ -150,7 +150,7 @@ pub(super) struct CachedMirror<E> {
 
 impl<E> CachedMirror<E> {
     pub(super) fn current_memory(&self, memory: u64) -> bool {
-        self.stamp.fixed_null || self.stamp.memory_free || self.stamp.memory.get() == memory
+        self.stamp.fixed_null() || self.stamp.memory_free() || self.stamp.memory.get() == memory
     }
 }
 
@@ -161,7 +161,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     #[inline]
     pub(super) fn skip_quick_buffer_cleanup(&self, heap: &NativeHeap<B>, index: usize) -> bool {
         if self.quick_buffer_cleanup == PrepMode::Off
-            || !heap.mirrored.borrow().get(&index).is_some_and(|s| s.quick_buffer)
+            || !heap.mirrored.borrow().get(&index).is_some_and(|s| s.quick_buffer())
         {
             return false;
         }
@@ -216,7 +216,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// again. Multi-resource stamps use the global epoch and cannot outlive any release.
     pub(super) fn forget_cached_resource(&self, key: usize) {
         self.mirror_cache.borrow_mut().retain(|record, c| {
-            let keep = c.stamp.fixed_null || c.stamp.resources.is_some_and(|(r, _)| r != key);
+            let keep = c.stamp.fixed_null() || c.stamp.resources().is_some_and(|(r, _)| r != key);
             self.note_cache_removal(*record, keep);
             keep
         });
