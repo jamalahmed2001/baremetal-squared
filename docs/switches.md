@@ -376,7 +376,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_NO_PIPELINE_ARCHIVE` | bool | off | number | kill switch | Turns off the on-disk Metal binary pipeline archive; the plain library cache still works |
 | `BAREMETAL_PASSES_PER_BUFFER` | int | 0 | value | experimental | Most passes of a submission per command buffer; 0 puts the whole submission in one; bad values give 0 |
 | `BAREMETAL_PASS_TIMING` | bool | off | set, not empty, not 0 | diagnostic | Samples GPU timestamps per pass and logs the slowest passes and programs about every 10 seconds |
-| [`BAREMETAL_PRESENT_PACING`](#baremetal_present_pacing) | enum | off | value | experimental | gpu paces window presents to GPU cadence. complete waits for the prior blit (#812, expires 14 days after merge) |
+| [`BAREMETAL_PRESENT_PACING`](#baremetal_present_pacing) | enum | off | value | experimental | gpu paces to GPU cadence; complete waits for the prior blit; overlap allows two blits in flight (#812, expires 14 days after merge) |
 | `BAREMETAL_PRIVATE_TARGETS` | int | 0 | value | experimental | N: colour render targets N+ pixels wide use private GPU-only storage (#745 C4.1) |
 | `BAREMETAL_SIDE_QUEUE` | list | unset | value | experimental | Compute passes of these hex-hash programs run on a second queue until the next barrier (#745 C5.1) |
 | `BAREMETAL_REQUIRE_GPU` | bool | off | set, not empty, not 0 | diagnostic | Tests only: a GPU or Metal test that would skip (no Metal device or converter) fails instead |
@@ -921,13 +921,15 @@ Leave the switch unset for immediate Metal presents. It affects window presentat
 - `gpu` uses the interval between consecutive present blits finishing on the GPU.
   It smooths the interval, bounds it to 4.2–250 ms, and passes it to Metal as the minimum time to show the previous drawable.
   The first two completions supply the initial interval.
-- `complete` holds the next present until the preceding blit completes.
+  A slow run latches a large `paced_delay` and can ping-pong CPU against GPU; prefer `overlap` for live play.
+- `complete` holds the next present until the preceding blit completes (one blit in flight).
   The queue pump retries. If Metal has not reported completion after one second, the pump releases the hold.
+- `overlap` allows two present blits in flight so the CPU can feed the next frame while the GPU finishes the previous, without filling CAMetalLayer's three-drawable pool. A third present waits until one completes.
 
 With `BAREMETAL_TRACE_FRAME_TIME=1`, the frame line reports `present_gpu_gap` in milliseconds from submission to GPU completion.
 Divide it by `present_gpu_samples` when multiple completions land between reports.
 `paced_delay` gives the minimum display time requested by `gpu`.
-`present_completion_wait` gives time spent deferring presents in `complete`.
+`present_completion_wait` gives time spent deferring presents in `complete` and `overlap`.
 
 ### BAREMETAL_PROVE_DESCRIPTOR_RELAYS
 

@@ -101,6 +101,10 @@ impl GpuCadence {
     }
 }
 
+/// Cap for `overlap`: two present blits may be in flight (CPU feeds the next while the GPU
+/// finishes the previous) without filling CAMetalLayer's three-drawable pool.
+const OVERLAP_MAX_IN_FLIGHT: usize = 2;
+
 #[derive(Default)]
 enum Pacing {
     #[default]
@@ -110,6 +114,11 @@ enum Pacing {
         previous: RefCell<Option<CommandBuffer>>,
         deferred: std::cell::Cell<Option<Instant>>,
     },
+    /// Up to [`OVERLAP_MAX_IN_FLIGHT`] present blits may be outstanding; further presents wait.
+    Overlap {
+        in_flight: RefCell<Vec<CommandBuffer>>,
+        deferred: std::cell::Cell<Option<Instant>>,
+    },
 }
 
 impl Pacing {
@@ -117,28 +126,65 @@ impl Pacing {
         match value.trim() {
             "gpu" => Self::Gpu(Default::default()),
             "complete" => Self::Complete { previous: Default::default(), deferred: Default::default() },
+            "overlap" => Self::Overlap { in_flight: Default::default(), deferred: Default::default() },
             _ => Self::Off,
         }
     }
 
     fn ready(&self) -> bool {
-        let Self::Complete { previous, deferred } = self else { return true };
-        let mut previous = previous.borrow_mut();
-        if previous.as_ref().is_some_and(|cb| {
-            !matches!(cb.status(), MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error)
-        }) {
-            let started = deferred.get().unwrap_or_else(Instant::now);
-            deferred.set(Some(started));
-            // Metal can fail to report a lost buffer. Keep the hold bounded.
-            if started.elapsed() < std::time::Duration::from_secs(1) {
-                return false;
+        match self {
+            Self::Off | Self::Gpu(_) => true,
+            Self::Complete { previous, deferred } => {
+                let mut previous = previous.borrow_mut();
+                if previous.as_ref().is_some_and(|cb| {
+                    !matches!(cb.status(), MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error)
+                }) {
+                    let started = deferred.get().unwrap_or_else(Instant::now);
+                    deferred.set(Some(started));
+                    // Metal can fail to report a lost buffer. Keep the hold bounded.
+                    if started.elapsed() < std::time::Duration::from_secs(1) {
+                        return false;
+                    }
+                }
+                previous.take();
+                if let Some(started) = deferred.take() {
+                    frame_time::count(Metric::PresentCompletionWait, started.elapsed().as_nanos() as u64);
+                }
+                true
+            }
+            Self::Overlap { in_flight, deferred } => {
+                let mut flight = in_flight.borrow_mut();
+                flight.retain(|cb| {
+                    !matches!(cb.status(), MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error)
+                });
+                if flight.len() < OVERLAP_MAX_IN_FLIGHT {
+                    if let Some(started) = deferred.take() {
+                        frame_time::count(Metric::PresentCompletionWait, started.elapsed().as_nanos() as u64);
+                    }
+                    return true;
+                }
+                let started = deferred.get().unwrap_or_else(Instant::now);
+                deferred.set(Some(started));
+                if started.elapsed() >= std::time::Duration::from_secs(1) {
+                    flight.clear();
+                    deferred.take();
+                    return true;
+                }
+                false
             }
         }
-        previous.take();
-        if let Some(started) = deferred.take() {
-            frame_time::count(Metric::PresentCompletionWait, started.elapsed().as_nanos() as u64);
+    }
+
+    fn track_commit(&self, cb: &CommandBuffer) {
+        match self {
+            Self::Complete { previous, .. } => {
+                *previous.borrow_mut() = Some(cb.clone());
+            }
+            Self::Overlap { in_flight, .. } => {
+                in_flight.borrow_mut().push(cb.clone());
+            }
+            Self::Off | Self::Gpu(_) => {}
         }
-        true
     }
 }
 
@@ -703,9 +749,7 @@ impl PresentBackend for Metal {
             }
             self.track_texture_present(&cb, sources);
             cb.commit();
-            if let Pacing::Complete { previous, .. } = &surface.pacing {
-                *previous.borrow_mut() = Some(cb.clone());
-            }
+            surface.pacing.track_commit(&cb);
             if counting_green() {
                 let mut g = surface.green.borrow_mut();
                 if let Some((buf, bgra)) = probe {
@@ -856,6 +900,7 @@ mod tests {
         }
         assert!(matches!(Pacing::from_switch("gpu"), Pacing::Gpu(_)));
         assert!(matches!(Pacing::from_switch("complete"), Pacing::Complete { .. }));
+        assert!(matches!(Pacing::from_switch("overlap"), Pacing::Overlap { .. }));
     }
     #[test]
     fn gpu_cadence_smooths_and_bounds_consecutive_completions() {
@@ -930,6 +975,54 @@ mod tests {
         assert_eq!(surface.frames(), 1);
         metal.present(&queue, &surface, &[&source]).unwrap();
         assert_eq!(surface.frames(), 2);
+    }
+
+    /// `overlap` allows two present blits in flight (CPU/GPU pipelining) and holds a third so
+    /// CAMetalLayer's three-drawable pool is never exhausted.
+    #[test]
+    fn overlap_pacing_allows_two_frames_in_flight_but_not_three() {
+        let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else { return };
+        let layer = metal.create_layer(4, 4);
+        let mut surface = metal.create_surface(layer.as_ptr()).unwrap();
+        surface.pacing = Pacing::from_switch("overlap");
+        let queue = metal.create_queue().unwrap();
+        let source = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
+
+        let gate = metal.dev.newSharedEvent().unwrap();
+        let hold = |value: u64| {
+            let cb = queue.0.commandBuffer().unwrap();
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*gate), value);
+            cb.commit();
+            cb
+        };
+        // Seed two unfinished present blits (the overlap cap).
+        if let Pacing::Overlap { in_flight, .. } = &surface.pacing {
+            in_flight.borrow_mut().extend([hold(1), hold(2)]);
+        } else {
+            panic!("expected overlap pacing");
+        }
+        assert!(!surface.pacing.ready(), "two in flight: hold the third");
+        assert_eq!(metal.try_present(&queue, &surface, &[&source]), Ok(false));
+        assert_eq!(surface.frames(), 0);
+
+        gate.setSignaledValue(1);
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while !surface.pacing.ready() {
+            assert!(Instant::now() < deadline, "first gated blit never completed");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // One slot free: a present may proceed while the second blit is still in flight.
+        metal.present(&queue, &surface, &[&source]).unwrap();
+        assert_eq!(surface.frames(), 1);
+        if let Pacing::Overlap { in_flight, .. } = &surface.pacing {
+            assert!(
+                in_flight.borrow().len() <= OVERLAP_MAX_IN_FLIGHT,
+                "overlap must never exceed two drawables in flight"
+            );
+        }
+        gate.setSignaledValue(2);
     }
     use super::*;
     use crate::backend::ComputeBackend;
