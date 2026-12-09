@@ -756,25 +756,6 @@ impl Waitable {
     fn try_take(&self) -> bool {
         self.wait(Some(Duration::ZERO))
     }
-
-    /// Undoes a take (a wait-all that could not take every object), returning
-    /// `true` when an object consumed by `try_take` became available to other
-    /// threads again. A manual-reset event was not consumed by `try_take`, so
-    /// leaving it untouched preserves any concurrent `ResetEvent`.
-    fn give_back(&self) -> bool {
-        match self {
-            Waitable::Event(e) => {
-                if !e.is_manual() {
-                    e.set();
-                    true
-                } else {
-                    false
-                }
-            }
-            Waitable::Semaphore(s) => s.release(1).is_some(),
-            Waitable::Mutex(m) => m.release() == Some(true),
-        }
-    }
 }
 
 pub extern "system" fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32 {
@@ -1662,20 +1643,19 @@ mod memory_tests {
     }
 
     #[test]
-    fn wait_all_rollback_wakes_wait_any_and_preserves_manual_reset() {
-        // Manual-reset events are not consumed by `try_take`: rolling back a failed wait-all must
-        // not re-set one that another thread concurrently `ResetEvent`ed.
+    fn wait_all_leaves_unready_objects_untouched_and_wakes_wait_any() {
+        // Failed wait-all holds objects without taking them, so a manual-reset
+        // event that another thread resets is never resurrected.
         let manual = CreateEventW(std::ptr::null(), 1, 1, std::ptr::null());
-        let w = Waitable::of(manual).unwrap();
-        assert!(w.try_take());
+        let never_ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+        let manual_pair = [manual, never_ev];
+        assert_eq!(WaitForMultipleObjects(2, manual_pair.as_ptr(), 1, 0), WAIT_TIMEOUT);
         assert_eq!(ResetEvent(manual), 1);
-        assert!(!w.give_back());
         assert_eq!(WaitForSingleObject(manual, 0), WAIT_TIMEOUT);
         assert_eq!(CloseHandle(manual), 1);
 
-        // When a `wait_all = 1` attempt consumes and rolls back an auto-reset event while a
-        // concurrent `wait_all = 0` waiter is parked on `EPOCH`, the rollback must wake the
-        // `wait_all = 0` waiter without making `wait_all = 1` busy-spin.
+        // When a `wait_all = 1` attempt fails because `never_ev` is unset, `auto_ev`
+        // is never transiently taken, so a concurrent `wait_all = 0` waiter gets it.
         let auto_ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
         let other_ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
         let never_ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
@@ -1694,10 +1674,7 @@ mod memory_tests {
         }
         std::thread::sleep(Duration::from_millis(10));
 
-        // Arm `auto_ev`'s inner `Event` without bumping `EPOCH` (simulating `wait_any` having
-        // checked `auto_ev` while `wait_all` temporarily held it), then let `wait_all` take and
-        // roll it back.
-        event_of(auto_ev).unwrap().set();
+        assert_eq!(SetEvent(auto_ev), 1);
         let all_pair = [auto_ev, never_ev];
         assert_eq!(
             WaitForMultipleObjects(2, all_pair.as_ptr(), 1, 25),
@@ -1705,7 +1682,7 @@ mod memory_tests {
         );
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(1))
-                .expect("wait_all rollback did not wake wait_any"),
+                .expect("wait_any did not wake"),
             WAIT_OBJECT_0
         );
         waiter.join().unwrap();
@@ -1713,5 +1690,70 @@ mod memory_tests {
         assert_eq!(CloseHandle(auto_ev), 1);
         assert_eq!(CloseHandle(other_ev), 1);
         assert_eq!(CloseHandle(never_ev), 1);
+    }
+
+    #[test]
+    fn wait_all_does_not_resurrect_a_reset_manual_event() {
+        let manual = CreateEventW(std::ptr::null(), 1, 1, std::ptr::null());
+        let never_ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (m_raw, n_raw, stop2) = (manual as usize, never_ev as usize, stop.clone());
+        let a = std::thread::spawn(move || {
+            let pair = [m_raw as *mut c_void, n_raw as *mut c_void];
+            while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                assert_eq!(WaitForMultipleObjects(2, pair.as_ptr(), 1, 0), WAIT_TIMEOUT);
+            }
+        });
+        let mut resurrected = 0;
+        for _ in 0..3000 {
+            assert_eq!(SetEvent(manual), 1);
+            assert_eq!(ResetEvent(manual), 1);
+            let t = std::time::Instant::now();
+            while t.elapsed() < Duration::from_micros(300) {
+                std::hint::spin_loop();
+            }
+            if WaitForSingleObject(manual, 0) == WAIT_OBJECT_0 {
+                resurrected += 1;
+                assert_eq!(ResetEvent(manual), 1);
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        a.join().unwrap();
+        assert_eq!(resurrected, 0, "manual-reset event set again after ResetEvent");
+        assert_eq!(CloseHandle(manual), 1);
+        assert_eq!(CloseHandle(never_ev), 1);
+    }
+
+    #[test]
+    fn wait_any_is_not_left_asleep_by_a_failed_wait_all() {
+        let mut lost = 0;
+        for _ in 0..200 {
+            let e = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            let f = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            let g = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (e_raw, f_raw, g_raw, stop2) = (e as usize, f as usize, g as usize, stop.clone());
+            let a = std::thread::spawn(move || {
+                let pair = [e_raw as *mut c_void, f_raw as *mut c_void];
+                while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                    WaitForMultipleObjects(2, pair.as_ptr(), 1, 0);
+                }
+            });
+            assert_eq!(SetEvent(e), 1);
+            let b = std::thread::spawn(move || {
+                let pair = [e_raw as *mut c_void, g_raw as *mut c_void];
+                WaitForMultipleObjects(2, pair.as_ptr(), 0, 150)
+            });
+            std::thread::sleep(Duration::from_millis(20));
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            a.join().unwrap();
+            if b.join().unwrap() == WAIT_TIMEOUT {
+                lost += 1;
+            }
+            assert_eq!(CloseHandle(e), 1);
+            assert_eq!(CloseHandle(f), 1);
+            assert_eq!(CloseHandle(g), 1);
+        }
+        assert_eq!(lost, 0, "wait-any timed out with its event set (lost wakeup)");
     }
 }

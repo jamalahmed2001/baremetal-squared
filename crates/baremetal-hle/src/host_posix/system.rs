@@ -1315,6 +1315,27 @@ impl MutexObject {
             Some(false)
         }
     }
+
+    pub(super) fn lock_addr(&self) -> usize {
+        std::ptr::from_ref(self) as usize
+    }
+
+    pub(super) fn owned_by_caller(&self) -> bool {
+        self.owner.load(Ordering::Acquire) == thread::current_id()
+    }
+
+    pub(super) fn hold_free(&self) -> baremetal_platform::sync::SemaphoreHold<'_> {
+        self.free.hold()
+    }
+
+    pub(super) fn took_free(&self) {
+        self.owner.store(thread::current_id(), Ordering::Release);
+        self.count.store(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn reenter(&self) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 pub extern "system" fn CreateMutexW(

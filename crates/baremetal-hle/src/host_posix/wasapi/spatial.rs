@@ -236,6 +236,15 @@ impl Clock {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let thread = std::thread::spawn(move || {
+            #[cfg(target_os = "macos")]
+            {
+                unsafe extern "C" {
+                    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+                }
+                const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+                // SAFETY: promotes the audio clock thread so shader/GPU work does not starve it.
+                unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+            }
             let mut next = Instant::now();
             while !flag.load(Ordering::Acquire) {
                 let (event, wait) = shared.tick();
@@ -299,7 +308,7 @@ extern "efiapi" fn activate_stream(
         warn_once("spatial stream with an object format other than mono float".into());
         return super::AUDCLNT_E_UNSUPPORTED_FORMAT;
     }
-    let shared = Shared::new(STEREO, PERIOD * 5, PERIOD);
+    let shared = Shared::new(STEREO, PERIOD * 10, PERIOD);
     lock(&shared.state).event = event;
     let render = shared.clone();
     let output = coreaudio::open_default(
@@ -393,8 +402,8 @@ extern "efiapi" fn stream_start(this: *mut Stream) -> HRESULT {
         state.running = true;
         state.event
     };
-    // A period of slack against the device, then the title's first pass.
-    s.shared.push(&[0.0; PERIOD * DEVICE_CHANNELS]);
+    // 40 ms of slack against the device, then the title's first pass.
+    s.shared.push(&[0.0; PERIOD * 4 * DEVICE_CHANNELS]);
     if event != 0 {
         signal(event);
     }
@@ -451,7 +460,7 @@ extern "efiapi" fn stream_end(this: *mut Stream) -> HRESULT {
     }
     // The title's passes are paced by our event; a stray extra one must not
     // grow the queue without bound.
-    if s.shared.padding() < PERIOD * 8 {
+    if s.shared.padding() < PERIOD * 12 {
         s.shared.push(&mixed);
     }
     S_OK

@@ -61,6 +61,7 @@ pub enum Format {
     R16Uint,
     D16Unorm,
     Bc1Srgb,
+    Bc2Srgb,
     Bc3Srgb,
     /// Metal's `BGR5A1Unorm`.
     Bgr5a1Unorm,
@@ -102,7 +103,7 @@ impl Format {
             D32FloatS8 | X32Stencil8 => (1, 8),
             Rgba16Float | Rg32Float | Rgba16Unorm | Rgba16Snorm | Rg32Uint | Rg32Sint | Rgba16Uint | Rgba16Sint => (1, 8),
             Bc1 | Bc1Srgb | Bc4 | Bc4Snorm => (4, 8),
-            Bc2 | Bc3 | Bc3Srgb | Bc5 | Bc5Snorm | Bc6h | Bc6hSigned | Bc7 | Bc7Srgb => (4, 16),
+            Bc2 | Bc2Srgb | Bc3 | Bc3Srgb | Bc5 | Bc5Snorm | Bc6h | Bc6hSigned | Bc7 | Bc7Srgb => (4, 16),
             R8Unorm | A8Unorm | R8Uint | R8Sint | R8Snorm => (1, 1),
             R16Unorm | R16Float | R16Uint | R16Sint | R16Snorm | D16Unorm | Rg8Unorm | Rg8Uint | Rg8Sint | Rg8Snorm | Bgr5a1Unorm | Abgr4Unorm => (1, 2),
             Rgba32Float | Rgba32Uint | Rgba32Sint => (1, 16),

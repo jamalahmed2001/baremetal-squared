@@ -273,6 +273,7 @@ pub fn format(dxgi: u32) -> Option<Format> {
         57 => Format::R16Uint,
         55 => Format::D16Unorm,
         72 => Format::Bc1Srgb,
+        75 => Format::Bc2Srgb,
         78 => Format::Bc3Srgb,
         86 => Format::Bgr5a1Unorm,
         // B4G4R4A4: its title bytes are converted at upload (`textures::to_host`).

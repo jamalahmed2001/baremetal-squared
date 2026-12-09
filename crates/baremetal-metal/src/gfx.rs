@@ -1201,6 +1201,7 @@ fn pixel_format(f: Format) -> MTLPixelFormat {
         Format::R16Uint => MTLPixelFormat::R16Uint,
         Format::D16Unorm => MTLPixelFormat::Depth16Unorm,
         Format::Bc1Srgb => MTLPixelFormat::BC1_RGBA_sRGB,
+        Format::Bc2Srgb => MTLPixelFormat::BC2_RGBA_sRGB,
         Format::Bc3Srgb => MTLPixelFormat::BC3_RGBA_sRGB,
         Format::Bgr5a1Unorm => MTLPixelFormat::BGR5A1Unorm,
         Format::Abgr4Unorm => MTLPixelFormat::ABGR4Unorm,
@@ -1232,6 +1233,7 @@ fn castable(from: Format, to: Format) -> bool {
     use Format::*;
     let twin = |f| match f {
         Bc1Srgb => Bc1,
+        Bc2Srgb => Bc2,
         Bc3Srgb => Bc3,
         Bc7Srgb => Bc7,
         Bc6hSigned => Bc6h,

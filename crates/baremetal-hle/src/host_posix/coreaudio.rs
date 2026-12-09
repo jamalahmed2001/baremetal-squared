@@ -134,7 +134,7 @@ unsafe extern "C" {
 /// `'lpcm'`, linear PCM; float, packed.
 const FORMAT_LINEAR_PCM: u32 = 0x6C70_636D;
 const FLAGS_FLOAT_PACKED: u32 = 1 | 8;
-const BUFFERS: usize = 3;
+const BUFFERS: usize = 6;
 /// How many times `AudioQueueStart` is tried, and how long between tries.
 const RETRIES: usize = 3;
 const START_RETRY_MS: u64 = 250;

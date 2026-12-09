@@ -13,9 +13,10 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use baremetal_platform::sync::{wait_on_address, wake_all, wake_one};
+use baremetal_platform::sync::{EventHold, SemaphoreHold, wait_on_address, wake_all, wake_one};
 use baremetal_platform::thread;
 
+use super::system::MutexObject;
 use super::{ERROR_INVALID_PARAMETER, INFINITE, WAIT_OBJECT_0, WAIT_TIMEOUT, Waitable, set_error};
 
 const ERROR_TIMEOUT: u32 = 1460;
@@ -25,9 +26,6 @@ const ERROR_TIMEOUT: u32 = 1460;
 // then looks at its own objects.
 
 static EPOCH: AtomicU32 = AtomicU32::new(0);
-/// Wait-all takers go one at a time: one that took some objects and could
-/// not take the rest gives them back, and two doing it would starve.
-static WAIT_ALL: Mutex<()> = Mutex::new(());
 
 /// Threads in [`wait_multiple`]: with none, a signal makes no wake system call.
 static MULTI_WAITERS: AtomicU32 = AtomicU32::new(0);
@@ -55,31 +53,72 @@ pub(super) fn wait_multiple(objects: &[Waitable], all: bool, timeout: Option<Dur
     result
 }
 
+enum Held<'a> {
+    Event(EventHold<'a>),
+    Semaphore(SemaphoreHold<'a>),
+    /// A mutex the caller owns: always takeable, taken again.
+    Owned(&'a MutexObject),
+    Mutex(&'a MutexObject, SemaphoreHold<'a>),
+}
+
+impl Held<'_> {
+    fn signalled(&self) -> bool {
+        match self {
+            Held::Event(h) => h.signalled(),
+            Held::Semaphore(h) | Held::Mutex(_, h) => h.signalled(),
+            Held::Owned(_) => true,
+        }
+    }
+
+    fn take(&mut self) {
+        match self {
+            Held::Event(h) => h.take(),
+            Held::Semaphore(h) => h.take(),
+            Held::Mutex(m, h) => {
+                h.take();
+                m.took_free();
+            }
+            Held::Owned(m) => m.reenter(),
+        }
+    }
+}
+
+/// Wait-all: holds every object still (in address order, so two of these
+/// cannot deadlock), and takes all of them only if all are signalled. Nothing
+/// is taken and given back, so no other wait ever sees a transient take.
+fn take_all(objects: &[Waitable]) -> bool {
+    let key = |o: &Waitable| match o {
+        Waitable::Event(e) => Arc::as_ptr(e) as usize,
+        Waitable::Semaphore(s) => Arc::as_ptr(s) as usize,
+        Waitable::Mutex(m) => m.lock_addr(),
+    };
+    let mut order: Vec<&Waitable> = objects.iter().collect();
+    order.sort_by_key(|o| key(o));
+    // The same object under two handles is held (and taken) once.
+    order.dedup_by_key(|o| key(o));
+    let mut held: Vec<Held> = order
+        .into_iter()
+        .map(|o| match o {
+            Waitable::Event(e) => Held::Event(e.hold()),
+            Waitable::Semaphore(s) => Held::Semaphore(s.hold()),
+            Waitable::Mutex(m) if m.owned_by_caller() => Held::Owned(m),
+            Waitable::Mutex(m) => Held::Mutex(m, m.hold_free()),
+        })
+        .collect();
+    if !held.iter().all(Held::signalled) {
+        return false;
+    }
+    held.iter_mut().for_each(Held::take);
+    true
+}
+
 fn wait_registered(objects: &[Waitable], all: bool, timeout: Option<Duration>) -> u32 {
     let deadline = timeout.map(|t| Instant::now() + t);
     loop {
-        let mut seen = EPOCH.load(Ordering::SeqCst);
+        let seen = EPOCH.load(Ordering::SeqCst);
         if all {
-            let restored = {
-                let _one_at_a_time = WAIT_ALL.lock().unwrap_or_else(|e| e.into_inner());
-                let taken = objects.iter().take_while(|o| o.try_take()).count();
-                if taken == objects.len() {
-                    return WAIT_OBJECT_0;
-                }
-                let mut restored = false;
-                for o in &objects[..taken] {
-                    restored |= o.give_back();
-                }
-                restored
-            };
-            if restored {
-                let after = EPOCH.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-                if MULTI_WAITERS.load(Ordering::SeqCst) > 1 {
-                    wake_all(&EPOCH);
-                }
-                if after == seen.wrapping_add(1) {
-                    seen = after;
-                }
+            if take_all(objects) {
+                return WAIT_OBJECT_0;
             }
         } else if let Some(i) = objects.iter().position(Waitable::try_take) {
             return WAIT_OBJECT_0 + i as u32;

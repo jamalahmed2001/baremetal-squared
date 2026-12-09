@@ -330,10 +330,28 @@ impl Shared {
 
     /// Queues stereo frames for the device.
     pub fn push(&self, stereo: &[f32]) {
-        let mut state = lock(&self.state);
-        state.released += (stereo.len() / DEVICE_CHANNELS) as u64;
-        state.peak = stereo.iter().fold(state.peak, |p, s| p.max(s.abs()));
-        state.ring.push(stereo);
+        let summary = {
+            let mut state = lock(&self.state);
+            state.released += (stereo.len() / DEVICE_CHANNELS) as u64;
+            state.peak = stereo.iter().fold(state.peak, |p, s| p.max(s.abs()));
+            state.ring.push(stereo);
+            if state.logged.elapsed().as_secs() >= 1 && state.released > 0 {
+                let info = (state.released, state.peak, state.ring.frames());
+                (state.released, state.peak, state.logged) = (0, 0.0, Instant::now());
+                Some(info)
+            } else {
+                None
+            }
+        };
+        // Emit logs outside `self.state` and outside CoreAudio's real-time `render` callback.
+        if let Some((frames, peak, padding)) = summary {
+            tracing::info!(
+                frames,
+                peak,
+                padding,
+                "WASAPI: render client released frames in the last second"
+            );
+        }
     }
 
     /// One tick of the clock of a title's event: the event to set, if the
@@ -378,15 +396,6 @@ impl Shared {
             }
         }
         if state.logged.elapsed().as_secs() >= 1 {
-            if state.released > 0 {
-                tracing::info!(
-                    frames = state.released,
-                    peak = state.peak,
-                    padding = state.ring.frames(),
-                    "WASAPI: render client released frames in the last second"
-                );
-            }
-            (state.released, state.peak, state.logged) = (0, 0.0, Instant::now());
             if let Some(wav) = &mut state.wav {
                 let _ = wav.header();
             }
