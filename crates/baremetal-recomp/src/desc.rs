@@ -3,9 +3,9 @@
 //!
 //! `examples/lift_input` byte-verifies the build's map
 //! (`baremetal_game::DescriptorSites`, per-build data) against the image and writes
-//! `<out.exe>.desc-sites`: one store a line, `rva base index disp` (hex, `0x`
-//! optional, anything after the four words is a comment), the destination form in
-//! x86 register numbers. `lift-split --desc-sites <file>` reads it back
+//! `<out.exe>.desc-sites`: one store a line, `rva base index disp` — the RVA
+//! hex (`0x` optional), the destination form decimal (x86 register numbers:
+//! r10 is 10, not 0xa) — anything after the four words is a comment. `lift-split --desc-sites <file>` reads it back
 //! ([`parse`]) and the lifter emits, right after each mapped store, a call to
 //! `rt_desc_note` (rt.h) with the store's destination and width — the lifted
 //! arm64 code then carries the instrument, which the load-time x86 patching of
@@ -80,16 +80,24 @@ impl DescSites {
     }
 }
 
-/// Parses a `.desc-sites` file: one store a line, `rva base index disp` (hex,
-/// `0x` optional; anything after the four words is a comment; blank lines are
-/// skipped). Empty input is the empty map.
+/// Parses a `.desc-sites` file: one store a line, `rva base index disp` — the
+/// RVA hex (`0x` optional), the base, index and displacement decimal, exactly as
+/// `examples/lift_input` renders them. Anything after the four words is a
+/// comment; blank lines are skipped. Empty input is the empty map.
 pub fn parse(text: &str) -> Result<DescSites, String> {
     let mut sites = vec![];
     for (n, line) in text.lines().enumerate() {
         let words: Vec<&str> = line.split_whitespace().collect();
         let Some(first) = words.first() else { continue };
-        let parse = |w: &str, what: &str| {
+        // The RVA is hex (as the rva files are); the base, index and displacement are decimal —
+        // `lift_input` renders `DescriptorStore`'s Rust fields, whose register numbers are
+        // decimal (r10 is 10, not 0xa) and whose 0x20 displacement renders as 32.
+        let hex = |w: &str, what: &str| {
             u64::from_str_radix(w.trim_start_matches("0x"), 16)
+                .map_err(|e| format!("line {}: {what} {w:?}: {e}", n + 1))
+        };
+        let dec = |w: &str, what: &str| {
+            w.parse::<u64>()
                 .map_err(|e| format!("line {}: {what} {w:?}: {e}", n + 1))
         };
         if first.starts_with('#') {
@@ -103,10 +111,10 @@ pub fn parse(text: &str) -> Result<DescSites, String> {
             ));
         }
         let [rva, base, index, disp] = [
-            parse(words[0], "rva")?,
-            parse(words[1], "base")?,
-            parse(words[2], "index")?,
-            parse(words[3], "disp")?,
+            hex(words[0], "rva")?,
+            dec(words[1], "base")?,
+            dec(words[2], "index")?,
+            dec(words[3], "disp")?,
         ];
         (|| {
             let rva = u32::try_from(rva).map_err(|_| "rva")?;
@@ -135,14 +143,27 @@ mod tests {
 
     #[test]
     fn parses_the_lift_input_format() {
-        let sites = parse("0x4f6e257 8 1 0\n0xebba8 2 1 0 # the table-swap helper\n").unwrap();
+        // The map's own lines, exactly as `lift_input` renders them: the RVA hex, the
+        // destination form decimal (a base-10/index-8 site; a 0x20 displacement renders as 32).
+        let sites =
+            parse("0x4f6ca61 10 8 0\n0x4f6e257 8 1 32\n0xebba8 2 1 0 # the table-swap helper\n")
+                .unwrap();
+        assert_eq!(
+            sites.site(0x4f6ca61),
+            Some(&DescSite {
+                rva: 0x4f6ca61,
+                base: 10,
+                index: 8,
+                disp: 0
+            })
+        );
         assert_eq!(
             sites.site(0x4f6e257),
             Some(&DescSite {
                 rva: 0x4f6e257,
                 base: 8,
                 index: 1,
-                disp: 0
+                disp: 32
             })
         );
         assert_eq!(
@@ -155,15 +176,15 @@ mod tests {
             })
         );
         assert_eq!(sites.site(0x1), None);
-        // 0x optional, blank lines skipped, the order free (sorted on read).
-        let sites = parse("\n4f6e257 8 1 20\n").unwrap();
+        // 0x optional on the RVA, blank lines skipped, the order free (sorted on read).
+        let sites = parse("\n4f6e257 8 1 0\n").unwrap();
         assert_eq!(
             sites.site(0x4f6e257),
             Some(&DescSite {
                 rva: 0x4f6e257,
                 base: 8,
                 index: 1,
-                disp: 0x20
+                disp: 0
             })
         );
         assert!(parse("").unwrap().is_empty());
@@ -175,15 +196,20 @@ mod tests {
         assert!(parse("4f6e257 8 1\n").unwrap_err().contains("3 words"));
         assert!(parse("4f6e257 8 1 zz\n").unwrap_err().contains("disp"));
         assert!(
-            parse("4f6e257 8 1 100\n")
+            parse("4f6e257 8 1 256\n")
                 .unwrap_err()
-                .contains("out of range")
+                .contains("disp is out of range")
         );
-        // 16 is not an x86 register number.
+        // 16 is not an x86 register number (r10 is 10, decimal, in the map's form).
         assert!(
             parse("4f6e257 10 16 0\n")
                 .unwrap_err()
-                .contains("out of range")
+                .contains("register number is out of range")
+        );
+        assert!(
+            parse("4f6e257 16 1 0\n")
+                .unwrap_err()
+                .contains("register number is out of range")
         );
         assert!(
             parse("fffffffff 8 1 0\n")
