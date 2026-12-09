@@ -273,7 +273,8 @@ unsafe fn open(layer: *mut std::ffi::c_void, remember_frame: bool) -> Result<Ret
         let _: () = msg_send![&*window, setTitle: &*NSString::from_str(&title)];
         // NSWindowCollectionBehaviorFullScreenPrimary (1 << 7): enables Full Screen Spaces so
         // macOS Game Mode engages when the bundled host enters full screen (#29).
-        let _: () = msg_send![&*window, setCollectionBehavior: 1usize << 7];
+        let behavior: usize = msg_send![&*window, collectionBehavior];
+        let _: () = msg_send![&*window, setCollectionBehavior: behavior | (1usize << 7)];
         // The view hosts our layer: set the layer first, then ask for layers.
         let view: *mut AnyObject = msg_send![&*window, contentView];
         let layer = layer.cast::<AnyObject>();
@@ -305,9 +306,10 @@ unsafe fn open(layer: *mut std::ffi::c_void, remember_frame: bool) -> Result<Ret
             }
         }
         let _: () = msg_send![app, activateIgnoringOtherApps: Bool::YES];
-        if std::env::var("BAREMETAL_SETTINGS_WINDOW_MODE").as_deref() == Ok("fullscreen") {
-            let _: () = msg_send![&*window, toggleFullScreen: std::ptr::null::<AnyObject>()];
-        }
+        // The event loop enters full screen once the window is key and the app active: sent here,
+        // before the loop has turned, AppKit drops the request (#837).
+        let fullscreen = std::env::var("BAREMETAL_SETTINGS_WINDOW_MODE").as_deref() == Ok("fullscreen");
+        FULLSCREEN_PENDING.store(fullscreen, Ordering::Relaxed);
         Ok(window)
     }
 }
@@ -486,6 +488,26 @@ unsafe fn key_event(event: *mut AnyObject, capture: impl Fn(bool)) -> bool {
 /// Whether the window holds the cursor: hidden, parted from the mouse, which then only
 /// moves the title's view.
 static CAPTURED: AtomicBool = AtomicBool::new(false);
+
+/// The saved WindowMode asks for full screen and the window has not entered it yet (#837).
+static FULLSCREEN_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Enters full screen for the saved WindowMode, unless the window is in it already.
+///
+/// # Safety
+///
+/// On the AppKit main thread, with `window` the live game window.
+unsafe fn enter_full_screen(window: &AnyObject) {
+    // SAFETY: properties and an action of a live window, on the main thread (the caller's contract).
+    unsafe {
+        let style: usize = msg_send![window, styleMask];
+        // NSWindowStyleMaskFullScreen (1 << 14).
+        if style & (1 << 14) == 0 {
+            tracing::info!("window: entering full screen (the saved WindowMode)");
+            let _: () = msg_send![window, toggleFullScreen: std::ptr::null::<AnyObject>()];
+        }
+    }
+}
 
 /// Holds the cursor (`on`) or lets it go, with every mouse button.
 unsafe fn set_capture(window: &AnyObject, on: bool) {
@@ -1213,6 +1235,9 @@ unsafe fn event_loop(
                     set_capture(window, false);
                 } else {
                     poll_controller();
+                    if FULLSCREEN_PENDING.swap(false, Ordering::Relaxed) {
+                        enter_full_screen(window);
+                    }
                 }
                 let _: () = msg_send![app, updateWindows];
                 let shown: Bool = msg_send![window, isVisible];
