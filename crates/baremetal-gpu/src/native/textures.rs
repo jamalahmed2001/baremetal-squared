@@ -3553,32 +3553,12 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         budget.saturating_sub(self.probe_frame.1 / 2)
     }
 
-    /// Whether any hot non-glyph single-mip 1-2 byte-per-texel texture (a movie's Y/UV plane) is
-    /// actively being rewritten on the CPU. While a movie is playing, `BAREMETAL_PROBE_ONCE_A_FRAME`
-    /// must still probe per submission so planes rewritten in place between submissions are not read
-    /// mid-decode or a frame late (which tears a frame into horizontal bands from different frames).
-    #[cfg(target_os = "macos")]
-    fn has_active_movie_plane(&self) -> bool {
-        const MIN_MOVIE_PLANE_BYTES: usize = 256 << 10;
-        self.hot_keys.iter().any(|k| {
-            self.textures.get(k).is_some_and(|t| {
-                t.hot_until > self.sync_serial
-                    && !t.is_glyph_cache()
-                    && !t.info.render_target()
-                    && !t.kept_from_memory()
-                    && awaits_first_write(&t.info)
-                    && t.info.size >= MIN_MOVIE_PLANE_BYTES
-            })
-        })
-    }
-
     /// Whether this submission takes a round of texture probes, and if so books it for `frame`.
     /// Always yes unless `BAREMETAL_PROBE_ONCE_A_FRAME=1`; with it, yes for the first submission
-    /// of each presented frame, for every submission before the first frame wait ends (frame 0:
-    /// loading screens), and while an active movie plane is being decoded on the CPU; no for the
-    /// frame's later submissions, which sync only [`Self::dirty_jobs`]. Asked only where a round
-    /// would start, so a submission that cannot start one (the probe worker still busy) leaves the
-    /// frame's round to the next submission.
+    /// of each presented frame and for every submission before the first frame wait ends (frame
+    /// 0: loading screens), no for the frame's later submissions, which sync only
+    /// [`Self::dirty_jobs`]. Asked only where a round would start, so a submission that cannot
+    /// start one (the probe worker still busy) leaves the frame's round to the next submission.
     ///
     /// shortcut: a texture the title rewrites in place is noticed up to a frame late, as with
     /// `BAREMETAL_PROBE_PER_FRAME`; a blank texture streamed in is found by fewer rounds a frame
@@ -3587,7 +3567,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     #[cfg(target_os = "macos")]
     pub(super) fn take_probe_round(&mut self, frame: u64) -> bool {
         let once = super::ab::Switch::ProbeOnce.enabled(switch::on(switch::PROBE_ONCE_A_FRAME));
-        if !once || frame == 0 || self.has_active_movie_plane() {
+        if !once || frame == 0 {
             return true;
         }
         if self.probe_round_frame == frame {
