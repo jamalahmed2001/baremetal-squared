@@ -116,10 +116,12 @@ pub mod arm64 {
         baremetal_rt::install_fault_hook(on_fault);
         // `BAREMETAL_DESC_SITES` (#536): the bulk-copy wrappers the import resolver serves when the
         // instrument is on (`descriptor_sites::interposed`). Lifted code calls them through thunks,
-        // which marshal by the signature recorded here.
+        // which marshal by the signature recorded here: `i` is the signature letter for an integer
+        // or a pointer (there is no `p`), so all three wrappers are three integers and an integer
+        // result.
         for (f, sig) in [
-            (baremetal_loader::native::descriptor_sites::memcpy_wrapped as usize, "iip>i"),
-            (baremetal_loader::native::descriptor_sites::memmove_wrapped as usize, "iip>i"),
+            (baremetal_loader::native::descriptor_sites::memcpy_wrapped as usize, "iii>i"),
+            (baremetal_loader::native::descriptor_sites::memmove_wrapped as usize, "iii>i"),
             (baremetal_loader::native::descriptor_sites::memset_wrapped as usize, "iii>i"),
         ] {
             abi::record(f, sig);

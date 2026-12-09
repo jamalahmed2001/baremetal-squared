@@ -670,3 +670,23 @@ impl Host {
         (self.img, self.size)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The signatures `import_thunk` marshals by: the argument letters are `i` (integer or
+    /// pointer), `d`, `f`, `b`, `h` — there is no `p` (a `BAREMETAL_DESC_SITES` bulk wrapper was
+    /// once recorded as `iip>i` and every bind of it died here, #536).
+    #[test]
+    fn parses_the_argument_letters_and_refuses_the_rest() {
+        // The bulk-copy wrappers' signature (#536): three integers or pointers in, a pointer back.
+        assert_eq!(parse_sig("iii>i").unwrap(), (3, 0, 0, 0, 0, 0));
+        // The other letters, and a result that is not one of `i w d f v`.
+        assert_eq!(parse_sig("dfbh>i").unwrap(), (4, 0b0001, 0b0010, 0, 0b0100, 0b1000));
+        assert_eq!(parse_sig(">v").unwrap(), (0, 0, 0, 4, 0, 0));
+        assert!(parse_sig("iip>i").unwrap_err().to_string().contains("bad argument letter 'p'"));
+        assert!(parse_sig("ii>x").is_err());
+        assert!(parse_sig("iii").is_err());
+    }
+}

@@ -360,6 +360,54 @@ pub fn store_stub(
 }
 
 #[cfg(test)]
+mod interposed_tests {
+    use super::*;
+    use crate::resolve::Provenance;
+
+    /// The bulk-copy imports resolve to the announcing wrappers only when the instrument is
+    /// installed and the import is a title DLL's export (#536): the arm64 host's bind path,
+    /// whose failure mode was the thunk's signature, not the resolution.
+    #[test]
+    fn the_bulk_imports_resolve_to_the_wrappers_when_installed() {
+        let name = |n: &str| ImportSymbol::Name { hint: 0, name: n.to_owned() };
+        let found = |a: usize| Resolution::Found { address: a, provenance: Provenance::Title };
+        let wrapped = |f: unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8| f as usize;
+        set_installed();
+        for (symbol, address) in [
+            ("memcpy", wrapped(memcpy_wrapped)),
+            ("memmove", wrapped(memmove_wrapped)),
+        ] {
+            assert_eq!(
+                interposed("VCRUNTIME140.dll", &name(symbol), found(0x1000)),
+                Resolution::Found { address, provenance: Provenance::Hle }
+            );
+        }
+        assert_eq!(
+            interposed("VCRUNTIME140.dll", &name("memset"), Resolution::Found { address: 0x1000, provenance: Provenance::Title }),
+            Resolution::Found { address: memset_wrapped as usize, provenance: Provenance::Hle }
+        );
+        // Everything else passes through: another DLL, another symbol, another provenance,
+        // an ordinal, and the whole gate when nothing is installed.
+        assert_eq!(interposed("ucrtbase.dll", &name("memcpy"), found(0x1000)), found(0x1000));
+        assert_eq!(interposed("VCRUNTIME140.dll", &name("strcpy"), found(0x1000)), found(0x1000));
+        assert_eq!(
+            interposed(
+                "VCRUNTIME140.dll",
+                &name("memcpy"),
+                Resolution::Found { address: 0x1000, provenance: Provenance::Hle }
+            ),
+            Resolution::Found { address: 0x1000, provenance: Provenance::Hle }
+        );
+        assert_eq!(
+            interposed("VCRUNTIME140.dll", &ImportSymbol::Ordinal(7), found(0x1000)),
+            found(0x1000)
+        );
+        INSTALLED.store(false, Ordering::Release);
+        assert_eq!(interposed("VCRUNTIME140.dll", &name("memcpy"), found(0x1000)), found(0x1000));
+    }
+}
+
+#[cfg(test)]
 mod verify_tests {
     use super::*;
 
