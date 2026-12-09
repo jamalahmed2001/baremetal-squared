@@ -1623,8 +1623,28 @@ pub(crate) fn fence_signal(fence: This, value: u64) -> bool {
 }
 
 /// Syncs fence `fence`'s completed value from the host, queues pumped first.
+///
+/// Spin-loops calling `ID3D12Fence::GetCompletedValue` can fire hundreds of thousands of times per
+/// stalled frame; rate-limiting the `TITLE` lock + `pump()` to 250 us keeps latency sub-millisecond
+/// while preventing spin-waiters from starving submissions and burning millions of fence reads.
 pub(crate) fn fence_poll(fence: This) {
     frame_time::count(Metric::FencePolls, 1);
+    #[cfg(not(test))]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+        static LAST_POLL_US: AtomicU64 = AtomicU64::new(0);
+        const MIN_POLL_GAP_US: u64 = 250;
+        let now_us = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64;
+        let prev = LAST_POLL_US.load(Ordering::Relaxed);
+        if now_us.saturating_sub(prev) < MIN_POLL_GAP_US
+            || LAST_POLL_US
+                .compare_exchange(prev, now_us, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+    }
     let initial = crate::fence::initial(fence);
     with_title_kind(Metric::HoldFence, |t| {
         t.pump();
@@ -3449,8 +3469,26 @@ fn defer_translations<'a>(shaders: impl IntoIterator<Item = &'a Arc<crate::pipel
 }
 
 /// What the current frame has left of its budget for new pipelines (zero: spent).
+/// After boot (`frame >= 300`), `BAREMETAL_FIRST_BIND_BUDGET_MS` caps per-frame pipeline compile
+/// stalls so cold world shaders compile asynchronously on background threads instead of freezing
+/// a frame for 10 seconds (0.1 FPS).
 fn frame_left() -> std::time::Duration {
-    BUDGET.lock().unwrap_or_else(|e| e.into_inner()).left(crate::frame::current(), std::time::Instant::now(), crate::prewarm::FIRST_BIND_BUDGET)
+    let frame = crate::frame::current();
+    let budget = if !cfg!(test) && frame >= 300 {
+        static CAP_MS: OnceLock<Option<u64>> = OnceLock::new();
+        match *CAP_MS.get_or_init(|| {
+            std::env::var("BAREMETAL_FIRST_BIND_BUDGET_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&ms| ms > 0)
+        }) {
+            Some(ms) => std::time::Duration::from_millis(ms),
+            None => crate::prewarm::FIRST_BIND_BUDGET,
+        }
+    } else {
+        crate::prewarm::FIRST_BIND_BUDGET
+    };
+    BUDGET.lock().unwrap_or_else(|e| e.into_inner()).left(frame, std::time::Instant::now(), budget)
 }
 
 /// [`frame_left`] for tests, which read it to see whether a compile spent its frame.
@@ -4967,15 +5005,14 @@ fn dispatch_mesh_from(this: This, groups: [u32; 3], record: Option<u64>, count: 
         // vertex program exports primitives is made for this dispatch's targets by `guess`.
         // Both are mesh pipelines of the host: `Pipe::Render` with a mesh thread-group size.
         let (made, wait) = baremetal_metal::metal::defer_render_compile(|| {
-            pipe_lookup(t, identity.0, &identity.1, false, false, resuming)
+            match pipe_lookup(t, identity.0, &identity.1, false, false, resuming) {
+                Pipe::Guess(g) if l.targets_ready => guess(t, l, &g, false, false),
+                p => p,
+            }
         });
         if let Some(wait) = wait {
             return Some((identity, MeshPreparation::Metal(wait)));
         }
-        let made = match made {
-            Pipe::Guess(g) if l.targets_ready => guess(t, l, &g, false, false),
-            p => p,
-        };
         let failure = match made {
             Pipe::Render(pso, binding) if l.targets_ready && pso.mesh_threads().is_some() => {
                 // A mesh shader declares its own topology and ignores the list's.
@@ -6297,7 +6334,7 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool, one:
         t.attach_merged_draw(pso, mesh_bytes.as_deref(), ps_bytes.as_deref(), &state, &g.name);
     }
     // Put off, it is asked for again at every draw until Metal has made it: logged once made.
-    if t.shaders.put_off == put_off {
+    if t.shaders.put_off == put_off && !baremetal_metal::metal::render_compile_wait_pending() {
         tracing::info!(name = %g.name, ?reads, targets = ?l.targets, strides = ?l.strides, "guessed pipeline");
         if tracing_targets() {
             tracing::info!(name = %g.name, ?state, depth_test = ?state.depth_test(), stencil = ?state.stencil(), cull = ?state.cull(), color = ?state.color_state(), "guessed pipeline state");
@@ -6592,6 +6629,9 @@ fn graphics_inner(t: &mut MetalTitle, l: &mut MetalList, mesh: bool, one: bool, 
         }
     };
     let Pipe::Render(pso, binding) = made else {
+        if baremetal_metal::metal::render_compile_wait_pending() {
+            return None;
+        }
         dropped_for("a draw without a host render pipeline", match made {
             Pipe::Refused(reason) => {
                 pipeline_trace::record(Work::Draw, Skip::from_reason(reason), records);

@@ -1436,11 +1436,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 /// process's own memory (which may fault-free fail: the read is checked by the kernel).
 fn read_title(memory: &PoolTable, address: u64, bytes: u8) -> Option<u64> {
     let n = usize::from(bytes.min(8));
+    let mut v = [0u8; 8];
+    #[cfg(target_os = "macos")]
+    if usize::try_from(address).is_ok_and(|a| memory.read_plain(a, &mut v[..n])) {
+        return Some(u64::from_le_bytes(v));
+    }
     let at = match memory.resolve(address, n as u64) {
         Some((_, p)) => p,
         None => address as *const u8,
     };
-    let mut v = [0u8; 8];
     crate::native::safe_read(at, &mut v[..n]).then(|| u64::from_le_bytes(v))
 }
 

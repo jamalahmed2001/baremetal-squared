@@ -295,7 +295,15 @@ impl Shader {
         #[cfg(target_os = "macos")]
         let builder = if stage == "compute" { builder_container(bytes) } else { (false, false) };
         #[cfg(target_os = "macos")]
-        held_add(stage, bytes.len());
+        let already_kept = !cfg!(test)
+            && baremetal_metal::low_memory_host()
+            && crate::prewarm::kept_dir()
+                .as_deref()
+                .is_some_and(|d| d.join(&hash).is_file());
+        #[cfg(target_os = "macos")]
+        if !already_kept {
+            held_add(stage, bytes.len());
+        }
         Shader {
             stage,
             hash,
@@ -308,7 +316,9 @@ impl Shader {
             builder_copy: stage == "compute" && builder.1,
             #[cfg(target_os = "macos")]
             ambient,
-            #[cfg(any(test, target_os = "macos"))]
+            #[cfg(target_os = "macos")]
+            container: Mutex::new(if already_kept { Vec::new() } else { bytes.to_vec() }),
+            #[cfg(all(test, not(target_os = "macos")))]
             container: Mutex::new(bytes.to_vec()),
             #[cfg(target_os = "macos")]
             native: std::sync::OnceLock::new(),

@@ -666,13 +666,22 @@ fn sets_supported(dev: &Dev) -> bool {
 }
 
 /// The Mac's memory in bytes (`hw.memsize`), 0 if it cannot be read.
-fn physical_memory() -> u64 {
+pub(crate) fn physical_memory() -> u64 {
     let (mut bytes, mut len) = (0u64, size_of::<u64>());
     // SAFETY: `hw.memsize` is a 64-bit value, written into `bytes`.
     let read = unsafe {
         libc::sysctlbyname(c"hw.memsize".as_ptr(), (&raw mut bytes).cast(), &mut len, std::ptr::null_mut(), 0)
     };
     if read == 0 { bytes } else { 0 }
+}
+
+/// Physical memory threshold (16 GiB) at or below which low-memory defaults apply.
+pub const LOW_MEMORY_THRESHOLD: u64 = 16 * 1024 * 1024 * 1024;
+
+/// Whether this Mac has 16 GiB or less of physical memory.
+pub fn low_memory_host() -> bool {
+    let mem = physical_memory();
+    mem > 0 && mem <= LOW_MEMORY_THRESHOLD
 }
 
 /// `(the heaps' residency sets, the pool's set on the queues)` for `BAREMETAL_METAL_RESIDENCY_SETS`
