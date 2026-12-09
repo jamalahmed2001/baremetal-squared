@@ -34,13 +34,20 @@ pub(crate) fn builder_runs() -> bool {
     })
 }
 
-/// With the ray-tracing structure builder on (`BAREMETAL_BVH_BUILDER=1`), its own programs
-/// translate with their atomics and coherent loads between global memory fences
-/// (`Options::builder_fenced`; the fence half of #422's port of bulbulogludemir's VIctory-Metal
-/// fork). Without them the arm64 title faults at world entry (#920). Part of the shader cache key.
+/// `BAREMETAL_BUILDER_FENCED=1`: the ray-tracing structure builder's own programs translate
+/// with their atomics and coherent loads between global memory fences (`Options::builder_fenced`;
+/// the fence half of #422's port of bulbulogludemir's VIctory-Metal fork, #920). Off by default,
+/// for A/B runs; part of the shader cache key.
 #[cfg(target_os = "macos")]
 fn builder_fenced() -> bool {
-    baremetal_core::switches::BVH_BUILDER.on()
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = baremetal_core::switch_on!(baremetal_core::switches::BUILDER_FENCED);
+        if on {
+            tracing::info!("BAREMETAL_BUILDER_FENCED=1: the BVH builder's atomics and coherent loads run between global memory fences");
+        }
+        on
+    })
 }
 
 /// `o` for `container`: with [`builder_fenced`], a builder program (found as the pipeline
