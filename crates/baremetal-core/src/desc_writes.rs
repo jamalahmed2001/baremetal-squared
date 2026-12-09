@@ -165,11 +165,15 @@ pub fn unregister(range: Range, start: u64) {
     TABLE[range.0].end.store(0, Ordering::Release);
 }
 
-/// Announces a write of `len` bytes at `dst` (the Rust producers: the loader's
-/// `memcpy`/`memmove`/`memset` wrappers). The store-site stubs bump the
-/// generations themselves.
+/// Announces a write of `len` bytes at `dst`. Call after the store so a
+/// consumer that reads the generation (Release→Acquire) before the records
+/// sees the new bytes. Bumps every chunk covering `dst..dst+len`.
 pub fn note_range(dst: usize, len: usize) {
     if len == 0 {
+        return;
+    }
+    // `BAREMETAL_DESC_SITES=off` (no heaps registered): one relaxed load, return.
+    if LIVE.load(Ordering::Relaxed) == 0 {
         return;
     }
     let live = LIVE.load(Ordering::Acquire);
@@ -260,5 +264,18 @@ mod tests {
         assert_eq!(register(0x500_0000, 0x500_0000), None);
         assert_eq!(register(0x500_0000, 0x4ff_0000), None);
         assert_eq!(register(0, 0x1000), None);
+    }
+
+    #[test]
+    fn a_store_at_the_chunk_tail_bumps_both_chunks() {
+        // A 32-byte write starting 16 bytes before the boundary covers the last
+        // 16 of chunk 0 and the first 16 of chunk 1 — both must bump (#536).
+        let start = 0x550_0000;
+        let range = heap(start, 4 * CHUNK as u64);
+        note_range(start as usize + CHUNK - 16, 32);
+        assert_eq!(range.chunk_gen(0), 1);
+        assert_eq!(range.chunk_gen(1), 1);
+        assert_eq!(range.chunk_gen(2), 0);
+        unregister(range, start);
     }
 }
