@@ -60,6 +60,37 @@ fn skip_slot_cleanup<T>(
     }
 }
 
+/// Drop aux view metadata for `index` when present. Empty maps and absent slots skip the remove.
+#[inline]
+fn clear_aux_views(
+    spanned: &mut crate::native::entries::Entries<SpanRef>,
+    unmapped: &mut crate::native::entries::Entries<(u64, u64)>,
+    own: &mut crate::native::list::OwnShown,
+    uavs: &mut crate::native::entries::Entries<usize>,
+    srvs: &mut crate::native::entries::Entries<usize>,
+    depth: &mut crate::native::entries::Entries<usize>,
+    index: usize,
+) {
+    if !spanned.is_empty() && spanned.contains_fast(index) {
+        spanned.remove(&index);
+    }
+    if !unmapped.is_empty() && unmapped.contains_fast(index) {
+        unmapped.remove(&index);
+    }
+    if !own.of.is_empty() && own.of.contains_fast(index) {
+        own.of.remove(&index);
+    }
+    if !uavs.is_empty() && uavs.contains_fast(index) {
+        uavs.remove(&index);
+    }
+    if !srvs.is_empty() && srvs.contains_fast(index) {
+        srvs.remove(&index);
+    }
+    if !depth.is_empty() && depth.contains_fast(index) {
+        depth.remove(&index);
+    }
+}
+
 impl<B: DescriptorBackend> NativeHost<B> {
     pub(super) fn run_quick(
         &self,
@@ -128,6 +159,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             heap.twin_srvs.borrow_mut(),
             heap.depth_srvs.borrow_mut(),
         );
+        // One RefCell borrow for the whole prefix (~40k slots/frame otherwise).
+        let mut null_slots = heap.null_slots.borrow_mut();
         let mut has_views = !(spanned.is_empty()
             && unmapped.is_empty()
             && own.of.is_empty()
@@ -176,17 +209,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     self.count_quick_resolution(buffer.pool_way.is_none());
                     let (skip_cleanup, _) = skip_slot_cleanup(&mirrored, &pending, index);
                     if !skip_cleanup && has_views {
-                        spanned.remove(&index);
-                        unmapped.remove(&index);
-                        own.of.remove(&index);
-                        uavs.remove(&index);
-                        srvs.remove(&index);
-                        depth.remove(&index);
+                        clear_aux_views(
+                            &mut spanned, &mut unmapped, &mut own, &mut uavs, &mut srvs, &mut depth,
+                            index,
+                        );
                     }
                     tables(index, kind);
                     if let Some(sig) = buffer.sig {
                         title.insert(index, (addr, u64::from(size), Some(sig)));
-                    } else if !title.is_empty() {
+                    } else if !title.is_empty() && title.contains_fast(index) {
                         title.remove(&index);
                     }
                     // Raw backend writes only touch the backend heap.
@@ -202,14 +233,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         self.backend
                             .write_buffer(&heap.heap, index, &buffer.buf, buffer.ptr, size);
                     }
-                    heap.note_non_null_written(index);
+                    null_slots.clear(index);
                     if !skip_cleanup {
                         if typed.has_slot_metadata(index) {
                             typed.set(index, false, false);
                         }
-                        images.of.remove(&index);
+                        if images.of.contains_fast(index) {
+                            images.of.remove(&index);
+                        }
                     }
-                    if !pending.is_empty() {
+                    if !pending.is_empty() && pending.contains_fast(index) {
                         pending.remove(&index);
                     }
                     let mut stamp = self.quick_stamp(record, memory, epoch, key);
@@ -221,8 +254,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if !crate::descriptor::is_view_record(record)
                         || !snapshots.as_ref().is_some_and(|c| c.contains_key(&record)) =>
                 {
-                    // Ring heaps leave mirrored empty while pending foreign/empty slots churn.
-                    let previous = if !mirrored.is_empty() {
+                    // Bitset probe: foreign/empty slots must not touch MirrorStamp pages.
+                    let previous = if mirrored.contains_fast(index) {
                         mirrored.remove(&index)
                     } else {
                         None
@@ -232,12 +265,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let skip_views = previous.as_ref().is_some_and(|s| s.quick_buffer())
                         || (previous.is_none() && prev_pending.is_none());
                     if has_views && !skip_views {
-                        spanned.remove(&index);
-                        unmapped.remove(&index);
-                        own.of.remove(&index);
-                        uavs.remove(&index);
-                        srvs.remove(&index);
-                        depth.remove(&index);
+                        clear_aux_views(
+                            &mut spanned, &mut unmapped, &mut own, &mut uavs, &mut srvs, &mut depth,
+                            index,
+                        );
                     }
                     let zero_nothing = matches!(reason, Nothing::Empty | Nothing::Foreign);
                     let already_zeroed = previous.is_none()
@@ -248,9 +279,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if !already_zeroed {
                         tables(index, kind);
                     }
-                    if zero_nothing && !heap.slot_is_null(index) {
+                    if zero_nothing && !null_slots.is_set(index) {
                         self.backend.clear_entry(&heap.heap, index);
-                        heap.note_null_written(index);
+                        null_slots.set(index);
                     }
                     self.count_quick(record, Some(reason), false);
                 }
@@ -261,7 +292,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     // One stamp lookup: already-null refresh, or cleanup decision.
                     let prev = mirrored.get(&index);
-                    let pending_hit = !pending.is_empty() && pending.contains_key(&index);
+                    let pending_hit = !pending.is_empty() && pending.contains_fast(index);
                     let already_buffer_null =
                         !pending_hit && prev.is_some_and(|s| s.null_kind() == 1);
                     if already_buffer_null {
@@ -290,15 +321,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             (false, false)
                         };
                         if !skip_cleanup && has_views {
-                            spanned.remove(&index);
-                            unmapped.remove(&index);
-                            own.of.remove(&index);
-                            uavs.remove(&index);
-                            srvs.remove(&index);
-                            depth.remove(&index);
+                            clear_aux_views(
+                                &mut spanned, &mut unmapped, &mut own, &mut uavs, &mut srvs,
+                                &mut depth, index,
+                            );
                         }
                         tables(index, kind);
-                        if !skip_title && !title.is_empty() {
+                        if !skip_title && !title.is_empty() && title.contains_fast(index) {
                             title.remove(&index);
                         }
                         let null_gpu = null.gpu_address(&self.backend);
@@ -309,12 +338,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             [null_gpu, 0, 0],
                             0,
                         );
-                        heap.note_non_null_written(index);
+                        null_slots.clear(index);
                         if !skip_cleanup {
                             if typed.has_slot_metadata(index) {
                                 typed.set(index, false, false);
                             }
-                            images.of.remove(&index);
+                            if images.of.contains_fast(index) {
+                                images.of.remove(&index);
+                            }
                         }
                         let mut stamp = self.quick_stamp(record, memory, epoch, key);
                         stamp.set_fixed_null(fixed);
@@ -330,7 +361,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         break;
                     }
                     let prev = mirrored.get(&index);
-                    let pending_hit = !pending.is_empty() && pending.contains_key(&index);
+                    let pending_hit = !pending.is_empty() && pending.contains_fast(index);
                     let already_image_null =
                         !pending_hit && prev.is_some_and(|s| s.null_kind() == 2);
                     if already_image_null {
@@ -356,12 +387,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             (false, false)
                         };
                         if !skip_cleanup && has_views {
-                            spanned.remove(&index);
-                            unmapped.remove(&index);
-                            own.of.remove(&index);
-                            uavs.remove(&index);
-                            srvs.remove(&index);
-                            depth.remove(&index);
+                            clear_aux_views(
+                                &mut spanned, &mut unmapped, &mut own, &mut uavs, &mut srvs,
+                                &mut depth, index,
+                            );
                         }
                         // ImageNull has no precomputed words: same as mirror_quick_with tables(None).
                         if addresses.is_some() || strides.is_some() {
@@ -380,18 +409,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 Self::write_stride_words(pages, index, stride, 0);
                             }
                         }
-                        if !skip_title && !title.is_empty() {
+                        if !skip_title && !title.is_empty() && title.contains_fast(index) {
                             title.remove(&index);
                         }
-                        if !heap.slot_is_null(index) {
+                        if !null_slots.is_set(index) {
                             self.backend.clear_entry(&heap.heap, index);
-                            heap.note_null_written(index);
+                            null_slots.set(index);
                         }
                         if !skip_cleanup {
                             if typed.has_slot_metadata(index) {
                                 typed.set(index, false, false);
                             }
-                            images.of.remove(&index);
+                            if images.of.contains_fast(index) {
+                                images.of.remove(&index);
+                            }
                         }
                         let mut stamp = self.quick_stamp(record, memory, epoch, key);
                         stamp.set_fixed_null(true);
@@ -419,12 +450,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     self.observe_cache_record(record);
                     let (skip_cleanup, skip_title) = skip_slot_cleanup(&mirrored, &pending, index);
                     if !skip_cleanup && has_views {
-                        spanned.remove(&index);
-                        unmapped.remove(&index);
-                        own.of.remove(&index);
-                        uavs.remove(&index);
-                        srvs.remove(&index);
-                        depth.remove(&index);
+                        clear_aux_views(
+                            &mut spanned, &mut unmapped, &mut own, &mut uavs, &mut srvs, &mut depth,
+                            index,
+                        );
                     }
                     let direct_typed = if promote_typed && let Some((entry, is_typed)) = &c.typed {
                         self.backend.write_descriptor(&heap.heap, index, entry);
@@ -434,7 +463,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         self.backend.write_descriptor(&heap.heap, index, &c.entry);
                         false
                     };
-                    heap.note_non_null_written(index);
+                    null_slots.clear(index);
                     if let Some(pages) = &*addresses {
                         pages.write_at(8 * index, &c.address);
                     }
@@ -447,7 +476,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     if let Some(t) = c.title {
                         title.insert(index, t);
-                    } else if !skip_title && !title.is_empty() {
+                    } else if !skip_title && !title.is_empty() && title.contains_fast(index) {
                         title.remove(&index);
                     }
                     if let Some(key) = c.twin_uav {
@@ -464,7 +493,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     if let Some(image) = c.image {
                         images.set(index, Some(image));
-                    } else if !skip_cleanup {
+                    } else if !skip_cleanup && images.of.contains_fast(index) {
                         images.set(index, None);
                     }
                     if !direct_typed && (c.pending.0 || c.pending.1) {
@@ -472,7 +501,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     } else if !skip_cleanup && typed.has_slot_metadata(index) {
                         typed.set(index, false, false);
                     }
-                    if !pending.is_empty() {
+                    if !pending.is_empty() && pending.contains_fast(index) {
                         pending.remove(&index);
                     }
                     mirrored.insert(index, (*c.stamp).clone());

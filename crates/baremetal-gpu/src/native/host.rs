@@ -4010,7 +4010,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// What the host noted of entry `index` beyond its backend entry, which a new record there
     /// replaces: the first step of every mirror, quick or general.
     fn forget_entry(heap: &NativeHeap<B>, index: usize) {
-        heap.mirrored.borrow_mut().remove(&index);
+        let mut mirrored = heap.mirrored.borrow_mut();
+        if mirrored.contains_fast(index) {
+            mirrored.remove(&index);
+        }
+        drop(mirrored);
         Self::forget_views(heap, index);
     }
 
@@ -4027,7 +4031,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Foreign/empty with no stamp: host already holds cleared null and pending has no stale view.
     #[inline]
     fn skip_redundant_null(
-        heap: &NativeHeap<B>,
+        null_slots: &super::list::NullSlots,
         index: usize,
         record: [u8; 12],
         pending: &super::entries::Entries<([u8; 12], u64, u64)>,
@@ -4036,7 +4040,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if cleared_guest || crate::descriptor::is_view_record(record) {
             return false;
         }
-        if !heap.slot_is_null(index) {
+        if !null_slots.is_set(index) {
             return false;
         }
         pending.is_empty()
@@ -4049,24 +4053,39 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn forget_views(heap: &NativeHeap<B>, index: usize) {
         {
             let mut spanned = heap.spanned.borrow_mut();
-            if !spanned.is_empty() { spanned.remove(&index); }
+            if !spanned.is_empty() && spanned.contains_fast(index) {
+                spanned.remove(&index);
+            }
         }
         {
             let mut unmapped = heap.unmapped.borrow_mut();
-            if !unmapped.is_empty() { unmapped.remove(&index); }
+            if !unmapped.is_empty() && unmapped.contains_fast(index) {
+                unmapped.remove(&index);
+            }
         }
-        heap.shows_own(index, None);
+        {
+            let mut own = heap.own_buffers.borrow_mut();
+            if !own.of.is_empty() && own.of.contains_fast(index) {
+                own.of.remove(&index);
+            }
+        }
         {
             let mut uavs = heap.twin_uavs.borrow_mut();
-            if !uavs.is_empty() { uavs.remove(&index); }
+            if !uavs.is_empty() && uavs.contains_fast(index) {
+                uavs.remove(&index);
+            }
         }
         {
             let mut srvs = heap.twin_srvs.borrow_mut();
-            if !srvs.is_empty() { srvs.remove(&index); }
+            if !srvs.is_empty() && srvs.contains_fast(index) {
+                srvs.remove(&index);
+            }
         }
         {
             let mut depth = heap.depth_srvs.borrow_mut();
-            if !depth.is_empty() { depth.remove(&index); }
+            if !depth.is_empty() && depth.contains_fast(index) {
+                depth.remove(&index);
+            }
         }
     }
 
@@ -4195,6 +4214,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     ) {
         let mirrored = heap.mirrored.borrow();
         let pending = heap.pending_mirror.borrow();
+        let null_slots = heap.null_slots.borrow();
         let mut resources = None;
         // Hoist OnceLock once per classify (not per entry / miss).
         let inplace_off = !super::inplace_entries::wanted();
@@ -4254,12 +4274,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 continue;
             }
             let _ = self.classify_slot(
-                heap,
                 index,
                 record,
                 cleared_guest,
                 dependencies,
                 &pending,
+                &null_slots,
                 &mut stamps,
                 &mirror_cache,
                 &mut resources,
@@ -4267,9 +4287,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 &mut saved,
                 need_tables,
                 quick,
+                heap,
             );
         }
-        drop((mirrored, pending, resources, mirror_cache, views, guest_state));
+        drop((mirrored, pending, null_slots, resources, mirror_cache, views, guest_state));
         if guest_heap {
             for &index in &to_clear {
                 self.clear_guest_entry(heap, index);
@@ -4298,6 +4319,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     ) {
         let mirrored = heap.mirrored.borrow();
         let pending = heap.pending_mirror.borrow();
+        let null_slots = heap.null_slots.borrow();
         let mut resources = None;
         let mirror_cache = (self.cache_mirrors && !self.keep_placed_srv && !inplace_wanted)
             .then(|| self.mirror_cache.borrow());
@@ -4315,7 +4337,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 {
                     continue;
                 }
-            } else if Self::skip_redundant_null(heap, index, record, &pending, false) {
+            } else if Self::skip_redundant_null(&null_slots, index, record, &pending, false) {
                 continue;
             }
             if !pending_empty
@@ -4360,6 +4382,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         debug_assert_eq!(step, 32, "resource guest heaps use 32-byte slots");
         let mirrored = heap.mirrored.borrow();
         let pending = heap.pending_mirror.borrow();
+        let null_slots = heap.null_slots.borrow();
         let mut resources = None;
         let mirror_cache = (self.cache_mirrors && !self.keep_placed_srv)
             .then(|| self.mirror_cache.borrow());
@@ -4429,7 +4452,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
             if !stamps.contains_fast(index) {
-                if !cleared_guest && is_zero_record(&record) && heap.slot_is_null(index) {
+                if !cleared_guest && is_zero_record(&record) && null_slots.is_set(index) {
                     continue;
                 }
                 if !cleared_guest
@@ -4444,7 +4467,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 {
                     continue;
                 }
-                if Self::skip_redundant_null(heap, index, record, &pending, cleared_guest) {
+                if Self::skip_redundant_null(&null_slots, index, record, &pending, cleared_guest) {
                     continue;
                 }
             } else if let Some(stamp) = stamps.get(index) {
@@ -4495,12 +4518,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
     #[inline(always)]
     fn classify_slot<'a>(
         &'a self,
-        heap: &NativeHeap<B>,
         index: usize,
         record: [u8; 12],
         cleared_guest: bool,
         dependencies: table_clean::Dependencies,
         pending: &super::entries::Entries<([u8; 12], u64, u64)>,
+        null_slots: &super::list::NullSlots,
         stamps: &mut super::entries::Cursor<'_, MirrorStamp>,
         mirror_cache: &Option<std::cell::Ref<'_, FxHashMap<[u8; 12], mirror_cache::CachedMirror<B::Descriptor>>>>,
         resources: &mut Option<std::cell::Ref<'a, CacheMap<usize, Res<Rc<B::Texture>>>>>,
@@ -4508,6 +4531,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         saved: &mut Option<&mut quick_run::Views>,
         need_tables: bool,
         quick: &mut Vec<(usize, [u8; 12], Quick)>,
+        heap: &NativeHeap<B>,
     ) -> bool {
         let has_stamp = stamps.contains_fast(index);
         let current = if has_stamp {
@@ -4516,7 +4540,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
         } else {
             // Empty + host already null: current. Empty without null bit falls through to write once.
-            !cleared_guest && is_zero_record(&record) && heap.slot_is_null(index)
+            !cleared_guest && is_zero_record(&record) && null_slots.is_set(index)
         };
         if current {
             return true;
@@ -4535,7 +4559,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if pending_current {
             return true;
         }
-        if !has_stamp && Self::skip_redundant_null(heap, index, record, pending, cleared_guest) {
+        if !has_stamp && Self::skip_redundant_null(null_slots, index, record, pending, cleared_guest)
+        {
             return true;
         }
         let kind = self.classify_miss_kind(
