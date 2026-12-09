@@ -62,12 +62,13 @@ impl<'a, const N: usize> RootReplay<'a, N> {
         stage: usize,
         root: &'a [u8],
         statics: Option<&StaticSamplers>,
+        scratch: &mut Vec<u8>,
         send: impl FnOnce(NonNull<c_void>, usize),
     ) {
         // The pass retains each table, so this identity covers its fixed offset and GPU address.
         let key = statics.map(|table| std::ptr::from_ref(table) as usize);
         if self.needs_upload(stage, root, key) {
-            let bytes = StaticSamplers::args(statics, root);
+            let bytes = StaticSamplers::args_into(statics, root, scratch);
             send(
                 NonNull::new(bytes.as_ptr().cast_mut().cast()).unwrap(),
                 bytes.len(),
@@ -186,7 +187,8 @@ mod tests {
                 encoder.setComputePipelineState(pso);
                 // SAFETY: offset i * STRIDE leaves room for one u32. setBytes copies its input.
                 unsafe { encoder.setBuffer_offset_atIndex(Some(&out), i * STRIDE, 0) };
-                replay.bind(0, bytes, None, |ptr, len| unsafe {
+                let mut scratch = Vec::new();
+                replay.bind(0, bytes, None, &mut scratch, |ptr, len| unsafe {
                     encoder.setBytes_length_atIndex(ptr, len, ARGUMENT_BUFFER);
                 });
                 encoder.dispatchThreadgroups_threadsPerThreadgroup(one, one);

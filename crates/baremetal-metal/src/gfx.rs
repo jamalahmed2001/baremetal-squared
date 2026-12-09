@@ -1124,25 +1124,50 @@ impl Clone for RenderPipeline {
 #[derive(Clone)]
 pub(crate) struct StaticSamplers {
     table: Retained<ProtocolObject<dyn MTLBuffer>>,
+    gpu_address: [u8; 8],
     offset: usize,
     /// The table holds only their resource IDs.
     _samplers: Vec<Retained<ProtocolObject<dyn MTLSamplerState>>>,
 }
 
+fn patch_static_sampler_args<'a>(
+    offset: usize,
+    gpu_address: [u8; 8],
+    root: &'a [u8],
+    scratch: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    scratch.clear();
+    scratch.extend_from_slice(root);
+    if scratch.len() < offset + 8 {
+        scratch.resize(offset + 8, 0);
+    }
+    scratch[offset..offset + 8].copy_from_slice(&gpu_address);
+    scratch.as_slice()
+}
+
 impl StaticSamplers {
-    /// `root` with the table's address at its offset.
-    fn args<'a>(t: Option<&Self>, root: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
-        let Some(t) = t else { return root.into() };
-        let mut v = root.to_vec();
-        if v.len() < t.offset + 8 {
-            v.resize(t.offset + 8, 0);
-        }
-        v[t.offset..t.offset + 8].copy_from_slice(&t.table.gpuAddress().to_le_bytes());
-        v.into()
+    /// `root` with the table's address at its offset, reusing `scratch` when patched.
+    fn args_into<'a>(t: Option<&Self>, root: &'a [u8], scratch: &'a mut Vec<u8>) -> &'a [u8] {
+        let Some(t) = t else {
+            return root;
+        };
+        patch_static_sampler_args(t.offset, t.gpu_address, root, scratch)
     }
 
     fn table(t: Option<&Self>) -> Option<&ProtocolObject<dyn MTLResource>> {
         t.map(|t| ProtocolObject::from_ref(&*t.table))
+    }
+}
+
+/// Reusable per-encoder root-argument scratch (avoids a `to_vec` per draw/dispatch).
+#[derive(Default)]
+pub(crate) struct EncoderScratch {
+    root_scratch: Vec<u8>,
+}
+
+impl EncoderScratch {
+    fn clear(&mut self) {
+        self.root_scratch.clear();
     }
 }
 
@@ -2186,8 +2211,10 @@ impl Metal {
             }
             samplers.push(s);
         }
+        let gpu_address = table.gpuAddress().to_le_bytes();
         Ok(Some(StaticSamplers {
             table,
+            gpu_address,
             offset,
             _samplers: samplers,
         }))
@@ -2203,16 +2230,17 @@ impl Metal {
         bound_static: &mut Option<usize>,
         held: &mut Held,
         roots: &mut RootReplay<'a, 1>,
+        root_scratch: &mut Vec<u8>,
     ) {
         // ROOT_REPLAY_CACHE (default off) owns the skip; else keep ENCODE_DEDUP/Held unchanged.
         if roots.active() {
-            roots.bind(0, &root.0, statics, |ptr, len| {
+            roots.bind(0, &root.0, statics, root_scratch, |ptr, len| {
                 // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
                 unsafe { e.setBytes_length_atIndex(ptr, len, ARGUMENT_BUFFER) };
             });
         } else {
-            let root = StaticSamplers::args(statics, &root.0);
-            if !root.is_empty() && held.args_changed(0, &root) {
+            let root = StaticSamplers::args_into(statics, &root.0, root_scratch);
+            if !root.is_empty() && held.args_changed(0, root) {
                 // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
                 unsafe {
                     e.setBytes_length_atIndex(
@@ -2249,6 +2277,7 @@ impl Metal {
         heaps: EncoderHeaps<'_>,
         sent: &mut SentRender,
         roots: Option<&mut RootReplay<'a, 4>>,
+        root_scratch: &mut Vec<u8>,
     ) {
         let (root, pipeline) = (&d.root, d.pipeline);
         let mesh = pipeline.mesh.as_ref();
@@ -2259,45 +2288,51 @@ impl Metal {
             Some(roots) if roots.active() => {
                 // SAFETY: each setBytes copies the bytes before returning.
                 if mesh.is_some() {
-                    roots.bind(0, &root.0, vs, |ptr, len| unsafe {
+                    roots.bind(0, &root.0, vs, root_scratch, |ptr, len| unsafe {
                         e.setMeshBytes_length_atIndex(ptr, len, ARGUMENT_BUFFER)
                     });
                 } else {
-                    roots.bind(1, &root.0, vs, |ptr, len| unsafe {
+                    roots.bind(1, &root.0, vs, root_scratch, |ptr, len| unsafe {
                         e.setVertexBytes_length_atIndex(ptr, len, ARGUMENT_BUFFER)
                     });
                 }
                 if mesh.is_some_and(|m| m.object) {
-                    roots.bind(2, &object.0, os, |ptr, len| unsafe {
+                    roots.bind(2, &object.0, os, root_scratch, |ptr, len| unsafe {
                         e.setObjectBytes_length_atIndex(ptr, len, ARGUMENT_BUFFER)
                     });
                 }
-                roots.bind(3, &fragment.0, ps, |ptr, len| unsafe {
+                roots.bind(3, &fragment.0, ps, root_scratch, |ptr, len| unsafe {
                     e.setFragmentBytes_length_atIndex(ptr, len, ARGUMENT_BUFFER)
                 });
             }
             _ => {
-                let (root, fragment, object) = (
-                    StaticSamplers::args(vs, &root.0),
-                    StaticSamplers::args(ps, &fragment.0),
-                    StaticSamplers::args(os, &object.0),
-                );
-                // SAFETY: setBytes copies the bytes before returning.
+                // SAFETY: setBytes copies the bytes before returning; scratch is reused after each copy.
                 unsafe {
-                    if !root.is_empty() && sent.held.args_changed(if mesh.is_some() { 1 } else { 0 }, &root) {
-                        let p = NonNull::new(root.as_ptr().cast_mut().cast()).unwrap();
+                    let root_bytes = StaticSamplers::args_into(vs, &root.0, root_scratch);
+                    if !root_bytes.is_empty()
+                        && sent.held.args_changed(if mesh.is_some() { 1 } else { 0 }, root_bytes)
+                    {
+                        let p = NonNull::new(root_bytes.as_ptr().cast_mut().cast()).unwrap();
                         if mesh.is_some() {
-                            e.setMeshBytes_length_atIndex(p, root.len(), ARGUMENT_BUFFER);
+                            e.setMeshBytes_length_atIndex(p, root_bytes.len(), ARGUMENT_BUFFER);
                         } else {
-                            e.setVertexBytes_length_atIndex(p, root.len(), ARGUMENT_BUFFER);
+                            e.setVertexBytes_length_atIndex(p, root_bytes.len(), ARGUMENT_BUFFER);
                         }
                     }
-                    if mesh.is_some_and(|m| m.object) && !object.is_empty() && sent.held.args_changed(2, &object) {
-                        e.setObjectBytes_length_atIndex(NonNull::new(object.as_ptr().cast_mut().cast()).unwrap(), object.len(), ARGUMENT_BUFFER);
+                    if mesh.is_some_and(|m| m.object) {
+                        let object_bytes = StaticSamplers::args_into(os, &object.0, root_scratch);
+                        if !object_bytes.is_empty() && sent.held.args_changed(2, object_bytes) {
+                            e.setObjectBytes_length_atIndex(
+                                NonNull::new(object_bytes.as_ptr().cast_mut().cast()).unwrap(),
+                                object_bytes.len(),
+                                ARGUMENT_BUFFER,
+                            );
+                        }
                     }
-                    if !fragment.is_empty() && sent.held.args_changed(3, &fragment) {
-                        let p = NonNull::new(fragment.as_ptr().cast_mut().cast()).unwrap();
-                        e.setFragmentBytes_length_atIndex(p, fragment.len(), ARGUMENT_BUFFER);
+                    let fragment_bytes = StaticSamplers::args_into(ps, &fragment.0, root_scratch);
+                    if !fragment_bytes.is_empty() && sent.held.args_changed(3, fragment_bytes) {
+                        let p = NonNull::new(fragment_bytes.as_ptr().cast_mut().cast()).unwrap();
+                        e.setFragmentBytes_length_atIndex(p, fragment_bytes.len(), ARGUMENT_BUFFER);
                     }
                 }
             }
@@ -6254,6 +6289,9 @@ impl Metal {
         let mut held = Held::new(encode_dedup());
         // The indirect gate changes the pipeline and slots 20–25, leaving the root at slot 2.
         let mut roots = RootReplay::new();
+        let mut scratch = self.encoder_scratch.borrow_mut();
+        scratch.clear();
+        let root_scratch = &mut scratch.root_scratch;
         let mut last_heaps = None;
         for (idx, &(d, before)) in active.iter().enumerate() {
             let barrier_before = before.is_set();
@@ -6331,7 +6369,7 @@ impl Metal {
             if set_if_changed(&mut last_heaps, heaps.key()) {
                 self.keep_heaps_for_buffer(cb, heaps, attached_heaps)?;
             }
-            self.bind_root_compute(&e, &d.root, heaps, d.pipeline.1.as_ref(), &mut bound_heaps, &mut bound_static, &mut held, &mut roots);
+            self.bind_root_compute(&e, &d.root, heaps, d.pipeline.1.as_ref(), &mut bound_heaps, &mut bound_static, &mut held, &mut roots, root_scratch);
             for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
                 let r = ProtocolObject::from_ref(&*b.buf);
                 if held.use_changed(r, (MTLResourceUsage::Read | MTLResourceUsage::Write).0, 0) {
@@ -6756,6 +6794,9 @@ impl Metal {
         // What this encoder was last given: Metal keeps it across draws and pipeline changes.
         let mut sent = SentRender { held: Held::new(encode_dedup()), ..Default::default() };
         let mut roots = RootReplay::new();
+        let mut scratch = self.encoder_scratch.borrow_mut();
+        scratch.clear();
+        let root_scratch = &mut scratch.root_scratch;
         for (k, d) in rp.draws.iter().enumerate() {
             if matches!(merge_roles.get(k), Some(merge_draws::MergeRole::Member)) {
                 continue;
@@ -6935,7 +6976,7 @@ impl Metal {
                 };
                 // MERGE_DRAWS temps write ARGUMENT_BUFFER outside pass-root borrows — drop cache.
                 roots.invalidate_all();
-                self.bind_root_render(&e, &merged_draw, EncoderHeaps::for_command::<SEALED>(&merged_draw.heaps, sealed, k), &mut sent, None);
+                self.bind_root_render(&e, &merged_draw, EncoderHeaps::for_command::<SEALED>(&merged_draw.heaps, sealed, k), &mut sent, None, root_scratch);
                 let producer = producer_stages(draw_pipe.mesh.as_ref());
                 let r = ProtocolObject::from_ref(&**scratch);
                 if sent.held.use_changed(r, MTLResourceUsage::Read.0, (producer | MTLRenderStages::Fragment).0) {
@@ -6956,7 +6997,7 @@ impl Metal {
                 frame_time::count(Metric::Draws, 1);
                 continue;
             }
-            self.bind_root_render(&e, d, heaps, &mut sent, Some(&mut roots));
+            self.bind_root_render(&e, d, heaps, &mut sent, Some(&mut roots), root_scratch);
             let producer = producer_stages(d.pipeline.mesh.as_ref());
             for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
                 let (r, stages) = (ProtocolObject::from_ref(&*b.buf), producer | MTLRenderStages::Fragment);
@@ -10930,5 +10971,17 @@ mod unaligned_typed_view_tests {
         assert!(!m.write_typed_buffer(&heap, 3, &buf, at(0x1002), 64, Format::R32Uint, false));
         assert_eq!(words(3)[1], 0);
         assert_eq!(words(3)[2], 64);
+    }
+
+    #[test]
+    fn patch_static_sampler_args_reuses_scratch_and_extends_if_short() {
+        let mut scratch = Vec::new();
+        let addr = 0x1122_3344_5566_7788u64.to_le_bytes();
+        let patched = patch_static_sampler_args(4, addr, &[1, 2], &mut scratch);
+        assert_eq!(patched, &[1, 2, 0, 0, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]);
+        let cap = scratch.capacity();
+        let patched2 = patch_static_sampler_args(0, addr, &[9, 9, 9, 9, 9, 9, 9, 9], &mut scratch);
+        assert_eq!(patched2, &addr);
+        assert_eq!(scratch.capacity(), cap, "second patch reuses scratch without reallocation");
     }
 }
