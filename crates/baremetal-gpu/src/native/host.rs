@@ -373,6 +373,10 @@ pub struct NativeHost<B: DescriptorBackend> {
     note_written_fast: super::command_verify::PrepMode,
     note_written_epoch: Cell<u64>,
     note_written_scratch: RefCell<Vec<usize>>,
+    /// Reused across [`Self::materialize_typed_buffers`] drains (indices + decoded specs).
+    typed_indices_scratch: RefCell<Vec<usize>>,
+    #[allow(clippy::type_complexity)]
+    typed_decoded_scratch: RefCell<Vec<(usize, [u8; 12], Option<(u64, u32, Format, bool)>)>>,
     memory_table_fast: super::command_verify::PrepMode,
     memory_table_scratch: RefCell<Vec<u32>>,
     #[allow(clippy::type_complexity)]
@@ -798,14 +802,8 @@ fn record_read(handle: u64) -> ([u8; 12], bool) {
 /// `handle..handle + 12` (or +32 when inplace is on) is mapped readable. The title may store to it
 /// meanwhile, as it may between any two reads of the kernel path.
 pub(crate) unsafe fn record_loaded(handle: u64) -> [u8; 12] {
-    if super::inplace_entries::wanted() {
-        // SAFETY: caller's mapped range covers the full slot when inplace is on.
-        return super::inplace_entries::record_from_slot(&unsafe {
-            super::inplace_entries::load_slot(handle)
-        });
-    }
-    // SAFETY: the caller's. Volatile: the bytes are the title's, never assumed unchanged.
-    unsafe { (handle as *const [u8; 12]).read_volatile() }
+    // SAFETY: forwarded to record_loaded_with with the same caller contract.
+    unsafe { record_loaded_with(handle, super::inplace_entries::wanted()) }
 }
 
 #[cfg(target_os = "macos")]
@@ -844,13 +842,54 @@ impl<B: PresentBackend + DescriptorBackend> super::title::Title<B> {
     }
 }
 
+/// Empty descriptor record (12 zero bytes).
+pub(crate) const ZERO_RECORD: [u8; 12] = [0; 12];
+
 /// Whether two records are the same bytes: two integer compares, not a call.
 #[inline(always)]
 pub(crate) fn same_record(a: &[u8; 12], b: &[u8; 12]) -> bool {
-    let words = |r: &[u8; 12]| {
-        (u64::from_ne_bytes(r[..8].try_into().expect("8 bytes")), u32::from_ne_bytes(r[8..].try_into().expect("4 bytes")))
-    };
-    words(a) == words(b)
+    // Unaligned (u64, u32) loads — identical to byte-wise equality, no try_into/expect.
+    // SAFETY: both arrays are 12 readable bytes; unaligned integer loads are defined on ARM64/x86_64.
+    unsafe {
+        let a64 = std::ptr::read_unaligned(a.as_ptr().cast::<u64>());
+        let b64 = std::ptr::read_unaligned(b.as_ptr().cast::<u64>());
+        let a32 = std::ptr::read_unaligned(a.as_ptr().add(8).cast::<u32>());
+        let b32 = std::ptr::read_unaligned(b.as_ptr().add(8).cast::<u32>());
+        a64 == b64 && a32 == b32
+    }
+}
+
+/// `same_record(r, &ZERO_RECORD)` without materializing a temporary zero array at the call site.
+#[inline(always)]
+pub(crate) fn is_zero_record(r: &[u8; 12]) -> bool {
+    same_record(r, &ZERO_RECORD)
+}
+
+/// Whether the 12 title bytes at `ptr` equal `expected` (same predicate as [`same_record`] after a load).
+///
+/// # Safety
+/// `ptr..ptr + 12` must be mapped readable. Volatile so concurrent title stores are observed.
+#[inline(always)]
+pub(crate) unsafe fn record_eq(ptr: *const u8, expected: &[u8; 12]) -> bool {
+    // SAFETY: caller guarantees 12 readable bytes; [u8; 12] has alignment 1.
+    let got = unsafe { std::ptr::read_volatile(ptr.cast::<[u8; 12]>()) };
+    same_record(&got, expected)
+}
+
+/// [`record_loaded`] with a hoisted inplace switch (no OnceLock probe per slot).
+///
+/// # Safety
+/// Same as [`record_loaded`].
+#[inline(always)]
+pub(crate) unsafe fn record_loaded_with(handle: u64, inplace_wanted: bool) -> [u8; 12] {
+    if inplace_wanted {
+        // SAFETY: caller's mapped range covers the full slot when inplace is on.
+        return super::inplace_entries::record_from_slot(&unsafe {
+            super::inplace_entries::load_slot(handle)
+        });
+    }
+    // SAFETY: the caller's. Volatile: the bytes are the title's, never assumed unchanged.
+    unsafe { (handle as *const [u8; 12]).read_volatile() }
 }
 
 /// Descriptor bytes alone do not identify a GPU view: streaming can remap the
@@ -1023,6 +1062,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             note_written_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::NOTE_WRITTEN_FAST),
             note_written_epoch: Cell::new(1),
             note_written_scratch: RefCell::default(),
+            typed_indices_scratch: RefCell::default(),
+            typed_decoded_scratch: RefCell::default(),
             memory_table_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::MEMORY_TABLE_FAST),
             memory_table_scratch: RefCell::default(),
             retired_tables: RefCell::default(),
@@ -3064,7 +3105,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn mirror_current(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], memory: u64, epoch: u64) -> bool {
         let mirrored = heap.mirrored.borrow();
         let Some(stamp) = mirrored.get(&index) else { return false };
-        if stamp.record != record {
+        if !same_record(&stamp.record, &record) {
             return false;
         }
         self.stamp_current(stamp, memory, epoch)
@@ -3982,7 +4023,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
                 }
                 // Empty records with no stamp are current; avoid same_record call + pending lookup.
-                None => !cleared_guest && record == [0; 12],
+                // Foreign stays pending (not current here): callers observe pending_mirror.
+                None => !cleared_guest && is_zero_record(&record),
             };
             // Only consult pending when the stamp path is stale — otherwise ~40k+ wasted HashMap gets/frame.
             // Skip the get entirely when pending is empty (common after a clean ring drain).
@@ -3999,7 +4041,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if pending_current {
                     continue;
                 }
-                let kind = if record == [0; 12] {
+                let kind = if is_zero_record(&record) {
                     Quick::Nothing {
                         kind: Nothing::Empty,
                         words: Some(([0; 8], 0)),
@@ -4822,6 +4864,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn note_written(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
         let mut written = std::mem::take(&mut *self.note_written_scratch.borrow_mut());
         written.clear();
+        // Hoist OnceLock out of the per-table loop.
+        let uav_declared_only = super::textures::uav_declared_only();
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             if h.kind != HeapKind::Resource {
@@ -4829,7 +4873,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             // `BAREMETAL_UAV_DECLARED_ONLY=1`: only the entries the shader's metadata declares for
             // this table, so a neighbour it never names keeps taking the title's uploads.
-            let declared = super::textures::uav_declared_only()
+            let declared = uav_declared_only
                 .then(|| table_declared_count(slot, binding))
                 .flatten();
             let span = match declared {
@@ -5190,10 +5234,31 @@ impl<B: DescriptorBackend> NativeHost<B> {
             };
             #[cfg(target_os = "macos")]
             if loads && self.trace_mirrors { frame_time::count(Metric::RecordLoads, 1); }
-            let record_of = |index| self.scan_record(h, index, loads, (whole && !loads).then(|| {
-                let offset = (index - *at) * step;
-                &span[offset..offset + step]
-            }), guest_heap);
+            // Hoist inplace OnceLock out of the per-entry loaded path (83k slots/frame).
+            let inplace_wanted = super::inplace_entries::wanted();
+            let need_tables = h.addresses.borrow().is_some() || h.strides.borrow().is_some();
+            // Direct pointer arithmetic when loads && !guest: no scan_record/closure slice bounds.
+            let heap_start = h.start;
+            let step_u64 = step as u64;
+            let record_of = |index: usize| -> ([u8; 12], bool, Option<GuestSlot>) {
+                if loads && !guest_heap {
+                    let handle = heap_start + index as u64 * step_u64;
+                    // SAFETY: `loads` from records_readable over the live heap, index in scanned gap.
+                    let record = unsafe { record_loaded_with(handle, inplace_wanted) };
+                    (record, true, None)
+                } else {
+                    self.scan_record(
+                        h,
+                        index,
+                        loads,
+                        (whole && !loads).then(|| {
+                            let offset = (index - *at) * step;
+                            &span[offset..offset + step]
+                        }),
+                        guest_heap,
+                    )
+                }
+            };
             // One entry that needs it, mirrored: the quick path if it was classified for it.
             // `check` (#536): count before remirror. `run_quick`'s prefix path
             // remirrors without `mirror_entry`, so the note lives here.
@@ -5308,7 +5373,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let classified = self.resources_epoch.get();
                 let mode = self.quick_run.mode(trace, silent_on);
                 views.clear();
-                let need_tables = h.addresses.borrow().is_some() || h.strides.borrow().is_some();
                 let saved = (mode != mirror_cache::PrepMode::Off && need_tables).then_some(&mut views);
                 if let Some(batch) = batch
                     && let Some(ordered) = self.clean_tables.ordered_slots(table, dependencies)
@@ -5333,27 +5397,65 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 checked += (exact_from - *at) as u64;
                 self.quick.replace(quick);
             }
-            for index in exact_from..end {
-                let (record, read, guest) = record_of(index);
-                checked += 1;
-                reads_failed += u64::from(!read);
-                if self.guest_claim_or_clear(h, index, record, guest) {
-                    self.forget_guest_stamp(h, index);
-                    continue;
+            // Hoist mirrored/pending shared borrows across the fallback span; re-borrow only
+            // after a real mirror_entry (RefCell). Guest heaps keep the per-entry path.
+            if guest_heap {
+                for index in exact_from..end {
+                    let (record, read, guest) = record_of(index);
+                    checked += 1;
+                    reads_failed += u64::from(!read);
+                    if self.guest_claim_or_clear(h, index, record, guest) {
+                        self.forget_guest_stamp(h, index);
+                        continue;
+                    }
+                    let res_gen = self.resources_epoch.get();
+                    if (is_zero_record(&record) && !h.mirrored.borrow().contains_key(&index))
+                        || self.mirror_current(h, index, record, pool_gen, res_gen)
+                        || h.pending_mirror.borrow().get(&index).is_some_and(|&(rec, mem, res)| {
+                            (!crate::descriptor::is_view_record(rec)
+                                && !crate::descriptor::is_view_record(record))
+                                || (same_record(&rec, &record) && mem == pool_gen && res == res_gen)
+                        })
+                    {
+                        continue;
+                    }
+                    note_miss(index);
+                    mirror_entry(index, record, read, Quick::General, res_gen);
                 }
-                // A preceding UAV can create a twin and invalidate later SRVs in this table.
-                let res_gen = self.resources_epoch.get();
-                if (record == [0; 12] && !h.mirrored.borrow().contains_key(&index))
-                    || self.mirror_current(h, index, record, pool_gen, res_gen)
-                    || h.pending_mirror.borrow().get(&index).is_some_and(|&(rec, mem, res)| {
-                        (!crate::descriptor::is_view_record(rec) && !crate::descriptor::is_view_record(record))
-                            || (same_record(&rec, &record) && mem == pool_gen && res == res_gen)
-                    })
-                {
-                    continue;
+            } else {
+                let mut mirrored = h.mirrored.borrow();
+                let mut pending = h.pending_mirror.borrow();
+                let mut index = exact_from;
+                while index < end {
+                    let (record, read, _) = record_of(index);
+                    checked += 1;
+                    reads_failed += u64::from(!read);
+                    let res_gen = self.resources_epoch.get();
+                    let current = match mirrored.get(&index) {
+                        Some(stamp) => {
+                            same_record(&stamp.record, &record)
+                                && self.stamp_current(stamp, pool_gen, res_gen)
+                        }
+                        None => is_zero_record(&record),
+                    };
+                    let pending_ok = !current
+                        && !pending.is_empty()
+                        && pending.get(&index).is_some_and(|&(rec, mem, res)| {
+                            (!crate::descriptor::is_view_record(rec)
+                                && !crate::descriptor::is_view_record(record))
+                                || (same_record(&rec, &record) && mem == pool_gen && res == res_gen)
+                        });
+                    if current || pending_ok {
+                        index += 1;
+                        continue;
+                    }
+                    drop((mirrored, pending));
+                    note_miss(index);
+                    mirror_entry(index, record, read, Quick::General, res_gen);
+                    mirrored = h.mirrored.borrow();
+                    pending = h.pending_mirror.borrow();
+                    index += 1;
                 }
-                note_miss(index);
-                mirror_entry(index, record, read, Quick::General, res_gen);
             }
             whole_all &= whole;
             }
@@ -5429,31 +5531,43 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let memory = self.memory.generation();
         let resources_epoch = self.resources_epoch.get();
+        // Hoist OnceLock switches once per command (not per table / miss).
+        let publish = super::inplace_entries::wanted();
+        let tracing_formats = super::descriptors::tracing_formats();
         type TypedSpec = (u64, u32, Format, bool);
         type PendingTyped = (usize, [u8; 12], Option<TypedSpec>);
+        let mut indices = std::mem::take(&mut *self.typed_indices_scratch.borrow_mut());
+        let mut decoded = std::mem::take(&mut *self.typed_decoded_scratch.borrow_mut());
+        indices.clear();
+        decoded.clear();
+        let mut hits = Vec::new();
+        let mut unread = Vec::new();
         // A batch's cache misses, decoded under one lock of the view table (#13), not one lock
         // and copy of the view per entry. Cache hits come first and need no view, as before:
         // most entries hit, so decoding them all cost more than the locks it saved.
-        let decode_typed = |h: &NativeHeap<B>, indices: &[usize], explicit: bool, out: &mut Vec<PendingTyped>| {
+        let decode_typed = |h: &NativeHeap<B>,
+                            indices: &[usize],
+                            explicit: bool,
+                            out: &mut Vec<PendingTyped>,
+                            hits: &mut Vec<(usize, [u8; 12])>,
+                            unread: &mut Vec<usize>| {
             out.clear();
+            hits.clear();
+            unread.clear();
             if indices.is_empty() {
                 return;
             }
-            // One readability check and generation snapshot per heap drain, not per slot.
             let loads = self.records_readable(h);
             let step = Self::step(h.kind);
-            // Hoist mirror-cache borrow across this table's typed slots; publish after drop.
-            let publish = super::inplace_entries::wanted();
-            let mut hits = Vec::new();
-            let mut unread = Vec::new();
+            let inplace_wanted = publish;
             let read_record = |index: usize| -> Option<[u8; 12]> {
                 if index >= h.count {
-                    return Some([0; 12]);
+                    return Some(ZERO_RECORD);
                 }
                 let handle = h.start + index as u64 * step;
                 if loads {
                     // SAFETY: `loads` came from `records_readable` over the whole heap.
-                    Some(unsafe { record_loaded(handle) })
+                    Some(unsafe { record_loaded_with(handle, inplace_wanted) })
                 } else {
                     let (record, read) = record_read(handle);
                     read.then_some(record)
@@ -5463,7 +5577,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let cache = self.mirror_cache.borrow();
                 for &index in indices {
                     let Some(record) = read_record(index) else {
-                        // Unreadable title memory: not promoted, and pending again for a later draw.
                         unread.push(index);
                         continue;
                     };
@@ -5493,11 +5606,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             if !unread.is_empty() {
                 let mut pending = h.typed_pending.borrow_mut();
-                for index in unread {
+                for &index in unread.iter() {
                     pending.set(index, true, explicit);
                 }
             }
-            for (index, record) in hits {
+            for &(index, record) in hits.iter() {
                 self.publish_inplace(
                     h,
                     index,
@@ -5521,8 +5634,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 });
             }
         };
-        // Misses from decode_typed already failed cached_typed under a stable cache borrow;
-        // skip the redundant per-slot re-check before resolving.
         let promote = |h: &NativeHeap<B>, (index, record, typed): PendingTyped| {
             let Some((addr, size, format, writable)) = typed else { return };
             let resolved = self
@@ -5552,14 +5663,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         record,
                         Some(super::inplace_entries::Published::Typed),
                     );
-                } else if super::inplace_entries::wanted() {
+                } else if publish {
                     super::inplace_entries::note_fallback(
                         super::inplace_entries::Fallback::TypedFailed,
                     );
                 }
             }
         };
-        let (mut indices, mut decoded) = (Vec::new(), Vec::new());
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             if h.kind != HeapKind::Resource {
@@ -5567,12 +5677,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             let check = table_check_count(slot, binding, Self::TABLE_CHECK);
             let end = (*at + check).min(h.count);
-            if super::descriptors::tracing_formats() {
+            if tracing_formats {
                 super::descriptors::note_typed_use(h.start, *at, end, binding.map_or("?", |b| &b.name));
+            }
+            // Steady-state: no pending typed bits — skip mut borrow + empty drain (~8800 cmds/f).
+            if !h.typed_pending.borrow().has_any_in(*at..end) {
+                continue;
             }
             indices.clear();
             h.typed_pending.borrow_mut().drain_range(*at, end, &mut indices);
-            decode_typed(h, &indices, false, &mut decoded);
+            decode_typed(h, &indices, false, &mut decoded, &mut hits, &mut unread);
             for entry in decoded.drain(..) {
                 promote(h, entry);
             }
@@ -5586,11 +5700,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
         {
             indices.clear();
             h.typed_pending.borrow_mut().drain_explicit(&mut indices);
-            decode_typed(h, &indices, true, &mut decoded);
+            decode_typed(h, &indices, true, &mut decoded, &mut hits, &mut unread);
             for entry in decoded.drain(..) {
                 promote(h, entry);
             }
         }
+        *self.typed_indices_scratch.borrow_mut() = indices;
+        *self.typed_decoded_scratch.borrow_mut() = decoded;
     }
 
     /// The arguments of a translated title shader: its user-data block, then its root views.
@@ -5627,6 +5743,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         } else {
             (0, 0)
         };
+        // Hoist silent OnceLock out of the per-dword loop (#97a851474 pattern).
+        let silent_on = super::silent::on();
         if b.dwords > 0 {
             let block = args.0.len();
             let words = replay.start(&mut args, b.dwords, &b.user_data);
@@ -5659,7 +5777,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     (RootType::Descriptor, Root::View(a)) if u.dword < 2 => {
                         // The shader computes addresses from these dwords through the page table:
                         // outside every pool they read zeros (`BAREMETAL_TRACE_SILENT`).
-                        if u.dword == 0 && super::silent::on() {
+                        if u.dword == 0 && silent_on {
                             super::silent::used("root-address", &b.name, u32::from(u.slot));
                             if self.memory.mapping_at(*a).is_none() {
                                 let class = super::silent::class(*a, self.has_own_buffer(*a));
@@ -5695,7 +5813,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             }
                         };
                         // The null view pair: the shader reads zeros there (`BAREMETAL_TRACE_SILENT`).
-                        if u.dword != ROOT_VIEW_OFFSET && super::silent::on() {
+                        if u.dword != ROOT_VIEW_OFFSET && silent_on {
                             super::silent::used("root-view", &b.name, u32::from(u.slot));
                             if view == addr::pair_index(heap.count as u32, 0) {
                                 let class = super::silent::class(*a, self.has_own_buffer(*a));
