@@ -360,7 +360,6 @@ pub struct NativeHost<B: DescriptorBackend> {
     guest_stale: RefCell<Vec<usize>>,
     guest_clear: RefCell<Vec<usize>>,
     /// Scratch for remirror index materialization / parallel pre-filter candidates.
-    remirror_indices: RefCell<Vec<usize>>,
     remirror_candidates: RefCell<Vec<usize>>,
     table_clean: bool,
     /// `BAREMETAL_TABLE_CLEAN_RANGES`: a table overlapping clean entries reads only the rest.
@@ -1174,7 +1173,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if guest_loaded {
             self.classify_changes_guest_loaded(
                 heap,
-                0..end,
+                remirror_pool::Span::Range(0..end),
                 deps,
                 &mut quick,
                 None,
@@ -1256,7 +1255,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             guest_mode: PrepMode::Off,
             guest_stale: RefCell::default(),
             guest_clear: RefCell::default(),
-            remirror_indices: RefCell::default(),
             remirror_candidates: RefCell::default(),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
             table_ranges: std::env::var("BAREMETAL_TABLE_CLEAN_RANGES").as_deref() != Ok("0"),
@@ -4326,10 +4324,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Hot path for `records_readable` non-guest spans: pointer arithmetic + [`record_eq`] against
     /// stamps, no closure / slice bounds per slot. Same predicates as [`Self::classify_changes`].
+    /// Small / pool-off spans iterate `indices` directly (no `Vec` copy); large opt-in parallel
+    /// spans use [`remirror_pool`] without materializing a range as indices first.
     fn classify_changes_loaded(
         &self,
         heap: &NativeHeap<B>,
-        indices: impl IntoIterator<Item = usize>,
+        indices: remirror_pool::Span<'_>,
         dependencies: table_clean::Dependencies,
         quick: &mut Vec<(usize, [u8; 12], Quick)>,
         mut saved: Option<&mut quick_run::Views>,
@@ -4338,27 +4338,29 @@ impl<B: DescriptorBackend> NativeHost<B> {
         step: u64,
         inplace_wanted: bool,
     ) {
-        let mut index_buf = std::mem::take(&mut *self.remirror_indices.borrow_mut());
-        index_buf.clear();
-        index_buf.extend(indices);
         let mut candidates = std::mem::take(&mut *self.remirror_candidates.borrow_mut());
-        {
+        let parallel = remirror_pool::should_parallel(indices.len());
+        if parallel {
             let mirrored = heap.mirrored.borrow();
             let pending = heap.pending_mirror.borrow();
             let null_slots = heap.null_slots.borrow();
-            remirror_pool::prefilter_loaded(
-                &remirror_pool::LoadedFilter {
-                    heap_start,
-                    step,
-                    deps: dependencies,
-                    inplace_wanted,
-                    mirrored: &mirrored,
-                    null_slots: &null_slots,
-                    pending: &pending,
-                },
-                &index_buf,
-                &mut candidates,
-            );
+            let filter = remirror_pool::LoadedFilter {
+                heap_start,
+                step,
+                deps: dependencies,
+                inplace_wanted,
+                mirrored: &mirrored,
+                null_slots: &null_slots,
+                pending: &pending,
+            };
+            match &indices {
+                remirror_pool::Span::Range(range) => {
+                    remirror_pool::prefilter_loaded_range(&filter, range.clone(), &mut candidates);
+                }
+                remirror_pool::Span::Slice(slice) => {
+                    remirror_pool::prefilter_loaded(&filter, slice, &mut candidates);
+                }
+            }
         }
         let mirrored = heap.mirrored.borrow();
         let pending = heap.pending_mirror.borrow();
@@ -4369,7 +4371,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut views = None;
         let mut stamps = mirrored.cursor();
         let pending_empty = pending.is_empty();
-        for &index in &candidates {
+        let mut classify_one = |index: usize| {
             let handle = heap_start + index as u64 * step;
             // One volatile load reused on miss (avoids TOCTOU double-read).
             // SAFETY: `loads` from records_readable; index is inside the scanned gap.
@@ -4378,10 +4380,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if same_record(&record, &stamp.record)
                     && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
                 {
-                    continue;
+                    return;
                 }
             } else if Self::skip_redundant_null(&null_slots, index, record, &pending, false) {
-                continue;
+                return;
             }
             if !pending_empty
                 && pending.get(&index).is_some_and(|&(rec, mem, res)| {
@@ -4392,7 +4394,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             && res == dependencies.resources)
                 })
             {
-                continue;
+                return;
             }
             let kind = self.classify_miss_kind(
                 heap,
@@ -4406,20 +4408,38 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 need_tables,
             );
             quick.push((index, record, kind));
+        };
+        if parallel {
+            for &index in &candidates {
+                classify_one(index);
+            }
+        } else {
+            match indices {
+                remirror_pool::Span::Range(range) => {
+                    for index in range {
+                        classify_one(index);
+                    }
+                }
+                remirror_pool::Span::Slice(slice) => {
+                    for &index in slice {
+                        classify_one(index);
+                    }
+                }
+            }
         }
         drop((mirrored, pending, null_slots, resources, mirror_cache, views));
-        index_buf.clear();
         candidates.clear();
-        *self.remirror_indices.borrow_mut() = index_buf;
         *self.remirror_candidates.borrow_mut() = candidates;
     }
 
     /// Hot path for `loads && guest_heap && !inplace`: 16-byte head reads, bitset stamp probes,
     /// same claims/clears/quick as [`Self::classify_changes`].
+    /// Small / pool-off spans iterate directly (no index `Vec`); large opt-in parallel spans use
+    /// [`remirror_pool::prefilter_guest_range`] / slice prefilter without a forced copy first.
     fn classify_changes_guest_loaded(
         &self,
         heap: &NativeHeap<B>,
-        indices: impl IntoIterator<Item = usize>,
+        indices: remirror_pool::Span<'_>,
         dependencies: table_clean::Dependencies,
         quick: &mut Vec<(usize, [u8; 12], Quick)>,
         mut saved: Option<&mut quick_run::Views>,
@@ -4428,29 +4448,31 @@ impl<B: DescriptorBackend> NativeHost<B> {
         step: u64,
     ) {
         debug_assert_eq!(step, 32, "resource guest heaps use 32-byte slots");
-        let mut index_buf = std::mem::take(&mut *self.remirror_indices.borrow_mut());
-        index_buf.clear();
-        index_buf.extend(indices);
         let mut candidates = std::mem::take(&mut *self.remirror_candidates.borrow_mut());
-        {
+        let parallel = remirror_pool::should_parallel(indices.len());
+        if parallel {
             let mirrored = heap.mirrored.borrow();
             let pending = heap.pending_mirror.borrow();
             let null_slots = heap.null_slots.borrow();
             let guest = heap.guest.borrow();
-            remirror_pool::prefilter_guest(
-                &remirror_pool::GuestFilter {
-                    heap_start,
-                    step,
-                    deps: dependencies,
-                    mode: self.guest_mode,
-                    mirrored: &mirrored,
-                    guest: &guest,
-                    null_slots: &null_slots,
-                    pending: &pending,
-                },
-                &index_buf,
-                &mut candidates,
-            );
+            let filter = remirror_pool::GuestFilter {
+                heap_start,
+                step,
+                deps: dependencies,
+                mode: self.guest_mode,
+                mirrored: &mirrored,
+                guest: &guest,
+                null_slots: &null_slots,
+                pending: &pending,
+            };
+            match &indices {
+                remirror_pool::Span::Range(range) => {
+                    remirror_pool::prefilter_guest_range(&filter, range.clone(), &mut candidates);
+                }
+                remirror_pool::Span::Slice(slice) => {
+                    remirror_pool::prefilter_guest(&filter, slice, &mut candidates);
+                }
+            }
         }
         let mirrored = heap.mirrored.borrow();
         let pending = heap.pending_mirror.borrow();
@@ -4467,7 +4489,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut to_clear = std::mem::take(&mut *self.guest_clear.borrow_mut());
         to_clear.clear();
         let mode = self.guest_mode;
-        for &index in &candidates {
+        let mut classify_one = |index: usize| {
             let ptr = (heap_start + index as u64 * step) as *const u8;
             // SAFETY: `loads` from records_readable; guest_heap implies index < count.
             let head = unsafe { ptr.cast::<[u8; 16]>().read_volatile() };
@@ -4495,7 +4517,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             guest_state.mark_dirty(index);
                             stale.push(index);
                         }
-                        continue;
+                        return;
                     }
                     GuestClaim::Guest => {
                         if stamps.contains_fast(index) {
@@ -4504,7 +4526,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         } else if !pending_empty && pending.get(&index).is_some() {
                             stale.push(index);
                         }
-                        continue;
+                        return;
                     }
                     GuestClaim::ClearAndCpu => {
                         to_clear.push(index);
@@ -4525,7 +4547,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             if !stamps.contains_fast(index) {
                 if !cleared_guest && is_zero_record(&record) && null_slots.is_set(index) {
-                    continue;
+                    return;
                 }
                 if !cleared_guest
                     && !pending_empty
@@ -4537,16 +4559,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 && res == dependencies.resources)
                     })
                 {
-                    continue;
+                    return;
                 }
                 if Self::skip_redundant_null(&null_slots, index, record, &pending, cleared_guest) {
-                    continue;
+                    return;
                 }
             } else if let Some(stamp) = stamps.get(index) {
                 if same_record(&stamp.record, &record)
                     && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
                 {
-                    continue;
+                    return;
                 }
                 if !cleared_guest
                     && !pending_empty
@@ -4558,7 +4580,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 && res == dependencies.resources)
                     })
                 {
-                    continue;
+                    return;
                 }
             }
             let kind = self.classify_miss_kind(
@@ -4573,6 +4595,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 need_tables,
             );
             quick.push((index, record, kind));
+        };
+        if parallel {
+            for &index in &candidates {
+                classify_one(index);
+            }
+        } else {
+            match indices {
+                remirror_pool::Span::Range(range) => {
+                    for index in range {
+                        classify_one(index);
+                    }
+                }
+                remirror_pool::Span::Slice(slice) => {
+                    for &index in slice {
+                        classify_one(index);
+                    }
+                }
+            }
         }
         drop((mirrored, pending, null_slots, resources, mirror_cache, views, guest_state));
         for &index in &to_clear {
@@ -4583,9 +4623,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         to_clear.clear();
         *self.guest_stale.borrow_mut() = stale;
         *self.guest_clear.borrow_mut() = to_clear;
-        index_buf.clear();
         candidates.clear();
-        *self.remirror_indices.borrow_mut() = index_buf;
         *self.remirror_candidates.borrow_mut() = candidates;
     }
 
@@ -5484,6 +5522,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// shortcut: a shader that indexes the descriptor heap itself, and pixel shader writes, are
     /// not seen; add them when a title texture needs it.
     fn note_written(&self, root: &[Option<Root<B>>], binding: Option<&Binding>) {
+        // Most draws bind no resource tables; skip scratch take + loop (~8500 cmds/frame).
+        if !root.iter().any(|r| {
+            matches!(r, Some(Root::Table(h, _)) if h.kind == HeapKind::Resource)
+        }) {
+            return;
+        }
         let mut written = std::mem::take(&mut *self.note_written_scratch.borrow_mut());
         written.clear();
         // Hoist OnceLock out of the per-table loop.
@@ -6012,7 +6056,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if loads && guest_heap && !inplace_wanted {
                         self.classify_changes_guest_loaded(
                             h,
-                            indices[lo..hi].iter().copied(),
+                            remirror_pool::Span::Slice(&indices[lo..hi]),
                             dependencies,
                             &mut quick,
                             saved,
@@ -6023,7 +6067,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     } else if loads && !guest_heap {
                         self.classify_changes_loaded(
                             h,
-                            indices[lo..hi].iter().copied(),
+                            remirror_pool::Span::Slice(&indices[lo..hi]),
                             dependencies,
                             &mut quick,
                             saved,
@@ -6046,7 +6090,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 } else if loads && guest_heap && !inplace_wanted {
                     self.classify_changes_guest_loaded(
                         h,
-                        *at..end,
+                        remirror_pool::Span::Range(*at..end),
                         dependencies,
                         &mut quick,
                         saved,
@@ -6057,7 +6101,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 } else if loads && !guest_heap {
                     self.classify_changes_loaded(
                         h,
-                        *at..end,
+                        remirror_pool::Span::Range(*at..end),
                         dependencies,
                         &mut quick,
                         saved,

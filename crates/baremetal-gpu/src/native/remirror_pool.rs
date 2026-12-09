@@ -8,11 +8,12 @@ use super::super::entries::Entries;
 use super::super::list::NullSlots;
 use baremetal_backend::guest_descriptor::Slot;
 use std::cell::UnsafeCell;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock, TryLockError};
-use std::time::Duration;
 
-pub(super) const PARALLEL_THRESHOLD: usize = 512;
+/// Spans shorter than this stay on the caller (no index materialization / pool wake).
+pub(super) const PARALLEL_THRESHOLD: usize = 1024;
 const HELPERS: usize = 3;
 const SPIN_ITERS: u32 = 64;
 
@@ -24,11 +25,28 @@ pub(super) fn enabled() -> bool {
         return v;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| baremetal_core::switch::env_flag("BAREMETAL_PARALLEL_REMIRROR", true))
+    // Opt-in: default off so the single-threaded remirror baseline is the A/B control.
+    *ON.get_or_init(|| baremetal_core::switch::env_flag("BAREMETAL_PARALLEL_REMIRROR", false))
 }
 
 pub(super) fn should_parallel(span_len: usize) -> bool {
     enabled() && span_len >= PARALLEL_THRESHOLD && helpers_ready()
+}
+
+/// Index span for remirror classify: range or borrowed slice (no forced `Vec` materialization).
+pub(super) enum Span<'a> {
+    Range(Range<usize>),
+    Slice(&'a [usize]),
+}
+
+impl Span<'_> {
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Range(r) => r.len(),
+            Self::Slice(s) => s.len(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -88,6 +106,22 @@ pub(super) fn prefilter_guest(filter: &GuestFilter<'_>, indices: &[usize], out: 
     out.extend_from_slice(indices);
 }
 
+/// Range form of [`prefilter_guest`]: never materializes `start..end` as a `Vec<usize>`.
+pub(super) fn prefilter_guest_range(
+    filter: &GuestFilter<'_>,
+    range: Range<usize>,
+    out: &mut Vec<usize>,
+) {
+    out.clear();
+    if range.is_empty() {
+        return;
+    }
+    if should_parallel(range.len()) && scan_guest_range_parts(filter, range.clone(), out) {
+        return;
+    }
+    out.extend(range);
+}
+
 pub(super) fn prefilter_loaded(filter: &LoadedFilter<'_>, indices: &[usize], out: &mut Vec<usize>) {
     out.clear();
     if indices.is_empty() {
@@ -97,6 +131,22 @@ pub(super) fn prefilter_loaded(filter: &LoadedFilter<'_>, indices: &[usize], out
         return;
     }
     out.extend_from_slice(indices);
+}
+
+/// Range form of [`prefilter_loaded`]: never materializes `start..end` as a `Vec<usize>`.
+pub(super) fn prefilter_loaded_range(
+    filter: &LoadedFilter<'_>,
+    range: Range<usize>,
+    out: &mut Vec<usize>,
+) {
+    out.clear();
+    if range.is_empty() {
+        return;
+    }
+    if should_parallel(range.len()) && scan_loaded_range_parts(filter, range.clone(), out) {
+        return;
+    }
+    out.extend(range);
 }
 
 pub(super) fn prefilter_guest_serial(
@@ -193,11 +243,8 @@ fn help(pool: &'static Pool) {
         let task = {
             let mut s = pool.state();
             while s.epoch == seen {
-                let (guard, _) = pool
-                    .wake
-                    .wait_timeout(s, Duration::from_micros(50))
-                    .unwrap_or_else(|e| e.into_inner());
-                s = guard;
+                // Plain blocking wait: idle helpers must use 0% CPU (not a 50µs busy-wake).
+                s = pool.wake.wait(s).unwrap_or_else(|e| e.into_inner());
             }
             seen = s.epoch;
             s.task
@@ -400,6 +447,183 @@ fn scan_loaded_parts(filter: &LoadedFilter<'_>, indices: &[usize], out: &mut Vec
     true
 }
 
+struct GuestRangePtrs {
+    heap_start: u64,
+    step: u64,
+    deps: Dependencies,
+    mode: PrepMode,
+    mirrored: *const Entries<MirrorStamp>,
+    guest: *const GuestHeap,
+    null_slots: *const NullSlots,
+    pending: *const Pending,
+    start: usize,
+    len: usize,
+}
+unsafe impl Sync for GuestRangePtrs {}
+unsafe impl Send for GuestRangePtrs {}
+
+struct LoadedRangePtrs {
+    heap_start: u64,
+    step: u64,
+    deps: Dependencies,
+    inplace_wanted: bool,
+    mirrored: *const Entries<MirrorStamp>,
+    null_slots: *const NullSlots,
+    pending: *const Pending,
+    start: usize,
+    len: usize,
+}
+unsafe impl Sync for LoadedRangePtrs {}
+unsafe impl Send for LoadedRangePtrs {}
+
+fn scan_guest_range_parts(
+    filter: &GuestFilter<'_>,
+    range: Range<usize>,
+    out: &mut Vec<usize>,
+) -> bool {
+    let Some(pool) = pool() else {
+        return false;
+    };
+    let _busy = match pool.busy.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(TryLockError::WouldBlock) => return false,
+    };
+    let helpers = pool.helpers.load(Ordering::Acquire);
+    if helpers == 0 {
+        return false;
+    }
+    let n = helpers + 1;
+    let len = range.len();
+    let parts: Vec<PartBuf> = (0..n)
+        .map(|_| PartBuf {
+            buf: UnsafeCell::new(Vec::with_capacity(len / n + 8)),
+        })
+        .collect();
+    let ptrs = GuestRangePtrs {
+        heap_start: filter.heap_start,
+        step: filter.step,
+        deps: filter.deps,
+        mode: filter.mode,
+        mirrored: filter.mirrored,
+        guest: filter.guest,
+        null_slots: filter.null_slots,
+        pending: filter.pending,
+        start: range.start,
+        len,
+    };
+    let next_id = AtomicUsize::new(0);
+    {
+        let work = || {
+            let ptrs = &ptrs;
+            let parts = &parts;
+            let id = next_id.fetch_add(1, Ordering::Relaxed);
+            if id >= n {
+                return;
+            }
+            let (lo, hi) = partition(ptrs.len, n, id);
+            let buf = unsafe { &mut *parts[id].buf.get() };
+            buf.clear();
+            let filter = GuestFilter {
+                heap_start: ptrs.heap_start,
+                step: ptrs.step,
+                deps: ptrs.deps,
+                mode: ptrs.mode,
+                mirrored: unsafe { &*ptrs.mirrored },
+                guest: unsafe { &*ptrs.guest },
+                null_slots: unsafe { &*ptrs.null_slots },
+                pending: unsafe { &*ptrs.pending },
+            };
+            scan_guest_range(&filter, ptrs.start + lo..ptrs.start + hi, buf);
+        };
+        if !run_pool(pool, helpers, &work) {
+            return false;
+        }
+    }
+    out.clear();
+    let total: usize = (0..n)
+        .map(|i| unsafe { (*parts[i].buf.get()).len() })
+        .sum();
+    out.reserve(total);
+    for i in 0..n {
+        out.extend_from_slice(unsafe { &*parts[i].buf.get() });
+    }
+    true
+}
+
+fn scan_loaded_range_parts(
+    filter: &LoadedFilter<'_>,
+    range: Range<usize>,
+    out: &mut Vec<usize>,
+) -> bool {
+    let Some(pool) = pool() else {
+        return false;
+    };
+    let _busy = match pool.busy.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(TryLockError::WouldBlock) => return false,
+    };
+    let helpers = pool.helpers.load(Ordering::Acquire);
+    if helpers == 0 {
+        return false;
+    }
+    let n = helpers + 1;
+    let len = range.len();
+    let parts: Vec<PartBuf> = (0..n)
+        .map(|_| PartBuf {
+            buf: UnsafeCell::new(Vec::with_capacity(len / n + 8)),
+        })
+        .collect();
+    let ptrs = LoadedRangePtrs {
+        heap_start: filter.heap_start,
+        step: filter.step,
+        deps: filter.deps,
+        inplace_wanted: filter.inplace_wanted,
+        mirrored: filter.mirrored,
+        null_slots: filter.null_slots,
+        pending: filter.pending,
+        start: range.start,
+        len,
+    };
+    let next_id = AtomicUsize::new(0);
+    {
+        let work = || {
+            let ptrs = &ptrs;
+            let parts = &parts;
+            let id = next_id.fetch_add(1, Ordering::Relaxed);
+            if id >= n {
+                return;
+            }
+            let (lo, hi) = partition(ptrs.len, n, id);
+            let buf = unsafe { &mut *parts[id].buf.get() };
+            buf.clear();
+            let filter = LoadedFilter {
+                heap_start: ptrs.heap_start,
+                step: ptrs.step,
+                deps: ptrs.deps,
+                inplace_wanted: ptrs.inplace_wanted,
+                mirrored: unsafe { &*ptrs.mirrored },
+                null_slots: unsafe { &*ptrs.null_slots },
+                pending: unsafe { &*ptrs.pending },
+            };
+            scan_loaded_range(&filter, ptrs.start + lo..ptrs.start + hi, buf);
+        };
+        if !run_pool(pool, helpers, &work) {
+            return false;
+        }
+    }
+    out.clear();
+    let total: usize = (0..n)
+        .map(|i| unsafe { (*parts[i].buf.get()).len() })
+        .sum();
+    out.reserve(total);
+    for i in 0..n {
+        out.extend_from_slice(unsafe { &*parts[i].buf.get() });
+    }
+    true
+}
+
 fn run_pool(pool: &'static Pool, helpers: usize, work: &(dyn Fn() + Sync)) -> bool {
     let task = unsafe {
         std::mem::transmute::<*const (dyn Fn() + Sync + '_), *const (dyn Fn() + Sync + 'static)>(
@@ -559,6 +783,14 @@ fn scan_guest_slice(filter: &GuestFilter<'_>, indices: &[usize], out: &mut Vec<u
     }
 }
 
+fn scan_guest_range(filter: &GuestFilter<'_>, range: Range<usize>, out: &mut Vec<usize>) {
+    for index in range {
+        if guest_needs_main(filter, index) {
+            out.push(index);
+        }
+    }
+}
+
 fn loaded_needs_main(filter: &LoadedFilter<'_>, index: usize) -> bool {
     let handle = filter.heap_start + index as u64 * filter.step;
     // SAFETY: records_readable covers the scanned span.
@@ -581,6 +813,14 @@ fn loaded_needs_main(filter: &LoadedFilter<'_>, index: usize) -> bool {
 
 fn scan_loaded_slice(filter: &LoadedFilter<'_>, indices: &[usize], out: &mut Vec<usize>) {
     for &index in indices {
+        if loaded_needs_main(filter, index) {
+            out.push(index);
+        }
+    }
+}
+
+fn scan_loaded_range(filter: &LoadedFilter<'_>, range: Range<usize>, out: &mut Vec<usize>) {
+    for index in range {
         if loaded_needs_main(filter, index) {
             out.push(index);
         }
