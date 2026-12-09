@@ -415,6 +415,18 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> (Result<HostShader, String>, bool) {
+    cached_with(cache, build, container, translate, |_| {})
+}
+
+/// [`cached`], calling `unreadable` with the path after a read finds the entry unusable and
+/// before it is read again to confirm (the point where another worker may republish it).
+fn cached_with(
+    cache: &Cache,
+    build: &[u8; 32],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    unreadable: impl Fn(&std::path::Path),
+) -> (Result<HostShader, String>, bool) {
     let input = [&build[..], container].concat();
     let converter = Translate {
         translate,
@@ -428,7 +440,8 @@ fn cached(
                 break;
             }
         };
-        if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(unseal(&b)?)) {
+        let load = |path: &std::path::Path| std::fs::read(path).ok().and_then(|b| decode(unseal(&b)?));
+        if let Some(shader) = load(&path) {
             let hit = !converter.ran.load(Ordering::Relaxed);
             let (counter, what) = if hit {
                 (&HITS, "from the cache")
@@ -440,7 +453,12 @@ fn cached(
             return (shader, hit);
         }
         tracing::debug!(path = %path.display(), "unreadable shader cache entry; translating again");
-        let _ = std::fs::remove_file(&path);
+        // Entries are published by rename, so another worker may have replaced this one with a
+        // good entry since the read: remove it only if it is still unusable.
+        unreadable(&path);
+        if load(&path).is_none() {
+            let _ = std::fs::remove_file(&path);
+        }
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     ((converter.translate)(container), false)
@@ -953,6 +971,36 @@ mod tests {
             }
         }
         files
+    }
+
+    /// A worker that republishes a good entry between another's failed read and its repair
+    /// must not have it deleted.
+    #[test]
+    fn repair_keeps_an_entry_republished_after_the_failed_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [7u8; 32];
+        let runs = AtomicU64::new(0);
+        let translate = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader())
+        };
+        let _ = cached(&cache, &build, b"container", translate);
+        let path = walk(dir.path()).pop().unwrap();
+        let good = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &good[..good.len() - 1]).unwrap();
+        runs.store(0, Ordering::Relaxed);
+
+        let republish = |p: &std::path::Path| {
+            let tmp = p.with_extension("republish");
+            std::fs::write(&tmp, &good).unwrap();
+            std::fs::rename(&tmp, p).unwrap();
+        };
+        let (found, hit) = cached_with(&cache, &build, b"container", translate, republish);
+        assert_eq!(found, Ok(shader()));
+        assert!(hit, "the republished entry was deleted and translated again");
+        assert_eq!(runs.load(Ordering::Relaxed), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), good);
     }
 
     #[test]

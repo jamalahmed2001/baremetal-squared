@@ -69,6 +69,8 @@ pub mod host;
 pub(crate) use command_verify::PrepMode as GuestMode;
 #[cfg(target_os = "macos")]
 pub(crate) mod ic_trace;
+#[cfg(target_os = "macos")]
+pub(crate) mod hold_until_fence;
 pub mod list;
 #[cfg(target_os = "macos")]
 pub(crate) mod list_local;

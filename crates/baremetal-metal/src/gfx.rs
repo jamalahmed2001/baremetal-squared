@@ -3768,7 +3768,6 @@ impl Metal {
                 }
             }
             trace_done(serial, done);
-            landed(serial, queue_id, done.error().is_some());
             if let Some((s, l, enc)) = &tinfo {
                 let started = IN_FLIGHT.lock().unwrap().remove(s).map(|(t, _)| t);
                 gated_args(*s, true);
@@ -3797,6 +3796,7 @@ impl Metal {
                     }
                 }
             }
+            pause_before_paying();
             if let Some(e) = done.error() {
                 if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < if trace { 200 } else { 20 } {
                     if trace {
@@ -3813,6 +3813,9 @@ impl Metal {
             // Fills the GPU could not take, then the events behind them, failed or not (#478).
             owed.completed.store(true, std::sync::atomic::Ordering::Release);
             owed.pay_refund();
+            // Done is published last: a waiter that sees it (`work_done`) may free or reuse the
+            // title memory the writes above went to.
+            landed(serial, queue_id, done.error().is_some());
             notify_completion();
         });
         // SAFETY: the block is retained by Metal until it has run.
@@ -4076,7 +4079,6 @@ impl Metal {
             }
             trace_done(serial, done);
             let error = done.error();
-            landed(serial, queue_id, dropped || error.is_some());
             // A piece is traced as a whole command buffer is: slow ones, and what a failed one held
             // (a time-out carries no encoder states, so the label alone does not name the pass).
             if let Some(d) = &tinfo {
@@ -4103,6 +4105,7 @@ impl Metal {
                     eprintln!("metal: command buffer failed: {e:?} ({})", e.localizedDescription());
                 }
             }
+            pause_before_paying();
             if dropped || error.is_some() {
                 owed.recover();
             }
@@ -4111,6 +4114,8 @@ impl Metal {
             // up first, so an attach that races the completion sees it and pays at once.
             owed.completed.store(true, std::sync::atomic::Ordering::Release);
             owed.pay_refund();
+            // Done is published last (see the whole-buffer handler).
+            landed(serial, queue_id, dropped || error.is_some());
             notify_completion();
             })
         };
@@ -4766,6 +4771,22 @@ pub fn set_completion_wake(wake: fn()) {
 fn notify_completion() {
     if let Some(wake) = COMPLETION_WAKE.get() {
         wake();
+    }
+}
+
+/// Tests: how long a completion handler waits before it pays what its command buffer owes, so a
+/// test can look at what a waiter sees in that window.
+#[cfg(test)]
+static PAUSE_BEFORE_PAYING_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn pause_before_paying() {
+    #[cfg(test)]
+    {
+        let ms = PAUSE_BEFORE_PAYING_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if ms != 0 {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
     }
 }
 
@@ -8698,6 +8719,44 @@ mod owed_tests {
         // SAFETY: inside the region; the GPU is idle.
         unsafe { std::ptr::write_bytes(region.ptr, 0, 12 * 8) };
         check(1, 3);
+    }
+
+    /// A command buffer counts as done (`work_done`, which frees pool memory and spans) only once
+    /// its completion handler has written what it owes into title memory. The handler is held
+    /// before it pays; a dropped piece's fills must not be missing when `work_done` turns true.
+    #[test]
+    fn work_is_done_only_after_the_completion_handler_has_written_title_memory() {
+        let _shared = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let m = Metal::new().unwrap().with_passes_per_buffer(4);
+        let region = Region::new(page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        // SAFETY: inside the region; the GPU is idle.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        let q = m.create_queue().unwrap();
+        q.1.store(true, std::sync::atomic::Ordering::Relaxed);
+        let fence = m.create_fence(0).unwrap();
+        let passes: Vec<_> = (0..8u8)
+            .map(|n| Pass::Blit(vec![BlitOp::Fill { dst: (&buf, at(usize::from(n) * 8)), len: 8, value: n + 1 }]))
+            .collect();
+        PAUSE_BEFORE_PAYING_MS.store(150, std::sync::atomic::Ordering::Relaxed);
+        DROP_PIECE.with(|d| d.set(Some(1)));
+        let signals = [(&fence, 1)];
+        m.submit_passes(&q, &PassSubmission { waits: &[], passes: &passes, signals: &signals }).unwrap();
+        DROP_PIECE.with(|d| d.set(None));
+        // The dropped piece's fills are paid on the CPU in its completion handler, which is held.
+        // The later piece waits for the dropped one's release, so it stays in flight until then:
+        // one flight left means the dropped piece has been reported done.
+        let start = std::time::Instant::now();
+        while flights().len() > 1 && start.elapsed().as_secs() < 5 {
+            std::hint::spin_loop();
+        }
+        // SAFETY: inside the region.
+        let bytes = unsafe { std::slice::from_raw_parts(region.ptr, 4 * 8) }.to_vec();
+        PAUSE_BEFORE_PAYING_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(m.wait(&fence, 1, 5000), "the later piece did not run");
+        for n in 0..4 {
+            assert_eq!(&bytes[n * 8..][..8], &[n as u8 + 1; 8], "pass {n} unwritten when the piece counted as done");
+        }
     }
 
     #[test]

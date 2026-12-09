@@ -92,7 +92,12 @@ impl CleanTables {
     }
 
     pub fn contains(&self, table: Table, dependencies: Dependencies) -> bool {
-        if self.gaps(table, dependencies).is_empty() {
+        // Recycle the scratch Vec gaps() took so the next hot call reuses its capacity
+        // (`BAREMETAL_DESC_SITES=off` never reaches the across HashMap below).
+        let gaps = self.gaps(table, dependencies);
+        let empty = gaps.is_empty();
+        self.recycle(gaps);
+        if empty {
             return true;
         }
         if !self.skips.get() {
@@ -415,6 +420,33 @@ mod tests {
         let h = std::ptr::dangling::<()>();
         clean.mark((1, h, 0, 16), deps, None);
         assert!(!clean.contains((1, h, 0, 16), deps));
+    }
+
+    /// `contains` returns the gaps Vec to the scratch so `DESC_SITES=off` (skips false) does not
+    /// reallocate on every remirror probe.
+    #[test]
+    fn contains_recycles_gaps_scratch_when_skips_off() {
+        let clean = CleanTables::default();
+        let deps = Dependencies {
+            memory: 1,
+            resources: 2,
+            spans: 3,
+        };
+        let h = std::ptr::dangling::<()>();
+        let _scope = clean.begin(true, false);
+        clean.mark((1, h, 0, 8), deps, None);
+        let mut gaps = clean.gaps((1, h, 0, 64), deps);
+        assert_eq!(gaps, [(8, 64)]);
+        let cap = gaps.capacity();
+        clean.recycle(gaps);
+        assert!(clean.contains((1, h, 0, 8), deps));
+        assert!(!clean.contains((1, h, 0, 64), deps));
+        gaps = clean.gaps((1, h, 0, 64), deps);
+        assert!(
+            gaps.capacity() >= cap,
+            "contains must recycle so the next gaps() reuses capacity"
+        );
+        clean.recycle(gaps);
     }
 
     #[test]

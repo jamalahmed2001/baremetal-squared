@@ -98,12 +98,27 @@ pub(crate) fn commit_if_reserved(
     Some(unsafe { mem::commit(start as *mut u8, end - start, prot) })
 }
 
+/// Takes the reservation at `base` out of the table, under the commit lock: of any number of
+/// concurrent releases of one base, exactly one gets its length and goes on to release it.
+fn take_reservation(base: usize) -> Option<usize> {
+    let _serial = COMMIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reservations().remove(&base)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many releases [`release_reservation`] went on to make on this thread.
+    static RELEASES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Gives back a reservation `XMemVirtualAlloc` made (the title's
 /// `VirtualFree(MEM_RELEASE)` does the same through `host_posix` and [`forget_physical`]).
 pub(super) fn release_reservation(base: usize) {
-    let Some(len) = reservations().get(&base).copied() else {
+    let Some(len) = take_reservation(base) else {
         return;
     };
+    #[cfg(test)]
+    RELEASES.with(|n| n.set(n.get() + 1));
     crate::host_posix::forget_region(base);
     forget_physical(base, len);
     super::xmem_released::note("XMem reservation released", base, len);
@@ -531,6 +546,57 @@ mod tests {
         assert_eq!(query(p).state, MEM_RESERVE);
         release_reservation(p as usize);
         assert!(!pools().iter().any(|info| info.id == pool));
+    }
+
+    /// The entry is taken once: a second take of the same base finds nothing.
+    #[test]
+    fn a_reservation_is_taken_once() {
+        let p = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            GRANULE,
+            MEM_RESERVE,
+            GRAPHICS,
+            PAGE_NOACCESS,
+        );
+        assert!(!p.is_null());
+        assert_eq!(take_reservation(p as usize), Some(GRANULE));
+        assert_eq!(take_reservation(p as usize), None);
+        // Taken out of the table by hand: give the region and address space back by hand too.
+        crate::host_posix::forget_region(p as usize);
+        // SAFETY: the reservation we made above, no longer tracked.
+        unsafe { mem::release(p.cast(), GRANULE) }.expect("release");
+    }
+
+    /// Two threads freeing one base together release it once, not twice (the second release
+    /// could unmap whatever took the address in between).
+    #[test]
+    fn concurrent_releases_of_one_base_release_it_once() {
+        use std::sync::Barrier;
+        for _ in 0..200 {
+            let p = XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                GRANULE,
+                MEM_RESERVE,
+                GRAPHICS,
+                PAGE_NOACCESS,
+            );
+            assert!(!p.is_null());
+            let base = p as usize;
+            let start = Barrier::new(2);
+            let released: usize = std::thread::scope(|s| {
+                let racers: Vec<_> = (0..2)
+                    .map(|_| {
+                        s.spawn(|| {
+                            start.wait();
+                            release_reservation(base);
+                            RELEASES.with(std::cell::Cell::get)
+                        })
+                    })
+                    .collect();
+                racers.into_iter().map(|r| r.join().unwrap()).sum()
+            });
+            assert_eq!(released, 1, "base {base:#x} released {released} times");
+        }
     }
 
     #[test]

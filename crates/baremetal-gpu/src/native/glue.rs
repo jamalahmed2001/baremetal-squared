@@ -2834,7 +2834,12 @@ pub(crate) fn resource_released(res: This) {
 /// Never initializes `TITLE` and never holds `TITLE` across `RawMemory::drop` (which may call
 /// the title's `XMemFree` hook).
 pub(crate) fn release_memory(raw: crate::resource::RawMemory) {
-    let hold_pool = baremetal_core::switch_on!(baremetal_core::switches::HOLD_UNTIL_FENCE);
+    // The switch read and the pool check both stay off the title lock: only a block whose pages
+    // lie in mapped pool memory needs the host's hold (#533), so a host-heap block drops here
+    // with the hold on, as it did before the switch existed. The host re-checks the pool table
+    // under `TITLE`, so a mapping that appears in between only holds more, never less.
+    let hold_pool = baremetal_core::switch_on!(baremetal_core::switches::HOLD_UNTIL_FENCE)
+        && pools().any_mapped(raw.address(), raw.len());
     if !TITLE_READY.load(Ordering::Acquire) || (!hold_pool && !super::host::has_live_own_wraps()) {
         drop(raw);
         return;

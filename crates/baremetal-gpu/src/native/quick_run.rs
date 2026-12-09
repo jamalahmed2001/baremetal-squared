@@ -19,9 +19,10 @@ impl Switch {
         }
     }
 
-    pub(super) fn mode(&self, descriptor_trace: bool) -> PrepMode {
+    pub(super) fn mode(&self, descriptor_trace: bool, silent: bool) -> PrepMode {
         // These traces inspect the old slot through the ordered mirror callback.
-        if self.mode != PrepMode::Off && (descriptor_trace || super::super::silent::on()) {
+        // `silent` is hoisted by the remirror caller so DESC_SITES=off pays no OnceLock per table.
+        if self.mode != PrepMode::Off && (descriptor_trace || silent) {
             PrepMode::Off
         } else {
             self.mode
@@ -70,6 +71,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         promote_typed: bool,
         mut ordered: impl FnMut(Classified),
     ) -> Option<usize> {
+        // OnceLock switches are read once for the whole quick run, not per entry.
         let can_inline_cached = self.cache_mirrors
             && !self.keep_placed_srv
             && !super::super::inplace_entries::on()
@@ -145,6 +147,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let mut pool = self.last_pool.borrow_mut();
         let cache = (self.entry_mode.get() == EntryMode::On).then(|| self.entry_cache.borrow());
+        // Hoisted: Null / ImageNull fall back to ordered when inplace publish is on.
+        let inplace_wanted = super::super::inplace_entries::wanted();
         let snapshots = self.cache_mirrors.then(|| self.mirror_cache.borrow());
         let mut spans = None;
         let mut processed = 0;
@@ -247,7 +251,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 Quick::Null { fixed, key, words: _ } => {
                     // publish_inplace re-borrows mirrored/typed; keep exact equivalence via ordered.
-                    if super::super::inplace_entries::wanted() {
+                    if inplace_wanted {
                         break;
                     }
                     // One stamp lookup: already-null refresh, or cleanup decision.
@@ -316,7 +320,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                 }
                 Quick::ImageNull { key } => {
-                    if super::super::inplace_entries::wanted() {
+                    if inplace_wanted {
                         break;
                     }
                     let prev = mirrored.get(&index);

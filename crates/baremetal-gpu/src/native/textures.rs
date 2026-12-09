@@ -3842,6 +3842,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             .split_off(self.trimmed_queue.len().saturating_sub(TRIMMED_CHECKS));
         for key in keys {
             let Some((new_dropped, floor, new_desc)) = self.textures.get(&key).and_then(|t| {
+                // A fresh host texture would drop the levels the GPU wrote (#528); like a volume
+                // ([`Self::full_levels`] keeps it whole before a copy), it stays as it is.
+                if t.gpu_written {
+                    return None;
+                }
                 let d = if self.full.contains(&key) { 0 } else { unmapped_leading_mips(&t.info, &pools) };
                 (d < t.dropped)
                     .then(|| t.info.host_desc_without(d).map(|desc| (d, t.info.dropped_levels(), desc)))

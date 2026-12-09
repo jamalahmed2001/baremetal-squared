@@ -279,6 +279,79 @@ fn scanner_starts_over_for_a_render_target_made_again_under_a_released_key() {
 }
 
 #[test]
+fn copy_back_initializes_the_hash_and_preserves_later_title_writes() {
+    use crate::native::host::mirror_tests::Recording;
+    use crate::native::memory::{PoolInfo, PoolObserver};
+    use baremetal_formats::texture::{Desc, Swizzle};
+
+    let layout = Layout::new(&Desc {
+        dimension: Dimension::Tex2d,
+        width: 1,
+        height: 1,
+        depth: 1,
+        mips: 1,
+        element_bytes: 4,
+        block: 1,
+        samples: 1,
+        swizzle: Swizzle::LINEAR,
+    })
+    .unwrap();
+    let mut memory = vec![0u8; layout.size as usize];
+    let base = memory.as_mut_ptr() as usize;
+    let size = memory.len();
+    let pool = PoolInfo {
+        id: 1,
+        base,
+        len: size,
+        memory_entry: None,
+    };
+    let pools = Arc::new(PoolTable::default());
+    pools.mapped(base, size, &pool, 0);
+    let mapped_at = pools
+        .with_linear_mapping(base as u64, size as u64, |_, _, version| version)
+        .unwrap();
+    let mut t = Title::new(Recording::default(), pools);
+    let key = 1;
+    t.texture_created(
+        key,
+        TextureInfo {
+            dimension: Dimension::Tex2d,
+            format: 41,
+            width: 1,
+            height: 1,
+            depth_or_layers: 1,
+            flags: RENDER_TARGET | UNORDERED_ACCESS,
+            layout,
+            memory: base as *const u8,
+            size,
+        },
+    );
+    assert!(t.realize(key));
+    assert_eq!(t.textures[&key].last, None);
+    let target = BackTarget {
+        key,
+        serial: t.textures[&key].serial,
+        mapped_at,
+    };
+
+    t.host.backend.texture_readback = Some(vec![0x31; 4]);
+    t.write_back(target);
+    let first_copy = memory.clone();
+    let first_hash = t.textures[&key].last;
+
+    memory.fill(0x5a);
+    t.host.backend.texture_readback = Some(vec![0x62; 4]);
+    t.write_back(target);
+    let last = t.textures[&key].last;
+    t.texture_released(key);
+
+    assert_eq!(first_copy[..4], [0x31; 4]);
+    assert_eq!(first_hash, Some(crate::native::content_hash::hash(&first_copy)));
+    assert!(memory.iter().all(|&b| b == 0x5a));
+    assert_eq!(last, first_hash);
+}
+
+#[test]
 fn water_readback_selects_the_four_windows_texture_kinds() {
     use baremetal_formats::texture::{Desc, Swizzle};
 

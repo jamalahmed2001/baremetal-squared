@@ -508,6 +508,13 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// The colour textures that can be render pass attachments ([`Self::register_attachable`]):
     /// what an unordered access clear can clear.
     clearable: RefCell<CacheSet<usize>>,
+    /// #533: pool-backed blocks held from the title's allocator until the fence of their release
+    /// (`BAREMETAL_HOLD_UNTIL_FENCE`), in their own fence-ordered queue
+    /// ([`hold_until_fence::FenceHolds`]) so a title-lock drop that reclaims memory pays one
+    /// fence check, not a walk of every held block. Declared before [`Self::held_memory`], whose
+    /// `Drop` frees what it can first.
+    #[cfg(target_os = "macos")]
+    fence_holds: RefCell<super::hold_until_fence::FenceHolds>,
     /// Host-memory allocations whose `Memory::drop` arrived while overlapping `own_buffer` wraps
     /// were still live in Metal. Declared last so all host-held buffers, caches, and heaps drop
     /// before [`HeldMemories::drop`] frees any backing memory.
@@ -1081,6 +1088,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             twin_remirror: RefCell::default(),
             twin_copies: std::cell::Cell::new(0),
             clearable: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            fence_holds: RefCell::default(),
             #[cfg(target_os = "macos")]
             held_memory: RefCell::default(),
             #[cfg(target_os = "macos")]
@@ -3243,6 +3252,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
         } else {
             None
         };
+        if waits.is_empty() {
+            // #533: a pool-backed block with no wrap of its own waits in its own fence-ordered
+            // queue, where the front's fence decides for everything: the walk of every held
+            // block this queue used to join cost the first A/B of this change (PR #836) about
+            // 39% of a world frame. A block with overlapping wraps keeps the `HeldMemory` path,
+            // whose `pool_mark` makes the same fence part of its wait.
+            return match pool_mark {
+                Some(mark) if !self.backend.work_done(mark) => {
+                    self.fence_holds.borrow_mut().push(raw, mark);
+                    None
+                }
+                _ => Some(raw),
+            };
+        }
         let entry = HeldMemory {
             memory: raw,
             waits,
@@ -3261,11 +3284,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
     #[cfg(target_os = "macos")]
     pub(crate) fn take_ready_memory(&self) -> Vec<crate::resource::RawMemory> {
         self.refresh_pending_own();
+        // #533: the pool holds first, decided by the front's fence alone; only a wrap-carrying
+        // block remains for the per-entry scan below.
+        let mut ready = self
+            .fence_holds
+            .borrow_mut()
+            .take_ready(|mark| self.backend.work_done(mark));
         let mut held = self.held_memory.borrow_mut();
         if held.0.is_empty() {
-            return Vec::new();
+            return ready;
         }
-        let mut ready = Vec::new();
         let mut keep = Vec::with_capacity(held.0.len());
         for entry in held.0.drain(..) {
             if entry.is_ready(&self.backend) {
@@ -5005,8 +5033,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let _remirror = Timer::counted(Metric::Remirror, Metric::Remirrors);
         self.clear_inplace_keeps_if_memory_moved();
         let pool_gen = self.memory.generation();
-        // `BAREMETAL_TRACE_DESCRIPTORS`: each entry mirrored again counted by why (#15).
+        // Hoist OnceLock / switch lookups out of the per-table and per-entry loops: with
+        // `BAREMETAL_DESC_SITES=off` these must not pay even an atomic load per entry (#536).
         let trace = super::descriptor_trace::on();
+        let silent_on = super::silent::on();
+        let inplace_on = super::inplace_entries::on();
+        let inplace_checking = super::inplace_entries::checking();
+        let heap_trace = heap_set_trace();
+        let sites_announce = self.desc_sites.announce();
+        let sites_skip = self.desc_sites.skip_scans();
+        let sites_check = self.desc_sites == desc_sites::Mode::Check;
         let program = binding.map_or("no binding", |b| &*b.name);
         let promote_typed = binding
             .is_some_and(|b| b.typed_buffers || b.ps.as_ref().is_some_and(|p| p.typed_buffers));
@@ -5033,7 +5069,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 super::descriptor_trace::needed(h.start, (*at, needed_end));
             }
             let mut past = trace.then(Vec::new);
-            if heap_set_trace().is_some() {
+            if heap_trace.is_some() {
                 let frame = (crate::frame::current() as u32).saturating_add(1);
                 let mut used = h.used.borrow_mut();
                 if used.len() < end {
@@ -5068,8 +5104,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 continue;
             }
             let live = !matches!(h.records.get(), super::list::Records::Released);
-            // Write generations of this span, read *before* any record (#536).
-            let announce = self.desc_sites.announce().then(|| {
+            // Write generations of this span, read *before* any record (#536). Off: no HashMap.
+            let announce = sites_announce.then(|| {
                 (
                     desc_sites::SpanGens::new(h.writes.get(), *at, end, step as u64),
                     self.clean_tables.across_gens(table),
@@ -5077,10 +5113,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             });
             // Across-submission skip when DESC_SITES=1 and generations still hold
             // (within-submission range marks still go through gaps below for seen_tables).
-            if live
-                && self.desc_sites.skip_scans()
-                && self.clean_tables.contains(table, dependencies)
-            {
+            if live && sites_skip && self.clean_tables.contains(table, dependencies) {
                 let mut probe = self.clean_tables.gaps(table, dependencies);
                 let across_only = !probe.is_empty();
                 self.clean_tables.recycle(probe);
@@ -5125,7 +5158,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             };
             // `check` (#536): what this scan finds against what the announces
             // would have done with the table.
-            if self.desc_sites == desc_sites::Mode::Check
+            if sites_check
                 && let (Some(scan), Some(previous)) = (&snapshot, &previous)
             {
                 desc_sites::note_announced_chunks(scan.announced_since(previous));
@@ -5165,7 +5198,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // `check` (#536): count before remirror. `run_quick`'s prefix path
             // remirrors without `mirror_entry`, so the note lives here.
             let note_miss = |index: usize| {
-                if self.desc_sites == desc_sites::Mode::Check
+                if sites_check
                     && let (Some(scan), Some(previous)) = (&snapshot, &previous)
                     && !scan.wrote_entry_since(previous, index, step)
                 {
@@ -5183,11 +5216,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         past.push(index);
                     }
                 }
-                if super::silent::on() {
+                if silent_on {
                     super::silent::used("table-view", program, slot as u32);
                 }
                 // Capture title words before remirror/publish so =check compares the carried entry.
-                let check_slot = super::inplace_entries::checking().then(|| {
+                let check_slot = inplace_checking.then(|| {
                     if loads {
                         // SAFETY: table span is records_readable.
                         unsafe { super::inplace_entries::load_slot(handle) }
@@ -5199,7 +5232,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         super::inplace_entries::read_slot(handle)
                     }
                 });
-                if super::inplace_entries::on() {
+                if inplace_on {
                     let slot = check_slot.clone().unwrap_or_else(|| {
                         if loads {
                             // SAFETY: table span is records_readable.
@@ -5246,7 +5279,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         complete = false;
                         tracing::debug!(error = %e, handle = format!("{handle:#x}"), "a table entry was not mirrored at submission");
                         // The entry keeps its old view for this submission (`BAREMETAL_TRACE_SILENT`).
-                        if super::silent::on() {
+                        if silent_on {
                             super::silent::note("table-view", program, slot as u32, handle, "entry");
                         }
                     }
@@ -5273,7 +5306,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let mut quick = self.quick.take();
                 quick.clear();
                 let classified = self.resources_epoch.get();
-                let mode = self.quick_run.mode(trace);
+                let mode = self.quick_run.mode(trace, silent_on);
                 views.clear();
                 let need_tables = h.addresses.borrow().is_some() || h.strides.borrow().is_some();
                 let saved = (mode != mirror_cache::PrepMode::Off && need_tables).then_some(&mut views);

@@ -350,12 +350,15 @@ struct FenceEpoch {
     first_target: u64,
     last_target: u64,
     waiters: Vec<u64>,
+    /// Raw values below this were set before a CPU rewind kept this epoch for its pending GPU
+    /// signals: they are not the fence's value any more (#528).
+    min_raw: u64,
 }
 
 impl FenceEpoch {
     fn landed_value(&self) -> Option<u64> {
         let raw = self.event.signaledValue();
-        if raw < self.offset {
+        if raw < self.offset || raw < self.min_raw {
             return None;
         }
         if raw >= (1 << 62) {
@@ -431,6 +434,7 @@ impl Fence {
             first_target: initial,
             last_target: initial,
             waiters: Vec::new(),
+            min_raw: 0,
         });
         Fence(
             event,
@@ -468,6 +472,7 @@ impl Fence {
                 first_target: value,
                 last_target: value,
                 waiters: Vec::new(),
+                min_raw: 0,
             });
         } else {
             let ep = s.epochs.back_mut().unwrap();
@@ -1679,19 +1684,41 @@ impl ComputeBackend for Metal {
             ep.last_target = ep.last_target.max(value);
             ep.waiters.retain(|&w| w > value);
         } else {
-            while !s.epochs.is_empty() {
-                s.retire_active_waiters();
-                s.epochs.pop_back();
+            // The CPU sets the fence to `value` now. An epoch whose event a queued GPU signal
+            // has yet to reach keeps living behind it: that signal lands later and its waiters
+            // wake on it (#528). The rest, landed or not, are replaced.
+            let old = std::mem::take(&mut s.epochs);
+            let mut kept = std::collections::VecDeque::new();
+            for mut ep in old {
+                let pending = ep.event.signaledValue() < ep.last_target.saturating_add(ep.offset);
+                if pending {
+                    ep.min_raw = ep.event.signaledValue().saturating_add(1);
+                    for want in std::mem::take(&mut ep.waiters) {
+                        let raw = want.saturating_add(ep.offset);
+                        if want <= value {
+                            s.carry_waiters.push((ep.event.clone(), raw, want));
+                        } else {
+                            ep.waiters.push(want);
+                        }
+                    }
+                    kept.push_back(ep);
+                } else {
+                    s.epochs.push_back(ep);
+                    s.retire_active_waiters();
+                    s.epochs.clear();
+                }
             }
+            s.epochs = kept;
             if let Some(ev) = self.dev.newSharedEvent() {
                 let ev = crate::gfx::track_event(ev);
                 ev.setSignaledValue(value);
-                s.epochs.push_back(FenceEpoch {
+                s.epochs.push_front(FenceEpoch {
                     event: ev,
                     offset: 0,
                     first_target: value,
                     last_target: value,
                     waiters: Vec::new(),
+                    min_raw: 0,
                 });
             }
         }
@@ -2241,5 +2268,27 @@ mod tests {
         m.signal(&gate, 1);
         assert!(m.wait(&done, 1, 5000), "carried waiter did not wake on Signal(1)");
         assert!((0..N).all(|i| mem.get(2, i) == ((i as u32 + 2) * 5 + 3) * 2));
+    }
+
+    /// A CPU `Signal` that rewinds a fence must not drop the epoch a queued GPU signal targets:
+    /// the waiter on that value still wakes when the GPU signal lands (#528).
+    #[test]
+    fn cpu_rewind_keeps_epochs_pending_gpu_signals_target() {
+        let Some(m) = backend() else { return };
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let qa = m.create_queue().unwrap();
+        let (gate, fence) = (m.create_fence(0).unwrap(), m.create_fence(1).unwrap());
+        let p = m.create_compute_pipeline(AFFINE).unwrap();
+        let mem = Mem::new(&m);
+        mem.set(0, |i| i as u32);
+        mem.set(1, |_| 0);
+        let a_work = [step(&m, &p, &mem, (0, 1), (1, 0))];
+        m.submit(&qa, &Submission { waits: &[(&gate, 1)], dispatches: &a_work, signals: &[(&fence, 5)] }).unwrap();
+        m.signal(&fence, 0);
+        assert_eq!(m.completed(&fence), 0, "CPU rewind");
+        assert!(!m.wait(&fence, 5, 30), "Wait(5) satisfied before the GPU signal");
+        m.signal(&gate, 1);
+        assert!(m.wait(&fence, 5, 5000), "waiter on 5 lost its epoch to the CPU rewind");
+        assert_eq!(m.completed(&fence), 5);
     }
 }
