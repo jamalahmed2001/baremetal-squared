@@ -91,6 +91,10 @@ pub(crate) struct Order<'a> {
     single: Option<(MtlFence, Cell<bool>)>,
     prev_wave: RefCell<Vec<MtlFence>>,
     curr_wave: RefCell<Vec<MtlFence>>,
+    /// Wave-mode: `prev_wave` fences were published only by render encoders.
+    prev_wave_render_only: Cell<bool>,
+    /// Wave-mode current wave / single-fence last signal is render-only (empty starts true).
+    curr_wave_render_only: Cell<bool>,
 }
 
 impl<'a> Order<'a> {
@@ -100,6 +104,8 @@ impl<'a> Order<'a> {
             single: (!fence_on_barrier).then(|| dev.newFence().map(|f| (f, Cell::new(false)))).flatten(),
             prev_wave: RefCell::new(Vec::new()),
             curr_wave: RefCell::new(Vec::new()),
+            prev_wave_render_only: Cell::new(false),
+            curr_wave_render_only: Cell::new(true),
         }
     }
 
@@ -114,6 +120,8 @@ impl<'a> Order<'a> {
         let mut prev = self.prev_wave.borrow_mut();
         prev.clear();
         std::mem::swap(&mut *prev, &mut *curr);
+        self.prev_wave_render_only.set(self.curr_wave_render_only.get());
+        self.curr_wave_render_only.set(true);
         true
     }
 
@@ -123,6 +131,12 @@ impl<'a> Order<'a> {
         }
         self.prev_wave.borrow_mut().clear();
         self.curr_wave.borrow_mut().clear();
+        self.prev_wave_render_only.set(false);
+        self.curr_wave_render_only.set(true);
+    }
+
+    fn mark_wave_non_render(&self) {
+        self.curr_wave_render_only.set(false);
     }
 
     fn wait_compute(&self, e: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
@@ -138,6 +152,7 @@ impl<'a> Order<'a> {
     }
 
     fn update_compute(&self, e: &ProtocolObject<dyn MTLComputeCommandEncoder>) -> bool {
+        self.mark_wave_non_render();
         if let Some((f, started)) = &self.single {
             e.updateFence(f);
             started.set(true);
@@ -164,6 +179,7 @@ impl<'a> Order<'a> {
     }
 
     fn update_blit(&self, e: &ProtocolObject<dyn MTLBlitCommandEncoder>) {
+        self.mark_wave_non_render();
         if let Some((f, started)) = &self.single {
             e.updateFence(f);
             started.set(true);
@@ -175,8 +191,17 @@ impl<'a> Order<'a> {
         }
     }
 
-    fn wait_render(&self, e: &ProtocolObject<dyn MTLRenderCommandEncoder>) {
-        let stages = MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh;
+    fn render_wait_stages(&self, allow_frag: bool) -> MTLRenderStages {
+        let signal_render_only = if self.single.is_some() {
+            self.curr_wave_render_only.get()
+        } else {
+            self.prev_wave_render_only.get()
+        };
+        rr_frag_wait_stages(rr_frag_wait_enabled(), signal_render_only, allow_frag)
+    }
+
+    fn wait_render(&self, e: &ProtocolObject<dyn MTLRenderCommandEncoder>, allow_frag: bool) {
+        let stages = self.render_wait_stages(allow_frag);
         if let Some((f, started)) = &self.single {
             if started.get() {
                 e.waitForFence_beforeStages(f, stages);
@@ -192,13 +217,43 @@ impl<'a> Order<'a> {
         if let Some((f, started)) = &self.single {
             e.updateFence_afterStages(f, MTLRenderStages::Fragment);
             started.set(true);
+            self.curr_wave_render_only.set(true); // single fence: next wait sees last signal type
             return;
         }
+        // Wave mode: leave render_only as-is (cleared only by compute/blit in this wave).
         if let Some(f) = self.dev.newFence() {
             e.updateFence_afterStages(&f, MTLRenderStages::Fragment);
             self.curr_wave.borrow_mut().push(f);
         }
     }
+}
+
+fn rr_frag_wait_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_RR_FRAG_WAIT").as_deref() == Ok("1"))
+}
+
+fn rr_frag_wait_stages(enabled: bool, signal_render_only: bool, allow_frag: bool) -> MTLRenderStages {
+    if enabled && signal_render_only && allow_frag {
+        MTLRenderStages::Fragment
+    } else {
+        MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh
+    }
+}
+
+fn draw_blocks_rr_frag_wait(d: &Draw<'_, Metal>) -> bool {
+    if d.indirect.is_some() || d.count.is_some() || !d.resources.is_empty() {
+        return true;
+    }
+    let access = &d.heap_access;
+    if access.all_stages & STAGE_FIRST != 0 {
+        return true;
+    }
+    access.ranges.iter().any(|r| !r.fragment && r.start < r.end)
+}
+
+fn render_allows_rr_frag_wait(rp: &RenderPass<'_, Metal>) -> bool {
+    rp.draws.iter().all(|d| !draw_blocks_rr_frag_wait(d))
 }
 
 type Ordering<'a> = Option<&'a Order<'a>>;
@@ -6748,7 +6803,7 @@ impl Metal {
             )
         })?);
         if let Some(o) = order {
-            o.wait_render(&e);
+            o.wait_render(&e, render_allows_rr_frag_wait(rp));
         }
         if let Some(f) = &gate_fence {
             e.waitForFence_beforeStages(f, MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh);
@@ -8217,6 +8272,202 @@ mod render_target_tests {
 }
 
 #[cfg(test)]
+mod rr_frag_wait_tests {
+    use super::*;
+    use crate::backend::{HeapAccess, HeapRange, STAGE_FIRST, STAGE_FRAGMENT};
+    use objc2_foundation::NSString;
+
+    fn vert_mesh_obj() -> MTLRenderStages {
+        MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh
+    }
+
+    fn frag_only_access() -> HeapAccess<'static> {
+        HeapAccess {
+            all_stages: 0,
+            all_writes: false,
+            ranges: &[],
+            ranges_complete: true,
+            guest_descriptors: false,
+            buffer_only: true,
+            writes_textures: false,
+        }
+    }
+
+    fn stub_pipeline(metal: &Metal) -> RenderPipeline {
+        let library = metal
+            .dev
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(
+                    r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            vertex float4 v(uint i [[vertex_id]]) {
+                return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0.0, 1.0);
+            }
+            fragment float4 f() { return float4(0.0, 1.0, 0.0, 1.0); }
+        "#,
+                ),
+                None,
+            )
+            .expect("compile stub shaders");
+        let desc = MTLRenderPipelineDescriptor::new();
+        let vertex = library.newFunctionWithName(&NSString::from_str("v")).unwrap();
+        let fragment = library.newFunctionWithName(&NSString::from_str("f")).unwrap();
+        desc.setVertexFunction(Some(&vertex));
+        desc.setFragmentFunction(Some(&fragment));
+        // SAFETY: colour attachment 0 exists on a fresh descriptor.
+        unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) }
+            .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        RenderPipeline {
+            pso: metal.dev.newRenderPipelineStateWithDescriptor_error(&desc).unwrap(),
+            depth: None,
+            cull: Some(MTLCullMode::None),
+            raster: Raster::default(),
+            stencil: false,
+            targetless: false,
+            mesh: None,
+            object_static: None,
+            vs_static: None,
+            ps_static: None,
+            merged: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn sample_draw<'a>(
+        pipeline: &'a RenderPipeline,
+        buf: Option<&'a Buffer>,
+        access: HeapAccess<'a>,
+        indirect: bool,
+    ) -> Draw<'a, Metal> {
+        Draw {
+            pipeline,
+            topology: Topology::Triangles,
+            state: DrawState::default(),
+            root: RootArgs::default(),
+            fragment_root: None,
+            object_root: None,
+            heaps: Heaps::default(),
+            heap_access: access,
+            resources: vec![],
+            vertex_buffers: vec![],
+            index_buffer: None,
+            call: DrawCall::Arrays {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            indirect: indirect.then(|| (buf.expect("indirect needs a buffer"), std::ptr::null())),
+            count: None,
+        }
+    }
+
+    #[test]
+    fn rr_frag_wait_render_after_render_fragment_only_reads_choose_fragment_when_enabled() {
+        let m = Metal::new().unwrap();
+        let pipe = stub_pipeline(&m);
+        let d = sample_draw(&pipe, None, frag_only_access(), false);
+        assert!(!draw_blocks_rr_frag_wait(&d));
+        assert!(render_allows_rr_frag_wait(&RenderPass {
+            color: vec![],
+            depth: None,
+            draws: vec![d],
+            barrier_before: false,
+        }));
+        assert_eq!(rr_frag_wait_stages(true, true, true), MTLRenderStages::Fragment);
+    }
+
+    #[test]
+    fn rr_frag_wait_render_after_compute_or_indirect_or_vertex_heap_stays_vertex_stages() {
+        assert_eq!(
+            rr_frag_wait_stages(true, false, true),
+            vert_mesh_obj(),
+            "render-after-compute/blit signal stays at vertex/object/mesh"
+        );
+        let m = Metal::new().unwrap();
+        let pipe = stub_pipeline(&m);
+        let region = crate::mem::Region::new(256, None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let indirect = sample_draw(&pipe, Some(&buf), frag_only_access(), true);
+        assert!(draw_blocks_rr_frag_wait(&indirect));
+        assert_eq!(
+            rr_frag_wait_stages(true, true, !draw_blocks_rr_frag_wait(&indirect)),
+            vert_mesh_obj()
+        );
+        let vert_range = [HeapRange {
+            start: 0,
+            end: 4,
+            writes: false,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let vertex_heap = sample_draw(
+            &pipe,
+            None,
+            HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                ranges: &vert_range,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: false,
+            },
+            false,
+        );
+        assert!(draw_blocks_rr_frag_wait(&vertex_heap));
+        let unbounded_first = sample_draw(
+            &pipe,
+            None,
+            HeapAccess {
+                all_stages: STAGE_FIRST | STAGE_FRAGMENT,
+                all_writes: true,
+                ranges: &[],
+                ranges_complete: false,
+                guest_descriptors: false,
+                buffer_only: false,
+                writes_textures: true,
+            },
+            false,
+        );
+        assert!(draw_blocks_rr_frag_wait(&unbounded_first));
+    }
+
+    #[test]
+    fn rr_frag_wait_default_off_always_keeps_vertex_object_mesh() {
+        assert_eq!(rr_frag_wait_stages(false, true, true), vert_mesh_obj());
+        assert_eq!(rr_frag_wait_stages(false, false, false), vert_mesh_obj());
+    }
+
+    #[test]
+    fn rr_frag_wait_barrier_tracks_prev_wave_render_only() {
+        let m = Metal::new().unwrap();
+        let order = Order::new(&m.dev, true);
+        order.curr_wave.borrow_mut().push(m.dev.newFence().unwrap());
+        assert!(order.curr_wave_render_only.get());
+        assert!(order.barrier());
+        assert!(order.prev_wave_render_only.get());
+        assert!(order.curr_wave_render_only.get());
+
+        order.curr_wave.borrow_mut().push(m.dev.newFence().unwrap());
+        order.mark_wave_non_render();
+        assert!(order.barrier());
+        assert!(!order.prev_wave_render_only.get());
+        assert_eq!(order.render_wait_stages(true), vert_mesh_obj());
+
+        order.curr_wave.borrow_mut().push(m.dev.newFence().unwrap());
+        assert!(order.barrier());
+        assert!(order.prev_wave_render_only.get());
+        let stages = order.render_wait_stages(true);
+        if rr_frag_wait_enabled() {
+            assert_eq!(stages, MTLRenderStages::Fragment);
+        } else {
+            assert_eq!(stages, vert_mesh_obj());
+        }
+    }
+}
+
+#[cfg(test)]
 mod owed_tests {
     use super::*;
     use crate::backend::ComputeBackend;
@@ -8242,6 +8493,8 @@ mod owed_tests {
         order.barrier();
         assert!(order.prev_wave.borrow().iter().any(|f| Retained::as_ptr(f) == ptr));
         assert!(order.curr_wave.borrow().is_empty());
+        assert!(order.prev_wave_render_only.get());
+        assert!(order.curr_wave_render_only.get());
     }
 
     /// `BAREMETAL_PASS_TIMING`: each pass of a submission is timed on the GPU and kept under its key;
