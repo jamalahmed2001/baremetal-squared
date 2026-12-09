@@ -292,6 +292,8 @@ super::switches! {
     // Expires 14 days after merge (#46).
     GUEST_DESCRIPTORS: Enum = "0", Gpu, Experimental, Value,
         "1: buffer views carry their console descriptor in the heap slot for a GPU pass; verify: check with the CPU mirror (#46)";
+    GPU_DESC_TRANSLATE: Enum = "0", Gpu, Experimental, Value,
+        "1: GPU remirror of inline-CBV/null/foreign title heap slots; verify: compare with CPU remirror (default off)";
     GUESS_BLEND_ONLY: Bool = "off", Gpu, Diagnostic, Set,
         "Guessed pipeline state takes only the blend from the register image; the rest stays guessed", requires GUESS_GRAPHICS;
     EXPOSURE_REALTIME: Bool = "off", Gpu, Experimental, OnlyOne,

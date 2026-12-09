@@ -153,3 +153,48 @@ pub struct GuestFeedback {
     pub cpu_pending: Vec<GuestEntry>,
     pub differences: Vec<GuestDifference>,
 }
+
+/// One title-memory run backed by a Metal pool buffer, for GPU descriptor translate.
+/// Sorted by `title_va`; non-overlapping; `metal_gpu_va` is the GPU address of `title_va`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolMapEntry {
+    pub title_va: u64,
+    pub len: u64,
+    pub metal_gpu_va: u64,
+}
+
+const _: () = assert!(size_of::<PoolMapEntry>() == 24);
+
+/// Candidate slots for [`crate`] GPU descriptor translate (Stage 2).
+pub enum GpuDescSlots<'a> {
+    /// Contiguous `[base, base + count)`.
+    Range { base: u32, count: u32 },
+    /// Compact absolute heap indices (one tid per index).
+    Indices(&'a [u32]),
+}
+
+impl GpuDescSlots<'_> {
+    pub fn count(&self) -> u32 {
+        match *self {
+            Self::Range { count, .. } => count,
+            Self::Indices(ix) => ix.len() as u32,
+        }
+    }
+
+    pub fn base_slot(&self) -> u32 {
+        match *self {
+            Self::Range { base, .. } => base,
+            Self::Indices(_) => 0,
+        }
+    }
+}
+
+/// Feedback from a completed GPU descriptor translate (verify / async fallback).
+#[derive(Default, Debug)]
+pub struct GpuDescFeedback {
+    /// Candidate positions (`tid`) whose `fallback_mask` bit was set.
+    pub fallback: Vec<u32>,
+    pub matched: u64,
+    pub differs: u64,
+}
