@@ -472,10 +472,15 @@ impl OwnedPassPacket {
             .passes
             .iter()
             .map(|pass| match pass {
-                OwnedPass::Compute(commands) => commands
-                    .iter()
-                    .map(|d| d.dispatch(objects, &mut root_pool))
-                    .collect(),
+                OwnedPass::Compute(commands) => {
+                    let mut cmds = Vec::with_capacity(commands.len());
+                    cmds.extend(
+                        commands
+                            .iter()
+                            .map(|d| d.dispatch(objects, &mut root_pool)),
+                    );
+                    cmds
+                }
                 _ => Vec::new(),
             })
             .collect();
@@ -859,10 +864,13 @@ impl Arguments {
         if self.resources.1 == 0 {
             return Vec::new();
         }
-        slab_slice(&objects.res_slab, self.resources)
-            .iter()
-            .map(|&index| &objects.buffers[index])
-            .collect()
+        let mut out = Vec::with_capacity(self.resources.1 as usize);
+        out.extend(
+            slab_slice(&objects.res_slab, self.resources)
+                .iter()
+                .map(|&index| &objects.buffers[index]),
+        );
+        out
     }
 
     fn indirect<'a>(&self, objects: &'a Objects) -> Option<(&'a Buffer, *const u8)> {
@@ -919,6 +927,11 @@ struct OwnedDraw {
 impl OwnedDraw {
     fn draw<'a>(&'a self, objects: &'a Objects, pool: &mut Vec<Vec<u8>>) -> Draw<'a, Metal> {
         let args = &self.arguments;
+        let mut vertex_buffers = Vec::with_capacity(self.vertex_buffers.len());
+        vertex_buffers.extend(self.vertex_buffers.iter().map(|&(slot, at)| {
+            let (buffer, address) = objects.buffer(at);
+            (slot, buffer, address)
+        }));
         Draw {
             pipeline: &objects.render[self.pipeline],
             topology: self.topology,
@@ -933,17 +946,7 @@ impl OwnedDraw {
             heaps: Default::default(),
             heap_access: args.access.borrow(&objects.range_slab),
             resources: args.resources(objects),
-            vertex_buffers: if self.vertex_buffers.is_empty() {
-                Vec::new()
-            } else {
-                self.vertex_buffers
-                    .iter()
-                    .map(|&(slot, at)| {
-                        let (buffer, address) = objects.buffer(at);
-                        (slot, buffer, address)
-                    })
-                    .collect()
-            },
+            vertex_buffers,
             index_buffer: self.index_buffer.map(|at| objects.buffer(at)),
             call: self.call,
             indirect: args.indirect(objects),
@@ -961,15 +964,15 @@ struct OwnedRender {
 
 impl OwnedRender {
     fn pass<'a>(&'a self, objects: &'a Objects, pool: &mut Vec<Vec<u8>>) -> RenderPass<'a, Metal> {
+        let mut color = Vec::with_capacity(self.color.len());
+        color.extend(self.color.iter().map(|&(texture, clear)| ColorTarget {
+            texture: &objects.textures[texture],
+            clear,
+        }));
+        let mut draws = Vec::with_capacity(self.draws.len());
+        draws.extend(self.draws.iter().map(|draw| draw.draw(objects, pool)));
         RenderPass {
-            color: self
-                .color
-                .iter()
-                .map(|&(texture, clear)| ColorTarget {
-                    texture: &objects.textures[texture],
-                    clear,
-                })
-                .collect(),
+            color,
             depth: self
                 .depth
                 .map(|(texture, clear, clear_stencil)| DepthTarget {
@@ -977,7 +980,7 @@ impl OwnedRender {
                     clear,
                     clear_stencil,
                 }),
-            draws: self.draws.iter().map(|draw| draw.draw(objects, pool)).collect(),
+            draws,
             barrier_before: self.barrier_before,
         }
     }

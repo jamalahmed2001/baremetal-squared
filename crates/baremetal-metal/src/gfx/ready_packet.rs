@@ -19,7 +19,6 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSObjectProtocol;
 use objc2_metal::{MTLBuffer, MTLResource, MTLSamplerState, MTLTexture};
 use baremetal_core::fast_hash::FxHashMap;
-use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -333,17 +332,29 @@ struct Command<'a> {
 
 struct Generation<'a> {
     heap: &'a Heap,
-    slots: BTreeSet<usize>,
+    /// Slot indices; sorted+dedup'd once before sealing.
+    slots: Vec<usize>,
 }
 
 type HeapKey = *const Heap;
 
 fn texture_owned(texture: &Texture) -> bool {
-    texture_allocation_owned(texture.tex.clone())
+    texture_buffer_ref(&texture.tex).is_none()
 }
 
-fn texture_allocation_owned(texture: Retained<ProtocolObject<dyn MTLTexture>>) -> bool {
-    texture_buffer(texture).is_none()
+fn texture_buffer_ref(
+    texture: &Retained<ProtocolObject<dyn MTLTexture>>,
+) -> Option<Retained<ProtocolObject<dyn MTLBuffer>>> {
+    if let Some(buffer) = texture.buffer() {
+        return Some(buffer);
+    }
+    let mut parent = texture.parentTexture()?;
+    loop {
+        if let Some(buffer) = parent.buffer() {
+            return Some(buffer);
+        }
+        parent = parent.parentTexture()?;
+    }
 }
 
 pub(super) fn texture_buffer(
@@ -616,7 +627,7 @@ fn publish(
                 .entry(std::ptr::from_ref(heap))
                 .or_insert_with(|| Generation {
                     heap,
-                    slots: BTreeSet::new(),
+                    slots: Vec::new(),
                 });
             if command.access.all_stages != 0 {
                 plan.slots.extend(0..heap.count);
@@ -630,6 +641,10 @@ fn publish(
         } else if command.access.all_stages != 0 || !command.access.ranges.is_empty() {
             return Err(Fallback::Bounds);
         }
+    }
+    for plan in plans.values_mut() {
+        plan.slots.sort_unstable();
+        plan.slots.dedup();
     }
     // Cap the total addressable table space as well as each individual heap.
     let extent = |plan: &Generation<'_>| plan.slots.last().map_or(1, |n| n + 1);
