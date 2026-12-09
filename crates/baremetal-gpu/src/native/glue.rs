@@ -340,18 +340,19 @@ fn enqueue_deferred(op: DeferredOp) {
     }
 }
 
-fn enqueue_deferred_many(ops: Vec<DeferredOp>) {
+fn enqueue_deferred_many(ops: &mut Vec<DeferredOp>) {
     if ops.is_empty() {
         return;
     }
-    if raw_publish::try_publish(&ops) {
+    if raw_publish::try_publish(ops) {
+        ops.clear();
         return;
     }
     let flush = {
         let mut q = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
         let prev = q.len();
         let added = ops.len() as u64;
-        q.extend(ops);
+        q.extend(ops.drain(..));
         let len = q.len();
         frame_time::count(Metric::MirrorsDeferred, added);
         DEFERRED_ANY.store(true, Ordering::Release);
@@ -1568,9 +1569,16 @@ fn submit_now(queue: This, lists: &Lists) {
             jobs
         })
         .unwrap_or_default();
+        thread_local! {
+            static JOB_KEYS: std::cell::RefCell<baremetal_core::fast_hash::FxHashSet<usize>> =
+                std::cell::RefCell::new(baremetal_core::fast_hash::FxHashSet::default());
+        }
         if worker.is_some() {
-            let mut keys = baremetal_core::fast_hash::HashSet::default();
-            jobs.retain(|j| keys.insert(j.key));
+            JOB_KEYS.with(|keys| {
+                let mut keys = keys.borrow_mut();
+                keys.clear();
+                jobs.retain(|j| keys.insert(j.key));
+            });
         }
         if let Some(probes) = probes {
             let timer = Timer::new(Metric::SyncProbe);
@@ -1581,8 +1589,12 @@ fn submit_now(queue: This, lists: &Lists) {
                 t.apply_probes(results)
             })
             .unwrap_or_default();
-            let mut keys: baremetal_core::fast_hash::HashSet<_> = jobs.iter().map(|j| j.key).collect();
-            jobs.extend(extra.into_iter().filter(|j| keys.insert(j.key)));
+            JOB_KEYS.with(|keys| {
+                let mut keys = keys.borrow_mut();
+                keys.clear();
+                keys.extend(jobs.iter().map(|j| j.key));
+                jobs.extend(extra.into_iter().filter(|j| keys.insert(j.key)));
+            });
         }
         for batch in super::textures::batches(jobs) {
             // Without the lock: the title's other threads go on recording.
@@ -3329,50 +3341,56 @@ fn mirror_ranges_inner(ranges: &[(u64, u32, u64)], trusted_mapped: bool) {
     frame_time::count(Metric::DeviceMirrors, ranges.iter().map(|r| u64::from(r.1)).sum());
     frame_time::count(Metric::MirrorBatches, 1);
     if mirror_defer() && TITLE_READY.load(Ordering::Acquire) {
-        let mut ops = Vec::new();
-        {
-            let heaps = HEAPS.read().unwrap_or_else(|e| e.into_inner());
-            for &(start, count, step) in ranges {
-                if count == 0 {
-                    continue;
-                }
-                let end_last = start + u64::from(count - 1) * step;
-                let whole_in_heap = heaps
-                    .iter()
-                    .any(|&(hs, he, ..)| start >= hs && end_last < he);
-                let none_in_heap = !whole_in_heap
-                    && heaps
-                        .iter()
-                        .all(|&(hs, he, ..)| end_last < hs || start >= he);
-                if none_in_heap && step == 16 {
-                    continue;
-                }
-                for i in 0..u64::from(count) {
-                    let h = start + i * step;
-                    let in_heap = if whole_in_heap {
-                        true
-                    } else if none_in_heap {
-                        false
-                    } else {
-                        heaps.iter().any(|&(hs, he, ..)| (hs..he).contains(&h))
-                    };
-                    if !in_heap && step == 16 {
+        thread_local! {
+            static OPS: std::cell::RefCell<Vec<DeferredOp>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        OPS.with(|cell| {
+            let mut ops = cell.borrow_mut();
+            ops.clear();
+            {
+                let heaps = HEAPS.read().unwrap_or_else(|e| e.into_inner());
+                for &(start, count, step) in ranges {
+                    if count == 0 {
                         continue;
                     }
-                    let Some(record) = (if trusted_mapped {
-                        // SAFETY: `descriptor::copy_range` just copied `count * step` bytes
-                        // (`step >= 16`) into `start..` on this thread.
-                        (h != 0).then(|| unsafe { (h as *const [u8; 12]).read_unaligned() })
-                    } else {
-                        slot_record(h)
-                    }) else {
+                    let end_last = start + u64::from(count - 1) * step;
+                    let whole_in_heap = heaps
+                        .iter()
+                        .any(|&(hs, he, ..)| start >= hs && end_last < he);
+                    let none_in_heap = !whole_in_heap
+                        && heaps
+                            .iter()
+                            .all(|&(hs, he, ..)| end_last < hs || start >= he);
+                    if none_in_heap && step == 16 {
                         continue;
-                    };
-                    ops.push(DeferredOp::Copied { handle: h, record, in_heap });
+                    }
+                    for i in 0..u64::from(count) {
+                        let h = start + i * step;
+                        let in_heap = if whole_in_heap {
+                            true
+                        } else if none_in_heap {
+                            false
+                        } else {
+                            heaps.iter().any(|&(hs, he, ..)| (hs..he).contains(&h))
+                        };
+                        if !in_heap && step == 16 {
+                            continue;
+                        }
+                        let Some(record) = (if trusted_mapped {
+                            // SAFETY: `descriptor::copy_range` just copied `count * step` bytes
+                            // (`step >= 16`) into `start..` on this thread.
+                            (h != 0).then(|| unsafe { (h as *const [u8; 12]).read_unaligned() })
+                        } else {
+                            slot_record(h)
+                        }) else {
+                            continue;
+                        };
+                        ops.push(DeferredOp::Copied { handle: h, record, in_heap });
+                    }
                 }
             }
-        }
-        enqueue_deferred_many(ops);
+            enqueue_deferred_many(&mut ops);
+        });
         return;
     }
     with_title_kind(Metric::HoldMirror, |t| {
