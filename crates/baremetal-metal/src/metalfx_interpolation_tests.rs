@@ -161,9 +161,33 @@ fn wired_present_path_encodes_midpoint_when_history_and_cadence_allow() {
 }
 
 #[test]
-fn plans_midpoint_only_at_25_base_fps_or_faster() {
+fn plans_midpoint_from_20_base_fps_including_22_fps() {
     let t = Instant::now();
     let ms = |n| Duration::from_millis(n);
+    // 22 fps (~45 ms): engages under the 50 ms base window.
+    let c22 = Cadence {
+        previous_real_ready: t,
+        real_ready: t + ms(45),
+        previous_real_present: t + ms(27),
+        real_deadline: t + ms(72),
+        work_budget: ms(4),
+    };
+    let p = c22.plan(c22.real_ready).unwrap();
+    let interval = c22.real_deadline - c22.previous_real_present;
+    assert_eq!(p.midpoint, c22.previous_real_present + interval / 2);
+    assert_eq!(p.real_deadline, c22.real_deadline);
+    assert_eq!(p.delta, ms(45));
+
+    // <20 fps (>50 ms interval): clean fallback.
+    let c19 = Cadence {
+        previous_real_ready: t,
+        real_ready: t + ms(51),
+        previous_real_present: t + ms(27),
+        real_deadline: t + ms(78),
+        work_budget: ms(4),
+    };
+    assert!(c19.plan(c19.real_ready).is_none());
+
     let mut c = Cadence {
         previous_real_ready: t,
         real_ready: t + ms(40),
@@ -173,13 +197,13 @@ fn plans_midpoint_only_at_25_base_fps_or_faster() {
     };
     let p = c.plan(c.real_ready).unwrap();
     assert_eq!(p.midpoint, t + ms(44));
-    assert_eq!(p.real_deadline, c.real_deadline);
     assert_eq!(p.delta, ms(40));
     assert!(c.plan(c.real_ready + ms(1)).is_none());
     c.real_ready += Duration::from_nanos(1);
     assert!(c.plan(c.real_ready).is_none());
-    c.real_ready = t + ms(39);
-    assert!(c.plan(c.real_ready).is_none()); // 25 ms real-frame hold
+    // hold = deadline - ready; 31 ms exceeds MAX_REAL_HOLD (30).
+    c.real_ready = t + ms(33);
+    assert!(c.plan(c.real_ready).is_none());
     c.real_ready = t;
     assert!(c.plan(c.real_ready).is_none()); // no independent real frame
 }

@@ -1,7 +1,7 @@
 //! Opt-in MetalFX frame interpolation on the present path (#745, E2.1).
 //!
 //! When `BAREMETAL_METALFX_FRAME_INTERPOLATION=1`, the upscale pass feeds colour + depth + motion
-//! into [`PresentInterpolation`], and present encodes a midpoint frame at ≥25 real fps before the
+//! into [`PresentInterpolation`], and present encodes a midpoint frame at ≥20 real fps before the
 //! real drawable. Off by default: one `OnceLock` load and no retains, borrows, or encodes.
 
 use objc2::Message;
@@ -36,10 +36,10 @@ pub fn end_drawable() {
 type Texture = ProtocolObject<dyn MTLTexture>;
 type RawTexture = Retained<Texture>;
 
-/// Only intervals between real frames count toward the base frame rate.
-const MAX_BASE_INTERVAL: Duration = Duration::from_millis(40);
+/// Only intervals between real frames count toward the base frame rate (≥20 real fps).
+const MAX_BASE_INTERVAL: Duration = Duration::from_millis(50);
 /// Maximum time to hold a ready real frame in the interpolation presentation window.
-const MAX_REAL_HOLD: Duration = Duration::from_millis(24);
+const MAX_REAL_HOLD: Duration = Duration::from_millis(30);
 /// Upper estimate for encode + drawable work when none has been measured yet.
 const DEFAULT_WORK_BUDGET: Duration = Duration::from_millis(4);
 
