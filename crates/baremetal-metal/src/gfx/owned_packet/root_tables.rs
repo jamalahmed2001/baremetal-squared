@@ -294,7 +294,6 @@ mod tests {
             guest_descriptors: false,
             buffer_only: false,
             writes_textures: true,
-            has_root_buffers: true,
             ranges: (idx, 1),
         };
         let root_span: RootSpan = ((0, root.0.len() as u32), (0, tables.len() as u32));

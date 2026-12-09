@@ -7766,7 +7766,6 @@ mod render_target_tests {
             guest_descriptors: false,
             buffer_only: false,
             writes_textures: true,
-            has_root_buffers: true,
         };
         assert!(clear_fold::loads([&clear_color, &clear_depth], &draw).is_none(), "a shader can read the cleared attachment");
         draw.draws[0].heaps.resource = None;
