@@ -5279,6 +5279,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let loads = self.records_readable(h);
             let step = Self::step(h.kind);
             // Hoist mirror-cache borrow across this table's typed slots; publish after drop.
+            let publish = super::inplace_entries::wanted();
             let mut hits = Vec::new();
             if self.cache_mirrors {
                 let cache = self.mirror_cache.borrow();
@@ -5300,7 +5301,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         memory,
                         resources_epoch,
                     ) {
-                        hits.push((index, record));
+                        if publish {
+                            hits.push((index, record));
+                        }
                     } else {
                         out.push((index, record, None));
                     }

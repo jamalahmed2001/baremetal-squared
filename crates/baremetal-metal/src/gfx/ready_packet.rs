@@ -165,7 +165,16 @@ pub(super) fn admit_live_worker(
     };
     let mut live_map: baremetal_core::fast_hash::HashMap<HeapKey, SealedHeap> =
         baremetal_core::fast_hash::HashMap::default();
+    let mut last_pair: Option<(Option<HeapKey>, Option<HeapKey>, SealedHeaps)> = None;
     let mut borrow_heaps = |heaps: &Heaps<'_, Metal>| -> Result<SealedHeaps, Fallback> {
+        let rk = heaps.resource.map(std::ptr::from_ref);
+        let sk = heaps.sampler.map(std::ptr::from_ref);
+        if let Some((lr, ls, ref sealed)) = last_pair
+            && lr == rk
+            && ls == sk
+        {
+            return Ok(sealed.clone());
+        }
         let mut borrow_one = |heap: Option<&Heap>| -> Result<Option<SealedHeap>, Fallback> {
             let Some(heap) = heap else { return Ok(None) };
             let key = std::ptr::from_ref(heap);
@@ -178,7 +187,9 @@ pub(super) fn admit_live_worker(
         };
         let resource = borrow_one(heaps.resource)?;
         let sampler = borrow_one(heaps.sampler)?;
-        SealedHeaps::new(resource, sampler).map_err(|_| Fallback::Descriptor)
+        let sealed = SealedHeaps::new(resource, sampler).map_err(|_| Fallback::Descriptor)?;
+        last_pair = Some((rk, sk, sealed.clone()));
+        Ok(sealed)
     };
 
     let mut heaps_by_pass: Vec<Vec<SealedHeaps>> = Vec::with_capacity(work.passes.len());
@@ -376,7 +387,16 @@ impl Backing<'_> {
     }
 
     fn transfer_texture(&mut self, texture: &Texture) -> bool {
-        texture_buffer(texture.tex.clone()).is_none_or(|buffer| {
+        if let Some(buffer) = texture.tex.buffer() {
+            return !previous_worker()
+                && self
+                    .retain(packet_backing::allocation_id(&buffer))
+                    .is_some();
+        }
+        let Some(parent) = texture.tex.parentTexture() else {
+            return true;
+        };
+        texture_buffer(parent).is_none_or(|buffer| {
             !previous_worker()
                 && self
                     .retain(packet_backing::allocation_id(&buffer))
