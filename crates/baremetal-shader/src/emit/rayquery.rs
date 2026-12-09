@@ -1,6 +1,6 @@
-//! Self-contained DXIL `RayQuery` / `TraceRayInline` emitter (Stage 1; not wired into `lower` yet).
+//! DXIL `RayQuery` / `TraceRayInline` emitter (Stage 1) and Stage 2 wiring helpers.
 
-#![allow(dead_code)] // Stage 1: public API is exercised by unit tests only.
+#![allow(dead_code)] // probe helpers + geometry index stay for MSC/unit coverage.
 
 use super::bitcode::{Attr, Cast, Module, Term, Ty, V};
 use super::shader::{Shader, flags};
@@ -459,6 +459,11 @@ fn convert_with_msc(dxil: &[u8]) -> Result<Option<usize>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::emit::{HostShader, Options, HW_RT_TLAS, USER_HW_RT_TLAS, lower};
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
 
     #[test]
     fn rayquery_probe_emits_valid_dxil_structure() {
@@ -498,5 +503,203 @@ mod tests {
         assert_eq!(op::COMMITTED_INSTANCE_ID, 208);
         assert_eq!(op::COMMITTED_GEOMETRY_INDEX, 209);
         assert_eq!(op::COMMITTED_PRIMITIVE_INDEX, 210);
+    }
+
+    /// GPURT-style short stack: scalar loop around `image_bvh_intersect_ray` (runs once).
+    fn gpur_t_loop_words() -> Vec<u32> {
+        let s_mov = |sdst: u8, src0: u8| 0xBE80_0000 | u32::from(sdst) << 16 | 0x03 << 8 | u32::from(src0);
+        let sop2 = |op: u32, sdst: u8, src0: u8, src1: u8| {
+            0x8000_0000 | op << 23 | u32::from(sdst) << 16 | u32::from(src1) << 8 | u32::from(src0)
+        };
+        const LITERAL: u8 = 255;
+        let global_load_x4 =
+            |vdst: u32, offset: u32| [0x37 << 26 | 0x0E << 18 | 2 << 14 | offset, 1 | vdst << 24];
+        let mut w = vec![
+            s_mov(16, 0x80), // loop counter = 0
+            s_mov(3, 0x80),
+            0x3D << 26 | 0x02 << 18 | 8 << 6 | 2 >> 1,
+            125 << 25, // s_load_dwordx4 s[8:11], s[2:3], 0
+            0x1A << 25 | 1 << 17 | 256 << 9 | (128 + 6), // v_lshlrev_b32 v1, 6, v0
+        ];
+        for (k, v) in [2, 6, 10].into_iter().enumerate() {
+            w.extend(global_load_x4(v, 16 * k as u32));
+        }
+        w.extend([
+            sop2(0x21, 12, 0, 128 + 8),
+            sop2(0x10, 13, 13, LITERAL),
+            0x8000_0000,
+            s_mov(14, 193),
+            s_mov(15, LITERAL),
+            8 << 28 | 1 << 24 | 1 << 27 | 0x3FF,
+        ]);
+        let header = w.len();
+        // image_bvh_intersect_ray v[20:23], v2, s[12:15] (compact)
+        let rest = 20 << 8 | (12 >> 2) << 16;
+        w.extend([0xF198_9F01, rest | 2]);
+        w.extend([
+            0x1A << 25 | 1 << 17 | 256 << 9 | (128 + 4), // v_lshlrev_b32 v1, 4, v0
+            0x38 << 26 | 0x1E << 18 | 1 << 12,
+            0x80 << 24 | (8 >> 2) << 16 | 20 << 8 | 1, // buffer_store_dwordx4
+            sop2(0x00, 16, 16, LITERAL), // s_add_u32 s16, s16, 1
+            1,
+            0xBF05_00FF, // s_cmp_lt_u32 s16, 1
+            1,
+        ]);
+        let back = header as i32 - w.len() as i32 - 1;
+        w.push(0xBF85_0000 | (back as u32 & 0xFFFF)); // s_cbranch_scc1 header
+        w.push(0xBF81_0000); // s_endpgm
+        w
+    }
+
+    fn lower_gpur_t(hw_rt: bool) -> HostShader {
+        let words = gpur_t_loop_words();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 32,
+            layout: vec![
+                RootParam {
+                    root: RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    sgprs: 2,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 2,
+                    slot: 1,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 0,
+                    slot: 0,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 2,
+                    slot: 1,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 3 << 1,
+                threads: [64, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+        assert!(
+            !crate::emit::lower::bvh::gpur_t_loop_sites(&p).is_empty(),
+            "synthetic GPURT loop not detected"
+        );
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let io = io::raise(&p, &native).expect("io");
+        let options = Options {
+            hw_rt,
+            bvh_no_hit: !hw_rt, // software path: miss without node memory
+            ..Options::default()
+        };
+        let lowered = lower::lower_graphics_pruned(
+            &lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+                mesh_fit: Default::default(),
+                view_marks: false,
+                atomic_locks: false,
+                bias_as_gradients: false,
+                narrow_waves: false,
+                wave32_host: false,
+                zero_copy_memory: false,
+                volume_uav_range: false,
+                rect_list: false,
+                copy_params: [0; 32],
+                bvh_no_hit: options.bvh_no_hit,
+                builder_fenced: false,
+                builder_coherent: false,
+            },
+            false,
+            None,
+            options,
+        )
+        .expect("lower");
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: lowered.dxil,
+            user_data: lowered.user_data,
+            samplers: lowered.samplers,
+            static_samplers: Vec::new(),
+            root_cbvs: lowered.root_cbvs,
+            root_srvs: lowered.root_srvs,
+            root_uavs: lowered.root_uavs,
+            memory: lowered.memory,
+            memory_writes: lowered.memory_writes,
+            view_addresses: lowered.view_addresses,
+            heap: lowered.heap,
+            heap_writes: lowered.heap_writes,
+            view_marks: lowered.view_marks,
+            splits: Vec::new(),
+            table_entries: lowered.table_entries,
+            uses_hw_rt: lowered.uses_hw_rt,
+        }
+    }
+
+    #[test]
+    fn gpur_t_loop_hw_rt_emits_rayquery_and_converts() {
+        let shader = lower_gpur_t(true);
+        assert!(shader.uses_hw_rt, "hw_rt path must set uses_hw_rt");
+        assert!(shader.heap, "TLAS comes from the resource heap");
+        assert!(
+            shader
+                .user_data
+                .iter()
+                .any(|u| u.slot == HW_RT_TLAS && u.index == USER_HW_RT_TLAS),
+            "TLAS heap index user-data binding: {:?}",
+            shader.user_data
+        );
+        validate_container(&shader.dxil).unwrap();
+        match try_metalirconverter(&shader.dxil) {
+            Ok(Some(len)) => assert!(len > 0, "metallib empty"),
+            Ok(None) => eprintln!("libmetalirconverter.dylib not available; DXIL structural ok"),
+            Err(e) => panic!("libmetalirconverter refused hw_rt GPURT shader: {e}"),
+        }
+    }
+
+    #[test]
+    fn gpur_t_loop_hw_rt_off_keeps_software_bvh() {
+        let shader = lower_gpur_t(false);
+        assert!(!shader.uses_hw_rt);
+        assert!(
+            !shader.user_data.iter().any(|u| u.slot == HW_RT_TLAS),
+            "software path must not declare TLAS user data"
+        );
+        // Options Debug includes hw_rt so cache keys diverge.
+        let on = format!("{:?}", Options { hw_rt: true, ..Options::default() });
+        let off = format!("{:?}", Options { hw_rt: false, ..Options::default() });
+        assert_ne!(on, off);
+        assert!(on.contains("hw_rt: true") && off.contains("hw_rt: false"));
     }
 }

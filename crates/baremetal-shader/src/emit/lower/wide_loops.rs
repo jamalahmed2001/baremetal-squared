@@ -122,7 +122,7 @@ fn loop_branches(p: &Program, st: &Structured) -> Map<usize, bool> {
     wide
 }
 
-pub(super) fn natural_loops(p: &Program, rank: &[usize]) -> Map<usize, Set<usize>> {
+pub(crate) fn natural_loops(p: &Program, rank: &[usize]) -> Map<usize, Set<usize>> {
     let reached = |b: usize| rank[b] != usize::MAX;
     let mut bodies: Map<usize, Set<usize>> = Map::default();
     for q in (0..p.blocks.len()).filter(|&q| reached(q)) {

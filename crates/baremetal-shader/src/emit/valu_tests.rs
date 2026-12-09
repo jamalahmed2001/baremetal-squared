@@ -171,6 +171,7 @@ fn try_build_valu_cs(body: &[u32]) -> Result<HostShader, crate::ShaderError> {
         heap: lowered.heap,
         heap_writes: lowered.heap_writes,
         view_marks: lowered.view_marks,
+        uses_hw_rt: lowered.uses_hw_rt,
     };
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -1414,6 +1415,7 @@ fn lower_cs32_with(
         heap: lowered.heap,
         heap_writes: lowered.heap_writes,
         view_marks: lowered.view_marks,
+        uses_hw_rt: lowered.uses_hw_rt,
     };
     if let (true, Ok(mut v)) = (
         validate,

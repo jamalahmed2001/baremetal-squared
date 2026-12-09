@@ -439,6 +439,10 @@ pub struct HostShader {
     pub splits: Vec<(u32, u32)>,
     /// Minimum descriptor-table entries needed for each `RootType::Table` root slot: `(slot, count)`.
     pub table_entries: Vec<(u8, u32)>,
+    /// The program was lowered with hardware ray queries ([`Options::hw_rt`]): the host should
+    /// bind a `RaytracingAccelerationStructure` (TLAS) for the heap index in user data at
+    /// [`HW_RT_TLAS`] / [`USER_HW_RT_TLAS`].
+    pub uses_hw_rt: bool,
 }
 
 impl HostShader {
@@ -475,6 +479,13 @@ pub const QUAD_SAMPLE_MASK: u8 = u8::MAX - 1;
 
 /// [`UserData::slot`] for the host frame interval as f32 seconds.
 pub const FRAME_SECONDS: u8 = u8::MAX - 2;
+
+/// [`UserData::slot`] for the resource-heap index of the TLAS acceleration structure when
+/// [`HostShader::uses_hw_rt`] (filled by the host under `BAREMETAL_HW_RT=1`).
+pub const HW_RT_TLAS: u8 = u8::MAX - 3;
+
+/// [`UserData::index`] that holds the TLAS heap index for [`HW_RT_TLAS`].
+pub const USER_HW_RT_TLAS: u32 = 0x120;
 
 /// One dword of user data and the root parameter that fills it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -556,6 +567,10 @@ pub struct Options {
     /// Return misses from BVH node tests without reading node memory. Hosts that suppress
     /// the builder must enable this too; ordinary translation keeps full intersection tests.
     pub bvh_no_hit: bool,
+    /// Lower recognized RDNA2 GPURT `image_bvh*_intersect_ray` traversal loops with DXIL
+    /// `RayQuery` / `TraceRayInline` instead of the software node test (`lower/bvh.rs`).
+    /// Off by default (`BAREMETAL_HW_RT=1` on the native host); part of the shader cache key.
+    pub hw_rt: bool,
     /// Synthesize an occluder for shadow-ray programs when the BVH builder is suppressed.
     pub shadow_occlusion: bool,
     /// The ray-tracing structure builder's atomics and coherent loads run between global
@@ -1352,6 +1367,7 @@ fn emit_fast(
         view_marks: l.view_marks,
         splits: l.splits,
         table_entries: l.table_entries,
+        uses_hw_rt: l.uses_hw_rt,
     })
 }
 
@@ -2070,7 +2086,8 @@ mod tests {
             heap: false,
             heap_writes: false,
             view_marks: false,
-        };
+        uses_hw_rt: false,
+    };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
                 splits: Vec::new(),
@@ -2089,7 +2106,7 @@ mod tests {
                 heap: false,
                 heap_writes: false,
                 view_marks: false,
-            })
+    })
         };
         let ps = file("BAREMETAL_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
         let vs = file("BAREMETAL_REF_VS", crate::HwStage::Vs)
@@ -2731,7 +2748,7 @@ mod tests {
             builder_fenced: false,
             builder_coherent: false,
             view_marks: false,
-        })
+    })
         .expect("lower")
     }
 

@@ -25,7 +25,7 @@ use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usa
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source, USER_DATA};
 use crate::structure::{Atom, Bool, LaneExit, Map, Set, Structured};
 
-mod bvh;
+pub(crate) mod bvh;
 mod lds_prefix;
 mod halves;
 mod lds_bounds;
@@ -113,6 +113,8 @@ pub(crate) struct Lowered {
     /// Marks the pages it writes through buffer views (`emit`, "Write
     /// marks").
     pub view_marks: bool,
+    /// Hardware ray-query lowering was used ([`Options::hw_rt`](super::Options)).
+    pub uses_hw_rt: bool,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// Heap handles made with a non-uniform index.
@@ -390,6 +392,10 @@ fn lower_program_with(
         lower.lds_first_init = options.lds_first_init;
         lower.native32 = matches!(flow, Flow::Native32);
         lower.shadow_occlusion = options.shadow_occlusion;
+        lower.hw_rt = options.hw_rt;
+        if options.hw_rt {
+            lower.hw_rt_sites = bvh::gpur_t_loop_sites(parts.p);
+        }
         lower.frame_seconds_at = if lower.s.pixel { options.frame_seconds_at } else { None };
         if options.quad_sample_mask && lower.s.pixel {
             lower.apply_quad_sample_mask().map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
@@ -853,6 +859,16 @@ struct Lower<'a> {
     barrier_fence: BarrierFence,
     /// Whether the disabled BVH returns synthetic hits for the shadow pass.
     shadow_occlusion: bool,
+    /// [`Options::hw_rt`](super::Options): replace GPURT loops with `RayQuery`.
+    hw_rt: bool,
+    /// Sites lowered by [`Self::bvh_hw_rt`] when [`Self::hw_rt`].
+    hw_rt_sites: HashSet<(usize, usize)>,
+    /// Allocated ray query handle (once per program).
+    hw_rt_query: Option<V>,
+    /// TLAS acceleration-structure heap handle.
+    hw_rt_accel: Option<V>,
+    /// Set when a site used the hardware path.
+    uses_hw_rt: bool,
     lds_bounds: bool,
     lds_first_init: bool,
     /// Lowered for `native32.rs`: each 32-lane host wave is a wave of its own.
@@ -1832,6 +1848,11 @@ impl<'a> Lower<'a> {
             lds_first_init: false,
             native32: false,
             shadow_occlusion: false,
+            hw_rt: false,
+            hw_rt_sites: HashSet::new(),
+            hw_rt_query: None,
+            hw_rt_accel: None,
+            uses_hw_rt: false,
             frame_seconds_at: None,
             native_f16: false,
             half_outputs: half_outputs(&x.native.io),
@@ -2899,6 +2920,7 @@ impl<'a> Lower<'a> {
             heap: self.heap[0],
             heap_writes: self.heap[1],
             view_marks: self.s.view_writes.is_some(),
+            uses_hw_rt: self.uses_hw_rt,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
@@ -23729,7 +23751,7 @@ mod tests {
             builder_fenced: false,
             builder_coherent: false,
             view_marks: false,
-        })
+    })
         .map(|_| ())
     }
 
@@ -23802,7 +23824,7 @@ mod tests {
             builder_fenced: false,
             builder_coherent: false,
             view_marks: false,
-        })
+    })
     }
 
     /// Root parameter `slot` in user SGPRs from `user_data` on.
@@ -24294,7 +24316,7 @@ mod tests {
             builder_fenced: false,
             builder_coherent: false,
             view_marks: false,
-        })
+    })
         .unwrap();
 
         let container = crate::Container::parse(&emitted.dxil).unwrap();
@@ -24376,7 +24398,7 @@ mod tests {
             builder_fenced: false,
             builder_coherent: false,
             view_marks: false,
-        })
+    })
         .unwrap();
         let prog = emitted.values.expect("test program");
         assert!(
@@ -24760,7 +24782,7 @@ mod tests {
             builder_fenced: false,
             builder_coherent: false,
             view_marks: false,
-        })
+    })
     }
 
     /// Dword 7 of an eight-dword load of a buffer's descriptor (no host value) stays in s15 where
@@ -26295,7 +26317,7 @@ mod tests {
             builder_fenced: false,
             builder_coherent: false,
             view_marks: false,
-        })
+    })
         .err()
         .expect("wave32 SGPR written on divergent arm must trigger SCALAR_LANE_JOIN");
         assert!(
@@ -26647,7 +26669,7 @@ mod tests {
             builder_fenced: false,
             builder_coherent: false,
             view_marks: false,
-        })
+    })
         .expect("lower")
     }
 
@@ -27000,7 +27022,7 @@ mod tests {
                 prims: vec![],
                 mesh_stride: 0, mesh_fit: Default::default(),
                 view_marks: false,
-                atomic_locks: false,
+        atomic_locks: false,
                 bias_as_gradients: false,
                 narrow_waves: false,
                 wave32_host: true,
@@ -27086,7 +27108,7 @@ mod tests {
             prims: vec![],
             mesh_stride: 0, mesh_fit: Default::default(),
             view_marks: false,
-            atomic_locks: false,
+        atomic_locks: false,
         bvh_no_hit: false,
         builder_fenced: false,
         builder_coherent: false,

@@ -46,13 +46,66 @@
 //! The numerators' scale is the emulation's own (the hardware's is not
 //! public); programs use the ratios and the denominator's sign.
 
+use std::collections::HashSet;
+
 use super::{Lower, Why};
-use crate::emit::bitcode::{Attr, Bin, Cast, V, pred};
+use crate::emit::bitcode::{Attr, Bin, Cast, Term, V, pred};
+use crate::emit::rayquery::{self, RayQueryEmit, STRUCTURE};
+use crate::emit::{HW_RT_TLAS, USER_HW_RT_TLAS, UserData};
 use crate::gfx10::{Fields, Operand};
-use crate::ir::{Inst, Reg};
+use crate::ir::{Inst, Program, Reg};
+use crate::native::RootType;
 use crate::resource::Source;
 
 const INVALID: u32 = u32::MAX;
+
+/// Sites of `image_bvh*_intersect_ray` inside a natural loop (supported GPURT form).
+pub(crate) fn gpur_t_loop_sites(p: &Program) -> HashSet<(usize, usize)> {
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut rank = vec![usize::MAX; p.blocks.len()];
+    for (n, &b) in order.iter().enumerate() {
+        rank[b] = n;
+    }
+    let loops = super::wide_loops::natural_loops(p, &rank);
+    if loops.is_empty() {
+        return HashSet::new();
+    }
+    let mut in_loop = HashSet::new();
+    for body in loops.values() {
+        in_loop.extend(body.iter().copied());
+    }
+    let mut sites = HashSet::new();
+    for &b in &in_loop {
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            if inst.name().starts_with("image_bvh") && supported_hw_rt_form(inst) {
+                sites.insert((b, i));
+            }
+        }
+    }
+    sites
+}
+
+fn supported_hw_rt_form(inst: &Inst) -> bool {
+    let Fields::Image {
+        data,
+        addr,
+        rsrc,
+        a16,
+        d16,
+        tfe,
+        lwe,
+        ..
+    } = &inst.fields
+    else {
+        return false;
+    };
+    if *a16 || *d16 || *tfe || *lwe {
+        return false;
+    }
+    matches!(*data, Operand::Vector { dwords: 4, .. })
+        && matches!(*rsrc, Operand::Scalar { .. })
+        && addr.iter().any(|a| matches!(a, Operand::Vector { .. }))
+}
 
 /// Where a site reads its nodes.
 enum Nodes {
@@ -99,6 +152,9 @@ impl Lower<'_> {
                 .ok_or("a BVH intersection operand")?;
             l.i32_of(v)
         };
+        if self.hw_rt && self.hw_rt_sites.contains(&(b, i)) {
+            return self.bvh_hw_rt(inst, &regs, wide, b, i);
+        }
         let node = word(self, 0)?;
         if self.x.bvh_no_hit {
             let Operand::Vector { reg: out, .. } = *data else {
@@ -215,6 +271,144 @@ impl Lower<'_> {
             self.write(inst, Reg::V(out + k as u8), x, guard);
         }
         Ok(())
+    }
+
+    /// Hardware `TraceRayInline` for a GPURT loop site under [`Options::hw_rt`].
+    fn bvh_hw_rt(
+        &mut self,
+        inst: &Inst,
+        regs: &[u8],
+        wide: bool,
+        b: usize,
+        i: usize,
+    ) -> Result<(), Why> {
+        let Fields::Image { data, .. } = &inst.fields else {
+            unreachable!()
+        };
+        let Operand::Vector { reg: out, .. } = *data else {
+            return Err("a BVH intersection result");
+        };
+        let word = |l: &mut Self, k: usize| -> Result<V, Why> {
+            let v = regs
+                .get(k)
+                .and_then(|&r| inst.read(Reg::V(r)))
+                .ok_or("a BVH intersection operand")?;
+            l.i32_of(v)
+        };
+        let first = 1 + usize::from(wide);
+        let mut f = [self.s.m.f32(0); 10];
+        for (k, x) in f.iter_mut().enumerate() {
+            let w = word(self, first + k)?;
+            *x = self.as_float(w);
+        }
+        let ray = Ray {
+            extent: f[0],
+            origin: [f[1], f[2], f[3]],
+            dir: [f[4], f[5], f[6]],
+            inv: [f[7], f[8], f[9]],
+        };
+        let guard = self.guard(b, i)?;
+        let query = self.hw_rt_query()?;
+        let accel = self.hw_rt_accel()?;
+        let c = self.cur;
+        // Opaque triangles auto-commit; avoid FORCE_NON_OPAQUE so Proceed terminates.
+        let flags_v = self.s.m.i32(rayquery::ray_flag::SKIP_PROCEDURAL_PRIMITIVES);
+        let mask = self.s.m.i32(0xff);
+        let tmin = self.s.m.f32(0);
+        {
+            let mut rq = RayQueryEmit::new(&mut self.s);
+            rq.trace_ray_inline(
+                c,
+                query,
+                accel,
+                flags_v,
+                mask,
+                ray.origin,
+                tmin,
+                ray.dir,
+                ray.extent,
+            );
+        }
+        let more = {
+            let mut rq = RayQueryEmit::new(&mut self.s);
+            rq.proceed(c, query)
+        };
+        let (step, cont) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(more, step, cont));
+        // Keep draining while Proceed reports work (opaque hits usually finish in cont).
+        let hdr = self.s.m.new_block();
+        self.s.m.terminate(step, Term::Br(hdr));
+        let again = {
+            let mut rq = RayQueryEmit::new(&mut self.s);
+            rq.proceed(hdr, query)
+        };
+        self.s.m.terminate(hdr, Term::CondBr(again, hdr, cont));
+        self.cur = cont;
+        let (status, t, u, v, instance, prim) = {
+            let mut rq = RayQueryEmit::new(&mut self.s);
+            let status = rq.committed_status(cont, query);
+            let t = rq.committed_ray_t(cont, query);
+            let zero = rq.s.m.i32(0);
+            let one = rq.s.m.i32(1);
+            let u = rq.committed_triangle_barycentrics(cont, query, zero);
+            let v = rq.committed_triangle_barycentrics(cont, query, one);
+            let instance = rq.committed_instance_id(cont, query);
+            let prim = rq.committed_primitive_index(cont, query);
+            (status, t, u, v, instance, prim)
+        };
+        let c = self.cur;
+        let triangle_hit = self.s.m.i32(rayquery::op::COMMITTED_TRIANGLE_HIT);
+        let hit = self.s.m.cmp(c, pred::EQ, status, triangle_hit);
+        // GPURT triangle encoding: (t * den, den, u * den, v * den), den = +1.
+        let one_f = self.s.m.f32(1.0f32.to_bits());
+        let miss_t = self.s.m.f32(f32::INFINITY.to_bits());
+        let zero_f = self.s.m.f32(0);
+        let t_hit = self.s.m.select(c, hit, t, miss_t);
+        let den = self.s.m.select(c, hit, one_f, one_f);
+        let u_hit = self.s.m.select(c, hit, u, zero_f);
+        let v_hit = self.s.m.select(c, hit, v, zero_f);
+        let t_bits = self.s.m.cast(c, Cast::Bitcast, t_hit, self.s.t.i32);
+        let den_bits = self.s.m.cast(c, Cast::Bitcast, den, self.s.t.i32);
+        let u_bits = self.s.m.cast(c, Cast::Bitcast, u_hit, self.s.t.i32);
+        let v_bits = self.s.m.cast(c, Cast::Bitcast, v_hit, self.s.t.i32);
+        // Keep instance/prim available for hosts that inspect the module; triangle path uses barys.
+        let _ = (instance, prim);
+        let result = [t_bits, den_bits, u_bits, v_bits];
+        for (k, value) in result.into_iter().enumerate() {
+            self.write(inst, Reg::V(out + k as u8), value, guard);
+        }
+        self.uses_hw_rt = true;
+        Ok(())
+    }
+
+    fn hw_rt_query(&mut self) -> Result<V, Why> {
+        if let Some(q) = self.hw_rt_query {
+            return Ok(q);
+        }
+        let c = self.cur;
+        let flags_v = self.s.m.i32(rayquery::DEFAULT_RAY_FLAGS);
+        let q = {
+            let mut rq = RayQueryEmit::new(&mut self.s);
+            rq.allocate(c, flags_v)
+        };
+        self.hw_rt_query = Some(q);
+        Ok(q)
+    }
+
+    fn hw_rt_accel(&mut self) -> Result<V, Why> {
+        if let Some(h) = self.hw_rt_accel {
+            return Ok(h);
+        }
+        let index = self.user_at(UserData {
+            index: USER_HW_RT_TLAS,
+            slot: HW_RT_TLAS,
+            root: RootType::Constants,
+            dword: 0,
+        });
+        let h = self.s.heap_handle(self.cur, index, false, false, STRUCTURE);
+        self.heap[0] = true;
+        self.hw_rt_accel = Some(h);
+        Ok(h)
     }
 
     /// Empty scene fallback for shadow rays (#54). A box enters a triangle one node
