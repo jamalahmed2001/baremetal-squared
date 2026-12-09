@@ -768,6 +768,7 @@ struct Access {
     guest_descriptors: bool,
     buffer_only: bool,
     writes_textures: bool,
+    has_root_buffers: bool,
     ranges: SlabSpan,
 }
 
@@ -781,6 +782,7 @@ impl Access {
             guest_descriptors: self.guest_descriptors,
             buffer_only: self.buffer_only,
             writes_textures: self.writes_textures,
+            has_root_buffers: self.has_root_buffers,
         }
     }
 }
@@ -845,6 +847,7 @@ impl Graph {
                 guest_descriptors: access.guest_descriptors,
                 buffer_only: access.buffer_only,
                 writes_textures: access.writes_textures,
+                has_root_buffers: access.has_root_buffers,
                 ranges: range_span,
             },
             indirect: indirect

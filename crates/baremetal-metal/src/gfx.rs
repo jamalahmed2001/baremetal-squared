@@ -7950,6 +7950,7 @@ mod render_target_tests {
             guest_descriptors: false,
             buffer_only: false,
             writes_textures: true,
+            has_root_buffers: true,
         };
         assert!(clear_fold::loads([&clear_color, &clear_depth], &draw).is_none(), "a shader can read the cleared attachment");
         draw.draws[0].heaps.resource = None;
@@ -8293,6 +8294,7 @@ mod rr_frag_wait_tests {
             guest_descriptors: false,
             buffer_only: true,
             writes_textures: false,
+            has_root_buffers: false,
         }
     }
 
@@ -8415,6 +8417,7 @@ mod rr_frag_wait_tests {
                 guest_descriptors: false,
                 buffer_only: false,
                 writes_textures: false,
+                has_root_buffers: false,
             },
             false,
         );
@@ -8430,6 +8433,7 @@ mod rr_frag_wait_tests {
                 guest_descriptors: false,
                 buffer_only: false,
                 writes_textures: true,
+                has_root_buffers: true,
             },
             false,
         );

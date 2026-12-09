@@ -872,6 +872,7 @@ mod tests {
                 guest_descriptors: false,
                 buffer_only: false,
                 writes_textures: true,
+                has_root_buffers: true,
             },
             root_heap_views: None,
             groups: [1; 3],

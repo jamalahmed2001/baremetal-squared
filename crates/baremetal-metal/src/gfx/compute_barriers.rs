@@ -193,4 +193,16 @@ mod tests {
         assert!(verify.verify_diff);
         assert!(!scope(Mode::Verify, false).verify_diff);
     }
+
+    #[test]
+    fn narrow_barriers_stay_buffer_scoped_until_a_texture_write() {
+        let barriers = ComputeBarriers::for_pass(Mode::Narrow, true, false);
+        assert!(!barriers.pass_buffer_only);
+        // Before any texture UAV write, Narrow still emits Buffers-only (RO texture SRVs).
+        assert!(!barriers.textures_dirty.get());
+        barriers.note_dispatch(false);
+        assert!(!barriers.textures_dirty.get());
+        barriers.note_dispatch(true);
+        assert!(barriers.textures_dirty.get());
+    }
 }

@@ -684,6 +684,9 @@ struct Prep<B: GraphicsBackend> {
     heap_all_writes: bool,
     heap_ranges: (usize, usize),
     heap_ranges_complete: bool,
+    /// Title root buffers / lock words / flat memory table pushed into `bufs` (not read-only
+    /// host metadata like view strides or view addresses).
+    has_root_buffers: bool,
 }
 
 fn push_stage_heap_ranges<B: GraphicsBackend>(
@@ -6645,6 +6648,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 let pages = self.view_strides(p.heap.as_ref().expect("set above"))?;
                 let gpu = pages.gpu_address(&self.backend);
+                // Read-only host metadata: residency only, not a title root buffer hazard.
                 p.bufs.push(pages.buf.clone());
                 args = args.address(gpu);
                 continue;
@@ -6654,6 +6658,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             };
             let (buf, gpu) = self.root_buffer_memo_with(*a, memo.as_deref_mut())?;
             p.bufs.push(buf);
+            p.has_root_buffers = true;
             args = args.address(gpu);
         }
         p.root = args;
@@ -6815,6 +6820,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let locks = self.lock_words()?;
         let gpu = locks.gpu_address(&self.backend);
         p.bufs.push(locks.buf.clone());
+        // Shared atomic lock words: concurrent waves can race on the same words.
+        p.has_root_buffers = true;
         p.root = std::mem::take(&mut p.root).address(gpu);
         Ok(())
     }
@@ -6899,6 +6906,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let (table, gpu) = self.memory_table_with_gpu(&heap)?;
         self.write_pairs(&heap)?;
         p.bufs.push(table.buf.clone());
+        // Flat loads/stores through the page table are not classified by StageHeapAccess ranges
+        // (`unbounded` only covers ResourceDescriptorHeap indexing), so keep elision fail-closed.
+        p.has_root_buffers = true;
         p.root = std::mem::take(&mut p.root).address(gpu);
         p.heap = Some(heap);
         Ok(())
@@ -6913,6 +6923,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let table = self.view_addresses(&heap)?;
         let gpu = table.gpu_address(&self.backend);
+        // Read-only host metadata: residency only, not a title root buffer hazard.
         p.bufs.push(table.buf.clone());
         p.root = std::mem::take(&mut p.root).address(gpu);
         p.heap = Some(heap);
@@ -7015,6 +7026,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     // Same null-CBV guard as translated root views (#1011).
                     let (buf, gpu) = self.root_buffer_memo_with(*a, None)?;
                     p.bufs.push(buf);
+                    p.has_root_buffers = true;
                     args.address(gpu)
                 }
                 Root::Table(h, at) => args.address(self.backend.heap_address(&h.heap, *at)),
@@ -8012,6 +8024,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             heap_all_writes: false,
             heap_ranges: (0, 0),
             heap_ranges_complete: true,
+            has_root_buffers: false,
         });
         p.root.0.clear();
         let _ = p.root.take_tables();
@@ -8033,6 +8046,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         p.heap_all_writes = false;
         p.heap_ranges = (range_start, range_start);
         p.heap_ranges_complete = true;
+        p.has_root_buffers = false;
         p
     }
 
@@ -8060,6 +8074,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             p.heap_all_writes = false;
             p.heap_ranges = (0, 0);
             p.heap_ranges_complete = true;
+            p.has_root_buffers = false;
             pool.push(p);
         }
     }
@@ -8727,6 +8742,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 guest_descriptors: false,
                                 buffer_only: pso.binding.as_ref().is_some_and(|b| b.buffer_only),
                                 writes_textures: pso.binding.as_ref().is_none_or(|b| b.writes_textures),
+                                has_root_buffers: prep.has_root_buffers,
                             },
                             root_heap_views: pso.binding.as_ref().filter(|_| track_hazards)
                                 .and_then(|b| b.heap_access.bound_root_pairs(&prep.root)),
@@ -8973,6 +8989,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                         guest_descriptors: false,
                                         buffer_only: false,
                                         writes_textures: true,
+                                        has_root_buffers: prep.has_root_buffers,
                                     },
                                     resources: prep.bufs.iter().map(|b| &**b).collect(),
                                     vertex_buffers: prep
@@ -9549,6 +9566,7 @@ mod tests {
             heap_all_writes: false,
             heap_ranges: (0, 0),
             heap_ranges_complete: true,
+            has_root_buffers: false,
         };
 
         h.bind_draw_args(
@@ -9607,6 +9625,7 @@ mod tests {
             heap_all_writes: false,
             heap_ranges: (0, 0),
             heap_ranges_complete: true,
+            has_root_buffers: false,
         };
         ROOT_VIEWS.with(|n| n.set(0));
         h.translated_args(&root, &b, Some(&heap), [4, 5, 6], Some(0b1010), &mut p, super::super::recorded_root::Replay::Legacy).unwrap();
@@ -9661,6 +9680,7 @@ mod tests {
                 heap_all_writes: false,
                 heap_ranges: (0, 0),
                 heap_ranges_complete: true,
+                has_root_buffers: false,
             };
             h.translated_args(
                 &[Some(Root::View(a))],
@@ -9714,6 +9734,7 @@ mod tests {
                 heap_all_writes: false,
                 heap_ranges: (0, 0),
                 heap_ranges_complete: true,
+                has_root_buffers: false,
             };
             ROOT_VIEWS.with(|n| n.set(0));
             h.translated_args(&[Some(Root::View(a))], &b, Some(&heap), [1; 3], None, &mut p, super::super::recorded_root::Replay::Legacy).unwrap();
@@ -9725,6 +9746,74 @@ mod tests {
         assert_eq!(run(0x7000_0240).0, 1, "another address is");
         h.memory().mapped(0x7002_0000, 0x1_0000, &pool, 0x1_0000);
         assert_eq!(run(0x7000_0180), (1, args), "a change of the pool table is looked up again");
+    }
+
+    #[test]
+    fn prep_has_root_buffers_tracks_title_roots_not_host_metadata() {
+        use super::super::memory::PoolInfo;
+        use baremetal_shader::emit::VIEW_STRIDES;
+        let h = NativeHost::new(crate::native::host::mirror_tests::Recording::default());
+        let heap = h.heap(HeapKind::Resource, 0x1000, 8).unwrap();
+        let pool = PoolInfo {
+            id: 1,
+            base: 0x1000_0000,
+            len: 0x10_0000,
+            memory_entry: None,
+        };
+        h.memory().mapped(0x7000_0000, 0x1_0000, &pool, 0x2000);
+
+        let empty = || Prep {
+            root: RootArgs::default(),
+            ps_root: None,
+            bufs: vec![],
+            vertex: vec![],
+            index: None,
+            blit: vec![],
+            indirect: None,
+            count: None,
+            heap: None,
+            heap_all_stages: 0,
+            heap_all_writes: false,
+            heap_ranges: (0, 0),
+            heap_ranges_complete: true,
+            has_root_buffers: false,
+        };
+
+        let strides = Binding {
+            views: vec![(VIEW_STRIDES, super::super::list::View::Srv)],
+            ..Binding::default()
+        };
+        let mut p = empty();
+        h.translated_args(&[], &strides, Some(&heap), [1; 3], None, &mut p, super::super::recorded_root::Replay::Legacy)
+            .unwrap();
+        assert!(!p.has_root_buffers);
+        assert!(!p.bufs.is_empty(), "view_strides still pushed for residency");
+
+        let root_view = Binding {
+            views: vec![(0, super::super::list::View::Cbv)],
+            ..Binding::default()
+        };
+        let mut p = empty();
+        h.translated_args(
+            &[Some(Root::View(0x7000_0180))],
+            &root_view,
+            Some(&heap),
+            [1; 3],
+            None,
+            &mut p,
+            super::super::recorded_root::Replay::Legacy,
+        )
+        .unwrap();
+        assert!(p.has_root_buffers);
+
+        let mut p = empty();
+        h.view_address_args(Some(&heap), &mut p).unwrap();
+        assert!(!p.has_root_buffers);
+        h.lock_word_args(&mut p).unwrap();
+        assert!(p.has_root_buffers);
+        let mut p = empty();
+        h.memory_args(Some(&heap), &mut p).unwrap();
+        assert!(p.has_root_buffers);
     }
 
     #[test]

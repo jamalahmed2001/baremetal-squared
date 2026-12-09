@@ -21,7 +21,7 @@ const COVERED_TITLE: u16 = 1 << 11;
 const EXACT: u16 = 1 << 12;
 const CONSERVATIVE: u16 = 1 << 13;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Access {
     start: u64,
     end: u64,
@@ -103,10 +103,40 @@ struct Wave {
     unknown: u16,
 }
 
+/// Raw `[gpu,0,size]`, typed `[gpu,tex,len|(skip<<32)]`, or pure texture `[0,tex,_]`.
+fn push_descriptor_span(
+    spans: &mut Vec<Access>,
+    resolve: impl Fn(u64, u64) -> Option<std::ops::Range<u64>>,
+    gpu: u64,
+    texture: u64,
+    size: u64,
+    writes: bool,
+) -> Option<()> {
+    if texture == 0 && size > u64::from(u32::MAX) {
+        return None;
+    }
+    let byte_len = size & 0xffff_ffff;
+    if gpu == 0 {
+        // Pure texture UAV writes are untracked here; RO texture slots are residency-only.
+        return if texture != 0 && writes { None } else { Some(()) };
+    }
+    if byte_len != 0 {
+        let span = resolve(gpu, byte_len)?;
+        spans.push(Access {
+            start: span.start,
+            end: span.end,
+            writes,
+            pool_pairs: false,
+        });
+    }
+    Some(())
+}
+
 impl Wave {
     fn add(&mut self, metal: &Metal, d: &Dispatch<'_, Metal>) {
         let access = d.heap_access;
-        if !d.resources.is_empty() {
+        // Title root / lock / page-table buffers are not ranged; metadata-only residency is fine.
+        if access.has_root_buffers {
             self.unknown |= WHOLE_BUFFER;
         }
         if access.all_writes {
@@ -115,7 +145,10 @@ impl Wave {
         if access.all_stages != 0 {
             self.unknown |= RAW_BINDLESS;
         }
-        if self.add_bound_views(metal, d).is_none() {
+        // Texture UAV waves stay unknown; RO texture SRVs are skipped in add_bound_views.
+        if access.writes_textures {
+            self.unknown |= HEAP_UNKNOWN;
+        } else if self.add_bound_views(metal, d).is_none() {
             self.unknown |= HEAP_UNKNOWN;
         }
     }
@@ -123,7 +156,7 @@ impl Wave {
     fn add_bound_views(&mut self, metal: &Metal, d: &Dispatch<'_, Metal>) -> Option<()> {
         let access = d.heap_access;
         if !access.ranges_complete
-            || !access.buffer_only
+            || access.writes_textures
             || !d.pipeline.2
             || access.ranges.iter().any(|r| r.start > r.end)
         {
@@ -135,25 +168,11 @@ impl Wave {
             .iter()
             .filter(|r| !r.pool_pairs)
             .flat_map(|r| (r.start..r.end).map(|index| (index, r.writes)));
-        let mut add = |gpu, len, writes| {
-            let span = metal.compute_pool_ranges.resolve(gpu, len)?;
-            self.spans.push(Access {
-                start: span.start,
-                end: span.end,
-                writes,
-                pool_pairs: false,
-            });
-            Some(())
-        };
+        let resolve = |gpu, len| metal.compute_pool_ranges.resolve(gpu, len);
         for (index, writes) in slots.chain(roots.iter().copied()) {
             let heap = d.heaps.resource.filter(|h| index < h.count)?;
             let [gpu, texture, size] = heap.effective_argument_words(index)?;
-            if texture != 0 || size > u64::from(u32::MAX) {
-                return None;
-            }
-            if size != 0 {
-                add(gpu, size, writes)?;
-            }
+            push_descriptor_span(&mut self.spans, resolve, gpu, texture, size, writes)?;
         }
         // Joining waves can move the next wave's gate reads before earlier dispatches.
         for (buffer, at, len) in d
@@ -162,7 +181,14 @@ impl Wave {
             .into_iter()
             .chain(d.count.map(|(b, at, _)| (b, at, 4)))
         {
-            add(metal.gpu_address(buffer, at), len, false)?;
+            push_descriptor_span(
+                &mut self.spans,
+                resolve,
+                metal.gpu_address(buffer, at),
+                0,
+                len,
+                false,
+            )?;
         }
         Some(())
     }
@@ -185,7 +211,7 @@ pub(super) fn plan<'d, 'r>(
     let mut carry = BarrierBefore::None;
     let mut wave = Vec::new();
     let mut next = Vec::new();
-    let mut synthetic = Vec::new();
+    let mut candidates = Vec::new();
     let mut previous_unknown = false;
     for d in dispatches {
         carry = carry.max(d.barrier_before);
@@ -195,6 +221,7 @@ pub(super) fn plan<'d, 'r>(
         let recorded = std::mem::take(&mut carry);
         let mut unknown = false;
         let mut barrier = recorded.is_set() || previous_unknown;
+        let mut synthetic = false;
         if buffer_barriers {
             next.clear();
             let resolved = legacy_accesses(d, &mut next);
@@ -209,6 +236,7 @@ pub(super) fn plan<'d, 'r>(
                 && active.last().is_some_and(|(p, _)| std::ptr::eq(&*p.pipeline.0, &*d.pipeline.0));
             if !barrier && !same_pipe && conflicts(&wave, &next) {
                 barrier = true;
+                synthetic = true;
                 if trace || mode != DependencyMode::Off {
                     let mut flags = 0;
                     if trace {
@@ -224,7 +252,7 @@ pub(super) fn plan<'d, 'r>(
                             flags |= SAME_PIPELINE;
                         }
                     }
-                    synthetic.push((active.len(), flags));
+                    candidates.push((active.len(), flags));
                 }
             }
             if barrier {
@@ -232,11 +260,19 @@ pub(super) fn plan<'d, 'r>(
             }
             wave.extend_from_slice(&next);
         }
+        // Exact hazards may also drop proven-independent Title barriers (not Required).
+        if !synthetic
+            && recorded == BarrierBefore::Title
+            && mode != DependencyMode::Off
+            && !active.is_empty()
+        {
+            candidates.push((active.len(), 0));
+        }
         previous_unknown = unknown;
         let before = ComputeBarriers::boundary(recorded, barrier && !active.is_empty(), enabled);
         active.push((d, before));
     }
-    let dropped = plan_waves(mode, &mut active, &synthetic, trace, |wave, d| {
+    let dropped = plan_waves(mode, &mut active, &candidates, trace, |wave, d| {
         wave.add(metal, d)
     });
     if dropped != 0 {
@@ -292,17 +328,17 @@ impl History {
 fn plan_waves<T: Copy>(
     mode: DependencyMode,
     active: &mut [(T, BarrierBefore)],
-    synthetic: &[(usize, u16)],
+    candidates: &[(usize, u16)],
     trace: bool,
     mut add: impl FnMut(&mut Wave, T),
 ) -> u64 {
-    if synthetic.is_empty() {
+    if candidates.is_empty() {
         return 0;
     }
     let mut prior = Wave::default();
     let mut next = Wave::default();
     let mut history = History::default();
-    let mut candidates = synthetic.iter().peekable();
+    let mut candidates = candidates.iter().peekable();
     let mut start = 0;
     let mut dropped = 0;
     while start < active.len() {
@@ -321,12 +357,16 @@ fn plan_waves<T: Copy>(
         if trace {
             history.advance(&next, active[start].1, candidate.is_some());
         }
-        if mode != DependencyMode::Off && candidate.is_some() && prior.can_join(&next) {
+        // Never elide Required (list) boundaries; Title and synthetic Required from hazards may drop.
+        let elidable = candidate.is_some()
+            && matches!(active[start].1, BarrierBefore::Title | BarrierBefore::Required);
+        if mode != DependencyMode::Off && elidable && prior.can_join(&next) {
             dropped += 1;
             if mode == DependencyMode::Elide {
                 active[start].1 = BarrierBefore::None;
             }
             prior.spans.append(&mut next.spans);
+            prior.unknown |= next.unknown;
         } else {
             std::mem::swap(&mut prior, &mut next);
         }
@@ -429,6 +469,7 @@ mod tests {
                 guest_descriptors: false,
                 buffer_only: true,
                 writes_textures: false,
+                has_root_buffers: false,
             },
             root_heap_views: Some(Vec::new()),
             groups: [1; 3],
@@ -569,5 +610,72 @@ mod tests {
             history.classify(&[span(120, 140, false)], 0, RAW),
             RAW | COVERED_SYNTHETIC | CONSERVATIVE
         );
+    }
+
+    #[test]
+    fn exact_hazards_elide_disjoint_title_and_synthetic_barriers() {
+        let baseline = [None, Title, Required];
+        let ranges = [
+            (span(100, 164, true), 0),
+            (span(200, 264, true), 0),
+            (span(300, 364, false), 0),
+        ];
+        assert_eq!(
+            check(DependencyMode::Elide, &baseline, &[1, 2], &ranges),
+            (2, vec![None, None, None])
+        );
+        assert_eq!(
+            check(DependencyMode::Verify, &baseline, &[1, 2], &ranges),
+            (2, baseline.to_vec())
+        );
+    }
+
+    #[test]
+    fn exact_hazards_keep_raw_waw_and_war_on_overlapping_spans() {
+        let baseline = [None, Title];
+        for pair in [
+            [span(100, 164, true), span(132, 196, false)], // RAW
+            [span(100, 164, true), span(100, 164, true)],  // WAW
+            [span(100, 164, false), span(132, 196, true)], // WAR
+        ] {
+            assert_eq!(
+                check(
+                    DependencyMode::Elide,
+                    &baseline,
+                    &[1],
+                    &pair.map(|a| (a, 0))
+                ),
+                (0, baseline.to_vec())
+            );
+        }
+    }
+
+    #[test]
+    fn exact_hazards_read_only_waves_join_without_a_barrier() {
+        let baseline = [None, Title];
+        let ranges = [
+            (span(100, 164, false), 0),
+            (span(100, 200, false), 0),
+        ];
+        assert_eq!(
+            check(DependencyMode::Elide, &baseline, &[1], &ranges),
+            (1, vec![None, None])
+        );
+    }
+
+    #[test]
+    fn push_descriptor_span_skips_readonly_textures_and_resolves_typed_buffers() {
+        let resolve = |gpu: u64, len: u64| Some(gpu..gpu + len);
+        let mut spans = Vec::new();
+        assert!(push_descriptor_span(&mut spans, resolve, 0, 0xabc, 0, false).is_some());
+        assert!(spans.is_empty());
+        assert!(push_descriptor_span(&mut spans, resolve, 0, 0xabc, 0, true).is_none());
+        assert!(push_descriptor_span(&mut spans, resolve, 0x1100, 0, 64, true).is_some());
+        assert_eq!(spans, vec![span(0x1100, 0x1140, true)]);
+        spans.clear();
+        let meta = 64u64 | (3u64 << 32);
+        assert!(push_descriptor_span(&mut spans, resolve, 0x1100, 0xdead, meta, false).is_some());
+        assert_eq!(spans, vec![span(0x1100, 0x1140, false)]);
+        assert!(push_descriptor_span(&mut spans, resolve, 0x1100, 0, u64::from(u32::MAX) + 1, false).is_none());
     }
 }
