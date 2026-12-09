@@ -6509,7 +6509,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         p: &mut Prep<B>,
         replay: super::recorded_root::Replay<'_>,
     ) -> Result<(), PrepError> {
-        use baremetal_shader::emit::{DISPATCH_THREADS, QUAD_SAMPLE_MASK, ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET};
+        use baremetal_shader::emit::{
+            DISPATCH_THREADS, HW_RT_TLAS, QUAD_SAMPLE_MASK, ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET,
+        };
         use baremetal_shader::RootType;
         let set = |slot: u8| {
             root.get(usize::from(slot))
@@ -6557,6 +6559,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 if u.slot == QUAD_SAMPLE_MASK {
                     put(&mut args.0[block..], u.index as usize, u32::from(quad_sample_mask.unwrap_or(0xf)));
+                    continue;
+                }
+                // Metal patches the TLAS `gpuResourceID` into this dword at encode time.
+                if u.slot == HW_RT_TLAS {
+                    put(&mut args.0[block..], u.index as usize, 0);
                     continue;
                 }
                 let value = match (u.root, set(u.slot)?) {

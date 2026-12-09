@@ -668,6 +668,10 @@ pub struct Binding {
     /// attributes (`state::rect_strip`): its draws are four-vertex strip instances, a rectangle
     /// each, as a guessed pipeline's rectangles are.
     pub rect_strip: bool,
+    /// Hardware RayQuery path (`HostShader::uses_hw_rt` under `BAREMETAL_HW_RT=1`).
+    pub uses_hw_rt: bool,
+    /// Byte offset of [`baremetal_shader::emit::USER_HW_RT_TLAS`] in the root argument block.
+    pub tlas_root_offset: Option<u32>,
     #[doc(hidden)]
     pub bake_meta_cache: BakeMetaCell,
 }
@@ -871,6 +875,10 @@ impl Binding {
             split_mesh: false,
             name: "".into(),
             rect_strip: false,
+            uses_hw_rt: shader.uses_hw_rt,
+            tlas_root_offset: shader.uses_hw_rt.then_some(
+                baremetal_shader::emit::USER_HW_RT_TLAS.saturating_mul(4),
+            ),
             bake_meta_cache: BakeMetaCell::default(),
         }
     }
@@ -915,11 +923,13 @@ impl Binding {
                 space: MEMORY_SPACE,
             });
         }
-        (!params.is_empty() || !self.static_samplers.is_empty()).then(|| RootLayout {
+        (!params.is_empty() || !self.static_samplers.is_empty() || self.uses_hw_rt).then(|| RootLayout {
             params,
             // Memory no mapped pool holds is read through a view of size 0.
             bounds_checked: true,
             static_samplers: self.static_samplers.clone(),
+            uses_hw_rt: self.uses_hw_rt,
+            tlas_root_offset: self.tlas_root_offset,
         })
     }
 }

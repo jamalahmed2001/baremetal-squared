@@ -101,13 +101,28 @@ pub(super) fn sample_mask_on() -> bool {
     *ON.get_or_init(|| baremetal_core::switches::SAMPLE_MASK.on())
 }
 
+/// `BAREMETAL_HW_RT=1`: GPURT loops lower through DXIL `RayQuery` and the Metal encoder binds a
+/// TLAS (`HostShader::uses_hw_rt`). Off by default; part of the shader cache key.
+pub(crate) fn hw_rt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = baremetal_core::switch_on!(baremetal_core::switches::HW_RT);
+        if on {
+            tracing::info!(
+                "BAREMETAL_HW_RT=1: GPURT image_bvh loops use RayQuery; Metal binds a TLAS"
+            );
+        }
+        on
+    })
+}
+
 /// The translation settings of the native host.
 pub fn options() -> Options {
     Options {
         wave32_host: true,
         volume_uav_range: baremetal_core::switch_on!(baremetal_core::switches::VOLUME_UAV_RANGE),
         zero_copy_memory: true,
-        bvh_no_hit: !builder_runs(),
+        bvh_no_hit: !builder_runs() && !hw_rt(),
         shadow_occlusion: baremetal_core::switches::SHADER_SHADOW_OCCLUSION.on(),
         particle_local_waves: baremetal_core::switches::SHADER_PARTICLE_LOCAL_WAVES.on(),
         no_if_convert: baremetal_core::env_on("BAREMETAL_NO_IF_CONVERT"),
@@ -128,6 +143,7 @@ pub fn options() -> Options {
         // options, so of the shader cache key.
         native_f16: baremetal_core::switches::NATIVE_F16.on(),
         merged_draws: false,
+        hw_rt: hw_rt(),
         ..Options::default()
     }
 }

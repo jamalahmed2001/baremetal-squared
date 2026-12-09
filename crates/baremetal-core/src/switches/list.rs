@@ -223,6 +223,8 @@ super::switches! {
         "Fast buffer path in the host-lock pass and the Metal heap; 0 restores the old path";
     BVH_BUILDER: Bool = "off", Gpu, Experimental, Number,
         "Runs the title's ray-tracing structure builder, its atomics fenced (#920); off, ray tests use the empty scene fallback";
+    HW_RT: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: lower GPURT image_bvh loops with DXIL RayQuery and bind a Metal TLAS (default off; part of the shader cache key)";
     BUILDER_FENCED: Bool = "off", Gpu, Experimental, Number,
         "1: the ray-tracing structure builder's atomics and coherent (glc/dlc) loads run between global memory fences (#920; review by 2026-12-17); part of the shader cache key", requires BVH_BUILDER;
     BUILDER_COHERENT: Bool = "off", Gpu, Experimental, Number,
