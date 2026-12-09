@@ -178,6 +178,11 @@ impl CleanTables {
         }
     }
 
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.active.get()
+    }
+
     pub fn invalidate(&self, heap: u64, first: usize, end: usize) {
         if !self.active.get() {
             return;

@@ -3487,7 +3487,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         });
         let memory = self.memory.generation();
         let epoch = self.resources_epoch.get();
-        let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes();
+        let clean_active = self.clean_tables.is_active();
+        self.bust_seen_tables();
         let mut surviving: Vec<(usize, [u8; 12], bool)> = Vec::with_capacity(ops.len());
         let mut run_start = 0;
         while run_start < ops.len() {
@@ -3498,16 +3499,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             let guest_heap = self.guest_heap(heap);
             let mut guest_state = guest_heap.then(|| heap.guest.borrow_mut());
-            let mut stale = std::mem::take(&mut *self.guest_stale.borrow_mut());
-            stale.clear();
-            let mut to_clear = std::mem::take(&mut *self.guest_clear.borrow_mut());
-            to_clear.clear();
+            let (mut stale, mut to_clear) = if guest_heap {
+                let mut stale = std::mem::take(&mut *self.guest_stale.borrow_mut());
+                stale.clear();
+                let mut to_clear = std::mem::take(&mut *self.guest_clear.borrow_mut());
+                to_clear.clear();
+                (stale, to_clear)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let mirrored = heap.mirrored.borrow();
+            let pending = heap.pending_mirror.borrow();
+            let is_quick_heap = self.quick_mirrors(heap);
             for (offset, (_, index, handle, readable, want)) in
                 ops[run_start..run_end].iter().enumerate()
             {
                 let op_idx = run_start + offset;
-                self.bust_seen_tables();
-                self.clean_tables.invalidate(heap.start, *index, *index + 1);
+                if clean_active {
+                    self.clean_tables.invalidate(heap.start, *index, *index + 1);
+                }
                 let (record, guest) = if *readable {
                     if guest_heap && *index < heap.count {
                         // SAFETY: `*readable` covers the live heap and `*index < heap.count`.
@@ -3565,10 +3575,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     match claim {
                         GuestClaim::GuestKept => continue,
                         GuestClaim::Guest => {
-                            if heap.mirrored.borrow().contains_key(index) {
+                            if mirrored.contains_key(index) {
                                 guest_state.mark_dirty(*index);
                                 stale.push(*index);
-                            } else if heap.pending_mirror.borrow().contains_key(index) {
+                            } else if !pending.is_empty() && pending.contains_key(index) {
                                 stale.push(*index);
                             }
                             continue;
@@ -3577,23 +3587,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         GuestClaim::Cpu => {}
                     }
                 }
-                if self.mirror_current(heap, *index, record, memory, epoch) {
+                let is_current = mirrored.get(index).is_some_and(|stamp| {
+                    same_record(&stamp.record, &record) && self.stamp_current(stamp, memory, epoch)
+                });
+                if is_current {
                     if self.trace_mirrors {
                         frame_time::count(Metric::MirrorSame, 1);
                     }
                     continue;
                 }
-                surviving.push((op_idx, record, self.quick_mirrors(heap)));
+                surviving.push((op_idx, record, is_quick_heap));
             }
-            drop(guest_state);
-            for &index in &to_clear {
-                self.clear_guest_entry(heap, index);
+            drop((mirrored, pending, guest_state));
+            if guest_heap {
+                for &index in &to_clear {
+                    self.clear_guest_entry(heap, index);
+                }
+                self.forget_guest_stamps(heap, &stale);
+                stale.clear();
+                to_clear.clear();
+                *self.guest_stale.borrow_mut() = stale;
+                *self.guest_clear.borrow_mut() = to_clear;
             }
-            self.forget_guest_stamps(heap, &stale);
-            stale.clear();
-            to_clear.clear();
-            *self.guest_stale.borrow_mut() = stale;
-            *self.guest_clear.borrow_mut() = to_clear;
             run_start = run_end;
         }
         if surviving.is_empty() {
@@ -3601,11 +3616,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let any_quick = surviving.iter().any(|&(_, _, q)| q);
         let quicks: Vec<Option<Quick>> = if any_quick {
-            let resources = self.resources.borrow();
+            let mut resources = None;
+            let mirror_cache = (self.cache_mirrors
+                && !self.keep_placed_srv
+                && !super::inplace_entries::wanted())
+            .then(|| self.mirror_cache.borrow());
             let mut views = None;
             surviving
                 .iter()
-                .map(|&(_, record, is_quick)| {
+                .map(|&(op_idx, record, is_quick)| {
                     is_quick.then(|| {
                         if record == [0; 12] {
                             Quick::Nothing {
@@ -3621,9 +3640,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             crate::descriptor::decode_inline_cbv_record(record)
                         {
                             Self::classify_inline_cbv(addr, size, true)
+                        } else if let Some(cache) = mirror_cache.as_deref()
+                            && let Some(c) = cache.get(&record)
+                            && c.kind == ops[op_idx].0.kind
+                            && self.stamp_current(&c.stamp, memory, epoch)
+                        {
+                            Quick::General
                         } else {
                             let views = views.get_or_insert_with(crate::descriptor::view_records);
-                            Self::classify(views.get(record).as_deref().map_err(|&e| e), &resources, true)
+                            let resources = resources.get_or_insert_with(|| self.resources.borrow());
+                            Self::classify(views.get(record).as_deref().map_err(|&e| e), resources, true)
                         }
                     })
                 })
