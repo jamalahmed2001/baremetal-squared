@@ -2496,6 +2496,100 @@ fn classify_changes_guest_loaded_matches_classify_changes() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn parallel_remirror_prefilter_matches_serial_classify() {
+    use crate::descriptor::{View, record_with_guest};
+    use super::remirror_pool;
+    const N: usize = 1024;
+    let mut records_a = vec![[0u32; 8]; N];
+    let mut records_b = vec![[0u32; 8]; N];
+    let (mut host_a, heap_a) = guest_test_heap(&mut records_a);
+    let (mut host_b, heap_b) = guest_test_heap(&mut records_b);
+    host_a.guest_mode = PrepMode::On;
+    host_b.guest_mode = PrepMode::On;
+    let key = 0x701;
+    host_a.register_texture(key, &Rc::new(11));
+    host_b.register_texture(key, &Rc::new(11));
+    // Mixed: empty, foreign, guest kept, guest changed, shader stamp, null-marked zeros.
+    for i in 0..N {
+        match i % 7 {
+            0 => {} // empty
+            1 => {
+                records_a[i][..3].copy_from_slice(&[0xDEAD_BEEF, i as u32, 9]);
+                records_b[i][..3].copy_from_slice(&[0xDEAD_BEEF, i as u32, 9]);
+            }
+            2 | 3 => {
+                record_with_guest(
+                    heap_a.start + (i as u64) * 32,
+                    guest_test_view(0x7000_1000 + i as u64 * 64),
+                    true,
+                );
+                record_with_guest(
+                    heap_b.start + (i as u64) * 32,
+                    guest_test_view(0x7000_1000 + i as u64 * 64),
+                    true,
+                );
+            }
+            4 => {
+                record_with_guest(heap_a.start + (i as u64) * 32, View::Shader(key, None), false);
+                record_with_guest(heap_b.start + (i as u64) * 32, View::Shader(key, None), false);
+            }
+            _ => {
+                records_a[i] = [0; 8];
+                records_b[i] = [0; 8];
+            }
+        }
+    }
+    let roots_a = [Some(Root::Table(heap_a.clone(), 0))];
+    let roots_b = [Some(Root::Table(heap_b.clone(), 0))];
+    host_a.remirror_tables(&roots_a, None);
+    host_b.remirror_tables(&roots_b, None);
+    // Mutate: change some guests, rewrite a foreign, clear a stamped shader → empty.
+    for i in (0..N).step_by(11) {
+        if i % 7 == 2 {
+            record_with_guest(
+                heap_a.start + (i as u64) * 32,
+                guest_test_view(0x7000_8000 + i as u64 * 64),
+                true,
+            );
+            record_with_guest(
+                heap_b.start + (i as u64) * 32,
+                guest_test_view(0x7000_8000 + i as u64 * 64),
+                true,
+            );
+        } else if i % 7 == 1 {
+            records_a[i][1] = 0xABCDu32;
+            records_b[i][1] = 0xABCDu32;
+        } else if i % 7 == 4 {
+            records_a[i] = [0; 8];
+            records_b[i] = [0; 8];
+        }
+    }
+    remirror_pool::force_for_test(Some(false));
+    let (quick_off, active_off, count_off) = host_a.classify_guest_span_for_test(&heap_a, N, true);
+    remirror_pool::force_for_test(Some(true));
+    let (quick_on, active_on, count_on) = host_b.classify_guest_span_for_test(&heap_b, N, true);
+    remirror_pool::force_for_test(None);
+    assert_eq!(quick_off, quick_on, "quick parallel vs serial");
+    assert_eq!(active_off, active_on, "active guests");
+    assert_eq!(count_off, count_on, "active_count");
+    for i in 0..N {
+        assert_eq!(heap_a.slot_is_null(i), heap_b.slot_is_null(i), "null {i}");
+        assert_eq!(
+            heap_a.mirrored.borrow().contains_key(&i),
+            heap_b.mirrored.borrow().contains_key(&i),
+            "stamp {i}"
+        );
+    }
+    // Threshold bypass: tiny span must not require helpers.
+    remirror_pool::force_for_test(Some(true));
+    assert!(!remirror_pool::should_parallel(remirror_pool::PARALLEL_THRESHOLD - 1));
+    remirror_pool::force_for_test(Some(false));
+    assert!(!remirror_pool::should_parallel(10_000));
+    remirror_pool::force_for_test(None);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn mirror_stamp_option_fits_in_56_bytes() {
     assert!(
         std::mem::size_of::<Option<MirrorStamp>>() <= 56,

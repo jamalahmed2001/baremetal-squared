@@ -284,6 +284,8 @@ mod raw_publish;
 mod mirror_cache;
 #[path = "note_written.rs"]
 mod note_written;
+#[path = "remirror_pool.rs"]
+mod remirror_pool;
 #[path = "quick_run.rs"]
 mod quick_run;
 #[path = "span_pruning.rs"]
@@ -357,6 +359,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     guest_mode: PrepMode,
     guest_stale: RefCell<Vec<usize>>,
     guest_clear: RefCell<Vec<usize>>,
+    /// Scratch for remirror index materialization / parallel pre-filter candidates.
+    remirror_indices: RefCell<Vec<usize>>,
+    remirror_candidates: RefCell<Vec<usize>>,
     table_clean: bool,
     /// `BAREMETAL_TABLE_CLEAN_RANGES`: a table overlapping clean entries reads only the rest.
     table_ranges: bool,
@@ -1005,6 +1010,16 @@ impl MirrorStamp {
         }
     }
 
+    /// Stamp hit with no Cell write (revalidation stays on the main thread).
+    #[inline(always)]
+    pub(crate) fn instant_current(&self, memory: u64, epoch: u64) -> bool {
+        if self.fixed_null() {
+            return true;
+        }
+        let stamp_epoch = self.epoch.get();
+        stamp_epoch == epoch && (self.memory_free() || self.memory.get() == memory)
+    }
+
     #[inline]
     pub(crate) fn fixed_null(&self) -> bool {
         self.flags & Self::FIXED_NULL != 0
@@ -1239,6 +1254,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             guest_mode: PrepMode::Off,
             guest_stale: RefCell::default(),
             guest_clear: RefCell::default(),
+            remirror_indices: RefCell::default(),
+            remirror_candidates: RefCell::default(),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
             table_ranges: std::env::var("BAREMETAL_TABLE_CLEAN_RANGES").as_deref() != Ok("0"),
             desc_sites: desc_sites::Mode::from_switch(),
@@ -4317,6 +4334,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
         step: u64,
         inplace_wanted: bool,
     ) {
+        let mut index_buf = std::mem::take(&mut *self.remirror_indices.borrow_mut());
+        index_buf.clear();
+        index_buf.extend(indices);
+        let mut candidates = std::mem::take(&mut *self.remirror_candidates.borrow_mut());
+        {
+            let mirrored = heap.mirrored.borrow();
+            let pending = heap.pending_mirror.borrow();
+            let null_slots = heap.null_slots.borrow();
+            remirror_pool::prefilter_loaded(
+                &remirror_pool::LoadedFilter {
+                    heap_start,
+                    step,
+                    deps: dependencies,
+                    inplace_wanted,
+                    mirrored: &mirrored,
+                    null_slots: &null_slots,
+                    pending: &pending,
+                },
+                &index_buf,
+                &mut candidates,
+            );
+        }
         let mirrored = heap.mirrored.borrow();
         let pending = heap.pending_mirror.borrow();
         let null_slots = heap.null_slots.borrow();
@@ -4326,7 +4365,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut views = None;
         let mut stamps = mirrored.cursor();
         let pending_empty = pending.is_empty();
-        for index in indices {
+        for &index in &candidates {
             let handle = heap_start + index as u64 * step;
             // One volatile load reused on miss (avoids TOCTOU double-read).
             // SAFETY: `loads` from records_readable; index is inside the scanned gap.
@@ -4364,6 +4403,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             );
             quick.push((index, record, kind));
         }
+        drop((mirrored, pending, null_slots, resources, mirror_cache, views));
+        index_buf.clear();
+        candidates.clear();
+        *self.remirror_indices.borrow_mut() = index_buf;
+        *self.remirror_candidates.borrow_mut() = candidates;
     }
 
     /// Hot path for `loads && guest_heap && !inplace`: 16-byte head reads, bitset stamp probes,
@@ -4380,6 +4424,30 @@ impl<B: DescriptorBackend> NativeHost<B> {
         step: u64,
     ) {
         debug_assert_eq!(step, 32, "resource guest heaps use 32-byte slots");
+        let mut index_buf = std::mem::take(&mut *self.remirror_indices.borrow_mut());
+        index_buf.clear();
+        index_buf.extend(indices);
+        let mut candidates = std::mem::take(&mut *self.remirror_candidates.borrow_mut());
+        {
+            let mirrored = heap.mirrored.borrow();
+            let pending = heap.pending_mirror.borrow();
+            let null_slots = heap.null_slots.borrow();
+            let guest = heap.guest.borrow();
+            remirror_pool::prefilter_guest(
+                &remirror_pool::GuestFilter {
+                    heap_start,
+                    step,
+                    deps: dependencies,
+                    mode: self.guest_mode,
+                    mirrored: &mirrored,
+                    guest: &guest,
+                    null_slots: &null_slots,
+                    pending: &pending,
+                },
+                &index_buf,
+                &mut candidates,
+            );
+        }
         let mirrored = heap.mirrored.borrow();
         let pending = heap.pending_mirror.borrow();
         let null_slots = heap.null_slots.borrow();
@@ -4395,7 +4463,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut to_clear = std::mem::take(&mut *self.guest_clear.borrow_mut());
         to_clear.clear();
         let mode = self.guest_mode;
-        for index in indices {
+        for &index in &candidates {
             let ptr = (heap_start + index as u64 * step) as *const u8;
             // SAFETY: `loads` from records_readable; guest_heap implies index < count.
             let head = unsafe { ptr.cast::<[u8; 16]>().read_volatile() };
@@ -4511,6 +4579,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         to_clear.clear();
         *self.guest_stale.borrow_mut() = stale;
         *self.guest_clear.borrow_mut() = to_clear;
+        index_buf.clear();
+        candidates.clear();
+        *self.remirror_indices.borrow_mut() = index_buf;
+        *self.remirror_candidates.borrow_mut() = candidates;
     }
 
     /// Stamp / pending / miss classification for one slot after its 12-byte record is known.

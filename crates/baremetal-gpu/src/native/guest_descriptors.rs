@@ -129,6 +129,23 @@ impl GuestHeap {
             || (self.fallback_count != 0 && self.fallback_bits.contains(index))
     }
 
+    /// Read-only peek for parallel remirror: same predicate as [`GuestClaim::GuestKept`].
+    #[inline(always)]
+    pub(super) fn is_guest_kept(&self, index: usize, slot: &Slot, mode: PrepMode) -> bool {
+        mode == PrepMode::On
+            && self.active.contains(index)
+            && index < self.last.len()
+            && same_slot(&self.last[index], slot)
+    }
+
+    /// Read-only: fallback hit that claim_slot returns Cpu for without mutating.
+    #[inline(always)]
+    pub(super) fn fallback_cpu_unchanged(&self, index: usize, slot: &Slot) -> bool {
+        self.fallback_count != 0
+            && self.fallback_bits.contains(index)
+            && self.guest_fallback.get(&index).is_some_and(|prev| prev == slot)
+    }
+
     fn deactivate(&mut self, index: usize) -> bool {
         if self.active_count == 0 || !self.active.take(index) {
             return false;
