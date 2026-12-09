@@ -18,6 +18,42 @@ type PendingMirror = ([u8; 12], u64, u64);
 pub type MirrorStamps = super::entries::Entries<super::host::MirrorStamp>;
 use super::entries::Entries;
 
+/// 1-bit-per-slot: host entry known to hold cleared null (`clear_entry`). Starts all-0.
+pub struct NullSlots {
+    bits: Vec<u64>,
+}
+
+impl NullSlots {
+    pub fn new(count: usize) -> Self {
+        Self {
+            bits: vec![0; count.div_ceil(64)],
+        }
+    }
+
+    #[inline]
+    pub fn is_set(&self, index: usize) -> bool {
+        self.bits
+            .get(index >> 6)
+            .is_some_and(|w| (w >> (index & 63)) & 1 != 0)
+    }
+
+    #[inline]
+    pub fn set(&mut self, index: usize) {
+        let word = index >> 6;
+        if let Some(w) = self.bits.get_mut(word) {
+            *w |= 1u64 << (index & 63);
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self, index: usize) {
+        let word = index >> 6;
+        if let Some(w) = self.bits.get_mut(word) {
+            *w &= !(1u64 << (index & 63));
+        }
+    }
+}
+
 /// Per-entry bitsets of buffer views written by `NativeHost::mirror` that have not yet materialized
 /// a backend `texture_buffer` view (`typed`: all typed and 4-, 8-, or 16-byte structured views;
 /// `explicit`: `stride == 0` typed views). Two bits per entry (~10 KiB for a 40,000-entry heap).
@@ -218,6 +254,7 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// Entries whose last mirror attempt could not complete yet, keyed by `(record, pool_gen, res_gen)`
     /// so unchanged entries are retried only once the pool table or registered resources change.
     pub pending_mirror: std::cell::RefCell<Entries<PendingMirror>>,
+    pub null_slots: std::cell::RefCell<NullSlots>,
     pub images: std::cell::RefCell<Shown>,
     /// The entries that show a host-memory buffer (`NativeHost::own_buffer`), by buffer key.
     pub own_buffers: std::cell::RefCell<OwnShown>,
@@ -440,6 +477,22 @@ impl OwnShown {
 }
 
 impl<B: GraphicsBackend> NativeHeap<B> {
+    #[inline]
+    pub fn slot_is_null(&self, index: usize) -> bool {
+        self.null_slots.borrow().is_set(index)
+    }
+
+    #[inline]
+    pub fn note_null_written(&self, index: usize) {
+        self.null_slots.borrow_mut().set(index);
+    }
+
+    /// Clears the null bit after any non-`clear_entry` descriptor write (incl. size-0 buffer views).
+    #[inline]
+    pub fn note_non_null_written(&self, index: usize) {
+        self.null_slots.borrow_mut().clear(index);
+    }
+
     /// Entry `index` now shows title texture `resource` (`None`: a buffer or a sampler).
     pub fn shows(&self, index: usize, resource: Option<usize>) {
         let Shown { of, entries, .. } = &mut *self.images.borrow_mut();

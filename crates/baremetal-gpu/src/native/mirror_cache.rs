@@ -263,6 +263,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.backend.write_descriptor(&heap.heap, index, &c.entry);
             false
         };
+        heap.note_non_null_written(index);
         if let Some(pages) = &*heap.addresses.borrow() {
             pages.write_at(8 * index, &c.address);
         }

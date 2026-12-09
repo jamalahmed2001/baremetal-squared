@@ -202,6 +202,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         self.backend
                             .write_buffer(&heap.heap, index, &buffer.buf, buffer.ptr, size);
                     }
+                    heap.note_non_null_written(index);
                     if !skip_cleanup {
                         if typed.has_slot_metadata(index) {
                             typed.set(index, false, false);
@@ -246,6 +247,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         });
                     if !already_zeroed {
                         tables(index, kind);
+                    }
+                    if zero_nothing && !heap.slot_is_null(index) {
+                        self.backend.clear_entry(&heap.heap, index);
+                        heap.note_null_written(index);
                     }
                     self.count_quick(record, Some(reason), false);
                 }
@@ -304,6 +309,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             [null_gpu, 0, 0],
                             0,
                         );
+                        heap.note_non_null_written(index);
                         if !skip_cleanup {
                             if typed.has_slot_metadata(index) {
                                 typed.set(index, false, false);
@@ -377,7 +383,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         if !skip_title && !title.is_empty() {
                             title.remove(&index);
                         }
-                        self.backend.clear_entry(&heap.heap, index);
+                        if !heap.slot_is_null(index) {
+                            self.backend.clear_entry(&heap.heap, index);
+                            heap.note_null_written(index);
+                        }
                         if !skip_cleanup {
                             if typed.has_slot_metadata(index) {
                                 typed.set(index, false, false);
@@ -425,6 +434,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         self.backend.write_descriptor(&heap.heap, index, &c.entry);
                         false
                     };
+                    heap.note_non_null_written(index);
                     if let Some(pages) = &*addresses {
                         pages.write_at(8 * index, &c.address);
                     }
@@ -657,10 +667,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 stamp.range = (size > 0).then_some((addr, u64::from(size)));
                 (words, Some(stamp))
             }
-            Quick::Nothing { .. }
+            Quick::Nothing { kind: reason, .. }
                 if !self.cache_mirrors || !self.mirror_cache.borrow().contains_key(&record) =>
             {
-                (self.backend.argument_words(&heap.heap, index), None)
+                let words = if matches!(reason, Nothing::Empty | Nothing::Foreign) {
+                    Some([0, 0, 0])
+                } else {
+                    self.backend.argument_words(&heap.heap, index)
+                };
+                (words, None)
             }
             _ => return None,
         };

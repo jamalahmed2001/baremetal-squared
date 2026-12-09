@@ -2379,7 +2379,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     // not left retained in the heap or its residency set.
                     heap.typed_pending.borrow_mut().set(index, false, false);
                     heap.shows(index, None);
-                    self.backend.clear_entry(&heap.heap, index);
+                    self.clear_slot_to_null(&heap, index);
                     heap.title_views.borrow_mut().remove(&index);
                 }
                 // Large views apart, so the few that matter are not lost among small ones.
@@ -2829,6 +2829,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             addresses: Default::default(),
             mirrored: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             pending_mirror: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
+            null_slots: RefCell::new(super::list::NullSlots::new(count)),
             title_views: RefCell::new(super::list::TitleViews::new(count, self.dense_entries)),
             images: RefCell::new(super::list::Shown::new(count, self.dense_entries)),
             own_buffers: RefCell::new(super::list::OwnShown::new(count, self.dense_entries)),
@@ -3196,7 +3197,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     heap.typed_pending.borrow_mut().set(index, false, false);
                     self.bust_seen_tables();
                     self.clean_tables.invalidate(heap.start, index, index + 1);
-                    self.backend.clear_entry(&heap.heap, index);
+                    self.clear_slot_to_null(heap, index);
                     self.cleared.set(self.cleared.get() + 1);
                 }
                 // Reconcile the cleared slots into the backend's completion queue now so an idle
@@ -3231,7 +3232,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     heap.pending_mirror.borrow_mut().remove(&index);
                 }
                 heap.typed_pending.borrow_mut().set(index, false, false);
-                self.backend.clear_entry(&heap.heap, index);
+                self.clear_slot_to_null(heap, index);
                 self.cleared.set(self.cleared.get() + 1);
             }
         }
@@ -3830,6 +3831,37 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Self::forget_views(heap, index);
     }
 
+    /// Write the cleared null descriptor into `index` once; skip when the host slot already holds it.
+    #[inline]
+    fn clear_slot_to_null(&self, heap: &NativeHeap<B>, index: usize) {
+        if heap.slot_is_null(index) {
+            return;
+        }
+        self.backend.clear_entry(&heap.heap, index);
+        heap.note_null_written(index);
+    }
+
+    /// Foreign/empty with no stamp: host already holds cleared null and pending has no stale view.
+    #[inline]
+    fn skip_redundant_null(
+        heap: &NativeHeap<B>,
+        index: usize,
+        record: [u8; 12],
+        pending: &super::entries::Entries<([u8; 12], u64, u64)>,
+        cleared_guest: bool,
+    ) -> bool {
+        if cleared_guest || crate::descriptor::is_view_record(record) {
+            return false;
+        }
+        if !heap.slot_is_null(index) {
+            return false;
+        }
+        pending.is_empty()
+            || pending
+                .get(&index)
+                .is_none_or(|&(rec, ..)| !crate::descriptor::is_view_record(rec))
+    }
+
     /// [`Self::forget_entry`] without the stamp.
     fn forget_views(heap: &NativeHeap<B>, index: usize) {
         {
@@ -3999,7 +4031,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             (Vec::new(), Vec::new())
         };
         for index in indices {
-            let (record, _, guest) = record_of(index);
+            let (record, read, guest) = record_of(index);
             let mut cleared_guest = false;
             if let Some(guest_state) = guest_state.as_deref_mut() {
                 let claim = match guest {
@@ -4033,6 +4065,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     GuestClaim::Cpu => {}
                 }
+            }
+            // Failed reads must not remirror/null: keep the host entry (unread diagnostics only).
+            if !read {
+                continue;
             }
             let _ = self.classify_slot(
                 heap,
@@ -4096,7 +4132,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 {
                     continue;
                 }
-            } else if is_zero_record(&record) {
+            } else if Self::skip_redundant_null(heap, index, record, &pending, false) {
                 continue;
             }
             if !pending_empty
@@ -4144,14 +4180,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         need_tables: bool,
         quick: &mut Vec<(usize, [u8; 12], Quick)>,
     ) -> bool {
-        let current = match stamps.get(index) {
+        let stamp = stamps.get(index);
+        let has_stamp = stamp.is_some();
+        let current = match stamp {
             Some(stamp) => {
                 same_record(&stamp.record, &record)
                     && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
             }
-            // Empty records with no stamp are current; avoid same_record call + pending lookup.
-            // Foreign stays pending (not current here): callers observe pending_mirror.
-            None => !cleared_guest && is_zero_record(&record),
+            // Empty + host already null: current. Empty without null bit falls through to write once.
+            None => !cleared_guest && is_zero_record(&record) && heap.slot_is_null(index),
         };
         if current {
             return true;
@@ -4168,6 +4205,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         && res == dependencies.resources)
             });
         if pending_current {
+            return true;
+        }
+        if !has_stamp && Self::skip_redundant_null(heap, index, record, pending, cleared_guest) {
             return true;
         }
         let kind = self.classify_miss_kind(
@@ -4286,6 +4326,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 Self::forget_entry(heap, index);
                 tables(words);
+                // Only empty/foreign need a cleared Metal null; unregistered/pending views keep
+                // the prior host entry until they resolve.
+                if matches!(kind, Nothing::Empty | Nothing::Foreign) {
+                    self.clear_slot_to_null(heap, index);
+                }
                 self.count_quick(record, Some(kind), false);
                 Some(Ok(false))
             }
@@ -4316,6 +4361,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 heap.title_views.borrow_mut().remove(&index);
                 self.backend
                     .write_buffer(&heap.heap, index, &null.buf, null.ptr().cast_const(), 0);
+                heap.note_non_null_written(index);
                 if !skip_cleanup {
                     heap.typed_pending.borrow_mut().set(index, false, false);
                     heap.shows(index, None);
@@ -4348,7 +4394,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 tables(None);
                 heap.title_views.borrow_mut().remove(&index);
-                self.backend.clear_entry(&heap.heap, index);
+                self.clear_slot_to_null(heap, index);
                 if !skip_cleanup {
                     heap.typed_pending.borrow_mut().set(index, false, false);
                     heap.shows(index, None);
@@ -4378,6 +4424,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Some(entry) => self.backend.write_buffer_words(&heap.heap, index, &buf, entry, size),
                     None => write(BufferEntry { index, buffer: buf, address: ptr, size }),
                 }
+                heap.note_non_null_written(index);
                 if !skip_cleanup {
                     heap.typed_pending.borrow_mut().set(index, false, false);
                     heap.shows(index, None);
@@ -4618,6 +4665,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return None;
         };
         self.backend.write_descriptor(&heap.heap, index, &desc);
+        heap.note_non_null_written(index);
         heap.mark_mirrored(
             index,
             MirrorStamp {
@@ -4704,6 +4752,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.write_strides(strides, index, view.as_ref());
         }
         let Some(view) = view else {
+            if matches!(nothing, Nothing::Empty | Nothing::Foreign) {
+                self.clear_slot_to_null(heap, index);
+            }
             let _miss = self.miss_counter(miss, None, None, nothing);
             return Ok(false);
         };
@@ -4742,6 +4793,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 heap.title_views.borrow_mut().remove(&index);
                 let null = self.null_view()?;
                 self.backend.write_buffer(&heap.heap, index, &null.buf, null.ptr().cast_const(), 0);
+                heap.note_non_null_written(index);
                 // No typed view over the null view: one pending from the entry's last record goes.
                 heap.typed_pending.borrow_mut().set(index, false, false);
                 heap.shows(index, None);
@@ -4803,6 +4855,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             null.ptr().cast_const(),
                             0,
                         );
+                        heap.note_non_null_written(index);
                         heap.typed_pending.borrow_mut().set(index, false, false);
                         // The null view has replaced whatever the cached record used to show.
                         heap.mirrored.borrow_mut().remove(&index);
@@ -4820,6 +4873,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 };
                 self.backend
                     .write_buffer(&heap.heap, index, &buf, ptr, size);
+                heap.note_non_null_written(index);
                 let (is_typed, is_explicit) = match typed_buffer(&view, &resources) {
                     Some((_, _, explicit)) => (true, explicit),
                     None => (false, false),
@@ -4848,7 +4902,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             } => {
                 let Some(Res::Texture(tex)) = resources.get(&resource) else {
                     if self.is_covered(resource) {
-                        self.backend.clear_entry(&heap.heap, index);
+                        self.clear_slot_to_null(heap, index);
                         heap.shows(index, None);
                         heap.typed_pending.borrow_mut().set(index, false, false);
                         heap.pending_mirror.borrow_mut().remove(&index);
@@ -4866,13 +4920,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     // entry shows nothing rather than what it showed before.
                     if self.evicted.borrow().contains(&resource) {
                         self.wanted.borrow_mut().push(resource);
-                        self.backend.clear_entry(&heap.heap, index);
+                        self.clear_slot_to_null(heap, index);
                         heap.shows(index, None);
                     }
                     // A view of no resource (D3D12's null descriptor): reads 0 and sizes 0, as the
                     // zeroed entry does, not as the view shown there before.
                     if resource == 0 {
-                        self.backend.clear_entry(&heap.heap, index);
+                        self.clear_slot_to_null(heap, index);
                         heap.shows(index, None);
                         heap.typed_pending.borrow_mut().set(index, false, false);
                         heap.pending_mirror.borrow_mut().remove(&index);
@@ -4937,6 +4991,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     _ => self.backend.write_texture(&heap.heap, index, tex, min_lod),
                 }
+                heap.note_non_null_written(index);
                 heap.typed_pending.borrow_mut().set(index, false, false);
                 heap.shows(index, Some(resource));
                 if !matches!(view, crate::descriptor::View::Placed(..)) {
@@ -4947,6 +5002,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Decoded::Sampler { desc, lod_bias } => {
                 let s = self.backend.create_sampler(&desc)?;
                 self.backend.write_sampler(&heap.heap, index, &s, lod_bias);
+                heap.note_non_null_written(index);
                 heap.typed_pending.borrow_mut().set(index, false, false);
                 heap.shows(index, None);
                 stamp.memory_free = true;
@@ -5425,6 +5481,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         past.push(index);
                     }
                 }
+                if !read {
+                    // Keep the host entry; unread diagnostics only (do not null/remirror).
+                    if trace {
+                        causes.put_off += 1;
+                        super::descriptor_trace::attempted_unread(
+                            &h.unread,
+                            index,
+                            Self::trace_reference(h, index),
+                        );
+                    }
+                    return;
+                }
                 if silent_on {
                     super::silent::used("table-view", program, slot as u32);
                 }
@@ -5495,12 +5563,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 if let Some(ref slot) = check_slot {
                     self.inplace_check_slot(h, index, slot);
-                }
-                // Only mirror() records success. In particular a null view
-                // after an unmapped-buffer failure must be retried once mapped.
-                // The trace: what this attempt left holds the zeros of a failed read.
-                if trace && !read {
-                    super::descriptor_trace::attempted_unread(&h.unread, index, Self::trace_reference(h, index));
                 }
             };
             // Every record of the table checked and, if changed, classified in one pass: the
@@ -5652,7 +5714,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     };
                     checked += 1;
                     reads_failed += u64::from(!read);
-                    let pending_ok = !pending.is_empty()
+                    let pending_ok = read
+                        && !pending.is_empty()
                         && pending.get(&index).is_some_and(|&(rec, mem, res)| {
                             (!crate::descriptor::is_view_record(rec)
                                 && !crate::descriptor::is_view_record(record))
@@ -5663,7 +5726,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         continue;
                     }
                     drop((mirrored, pending));
-                    note_miss(index);
+                    if read {
+                        note_miss(index);
+                    }
                     mirror_entry(index, record, read, Quick::General, res_gen);
                     mirrored = h.mirrored.borrow();
                     pending = h.pending_mirror.borrow();
@@ -5864,6 +5929,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     format,
                     writable,
                 );
+                h.note_non_null_written(index);
                 h.shows_own(index, own_key);
                 self.typed_views.set(self.typed_views.get() + u64::from(typed));
                 if own_key.is_none() {
@@ -6413,6 +6479,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             addresses: Default::default(),
             mirrored: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             pending_mirror: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
+            null_slots: RefCell::new(super::list::NullSlots::new(0)),
             title_views: RefCell::new(super::list::TitleViews::new(0, self.dense_entries)),
             images: RefCell::new(super::list::Shown::new(0, self.dense_entries)),
             own_buffers: RefCell::new(super::list::OwnShown::new(0, self.dense_entries)),

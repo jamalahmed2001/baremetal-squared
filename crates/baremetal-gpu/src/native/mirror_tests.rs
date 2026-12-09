@@ -5234,6 +5234,86 @@ fn foreign_and_empty_records_fast_path_in_classify_changes() {
 }
 
 #[test]
+fn foreign_empty_null_slots_write_null_once_then_skip() {
+    let h = NativeHost::new(Recording::default());
+    let mut records = [[0u32; 8]; 4];
+    let start = records.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+    records[1][..3].copy_from_slice(&[0xDEAD_BEEF, 7, 9]);
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    let binding = Binding {
+        table_entries: vec![(0, 4)],
+        ..Binding::default()
+    };
+    h.remirror_tables(&roots, Some(&binding));
+    let after_first = h.backend.writes.get();
+    assert!(heap.slot_is_null(1), "foreign must clear Metal once");
+    assert!(heap.slot_is_null(0), "empty must clear Metal once");
+    assert!(after_first >= 2, "null writes for foreign+empty: {after_first}");
+
+    records[1][..3].copy_from_slice(&[0xCAFE_BABE, 1, 2]);
+    h.remirror_tables(&roots, Some(&binding));
+    h.remirror_tables(&roots, Some(&binding));
+    assert_eq!(
+        h.backend.writes.get(),
+        after_first,
+        "redundant foreign/empty must skip write_null"
+    );
+    assert!(heap.slot_is_null(1));
+    assert!(heap.slot_is_null(0));
+}
+
+#[test]
+fn null_slot_clears_when_real_view_mirrors_then_rewrites_null() {
+    use crate::descriptor::View;
+    use crate::native::memory::PoolInfo;
+    let h = NativeHost::new(Recording::default());
+    let mut bytes = vec![0u8; 4096];
+    let pool = PoolInfo {
+        id: 1,
+        base: bytes.as_mut_ptr() as usize,
+        len: bytes.len(),
+        memory_entry: None,
+    };
+    h.memory.mapped(0x7000_0000, pool.len, &pool, 0);
+    let mut records = [[0u32; 8]; 4];
+    let start = records.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+    records[1][..3].copy_from_slice(&[0xDEAD_BEEF, 7, 9]);
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    let binding = Binding {
+        table_entries: vec![(0, 4)],
+        ..Binding::default()
+    };
+    h.remirror_tables(&roots, Some(&binding));
+    assert!(heap.slot_is_null(1));
+    let after_null = h.backend.writes.get();
+
+    // Per-handle mirror: remirror_tables would skip via seen_tables under unchanged deps.
+    crate::descriptor::record(start + 32, View::Constant(0x7000_0100, 256));
+    assert!(h.mirror(start + 32).unwrap());
+    assert!(
+        !heap.slot_is_null(1),
+        "real view must clear the null bit"
+    );
+    assert!(h.backend.writes.get() > after_null);
+    assert!(heap.mirrored.borrow().contains_key(&1));
+
+    let before_foreign = h.backend.writes.get();
+    records[1] = [0u32; 8];
+    records[1][..3].copy_from_slice(&[0xBADD_CAFE, 3, 4]);
+    assert!(!h.mirror(start + 32).unwrap());
+    assert!(heap.slot_is_null(1));
+    assert!(
+        h.backend.writes.get() > before_foreign,
+        "view→foreign must write null again"
+    );
+    let after_again = h.backend.writes.get();
+    assert!(!h.mirror(start + 32).unwrap());
+    assert_eq!(h.backend.writes.get(), after_again);
+}
+
+#[test]
 fn inline_cbv_classify_changes_takes_no_view_lock() {
     use crate::descriptor::{VIEW_LOCKS, View, decode_inline_cbv_record};
     let h = NativeHost::new(Recording::default());

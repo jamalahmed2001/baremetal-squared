@@ -350,7 +350,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     pub(super) fn clear_guest_entry(&self, heap: &NativeHeap<B>, index: usize) {
-        self.backend.clear_entry(&heap.heap, index);
+        self.clear_slot_to_null(heap, index);
         if let Some(pages) = &*heap.addresses.borrow() {
             pages.write_at(8 * index, &[0; 8]);
         }
