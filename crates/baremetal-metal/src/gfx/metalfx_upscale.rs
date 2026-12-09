@@ -366,7 +366,16 @@ impl Upscale {
             order.barrier();
         }
         blit.end();
-        encoded.map(|()| true)
+        let wrote = encoded.map(|()| true)?;
+        if wrote && crate::metalfx_interpolation::enabled() {
+            m.frame_interpolation.borrow_mut().note_inputs(
+                color,
+                depth,
+                motion,
+                pass.reset || fresh,
+            );
+        }
+        Ok(wrote)
     }
 }
 

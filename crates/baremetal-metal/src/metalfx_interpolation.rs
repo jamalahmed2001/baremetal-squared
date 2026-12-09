@@ -1,14 +1,15 @@
-//! Opt-in interpolation for a future present caller (#745, E2.1).
+//! Opt-in MetalFX frame interpolation on the present path (#745, E2.1).
 //!
-//! A caller supplies consecutive real frames with aligned depth and motion, and reserves a
-//! drawable for the midpoint. Existing present paths do not submit interpolated frames.
+//! When `BAREMETAL_METALFX_FRAME_INTERPOLATION=1`, the upscale pass feeds colour + depth + motion
+//! into [`PresentInterpolation`], and present encodes a midpoint frame at ≥25 real fps before the
+//! real drawable. Off by default: one `OnceLock` load and no retains, borrows, or encodes.
 
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, ProtocolObject};
 use objc2_metal::{
-    MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue, MTLPixelFormat, MTLResource,
-    MTLStorageMode, MTLTexture, MTLTextureType, MTLTextureUsage,
+    MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue, MTLDevice, MTLPixelFormat,
+    MTLResource, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
 };
 use objc2_metal_fx::{
     MTLFXFrameInterpolator, MTLFXFrameInterpolatorBase, MTLFXFrameInterpolatorDescriptor,
@@ -16,11 +17,19 @@ use objc2_metal_fx::{
 use std::time::{Duration, Instant};
 
 type Texture = ProtocolObject<dyn MTLTexture>;
+type RawTexture = Retained<Texture>;
 
 /// Only intervals between real frames count toward the base frame rate.
 const MAX_BASE_INTERVAL: Duration = Duration::from_millis(40);
 /// Maximum time to hold a ready real frame in the interpolation presentation window.
 const MAX_REAL_HOLD: Duration = Duration::from_millis(24);
+/// Upper estimate for encode + drawable work when none has been measured yet.
+const DEFAULT_WORK_BUDGET: Duration = Duration::from_millis(4);
+
+/// Cached once: the switch is off on the default path.
+pub fn enabled() -> bool {
+    baremetal_core::switch_on!(baremetal_core::switches::METALFX_FRAME_INTERPOLATION)
+}
 
 pub struct Cadence {
     pub previous_real_ready: Instant,
@@ -69,12 +78,22 @@ impl Cadence {
 }
 
 pub struct InterpolationDesc {
-    /// This scaffold uses the same size for depth, motion, colour and output.
+    /// This path uses the same size for depth, motion, colour and output.
     pub size: [usize; 2],
     pub color: MTLPixelFormat,
     pub depth: MTLPixelFormat,
     pub motion: MTLPixelFormat,
 }
+
+impl PartialEq for InterpolationDesc {
+    fn eq(&self, other: &Self) -> bool {
+        self.size == other.size
+            && self.color == other.color
+            && self.depth == other.depth
+            && self.motion == other.motion
+    }
+}
+impl Eq for InterpolationDesc {}
 
 pub struct InterpolationFrame<'a> {
     pub previous: &'a Texture,
@@ -103,7 +122,7 @@ impl FrameInterpolator {
         queue: &ProtocolObject<dyn MTLCommandQueue>,
         desc: InterpolationDesc,
     ) -> Result<Option<Self>, &'static str> {
-        if !baremetal_core::switch_on!(baremetal_core::switches::METALFX_FRAME_INTERPOLATION) {
+        if !enabled() {
             return Ok(None);
         }
         Self::create(queue, desc)
@@ -156,6 +175,10 @@ impl FrameInterpolator {
                 self.inner.outputTextureUsage(),
             ]
         }
+    }
+
+    pub fn desc(&self) -> &InterpolationDesc {
+        &self.desc
     }
 
     /// Encode a synthetic frame only if the caller can meet its presentation deadline.
@@ -241,6 +264,309 @@ impl FrameInterpolator {
             s.setOutputTexture(None);
         }
         Ok(Some(plan))
+    }
+}
+
+/// What the wired present path does for one real frame (#745 E2.1).
+#[derive(Debug, PartialEq, Eq)]
+pub enum MidpointDecision {
+    /// Switch off or inputs incomplete: present the real frame only.
+    PassThrough,
+    /// History exists but cadence or textures refuse a synthetic frame.
+    Skip,
+    /// Encode and present a midpoint before the real frame.
+    Encode(PresentPlan),
+}
+
+#[derive(Clone)]
+struct FrameInputs {
+    color: RawTexture,
+    depth: RawTexture,
+    motion: RawTexture,
+    desc: InterpolationDesc,
+}
+
+/// Live presentation controller held on [`crate::metal::Metal`]. Empty and untouched when off.
+#[derive(Default)]
+pub struct PresentInterpolation {
+    previous: Option<FrameInputs>,
+    current: Option<FrameInputs>,
+    interpolator: Option<FrameInterpolator>,
+    output: Option<RawTexture>,
+    previous_real_ready: Option<Instant>,
+    real_ready: Option<Instant>,
+    previous_real_present: Option<Instant>,
+    /// Midpoint already shown for the pending real present.
+    midpoint_done: bool,
+    reset_history: bool,
+    work_budget: Duration,
+    encoded: u64,
+    skipped: u64,
+    refused: bool,
+}
+
+impl PresentInterpolation {
+    /// Upscale (or a test) supplies aligned colour + depth + motion for the next real present.
+    pub fn note_inputs(
+        &mut self,
+        color: &Texture,
+        depth: &Texture,
+        motion: &Texture,
+        reset: bool,
+    ) {
+        if !enabled() {
+            return;
+        }
+        self.note_inputs_unchecked(color, depth, motion, reset, Instant::now());
+    }
+
+    fn note_inputs_unchecked(
+        &mut self,
+        color: &Texture,
+        depth: &Texture,
+        motion: &Texture,
+        reset: bool,
+        ready: Instant,
+    ) {
+        let desc = InterpolationDesc {
+            size: [color.width(), color.height()],
+            color: color.pixelFormat(),
+            depth: depth.pixelFormat(),
+            motion: motion.pixelFormat(),
+        };
+        if [depth.width(), depth.height()] != desc.size
+            || [motion.width(), motion.height()] != desc.size
+        {
+            self.reset_history = true;
+            return;
+        }
+        if reset {
+            self.reset_history = true;
+            self.previous = None;
+        }
+        if let Some(current) = self.current.take() {
+            self.previous = Some(current);
+            self.previous_real_ready = self.real_ready;
+        }
+        self.current = Some(FrameInputs {
+            color: color.retain(),
+            depth: depth.retain(),
+            motion: motion.retain(),
+            desc,
+        });
+        self.real_ready = Some(ready);
+        self.midpoint_done = false;
+    }
+
+    /// Decide whether the present path should encode a midpoint before the real drawable.
+    pub fn decide(&self, now: Instant) -> MidpointDecision {
+        if !enabled() {
+            return MidpointDecision::PassThrough;
+        }
+        self.decide_unchecked(now)
+    }
+
+    fn decide_unchecked(&self, now: Instant) -> MidpointDecision {
+        if self.midpoint_done {
+            return MidpointDecision::PassThrough;
+        }
+        let (Some(previous), Some(current)) = (&self.previous, &self.current) else {
+            return MidpointDecision::PassThrough;
+        };
+        if previous.desc != current.desc {
+            return MidpointDecision::Skip;
+        }
+        let (Some(previous_ready), Some(real_ready), Some(previous_present)) = (
+            self.previous_real_ready,
+            self.real_ready,
+            self.previous_real_present,
+        ) else {
+            return MidpointDecision::PassThrough;
+        };
+        let Some(delta) = real_ready.checked_duration_since(previous_ready) else {
+            return MidpointDecision::Skip;
+        };
+        // Keep the prior present interval: midpoint sits between the last present and this deadline.
+        let real_deadline = previous_present + delta;
+        let budget = if self.work_budget.is_zero() {
+            DEFAULT_WORK_BUDGET
+        } else {
+            self.work_budget
+        };
+        let cadence = Cadence {
+            previous_real_ready: previous_ready,
+            real_ready,
+            previous_real_present: previous_present,
+            real_deadline,
+            work_budget: budget,
+        };
+        match cadence.plan(now) {
+            Some(plan) => MidpointDecision::Encode(plan),
+            None => MidpointDecision::Skip,
+        }
+    }
+
+    /// Encode the midpoint into a private output texture. Returns the plan and output on success.
+    ///
+    /// # Safety
+    ///
+    /// Same as [`FrameInterpolator::encode`]: no open encoder; output does not alias inputs.
+    pub unsafe fn encode_midpoint(
+        &mut self,
+        queue: &ProtocolObject<dyn MTLCommandQueue>,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        now: Instant,
+    ) -> Result<Option<(PresentPlan, RawTexture)>, &'static str> {
+        match self.decide_unchecked(now) {
+            MidpointDecision::PassThrough => return Ok(None),
+            MidpointDecision::Skip => {
+                self.skipped += 1;
+                self.reset_history = true;
+                return Ok(None);
+            }
+            MidpointDecision::Encode(_) => {}
+        }
+        let (previous, current) = match (&self.previous, &self.current) {
+            (Some(p), Some(c)) => (p, c),
+            _ => return Ok(None),
+        };
+        let desc = current.desc.clone();
+        if self
+            .interpolator
+            .as_ref()
+            .is_none_or(|fx| fx.desc() != &desc)
+        {
+            self.interpolator = FrameInterpolator::create(queue, desc.clone())?;
+            self.output = None;
+        }
+        let Some(fx) = self.interpolator.as_mut() else {
+            self.skipped += 1;
+            return Ok(None);
+        };
+        if self.output.as_ref().is_none_or(|t| {
+            [t.width(), t.height()] != desc.size || t.pixelFormat() != desc.color
+        }) {
+            let usage = fx.usage()[3] | MTLTextureUsage::ShaderRead;
+            self.output = Some(private_output(&queue.device(), desc.size, desc.color, usage)?);
+        }
+        let output = self.output.as_ref().expect("made above").clone();
+        let previous_ready = self.previous_real_ready.expect("decide");
+        let real_ready = self.real_ready.expect("decide");
+        let previous_present = self.previous_real_present.expect("decide");
+        let delta = real_ready
+            .checked_duration_since(previous_ready)
+            .ok_or("interpolation cadence")?;
+        let budget = if self.work_budget.is_zero() {
+            DEFAULT_WORK_BUDGET
+        } else {
+            self.work_budget
+        };
+        let cadence = Cadence {
+            previous_real_ready: previous_ready,
+            real_ready,
+            previous_real_present: previous_present,
+            real_deadline: previous_present + delta,
+            work_budget: budget,
+        };
+        let frame = InterpolationFrame {
+            previous: &previous.color,
+            current: &current.color,
+            depth: &current.depth,
+            motion: &current.motion,
+            output: &output,
+            motion_scale: [1.0, 1.0],
+            near: 0.1,
+            far: 10_000.0,
+            vertical_fov_degrees: 70.0,
+            // Title clears depth to 0, the far plane (#745).
+            depth_reversed: true,
+            reset_history: self.reset_history,
+        };
+        // SAFETY: Caller closed encoders; textures checked inside encode.
+        let plan = match unsafe { fx.encode(cb, &frame, &cadence) }? {
+            Some(plan) => plan,
+            None => {
+                self.skipped += 1;
+                self.reset_history = true;
+                return Ok(None);
+            }
+        };
+        self.reset_history = false;
+        self.midpoint_done = true;
+        self.encoded += 1;
+        Ok(Some((plan, output)))
+    }
+
+    /// Real frame reached the display: advance cadence clocks for the next midpoint.
+    pub fn note_real_presented(&mut self, presented: Instant) {
+        if !enabled() && self.current.is_none() {
+            return;
+        }
+        self.previous_real_present = Some(presented);
+        self.midpoint_done = false;
+        if let Some(ready) = self.real_ready {
+            let hold = presented.saturating_duration_since(ready);
+            if !hold.is_zero() {
+                // Keep a small smoothed encode budget from observed holds.
+                let sample = hold.min(DEFAULT_WORK_BUDGET);
+                self.work_budget = if self.work_budget.is_zero() {
+                    sample
+                } else {
+                    (self.work_budget * 3 + sample) / 4
+                };
+            }
+        }
+    }
+
+    pub fn encoded(&self) -> u64 {
+        self.encoded
+    }
+
+    pub fn skipped(&self) -> u64 {
+        self.skipped
+    }
+
+    pub fn note_skip(&mut self) {
+        self.skipped += 1;
+        self.reset_history = true;
+    }
+
+    pub fn note_refused(&mut self, error: &str) {
+        if !self.refused {
+            self.refused = true;
+            tracing::warn!(%error, "metalfx: frame interpolation refused; presenting real frames only");
+        }
+        self.reset_history = true;
+        self.skipped += 1;
+    }
+}
+
+fn private_output(
+    dev: &ProtocolObject<dyn objc2_metal::MTLDevice>,
+    [w, h]: [usize; 2],
+    format: MTLPixelFormat,
+    usage: MTLTextureUsage,
+) -> Result<RawTexture, &'static str> {
+    // SAFETY: plain 2D private texture descriptor; Metal validates at creation.
+    let td = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            format, w, h, false,
+        )
+    };
+    td.setStorageMode(MTLStorageMode::Private);
+    td.setUsage(usage);
+    dev.newTextureWithDescriptor(&td)
+        .ok_or("no MetalFX interpolation output texture")
+}
+
+impl Clone for InterpolationDesc {
+    fn clone(&self) -> Self {
+        Self {
+            size: self.size,
+            color: self.color,
+            depth: self.depth,
+            motion: self.motion,
+        }
     }
 }
 

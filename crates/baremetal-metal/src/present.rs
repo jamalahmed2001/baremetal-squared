@@ -562,6 +562,12 @@ impl PresentBackend for Metal {
         if !surface.pacing.ready() {
             return Ok(false);
         }
+        // Midpoint before the real drawable when the opt-in path has colour+depth+motion (#745 E2.1).
+        if crate::metalfx_interpolation::enabled()
+            && !self.try_present_midpoint(queue, surface)?
+        {
+            return Ok(false);
+        }
         let plane_formats: Vec<MTLPixelFormat> = sources.iter().map(|t| t.view_without_srgb(self).pixelFormat()).collect();
         let screen = reporting_hdr();
         let picture = screen.and_then(|_| hdr_plane(true, &plane_formats));
@@ -695,6 +701,85 @@ impl PresentBackend for Metal {
             }
             *surface.last.borrow_mut() = Some(target);
             surface.frames.set(surface.frames.get() + 1);
+            if crate::metalfx_interpolation::enabled() {
+                self.frame_interpolation
+                    .borrow_mut()
+                    .note_real_presented(Instant::now());
+            }
+            Ok(true)
+        })
+    }
+}
+
+impl Metal {
+    /// Acquire a drawable for the interpolated midpoint, or skip when there is no plan.
+    /// Returns false only while waiting on a drawable (same contract as [`Self::try_present`]).
+    fn try_present_midpoint(&self, queue: &Queue, surface: &Surface) -> Result<bool, String> {
+        use crate::metalfx_interpolation::MidpointDecision;
+        let decision = self.frame_interpolation.borrow().decide(Instant::now());
+        match decision {
+            MidpointDecision::PassThrough | MidpointDecision::Skip => {
+                if matches!(decision, MidpointDecision::Skip) {
+                    self.frame_interpolation.borrow_mut().note_skip();
+                }
+                return Ok(true);
+            }
+            MidpointDecision::Encode(_) => {}
+        }
+        if !surface.acquiring.replace(true) {
+            surface
+                .acquisition
+                .send(None)
+                .map_err(|_| "drawable worker stopped")?;
+        }
+        let drawable = match surface.drawables.try_recv() {
+            Ok(result) => {
+                surface.acquiring.set(false);
+                let (_hdr, drawable) = result?;
+                drawable.ok_or("no drawable")?.0
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(false),
+            Err(_) => return Err("drawable worker stopped".into()),
+        };
+        objc2::rc::autoreleasepool(|_| {
+            let cb = queue.0.commandBuffer().ok_or("no command buffer")?;
+            let mut interp = self.frame_interpolation.borrow_mut();
+            // SAFETY: no encoder is open on `cb` yet.
+            let encoded = unsafe { interp.encode_midpoint(&queue.0, &cb, Instant::now()) };
+            let output = match encoded {
+                Ok(Some((_plan, output))) => output,
+                Ok(None) => return Ok(true),
+                Err(error) => {
+                    interp.note_refused(error);
+                    return Ok(true);
+                }
+            };
+            drop(interp);
+            let target = drawable.texture();
+            let pass = MTLRenderPassDescriptor::new();
+            // SAFETY: colour attachment 0 always exists.
+            let a = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+            a.setTexture(Some(&target));
+            a.setLoadAction(MTLLoadAction::DontCare);
+            a.setStoreAction(MTLStoreAction::Store);
+            let state = pipeline(self, surface, target.pixelFormat(), Mode::Copy)?;
+            let e = Encoding::new(
+                cb.renderCommandEncoderWithDescriptor(&pass)
+                    .ok_or("no render encoder")?,
+            );
+            e.setRenderPipelineState(&state);
+            // SAFETY: slot 0 takes the interpolated colour.
+            unsafe { e.setFragmentTexture_atIndex(Some(&output), 0) };
+            // SAFETY: three vertices, no buffers.
+            unsafe {
+                e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3)
+            };
+            e.end();
+            let presentable = ProtocolObject::<dyn MTLDrawable>::from_ref(&*drawable);
+            cb.presentDrawable(presentable);
+            cb.commit();
+            *surface.last.borrow_mut() = Some(target);
+            surface.frames.set(surface.frames.get() + 1);
             Ok(true)
         })
     }
@@ -731,6 +816,17 @@ fn probe_pixels(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn frame_interpolation_present_path_is_off_by_default() {
+        assert!(!crate::metalfx_interpolation::enabled());
+        let ctrl = crate::metalfx_interpolation::PresentInterpolation::default();
+        assert_eq!(
+            ctrl.decide(Instant::now()),
+            crate::metalfx_interpolation::MidpointDecision::PassThrough
+        );
+        assert_eq!(ctrl.encoded(), 0);
+    }
+
     #[test]
     fn pacing_requires_an_explicit_mode() {
         for value in ["", "off", "0", "1", "unknown"] {
