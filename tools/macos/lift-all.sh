@@ -48,7 +48,30 @@ case ${BAREMETAL_LIFT_TSO:-default} in
   strict) defs=(-DRT_TSO_ALL) ;;
   *) echo "BAREMETAL_LIFT_TSO must be default, strict or relaxed" >&2; exit 2 ;;
 esac
-CFLAGS=(-arch arm64 -O2 -ffp-contract=off -mcpu=apple-m1 -mllvm -disable-machine-sink -mllvm -enable-misched=false "${defs[@]}" -Wno-unused -w)
+# BAREMETAL_LIFT_FPCR_AH (#745, L5): hardware FPCR.AH (x86 NaN semantics, zero software nanfix_*).
+case ${BAREMETAL_LIFT_FPCR_AH:-0} in
+  0 | off) ;;
+  1 | check)
+    if [[ $(sysctl -n hw.optional.arm.FEAT_AFP 2>/dev/null) == 1 ]]; then
+      defs+=(-DRT_FPCR_AH)
+      if [[ $BAREMETAL_LIFT_FPCR_AH == check ]]; then defs+=(-DRT_FPCR_AH_CHECK); fi
+    else
+      echo "This Mac has no FEAT_AFP: BAREMETAL_LIFT_FPCR_AH is ignored." >&2
+    fi
+    ;;
+  *) echo "BAREMETAL_LIFT_FPCR_AH must be 0, 1 or check" >&2; exit 2 ;;
+esac
+# BAREMETAL_LIFT_HOST_CPU (#745, L6): tune for the running Apple Silicon core (e.g. apple-m3).
+cpu=apple-m1
+if [[ ${BAREMETAL_LIFT_HOST_CPU:-0} == 1 ]]; then
+  host_cpu=$(clang -### -arch arm64 -mcpu=native -x c -c /dev/null 2>&1 | awk -F '"' '
+    { for (i = 2; i + 2 < NF; i += 2) if ($i == "-target-cpu") print $(i+2) }
+  ') || host_cpu=
+  if [[ $host_cpu =~ ^apple-[a-z0-9][a-z0-9-]*$ ]]; then
+    cpu=$host_cpu
+  fi
+fi
+CFLAGS=(-arch arm64 -O2 -ffp-contract=off "-mcpu=$cpu" -mllvm -disable-machine-sink -mllvm -enable-misched=false "${defs[@]}" -Wno-unused -w)
 # BAREMETAL_LIFT_NEON_HELPERS (#894, #912): bit-exact NEON fast paths for the hottest vector helpers
 # (rt_vec.h), on by default; 0 keeps the scalar helpers. Being in CFLAGS, it keys compiler_key.
 if [[ ${BAREMETAL_LIFT_NEON_HELPERS:-1} != 0 ]]; then CFLAGS+=(-DRT_NEON_HELPERS); fi
