@@ -24,7 +24,7 @@ use baremetal_backend::backend::{
     BarrierBefore, Dispatch, HeapAccess, HeapRange, Heaps, RootArgs, STAGE_FIRST, STAGE_FRAGMENT,
 };
 use baremetal_backend::resources::*;
-use baremetal_core::fast_hash::{HashMap as CacheMap, HashSet as CacheSet, HashSet as FastSet};
+use baremetal_core::fast_hash::{FxHashMap, FxHashSet, HashMap as CacheMap, HashSet as CacheSet};
 
 /// What a table entry names, for `BAREMETAL_TRACE_IC` ([`NativeHost::entry_view`]).
 #[derive(Clone, Debug)]
@@ -184,9 +184,9 @@ type PoolHit<Buf> = RefCell<PoolHits<Buf>>;
 struct ArgsMemo<B: DescriptorBackend> {
     at: (u64, u64),
     /// Root view address: its pool buffer and GPU address.
-    bufs: CacheMap<u64, (Rc<B::Buffer>, u64)>,
+    bufs: FxHashMap<u64, (Rc<B::Buffer>, u64)>,
     /// Root view address and heap size: the pair and offset the shader is given.
-    views: CacheMap<(u64, usize), (u32, u32)>,
+    views: FxHashMap<(u64, usize), (u32, u32)>,
 }
 impl<B: DescriptorBackend> ArgsMemo<B> {
     fn revalidate(&mut self, generation: u64, epoch: u64) {
@@ -219,10 +219,10 @@ struct EntryHit<Buf> {
 /// signatures, mappings and buffers they came from change with the pool table's generation.
 struct EntryCache<Buf> {
     generation: u64,
-    map: CacheMap<u64, EntryHit<Buf>>,
+    map: FxHashMap<u64, EntryHit<Buf>>,
 }
 impl<Buf> Default for EntryCache<Buf> {
-    fn default() -> Self { Self { generation: u64::MAX, map: CacheMap::default() } }
+    fn default() -> Self { Self { generation: u64::MAX, map: FxHashMap::default() } }
 }
 /// Resolutions kept at most; a full cache starts over.
 const ENTRY_CACHE_LIMIT: usize = 1 << 18;
@@ -349,7 +349,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     quick_buffer_cleanup: mirror_cache::PrepMode,
     quick_run: quick_run::Switch,
     /// Inplace keep: Metal descriptor + resource stamp + classic 12 B record.
-    inplace_keeps: RefCell<HashMap<(u32, u32), InplaceKeep<B::Descriptor>>>,
+    inplace_keeps: RefCell<FxHashMap<(u32, u32), InplaceKeep<B::Descriptor>>>,
     /// Pool-table generation when inplace keeps were last cleared.
     inplace_memory: Cell<u64>,
     pool_map_signature: mirror_cache::PrepMode,
@@ -365,7 +365,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     desc_sites: desc_sites::Mode,
     clean_tables: table_clean::CleanTables,
     /// Per-submission O(1) skip of clean `(heap_ptr, at, end)` under [`Self::seen_deps`].
-    seen_tables: RefCell<FastSet<(usize, usize, usize)>>,
+    seen_tables: RefCell<FxHashSet<(usize, usize, usize)>>,
     seen_deps: Cell<table_clean::Dependencies>,
     #[cfg(test)]
     seen_table_hits: Cell<u64>,
@@ -381,11 +381,17 @@ pub struct NativeHost<B: DescriptorBackend> {
     memory_table_scratch: RefCell<Vec<u32>>,
     #[allow(clippy::type_complexity)]
     retired_tables: RefCell<Vec<(u64, Option<u64>, Rc<Pages<B>>)>>,
-    memory_table_words_len: RefCell<HashMap<u64, usize>>,
+    memory_table_words_len: RefCell<FxHashMap<u64, usize>>,
     /// Per-`memory` generation cache of `PoolTable::changed_since(old_gen)` results,
     /// avoiding repeated PoolTable lock + Vec allocations when adjacent slots carry different old gens.
     #[allow(clippy::type_complexity)]
-    changed_since_cache: RefCell<(u64, HashMap<u64, Option<Vec<(usize, usize)>>>)>,
+    changed_since_cache: RefCell<(u64, FxHashMap<u64, Option<Vec<(usize, usize)>>>)>,
+    /// Reused by [`Self::mirror_expected_batch`] across drain_deferred batches.
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::type_complexity)]
+    mirror_batch_surviving: RefCell<Vec<(usize, [u8; 12], bool)>>,
+    #[cfg(target_os = "macos")]
+    mirror_batch_quicks: RefCell<Vec<Option<Quick>>>,
     twin_fast: super::command_verify::PrepMode,
     last_pool: PoolHit<B::Buffer>,
     release_generation: Cell<u64>,
@@ -394,10 +400,10 @@ pub struct NativeHost<B: DescriptorBackend> {
     args_memo_on: bool,
     mirror_cache_limit: usize,
     // Diagnostic history holds keys/reasons only, never allocations. Absent with tracing off.
-    mirror_misses: RefCell<HashMap<[u8; 12], mirror_cache::Miss>>,
+    mirror_misses: RefCell<FxHashMap<[u8; 12], mirror_cache::Miss>>,
     #[cfg(target_os = "macos")]
-    cache_working: RefCell<(u64, std::collections::HashSet<[u8; 12]>)>,
-    mirror_cache: RefCell<CacheMap<[u8; 12], mirror_cache::CachedMirror<B::Descriptor>>>,
+    cache_working: RefCell<(u64, FxHashSet<[u8; 12]>)>,
+    mirror_cache: RefCell<FxHashMap<[u8; 12], mirror_cache::CachedMirror<B::Descriptor>>>,
     #[cfg(target_os = "macos")]
     trace_mirrors: bool,
     memory: Arc<PoolTable>,
@@ -1068,7 +1074,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             memory_table_scratch: RefCell::default(),
             retired_tables: RefCell::default(),
             memory_table_words_len: RefCell::default(),
-            changed_since_cache: RefCell::new((u64::MAX, HashMap::default())),
+            changed_since_cache: RefCell::new((u64::MAX, FxHashMap::default())),
+            #[cfg(target_os = "macos")]
+            mirror_batch_surviving: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            mirror_batch_quicks: RefCell::default(),
             twin_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::TWIN_FAST),
             last_pool: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
@@ -1779,7 +1789,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             } else {
                 Vec::new()
             };
-            entries.extend(heap.unmapped.borrow().iter().filter(|(_, r)| touched(r)).map(|(&i, _)| i));
+            entries.extend(heap.unmapped.borrow().iter().filter(|(_, r)| touched(r)).map(|(i, _)| i));
             #[cfg(test)]
             SPAN_REFRESH_TRIED.with(|n| n.set(n.get() + entries.len() as u64));
             entries.sort_unstable();
@@ -2823,7 +2833,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             images: RefCell::new(super::list::Shown::new(count, self.dense_entries)),
             own_buffers: RefCell::new(super::list::OwnShown::new(count, self.dense_entries)),
             spanned: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
-            unmapped: Default::default(),
+            unmapped: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             twin_uavs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             twin_srvs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
             depth_srvs: RefCell::new(super::entries::Entries::new(count, self.dense_entries)),
@@ -3604,7 +3614,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let epoch = self.resources_epoch.get();
         let clean_active = self.clean_tables.is_active();
         self.bust_seen_tables();
-        let mut surviving: Vec<(usize, [u8; 12], bool)> = Vec::with_capacity(ops.len());
+        let mut surviving = std::mem::take(&mut *self.mirror_batch_surviving.borrow_mut());
+        surviving.clear();
+        surviving.reserve(ops.len());
         let mut run_start = 0;
         while run_start < ops.len() {
             let heap = &ops[run_start].0;
@@ -3727,64 +3739,69 @@ impl<B: DescriptorBackend> NativeHost<B> {
             run_start = run_end;
         }
         if surviving.is_empty() {
+            *self.mirror_batch_surviving.borrow_mut() = surviving;
             return failed;
         }
         let any_quick = surviving.iter().any(|&(_, _, q)| q);
-        let quicks: Vec<Option<Quick>> = if any_quick {
+        let mut quicks = std::mem::take(&mut *self.mirror_batch_quicks.borrow_mut());
+        quicks.clear();
+        quicks.reserve(surviving.len());
+        if any_quick {
             let mut resources = None;
             let mirror_cache = (self.cache_mirrors
                 && !self.keep_placed_srv
                 && !super::inplace_entries::wanted())
             .then(|| self.mirror_cache.borrow());
             let mut views = None;
-            surviving
-                .iter()
-                .map(|&(op_idx, record, is_quick)| {
-                    is_quick.then(|| {
-                        if record == [0; 12] {
-                            Quick::Nothing {
-                                kind: Nothing::Empty,
-                                words: Some(([0; 8], 0)),
-                            }
-                        } else if !crate::descriptor::is_view_record(record) {
-                            Quick::Nothing {
-                                kind: Nothing::Foreign,
-                                words: Some(([0; 8], 0)),
-                            }
-                        } else if let Some((addr, size)) =
-                            crate::descriptor::decode_inline_cbv_record(record)
-                        {
-                            Self::classify_inline_cbv(addr, size, true)
-                        } else if let Some(cache) = mirror_cache.as_deref()
-                            && let Some(c) = cache.get(&record)
-                            && c.kind == ops[op_idx].0.kind
-                            && self.stamp_current(&c.stamp, memory, epoch)
-                        {
-                            Quick::General
-                        } else {
-                            let views = views.get_or_insert_with(crate::descriptor::view_records);
-                            let resources = resources.get_or_insert_with(|| self.resources.borrow());
-                            Self::classify(views.get(record).as_deref().map_err(|&e| e), resources, true)
+            for &(op_idx, record, is_quick) in &surviving {
+                quicks.push(is_quick.then(|| {
+                    if record == [0; 12] {
+                        Quick::Nothing {
+                            kind: Nothing::Empty,
+                            words: Some(([0; 8], 0)),
                         }
-                    })
-                })
-                .collect()
+                    } else if !crate::descriptor::is_view_record(record) {
+                        Quick::Nothing {
+                            kind: Nothing::Foreign,
+                            words: Some(([0; 8], 0)),
+                        }
+                    } else if let Some((addr, size)) =
+                        crate::descriptor::decode_inline_cbv_record(record)
+                    {
+                        Self::classify_inline_cbv(addr, size, true)
+                    } else if let Some(cache) = mirror_cache.as_deref()
+                        && let Some(c) = cache.get(&record)
+                        && c.kind == ops[op_idx].0.kind
+                        && self.stamp_current(&c.stamp, memory, epoch)
+                    {
+                        Quick::General
+                    } else {
+                        let views = views.get_or_insert_with(crate::descriptor::view_records);
+                        let resources = resources.get_or_insert_with(|| self.resources.borrow());
+                        Self::classify(views.get(record).as_deref().map_err(|&e| e), resources, true)
+                    }
+                }));
+            }
         } else {
-            vec![None; surviving.len()]
-        };
-        for ((op_idx, record, _), quick) in surviving.into_iter().zip(quicks) {
-            let (heap, index, handle, _, _) = &ops[op_idx];
-            let res = if let Some(q) = quick
-                && let Some(done) = self.mirror_quick(heap, *index, record, q, memory, epoch)
+            quicks.resize(surviving.len(), None);
+        }
+        for ((op_idx, record, _), quick) in surviving.iter().zip(quicks.iter()) {
+            let (heap, index, handle, _, _) = &ops[*op_idx];
+            let res = if let Some(q) = *quick
+                && let Some(done) = self.mirror_quick(heap, *index, *record, q, memory, epoch)
             {
                 done
             } else {
-                self.mirror_record(heap, *index, record, memory, epoch)
+                self.mirror_record(heap, *index, *record, memory, epoch)
             };
             if let Err(e) = res {
                 failed.push((*handle, e));
             }
         }
+        surviving.clear();
+        quicks.clear();
+        *self.mirror_batch_surviving.borrow_mut() = surviving;
+        *self.mirror_batch_quicks.borrow_mut() = quicks;
         failed
     }
 
@@ -4125,7 +4142,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         dependencies: table_clean::Dependencies,
         pending: &super::entries::Entries<([u8; 12], u64, u64)>,
         stamps: &mut super::entries::Cursor<'_, MirrorStamp>,
-        mirror_cache: &Option<std::cell::Ref<'_, CacheMap<[u8; 12], mirror_cache::CachedMirror<B::Descriptor>>>>,
+        mirror_cache: &Option<std::cell::Ref<'_, FxHashMap<[u8; 12], mirror_cache::CachedMirror<B::Descriptor>>>>,
         resources: &mut Option<std::cell::Ref<'a, CacheMap<usize, Res<Rc<B::Texture>>>>>,
         views: &mut Option<crate::descriptor::ViewRecords>,
         saved: &mut Option<&mut quick_run::Views>,
@@ -4180,7 +4197,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         index: usize,
         record: [u8; 12],
         dependencies: table_clean::Dependencies,
-        mirror_cache: &Option<std::cell::Ref<'_, CacheMap<[u8; 12], mirror_cache::CachedMirror<B::Descriptor>>>>,
+        mirror_cache: &Option<std::cell::Ref<'_, FxHashMap<[u8; 12], mirror_cache::CachedMirror<B::Descriptor>>>>,
         resources: &mut Option<std::cell::Ref<'a, CacheMap<usize, Res<Rc<B::Texture>>>>>,
         views: &mut Option<crate::descriptor::ViewRecords>,
         saved: &mut Option<&mut quick_run::Views>,
@@ -5288,21 +5305,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
             });
             // Across-submission skip when DESC_SITES=1 and generations still hold
             // (within-submission range marks still go through gaps below for seen_tables).
-            if live && sites_skip && self.clean_tables.contains(table, dependencies) {
-                let mut probe = self.clean_tables.gaps(table, dependencies);
-                let across_only = !probe.is_empty();
-                self.clean_tables.recycle(probe);
-                if across_only {
-                    #[cfg(target_os = "macos")]
-                    if self.trace_mirrors {
-                        frame_time::count(Metric::TableClean, 1);
-                        frame_time::count(Metric::TableEntriesSkipped, end.saturating_sub(*at) as u64);
-                    }
-                    super::descriptor_trace::clean(h.start, slot, (*at, end));
-                    continue;
-                }
-            }
+            // One gaps() here: reuse the probe as the scan gaps when across does not hold.
             let mut gaps = self.clean_tables.gaps(table, dependencies);
+            if live && sites_skip && !gaps.is_empty() && self.clean_tables.across_holds(table, dependencies)
+            {
+                self.clean_tables.recycle(gaps);
+                #[cfg(target_os = "macos")]
+                if self.trace_mirrors {
+                    frame_time::count(Metric::TableClean, 1);
+                    frame_time::count(Metric::TableEntriesSkipped, end.saturating_sub(*at) as u64);
+                }
+                super::descriptor_trace::clean(h.start, slot, (*at, end));
+                continue;
+            }
             if !live {
                 gaps.clear();
                 gaps.push((*at, end));
@@ -6375,7 +6390,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             images: RefCell::new(super::list::Shown::new(0, self.dense_entries)),
             own_buffers: RefCell::new(super::list::OwnShown::new(0, self.dense_entries)),
             spanned: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
-            unmapped: Default::default(),
+            unmapped: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             twin_uavs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             twin_srvs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             depth_srvs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),

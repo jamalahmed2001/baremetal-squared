@@ -226,8 +226,8 @@ pub struct NativeHeap<B: GraphicsBackend> {
     pub spanned: std::cell::RefCell<Entries<super::host::SpanRef>>,
     /// The entries given the null view because their buffer view's memory was not mapped, with
     /// the view's range: tried again when the pool table changes over that range
-    /// (`NativeHost::refresh_spans`).
-    pub unmapped: std::cell::RefCell<std::collections::BTreeMap<usize, (u64, u64)>>,
+    /// (`NativeHost::refresh_spans`). Dense pages match the other per-slot maps (remirror hot path).
+    pub unmapped: std::cell::RefCell<Entries<(u64, u64)>>,
     /// The entries that show a plane of a depth texture's writable twin (an unordered access
     /// view of the depth texture, `NativeHost::twin_plane`), with the depth texture's key.
     pub twin_uavs: std::cell::RefCell<Entries<usize>>,

@@ -8,7 +8,7 @@
 //! or resource change, or a released heap drops it again. Without the
 //! announces, plain title stores give no notification, so the entries stay
 //! within one submission and the next rescans as before.
-use baremetal_core::fast_hash::HashMap;
+use baremetal_core::fast_hash::FxHashMap;
 use std::{
     cell::{Cell, RefCell, RefMut},
     collections::BTreeMap,
@@ -32,7 +32,7 @@ type Heap = (u64, *const ());
 struct Clean {
     dependencies: Option<Dependencies>,
     ranges: BTreeMap<usize, usize>,
-    written: Option<HashMap<(usize, usize), Written>>,
+    written: Option<FxHashMap<(usize, usize), Written>>,
 }
 
 #[derive(Default)]
@@ -45,14 +45,14 @@ pub(super) struct Written {
 #[derive(Default)]
 pub(super) struct CleanTables {
     active: Cell<bool>,
-    entries: RefCell<HashMap<Heap, Clean>>,
+    entries: RefCell<FxHashMap<Heap, Clean>>,
     /// Tables the ordered (batched) path read only in part: the slots it still has to settle.
-    partial: RefCell<HashMap<Table, (Dependencies, Range<usize>)>>,
+    partial: RefCell<FxHashMap<Table, (Dependencies, Range<usize>)>>,
     scratch: RefCell<Vec<(usize, usize)>>,
     /// Clean marks that survive submissions (#536): each holds the write
     /// generations its span was scanned under, and a later submission re-uses
     /// it only while they still hold.
-    across: RefCell<HashMap<Table, Across>>,
+    across: RefCell<FxHashMap<Table, Across>>,
     /// How many submissions have begun: bounds how long an `across` mark lives
     /// ([`crate::native::desc_sites::RESCAN_EVERY`]).
     submissions: Cell<u64>,
@@ -103,6 +103,12 @@ impl CleanTables {
         if !self.skips.get() {
             return false;
         }
+        self.across_holds(table, dependencies)
+    }
+
+    /// Across-submission clean mark still valid for `table` under `dependencies`.
+    #[inline]
+    pub fn across_holds(&self, table: Table, dependencies: Dependencies) -> bool {
         self.across.borrow().get(&table).is_some_and(|a| {
             a.dependencies == dependencies
                 && self.submissions.get().saturating_sub(a.marked) < super::desc_sites::RESCAN_EVERY
@@ -233,7 +239,7 @@ impl CleanTables {
             Some(
                 clean
                     .written
-                    .get_or_insert_with(HashMap::default)
+                    .get_or_insert_with(FxHashMap::default)
                     .entry((first, end))
                     .or_default(),
             )
@@ -296,14 +302,26 @@ impl CleanTables {
         if let Some(written) = &mut clean.written {
             written.retain(|&(a, b), _| end <= a || b <= first);
         }
-        let hit: Vec<(usize, usize)> = clean
+        // Same stack-then-spill pattern as `mark`: single-slot invalidates touch ≤1 neighbour.
+        let mut stack = [(0usize, 0usize); 8];
+        let mut n = 0usize;
+        let mut spilled: Option<Vec<(usize, usize)>> = None;
+        for (&s, &e) in clean
             .ranges
             .range(..end)
             .rev()
             .take_while(|&(_, &e)| e > first)
-            .map(|(&s, &e)| (s, e))
-            .collect();
-        for (s, e) in hit {
+        {
+            if n < stack.len() && spilled.is_none() {
+                stack[n] = (s, e);
+                n += 1;
+            } else {
+                let v = spilled.get_or_insert_with(|| stack[..n].to_vec());
+                v.push((s, e));
+            }
+        }
+        let hit = spilled.as_deref().unwrap_or(&stack[..n]);
+        for &(s, e) in hit {
             clean.ranges.remove(&s);
             if s < first {
                 clean.ranges.insert(s, first);

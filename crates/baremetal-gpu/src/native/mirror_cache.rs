@@ -381,7 +381,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// [`Self::cached_typed`] with the mirror cache already borrowed across a table's typed slots.
     pub(super) fn cached_typed_with(
         &self,
-        cache: &CacheMap<[u8; 12], CachedMirror<B::Descriptor>>,
+        cache: &baremetal_core::fast_hash::FxHashMap<[u8; 12], CachedMirror<B::Descriptor>>,
         heap: &NativeHeap<B>,
         index: usize,
         record: [u8; 12],

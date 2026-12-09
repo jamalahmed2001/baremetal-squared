@@ -1,14 +1,14 @@
 //! Placed views can outlive their resource object and become aliases of its successor.
 
-use std::collections::HashMap;
+use baremetal_core::fast_hash::FxHashMap;
 
 use super::TextureInfo;
 
 type View = (u64, usize, TextureInfo);
 
 pub(crate) struct SharedViews {
-    by_owner: HashMap<usize, Vec<View>>,
-    by_view: Option<HashMap<usize, usize>>,
+    by_owner: FxHashMap<usize, Vec<View>>,
+    by_view: Option<FxHashMap<usize, usize>>,
 }
 
 impl Default for SharedViews {
@@ -25,8 +25,8 @@ impl Default for SharedViews {
 impl SharedViews {
     fn new(indexed: bool) -> Self {
         Self {
-            by_owner: HashMap::new(),
-            by_view: indexed.then(HashMap::new),
+            by_owner: FxHashMap::default(),
+            by_view: indexed.then(FxHashMap::default),
         }
     }
 

@@ -4314,7 +4314,7 @@ fn null_view_entries_are_tried_again_only_where_their_memory_changed() {
     h.refresh_spans();
     assert_eq!(tried() - before, 3, "the entries over the page mapped");
     assert_eq!(heap.heap.borrow()[&1], (pool.base + 65536 + 0x50, 64));
-    assert_eq!(heap.unmapped.borrow().keys().copied().collect::<Vec<_>>(), [3]);
+    assert_eq!(heap.unmapped.borrow().iter().map(|(i, _)| i).collect::<Vec<_>>(), [3]);
 
     // Memory the host registers as its own: the rest are tried at the next change, anywhere.
     h.register_own_buffer(0xC0DE, own_at, 65536);
