@@ -1,4 +1,4 @@
-use baremetal_core::fast_hash::HashSet;
+use baremetal_core::fast_hash::FxHashSet;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -31,7 +31,7 @@ fn mode() -> Mode {
 pub(super) struct FrameNames {
     frame: u64,
     give_ups: u64,
-    pub(super) keys: HashSet<usize>,
+    pub(super) keys: FxHashSet<usize>,
     // SUBMIT_ORDER permits only one cached submission between sync and queue handoff.
     pub(super) in_flight: bool,
 }
@@ -41,8 +41,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         &mut self,
         frame: u64,
         mode: Mode,
-        scan: impl FnOnce(&Self) -> HashSet<usize>,
-    ) -> HashSet<usize> {
+        scan: impl FnOnce(&Self) -> FxHashSet<usize>,
+    ) -> FxHashSet<usize> {
         let give_ups = self.host.texture_give_ups();
         let budget = &mut self.budget;
         let budget_due = budget.limit > 0
@@ -65,7 +65,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 cached.give_ups = give_ups;
                 cached.keys = keys;
                 cached.in_flight = true;
-                return HashSet::default();
+                return FxHashSet::default();
             }
             self.pin_names(&keys);
             let cached = &mut self.budget.frame_names;
@@ -95,7 +95,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         // Bindless discovery and the existing wanted queue still make textures during sync.
         self.budget.frame_names.in_flight = true;
         if super::bake::scan_fast_mode() == super::bake::FastMode::On {
-            return HashSet::default();
+            return FxHashSet::default();
         }
         // Move the cached set out (no clone): pins keep `is_named` true until handoff, and
         // `finish_submission_names` puts the same set back for the next submission of the frame.
@@ -104,7 +104,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         keys
     }
 
-    pub(in crate::native) fn finish_submission_names(&mut self, named: HashSet<usize>) {
+    pub(in crate::native) fn finish_submission_names(&mut self, named: FxHashSet<usize>) {
         let restore = self.budget.frame_names.keys.is_empty()
             && self.budget.frame_names.frame != 0
             && !named.is_empty();
@@ -143,7 +143,7 @@ impl Title<Metal> {
         lists: &super::super::glue::Lists,
         prepared_bake: Option<super::super::packet_prep::bake::PreparedBake>,
         _build: impl FnOnce(&Self) -> Vec<(NativeList<Metal>, Vec<Wait>)>,
-    ) -> HashSet<usize> {
+    ) -> FxHashSet<usize> {
         let mode = mode();
         let named = {
             let _frame_names = baremetal_metal::frame_time::Timer::new(
@@ -156,7 +156,7 @@ impl Title<Metal> {
                     self.pin_names(&keys);
                     keys
                 } else {
-                    HashSet::default()
+                    FxHashSet::default()
                 }
             } else {
                 self.names_for_frame(crate::frame::current(), mode, |t| {

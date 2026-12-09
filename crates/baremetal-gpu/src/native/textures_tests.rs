@@ -1389,7 +1389,7 @@ fn texture_census_cache_protects_the_current_alias_owner_from_eviction() {
 
     t.set_texture_budget(1);
     let named = t.keep_named(std::iter::once(&list));
-    assert_eq!(named, FastSet::from_iter([key]));
+    assert_eq!(named, FxHashSet::from_iter([key]));
     assert_eq!(t.textures[&object].used, t.budget.serial);
     t.let_named_go(named);
 
@@ -1397,7 +1397,7 @@ fn texture_census_cache_protects_the_current_alias_owner_from_eviction() {
     assert_eq!(t.owner_of(key), key);
     t.budget.serial += 1;
     let named = t.keep_named(std::iter::once(&list));
-    assert_eq!(named, FastSet::from_iter([key]));
+    assert_eq!(named, FxHashSet::from_iter([key]));
     assert_eq!(t.textures[&key].used, t.budget.serial);
     t.keep_to_budget();
     assert!(t.textures.contains_key(&key));
@@ -1520,7 +1520,7 @@ fn frame_names_cache_hit_moves_keys_without_losing_pins() {
     let mut f = CoveredCopies::new();
     let old = f.place(0, 32);
     let t = &mut f.title;
-    let first = t.names_for_frame(1, Mode::On, |_| FastSet::from_iter([old]));
+    let first = t.names_for_frame(1, Mode::On, |_| FxHashSet::from_iter([old]));
     assert!(first.contains(&old));
     t.finish_submission_names(first);
     assert!(t.budget.frame_names.keys.contains(&old));

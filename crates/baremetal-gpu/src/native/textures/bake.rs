@@ -2668,9 +2668,20 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         list: &NativeList<B>,
         hash_mode: HeldHashMode,
     ) -> (HeapFound<B>, u64, Vec<BufRec>, HeldDeps<B>) {
+        // Reuse buf/deps capacity across held-segment rescans (clear_reuse drops them to None).
+        let mut bufs = sub.bufs.take().unwrap_or_default();
+        bufs.clear();
+        let mut deps = sub.deps.take().unwrap_or_else(|| HeldDeps {
+            records: Vec::new(),
+            words: Vec::new(),
+            hash_mode,
+        });
+        deps.records.clear();
+        deps.words.clear();
+        deps.hash_mode = hash_mode;
         sub.clear_reuse_keep_caches();
-        sub.bufs = Some(Vec::new());
-        sub.deps = Some(HeldDeps { records: Vec::new(), words: Vec::new(), hash_mode });
+        sub.bufs = Some(bufs);
+        sub.deps = Some(deps);
         // The caller's scan opens the mirror scope when it absorbs this.
         sub.since = Some(std::time::Instant::now());
         sub.visit_native_list(self, list);

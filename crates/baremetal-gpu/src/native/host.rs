@@ -5466,7 +5466,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub(crate) fn resources_named<'a>(
         &self,
         lists: impl Iterator<Item = &'a NativeList<B>>,
-    ) -> CacheSet<usize>
+    ) -> FxHashSet<usize>
     where
         B: 'a,
     {
@@ -5497,7 +5497,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub(crate) fn resources_named_from_tables(
         &self,
         mut tables: Vec<(u64, usize, usize, bool)>,
-    ) -> CacheSet<usize> {
+    ) -> FxHashSet<usize> {
         use crate::descriptor::View;
         #[cfg(target_os = "macos")]
         let fast_mode = super::textures::bake::scan_fast_mode();
@@ -5512,12 +5512,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
         tables.sort_unstable();
         tables.dedup();
-        let mut named = CacheSet::default();
+        let mut named = FxHashSet::default();
         let mut records = Vec::new();
         let mut views = None;
         let resources = self.resources.borrow();
         let step = Self::step(HeapKind::Resource) as usize;
-        let add_view = |v: &View, out: &mut CacheSet<usize>| match v {
+        let add_view = |v: &View, out: &mut FxHashSet<usize>| match v {
             View::Shader(r, _) | View::Unordered(r, ..) => {
                 if !matches!(resources.get(r), Some(Res::Buffer(..))) {
                     out.insert(*r);

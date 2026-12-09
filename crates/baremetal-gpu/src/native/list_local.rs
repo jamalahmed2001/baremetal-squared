@@ -1241,12 +1241,15 @@ pub(super) fn build_segments(
 }
 
 /// Scans `lists` and any held segments for texture names without cloning/merging `NativeList` segments.
-pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> baremetal_core::fast_hash::HashSet<usize> {
+pub(super) fn scan_names_for_lists(
+    t: &MetalTitle,
+    lists: &glue::Lists,
+) -> baremetal_core::fast_hash::FxHashSet<usize> {
     // Dedup (heap, at, end) across draws before reading records; readable flag kept from first insert.
     let mut tables = Vec::new();
-    let mut seen = baremetal_core::fast_hash::HashSet::default();
+    let mut seen = baremetal_core::fast_hash::FxHashSet::default();
     let push_heap_table = |tables: &mut Vec<(u64, usize, usize, bool)>,
-                           seen: &mut baremetal_core::fast_hash::HashSet<(u64, usize, usize)>,
+                           seen: &mut baremetal_core::fast_hash::FxHashSet<(u64, usize, usize)>,
                            h: &Rc<NativeHeap<Metal>>,
                            slot: usize,
                            at: usize,
@@ -1259,7 +1262,7 @@ pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> barem
         }
     };
     let push_list_cmds = |tables: &mut Vec<(u64, usize, usize, bool)>,
-                          seen: &mut baremetal_core::fast_hash::HashSet<(u64, usize, usize)>,
+                          seen: &mut baremetal_core::fast_hash::FxHashSet<(u64, usize, usize)>,
                           list: &super::list::NativeList<Metal>| {
         for cmd in &list.cmds {
             let (root, binding) = match cmd {

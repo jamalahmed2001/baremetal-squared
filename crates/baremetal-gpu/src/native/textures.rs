@@ -5182,7 +5182,7 @@ pub struct Budget {
     /// Resources the tables of submissions being made (and of their held work) name, with how many
     /// of those submissions name each: never given up until the submission is handed to its queue
     /// ([`Title::keep_named`], [`Title::let_named_go`]).
-    named: FastMap<usize, u32>,
+    named: FxHashMap<usize, u32>,
     #[cfg(target_os = "macos")]
     frame_names: names::FrameNames,
 }
@@ -5471,12 +5471,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
     }
 
-    pub(super) fn keep_named<'a>(&mut self, lists: impl Iterator<Item = &'a NativeList<B>>) -> FastSet<usize>
+    pub(super) fn keep_named<'a>(
+        &mut self,
+        lists: impl Iterator<Item = &'a NativeList<B>>,
+    ) -> FxHashSet<usize>
     where
         B: 'a,
     {
         if !self.names_wanted() {
-            return FastSet::default();
+            return FxHashSet::default();
         }
         let named = self.scan_names(lists);
         self.realize_names(&named);
@@ -5484,7 +5487,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         named
     }
 
-    fn scan_names<'a>(&self, lists: impl Iterator<Item = &'a NativeList<B>>) -> FastSet<usize>
+    fn scan_names<'a>(&self, lists: impl Iterator<Item = &'a NativeList<B>>) -> FxHashSet<usize>
     where
         B: 'a,
     {
@@ -5501,7 +5504,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         named
     }
 
-    fn realize_names(&mut self, named: &FastSet<usize>) {
+    fn realize_names(&mut self, named: &FxHashSet<usize>) {
         self.evicted_placed_again = false;
         for &key in named {
             if self.host.is_evicted(key) {
@@ -5510,7 +5513,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
     }
 
-    fn pin_names(&mut self, named: &FastSet<usize>) {
+    fn pin_names(&mut self, named: &FxHashSet<usize>) {
         let serial = self.budget.serial;
         for &key in named {
             *self.budget.named.entry(key).or_default() += 1;
@@ -5531,7 +5534,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// The submission that [`Self::keep_named`] returned `named` for is with its queue: what only
     /// it named may be given up again.
-    pub(super) fn let_named_go(&mut self, named: FastSet<usize>) {
+    pub(super) fn let_named_go(&mut self, named: FxHashSet<usize>) {
         for key in named {
             if let Some(n) = self.budget.named.get_mut(&key) {
                 *n -= 1;
