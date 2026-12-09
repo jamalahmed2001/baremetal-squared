@@ -5,7 +5,9 @@ pub mod desc;
 pub mod discover;
 pub mod image;
 pub mod lift;
+pub mod saved_regs;
 pub mod tso_relaxed;
+pub mod write_spill;
 
 /// Files a host needs next to a lifted unit: the runtime header and prototype host.
 pub const RT_HOST_C: &str = include_str!("rt_host.c");
@@ -347,6 +349,49 @@ pub fn groups(img: &Image, extra: &[u32]) -> Result<Vec<(Func, Vec<Func>)>> {
 /// A stubbed function: its RVA and why it did not lift.
 pub type Stub = (u32, String);
 
+/// BAREMETAL_LIFT_ABI_SPILL=1 (#745): call sites spill only what the Windows x64 ABI lets a callee read
+/// ([`saved_regs`]). Read by the lifter, so `lift-all.sh` puts it in the lift's key.
+pub fn abi_spill() -> bool {
+    std::env::var("BAREMETAL_LIFT_ABI_SPILL").is_ok_and(|v| v == "1")
+}
+
+/// BAREMETAL_LIFT_WRITE_SPILL (#745, [`write_spill`]): 1 spills only the registers the function writes; check also
+/// compares the others with the `Cpu` and logs a difference. Read by the lifter, so `lift-all.sh` keys the lift by it.
+pub fn write_spill() -> write_spill::Mode {
+    match std::env::var("BAREMETAL_LIFT_WRITE_SPILL").as_deref() {
+        Ok("1") => write_spill::Mode::Narrow,
+        Ok("check") => write_spill::Mode::Check,
+        _ => write_spill::Mode::Full,
+    }
+}
+
+/// [`saved_regs::reads_saved`] over the code of `img`, remembered per callee (the lifting threads share it).
+struct SavedReads<'a> {
+    img: &'a Image<'a>,
+    seen: std::sync::Mutex<HashMap<u64, bool>>,
+}
+
+impl<'a> SavedReads<'a> {
+    fn new(img: &'a Image<'a>) -> Self {
+        Self { img, seen: Default::default() }
+    }
+
+    fn get(&self, va: u64) -> bool {
+        if let Some(&v) = self.seen.lock().unwrap().get(&va) {
+            return v;
+        }
+        let base = self.img.info.image_base;
+        let code = |at: u64| {
+            let rva = u32::try_from(at.checked_sub(base)?).ok()?;
+            self.img.is_exec(rva).then(|| self.img.bytes(rva, 16)).flatten()
+        };
+        let v = saved_regs::reads_saved(&code, va);
+        self.seen.lock().unwrap().insert(va, v);
+        v
+    }
+}
+
+
 /// Lifts every non-chained `.pdata` function of `img` into one C unit.
 pub fn lift_image(img: &Image) -> Result<lift::Unit> {
     let funcs = groups(img, &[])?;
@@ -373,11 +418,14 @@ pub fn lift_image(img: &Image) -> Result<lift::Unit> {
         })
         .collect();
     let is_func = |va: u64| starts.contains(&va);
+    let saved = SavedReads::new(img);
+    let reads = |va: u64| saved.get(va);
     let mut unit = lift::lift_unit(
         &lift::Ctx {
             image_base: base,
             is_func: &is_func,
             desc_sites: None,
+            saved_reads: abi_spill().then_some(&reads as &(dyn Fn(u64) -> bool + Sync)),
         },
         &fins,
     );
@@ -455,10 +503,13 @@ pub fn lift_image_split(
         .chain(entries.values().flatten().copied())
         .collect();
     let is_func = |va: u64| starts.contains(&va);
+    let saved = SavedReads::new(img);
+    let reads = |va: u64| saved.get(va);
     let ctx = lift::Ctx {
         image_base: base,
         is_func: &is_func,
         desc_sites: (!desc_sites.is_empty()).then_some(desc_sites),
+        saved_reads: abi_spill().then_some(&reads as &(dyn Fn(u64) -> bool + Sync)),
     };
     std::fs::create_dir_all(dir)?;
     write_if_changed(&dir.join("rt.h"), lift::RT_HEADER)?;
@@ -597,6 +648,7 @@ pub fn coverage(img: &Image) -> Result<Coverage> {
         image_base: base,
         is_func: &is_func,
         desc_sites: None,
+        saved_reads: None,
     };
     let threads = worker_count();
     let chunk = funcs.len().div_ceil(threads).max(1);
@@ -819,6 +871,7 @@ pub fn check_image(img: &Image, extra: &[u32]) -> Result<CheckReport> {
         image_base: base,
         is_func: &is_func,
         desc_sites: None,
+        saved_reads: None,
     };
     let mut extents: Vec<(u32, u32)> = groups.iter().flat_map(|(f, p)| std::iter::once((f.begin, f.end)).chain(p.iter().map(|p| (p.begin, p.end)))).collect();
     extents.sort_unstable();

@@ -48,6 +48,9 @@ pub struct Ctx<'a> {
     /// (`--desc-sites`): each mapped store announces its write right after itself, through
     /// `rt_desc_note` (rt.h). `None` leaves the image's code alone.
     pub desc_sites: Option<&'a DescSites>,
+    /// BAREMETAL_LIFT_ABI_SPILL (#745, [`crate::saved_regs`]): set, a call spills only what the ABI lets the callee
+    /// read, unless this says the callee at that address reads a register the ABI preserves. Unset: the full spill.
+    pub saved_reads: Option<&'a (dyn Fn(u64) -> bool + Sync)>,
 }
 
 #[derive(Default)]
@@ -477,9 +480,29 @@ impl L<'_> {
         Ok(())
     }
 
+    /// The spill and reload around a call ([`Ctx::saved_reads`]). The full ones in a function with landing pads (its
+    /// frame is resumed with what the `Cpu` holds), for a call through memory at a fixed address (an import: host code
+    /// may read every register) and for a callee that reads a register the ABI preserves.
+    fn call_spill(&self, i: &Instruction) -> (&'static str, &'static str) {
+        let abi = self.ctx.saved_reads.is_some_and(|reads| {
+            self.f.landing_pads.is_empty()
+                && match i.op0_kind() {
+                    OpKind::NearBranch64 => !reads(i.near_branch_target()),
+                    OpKind::Register => true,
+                    _ => !i.is_ip_rel_memory_operand() && i.memory_base() != Register::None,
+                }
+        });
+        match (abi, self.y) {
+            (false, _) => (self.sp(), self.rl()),
+            (true, false) => ("SPILL_CALL()", "RELOAD_CALL()"),
+            (true, true) => ("SPILLY_CALL()", "RELOADY_CALL()"),
+        }
+    }
+
     fn call(&mut self, i: &Instruction) -> R<()> {
         let ret = i.next_ip();
         let push = format!("r4 -= 8; st64((u8*)r4, (u64)H({ret:#x}ull));");
+        let (sp, rl) = self.call_spill(i);
         match i.op0_kind() {
             OpKind::NearBranch64 => {
                 let t = i.near_branch_target();
@@ -488,15 +511,11 @@ impl L<'_> {
                 } else {
                     format!("rt_dispatch(c, (u64)H({t:#x}ull));")
                 };
-                self.emit(&format!("{{ {push} {}; {callee} {}; }}", self.sp(), self.rl()));
+                self.emit(&format!("{{ {push} {sp}; {callee} {rl}; }}"));
             }
             _ => {
                 let t = self.rd(i, 0, 64)?;
-                self.emit(&format!(
-                    "{{ u64 t = {t}; {push} {}; rt_dispatch(c, t); {}; }}",
-                    self.sp(),
-                    self.rl()
-                ));
+                self.emit(&format!("{{ u64 t = {t}; {push} {sp}; rt_dispatch(c, t); {rl}; }}"));
             }
         }
         Ok(())
@@ -1190,10 +1209,10 @@ pub fn lift_function(ctx: &Ctx, f: &FuncIn) -> Result<String, String> {
             let (o, errs) = lift_core(ctx, &pruned, false);
             match errs.into_iter().next() {
                 Some(_) => Err(e),
-                None => Ok(o),
+                None => Ok(crate::write_spill::narrow(&o, crate::write_spill())),
             }
         }
-        None => Ok(o),
+        None => Ok(crate::write_spill::narrow(&o, crate::write_spill())),
     }
 }
 
@@ -1477,7 +1496,7 @@ mod tests {
         let bytes = r.inner.code_buffer;
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let is_func = move |va: u64| va == at || va == entry;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func, desc_sites: None };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, desc_sites: None, saved_reads: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1499,6 +1518,41 @@ mod tests {
         assert!(c.contains(&format!("void f_{:x}(Cpu *c) {{ (void)c; rt_trap(", entry + 1 - BASE)), "{c}");
     }
 
+
+    #[test]
+    fn abi_spill_keeps_the_full_spill_where_the_callee_may_read_everything() {
+        const BASE: u64 = 0x1_4000_0000;
+        let at = BASE + 0x1000;
+        let (plain, reader) = (BASE + 0x2000, BASE + 0x3000);
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.call(plain).unwrap();
+        a.call(reader).unwrap();
+        a.call(rax).unwrap();
+        // Through a slot at a fixed address (rip-relative, as an import call is); the slot's bytes do not matter here.
+        let mut slot = a.create_label();
+        a.call(qword_ptr(slot)).unwrap();
+        a.set_label(&mut slot).unwrap();
+        a.ret().unwrap();
+        let bytes = a.assemble(at).unwrap();
+        let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
+        let is_func = move |va: u64| va == at || va == plain || va == reader;
+        let reads = move |va: u64| va == reader;
+        let f = FuncIn { begin_va: at, end_va: at + bytes.len() as u64, ins: &ins, tables: BTreeMap::new(), extra: vec![], landing_pads: vec![], entries: vec![] };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, desc_sites: None, saved_reads: Some(&reads) };
+        let c = lift_function(&ctx, &f).unwrap();
+        // The plain callee and `call rax`: the ABI spill; the reader and the import (`call [rip+x]`): the full one.
+        assert_eq!(c.matches("SPILL_CALL();").count(), 2, "{c}");
+        assert_eq!(c.matches("SPILL();").count(), 2 + 1, "{c}"); // two calls and the `ret`
+        // A function with landing pads keeps the full spill everywhere.
+        let f = FuncIn { landing_pads: vec![at + bytes.len() as u64 - 1], ..f };
+        let c = lift_function(&ctx, &f).unwrap();
+        assert!(!c.contains("SPILL_CALL()"), "{c}");
+        // Off: no ABI spill at all.
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, desc_sites: None, saved_reads: None };
+        let f = FuncIn { landing_pads: vec![], ..f };
+        assert!(!lift_function(&ctx, &f).unwrap().contains("SPILL_CALL()"));
+    }
+
     #[test]
     fn falling_off_the_end_tail_calls_a_function_there_and_traps_otherwise() {
         const BASE: u64 = 0x1_4000_0000;
@@ -1511,12 +1565,12 @@ mod tests {
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let f = FuncIn { begin_va: at, end_va: next, ins: &ins, tables: BTreeMap::new(), extra: vec![], landing_pads: vec![], entries: vec![] };
         let with = move |va: u64| va == at || va == next;
-        let ctx = Ctx { image_base: BASE, is_func: &with, desc_sites: None };
+        let ctx = Ctx { image_base: BASE, is_func: &with, desc_sites: None, saved_reads: None };
         let c = lift_function(&ctx, &f).unwrap();
         assert!(c.contains(&format!("f_{:x}(c); return; }}", next - BASE)), "{c}");
         assert!(fall_offs(&ctx, &f).is_empty());
         let without = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &without, desc_sites: None };
+        let ctx = Ctx { image_base: BASE, is_func: &without, desc_sites: None, saved_reads: None };
         assert!(lift_function(&ctx, &f).unwrap().contains("rt_trap(\"fell off end of function\")"));
         assert_eq!(fall_offs(&ctx, &f), vec![next]);
     }
@@ -1540,7 +1594,7 @@ mod tests {
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let jmp = ins[1].ip();
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func, desc_sites: None };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, desc_sites: None, saved_reads: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1564,7 +1618,7 @@ mod tests {
         let bytes = a.assemble(at).unwrap();
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func, desc_sites: None };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, desc_sites: None, saved_reads: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,
@@ -1586,7 +1640,7 @@ mod tests {
         let bytes = a.assemble(at).unwrap();
         let ins: Vec<Instruction> = Decoder::with_ip(64, &bytes, at, DecoderOptions::NONE).iter().collect();
         let is_func = move |va: u64| va == at;
-        let ctx = Ctx { image_base: BASE, is_func: &is_func, desc_sites: Some(sites) };
+        let ctx = Ctx { image_base: BASE, is_func: &is_func, desc_sites: Some(sites), saved_reads: None };
         let f = FuncIn {
             begin_va: at,
             end_va: at + bytes.len() as u64,

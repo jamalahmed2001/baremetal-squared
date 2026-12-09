@@ -37,6 +37,8 @@ super::switches! {
         "1: plan Layout::runs and GPU-blit gather into the host texture (DXGI 115 stays on CPU); check compares to CPU detile";
     GPU_FLOOR: Bool = "off", Gpu, Diagnostic, OnlyOne,
         "1: frame-replay runs sync-floor modes a-e (baseline, no barriers, pass-alone sum, top programs, dual queue)";
+    LIFT_ABI_SPILL: Bool = "off", App, Experimental, OnlyOne,
+        "Lift input: 1 spills only ABI-visible registers at calls; full spill where unsafe (#745, expires 2026-12-30)";
     LIFT_DIR: String = "unset", App, Experimental, Value,
         "Folder of the recompiled title units (<name>/lib<name>.dylib, rt/librt.dylib) for the arm64 host";
     LIFT_JOBS: Int = "all cores", App, Stable, Value,
@@ -45,6 +47,8 @@ super::switches! {
         "Lift input: bit-exact NEON fast paths for hot vector helpers; 0 uses scalar (#894, #912, expires 7 days after merge)";
     LIFT_TSO: Enum = "default", App, Diagnostic, Value,
         "Lift input: strict orders every access for the TSO check; relaxed fences 128-bit ones less (#745, expires 2027-01-31)";
+    LIFT_WRITE_SPILL: Enum = "off", App, Experimental, Value,
+        "Lift input: 1 spills only the registers a function writes; check also logs misses (#745, expires 2026-12-30)";
     LIST_DXIL: Bool = "off", App, Diagnostic, Set,
         "Tool input: translate --list also prints a hash of each translation's DXIL, to compare two builds";
     MESH_PAIRS_OUT: String = "unset", App, Diagnostic, Value,

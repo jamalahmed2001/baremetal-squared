@@ -370,6 +370,21 @@ static inline s32 cvtt32(double v) { return (v != v || v >= 2147483648.0 || v <=
 #define RELOADY() do { RELOAD(); \
   xh0=c->xh[0];xh1=c->xh[1];xh2=c->xh[2];xh3=c->xh[3];xh4=c->xh[4];xh5=c->xh[5];xh6=c->xh[6];xh7=c->xh[7]; \
   xh8=c->xh[8];xh9=c->xh[9];xh10=c->xh[10];xh11=c->xh[11];xh12=c->xh[12];xh13=c->xh[13];xh14=c->xh[14];xh15=c->xh[15]; } while (0)
+/* BAREMETAL_LIFT_ABI_SPILL (#745, saved_regs.rs): at a call, only what the Windows x64 ABI lets the callee read (rax,
+ * rcx, rdx, rsp, rbp, r8-r11, xmm0-5; rbp for the unwinder's frame pointer), and back only what it may change. The
+ * caller keeps rbx, rsi, rdi, r12-r15 and xmm6-15 in its locals; the ymm upper halves are all volatile. */
+#define SPILL_CALL() do { c->r[0]=r0;c->r[1]=r1;c->r[2]=r2;c->r[4]=r4;c->r[5]=r5;c->r[8]=r8;c->r[9]=r9;c->r[10]=r10;c->r[11]=r11; \
+  c->x[0]=x0;c->x[1]=x1;c->x[2]=x2;c->x[3]=x3;c->x[4]=x4;c->x[5]=x5; } while (0)
+#define RELOAD_CALL() do { r0=c->r[0];r1=c->r[1];r2=c->r[2];r4=c->r[4];r8=c->r[8];r9=c->r[9];r10=c->r[10];r11=c->r[11]; \
+  x0=c->x[0];x1=c->x[1];x2=c->x[2];x3=c->x[3];x4=c->x[4];x5=c->x[5]; } while (0)
+#define SPILLY_CALL() do { SPILL_CALL(); \
+  c->xh[0]=xh0;c->xh[1]=xh1;c->xh[2]=xh2;c->xh[3]=xh3;c->xh[4]=xh4;c->xh[5]=xh5; } while (0)
+#define RELOADY_CALL() do { RELOAD_CALL(); \
+  xh0=c->xh[0];xh1=c->xh[1];xh2=c->xh[2];xh3=c->xh[3];xh4=c->xh[4];xh5=c->xh[5]; } while (0)
+/* BAREMETAL_LIFT_WRITE_SPILL=check (#745, write_spill.rs): a register the function never writes still equals its slot at a
+ * spill; this compares, reports a difference (reg 0-15 r, 16-31 x, 32-47 xh) and stores the register as SPILL does. */
+void rt_write_spill_mismatch(const char *fn, int reg);
+#define RT_WS_CHECK(reg, slot, v) do { if (memcmp(&(slot), &(v), sizeof (v))) rt_write_spill_mismatch(__func__, (reg)); (slot) = (v); } while (0)
 #define FUNC_PROLOGUE_Y() FUNC_PROLOGUE(); \
   X128 xh0=c->xh[0],xh1=c->xh[1],xh2=c->xh[2],xh3=c->xh[3],xh4=c->xh[4],xh5=c->xh[5],xh6=c->xh[6],xh7=c->xh[7], \
        xh8=c->xh[8],xh9=c->xh[9],xh10=c->xh[10],xh11=c->xh[11],xh12=c->xh[12],xh13=c->xh[13],xh14=c->xh[14],xh15=c->xh[15]

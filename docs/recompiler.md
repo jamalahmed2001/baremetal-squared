@@ -370,6 +370,16 @@ Paused by the owner while Rosetta was the main path; resumed when Rosetta suppor
 3. Content-hash incremental rebuilds: `lift-split` now rewrites only changed files (`write_if_changed`), so make recompiles only changed units; a header change still rebuilds everything.
 Build line used for the title: `clang -O2 -ffp-contract=off -mcpu=apple-m1 -mllvm -disable-machine-sink -mllvm -enable-misched=false -DRT_TSO` (the scheduler flag cut an 11 MB unit from 13+ minutes to 95 s).
 
+
+### ABI and write spills (`BAREMETAL_LIFT_ABI_SPILL`, `BAREMETAL_LIFT_WRITE_SPILL`, #745)
+
+| Switch | What it does | How to check |
+| --- | --- | --- |
+| `BAREMETAL_LIFT_ABI_SPILL=1` | At a call, the lifted code spills and reloads only the registers the Windows x64 ABI lets the callee read or change: `rax`, `rcx`, `rdx`, `r8`-`r11`, `rsp`, `rbp` and `xmm0`-`xmm5` (`SPILL_CALL`/`RELOAD_CALL`). `rbp` stays in the set because the unwinder reads the frame pointer of each frame. The full spill stays in functions with landing pads, at import calls, at calls through memory with no base register, and for direct callees that read a nonvolatile register before they save or write it (`saved_regs.rs` scans up to 64 instructions; this finds `setjmp`). | The difftest suites pass with the option set (`BAREMETAL_LIFT_ABI_SPILL=1 cargo test -p baremetal-recomp`). A callee reached through a register is assumed to follow the ABI. |
+| `BAREMETAL_LIFT_WRITE_SPILL=1` | Each spill (`SPILL`, `SPILL_CALL` and their ymm forms, at a call or a return) stores only the guest registers the function's own code assigns. `FUNC_PROLOGUE` loads every register from the `Cpu` and each `RELOAD` loads them again, so a register the function never assigns already holds its `Cpu` value at every spill. clang cannot see this, because a guest store or an ordered access between the load and the store may alias the `Cpu`. The lifter scans the C text of each function for assignments (`write_spill.rs`). Functions with landing pads keep the full spills, and the spills inside runtime macros (`RT_DE`) stay full. Each function it changes is `noinline`: a narrowed function can be small enough for clang to inline, and librt finds the guest function of a fault by its host address, so an inlined callee's fault would be taken as the caller's. The option works with `ABI_SPILL`. | `=check` stores every register and first compares each one that `=1` leaves out with its `Cpu` slot. Each difference logs `BAREMETAL_LIFT_WRITE_SPILL=check: <function> spilled without <register>`; the count must be 0. The difftest suites pass with `=1` and with `=check`. |
+
+`lift-all.sh` puts both switches in the lift's compiler key.
+
 ## Running the lifted title on `dev`
 
 The arm64 host was ported from `archive/test/arm64-115` onto `dev` (the crates renamed `baremetal-recomp` and `baremetal-rt`). `baremetal run` serves the arm64 host (`apps/baremetal/src/native_arch.rs`). The Rosetta host (the `x86_64-apple-darwin` build) was removed in #196, and a macOS build for that target now fails. In the native arm64 build (`cargo build --release -p baremetal`) the run:

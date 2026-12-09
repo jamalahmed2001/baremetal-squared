@@ -129,4 +129,19 @@ refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
 refute cmp -s "$tmp/strict.compiler" "$lift/.compiler"
 BAREMETAL_LIFT_TSO=default run_lift
 cmp -s "$tmp/default.compiler" "$lift/.compiler"
+# BAREMETAL_LIFT_ABI_SPILL: a separate compiler key (the recompiler reads the switch itself); a bad value is refused.
+BAREMETAL_LIFT_ABI_SPILL=1 run_lift
+refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
+if BAREMETAL_LIFT_ABI_SPILL=yes run_lift; then echo "unexpected: a bad BAREMETAL_LIFT_ABI_SPILL was accepted" >&2; exit 1; fi
+BAREMETAL_LIFT_ABI_SPILL=0 run_lift
+cmp -s "$tmp/default.compiler" "$lift/.compiler"
+# BAREMETAL_LIFT_WRITE_SPILL: 1 and check are two more compiler keys; a bad value is refused.
+BAREMETAL_LIFT_WRITE_SPILL=1 run_lift
+refute cmp -s "$tmp/default.compiler" "$lift/.compiler"
+cp "$lift/.compiler" "$tmp/write-spill.compiler"
+BAREMETAL_LIFT_WRITE_SPILL=check run_lift
+refute cmp -s "$tmp/write-spill.compiler" "$lift/.compiler"
+if BAREMETAL_LIFT_WRITE_SPILL=yes run_lift; then echo "unexpected: a bad BAREMETAL_LIFT_WRITE_SPILL was accepted" >&2; exit 1; fi
+BAREMETAL_LIFT_WRITE_SPILL=0 run_lift
+cmp -s "$tmp/default.compiler" "$lift/.compiler"
 echo 'lift-all fixture passed'

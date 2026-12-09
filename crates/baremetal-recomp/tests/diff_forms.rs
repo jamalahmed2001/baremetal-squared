@@ -548,7 +548,7 @@ fn every_supported_instruction_form_matches_x86() {
         };
         let starts: std::collections::HashSet<u64> = [BASE + b as u64].into();
         let is_func = |va: u64| starts.contains(&va);
-        baremetal_recomp::lift::lift_function(&baremetal_recomp::lift::Ctx { image_base: BASE, is_func: &is_func, desc_sites: None }, &f).map(|_| ())
+        baremetal_recomp::lift::lift_function(&baremetal_recomp::lift::Ctx { image_base: BASE, is_func: &is_func, desc_sites: None, saved_reads: None }, &f).map(|_| ())
     };
     for code in Code::values() {
         let mnemonic = format!("{:?}", code.mnemonic()).to_lowercase();
@@ -646,4 +646,41 @@ fn every_supported_instruction_form_matches_x86() {
     eprintln!("{report}");
     assert!(crashes.is_empty(), "snippets crashed: {crashes:?}");
     assert!(mismatches.is_empty(), "{} instruction forms differ from x86 (see the report)", mismatches.len());
+}
+
+/// BAREMETAL_LIFT_WRITE_SPILL=check (#745): `RT_WS_CHECK` reports a register that differs from its `Cpu` slot (all 16
+/// bytes of a vector register), then stores it as the full spill would.
+#[test]
+fn write_spill_check_reports_a_register_that_changed() {
+    if !have_tools() {
+        eprintln!("skipped: needs clang");
+        return;
+    }
+    let dir = workdir("write_spill_check");
+    write_runtime(&dir);
+    std::fs::write(
+        dir.join("probe.c"),
+        r#"#include "rt.h"
+static int seen, last;
+void rt_write_spill_mismatch(const char *fn, int reg) { (void)fn; seen++; last = reg; }
+int main(void) {
+  static Cpu cpu; Cpu *c = &cpu;
+  u64 r3 = 5; X128 x1; memset(&x1, 0, sizeof x1);
+  RT_WS_CHECK(3, c->r[3], r3);
+  RT_WS_CHECK(3, c->r[3], r3);
+  RT_WS_CHECK(17, c->x[1], x1);
+  x1.q[1] = 1; RT_WS_CHECK(17, c->x[1], x1);
+  printf("%d %d %llu %llu\n", seen, last, (unsigned long long)c->r[3], (unsigned long long)c->x[1].q[1]);
+  return 0;
+}
+"#,
+    )
+    .unwrap();
+    run(Command::new("clang")
+        .args(["-arch", "arm64", "-O2", "-w", "-I"])
+        .arg(&dir)
+        .arg(dir.join("probe.c"))
+        .arg("-o")
+        .arg(dir.join("probe")));
+    assert_eq!(run(&mut Command::new(dir.join("probe"))).trim(), "2 17 5 1");
 }

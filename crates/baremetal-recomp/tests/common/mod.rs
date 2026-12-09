@@ -34,6 +34,9 @@ pub fn run(cmd: &mut Command) -> String {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+    // BAREMETAL_LIFT_WRITE_SPILL=check (#745): a spill that left out a register the function changed fails the run.
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("BAREMETAL_LIFT_WRITE_SPILL=check:"), "{cmd:?}:\n{err}");
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
