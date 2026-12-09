@@ -28,6 +28,7 @@ pub use owned_packet::OwnedPassPacket;
 pub use pass_heaps::SealedHeaps;
 pub use sealed_heap::SealedHeap;
 mod clear_fold;
+mod desc_translate;
 mod compute_barriers;
 #[cfg(test)]
 mod gate_barrier_tests;

@@ -1,0 +1,662 @@
+//! GPU translate of inline-CBV / null title records into 24-byte Metal descriptor entries.
+
+#![allow(dead_code)] // Stage 1: compiled + tested, not wired into remirror yet.
+
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSString;
+use objc2_metal::*;
+use std::ptr::NonNull;
+
+const CBV_TAG_16: u16 = u16::from_le_bytes(*b"vC");
+const PLACED_TAG_16: u16 = u16::from_le_bytes(*b"vP");
+const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+const RAW_SLOT: usize = 32;
+const ENTRY: usize = 24;
+const THREADS: usize = 256;
+
+const MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+constant ushort CBV_TAG_16    = 0x4376; // "vC"
+constant ushort PLACED_TAG_16 = 0x5076; // "vP"
+constant uint   VIEW_TAG      = 0x45495676; // "vVIE"
+
+struct PoolMapEntry {
+    ulong title_va;
+    ulong len;
+    ulong metal_gpu_va;
+};
+
+struct TranslateParams {
+    uint count;
+    uint base_slot;
+    uint pool_count;
+    uint use_indices;
+};
+
+struct IRDescriptorTableEntry {
+    ulong gpuVA;
+    ulong textureViewID;
+    ulong metadata;
+};
+
+static bool find_pool(
+    device const PoolMapEntry *pools,
+    uint n,
+    ulong title_va,
+    ulong size,
+    thread PoolMapEntry &out
+) {
+    ulong end = title_va + max(size, (ulong)1);
+    int lo = 0;
+    int hi = (int)n;
+    while (lo < hi) {
+        int mid = (lo + hi) >> 1;
+        if (pools[mid].title_va <= title_va) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    int i = lo - 1;
+    if (i < 0) {
+        return false;
+    }
+    PoolMapEntry e = pools[i];
+    if (title_va < e.title_va || end > e.title_va + e.len) {
+        return false;
+    }
+    out = e;
+    return true;
+}
+
+kernel void translate_descriptor_slots(
+    device const uint *raw_records [[buffer(0)]],
+    device const uint *slot_indices [[buffer(1)]],
+    device const PoolMapEntry *pool_table [[buffer(2)]],
+    device IRDescriptorTableEntry *out_heap [[buffer(3)]],
+    device uchar *fallback_mask [[buffer(4)]],
+    constant TranslateParams &params [[buffer(5)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    if (tid >= params.count) {
+        return;
+    }
+    uint slot = params.use_indices != 0 ? slot_indices[tid] : (params.base_slot + tid);
+    // 32-byte title slot: 12-byte record at offset 0 → three u32 words, then padding.
+    uint base = slot * 8u; // 32 bytes / 4
+    uint w0 = raw_records[base + 0];
+    uint w1 = raw_records[base + 1];
+    uint w2 = raw_records[base + 2];
+
+    ushort tag16 = (ushort)(w0 & 0xFFFFu);
+
+    if (tag16 == CBV_TAG_16) {
+        ulong title_va = ((ulong)(w0 >> 16) << 32) | (ulong)w1;
+        uint size = w2;
+        if (title_va == 0u) {
+            fallback_mask[tid] = 1;
+            return;
+        }
+        PoolMapEntry found;
+        if (!find_pool(pool_table, params.pool_count, title_va, (ulong)size, found)) {
+            fallback_mask[tid] = 1;
+            return;
+        }
+        ulong gpu_va = found.metal_gpu_va + (title_va - found.title_va);
+        // Matches Metal::write_buffer / IRDescriptorTableSetBuffer(entry, gpu, size).
+        out_heap[slot].gpuVA = gpu_va;
+        out_heap[slot].textureViewID = 0;
+        out_heap[slot].metadata = (ulong)size;
+        fallback_mask[tid] = 0;
+        return;
+    }
+
+    if (w0 == VIEW_TAG || tag16 == PLACED_TAG_16) {
+        // Texture / sampler / placed / general view: CPU remirror owns these.
+        fallback_mask[tid] = 1;
+        return;
+    }
+
+    // Zero / foreign: exact cleared null entry, no CPU fallback.
+    out_heap[slot].gpuVA = 0;
+    out_heap[slot].textureViewID = 0;
+    out_heap[slot].metadata = 0;
+    fallback_mask[tid] = 0;
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolMapEntry {
+    pub title_va: u64,
+    pub len: u64,
+    pub metal_gpu_va: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TranslateParams {
+    count: u32,
+    base_slot: u32,
+    pool_count: u32,
+    use_indices: u32,
+}
+
+pub struct GpuDescTranslator {
+    pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+}
+
+impl GpuDescTranslator {
+    pub fn new(device: &ProtocolObject<dyn MTLDevice>) -> Result<Self, String> {
+        let lib = device
+            .newLibraryWithSource_options_error(&NSString::from_str(MSL), None)
+            .map_err(|e| e.localizedDescription().to_string())?;
+        let f = lib
+            .newFunctionWithName(&NSString::from_str("translate_descriptor_slots"))
+            .ok_or_else(|| "no translate_descriptor_slots function".to_string())?;
+        let pso = device
+            .newComputePipelineStateWithFunction_error(&f)
+            .map_err(|e| e.localizedDescription().to_string())?;
+        Ok(Self { pso })
+    }
+
+    /// Encode one translate dispatch onto `cb` (own compute encoder, then endEncoding).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_translate(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        raw_records: &ProtocolObject<dyn MTLBuffer>,
+        slot_indices: Option<&ProtocolObject<dyn MTLBuffer>>,
+        base_slot: u32,
+        count: u32,
+        pool_table: &ProtocolObject<dyn MTLBuffer>,
+        pool_count: u32,
+        out_heap: &ProtocolObject<dyn MTLBuffer>,
+        fallback_mask: &ProtocolObject<dyn MTLBuffer>,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let encoder = cb.computeCommandEncoder().expect("desc_translate encoder");
+        encoder.setComputePipelineState(&self.pso);
+        // SAFETY: buffers outlive the command buffer; offsets are 0.
+        unsafe {
+            encoder.setBuffer_offset_atIndex(Some(raw_records), 0, 0);
+            // Placeholder bind when indices are unused keeps buffer(1) valid on all drivers.
+            encoder.setBuffer_offset_atIndex(Some(slot_indices.unwrap_or(raw_records)), 0, 1);
+            encoder.setBuffer_offset_atIndex(Some(pool_table), 0, 2);
+            encoder.setBuffer_offset_atIndex(Some(out_heap), 0, 3);
+            encoder.setBuffer_offset_atIndex(Some(fallback_mask), 0, 4);
+        }
+        let params = TranslateParams {
+            count,
+            base_slot,
+            pool_count,
+            use_indices: u32::from(slot_indices.is_some()),
+        };
+        // SAFETY: setBytes copies `params` before returning.
+        unsafe {
+            encoder.setBytes_length_atIndex(
+                NonNull::new((&params as *const TranslateParams).cast_mut().cast())
+                    .expect("non-null"),
+                std::mem::size_of::<TranslateParams>(),
+                5,
+            );
+        }
+        let tg = MTLSize {
+            width: THREADS,
+            height: 1,
+            depth: 1,
+        };
+        let groups = MTLSize {
+            width: (count as usize).div_ceil(THREADS),
+            height: 1,
+            depth: 1,
+        };
+        encoder.dispatchThreadgroups_threadsPerThreadgroup(groups, tg);
+        encoder.endEncoding();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::ComputeBackend;
+    use crate::metal::Metal;
+    use crate::resources::{HeapKind, ResourceBackend};
+    use std::time::Instant;
+
+    fn encode_cbv(title_va: u64, size: u32) -> [u32; 3] {
+        assert!(title_va < (1u64 << 48), "inline CBV address is 48-bit");
+        [
+            u32::from(CBV_TAG_16) | (((title_va >> 32) as u32) << 16),
+            title_va as u32,
+            size,
+        ]
+    }
+
+    fn encode_view(index: u32, generation: u32) -> [u32; 3] {
+        [VIEW_TAG, index, generation]
+    }
+
+    fn encode_placed(title_va: u64, shape_index: u32) -> [u32; 3] {
+        [
+            u32::from(PLACED_TAG_16) | (((title_va >> 32) as u32) << 16),
+            title_va as u32,
+            shape_index,
+        ]
+    }
+
+    fn write_raw_slot(raw: &mut [u8], slot: usize, words: [u32; 3]) {
+        let off = slot * RAW_SLOT;
+        for (n, w) in words.iter().enumerate() {
+            raw[off + n * 4..][..4].copy_from_slice(&w.to_le_bytes());
+        }
+        // Leave the remaining 20 bytes as garbage / padding.
+        for b in &mut raw[off + 12..off + RAW_SLOT] {
+            *b = 0xA5;
+        }
+    }
+
+    fn buf_words(buf: &ProtocolObject<dyn MTLBuffer>) -> &[u64] {
+        let n = buf.length() / 8;
+        // SAFETY: shared buffer, idle after waitUntilCompleted; length is a multiple of 8.
+        unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u64>(), n) }
+    }
+
+    fn buf_bytes(buf: &ProtocolObject<dyn MTLBuffer>) -> &[u8] {
+        // SAFETY: shared buffer contents are mapped for the buffer's lifetime.
+        unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>(), buf.length()) }
+    }
+
+    fn buf_bytes_mut(buf: &ProtocolObject<dyn MTLBuffer>) -> &mut [u8] {
+        // SAFETY: shared buffer, CPU-only before commit.
+        unsafe { std::slice::from_raw_parts_mut(buf.contents().as_ptr().cast::<u8>(), buf.length()) }
+    }
+
+    fn make_shared(dev: &ProtocolObject<dyn MTLDevice>, len: usize) -> Retained<ProtocolObject<dyn MTLBuffer>> {
+        dev.newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
+            .expect("shared buffer")
+    }
+
+    #[test]
+    fn gpu_translates_4096_mixed_slots_matching_write_buffer_and_clear_entry() {
+        let metal = Metal::new().expect("Metal device");
+        let translator = GpuDescTranslator::new(&metal.dev).expect("compile translate kernel");
+        let queue = metal.dev.newCommandQueue().expect("queue");
+
+        const N: usize = 4096;
+        // Three non-contiguous title pools backed by distinct Metal buffers.
+        let pools_host = [
+            (0x0000_1000_0000_u64, 64 * 1024u64),
+            (0x0000_2000_1000_u64, 32 * 1024u64),
+            (0x0000_3000_8000_u64, 48 * 1024u64),
+        ];
+        let metal_bufs: Vec<_> = pools_host
+            .iter()
+            .map(|&(_, len)| metal.host_buffer(len as usize).expect("pool buffer"))
+            .collect();
+        let mut pool_entries: Vec<PoolMapEntry> = pools_host
+            .iter()
+            .zip(&metal_bufs)
+            .map(|(&(title_va, len), (buf, _))| PoolMapEntry {
+                title_va,
+                len,
+                metal_gpu_va: buf.buf.gpuAddress(),
+            })
+            .collect();
+        pool_entries.sort_by_key(|e| e.title_va);
+
+        let raw = make_shared(&metal.dev, N * RAW_SLOT);
+        let out = make_shared(&metal.dev, N * ENTRY);
+        let mask = make_shared(&metal.dev, N);
+        let pool_buf = make_shared(&metal.dev, pool_entries.len() * std::mem::size_of::<PoolMapEntry>());
+        // SAFETY: pool_buf is large enough and idle.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                pool_entries.as_ptr().cast::<u8>(),
+                pool_buf.contents().as_ptr().cast::<u8>(),
+                pool_entries.len() * std::mem::size_of::<PoolMapEntry>(),
+            );
+        }
+
+        // Sentinel so Case-3 slots that must stay untouched are detectable.
+        let sentinel = [0x1111_1111_1111_1111u64, 0x2222_2222_2222_2222, 0x3333_3333_3333_3333];
+        {
+            let words = unsafe {
+                std::slice::from_raw_parts_mut(out.contents().as_ptr().cast::<u64>(), N * 3)
+            };
+            for i in 0..N {
+                words[i * 3..i * 3 + 3].copy_from_slice(&sentinel);
+            }
+            buf_bytes_mut(&mask).fill(0xFF);
+        }
+
+        let raw_bytes = buf_bytes_mut(&raw);
+        // Track expected outcomes per slot.
+        #[derive(Clone, Copy)]
+        enum Expect {
+            Null,
+            Cbv { pool: usize, offset: u64, size: u32 },
+            Fallback, // leave out untouched
+        }
+        let mut expect = vec![Expect::Null; N];
+
+        for slot in 0..N {
+            match slot % 7 {
+                0 => {
+                    // Inline CBV in pool 0.
+                    let offset = ((slot * 64) % 60_000) as u64;
+                    let size = 64 + (slot as u32 % 8) * 16;
+                    let title_va = pools_host[0].0 + offset;
+                    write_raw_slot(raw_bytes, slot, encode_cbv(title_va, size));
+                    expect[slot] = Expect::Cbv {
+                        pool: 0,
+                        offset,
+                        size,
+                    };
+                }
+                1 => {
+                    // Inline CBV in pool 1 (non-contiguous mapping).
+                    let offset = ((slot * 48) % 30_000) as u64;
+                    let size = 128;
+                    let title_va = pools_host[1].0 + offset;
+                    write_raw_slot(raw_bytes, slot, encode_cbv(title_va, size));
+                    expect[slot] = Expect::Cbv {
+                        pool: 1,
+                        offset,
+                        size,
+                    };
+                }
+                2 => {
+                    // Inline CBV in pool 2.
+                    let offset = ((slot * 32) % 40_000) as u64;
+                    let size = 256;
+                    let title_va = pools_host[2].0 + offset;
+                    write_raw_slot(raw_bytes, slot, encode_cbv(title_va, size));
+                    expect[slot] = Expect::Cbv {
+                        pool: 2,
+                        offset,
+                        size,
+                    };
+                }
+                3 => {
+                    // Zero record → cleared null, no fallback.
+                    write_raw_slot(raw_bytes, slot, [0, 0, 0]);
+                    expect[slot] = Expect::Null;
+                }
+                4 => {
+                    // Foreign garbage (not CBV / PLACED / VIEW).
+                    write_raw_slot(raw_bytes, slot, [0xDEAD_BEEF, 0xCAFE_BABE, 0x1122_3344]);
+                    expect[slot] = Expect::Null;
+                }
+                5 => {
+                    // VIEW_TAG → CPU fallback, out untouched.
+                    write_raw_slot(raw_bytes, slot, encode_view(slot as u32, 7));
+                    expect[slot] = Expect::Fallback;
+                }
+                _ => {
+                    // Mix of placed + unmapped CBV.
+                    if slot % 2 == 0 {
+                        write_raw_slot(raw_bytes, slot, encode_placed(0x0000_4000_0000, 3));
+                        expect[slot] = Expect::Fallback;
+                    } else {
+                        // Unmapped title VA (no pool covers it).
+                        write_raw_slot(raw_bytes, slot, encode_cbv(0x0000_DEAD_0000, 64));
+                        expect[slot] = Expect::Fallback;
+                    }
+                }
+            }
+        }
+
+        // CPU reference heap via write_buffer / clear_entry.
+        let ref_heap = metal.create_heap(HeapKind::Resource, N).expect("ref heap");
+        for (slot, e) in expect.iter().enumerate() {
+            match *e {
+                Expect::Null => metal.clear_entry(&ref_heap, slot),
+                Expect::Cbv { pool, offset, size } => {
+                    let (buf, base) = &metal_bufs[pool];
+                    let title = unsafe { base.add(offset as usize) };
+                    metal.write_buffer(&ref_heap, slot, buf, title, size);
+                }
+                Expect::Fallback => {}
+            }
+        }
+
+        let cb = queue.commandBuffer().expect("cb");
+        translator.encode_translate(
+            &cb,
+            &raw,
+            None,
+            0,
+            N as u32,
+            &pool_buf,
+            pool_entries.len() as u32,
+            &out,
+            &mask,
+        );
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "{:?}", cb.error());
+
+        let out_words = buf_words(&out);
+        let mask_bytes = buf_bytes(&mask);
+        let mut fallback_only = 0usize;
+        for slot in 0..N {
+            match expect[slot] {
+                Expect::Null | Expect::Cbv { .. } => {
+                    assert_eq!(mask_bytes[slot], 0, "slot {slot} should not fallback");
+                    let got = [
+                        out_words[slot * 3],
+                        out_words[slot * 3 + 1],
+                        out_words[slot * 3 + 2],
+                    ];
+                    let want = ref_heap.capture_descriptor(slot).words;
+                    assert_eq!(got, want, "slot {slot} entry words mismatch");
+                    // Also compare raw 24 bytes against the Metal heap buffer.
+                    let got_b = &buf_bytes(&out)[slot * ENTRY..][..ENTRY];
+                    let want_b = unsafe {
+                        std::slice::from_raw_parts(
+                            ref_heap.contents_ptr().add(slot).cast::<u8>(),
+                            ENTRY,
+                        )
+                    };
+                    assert_eq!(got_b, want_b, "slot {slot} byte mismatch");
+                }
+                Expect::Fallback => {
+                    assert_eq!(mask_bytes[slot], 1, "slot {slot} must fallback");
+                    fallback_only += 1;
+                    let got = [
+                        out_words[slot * 3],
+                        out_words[slot * 3 + 1],
+                        out_words[slot * 3 + 2],
+                    ];
+                    assert_eq!(got, sentinel, "slot {slot} must leave out_heap untouched");
+                }
+            }
+        }
+        assert!(fallback_only > 0, "test must exercise fallback slots");
+        println!(
+            "desc_translate 4096-slot correctness: ok (fallback={fallback_only}, handled={})",
+            N - fallback_only
+        );
+    }
+
+    #[test]
+    fn gpu_translates_16384_slots_under_2ms() {
+        let metal = Metal::new().expect("Metal device");
+        println!("device: {}", metal.dev.name());
+        let translator = GpuDescTranslator::new(&metal.dev).expect("compile translate kernel");
+        let queue = metal.dev.newCommandQueue().expect("queue");
+
+        const N: usize = 16_384;
+        let (pool_buf_host, pool_base) = metal.host_buffer(256 * 1024).expect("pool");
+        let pool_entry = PoolMapEntry {
+            title_va: 0x0000_1000_0000,
+            len: 256 * 1024,
+            metal_gpu_va: pool_buf_host.buf.gpuAddress(),
+        };
+        let pool_buf = make_shared(&metal.dev, std::mem::size_of::<PoolMapEntry>());
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&pool_entry as *const PoolMapEntry).cast::<u8>(),
+                pool_buf.contents().as_ptr().cast::<u8>(),
+                std::mem::size_of::<PoolMapEntry>(),
+            );
+        }
+
+        let raw = make_shared(&metal.dev, N * RAW_SLOT);
+        let out = make_shared(&metal.dev, N * ENTRY);
+        let mask = make_shared(&metal.dev, N);
+        let raw_bytes = buf_bytes_mut(&raw);
+        for slot in 0..N {
+            let offset = (slot * 16) as u64 % (250 * 1024);
+            let title_va = pool_entry.title_va + offset;
+            write_raw_slot(raw_bytes, slot, encode_cbv(title_va, 64));
+        }
+        let _ = pool_base; // keep host mapping live via pool_buf_host
+
+        // Warm-up (pipeline / residency).
+        {
+            let cb = queue.commandBuffer().expect("warmup cb");
+            translator.encode_translate(
+                &cb,
+                &raw,
+                None,
+                0,
+                N as u32,
+                &pool_buf,
+                1,
+                &out,
+                &mask,
+            );
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert_eq!(cb.status(), MTLCommandBufferStatus::Completed);
+        }
+
+        let mut best_gpu_ms = f64::MAX;
+        let mut best_wall_ms = f64::MAX;
+        for _ in 0..5 {
+            let wall = Instant::now();
+            let cb = queue.commandBuffer().expect("cb");
+            translator.encode_translate(
+                &cb,
+                &raw,
+                None,
+                0,
+                N as u32,
+                &pool_buf,
+                1,
+                &out,
+                &mask,
+            );
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "{:?}", cb.error());
+            let wall_ms = wall.elapsed().as_secs_f64() * 1e3;
+            let gpu_ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
+            best_gpu_ms = best_gpu_ms.min(gpu_ms);
+            best_wall_ms = best_wall_ms.min(wall_ms);
+        }
+        println!(
+            "desc_translate 16384-slot timing: best GPU {best_gpu_ms:.3} ms, best wall {best_wall_ms:.3} ms"
+        );
+        assert!(
+            best_gpu_ms < 2.0,
+            "16,384-slot GPU translate took {best_gpu_ms:.3} ms (want < 2 ms)"
+        );
+
+        // Spot-check a few slots against write_buffer.
+        let ref_heap = metal.create_heap(HeapKind::Resource, 8).expect("ref");
+        let out_words = buf_words(&out);
+        for slot in [0usize, 100, 4095, 16383] {
+            let offset = (slot * 16) as u64 % (250 * 1024);
+            let title = unsafe { pool_base.add(offset as usize) };
+            metal.write_buffer(&ref_heap, 0, &pool_buf_host, title, 64);
+            let want = ref_heap.capture_descriptor(0).words;
+            let got = [
+                out_words[slot * 3],
+                out_words[slot * 3 + 1],
+                out_words[slot * 3 + 2],
+            ];
+            assert_eq!(got, want, "spot-check slot {slot}");
+            assert_eq!(buf_bytes(&mask)[slot], 0);
+        }
+    }
+
+    #[test]
+    fn gpu_translates_via_compact_slot_indices() {
+        let metal = Metal::new().expect("Metal device");
+        let translator = GpuDescTranslator::new(&metal.dev).expect("compile");
+        let queue = metal.dev.newCommandQueue().expect("queue");
+
+        const HEAP: usize = 64;
+        let (pool_host, pool_base) = metal.host_buffer(4096).expect("pool");
+        let pool_entry = PoolMapEntry {
+            title_va: 0x0000_5000_0000,
+            len: 4096,
+            metal_gpu_va: pool_host.buf.gpuAddress(),
+        };
+        let pool_buf = make_shared(&metal.dev, std::mem::size_of::<PoolMapEntry>());
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&pool_entry as *const PoolMapEntry).cast::<u8>(),
+                pool_buf.contents().as_ptr().cast::<u8>(),
+                std::mem::size_of::<PoolMapEntry>(),
+            );
+        }
+
+        let raw = make_shared(&metal.dev, HEAP * RAW_SLOT);
+        let out = make_shared(&metal.dev, HEAP * ENTRY);
+        let indices: [u32; 4] = [3, 7, 11, 40];
+        let idx_buf = make_shared(&metal.dev, indices.len() * 4);
+        let mask = make_shared(&metal.dev, indices.len());
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                indices.as_ptr().cast::<u8>(),
+                idx_buf.contents().as_ptr().cast::<u8>(),
+                indices.len() * 4,
+            );
+            std::slice::from_raw_parts_mut(out.contents().as_ptr().cast::<u64>(), HEAP * 3).fill(9);
+        }
+        let raw_bytes = buf_bytes_mut(&raw);
+        for &slot in &indices {
+            let title_va = pool_entry.title_va + u64::from(slot) * 16;
+            write_raw_slot(raw_bytes, slot as usize, encode_cbv(title_va, 32));
+        }
+
+        let cb = queue.commandBuffer().expect("cb");
+        translator.encode_translate(
+            &cb,
+            &raw,
+            Some(&idx_buf),
+            0,
+            indices.len() as u32,
+            &pool_buf,
+            1,
+            &out,
+            &mask,
+        );
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert_eq!(cb.status(), MTLCommandBufferStatus::Completed);
+
+        let ref_heap = metal.create_heap(HeapKind::Resource, HEAP).expect("ref");
+        let out_words = buf_words(&out);
+        for (i, &slot) in indices.iter().enumerate() {
+            let title = unsafe { pool_base.add(slot as usize * 16) };
+            metal.write_buffer(&ref_heap, slot as usize, &pool_host, title, 32);
+            assert_eq!(buf_bytes(&mask)[i], 0);
+            let got = [
+                out_words[slot as usize * 3],
+                out_words[slot as usize * 3 + 1],
+                out_words[slot as usize * 3 + 2],
+            ];
+            assert_eq!(got, ref_heap.capture_descriptor(slot as usize).words);
+        }
+    }
+}
