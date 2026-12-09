@@ -382,6 +382,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     typed_indices_scratch: RefCell<Vec<usize>>,
     #[allow(clippy::type_complexity)]
     typed_decoded_scratch: RefCell<Vec<(usize, [u8; 12], Option<(u64, u32, Format, bool)>)>>,
+    typed_hits_scratch: RefCell<Vec<(usize, [u8; 12])>>,
+    typed_unread_scratch: RefCell<Vec<usize>>,
     memory_table_fast: super::command_verify::PrepMode,
     memory_table_scratch: RefCell<Vec<u32>>,
     #[allow(clippy::type_complexity)]
@@ -1274,6 +1276,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             note_written_scratch: RefCell::default(),
             typed_indices_scratch: RefCell::default(),
             typed_decoded_scratch: RefCell::default(),
+            typed_hits_scratch: RefCell::default(),
+            typed_unread_scratch: RefCell::default(),
             memory_table_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::MEMORY_TABLE_FAST),
             memory_table_scratch: RefCell::default(),
             retired_tables: RefCell::default(),
@@ -6257,10 +6261,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         type PendingTyped = (usize, [u8; 12], Option<TypedSpec>);
         let mut indices = std::mem::take(&mut *self.typed_indices_scratch.borrow_mut());
         let mut decoded = std::mem::take(&mut *self.typed_decoded_scratch.borrow_mut());
+        let mut hits = std::mem::take(&mut *self.typed_hits_scratch.borrow_mut());
+        let mut unread = std::mem::take(&mut *self.typed_unread_scratch.borrow_mut());
         indices.clear();
         decoded.clear();
-        let mut hits = Vec::new();
-        let mut unread = Vec::new();
+        hits.clear();
+        unread.clear();
         // A batch's cache misses, decoded under one lock of the view table (#13), not one lock
         // and copy of the view per entry. Cache hits come first and need no view, as before:
         // most entries hit, so decoding them all cost more than the locks it saved.
@@ -6427,6 +6433,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         *self.typed_indices_scratch.borrow_mut() = indices;
         *self.typed_decoded_scratch.borrow_mut() = decoded;
+        *self.typed_hits_scratch.borrow_mut() = hits;
+        *self.typed_unread_scratch.borrow_mut() = unread;
     }
 
     /// The arguments of a translated title shader: its user-data block, then its root views.
