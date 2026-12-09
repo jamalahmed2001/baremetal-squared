@@ -644,6 +644,8 @@ super::switches! {
         "0: per encoder; heap: heap sets; other: +pool >16 GiB. Unset: heap 32 GiB+, pool 48 GiB+ (#530, review by 2026-12-15)";
     METAL_STORE_ELIDE: Bool = "off", Metal, Experimental, OnlyOne,
         "Store DontCare on a render attachment when the next pass clears that same attachment (#290, review by 2026-12-17)";
+    METALFX_FRAME_INTERPOLATION: Bool = "off", Metal, Experimental, OnlyOne,
+        "Enables MetalFX frame interpolation scaffolding at 25 real FPS or more (#745; review by 2026-12-16)";
     MINIMAL_TEX_USAGE: Bool = "off", Metal, Experimental, Number,
         "1 omits PixelFormatView on private non-UAV float/depth render targets so Apple7-9 lossless TBDR compression stays on";
     MSC_APPLE10_VARIANTS: List = "unset", Metal, Experimental, Value,
