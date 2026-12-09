@@ -446,7 +446,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     contract: RefCell<Contract<B>>,
     /// Buffers over title ranges that no single run of one pool shows ([`Self::span`]), by their
     /// 64 KiB aligned start and length.
-    spans: RefCell<HashMap<(usize, usize), Span<B>>>,
+    spans: RefCell<FxHashMap<(usize, usize), Span<B>>>,
     /// Span buffers whose range the title has mapped differently since, with the submission
     /// count they were replaced at and the backend's work mark then. The heap entries that showed
     /// one are written again at the next submission ([`Self::refresh_spans`]); the buffer is kept
@@ -5413,7 +5413,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     && let (Some(scan), Some(previous)) = (&snapshot, &previous)
                     && !scan.wrote_entry_since(previous, index, step)
                 {
-                    desc_sites::note_changed_without_announce();
+                    desc_sites::note_changed_without_announce_at(
+                        (index * step) as u64,
+                        step,
+                    );
                 }
             };
             let mut mirror_entry = |index: usize, record: [u8; 12], read: bool, kind: Quick, res_gen: u64| {

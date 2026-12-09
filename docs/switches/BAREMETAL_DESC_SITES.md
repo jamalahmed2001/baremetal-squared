@@ -64,6 +64,9 @@ submission with:
   skipped (the expected win).
 - `announced`: chunks of the scanned tables that writes reached since
   their last scan.
+- `top`: when `missed > 0`, the hottest missed `(heap_byte_offset /
+  record_size × count)` pairs (up to five), so a Series 1.0.2.1 run can
+  name the exact store sites still missing from the site map.
 
 Run a world session with `check` before trusting `1`; the same run set
 before and after, compared with `tools/macos/run-summary.sh --compare`,

@@ -120,10 +120,82 @@ static CHANGED_WITHOUT_ANNOUNCE: AtomicU64 = AtomicU64::new(0);
 static WOULD_SKIP: AtomicU64 = AtomicU64::new(0);
 static ANNOUNCED_CHUNKS: AtomicU64 = AtomicU64::new(0);
 
+/// Top missed `(heap_byte_offset, record_size)` pairs for `check` (#536 / Series 1.0.2.1).
+/// Fixed slots, wait-free CAS updates — no heap alloc on the remirror hot path.
+const MISS_SLOTS: usize = 8;
+static MISS_KEYS: [AtomicU64; MISS_SLOTS] = [const { AtomicU64::new(0) }; MISS_SLOTS];
+static MISS_COUNTS: [AtomicU64; MISS_SLOTS] = [const { AtomicU64::new(0) }; MISS_SLOTS];
+
+/// Pack heap byte offset (high 48) + record size (low 16) into one key.
+fn miss_key(heap_offset: u64, record_size: u16) -> u64 {
+    (heap_offset << 16) | u64::from(record_size)
+}
+
+fn unpack_miss_key(key: u64) -> (u64, u16) {
+    (key >> 16, key as u16)
+}
+
 /// An entry a scan found changed although no write announced it since the last
 /// scan: the site map's misses, the count a `check` run must bring to 0.
 pub fn note_changed_without_announce() {
     CHANGED_WITHOUT_ANNOUNCE.fetch_add(1, Ordering::Relaxed);
+}
+
+/// As [`note_changed_without_announce`], with the heap byte offset and record
+/// size so `check` can name the missing store sites.
+pub fn note_changed_without_announce_at(heap_offset: u64, record_size: usize) {
+    note_changed_without_announce();
+    let key = miss_key(heap_offset, record_size.min(u16::MAX as usize) as u16);
+    // Prefer an existing slot for this key; else claim an empty one; else bump the lowest count.
+    for i in 0..MISS_SLOTS {
+        let cur = MISS_KEYS[i].load(Ordering::Relaxed);
+        if cur == key {
+            MISS_COUNTS[i].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    for i in 0..MISS_SLOTS {
+        if MISS_KEYS[i]
+            .compare_exchange(0, key, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            MISS_COUNTS[i].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if MISS_KEYS[i].load(Ordering::Relaxed) == key {
+            MISS_COUNTS[i].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    let mut weakest = 0usize;
+    let mut weakest_n = u64::MAX;
+    for i in 0..MISS_SLOTS {
+        let n = MISS_COUNTS[i].load(Ordering::Relaxed);
+        if n < weakest_n {
+            weakest_n = n;
+            weakest = i;
+        }
+    }
+    // Replace only when this miss is at least as hot as the weakest slot (lossy top-N).
+    if weakest_n <= 1 {
+        MISS_KEYS[weakest].store(key, Ordering::Relaxed);
+        MISS_COUNTS[weakest].store(1, Ordering::Relaxed);
+    }
+}
+
+/// Top missed `(heap_offset, record_size, count)` pairs waiting for [`report`].
+pub fn top_misses() -> Vec<(u64, u16, u64)> {
+    let mut out = Vec::with_capacity(MISS_SLOTS);
+    for i in 0..MISS_SLOTS {
+        let key = MISS_KEYS[i].load(Ordering::Relaxed);
+        let n = MISS_COUNTS[i].load(Ordering::Relaxed);
+        if key != 0 && n != 0 {
+            let (off, size) = unpack_miss_key(key);
+            out.push((off, size, n));
+        }
+    }
+    out.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+    out
 }
 
 /// A scanned table whose generations still held: `1` would have skipped it.
@@ -150,20 +222,31 @@ pub fn counts() -> (u64, u64, u64) {
 /// `check` counts, so this is silent in the other modes.
 pub fn report(submission: u64) {
     let (missed, skipped, announced) = counts();
+    let top = top_misses();
     // The next submission starts from zero; only the mirroring under the
     // host's lock counts, so nothing runs between the read and this.
     CHANGED_WITHOUT_ANNOUNCE.store(0, Ordering::Relaxed);
     WOULD_SKIP.store(0, Ordering::Relaxed);
     ANNOUNCED_CHUNKS.store(0, Ordering::Relaxed);
+    for i in 0..MISS_SLOTS {
+        MISS_KEYS[i].store(0, Ordering::Relaxed);
+        MISS_COUNTS[i].store(0, Ordering::Relaxed);
+    }
     if baremetal_core::switches::DESC_SITES.var().as_deref() != Ok("check") {
         return;
     }
     if missed > 0 {
+        let top_fmt: Vec<String> = top
+            .iter()
+            .take(5)
+            .map(|(off, size, n)| format!("{off:#x}/rec{size}×{n}"))
+            .collect();
         tracing::warn!(
             submission,
             missed,
             skipped,
             announced,
+            top = %top_fmt.join(", "),
             "desc sites check: entries changed without an announce"
         );
     } else {
@@ -234,5 +317,20 @@ mod tests {
         let range = range(0x630_0000, 16);
         assert!(SpanGens::new(Some(range.0), 0, 4096, 32).is_none());
         assert!(SpanGens::new(None, 0, 4, 32).is_none());
+    }
+
+    #[test]
+    fn check_tracks_top_missed_heap_offsets_and_record_sizes() {
+        // Drain any leftover counts from parallel tests.
+        report(0);
+        note_changed_without_announce_at(0x60, 32);
+        note_changed_without_announce_at(0x60, 32);
+        note_changed_without_announce_at(0xc0, 12);
+        let top = top_misses();
+        assert_eq!(top[0], (0x60, 32, 2));
+        assert!(top.iter().any(|&(o, s, n)| o == 0xc0 && s == 12 && n == 1));
+        report(1);
+        assert!(top_misses().is_empty());
+        assert_eq!(counts().0, 0);
     }
 }

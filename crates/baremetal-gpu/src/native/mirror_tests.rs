@@ -5790,6 +5790,12 @@ fn check_counts_the_changes_no_write_announced() {
         (1, 1, 0),
         "the changed entry had no announce"
     );
+    let top = desc_sites::top_misses();
+    assert_eq!(
+        top,
+        vec![(3 * 32, 32, 1)],
+        "check names the missed heap offset and record size"
+    );
     desc_sites::report(1);
     // An announced rewrite: counted as announced, not missed.
     write(4, 0x700);
