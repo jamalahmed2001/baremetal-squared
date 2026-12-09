@@ -261,15 +261,13 @@ fn announcing(dll: &str, symbol: &ImportSymbol, found: Resolution) -> Resolution
 
 impl ImportResolver for WithTitleDlls<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
-        match self.inner.resolve(dll, symbol) {
-            Resolution::Missing => {
-                let found = find(dll).map_or(Resolution::Missing, |d| {
-                    d.resolve_export(symbol, self.inner)
-                });
-                announcing(dll, symbol, found)
-            }
+        let found = match self.inner.resolve(dll, symbol) {
+            Resolution::Missing => find(dll).map_or(Resolution::Missing, |d| {
+                d.resolve_export(symbol, self.inner)
+            }),
             found => found,
-        }
+        };
+        announcing(dll, symbol, found)
     }
 }
 

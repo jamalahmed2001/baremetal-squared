@@ -407,18 +407,23 @@ mod interposed_tests {
             interposed("VCRUNTIME140.dll", &name("memset"), Resolution::Found { address: 0x1000, provenance: Provenance::Title }),
             Resolution::Found { address: memset_wrapped as usize, provenance: Provenance::Hle }
         );
-        // Everything else passes through: another DLL, another symbol, another provenance,
-        // an ordinal, and the whole gate when nothing is installed.
-        assert_eq!(interposed("ucrtbase.dll", &name("memcpy"), found(0x1000)), found(0x1000));
-        assert_eq!(interposed("VCRUNTIME140.dll", &name("strcpy"), found(0x1000)), found(0x1000));
+        // On arm64, `VCRUNTIME140.dll` and `ucrtbase.dll` bulk-copy imports resolve via HLE/Host
+        // (not only Title): those must also wrap so descriptor-heap `memcpy`/`memmove`/`memset`
+        // announce (#536). Unrelated DLLs, symbols, ordinals, and uninstalled mode pass through.
         assert_eq!(
             interposed(
                 "VCRUNTIME140.dll",
                 &name("memcpy"),
-                Resolution::Found { address: 0x1000, provenance: Provenance::Hle }
+                Resolution::Found { address: 0x1000, provenance: Provenance::Host }
             ),
-            Resolution::Found { address: 0x1000, provenance: Provenance::Hle }
+            Resolution::Found { address: wrapped(memcpy_wrapped), provenance: Provenance::Hle }
         );
+        assert_eq!(
+            interposed("ucrtbase.dll", &name("memcpy"), found(0x1000)),
+            Resolution::Found { address: wrapped(memcpy_wrapped), provenance: Provenance::Hle }
+        );
+        assert_eq!(interposed("user32.dll", &name("memcpy"), found(0x1000)), found(0x1000));
+        assert_eq!(interposed("VCRUNTIME140.dll", &name("strcpy"), found(0x1000)), found(0x1000));
         assert_eq!(
             interposed("VCRUNTIME140.dll", &ImportSymbol::Ordinal(7), found(0x1000)),
             found(0x1000)
@@ -520,29 +525,38 @@ mod verify_tests {
 /// `VCRUNTIME140.dll` title-DLL `memcpy`/`memmove`/`memset` become the host
 /// wrapper that copies and announces. Everything else passes through.
 pub fn interposed(dll: &str, symbol: &ImportSymbol, found: Resolution) -> Resolution {
-    if !installed() || !dll.eq_ignore_ascii_case("VCRUNTIME140.dll") {
+    if !installed() {
         return found;
     }
-    let Resolution::Found {
-        address: _,
-        provenance: crate::resolve::Provenance::Title,
-    } = found
-    else {
+    let bulk_crt = dll.eq_ignore_ascii_case("VCRUNTIME140.dll")
+        || dll.eq_ignore_ascii_case("ucrtbase.dll")
+        || dll.eq_ignore_ascii_case("api-ms-win-crt-string-l1-1-0.dll");
+    let bulk_nt = dll.eq_ignore_ascii_case("ntdll.dll")
+        || dll.eq_ignore_ascii_case("kernel32.dll")
+        || dll.eq_ignore_ascii_case("kernelbase.dll");
+    if !bulk_crt && !bulk_nt {
+        return found;
+    }
+    let Resolution::Found { .. } = found else {
         return found;
     };
     let ImportSymbol::Name { name, .. } = symbol else {
         return found;
     };
-    let wrapped: usize = match name.as_str() {
-        "memcpy" => memcpy_wrapped as extern "C" fn(*mut u8, *const u8, usize) -> *mut u8 as usize,
-        "memmove" => {
+    let wrapped: usize = match (bulk_crt, name.as_str()) {
+        (true, "memcpy") | (false, "RtlCopyMemory") => {
+            memcpy_wrapped as extern "C" fn(*mut u8, *const u8, usize) -> *mut u8 as usize
+        }
+        (true, "memmove") | (false, "RtlMoveMemory") => {
             memmove_wrapped as extern "C" fn(*mut u8, *const u8, usize) -> *mut u8 as usize
         }
-        "memset" => memset_wrapped as extern "C" fn(*mut u8, i32, usize) -> *mut u8 as usize,
+        (true, "memset") => {
+            memset_wrapped as extern "C" fn(*mut u8, i32, usize) -> *mut u8 as usize
+        }
         _ => return found,
     };
     Resolution::Found {
-        address: wrapped as usize,
+        address: wrapped,
         provenance: crate::resolve::Provenance::Hle,
     }
 }
