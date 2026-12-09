@@ -540,9 +540,23 @@ impl Timer {
 
     #[inline]
     fn with_count(metric: Metric, count: Option<Metric>) -> Self {
-        let started = start();
-        let cpu = started.filter(|_| metric.samples_cpu()).map(|_| CpuScope::start());
-        Self { started, metric, count, _cpu: cpu }
+        // Check the switch before Instant::now: untraced runs pay zero mach_absolute_time.
+        if !enabled() {
+            return Self {
+                started: None,
+                metric,
+                count,
+                _cpu: None,
+            };
+        }
+        let started = Some(Instant::now());
+        let cpu = metric.samples_cpu().then(CpuScope::start);
+        Self {
+            started,
+            metric,
+            count,
+            _cpu: cpu,
+        }
     }
 
     #[inline]
@@ -966,6 +980,8 @@ mod tests {
             MoreRecords,
             Texbuf,
             CopyBack,
+            DeviceMirror,
+            Remirror,
         ];
         for metric in timed {
             assert!(Timer::new(metric).started().is_none());
