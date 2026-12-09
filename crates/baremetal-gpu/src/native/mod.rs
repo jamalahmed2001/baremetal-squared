@@ -112,7 +112,7 @@ pub use glue::{
 /// Whether small reads of pool-backed title memory skip the kernel call
 /// (`BAREMETAL_PLAIN_READS`, off by default; [`memory::PoolTable::read_plain`]).
 #[cfg(target_os = "macos")]
-fn plain_reads() -> bool {
+pub(crate) fn plain_reads() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ab::Switch::PlainReads.enabled(*ON.get_or_init(|| baremetal_core::switches::PLAIN_READS.on()))
 }

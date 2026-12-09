@@ -1438,7 +1438,7 @@ fn read_title(memory: &PoolTable, address: u64, bytes: u8) -> Option<u64> {
     let n = usize::from(bytes.min(8));
     let mut v = [0u8; 8];
     #[cfg(target_os = "macos")]
-    if usize::try_from(address).is_ok_and(|a| memory.read_plain(a, &mut v[..n])) {
+    if super::plain_reads() && usize::try_from(address).is_ok_and(|a| memory.read_plain(a, &mut v[..n])) {
         return Some(u64::from_le_bytes(v));
     }
     let at = match memory.resolve(address, n as u64) {

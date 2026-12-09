@@ -261,20 +261,12 @@ fn slot_record(handle: u64) -> Option<[u8; 12]> {
         return Some(unsafe { (handle as *const [u8; 12]).read_unaligned() });
     }
     let mut r = [0u8; 12];
-    if pools().read_plain(handle as usize, &mut r) {
-        frame_time::count(Metric::PlainReads, 1);
-        return Some(r);
-    }
     super::safe_read(handle as *const u8, &mut r).then_some(r)
 }
 
 #[inline]
 fn pool_or_safe_read(at: u64, out: &mut [u8]) -> bool {
     if out.is_empty() {
-        return true;
-    }
-    if pools().read_plain(at as usize, out) {
-        frame_time::count(Metric::PlainReads, 1);
         return true;
     }
     super::safe_read(at as *const u8, out)
@@ -302,8 +294,10 @@ fn slot_record_plain_path_matches_safe_read_and_rejects_unmapped() {
     LAST_HEAP_RANGE.with(|c| c.set(None));
 
     let mut pool_bytes = vec![0u8; 4096];
-    pool_bytes[..12].copy_from_slice(&[9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0xff, 0xee]);
-    let title_bytes = vec![0u8; 4096];
+    let want = [9u8, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0xff, 0xee];
+    pool_bytes[..12].copy_from_slice(&want);
+    let mut title_bytes = vec![0u8; 4096];
+    title_bytes[..12].copy_from_slice(&want);
     let t = pools();
     let info = PoolInfo {
         id: usize::MAX - 0x30f5,
@@ -314,12 +308,11 @@ fn slot_record_plain_path_matches_safe_read_and_rejects_unmapped() {
     t.pool_created(&info);
     t.mapped(title_bytes.as_ptr() as usize, 4096, &info, 0);
     let handle = title_bytes.as_ptr() as u64;
-    let want = [9u8, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0xff, 0xee];
-    let plain = slot_record(handle).expect("pool-mapped slot");
-    assert_eq!(plain, want);
+    let got_pool = slot_record(handle).expect("pool-mapped slot");
+    assert_eq!(got_pool, want);
     let mut via_plain = [0u8; 12];
     assert!(t.read_plain(handle as usize, &mut via_plain));
-    assert_eq!(plain, via_plain);
+    assert_eq!(got_pool, via_plain);
     t.unmapped(title_bytes.as_ptr() as usize, 4096);
     t.pool_released(&info);
     assert!(slot_record(0).is_none());
