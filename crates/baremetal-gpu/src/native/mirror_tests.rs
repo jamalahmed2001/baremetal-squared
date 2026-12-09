@@ -5601,6 +5601,8 @@ fn announced_writes_skip_submission_rescans_without_changing_the_mirrors() {
             let _scope = h
                 .clean_tables
                 .begin(h.table_clean, h.desc_sites.skip_scans());
+            // As execute does: seen_tables is per-submission only.
+            h.bust_seen_tables();
             // What this submission's scan decision is asked of, before it runs.
             let deps = table_clean::Dependencies {
                 memory: h.memory.generation(),
@@ -5687,6 +5689,7 @@ fn check_counts_the_changes_no_write_announced() {
         let _scope = h
             .clean_tables
             .begin(h.table_clean, h.desc_sites.skip_scans());
+        h.bust_seen_tables();
         h.remirror_tables(&roots, None);
     };
     submit();
@@ -5721,3 +5724,4 @@ fn check_counts_the_changes_no_write_announced() {
     h.drop_heap(start);
     // SAFETY: the value is this test's to remove.
     unsafe { std::env::remove_var("BAREMETAL_DESC_SITES") };
+}

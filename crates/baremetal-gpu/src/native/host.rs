@@ -5162,17 +5162,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 &span[offset..offset + step]
             }), guest_heap);
             // One entry that needs it, mirrored: the quick path if it was classified for it.
-            let mut mirror_entry = |index: usize, record: [u8; 12], read: bool, kind: Quick, res_gen: u64| {
-                let handle = h.start + (index * step) as u64;
-                // `check` (#536): this entry changed although no write
-                // announced itself in its chunk since the last scan of the
-                // table — what the site map missed, the count a check run
-                // must bring to 0.
-                if let (Some(scan), Some(previous)) = (&snapshot, &previous)
+            // `check` (#536): count before remirror. `run_quick`'s prefix path
+            // remirrors without `mirror_entry`, so the note lives here.
+            let note_miss = |index: usize| {
+                if self.desc_sites == desc_sites::Mode::Check
+                    && let (Some(scan), Some(previous)) = (&snapshot, &previous)
                     && !scan.wrote_entry_since(previous, index, step)
                 {
                     desc_sites::note_changed_without_announce();
                 }
+            };
+            let mut mirror_entry = |index: usize, record: [u8; 12], read: bool, kind: Quick, res_gen: u64| {
+                let handle = h.start + (index * step) as u64;
                 // Asked before the mirror below replaces the stamp or the pending attempt.
                 if trace {
                     causes.add(self.remirror_cause(h, index, read.then_some(record), pool_gen, res_gen));
@@ -5289,6 +5290,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 exact_from = if quick.is_empty() {
                     end
                 } else {
+                    for &(index, _, _) in &quick {
+                        note_miss(index);
+                    }
                     self.run_quick(h, &quick, &views, (pool_gen, classified), mode, promote_typed, |(index, record, kind)| {
                         mirror_entry(index, record, true, kind, classified);
                     }).unwrap_or(end)
@@ -5315,6 +5319,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 {
                     continue;
                 }
+                note_miss(index);
                 mirror_entry(index, record, read, Quick::General, res_gen);
             }
             whole_all &= whole;
