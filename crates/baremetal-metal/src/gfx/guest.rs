@@ -774,6 +774,7 @@ impl Metal {
         let pending = Mutex::new(pending);
         let complete =
             block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                objc2::rc::autoreleasepool(|_| {
                 // SAFETY: Metal supplies the command buffer after GPU writes have completed.
                 let completed =
                     unsafe { done.as_ref() }.status() == MTLCommandBufferStatus::Completed;
@@ -783,6 +784,7 @@ impl Metal {
                     }
                     // Drop reports failed jobs and returns the buffers to their size classes.
                 }
+                });
             });
         // SAFETY: Metal retains the block until it finishes with this command buffer.
         unsafe { cb.addCompletedHandler(&*complete as *const _ as *mut _) };

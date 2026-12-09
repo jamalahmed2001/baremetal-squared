@@ -3748,6 +3748,8 @@ impl Metal {
             .then(|| self.sides.borrow().get(&queue_id).map(|s| (s.go.clone(), s.raised.get())))
             .flatten();
         let failed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            // Metal's completion GCD thread has no pool; drain ObjC temps per callback.
+            objc2::rc::autoreleasepool(|_| {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
             let done = unsafe { done.as_ref() };
@@ -3819,6 +3821,7 @@ impl Metal {
             // title memory the writes above went to.
             landed(serial, queue_id, done.error().is_some());
             notify_completion();
+            });
         });
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
@@ -4064,6 +4067,7 @@ impl Metal {
         let failed = {
             let owed = std::sync::Arc::clone(&owed);
             block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            objc2::rc::autoreleasepool(|_| {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             // SAFETY: Metal passes the command buffer that completed.
             let done = unsafe { done.as_ref() };
@@ -4119,6 +4123,7 @@ impl Metal {
             // Done is published last (see the whole-buffer handler).
             landed(serial, queue_id, dropped || error.is_some());
             notify_completion();
+            });
             })
         };
         // SAFETY: the block is retained by Metal until it has run.

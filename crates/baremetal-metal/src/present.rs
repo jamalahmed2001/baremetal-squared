@@ -678,6 +678,7 @@ impl PresentBackend for Metal {
                 let need_timing = timing.is_some() || cadence.is_some();
                 if need_timing || track_drawable {
                     let completed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                        objc2::rc::autoreleasepool(|_| {
                         if track_drawable {
                             crate::metalfx_interpolation::end_drawable();
                         }
@@ -694,6 +695,7 @@ impl PresentBackend for Metal {
                                 cadence.lock().unwrap().record(frame, end);
                             }
                         }
+                        });
                     });
                     // SAFETY: Metal retains the completion block until the callback runs.
                     unsafe { cb.addCompletedHandler(&*completed as *const _ as *mut _) };
@@ -791,7 +793,9 @@ impl Metal {
             cb.presentDrawable(presentable);
             crate::metalfx_interpolation::begin_drawable();
             let completed = block2::RcBlock::new(move |_done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                crate::metalfx_interpolation::end_drawable();
+                objc2::rc::autoreleasepool(|_| {
+                    crate::metalfx_interpolation::end_drawable();
+                });
             });
             // SAFETY: Metal retains the completion block until the callback runs.
             unsafe { cb.addCompletedHandler(&*completed as *const _ as *mut _) };

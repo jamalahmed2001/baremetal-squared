@@ -316,14 +316,16 @@ impl Ring {
             // The in-buffer wait also orders resources sampled only through a residency set.
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*event), value);
             let done = block2::RcBlock::new(move |_: NonNull<CommandBuffer>| {
-                if event.signaledValue() < value {
-                    frame_time::count(Metric::UploadRingFailures, 1);
-                    for page in &recovery {
-                        restore_page(&buffer, page);
+                objc2::rc::autoreleasepool(|_| {
+                    if event.signaledValue() < value {
+                        frame_time::count(Metric::UploadRingFailures, 1);
+                        for page in &recovery {
+                            restore_page(&buffer, page);
+                        }
+                        event.setSignaledValue(value);
                     }
-                    event.setSignaledValue(value);
-                }
-                released.store(true, Ordering::Release);
+                    released.store(true, Ordering::Release);
+                });
             });
             // SAFETY: Metal retains the handler. Its captures own the immutable transfer data,
             // buffer and event. A page stays leased until its handler has stopped reading it.

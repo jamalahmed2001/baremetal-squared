@@ -15,9 +15,11 @@ pub(crate) fn track(cb: &ProtocolObject<dyn MTLCommandBuffer>) {
     };
     let completion = Mutex::new(Some(completion));
     let callback = block2::RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-        if let Some(completion) = completion.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            completion.completed();
-        }
+        objc2::rc::autoreleasepool(|_| {
+            if let Some(completion) = completion.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                completion.completed();
+            }
+        });
     });
     // SAFETY: Metal copies the block and invokes it after the command buffer stops using resources.
     unsafe { cb.addCompletedHandler(&*callback as *const _ as *mut _) };

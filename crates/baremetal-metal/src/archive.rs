@@ -387,7 +387,8 @@ impl Archive {
                 // A round that left pipelines queued goes again at once, nearly (#217).
                 std::thread::sleep(if left > 0 { BACKLOG_PAUSE } else { SAVE_EVERY });
                 let Some(a) = weak.upgrade() else { return };
-                left = a.round(SAVE_EVERY, WRITE_EVERY);
+                // Long-lived writer thread: drain ObjC temps from MTLBinaryArchive work per round.
+                left = objc2::rc::autoreleasepool(|_| a.round(SAVE_EVERY, WRITE_EVERY));
                 let looked = a.looked_counts();
                 if trace_archive() && looked != logged {
                     eprintln!(

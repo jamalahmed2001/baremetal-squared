@@ -640,8 +640,10 @@ impl GpuLease {
         let lease = Mutex::new(Some(self.clone()));
         let completed =
             block2::RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                let retired = lease.lock().unwrap_or_else(|e| e.into_inner()).take();
-                drop(retired);
+                objc2::rc::autoreleasepool(|_| {
+                    let retired = lease.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    drop(retired);
+                });
             });
         // SAFETY: Metal retains the block. The lease can drop after GPU use or buffer abandonment.
         unsafe { command.addCompletedHandler(&*completed as *const _ as *mut _) };
