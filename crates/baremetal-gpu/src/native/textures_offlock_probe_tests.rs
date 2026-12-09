@@ -410,6 +410,109 @@ fn probes_once_a_frame_take_one_round_per_frame() {
     assert!(!t.take_probe_round(6));
 }
 
+/// A world scene of normal RGBA textures keeps `PROBE_ONCE_A_FRAME`; an active 1280×720
+/// `R8_UNORM` Bink Y-plane opts back into per-submission probes without matching world atlases.
+#[test]
+fn movie_plane_bypasses_probe_once_a_frame_world_textures_do_not() {
+    let _on = switch::force(switch::PROBE_ONCE_A_FRAME);
+
+    // World: many ordinary RGBA textures stay once-a-frame.
+    let rgba = [0x42u8; 64];
+    let mut world = fixture(&rgba, 32);
+    for key in 0..512 {
+        let k = 1000 + key;
+        world.textures.insert(k, tracked(&rgba, k));
+    }
+    assert!(world.take_probe_round(10), "first submission of the frame probes");
+    assert!(
+        !world.take_probe_round(10),
+        "world RGBA textures must not disable PROBE_ONCE_A_FRAME"
+    );
+
+    // Intro movie: few textures and a hot 1280×720 R8 Y-plane probe every submission.
+    let y_w = 1280u32;
+    let y_h = 720u32;
+    let y_bytes = (y_w * y_h) as usize;
+    let y_mem = vec![0x10u8; y_bytes];
+    let y_layout = Layout::new(&Desc {
+        dimension: Dimension::Tex2d,
+        width: y_w,
+        height: y_h,
+        depth: 1,
+        mips: 1,
+        element_bytes: 1,
+        block: 1,
+        samples: 1,
+        swizzle: Swizzle::LINEAR,
+    })
+    .unwrap();
+    let mut movie = Title::new(Recording::default(), Arc::new(PoolTable::default()));
+    let mut plane = tracked(&y_mem, 0);
+    plane.info = TextureInfo {
+        dimension: Dimension::Tex2d,
+        format: 61, // DXGI_FORMAT_R8_UNORM
+        width: y_w,
+        height: y_h,
+        depth_or_layers: 1,
+        flags: 0,
+        layout: y_layout,
+        memory: y_mem.as_ptr(),
+        size: y_bytes,
+    };
+    plane.hot_until = u64::MAX;
+    movie.textures.insert(0, plane);
+    movie.hot_keys.push(0);
+    movie.sync_serial = 1;
+    assert!(Title::<Recording>::is_movie_plane(&movie.textures[&0].info));
+    assert!(movie.has_active_movie_plane());
+    assert!(movie.take_probe_round(20));
+    assert!(
+        movie.take_probe_round(20),
+        "active Bink Y-plane must probe every submission of the frame"
+    );
+
+    // A large R8 texture in a busy world scene with other hot RGBA work must not opt out.
+    let mut mixed = fixture(&rgba, 8);
+    for key in 0..512 {
+        let k = 2000 + key;
+        mixed.textures.insert(k, tracked(&rgba, k));
+    }
+    let mut decoy = tracked(&y_mem, 9);
+    decoy.info = TextureInfo {
+        dimension: Dimension::Tex2d,
+        format: 61,
+        width: y_w,
+        height: y_h,
+        depth_or_layers: 1,
+        flags: 0,
+        layout: Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: y_w,
+            height: y_h,
+            depth: 1,
+            mips: 1,
+            element_bytes: 1,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap(),
+        memory: y_mem.as_ptr(),
+        size: y_bytes,
+    };
+    decoy.hot_until = u64::MAX;
+    mixed.textures.insert(9, decoy);
+    mixed.hot_keys.push(9);
+    mixed.sync_serial = 1;
+    assert!(Title::<Recording>::is_movie_plane(&mixed.textures[&9].info));
+    assert!(
+        !mixed.has_active_movie_plane(),
+        "R8 plane among world hot textures must not disable once-a-frame probes"
+    );
+    assert!(mixed.take_probe_round(30));
+    assert!(!mixed.take_probe_round(30));
+}
+
 #[test]
 fn offlock_probe_per_frame_shares_one_budget_per_frame_and_caps_exhausted_rounds() {
     let hot_mem = [0x42; 256];

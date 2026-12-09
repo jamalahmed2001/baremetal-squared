@@ -3565,12 +3565,54 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         budget.saturating_sub(self.probe_frame.1 / 2)
     }
 
+    /// Whether `info` is a Bink Y/UV plane: single-mip 2D `R8_UNORM`/`R8G8_UNORM`, at least
+    /// 640×360, not a render target or UAV. Stricter than [`awaits_first_write`] so world
+    /// atlases and streamed 1–2 bpp textures do not disable `PROBE_ONCE_A_FRAME`.
+    #[cfg(target_os = "macos")]
+    fn is_movie_plane(info: &TextureInfo) -> bool {
+        // DXGI_FORMAT_R8_UNORM = 61, DXGI_FORMAT_R8G8_UNORM = 49.
+        const R8_UNORM: u32 = 61;
+        const RG8_UNORM: u32 = 49;
+        info.dimension == Dimension::Tex2d
+            && info.depth_or_layers == 1
+            && info.layout.desc.mips == 1
+            && info.width >= 640
+            && info.height >= 360
+            && (info.format == R8_UNORM || info.format == RG8_UNORM)
+            && !info.render_target()
+            && info.flags & UNORDERED_ACCESS == 0
+    }
+
+    /// Whether a hot Bink movie plane is being rewritten on the CPU. While a movie plays,
+    /// `BAREMETAL_PROBE_ONCE_A_FRAME` must still probe every submission so in-place plane
+    /// rewrites are not read mid-decode. Requires a strict [`Self::is_movie_plane`] match and a
+    /// movie-like scene (fewer than 512 tracked textures, or every hot non-glyph CPU texture is
+    /// itself a movie plane) so a world frame never opts out of once-a-frame probes.
+    #[cfg(target_os = "macos")]
+    fn has_active_movie_plane(&self) -> bool {
+        let mut any_movie = false;
+        let mut any_other_hot = false;
+        for key in &self.hot_keys {
+            let Some(t) = self.textures.get(key) else { continue };
+            if t.hot_until <= self.sync_serial || t.is_glyph_cache() || t.kept_from_memory() {
+                continue;
+            }
+            if Self::is_movie_plane(&t.info) {
+                any_movie = true;
+            } else {
+                any_other_hot = true;
+            }
+        }
+        any_movie && (self.textures.len() < 512 || !any_other_hot)
+    }
+
     /// Whether this submission takes a round of texture probes, and if so books it for `frame`.
     /// Always yes unless `BAREMETAL_PROBE_ONCE_A_FRAME=1`; with it, yes for the first submission
-    /// of each presented frame and for every submission before the first frame wait ends (frame
-    /// 0: loading screens), no for the frame's later submissions, which sync only
-    /// [`Self::dirty_jobs`]. Asked only where a round would start, so a submission that cannot
-    /// start one (the probe worker still busy) leaves the frame's round to the next submission.
+    /// of each presented frame, for every submission before the first frame wait ends (frame 0:
+    /// loading screens), and while an active movie plane is being decoded on the CPU; no for the
+    /// frame's later submissions, which sync only [`Self::dirty_jobs`]. Asked only where a round
+    /// would start, so a submission that cannot start one (the probe worker still busy) leaves the
+    /// frame's round to the next submission.
     ///
     /// shortcut: a texture the title rewrites in place is noticed up to a frame late, as with
     /// `BAREMETAL_PROBE_PER_FRAME`; a blank texture streamed in is found by fewer rounds a frame
@@ -3579,7 +3621,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     #[cfg(target_os = "macos")]
     pub(super) fn take_probe_round(&mut self, frame: u64) -> bool {
         let once = super::ab::Switch::ProbeOnce.enabled(switch::on(switch::PROBE_ONCE_A_FRAME));
-        if !once || frame == 0 {
+        if !once || frame == 0 || self.has_active_movie_plane() {
             return true;
         }
         if self.probe_round_frame == frame {
