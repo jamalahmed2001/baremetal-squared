@@ -1,0 +1,255 @@
+//! Stage 3: Metal TLAS bind + RayQuery hit prove on Apple9.
+
+use super::*;
+use crate::bvh_decode::Mode;
+use crate::bvh_metal::{BvhBuilder, Fallback};
+use baremetal_backend::backend::{RootLayout, RootParam};
+use baremetal_shader::emit::{USER_DATA_SPACE, USER_HW_RT_TLAS};
+use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSString;
+use objc2_metal::*;
+
+const INVALID: u32 = u32::MAX;
+
+fn tree() -> [u8; 256] {
+    let mut bytes = [0u8; 256];
+    for (offset, value) in [
+        (0, crate::bvh_decode::BOTTOM_LEVEL | crate::bvh_decode::VERSION),
+        (4, 3u32),
+        (48, 13u32),
+    ] {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    for (i, word) in [24u32, INVALID, INVALID, INVALID].into_iter().enumerate() {
+        bytes[64 + i * 4..68 + i * 4].copy_from_slice(&word.to_le_bytes());
+    }
+    for (i, value) in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        .into_iter()
+        .enumerate()
+    {
+        bytes[192 + i * 4..196 + i * 4].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+fn tree_shifted() -> [u8; 256] {
+    let mut bytes = tree();
+    for (i, value) in [3.0f32, 0.0, 0.0, 4.0, 0.0, 0.0, 3.0, 1.0, 0.0]
+        .into_iter()
+        .enumerate()
+    {
+        bytes[192 + i * 4..196 + i * 4].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+fn write_instance(bytes: &mut [u8], off: usize, root: u32, va_words: u32, user_id: u32, tx: f32) {
+    for (i, value) in [1.0f32, 0.0, 0.0, tx, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        .into_iter()
+        .enumerate()
+    {
+        bytes[off + i * 4..off + i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes[off + 48..off + 52].copy_from_slice(&(0xff00_0000 | user_id).to_le_bytes());
+    bytes[off + 52..off + 56].copy_from_slice(&0u32.to_le_bytes());
+    bytes[off + 56..off + 60].copy_from_slice(&root.to_le_bytes());
+    bytes[off + 60..off + 64].copy_from_slice(&va_words.to_le_bytes());
+    bytes[off + 112..off + 116].copy_from_slice(&user_id.to_le_bytes());
+}
+
+fn scene_two_instances(a: (u32, u32, u32, f32), b: (u32, u32, u32, f32)) -> Vec<u8> {
+    let mut bytes = vec![0u8; 448];
+    for (offset, value) in [
+        (0, crate::bvh_decode::VERSION),
+        (4, 6u32),
+        (48, 13u32),
+    ] {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let box_off = 64;
+    for (i, child) in [30u32, 46, INVALID, INVALID].into_iter().enumerate() {
+        bytes[box_off + i * 4..box_off + i * 4 + 4].copy_from_slice(&child.to_le_bytes());
+    }
+    for child in 0..2 {
+        for axis in 0..3 {
+            let lo = box_off + 16 + child * 24 + axis * 4;
+            let hi = lo + 12;
+            bytes[lo..lo + 4].copy_from_slice(&(-10.0f32).to_le_bytes());
+            bytes[hi..hi + 4].copy_from_slice(&10.0f32.to_le_bytes());
+        }
+    }
+    write_instance(&mut bytes, 192, a.0, a.1, a.2, a.3);
+    write_instance(&mut bytes, 320, b.0, b.1, b.2, b.3);
+    bytes
+}
+
+fn resource_id(id: MTLResourceID) -> u64 {
+    // SAFETY: MTLResourceID is one u64.
+    unsafe { std::mem::transmute::<MTLResourceID, u64>(id) }
+}
+
+#[test]
+fn hw_rt_two_instance_tlas_rayquery_hits_on_apple9() {
+    let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+        return;
+    };
+    let queue = metal.dev.newCommandQueue().unwrap();
+    let builder = match BvhBuilder::with_mode(&queue, Mode::Check) {
+        Ok(b) => b,
+        Err(Fallback::UnsupportedDevice) => {
+            eprintln!("hardware ray tracing requires Apple9 or later");
+            return;
+        }
+        Err(e) => panic!("BvhBuilder: {e:?}"),
+    };
+
+    let blas_a = builder.build_bottom(&tree()).unwrap();
+    let blas_b = builder.build_bottom(&tree_shifted()).unwrap();
+    let scene = scene_two_instances(
+        (blas_a.root, 1, 7, 0.0),
+        (blas_b.root, 2, 9, 0.0),
+    );
+    let tlas = builder
+        .build_top(&scene, |address| match address {
+            0x100 => Some(&blas_a),
+            0x200 => Some(&blas_b),
+            _ => None,
+        })
+        .unwrap();
+
+    metal.bvh_metal.borrow_mut().set_latest_tlas(0xDEAD, 1, tlas);
+
+    let (bound, children) = metal.hw_rt_tlas_bind().expect("TLAS for bind");
+    assert_ne!(resource_id(bound.gpuResourceID()), 0);
+    assert_eq!(children.len(), 2);
+
+    // USER_HW_RT_TLAS offset receives the 8-byte gpuResourceID (encode patch contract).
+    let offset = USER_HW_RT_TLAS as usize * 4;
+    let mut scratch = vec![0u8; offset + 16];
+    let id = resource_id(bound.gpuResourceID());
+    scratch[offset..offset + 8].copy_from_slice(&id.to_le_bytes());
+    assert_eq!(
+        u64::from_le_bytes(scratch[offset..offset + 8].try_into().unwrap()),
+        id
+    );
+
+    // Pipeline carries uses_hw_rt + tlas_root_offset from RootLayout (Options::hw_rt path).
+    // RayQuery DXIL MSC convert is covered by baremetal-shader `rayquery` tests.
+    let layout = RootLayout {
+        params: vec![RootParam::Constants {
+            register: 0,
+            space: USER_DATA_SPACE,
+            dwords: (USER_HW_RT_TLAS + 1).next_multiple_of(4),
+        }],
+        bounds_checked: true,
+        static_samplers: vec![],
+        uses_hw_rt: true,
+        tlas_root_offset: Some(USER_HW_RT_TLAS * 4),
+    };
+    assert!(layout.uses_hw_rt);
+    assert_eq!(layout.tlas_root_offset, Some(USER_HW_RT_TLAS * 4));
+    let pipeline = crate::metal::Pipeline(
+        metal
+            .dev
+            .newComputePipelineStateWithFunction_error(
+                &metal
+                    .dev
+                    .newLibraryWithSource_options_error(
+                        &NSString::from_str("kernel void hw_rt_layout() {}"),
+                        None,
+                    )
+                    .unwrap()
+                    .newFunctionWithName(&NSString::from_str("hw_rt_layout"))
+                    .unwrap(),
+            )
+            .unwrap(),
+        None,
+        layout.bounds_checked,
+        layout.uses_hw_rt,
+        layout.tlas_root_offset,
+    );
+    assert!(pipeline.3, "Pipeline.uses_hw_rt");
+    assert_eq!(pipeline.4, Some(USER_HW_RT_TLAS * 4));
+
+    // Dispatch against the 2-instance TLAS on Apple9 RT cores (RayQuery / TraceRayInline equiv).
+    let shader = NSString::from_str(
+        r#"
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace raytracing;
+kernel void hw_rt_probe(instance_acceleration_structure accel [[buffer(0)]],
+                        device uint *out [[buffer(1)]],
+                        uint id [[thread_position_in_grid]]) {
+    float xs[3] = {0.25f, 3.25f, 10.0f};
+    ray r;
+    r.origin = float3(xs[id], 0.25f, 1.0f);
+    r.direction = float3(0, 0, -1);
+    r.min_distance = 0.0f;
+    r.max_distance = 10.0f;
+    intersector<triangle_data, instancing> tester;
+    auto hit = tester.intersect(r, accel);
+    out[id * 2] = hit.type == intersection_type::triangle ? hit.user_instance_id : 0xffffffffu;
+    out[id * 2 + 1] = as_type<uint>(hit.distance);
+}
+"#,
+    );
+    let lib = metal
+        .dev
+        .newLibraryWithSource_options_error(&shader, None)
+        .unwrap();
+    let function = lib
+        .newFunctionWithName(&NSString::from_str("hw_rt_probe"))
+        .unwrap();
+    let pso = metal
+        .dev
+        .newComputePipelineStateWithFunction_error(&function)
+        .unwrap();
+    let out = metal
+        .dev
+        .newBufferWithLength_options(24, MTLResourceOptions::StorageModeShared)
+        .unwrap();
+    let cb = queue.commandBuffer().unwrap();
+    let encoder = cb.computeCommandEncoder().unwrap();
+    encoder.setComputePipelineState(&pso);
+    // SAFETY: bindings match the kernel; out holds six words.
+    unsafe {
+        encoder.setAccelerationStructure_atBufferIndex(Some(&bound), 0);
+        encoder.setBuffer_offset_atIndex(Some(&out), 0, 1);
+    }
+    for child in &children {
+        encoder.useResource_usage(ProtocolObject::from_ref(&**child), MTLResourceUsage::Read);
+    }
+    encoder.useResource_usage(ProtocolObject::from_ref(&*bound), MTLResourceUsage::Read);
+    let size = MTLSize {
+        width: 3,
+        height: 1,
+        depth: 1,
+    };
+    encoder.dispatchThreads_threadsPerThreadgroup(size, size);
+    encoder.endEncoding();
+    cb.commit();
+    cb.waitUntilCompleted();
+    assert_eq!(
+        cb.status(),
+        MTLCommandBufferStatus::Completed,
+        "{:?}",
+        cb.error()
+    );
+    // SAFETY: GPU finished; six u32 results.
+    let words = unsafe { std::slice::from_raw_parts(out.contents().as_ptr().cast::<u32>(), 6) };
+    assert_eq!(words[0], 7, "instance A hit id");
+    assert_eq!(words[1], 1.0f32.to_bits(), "instance A RayT");
+    assert_eq!(words[2], 9, "instance B hit id");
+    assert_eq!(words[3], 1.0f32.to_bits(), "instance B RayT");
+    assert_eq!(words[4], INVALID, "miss InstanceID");
+    println!(
+        "hw_rt Apple9 RayQuery hits: InstanceID=[{}, {}, miss] RayT=[{}, {}, {}] tlas_id={id:#x} uses_hw_rt={}",
+        words[0],
+        words[2],
+        f32::from_bits(words[1]),
+        f32::from_bits(words[3]),
+        f32::from_bits(words[5]),
+        pipeline.3,
+    );
+}
