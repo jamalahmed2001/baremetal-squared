@@ -634,7 +634,14 @@ fn read_texture_chunk(
 /// zero syscalls over unmapped fine-mip holes), else through [`read_texture_bytes_known`].
 fn read_bytes(memory: Option<&PoolTable>, at: usize, out: &mut [u8], known_partial: bool) -> bool {
     if let Some(whole) = memory.and_then(|m| {
+        // Prefer pool copies for non-partial whole spans (no mach_vm_read_overwrite).
+        if !known_partial && out.len() <= super::memory::PLAIN_READ_MAX && m.read_plain(at, out) {
+            return Some(true);
+        }
         m.read_mapped_with(at, out, |span_at, dst| {
+            if dst.len() <= super::memory::PLAIN_READ_MAX && m.read_plain(span_at, dst) {
+                return true;
+            }
             if super::safe_read(span_at as *const u8, dst) {
                 true
             } else {
@@ -644,6 +651,13 @@ fn read_bytes(memory: Option<&PoolTable>, at: usize, out: &mut [u8], known_parti
         })
     }) {
         return whole;
+    }
+    if let Some(m) = memory
+        && !known_partial
+        && out.len() <= super::memory::PLAIN_READ_MAX
+        && m.read_plain(at, out)
+    {
+        return true;
     }
     read_texture_bytes_known(at as *const u8, out, known_partial)
 }
@@ -1731,7 +1745,13 @@ fn probe_hash(
 /// shortcut: a first write that misses both the middle and the coarse mip samples of a blank
 /// texture outside [`TextureInfo::is_alpha_atlas`] (which [`probe_nonzero_whole`] checks once per
 /// frame) waits for the scanner; textures written whole or streamed coarse-first are seen at once.
-fn probe_nonzero(at: usize, size: usize, layout: &Layout, scratch: &mut Vec<u8>) -> bool {
+fn probe_nonzero(
+    memory: Option<&PoolTable>,
+    at: usize,
+    size: usize,
+    layout: &Layout,
+    scratch: &mut Vec<u8>,
+) -> bool {
     if size == 0 {
         return false;
     }
@@ -1763,9 +1783,10 @@ fn probe_nonzero(at: usize, size: usize, layout: &Layout, scratch: &mut Vec<u8>)
         if scratch.len() < n {
             scratch.resize(n, 0);
         }
-        if super::safe_read((at + off) as *const u8, &mut scratch[..n])
-            && scratch[..n].iter().any(|&b| b != 0)
-        {
+        let dst = &mut scratch[..n];
+        let ok = memory.is_some_and(|m| m.read_plain(at + off, dst))
+            || super::safe_read((at + off) as *const u8, dst);
+        if ok && dst.iter().any(|&b| b != 0) {
             return true;
         }
     }
@@ -1829,10 +1850,13 @@ fn probe_read(
     }
     for &off in &offsets[..count] {
         let n = PROBE_SAMPLE.min(size - off);
-        if !super::safe_read((at + off) as *const u8, &mut scratch[..n]) {
-            scratch[..n].fill(0);
+        let dst = &mut scratch[..n];
+        if !(memory.is_some_and(|m| m.read_plain(at + off, dst))
+            || super::safe_read((at + off) as *const u8, dst))
+        {
+            dst.fill(0);
         }
-        seen(&scratch[..n]);
+        seen(dst);
     }
 }
 
@@ -2061,7 +2085,9 @@ fn probe_round<B: ResourceBackend>(
         let at = t.info.memory as usize;
         let sample = if hot_serial.is_some() {
             ProbeSample::Hot(probe_hash(Some(memory), at, t.info.size, Some(&t.info.layout), false, t.partial, scratch))
-        } else { ProbeSample::Blank(probe_nonzero(at, t.info.size, &t.info.layout, scratch)) };
+        } else {
+            ProbeSample::Blank(probe_nonzero(Some(memory), at, t.info.size, &t.info.layout, scratch))
+        };
         let leave = apply_probe(t, key, hot_serial, sample, dirty, &mut whole, &mut spare);
         if leave {
             remove(keys, idx, &mut start, wrapped);
@@ -4789,7 +4815,7 @@ fn probe_one(memory: &PoolTable, round: usize, job: &ProbeJob, scratch: &mut Vec
     if round == 0 {
         ProbeSample::Hot(probe_hash(Some(memory), job.at, job.size, Some(&job.layout), false, job.partial, scratch))
     } else {
-        ProbeSample::Blank(probe_nonzero(job.at, job.size, &job.layout, scratch))
+        ProbeSample::Blank(probe_nonzero(Some(memory), job.at, job.size, &job.layout, scratch))
     }
 }
 

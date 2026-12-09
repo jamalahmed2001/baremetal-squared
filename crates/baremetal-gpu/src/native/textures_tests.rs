@@ -736,6 +736,7 @@ fn mip_aware_probes_catch_tail_and_coarse_mips_in_reverse_mip_layout() {
     let mut tiled = vec![0u8; layout.size as usize];
     let mut scratch = Vec::new();
     assert!(!probe_nonzero(
+        None,
         tiled.as_ptr() as usize,
         tiled.len(),
         &layout,
@@ -754,7 +755,7 @@ fn mip_aware_probes_catch_tail_and_coarse_mips_in_reverse_mip_layout() {
         "tail padding at 0..256 stays zero"
     );
     assert!(
-        probe_nonzero(tiled.as_ptr() as usize, tiled.len(), &layout, &mut scratch),
+        probe_nonzero(None, tiled.as_ptr() as usize, tiled.len(), &layout, &mut scratch),
         "blank probe must detect writes into the coarsest tail mip while mip 0 is zero"
     );
 

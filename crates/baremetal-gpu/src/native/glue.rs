@@ -250,8 +250,80 @@ static DEFERRED: Mutex<Vec<DeferredOp>> = Mutex::new(Vec::new());
 static DEFERRED_ANY: AtomicBool = AtomicBool::new(false);
 
 fn slot_record(handle: u64) -> Option<[u8; 12]> {
+    if handle == 0 {
+        return None;
+    }
+    // Live HEAPS range: descriptor memory is mapped for the heap's life (no kernel read).
+    if LAST_HEAP_RANGE.with(|c| c.get().is_some_and(|(s, e)| (s..e).contains(&handle)))
+        || heap_defined(handle)
+    {
+        // SAFETY: handle is inside a live HEAPS range.
+        return Some(unsafe { (handle as *const [u8; 12]).read_unaligned() });
+    }
     let mut r = [0u8; 12];
-    (handle != 0 && super::safe_read(handle as *const u8, &mut r)).then_some(r)
+    if pools().read_plain(handle as usize, &mut r) {
+        frame_time::count(Metric::PlainReads, 1);
+        return Some(r);
+    }
+    super::safe_read(handle as *const u8, &mut r).then_some(r)
+}
+
+#[inline]
+fn pool_or_safe_read(at: u64, out: &mut [u8]) -> bool {
+    if out.is_empty() {
+        return true;
+    }
+    if pools().read_plain(at as usize, out) {
+        frame_time::count(Metric::PlainReads, 1);
+        return true;
+    }
+    super::safe_read(at as *const u8, out)
+}
+
+#[cfg(test)]
+#[test]
+fn slot_record_plain_path_matches_safe_read_and_rejects_unmapped() {
+    use super::memory::{PoolInfo, PoolObserver};
+
+    let _serial = TITLE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bytes = [0u8; 64];
+    bytes[..12].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    let at = bytes.as_ptr() as u64;
+    heap_created(at, false, 2, true);
+    let got = slot_record(at).expect("live heap slot");
+    let mut via_safe = [0u8; 12];
+    assert!(super::safe_read(at as *const u8, &mut via_safe));
+    assert_eq!(got, via_safe);
+    // Drop HEAPS entry without taking TITLE (heap_released would).
+    HEAPS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|h| h.0 != at);
+    LAST_HEAP_RANGE.with(|c| c.set(None));
+
+    let mut pool_bytes = vec![0u8; 4096];
+    pool_bytes[..12].copy_from_slice(&[9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0xff, 0xee]);
+    let title_bytes = vec![0u8; 4096];
+    let t = pools();
+    let info = PoolInfo {
+        id: usize::MAX - 0x30f5,
+        base: pool_bytes.as_ptr() as usize,
+        len: pool_bytes.len(),
+        memory_entry: None,
+    };
+    t.pool_created(&info);
+    t.mapped(title_bytes.as_ptr() as usize, 4096, &info, 0);
+    let handle = title_bytes.as_ptr() as u64;
+    let want = [9u8, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0xff, 0xee];
+    let plain = slot_record(handle).expect("pool-mapped slot");
+    assert_eq!(plain, want);
+    let mut via_plain = [0u8; 12];
+    assert!(t.read_plain(handle as usize, &mut via_plain));
+    assert_eq!(plain, via_plain);
+    t.unmapped(title_bytes.as_ptr() as usize, 4096);
+    t.pool_released(&info);
+    assert!(slot_record(0).is_none());
+    assert!(slot_record(0x10).is_none());
 }
 
 fn enqueue_deferred(op: DeferredOp) {
@@ -366,10 +438,12 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
             && handle >= *start
             && handle < *end
         {
-            return Some((heap.clone(), ((handle - *start) / *step) as usize, *readable));
+            let index = ((handle - *start) / *step) as usize;
+            // Clone only when returning; cache already owns the Rc.
+            return Some((Rc::clone(heap), index, *readable));
         }
         let (heap, index, readable, end, step) = host.heap_at_readable(handle)?;
-        *cache = Some((heap.start, end, step, heap.clone(), readable));
+        *cache = Some((heap.start, end, step, Rc::clone(&heap), readable));
         Some((heap, index, readable))
     };
     let fast_realize_needed = |record: [u8; 12]| -> bool {
@@ -4930,7 +5004,7 @@ fn trace_mesh_counts(groups: [u32; 3], record: Option<u64>, count: Option<(u64, 
     static GROUPS: AtomicU64 = AtomicU64::new(0);
     let read3 = |at: u64| {
         let mut b = [0u8; 12];
-        super::safe_read(at as *const u8, &mut b).then(|| [0, 4, 8].map(|i| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])))
+        pool_or_safe_read(at, &mut b).then(|| [0, 4, 8].map(|i| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])))
     };
     // Indirect, a non-zero `groups` word is fixed (a `DispatchMeshX` record holds x only).
     let asked = match record {
@@ -4939,7 +5013,7 @@ fn trace_mesh_counts(groups: [u32; 3], record: Option<u64>, count: Option<(u64, 
     };
     let limit = count.and_then(|(at, _)| {
         let mut b = [0u8; 4];
-        super::safe_read(at as *const u8, &mut b).then(|| u32::from_le_bytes(b))
+        pool_or_safe_read(at, &mut b).then(|| u32::from_le_bytes(b))
     });
     let n = N.fetch_add(1, Ordering::Relaxed) + 1;
     match asked {
@@ -5346,7 +5420,7 @@ fn flow_buffer_words(hashes: &[String], views: &[String], limit: u64) {
             continue;
         }
         let mut bytes = vec![0u8; len.min(384) as usize];
-        if super::safe_read(at as *const u8, &mut bytes) {
+        if pool_or_safe_read(at, &mut bytes) {
             let words: Vec<String> = bytes.chunks_exact(4).map(|b| format!("{:08x}", u32::from_le_bytes([b[0], b[1], b[2], b[3]]))).collect();
             tracing::info!(shader = ?hashes, view = name, at = format!("{at:#x}"), words = words.join(" "), "flow: buffer words");
         }
@@ -5875,7 +5949,7 @@ fn flow_present() {
 
 fn flow_words(at: u64) -> Option<[u32; 3]> {
     let mut b = [0u8; 12];
-    super::safe_read(at as *const u8, &mut b).then(|| [0, 4, 8].map(|i| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])))
+    pool_or_safe_read(at, &mut b).then(|| [0, 4, 8].map(|i| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])))
 }
 
 /// Record pages as the GPU has them when the captured mesh work reads them. The values of
@@ -6078,7 +6152,7 @@ pub(super) fn one_rect_indices(l: &MetalList) -> bool {
     // Five 32-bit indices and up to three trailing bytes are the largest accepted range.
     let mut storage = [0u8; 5 * 4 + 3];
     let bytes = &mut storage[..size as usize];
-    super::safe_read(at as *const u8, bytes) && super::state::one_rect(bytes, wide)
+    pool_or_safe_read(at, bytes) && super::state::one_rect(bytes, wide)
 }
 
 #[test]
@@ -6694,7 +6768,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
             with_list(this, |_, l| {
                 let mut head = [0u8; 72];
                 let at = l.list.vertex_buffer_address(0);
-                let ok = at.is_some_and(|a| super::safe_read(a as *const u8, &mut head));
+                let ok = at.is_some_and(|a| pool_or_safe_read(a, &mut head));
                 tracing::info!(vertices, instances, first, topology = l.topology, vb0 = ?at, ok, head = ?head, strides = ?l.strides, formats = ?l.targets, "draw");
             });
         }
@@ -6724,7 +6798,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
                     let stride = l.strides.first().copied().unwrap_or(0) as usize;
                     let mut head = vec![0u8; (stride * 3).clamp(12, 192)];
                     let at = l.list.vertex_buffer_address(0).map(|a| a + (first as u64) * stride as u64);
-                    let ok = at.is_some_and(|a| super::safe_read(a as *const u8, &mut head));
+                    let ok = at.is_some_and(|a| pool_or_safe_read(a, &mut head));
                     let floats: Vec<f32> = head.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
                     tracing::info!(pipeline = ?l.pipeline, vertices, first, strides = ?l.strides, ok, ?floats, "rect draw");
                 }
