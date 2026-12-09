@@ -23,9 +23,10 @@
 //! The stub saves `rax`, `rcx`, `rdx` and the flags (the site's code may read
 //! them after the store), executes the original store bytes with the site's
 //! registers intact, computes the destination, and walks the range table:
-//! `dst in start..end` → `lock inc qword [gens + (dst - start) / 4096 * 8]`.
-//! Bytes first, generation second: a consumer that reads the generation before
-//! the records cannot miss a write whose bump it has seen.
+//! `dst in start..end` → bump every 4 KiB chunk covering `dst..dst+width`
+//! (a 32-byte store at a chunk tail reaches the next chunk too). Bytes first,
+//! generation second: a consumer that reads the generation before the records
+//! cannot miss a write whose bump it has seen.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -283,6 +284,16 @@ fn lea_dst(base: u8, index: u8, disp: u8) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Width in bytes of a mapped descriptor store (VEX.L: ymm=32, xmm=16).
+fn store_byte_width(store: &[u8]) -> usize {
+    let l_bit = match store {
+        [0xc5, v, ..] => v & 4,
+        [0xc4, _, v, ..] => v & 4,
+        _ => 4,
+    };
+    if l_bit != 0 { 32 } else { 16 }
+}
+
 /// The stub placed at `at` for the store `store` at `site`: the store itself,
 /// then the destination's chunk-generation bump when it lands in a registered
 /// heap. `table` and `live` are `baremetal_core::desc_writes::table`'s
@@ -301,7 +312,9 @@ pub fn store_stub(
     if store.len() < 5 {
         return None;
     }
-    let mut c = Vec::with_capacity(160);
+    let width = store_byte_width(store);
+    let tail = (width - 1) as u8;
+    let mut c = Vec::with_capacity(192);
     c.push(0x9C); // pushfq
     c.extend([0x50, 0x51, 0x52]); // push rax, rcx, rdx
     c.extend_from_slice(store); // the store, with the site's registers intact
@@ -332,11 +345,18 @@ pub fn store_stub(
     c.extend([0x75, 0x00]); // jnz .iter
     let jmp_done_at = c.len();
     c.extend([0xEB, 0x00]); // jmp .done
-    let hit = c.len(); // .hit:
+    let hit = c.len(); // .hit: bump first and last chunk of dst..dst+width
     c.extend([0x48, 0x8B, 0x0A]); // mov rcx, [rdx] (start)
-    c.extend([0x48, 0x29, 0xC8]); // sub rax, rcx
-    c.extend([0x48, 0xC1, 0xE8, 0x0C]); // shr rax, 12
+    c.extend([0x48, 0x29, 0xC8]); // sub rax, rcx (offset)
     c.extend([0x48, 0x8B, 0x4A, 0x10]); // mov rcx, [rdx + 0x10] (generations)
+    c.extend([0x48, 0x89, 0xC2]); // mov rdx, rax
+    c.extend([0x48, 0xC1, 0xEA, 0x0C]); // shr rdx, 12 (first chunk)
+    c.extend([0xF0, 0x48, 0xFF, 0x04, 0xD1]); // lock inc qword [rcx + rdx * 8]
+    c.extend([0x48, 0x83, 0xC0, tail]); // add rax, width-1
+    c.extend([0x48, 0xC1, 0xE8, 0x0C]); // shr rax, 12 (last chunk)
+    c.extend([0x48, 0x39, 0xD0]); // cmp rax, rdx
+    let je_at = c.len();
+    c.extend([0x74, 0x00]); // je .done (same chunk)
     c.extend([0xF0, 0x48, 0xFF, 0x04, 0xC1]); // lock inc qword [rcx + rax * 8]
     let done = c.len(); // .done:
     c.extend([0x5A, 0x59, 0x58]); // pop rdx, rcx, rax
@@ -356,6 +376,7 @@ pub fn store_stub(
     c[jb_hit_at + 1] = short(jb_hit_at, hit)?;
     c[jnz_at + 1] = short(jnz_at, iter)?;
     c[jmp_done_at + 1] = short(jmp_done_at, done)?;
+    c[je_at + 1] = short(je_at, done)?;
     Some(c)
 }
 
@@ -601,7 +622,7 @@ mod tests {
         );
         // test rcx, rcx; jz .done (the empty table announces nothing).
         assert_eq!(&stub[33..36], &[0x48, 0x85, 0xC9]);
-        assert_eq!(&stub[36..38], &[0x74, 0x29]);
+        assert_eq!(&stub[36..38], &[0x74, 0x3E]);
         // The range walk: cmp rax, [rdx]; jb .next; cmp rax, [rdx+8]; jb .hit.
         assert_eq!(&stub[38..41], &[0x48, 0x3B, 0x02]);
         assert_eq!(&stub[41..43], &[0x72, 0x06]);
@@ -611,15 +632,18 @@ mod tests {
         assert_eq!(&stub[49..53], &[0x48, 0x83, 0xC2, 24]);
         assert_eq!(&stub[53..56], &[0x48, 0xFF, 0xC9]);
         assert_eq!(&stub[56..58], &[0x75, 0xEC]);
-        assert_eq!(&stub[58..60], &[0xEB, 0x13]);
-        // .hit: start, offset, chunk, generations, the bump.
-        assert_eq!(&stub[60..63], &[0x48, 0x8B, 0x0A]);
-        assert_eq!(&stub[63..66], &[0x48, 0x29, 0xC8]);
-        assert_eq!(&stub[66..70], &[0x48, 0xC1, 0xE8, 0x0C]);
-        assert_eq!(&stub[70..74], &[0x48, 0x8B, 0x4A, 0x10]);
-        assert_eq!(&stub[74..79], &[0xF0, 0x48, 0xFF, 0x04, 0xC1]);
+        assert_eq!(&stub[58..60], &[0xEB, 0x28]);
+        // .hit: bump first chunk, then last if the store spans a boundary.
+        assert_eq!(&stub[60..66], &[0x48, 0x8B, 0x0A, 0x48, 0x29, 0xC8]);
+        assert_eq!(&stub[66..70], &[0x48, 0x8B, 0x4A, 0x10]);
+        assert_eq!(&stub[70..77], &[0x48, 0x89, 0xC2, 0x48, 0xC1, 0xEA, 0x0C]);
+        assert_eq!(&stub[77..82], &[0xF0, 0x48, 0xFF, 0x04, 0xD1]);
+        assert_eq!(&stub[82..86], &[0x48, 0x83, 0xC0, 31]); // ymm width-1
+        assert_eq!(&stub[86..93], &[0x48, 0xC1, 0xE8, 0x0C, 0x48, 0x39, 0xD0]);
+        assert_eq!(&stub[93..95], &[0x74, 0x05]);
+        assert_eq!(&stub[95..100], &[0xF0, 0x48, 0xFF, 0x04, 0xC1]);
         // .done: the pops and the flags, then the jump back past the store.
-        assert_eq!(&stub[79..83], &[0x5A, 0x59, 0x58, 0x9D]);
+        assert_eq!(&stub[100..104], &[0x5A, 0x59, 0x58, 0x9D]);
         let back = stub.len() - 5;
         assert_eq!(stub[back], 0xE9);
         let rel = i32::from_le_bytes(stub[back + 1..].try_into().unwrap());
@@ -627,11 +651,15 @@ mod tests {
             (at + back as u64 + 5) as i64 + rel as i64,
             (site + YMM_RDX_RCX.len() as u64) as i64
         );
-        // The same walk with a +0x20 displacement, and the r10+r8 form.
+        // The same walk with a +0x20 displacement, and the r10+r8 form (xmm → +15).
         let disp20 = store_stub(site, at, YMM_RDX_RCX_20, 2, 1, 0x20, table, live).expect("a stub");
         assert_eq!(&disp20[10..15], &[0x48, 0x8D, 0x44, 0x0A, 0x20]);
         let r10 = store_stub(site, at, XMM_R10_R8, 10, 8, 0, table, live).expect("a stub");
         assert_eq!(&r10[10..14], &[0x4B, 0x8D, 0x04, 0x02]);
+        assert_eq!(store_byte_width(YMM_RDX_RCX), 32);
+        assert_eq!(store_byte_width(XMM_R10_R8), 16);
+        // xmm hit uses width-1 == 15.
+        assert!(r10.windows(4).any(|w| w == [0x48, 0x83, 0xC0, 15]));
     }
 
     #[test]
