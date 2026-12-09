@@ -1258,7 +1258,7 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
             baremetal_metal::frame_time::Metric::SyncNamedListScan,
         );
         let mut fast_verify = (fast_mode == FastMode::Verify)
-            .then(|| HeapDrawScan::new_fast_with_maps(t.host.memory(), true, t.host.mapping_list().1));
+            .then(|| HeapDrawScan::new_fast_with_maps(t.host.memory(), true, std::rc::Rc::from([])));
         scan_heap_draw_sources(t, lists, &mut scan, fast_verify.as_mut());
         if let Some(fs) = fast_verify {
             let legacy_res = scan.found_sorted_by_work();

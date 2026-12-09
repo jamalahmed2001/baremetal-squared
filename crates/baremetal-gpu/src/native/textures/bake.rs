@@ -567,9 +567,7 @@ fn resolve_texture_index_source<'a, B: PresentBackend + DescriptorBackend + 'a>(
                 return None;
             }
             let address = address.checked_add(u64::from(at))?;
-            let (word, read) = if !maps.is_empty()
-                && let Some((_, ptr)) = resolve_linear(maps, map_cache, address, 4)
-            {
+            let (word, read) = if let Some((_, ptr)) = resolve_linear(memory, maps, map_cache, address, 4) {
                 // SAFETY: `ptr..ptr+4` is linearly mapped in this pool for the duration of the scan.
                 (unsafe { ptr.cast::<[u8; 4]>().read_volatile() }, true)
             } else {
@@ -1064,6 +1062,7 @@ fn push_bit_index(idx: usize, indices: &mut Vec<usize>, seen_bits: &mut Vec<u64>
 
 #[inline]
 fn resolve_linear(
+    memory: &PoolTable,
     maps: &[crate::native::addr::Mapping],
     cache: &mut [(u64, u64, usize, usize, u64, u64); 4],
     addr: u64,
@@ -1080,8 +1079,12 @@ fn resolve_linear(
             }
         }
     }
-    let idx = maps.partition_point(|m| m.at <= addr);
-    let m = maps.get(idx.checked_sub(1)?)?;
+    let m = if !maps.is_empty() {
+        let idx = maps.partition_point(|m| m.at <= addr);
+        *maps.get(idx.checked_sub(1)?)?
+    } else {
+        memory.mapping_at(addr)?
+    };
     let rel = addr.checked_sub(m.at)?;
     if len > m.len.saturating_sub(rel) {
         return None;
@@ -1787,9 +1790,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                 push_bit_index(index, &mut entry.1, seen_bits, count);
                             }
                         };
-                        if !maps.is_empty()
-                            && let Some((_, ptr)) = resolve_linear(maps, map_cache, first_addr, u64::from(span_len))
-                        {
+                        if let Some((_, ptr)) = resolve_linear(memory, maps, map_cache, first_addr, u64::from(span_len)) {
                             read_span(ptr);
                             true
                         } else {
@@ -1870,9 +1871,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             if fast && !probe_only {
                 *fast_bufs += 1;
                 if bufs.is_none() {
-                    if !maps.is_empty()
-                        && let Some((_, ptr)) = resolve_linear(maps, map_cache, addr, max_len as u64)
-                    {
+                    if let Some((_, ptr)) = resolve_linear(memory, maps, map_cache, addr, max_len as u64) {
                         scan_ptr_words(ptr, max_len, count, indices, seen_bits);
                         return;
                     }
@@ -1889,9 +1888,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                     return;
                 }
                 if hash_mode == HeldHashMode::Legacy || hash_mode == HeldHashMode::Fast {
-                    let rec = if !maps.is_empty()
-                        && let Some((pool, ptr)) = resolve_linear(maps, map_cache, addr, max_len as u64)
-                    {
+                    let rec = if let Some((pool, ptr)) = resolve_linear(memory, maps, map_cache, addr, max_len as u64) {
                         let hash = if hash_mode == HeldHashMode::Fast {
                             scan_ptr_words_and_fast_hash(ptr, max_len, count, indices, seen_bits)
                         } else {
@@ -2393,7 +2390,9 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
 impl<B: PresentBackend + DescriptorBackend> Title<B> {
     pub(crate) fn take_bake_scan_scratch(&mut self, fast: bool) -> HeapDrawScan<B> {
         let memory = self.host.memory();
-        let maps = if fast { self.host.mapping_list().1 } else { Rc::from([]) };
+        // Look up pool mappings on demand via `memory.mapping_at()` + 4-way MRU cache instead of
+        // snapshotting the entire 16-GB `BTreeMap` via `mapping_list()` every streaming frame (~2.4 ms/f).
+        let maps = Rc::from([]);
         match self.bake_scan_scratch.take() {
             Some(mut s) => {
                 s.clear_reuse_with_maps(memory, fast, maps);
@@ -2469,7 +2468,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 let mut fast_scan = HeapDrawScan::new_fast_with_maps(
                     self.host.memory(),
                     true,
-                    self.host.mapping_list().1,
+                    Rc::from([]),
                 );
                 for &list in &collected {
                     scan.visit_native_list(self, list);
@@ -2560,7 +2559,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             .take()
             .unwrap_or_else(|| HeapDrawScan::new_fast(self.host.memory(), false));
         let sub_fast = scan_fast_mode() == FastMode::On;
-        let sub_maps = if sub_fast { self.host.mapping_list().1 } else { Rc::from([]) };
+        let sub_maps: Rc<[crate::native::addr::Mapping]> = Rc::from([]);
         std::mem::swap(&mut scan.record_buf_cache, &mut sub.record_buf_cache);
         std::mem::swap(&mut scan.record_buf_cache_epoch, &mut sub.record_buf_cache_epoch);
         sub.clear_reuse_with_maps(self.host.memory(), sub_fast, sub_maps.clone());
@@ -2740,8 +2739,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         {
             let _t = ft::Timer::new(Metric::HeldRevalWords);
             for &(addr, was) in &deps.words {
-                let current = if sub_fast && !sub_maps.is_empty()
-                    && let Some((_, ptr)) = resolve_linear(sub_maps, map_cache, addr, 4)
+                let current = if sub_fast
+                    && let Some((_, ptr)) = resolve_linear(&memory, sub_maps, map_cache, addr, 4)
                 {
                     // SAFETY: `ptr..ptr+4` is linearly mapped in this pool.
                     Some(unsafe { ptr.cast::<[u8; 4]>().read_volatile() })
@@ -2762,8 +2761,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     ft::count(Metric::HeldRevalBytes, b.len as u64);
                     if sub_fast
                         && (mode == HeldHashMode::Legacy || mode == HeldHashMode::Fast)
-                        && !sub_maps.is_empty()
-                        && let Some((_, ptr)) = resolve_linear(sub_maps, map_cache, b.addr, b.len as u64)
+                        && let Some((_, ptr)) = resolve_linear(&memory, sub_maps, map_cache, b.addr, b.len as u64)
                     {
                         if mode == HeldHashMode::Fast {
                             hash_ptr_fast(ptr, b.len)

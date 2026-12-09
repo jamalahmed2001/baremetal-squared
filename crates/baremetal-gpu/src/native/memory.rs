@@ -523,7 +523,7 @@ impl PoolTable {
     }
 
     /// The mapping containing title address `addr`, if any, without copying the table.
-    pub(super) fn mapping_at(&self, addr: u64) -> Option<Mapping> {
+    pub(crate) fn mapping_at(&self, addr: u64) -> Option<Mapping> {
         let addr_usize = usize::try_from(addr).ok()?;
         let g = self.lock();
         let (&at, m) = g.maps.range(..=addr_usize).next_back()?;
