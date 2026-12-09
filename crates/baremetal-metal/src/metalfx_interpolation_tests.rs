@@ -20,6 +20,22 @@ fn wired_present_path_passthrough_when_off_or_incomplete() {
 }
 
 #[test]
+fn midpoint_passthrough_when_more_than_one_drawable_is_in_flight() {
+    // Reset any leftover count from other tests in this process.
+    while inflight_drawables() > 0 {
+        end_drawable();
+    }
+    let ctrl = PresentInterpolation::default();
+    begin_drawable();
+    begin_drawable();
+    assert_eq!(inflight_drawables(), 2);
+    assert_eq!(ctrl.decide_unchecked(Instant::now()), MidpointDecision::PassThrough);
+    end_drawable();
+    end_drawable();
+    assert_eq!(inflight_drawables(), 0);
+}
+
+#[test]
 fn wired_present_path_encodes_midpoint_when_history_and_cadence_allow() {
     use objc2::runtime::ProtocolObject;
     use objc2_metal::{

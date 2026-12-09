@@ -185,13 +185,18 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
 /// Goes through the POSIX host's drive table, so virtual drives work too.
 #[cfg(target_os = "macos")]
 fn open_for_reading(path: *const u16, _name: &str) -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
     // SAFETY: the title passes a NUL-terminated path.
     let wide = unsafe {
         std::slice::from_raw_parts(path, (0..).take_while(|&i| *path.add(i) != 0).count())
     };
     let host = crate::host_posix::files::translate(wide)
         .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
-    std::fs::File::open(host)
+    let file = std::fs::File::open(host)?;
+    // Streaming 7+ GB of assets must not bloat the unified-memory file cache.
+    // SAFETY: live fd from File::open; F_NOCACHE is a no-op failure-wise if unsupported.
+    let _ = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
+    Ok(file)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -373,11 +378,11 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
         let n = POLLS.fetch_add(1, Ordering::Relaxed) + 1;
         let streak = CONSEC_PENDING.get().saturating_add(1);
         CONSEC_PENDING.set(streak);
-        // Shared-TDP passive backoff: avoid 100% P-core spin loops starving Apple Silicon GPU TDP
-        // and dstorage decode workers while keeping sub-100us wakeup latency.
-        if streak >= 16 {
-            std::thread::sleep(std::time::Duration::from_micros(100));
-        } else if streak >= 4 {
+        // Park passively after a short streak so the title's Sleep(1) poll does not burn a P-core
+        // or demote workers to E-cores. The worker wakes the entry when it stores a result.
+        if streak >= 4 {
+            park_status(this, index);
+        } else {
             std::thread::yield_now();
         }
         if n.is_multiple_of(500_000) {
@@ -388,6 +393,39 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
     }
     !pending
 }
+
+/// Blocks while the status entry stays `E_PENDING`, woken when [`Lanes::flush`] stores a result.
+#[cfg(target_os = "macos")]
+fn park_status(this: Array, index: u32) {
+    // SAFETY: an array we created and the title still holds.
+    let Some(entry) = (unsafe { this.as_ref() }).and_then(|a| a.state.entries.get(index as usize))
+    else {
+        return;
+    };
+    // AtomicI32 and AtomicU32 share layout; wait_on_address keys by address bits.
+    // SAFETY: live 4-byte aligned atomic; E_PENDING bit pattern matches the wait expected value.
+    let word = unsafe { &*(entry as *const AtomicI32 as *const AtomicU32) };
+    let _ = baremetal_platform::sync::wait_on_address(
+        word,
+        E_PENDING as u32,
+        Some(std::time::Duration::from_millis(50)),
+    );
+}
+
+#[cfg(not(target_os = "macos"))]
+fn park_status(_this: Array, _index: u32) {
+    std::thread::sleep(std::time::Duration::from_millis(1));
+}
+
+#[cfg(target_os = "macos")]
+fn wake_status(entry: &AtomicI32) {
+    // SAFETY: same layout cast as [`park_status`].
+    let word = unsafe { &*(entry as *const AtomicI32 as *const AtomicU32) };
+    baremetal_platform::sync::wake_all(word);
+}
+
+#[cfg(not(target_os = "macos"))]
+fn wake_status(_entry: &AtomicI32) {}
 
 /// Logs the state of every lane (the scheduler's queue) for a status entry still pending.
 #[inline(never)]
@@ -866,9 +904,9 @@ impl Lane {
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
                 .next();
-            status
-                .entry()
-                .store(first.unwrap_or(S_OK), Ordering::Release);
+            let entry = status.entry();
+            entry.store(first.unwrap_or(S_OK), Ordering::Release);
+            wake_status(entry);
         }
     }
 }
@@ -1672,6 +1710,46 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Request, source_size), 0x30);
         assert_eq!(std::mem::offset_of!(Request, name), 0x40);
         assert_eq!(std::mem::offset_of!(QueueDesc, unknown), 0x18);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_asset_files_open_with_f_nocache() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("asset.bin");
+        std::fs::write(&path, [1u8; 64]).unwrap();
+        let wide: Vec<u16> = path.to_str().unwrap().encode_utf16().chain([0]).collect();
+        let file = open_for_reading(wide.as_ptr(), path.to_str().unwrap()).unwrap();
+        // F_NOCACHE has no getter; re-apply and check the call succeeds on the live fd.
+        assert_eq!(
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) },
+            0
+        );
+    }
+
+    #[test]
+    fn status_park_wakes_when_entry_completes() {
+        let array = status_array(1);
+        // SAFETY: array we created.
+        let entry = unsafe { &(*array.cast::<Instance<StatusArray>>()).state.entries[0] };
+        entry.store(E_PENDING, Ordering::Release);
+        let waiter = std::thread::spawn({
+            let array = array as usize;
+            move || {
+                for _ in 0..8 {
+                    park_status(array as Array, 0);
+                    if status_result(array as Array, 0) != E_PENDING {
+                        return true;
+                    }
+                }
+                false
+            }
+        });
+        std::thread::sleep(Duration::from_millis(5));
+        entry.store(S_OK, Ordering::Release);
+        wake_status(entry);
+        assert!(waiter.join().unwrap());
     }
 
     #[test]

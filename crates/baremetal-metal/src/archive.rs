@@ -311,6 +311,8 @@ impl Archive {
     }
 
     fn open_in_most(dev: &Dev, dir: &std::path::Path, max_bytes: u64, max_files: usize, most: usize) -> Option<Arc<Archive>> {
+        // Before any MTLBinaryArchive open: drop a bloated LMDB usage DB that would MDB_MAP_FULL.
+        crate::disk::scrub_archive_usage(dir);
         let gpu = blake3::hash(dev.name().to_string().as_bytes()).to_hex();
         let prefix = format!("pipelines-{}", &gpu[..8]);
         let now = SystemTime::now();

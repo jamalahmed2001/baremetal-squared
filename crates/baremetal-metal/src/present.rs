@@ -669,23 +669,35 @@ impl PresentBackend for Metal {
                 cb.presentDrawable(presentable);
             }
             let timing = frame_time::start().map(frame_time::GpuSubmission::begin);
-            if timing.is_some() || cadence.is_some() {
+            let track_drawable = crate::metalfx_interpolation::enabled();
+            if track_drawable {
+                crate::metalfx_interpolation::begin_drawable();
+            }
+            {
                 let frame = surface.frames.get() + 1;
-                let completed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                    // SAFETY: Metal passes the command buffer that completed.
-                    let done = unsafe { done.as_ref() };
-                    let end = done.GPUEndTime();
-                    if let Some(timing) = &timing {
-                        timing.present_completed(done.GPUStartTime(), end);
-                    }
-                    if let Some(cadence) = &cadence
-                        && done.status() == MTLCommandBufferStatus::Completed
-                    {
-                        cadence.lock().unwrap().record(frame, end);
-                    }
-                });
-                // SAFETY: Metal retains the completion block until the callback runs.
-                unsafe { cb.addCompletedHandler(&*completed as *const _ as *mut _) };
+                let need_timing = timing.is_some() || cadence.is_some();
+                if need_timing || track_drawable {
+                    let completed = block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                        if track_drawable {
+                            crate::metalfx_interpolation::end_drawable();
+                        }
+                        // SAFETY: Metal passes the command buffer that completed.
+                        let done = unsafe { done.as_ref() };
+                        if need_timing {
+                            let end = done.GPUEndTime();
+                            if let Some(timing) = &timing {
+                                timing.present_completed(done.GPUStartTime(), end);
+                            }
+                            if let Some(cadence) = &cadence
+                                && done.status() == MTLCommandBufferStatus::Completed
+                            {
+                                cadence.lock().unwrap().record(frame, end);
+                            }
+                        }
+                    });
+                    // SAFETY: Metal retains the completion block until the callback runs.
+                    unsafe { cb.addCompletedHandler(&*completed as *const _ as *mut _) };
+                }
             }
             self.track_texture_present(&cb, sources);
             cb.commit();
@@ -777,6 +789,12 @@ impl Metal {
             e.end();
             let presentable = ProtocolObject::<dyn MTLDrawable>::from_ref(&*drawable);
             cb.presentDrawable(presentable);
+            crate::metalfx_interpolation::begin_drawable();
+            let completed = block2::RcBlock::new(move |_done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                crate::metalfx_interpolation::end_drawable();
+            });
+            // SAFETY: Metal retains the completion block until the callback runs.
+            unsafe { cb.addCompletedHandler(&*completed as *const _ as *mut _) };
             cb.commit();
             *surface.last.borrow_mut() = Some(target);
             surface.frames.set(surface.frames.get() + 1);

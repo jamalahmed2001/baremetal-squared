@@ -30,6 +30,10 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
+/// Metal's LMDB usage DB beside binary archives; past this size it permanently hits `MDB_MAP_FULL`.
+const ARCHIVE_USAGE_DB: &str = "archiveUsage.db";
+const ARCHIVE_USAGE_MAX: u64 = 768 * 1024;
+
 /// Keeps converted libraries in `dir` from now on. When `dir` is `<parent>/metal` and does not
 /// exist yet, seeds it once from the newest non-empty `<translator>/metal` build folder so a cache
 /// created before `metal/` was shared across builds stays warm on upgrade.
@@ -42,9 +46,40 @@ pub fn use_dir(dir: PathBuf) {
     seed_shared_dir(&dir);
     match std::fs::create_dir_all(&dir) {
         Ok(()) => {
+            scrub_archive_usage(&dir);
             let _ = DIR.set(dir);
         }
         Err(e) => eprintln!("metal: no library cache at {}: {e}", dir.display()),
+    }
+}
+
+/// Removes `archiveUsage.db` when it exceeds [`ARCHIVE_USAGE_MAX`] so Metal never opens a full LMDB.
+pub fn scrub_archive_usage(dir: &Path) -> bool {
+    scrub_archive_usage_named(dir, ARCHIVE_USAGE_DB, ARCHIVE_USAGE_MAX)
+}
+
+fn scrub_archive_usage_named(dir: &Path, name: &str, max_bytes: u64) -> bool {
+    let path = dir.join(name);
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return false;
+    };
+    if meta.len() <= max_bytes {
+        return false;
+    }
+    match std::fs::remove_file(&path) {
+        Ok(()) => {
+            eprintln!(
+                "metal: removed oversized {name} ({} KiB > {} KiB) in {}",
+                meta.len() / 1024,
+                max_bytes / 1024,
+                dir.display(),
+            );
+            true
+        }
+        Err(e) => {
+            eprintln!("metal: could not remove oversized {name} in {}: {e}", dir.display());
+            false
+        }
     }
 }
 
@@ -370,6 +405,18 @@ mod tests {
         assert_eq!(read(d.path(), &k).as_deref(), Some(&b"metallib bytes"[..]));
         // No temporary file is left behind.
         assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn oversized_archive_usage_db_is_removed_before_binary_archives_open() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join(ARCHIVE_USAGE_DB);
+        std::fs::write(&path, vec![0u8; (ARCHIVE_USAGE_MAX as usize) + 1]).unwrap();
+        assert!(scrub_archive_usage(d.path()));
+        assert!(!path.exists());
+        std::fs::write(&path, vec![0u8; ARCHIVE_USAGE_MAX as usize]).unwrap();
+        assert!(!scrub_archive_usage(d.path()));
+        assert!(path.exists());
     }
 
     #[test]

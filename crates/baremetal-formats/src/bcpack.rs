@@ -504,11 +504,12 @@ fn interleave(a: u8, b: u8) -> u8 {
 }
 
 /// Block `i`'s reference `r`: 0 none, else `r` blocks back, before the first
-/// block into the dictionary.
+/// block into the dictionary (entries -1 … -255 → indices 0 … 254 via `r - i - 1`).
 fn pick<'a, T>(i: usize, r: usize, history: &'a [T], dictionary: &'a [T], zero: &'a T) -> &'a T {
     match r {
         0 => zero,
         r if r <= i => &history[(i - r) % HISTORY],
+        // `#pat-bcpack-bc7-shift`: must be `r - i - 1`, not `r - i` (off-by-one into the dict).
         r => &dictionary[r - i - 1],
     }
 }
@@ -1327,6 +1328,21 @@ mod tests {
         let mut next = src.iter().copied();
         lanes(&t, &BC4_LANES, 1, records.len(), |_| next.next(), &mut got).unwrap();
         assert_eq!(got, records.concat());
+    }
+
+    #[test]
+    fn dictionary_reference_before_block_zero_uses_r_minus_i_minus_one() {
+        // Dictionary stands in for blocks -1 … -255. First block (i=0), r=1 → dict[0];
+        // r=255 → dict[254]. An off-by-one `r - i` would shift every BC7 dict lookup by one pixel.
+        let history = [10u8, 20, 30];
+        let dictionary: Vec<u8> = (0..255).map(|v| v as u8).collect();
+        let zero = 0u8;
+        assert_eq!(*pick(0, 0, &history, &dictionary, &zero), 0);
+        assert_eq!(*pick(0, 1, &history, &dictionary, &zero), 0);
+        assert_eq!(*pick(0, 2, &history, &dictionary, &zero), 1);
+        assert_eq!(*pick(0, 255, &history, &dictionary, &zero), 254);
+        assert_eq!(*pick(3, 1, &history, &dictionary, &zero), 30); // history[(3-1) % HISTORY]
+        assert_eq!(*pick(3, 5, &history, &dictionary, &zero), 1); // dict[5-3-1]
     }
 
     #[test]
