@@ -11,14 +11,7 @@ impl Heap {
     pub fn argument_words(&self, index: usize) -> [u64; 3] {
         assert!(index < self.count);
         // SAFETY: the checked slot is live and the title excludes writes during use.
-        unsafe {
-            self.buf()
-                .contents()
-                .as_ptr()
-                .cast::<[u64; 3]>()
-                .add(index)
-                .read_volatile()
-        }
+        unsafe { self.contents_ptr().add(index).read_volatile() }
     }
 
     #[inline]
@@ -119,7 +112,7 @@ impl Metal {
                 (e.index, [gpu, 0, u64::from(e.size)], same)
             })
             .collect();
-        let base = heap.buf().contents().as_ptr().cast::<[u64; 3]>();
+        let base = heap.contents_ptr();
         let (written, same, null) = std::thread::scope(|scope| {
             let len = writes.len().div_ceil(workers);
             let mut stripes = writes.chunks(len);

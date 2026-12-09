@@ -214,8 +214,77 @@ const UNIFORMS: usize = 5;
 const VERTEX_BUFFERS: usize = 6;
 const STAGE_IN_ATTRIBUTES: usize = 11;
 
+/// Compact bitset tracking descriptor indices naming read-only textures (replaces `FastSet<usize>`
+/// to eliminate 40k+/frame hash operations on `Heap::note_entry`).
+#[derive(Default)]
+pub(super) struct ReadOnlySet {
+    words: Vec<u64>,
+    count: usize,
+}
+
+impl ReadOnlySet {
+    fn with_capacity(slots: usize) -> Self {
+        Self {
+            words: vec![0; slots.div_ceil(64)],
+            count: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[inline]
+    pub(super) fn contains(&self, index: &usize) -> bool {
+        let i = *index;
+        let w = i >> 6;
+        self.count != 0 && w < self.words.len() && (self.words[w] & (1u64 << (i & 63))) != 0
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, index: usize) -> bool {
+        let w = index >> 6;
+        if w >= self.words.len() {
+            self.words.resize(w + 1, 0);
+        }
+        let bit = 1u64 << (index & 63);
+        let word = &mut self.words[w];
+        if (*word & bit) != 0 {
+            return false;
+        }
+        *word |= bit;
+        self.count += 1;
+        true
+    }
+
+    #[inline]
+    pub(super) fn remove(&mut self, index: &usize) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        let i = *index;
+        let w = i >> 6;
+        if w >= self.words.len() {
+            return false;
+        }
+        let bit = 1u64 << (i & 63);
+        let word = &mut self.words[w];
+        if (*word & bit) == 0 {
+            return false;
+        }
+        *word &= !bit;
+        self.count -= 1;
+        true
+    }
+}
+
 pub struct Heap {
     buf: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    /// Cached `buf.contents()` pointer (fixed for the heap's life; avoids 40k+/f ObjC sends).
+    contents: *mut [u64; 3],
+    /// Cached `buf.gpuAddress()` (fixed for the heap's life; avoids 15k+/f ObjC sends).
+    gpu_address: u64,
     pub(crate) kind: HeapKind,
     pub(crate) count: usize,
     guest: guest::HeapState,
@@ -235,7 +304,7 @@ pub struct Heap {
     alloc_counts: RefCell<FastMap<usize, (usize, Res)>>,
     /// Entries naming a texture shaders cannot write (no `ShaderWrite` usage): a bounded pass
     /// names those `Read` only ([`Heap::with_slices`], [`emit_scoped_ranges`]).
-    read_only: RefCell<FastSet<usize>>,
+    read_only: RefCell<ReadOnlySet>,
     /// Without sets, cached contiguous read-only and writable allocation lists for unbounded
     /// passes, rebuilt when `slices_dirty`.
     alloc_slices: RefCell<(Vec<RawRes>, Vec<RawRes>)>,
@@ -340,6 +409,11 @@ impl Heap {
     #[inline]
     fn buf(&self) -> &Retained<ProtocolObject<dyn MTLBuffer>> {
         self.buf.as_ref().expect("live heap")
+    }
+
+    #[inline]
+    pub(super) fn contents_ptr(&self) -> *mut [u64; 3] {
+        self.contents
     }
 
     pub fn capture_descriptor(&self, index: usize) -> Descriptor {
@@ -1529,7 +1603,7 @@ fn note_unaligned_typed_view(format: Format, offset: usize, align: usize, size: 
 
 impl Metal {
     pub fn write_descriptor(&self, heap: &Heap, index: usize, entry: &Descriptor) {
-        self.heap_entry(heap, index, entry.words, entry.keep.clone(), entry.kind, entry.can_write);
+        self.heap_entry(heap, index, entry.words, entry.keep.as_ref(), entry.kind, entry.can_write);
     }
 
     /// Release dense/ref allocation ownership for entries that the GPU guest pass is about
@@ -1607,7 +1681,7 @@ impl Metal {
         heap: &Heap,
         index: usize,
         words: [u64; 3],
-        keep: Option<Rc<HeapRef>>,
+        keep: Option<&Rc<HeapRef>>,
         kind: Metric,
         can_write: bool,
     ) {
@@ -1617,27 +1691,27 @@ impl Metal {
         }
         // SAFETY: index is inside the shared heap. The title must not change an entry while
         // the GPU reads it (D3D12 has the same rule).
-        let p = unsafe { heap.buf().contents().as_ptr().cast::<u64>().add(index * ENTRY / 8) };
+        let p = unsafe { heap.contents.add(index) };
         let allocation = |r: &Rc<HeapRef>| (&*r.0 as *const ProtocolObject<dyn MTLResource>).cast::<()>() as usize;
-        let new_id = keep.as_ref().map(allocation);
+        let new_id = keep.map(allocation);
         if let Some(dense) = &heap.dense {
             let mut dense = dense.borrow_mut();
             let (old_id, old_view) = match dense.get(index) {
                 Some((id, _, view)) => (Some(id), view),
                 None => (None, None),
             };
-            let same_view = match (old_view, keep.as_ref().and_then(|r| r.1.as_ref())) {
+            let same_view = match (old_view, keep.and_then(|r| r.1.as_ref())) {
                 (None, None) => true,
                 (Some(a), Some(b)) => std::ptr::eq(&**a, &**b),
                 _ => false,
             };
             // SAFETY: all three words belong to the checked slot.
-            if old_id == new_id && same_view && unsafe { (0..3).all(|i| p.add(i).read_volatile() == words[i]) } {
+            if old_id == new_id && same_view && unsafe { p.read_volatile() } == words {
                 if heap.trace_mirrors { frame_time::count(Metric::EntrySame, 1); }
                 return;
             }
             // SAFETY: same live slot, with descriptor-write exclusion as above.
-            unsafe { for (i, w) in words.iter().enumerate() { p.add(i).write_volatile(*w); } }
+            unsafe { p.write_volatile(words); }
             self.count(|c| c.entry_writes += 1);
             if heap.trace_mirrors { frame_time::count(kind, 1); }
             if old_id == new_id && same_view {
@@ -1647,7 +1721,7 @@ impl Metal {
             }
             // The slab takes its own reference only for an allocation the heap does not hold;
             // a changed offset, size or view of the same allocation changes no count.
-            let change = match &keep {
+            let change = match keep {
                 Some(r) => dense.set(index, new_id, || r.0.clone(), r.1.clone()),
                 None => dense.set(index, None, || unreachable!("nothing is named"), None),
             };
@@ -1677,18 +1751,18 @@ impl Metal {
         let old = refs.get(&index);
         let old_id = old.map(allocation);
         let same_allocation = old_id == new_id;
-        let same_view = match (old.and_then(|r| r.1.as_ref()), keep.as_ref().and_then(|r| r.1.as_ref())) {
+        let same_view = match (old.and_then(|r| r.1.as_ref()), keep.and_then(|r| r.1.as_ref())) {
             (None, None) => true,
             (Some(a), Some(b)) => std::ptr::eq(&**a, &**b),
             _ => false,
         };
         // SAFETY: all three words belong to the checked slot.
-        if same_allocation && same_view && unsafe { (0..3).all(|i| p.add(i).read_volatile() == words[i]) } {
+        if same_allocation && same_view && unsafe { p.read_volatile() } == words {
             if heap.trace_mirrors { frame_time::count(Metric::EntrySame, 1); }
             return;
         }
         // SAFETY: same live slot, with descriptor-write exclusion as above.
-        unsafe { for (i, w) in words.iter().enumerate() { p.add(i).write_volatile(*w); } }
+        unsafe { p.write_volatile(words); }
         self.count(|c| c.entry_writes += 1);
         if heap.trace_mirrors { frame_time::count(kind, 1); }
         if same_allocation && same_view {
@@ -1700,12 +1774,12 @@ impl Metal {
         // change residency. In particular raw -> typed -> raw never touches alloc_counts.
         let (added, retired) = if same_allocation { (false, None) } else {
             crate::residency::replace(&mut heap.alloc_counts.borrow_mut(), old_id,
-                keep.as_ref().map(|r| (new_id.expect("allocation"), &r.0)))
+                keep.map(|r| (new_id.expect("allocation"), &r.0)))
         };
         if let Some((id, _)) = &retired { heap.raw_buffers.borrow_mut().remove(id); }
-        let added_typed = keep.as_ref().is_some_and(|r| r.1.is_some());
+        let added_typed = keep.is_some_and(|r| r.1.is_some());
         let old = match keep {
-            Some(r) => refs.insert(index, r),
+            Some(r) => refs.insert(index, r.clone()),
             None => refs.remove(&index),
         };
         drop(refs);
@@ -1765,9 +1839,13 @@ impl Metal {
         } else {
             None
         };
+        let contents = buf.contents().as_ptr().cast::<[u64; 3]>();
+        let gpu_address = buf.gpuAddress();
         let heap = Heap {
             dense: dense.then(|| RefCell::new(crate::dense::Dense::new(count, set.is_some()))),
             buf: Some(buf),
+            contents,
+            gpu_address,
             kind,
             count,
             guest: Default::default(),
@@ -1777,7 +1855,7 @@ impl Metal {
             refs: RefCell::default(),
             typed_views: Cell::new(0),
             alloc_counts: RefCell::default(),
-            read_only: RefCell::default(),
+            read_only: RefCell::new(ReadOnlySet::with_capacity(count)),
             alloc_slices: RefCell::default(),
             slices_dirty: Cell::new(false),
             requested: set.is_some() && self.request_residency,
@@ -2314,7 +2392,7 @@ impl ResourceBackend for Metal {
     }
 
     fn heap_address(&self, heap: &Heap, index: usize) -> u64 {
-        heap.buf().gpuAddress() + (index * ENTRY) as u64
+        heap.gpu_address + (index * ENTRY) as u64
     }
 
     fn write_buffer(
@@ -2346,7 +2424,7 @@ impl ResourceBackend for Metal {
             let dense = dense.borrow_mut();
             let same = dense.is_raw(index, id);
             // SAFETY: the slot is in bounds; the title excludes descriptor writes during use.
-            let p = unsafe { heap.buf().contents().as_ptr().cast::<[u64; 3]>().add(index) };
+            let p = unsafe { heap.contents.add(index) };
             if same && unsafe { p.read_volatile() } == words {
                 if heap.trace_mirrors { frame_time::count(Metric::EntrySame, 1); }
             } else {
@@ -2372,7 +2450,7 @@ impl ResourceBackend for Metal {
                 // particular no retain/release, Rc allocation, reference-count update or
                 // residency-set mutation is needed. commit_set still reconciles every change.
                 // SAFETY: the slot is in bounds; the title excludes descriptor writes during use.
-                let p = unsafe { heap.buf().contents().as_ptr().cast::<[u64; 3]>().add(index) };
+                let p = unsafe { heap.contents.add(index) };
                 if unsafe { p.read_volatile() } == words {
                     if heap.trace_mirrors { frame_time::count(Metric::EntrySame, 1); }
                 } else {
@@ -2398,7 +2476,7 @@ impl ResourceBackend for Metal {
             }
         } else { Rc::new((allocation.retain(), None)) };
         // IRDescriptorTableSetBuffer(entry, gpu, metadata = size & 0xffffffff).
-        self.heap_entry(heap, index, words, Some(keep), kind, true);
+        self.heap_entry(heap, index, words, Some(&keep), kind, true);
     }
 
     fn write_buffer_batch(&self, heap: &Heap, entries: &[BufferEntry<Rc<Buffer>>]) {
@@ -2502,11 +2580,12 @@ impl ResourceBackend for Metal {
         // IRDescriptorTableSetBufferView: the view's own address, the texture buffer, and
         // metadata = size | the view's element offset in the texture << 32.
         let metadata = u64::from(size) | (skip as u64) << 32;
+        let keep = Rc::new((keep_buf, Some(tex)));
         self.heap_entry(
             heap,
             index,
             [gpu, tex_id, metadata],
-            Some(Rc::new((keep_buf, Some(tex)))),
+            Some(&keep),
             Metric::MirrorTyped,
             true,
         );
@@ -2518,8 +2597,9 @@ impl ResourceBackend for Metal {
         let id = resource_id(t.tex.gpuResourceID());
         let can_write = t.tex.usage().contains(MTLTextureUsage::ShaderWrite);
         let keep: Res = ProtocolObject::from_ref(&*t.tex).retain();
+        let keep = Rc::new((keep, None));
         // IRDescriptorTableSetTexture(entry, tex, minLODClamp, metadata = 0).
-        self.heap_entry(heap, index, [0, id, min_lod.to_bits() as u64], Some(Rc::new((keep, None))), Metric::MirrorImage, can_write);
+        self.heap_entry(heap, index, [0, id, min_lod.to_bits() as u64], Some(&keep), Metric::MirrorImage, can_write);
     }
 
     fn write_sampler(&self, heap: &Heap, index: usize, s: &Sampler, lod_bias: f32) {

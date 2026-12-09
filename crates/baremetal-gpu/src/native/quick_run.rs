@@ -257,11 +257,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         if !title.is_empty() {
                             title.remove(&index);
                         }
-                        self.backend.write_buffer(
+                        let null_gpu = null.gpu_address(&self.backend);
+                        self.backend.write_buffer_words(
                             &heap.heap,
                             index,
                             &null.buf,
-                            null.ptr().cast_const(),
+                            [null_gpu, 0, 0],
                             0,
                         );
                         if !skip_cleanup {

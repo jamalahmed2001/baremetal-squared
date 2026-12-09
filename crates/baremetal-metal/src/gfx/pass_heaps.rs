@@ -7,7 +7,6 @@ use crate::resources::{HeapKind, Pass, SubmitFailure};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
-use baremetal_core::fast_hash::HashSet as FastSet;
 use std::cell::Ref;
 
 /// The descriptor generations for one draw or dispatch. Keep the entries in command order,
@@ -102,7 +101,7 @@ impl<'a> EncoderHeap<'a> {
 }
 
 pub(super) enum ScopedResources<'a> {
-    Ordered(&'a Heap, Ref<'a, FastSet<usize>>),
+    Ordered(&'a Heap, Ref<'a, super::ReadOnlySet>),
     Sealed(&'a SealedHeap),
 }
 

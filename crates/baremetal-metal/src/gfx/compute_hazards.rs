@@ -4,7 +4,6 @@ use super::compute_barriers::{ComputeBarriers, DependencyMode, exact_hazard_mode
 use crate::backend::{BarrierBefore, ComputeBackend, Dispatch};
 use crate::frame_time::{self, Metric};
 use crate::metal::Metal;
-use objc2_metal::MTLBuffer;
 use baremetal_core::fast_hash::HashMap;
 
 const RAW: u16 = 1 << 0;
@@ -79,7 +78,7 @@ fn legacy_accesses(d: &Dispatch<'_, Metal>, out: &mut Vec<Access>) -> bool {
             },
         );
     }
-    let entries = heap.buf().contents().as_ptr().cast::<[u64; 3]>();
+    let entries = heap.contents_ptr();
     for range in d.heap_access.ranges {
         for index in range.start..range.end.min(heap.count) {
             // SAFETY: the slot is in the live heap and the title excludes writes during submission.
