@@ -5934,15 +5934,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // written in place in one reservation, with no scratch vector, second copy or regrowth
         // for the view addresses after it (about 6.5 ms a world frame went to this loop, #23).
         args.0.reserve(b.dwords * 4 + b.views.len() * 8 + 8);
-        // Hoist pool/pair epochs once; root_view_memo lookups reuse them in the user-data loop.
-        let (mut memo_gen, mut memo_epoch) = if self.args_memo_on {
+        // Hoist pool/pair epochs once; one args_memo borrow covers the whole command.
+        let (memo_gen, memo_epoch) = if self.args_memo_on {
             let generation = self.memory.generation();
             let epoch = self.contract.borrow().pairs.epoch;
-            self.args_memo.borrow_mut().revalidate(generation, epoch);
             (generation, epoch)
         } else {
             (0, 0)
         };
+        let mut memo = self.args_memo_on.then(|| self.args_memo.borrow_mut());
+        if let Some(memo) = memo.as_mut() {
+            memo.revalidate(memo_gen, memo_epoch);
+        }
         // Hoist silent OnceLock out of the per-dword loop (#97a851474 pattern).
         let silent_on = super::silent::on();
         if b.dwords > 0 {
@@ -6007,7 +6010,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let (view, offset) = match last_view {
                             Some((h, at, found)) if std::ptr::eq(h, heap_ptr) && at == *a => found,
                             _ => {
-                                let found = self.root_view_memo(heap, *a, &mut memo_gen, &mut memo_epoch);
+                                let found = self.root_view_memo_with(
+                                    heap,
+                                    *a,
+                                    memo.as_deref_mut(),
+                                );
                                 last_view = Some((heap_ptr, *a, found));
                                 found
                             }
@@ -6060,7 +6067,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let Root::View(a) = set(slot)? else {
                 return Err(format!("root parameter {slot} is not a root view").into());
             };
-            let (buf, gpu) = self.root_buffer_memo(*a, memo_gen, memo_epoch)?;
+            let (buf, gpu) = self.root_buffer_memo_with(*a, memo.as_deref_mut())?;
             p.bufs.push(buf);
             args = args.address(gpu);
         }
@@ -6068,28 +6075,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok(())
     }
 
-    /// The pool buffer and GPU address of root view `a` ([`Self::resolve`] and `gpu_address`), kept
-    /// with `BAREMETAL_ARGS_MEMO` for the next command that binds the same address.
-    fn root_buffer_memo(&self, a: u64, generation: u64, epoch: u64) -> Result<(Rc<B::Buffer>, u64), PrepError> {
+    /// Pool buffer + GPU address of root view `a`, using a caller-held memo borrow (one RefCell/command).
+    fn root_buffer_memo_with(
+        &self,
+        a: u64,
+        memo: Option<&mut ArgsMemo<B>>,
+    ) -> Result<(Rc<B::Buffer>, u64), PrepError> {
         let gpu = |buf: &Rc<B::Buffer>, ptr| self.backend.gpu_address(buf, ptr);
-        if !self.args_memo_on {
+        let Some(memo) = memo else {
             let (buf, ptr) = self.resolve(a, 1)?;
-            let at = gpu(&buf, ptr);
-            return Ok((buf, at));
-        }
+            return Ok((buf.clone(), gpu(&buf, ptr)));
+        };
         self.forget_released();
-        let mut memo = self.args_memo.borrow_mut();
-        memo.revalidate(generation, epoch);
         if let Some(hit) = memo.bufs.get(&a) {
             return Ok(hit.clone());
         }
         crate::native::freed::check(a, 1, "resolve");
         // Only a pool mapping is kept: a host-memory buffer or a span can change without the pool table.
         let Some((pool, ptr)) = self.memory.resolve(a, 1) else {
-            drop(memo);
             let (buf, ptr) = self.resolve(a, 1)?;
-            let at = gpu(&buf, ptr);
-            return Ok((buf, at));
+            return Ok((buf.clone(), gpu(&buf, ptr)));
         };
         let buf = self.pool_buffer(pool.id, pool.base, pool.len)?;
         let made = (buf.clone(), gpu(&buf, ptr));
@@ -6097,31 +6102,25 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Ok(made)
     }
 
-    /// [`Self::root_view`], kept with `BAREMETAL_ARGS_MEMO` (the pair of a pool is stable until a slot is released or reused).
-    fn root_view_memo(
+    /// [`Self::root_view`] with a caller-held args memo (pair stable until slot release/reuse).
+    fn root_view_memo_with(
         &self,
         heap: &NativeHeap<B>,
         a: u64,
-        generation: &mut u64,
-        epoch: &mut u64,
+        memo: Option<&mut ArgsMemo<B>>,
     ) -> (u32, u32) {
-        if !self.args_memo_on {
+        let Some(memo) = memo else {
             return self.root_view(heap, a);
-        }
+        };
         let key = (a, heap.count);
-        {
-            let mut memo = self.args_memo.borrow_mut();
-            memo.revalidate(*generation, *epoch);
-            if let Some(&hit) = memo.views.get(&key) {
-                return hit;
-            }
+        if let Some(&hit) = memo.views.get(&key) {
+            return hit;
         }
         let found = self.root_view(heap, a);
         // A new pair slot is taken without an epoch change, so the epoch it is kept under is read after.
-        *generation = self.memory.generation();
-        *epoch = self.contract.borrow().pairs.epoch;
-        let mut memo = self.args_memo.borrow_mut();
-        memo.revalidate(*generation, *epoch);
+        let generation = self.memory.generation();
+        let epoch = self.contract.borrow().pairs.epoch;
+        memo.revalidate(generation, epoch);
         memo.views.insert(key, found);
         found
     }
