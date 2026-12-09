@@ -1526,7 +1526,8 @@ fn submit_now(queue: This, lists: &Lists) {
         let worker = offlock_probes.then(probe_worker).flatten();
         let finished = worker.and_then(ProbeWorker::take_finished);
         let hand_over = worker.is_some_and(ProbeWorker::idle);
-        let prepared_bake = super::packet_prep::bake::prepare(lists);
+        let prepared_bake = super::packet_prep::bake::prepare(lists)
+            .and_then(super::packet_prep::bake::validate_prepared);
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
             let _t = Timer::new(Metric::SyncJobs);
             take_dispatch_writes(t);

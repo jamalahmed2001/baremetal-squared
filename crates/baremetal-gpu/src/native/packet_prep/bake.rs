@@ -197,6 +197,8 @@ pub(in crate::native) struct PreparedBake {
     snapshot: Snapshot,
     pieces: Vec<Piece>,
     started: std::time::Instant,
+    /// Set by [`validate_prepared`] after offlock observation checks so HoldSync skips them.
+    observations_checked: bool,
 }
 
 #[cfg(test)]
@@ -375,15 +377,16 @@ pub(in crate::native) fn test_write_between_bake_capture_and_apply(
             snapshot,
             pieces: vec![piece],
             started: std::time::Instant::now(),
+            observations_checked: false,
         }
     };
     let lists = [list];
-    let good = make_packet(title);
+    let good = validate_prepared(make_packet(title));
     let stale = make_packet(title);
     let check = make_packet(title);
     {
         let _lock = crate::native::glue::lock_for_test();
-        assert!(apply_mode(title, &Lists::Live(&lists), Some(good), RecordMode::On));
+        assert!(apply_mode(title, &Lists::Live(&lists), good, RecordMode::On));
     }
     write();
     let found = {
@@ -434,6 +437,7 @@ pub(in crate::native) fn prepare(lists: &Lists<'_>) -> Option<PreparedBake> {
                     .map(|piece| piece.into_inner().unwrap())
                     .collect(),
                 started,
+                observations_checked: false,
             })
         }
         Lists::Owned(owned) => {
@@ -442,9 +446,33 @@ pub(in crate::native) fn prepare(lists: &Lists<'_>) -> Option<PreparedBake> {
                 snapshot,
                 pieces,
                 started,
+                observations_checked: false,
             })
         }
     }
+}
+
+/// PoolTable / observation checks only. No Title. Fail closed on any changed range.
+pub(in crate::native) fn validate_prepared(packet: PreparedBake) -> Option<PreparedBake> {
+    let mut scratch = Vec::new();
+    for piece in &packet.pieces {
+        if !piece.observations.unchanged(
+            &packet.snapshot.memory,
+            packet.snapshot.memory_epoch,
+            packet.snapshot.resource_epoch,
+            &mut scratch,
+            false,
+        ) {
+            return None;
+        }
+    }
+    if packet.snapshot.memory.generation() != packet.snapshot.memory_epoch {
+        return None;
+    }
+    Some(PreparedBake {
+        observations_checked: true,
+        ..packet
+    })
 }
 
 fn normalize(sources: &mut DrawSources) {
@@ -492,27 +520,35 @@ fn apply_mode(
         return false;
     }
     let check = mode == RecordMode::Check;
-    let mut scratch = Vec::new();
     let mut unchanged = true;
-    for piece in &packet.pieces {
-        if !piece.observations.unchanged(
-            &packet.snapshot.memory,
-            packet.snapshot.memory_epoch,
-            packet.snapshot.resource_epoch,
-            &mut scratch,
-            check,
-        ) {
-            if !check {
-                // The caller runs the ordered scan while it still owns TITLE.
-                return false;
-            }
-            unchanged = false;
+    if packet.observations_checked && !check {
+        // Offlock [`validate_prepared`] already compared observation bytes; only re-check the
+        // pool generation under TITLE before combine/finish.
+        if packet.snapshot.memory.generation() != packet.snapshot.memory_epoch {
+            return false;
         }
-    }
-    // Pool mappings can change outside TITLE. Do not publish a packet if they changed
-    // while validation was reading its ranges.
-    if packet.snapshot.memory.generation() != packet.snapshot.memory_epoch {
-        return false;
+    } else {
+        let mut scratch = Vec::new();
+        for piece in &packet.pieces {
+            if !piece.observations.unchanged(
+                &packet.snapshot.memory,
+                packet.snapshot.memory_epoch,
+                packet.snapshot.resource_epoch,
+                &mut scratch,
+                check,
+            ) {
+                if !check {
+                    // The caller runs the ordered scan while it still owns TITLE.
+                    return false;
+                }
+                unchanged = false;
+            }
+        }
+        // Pool mappings can change outside TITLE. Do not publish a packet if they changed
+        // while validation was reading its ranges.
+        if packet.snapshot.memory.generation() != packet.snapshot.memory_epoch {
+            return false;
+        }
     }
     let Some((mut draws, mut dispatches, heaps)) = combine(title, packet.pieces) else {
         return false;
