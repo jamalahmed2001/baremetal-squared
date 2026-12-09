@@ -4087,23 +4087,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let pending_empty = pending.is_empty();
         for index in indices {
             let handle = heap_start + index as u64 * step;
-            // Stamp hit: compare title bytes in place, no local [u8; 12] until a miss.
+            // One volatile load reused on miss (avoids TOCTOU double-read).
+            // SAFETY: `loads` from records_readable; index is inside the scanned gap.
+            let record = unsafe { record_loaded_with(handle, inplace_wanted) };
             if let Some(stamp) = stamps.get(index) {
-                // SAFETY: `loads` from records_readable; index is inside the scanned gap.
-                if unsafe { record_eq(handle as *const u8, &stamp.record) }
+                if same_record(&record, &stamp.record)
                     && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
                 {
                     continue;
                 }
-            } else {
-                // Empty with no stamp is current (same as classify_changes).
-                // SAFETY: as above.
-                if unsafe { record_eq(handle as *const u8, &ZERO_RECORD) } {
-                    continue;
-                }
+            } else if is_zero_record(&record) {
+                continue;
             }
-            // SAFETY: as above.
-            let record = unsafe { record_loaded_with(handle, inplace_wanted) };
             if !pending_empty
                 && pending.get(&index).is_some_and(|&(rec, mem, res)| {
                     (!crate::descriptor::is_view_record(rec)
