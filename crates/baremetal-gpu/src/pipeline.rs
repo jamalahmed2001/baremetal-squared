@@ -850,6 +850,19 @@ pub(crate) fn compute_shader(this: This) -> Option<Arc<Shader>> {
     Some(shader.clone())
 }
 
+/// The source digest for an ordinary compute pipeline with exactly one stage.
+#[cfg(target_os = "macos")]
+pub(crate) fn prepared_compute_digest(this: This) -> Option<[u8; 32]> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    let [shader] = p.shaders.as_slice() else {
+        return None;
+    };
+    (p.graphics.is_none() && !p.builder && shader.stage == "compute").then_some(shader.digest)
+}
+
 /// Compute pipeline `this`'s shader hash (as logged) and its translation for dispatches of thread
 /// counts (`Options::thread_counts`), made at the first one. The first translation let the
 /// container go, so it is read again where the title held it, and used only if it still hashes

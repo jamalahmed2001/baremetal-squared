@@ -489,10 +489,18 @@ fn compute_key(shader: &HostShader) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
+/// A translated compute shader to compile before the title starts.
+pub struct PrewarmComputeShader {
+    pub name: String,
+    pub source: Option<[u8; 32]>,
+    pub shader: HostShader,
+}
+
 /// The pipelines made, by the content of their DXIL (and, for compute, their binding; for
 /// graphics, their state).
 pub struct Libraries<B: GraphicsBackend> {
     compute: HashMap<[u8; 32], Pipe<B>>,
+    prepared_sources: HashMap<[u8; 32], [u8; 32]>,
     render: HashMap<[u8; 32], Pipe<B>>,
 }
 
@@ -500,12 +508,21 @@ impl<B: GraphicsBackend> Default for Libraries<B> {
     fn default() -> Self {
         Libraries {
             compute: HashMap::new(),
+            prepared_sources: HashMap::new(),
             render: HashMap::new(),
         }
     }
 }
 
 impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
+    /// The ready group-count pipeline for a prewarmed source container.
+    pub(super) fn prepared_compute_pipe(&mut self, digest: &[u8; 32]) -> Option<Pipe<B>> {
+        let key = self.libraries.prepared_sources.get(digest)?;
+        let pipe = self.libraries.compute.get(key)?.clone();
+        self.shaders.cached += 1;
+        Some(pipe)
+    }
+
     /// The compute pipeline of a translated shader: from the cache when its DXIL was converted
     /// before, else converted now. [`Pipe::Refused`] (counted) when the host cannot run it.
     pub fn compute_pipe(&mut self, shader: &HostShader, name: &str) -> Pipe<B> {
@@ -564,29 +581,56 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
     }
 
-    /// One round of making the compute pipelines of `shaders` (name, translation) before the title
-    /// runs (`glue::prepare_compute`), into the library [`Self::compute_pipe`] looks in. The first
+    /// One round of making the compute pipelines of `shaders` before the title runs
+    /// (`glue::prepare_compute`), into the library [`Self::compute_pipe`] looks in. The first
     /// round starts every compile on the `pipeline-compile` threads; later rounds pick up those
     /// done. Returns the ones still compiling, and how many were made and how many failed. Quiet:
     /// what the title never uses is not counted or logged as its own work, and a shader the host
     /// refuses is left for the title's use to refuse (and count) as before.
-    pub fn prepare_compute_round<'a>(&mut self, shaders: Vec<&'a (String, HostShader)>) -> (Vec<&'a (String, HostShader)>, usize, usize) {
+    pub fn prepare_compute_round<'a>(
+        &mut self,
+        shaders: Vec<&'a PrewarmComputeShader>,
+    ) -> (Vec<&'a PrewarmComputeShader>, usize, usize) {
         let (mut made, mut failed) = (0, 0);
         let left = shaders
             .into_iter()
-            .filter(|(name, shader)| {
+            .filter(|entry| {
+                let PrewarmComputeShader { name, source, shader } = entry;
+                if unsupported(shader, true).is_some() {
+                    return false;
+                }
                 let key = compute_key(shader);
-                let Some(threads) = threads_of(&shader.dxil).filter(|_| unsupported(shader, true).is_none() && !self.libraries.compute.contains_key(&key)) else {
+                if let Some(pipe) = self.libraries.compute.get(&key) {
+                    if let (Some(digest), Pipe::Compute(_)) = (source, pipe) {
+                        self.libraries.prepared_sources.insert(*digest, key);
+                    }
+                    return false;
+                }
+                let Some(threads) = threads_of(&shader.dxil) else {
                     return false;
                 };
                 let binding = Binding { name: name.as_str().into(), ..Binding::of(shader) };
-                match self.host.backend.create_compute_pipeline_within(&shader.dxil, binding.layout().as_ref(), std::time::Duration::ZERO) {
+                match self.host.backend.create_compute_pipeline_within(
+                    &shader.dxil,
+                    binding.layout().as_ref(),
+                    std::time::Duration::ZERO,
+                ) {
                     Ok(None) => true,
                     Ok(Some(pso)) => {
                         made += 1;
                         self.host.backend.name_pipeline(&pso, name);
                         self.host.backend.note_frame_capture_compute(&pso, name, &shader.dxil);
-                        self.libraries.compute.insert(key, Pipe::Compute(Rc::new(ComputePso { pso, threads, binding: Some(binding) })));
+                        self.libraries.compute.insert(
+                            key,
+                            Pipe::Compute(Rc::new(ComputePso {
+                                pso,
+                                threads,
+                                binding: Some(binding),
+                            })),
+                        );
+                        if let Some(digest) = source {
+                            self.libraries.prepared_sources.insert(*digest, key);
+                        }
                         false
                     }
                     Err(e) => {

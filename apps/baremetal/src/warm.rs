@@ -19,9 +19,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use baremetal_gpu::native::shaders;
+use baremetal_gpu::native::shaders::{self, PrewarmComputeShader};
 use baremetal_shader::HwStage;
-use baremetal_shader::emit::HostShader;
 
 pub fn native(jobs: Option<usize>) -> anyhow::Result<()> {
     let dir = baremetal_core::Config::load()?.cache_subdir("native-shaders")?;
@@ -500,11 +499,14 @@ fn translate(
     progress: &Progress,
     first_binds: Option<&HashSet<&str>>,
     jobs: &[TranslationJob],
-) -> ([usize; 5], Vec<(String, HostShader)>) {
+) -> ([usize; 5], Vec<PrewarmComputeShader>) {
     let counts = [const { AtomicUsize::new(0) }; 5];
     let next = AtomicUsize::new(0);
     let kept = Mutex::new(Vec::new());
     let started = Instant::now();
+    let index_compute = first_binds.is_some()
+        && baremetal_core::switches::PREWARM_COMPUTE_REUSE.on()
+        && !baremetal_core::switches::DUMP_ALL_SHADERS.on();
     std::thread::scope(|s| {
         let workers: Vec<_> = (0..threads.clamp(1, files.len().max(1)))
             .map(|_| {
@@ -530,9 +532,15 @@ fn translate(
                                                 && let Some(name) = file.file_name().and_then(|n| n.to_str())
                                                 && first_binds.is_some_and(|bound| bound.contains(name))
                                             {
+                                                let source = index_compute
+                                                    .then(|| *blake3::hash(&container).as_bytes());
                                                 kept.lock()
                                                     .unwrap_or_else(|e| e.into_inner())
-                                                    .push((format!("compute {name}"), h));
+                                                    .push(PrewarmComputeShader {
+                                                        name: format!("compute {name}"),
+                                                        source,
+                                                        shader: h,
+                                                    });
                                             }
                                             usize::from(!cached)
                                         }
@@ -734,7 +742,7 @@ mod tests {
         let (counts, compute) = translate(&files, 1, false, &progress, Some(&first_binds), &[]);
         assert_eq!(counts, [1, 0, 0, 0, 0]);
         assert_eq!(compute.len(), 1);
-        assert_eq!(compute[0].0, format!("compute {name}"));
+        assert_eq!(compute[0].name, format!("compute {name}"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

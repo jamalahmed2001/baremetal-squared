@@ -2834,14 +2834,15 @@ pub(crate) fn resource_released(res: This) {
 /// Never initializes `TITLE` and never holds `TITLE` across `RawMemory::drop` (which may call
 /// the title's `XMemFree` hook).
 pub(crate) fn release_memory(raw: crate::resource::RawMemory) {
-    if !TITLE_READY.load(Ordering::Acquire) || !super::host::has_live_own_wraps() {
+    let hold_pool = baremetal_core::switch_on!(baremetal_core::switches::HOLD_UNTIL_FENCE);
+    if !TITLE_READY.load(Ordering::Acquire) || (!hold_pool && !super::host::has_live_own_wraps()) {
         drop(raw);
         return;
     }
     let returned = {
         let mut guard = lock(Metric::HoldResource);
         match guard.as_mut() {
-            Some(t) => t.0.host.defer_or_return_memory(raw),
+            Some(t) => t.0.host.defer_or_return_memory_for(raw, hold_pool),
             None => Some(raw),
         }
     };
@@ -4447,7 +4448,7 @@ pub struct PreparedCompute {
 /// finished. Returns how many were made, how many failed (the title's own use refuses those), and
 /// how many Metal conversion and pipeline-archive lookups hit or missed during this pass.
 pub fn prepare_compute(
-    shaders: Vec<(String, baremetal_shader::emit::HostShader)>,
+    shaders: Vec<super::shaders::PrewarmComputeShader>,
     done: &std::sync::atomic::AtomicUsize,
 ) -> PreparedCompute {
     // A queued Metal compile owns a copy of its DXIL (#8). Bound the queue and release each
@@ -4642,6 +4643,20 @@ impl ComputeDispatch {
     }
 }
 
+fn prepared_group_dispatch(t: &mut MetalTitle, key: usize, kind: ComputeDispatch) -> Option<Pipe<Metal>> {
+    if !matches!(kind, ComputeDispatch::Groups)
+        || !baremetal_core::switch_on!(baremetal_core::switches::PREWARM_COMPUTE_REUSE)
+        || baremetal_core::switch_on!(baremetal_core::switches::DUMP_ALL_SHADERS)
+    {
+        return None;
+    }
+    let digest = crate::pipeline::prepared_compute_digest(key as This)?;
+    let pipe = t.prepared_compute_pipe(&digest)?;
+    super::list_local::publish_direct_pipe(t, key, &pipe);
+    t.pipelines.insert(key, pipe.clone());
+    Some(pipe)
+}
+
 /// Prepares a cold compute shader with neither lock held, then checks the list again before
 /// recording. Both ordinary and indirect dispatches use this path so neither can wait on the
 /// other's in-flight translation under TITLE. Pipeline creation and recording still hold TITLE.
@@ -4669,9 +4684,12 @@ fn with_compute_dispatch(
         let cached = match kind {
             ComputeDispatch::Groups => t.pipelines.get(&l.pipeline),
             ComputeDispatch::Threads => t.thread_pipes.get(&l.pipeline),
-        };
+        }
+        .cloned();
         let pso = if let Some(pso) = cached {
-            pso.clone()
+            pso
+        } else if let Some(pso) = prepared_group_dispatch(t, l.pipeline, kind) {
+            pso
         } else if let Some(shader) = crate::pipeline::compute_shader(l.pipeline as This)
             .filter(|shader| shader.stage == "compute" && !kind.shader_ready(shader))
         {

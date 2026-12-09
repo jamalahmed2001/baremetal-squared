@@ -53,6 +53,8 @@ super::switches! {
         "Holds a latency-critical activity for the windowed process, including while macOS would apply App Nap (#627)";
     NO_HANG_WATCHDOG: Bool = "on", App, KillSwitch, UnlessZero,
         "Patches out the title's hang watchdog in the known build; 0 keeps the watchdog";
+    PREWARM_COMPUTE_REUSE: Bool = "off", App, Experimental, OnlyOne,
+        "Reuses prepared group-count compute pipelines by source digest, without loading shader translations (#808)", requires PREWARM_FIRST;
     PREWARM_FIRST: Bool = "on", App, KillSwitch, UnlessZero,
         "Translates last runs' shaders and builds their compute pipelines before the title starts; 0 skips it";
     SETTINGS_BINARY: String = "unset", App, Stable, Value,
@@ -288,6 +290,8 @@ super::switches! {
         "Builds slot 0x1c8 pipelines from their shader pieces with guessed state instead of no shaders";
     HOLD_LIMIT: Int = "unset", Gpu, Experimental, Value,
         "Seconds a held queue head waits before its wait is broken; unset, 0 or not a number: never";
+    HOLD_UNTIL_FENCE: Bool = "off", Gpu, Experimental, OnlyOne,
+        "1: keep retired pool blocks until submitted GPU work finishes (#533, review by 2026-12-16)";
     INPLACE_ENTRIES: Enum = "off", Gpu, Experimental, Value,
         "1 writes finished 24-byte Metal entries into title 32-byte slots at create/mirror; remirror uses a lookup-free strided 32→24 copy for kept slots. check compares against classic remirror and fails closed on a word mismatch (default off)";
     IMAGE_FORMATS: Bool = "on", Gpu, KillSwitch, UnlessZero,
@@ -614,6 +618,8 @@ super::switches! {
         "Omits the untouched plane in standalone depth/stencil clears (#745, expires 2026-12-16)";
     DUMP_MESH_PAIRS: String = "unset", Metal, Diagnostic, Value,
         "Directory for converted libraries and descriptors of mesh pipelines with a pixel stage, by outcome";
+    FENCE_CLEAR_BLIT_WAVES: Bool = "off", Metal, Experimental, OnlyOne,
+        "Isolates clear and blit passes in fence wave mode (#712, expires 2026-12-16)", requires FENCE_ON_BARRIER;
     FENCE_ON_BARRIER: Bool = "off", Metal, Experimental, OnlyOne,
         "Chains passes with two-wave fence lists so compute and render passes with no barrier between them overlap";
     FRAME_OVERLAP: Bool = "off", Metal, Experimental, OnlyOne,
