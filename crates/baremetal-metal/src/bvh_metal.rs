@@ -1,34 +1,22 @@
 //! Rebuild Metal primitive and instance acceleration structures from completed RDNA2 BVH
 //! snapshots (#745, E3.1). Callers supply completed snapshots and keep guest data intact.
-//! The node encoding matches baremetal-shader's emit/lower/bvh.rs.
+//! Node decode lives in [`crate::bvh_decode`].
 //!
 //! Live hook: [`BvhMetalCache`] / [`Metal::rebuild_bvh_snapshot`] behind `BAREMETAL_BVH_METAL_AS`.
 
+use crate::bvh_decode::{self, Instance, Mode, POINTER_BITS, Snapshot};
+pub use crate::bvh_decode::Fallback;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSArray;
 use objc2_metal::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::time::Instant;
 
-const NODE_UNIT: usize = 64;
-// Version 6 layout from the rehydration and DXR work (434d4c3 and 932beb4 by Ahmet-Dedeler).
-const VERSION: u32 = 6;
-const BOTTOM_LEVEL: u32 = 0x8000_0000;
-const PACKED_OR_UNSUPPORTED: u32 = 0x01fd_0000;
-const POINTER_BITS: u32 = (1 << 29) - 1;
-const MAX_NODES: usize = 65536;
-const VERTICES: [[usize; 3]; 4] = [[0, 1, 2], [1, 3, 2], [2, 3, 4], [2, 4, 0]];
 type CommandQueue = ProtocolObject<dyn MTLCommandQueue>;
 type Device = ProtocolObject<dyn MTLDevice>;
 type AccelerationStructure = Retained<ProtocolObject<dyn MTLAccelerationStructure>>;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Build,
-    Check,
-}
 
 fn mode(value: Option<&str>) -> Option<Mode> {
     match value {
@@ -36,155 +24,6 @@ fn mode(value: Option<&str>) -> Option<Mode> {
         Some("check") => Some(Mode::Check),
         _ => None,
     }
-}
-
-struct Snapshot<'a> {
-    bytes: &'a [u8],
-    root: u32,
-}
-
-impl<'a> Snapshot<'a> {
-    fn read(bytes: &'a [u8], bottom: bool) -> Result<Self, Fallback> {
-        let header = bytes.get(..NODE_UNIT).ok_or(Fallback::OutOfBounds)?;
-        let flags = word(header, 0);
-        if flags & 0xffff != VERSION
-            || (flags & BOTTOM_LEVEL != 0) != bottom
-            || flags & PACKED_OR_UNSUPPORTED != 0
-            || word(header, 44) != 0
-        {
-            return Err(Fallback::UnsupportedHeader);
-        }
-        let extent = (word(header, 4) as usize + 1) * NODE_UNIT;
-        let bytes = bytes.get(..extent).ok_or(Fallback::OutOfBounds)?;
-        Ok(Self {
-            bytes,
-            root: word(header, 48) & POINTER_BITS,
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Fallback {
-    Disabled,
-    UnsupportedDevice,
-    UnsupportedNode,
-    UnsupportedHeader,
-    VisitedNode,
-    OutOfBounds,
-    InvalidGeometry,
-    TooManyNodes,
-    Empty,
-    MissingBottomLevel,
-    MetalBuildFailed,
-}
-
-#[derive(Default)]
-struct Geometry {
-    triangles: Vec<[[f32; 3]; 3]>,
-    nodes: Vec<u32>,
-}
-
-fn word(bytes: &[u8], index: usize) -> u32 {
-    u32::from_le_bytes(bytes[index..index + 4].try_into().unwrap())
-}
-
-fn walk(
-    snapshot: Snapshot<'_>,
-    mode: Mode,
-    mut leaf: impl FnMut(u32, &[u8]) -> Result<(), Fallback>,
-) -> Result<(), Fallback> {
-    let mut visited = HashSet::new();
-    let mut pending = vec![snapshot.root];
-    while let Some(ptr) = pending.pop() {
-        if visited.len() == MAX_NODES {
-            return Err(Fallback::TooManyNodes);
-        }
-        if !visited.insert(ptr) {
-            return Err(Fallback::VisitedNode);
-        }
-        let kind = (ptr & 7) as usize;
-        let len = match kind {
-            0..=4 => 64,
-            5 | 6 => 128,
-            _ => return Err(Fallback::UnsupportedNode),
-        };
-        let offset = (ptr & !7) as usize * 8;
-        if offset < NODE_UNIT {
-            return Err(Fallback::OutOfBounds);
-        }
-        let node = snapshot
-            .bytes
-            .get(offset..offset + len)
-            .ok_or(Fallback::OutOfBounds)?;
-        if !matches!(kind, 4 | 5) {
-            leaf(ptr, node)?;
-            continue;
-        }
-        for child in (0..4).rev() {
-            let next = word(node, child * 4);
-            // A sign bit marks an inactive child. Bits above the pointer belong to traversal.
-            if next as i32 <= 0 {
-                continue;
-            }
-            if mode == Mode::Check {
-                check_box(kind, node, child)?;
-            }
-            pending.push(next & POINTER_BITS);
-        }
-    }
-    Ok(())
-}
-
-fn decode(snapshot: Snapshot<'_>, mode: Mode) -> Result<Geometry, Fallback> {
-    let mut out = Geometry::default();
-    walk(snapshot, mode, |ptr, node| {
-        let indices = VERTICES
-            .get((ptr & 7) as usize)
-            .ok_or(Fallback::UnsupportedNode)?;
-        let tri =
-            indices.map(|v| std::array::from_fn(|a| f32::from_bits(word(node, v * 12 + a * 4))));
-        if !tri.iter().flatten().all(|v| v.is_finite()) {
-            return Err(Fallback::InvalidGeometry);
-        }
-        out.triangles.push(tri);
-        out.nodes.push(ptr);
-        Ok(())
-    })?;
-    if out.triangles.is_empty() {
-        return Err(Fallback::Empty);
-    }
-    Ok(out)
-}
-
-fn check_box(kind: usize, node: &[u8], child: usize) -> Result<(), Fallback> {
-    for axis in 0..3 {
-        let valid = if kind == 5 {
-            let start = 16 + child * 24 + axis * 4;
-            let lo = f32::from_bits(word(node, start));
-            let hi = f32::from_bits(word(node, start + 12));
-            lo.is_finite() && hi.is_finite() && lo <= hi
-        } else {
-            let start = 16 + child * 12;
-            let half = |i: usize| {
-                u16::from_le_bytes(node[start + i * 2..start + i * 2 + 2].try_into().unwrap())
-            };
-            let sort_key = |bits: u16| {
-                if bits & 0x7fff == 0 {
-                    0x8000
-                } else if bits & 0x8000 != 0 {
-                    !bits
-                } else {
-                    bits ^ 0x8000
-                }
-            };
-            let (lo, hi) = (half(axis), half(axis + 3));
-            [lo, hi].iter().all(|bits| bits & 0x7c00 != 0x7c00) && sort_key(lo) <= sort_key(hi)
-        };
-        if !valid {
-            return Err(Fallback::InvalidGeometry);
-        }
-    }
-    Ok(())
 }
 
 fn requested_mode() -> Result<Mode, Fallback> {
@@ -244,6 +83,8 @@ pub struct MetalBvh {
     pub structure: AccelerationStructure,
     /// A guest node pointer for each Metal primitive ID.
     pub primitive_nodes: Vec<u32>,
+    /// Axis-aligned bounds of the decoded triangles (min, max).
+    pub bounds: ([f32; 3], [f32; 3]),
     root: u32,
 }
 
@@ -271,7 +112,8 @@ impl<'a> BvhBuilder<'a> {
     pub fn build_bottom(&self, bytes: &[u8]) -> Result<MetalBvh, Fallback> {
         let snapshot = Snapshot::read(bytes, true)?;
         let root = snapshot.root;
-        let geometry = decode(snapshot, self.mode)?;
+        let geometry = bvh_decode::decode_bottom(snapshot, self.mode)?;
+        let bounds = bvh_decode::geometry_bounds(&geometry).ok_or(Fallback::Empty)?;
         let buffer = upload(&self.dev, &geometry.triangles)?;
         let triangles = MTLAccelerationStructureTriangleGeometryDescriptor::new();
         triangles.setVertexBuffer(Some(&buffer));
@@ -284,9 +126,11 @@ impl<'a> BvhBuilder<'a> {
         Ok(MetalBvh {
             structure,
             primitive_nodes: geometry.nodes,
+            bounds,
             root,
         })
     }
+
     /// Build from a completed TLAS snapshot. Resolve guest BLAS addresses in the same
     /// completed generation. A missing or incompatible BLAS refuses the entire build.
     pub fn build_top<'b>(
@@ -294,42 +138,27 @@ impl<'a> BvhBuilder<'a> {
         bytes: &[u8],
         resolve: impl Fn(u64) -> Option<&'b MetalBvh>,
     ) -> Result<MetalTlas, Fallback> {
-        let mut instances = Vec::new();
+        let instances = bvh_decode::decode_top(Snapshot::read(bytes, false)?, self.mode)?;
         let mut indices = HashMap::new();
         let mut children = Vec::new();
-        walk(Snapshot::read(bytes, false)?, self.mode, |ptr, node| {
-            if ptr & 7 != 6 {
-                return Err(Fallback::UnsupportedNode);
-            }
-            let address = u64::from(word(node, 60)) << 8;
-            let root = word(node, 56);
-            let child = resolve(address).ok_or(Fallback::MissingBottomLevel)?;
-            if child.root != root & POINTER_BITS
-                || root & (1 << 30) != 0
+        let mut records = Vec::with_capacity(instances.len());
+        let mut instance_nodes = Vec::with_capacity(instances.len());
+        for inst in &instances {
+            let child = resolve(inst.blas_address).ok_or(Fallback::MissingBottomLevel)?;
+            if child.root != inst.blas_root & POINTER_BITS
+                || inst.blas_root & (1 << 30) != 0
                 || !std::ptr::eq(&*child.structure.device(), &*self.dev)
             {
                 return Err(Fallback::MissingBottomLevel);
             }
-            let index = *indices.entry(address).or_insert_with(|| {
+            let index = *indices.entry(inst.blas_address).or_insert_with(|| {
                 let index = children.len() as u32;
                 children.push(child.structure.clone());
                 index
             });
-            let record = instance_record(node, index)?;
-            instances.push((word(node, 112), ptr, record));
-            Ok(())
-        })?;
-        if instances.is_empty() {
-            return Err(Fallback::Empty);
+            records.push(instance_record(inst, index)?);
+            instance_nodes.push(inst.ptr);
         }
-        instances.sort_unstable_by_key(|i| i.0);
-        if instances.windows(2).any(|w| w[0].0 == w[1].0) {
-            return Err(Fallback::InvalidGeometry);
-        }
-        let (instance_nodes, records): (Vec<_>, Vec<_>) = instances
-            .into_iter()
-            .map(|(_, node, record)| (node, record))
-            .unzip();
         let buf = upload(&self.dev, &records)?;
         let desc = MTLInstanceAccelerationStructureDescriptor::new();
         desc.setInstanceDescriptorType(MTLAccelerationStructureInstanceDescriptorType::UserID);
@@ -589,16 +418,10 @@ impl crate::metal::Metal {
 }
 
 fn instance_record(
-    node: &[u8],
+    inst: &Instance,
     acceleration_index: u32,
 ) -> Result<MTLAccelerationStructureUserIDInstanceDescriptor, Fallback> {
-    let transform: [f32; 12] = std::array::from_fn(|i| f32::from_bits(word(node, i * 4)));
-    if !transform.iter().all(|v| v.is_finite()) {
-        return Err(Fallback::InvalidGeometry);
-    }
-    let id_mask = word(node, 48);
-    let offset_flags = word(node, 52);
-    let options = MTLAccelerationStructureInstanceOptions::from_bits(offset_flags >> 24)
+    let options = MTLAccelerationStructureInstanceOptions::from_bits(inst.offset_flags >> 24)
         .ok_or(Fallback::UnsupportedNode)?;
     if options.contains(
         MTLAccelerationStructureInstanceOptions::Opaque
@@ -606,7 +429,9 @@ fn instance_record(
     ) {
         return Err(Fallback::InvalidGeometry);
     }
+    let transform = &inst.transform;
     Ok(MTLAccelerationStructureUserIDInstanceDescriptor {
+        // Xbox / D3D12 stores row-major 3×4; Metal's packed 4×3 is column-major of that.
         transformationMatrix: MTLPackedFloat4x3 {
             columns: std::array::from_fn(|i| MTLPackedFloat3 {
                 x: transform[i],
@@ -615,11 +440,18 @@ fn instance_record(
             }),
         },
         options,
-        mask: id_mask >> 24,
-        intersectionFunctionTableOffset: offset_flags & 0x00ff_ffff,
+        mask: inst.id_mask >> 24,
+        intersectionFunctionTableOffset: inst.offset_flags & 0x00ff_ffff,
         accelerationStructureIndex: acceleration_index,
-        userID: id_mask & 0x00ff_ffff,
+        userID: inst.id_mask & 0x00ff_ffff,
     })
+}
+
+/// `MTLResourceID` is a transparent u64 whose field is crate-private in `objc2-metal`.
+#[cfg(test)]
+fn resource_id(id: MTLResourceID) -> u64 {
+    // SAFETY: MTLResourceID is one u64 (`Encode`d as such).
+    unsafe { std::mem::transmute::<MTLResourceID, u64>(id) }
 }
 
 #[cfg(test)]
