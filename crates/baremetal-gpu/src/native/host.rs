@@ -5401,7 +5401,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // A batch's cache misses, decoded under one lock of the view table (#13), not one lock
         // and copy of the view per entry. Cache hits come first and need no view, as before:
         // most entries hit, so decoding them all cost more than the locks it saved.
-        let decode_typed = |h: &NativeHeap<B>, indices: &[usize], out: &mut Vec<PendingTyped>| {
+        let decode_typed = |h: &NativeHeap<B>, indices: &[usize], explicit: bool, out: &mut Vec<PendingTyped>| {
             out.clear();
             if indices.is_empty() {
                 return;
@@ -5412,17 +5412,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // Hoist mirror-cache borrow across this table's typed slots; publish after drop.
             let publish = super::inplace_entries::wanted();
             let mut hits = Vec::new();
+            let mut unread = Vec::new();
+            let read_record = |index: usize| -> Option<[u8; 12]> {
+                if index >= h.count {
+                    return Some([0; 12]);
+                }
+                let handle = h.start + index as u64 * step;
+                if loads {
+                    // SAFETY: `loads` came from `records_readable` over the whole heap.
+                    Some(unsafe { record_loaded(handle) })
+                } else {
+                    let (record, read) = record_read(handle);
+                    read.then_some(record)
+                }
+            };
             if self.cache_mirrors {
                 let cache = self.mirror_cache.borrow();
                 for &index in indices {
-                    let record = if index >= h.count {
-                        [0; 12]
-                    } else if loads {
-                        let handle = h.start + index as u64 * step;
-                        // SAFETY: `loads` came from `records_readable` over the whole heap.
-                        unsafe { record_loaded(handle) }
-                    } else {
-                        self.entry_record(h, index)
+                    let Some(record) = read_record(index) else {
+                        // Unreadable title memory: not promoted, and pending again for a later draw.
+                        unread.push(index);
+                        continue;
                     };
                     if self.cached_typed_with(
                         &cache,
@@ -5441,16 +5451,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             } else {
                 for &index in indices {
-                    let record = if index >= h.count {
-                        [0; 12]
-                    } else if loads {
-                        let handle = h.start + index as u64 * step;
-                        // SAFETY: `loads` came from `records_readable` over the whole heap.
-                        unsafe { record_loaded(handle) }
-                    } else {
-                        self.entry_record(h, index)
+                    let Some(record) = read_record(index) else {
+                        unread.push(index);
+                        continue;
                     };
                     out.push((index, record, None));
+                }
+            }
+            if !unread.is_empty() {
+                let mut pending = h.typed_pending.borrow_mut();
+                for index in unread {
+                    pending.set(index, true, explicit);
                 }
             }
             for (index, record) in hits {
@@ -5528,7 +5539,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             indices.clear();
             h.typed_pending.borrow_mut().drain_range(*at, end, &mut indices);
-            decode_typed(h, &indices, &mut decoded);
+            decode_typed(h, &indices, false, &mut decoded);
             for entry in decoded.drain(..) {
                 promote(h, entry);
             }
@@ -5542,7 +5553,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         {
             indices.clear();
             h.typed_pending.borrow_mut().drain_explicit(&mut indices);
-            decode_typed(h, &indices, &mut decoded);
+            decode_typed(h, &indices, true, &mut decoded);
             for entry in decoded.drain(..) {
                 promote(h, entry);
             }

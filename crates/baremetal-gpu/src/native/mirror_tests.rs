@@ -3368,6 +3368,57 @@ fn batch_sync_keeps_a_materialized_typed_slot_ordered() {
     }
 }
 
+/// A typed-buffer slot whose title memory cannot be read is not promoted, and stays pending: the
+/// promotion read is a guarded one, not a plain load (#528).
+#[test]
+fn typed_buffer_promotion_leaves_an_unreadable_slot_pending() {
+    use crate::descriptor::{View, record};
+    unsafe extern "C" {
+        fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+        fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+        fn munmap(addr: *mut u8, len: usize) -> i32;
+    }
+    const LEN: usize = 1 << 14; // one 16 KiB page
+    // SAFETY: an anonymous private mapping (PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON).
+    let memory = unsafe { mmap(std::ptr::null_mut(), LEN, 3, 0x1002, -1, 0) };
+    assert!(!memory.is_null() && memory as isize != -1);
+    let mut host = NativeHost::new(Recording::default());
+    // The plain-load path is on, so only `records_readable` keeps the read from faulting.
+    (host.dense_entries, host.record_loads) = (true, true);
+    host.memory().mapped(0x7000_0000, 65536, &PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None }, 0);
+    let heap = host.heap(HeapKind::Resource, memory as u64, 4).unwrap();
+    let handle = heap.start + 32;
+    let key = heap.start as usize;
+    host.register_buffer(key, 0x7000_0C04, 64);
+    let mut srv = [0; 10];
+    (srv[0], srv[1], srv[6]) = (41, 1, 4);
+    record(handle, View::Shader(key, Some(srv)));
+    assert!(host.mirror(handle).unwrap());
+    assert!(heap.typed_pending.borrow().contains(1), "a typed buffer view waits for promotion");
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    let before = host.backend.writes.get();
+    // SAFETY: the mapping made above, taken away whole.
+    assert_eq!(unsafe { mprotect(memory, LEN, 0) }, 0);
+    // The mirror above asked in this scope; a draw is a later preparation, which asks again.
+    host.prep_scope.set(host.prep_scope.get() + 1);
+    host.materialize_typed_buffers(&roots, None, None);
+    assert_eq!(host.backend.writes.get(), before, "nothing is promoted from unreadable memory");
+    assert_eq!(host.typed_views.get(), 0);
+    assert!(heap.typed_pending.borrow().contains(1), "the slot stays pending");
+    // Readable again in a later preparation (the answer is asked once a scope): the same slot
+    // is promoted by a later draw, through the plain load.
+    // SAFETY: as above (PROT_READ | PROT_WRITE).
+    assert_eq!(unsafe { mprotect(memory, LEN, 3) }, 0);
+    host.prep_scope.set(host.prep_scope.get() + 1);
+    host.materialize_typed_buffers(&roots, None, None);
+    assert_eq!(host.typed_views.get(), 1);
+    assert!(!heap.typed_pending.borrow().contains(1));
+    crate::descriptor::forget(key);
+    host.drop_heap(memory as u64);
+    // SAFETY: the mapping made above, which nothing else names.
+    assert_eq!(unsafe { munmap(memory, LEN) }, 0);
+}
+
 #[test]
 fn clean_tables_retry_mapping_failures_pending_resources_and_span_refresh() {
     use crate::descriptor::{View, record};
