@@ -85,9 +85,6 @@ fn push_descriptor_range(
     size: u64,
     writes: bool,
 ) -> Option<()> {
-    if texture == 0 && size > u64::from(u32::MAX) {
-        return None;
-    }
     let byte_len = size & 0xffff_ffff;
     if gpu == 0 {
         return if texture != 0 && writes { None } else { Some(()) };
