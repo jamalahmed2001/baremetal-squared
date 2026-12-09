@@ -128,7 +128,7 @@ struct Rt {
     image_of_pc: ImageOfPc,
     callback_context: CallbackContext,
     unresolved_caller: UnresolvedCount,
-    desc_install: DescInstall,
+    desc_install: Option<DescInstall>,
 }
 type ImageAdd = unsafe extern "C" fn(*mut u8, u64, *const c_void);
 type ImageOfPc = unsafe extern "C" fn(u64) -> u64;
@@ -172,8 +172,11 @@ pub fn set_fallback(f: unsafe extern "C" fn(*mut Cpu, u64)) -> Result<()> {
 /// destination and width in bytes. Needs a loaded host; call before any lifted code runs.
 pub fn install_desc_note(f: unsafe extern "C" fn(u64, u64)) -> Result<()> {
     let rt = RT.get().context("no host loaded")?;
+    let install = rt
+        .desc_install
+        .context("rt_desc_install not found in librt.dylib (rebuild lift with BAREMETAL_DESC_SITES=1)")?;
     // SAFETY: f has the RtDescNote signature (rt.h).
-    unsafe { (rt.desc_install)(Some(f)) };
+    unsafe { install(Some(f)) };
     Ok(())
 }
 
@@ -321,7 +324,9 @@ pub fn open(dylib: &Path) -> Result<()> {
             unresolved_caller: std::mem::transmute::<*mut c_void, UnresolvedCount>(sym(
                 "rt_unresolved_caller",
             )?),
-            desc_install: std::mem::transmute::<*mut c_void, DescInstall>(sym("rt_desc_install")?),
+            desc_install: sym("rt_desc_install")
+                .ok()
+                .map(|p| std::mem::transmute::<*mut c_void, DescInstall>(p)),
         }
     };
     if RT.set(rt).is_err() {
