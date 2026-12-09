@@ -159,6 +159,17 @@ fn held_once() -> Option<bool> {
     })
 }
 
+/// `BAREMETAL_BAKE_ONCE_A_FRAME`: 0 off; 1 held once/frame; ≥2 full bake once/frame (or on give-ups).
+pub(crate) fn bake_once_a_frame() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match baremetal_core::switches::BAKE_ONCE_A_FRAME.value().as_str() {
+        "1" => 1,
+        "2" | "frame" => 2,
+        "3" | "4" => 4,
+        _ => 0,
+    })
+}
+
 /// `BAREMETAL_ENSURE_MEMO`: `1` (unset) or `verify` (the full pass runs anyway and the misses are counted); `0` or `off` is off.
 fn ensure_memo_mode() -> Option<bool> {
     static MEMO: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
@@ -2392,8 +2403,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
     }
 
-    pub(crate) fn restore_bake_scan_scratch(&mut self, mut scan: HeapDrawScan<B>) {
-        scan.clear_reuse(self.host.memory(), scan.fast);
+    pub(crate) fn restore_bake_scan_scratch(&mut self, scan: HeapDrawScan<B>) {
+        // Cleared on the next `take_bake_scan_scratch` — avoid clearing large seen_* maps twice.
         self.bake_scan_scratch = Some(scan);
     }
 
@@ -2494,18 +2505,17 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.finish_heap_draw_scan(scan);
     }
 
-    /// Scans the held segments into `scan`. With `BAREMETAL_BAKE_RESCAN_AGE=N` a segment scanned
-    /// within the last `N` submissions is not read again (its constant buffers are what the scan
-    /// reads, and the title does not rewrite those while the GPU still has the list); the heap
-    /// indices found then are fed to the ensure step again, since the heap records and textures
-    /// they name do change between submissions. `=verify` also rescans and counts
-    /// (`bake_skip_missed`) the indices the cached ones lack.
+    /// Scans held segments into `scan`. `BAKE_RESCAN_AGE` / `BAKE_HELD_ONCE` cache hits; `=verify` counts misses.
+    /// `BAKE_ONCE_A_FRAME≥2`: visit directly (held segments are new each frame; the once-cache never hits).
     pub(crate) fn scan_held(&mut self, scan: &mut HeapDrawScan<B>) {
+        if bake_once_a_frame() >= 2 {
+            self.scan_held_in(scan, None, None, HeldHashMode::Legacy);
+            return;
+        }
         self.scan_held_in(scan, held_once(), rescan_age(), HeldHashMode::from_switch());
     }
 
-    /// [`Self::scan_held`] in the given modes. `BAREMETAL_BAKE_HELD_ONCE` keeps a segment's
-    /// result for up to [`HELD_ONCE_KEEP`] submissions while its dependencies match.
+    /// [`Self::scan_held`] in the given modes. `once=None, age=None` visits directly (no cache / hash).
     pub(crate) fn scan_held_in(&mut self, scan: &mut HeapDrawScan<B>, once: Option<bool>, age: Option<(u64, bool)>, hash_mode: HeldHashMode) {
         #[cfg(target_os = "macos")]
         let _t = ft::Timer::new(Metric::SyncNamedScanHeld);
@@ -2515,11 +2525,21 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let probe = once.is_none();
         let hash_mode = if probe { HeldHashMode::Legacy } else { hash_mode };
         let Some((age, verify)) = once.map(|verify| (HELD_ONCE_KEEP - 1, verify)).or(age) else {
+            let mut scanned = 0u64;
             for list in &rs.held {
+                if !list.has_heap_work() {
+                    continue;
+                }
+                scanned += 1;
                 scan.visit_native_list(self, list);
             }
             rs.held.clear();
             self.held_reval_scratch = rs;
+            #[cfg(target_os = "macos")]
+            {
+                ft::count(Metric::BakeHeldScanned, scanned);
+                ft::count(Metric::BakeHeldSkipped, 0);
+            }
             return;
         };
         let serial = self.sync_serial;

@@ -4639,6 +4639,189 @@ fn a_held_segment_is_scanned_once_and_its_indices_found_again() {
     drop(views);
 }
 
+/// Direct visit (`once=None`) finds the same indices as a cold `BAKE_HELD_ONCE` miss (`fresh_found`+absorb).
+#[test]
+fn scan_held_direct_matches_cold_held_once_miss() {
+    use super::super::textures::bake::{HeapDrawScan, HeldHashMode};
+    const CBV_BYTES: usize = 4096;
+    use crate::hold::Item;
+    use crate::native::list::{Binding, NativeList, View as ListView};
+    use baremetal_backend::resources::{Cull, RenderPipelineDesc, Topology, VertexAttr, VertexFormat, VertexStream};
+    use std::rc::Rc;
+
+    let Some((mut t, pool)) = budget_title() else { return };
+    let views = vec![0u32; 64];
+    let at = views.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 16).unwrap();
+    let attrs = [
+        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 0 },
+        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 8 },
+        VertexAttr { format: VertexFormat::Float4, slot: 0, offset: 16 },
+    ];
+    let pso = t
+        .host
+        .render_pipeline(&RenderPipelineDesc {
+            vs: &super::fixture("tri_vs"),
+            ps: Some(&super::fixture("tri_ps")),
+            attributes: &attrs,
+            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false, constant: false }],
+            color: &[Format::Rgba8Unorm],
+            cull: Cull::None,
+            ..Default::default()
+        })
+        .unwrap();
+    // Space CBs beyond CBV_BYTES so each segment's root CBV window is independent.
+    let want = [3u32, 5, 7, 11];
+    for (i, idx) in want.into_iter().enumerate() {
+        let mut cb = [0u8; 16];
+        cb[..4].copy_from_slice(&idx.to_le_bytes());
+        let va = 0xc000 + i * CBV_BYTES;
+        pool.write(va, &cb);
+        let mut list = NativeList::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_graphics_pipeline(&pso, Topology::Triangles);
+        list.set_graphics_binding(Some(Rc::new(Binding {
+            name: format!("held_direct_{i}").into(),
+            heap: true,
+            views: vec![(0, ListView::Cbv)],
+            ..Default::default()
+        })));
+        list.set_graphics_root_view(0, pool.va(va));
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        t.held.push(1, Item::Segment(Rc::new(list), Vec::new()));
+    }
+
+    let run = |t: &mut Title<baremetal_metal::metal::Metal>, once: Option<bool>| {
+        t.held_scanned.clear();
+        let mut scan = HeapDrawScan::new(t.host.memory());
+        t.scan_held_in(&mut scan, once, None, HeldHashMode::Legacy);
+        scan.found().0
+    };
+    let via_cache = run(&mut t, Some(false));
+    let via_direct = run(&mut t, None);
+    assert_eq!(via_direct, via_cache, "direct visit must match cold held-once miss");
+    assert_eq!(via_direct, want.map(|i| i as usize).to_vec());
+    drop(views);
+}
+
+/// Release microbench: cold held-once miss (hash+absorb) vs direct visit into scan.
+#[test]
+fn scan_held_direct_faster_than_cold_held_once_miss() {
+    use super::super::textures::bake::{HeapDrawScan, HeldHashMode};
+    use crate::hold::Item;
+    use crate::native::list::{Binding, NativeList, View as ListView};
+    use baremetal_backend::resources::{Cull, RenderPipelineDesc, Topology, VertexAttr, VertexFormat, VertexStream};
+    use std::hint::black_box;
+    use std::rc::Rc;
+    use std::time::Instant;
+
+    let Some((mut t, pool)) = budget_title() else { return };
+    let views = vec![0u32; 64];
+    let at = views.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 32).unwrap();
+    let attrs = [
+        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 0 },
+        VertexAttr { format: VertexFormat::Float2, slot: 0, offset: 8 },
+        VertexAttr { format: VertexFormat::Float4, slot: 0, offset: 16 },
+    ];
+    let pso = t
+        .host
+        .render_pipeline(&RenderPipelineDesc {
+            vs: &super::fixture("tri_vs"),
+            ps: Some(&super::fixture("tri_ps")),
+            attributes: &attrs,
+            streams: &[VertexStream { slot: 0, stride: 32, per_instance: false, constant: false }],
+            color: &[Format::Rgba8Unorm],
+            cull: Cull::None,
+            ..Default::default()
+        })
+        .unwrap();
+    const SEGS: usize = 41;
+    for i in 0..SEGS {
+        let mut cb = [0u8; 16];
+        cb[..4].copy_from_slice(&(3u32 + (i as u32 % 5)).to_le_bytes());
+        let va = 0xd000 + i * 0x100;
+        pool.write(va, &cb);
+        let mut list = NativeList::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_graphics_pipeline(&pso, Topology::Triangles);
+        list.set_graphics_binding(Some(Rc::new(Binding {
+            name: format!("held_bench_{i}").into(),
+            heap: true,
+            views: vec![(0, ListView::Cbv)],
+            ..Default::default()
+        })));
+        list.set_graphics_root_view(0, pool.va(va));
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        t.held.push(1, Item::Segment(Rc::new(list), Vec::new()));
+    }
+
+    let mut cache_ms = Vec::new();
+    let mut direct_ms = Vec::new();
+    for _ in 0..9 {
+        t.held_scanned.clear();
+        let mut scan = HeapDrawScan::new(t.host.memory());
+        let t0 = Instant::now();
+        t.scan_held_in(&mut scan, Some(false), None, HeldHashMode::Legacy);
+        cache_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        black_box(scan.found().0);
+
+        let mut scan = HeapDrawScan::new(t.host.memory());
+        let t0 = Instant::now();
+        t.scan_held_in(&mut scan, None, None, HeldHashMode::Legacy);
+        direct_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        black_box(scan.found().0);
+    }
+    cache_ms.sort_by(f64::total_cmp);
+    direct_ms.sort_by(f64::total_cmp);
+    let cache_med = cache_ms[4];
+    let direct_med = direct_ms[4];
+    eprintln!(
+        "BENCH scan_held {SEGS} segs: cold held-once miss median {cache_med:.3} ms; direct visit median {direct_med:.3} ms ({:.1}×)",
+        cache_med / direct_med.max(1e-9)
+    );
+    assert!(
+        direct_med <= cache_med * 1.05,
+        "direct visit should not be slower than cold held-once miss: direct={direct_med:.3} cache={cache_med:.3}"
+    );
+    drop(views);
+}
+
+#[test]
+fn resources_named_skips_view_lock_for_empty_foreign_and_inline_cbv() {
+    use crate::descriptor::{VIEW_LOCKS, View};
+    use crate::native::host::mirror_tests::Recording;
+    use crate::native::list::{Binding, NativeList, View as ListView};
+    use crate::native::memory::PoolTable;
+    use std::{rc::Rc, sync::Arc};
+
+    let memory = Arc::new(PoolTable::default());
+    let t = Title::new(Recording::default(), memory);
+    let mut slots = [0u32; 8 * 8];
+    let start = slots.as_mut_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, 8).unwrap();
+    // slot 0 empty; slot 1 foreign; slot 2 inline CBV — none may lock VIEWS.
+    slots[8] = u32::from_le_bytes(*b"XXXX");
+    let _keep_slots = &slots; // foreign tag must stay live through resources_named
+    crate::descriptor::record(start + 64, View::Constant(0x1000, 64));
+
+    let mut list = NativeList::default();
+    list.set_heaps(Some(&heap), None);
+    list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+    list.set_graphics_binding(Some(Rc::new(Binding {
+        table_entries: vec![(0, 8)],
+        views: vec![(0, ListView::Srv)],
+        ..Default::default()
+    })));
+    list.set_graphics_root_table(0, &heap, 0);
+    list.draw_instanced(3, 1, 0, 0).unwrap();
+
+    VIEW_LOCKS.with(|n| n.set(0));
+    let named = t.host.resources_named(std::iter::once(&list));
+    assert!(named.is_empty());
+    assert_eq!(VIEW_LOCKS.with(|n| n.get()), 0, "empty/foreign/vC must not lock VIEWS");
+}
+
 #[test]
 fn held_wide_hash_revalidates_table_records_and_buffers() {
     use crate::hold::Item;

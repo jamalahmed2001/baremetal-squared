@@ -57,6 +57,16 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         {
             let keys = scan(self);
             self.realize_names(&keys);
+            let fast = super::bake::scan_fast_mode() == super::bake::FastMode::On;
+            if fast {
+                // Same as a later cache hit under BAKE_SCAN_FAST: in_flight covers is_named; no clone.
+                let cached = &mut self.budget.frame_names;
+                cached.frame = frame;
+                cached.give_ups = give_ups;
+                cached.keys = keys;
+                cached.in_flight = true;
+                return HashSet::default();
+            }
             self.pin_names(&keys);
             let cached = &mut self.budget.frame_names;
             cached.frame = frame;

@@ -4841,11 +4841,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     // SAFETY: `readable` came from `records_readable` over the whole heap (32B resource slot).
                     let head = unsafe { (handle as *const [u8; 16]).read_volatile() };
                     let record: [u8; 12] = head[..12].try_into().expect("12 bytes");
-                    if !crate::descriptor::is_view_record(record) {
-                        continue;
-                    }
-                    // Inline CBVs name no texture; skip the view-table lock.
-                    if crate::descriptor::decode_inline_cbv_record(record).is_some() {
+                    // Only vVIE / vP name textures; empty, foreign, and inline vC never take VIEWS.
+                    if &record[..4] != b"vVIE" && &record[..2] != b"vP" {
                         continue;
                     }
                     if guest_on {
@@ -4871,7 +4868,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             for record in records.chunks_exact(step).filter(|r| r[..12] != [0; 12]) {
                 let record: [u8; 12] = record[..12].try_into().expect("12 bytes");
-                if crate::descriptor::decode_inline_cbv_record(record).is_some() {
+                // Only vVIE / vP name textures; skip empty, foreign, and inline vC before VIEWS.
+                if &record[..4] != b"vVIE" && &record[..2] != b"vP" {
                     continue;
                 }
                 let views = views.get_or_insert_with(crate::descriptor::view_records);

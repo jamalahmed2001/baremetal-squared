@@ -1162,20 +1162,25 @@ pub(super) fn build_segments(
 
 /// Scans `lists` and any held segments for texture names without cloning/merging `NativeList` segments.
 pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> baremetal_core::fast_hash::HashSet<usize> {
+    // Dedup (heap, at, end) across draws before reading records; readable flag kept from first insert.
     let mut tables = Vec::new();
+    let mut seen = baremetal_core::fast_hash::HashSet::default();
     let push_heap_table = |tables: &mut Vec<(u64, usize, usize, bool)>,
+                           seen: &mut baremetal_core::fast_hash::HashSet<(u64, usize, usize)>,
                            h: &Rc<NativeHeap<Metal>>,
                            slot: usize,
                            at: usize,
                            binding: Option<&Binding>| {
         if h.kind == baremetal_backend::resources::HeapKind::Resource {
             let span = super::host::NativeHost::table_span(h, slot, at, binding);
-            if !span.is_empty() {
+            if !span.is_empty() && seen.insert((h.start, span.start, span.end)) {
                 tables.push((h.start, span.start, span.end, t.host.records_readable_heap(h)));
             }
         }
     };
-    let push_list_cmds = |tables: &mut Vec<(u64, usize, usize, bool)>, list: &super::list::NativeList<Metal>| {
+    let push_list_cmds = |tables: &mut Vec<(u64, usize, usize, bool)>,
+                          seen: &mut baremetal_core::fast_hash::HashSet<(u64, usize, usize)>,
+                          list: &super::list::NativeList<Metal>| {
         for cmd in &list.cmds {
             let (root, binding) = match cmd {
                 Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
@@ -1184,16 +1189,16 @@ pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> barem
             };
             for (slot, r) in root.iter().enumerate() {
                 if let Some(Root::Table(h, at)) = r {
-                    push_heap_table(tables, h, slot, *at, binding);
+                    push_heap_table(tables, seen, h, slot, *at, binding);
                 }
             }
         }
     };
     lists.each(|l| {
         for (seg_list, _) in &l.done {
-            push_list_cmds(&mut tables, seg_list);
+            push_list_cmds(&mut tables, &mut seen, seg_list);
         }
-        push_list_cmds(&mut tables, &l.list);
+        push_list_cmds(&mut tables, &mut seen, &l.list);
         for (_, _, fcmd) in &l.fast.cmds {
             let (roots, binding) = match fcmd {
                 FastCmd::Draw { pipe, roots, .. } => {
@@ -1207,13 +1212,13 @@ pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> barem
             for (slot, &entry) in l.fast.root_entries[roots.range()].iter().enumerate() {
                 if let FastRootEntry::Table(th_slot, at) = entry {
                     let h = l.fast.heaps[th_slot as usize].get(t);
-                    push_heap_table(&mut tables, h, slot, at, binding);
+                    push_heap_table(&mut tables, &mut seen, h, slot, at, binding);
                 }
             }
         }
     });
     for list in t.held.segments() {
-        push_list_cmds(&mut tables, list);
+        push_list_cmds(&mut tables, &mut seen, list);
     }
     t.host.resources_named_from_tables(tables)
 }
@@ -1224,15 +1229,7 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
     if !super::textures::switch::on(super::textures::switch::BAKE_SOURCES) {
         return;
     }
-    let bake_once = {
-        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-        *MODE.get_or_init(|| match baremetal_core::switches::BAKE_ONCE_A_FRAME.value().as_str() {
-            "1" => 1,
-            "2" | "frame" => 2,
-            "3" | "4" => 4,
-            _ => 0,
-        })
-    };
+    let bake_once = super::textures::bake::bake_once_a_frame();
     let mut skip_held = false;
     if bake_once != 0 {
         static LAST: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((u64::MAX, u64::MAX));
