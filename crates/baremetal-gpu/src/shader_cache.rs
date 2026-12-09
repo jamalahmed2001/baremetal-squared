@@ -346,6 +346,7 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         rect_list: false,
         copy_params: [0; 32],
         bvh_no_hit: false,
+        hw_rt: false,
         builder_fenced: false,
         builder_coherent: false,
         shadow_occlusion: false,
@@ -527,6 +528,7 @@ fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
         heap,
         heap_writes,
         view_marks,
+        uses_hw_rt,
         splits,
         table_entries,
     } = s;
@@ -578,7 +580,8 @@ fn encode(translation: &Result<HostShader, String>) -> Vec<u8> {
             | u32::from(*view_addresses) << 2
             | u32::from(*heap) << 3
             | u32::from(*heap_writes) << 4
-            | u32::from(*view_marks) << 5,
+            | u32::from(*view_marks) << 5
+            | u32::from(*uses_hw_rt) << 6,
     );
     word(&mut out, splits.len() as u32);
     for &(a, b) in splits {
@@ -689,6 +692,7 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
         heap: memory & 8 != 0,
         heap_writes: memory & 16 != 0,
         view_marks: memory & 32 != 0,
+        uses_hw_rt: memory & 64 != 0,
     }))
 }
 
@@ -724,6 +728,7 @@ mod tests {
             heap: true,
             heap_writes: true,
             view_marks: true,
+            uses_hw_rt: false,
         }
     }
 

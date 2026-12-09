@@ -515,12 +515,13 @@ fn compute_key(shader: &HostShader) -> [u8; 32] {
         heap,
         heap_writes,
         view_marks,
+        uses_hw_rt,
         splits,
         table_entries,
     } = shader;
     let mut h = blake3::Hasher::new();
     h.update(dxil);
-    h.update(format!("{stage:?} {user_data:?} {samplers:?} {static_samplers:?} {root_cbvs:?} {root_srvs:?} {root_uavs:?} {memory} {memory_writes} {view_addresses} {heap} {heap_writes} {view_marks} {splits:?} {table_entries:?}").as_bytes());
+    h.update(format!("{stage:?} {user_data:?} {samplers:?} {static_samplers:?} {root_cbvs:?} {root_srvs:?} {root_uavs:?} {memory} {memory_writes} {view_addresses} {heap} {heap_writes} {view_marks} {uses_hw_rt} {splits:?} {table_entries:?}").as_bytes());
     *h.finalize().as_bytes()
 }
 
