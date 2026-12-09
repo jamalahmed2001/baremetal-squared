@@ -10,6 +10,7 @@
 //! forward per method; this crate does not depend on `baremetal-hle`.
 
 use super::addr::{ADDRESS_LIMIT, Mapping, PAGE, PageChange};
+use baremetal_backend::guest_descriptor::PoolMapEntry;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 #[cfg(target_os = "macos")]
@@ -176,6 +177,8 @@ pub struct PoolTable {
     /// changes of the table, and each walks every mapping the view spans (`mir_resolve` about
     /// 50 ms a frame).
     signatures: Mutex<(u64, baremetal_core::fast_hash::HashMap<(usize, usize), Option<u64>>)>,
+    /// Sorted coalesced GPU pool map for descriptor translate; rebuilt when `generation` changes.
+    gpu_map: Mutex<(u64, Vec<PoolMapEntry>)>,
     published_generation: std::sync::atomic::AtomicU64,
     #[cfg(target_os = "macos")]
     mapping_hull: [std::sync::atomic::AtomicUsize; 2],
@@ -478,6 +481,53 @@ impl PoolTable {
     /// [`PoolTable::mappings`] is current for.
     pub fn generation(&self) -> u64 {
         self.generation_published()
+    }
+
+    /// Sorted, non-overlapping title runs for GPU descriptor translate.
+    /// `resolve_gpu(pool_id)` returns the Metal GPU VA of that pool buffer's base, or `None` to omit.
+    /// Cached by [`Self::generation`]; rebuilt only when pools map/unmap.
+    pub fn gpu_map_entries(&self, mut resolve_gpu: impl FnMut(usize) -> Option<u64>) -> Vec<PoolMapEntry> {
+        let generation = self.generation();
+        {
+            let cache = self.gpu_map.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.0 == generation {
+                return cache.1.clone();
+            }
+        }
+        let built = {
+            let g = self.read();
+            let mut out: Vec<PoolMapEntry> = Vec::new();
+            for (&at, m) in &g.maps {
+                if m.len == 0 || !g.pools.contains_key(&m.pool) {
+                    continue;
+                }
+                let Some(gpu_base) = resolve_gpu(m.pool) else {
+                    continue;
+                };
+                let title_va = at as u64;
+                let len = m.len as u64;
+                let metal_gpu_va = gpu_base + m.offset as u64;
+                if let Some(last) = out.last_mut() {
+                    let last_end = last.title_va + last.len;
+                    let last_gpu_end = last.metal_gpu_va + last.len;
+                    if last_end == title_va && last_gpu_end == metal_gpu_va {
+                        last.len += len;
+                        continue;
+                    }
+                }
+                out.push(PoolMapEntry {
+                    title_va,
+                    len,
+                    metal_gpu_va,
+                });
+            }
+            out
+        };
+        let mut cache = self.gpu_map.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.0 != generation {
+            *cache = (generation, built.clone());
+        }
+        built
     }
 
     /// The title ranges whose mappings changed after generation `since` (merged, sorted), or
@@ -1176,6 +1226,72 @@ mod tests {
             Some(ResolvedPrefix::Linear(p, (0x1000_0000 + 0x4_1000) as *const u8))
         );
         assert_eq!(t.resolve_prefix(0x7002_0000, 0x100), None);
+    }
+
+    #[test]
+    fn gpu_map_entries_sorted_non_overlapping_and_updates_on_map_unmap() {
+        let t = PoolTable::default();
+        assert!(t.gpu_map_entries(|_| Some(0xB000_0000)).is_empty());
+
+        let p = pool(1);
+        let q = pool(2);
+        t.pool_created(&p);
+        t.pool_created(&q);
+        let gpu = |id: usize| Some(0xB000_0000 + id as u64 * 0x1000_0000);
+
+        for i in 0..3 {
+            t.mapped(0x7000_0000 + i * 0x1_0000, 0x1_0000, &p, 0x4_0000 + i * 0x1_0000);
+        }
+        let mut resolves = 0u32;
+        let entries = t.gpu_map_entries(|id| {
+            resolves += 1;
+            gpu(id)
+        });
+        assert!(resolves >= 1);
+        let after_build = resolves;
+        assert_eq!(
+            entries,
+            vec![PoolMapEntry {
+                title_va: 0x7000_0000,
+                len: 0x3_0000,
+                metal_gpu_va: gpu(1).unwrap() + 0x4_0000,
+            }]
+        );
+        let again = t.gpu_map_entries(|id| {
+            resolves += 1;
+            gpu(id)
+        });
+        assert_eq!(resolves, after_build);
+        assert_eq!(again, entries);
+
+        t.mapped(0x7004_0000, 0x1_0000, &q, 0);
+        let after_gap = t.gpu_map_entries(gpu);
+        assert_eq!(after_gap.len(), 2);
+        assert!(after_gap[0].title_va < after_gap[1].title_va);
+        assert_eq!(after_gap[0].title_va + after_gap[0].len, 0x7003_0000);
+        assert_eq!(after_gap[1].title_va, 0x7004_0000);
+        assert_eq!(after_gap[1].metal_gpu_va, gpu(2).unwrap());
+
+        t.mapped(0x7003_0000, 0x1_0000, &p, 0x9_0000);
+        let split = t.gpu_map_entries(gpu);
+        assert!(split.windows(2).all(|w| w[0].title_va + w[0].len <= w[1].title_va));
+        assert!(split.iter().any(|e| e.title_va == 0x7003_0000 && e.metal_gpu_va == gpu(1).unwrap() + 0x9_0000));
+
+        t.unmapped(0x7000_0000, 0x5_0000);
+        let cleared = t.gpu_map_entries(gpu);
+        assert!(cleared.is_empty() || cleared.iter().all(|e| e.title_va >= 0x7005_0000));
+
+        t.mapped(0x7100_0000, 0x1000, &p, 0);
+        t.mapped(0x7200_0000, 0x1000, &q, 0);
+        let only_q = t.gpu_map_entries(|id| (id == 2).then_some(0xC000_0000));
+        assert_eq!(
+            only_q,
+            vec![PoolMapEntry {
+                title_va: 0x7200_0000,
+                len: 0x1000,
+                metal_gpu_va: 0xC000_0000,
+            }]
+        );
     }
 }
 

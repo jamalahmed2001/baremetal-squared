@@ -301,6 +301,8 @@ mod guest_descriptors;
 pub(super) use guest_descriptors::GuestHeap;
 use guest_descriptors::{GuestClaim, Slot as GuestSlot};
 use super::command_verify::PrepMode;
+#[path = "gpu_desc_translate.rs"]
+mod gpu_desc_translate;
 
 /// Host-side identity for an inplace title slot (resource version stays off the title heap).
 struct InplaceKeep<D> {
@@ -357,6 +359,7 @@ pub struct NativeHost<B: DescriptorBackend> {
     pool_map_signature: mirror_cache::PrepMode,
     descriptor_batch: descriptor_batch::Mode,
     guest_mode: PrepMode,
+    gpu_desc_translate: PrepMode,
     guest_stale: RefCell<Vec<usize>>,
     guest_clear: RefCell<Vec<usize>>,
     /// Scratch for remirror index materialization / parallel pre-filter candidates.
@@ -1253,6 +1256,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             guest_mode: crate::descriptor::guest_mode(),
             #[cfg(not(target_os = "macos"))]
             guest_mode: PrepMode::Off,
+            gpu_desc_translate: gpu_desc_translate::mode(),
             guest_stale: RefCell::default(),
             guest_clear: RefCell::default(),
             remirror_candidates: RefCell::default(),
@@ -3237,6 +3241,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn set_guest_mode_on_for_tests(&mut self) {
         self.guest_mode = PrepMode::On;
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn set_gpu_desc_translate_for_tests(&mut self, mode: PrepMode) {
+        self.gpu_desc_translate = mode;
     }
 
     #[cfg(target_os = "macos")]
@@ -6127,9 +6136,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     for &(index, _, _) in &quick {
                         note_miss(index);
                     }
-                    self.run_quick(h, &quick, &views, (pool_gen, classified), mode, promote_typed, |(index, record, kind)| {
+                    // Stage-2: queue GPU translate for CBV/null/foreign before CPU remirror writes.
+                    self.gpu_desc_stage_on(h, &quick);
+                    let exact = self.run_quick(h, &quick, &views, (pool_gen, classified), mode, promote_typed, |(index, record, kind)| {
                         mirror_entry(index, record, true, kind, classified);
-                    }).unwrap_or(end)
+                    }).unwrap_or(end);
+                    self.gpu_desc_verify_after(h, &quick);
+                    exact
                 };
                 checked += (exact_from - *at) as u64;
                 self.quick.replace(quick);
@@ -9834,3 +9847,7 @@ mod tests {
 #[cfg(all(test, target_os = "macos"))]
 #[path = "mirror_tests.rs"]
 pub(super) mod mirror_tests;
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "gpu_desc_translate_tests.rs"]
+mod gpu_desc_translate_tests;
