@@ -189,6 +189,10 @@ pub struct BvhMetalCache {
     bottom_generation: HashMap<u64, u64>,
     top: HashMap<(u64, u64), MetalTlas>,
     top_generation: HashMap<u64, u64>,
+    /// Most recently inserted TLAS key (for `BAREMETAL_HW_RT` encoder bind).
+    latest_top: Option<(u64, u64)>,
+    /// Zero-instance TLAS so Metal never sees a null `gpuResourceID` before the first rebuild.
+    empty_top: Option<MetalTlas>,
     built: u64,
     cached: u64,
     fallback_reason: Option<Fallback>,
@@ -332,8 +336,32 @@ impl BvhMetalCache {
         };
         self.built += 1;
         self.top.insert(key, tlas);
+        self.latest_top = Some(key);
         self.maybe_log(mode);
         Ok(self.top.get(&key).expect("just inserted"))
+    }
+
+    /// Latest built TLAS, or a once-built empty 0-instance TLAS (never a null resource ID).
+    pub fn tlas_for_bind<'a>(
+        &'a mut self,
+        queue: &CommandQueue,
+    ) -> Result<&'a MetalTlas, Fallback> {
+        if let Some(key) = self.latest_top
+            && self.top.contains_key(&key)
+        {
+            return Ok(self.top.get(&key).expect("contains"));
+        }
+        if self.empty_top.is_none() {
+            self.empty_top = Some(empty_tlas(queue)?);
+        }
+        Ok(self.empty_top.as_ref().expect("just set"))
+    }
+
+    /// Test/helper: remember a built TLAS as the latest bind target.
+    pub fn set_latest_tlas(&mut self, guest_va: u64, content_hash: u64, tlas: MetalTlas) {
+        let key = (guest_va, content_hash);
+        self.top.insert(key, tlas);
+        self.latest_top = Some(key);
     }
 
     fn maybe_log(&mut self, mode: Mode) {
@@ -379,6 +407,27 @@ pub fn live_enabled() -> bool {
 }
 
 impl crate::metal::Metal {
+    /// TLAS (or empty fallback) for `BAREMETAL_HW_RT` encoder bind: structure + resident BLASes.
+    pub(crate) fn hw_rt_tlas_bind(
+        &self,
+    ) -> Option<(AccelerationStructure, Vec<AccelerationStructure>)> {
+        let mut cache = self.bvh_metal.borrow_mut();
+        if let Some(key) = cache.latest_top
+            && let Some(tlas) = cache.top.get(&key)
+        {
+            return Some((tlas.structure.clone(), tlas.children.clone()));
+        }
+        if cache.empty_top.is_none() {
+            let queue = self.dev.newCommandQueue()?;
+            match empty_tlas(&queue) {
+                Ok(tlas) => cache.empty_top = Some(tlas),
+                Err(_) => return None,
+            }
+        }
+        let tlas = cache.empty_top.as_ref()?;
+        Some((tlas.structure.clone(), tlas.children.clone()))
+    }
+
     /// Opt-in rebuild of a completed BLAS snapshot into a cached Metal acceleration structure.
     /// Returns [`Fallback::Disabled`] immediately when the switches are off.
     pub fn rebuild_bvh_snapshot(
@@ -415,6 +464,25 @@ impl crate::metal::Metal {
             .rebuild_top(&queue.0, guest_va, content_hash, bytes, blas_hash)
             .map(|tlas| tlas.structure.clone())
     }
+}
+
+fn empty_tlas(queue: &CommandQueue) -> Result<MetalTlas, Fallback> {
+    let dev = queue.device();
+    if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
+        return Err(Fallback::UnsupportedDevice);
+    }
+    let desc = MTLInstanceAccelerationStructureDescriptor::new();
+    desc.setInstanceDescriptorType(MTLAccelerationStructureInstanceDescriptorType::UserID);
+    desc.setInstanceCount(0);
+    desc.setInstancedAccelerationStructures(Some(&NSArray::from_slice(
+        &[] as &[&ProtocolObject<dyn MTLAccelerationStructure>],
+    )));
+    let structure = finish(queue, &dev, &desc)?;
+    Ok(MetalTlas {
+        structure,
+        instance_nodes: Vec::new(),
+        children: Vec::new(),
+    })
 }
 
 fn instance_record(
@@ -457,3 +525,7 @@ fn resource_id(id: MTLResourceID) -> u64 {
 #[cfg(test)]
 #[path = "bvh_metal_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "hw_rt_tests.rs"]
+mod hw_rt_tests;

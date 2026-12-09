@@ -532,6 +532,10 @@ pub struct Pipeline(
     pub(crate) Option<crate::gfx::StaticSamplers>,
     /// Whether the converter checks accesses against the buffer descriptor's length.
     pub(crate) bool,
+    /// Hardware RayQuery path: encoder patches TLAS `gpuResourceID` + `useResource`.
+    pub(crate) bool,
+    /// Byte offset of `USER_HW_RT_TLAS` in the root argument block.
+    pub(crate) Option<u32>,
 );
 
 /// A wrapped range of title memory.
@@ -1648,7 +1652,13 @@ impl ComputeBackend for Metal {
     }
 
     fn create_compute_pipeline(&self, dxil: &[u8]) -> Result<Pipeline, String> {
-        Ok(Pipeline(self.compiler()?.compute(dxil, None)?, self.static_samplers(None)?, false))
+        Ok(Pipeline(
+            self.compiler()?.compute(dxil, None)?,
+            self.static_samplers(None)?,
+            false,
+            false,
+            None,
+        ))
     }
 
     fn create_compute_pipeline_with(
@@ -1656,7 +1666,13 @@ impl ComputeBackend for Metal {
         dxil: &[u8],
         layout: &RootLayout,
     ) -> Result<Pipeline, String> {
-        Ok(Pipeline(self.compiler()?.compute(dxil, Some(layout))?, self.static_samplers(Some(layout))?, layout.bounds_checked))
+        Ok(Pipeline(
+            self.compiler()?.compute(dxil, Some(layout))?,
+            self.static_samplers(Some(layout))?,
+            layout.bounds_checked,
+            layout.uses_hw_rt,
+            layout.tlas_root_offset,
+        ))
     }
 
     /// Converted and compiled on a `pipeline-compile` thread, so pipelines put off past `wait`
@@ -1671,7 +1687,16 @@ impl ComputeBackend for Metal {
             let (compiler, dxil, layout) = (self.compiler()?, dxil.to_vec(), layout.cloned());
             Ok(move || compiler.compute(&dxil, layout.as_ref()))
         })?;
-        made.map(|state| Ok(Pipeline(state?, self.static_samplers(layout)?, layout.is_some_and(|l| l.bounds_checked)))).transpose()
+        made.map(|state| {
+            Ok(Pipeline(
+                state?,
+                self.static_samplers(layout)?,
+                layout.is_some_and(|l| l.bounds_checked),
+                layout.is_some_and(|l| l.uses_hw_rt),
+                layout.and_then(|l| l.tlas_root_offset),
+            ))
+        })
+        .transpose()
     }
 
     fn submit(&self, queue: &Queue, work: &Submission<'_, Self>) -> Result<(), String> {

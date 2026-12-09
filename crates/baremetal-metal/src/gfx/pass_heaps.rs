@@ -257,6 +257,8 @@ mod tests {
                 .unwrap(),
             None,
             false,
+            false,
+            None,
         );
         let desc = MTLRenderPipelineDescriptor::new();
         desc.setVertexFunction(Some(&function("fullscreen")));
@@ -278,6 +280,8 @@ mod tests {
             object_static: None,
             vs_static: None,
             ps_static: None,
+            uses_hw_rt: false,
+            tlas_root_offset: None,
             merged: std::cell::OnceCell::new(),
         };
         let range = [HeapRange {

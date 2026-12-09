@@ -450,10 +450,18 @@ mod tests {
         ).unwrap();
         let function = library.newFunctionWithName(&NSString::from_str("no_work")).unwrap();
         let pipeline = crate::metal::Pipeline(
-            metal.dev.newComputePipelineStateWithFunction_error(&function).unwrap(), Option::None, true,
+            metal.dev.newComputePipelineStateWithFunction_error(&function).unwrap(),
+            Option::None,
+            true,
+            false,
+            Option::<u32>::None,
         );
         let pipeline2 = crate::metal::Pipeline(
-            metal.dev.newComputePipelineStateWithFunction_error(&function).unwrap(), Option::None, true,
+            metal.dev.newComputePipelineStateWithFunction_error(&function).unwrap(),
+            Option::None,
+            true,
+            false,
+            Option::<u32>::None,
         );
         let ranges = [HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false }];
         let dispatch = || Dispatch {

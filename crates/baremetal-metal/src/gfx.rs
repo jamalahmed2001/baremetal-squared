@@ -1140,6 +1140,10 @@ pub struct RenderPipeline {
     /// Each stage's static samplers, which the stage's argument buffer points at.
     vs_static: Option<StaticSamplers>,
     ps_static: Option<StaticSamplers>,
+    /// Hardware RayQuery path (`BAREMETAL_HW_RT=1`).
+    uses_hw_rt: bool,
+    /// Byte offset of `USER_HW_RT_TLAS` in the root argument block.
+    tlas_root_offset: Option<u32>,
     /// `BAREMETAL_MERGE_DRAWS`: optional merged-draw variant of a mesh pipeline (`OnceCell` so
     /// cached `Rc<RenderPipeline>` handles attach once and never re-translate; `Arc` so cloning
     /// into `OwnedPassPacket` is one refcount bump instead of recursive Box clones).
@@ -1159,6 +1163,8 @@ impl Clone for RenderPipeline {
             object_static: self.object_static.clone(),
             vs_static: self.vs_static.clone(),
             ps_static: self.ps_static.clone(),
+            uses_hw_rt: self.uses_hw_rt,
+            tlas_root_offset: self.tlas_root_offset,
             // Capture any attached merged-draw variant via cheap Arc::clone.
             merged: {
                 let cell = std::cell::OnceCell::new();
@@ -2276,12 +2282,36 @@ impl Metal {
         }))
     }
 
+    /// Patch TLAS `gpuResourceID` into root args and name the structures for residency.
+    fn use_hw_rt_tlas_compute(
+        &self,
+        e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        root_scratch: &mut Vec<u8>,
+        tlas_root_offset: u32,
+    ) {
+        let Some((tlas, children)) = self.hw_rt_tlas_bind() else {
+            return;
+        };
+        let id = resource_id(tlas.gpuResourceID());
+        let offset = tlas_root_offset as usize;
+        if root_scratch.len() < offset + 8 {
+            root_scratch.resize(offset + 8, 0);
+        }
+        root_scratch[offset..offset + 8].copy_from_slice(&id.to_le_bytes());
+        e.useResource_usage(ProtocolObject::from_ref(&*tlas), MTLResourceUsage::Read);
+        for child in &children {
+            e.useResource_usage(ProtocolObject::from_ref(&**child), MTLResourceUsage::Read);
+        }
+    }
+
     fn bind_root_compute<'a>(
         &self,
         e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         root: &'a RootArgs,
         heaps: EncoderHeaps<'_>,
         statics: Option<&StaticSamplers>,
+        uses_hw_rt: bool,
+        tlas_root_offset: Option<u32>,
         bound_heaps: &mut [Option<usize>; 2],
         bound_static: &mut Option<usize>,
         held: &mut Held,
@@ -2294,14 +2324,36 @@ impl Metal {
                 // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
                 unsafe { e.setBytes_length_atIndex(ptr, len, ARGUMENT_BUFFER) };
             });
+            if uses_hw_rt
+                && let Some(offset) = tlas_root_offset
+            {
+                // Replay already uploaded bytes; still name AS residency.
+                if let Some((tlas, children)) = self.hw_rt_tlas_bind() {
+                    e.useResource_usage(ProtocolObject::from_ref(&*tlas), MTLResourceUsage::Read);
+                    for child in &children {
+                        e.useResource_usage(ProtocolObject::from_ref(&**child), MTLResourceUsage::Read);
+                    }
+                    let _ = offset;
+                }
+            }
         } else {
-            let root = StaticSamplers::args_into(statics, &root.0, root_scratch);
-            if !root.is_empty() && held.args_changed(0, root) {
+            // Always copy into a local so HW-RT can patch without aliasing `root_scratch`.
+            let mut bytes = StaticSamplers::args_into(statics, &root.0, root_scratch).to_vec();
+            if uses_hw_rt
+                && let Some(offset) = tlas_root_offset
+            {
+                root_scratch.clear();
+                root_scratch.extend_from_slice(&bytes);
+                self.use_hw_rt_tlas_compute(e, root_scratch, offset);
+                bytes.clear();
+                bytes.extend_from_slice(root_scratch);
+            }
+            if !bytes.is_empty() && held.args_changed(0, &bytes) {
                 // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
                 unsafe {
                     e.setBytes_length_atIndex(
-                        NonNull::new(root.as_ptr().cast_mut().cast()).unwrap(),
-                        root.len(),
+                        NonNull::new(bytes.as_ptr().cast_mut().cast()).unwrap(),
+                        bytes.len(),
                         ARGUMENT_BUFFER,
                     )
                 };
@@ -2419,6 +2471,27 @@ impl Metal {
                         e.setVertexBuffer_offset_atIndex(Some(h.buffer()), 0, slot);
                     }
                     e.setFragmentBuffer_offset_atIndex(Some(h.buffer()), 0, slot);
+                }
+            }
+        }
+        if pipeline.uses_hw_rt
+            && let Some(offset) = pipeline.tlas_root_offset
+        {
+            let stages = producer_stages(mesh) | MTLRenderStages::Fragment;
+            // Bytes already uploaded; still name the TLAS for residency.
+            let _ = offset;
+            if let Some((tlas, children)) = self.hw_rt_tlas_bind() {
+                e.useResource_usage_stages(
+                    ProtocolObject::from_ref(&*tlas),
+                    MTLResourceUsage::Read,
+                    stages,
+                );
+                for child in &children {
+                    e.useResource_usage_stages(
+                        ProtocolObject::from_ref(&**child),
+                        MTLResourceUsage::Read,
+                        stages,
+                    );
                 }
             }
         }
@@ -4257,6 +4330,15 @@ impl Metal {
             // Metal has no mode for both: such a pipeline's draws are not encoded.
             Cull::All => None,
         };
+        let vs_layout = d.mesh.as_ref().map_or(d.vs_layout, |m| m.layout);
+        let uses_hw_rt = [vs_layout, d.ps_layout]
+            .into_iter()
+            .flatten()
+            .any(|l| l.uses_hw_rt);
+        let tlas_root_offset = [vs_layout, d.ps_layout]
+            .into_iter()
+            .flatten()
+            .find_map(|l| l.tlas_root_offset);
         Ok(RenderPipeline {
             pso,
             depth,
@@ -4266,7 +4348,7 @@ impl Metal {
             // (A mesh pipeline is not given the pass's sample count: it stays a pipeline with targets.)
             targetless: is_targetless(mesh.is_some(), d.color.is_empty(), d.depth.is_none()),
             mesh,
-            vs_static: self.static_samplers(d.mesh.as_ref().map_or(d.vs_layout, |m| m.layout))?,
+            vs_static: self.static_samplers(vs_layout)?,
             object_static: match d.mesh.as_ref().filter(|m| m.amplification.is_some()) {
                 Some(m) => self.static_samplers(m.amplification_layout)?,
                 None => None,
@@ -4276,6 +4358,8 @@ impl Metal {
             } else {
                 None
             },
+            uses_hw_rt,
+            tlas_root_offset,
             merged: std::cell::OnceCell::new(),
         })
     }
@@ -6427,7 +6511,19 @@ impl Metal {
             if set_if_changed(&mut last_heaps, heaps.key()) {
                 self.keep_heaps_for_buffer(cb, heaps, attached_heaps)?;
             }
-            self.bind_root_compute(&e, &d.root, heaps, d.pipeline.1.as_ref(), &mut bound_heaps, &mut bound_static, &mut held, &mut roots, root_scratch);
+            self.bind_root_compute(
+                &e,
+                &d.root,
+                heaps,
+                d.pipeline.1.as_ref(),
+                d.pipeline.3,
+                d.pipeline.4,
+                &mut bound_heaps,
+                &mut bound_static,
+                &mut held,
+                &mut roots,
+                root_scratch,
+            );
             for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
                 let r = ProtocolObject::from_ref(&*b.buf);
                 if held.use_changed(r, (MTLResourceUsage::Read | MTLResourceUsage::Write).0, 0) {
@@ -7856,6 +7952,8 @@ mod render_target_tests {
             object_static: None,
             vs_static: None,
             ps_static: None,
+            uses_hw_rt: false,
+            tlas_root_offset: None,
             merged: std::cell::OnceCell::new(),
         }
     }
@@ -8334,6 +8432,8 @@ mod rr_frag_wait_tests {
             object_static: None,
             vs_static: None,
             ps_static: None,
+            uses_hw_rt: false,
+            tlas_root_offset: None,
             merged: std::cell::OnceCell::new(),
         }
     }

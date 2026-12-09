@@ -353,6 +353,8 @@ fn fused_compute_pass_observes_translated_guest_descriptor() {
         metal.dev.newComputePipelineStateWithFunction_error(&function).unwrap(),
         None,
         true,
+        false,
+        None,
     );
     let (out_buf, out_ptr) = metal.host_buffer(16).unwrap();
     let out_gpu = metal.gpu_address(&out_buf, out_ptr);

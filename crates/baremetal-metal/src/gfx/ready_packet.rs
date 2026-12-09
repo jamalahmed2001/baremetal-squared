@@ -843,7 +843,7 @@ mod tests {
         let pipeline = Pipeline(metal
                 .dev
                 .newComputePipelineStateWithFunction_error(&shader)
-                .unwrap(), None, false);
+                .unwrap(), None, false, false, None);
         let heap = metal.create_heap_as(HeapKind::Resource, 16, true).unwrap();
         let (buffer, address) = metal.host_buffer(4096).unwrap();
         // SAFETY: the shared allocation is idle and the first word is mapped.

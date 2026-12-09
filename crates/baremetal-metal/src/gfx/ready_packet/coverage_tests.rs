@@ -36,7 +36,7 @@ fn raw_pipeline(metal: &Metal) -> Pipeline {
     Pipeline(metal
             .dev
             .newComputePipelineStateWithFunction_error(&function)
-            .unwrap(), None, false)
+            .unwrap(), None, false, false, None)
 }
 
 struct Workload {
