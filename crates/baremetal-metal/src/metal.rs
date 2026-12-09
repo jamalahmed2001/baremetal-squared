@@ -1281,7 +1281,7 @@ impl Compiler {
     /// DXIL to a compute pipeline state: converted, loaded, then from the archive or compiled.
     fn compute(&self, dxil: &[u8], layout: Option<&RootLayout>) -> Result<ComputeState, String> {
         // A pipeline that crashed Metal's compiler on an earlier run would only crash it again.
-        let crash_key = crash_key(dxil, self.msc.target_key());
+        let crash_key = crash_key(dxil, self.msc.target_key(dxil));
         if crate::disk::crashed(crash_key.as_bytes()) {
             return Err("Metal's compiler crashed on it on an earlier run".into());
         }
@@ -1869,6 +1869,36 @@ mod tests {
             indirect: None,
             count: None,
             barrier_before: crate::backend::BarrierBefore::Required,
+        }
+    }
+
+    #[test]
+    fn apple10_selected_compute_variant_preserves_all_output_words() {
+        let Some(mut m) = backend() else { return };
+        let hash = blake3::hash(AFFINE).to_hex();
+        let selected_msc = Msc::open_variant_test(Some(hash.as_str())).unwrap();
+        if selected_msc.target_key(AFFINE).is_none() {
+            crate::msc::skip_or_fail("Apple-10 GPU or converter family selection unavailable");
+            return;
+        }
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let queue = m.create_queue().unwrap();
+        let done = m.create_fence(0).unwrap();
+        m.msc = Msc::open_variant_test(None).map(std::sync::Arc::new);
+        let normal = m.create_compute_pipeline(AFFINE).unwrap();
+        m.msc = Ok(std::sync::Arc::new(selected_msc));
+        let selected = m.create_compute_pipeline(AFFINE).unwrap();
+        let mem = Mem::new(&m);
+        mem.set(0, |i| (i as u32).wrapping_mul(0x1020_4081));
+        let dispatches = [
+            step(&m, &normal, &mem, (0, 1), (7, 3)),
+            step(&m, &selected, &mem, (0, 2), (7, 3)),
+        ];
+        m.submit(&queue, &Submission { waits: &[], dispatches: &dispatches, signals: &[(&done, 1)] }).unwrap();
+        assert!(m.wait(&done, 1, 5000));
+        for i in 0..N {
+            assert_eq!(mem.get(1, i), mem.get(0, i).wrapping_mul(7).wrapping_add(3));
+            assert_eq!(mem.get(1, i), mem.get(2, i));
         }
     }
 

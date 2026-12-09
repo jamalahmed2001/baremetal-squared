@@ -29,6 +29,7 @@ type SetFamily = unsafe extern "C" fn(*mut c_void, u32);
 type SetDeployment = unsafe extern "C" fn(*mut c_void, u32, *const c_char);
 /// `IROperatingSystem_macOS`.
 const OS_MACOS: u32 = 0;
+const APPLE10: u32 = 1010;
 
 /// `IRDualSourceBlendingConfigurationForceEnabled`: one target's two sources are shader outputs
 /// 0 and 1, both `[[color(0)]]` (`index(0)` and `index(1)`).
@@ -218,6 +219,8 @@ enum TargetMode {
     Off,
     /// Every conversion targets [`Target`], cached under keys of its own.
     On(Target),
+    /// Only the selected DXIL digests use the device's GPU family.
+    Variants { dxil: Vec<blake3::Hash>, target: Target },
     /// Conversions are made as with `Off`; each one is also made with [`Target`] and
     /// compared, and the counts are logged ([`check_target`]).
     Check(Target),
@@ -272,7 +275,7 @@ impl Target {
 
 /// The newest `IRGPUFamily` that `supports` reports: Apple10 down to Apple6, else Metal3.
 fn newest_family(supports: impl Fn(u32) -> bool) -> Option<u32> {
-    (1006..=1010).rev().chain([5001]).find(|&f| supports(f))
+    (1006..=APPLE10).rev().chain([5001]).find(|&f| supports(f))
 }
 
 /// The major number of a version such as `26.7.3` (a sysctl string ends in NUL).
@@ -302,6 +305,21 @@ fn target_mode(value: Option<&str>, target: impl FnOnce() -> Result<Target, &'st
     };
     tracing::info!("metal: shader converter target: GPU family {}, macOS {:?} (#745)", t.family, t.macos);
     mode(t)
+}
+
+fn apple10_variant_mode(value: Option<&str>, device: impl FnOnce() -> Option<Target>) -> TargetMode {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return TargetMode::Off;
+    };
+    let Ok(dxil) = value.split(',').map(|s| blake3::Hash::from_hex(s.trim())).collect::<Result<Vec<_>, _>>() else {
+        tracing::warn!("metal: Apple-10 experiment expects a comma-separated list of DXIL BLAKE3 hashes");
+        return TargetMode::Off;
+    };
+    let Some(device) = device().filter(|target| target.family == APPLE10) else {
+        tracing::warn!("metal: Apple-10 experiment needs an Apple-10 GPU and a converter with minimum family selection");
+        return TargetMode::Off;
+    };
+    TargetMode::Variants { dxil, target: device.family_only() }
 }
 
 /// Check mode's counts (#745), per conversion asked for (a library asked for again, from the disk
@@ -475,6 +493,18 @@ impl Msc {
     }
 
     pub fn open(path: &str) -> Result<Msc, String> {
+        let target = baremetal_core::switches::MSC_TARGET.var().ok();
+        let variants = baremetal_core::switches::MSC_APPLE10_VARIANTS.var().ok();
+        Self::open_with_targets(path, target.as_deref(), variants.as_deref())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_variant_test(selection: Option<&str>) -> Result<Msc, String> {
+        let (path, _) = dylib_path(std::env::var("BAREMETAL_MSC_DYLIB").ok());
+        Self::open_with_targets(&path, None, selection)
+    }
+
+    fn open_with_targets(path: &str, target: Option<&str>, variants: Option<&str>) -> Result<Msc, String> {
         let c = CString::new(path).unwrap();
         // SAFETY: dlopen of a user-named library.
         let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW) };
@@ -502,27 +532,51 @@ impl Msc {
         let id = std::fs::metadata(path)
             .map(|m| format!("{path} {} {:?}", m.len(), m.modified().ok()))
             .unwrap_or_else(|_| path.to_owned());
-        let settable = has("IRCompilerSetMinimumGPUFamily") && has("IRCompilerSetMinimumDeploymentTarget");
-        let switch = baremetal_core::switches::MSC_TARGET.var().ok();
-        let target = target_mode(switch.as_deref(), || match settable {
-            false => Err("the shader converter lacks IRCompilerSetMinimumGPUFamily or IRCompilerSetMinimumDeploymentTarget"),
-            true => Target::of_this_mac().ok_or("no Apple or Metal 3 GPU family, or no macOS version"),
+        let can_set_family = has("IRCompilerSetMinimumGPUFamily");
+        let device = std::cell::OnceCell::new();
+        let this_mac = || device.get_or_init(Target::of_this_mac).clone();
+        let target = target_mode(target, || {
+            if !can_set_family || !has("IRCompilerSetMinimumDeploymentTarget") {
+                return Err("the shader converter lacks IRCompilerSetMinimumGPUFamily or IRCompilerSetMinimumDeploymentTarget");
+            }
+            this_mac().ok_or("no Apple or Metal 3 GPU family, or no macOS version")
         });
+        let target = if target == TargetMode::Off {
+            apple10_variant_mode(variants, || can_set_family.then(this_mac).flatten())
+        } else {
+            target
+        };
         Ok(Msc { h, id, target })
     }
 
-    /// The target every conversion is made with: [`TargetMode::On`]'s, none otherwise.
-    fn applied_target(&self) -> Option<&Target> {
+    /// The target a conversion uses for this exact DXIL.
+    fn applied_target(&self, dxil: &[u8]) -> Option<&Target> {
         match &self.target {
             TargetMode::On(t) => Some(t),
+            TargetMode::Variants { dxil: selected, target } =>
+                selected.contains(&blake3::hash(dxil)).then_some(target),
             TargetMode::Off | TargetMode::Check(_) => None,
         }
     }
 
     /// What tells [`Self::applied_target`] apart in other keys made from the DXIL (Metal's
     /// compiler-crash memo): none when conversions use the converter's defaults.
-    pub(crate) fn target_key(&self) -> Option<&str> {
-        self.applied_target().map(|t| t.key.as_str())
+    pub(crate) fn target_key(&self, dxil: &[u8]) -> Option<&str> {
+        self.applied_target(dxil).map(|t| t.key.as_str())
+    }
+
+    /// Keep the stage positions when only part of a render pipeline has a target.
+    pub(crate) fn pipeline_target_key(&self, stages: &[&[u8]]) -> Option<std::borrow::Cow<'_, str>> {
+        match &self.target {
+            TargetMode::On(target) => Some(target.key.as_str().into()),
+            TargetMode::Variants { target, .. } => {
+                let mask: String = stages.iter().map(|dxil| {
+                    if self.applied_target(dxil).is_some() { '1' } else { '0' }
+                }).collect();
+                mask.contains('1').then(|| format!("variants/{mask}/{}", target.key).into())
+            }
+            TargetMode::Off | TargetMode::Check(_) => None,
+        }
     }
 
     /// Whether `dxil` is converted with [`UNALIGNED_TYPED`] on: it has typed buffers, the
@@ -557,7 +611,7 @@ impl Msc {
             layout,
             dual_source,
             self.unaligned_typed(dxil),
-            self.applied_target(),
+            self.applied_target(dxil),
             &self.id,
         )
     }
@@ -566,7 +620,7 @@ impl Msc {
     /// [`Self::library_cache_key`] is: the only way it is made, with the switch the conversion
     /// itself uses (#476 was a mesh key without it).
     fn mesh_cache_key(&self, dxil: &[u8], layout: &str) -> String {
-        mesh_key(dxil, layout, self.unaligned_typed(dxil), self.applied_target(), &self.id)
+        mesh_key(dxil, layout, self.unaligned_typed(dxil), self.applied_target(dxil), &self.id)
     }
 
     /// DXIL (a DXBC-wrapped container) -> (shader stage, metallib bytes). Stage 8 is compute (`IRShaderStage`).
@@ -631,7 +685,7 @@ impl Msc {
         dual_source: bool,
     ) -> Result<(i32, Vec<u8>), ConvError> {
         let Some(dir) = crate::disk::dir() else {
-            return self.convert_uncached(dxil, entry, layout, dual_source, None, self.applied_target());
+            return self.convert_uncached(dxil, entry, layout, dual_source, None, self.applied_target(dxil));
         };
         let started = std::time::Instant::now();
         let layout_text = format!("{layout:?}");
@@ -643,7 +697,7 @@ impl Msc {
             note(started, dxil.len(), true);
             return Ok((stage, lib));
         }
-        let (stage, lib) = self.convert_uncached(dxil, entry, layout, dual_source, None, self.applied_target())?;
+        let (stage, lib) = self.convert_uncached(dxil, entry, layout, dual_source, None, self.applied_target(dxil))?;
         crate::disk::write(dir, &key, &[&stage.to_le_bytes()[..], &lib].concat());
         note(started, dxil.len(), false);
         Ok((stage, lib))
@@ -685,7 +739,7 @@ impl Msc {
             return Ok((lib, stage));
         }
         let mut reflection = None;
-        let (stage, lib) = self.convert_uncached(dxil, None, layout, false, Some(&mut reflection), self.applied_target())?;
+        let (stage, lib) = self.convert_uncached(dxil, None, layout, false, Some(&mut reflection), self.applied_target(dxil))?;
         if stage != wanted {
             return Err(ConvError {
                 code: u32::MAX,
@@ -848,6 +902,9 @@ impl Msc {
             }
             // Only set when asked (#745): otherwise the converter keeps its own defaults.
             if let Some(t) = target {
+                if matches!(self.target, TargetMode::Variants { .. }) {
+                    tracing::info!("metal: converting a selected DXIL variant for Apple-10");
+                }
                 sym::<SetFamily>(h, "IRCompilerSetMinimumGPUFamily")(comp, t.family);
                 if let Some(macos) = &t.macos {
                     sym::<SetDeployment>(h, "IRCompilerSetMinimumDeploymentTarget")(comp, OS_MACOS, macos.as_ptr());
@@ -1073,6 +1130,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn apple10_separates_only_the_selected_variant_cache_keys() {
+        let dxil = b"selected DXIL";
+        let other = b"unselected DXIL";
+        let hash = blake3::hash(dxil).to_hex();
+        let selected = apple10_variant_mode(Some(hash.as_str()), || Some(Target::new(APPLE10, 26)));
+        assert_eq!(apple10_variant_mode(Some(hash.as_str()), || Some(Target::new(1009, 26))), TargetMode::Off);
+        assert_eq!(apple10_variant_mode(Some("malformed"), || panic!("invalid selection needs no device lookup")), TargetMode::Off);
+        let Some(apple) = converter_for_test() else { return };
+        let normal = Msc { h: apple.h, id: apple.id.clone(), target: TargetMode::Off };
+        let selected = Msc { h: apple.h, id: apple.id.clone(), target: selected };
+        assert_eq!(selected.target_key(dxil), Some("min-gpu-family 1010"));
+        assert_eq!(selected.target_key(other), None);
+        assert_ne!(normal.mesh_cache_key(dxil, "None"), selected.mesh_cache_key(dxil, "None"));
+        assert_eq!(normal.mesh_cache_key(other, "None"), selected.mesh_cache_key(other, "None"));
+        let key = |msc: &Msc, dxil| msc.library_cache_key(dxil, None, "None", false);
+        assert_ne!(key(&normal, dxil), key(&selected, dxil));
+        assert_eq!(key(&normal, other), key(&selected, other));
+        let stages: &[&[u8]] = &[dxil, other];
+        assert_eq!(normal.pipeline_target_key(stages), None);
+        assert_eq!(selected.pipeline_target_key(stages).as_deref(), Some("variants/10/min-gpu-family 1010"));
+        assert_eq!(selected.pipeline_target_key(&[other, dxil]).as_deref(), Some("variants/01/min-gpu-family 1010"));
+        assert_eq!(selected.pipeline_target_key(&[other, other]), None);
+    }
+
     /// The keys an `Msc` looks up hold the target its conversions use: its own when on, none when
     /// off or checking (check mode keeps the plain libraries and converts with the target aside).
     #[test]
@@ -1210,12 +1292,12 @@ mod tests {
             assert_eq!(msc.unaligned_typed(dxil), on);
             assert_eq!(
                 msc.mesh_cache_key(dxil, layout),
-                mesh_key(dxil, layout, on, msc.applied_target(), &msc.id)
+                mesh_key(dxil, layout, on, msc.applied_target(dxil), &msc.id)
             );
             for dual in [false, true] {
                 assert_eq!(
                     msc.library_cache_key(dxil, Some("main"), layout, dual),
-                    library_key(dxil, Some("main"), layout, dual, on, msc.applied_target(), &msc.id)
+                    library_key(dxil, Some("main"), layout, dual, on, msc.applied_target(dxil), &msc.id)
                 );
             }
         }

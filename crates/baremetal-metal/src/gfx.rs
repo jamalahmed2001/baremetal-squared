@@ -3095,20 +3095,31 @@ fn render_key(d: &RenderPipelineDesc<'_>) -> [u8; 32] {
 /// What a compiler crash is remembered by: the stages' DXIL and the converter target their
 /// libraries were made for (#766). Without a converter target the key is the DXIL's alone, as
 /// before, so default runs keep what earlier runs remembered.
-fn crash_key(d: &RenderPipelineDesc<'_>, target: Option<&str>) -> String {
-    match (&d.mesh, target) {
-        (Some(m), _) => mesh_crash_key(d, m, target),
-        (None, Some(t)) => crate::disk::key(&[d.vs, d.ps.unwrap_or_default(), t.as_bytes()]),
-        (None, None) => crate::disk::key(&[d.vs, d.ps.unwrap_or_default()]),
+fn crash_key<'a>(
+    d: &RenderPipelineDesc<'_>,
+    target_for: impl FnOnce(&[&[u8]]) -> Option<std::borrow::Cow<'a, str>>,
+) -> String {
+    if let Some(m) = &d.mesh {
+        return mesh_crash_key(d, m, target_for);
+    }
+    let stages = [d.vs, d.ps.unwrap_or_default()];
+    match target_for(&stages).as_deref() {
+        Some(t) => crate::disk::key(&[stages[0], stages[1], t.as_bytes()]),
+        None => crate::disk::key(&stages),
     }
 }
 
 /// [`crash_key`] of one mesh stage: each pass of a split mesh program is compiled, and
 /// remembered, by itself.
-fn mesh_crash_key(d: &RenderPipelineDesc<'_>, m: &MeshPipelineDesc<'_>, target: Option<&str>) -> String {
-    match target {
-        Some(t) => crate::disk::key(&[m.mesh, m.amplification.unwrap_or_default(), d.ps.unwrap_or_default(), t.as_bytes()]),
-        None => crate::disk::key(&[m.mesh, m.amplification.unwrap_or_default(), d.ps.unwrap_or_default()]),
+fn mesh_crash_key<'a>(
+    d: &RenderPipelineDesc<'_>,
+    m: &MeshPipelineDesc<'_>,
+    target_for: impl FnOnce(&[&[u8]]) -> Option<std::borrow::Cow<'a, str>>,
+) -> String {
+    let stages = [m.mesh, m.amplification.unwrap_or_default(), d.ps.unwrap_or_default()];
+    match target_for(&stages).as_deref() {
+        Some(t) => crate::disk::key(&[stages[0], stages[1], stages[2], t.as_bytes()]),
+        None => crate::disk::key(&stages),
     }
 }
 
@@ -4229,14 +4240,14 @@ enum RenderStages<'a, V> {
     Mesh(MeshPipelineDesc<'a>),
 }
 
-fn select_render_stages<'a, V>(
+fn select_render_stages<'a, 't, V>(
     d: &RenderPipelineDesc<'a>,
-    target: Option<&str>,
+    target_for: impl Fn(&[&[u8]]) -> Option<std::borrow::Cow<'t, str>>,
     crashed: impl Fn(&[u8]) -> bool,
     vertex_stage: impl FnOnce() -> Result<(i32, V), String>,
 ) -> Result<RenderStages<'a, V>, String> {
     let refusal = "Metal's compiler crashed on it on an earlier run";
-    if d.mesh.is_none() && crashed(crash_key(d, target).as_bytes()) {
+    if d.mesh.is_none() && crashed(crash_key(d, &target_for).as_bytes()) {
         return Err(refusal.into());
     }
     // A mesh producer can also arrive in the vertex slot when its source program exports
@@ -4259,7 +4270,7 @@ fn select_render_stages<'a, V>(
     // Every pass records crashes separately. Check them all before preparing the first one.
     if std::iter::once(mesh.mesh)
         .chain(mesh.more.iter().map(Vec::as_slice))
-        .any(|pass| crashed(mesh_crash_key(d, &MeshPipelineDesc { mesh: pass, ..mesh }, target).as_bytes()))
+        .any(|pass| crashed(mesh_crash_key(d, &MeshPipelineDesc { mesh: pass, ..mesh }, &target_for).as_bytes()))
     {
         return Err(refusal.into());
     }
@@ -4297,7 +4308,7 @@ impl crate::metal::Compiler {
 
     /// Both described and guessed mesh stages use the reflected mesh path on this thread.
     pub(crate) fn render(&self, d: &RenderPipelineDesc<'_>) -> Result<(RenderState, Option<MeshDispatch>), String> {
-        let stages = select_render_stages(d, self.msc.target_key(), crate::disk::crashed, || self.stage_function(d.vs, d.vs_layout, false))?;
+        let stages = select_render_stages(d, |stages| self.msc.pipeline_target_key(stages), crate::disk::crashed, || self.stage_function(d.vs, d.vs_layout, false))?;
         let (pso, mesh) = match stages {
             RenderStages::Mesh(ms) => {
                 let (pso, mut dispatch) = self.mesh_pipeline(d, &ms)?;
@@ -4373,7 +4384,7 @@ impl crate::metal::Compiler {
         }
         // The blend description's AlphaToCoverageEnable, carried by the backend's `Raster` (#397).
         pd.setAlphaToCoverageEnabled(d.raster.alpha_to_coverage);
-        let crash_key = crash_key(d, self.msc.target_key());
+        let crash_key = crash_key(d, |stages| self.msc.pipeline_target_key(stages));
         let pso = match &self.archive {
             Some(a) => a.render(&self.dev, &pd, &crash_key),
             None => crate::archive::compile_render(&self.dev, &pd, &crash_key, None),
@@ -7220,7 +7231,7 @@ impl crate::metal::Compiler {
         pd.setAlphaToCoverageEnabled(d.raster.alpha_to_coverage);
         // The mesh output footprint goes with a failure: it says how near Metal's limit the
         // programs are that its compiler fails on.
-        let key = mesh_crash_key(d, ms, self.msc.target_key());
+        let key = mesh_crash_key(d, ms, |stages| self.msc.pipeline_target_key(stages));
         let built = match &self.archive {
             Some(a) => a.mesh(&self.dev, &pd, &key),
             None => crate::archive::compile_mesh(&self.dev, &pd, &key, None),
@@ -7432,9 +7443,9 @@ mod compile_tests {
         let d = split_mesh_desc(&passes);
         let mesh = d.mesh.as_ref().unwrap();
         let later = MeshPipelineDesc { mesh: &passes[0], more: &[], ..*mesh };
-        crate::disk::remember_crash_in(dir.path(), mesh_crash_key(&d, &later, None).as_bytes());
+        crate::disk::remember_crash_in(dir.path(), mesh_crash_key(&d, &later, |_| None).as_bytes());
 
-        let stages = select_render_stages::<()>(&d, None, |key| crate::disk::crashed_in(dir.path(), key), || {
+        let stages = select_render_stages::<()>(&d, |_| None, |key| crate::disk::crashed_in(dir.path(), key), || {
             panic!("an explicit mesh needs no vertex stage identification")
         });
         assert_eq!(stages.err().as_deref(), Some(CRASH_REFUSAL));
@@ -7452,7 +7463,7 @@ mod compile_tests {
             more: &[],
         };
         let identified = std::cell::Cell::new(false);
-        let key = mesh_crash_key(&d, &mesh, None);
+        let key = mesh_crash_key(&d, &mesh, |_| None);
         let crashed = |candidate: &[u8]| {
             if candidate == key.as_bytes() {
                 assert!(identified.get(), "the mesh marker requires stage identification");
@@ -7464,11 +7475,11 @@ mod compile_tests {
             Ok((crate::msc::STAGE_MESH, ()))
         };
 
-        assert!(matches!(select_render_stages(&d, None, crashed, identify), Ok(RenderStages::Mesh(_))));
+        assert!(matches!(select_render_stages(&d, |_| None, crashed, identify), Ok(RenderStages::Mesh(_))));
         assert!(identified.replace(false));
 
         crate::disk::remember_crash_in(dir.path(), key.as_bytes());
-        let stages = select_render_stages(&d, None, crashed, identify);
+        let stages = select_render_stages(&d, |_| None, crashed, identify);
         assert!(identified.get());
         assert_eq!(stages.err().as_deref(), Some(CRASH_REFUSAL));
     }
@@ -7480,20 +7491,20 @@ mod compile_tests {
         let d = split_mesh_desc(&passes);
         let crashed = |key: &[u8]| crate::disk::crashed_in(dir.path(), key);
         let identify = || -> Result<(i32, ()), String> { panic!("an explicit mesh needs no vertex stage identification") };
-        assert!(matches!(select_render_stages(&d, None, crashed, identify), Ok(RenderStages::Mesh(_))));
+        assert!(matches!(select_render_stages(&d, |_| None, crashed, identify), Ok(RenderStages::Mesh(_))));
 
         let mesh = d.mesh.as_ref().unwrap();
         let later = MeshPipelineDesc { mesh: &passes[0], more: &[], ..*mesh };
-        let later_key = mesh_crash_key(&d, &later, None);
+        let later_key = mesh_crash_key(&d, &later, |_| None);
         crate::disk::remember_crash_in(dir.path(), later_key.as_bytes());
         assert!(crashed(later_key.as_bytes()));
 
         let first_only = split_mesh_desc(&[]);
-        assert!(matches!(select_render_stages(&first_only, None, crashed, identify), Ok(RenderStages::Mesh(_))));
+        assert!(matches!(select_render_stages(&first_only, |_| None, crashed, identify), Ok(RenderStages::Mesh(_))));
 
         let other_passes = [b"different secondary mesh".to_vec()];
         let other = split_mesh_desc(&other_passes);
-        assert!(matches!(select_render_stages(&other, None, crashed, identify), Ok(RenderStages::Mesh(_))));
+        assert!(matches!(select_render_stages(&other, |_| None, crashed, identify), Ok(RenderStages::Mesh(_))));
     }
 
     #[test]
@@ -7504,13 +7515,13 @@ mod compile_tests {
         let crashed = |key: &[u8]| crate::disk::crashed_in(dir.path(), key);
         let unexpected_stage = || -> Result<(i32, ()), String> { panic!("vertex stage identification must not run") };
 
-        assert!(matches!(select_render_stages(&d, None, crashed, unexpected_stage), Ok(RenderStages::Mesh(_))));
-        crate::disk::remember_crash_in(dir.path(), mesh_crash_key(&d, d.mesh.as_ref().unwrap(), None).as_bytes());
-        assert_eq!(select_render_stages(&d, None, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
+        assert!(matches!(select_render_stages(&d, |_| None, crashed, unexpected_stage), Ok(RenderStages::Mesh(_))));
+        crate::disk::remember_crash_in(dir.path(), mesh_crash_key(&d, d.mesh.as_ref().unwrap(), |_| None).as_bytes());
+        assert_eq!(select_render_stages(&d, |_| None, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
 
-        assert!(matches!(select_render_stages(&vertex, None, crashed, || Ok((0, ()))), Ok(RenderStages::Vertex(()))));
-        crate::disk::remember_crash_in(dir.path(), crash_key(&vertex, None).as_bytes());
-        assert_eq!(select_render_stages(&vertex, None, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
+        assert!(matches!(select_render_stages(&vertex, |_| None, crashed, || Ok((0, ()))), Ok(RenderStages::Vertex(()))));
+        crate::disk::remember_crash_in(dir.path(), crash_key(&vertex, |_| None).as_bytes());
+        assert_eq!(select_render_stages(&vertex, |_| None, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
     }
 
     /// A crash under one converter target must not refuse the same render or mesh stages under
@@ -7524,20 +7535,20 @@ mod compile_tests {
         let unexpected_stage = || -> Result<(i32, ()), String> { panic!("a memo refusal needs no stage identification") };
 
         let vertex = RenderPipelineDesc { vs: b"vertex", ps: Some(b"pixel"), ..Default::default() };
-        assert_eq!(crash_key(&vertex, None), crate::disk::key(&[b"vertex", b"pixel"]));
-        crate::disk::remember_crash_in(dir.path(), crash_key(&vertex, apple9).as_bytes());
-        assert_eq!(select_render_stages(&vertex, apple9, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
+        assert_eq!(crash_key(&vertex, |_| None), crate::disk::key(&[b"vertex", b"pixel"]));
+        crate::disk::remember_crash_in(dir.path(), crash_key(&vertex, |_| apple9.map(Into::into)).as_bytes());
+        assert_eq!(select_render_stages(&vertex, |_| apple9.map(Into::into), crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
         assert!(matches!(
-            select_render_stages(&vertex, apple10, crashed, || Ok((0, ()))),
+            select_render_stages(&vertex, |_| apple10.map(Into::into), crashed, || Ok((0, ()))),
             Ok(RenderStages::Vertex(()))
         ));
 
         let mesh = split_mesh_desc(&[]);
-        assert_eq!(crash_key(&mesh, None), crate::disk::key(&[b"primary mesh", b"amplification", b"pixel"]));
-        crate::disk::remember_crash_in(dir.path(), crash_key(&mesh, apple9).as_bytes());
-        assert_eq!(select_render_stages(&mesh, apple9, crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
+        assert_eq!(crash_key(&mesh, |_| None), crate::disk::key(&[b"primary mesh", b"amplification", b"pixel"]));
+        crate::disk::remember_crash_in(dir.path(), crash_key(&mesh, |_| apple9.map(Into::into)).as_bytes());
+        assert_eq!(select_render_stages(&mesh, |_| apple9.map(Into::into), crashed, unexpected_stage).err().as_deref(), Some(CRASH_REFUSAL));
         assert!(matches!(
-            select_render_stages(&mesh, apple10, crashed, unexpected_stage),
+            select_render_stages(&mesh, |_| apple10.map(Into::into), crashed, unexpected_stage),
             Ok(RenderStages::Mesh(_))
         ));
     }
@@ -7562,7 +7573,7 @@ mod compile_tests {
                 dual_source: true,
                 ..Default::default()
             };
-            (OwnedDesc::of(&d), render_key(&d), crash_key(&d, None))
+            (OwnedDesc::of(&d), render_key(&d), crash_key(&d, |_| None))
         };
         let d = owned.desc();
         let m = d.mesh.as_ref().unwrap();
@@ -7573,7 +7584,7 @@ mod compile_tests {
         assert_eq!(d.ps, Some(&[7, 8, 9][..]));
         assert!(d.dual_source);
         assert_eq!(render_key(&d), key);
-        assert_eq!(crash_key(&d, None), crash);
+        assert_eq!(crash_key(&d, |_| None), crash);
     }
 
     #[test]
@@ -7590,22 +7601,22 @@ mod compile_tests {
             }),
             ..Default::default()
         };
-        let (key, crash) = (render_key(&d), crash_key(&d, None));
+        let (key, crash) = (render_key(&d), crash_key(&d, |_| None));
         d.mesh.as_mut().unwrap().mesh = &[2, 1];
         assert_ne!(render_key(&d), key);
-        assert_ne!(crash_key(&d, None), crash);
+        assert_ne!(crash_key(&d, |_| None), crash);
         d.mesh.as_mut().unwrap().mesh = &[1, 2];
         // A further pass is part of the pipeline; each pass is compiled, and a compiler crash
         // on it remembered, by itself.
         let passes = [vec![9u8]];
         d.mesh.as_mut().unwrap().more = &passes;
         assert_ne!(render_key(&d), key);
-        assert_eq!(crash_key(&d, None), crash);
+        assert_eq!(crash_key(&d, |_| None), crash);
         assert_eq!(OwnedDesc::of(&d).desc().mesh.unwrap().more, &passes[..]);
         d.mesh.as_mut().unwrap().more = &[];
         d.mesh.as_mut().unwrap().amplification = Some(&[4, 3]);
         assert_ne!(render_key(&d), key);
-        assert_ne!(crash_key(&d, None), crash);
+        assert_ne!(crash_key(&d, |_| None), crash);
         d.mesh.as_mut().unwrap().amplification = Some(&[3, 4]);
         d.mesh.as_mut().unwrap().layout = Some(&changed_layout);
         assert_ne!(render_key(&d), key);

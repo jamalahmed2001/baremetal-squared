@@ -638,6 +638,8 @@ super::switches! {
         "Store DontCare on a render attachment when the next pass clears that same attachment (#290, review by 2026-12-17)";
     MINIMAL_TEX_USAGE: Bool = "off", Metal, Experimental, Number,
         "1 omits PixelFormatView on private non-UAV float/depth render targets so Apple7-9 lossless TBDR compression stays on";
+    MSC_APPLE10_VARIANTS: List = "unset", Metal, Experimental, Value,
+        "Set Apple-10 for listed DXIL BLAKE3 hashes when MSC_TARGET is off (#745, expires 2026-12-15)";
     MSC_DYLIB: String = "/usr/local/lib/libmetalirconverter.dylib", Metal, Stable, Value,
         "Path to the Metal Shader Converter library; unset or empty uses the installed default";
     MSC_TARGET: Enum = "off", Metal, Experimental, Value,
