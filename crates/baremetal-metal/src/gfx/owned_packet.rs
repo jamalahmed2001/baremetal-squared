@@ -762,6 +762,7 @@ struct Access {
     guest_descriptors: bool,
     buffer_only: bool,
     writes_textures: bool,
+    has_root_buffers: bool,
     ranges: SlabSpan,
 }
 
@@ -775,6 +776,7 @@ impl Access {
             guest_descriptors: self.guest_descriptors,
             buffer_only: self.buffer_only,
             writes_textures: self.writes_textures,
+            has_root_buffers: self.has_root_buffers,
         }
     }
 }
@@ -839,6 +841,7 @@ impl Graph {
                 guest_descriptors: access.guest_descriptors,
                 buffer_only: access.buffer_only,
                 writes_textures: access.writes_textures,
+                has_root_buffers: access.has_root_buffers,
                 ranges: range_span,
             },
             indirect: indirect
@@ -1000,8 +1003,11 @@ impl Graph {
             Pass::Compute(dispatches) => {
                 // Elide proven-independent title compute barriers on the calling thread while
                 // `d.heaps.resource` and `guest` descriptor state are live (`GUEST_DESCRIPTORS=1`).
+                // Only Elide mutates barriers here; Verify counts once in `encode_compute`.
                 let mut elided: Option<Vec<BarrierBefore>> = None;
                 if let Some(metal) = metal
+                    && super::compute_barriers::dependency_mode()
+                        == super::compute_barriers::DependencyMode::Elide
                     && dispatches.len() > 1
                     && dispatches
                         .iter()

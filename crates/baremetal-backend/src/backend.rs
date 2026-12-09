@@ -191,6 +191,11 @@ pub struct HeapAccess<'a> {
     /// texture SRVs keep `writes_textures == false`, so Metal compute barriers only need
     /// `MTLBarrierScope::Buffers` instead of flushing the entire L2 texture cache.
     pub writes_textures: bool,
+    /// `Dispatch::resources` holds a title root buffer, lock-word buffer, or page-table mapping
+    /// whose reads/writes are not classified by `ranges`. Read-only host metadata tables
+    /// (`view_strides`, `view_addresses`) alone keep this false: they are residency-only and do
+    /// not block compute-barrier dependency elision.
+    pub has_root_buffers: bool,
 }
 
 impl Default for HeapAccess<'_> {
@@ -203,6 +208,7 @@ impl Default for HeapAccess<'_> {
             guest_descriptors: false,
             buffer_only: false,
             writes_textures: true,
+            has_root_buffers: true,
         }
     }
 }

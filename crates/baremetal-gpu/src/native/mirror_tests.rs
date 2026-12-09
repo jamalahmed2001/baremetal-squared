@@ -1765,9 +1765,10 @@ fn view_addresses_bind_and_refresh_nonzero_buffer_high_words() {
         root: RootArgs::default(), ps_root: None, bufs: vec![], vertex: vec![],
         index: None, blit: vec![], indirect: None, count: None, heap: None,
         heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0),
-        heap_ranges_complete: true,
+        heap_ranges_complete: true, has_root_buffers: false,
     };
     h.view_address_args(Some(&heap), &mut p).unwrap();
+    assert!(!p.has_root_buffers, "view_addresses is read-only host metadata");
     let table = heap.addresses.borrow().as_ref().unwrap().clone();
     assert_eq!(p.root.0, (table.ptr() as u64).to_le_bytes());
     assert!(Rc::ptr_eq(&p.bufs[0], &table.buf), "the submission retains the address table");
@@ -1805,9 +1806,10 @@ fn an_acceleration_structure_view_has_its_location_in_the_view_addresses() {
         root: RootArgs::default(), ps_root: None, bufs: vec![], vertex: vec![],
         index: None, blit: vec![], indirect: None, count: None, heap: None,
         heap_all_stages: 0, heap_all_writes: false, heap_ranges: (0, 0),
-        heap_ranges_complete: true,
+        heap_ranges_complete: true, has_root_buffers: false,
     };
     h.view_address_args(Some(&heap), &mut p).unwrap();
+    assert!(!p.has_root_buffers, "view_addresses is read-only host metadata");
     let table = heap.addresses.borrow().as_ref().unwrap().clone();
     // SAFETY: the table owns one 32-byte entry and no backend work reads or writes it.
     let words = || unsafe { std::slice::from_raw_parts(table.ptr().cast::<u32>(), 8).to_vec() };
@@ -5423,6 +5425,7 @@ fn translated_args_bit_identical_across_constants_tables_views_and_threads() {
         heap_all_writes: false,
         heap_ranges: (0, 0),
         heap_ranges_complete: true,
+        has_root_buffers: false,
     };
     let mut first = prep();
     h.translated_args(&root, &b, Some(&heap), [4, 5, 6], Some(0b1010), &mut first).unwrap();
