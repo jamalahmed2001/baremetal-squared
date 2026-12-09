@@ -3964,10 +3964,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mirrored = heap.mirrored.borrow();
         let pending = heap.pending_mirror.borrow();
         let mut resources = None;
-        let mirror_cache = (self.cache_mirrors
-            && !self.keep_placed_srv
-            && !super::inplace_entries::wanted())
-        .then(|| self.mirror_cache.borrow());
+        // Hoist OnceLock once per classify (not per entry / miss).
+        let inplace_off = !super::inplace_entries::wanted();
+        let mirror_cache = (self.cache_mirrors && !self.keep_placed_srv && inplace_off)
+            .then(|| self.mirror_cache.borrow());
         let guest_heap = self.guest_heap(heap);
         let mut guest_state = guest_heap.then(|| heap.guest.borrow_mut());
         let mut views = None;
@@ -4017,64 +4017,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     GuestClaim::Cpu => {}
                 }
             }
-            let current = match stamps.get(index) {
-                Some(stamp) => {
-                    same_record(&stamp.record, &record)
-                        && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
-                }
-                // Empty records with no stamp are current; avoid same_record call + pending lookup.
-                // Foreign stays pending (not current here): callers observe pending_mirror.
-                None => !cleared_guest && is_zero_record(&record),
-            };
-            // Only consult pending when the stamp path is stale — otherwise ~40k+ wasted HashMap gets/frame.
-            // Skip the get entirely when pending is empty (common after a clean ring drain).
-            if !current {
-                let pending_current = !cleared_guest
-                    && !pending.is_empty()
-                    && pending.get(&index).is_some_and(|&(rec, mem, res)| {
-                        (!crate::descriptor::is_view_record(rec)
-                            && !crate::descriptor::is_view_record(record))
-                            || (same_record(&rec, &record)
-                                && mem == dependencies.memory
-                                && res == dependencies.resources)
-                    });
-                if pending_current {
-                    continue;
-                }
-                let kind = if is_zero_record(&record) {
-                    Quick::Nothing {
-                        kind: Nothing::Empty,
-                        words: Some(([0; 8], 0)),
-                    }
-                } else if !crate::descriptor::is_view_record(record) {
-                    Quick::Nothing {
-                        kind: Nothing::Foreign,
-                        words: Some(([0; 8], 0)),
-                    }
-                } else if let Some((addr, size)) = crate::descriptor::decode_inline_cbv_record(record) {
-                    Self::classify_inline_cbv(addr, size, need_tables)
-                } else if let Some(cache) = mirror_cache.as_deref()
-                    && let Some(c) = cache.get(&record)
-                    && c.kind == heap.kind
-                    && self.stamp_current(&c.stamp, dependencies.memory, dependencies.resources)
-                {
-                    // Cached mirror hit: quick_run_prefix replays the cached entry directly without
-                    // contending on the global VIEWS mutex or classifying against resources.
-                    Quick::General
-                } else {
-                    let views = views.get_or_insert_with(crate::descriptor::view_records);
-                    let resources = resources.get_or_insert_with(|| self.resources.borrow());
-                    let view = views.get(record);
-                    let kind = Self::classify(view.as_deref().map_err(|&e| e), resources, need_tables);
-                    if let Quick::Nothing { words: None, .. } = kind
-                        && let (Some(saved), Ok(view)) = (saved.as_deref_mut(), view)
-                    {
-                        saved.push((index, view.into_owned()));
-                    }
-                    kind
-                };
-                quick.push((index, record, kind));
-            }
+            let _ = self.classify_slot(
+                heap,
+                index,
+                record,
+                cleared_guest,
+                dependencies,
+                &pending,
+                &mut stamps,
+                &mirror_cache,
+                &mut resources,
+                &mut views,
+                &mut saved,
+                need_tables,
+                quick,
+            );
         }
         drop((mirrored, pending, resources, mirror_cache, views, guest_state));
         if guest_heap {
@@ -4086,6 +4043,180 @@ impl<B: DescriptorBackend> NativeHost<B> {
             to_clear.clear();
             *self.guest_stale.borrow_mut() = stale;
             *self.guest_clear.borrow_mut() = to_clear;
+        }
+    }
+
+    /// Hot path for `records_readable` non-guest spans: pointer arithmetic + [`record_eq`] against
+    /// stamps, no closure / slice bounds per slot. Same predicates as [`Self::classify_changes`].
+    fn classify_changes_loaded(
+        &self,
+        heap: &NativeHeap<B>,
+        indices: impl IntoIterator<Item = usize>,
+        dependencies: table_clean::Dependencies,
+        quick: &mut Vec<(usize, [u8; 12], Quick)>,
+        mut saved: Option<&mut quick_run::Views>,
+        need_tables: bool,
+        heap_start: u64,
+        step: u64,
+        inplace_wanted: bool,
+    ) {
+        let mirrored = heap.mirrored.borrow();
+        let pending = heap.pending_mirror.borrow();
+        let mut resources = None;
+        let mirror_cache = (self.cache_mirrors && !self.keep_placed_srv && !inplace_wanted)
+            .then(|| self.mirror_cache.borrow());
+        let mut views = None;
+        let mut stamps = mirrored.cursor();
+        let pending_empty = pending.is_empty();
+        for index in indices {
+            let handle = heap_start + index as u64 * step;
+            // Stamp hit: compare title bytes in place, no local [u8; 12] until a miss.
+            if let Some(stamp) = stamps.get(index) {
+                // SAFETY: `loads` from records_readable; index is inside the scanned gap.
+                if unsafe { record_eq(handle as *const u8, &stamp.record) }
+                    && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
+                {
+                    continue;
+                }
+            } else {
+                // Empty with no stamp is current (same as classify_changes).
+                // SAFETY: as above.
+                if unsafe { record_eq(handle as *const u8, &ZERO_RECORD) } {
+                    continue;
+                }
+            }
+            // SAFETY: as above.
+            let record = unsafe { record_loaded_with(handle, inplace_wanted) };
+            if !pending_empty
+                && pending.get(&index).is_some_and(|&(rec, mem, res)| {
+                    (!crate::descriptor::is_view_record(rec)
+                        && !crate::descriptor::is_view_record(record))
+                        || (same_record(&rec, &record)
+                            && mem == dependencies.memory
+                            && res == dependencies.resources)
+                })
+            {
+                continue;
+            }
+            let kind = self.classify_miss_kind(
+                heap,
+                index,
+                record,
+                dependencies,
+                &mirror_cache,
+                &mut resources,
+                &mut views,
+                &mut saved,
+                need_tables,
+            );
+            quick.push((index, record, kind));
+        }
+    }
+
+    /// Stamp / pending / miss classification for one slot after its 12-byte record is known.
+    /// Returns true when the slot is current (or pending-current) and should not enter `quick`.
+    #[inline(always)]
+    fn classify_slot<'a>(
+        &'a self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        record: [u8; 12],
+        cleared_guest: bool,
+        dependencies: table_clean::Dependencies,
+        pending: &super::entries::Entries<([u8; 12], u64, u64)>,
+        stamps: &mut super::entries::Cursor<'_, MirrorStamp>,
+        mirror_cache: &Option<std::cell::Ref<'_, CacheMap<[u8; 12], mirror_cache::CachedMirror<B::Descriptor>>>>,
+        resources: &mut Option<std::cell::Ref<'a, CacheMap<usize, Res<Rc<B::Texture>>>>>,
+        views: &mut Option<crate::descriptor::ViewRecords>,
+        saved: &mut Option<&mut quick_run::Views>,
+        need_tables: bool,
+        quick: &mut Vec<(usize, [u8; 12], Quick)>,
+    ) -> bool {
+        let current = match stamps.get(index) {
+            Some(stamp) => {
+                same_record(&stamp.record, &record)
+                    && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
+            }
+            // Empty records with no stamp are current; avoid same_record call + pending lookup.
+            // Foreign stays pending (not current here): callers observe pending_mirror.
+            None => !cleared_guest && is_zero_record(&record),
+        };
+        if current {
+            return true;
+        }
+        // Only consult pending when the stamp path is stale — otherwise ~40k+ wasted HashMap gets/frame.
+        // Skip the get entirely when pending is empty (common after a clean ring drain).
+        let pending_current = !cleared_guest
+            && !pending.is_empty()
+            && pending.get(&index).is_some_and(|&(rec, mem, res)| {
+                (!crate::descriptor::is_view_record(rec)
+                    && !crate::descriptor::is_view_record(record))
+                    || (same_record(&rec, &record)
+                        && mem == dependencies.memory
+                        && res == dependencies.resources)
+            });
+        if pending_current {
+            return true;
+        }
+        let kind = self.classify_miss_kind(
+            heap,
+            index,
+            record,
+            dependencies,
+            mirror_cache,
+            resources,
+            views,
+            saved,
+            need_tables,
+        );
+        quick.push((index, record, kind));
+        false
+    }
+
+    #[inline(always)]
+    fn classify_miss_kind<'a>(
+        &'a self,
+        heap: &NativeHeap<B>,
+        index: usize,
+        record: [u8; 12],
+        dependencies: table_clean::Dependencies,
+        mirror_cache: &Option<std::cell::Ref<'_, CacheMap<[u8; 12], mirror_cache::CachedMirror<B::Descriptor>>>>,
+        resources: &mut Option<std::cell::Ref<'a, CacheMap<usize, Res<Rc<B::Texture>>>>>,
+        views: &mut Option<crate::descriptor::ViewRecords>,
+        saved: &mut Option<&mut quick_run::Views>,
+        need_tables: bool,
+    ) -> Quick {
+        if is_zero_record(&record) {
+            Quick::Nothing {
+                kind: Nothing::Empty,
+                words: Some(([0; 8], 0)),
+            }
+        } else if !crate::descriptor::is_view_record(record) {
+            Quick::Nothing {
+                kind: Nothing::Foreign,
+                words: Some(([0; 8], 0)),
+            }
+        } else if let Some((addr, size)) = crate::descriptor::decode_inline_cbv_record(record) {
+            Self::classify_inline_cbv(addr, size, need_tables)
+        } else if let Some(cache) = mirror_cache.as_deref()
+            && let Some(c) = cache.get(&record)
+            && c.kind == heap.kind
+            && self.stamp_current(&c.stamp, dependencies.memory, dependencies.resources)
+        {
+            // Cached mirror hit: quick_run_prefix replays the cached entry directly without
+            // contending on the global VIEWS mutex or classifying against resources.
+            Quick::General
+        } else {
+            let views = views.get_or_insert_with(crate::descriptor::view_records);
+            let resources = resources.get_or_insert_with(|| self.resources.borrow());
+            let view = views.get(record);
+            let kind = Self::classify(view.as_deref().map_err(|&e| e), resources, need_tables);
+            if let Quick::Nothing { words: None, .. } = kind
+                && let (Some(saved), Ok(view)) = (saved.as_deref_mut(), view)
+            {
+                saved.push((index, view.into_owned()));
+            }
+            kind
         }
     }
 
@@ -5380,9 +5511,51 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let indices = batch.ordered_slots(table.1, ordered);
                     let lo = indices.partition_point(|&i| i < *at);
                     let hi = indices.partition_point(|&i| i < end);
-                    self.classify_changes(h, indices[lo..hi].iter().copied(), dependencies, &mut quick, saved, need_tables, record_of);
+                    if loads && !guest_heap {
+                        self.classify_changes_loaded(
+                            h,
+                            indices[lo..hi].iter().copied(),
+                            dependencies,
+                            &mut quick,
+                            saved,
+                            need_tables,
+                            heap_start,
+                            step_u64,
+                            inplace_wanted,
+                        );
+                    } else {
+                        self.classify_changes(
+                            h,
+                            indices[lo..hi].iter().copied(),
+                            dependencies,
+                            &mut quick,
+                            saved,
+                            need_tables,
+                            record_of,
+                        );
+                    }
+                } else if loads && !guest_heap {
+                    self.classify_changes_loaded(
+                        h,
+                        *at..end,
+                        dependencies,
+                        &mut quick,
+                        saved,
+                        need_tables,
+                        heap_start,
+                        step_u64,
+                        inplace_wanted,
+                    );
                 } else {
-                    self.classify_changes(h, *at..end, dependencies, &mut quick, saved, need_tables, record_of);
+                    self.classify_changes(
+                        h,
+                        *at..end,
+                        dependencies,
+                        &mut quick,
+                        saved,
+                        need_tables,
+                        record_of,
+                    );
                 }
                 exact_from = if quick.is_empty() {
                     end
@@ -5427,25 +5600,52 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let mut pending = h.pending_mirror.borrow();
                 let mut index = exact_from;
                 while index < end {
-                    let (record, read, _) = record_of(index);
+                    let res_gen = self.resources_epoch.get();
+                    let (record, read) = if loads {
+                        let handle = heap_start + index as u64 * step_u64;
+                        // Stamp / empty hit via in-place compare before materializing a local record.
+                        let current = match mirrored.get(&index) {
+                            Some(stamp) => {
+                                // SAFETY: loads from records_readable over the scanned gap.
+                                let same = unsafe { record_eq(handle as *const u8, &stamp.record) };
+                                same && self.stamp_current(stamp, pool_gen, res_gen)
+                            }
+                            // SAFETY: as above.
+                            None => unsafe { record_eq(handle as *const u8, &ZERO_RECORD) },
+                        };
+                        if current {
+                            checked += 1;
+                            index += 1;
+                            continue;
+                        }
+                        // SAFETY: as above.
+                        (unsafe { record_loaded_with(handle, inplace_wanted) }, true)
+                    } else {
+                        let (record, read, _) = record_of(index);
+                        let current = match mirrored.get(&index) {
+                            Some(stamp) => {
+                                same_record(&stamp.record, &record)
+                                    && self.stamp_current(stamp, pool_gen, res_gen)
+                            }
+                            None => is_zero_record(&record),
+                        };
+                        if current {
+                            checked += 1;
+                            reads_failed += u64::from(!read);
+                            index += 1;
+                            continue;
+                        }
+                        (record, read)
+                    };
                     checked += 1;
                     reads_failed += u64::from(!read);
-                    let res_gen = self.resources_epoch.get();
-                    let current = match mirrored.get(&index) {
-                        Some(stamp) => {
-                            same_record(&stamp.record, &record)
-                                && self.stamp_current(stamp, pool_gen, res_gen)
-                        }
-                        None => is_zero_record(&record),
-                    };
-                    let pending_ok = !current
-                        && !pending.is_empty()
+                    let pending_ok = !pending.is_empty()
                         && pending.get(&index).is_some_and(|&(rec, mem, res)| {
                             (!crate::descriptor::is_view_record(rec)
                                 && !crate::descriptor::is_view_record(record))
                                 || (same_record(&rec, &record) && mem == pool_gen && res == res_gen)
                         });
-                    if current || pending_ok {
+                    if pending_ok {
                         index += 1;
                         continue;
                     }
