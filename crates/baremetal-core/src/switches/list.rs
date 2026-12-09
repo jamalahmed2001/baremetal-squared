@@ -179,7 +179,7 @@ super::switches! {
         "gain,minimum,power of the light sampled from the sky reflection image; off uses the fixed level (#54)", requires AMBIENT;
     AMBIENT_SKY_PASS: String = "per pipeline profile", Gpu, Stable, Value,
         "16-digit pixel shader hash of the draw that writes the sky reflection image; unset in estimate mode (#54)", requires AMBIENT;
-    ARGS_MEMO: Bool = "off", Gpu, Experimental, SetNotZero,
+    ARGS_MEMO: Bool = "1", Gpu, Experimental, SetNotZero,
         "A root view's buffer, GPU address and pool view pair are kept until the pool table changes, not looked up per command";
     ALPHA_LIGHT: Float = "unset", Gpu, Experimental, Value,
         "Scales the alpha-light volume with the ray-tracing builder off: 0 clears it, 1 leaves it alone (#627)";
@@ -354,7 +354,7 @@ super::switches! {
         "Turns off translating registered shaders ahead of use on the prewarm threads";
     NO_SYNC_LOOPS: Bool = "off", Gpu, KillSwitch, Number,
         "Turns off the translator's synchronized-loop fallback; part of the shader cache key";
-    NOTE_WRITTEN_FAST: Enum = "off", Gpu, Experimental, Value,
+    NOTE_WRITTEN_FAST: Enum = "1", Gpu, Experimental, Value,
         "1 skips duplicate unordered key writes per submission. verify compares legacy (#1, expires 2026-12-17)";
     NOTE_WRITTEN_MEMO: Enum = "1", Gpu, Experimental, Value,
         "1 decodes unordered-access keys in place, cached for clean tables; verify compares ordered keys (#537, exp. 2026-12-16)";

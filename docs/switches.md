@@ -127,7 +127,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | [`BAREMETAL_AMBIENT_SHADE`](#baremetal_ambient_shade) | list | 1,0.6,0.1,0.45 | value | stable | strength,radius,near,tan_half_fov of the depth shading in creases; strength 0 turns it off (#54) (needs `BAREMETAL_AMBIENT`) |
 | [`BAREMETAL_AMBIENT_SKY`](#baremetal_ambient_sky) | list | 0.36,0.05,0.4 | value | stable | gain,minimum,power of the light sampled from the sky reflection image; off uses the fixed level (#54) (needs `BAREMETAL_AMBIENT`) |
 | [`BAREMETAL_AMBIENT_SKY_PASS`](#baremetal_ambient_sky_pass) | string | per pipeline profile | value | stable | 16-digit pixel shader hash of the draw that writes the sky reflection image; unset in estimate mode (#54) (needs `BAREMETAL_AMBIENT`) |
-| `BAREMETAL_ARGS_MEMO` | bool | off | set, not 0 | experimental | A root view's buffer, GPU address and pool view pair are kept until the pool table changes, not looked up per command |
+| `BAREMETAL_ARGS_MEMO` | bool | 1 | set, not 0 | experimental | A root view's buffer, GPU address and pool view pair are kept until the pool table changes, not looked up per command |
 | `BAREMETAL_ALPHA_LIGHT` | float | unset | value | experimental | Scales the alpha-light volume with the ray-tracing builder off: 0 clears it, 1 leaves it alone (#627) |
 | `BAREMETAL_ALPHA_TO_COVERAGE` | bool | on | unless 0 | kill switch | Pipelines take the blend's AlphaToCoverageEnable into Metal; 0 turns it off (#397, expires 7 days after merge) |
 | `BAREMETAL_ATOMIC_LOCKS` | enum | auto | value | experimental | 0 or 1 forces 64-bit image atomics under lock words; unset or other: on when the GPU lacks them |
@@ -213,7 +213,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_NO_SHADER_CACHE` | bool | off | set, not empty, not 0 | kill switch | Turns off the on-disk cache of native shader translations and Metal libraries |
 | `BAREMETAL_NO_SHADER_PREWARM` | bool | off | set, not empty, not 0 | kill switch | Turns off translating registered shaders ahead of use on the prewarm threads |
 | `BAREMETAL_NO_SYNC_LOOPS` | bool | off | number | kill switch | Turns off the translator's synchronized-loop fallback; part of the shader cache key |
-| `BAREMETAL_NOTE_WRITTEN_FAST` | enum | off | value | experimental | 1 skips duplicate unordered key writes per submission. verify compares legacy (#1, expires 2026-12-17) |
+| `BAREMETAL_NOTE_WRITTEN_FAST` | enum | 1 | value | experimental | 1 skips duplicate unordered key writes per submission. verify compares legacy (#1, expires 2026-12-17) |
 | `BAREMETAL_NOTE_WRITTEN_MEMO` | enum | 1 | value | experimental | 1 decodes unordered-access keys in place, cached for clean tables; verify compares ordered keys (#537, exp. 2026-12-16) |
 | `BAREMETAL_PACKET_PREP` | enum | off | value | experimental | 1 prepares list payloads off the title lock. Check mode compares with the ordered path (#745, expires 2026-12-16) |
 | `BAREMETAL_PAGE_MAP_INCREMENTAL` | bool | off | only 1 | experimental | Updates changed ranges of the GPU page map from the pool change history (#745, expires 2026-12-16) |
