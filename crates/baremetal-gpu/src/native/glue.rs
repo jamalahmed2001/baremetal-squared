@@ -353,7 +353,7 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
         return;
     }
 
-    use baremetal_core::fast_hash::{CacheBuildHasher, HashMap, HashSet};
+    use baremetal_core::fast_hash::{FxHashMap, FxHashSet};
     use std::cell::RefCell;
     use std::rc::Rc;
     let ops = queued.len();
@@ -429,23 +429,26 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
 
     thread_local! {
         static SCRATCH: RefCell<(
-            HashMap<u64, usize>,
+            FxHashMap<u64, usize>,
             Vec<(usize, [u8; 12])>,
             Vec<(usize, crate::descriptor::CreatedRealize)>,
-            HashSet<usize>,
+            FxHashSet<usize>,
+            Vec<(Rc<super::list::NativeHeap<Metal>>, usize, u64, bool, [u8; 12])>,
         )> = RefCell::new((
-            HashMap::with_hasher(CacheBuildHasher::default()),
+            FxHashMap::default(),
             Vec::new(),
             Vec::new(),
-            HashSet::default(),
+            FxHashSet::default(),
+            Vec::new(),
         ));
     }
-    let (mut last_for_handle, mut copied_candidates, mut copied_realizes, mut seen_objects) =
+    let (mut last_for_handle, mut copied_candidates, mut copied_realizes, mut seen_objects, mut to_mirror) =
         SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
     last_for_handle.clear();
     copied_candidates.clear();
     copied_realizes.clear();
     seen_objects.clear();
+    to_mirror.clear();
 
     for (i, op) in queued.iter().enumerate() {
         match *op {
@@ -518,8 +521,7 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
         }
         apply_realize(t, realize, placement);
     };
-    let mut to_mirror: Vec<(Rc<super::list::NativeHeap<Metal>>, usize, u64, bool, [u8; 12])> =
-        Vec::with_capacity(last_for_handle.len());
+    to_mirror.reserve(last_for_handle.len());
     let mut skipped = 0u64;
     let mut realize_cursor = 0usize;
     for (i, op) in queued.into_iter().enumerate() {
@@ -558,16 +560,17 @@ fn apply_deferred(t: &mut MetalTitle, queued: Vec<DeferredOp>) {
             }
         }
     }
+    for (handle, e) in t.host.mirror_expected_batch(&to_mirror) {
+        not_mirrored(handle, &e);
+    }
     SCRATCH.with(|s| {
         last_for_handle.clear();
         copied_candidates.clear();
         copied_realizes.clear();
         seen_objects.clear();
-        *s.borrow_mut() = (last_for_handle, copied_candidates, copied_realizes, seen_objects);
+        to_mirror.clear();
+        *s.borrow_mut() = (last_for_handle, copied_candidates, copied_realizes, seen_objects, to_mirror);
     });
-    for (handle, e) in t.host.mirror_expected_batch(&to_mirror) {
-        not_mirrored(handle, &e);
-    }
     super::fast_trace::drain_deferred(ops, skipped);
 }
 
