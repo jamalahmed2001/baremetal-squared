@@ -27,10 +27,12 @@ cat > "$tmp/target/release/examples/lift_input" <<'FIXTURE'
 #!/bin/bash
 cat "$1" > "$2"
 : > "$2.known"
+cat "$fixture/map.txt" > "$2.desc-sites"
 FIXTURE
 cat > "$tmp/target/release/baremetal-recomp" <<'FIXTURE'
 #!/bin/bash
 set -eu
+printf '%s\n' "$*" >> "${fixture}/recomp.args"
 header="$3/rt.h"
 cmp -s "$fixture/header" "$header" || cp "$fixture/header" "$header"
 for file in tu_00000.c table.c rt_unit.c; do
@@ -52,6 +54,7 @@ exit 1
 FIXTURE
 chmod +x "$tmp/bin/"* "$tmp/target/release/baremetal-recomp" "$tmp/target/release/examples/lift_input"
 printf 'initial header\n' > "$tmp/header"
+printf '0x4f6e257 8 1 0\n' > "$tmp/map.txt"
 
 run_lift() {
   "$repo/tools/macos/lift-all.sh" "$dump" "$lift" 1 > "$tmp/output" 2>&1 ||
@@ -75,6 +78,25 @@ BAREMETAL_OUTPUT=1920x1080 run_lift
 grep -qF 'lift is current' "$tmp/output"
 [[ ! -f "$tmp/clang.log" ]]
 grep -qx 'BAREMETAL_OUTPUT=1920x1080' "$lift/.settings"
+
+# The site map reaches only the main executable's lift, and changing it relifts (BAREMETAL_DESC_SITES, #536).
+sample=$(grep -- '--desc-sites' "$tmp/recomp.args" | head -1)
+[[ $sample == *"lift-split $lift/input/sample.exe"* ]]
+[[ $sample == *"--desc-sites $lift/input/sample.exe.desc-sites"* ]]
+while IFS= read -r line; do [[ $line != *"helper.dll"* || $line != *--desc-sites* ]]; done < "$tmp/recomp.args"
+rm "$tmp/recomp.args"
+printf '0x4f6e262 2 1 0\n' > "$tmp/map.txt"
+run_lift
+[[ -f "$tmp/recomp.args" ]] && grep -qF -- "--desc-sites $lift/input/sample.exe.desc-sites" "$tmp/recomp.args"
+rm "$tmp/clang.log" "$tmp/recomp.args"
+# An empty map is the switch off: no --desc-sites, and a relift (the stamp changed).
+: > "$tmp/map.txt"
+run_lift
+[[ -f "$tmp/clang.log" ]] && ! grep -q -- '--desc-sites' "$tmp/recomp.args"
+rm "$tmp/clang.log" "$tmp/recomp.args"
+run_lift
+grep -qF 'lift is current' "$tmp/output"
+[[ ! -f "$tmp/recomp.args" ]]
 
 # Only the relevant unit gets a seed. Do not link abandoned objects.
 touch "$lift/sample/obsolete.o"

@@ -85,6 +85,7 @@ runtime="$ROOT/crates/baremetal-recomp/src"
 # bytes are the input, so unrelated changes to the host do not invalidate the lift.
 inputs=()
 known_files=()
+desc_files=()
 stems=()
 for pe in "${images[@]}"; do
   name=$(basename "$pe")
@@ -93,11 +94,16 @@ for pe in "${images[@]}"; do
     "$TARGET/release/examples/lift_input" "$pe" "$LIFT/input/$name" | sed 's/^/  /'
     pe=$LIFT/input/$name
     known_files+=("$pe.known")
+    # BAREMETAL_DESC_SITES (#536): the store-site map the lift compiles the announce notes from.
+    # lift_input leaves the file empty when the switch is off or the build's map does not verify.
+    desc_files+=("$pe.desc-sites")
   fi
   inputs+=("$pe")
 done
 compiler_key=$({
   clang --version && printf '%s\n' "${CFLAGS[@]}"
+  # BAREMETAL_LIFT_HOST_CPU (#745, L6): named in the key so another CPU's objects are not reused.
+  if [[ ${BAREMETAL_LIFT_HOST_CPU:-0} == 1 ]]; then printf 'host-cpu=%s\n' "$cpu"; fi
   # BAREMETAL_LIFT_TSO=relaxed: the recompiler reads it as well (the CFLAGS are those of the default).
   if [[ ${BAREMETAL_LIFT_TSO:-default} == relaxed ]]; then printf 'tso=relaxed\n'; fi
 } | shasum -a 256 | awk '{print $1}')
@@ -105,7 +111,7 @@ stamp=$(mktemp "$LIFT/.inputs.XXXXXX")
 trap 'rm -f "$stamp"' EXIT
 {
   printf '%s\n' "$compiler_key"
-  shasum -a 256 "$ROOT/tools/macos/lift-all.sh" "$RECOMP" "$runtime/rt_host.c" "$runtime/rt_unit.c" "${inputs[@]}" ${known_files[@]+"${known_files[@]}"}
+  shasum -a 256 "$ROOT/tools/macos/lift-all.sh" "$RECOMP" "$runtime/rt_host.c" "$runtime/rt_unit.c" "${inputs[@]}" ${known_files[@]+"${known_files[@]}"} ${desc_files[@]+"${desc_files[@]}"}
   if [[ -f "$LIFT/runtime-seeds.txt" ]]; then
     awk 'NF >= 2 { print $1, $2 }' "$LIFT/runtime-seeds.txt" | sort -u
   fi
@@ -133,7 +139,11 @@ for i in "${!inputs[@]}"; do
     awk -v stem="$stem" '$1 == stem { print $2 }' "$LIFT/runtime-seeds.txt" | sort -u > "$dir/seeds.txt"
     args+=("$dir/seeds.txt")
   fi
-  if [[ $pe == "$LIFT/input/"* ]]; then args+=(--known "$pe.known"); fi
+  if [[ $pe == "$LIFT/input/"* ]]; then
+    args+=(--known "$pe.known")
+    # Only a non-empty map instruments the lift: an empty file is the switch off.
+    if [[ -s "$pe.desc-sites" ]]; then args+=(--desc-sites "$pe.desc-sites"); fi
+  fi
   log "lift $stem"
   "$RECOMP" lift-split "$pe" "$dir" 2000 ${args[@]+"${args[@]}"} > "$dir/lift.log" 2>&1     || { log "lift FAILED $stem (see $dir/lift.log)"; exit 1; }
   # Only the shared runtime defines rt_host.c.
