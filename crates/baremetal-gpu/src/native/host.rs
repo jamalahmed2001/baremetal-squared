@@ -274,6 +274,8 @@ type TwinDepth<T> = (usize, Rc<T>, Rc<T>, [usize; 3]);
 
 #[path = "descriptor_batch.rs"]
 mod descriptor_batch;
+#[path = "desc_sites.rs"]
+mod desc_sites;
 #[cfg(target_os = "macos")]
 mod raw_generation;
 #[cfg(target_os = "macos")]
@@ -358,6 +360,9 @@ pub struct NativeHost<B: DescriptorBackend> {
     table_clean: bool,
     /// `BAREMETAL_TABLE_CLEAN_RANGES`: a table overlapping clean entries reads only the rest.
     table_ranges: bool,
+    /// `BAREMETAL_DESC_SITES` (#536): whether the title's write announces let
+    /// clean tables survive submissions, and whether `check` scans to compare.
+    desc_sites: desc_sites::Mode,
     clean_tables: table_clean::CleanTables,
     /// Per-submission O(1) skip of clean `(heap_ptr, at, end)` under [`Self::seen_deps`].
     seen_tables: RefCell<FastSet<(usize, usize, usize)>>,
@@ -997,6 +1002,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             guest_clear: RefCell::default(),
             table_clean: std::env::var("BAREMETAL_TABLE_CLEAN").as_deref() != Ok("0"),
             table_ranges: std::env::var("BAREMETAL_TABLE_CLEAN_RANGES").as_deref() != Ok("0"),
+            desc_sites: desc_sites::Mode::from_switch(),
             clean_tables: Default::default(),
             seen_tables: RefCell::default(),
             seen_deps: Cell::new(table_clean::Dependencies {
@@ -2747,6 +2753,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             kind,
             start,
             count,
+            // The title's own stores announce their writes into this range
+            // (#536) once the loader's site patches are in; until then the
+            // generations would never move, so no table would be re-scanned.
+            writes: std::cell::Cell::new(
+                self.desc_sites.announce().then(|| {
+                    baremetal_core::desc_writes::register(start, start + count as u64 * Self::step(kind))
+                })
+                .flatten(),
+            ),
             pairs: Default::default(),
             guest: Default::default(),
             table: Default::default(),
@@ -2858,6 +2873,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
     pub fn drop_heap(&self, start: u64) {
         self.bust_seen_tables();
         self.clean_tables.invalidate(start, 0, usize::MAX);
+        // Its announce range goes too (#536): no write of the title's can
+        // reach its records any more, and the memory is the title's again.
+        let heaps = self.heaps.borrow().clone();
+        for h in &heaps {
+            if h.start == start
+                && let Some(writes) = h.writes.get()
+            {
+                baremetal_core::desc_writes::unregister(writes, start);
+            }
+        }
         // Lists recorded earlier may still bind it: its memory is the title's to free now.
         self.heaps.borrow_mut().retain(|h| {
             if h.start == start { h.records.set(super::list::Records::Released); }
@@ -5043,6 +5068,32 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 continue;
             }
             let live = !matches!(h.records.get(), super::list::Records::Released);
+            // Write generations of this span, read *before* any record (#536).
+            let announce = self.desc_sites.announce().then(|| {
+                (
+                    desc_sites::SpanGens::new(h.writes.get(), *at, end, step as u64),
+                    self.clean_tables.across_gens(table),
+                )
+            });
+            // Across-submission skip when DESC_SITES=1 and generations still hold
+            // (within-submission range marks still go through gaps below for seen_tables).
+            if live
+                && self.desc_sites.skip_scans()
+                && self.clean_tables.contains(table, dependencies)
+            {
+                let mut probe = self.clean_tables.gaps(table, dependencies);
+                let across_only = !probe.is_empty();
+                self.clean_tables.recycle(probe);
+                if across_only {
+                    #[cfg(target_os = "macos")]
+                    if self.trace_mirrors {
+                        frame_time::count(Metric::TableClean, 1);
+                        frame_time::count(Metric::TableEntriesSkipped, end.saturating_sub(*at) as u64);
+                    }
+                    super::descriptor_trace::clean(h.start, slot, (*at, end));
+                    continue;
+                }
+            }
             let mut gaps = self.clean_tables.gaps(table, dependencies);
             if !live {
                 gaps.clear();
@@ -5068,6 +5119,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             #[cfg(target_os = "macos")]
             if self.trace_mirrors { frame_time::count(Metric::TableScan, 1); }
+            let (snapshot, previous) = match announce {
+                Some((snapshot, previous)) => (snapshot, previous),
+                None => (None, None),
+            };
+            // `check` (#536): what this scan finds against what the announces
+            // would have done with the table.
+            if self.desc_sites == desc_sites::Mode::Check
+                && let (Some(scan), Some(previous)) = (&snapshot, &previous)
+            {
+                desc_sites::note_announced_chunks(scan.announced_since(previous));
+                if previous.current() {
+                    desc_sites::note_would_skip();
+                }
+            }
             let mut complete = true;
             let mut whole_all = true;
             let mut reads_failed = 0;
@@ -5099,6 +5164,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // One entry that needs it, mirrored: the quick path if it was classified for it.
             let mut mirror_entry = |index: usize, record: [u8; 12], read: bool, kind: Quick, res_gen: u64| {
                 let handle = h.start + (index * step) as u64;
+                // `check` (#536): this entry changed although no write
+                // announced itself in its chunk since the last scan of the
+                // table — what the site map missed, the count a check run
+                // must bring to 0.
+                if let (Some(scan), Some(previous)) = (&snapshot, &previous)
+                    && !scan.wrote_entry_since(previous, index, step)
+                {
+                    desc_sites::note_changed_without_announce();
+                }
                 // Asked before the mirror below replaces the stamp or the pending attempt.
                 if trace {
                     causes.add(self.remirror_cause(h, index, read.then_some(record), pool_gen, res_gen));
@@ -5255,7 +5329,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 self.bust_seen_tables();
                 self.seen_deps.set(deps_now);
             } else if live && complete && whole_all {
-                self.clean_tables.mark(table, dependencies);
+                self.clean_tables.mark(table, dependencies, snapshot);
                 if !trace && reads_failed == 0 {
                     let pending = h.typed_pending.borrow();
                     if !pending.has_any_in(*at..end) {
@@ -5923,6 +5997,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             kind: HeapKind::Resource,
             start: 0,
             count: 0,
+            writes: Default::default(),
             pairs: Default::default(),
             guest: Default::default(),
             table: Default::default(),
@@ -7330,13 +7405,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.let_go_of_pools();
         #[cfg(target_os = "macos")]
         drop(released);
-        let _tables = self.clean_tables.begin(self.table_clean);
+        let _tables = self.clean_tables.begin(self.table_clean, self.desc_sites.skip_scans());
         self.bust_seen_tables();
         self.seen_deps.set(table_clean::Dependencies {
             memory: u64::MAX,
             resources: u64::MAX,
             spans: u64::MAX,
         });
+        desc_sites::report(self.submissions.get());
         self.prep_scope.set(self.prep_scope.get() + 1);
         // A draw or dispatch that reads a root parameter the title never set is dropped by itself:
         // refusing the whole piece for it also dropped the piece's value writes, and a queue that

@@ -6,9 +6,11 @@
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`switch`]: on/off `BAREMETAL_*` environment switches (`env_on!`).
 //! * [`switches`]: the registry of every `BAREMETAL_*` switch (`docs/switches.md`).
+//! * [`desc_writes`]: record-time write announces for descriptor heaps (#536).
 //! * [`trace_counters`]: counters one crate keeps for another's trace.
 
 pub mod config;
+pub mod desc_writes;
 pub mod fast_hash;
 pub mod frame_overlap;
 pub mod logging;

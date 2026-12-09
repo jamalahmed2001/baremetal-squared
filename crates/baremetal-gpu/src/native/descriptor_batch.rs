@@ -295,7 +295,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if checking {
                     check.covered.insert(table, typed);
                 } else if typed.is_empty() {
-                    self.clean_tables.mark(table, dependencies);
+                    // The batch's own marks stay within this submission; only
+                    // a scan's write generations prove one across submissions
+                    // (#536).
+                    self.clean_tables.mark(table, dependencies, None);
                 } else {
                     self.clean_tables.mark_partial(table, dependencies, typed);
                 }

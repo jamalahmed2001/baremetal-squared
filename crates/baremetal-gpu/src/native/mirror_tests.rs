@@ -673,7 +673,7 @@ fn repeated_table_benchmark() {
     let heap = h.heap(HeapKind::Resource, start, 16).unwrap();
     for i in 0..16 { crate::descriptor::record(start + i * 32, crate::descriptor::View::Constant(0, 256)); }
     let roots = [Some(Root::Table(heap, 0))];
-    let _tables = h.clean_tables.begin(h.table_clean);
+    let _tables = h.clean_tables.begin(h.table_clean, false);
     let mut samples = Vec::new();
     for _ in 0..7 {
         let now = Instant::now();
@@ -854,7 +854,7 @@ fn dense_quick_mirrors_match_the_reference_host_through_random_writes() {
                 h.view_addresses(heap).unwrap();
             }
             h.prep_scope.set(h.prep_scope.get() + 1);
-            let _scope = h.clean_tables.begin(step % 5 != 0);
+            let _scope = h.clean_tables.begin(step % 5 != 0, false);
             if device {
                 for &i in &written {
                     let _ = h.mirror(start + (i * 32) as u64);
@@ -910,7 +910,7 @@ fn overlapping_tables_in_a_preparation_match_whole_table_reads() {
         let tables: Vec<_> = (0..2 + next() % 8).map(|_| (next() % N, 1 + next() % 40)).collect();
         for (h, heap) in &hosts {
             h.prep_scope.set(h.prep_scope.get() + 1);
-            let _scope = h.clean_tables.begin(h.table_clean);
+            let _scope = h.clean_tables.begin(h.table_clean, false);
             for &(at, width) in &tables {
                 let binding = Binding { table_entries: vec![(0, width)], ..Binding::default() };
                 h.remirror_tables(&[Some(Root::Table(heap.clone(), at))], Some(&binding));
@@ -2608,7 +2608,7 @@ fn guest_verification_keeps_cpu_entries_and_tracks_pool_changes() {
     assert!(heap.mirrored.borrow().contains_key(&3));
 
     let roots = [Some(Root::Table(heap.clone(), 3))];
-    let _scope = host.clean_tables.begin(true);
+    let _scope = host.clean_tables.begin(true, false);
     host.remirror_tables(&roots, None);
     host.translate_guests();
     host.remirror_tables(&roots, None); // The bound table is already clean.
@@ -3049,7 +3049,7 @@ fn a_twin_created_during_a_table_scan_invalidates_later_shared_stamps() {
             start + 64,
             View::Unordered(key, 0, Some([41, 4, 0, 0, 0, 0, 0, 0, 0, 0])),
         );
-        let _scope = h.clean_tables.begin(true);
+        let _scope = h.clean_tables.begin(true, false);
         h.remirror_tables(&[Some(Root::Table(heap.clone(), 0))], None);
         assert_ne!(heap.heap.borrow()[&2], (*texture, u32::MAX));
         assert_eq!(heap.heap.borrow()[&1], (0x3000_0020, 32));
@@ -3085,7 +3085,7 @@ fn clean_tables_follow_writes_dependencies_heap_lifetime_and_plain_stores() {
     h.register_texture(key, &Rc::new(11));
     record(start, View::Shader(key, None));
     {
-        let _scope = h.clean_tables.begin(true);
+        let _scope = h.clean_tables.begin(true, false);
         h.remirror_tables(&roots, None);
         assert!(table_clean_now(&h, &heap, 0, 16));
         let writes = h.backend.writes.get();
@@ -3135,13 +3135,13 @@ fn clean_tables_follow_writes_dependencies_heap_lifetime_and_plain_stores() {
     let replacement = h.heap(HeapKind::Resource, start, 32).unwrap();
     let roots = [Some(Root::Table(replacement.clone(), 0))];
     {
-        let _scope = h.clean_tables.begin(true);
+        let _scope = h.clean_tables.begin(true, false);
         h.remirror_tables(&roots, None);
         assert_eq!(replacement.heap.borrow()[&0], (44, u32::MAX));
     }
     // No host mirror notification: the next preparation must see a plain title store.
     record(start, View::Constant(0, 8));
-    let _scope = h.clean_tables.begin(true);
+    let _scope = h.clean_tables.begin(true, false);
     assert!(!table_clean_now(&h, &replacement, 0, 16));
     h.remirror_tables(&roots, None);
     assert_eq!(replacement.heap.borrow()[&0].1, 0);
@@ -3171,7 +3171,7 @@ fn batch_sync_handles_overlapping_tables_and_leaves_texture_mirrors_ordered() {
     list.set_compute_root_table(0, &shorter, 0);
     list.dispatch(1, 1, 1).unwrap();
 
-    let _scope = host.clean_tables.begin(true);
+    let _scope = host.clean_tables.begin(true, false);
     host.batch_tables(&[&list]);
     assert!(table_clean_now(&host, &heap, 0, 16));
     assert!(!table_clean_now(&host, &heap, 8, 24));
@@ -3209,7 +3209,7 @@ fn batch_check_detects_a_plain_rewrite_between_overlapping_tables() {
     list.set_compute_root_table(0, &heap, 9);
     list.dispatch(1, 1, 1).unwrap();
 
-    let _scope = host.clean_tables.begin(true);
+    let _scope = host.clean_tables.begin(true, false);
     let mut check = host.batch_tables(&[&list]);
     assert_eq!(host.backend.writes.get(), 0, "check leaves the live argument words to legacy");
     let Cmd::Dispatch { root, .. } = &list.cmds[0] else { unreachable!() };
@@ -3251,7 +3251,7 @@ fn batch_tables_with_guest_on_and_indirect_reports_zero_check_diffs_and_unions_s
             "batch must see indirect dispatches"
         );
 
-        let _scope = host.clean_tables.begin(true);
+        let _scope = host.clean_tables.begin(true, false);
         let mut check = host.batch_tables(&[&list]);
         for cmd in &list.cmds {
             let Cmd::Dispatch { root, .. } = cmd else { unreachable!() };
@@ -3285,7 +3285,7 @@ fn batch_tables_with_guest_on_and_indirect_reports_zero_check_diffs_and_unions_s
             list.dispatch_indirect(indirect_addr).unwrap();
         }
 
-        let _scope = host.clean_tables.begin(true);
+        let _scope = host.clean_tables.begin(true, false);
         let before = host.backend.writes.get();
         host.batch_tables(&[&list]);
         let batched = host.backend.writes.get() - before;
@@ -3341,7 +3341,7 @@ fn batch_sync_keeps_a_materialized_typed_slot_ordered() {
             list.dispatch(1, 1, 1).unwrap();
         }
 
-        let _scope = host.clean_tables.begin(true);
+        let _scope = host.clean_tables.begin(true, false);
         let before = host.backend.writes.get();
         let mut check = host.batch_tables(&[&list]);
         let Cmd::Dispatch { root, .. } = &list.cmds[0] else { unreachable!() };
@@ -3379,7 +3379,7 @@ fn clean_tables_retry_mapping_failures_pending_resources_and_span_refresh() {
     let a = PoolInfo { id: 1, base: 0x3000_0000, len: 65536, memory_entry: None };
     let b = PoolInfo { id: 2, base: 0x4000_0000, ..a };
     record(start, View::Constant(0x7000_0010, 64));
-    let _scope = h.clean_tables.begin(true);
+    let _scope = h.clean_tables.begin(true, false);
     h.remirror_tables(&roots, None);
     assert!(!table_clean_now(&h, &heap, 0, 16), "failed mirror cannot certify a table");
     h.memory.mapped(0x7000_0000, 65536, &a, 0);
@@ -3768,7 +3768,7 @@ fn the_trace_counts_each_attempt_once_with_its_cause_and_its_outcome() {
 
     // One submission: a first check, a repeat skipped as clean, then a repeat after a remap.
     let c = capture(|| {
-        let _scope = h.clean_tables.begin(true);
+        let _scope = h.clean_tables.begin(true, false);
         h.remirror_tables(&roots, None);
         h.remirror_tables(&roots, None);
         h.memory.mapped(address, 65536, &b, 0);
@@ -3932,7 +3932,7 @@ fn a_table_skipped_as_clean_still_needs_its_entries() {
     let heap = constant_views(&h, &mut slots);
     let start = slots.as_ptr() as u64;
     let c = capture(|| {
-        let _preparation = h.clean_tables.begin(true);
+        let _preparation = h.clean_tables.begin(true, false);
         {
             let _submission = Submission;
             draw(&h, &heap, 12, &reading(16));
@@ -4701,9 +4701,9 @@ fn written_memo_matches_ordered_clone_keys_and_follows_clean_dependencies() {
         assert_eq!(capture(&h), expected);
         assert_eq!(VIEW_LOCKS.get(), locks);
     };
-    let mark = || h.clean_tables.mark(table, h.batch_dependencies());
+    let mark = || h.clean_tables.mark(table, h.batch_dependencies(), None);
     {
-        let _scope = h.clean_tables.begin(true);
+        let _scope = h.clean_tables.begin(true, false);
         mark();
         scan(&old, 1);
         scan(&old, 0);
@@ -4734,7 +4734,7 @@ fn written_memo_matches_ordered_clone_keys_and_follows_clean_dependencies() {
         scan(&updated, 0);
     }
     {
-        let _next = h.clean_tables.begin(true);
+        let _next = h.clean_tables.begin(true, false);
         mark();
         scan(&[a, placed, b], 1);
         // A plain descriptor store can bypass the host's invalidation hook.
@@ -4744,8 +4744,8 @@ fn written_memo_matches_ordered_clone_keys_and_follows_clean_dependencies() {
     }
 
     h.note_written_memo = PrepMode::Verify;
-    let _scope = h.clean_tables.begin(true);
-    h.clean_tables.mark(table, h.batch_dependencies());
+    let _scope = h.clean_tables.begin(true, false);
+    h.clean_tables.mark(table, h.batch_dependencies(), None);
     VIEW_LOCKS.set(0);
     assert_eq!(capture(&h), old);
     assert_eq!(capture(&h), old);
@@ -4788,8 +4788,8 @@ fn note_written_memo_command_benchmark() {
         h.note_written_memo = mode;
         let start_time = Instant::now();
         for _ in 0..REPEATS {
-            let _scope = h.clean_tables.begin(true);
-            h.clean_tables.mark((start, Rc::as_ptr(&heap).cast(), 0, COUNT), h.batch_dependencies());
+            let _scope = h.clean_tables.begin(true, false);
+            h.clean_tables.mark((start, Rc::as_ptr(&heap).cast(), 0, COUNT), h.batch_dependencies(), None);
             for root in black_box(&roots) {
                 h.note_written(root, Some(&binding));
             }
@@ -4830,8 +4830,8 @@ fn note_written_fast_skips_duplicate_clean_inserts_and_tracks_epoch() {
 
     let root = [Some(Root::Table(heap.clone(), 0))];
     {
-        let _scope = h.clean_tables.begin(true);
-        h.clean_tables.mark((start, Rc::as_ptr(&heap).cast(), 0, 16), h.batch_dependencies());
+        let _scope = h.clean_tables.begin(true, false);
+        h.clean_tables.mark((start, Rc::as_ptr(&heap).cast(), 0, 16), h.batch_dependencies(), None);
         h.note_written(&root, None);
         assert_eq!(h.gpu_written.borrow().len(), 2);
 
@@ -5382,7 +5382,7 @@ fn seen_tables_skips_duplicate_clean_tables_and_busts_on_dependency_change() {
     h.register_texture(key, &Rc::new(11));
     record(start, View::Shader(key, None));
 
-    let _scope = h.clean_tables.begin(true);
+    let _scope = h.clean_tables.begin(true, false);
     h.bust_seen_tables();
     h.clear_seen_table_hits_for_test();
 
@@ -5418,7 +5418,7 @@ fn seen_tables_busts_immediately_on_uav_note_written() {
     record(start, View::Unordered(0x5e00_e110, 0, None));
     let roots = [Some(Root::Table(heap.clone(), 0))];
 
-    let _scope = h.clean_tables.begin(true);
+    let _scope = h.clean_tables.begin(true, false);
     h.bust_seen_tables();
     h.remirror_tables(&roots, None);
     assert!(h.seen_tables_len_for_test() >= 1);
@@ -5557,3 +5557,167 @@ fn retirement_keeps_an_unfinished_pool_block_mapped_at_teardown() {
     // with this layout when the host dropped, and no other code can access it now.
     unsafe { std::alloc::dealloc(ptr, std::alloc::Layout::from_size_align(size, size).unwrap()) };
 }
+
+/// The title's record copies announce themselves (`BAREMETAL_DESC_SITES`, #536):
+/// a table no write reached since its last scan skips the rescan the next
+/// submission would otherwise repeat, and the mirroring is exactly what the
+/// host without the switch produces.
+#[test]
+fn announced_writes_skip_submission_rescans_without_changing_the_mirrors() {
+    let run = |desc_sites: &str| {
+        // SAFETY: the test runs one thread at a time (`.cargo/config.toml`),
+        // and the hosts below are constructed under the value it sets.
+        unsafe { std::env::set_var("BAREMETAL_DESC_SITES", desc_sites) };
+        let h = NativeHost::new(Recording::default());
+        let mut pool = vec![0u32; 16384];
+        h.memory.mapped(
+            0x7000_0000,
+            pool.len() * 4,
+            &PoolInfo {
+                id: 1,
+                base: pool.as_mut_ptr() as usize,
+                len: pool.len() * 4,
+                memory_entry: None,
+            },
+            0,
+        );
+        let mut records = vec![0u32; 16 * 8];
+        let start = records.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 16).unwrap();
+        let write = |i: usize, at: u64| {
+            crate::descriptor::record(
+                start + (i * 32) as u64,
+                crate::descriptor::View::Constant(0x7000_0000 + at, 256),
+            )
+        };
+        for i in 0..16 {
+            write(i, (i * 256) as u64);
+        }
+        let roots = [Some(Root::Table(heap.clone(), 0))];
+        // The switch is what the host read at `new`; the announce range is
+        // what the heap registered with it.
+        assert_eq!(heap.writes.get().is_some(), h.desc_sites.announce());
+        let submit = || {
+            let _scope = h
+                .clean_tables
+                .begin(h.table_clean, h.desc_sites.skip_scans());
+            // What this submission's scan decision is asked of, before it runs.
+            let deps = table_clean::Dependencies {
+                memory: h.memory.generation(),
+                resources: h.resources_epoch.get(),
+                spans: h.spans_made.get(),
+            };
+            let table = (start, std::rc::Rc::as_ptr(&heap).cast(), 0, 16);
+            let would_skip = h.clean_tables.contains(table, deps);
+            h.remirror_tables(&roots, None);
+            would_skip
+        };
+        let entries = || heap.heap.borrow().clone();
+        // Submission one: everything mirrors; nothing was clean before it.
+        assert!(!submit());
+        let after_first = entries();
+        assert_eq!(h.backend.writes.get(), 16);
+        // Between submissions the title rewrites one entry to a new view, and
+        // the instrumented store announces it (the off host has no announce to
+        // make).
+        write(5, 0x900);
+        if h.desc_sites.announce() {
+            baremetal_core::desc_writes::note_range((start + 5 * 32) as usize, 32);
+        }
+        // Submission two: the announced write ends the clean mark, the rescan
+        // finds the entry, and the mirrors match the host without the switch.
+        assert!(!submit());
+        let after_second = entries();
+        assert_eq!(after_second[&5], (pool.as_ptr() as usize + 0x900, 256));
+        assert_eq!(h.backend.writes.get(), 17);
+        // Submission three: nothing was written. The off host rescans as it
+        // always does; the on host proves the span unchanged and skips.
+        assert_eq!(submit(), h.desc_sites.skip_scans());
+        assert_eq!(entries(), after_second, "the skip changed nothing");
+        assert_eq!(h.backend.writes.get(), 17);
+        // The heap's announce range is process-global: give it back before
+        // the next run allocates its records where this one did.
+        h.drop_heap(start);
+        // SAFETY: the value is this test's to remove.
+        unsafe { std::env::remove_var("BAREMETAL_DESC_SITES") };
+        (after_first, after_second)
+    };
+    let (off_first, off_second) = run("0");
+    let (on_first, on_second) = run("1");
+    // The two runs had different heaps; the entries agree by value: the
+    // announced skip is equivalent to the rescan it replaced.
+    assert_eq!(off_first, on_first);
+    assert_eq!(off_second, on_second);
+}
+
+/// `check` (#536) counts the entries a scan finds changed although no write
+/// announced them since the last scan: the site map's misses. Every change
+/// announced leaves the count at 0.
+#[test]
+fn check_counts_the_changes_no_write_announced() {
+    // SAFETY: as above.
+    unsafe { std::env::set_var("BAREMETAL_DESC_SITES", "check") };
+    let h = NativeHost::new(Recording::default());
+    let mut pool = vec![0u32; 16384];
+    h.memory.mapped(
+        0x7000_0000,
+        pool.len() * 4,
+        &PoolInfo {
+            id: 1,
+            base: pool.as_mut_ptr() as usize,
+            len: pool.len() * 4,
+            memory_entry: None,
+        },
+        0,
+    );
+    let mut records = vec![0u32; 16 * 8];
+    let start = records.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 16).unwrap();
+    let write = |i: usize, at: u64| {
+        crate::descriptor::record(
+            start + (i * 32) as u64,
+            crate::descriptor::View::Constant(0x7000_0000 + at, 256),
+        )
+    };
+    for i in 0..16 {
+        write(i, (i * 256) as u64);
+    }
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    let submit = || {
+        let _scope = h
+            .clean_tables
+            .begin(h.table_clean, h.desc_sites.skip_scans());
+        h.remirror_tables(&roots, None);
+    };
+    submit();
+    let (missed, _, _) = desc_sites::counts();
+    assert_eq!(missed, 0, "the first scan has no earlier mark to miss");
+    // A rewrite to a new view that no store announced (a path the site map
+    // does not cover): the generation never moved, so `1` would wrongly have
+    // skipped the rescan.
+    write(3, 0x800);
+    submit();
+    let (missed, skipped, announced) = desc_sites::counts();
+    assert_eq!(
+        (missed, skipped, announced),
+        (1, 1, 0),
+        "the changed entry had no announce"
+    );
+    desc_sites::report(1);
+    // An announced rewrite: counted as announced, not missed.
+    write(4, 0x700);
+    baremetal_core::desc_writes::note_range((start + 4 * 32) as usize, 32);
+    submit();
+    let (missed, skipped, announced) = desc_sites::counts();
+    assert_eq!(
+        (missed, skipped),
+        (0, 0),
+        "the announce explained the rescan"
+    );
+    assert_eq!(announced, 1);
+    desc_sites::report(2);
+    assert_eq!(desc_sites::counts().0, 0, "the report drained the counts");
+    // The heap's announce range is process-global: give it back.
+    h.drop_heap(start);
+    // SAFETY: the value is this test's to remove.
+    unsafe { std::env::remove_var("BAREMETAL_DESC_SITES") };

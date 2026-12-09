@@ -865,3 +865,18 @@ decides). Not covered: base pipelines whose state is guessed from the register i
 Tests: `baremetal-gpu` `native::state::tests::blend_depth_stencil_and_raster_subobjects_are_read`
 (word 0 into `Raster::alpha_to_coverage`) and
 `native::tests::state_tests::alpha_to_coverage_cuts_low_alpha_fragments`.
+
+## The title's descriptor writes announce themselves (#536; `BAREMETAL_DESC_SITES`)
+
+The safety net `remirror_tables` exists because the title also copies descriptor records
+with plain stores (`memcpy`/`memmove`/`memset` bulk plus inline vector-swap tails), which no
+device call reports: every submission re-reads and compares the records of every bound table
+to discover what changed. That is the measured cost #280/#536 name, and it is why clean
+tables (`table_clean.rs`) never outlive one submission without announces: plain title stores
+give no notification.
+
+Behind `BAREMETAL_DESC_SITES` the title's record-copying stores announce the write generation
+of the 4 KiB heap chunk they land in (`baremetal_core::desc_writes`). A scan takes those
+generations before it reads any record, and its clean mark survives submissions while they
+hold, so the next submission can skip the rescan. `BAREMETAL_DESC_SITES=check` never skips
+and counts entries changed without an announce. Details: `docs/switches/BAREMETAL_DESC_SITES.md`.

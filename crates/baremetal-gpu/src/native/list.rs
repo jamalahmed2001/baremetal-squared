@@ -193,6 +193,11 @@ pub struct NativeHeap<B: GraphicsBackend> {
     pub kind: HeapKind,
     pub start: u64,
     pub count: usize,
+    /// The heap's entry in the write-announce table (`BAREMETAL_DESC_SITES`,
+    /// #536): its instrumented store sites bump this range's chunk
+    /// generations, and scans that prove a table clean take their snapshot of
+    /// them. `None` while the switch is off or the table is full.
+    pub writes: std::cell::Cell<Option<baremetal_core::desc_writes::Range>>,
     /// View pairs of the pool-offset contract ([`super::addr`]) written into the heap's reserved
     /// entries so far, and the pairs' epoch they were written in.
     pub pairs: std::cell::Cell<(u64, usize)>,
