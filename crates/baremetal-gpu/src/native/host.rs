@@ -6105,8 +6105,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     /// Pool buffer + GPU address of root view `a`, using a caller-held memo borrow (one RefCell/command).
-    /// `0x0` / unmapped root CBVs bind the host null buffer so Metal never sees a null GPU address
-    /// (BIF0 fault 284 / silent queue restart; `#trap-fg-3drawable-nullcbv`, #1011).
+    /// `0x0` root CBVs (and any wrap that reports GPU address 0) bind the host null buffer so Metal
+    /// never sees a null GPU address (BIF0 fault 284 / silent queue restart; #1011). Non-zero
+    /// unmapped addresses still return `Cause::NotMapped` so stale/released commands drop cleanly.
     fn root_buffer_memo_with(
         &self,
         a: u64,
@@ -6116,23 +6117,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return self.root_null_buffer();
         }
         let gpu = |buf: &Rc<B::Buffer>, ptr| self.backend.gpu_address(buf, ptr);
-        let resolve_or_null = |this: &Self| -> Result<(Rc<B::Buffer>, u64), PrepError> {
-            match this.resolve(a, 1) {
-                Ok((buf, ptr)) => {
-                    let at = gpu(&buf, ptr);
-                    // Unreadable / released wraps can still report GPU address 0.
-                    if at == 0 {
-                        this.root_null_buffer()
-                    } else {
-                        Ok((buf.clone(), at))
-                    }
-                }
-                Err(e) if e.cause == Cause::NotMapped => this.root_null_buffer(),
-                Err(e) => Err(e),
+        let resolve_non_zero = |this: &Self| -> Result<(Rc<B::Buffer>, u64), PrepError> {
+            let (buf, ptr) = this.resolve(a, 1)?;
+            let at = gpu(&buf, ptr);
+            // Unreadable / released wraps can still report GPU address 0.
+            if at == 0 {
+                this.root_null_buffer()
+            } else {
+                Ok((buf.clone(), at))
             }
         };
         let Some(memo) = memo else {
-            return resolve_or_null(self);
+            return resolve_non_zero(self);
         };
         self.forget_released();
         if let Some(hit) = memo.bufs.get(&a) {
@@ -6141,9 +6137,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         crate::native::freed::check(a, 1, "resolve");
         // Only a pool mapping is kept: a host-memory buffer or a span can change without the pool table.
         let Some((pool, ptr)) = self.memory.resolve(a, 1) else {
-            // Do not memoize the null fallback: a later own_buffer registration can cover `a`
-            // without bumping the pool generation that invalidates the memo.
-            return resolve_or_null(self);
+            return resolve_non_zero(self);
         };
         let buf = self.pool_buffer(pool.id, pool.base, pool.len)?;
         let at = gpu(&buf, ptr);
@@ -9071,7 +9065,8 @@ mod tests {
         assert_eq!(p.root.0, want.0);
     }
 
-    /// A root CBV at `0x0` or outside every pool binds the host null buffer (never GPU address 0).
+    /// A `0x0` root CBV binds the host null buffer (never GPU address 0); a non-zero unmapped
+    /// address still fails with `Cause::NotMapped` so stale/released commands drop cleanly.
     #[test]
     fn null_and_unmapped_root_cbvs_bind_the_host_null_buffer() {
         let h = NativeHost::new(super::mirror_tests::Recording::default());
@@ -9083,7 +9078,7 @@ mod tests {
             views: vec![(0, super::super::list::View::Cbv)],
             ..Binding::default()
         };
-        let run = |a: u64| {
+        let run = |a: u64| -> Result<u64, PrepError> {
             let mut p = Prep {
                 root: RootArgs::default(),
                 ps_root: None,
@@ -9107,17 +9102,13 @@ mod tests {
                 None,
                 &mut p,
                 super::super::recorded_root::Replay::Legacy,
-            )
-            .unwrap();
+            )?;
             assert_eq!(p.root.0.len(), 8);
-            u64::from_le_bytes(p.root.0[..8].try_into().unwrap())
+            Ok(u64::from_le_bytes(p.root.0[..8].try_into().unwrap()))
         };
-        assert_eq!(run(0), null_gpu, "0x0 root CBV must bind the null buffer");
-        assert_eq!(
-            run(0x7000_0180),
-            null_gpu,
-            "unmapped root CBV must bind the null buffer, not GPU 0"
-        );
+        assert_eq!(run(0).unwrap(), null_gpu, "0x0 root CBV must bind the null buffer");
+        let err = run(0x7000_0180).unwrap_err();
+        assert_eq!(err.cause, Cause::NotMapped, "non-zero unmapped root CBV must fail NotMapped");
     }
 
     /// `BAREMETAL_ARGS_MEMO`: a second command binding the same root view reuses what the first
