@@ -898,6 +898,25 @@ fn held_wide_hash_verify_keeps_the_legacy_decision() {
     assert_ne!(mode.bytes(&[0; 256]), mode.bytes(&[0; CBV_BYTES]));
 }
 
+/// `fold_record` matches collecting `[u8; 12]` into a `Vec` then `hash_records`, and a submission's
+/// `records_hashed` map keeps one hash per `(heap, at, end)` so shared table ranges are not re-read.
+#[cfg(test)]
+#[test]
+fn held_reval_folds_records_without_a_vec_and_hashes_each_range_once() {
+    let records = [[1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0], [4, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0]];
+    let via_fold = records.iter().fold(0, fold_record);
+    let via_vec: Vec<[u8; 12]> = records.to_vec();
+    assert_eq!(via_fold, HeldHashMode::Legacy.records(&via_vec).used);
+
+    let mut records_hashed: baremetal_core::fast_hash::HashMap<(u64, usize, usize), HeldHash> =
+        Default::default();
+    let key = (0x1000u64, 0usize, 2usize);
+    let first = *records_hashed.entry(key).or_insert_with(|| HeldHashMode::Legacy.records(&records));
+    let second = *records_hashed.entry(key).or_insert_with(|| HeldHash::new(0xdead));
+    assert_eq!(first, second);
+    assert_eq!(records_hashed.len(), 1);
+}
+
 #[cfg(test)]
 #[test]
 fn scan_ptr_words_matches_slice_across_lengths_and_alignments() {
