@@ -498,7 +498,8 @@ impl Metal {
                         }
                     }
                     let (ab, title) = d.indirect.ok_or("merged draw missing indirect")?;
-                    if self.names(ab, set_on_queue) {
+                    if self.needs_use(ab, set_on_queue) {
+                        self.count(|c| c.use_resource += 1);
                         c.useResource_usage(ProtocolObject::from_ref(&*ab.buf), MTLResourceUsage::Read);
                     }
                     *ad.add(i) = self.gpu_address(ab, title);

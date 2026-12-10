@@ -62,8 +62,9 @@ fn indirect_dispatch_observes_the_compute_gate_output() {
                 pipe: 0,
             }
         });
+        let mut used = UsedResources::default();
         if batch {
-            m.encode_gates_into(&e, &records, false, (&args, 0), None)
+            m.encode_gates_into(&e, &records, false, (&args, 0), None, &mut used)
                 .unwrap();
         }
         for (i, record) in records.iter().enumerate() {
@@ -77,6 +78,7 @@ fn indirect_dispatch_observes_the_compute_gate_output() {
                     false,
                     record.pipe,
                     (&args, i * GATE_STRIDE),
+                    &mut used,
                 )
                 .unwrap();
             }

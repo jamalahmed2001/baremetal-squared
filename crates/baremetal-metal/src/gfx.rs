@@ -992,6 +992,7 @@ impl Metal {
     fn stage_queue_ref(&self) -> Option<&ProtocolObject<dyn MTLCommandQueue>> {
         self.stage_queue.get_or_init(|| self.dev.newCommandQueue()).as_deref()
     }
+
 }
 
 fn upload_texture_raw(
@@ -1221,15 +1222,45 @@ impl StaticSamplers {
     }
 }
 
-/// Reusable per-encoder root-argument scratch (avoids a `to_vec` per draw/dispatch).
+/// Reusable per-encoder scratch: root-argument bytes, residency dedup, and batched `useResources`.
 #[derive(Default)]
 pub(crate) struct EncoderScratch {
+    used: UsedResources,
+    res_batch: Vec<RawRes>,
     root_scratch: Vec<u8>,
 }
 
 impl EncoderScratch {
     fn clear(&mut self) {
+        self.used.clear();
+        self.res_batch.clear();
         self.root_scratch.clear();
+    }
+}
+
+/// Resources already named with `useResource` on one encoder, keyed by pointer with OR-upgraded
+/// `(usage, stages)` masks so a subset call is skipped and a superset upgrades.
+#[derive(Default)]
+struct UsedResources {
+    seen: baremetal_core::fast_hash::HashMap<usize, (usize, usize)>,
+}
+
+impl UsedResources {
+    fn clear(&mut self) {
+        self.seen.clear();
+    }
+
+    /// Returns `Some((usage, stages))` when `ptr` has not yet been marked with at least those
+    /// `usage` and `stages` bits in this encoder, updating the recorded mask.
+    #[inline]
+    fn need(&mut self, ptr: usize, usage: usize, stages: usize) -> Option<(usize, usize)> {
+        let entry = self.seen.entry(ptr).or_insert((0, 0));
+        if (entry.0 & usage) == usage && (entry.1 & stages) == stages {
+            return None;
+        }
+        entry.0 |= usage;
+        entry.1 |= stages;
+        Some(*entry)
     }
 }
 
@@ -2313,7 +2344,7 @@ impl Metal {
         uses_hw_rt: bool,
         tlas_root_offset: Option<u32>,
         bound_heaps: &mut [Option<usize>; 2],
-        bound_static: &mut Option<usize>,
+        used: &mut UsedResources,
         held: &mut Held,
         roots: &mut RootReplay<'a, 1>,
         root_scratch: &mut Vec<u8>,
@@ -2361,9 +2392,8 @@ impl Metal {
         }
         if let Some(t) = StaticSamplers::table(statics) {
             let key = t as *const ProtocolObject<dyn MTLResource> as usize;
-            if *bound_static != Some(key) {
+            if used.need(key, MTLResourceUsage::Read.0, 0).is_some() {
                 e.useResource_usage(t, MTLResourceUsage::Read);
-                *bound_static = Some(key);
             }
         }
         for (i, (h, slot)) in heaps.0.into_iter().zip(HEAP_SLOT).enumerate() {
@@ -2384,6 +2414,7 @@ impl Metal {
         d: &'a Draw<'_, Metal>,
         heaps: EncoderHeaps<'_>,
         sent: &mut SentRender,
+        used: &mut UsedResources,
         roots: Option<&mut RootReplay<'a, 4>>,
         root_scratch: &mut Vec<u8>,
     ) {
@@ -2450,10 +2481,11 @@ impl Metal {
             (os, MTLRenderStages::Object),
             (ps, MTLRenderStages::Fragment),
         ] {
-            if let Some(t) = StaticSamplers::table(t)
-                && sent.held.use_changed(t, MTLResourceUsage::Read.0, stage.0)
-            {
-                e.useResource_usage_stages(t, MTLResourceUsage::Read, stage);
+            if let Some(t) = StaticSamplers::table(t) {
+                let key = t as *const ProtocolObject<dyn MTLResource> as usize;
+                if used.need(key, MTLResourceUsage::Read.0, stage.0).is_some() {
+                    e.useResource_usage_stages(t, MTLResourceUsage::Read, stage);
+                }
             }
         }
         // The stages a heap went to: vertex, mesh, or mesh and object.
@@ -3091,7 +3123,14 @@ impl ResourceBackend for Metal {
             views.insert(key, tex.clone());
             tex
         };
-        Ok(Texture { tex, staged_upload: false, format: title_format, target_layers: 1, present_view: Default::default(), views: Default::default() })
+        Ok(Texture {
+            tex,
+            staged_upload: false,
+            format: title_format,
+            target_layers: 1,
+            present_view: Default::default(),
+            views: Default::default()
+        })
     }
 
     fn is_texture_view_of(&self, view: &Texture, texture: &Texture) -> bool {
@@ -3134,7 +3173,14 @@ impl ResourceBackend for Metal {
             .buf
             .newTextureWithDescriptor_offset_bytesPerRow(&td, offset, row_pitch)
             .ok_or("buffer-backed texture refused (offset, pitch or format)")?;
-        Ok(Texture { tex, staged_upload: false, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default() })
+        Ok(Texture {
+            tex,
+            staged_upload: false,
+            format: d.format,
+            target_layers: 1,
+            present_view: Default::default(),
+            views: Default::default()
+        })
     }
 
     fn linear_alignment(&self, f: Format) -> usize {
@@ -6160,6 +6206,7 @@ impl Metal {
         set_on_queue: bool,
         pipe: u32,
         (out, out_at): (&ProtocolObject<dyn MTLBuffer>, usize),
+        used: &mut UsedResources,
     ) -> Result<(), String> {
         let _gate = Timer::counted(Metric::EncGate, Metric::Gates);
         if words as usize * 8 > GATE_STRIDE {
@@ -6169,12 +6216,22 @@ impl Metal {
         // Without a count, slot 20 is bound to the record (not read).
         let (count, at, index) = count.unwrap_or((record, title, 0));
         for b in [count, record] {
-            if self.names(b, set_on_queue) {
-                e.useResource_usage(ProtocolObject::from_ref(&*b.buf), MTLResourceUsage::Read);
+            if self.needs_use(b, set_on_queue) {
+                let res = ProtocolObject::from_ref(&*b.buf);
+                let ptr = (res as *const ProtocolObject<dyn MTLResource>) as usize;
+                if used.need(ptr, MTLResourceUsage::Read.0, 0).is_some() {
+                    self.count(|c| c.use_resource += 1);
+                    e.useResource_usage(res, MTLResourceUsage::Read);
+                }
             }
         }
         if let Some((stats, _)) = &self.gate_stats {
-            e.useResource_usage(ProtocolObject::from_ref(&**stats), MTLResourceUsage::Read | MTLResourceUsage::Write);
+            let res = ProtocolObject::from_ref(&**stats);
+            let ptr = (res as *const ProtocolObject<dyn MTLResource>) as usize;
+            let usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
+            if used.need(ptr, usage.0, 0).is_some() {
+                e.useResource_usage(res, usage);
+            }
         }
         // What the work before wrote (the count, the record) is seen.
         e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
@@ -6219,7 +6276,8 @@ impl Metal {
         set_on_queue: bool,
     ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, String> {
         let out = self.gate_buffer(records.len())?;
-        self.encode_gates_into(e, records, set_on_queue, (&out, 0), Some(MTLBarrierScope::Buffers))?;
+        let mut used = UsedResources::default();
+        self.encode_gates_into(e, records, set_on_queue, (&out, 0), Some(MTLBarrierScope::Buffers), &mut used)?;
         Ok(out)
     }
 
@@ -6230,6 +6288,7 @@ impl Metal {
         set_on_queue: bool,
         (out, out_first): (&ProtocolObject<dyn MTLBuffer>, usize),
         pre_scope: Option<MTLBarrierScope>,
+        used: &mut UsedResources,
     ) -> Result<(), String> {
         let _gate = Timer::new(Metric::EncGate);
         frame_time::count(Metric::Gates, records.len() as u64);
@@ -6237,19 +6296,35 @@ impl Metal {
             return Err(format!("a gated record of {} words: more than its place in the gates' buffer", r.words));
         }
         let mut table: Vec<u8> = Vec::with_capacity(records.len() * GATE_STRIDE);
+        let mut batch: Vec<RawRes> = Vec::new();
         for r in records {
             let counted = u32::from(r.count.is_some());
             // Without a count, the count's address is the record's (not read).
             let (count, at, index) = r.count.unwrap_or((r.record.0, r.record.1, 0));
             for b in [count, r.record.0] {
-                if self.names(b, set_on_queue) {
-                    e.useResource_usage(ProtocolObject::from_ref(&*b.buf), MTLResourceUsage::Read);
+                if self.needs_use(b, set_on_queue) {
+                    let res = ProtocolObject::from_ref(&*b.buf);
+                    let ptr = (res as *const ProtocolObject<dyn MTLResource>) as usize;
+                    if used.need(ptr, MTLResourceUsage::Read.0, 0).is_some() {
+                        batch.push(NonNull::from(res));
+                    }
                 }
             }
             table.extend(self.gpu_address(count, at).to_le_bytes());
             table.extend(self.gpu_address(r.record.0, r.record.1).to_le_bytes());
             for word in [index, r.words, counted, r.kind, r.pipe, 0] {
                 table.extend(word.to_le_bytes());
+            }
+        }
+        if !batch.is_empty() {
+            self.count(|c| c.use_resource += batch.len() as u64);
+            // SAFETY: `batch` holds live `MTLResource` pointers from `records`.
+            unsafe {
+                e.useResources_count_usage(
+                    NonNull::new(batch.as_ptr().cast_mut()).unwrap(),
+                    batch.len(),
+                    MTLResourceUsage::Read,
+                );
             }
         }
         let table_buf = if table.len() > 4096 {
@@ -6268,7 +6343,12 @@ impl Metal {
             None
         };
         if let Some((stats, _)) = &self.gate_stats {
-            e.useResource_usage(ProtocolObject::from_ref(&**stats), MTLResourceUsage::Read | MTLResourceUsage::Write);
+            let res = ProtocolObject::from_ref(&**stats);
+            let ptr = (res as *const ProtocolObject<dyn MTLResource>) as usize;
+            let usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
+            if used.need(ptr, usage.0, 0).is_some() {
+                e.useResource_usage(res, usage);
+            }
         }
         if let Some(scope) = pre_scope {
             // What the work before wrote (the counts, the records, and any texture barrier) is seen.
@@ -6302,13 +6382,9 @@ impl Metal {
     }
 
     /// Whether encoder `use` calls are needed for `b`: not when the queue has the pool residency set
-    /// and the buffer is in it.
-    fn names(&self, b: &Buffer, set_on_queue: bool) -> bool {
-        let needed = !(set_on_queue && b.is_resident());
-        if needed {
-            self.count(|c| c.use_resource += 1);
-        }
-        needed
+    /// and the buffer is in it. Callers count `use_resource` when they actually emit the call.
+    fn needs_use(&self, b: &Buffer, set_on_queue: bool) -> bool {
+        !(set_on_queue && b.is_resident())
     }
 
     pub(crate) fn encode_compute<const SEALED: bool>(
@@ -6377,6 +6453,9 @@ impl Metal {
             self.encode_guest_dispatches(cb, &e, guest)?;
             e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
         }
+        let mut scratch = self.encoder_scratch.borrow_mut();
+        scratch.clear();
+        let EncoderScratch { used, res_batch, root_scratch } = &mut *scratch;
         self.use_heaps_encoder(
             active
                 .iter()
@@ -6393,6 +6472,9 @@ impl Metal {
                 if let Some(ptr) = NonNull::new(slice.as_ptr().cast_mut()) {
                     // SAFETY: `slice` holds live non-null `MTLResource` pointers retained by `Heap`.
                     unsafe { e.useResources_count_usage(ptr, slice.len(), usage) };
+                    for r in slice {
+                        let _ = used.need(r.as_ptr() as usize, usage.0, 0);
+                    }
                 }
             },
         );
@@ -6427,13 +6509,9 @@ impl Metal {
         let mut batch_records: Vec<GateRecord<'_>> = Vec::with_capacity(records.min(64));
         let mut bound_pso: Option<usize> = None;
         let mut bound_heaps: [Option<usize>; 2] = [None, None];
-        let mut bound_static: Option<usize> = None;
         let mut held = Held::new(encode_dedup());
         // The indirect gate changes the pipeline and slots 20–25, leaving the root at slot 2.
         let mut roots = RootReplay::new();
-        let mut scratch = self.encoder_scratch.borrow_mut();
-        scratch.clear();
-        let root_scratch = &mut scratch.root_scratch;
         let mut last_heaps = None;
         for (idx, &(d, before)) in active.iter().enumerate() {
             let barrier_before = before.is_set();
@@ -6456,16 +6534,18 @@ impl Metal {
                         }
                     }
                     if !batch_records.is_empty() {
-                        self.encode_gates_into(&e, &batch_records, set_on_queue, (out, gates), None)?;
+                        self.encode_gates_into(&e, &batch_records, set_on_queue, (out, gates), None, used)?;
                         bound_pso = None;
                     }
                 }
                 wave_end = end;
             }
             let gated = if let Some((buf, off)) = direct {
-                if self.names(buf, set_on_queue) {
+                if self.needs_use(buf, set_on_queue) {
                     let r = ProtocolObject::from_ref(&*buf.buf);
-                    if held.use_changed(r, MTLResourceUsage::Read.0, 0) {
+                    let ptr = (r as *const ProtocolObject<dyn MTLResource>) as usize;
+                    if used.need(ptr, MTLResourceUsage::Read.0, 0).is_some() {
+                        self.count(|c| c.use_resource += 1);
                         e.useResource_usage(r, MTLResourceUsage::Read);
                     }
                 }
@@ -6484,7 +6564,7 @@ impl Metal {
                     (Some(record), Some(out)) => {
                         let at = gates * GATE_STRIDE;
                         gates += 1;
-                        self.encode_gate(&e, d.count, record, 3, 2, set_on_queue, pso_key as u32, (out, at))?;
+                        self.encode_gate(&e, d.count, record, 3, 2, set_on_queue, pso_key as u32, (out, at), used)?;
                         bound_pso = None;
                         Some((&**out, at))
                     }
@@ -6519,15 +6599,29 @@ impl Metal {
                 d.pipeline.3,
                 d.pipeline.4,
                 &mut bound_heaps,
-                &mut bound_static,
+                used,
                 &mut held,
                 &mut roots,
                 root_scratch,
             );
-            for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
-                let r = ProtocolObject::from_ref(&*b.buf);
-                if held.use_changed(r, (MTLResourceUsage::Read | MTLResourceUsage::Write).0, 0) {
-                    e.useResource_usage(r, MTLResourceUsage::Read | MTLResourceUsage::Write);
+            res_batch.clear();
+            let usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
+            for b in d.resources.iter().filter(|b| self.needs_use(b, set_on_queue)) {
+                let res = ProtocolObject::from_ref(&*b.buf);
+                let ptr = (res as *const ProtocolObject<dyn MTLResource>) as usize;
+                if used.need(ptr, usage.0, 0).is_some() {
+                    res_batch.push(NonNull::from(res));
+                }
+            }
+            if !res_batch.is_empty() {
+                self.count(|c| c.use_resource += res_batch.len() as u64);
+                // SAFETY: `res_batch` holds live `MTLResource` pointers retained by `d.resources`.
+                unsafe {
+                    e.useResources_count_usage(
+                        NonNull::new(res_batch.as_ptr().cast_mut()).unwrap(),
+                        res_batch.len(),
+                        usage,
+                    );
                 }
             }
             match &gated {
@@ -6625,7 +6719,7 @@ impl Metal {
             format: target.format,
             target_layers: 1,
             present_view: Default::default(),
-            views: Default::default(),
+            views: Default::default()
         };
         self.encode_render::<false>(
             cb,
@@ -6931,6 +7025,12 @@ impl Metal {
             }
             Some(first_bit)
         };
+        // What this encoder was last given: Metal keeps it across draws and pipeline changes.
+        let mut sent = SentRender { held: Held::new(encode_dedup()), ..Default::default() };
+        let mut roots = RootReplay::new();
+        let mut scratch = self.encoder_scratch.borrow_mut();
+        scratch.clear();
+        let EncoderScratch { used, res_batch, root_scratch } = &mut *scratch;
         self.use_heaps_encoder(
             rp.draws
                 .iter()
@@ -6942,15 +7042,12 @@ impl Metal {
                     let stages = render_stages(stage_bits);
                     // SAFETY: `slice` holds live non-null `MTLResource` pointers retained by `Heap`.
                     unsafe { e.useResources_count_usage_stages(ptr, slice.len(), usage, stages) };
+                    for r in slice {
+                        let _ = used.need(r.as_ptr() as usize, usage.0, stages.0);
+                    }
                 }
             },
         );
-        // What this encoder was last given: Metal keeps it across draws and pipeline changes.
-        let mut sent = SentRender { held: Held::new(encode_dedup()), ..Default::default() };
-        let mut roots = RootReplay::new();
-        let mut scratch = self.encoder_scratch.borrow_mut();
-        scratch.clear();
-        let root_scratch = &mut scratch.root_scratch;
         for (k, d) in rp.draws.iter().enumerate() {
             if matches!(merge_roles.get(k), Some(merge_draws::MergeRole::Member)) {
                 continue;
@@ -7130,16 +7227,34 @@ impl Metal {
                 };
                 // MERGE_DRAWS temps write ARGUMENT_BUFFER outside pass-root borrows — drop cache.
                 roots.invalidate_all();
-                self.bind_root_render(&e, &merged_draw, EncoderHeaps::for_command::<SEALED>(&merged_draw.heaps, sealed, k), &mut sent, None, root_scratch);
+                self.bind_root_render(&e, &merged_draw, EncoderHeaps::for_command::<SEALED>(&merged_draw.heaps, sealed, k), &mut sent, used, None, root_scratch);
                 let producer = producer_stages(draw_pipe.mesh.as_ref());
                 let r = ProtocolObject::from_ref(&**scratch);
-                if sent.held.use_changed(r, MTLResourceUsage::Read.0, (producer | MTLRenderStages::Fragment).0) {
-                    e.useResource_usage_stages(r, MTLResourceUsage::Read, producer | MTLRenderStages::Fragment);
+                let stages = producer | MTLRenderStages::Fragment;
+                let ptr = (r as *const ProtocolObject<dyn MTLResource>) as usize;
+                if used.need(ptr, MTLResourceUsage::Read.0, stages.0).is_some() {
+                    self.count(|c| c.use_resource += 1);
+                    e.useResource_usage_stages(r, MTLResourceUsage::Read, stages);
                 }
-                for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
-                    let (r, stages) = (ProtocolObject::from_ref(&*b.buf), producer | MTLRenderStages::Fragment);
-                    if sent.held.use_changed(r, (MTLResourceUsage::Read | MTLResourceUsage::Write).0, stages.0) {
-                        e.useResource_usage_stages(r, MTLResourceUsage::Read | MTLResourceUsage::Write, stages);
+                let draw_usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
+                res_batch.clear();
+                for b in d.resources.iter().filter(|b| self.needs_use(b, set_on_queue)) {
+                    let res = ProtocolObject::from_ref(&*b.buf);
+                    let ptr = (res as *const ProtocolObject<dyn MTLResource>) as usize;
+                    if used.need(ptr, draw_usage.0, stages.0).is_some() {
+                        res_batch.push(NonNull::from(res));
+                    }
+                }
+                if !res_batch.is_empty() {
+                    self.count(|c| c.use_resource += res_batch.len() as u64);
+                    // SAFETY: `res_batch` holds live `MTLResource` pointers retained by `d.resources`.
+                    unsafe {
+                        e.useResources_count_usage_stages(
+                            NonNull::new(res_batch.as_ptr().cast_mut()).unwrap(),
+                            res_batch.len(),
+                            draw_usage,
+                            stages,
+                        );
                     }
                 }
                 let m = draw_pipe.mesh.as_ref().expect("merged mesh pipeline");
@@ -7151,12 +7266,28 @@ impl Metal {
                 frame_time::count(Metric::Draws, 1);
                 continue;
             }
-            self.bind_root_render(&e, d, heaps, &mut sent, Some(&mut roots), root_scratch);
+            self.bind_root_render(&e, d, heaps, &mut sent, used, Some(&mut roots), root_scratch);
             let producer = producer_stages(d.pipeline.mesh.as_ref());
-            for b in d.resources.iter().filter(|b| self.names(b, set_on_queue)) {
-                let (r, stages) = (ProtocolObject::from_ref(&*b.buf), producer | MTLRenderStages::Fragment);
-                if sent.held.use_changed(r, (MTLResourceUsage::Read | MTLResourceUsage::Write).0, stages.0) {
-                    e.useResource_usage_stages(r, MTLResourceUsage::Read | MTLResourceUsage::Write, stages);
+            let draw_usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
+            let draw_stages = producer | MTLRenderStages::Fragment;
+            res_batch.clear();
+            for b in d.resources.iter().filter(|b| self.needs_use(b, set_on_queue)) {
+                let res = ProtocolObject::from_ref(&*b.buf);
+                let ptr = (res as *const ProtocolObject<dyn MTLResource>) as usize;
+                if used.need(ptr, draw_usage.0, draw_stages.0).is_some() {
+                    res_batch.push(NonNull::from(res));
+                }
+            }
+            if !res_batch.is_empty() {
+                self.count(|c| c.use_resource += res_batch.len() as u64);
+                // SAFETY: `res_batch` holds live `MTLResource` pointers retained by `d.resources`.
+                unsafe {
+                    e.useResources_count_usage_stages(
+                        NonNull::new(res_batch.as_ptr().cast_mut()).unwrap(),
+                        res_batch.len(),
+                        draw_usage,
+                        draw_stages,
+                    );
                 }
             }
             if let (DrawCall::Mesh { groups }, Some(m)) = (d.call, &d.pipeline.mesh) {
@@ -7164,9 +7295,11 @@ impl Metal {
                 // 4/5 hold vertex draw / geometry-tessellation emulation parameters, not this
                 // 12-byte dispatch grid. Root arguments for mesh/object/fragment stay at slot 2.
                 let indirect = d.indirect.map(|(ab, title)| {
-                    if self.names(ab, set_on_queue) {
+                    if self.needs_use(ab, set_on_queue) {
                         let r = ProtocolObject::from_ref(&*ab.buf);
-                        if sent.held.use_changed(r, MTLResourceUsage::Read.0, producer.0) {
+                        let ptr = (r as *const ProtocolObject<dyn MTLResource>) as usize;
+                        if used.need(ptr, MTLResourceUsage::Read.0, producer.0).is_some() {
+                            self.count(|c| c.use_resource += 1);
                             e.useResource_usage_stages(r, MTLResourceUsage::Read, producer);
                         }
                     }
@@ -7202,9 +7335,11 @@ impl Metal {
                         e.setVertexBuffer_offset_atIndex(Some(&b.buf), off, VERTEX_BUFFERS + slot)
                     };
                 }
-                if self.names(b, set_on_queue) {
+                if self.needs_use(b, set_on_queue) {
                     let r = ProtocolObject::from_ref(&*b.buf);
-                    if sent.held.use_changed(r, MTLResourceUsage::Read.0, MTLRenderStages::Vertex.0) {
+                    let ptr = (r as *const ProtocolObject<dyn MTLResource>) as usize;
+                    if used.need(ptr, MTLResourceUsage::Read.0, MTLRenderStages::Vertex.0).is_some() {
+                        self.count(|c| c.use_resource += 1);
                         e.useResource_usage_stages(r, MTLResourceUsage::Read, MTLRenderStages::Vertex);
                     }
                 }
@@ -7223,9 +7358,11 @@ impl Metal {
                 // What the converter runtime's indirect `IRRuntimeDraw(Indexed)Primitives` do: the
                 // argument record itself is the shader's draw arguments (D3D12's records are
                 // `IRRuntimeDraw(Indexed)Argument`s and Metal's indirect ones, word for word).
-                if self.names(ab, set_on_queue) {
+                if self.needs_use(ab, set_on_queue) {
                     let r = ProtocolObject::from_ref(&*ab.buf);
-                    if sent.held.use_changed(r, MTLResourceUsage::Read.0, first.0) {
+                    let ptr = (r as *const ProtocolObject<dyn MTLResource>) as usize;
+                    if used.need(ptr, MTLResourceUsage::Read.0, first.0).is_some() {
+                        self.count(|c| c.use_resource += 1);
                         e.useResource_usage_stages(r, MTLResourceUsage::Read, first);
                     }
                 }
@@ -7245,9 +7382,11 @@ impl Metal {
                     }
                     (DrawCall::Indexed { wide, .. }, Some((b, title))) => {
                         set_index_type(&e, &mut sent, if wide { 2 } else { 1 });
-                        if self.names(b, set_on_queue) {
+                        if self.needs_use(b, set_on_queue) {
                             let r = ProtocolObject::from_ref(&*b.buf);
-                            if sent.held.use_changed(r, MTLResourceUsage::Read.0, MTLRenderStages::Vertex.0) {
+                            let ptr = (r as *const ProtocolObject<dyn MTLResource>) as usize;
+                            if used.need(ptr, MTLResourceUsage::Read.0, MTLRenderStages::Vertex.0).is_some() {
+                                self.count(|c| c.use_resource += 1);
                                 e.useResource_usage_stages(r, MTLResourceUsage::Read, MTLRenderStages::Vertex);
                             }
                         }
@@ -7328,9 +7467,11 @@ impl Metal {
                     ];
                     ib = if wide { 2 } else { 1 };
                     set_draw_bytes(&e, &mut sent, &dp, ib);
-                    if self.names(b, set_on_queue) {
+                    if self.needs_use(b, set_on_queue) {
                         let r = ProtocolObject::from_ref(&*b.buf);
-                        if sent.held.use_changed(r, MTLResourceUsage::Read.0, MTLRenderStages::Vertex.0) {
+                        let ptr = (r as *const ProtocolObject<dyn MTLResource>) as usize;
+                        if used.need(ptr, MTLResourceUsage::Read.0, MTLRenderStages::Vertex.0).is_some() {
+                            self.count(|c| c.use_resource += 1);
                             e.useResource_usage_stages(r, MTLResourceUsage::Read, MTLRenderStages::Vertex);
                         }
                     }
@@ -8309,6 +8450,23 @@ mod render_target_tests {
         let again = Metal::new();
         REFUSE_DEPTH_STATE.with(|r| r.set(false));
         assert!(again.is_err(), "a device without a default depth state must not be made");
+    }
+
+    #[test]
+    fn used_resources_deduplicates_subset_and_upgrades_superset() {
+        let mut used = UsedResources::default();
+        let read = MTLResourceUsage::Read.0;
+        let rw = (MTLResourceUsage::Read | MTLResourceUsage::Write).0;
+        let vs = MTLRenderStages::Vertex.0;
+        let fs = MTLRenderStages::Fragment.0;
+
+        assert_eq!(used.need(0x1000, read, vs), Some((read, vs)));
+        assert_eq!(used.need(0x1000, read, vs), None, "identical call is skipped");
+        assert_eq!(used.need(0x1000, rw, vs), Some((rw, vs)), "write upgrades usage");
+        assert_eq!(used.need(0x1000, read, vs), None, "subset usage is skipped");
+        assert_eq!(used.need(0x1000, read, fs), Some((rw, vs | fs)), "new stage upgrades stages");
+        assert_eq!(used.need(0x1000, rw, vs | fs), None, "covered union is skipped");
+        assert_eq!(used.need(0x2000, rw, 0), Some((rw, 0)), "distinct resource is tracked independently");
     }
 
     /// `BAREMETAL_ENCODE_DEDUP`: an identical bind is skipped, a changed one is sent, a new
@@ -10309,7 +10467,7 @@ mod heap_set_tests {
         m.make_resident(&q, &[&pool]).unwrap();
         assert!(q.1.load(std::sync::atomic::Ordering::Relaxed), "pool+aux sets attach to the queue");
         assert!(m.aux_set.borrow().is_some());
-        assert!(!m.names(&host, true), "aux-resident host buffer skips useResource");
+        assert!(!m.needs_use(&host, true), "aux-resident host buffer skips useResource");
         let aux = m.aux_set.borrow().clone().unwrap();
         let before = aux.allocationCount();
         let weak = objc2::rc::Weak::from_retained(&host.buf);
@@ -10389,6 +10547,7 @@ mod heap_set_tests {
             "Depth32Float_Stencil8 keeps PixelFormatView for stencil views"
         );
     }
+
 
     #[test]
     fn tracked_title_wrap_stays_off_pool_set_and_signals_deallocator_after_heap_and_gpu_finish() {
