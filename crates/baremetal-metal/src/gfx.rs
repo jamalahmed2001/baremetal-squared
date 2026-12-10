@@ -3002,29 +3002,35 @@ impl ResourceBackend for Metal {
             tex.clone()
         } else {
             let _texbuf = Timer::new(Metric::Texbuf);
-            let td = MTLTextureDescriptor::new();
-            td.setTextureType(MTLTextureType::TypeTextureBuffer);
-            td.setPixelFormat(pf);
-            // SAFETY: `width` is in `1..=(1 << 26)` and fits inside `buffer.buf` from `start`.
-            unsafe {
-                td.setWidth(width);
-            }
-            td.setStorageMode(MTLStorageMode::Shared);
-            let mut usage = MTLTextureUsage::ShaderRead;
-            if writable {
-                usage |= MTLTextureUsage::ShaderWrite;
-            }
-            td.setUsage(usage);
-            let Some(tex) = buffer
-                .buf
-                .newTextureWithDescriptor_offset_bytesPerRow(&td, start, width * elem_bytes)
-            else {
+            // Drain ObjC temps from descriptor + view creation; a long remirror thread has no pool.
+            let Some(tex) = objc2::rc::autoreleasepool(|_| {
+                let td = MTLTextureDescriptor::new();
+                td.setTextureType(MTLTextureType::TypeTextureBuffer);
+                td.setPixelFormat(pf);
+                // SAFETY: `width` is in `1..=(1 << 26)` and fits inside `buffer.buf` from `start`.
+                unsafe {
+                    td.setWidth(width);
+                }
+                td.setStorageMode(MTLStorageMode::Shared);
+                let mut usage = MTLTextureUsage::ShaderRead;
+                if writable {
+                    usage |= MTLTextureUsage::ShaderWrite;
+                }
+                td.setUsage(usage);
+                buffer
+                    .buf
+                    .newTextureWithDescriptor_offset_bytesPerRow(&td, start, width * elem_bytes)
+            }) else {
                 self.write_buffer(heap, index, buffer, title, size);
                 return false;
             };
             frame_time::count(Metric::TexbufMade, 1);
+            // One eviction, never clear-all: clear-all remade every hot key while keep_until_done
+            // still held the old views (RTGI: metal_mb → 74.7 GB).
             if views.len() >= BUFFER_VIEWS {
-                views.clear();
+                if let Some(old) = views.keys().next().copied() {
+                    views.remove(&old);
+                }
             }
             views.insert(key, tex.clone());
             tex
@@ -3408,7 +3414,9 @@ impl ResourceBackend for Metal {
             .ok_or("newTextureView refused (format not view-compatible)")?;
             frame_time::count(Metric::ViewMade, 1);
             if views.len() >= TEXTURE_VIEWS {
-                views.clear();
+                if let Some(old) = views.keys().next().copied() {
+                    views.remove(&old);
+                }
             }
             views.insert(key, tex.clone());
             tex
@@ -11106,11 +11114,13 @@ mod heap_set_tests {
             let view_weak = objc2::rc::Weak::from_retained(&heap.entry(0).unwrap().1.unwrap());
             // Keep the same Buffer alive in slot 1 so overwriting slot 0 does not retire `buf`.
             m.write_buffer(&heap, 1, &buf, ptr, 16);
-            // Overflow `buffer.views` (`BUFFER_VIEWS = 8192`) so slot 0 holds the last ref to `view_weak`.
+            // Pressure the per-buffer cache, then drop it so slot 0 is the sole owner of `view_weak`
+            // (single-entry eviction may leave the original key cached).
             for k in 2..=BUFFER_VIEWS + 1 {
                 assert!(m.write_typed_buffer(&heap, 2, &buf, ptr, (k * 16) as u32, Format::Rgba32Uint, true));
             }
-            assert!(view_weak.load().is_some(), "dense={dense}: slot 0 owns the view after cache clear");
+            buf.views.borrow_mut().clear();
+            assert!(view_weak.load().is_some(), "dense={dense}: slot 0 owns the view after cache drop");
 
             m.use_heap_cb(&heap, &mut Vec::new(), |_| {});
             let commits_before = heap.set_commits.get();
@@ -11146,11 +11156,13 @@ mod heap_set_tests {
             for k in 2..=BUFFER_VIEWS + 1 {
                 assert!(m.write_typed_buffer(&heap, 2, &buf, ptr, (k * 16) as u32, Format::Rgba32Uint, true));
             }
+            buf.views.borrow_mut().clear();
             assert!(m.write_typed_buffer(&heap, 0, &buf, ptr, 32, Format::Rgba32Uint, true));
             let view_b = objc2::rc::Weak::from_retained(&heap.entry(0).unwrap().1.unwrap());
             for k in 3..=BUFFER_VIEWS + 2 {
                 assert!(m.write_typed_buffer(&heap, 2, &buf, ptr, (k * 16) as u32, Format::Rgba32Uint, true));
             }
+            buf.views.borrow_mut().clear();
             assert!(view_a.load().is_some() && view_b.load().is_some());
             m.use_heap_cb(&heap, &mut Vec::new(), |_| {});
 
@@ -11536,6 +11548,7 @@ mod heap_usage_tests {
 #[cfg(test)]
 mod typed_view_tests {
     use super::*;
+    use crate::backend::ComputeBackend;
     use crate::mem::{Region, page_size};
 
     /// The entry's three words (address, texture ID, size).
@@ -11584,6 +11597,67 @@ mod typed_view_tests {
         assert!(m.write_typed_buffer(&heap, 1, &buf, at(0), 4096, Format::R32Uint, false));
         assert_eq!(words(&heap, 0), words(&heap, 1));
         assert_eq!(heap.typed_views.get(), 6);
+    }
+
+    /// 10_000 remirrors over a small key set (with cache pressure past `BUFFER_VIEWS`) must not grow
+    /// `allocated_bytes` or live typed entries — the RTGI metal_mb explosion was unbounded growth here.
+    #[test]
+    fn repeated_typed_view_promotions_keep_allocated_bytes_flat() {
+        let m = Metal::new().unwrap();
+        let region = Region::new(4 * page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let heap = m.create_heap(HeapKind::Resource, 4).unwrap();
+        // SAFETY: inside the region.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+
+        // Fill past the per-buffer cache cap with unique widths, then remirror a hot subset.
+        for k in 1..=BUFFER_VIEWS + 64 {
+            assert!(m.write_typed_buffer(
+                &heap,
+                0,
+                &buf,
+                at(0),
+                (k * 16) as u32,
+                Format::R32Uint,
+                false
+            ));
+        }
+        for slot in 0..4 {
+            assert!(m.write_typed_buffer(&heap, slot, &buf, at(0), 16, Format::R32Uint, false));
+        }
+        m.let_go_of_done();
+        let baseline = m.allocated_bytes();
+
+        for n in 0..10_000 {
+            let width = ((n % 128) + 1) * 16;
+            assert!(m.write_typed_buffer(
+                &heap,
+                n % 4,
+                &buf,
+                at(0),
+                width as u32,
+                Format::R32Uint,
+                false
+            ));
+            if n % 256 == 255 {
+                m.let_go_of_done();
+            }
+        }
+        m.let_go_of_done();
+
+        let after = m.allocated_bytes();
+        assert_eq!(heap.typed_views.get(), 4, "live typed views must stay at the four slots");
+        assert!(
+            buf.views.borrow().len() <= BUFFER_VIEWS,
+            "per-buffer cache must stay capped"
+        );
+        // Allow a small driver accounting wobble; forbid GB-scale growth from duplicate views.
+        let slack = 64 << 20;
+        assert!(
+            after <= baseline.saturating_add(slack),
+            "allocated_bytes grew without bound: before={baseline} after={after} delta={}",
+            after.saturating_sub(baseline)
+        );
     }
 
     /// What a typed view costs made fresh and taken from the cache, after the raw views a
