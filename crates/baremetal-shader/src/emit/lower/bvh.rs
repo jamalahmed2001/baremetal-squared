@@ -62,8 +62,45 @@ const INVALID: u32 = u32::MAX;
 /// Synthetic triangle child: byte offset 64, kind 0 (MetalX bottom-level give).
 const SYNTH_TRI: u32 = 8;
 
+thread_local! {
+    /// Set while lowering with [`crate::emit::Options::hw_rt_safe`] (or env `safe`/`2`).
+    static HW_RT_SAFE_SITES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Scope that selects structurally-safe BVH walk sites for the duration of `f`.
+pub(crate) fn with_hw_rt_safe_sites<R>(safe: bool, f: impl FnOnce() -> R) -> R {
+    HW_RT_SAFE_SITES.with(|c| {
+        let prev = c.replace(safe);
+        let out = f();
+        c.set(prev);
+        out
+    })
+}
+
+/// `BAREMETAL_HW_RT=safe` or `=2` (host/env); tests also set the TLS via [`with_hw_rt_safe_sites`].
+pub(crate) fn hw_rt_safe_env() -> bool {
+    matches!(
+        std::env::var("BAREMETAL_HW_RT").ok().as_deref(),
+        Some("safe") | Some("2")
+    )
+}
+
+fn hw_rt_safe_sites_active() -> bool {
+    HW_RT_SAFE_SITES.get() || hw_rt_safe_env()
+}
+
 /// Sites of `image_bvh*_intersect_ray` inside a natural loop (supported GPURT form).
+///
+/// Under `BAREMETAL_HW_RT=safe`, only [`crate::emit::rayquery_match::find_bvh_walks`] sites
+/// (side-effect-free visibility/shadow loops) are returned.
 pub(crate) fn gpur_t_loop_sites(p: &Program) -> HashSet<(usize, usize)> {
+    if hw_rt_safe_sites_active() {
+        return crate::emit::rayquery_match::find_bvh_walks(p)
+            .into_iter()
+            .filter(|s| supported_hw_rt_form(&p.blocks[s.bvh_site.0].insts[s.bvh_site.1]))
+            .map(|s| s.bvh_site)
+            .collect();
+    }
     let order = crate::ir::reverse_postorder(&p.blocks);
     let mut rank = vec![usize::MAX; p.blocks.len()];
     for (n, &b) in order.iter().enumerate() {

@@ -219,6 +219,7 @@
 
 mod bitcode;
 mod rayquery;
+pub(crate) mod rayquery_match;
 #[cfg(all(test, windows))]
 mod bvh_tests;
 #[cfg(test)]
@@ -487,6 +488,15 @@ pub const HW_RT_TLAS: u8 = u8::MAX - 3;
 /// [`UserData::index`] that holds the TLAS heap index for [`HW_RT_TLAS`].
 pub const USER_HW_RT_TLAS: u32 = 0x120;
 
+/// Cache-key tag for `BAREMETAL_HW_RT` modes so `0` / `1` / `safe` never collide.
+pub fn hw_rt_cache_tag(hw_rt: bool, safe: bool) -> &'static str {
+    match (hw_rt, safe) {
+        (false, _) => "hw_rt=0",
+        (true, false) => "hw_rt=1",
+        (true, true) => "hw_rt=safe",
+    }
+}
+
 /// One dword of user data and the root parameter that fills it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserData {
@@ -569,7 +579,8 @@ pub struct Options {
     pub bvh_no_hit: bool,
     /// Lower recognized RDNA2 GPURT `image_bvh*_intersect_ray` traversal loops with DXIL
     /// `RayQuery` / `TraceRayInline` instead of the software node test (`lower/bvh.rs`).
-    /// Off by default (`BAREMETAL_HW_RT=1` on the native host); part of the shader cache key.
+    /// Off by default (`BAREMETAL_HW_RT=0`); `=1` is full/legacy. Part of the shader cache key.
+    /// Use [`hw_rt_cache_tag`] with safe-site TLS/`BAREMETAL_HW_RT=safe` so `0`/`1`/`safe` never collide.
     pub hw_rt: bool,
     /// Synthesize an occluder for shadow-ray programs when the BVH builder is suppressed.
     pub shadow_occlusion: bool,
@@ -1400,7 +1411,11 @@ fn emit_fast(
         builder_coherent: options.builder_coherent,
     };
     let guessed = graphics::is_guessed(c);
-    let l = match lower::lower_graphics_pruned(&parts(st, res), guessed, keep, options) {
+    // `BAREMETAL_HW_RT=safe`/`2` selects find_bvh_walks sites (TLS also set by tests).
+    let first = lower::bvh::with_hw_rt_safe_sites(lower::bvh::hw_rt_safe_env(), || {
+        lower::lower_graphics_pruned(&parts(st, res), guessed, keep, options)
+    });
+    let l = match first {
         // A console wave the host splits needs both halves at each group
         // barrier, and lanes that left early for the end never arrive.
         // Kept on to the end with EXEC off (`ir::keep_lanes_to_end`), they do.
@@ -1422,7 +1437,9 @@ fn emit_fast(
             let res = resource::track_graphics(
                 p, &native.layout, native.stage, Some(&st), guessed && options.zero_copy_memory,
             )?;
-            lower::lower_graphics_pruned(&parts(&st, &res), guessed, keep, options)?
+            lower::bvh::with_hw_rt_safe_sites(lower::bvh::hw_rt_safe_env(), || {
+                lower::lower_graphics_pruned(&parts(&st, &res), guessed, keep, options)
+            })?
         }
         l => l?,
     };

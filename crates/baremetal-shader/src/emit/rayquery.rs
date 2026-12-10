@@ -477,7 +477,7 @@ fn convert_with_msc(dxil: &[u8]) -> Result<Option<usize>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::emit::{HostShader, Options, HW_RT_TLAS, USER_HW_RT_TLAS, lower};
+    use crate::emit::{hw_rt_cache_tag, HostShader, Options, HW_RT_TLAS, USER_HW_RT_TLAS, lower};
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
@@ -570,7 +570,7 @@ mod tests {
         w
     }
 
-    fn lower_gpur_t(hw_rt: bool) -> HostShader {
+    fn lower_gpur_t(hw_rt: bool, hw_rt_safe: bool) -> HostShader {
         let words = gpur_t_loop_words();
         let native = NativeProgram {
             stage: HwStage::Cs,
@@ -623,10 +623,12 @@ mod tests {
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
-        assert!(
-            !crate::emit::lower::bvh::gpur_t_loop_sites(&p).is_empty(),
-            "synthetic GPURT loop not detected"
-        );
+        if !hw_rt_safe {
+            assert!(
+                !crate::emit::lower::bvh::gpur_t_loop_sites(&p).is_empty(),
+                "synthetic GPURT loop not detected in full mode"
+            );
+        }
         let st = structure::structure(&p).expect("structure");
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
         let io = io::raise(&p, &native).expect("io");
@@ -635,35 +637,37 @@ mod tests {
             bvh_no_hit: !hw_rt, // software path: miss without node memory
             ..Options::default()
         };
-        let lowered = lower::lower_graphics_pruned(
-            &lower::Parts {
-                native: &native,
-                p: &p,
-                st: &st,
-                io: &io,
-                res: &res,
-                inputs: Vec::new(),
-                outputs: Vec::new(),
-                prims: Vec::new(),
-                mesh_stride: 0,
-                mesh_fit: Default::default(),
-                view_marks: false,
-                atomic_locks: false,
-                bias_as_gradients: false,
-                narrow_waves: false,
-                wave32_host: false,
-                zero_copy_memory: false,
-                volume_uav_range: false,
-                rect_list: false,
-                copy_params: [0; 32],
-                bvh_no_hit: options.bvh_no_hit,
-                builder_fenced: false,
-                builder_coherent: false,
-            },
-            false,
-            None,
-            options,
-        )
+        let lowered = crate::emit::lower::bvh::with_hw_rt_safe_sites(hw_rt_safe, || {
+            lower::lower_graphics_pruned(
+                &lower::Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                    mesh_fit: Default::default(),
+                    view_marks: false,
+                    atomic_locks: false,
+                    bias_as_gradients: false,
+                    narrow_waves: false,
+                    wave32_host: false,
+                    zero_copy_memory: false,
+                    volume_uav_range: false,
+                    rect_list: false,
+                    copy_params: [0; 32],
+                    bvh_no_hit: options.bvh_no_hit,
+                    builder_fenced: false,
+                    builder_coherent: false,
+                },
+                false,
+                None,
+                options,
+            )
+        })
         .expect("lower");
         HostShader {
             stage: HwStage::Cs,
@@ -688,7 +692,7 @@ mod tests {
 
     #[test]
     fn gpur_t_loop_hw_rt_emits_rayquery_and_converts() {
-        let shader = lower_gpur_t(true);
+        let shader = lower_gpur_t(true, false);
         assert!(shader.uses_hw_rt, "hw_rt path must set uses_hw_rt");
         assert!(shader.heap, "TLAS comes from the resource heap");
         assert!(
@@ -709,16 +713,135 @@ mod tests {
 
     #[test]
     fn gpur_t_loop_hw_rt_off_keeps_software_bvh() {
-        let shader = lower_gpur_t(false);
+        let shader = lower_gpur_t(false, false);
         assert!(!shader.uses_hw_rt);
         assert!(
             !shader.user_data.iter().any(|u| u.slot == HW_RT_TLAS),
             "software path must not declare TLAS user data"
         );
-        // Options Debug includes hw_rt so cache keys diverge.
         let on = format!("{:?}", Options { hw_rt: true, ..Options::default() });
         let off = format!("{:?}", Options { hw_rt: false, ..Options::default() });
         assert_ne!(on, off);
         assert!(on.contains("hw_rt: true") && off.contains("hw_rt: false"));
+        assert_ne!(hw_rt_cache_tag(false, false), hw_rt_cache_tag(true, false));
+        assert_ne!(hw_rt_cache_tag(true, false), hw_rt_cache_tag(true, true));
+        assert_eq!(hw_rt_cache_tag(false, false), "hw_rt=0");
+        assert_eq!(hw_rt_cache_tag(true, false), "hw_rt=1");
+        assert_eq!(hw_rt_cache_tag(true, true), "hw_rt=safe");
+    }
+
+    #[test]
+    fn hw_rt_safe_rejects_gpur_t_loop_with_buffer_store() {
+        // gpur_t_loop_words stores the hit record inside the loop → not a pure visibility walk.
+        let shader = lower_gpur_t(true, true);
+        assert!(
+            !shader.uses_hw_rt,
+            "BAREMETAL_HW_RT=safe must leave GI/store loops on software BVH"
+        );
+    }
+
+    #[test]
+    fn hw_rt_safe_lifts_clean_visibility_loop() {
+        use crate::emit::rayquery_match::find_bvh_walks;
+        let s_mov = |sdst: u8, src0: u8| 0xBE80_0000 | u32::from(sdst) << 16 | 0x03 << 8 | u32::from(src0);
+        let sop2 = |op: u32, sdst: u8, src0: u8, src1: u8| {
+            0x8000_0000 | op << 23 | u32::from(sdst) << 16 | u32::from(src1) << 8 | u32::from(src0)
+        };
+        const LITERAL: u8 = 255;
+        let mut w = vec![
+            s_mov(16, 0x80),
+            sop2(0x21, 12, 0, 128 + 8),
+            sop2(0x10, 13, 13, LITERAL),
+            0x8000_0000,
+            s_mov(14, 193),
+            s_mov(15, LITERAL),
+            8 << 28 | 1 << 24 | 1 << 27 | 0x3FF,
+        ];
+        let header = w.len();
+        let rest = 20 << 8 | (12 >> 2) << 16;
+        w.extend([0xF198_9F01, rest | 2]);
+        w.extend([sop2(0x00, 16, 16, LITERAL), 1, 0xBF05_00FF, 1]);
+        let back = header as i32 - w.len() as i32 - 1;
+        w.push(0xBF85_0000 | (back as u32 & 0xFFFF));
+        w.push(0xBF81_0000);
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 32,
+            layout: vec![RootParam {
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 3 << 1,
+                threads: [64, 1, 1],
+            }),
+            code: w.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+        assert_eq!(find_bvh_walks(&p).len(), 1, "clean visibility loop");
+        let sites = crate::emit::lower::bvh::with_hw_rt_safe_sites(true, || {
+            crate::emit::lower::bvh::gpur_t_loop_sites(&p)
+        });
+        assert!(!sites.is_empty(), "safe mode must select the visibility site");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let io = io::raise(&p, &native).expect("io");
+        let options = Options {
+            hw_rt: true,
+            bvh_no_hit: false,
+            ..Options::default()
+        };
+        let lowered = crate::emit::lower::bvh::with_hw_rt_safe_sites(true, || {
+            lower::lower_graphics_pruned(
+                &lower::Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                    mesh_fit: Default::default(),
+                    view_marks: false,
+                    atomic_locks: false,
+                    bias_as_gradients: false,
+                    narrow_waves: false,
+                    wave32_host: false,
+                    zero_copy_memory: false,
+                    volume_uav_range: false,
+                    rect_list: false,
+                    copy_params: [0; 32],
+                    bvh_no_hit: false,
+                    builder_fenced: false,
+                    builder_coherent: false,
+                },
+                false,
+                None,
+                options,
+            )
+        })
+        .expect("lower");
+        assert!(
+            lowered.uses_hw_rt,
+            "BAREMETAL_HW_RT=safe must set uses_hw_rt on a matched shadow loop"
+        );
     }
 }
