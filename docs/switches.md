@@ -148,7 +148,7 @@ Status: **stable** is a supported setting; **experimental** an opt-in feature or
 | `BAREMETAL_BIAS_AS_GRADIENTS` | enum | auto | value | deprecated | 0 or 1 forces biased compute samples as gradient samples; unset or other: on under Wine (Windows host only) |
 | `BAREMETAL_BUFFER_FAST` | bool | on | unless 0 | kill switch | Fast buffer path in the host-lock pass and the Metal heap; 0 restores the old path |
 | `BAREMETAL_BVH_BUILDER` | bool | off | number | experimental | Runs the title's ray-tracing structure builder, its atomics fenced (#920); off, ray tests use the empty scene fallback |
-| `BAREMETAL_HW_RT` | bool | off | only 1 | experimental | 1: lower GPURT image_bvh loops with DXIL RayQuery and bind a Metal TLAS (default off; part of the shader cache key) |
+| `BAREMETAL_HW_RT` | bool | off | only 1 | experimental | 1: lower GPURT image_bvh loops with DXIL RayQuery, intercept `XboxBvhBuilder.dll` builds into live Metal BLAS/TLAS, and bind that TLAS (default off; part of the shader cache key) |
 | `BAREMETAL_BUILDER_FENCED` | bool | off | number | experimental | 1: the ray-tracing structure builder's atomics and coherent (glc/dlc) loads run between global memory fences (#920; review by 2026-12-17); part of the shader cache key (needs `BAREMETAL_BVH_BUILDER`) |
 | `BAREMETAL_BUILDER_COHERENT` | bool | off | number | experimental | 1: the BVH builder's programs read and write title memory through globally coherent UAVs, with fenced atomics and coherent loads (#227 / #422; review by 2026-12-17); part of the shader cache key (needs `BAREMETAL_BVH_BUILDER`) |
 | `BAREMETAL_CLOCK_SLOW` | float | 1.0 | value | diagnostic | Guest clock rate, for example 0.25 for quarter speed; a non-number or a value &lt;= 0 keeps 1.0 |
