@@ -171,7 +171,16 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
             geom_sig,
             hw_rt::is_blas_update(build.flags),
         )
-        .map_err(|_| ())
+        .map_err(|_| ())?;
+    if hw_rt::vrt1_mode() {
+        let flags: Vec<u8> = build
+            .geometries
+            .iter()
+            .map(|g| (g.flags & 0xff) as u8)
+            .collect();
+        let _ = hw_rt::write_vrt1_blas_image(build.dest_va, &flags);
+    }
+    Ok(())
 }
 
 /// Returns the number of instances published into the live TLAS.
@@ -195,11 +204,19 @@ fn feed_tlas(title: &mut MetalTitle, build: &HwRtTlasBuild) -> Result<u64, ()> {
     if live.is_empty() {
         return Err(());
     }
+    if hw_rt::vrt1_mode() {
+        let _ = title.host.backend.hw_rt_ensure_vrt1_slots();
+    }
     title
         .host
         .backend
         .hw_rt_ensure_tlas(build.dest_va, content_hash_tlas(build, &resolved), &live)
         .map_err(|_| ())?;
+    if hw_rt::vrt1_mode() {
+        if let Some(slot) = title.host.backend.hw_rt_tlas_slot(build.dest_va) {
+            let _ = hw_rt::write_vrt1_tlas_image(build.dest_va, slot, &resolved);
+        }
+    }
     Ok(live.len() as u64)
 }
 

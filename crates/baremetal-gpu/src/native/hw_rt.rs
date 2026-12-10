@@ -1,7 +1,8 @@
-//! Stage 4 HW RT: Xbox BVH descriptors → Metal AS feed (`BAREMETAL_HW_RT=1`, default off).
+//! Stage 4 HW RT: Xbox BVH → Metal AS feed (`BAREMETAL_HW_RT`; `vrt1`/`3` = C3.1 VRT1 images).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 /// `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS`.
 pub const INPUTS_BYTES: usize = 24;
@@ -48,18 +49,18 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8"))
 }
 
-/// Whether Stage 4 recording is armed (`BAREMETAL_HW_RT=1`, `safe`, or `2`). Cached once per process.
+/// Whether Stage 4 recording is armed (`BAREMETAL_HW_RT=1`/`safe`/`2`/`vrt1`/`3`). Cached once.
 #[inline]
 pub fn enabled() -> bool {
     #[cfg(test)]
     if TEST_ARM.load(Ordering::Relaxed) {
         return true;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         matches!(
             std::env::var("BAREMETAL_HW_RT").ok().as_deref(),
-            Some("1") | Some("safe") | Some("2")
+            Some("1") | Some("safe") | Some("2") | Some("vrt1") | Some("3")
         )
     })
 }
@@ -67,13 +68,59 @@ pub fn enabled() -> bool {
 /// Whether `BAREMETAL_HW_RT=safe` or `2` (visibility/shadow walks only) is selected.
 #[inline]
 pub fn safe_mode() -> bool {
-    static SAFE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SAFE: OnceLock<bool> = OnceLock::new();
     *SAFE.get_or_init(|| {
         matches!(
             std::env::var("BAREMETAL_HW_RT").ok().as_deref(),
             Some("safe") | Some("2")
         )
     })
+}
+
+/// Whether `BAREMETAL_HW_RT=vrt1` or `3` (MetalX C3.1 multi-slot Apple9 RTGI bridge).
+#[inline]
+pub fn vrt1_mode() -> bool {
+    static VRT1: OnceLock<bool> = OnceLock::new();
+    *VRT1.get_or_init(|| parse_vrt1_mode(std::env::var("BAREMETAL_HW_RT").ok().as_deref()))
+}
+
+/// `BAREMETAL_HW_RT=vrt1` / `3`.
+#[inline]
+pub fn parse_vrt1_mode(value: Option<&str>) -> bool {
+    matches!(value, Some("vrt1") | Some("3"))
+}
+
+/// `BAREMETAL_RTGI_HALF_RATE`: `0` off (default); `1` = GI diffuse every 2nd frame; `2` = every 3rd.
+#[inline]
+pub fn rtgi_half_rate() -> u32 {
+    static RATE: OnceLock<u32> = OnceLock::new();
+    *RATE.get_or_init(|| parse_rtgi_half_rate(std::env::var("BAREMETAL_RTGI_HALF_RATE").ok().as_deref()))
+}
+
+/// Parse `BAREMETAL_RTGI_HALF_RATE` (`0`/`unset` → off).
+#[inline]
+pub fn parse_rtgi_half_rate(value: Option<&str>) -> u32 {
+    match value.map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    }
+}
+
+/// Skip a non-shadow RTGI diffuse bounce update under [`rtgi_half_rate`] (no-op when rate is 0).
+#[inline]
+pub fn should_skip_rtgi_frame(frame: u64, is_gi_diffuse: bool) -> bool {
+    should_skip_rtgi_frame_with(rtgi_half_rate(), frame, is_gi_diffuse)
+}
+
+/// Pure half-rate predicate (`rate` from [`parse_rtgi_half_rate`]).
+#[inline]
+pub fn should_skip_rtgi_frame_with(rate: u32, frame: u64, is_gi_diffuse: bool) -> bool {
+    if !is_gi_diffuse || rate == 0 {
+        return false;
+    }
+    // rate 1 → period 2 (every 2nd frame); rate 2 → period 3 (every 3rd).
+    frame % u64::from(rate.saturating_add(1)) != 0
 }
 
 #[cfg(test)]
@@ -443,6 +490,187 @@ pub fn resolve_tlas_instances(build: &HwRtTlasBuild) -> Vec<HwRtInstance> {
         return fresh;
     }
     build.instances.clone()
+}
+
+// --- MetalX C3.1 VRT1 structure images (title memory) ---------------------------------
+
+/// Live top-level slots `1..=8` (slot 0 = empty TLAS / BLAS).
+pub const VRT1_TOP_SLOTS: u32 = 8;
+/// `'VRT1'` stub offset.
+pub const VRT1_STUB: usize = 0x40;
+/// Little-endian `'VRT1'`.
+pub const VRT1_STUB_MAGIC: u32 = 0x3154_5256;
+pub const VRT1_STUB_SLOT: usize = 0x44;
+pub const VRT1_STUB_RESOURCE_ID: usize = 0x48;
+pub const VRT1_STUB_GENERATION: usize = 0x50;
+pub const VRT1_STUB_INSTANCES: usize = 0x54;
+/// Empty 32-bit box node.
+pub const VRT1_IMAGE_ROOT: usize = 0x100;
+/// `(IMAGE_ROOT >> 3) | 5`.
+pub const VRT1_ROOT_POINTER: u32 = 0x25;
+pub const VRT1_INSTANCE_BASE: usize = 0x180;
+pub const VRT1_INSTANCE_STRIDE: usize = 128;
+pub const VRT1_BOX_NODE_BYTES: usize = 128;
+pub const VRT1_HEADER_VERSION: u32 = 6;
+pub const VRT1_MARK_BLAS: u32 = 0x8000;
+pub const VRT1_HEADER_ELEMENTS: usize = 0x0c;
+pub const VRT1_HEADER_ROOT: usize = 0x30;
+pub const VRT1_INSTANCE_FLAGS_OFFSET: usize = 52;
+const VRT1_NONE: u32 = 0xffff_ffff;
+
+fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
+    bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(bytes: &mut [u8], at: usize, value: u64) {
+    bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn get_u32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4"))
+}
+
+/// Bytes covered by a C3.1 image (`INSTANCE_BASE` + payload, 64-byte aligned for BLAS flags).
+pub fn vrt1_image_len(top: bool, count: u32) -> usize {
+    if top {
+        VRT1_INSTANCE_BASE + VRT1_INSTANCE_STRIDE * count as usize
+    } else {
+        VRT1_INSTANCE_BASE + (count as usize).next_multiple_of(64)
+    }
+}
+
+fn vrt1_empty_box() -> [u8; VRT1_BOX_NODE_BYTES] {
+    let mut node = [0u8; VRT1_BOX_NODE_BYTES];
+    for child in 0..4 {
+        put_u32(&mut node, 4 * child, VRT1_NONE);
+    }
+    for float in 0..24 {
+        put_u32(&mut node, 16 + 4 * float, f32::NAN.to_bits());
+    }
+    node
+}
+
+/// Inverse of affine 3×4 `[R|t]` → `[R⁻¹ | −R⁻¹t]` (singular → zero).
+pub fn inverse_3x4(m: &[[f32; 4]; 3]) -> [[f32; 4]; 3] {
+    let r = |i: usize, j: usize| f64::from(m[i][j]);
+    let cof = |i: usize, j: usize| {
+        let (a, b) = ((i + 1) % 3, (i + 2) % 3);
+        let (c, d) = ((j + 1) % 3, (j + 2) % 3);
+        r(a, c) * r(b, d) - r(a, d) * r(b, c)
+    };
+    let det = r(0, 0) * cof(0, 0) + r(0, 1) * cof(0, 1) + r(0, 2) * cof(0, 2);
+    if det == 0.0 || !det.is_finite() {
+        return [[0.0; 4]; 3];
+    }
+    let inv: [[f64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| cof(j, i) / det));
+    std::array::from_fn(|i| {
+        let t = -(inv[i][0] * r(0, 3) + inv[i][1] * r(1, 3) + inv[i][2] * r(2, 3));
+        [inv[i][0] as f32, inv[i][1] as f32, inv[i][2] as f32, t as f32]
+    })
+}
+
+/// RDNA2 128-byte instance node (world-to-object at +64, flags at +52, BLAS base>>8 at +60).
+pub fn vrt1_instance_node(inst: &HwRtInstance) -> [u8; VRT1_INSTANCE_STRIDE] {
+    let mut node = [0u8; VRT1_INSTANCE_STRIDE];
+    put_u32(
+        &mut node,
+        48,
+        inst.instance_id & 0x00ff_ffff | u32::from(inst.mask) << 24,
+    );
+    put_u32(
+        &mut node,
+        VRT1_INSTANCE_FLAGS_OFFSET,
+        inst.contribution & 0x00ff_ffff | u32::from(inst.flags) << 24,
+    );
+    put_u32(&mut node, 56, VRT1_ROOT_POINTER);
+    put_u32(&mut node, 60, (inst.blas_va >> 8) as u32);
+    let w2o = inverse_3x4(&inst.transform);
+    for row in 0..3 {
+        for col in 0..4 {
+            put_u32(&mut node, 64 + 16 * row + 4 * col, w2o[row][col].to_bits());
+        }
+    }
+    node
+}
+
+fn write_vrt1_header(
+    image: &mut [u8],
+    slot: u32,
+    elements: u32,
+    instances: u32,
+    len: usize,
+    resource_id: u64,
+    generation: u32,
+) {
+    let marks = if slot == 0 { VRT1_MARK_BLAS } else { 0 };
+    put_u32(image, 0, VRT1_HEADER_VERSION | marks << 16);
+    put_u32(image, 4, (len / 64 - 1) as u32);
+    put_u32(image, 13 * 4, VRT1_INSTANCE_BASE as u32);
+    if slot == 0 {
+        put_u32(image, 14 * 4, 0x60);
+    }
+    put_u32(image, VRT1_HEADER_ELEMENTS, elements);
+    put_u32(image, VRT1_HEADER_ROOT, VRT1_ROOT_POINTER);
+    put_u32(image, VRT1_STUB, VRT1_STUB_MAGIC);
+    put_u32(image, VRT1_STUB_SLOT, slot);
+    put_u64(image, VRT1_STUB_RESOURCE_ID, resource_id);
+    put_u32(image, VRT1_STUB_GENERATION, generation);
+    put_u32(image, VRT1_STUB_INSTANCES, instances);
+    image[VRT1_IMAGE_ROOT..VRT1_IMAGE_ROOT + VRT1_BOX_NODE_BYTES]
+        .copy_from_slice(&vrt1_empty_box());
+}
+
+fn publish_title(dest_va: u64, bytes: &[u8]) -> bool {
+    if dest_va == 0 || bytes.is_empty() {
+        return false;
+    }
+    // Title BVH dest is process-mapped when the feed runs after XboxBvhBuilder.
+    // SAFETY: dest_va names writable title memory (or a test buffer).
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dest_va as *mut u8, bytes.len());
+    }
+    true
+}
+
+/// Write a C3.1 `'VRT1'` TLAS image at `dest_va` (slot `1..=8`, InstanceNodes at `+0x180`).
+pub fn write_vrt1_tlas_image(dest_va: u64, slot: u32, instances: &[HwRtInstance]) -> bool {
+    if !(1..=VRT1_TOP_SLOTS).contains(&slot) {
+        return false;
+    }
+    let len = vrt1_image_len(true, instances.len() as u32);
+    let mut image = vec![0u8; len];
+    write_vrt1_header(
+        &mut image,
+        slot,
+        instances.len() as u32,
+        instances.len() as u32,
+        len,
+        0,
+        1,
+    );
+    for (i, inst) in instances.iter().enumerate() {
+        let at = VRT1_INSTANCE_BASE + i * VRT1_INSTANCE_STRIDE;
+        image[at..at + VRT1_INSTANCE_STRIDE].copy_from_slice(&vrt1_instance_node(inst));
+    }
+    publish_title(dest_va, &image)
+}
+
+/// Write a C3.1 `'VRT1'` BLAS image at `dest_va` (slot `0`, geometry flags at `+0x180`).
+pub fn write_vrt1_blas_image(dest_va: u64, geometry_flags: &[u8]) -> bool {
+    let len = vrt1_image_len(false, geometry_flags.len() as u32);
+    let mut image = vec![0u8; len];
+    write_vrt1_header(
+        &mut image,
+        0,
+        geometry_flags.len() as u32,
+        0,
+        len,
+        0,
+        1,
+    );
+    image[VRT1_INSTANCE_BASE..VRT1_INSTANCE_BASE + geometry_flags.len()]
+        .copy_from_slice(geometry_flags);
+    publish_title(dest_va, &image)
 }
 
 /// Whether Metal can natively take this command (skip XboxBvhBuilder DLL work).
@@ -909,5 +1137,84 @@ mod tests {
         assert_ne!(a, geometry_signature(std::slice::from_ref(&g2)));
         // Build flags are not part of the geometry signature.
         assert_eq!(a, geometry_signature(std::slice::from_ref(&g)));
+    }
+
+    #[test]
+    fn hw_rt_vrt1_mode_parse() {
+        assert!(!parse_vrt1_mode(None));
+        assert!(!parse_vrt1_mode(Some("1")));
+        assert!(!parse_vrt1_mode(Some("safe")));
+        assert!(parse_vrt1_mode(Some("vrt1")));
+        assert!(parse_vrt1_mode(Some("3")));
+    }
+
+    #[test]
+    fn hw_rt_write_vrt1_tlas_image_c31_layout() {
+        let inst = HwRtInstance {
+            transform: [
+                [1.0, 0.0, 0.0, 3.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            instance_id: 7,
+            mask: 0xff,
+            contribution: 2,
+            flags: 4,
+            blas_va: 0xB100,
+        };
+        let mut buf = vec![0u8; vrt1_image_len(true, 1)];
+        assert!(write_vrt1_tlas_image(buf.as_mut_ptr() as u64, 3, &[inst]));
+        assert_eq!(get_u32(&buf, VRT1_STUB), VRT1_STUB_MAGIC);
+        assert_eq!(get_u32(&buf, VRT1_STUB_SLOT), 3);
+        assert_eq!(get_u32(&buf, VRT1_HEADER_ROOT), VRT1_ROOT_POINTER);
+        assert_eq!(get_u32(&buf, VRT1_HEADER_ELEMENTS), 1);
+        // Empty 32-bit box at +0x100: four absent children.
+        for i in 0..4 {
+            assert_eq!(get_u32(&buf, VRT1_IMAGE_ROOT + 4 * i), VRT1_NONE);
+        }
+        let node = &buf[VRT1_INSTANCE_BASE..VRT1_INSTANCE_BASE + VRT1_INSTANCE_STRIDE];
+        assert_eq!(get_u32(node, 48), 0xff00_0000 | 7);
+        assert_eq!(get_u32(node, VRT1_INSTANCE_FLAGS_OFFSET), 0x0400_0002);
+        assert_eq!(get_u32(node, 56), VRT1_ROOT_POINTER);
+        assert_eq!(get_u32(node, 60), (0xB100 >> 8) as u32);
+        // World-to-object: identity with −tx translation.
+        assert_eq!(f32::from_bits(get_u32(node, 64)), 1.0);
+        assert_eq!(f32::from_bits(get_u32(node, 64 + 12)), -3.0);
+        assert_eq!(buf.len(), VRT1_INSTANCE_BASE + VRT1_INSTANCE_STRIDE);
+    }
+
+    #[test]
+    fn hw_rt_write_vrt1_blas_image_slot_zero() {
+        let mut buf = vec![0u8; vrt1_image_len(false, 2)];
+        assert!(write_vrt1_blas_image(buf.as_mut_ptr() as u64, &[1, 0]));
+        assert_eq!(get_u32(&buf, VRT1_STUB), VRT1_STUB_MAGIC);
+        assert_eq!(get_u32(&buf, VRT1_STUB_SLOT), 0);
+        assert_eq!(get_u32(&buf, 0) >> 16, VRT1_MARK_BLAS);
+        assert_eq!(get_u32(&buf, 14 * 4), 0x60);
+        assert_eq!(&buf[VRT1_INSTANCE_BASE..VRT1_INSTANCE_BASE + 2], &[1, 0]);
+    }
+
+    #[test]
+    fn hw_rt_rtgi_half_rate_helper() {
+        assert_eq!(parse_rtgi_half_rate(None), 0);
+        assert_eq!(parse_rtgi_half_rate(Some("0")), 0);
+        assert_eq!(parse_rtgi_half_rate(Some("1")), 1);
+        assert_eq!(parse_rtgi_half_rate(Some("2")), 2);
+        // Default off: never skip.
+        assert!(!should_skip_rtgi_frame_with(0, 0, true));
+        assert!(!should_skip_rtgi_frame_with(0, 1, true));
+        assert!(!should_skip_rtgi_frame_with(1, 0, false)); // shadows never skip
+        // rate 1 → run frames 0,2,4…
+        assert!(!should_skip_rtgi_frame_with(1, 0, true));
+        assert!(should_skip_rtgi_frame_with(1, 1, true));
+        assert!(!should_skip_rtgi_frame_with(1, 2, true));
+        // rate 2 → run frames 0,3,6…
+        assert!(!should_skip_rtgi_frame_with(2, 0, true));
+        assert!(should_skip_rtgi_frame_with(2, 1, true));
+        assert!(should_skip_rtgi_frame_with(2, 2, true));
+        assert!(!should_skip_rtgi_frame_with(2, 3, true));
+        // Process default (env unset) stays off.
+        assert!(!should_skip_rtgi_frame(7, true));
+        assert!(!should_skip_rtgi_frame(7, false));
     }
 }
