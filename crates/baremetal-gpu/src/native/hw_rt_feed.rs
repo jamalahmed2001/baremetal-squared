@@ -95,15 +95,15 @@ fn resolve_buf(title: &MetalTitle, va: u64, len: u64) -> Option<(std::rc::Rc<Buf
     Some((buf, offset))
 }
 
-fn geom_len(g: &HwRtGeometry) -> u64 {
-    let stride = g.vertex_stride.max(1);
-    let verts = u64::from(g.vertex_count).saturating_mul(stride);
-    let idx = match index_stride(g.index_format) {
-        Some(2) => u64::from(g.index_count).saturating_mul(2),
-        Some(4) => u64::from(g.index_count).saturating_mul(4),
-        _ => 0,
-    };
-    verts.max(idx).max(12)
+fn vertex_len(g: &HwRtGeometry) -> u64 {
+    u64::from(g.vertex_count)
+        .saturating_mul(g.vertex_stride.max(1))
+        .max(12)
+}
+
+fn index_len(g: &HwRtGeometry) -> u64 {
+    let stride = u64::from(index_stride(g.index_format).unwrap_or(0));
+    u64::from(g.index_count).saturating_mul(stride).max(6)
 }
 
 fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
@@ -117,13 +117,21 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
     }
     let mut resolved = Vec::with_capacity(supported.len());
     for g in &supported {
-        let (vbuf, voff) = resolve_buf(title, g.vertex_va, geom_len(g)).ok_or(())?;
+        let Some((vbuf, voff)) = resolve_buf(title, g.vertex_va, vertex_len(g)) else {
+            continue;
+        };
         let index = if index_stride(g.index_format).unwrap_or(0) > 0 && g.index_count >= 3 {
-            Some(resolve_buf(title, g.index_va, geom_len(g)).ok_or(())?)
+            let Some(ib) = resolve_buf(title, g.index_va, index_len(g)) else {
+                continue;
+            };
+            Some(ib)
         } else {
             None
         };
         resolved.push((*g, vbuf, voff, index));
+    }
+    if resolved.is_empty() {
+        return Err(());
     }
     let geoms: Vec<LiveTriangleGeom<'_>> = resolved
         .iter()
