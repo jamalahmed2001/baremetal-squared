@@ -4,9 +4,11 @@ use super::*;
 use baremetal_backend::guest_descriptor::GpuDescSlots;
 use baremetal_backend::resources::HeapKind;
 use crate::native::command_verify::PrepMode;
+use std::cell::Ref;
 
 /// Minimum GPU-candidate count before staging a compute translate (tiny tables stay on CPU).
-pub(super) const GPU_DESC_TRANSLATE_MIN_SLOTS: usize = 16;
+/// Coalesced encode folds many tables into one dispatch, so 4-slot tables are essentially free.
+pub(super) const GPU_DESC_TRANSLATE_MIN_SLOTS: usize = 4;
 
 pub(super) fn mode() -> PrepMode {
     PrepMode::read(&baremetal_core::switches::GPU_DESC_TRANSLATE)
@@ -29,12 +31,13 @@ pub(super) fn is_gpu_candidate(record: [u8; 12], kind: &Quick) -> bool {
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
-    pub(super) fn gpu_pool_map(&self) -> Vec<mirror_cache::PoolMapEntry> {
+    /// Borrow the cached pool map for this memory generation (no per-remirror `Vec` clone).
+    pub(super) fn gpu_pool_map(&self) -> Ref<'_, [mirror_cache::PoolMapEntry]> {
         let generation = self.memory.generation();
         {
             let cache = self.gpu_pool_map_cache.borrow();
             if cache.0 == generation {
-                return cache.1.clone();
+                return Ref::map(cache, |c| c.1.as_slice());
             }
         }
         let (_maps_gen, maps) = self.memory.mappings();
@@ -49,8 +52,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let built = self
             .memory
             .gpu_map_entries(|id| gpu_by_pool.get(&id).copied().flatten());
-        *self.gpu_pool_map_cache.borrow_mut() = (generation, built.clone());
-        built
+        *self.gpu_pool_map_cache.borrow_mut() = (generation, built);
+        Ref::map(self.gpu_pool_map_cache.borrow(), |c| c.1.as_slice())
     }
 
     /// Byte offset of `heap.start` inside the pool MTLBuffer (`resolve` ptr − `pool.base`).
@@ -63,9 +66,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         Some((raw, offset))
     }
 
-    /// Stage GPU translate for `quick` candidates when mode is On (no CPU wait).
-    /// Returns true when GPU will write IR entries for all `is_gpu_candidate` slots (≥16).
-    /// Guest heaps are fine: `quick` indices are disjoint from guest-claimed slots on the same IR buffer.
+    /// Stage GPU translate for `quick` candidates (On mode). True when GPU owns all candidates (≥4).
     pub(super) fn gpu_desc_stage_on(
         &self,
         heap: &NativeHeap<B>,
@@ -77,32 +78,29 @@ impl<B: DescriptorBackend> NativeHost<B> {
         {
             return false;
         }
-        let indices: Vec<u32> = quick
-            .iter()
-            .filter(|&&(index, record, ref kind)| {
-                let _ = index;
-                is_gpu_candidate(record, kind)
-            })
-            .map(|&(index, _, _)| index as u32)
-            .collect();
+        let pool_map = self.gpu_pool_map();
+        if pool_map.is_empty() {
+            return false;
+        }
+        let mut indices = self.gpu_desc_indices_scratch.borrow_mut();
+        indices.clear();
+        indices.extend(quick.iter().filter_map(|&(index, record, ref kind)| {
+            is_gpu_candidate(record, kind).then_some(index as u32)
+        }));
         if indices.len() < GPU_DESC_TRANSLATE_MIN_SLOTS {
             return false;
         }
         let Some((raw, raw_byte_offset)) = self.gpu_raw_byte_offset(heap) else {
             return false;
         };
-        let pool_map = self.gpu_pool_map();
-        if pool_map.is_empty() {
-            return false;
-        }
-        let mut mask = vec![1u8; indices.len()];
+        // No host mask allocation on the production path; Metal keeps a GPU-side ring buffer.
         self.backend.gpu_translate_descriptors(
             &heap.heap,
             &raw,
             raw_byte_offset,
             GpuDescSlots::Indices(&indices),
             &pool_map,
-            &mut mask,
+            &mut [],
             false,
             None,
         )
@@ -120,7 +118,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         {
             return;
         }
-        let mut indices = Vec::new();
+        let pool_map = self.gpu_pool_map();
+        let mut indices = self.gpu_desc_indices_scratch.borrow_mut();
+        indices.clear();
         let mut cpu_words = Vec::new();
         for &(index, record, ref kind) in quick {
             if !is_gpu_candidate(record, kind) {
@@ -138,7 +138,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let Some((raw, raw_byte_offset)) = self.gpu_raw_byte_offset(heap) else {
             return;
         };
-        let pool_map = self.gpu_pool_map();
         let mut mask = vec![1u8; indices.len()];
         if !self.backend.gpu_translate_descriptors(
             &heap.heap,

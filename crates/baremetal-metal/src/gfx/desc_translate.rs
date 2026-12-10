@@ -6,7 +6,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -182,6 +182,8 @@ struct BufPool {
     /// Small ring so verify / overlapping pending jobs do not alias one buffer.
     ring: [Option<Retained<ProtocolObject<dyn MTLBuffer>>>; 4],
     ring_i: usize,
+    /// CPU scratch used when coalescing many Pending index lists into one dispatch.
+    coalesce_scratch: Vec<u32>,
 }
 
 impl BufPool {
@@ -249,6 +251,8 @@ pub(crate) struct Translator {
     pub(crate) pending: RefCell<Vec<Pending>>,
     feedback: OnceLock<Arc<Mutex<GpuDescFeedback>>>,
     bufs: RefCell<BufPool>,
+    /// Compute encoders opened by the last [`Metal::encode_desc_translate`] (tests / traces).
+    pub(crate) last_encode_dispatches: Cell<u64>,
 }
 
 impl Translator {
@@ -407,7 +411,8 @@ impl crate::metal::Metal {
         if count == 0 || heap.kind != crate::resources::HeapKind::Resource {
             return false;
         }
-        if fallback_mask.len() < count as usize {
+        // Verify needs a host mask; production On path may pass `&mut []` and skip writeback.
+        if verify && fallback_mask.len() < count as usize {
             return false;
         }
         if raw_byte_offset % 4 != 0 {
@@ -548,7 +553,10 @@ impl crate::metal::Metal {
             true
         } else {
             // Production path: encode on the next submission CB (no CPU wait).
-            fallback_mask[..count as usize].fill(0);
+            if !fallback_mask.is_empty() {
+                let n = (count as usize).min(fallback_mask.len());
+                fallback_mask[..n].fill(0);
+            }
             self.desc_translate.pending.borrow_mut().push(pending);
             true
         }
@@ -558,6 +566,11 @@ impl crate::metal::Metal {
         self.desc_translate.take_feedback()
     }
 
+    /// Compute encoders opened by the most recent [`Self::encode_desc_translate`].
+    pub fn last_desc_translate_dispatches(&self) -> u64 {
+        self.desc_translate.last_encode_dispatches.get()
+    }
+
     pub(crate) fn encode_desc_translate(
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
@@ -565,9 +578,17 @@ impl crate::metal::Metal {
         // Always drain: a submit with no draws/dispatches must not leave jobs across frames.
         let pending = self.desc_translate.pending.take();
         if pending.is_empty() {
+            self.desc_translate.last_encode_dispatches.set(0);
             return Ok(());
         }
         let translator = self.desc_translate.translator(&self.dev)?;
+        // Merge Pending jobs that share the same raw heap + IR heap + byte offset into one
+        // contiguous indices list and one MTLComputeCommandEncoder (GTA VI's main resource heap).
+        let pending = {
+            let mut bufs = self.desc_translate.bufs.borrow_mut();
+            coalesce_pending(&self.dev, &mut bufs, pending)
+        };
+        let mut dispatches = 0u64;
         for job in &pending {
             translator.encode_translate(
                 cb,
@@ -582,7 +603,9 @@ impl crate::metal::Metal {
                 &job.out_heap,
                 &job.fallback,
             );
+            dispatches += 1;
         }
+        self.desc_translate.last_encode_dispatches.set(dispatches);
         // Next stage batch appends into a fresh ring slot so in-flight CBs keep their indices.
         self.desc_translate.bufs.borrow_mut().rotate_indices_staging();
         let pending = Mutex::new(pending);
@@ -615,6 +638,93 @@ impl crate::metal::Metal {
         unsafe { cb.addCompletedHandler(&*complete as *const _ as *mut _) };
         Ok(())
     }
+}
+
+/// Identity of a Pending job that can share one compute dispatch.
+fn coalesce_key(job: &Pending) -> (usize, usize, u64) {
+    (
+        Retained::as_ptr(&job.raw) as usize,
+        Retained::as_ptr(&job.out_heap) as usize,
+        job.raw_byte_offset,
+    )
+}
+
+/// Fold Pending index-jobs that share `(raw, out_heap, raw_byte_offset)` into one dispatch each.
+fn coalesce_pending(
+    dev: &ProtocolObject<dyn MTLDevice>,
+    bufs: &mut BufPool,
+    pending: Vec<Pending>,
+) -> Vec<Pending> {
+    if pending.len() <= 1 {
+        return pending;
+    }
+    // Preserve first-seen key order so encode order stays deterministic.
+    let mut order: Vec<(usize, usize, u64)> = Vec::new();
+    let mut groups: baremetal_core::fast_hash::FxHashMap<(usize, usize, u64), Vec<Pending>> =
+        baremetal_core::fast_hash::FxHashMap::default();
+    for job in pending {
+        let key = coalesce_key(&job);
+        if !groups.contains_key(&key) {
+            order.push(key);
+        }
+        groups.entry(key).or_default().push(job);
+    }
+    let mut out = Vec::with_capacity(order.len());
+    for key in order {
+        let jobs = groups.remove(&key).unwrap_or_default();
+        if jobs.len() == 1 || jobs.iter().any(|j| j.indices.is_none()) {
+            out.extend(jobs);
+            continue;
+        }
+        let total: usize = jobs.iter().map(|j| j.count as usize).sum();
+        let mut scratch = std::mem::take(&mut bufs.coalesce_scratch);
+        scratch.clear();
+        scratch.reserve(total);
+        for job in &jobs {
+            let Some(idx_buf) = job.indices.as_ref() else {
+                continue;
+            };
+            // SAFETY: indices were CPU-written before encode; exclusive until CB commits.
+            let slice = unsafe {
+                std::slice::from_raw_parts(
+                    idx_buf
+                        .contents()
+                        .as_ptr()
+                        .cast::<u8>()
+                        .add(job.indices_byte_offset)
+                        .cast::<u32>(),
+                    job.count as usize,
+                )
+            };
+            scratch.extend_from_slice(slice);
+        }
+        debug_assert_eq!(scratch.len(), total);
+        let (indices_buf, indices_byte_offset) = bufs.append_indices(dev, &scratch);
+        bufs.coalesce_scratch = scratch;
+        let mask_buf = bufs.ring_buf(dev, total.max(1));
+        // SAFETY: exclusive shared buffer before encode.
+        unsafe {
+            std::slice::from_raw_parts_mut(mask_buf.contents().as_ptr().cast::<u8>(), total)
+                .fill(0xFF);
+        }
+        let first = &jobs[0];
+        out.push(Pending {
+            raw: first.raw.clone(),
+            raw_byte_offset: first.raw_byte_offset,
+            indices: Some(indices_buf),
+            indices_byte_offset,
+            pool_table: first.pool_table.clone(),
+            out_heap: first.out_heap.clone(),
+            fallback: mask_buf,
+            base_slot: 0,
+            count: total as u32,
+            pool_count: first.pool_count,
+            verify: false,
+            cpu_words: Vec::new(),
+            sink: first.sink.clone(),
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1264,5 +1374,168 @@ mod tests {
         assert_eq!(metal.take_gpu_desc_feedback().differs, 0);
         let _ = pool_base;
         println!("desc_translate nonzero offset + 3 pending batches: ok");
+    }
+
+    /// 50 same-heap remirror stages → 1 compute encoder, < 0.5 ms GPU, bit-exact vs CPU.
+    #[test]
+    fn gpu_translates_50_batches_coalesce_to_one_encoder_under_0_5ms() {
+        let metal = Metal::new().expect("Metal device");
+        println!("device: {}", metal.dev.name());
+        let queue = metal.dev.newCommandQueue().expect("queue");
+
+        const N: usize = 16_384;
+        const BATCHES: usize = 50;
+        let (pool_host, pool_base) = metal.host_buffer(256 * 1024).expect("pool");
+        let pool_entry = PoolMapEntry {
+            title_va: 0x0000_8000_0000,
+            len: 256 * 1024,
+            metal_gpu_va: pool_host.buf.gpuAddress(),
+        };
+        let heap = metal
+            .create_heap(HeapKind::Resource, N)
+            .expect("heap");
+        let (raw_buf, raw_ptr) = metal.host_buffer(N * RAW_SLOT).expect("raw");
+        // SAFETY: exclusive host buffer before encode.
+        let raw_bytes = unsafe { std::slice::from_raw_parts_mut(raw_ptr, N * RAW_SLOT) };
+
+        #[derive(Clone, Copy)]
+        enum Expect {
+            Null,
+            Cbv { offset: u64, size: u32 },
+        }
+        let mut expect = vec![Expect::Null; N];
+        for slot in 0..N {
+            match slot % 5 {
+                0 | 1 | 2 => {
+                    let offset = ((slot * 16) % (250 * 1024)) as u64;
+                    let size = 64 + (slot as u32 % 4) * 16;
+                    write_raw_slot(raw_bytes, slot, encode_cbv(pool_entry.title_va + offset, size));
+                    expect[slot] = Expect::Cbv { offset, size };
+                }
+                3 => {
+                    write_raw_slot(raw_bytes, slot, [0, 0, 0]);
+                    expect[slot] = Expect::Null;
+                }
+                _ => {
+                    write_raw_slot(raw_bytes, slot, [0xDEAD_BEEF, 0xCAFE_BABE, 0x1122_3344]);
+                    expect[slot] = Expect::Null;
+                }
+            }
+        }
+
+        // 50 remirror batches covering every slot exactly once (uneven last batch).
+        let base = N / BATCHES;
+        let rem = N % BATCHES;
+        let mut slot = 0usize;
+        for b in 0..BATCHES {
+            let count = base + usize::from(b < rem);
+            let indices: Vec<u32> = (slot..slot + count).map(|i| i as u32).collect();
+            slot += count;
+            let mut mask = Vec::new(); // production On path: no host mask allocation
+            assert!(
+                metal.gpu_translate_descriptors(
+                    &heap,
+                    &raw_buf,
+                    0,
+                    GpuDescSlots::Indices(&indices),
+                    &[pool_entry],
+                    &mut mask,
+                    false,
+                    None,
+                ),
+                "batch {b} must stage"
+            );
+        }
+        assert_eq!(slot, N);
+        assert_eq!(
+            metal.desc_translate.pending.borrow().len(),
+            BATCHES,
+            "50 remirror stages must queue 50 Pending jobs before encode"
+        );
+
+        let stage_batches = |metal: &Metal| {
+            let mut slot = 0usize;
+            for b in 0..BATCHES {
+                let count = base + usize::from(b < rem);
+                let indices: Vec<u32> = (slot..slot + count).map(|i| i as u32).collect();
+                slot += count;
+                let mut mask = Vec::new();
+                assert!(metal.gpu_translate_descriptors(
+                    &heap,
+                    &raw_buf,
+                    0,
+                    GpuDescSlots::Indices(&indices),
+                    &[pool_entry],
+                    &mut mask,
+                    false,
+                    None,
+                ));
+            }
+        };
+
+        // Warm-up: drain the first staging so PSO / residency is not billed to the timed runs.
+        {
+            let cb = queue.commandBuffer().expect("warmup");
+            metal.encode_desc_translate(&cb).unwrap();
+            assert_eq!(metal.last_desc_translate_dispatches(), 1);
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert_eq!(cb.status(), MTLCommandBufferStatus::Completed);
+        }
+
+        let mut best_gpu_ms = f64::MAX;
+        let mut last_dispatches = 0u64;
+        for _ in 0..5u32 {
+            stage_batches(&metal);
+            let cb = queue.commandBuffer().expect("cb");
+            metal.encode_desc_translate(&cb).unwrap();
+            last_dispatches = metal.last_desc_translate_dispatches();
+            assert_eq!(
+                last_dispatches, 1,
+                "50 same-heap batches must coalesce to 1 compute encoder (got {last_dispatches})"
+            );
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "{:?}", cb.error());
+            let gpu_ms = (cb.GPUEndTime() - cb.GPUStartTime()) * 1e3;
+            best_gpu_ms = best_gpu_ms.min(gpu_ms);
+        }
+        println!(
+            "desc_translate 50-batch coalesce: dispatches={last_dispatches}, best GPU {best_gpu_ms:.3} ms"
+        );
+        assert_eq!(last_dispatches, 1);
+        assert!(
+            best_gpu_ms < 0.5,
+            "coalesced 16,384-slot translate took {best_gpu_ms:.3} ms (want < 0.5 ms)"
+        );
+
+        // Byte-for-byte vs CPU write_buffer / clear_entry.
+        let ref_heap = metal.create_heap(HeapKind::Resource, N).expect("ref");
+        for (slot, e) in expect.iter().enumerate() {
+            match *e {
+                Expect::Null => metal.clear_entry(&ref_heap, slot),
+                Expect::Cbv { offset, size } => {
+                    let title = unsafe { pool_base.add(offset as usize) };
+                    metal.write_buffer(&ref_heap, slot, &pool_host, title, size);
+                }
+            }
+        }
+        for slot in 0..N {
+            let got = unsafe {
+                let p = heap.contents_ptr().add(slot).cast::<u64>();
+                [*p, *p.add(1), *p.add(2)]
+            };
+            let want = ref_heap.capture_descriptor(slot).words;
+            assert_eq!(got, want, "slot {slot} words mismatch");
+            let got_b = unsafe {
+                std::slice::from_raw_parts(heap.contents_ptr().add(slot).cast::<u8>(), ENTRY)
+            };
+            let want_b = unsafe {
+                std::slice::from_raw_parts(ref_heap.contents_ptr().add(slot).cast::<u8>(), ENTRY)
+            };
+            assert_eq!(got_b, want_b, "slot {slot} byte mismatch");
+        }
+        let _ = pool_base;
+        println!("desc_translate 50-batch coalesce: bit-exact ok");
     }
 }

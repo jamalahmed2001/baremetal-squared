@@ -167,7 +167,7 @@ fn gpu_desc_translate_verify_at_nonzero_pool_offset() {
 #[test]
 fn gpu_desc_stage_skips_cpu_writes_for_handled_candidates() {
     // Recording mocks GPU translate success; remirror must skip write_buffer/clear_entry for
-    // ≥16 GPU candidates while still updating MirrorStamp / null_slots.
+    // ≥4 GPU candidates while still updating MirrorStamp / null_slots.
     const N: usize = 32;
     const RAW_OFF: usize = 0x400;
     const CBV_BASE: u64 = 0x7000_0000;

@@ -362,6 +362,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     gpu_desc_translate: PrepMode,
     /// Cached [`Self::gpu_pool_map`] keyed by [`PoolTable::generation`].
     gpu_pool_map_cache: RefCell<(u64, Vec<mirror_cache::PoolMapEntry>)>,
+    /// Reused slot-index list for [`gpu_desc_translate::gpu_desc_stage_on`] (no per-remirror alloc).
+    gpu_desc_indices_scratch: RefCell<Vec<u32>>,
     guest_stale: RefCell<Vec<usize>>,
     guest_clear: RefCell<Vec<usize>>,
     /// Scratch for remirror index materialization / parallel pre-filter candidates.
@@ -1263,6 +1265,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             guest_mode: PrepMode::Off,
             gpu_desc_translate: gpu_desc_translate::mode(),
             gpu_pool_map_cache: RefCell::new((u64::MAX, Vec::new())),
+            gpu_desc_indices_scratch: RefCell::default(),
             guest_stale: RefCell::default(),
             guest_clear: RefCell::default(),
             remirror_candidates: RefCell::default(),
