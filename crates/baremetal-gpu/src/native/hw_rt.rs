@@ -1,0 +1,677 @@
+//! Stage 4 HW RT: Xbox BVH descriptors → Metal AS feed (`BAREMETAL_HW_RT=1`, default off).
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS`.
+pub const INPUTS_BYTES: usize = 24;
+/// `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC`.
+pub const BUILD_DESC_BYTES: usize = 48;
+/// `D3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2`.
+pub const BATCHED_DESC2_BYTES: usize = 80;
+/// `D3D12_RAYTRACING_GEOMETRY_DESC`.
+pub const GEOMETRY_DESC_BYTES: usize = 56;
+/// `D3D12_RAYTRACING_INSTANCE_DESC`.
+pub const INSTANCE_DESC_BYTES: usize = 64;
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC`.
+pub const POSTBUILD_DESC_BYTES: usize = 16;
+
+const LAYOUT_ARRAY: u32 = 0;
+const LAYOUT_ARRAY_OF_POINTERS: u32 = 1;
+
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE`.
+pub mod kind {
+    pub const TOP: u32 = 0;
+    pub const BOTTOM: u32 = 1;
+}
+
+/// DXGI formats used by triangle geometry.
+pub mod dxgi {
+    pub const UNKNOWN: u32 = 0;
+    pub const R32G32B32_FLOAT: u32 = 6;
+    pub const R16G16B16A16_FLOAT: u32 = 10;
+    pub const R16G16B16A16_SNORM: u32 = 13;
+    pub const R32G32_FLOAT: u32 = 16;
+    pub const R16G16_FLOAT: u32 = 34;
+    pub const R16G16_SNORM: u32 = 37;
+    pub const R32_TYPELESS: u32 = 39;
+    pub const R32_UINT: u32 = 42;
+    pub const R16_TYPELESS: u32 = 53;
+    pub const R16_UINT: u32 = 57;
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4"))
+}
+
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8"))
+}
+
+/// Whether Stage 4 recording is armed (`BAREMETAL_HW_RT=1`). Cached once per process.
+#[inline]
+pub fn enabled() -> bool {
+    #[cfg(test)]
+    if TEST_ARM.load(Ordering::Relaxed) {
+        return true;
+    }
+    baremetal_core::switch_on!(baremetal_core::switches::HW_RT)
+}
+
+#[cfg(test)]
+static TEST_ARM: AtomicBool = AtomicBool::new(false);
+
+/// Arms the recorder for unit tests without relying on process-wide env caching.
+#[cfg(test)]
+pub fn arm_for_test() {
+    TEST_ARM.store(true, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub fn disarm_for_test() {
+    TEST_ARM.store(false, Ordering::Relaxed);
+}
+
+/// Triangle geometry inside a BLAS build.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HwRtGeometry {
+    pub flags: u32,
+    pub transform_va: u64,
+    pub index_format: u32,
+    pub vertex_format: u32,
+    pub index_count: u32,
+    pub vertex_count: u32,
+    pub index_va: u64,
+    pub vertex_va: u64,
+    pub vertex_stride: u64,
+}
+
+/// One `D3D12_RAYTRACING_INSTANCE_DESC` (64 bytes).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HwRtInstance {
+    pub transform: [[f32; 4]; 3],
+    pub instance_id: u32,
+    pub mask: u8,
+    pub contribution: u32,
+    pub flags: u8,
+    pub blas_va: u64,
+}
+
+impl HwRtInstance {
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < INSTANCE_DESC_BYTES {
+            return None;
+        }
+        let transform = std::array::from_fn(|r| {
+            std::array::from_fn(|c| f32::from_bits(u32_at(bytes, 16 * r + 4 * c)))
+        });
+        let id = u32_at(bytes, 48);
+        let contribution = u32_at(bytes, 52);
+        Some(Self {
+            transform,
+            instance_id: id & 0x00ff_ffff,
+            mask: (id >> 24) as u8,
+            contribution: contribution & 0x00ff_ffff,
+            flags: (contribution >> 24) as u8,
+            blas_va: u64_at(bytes, 56),
+        })
+    }
+}
+
+/// Bottom-level build request.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HwRtBlasBuild {
+    pub dest_va: u64,
+    pub source_va: u64,
+    pub scratch_va: u64,
+    pub flags: u32,
+    pub geometries: Vec<HwRtGeometry>,
+    pub rehydrate: bool,
+}
+
+/// Top-level build request (instances already copied out of title memory).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HwRtTlasBuild {
+    pub dest_va: u64,
+    pub source_va: u64,
+    pub scratch_va: u64,
+    pub flags: u32,
+    pub instances: Vec<HwRtInstance>,
+    pub rehydrate: bool,
+}
+
+/// One recorded builder operation.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HwRtCommand {
+    Blas(HwRtBlasBuild),
+    Tlas(HwRtTlasBuild),
+    Copy { dst: u64, src: u64, mode: u32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RawInputs {
+    pub kind: u32,
+    pub flags: u32,
+    pub count: u32,
+    pub layout: u32,
+    pub descs: u64,
+}
+
+impl RawInputs {
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < INPUTS_BYTES {
+            return None;
+        }
+        Some(Self {
+            kind: u32_at(bytes, 0),
+            flags: u32_at(bytes, 4),
+            count: u32_at(bytes, 8),
+            layout: u32_at(bytes, 12),
+            descs: u64_at(bytes, 16),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RawBuildDesc {
+    pub dest: u64,
+    pub inputs: RawInputs,
+    pub source: u64,
+    pub scratch: u64,
+}
+
+impl RawBuildDesc {
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < BUILD_DESC_BYTES {
+            return None;
+        }
+        Some(Self {
+            dest: u64_at(bytes, 0),
+            inputs: RawInputs::parse(&bytes[8..8 + INPUTS_BYTES])?,
+            source: u64_at(bytes, 32),
+            scratch: u64_at(bytes, 40),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RawBatchedDesc2 {
+    pub build: RawBuildDesc,
+    pub postbuild_count: u32,
+    pub postbuild: u64,
+    pub tail: [u64; 2],
+}
+
+impl RawBatchedDesc2 {
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < BATCHED_DESC2_BYTES {
+            return None;
+        }
+        Some(Self {
+            build: RawBuildDesc::parse(&bytes[..BUILD_DESC_BYTES])?,
+            postbuild_count: u32_at(bytes, 48),
+            postbuild: u64_at(bytes, 56),
+            tail: [u64_at(bytes, 64), u64_at(bytes, 72)],
+        })
+    }
+}
+
+/// Parse one geometry descriptor; AABBs / unknown types yield `None` (skipped cleanly).
+pub fn parse_triangle_geometry(bytes: &[u8]) -> Option<HwRtGeometry> {
+    if bytes.len() < GEOMETRY_DESC_BYTES {
+        return None;
+    }
+    if u32_at(bytes, 0) != 0 {
+        return None;
+    }
+    Some(HwRtGeometry {
+        flags: u32_at(bytes, 4),
+        transform_va: u64_at(bytes, 8),
+        index_format: u32_at(bytes, 16),
+        vertex_format: u32_at(bytes, 20),
+        index_count: u32_at(bytes, 24),
+        vertex_count: u32_at(bytes, 28),
+        index_va: u64_at(bytes, 32),
+        vertex_va: u64_at(bytes, 40),
+        vertex_stride: u64_at(bytes, 48),
+    })
+}
+
+/// Metal vertex attribute format for a DXGI vertex format, when supported.
+pub fn metal_vertex_format(dxgi_format: u32) -> Option<u32> {
+    match dxgi_format {
+        dxgi::R32G32B32_FLOAT => Some(30),      // Float3
+        dxgi::R16G16B16A16_FLOAT => Some(26),   // Half3
+        dxgi::R16G16B16A16_SNORM => Some(23),   // Short3Normalized
+        _ => None,
+    }
+}
+
+/// Index width: 2 = u16, 4 = u32; `None` if unsupported (including empty / unknown).
+pub fn index_stride(dxgi_format: u32) -> Option<u32> {
+    match dxgi_format {
+        dxgi::UNKNOWN => Some(0),
+        dxgi::R16_UINT => Some(2),
+        dxgi::R32_UINT => Some(4),
+        _ => None,
+    }
+}
+
+/// Whether this triangle geometry can be given to Metal as-is.
+pub fn geometry_supported(g: &HwRtGeometry) -> bool {
+    metal_vertex_format(g.vertex_format).is_some()
+        && index_stride(g.index_format).is_some()
+        && g.vertex_count > 0
+        && g.vertex_va != 0
+        && (g.index_format == dxgi::UNKNOWN || (g.index_count >= 3 && g.index_va != 0))
+}
+
+fn array_len(size: usize, count: usize) -> Option<usize> {
+    size.checked_mul(count)
+}
+
+/// Read `len` bytes at title VA via [`super::safe_read`]; never faults.
+pub fn read_title(va: u64, len: usize) -> Option<Vec<u8>> {
+    if va == 0 || len == 0 {
+        return Some(Vec::new());
+    }
+    if len > isize::MAX as usize {
+        return None;
+    }
+    let mut out = vec![0u8; len];
+    if !super::safe_read(va as usize as *const u8, &mut out) {
+        return None;
+    }
+    Some(out)
+}
+
+fn read_geometries(inputs: &RawInputs) -> Option<Vec<HwRtGeometry>> {
+    let count = inputs.count as usize;
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    match inputs.layout {
+        LAYOUT_ARRAY => {
+            let all = read_title(inputs.descs, array_len(GEOMETRY_DESC_BYTES, count)?)?;
+            Some(
+                all.chunks_exact(GEOMETRY_DESC_BYTES)
+                    .filter_map(parse_triangle_geometry)
+                    .collect(),
+            )
+        }
+        LAYOUT_ARRAY_OF_POINTERS => {
+            let table = read_title(inputs.descs, array_len(8, count)?)?;
+            let mut out = Vec::with_capacity(count);
+            for p in table.chunks_exact(8) {
+                let va = u64_at(p, 0);
+                let desc = read_title(va, GEOMETRY_DESC_BYTES)?;
+                if let Some(g) = parse_triangle_geometry(&desc) {
+                    out.push(g);
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn read_instances(inputs: &RawInputs) -> Option<Vec<HwRtInstance>> {
+    let count = inputs.count as usize;
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    match inputs.layout {
+        LAYOUT_ARRAY => {
+            let all = read_title(inputs.descs, array_len(INSTANCE_DESC_BYTES, count)?)?;
+            Some(
+                all.chunks_exact(INSTANCE_DESC_BYTES)
+                    .filter_map(HwRtInstance::parse)
+                    .collect(),
+            )
+        }
+        LAYOUT_ARRAY_OF_POINTERS => {
+            let table = read_title(inputs.descs, array_len(8, count)?)?;
+            let mut out = Vec::with_capacity(count);
+            for p in table.chunks_exact(8) {
+                let va = u64_at(p, 0);
+                let desc = read_title(va, INSTANCE_DESC_BYTES)?;
+                if let Some(i) = HwRtInstance::parse(&desc) {
+                    out.push(i);
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Parse one build descriptor into a command (`None` if unreadable / unsupported kind).
+pub fn parse_build(desc: &RawBuildDesc, rehydrate: bool) -> Option<HwRtCommand> {
+    match desc.inputs.kind {
+        kind::BOTTOM => Some(HwRtCommand::Blas(HwRtBlasBuild {
+            dest_va: desc.dest,
+            source_va: desc.source,
+            scratch_va: desc.scratch,
+            flags: desc.inputs.flags,
+            geometries: read_geometries(&desc.inputs)?,
+            rehydrate,
+        })),
+        kind::TOP => Some(HwRtCommand::Tlas(HwRtTlasBuild {
+            dest_va: desc.dest,
+            source_va: desc.source,
+            scratch_va: desc.scratch,
+            flags: desc.inputs.flags,
+            instances: read_instances(&desc.inputs)?,
+            rehydrate,
+        })),
+        _ => None,
+    }
+}
+
+/// Parse `count` BATCHED_DESC2 records at `descs` (title VA as pointer).
+pub fn parse_batched(descs: *const u8, count: u32) -> Option<Vec<HwRtCommand>> {
+    let count = count as usize;
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    let all = read_title(descs as u64, array_len(BATCHED_DESC2_BYTES, count)?)?;
+    parse_batched_bytes(&all)
+}
+
+/// Parse a contiguous BATCHED_DESC2 byte blob (tests / already-copied memory).
+pub fn parse_batched_bytes(all: &[u8]) -> Option<Vec<HwRtCommand>> {
+    if all.len() % BATCHED_DESC2_BYTES != 0 {
+        return None;
+    }
+    all.chunks_exact(BATCHED_DESC2_BYTES)
+        .map(|bytes| {
+            let desc = RawBatchedDesc2::parse(bytes)?;
+            parse_build(&desc.build, false)
+        })
+        .collect()
+}
+
+/// Parse rehydrate (plain BuildDesc array).
+pub fn parse_rehydrate(descs: *const u8, count: u32) -> Option<Vec<HwRtCommand>> {
+    let count = count as usize;
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    let all = read_title(descs as u64, array_len(BUILD_DESC_BYTES, count)?)?;
+    all.chunks_exact(BUILD_DESC_BYTES)
+        .map(|bytes| {
+            let desc = RawBuildDesc::parse(bytes)?;
+            parse_build(&desc, true)
+        })
+        .collect()
+}
+
+/// Parse builds whose geometry/instance payloads are already in host slices (unit tests).
+pub fn parse_build_from_parts(
+    desc: &RawBuildDesc,
+    geometry_blob: Option<&[u8]>,
+    instance_blob: Option<&[u8]>,
+    rehydrate: bool,
+) -> Option<HwRtCommand> {
+    match desc.inputs.kind {
+        kind::BOTTOM => {
+            let geometries = geometry_blob
+                .unwrap_or(&[])
+                .chunks_exact(GEOMETRY_DESC_BYTES)
+                .filter_map(parse_triangle_geometry)
+                .collect();
+            Some(HwRtCommand::Blas(HwRtBlasBuild {
+                dest_va: desc.dest,
+                source_va: desc.source,
+                scratch_va: desc.scratch,
+                flags: desc.inputs.flags,
+                geometries,
+                rehydrate,
+            }))
+        }
+        kind::TOP => {
+            let instances = instance_blob
+                .unwrap_or(&[])
+                .chunks_exact(INSTANCE_DESC_BYTES)
+                .filter_map(HwRtInstance::parse)
+                .collect();
+            Some(HwRtCommand::Tlas(HwRtTlasBuild {
+                dest_va: desc.dest,
+                source_va: desc.source,
+                scratch_va: desc.scratch,
+                flags: desc.inputs.flags,
+                instances,
+                rehydrate,
+            }))
+        }
+        _ => None,
+    }
+}
+
+static PENDING: Mutex<Vec<HwRtCommand>> = Mutex::new(Vec::new());
+static RECORDED: AtomicU64 = AtomicU64::new(0);
+static SUMMARY: AtomicBool = AtomicBool::new(false);
+
+fn push(commands: Vec<HwRtCommand>) {
+    if commands.is_empty() {
+        return;
+    }
+    let blas = commands
+        .iter()
+        .filter(|c| matches!(c, HwRtCommand::Blas(_)))
+        .count();
+    let tlas = commands
+        .iter()
+        .filter(|c| matches!(c, HwRtCommand::Tlas(_)))
+        .count();
+    RECORDED.fetch_add(commands.len() as u64, Ordering::Relaxed);
+    PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(commands);
+    if !SUMMARY.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            blas,
+            tlas,
+            "hw_rt: intercepted XboxBvhBuilder builds"
+        );
+    }
+}
+
+/// Record a batched build. No-op when `BAREMETAL_HW_RT` is off.
+pub fn record_bvh_batched_build(descs: *const u8, count: u32) {
+    if !enabled() {
+        return;
+    }
+    match parse_batched(descs, count) {
+        Some(commands) => push(commands),
+        None => tracing::warn!(count, "hw_rt: unreadable BATCHED_DESC2; skipped"),
+    }
+}
+
+/// Record a rehydrate batch. No-op when off.
+pub fn record_bvh_rehydrate(descs: *const u8, count: u32) {
+    if !enabled() {
+        return;
+    }
+    match parse_rehydrate(descs, count) {
+        Some(commands) => push(commands),
+        None => tracing::warn!(count, "hw_rt: unreadable rehydrate descs; skipped"),
+    }
+}
+
+/// Record a copy. No-op when off.
+pub fn record_bvh_copy(dst: u64, src: u64, mode: u32) {
+    if !enabled() {
+        return;
+    }
+    push(vec![HwRtCommand::Copy { dst, src, mode }]);
+}
+
+/// Drain pending commands (GPU feed path).
+pub fn take_pending() -> Vec<HwRtCommand> {
+    std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Push already-parsed commands (tests / live Metal bridge).
+pub fn record_commands(commands: Vec<HwRtCommand>) {
+    if !enabled() {
+        return;
+    }
+    push(commands);
+}
+
+/// Total recorded commands since process start.
+pub fn recorded() -> u64 {
+    RECORDED.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put32(b: &mut [u8], at: usize, v: u32) {
+        b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn put64(b: &mut [u8], at: usize, v: u64) {
+        b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn triangles() -> [u8; GEOMETRY_DESC_BYTES] {
+        let mut g = [0u8; GEOMETRY_DESC_BYTES];
+        put32(&mut g, 0, 0);
+        put32(&mut g, 4, 1);
+        put64(&mut g, 8, 0x7000);
+        put32(&mut g, 16, dxgi::R32_UINT);
+        put32(&mut g, 20, dxgi::R32G32B32_FLOAT);
+        put32(&mut g, 24, 36);
+        put32(&mut g, 28, 24);
+        put64(&mut g, 32, 0x1_0000);
+        put64(&mut g, 40, 0x2_0000);
+        put64(&mut g, 48, 12);
+        g
+    }
+
+    fn instance(blas: u64, id: u32, tx: f32) -> [u8; INSTANCE_DESC_BYTES] {
+        let mut b = [0u8; INSTANCE_DESC_BYTES];
+        // identity 3x4 with tx translation
+        for (i, v) in [1.0f32, 0.0, 0.0, tx, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+            .into_iter()
+            .enumerate()
+        {
+            put32(&mut b, i * 4, v.to_bits());
+        }
+        put32(&mut b, 48, 0xff00_0000 | (id & 0x00ff_ffff));
+        put32(&mut b, 52, 0x0400_0000); // flags=4, contribution=0
+        put64(&mut b, 56, blas);
+        b
+    }
+
+    fn build_desc(dest: u64, kind: u32, count: u32, descs: u64) -> [u8; BUILD_DESC_BYTES] {
+        let mut d = [0u8; BUILD_DESC_BYTES];
+        put64(&mut d, 0, dest);
+        put32(&mut d, 8, kind);
+        put32(&mut d, 12, 0);
+        put32(&mut d, 16, count);
+        put32(&mut d, 20, LAYOUT_ARRAY);
+        put64(&mut d, 24, descs);
+        put64(&mut d, 32, 0);
+        put64(&mut d, 40, 0x5c_0000);
+        d
+    }
+
+    fn batched(build: [u8; BUILD_DESC_BYTES]) -> [u8; BATCHED_DESC2_BYTES] {
+        let mut b = [0u8; BATCHED_DESC2_BYTES];
+        b[..BUILD_DESC_BYTES].copy_from_slice(&build);
+        b
+    }
+
+    #[test]
+    fn hw_rt_parses_batched_blas_triangle_geometry() {
+        let geo = triangles();
+        let build = build_desc(0xA000, kind::BOTTOM, 1, geo.as_ptr() as u64);
+        // parse_build_from_parts avoids title safe_read for the geo blob
+        let raw = RawBuildDesc::parse(&build).unwrap();
+        let cmd = parse_build_from_parts(&raw, Some(&geo), None, false).unwrap();
+        let HwRtCommand::Blas(b) = cmd else {
+            panic!("{cmd:?}");
+        };
+        assert_eq!(b.dest_va, 0xA000);
+        assert_eq!(b.geometries.len(), 1);
+        let g = &b.geometries[0];
+        assert_eq!(g.vertex_va, 0x2_0000);
+        assert_eq!(g.index_va, 0x1_0000);
+        assert_eq!(g.vertex_count, 24);
+        assert_eq!(g.index_count, 36);
+        assert_eq!(g.vertex_format, dxgi::R32G32B32_FLOAT);
+        assert_eq!(g.index_format, dxgi::R32_UINT);
+        assert_eq!(g.vertex_stride, 12);
+        assert!(geometry_supported(g));
+    }
+
+    #[test]
+    fn hw_rt_parses_batched_tlas_instance_descs() {
+        let inst = instance(0xB100, 7, 3.0);
+        let build = build_desc(0xC000, kind::TOP, 1, inst.as_ptr() as u64);
+        let raw = RawBuildDesc::parse(&build).unwrap();
+        let cmd = parse_build_from_parts(&raw, None, Some(&inst), false).unwrap();
+        let HwRtCommand::Tlas(t) = cmd else {
+            panic!("{cmd:?}");
+        };
+        assert_eq!(t.dest_va, 0xC000);
+        assert_eq!(t.instances.len(), 1);
+        let i = &t.instances[0];
+        assert_eq!(i.blas_va, 0xB100);
+        assert_eq!(i.instance_id, 7);
+        assert_eq!(i.mask, 0xff);
+        assert_eq!(i.flags, 4);
+        assert_eq!(i.transform[0][3], 3.0);
+    }
+
+    #[test]
+    fn hw_rt_batched_desc2_offsets() {
+        let geo = triangles();
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&batched(build_desc(0xA000, kind::BOTTOM, 1, 0)));
+        // Tail fields of BATCHED_DESC2
+        let parsed = RawBatchedDesc2::parse(&blob).unwrap();
+        assert_eq!(parsed.build.dest, 0xA000);
+        assert_eq!(parsed.build.inputs.kind, kind::BOTTOM);
+        assert_eq!(parsed.postbuild_count, 0);
+        let _ = geo;
+    }
+
+    #[test]
+    fn hw_rt_recorder_noop_when_disarmed() {
+        disarm_for_test();
+        let before = recorded();
+        record_commands(vec![HwRtCommand::Copy {
+            dst: 1,
+            src: 2,
+            mode: 0,
+        }]);
+        assert_eq!(recorded(), before);
+        assert!(take_pending().is_empty());
+    }
+
+    #[test]
+    fn hw_rt_recorder_queues_when_armed() {
+        arm_for_test();
+        let _ = take_pending();
+        record_commands(vec![HwRtCommand::Copy {
+            dst: 0x10,
+            src: 0x20,
+            mode: 1,
+        }]);
+        let pending = take_pending();
+        assert_eq!(pending.len(), 1);
+        disarm_for_test();
+    }
+
+    #[test]
+    fn hw_rt_skips_unsupported_aabb_geometry() {
+        let mut g = [0u8; GEOMETRY_DESC_BYTES];
+        put32(&mut g, 0, 1); // AABB
+        assert!(parse_triangle_geometry(&g).is_none());
+    }
+}
