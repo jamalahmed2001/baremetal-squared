@@ -32,7 +32,11 @@
 //!   1.0). FidelityFX's (+0x28ef680, Series S) multiplies by 1.0 on Series X,
 //!   2/3 on Series S. The fork also changes that one (`BAREMETAL_FFX_SCALE`),
 //!   but it is left out here: at 0.5 on Series S FidelityFX's jitter phase
-//!   count came back 0 and the title divided by it (+0x28f03e8).
+//!   count came back 0 and the title divided by it (+0x28f03e8). With
+//!   `BAREMETAL_UPSCALER` on Series S at 1664x936 / 1280x720 (or always with
+//!   MetalFX `9` / `9-check`), that `div` is replaced by a 16-phase mask so
+//!   `STATUS_INTEGER_DIVIDE_BY_ZERO` cannot fire and MetalFX Temporal still
+//!   sees a Halton cycle.
 //! - **Upscaler.** `BAREMETAL_UPSCALER=<kind>` makes the picker return
 //!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX. `9-check`
 //!   is 7 with MetalFX run beside it and compared (#745, the native host).
@@ -190,6 +194,44 @@ pub const PICKER: Site = Site {
     ],
 };
 
+/// FidelityFX jitter index: `div dword ptr [rdi+0x10c]` (`frame % phase_count` → `edx`).
+/// When `ffxFsr2GetJitterPhaseCount` returns 0 (Series S at 1664x936 / 1280x720), that
+/// divisor is 0 and the title hits `STATUS_INTEGER_DIVIDE_BY_ZERO` (`0xc0000094`). The next
+/// instructions (`movsxd rax, …`; `mov [rdi+rax*4+…], edx`) overwrite `rax` and store only
+/// `edx`, so a same-length `mov edx, eax; and edx, 0fh; nop` keeps a 16-phase Halton cycle.
+pub const JITTER_PHASE: Site = Site {
+    at: 0x28f03e8,
+    what: "FidelityFX jitter phase_count modulo",
+    bytes: &[0xf7, 0xb7, 0x0c, 0x01, 0x00, 0x00], // div dword ptr [rdi+10Ch]
+};
+
+/// `mov edx, eax; and edx, 0fh; nop` — `edx = frame & 15`, never divides.
+pub fn jitter_phase_code() -> Vec<u8> {
+    vec![0x89, 0xc2, 0x83, 0xe2, 0x0f, 0x90]
+}
+
+/// Series S display modes where FidelityFX's phase count can be 0.
+pub fn output_needs_jitter_phase_patch(size: (u32, u32)) -> bool {
+    matches!(size, (1664, 936) | (1280, 720))
+}
+
+/// MetalFX (`9` / `9-check`) always takes the FidelityFX jitter path; the 16-phase mask is safe.
+pub fn metalfx_upscaler_asked(spec: &str) -> bool {
+    matches!(spec.trim(), "9" | "9-check")
+}
+
+/// Apply [`JITTER_PHASE`] when FidelityFX is selected and either the output is a Series S
+/// mode that can yield `phase_count == 0`, or MetalFX (`9` / `9-check`) is on.
+pub fn needs_jitter_phase_patch(output: Option<(u32, u32)>, upscaler_spec: Option<&str>) -> bool {
+    let Some(spec) = upscaler_spec else {
+        return false;
+    };
+    if upscaler_kind(spec).is_none() {
+        return false;
+    }
+    metalfx_upscaler_asked(spec) || output.is_some_and(output_needs_jitter_phase_patch)
+}
+
 /// `rel32` from the end of an instruction at image offset `next` to `to`.
 fn rel(to: usize, next: usize) -> [u8; 4] {
     ((to as i64 - next as i64) as i32).to_le_bytes()
@@ -298,14 +340,18 @@ pub struct Requested {
     output: Option<(u32, u32)>,
     render_scale: Option<f32>,
     upscaler: Option<u32>,
+    /// Raw `BAREMETAL_UPSCALER` text (`9` / `9-check` vs `7`) for the jitter-phase gate.
+    upscaler_spec: Option<String>,
 }
 
 impl Requested {
     pub fn from_switches() -> Self {
+        let upscaler_spec = baremetal_core::switches::UPSCALER.var().ok();
         Self {
             output: asked_output(),
             render_scale: asked_render_scale(),
             upscaler: asked_upscaler(),
+            upscaler_spec,
         }
     }
 
@@ -327,6 +373,13 @@ impl Requested {
             asked.push((
                 vec![(&PICKER, picker_code(kind))],
                 format!("returns {kind}"),
+            ));
+        }
+        // Same-length 6-byte patch: lift_input / lift-all bake the bytes; no `.known` RVA needed.
+        if needs_jitter_phase_patch(self.output, self.upscaler_spec.as_deref()) {
+            asked.push((
+                vec![(&JITTER_PHASE, jitter_phase_code())],
+                "16-phase mask".into(),
             ));
         }
         asked
@@ -509,6 +562,60 @@ mod tests {
             pool_check_code(),
             [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0xeb, 0x01]
         );
+    }
+
+    /// `div dword ptr [rdi+10Ch]` → `mov edx,eax; and edx,0fh; nop` (remainder only; next insn kills rax).
+    #[test]
+    fn the_jitter_phase_patch_is_six_bytes_and_never_divides() {
+        assert_eq!(JITTER_PHASE.at, 0x28f03e8);
+        assert_eq!(JITTER_PHASE.bytes, &[0xf7, 0xb7, 0x0c, 0x01, 0x00, 0x00]);
+        assert_eq!(jitter_phase_code(), [0x89, 0xc2, 0x83, 0xe2, 0x0f, 0x90]);
+        assert_eq!(jitter_phase_code().len(), JITTER_PHASE.bytes.len());
+        assert!(output_needs_jitter_phase_patch((1664, 936)));
+        assert!(output_needs_jitter_phase_patch((1280, 720)));
+        assert!(!output_needs_jitter_phase_patch((1920, 1080)));
+        assert!(metalfx_upscaler_asked("9"));
+        assert!(metalfx_upscaler_asked("9-check"));
+        assert!(!metalfx_upscaler_asked("7"));
+        assert!(needs_jitter_phase_patch(Some((1664, 936)), Some("7")));
+        assert!(needs_jitter_phase_patch(Some((1280, 720)), Some("6")));
+        assert!(needs_jitter_phase_patch(Some((1920, 1080)), Some("9")));
+        assert!(needs_jitter_phase_patch(None, Some("9-check")));
+        assert!(!needs_jitter_phase_patch(Some((1920, 1080)), Some("7")));
+        assert!(!needs_jitter_phase_patch(Some((1664, 936)), None));
+        assert!(!needs_jitter_phase_patch(Some((1664, 936)), Some("8")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_jitter_phase_site_writes_only_when_bytes_match() {
+        let mut image = vec![0u8; JITTER_PHASE.at + JITTER_PHASE.bytes.len() + 16];
+        let at = JITTER_PHASE.at;
+        image[at..at + 6].copy_from_slice(JITTER_PHASE.bytes);
+        // Bytes that follow the div in the title (remainder store path): left alone.
+        image[at + 6..at + 16].copy_from_slice(&[
+            0x48, 0x63, 0x05, 0x1f, 0x09, 0x92, 0x07, 0x89, 0x94, 0x87,
+        ]);
+        let base = image.as_mut_ptr() as usize;
+        let code = jitter_phase_code();
+        // SAFETY: writable local buffer, no executing code.
+        unsafe {
+            assert_eq!(
+                write(base, image.len(), &JITTER_PHASE, &code),
+                Patched::Done
+            );
+            assert_eq!(&image[at..at + 6], code.as_slice());
+            assert_eq!(
+                &image[at + 6..at + 16],
+                &[0x48, 0x63, 0x05, 0x1f, 0x09, 0x92, 0x07, 0x89, 0x94, 0x87]
+            );
+            image[at] = 0xff;
+            assert_eq!(
+                write(base, image.len(), &JITTER_PHASE, &code),
+                Patched::Differs
+            );
+            assert_eq!(image[at], 0xff);
+        }
     }
 
 }
