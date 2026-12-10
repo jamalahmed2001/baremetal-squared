@@ -258,3 +258,92 @@ fn gpu_desc_stage_skips_cpu_writes_for_handled_candidates() {
         );
     }
 }
+
+#[test]
+fn gpu_desc_stage_and_verify_on_guest_heap_nonzero_offset() {
+    // Guest heap + GPU_DESC_TRANSLATE On/Verify at raw offset 0x400 (quick indices ≠ guest slots).
+    const N: usize = 32;
+    const RAW_OFF: usize = 0x400;
+    const CBV_BASE: u64 = 0x7100_0000;
+
+    let mut recording = Recording::default();
+    recording.gpu_translate = Cell::new(true);
+    let mut h = NativeHost::new(recording);
+    h.set_guest_mode_on_for_tests();
+    h.set_gpu_desc_translate_for_tests(PrepMode::On);
+    h.dense_entries = true;
+    h.fast_buffers = true;
+    h.quick_run = quick_run::Switch::new(PrepMode::On);
+
+    let mut records = vec![0u32; (RAW_OFF / 4) + N * 8];
+    let pool_base = records.as_mut_ptr() as usize;
+    let heap_start = (pool_base + RAW_OFF) as u64;
+    let desc_pool = PoolInfo {
+        id: 52,
+        base: pool_base,
+        len: records.len() * 4,
+        memory_entry: None,
+    };
+    h.memory.pool_created(&desc_pool);
+    h.memory.mapped(heap_start as usize, N * RAW_SLOT, &desc_pool, RAW_OFF);
+
+    let cbv_pool = PoolInfo {
+        id: 53,
+        base: CBV_BASE as usize,
+        len: 64 * 1024,
+        memory_entry: None,
+    };
+    h.memory.pool_created(&cbv_pool);
+    h.memory.mapped(CBV_BASE as usize, cbv_pool.len, &cbv_pool, 0);
+
+    let heap = h.heap(HeapKind::Resource, heap_start, N).unwrap();
+    assert!(h.guest_heap(&heap), "guest resource heap must be active");
+    for i in 0..N {
+        let title_va = CBV_BASE + i as u64 * 64;
+        let words = encode_cbv(title_va, 64);
+        let off = RAW_OFF / 4 + i * 8;
+        records[off] = words[0];
+        records[off + 1] = words[1];
+        records[off + 2] = words[2];
+    }
+
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    let binding = Binding {
+        table_entries: vec![(0, N)],
+        ..Binding::default()
+    };
+    h.release_generation.set(h.memory.generation());
+    h.clean_tables.invalidate(heap.start, 0, N);
+    h.bust_seen_tables();
+
+    let writes_before = h.backend.writes.get();
+    h.remirror_tables(&roots, Some(&binding));
+    assert_eq!(
+        h.backend.writes.get(),
+        writes_before,
+        "guest heap + GPU_DESC_TRANSLATE=1 must stage and skip write_buffer"
+    );
+    assert_eq!(heap.mirrored.borrow().len(), N);
+    for i in 0..N {
+        assert!(heap.mirrored.borrow().contains_key(&i), "slot {i} stamped");
+        assert!(!heap.null_slots.borrow().is_set(i), "CBV clears null bit");
+    }
+
+    // Empty overwrite + verify mode: CPU remirrors, then GPU verify runs on the guest heap.
+    for i in 0..N {
+        let off = RAW_OFF / 4 + i * 8;
+        records[off..off + 3].fill(0);
+    }
+    heap.mirrored.borrow_mut().clear();
+    heap.null_slots.borrow_mut().clear_all();
+    h.set_gpu_desc_translate_for_tests(PrepMode::Verify);
+    h.clean_tables.invalidate(heap.start, 0, N);
+    h.bust_seen_tables();
+    h.remirror_tables(&roots, Some(&binding));
+    for i in 0..N {
+        assert!(
+            heap.null_slots.borrow().is_set(i),
+            "verify on guest heap: slot {i} null_slots"
+        );
+    }
+}

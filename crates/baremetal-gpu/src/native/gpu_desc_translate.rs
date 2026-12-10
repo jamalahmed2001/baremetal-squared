@@ -65,6 +65,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     /// Stage GPU translate for `quick` candidates when mode is On (no CPU wait).
     /// Returns true when GPU will write IR entries for all `is_gpu_candidate` slots (≥16).
+    /// Guest heaps are fine: `quick` indices are disjoint from guest-claimed slots on the same IR buffer.
     pub(super) fn gpu_desc_stage_on(
         &self,
         heap: &NativeHeap<B>,
@@ -73,7 +74,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if self.gpu_desc_translate != PrepMode::On
             || heap.kind != HeapKind::Resource
             || quick.is_empty()
-            || self.guest_heap(heap)
         {
             return false;
         }
@@ -117,7 +117,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if self.gpu_desc_translate != PrepMode::Verify
             || heap.kind != HeapKind::Resource
             || quick.is_empty()
-            || self.guest_heap(heap)
         {
             return;
         }
