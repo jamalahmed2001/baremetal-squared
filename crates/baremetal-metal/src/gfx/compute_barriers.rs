@@ -1,13 +1,14 @@
 //! Scope selection and frame counts for barriers emitted by the pass encoder.
 
 use super::Order;
-use crate::backend::{BarrierBefore, Dispatch};
+use crate::backend::{BarrierBefore, Dispatch, HeapAccess};
 use crate::frame_time::{self, Metric};
 use crate::metal::Metal;
 use crate::resources::Pass;
 use baremetal_core::switches;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBarrierScope, MTLComputeCommandEncoder};
+use std::collections::VecDeque;
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,6 +47,31 @@ pub(super) enum Mode {
     Verify,
 }
 
+fn full_scope() -> MTLBarrierScope {
+    MTLBarrierScope::Buffers | MTLBarrierScope::Textures
+}
+
+/// Texture UAV, bindless, or all-writes force a full Buffers|Textures barrier (Rule 4).
+fn access_forces_full_scope(access: &HeapAccess<'_>) -> bool {
+    access.writes_textures || access.all_writes || access.all_stages != 0
+}
+
+/// One flag per emitted barrier: `true` → full L2 scope, `false` → buffer-only (Rules 3–4).
+fn exact_barrier_full_flags(
+    waves: impl IntoIterator<Item = (bool /* barrier */, bool /* forces_full */)>,
+) -> VecDeque<bool> {
+    let mut out = VecDeque::new();
+    let mut prior_full = false;
+    for (is_barrier, forces_full) in waves {
+        if is_barrier {
+            out.push_back(prior_full);
+            prior_full = false;
+        }
+        prior_full |= forces_full;
+    }
+    out
+}
+
 pub(super) struct ComputeBarriers {
     mode: Mode,
     enabled: bool,
@@ -54,6 +80,8 @@ pub(super) struct ComputeBarriers {
     pass_buffer_only: bool,
     textures_dirty: std::cell::Cell<bool>,
     last_scope: std::cell::Cell<MTLBarrierScope>,
+    /// When `BAREMETAL_COMPUTE_EXACT_HAZARDS=1`, per-barrier full-scope decisions (Rule 3/4).
+    exact_full: Option<std::cell::RefCell<VecDeque<bool>>>,
 }
 
 impl ComputeBarriers {
@@ -65,7 +93,12 @@ impl ComputeBarriers {
         let buffer_only = enabled
             && !matches!(mode, Mode::Off)
             && active.iter().all(|(d, _)| !d.heap_access.writes_textures);
-        Self::for_pass(mode, enabled, buffer_only)
+        let exact_full = (exact_hazard_mode() == DependencyMode::Elide).then(|| {
+            exact_barrier_full_flags(active.iter().map(|(d, before)| {
+                (before.is_set(), access_forces_full_scope(&d.heap_access))
+            }))
+        });
+        Self::for_pass(mode, enabled, buffer_only, exact_full)
     }
 
     pub(super) fn boundary(recorded: BarrierBefore, before: bool, enabled: bool) -> BarrierBefore {
@@ -87,11 +120,16 @@ impl ComputeBarriers {
         }
     }
 
-    fn for_pass(mode: Mode, enabled: bool, buffer_only: bool) -> Self {
+    fn for_pass(
+        mode: Mode,
+        enabled: bool,
+        buffer_only: bool,
+        exact_full: Option<VecDeque<bool>>,
+    ) -> Self {
         let scope = if buffer_only && matches!(mode, Mode::Narrow) {
             MTLBarrierScope::Buffers
         } else {
-            MTLBarrierScope::Buffers | MTLBarrierScope::Textures
+            full_scope()
         };
         Self {
             mode,
@@ -101,6 +139,26 @@ impl ComputeBarriers {
             pass_buffer_only: buffer_only,
             textures_dirty: std::cell::Cell::new(false),
             last_scope: std::cell::Cell::new(scope),
+            exact_full: exact_full.map(std::cell::RefCell::new),
+        }
+    }
+
+    fn next_scope(&self) -> MTLBarrierScope {
+        if let Some(queue) = &self.exact_full {
+            // Fail closed: a missing flag means full Buffers|Textures.
+            let full = queue.borrow_mut().pop_front().unwrap_or(true);
+            return if full {
+                full_scope()
+            } else {
+                MTLBarrierScope::Buffers
+            };
+        }
+        let narrow = matches!(self.mode, Mode::Narrow)
+            && (self.pass_buffer_only || !self.textures_dirty.get());
+        if narrow {
+            MTLBarrierScope::Buffers
+        } else {
+            full_scope()
         }
     }
 
@@ -110,15 +168,9 @@ impl ComputeBarriers {
         before: bool,
     ) {
         if self.enabled && before {
-            let narrow = matches!(self.mode, Mode::Narrow)
-                && (self.pass_buffer_only || !self.textures_dirty.get());
-            let scope = if narrow {
-                MTLBarrierScope::Buffers
-            } else {
-                MTLBarrierScope::Buffers | MTLBarrierScope::Textures
-            };
+            let scope = self.next_scope();
             self.last_scope.set(scope);
-            if !narrow {
+            if scope.contains(MTLBarrierScope::Textures) {
                 self.textures_dirty.set(false);
             }
             encoder.memoryBarrierWithScope(scope);
@@ -164,7 +216,9 @@ pub(super) fn order_before_pass(
         // Consecutive render passes already order draws to the same target.
         Pass::Render(_) if *wave_has_render => (true, None),
         Pass::Render(rp) => (rp.barrier_before, Some(Metric::RenderBarrierPassBoundaries)),
-        Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => (true, None),
+        Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => {
+            (true, None)
+        }
     };
     if let Some(order) = order
         && barrier
@@ -180,23 +234,55 @@ pub(super) fn order_before_pass(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::HeapRange;
+
+    fn access(
+        writes_textures: bool,
+        all_writes: bool,
+        all_stages: u8,
+        buffer_writes: bool,
+    ) -> HeapAccess<'static> {
+        static WRITE: [HeapRange; 1] = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        static READ: [HeapRange; 1] = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: false,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        HeapAccess {
+            all_stages,
+            all_writes,
+            ranges: if buffer_writes { &WRITE } else { &READ },
+            ranges_complete: true,
+            guest_descriptors: false,
+            buffer_only: !writes_textures,
+            writes_textures,
+            has_root_buffers: false,
+        }
+    }
 
     #[test]
     fn barrier_scope_requires_buffer_only_pass_and_opt_in() {
-        let full = MTLBarrierScope::Buffers | MTLBarrierScope::Textures;
-        let scope = |mode, buffer_only| ComputeBarriers::for_pass(mode, true, buffer_only);
-        assert_eq!(scope(Mode::Off, true).scope, full);
-        assert_eq!(scope(Mode::Narrow, false).scope, full);
+        let scope = |mode, buffer_only| ComputeBarriers::for_pass(mode, true, buffer_only, None);
+        assert_eq!(scope(Mode::Off, true).scope, full_scope());
+        assert_eq!(scope(Mode::Narrow, false).scope, full_scope());
         assert_eq!(scope(Mode::Narrow, true).scope, MTLBarrierScope::Buffers);
         let verify = scope(Mode::Verify, true);
-        assert_eq!(verify.scope, full);
+        assert_eq!(verify.scope, full_scope());
         assert!(verify.verify_diff);
         assert!(!scope(Mode::Verify, false).verify_diff);
     }
 
     #[test]
     fn narrow_barriers_stay_buffer_scoped_until_a_texture_write() {
-        let barriers = ComputeBarriers::for_pass(Mode::Narrow, true, false);
+        let barriers = ComputeBarriers::for_pass(Mode::Narrow, true, false, None);
         assert!(!barriers.pass_buffer_only);
         // Before any texture UAV write, Narrow still emits Buffers-only (RO texture SRVs).
         assert!(!barriers.textures_dirty.get());
@@ -204,5 +290,53 @@ mod tests {
         assert!(!barriers.textures_dirty.get());
         barriers.note_dispatch(true);
         assert!(barriers.textures_dirty.get());
+    }
+
+    #[test]
+    fn access_forces_full_scope_on_texture_bindless_or_all_writes() {
+        assert!(!access_forces_full_scope(&access(false, false, 0, true)));
+        assert!(access_forces_full_scope(&access(true, false, 0, false)));
+        assert!(access_forces_full_scope(&access(false, true, 0, false)));
+        assert!(access_forces_full_scope(&access(false, false, 1, false)));
+    }
+
+    #[test]
+    fn exact_rule3_narrows_buffer_only_conflicts_to_buffers_scope() {
+        // Wave0 writes a buffer; barrier before wave1 → buffer-only (not Textures).
+        let flags = exact_barrier_full_flags([
+            (false, false), // dispatch 0: buffer write only
+            (true, false),  // title barrier then buffer-only dispatch
+            (true, false),
+        ]);
+        assert_eq!(flags, VecDeque::from([false, false]));
+
+        let barriers =
+            ComputeBarriers::for_pass(Mode::Off, true, false, Some(flags));
+        assert_eq!(barriers.next_scope(), MTLBarrierScope::Buffers);
+        assert_eq!(barriers.next_scope(), MTLBarrierScope::Buffers);
+        // Fail closed once the queue is drained.
+        assert_eq!(barriers.next_scope(), full_scope());
+    }
+
+    #[test]
+    fn exact_rule4_emits_full_scope_after_texture_or_bindless_writes() {
+        let flags = exact_barrier_full_flags([
+            (false, true), // texture / bindless / all-writes
+            (true, false), // next barrier must be full
+            (false, false),
+            (true, false), // prior wave was buffer-only → narrow
+        ]);
+        assert_eq!(flags, VecDeque::from([true, false]));
+
+        let barriers = ComputeBarriers::for_pass(Mode::Off, true, false, Some(flags));
+        assert_eq!(barriers.next_scope(), full_scope());
+        assert_eq!(barriers.next_scope(), MTLBarrierScope::Buffers);
+    }
+
+    #[test]
+    fn exact_zero_write_prior_wave_still_narrows_when_barrier_remains() {
+        // No prior writes → barrier (e.g. Required list) does not need a texture flush.
+        let flags = exact_barrier_full_flags([(false, false), (true, false)]);
+        assert_eq!(flags, VecDeque::from([false]));
     }
 }

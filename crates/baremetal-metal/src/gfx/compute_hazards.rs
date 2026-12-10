@@ -101,6 +101,8 @@ fn legacy_accesses(d: &Dispatch<'_, Metal>, out: &mut Vec<Access>) -> bool {
 struct Wave {
     spans: Vec<Access>,
     unknown: u16,
+    /// Any buffer or texture write in this wave (descriptor flags and resolved spans).
+    written_any: bool,
 }
 
 /// Raw `[gpu,0,size]`, typed `[gpu,tex,len|(skip<<32)]`, or pure texture `[0,tex,_]`.
@@ -141,16 +143,28 @@ impl Wave {
         }
         if access.all_writes {
             self.unknown |= ALL_WRITES;
+            self.written_any = true;
         }
         if access.all_stages != 0 {
             self.unknown |= RAW_BINDLESS;
+            // Bindless stages may write; fail closed for zero-write elision.
+            self.written_any = true;
+        }
+        if access.ranges.iter().any(|r| r.writes)
+            || d.root_heap_views
+                .as_deref()
+                .is_some_and(|roots| roots.iter().any(|(_, writes)| *writes))
+        {
+            self.written_any = true;
         }
         // Texture UAV waves stay unknown; RO texture SRVs are skipped in add_bound_views.
         if access.writes_textures {
             self.unknown |= HEAP_UNKNOWN;
+            self.written_any = true;
         } else if self.add_bound_views(metal, d).is_none() {
             self.unknown |= HEAP_UNKNOWN;
         }
+        self.written_any |= self.spans.iter().any(|span| span.writes);
     }
 
     fn add_bound_views(&mut self, metal: &Metal, d: &Dispatch<'_, Metal>) -> Option<()> {
@@ -194,6 +208,11 @@ impl Wave {
     }
 
     fn can_join(&self, next: &Self) -> bool {
+        // Rule 1: no writes since the previous barrier → pure read-after-read, barrier redundant.
+        if !self.written_any && !next.written_any {
+            return true;
+        }
+        // Rule 2: proven-disjoint known buffer ranges only. Rule 4: unknown/bindless/texture stay closed.
         self.unknown == 0 && next.unknown == 0 && !conflicts(&self.spans, &next.spans)
     }
 }
@@ -367,11 +386,13 @@ fn plan_waves<T: Copy>(
             }
             prior.spans.append(&mut next.spans);
             prior.unknown |= next.unknown;
+            prior.written_any |= next.written_any;
         } else {
             std::mem::swap(&mut prior, &mut next);
         }
         next.spans.clear();
         next.unknown = 0;
+        next.written_any = false;
         start = end;
     }
     dropped
@@ -426,6 +447,11 @@ mod tests {
             let (access, unknown) = accesses[index];
             wave.spans.push(access);
             wave.unknown |= unknown;
+            // Mirror Wave::add: bindless / all-writes / texture-unknown imply a write; bare
+            // HEAP_UNKNOWN alone can be untracked reads and must not block Rule 1.
+            wave.written_any |= access.writes
+                || unknown & (ALL_WRITES | RAW_BINDLESS) != 0
+                || (unknown & HEAP_UNKNOWN != 0 && access.writes);
         });
         (
             dropped,
@@ -602,6 +628,7 @@ mod tests {
         let wave = |a| Wave {
             spans: vec![a],
             unknown: 0,
+            written_any: a.writes,
         };
         let mut history = History::default();
         let write = span(100, 120, true);
@@ -685,5 +712,83 @@ mod tests {
         assert!(push_descriptor_span(&mut spans, resolve, 0x1100, 0xdead, meta, false).is_some());
         assert_eq!(spans, vec![span(0x1100, 0x1140, false)]);
         assert!(push_descriptor_span(&mut spans, resolve, 0x1100, 0, u64::from(u32::MAX) + 1, false).is_none());
+    }
+
+    #[test]
+    fn exact_hazards_rule1_skips_readonly_waves_even_when_ranges_are_untracked() {
+        let baseline = [None, Title, Title];
+        let ranges = [
+            (span(100, 164, false), HEAP_UNKNOWN | WHOLE_BUFFER),
+            (span(100, 200, false), HEAP_UNKNOWN),
+            (span(50, 80, false), WHOLE_BUFFER),
+        ];
+        assert_eq!(
+            check(DependencyMode::Elide, &baseline, &[1, 2], &ranges),
+            (2, vec![None, None, None])
+        );
+    }
+
+    #[test]
+    fn exact_hazards_rule1_keeps_barrier_when_next_wave_writes_after_untracked_reads() {
+        // Untracked prior reads + later write: potential WAR → fail closed.
+        let baseline = [None, Title];
+        let ranges = [
+            (span(100, 164, false), HEAP_UNKNOWN),
+            (span(100, 164, true), 0),
+        ];
+        assert_eq!(
+            check(DependencyMode::Elide, &baseline, &[1], &ranges),
+            (0, baseline.to_vec())
+        );
+    }
+
+    #[test]
+    fn exact_hazards_rule2_skips_proven_disjoint_buffer_only_waves() {
+        let baseline = [None, Title, Required];
+        let ranges = [
+            (span(100, 164, true), 0),
+            (span(200, 264, true), 0),
+            (span(300, 364, false), 0),
+        ];
+        assert_eq!(
+            check(DependencyMode::Elide, &baseline, &[1, 2], &ranges),
+            (2, vec![None, None, None])
+        );
+    }
+
+    #[test]
+    fn exact_hazards_rule4_keeps_full_barrier_for_texture_bindless_and_all_writes() {
+        let baseline = [None, Title];
+        for unknown in [HEAP_UNKNOWN, ALL_WRITES, RAW_BINDLESS] {
+            let write = span(100, 164, true);
+            assert_eq!(
+                check(
+                    DependencyMode::Elide,
+                    &baseline,
+                    &[1],
+                    &[(write, unknown), (span(200, 264, true), 0)]
+                ),
+                (0, baseline.to_vec()),
+                "unknown={unknown:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_hazards_keep_overlapping_buffer_conflict_for_narrow_scope_path() {
+        // Conflict stays (not elided); compute_barriers narrows buffer-only scope separately.
+        let baseline = [None, Title];
+        assert_eq!(
+            check(
+                DependencyMode::Elide,
+                &baseline,
+                &[1],
+                &[
+                    (span(100, 164, true), 0),
+                    (span(132, 196, false), 0),
+                ]
+            ),
+            (0, baseline.to_vec())
+        );
     }
 }
