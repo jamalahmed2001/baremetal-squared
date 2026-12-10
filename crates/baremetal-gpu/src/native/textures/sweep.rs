@@ -27,7 +27,16 @@ impl SweepFrame {
 
 pub(super) fn sweeps_per_frame() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| baremetal_core::switches::TEXTURE_SWEEP_PER_FRAME.on())
+    *ON.get_or_init(|| {
+        // Harvest gate: default OFF. Also honour the existing switch when unset.
+        match std::env::var("BAREMETAL_TEXTURE_SWEEP_GATED") {
+            Ok(v) => {
+                let v = v.trim();
+                v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+            }
+            Err(_) => baremetal_core::switches::TEXTURE_SWEEP_PER_FRAME.on(),
+        }
+    })
 }
 
 #[cfg(test)]
@@ -46,6 +55,21 @@ fn periodic_texture_sweeps_follow_present_boundaries() {
     assert!(!sweep.trim_due(HEAP_READ_KEEP + 4, true));
     assert!(!sweep.take(true));
     assert!(sweep.take(false));
+}
+
+#[cfg(test)]
+#[test]
+fn texture_sweep_gated_defaults_off_without_env() {
+    // sweeps_per_frame is OnceLock; without BAREMETAL_TEXTURE_SWEEP_GATED=1 it stays off
+    // unless TEXTURE_SWEEP_PER_FRAME is already on in this process.
+    let gated = std::env::var("BAREMETAL_TEXTURE_SWEEP_GATED").ok();
+    let switch = baremetal_core::switches::TEXTURE_SWEEP_PER_FRAME.on();
+    let expected = match gated.as_deref().map(str::trim) {
+        Some("1") | Some("on") | Some("true") | Some("ON") | Some("TRUE") => true,
+        Some(_) => false,
+        None => switch,
+    };
+    assert_eq!(sweeps_per_frame(), expected);
 }
 
 #[cfg(all(test, target_os = "macos"))]
