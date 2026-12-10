@@ -292,6 +292,34 @@ pub fn geometry_supported(g: &HwRtGeometry) -> bool {
         && (g.index_format == dxgi::UNKNOWN || (g.index_count >= 3 && g.index_va != 0))
 }
 
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS`.
+pub mod build_flags {
+    pub const ALLOW_UPDATE: u32 = 0x1;
+    pub const PERFORM_UPDATE: u32 = 0x8;
+}
+
+/// Dynamic/skinned BLAS: `ALLOW_UPDATE` or `PERFORM_UPDATE` — always rebuild (never freeze Lucia).
+#[inline]
+pub fn is_blas_update(flags: u32) -> bool {
+    flags & (build_flags::ALLOW_UPDATE | build_flags::PERFORM_UPDATE) != 0
+}
+
+/// Fast geometry-descriptor signature (VAs, counts, formats, strides, transform) — ignores build flags.
+pub fn geometry_signature<'a>(geometries: impl IntoIterator<Item = &'a HwRtGeometry>) -> u64 {
+    let mut h = 0xC6A4_A793_5BD1_E995u64;
+    for g in geometries {
+        h ^= g.vertex_va.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h = h.rotate_left(13);
+        h ^= g.index_va.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        h ^= (u64::from(g.vertex_count) << 32) ^ u64::from(g.index_count);
+        h ^= (u64::from(g.vertex_format) << 16) ^ u64::from(g.index_format);
+        h ^= g.vertex_stride.wrapping_mul(0x1656_67B1_9E37_79B9);
+        h ^= g.transform_va;
+        h ^= u64::from(g.flags);
+    }
+    h
+}
+
 fn array_len(size: usize, count: usize) -> Option<usize> {
     size.checked_mul(count)
 }
@@ -852,5 +880,34 @@ mod tests {
             rehydrate: true,
         });
         assert!(!command_metal_supported(&no_source));
+    }
+
+    #[test]
+    fn hw_rt_blas_update_flags_and_geometry_signature() {
+        assert!(!is_blas_update(0));
+        assert!(!is_blas_update(0x4)); // PREFER_FAST_TRACE only
+        assert!(is_blas_update(build_flags::ALLOW_UPDATE));
+        assert!(is_blas_update(build_flags::PERFORM_UPDATE));
+        assert!(is_blas_update(
+            build_flags::ALLOW_UPDATE | build_flags::PERFORM_UPDATE
+        ));
+
+        let g = HwRtGeometry {
+            flags: 1,
+            transform_va: 0,
+            index_format: dxgi::R16_UINT,
+            vertex_format: dxgi::R32G32B32_FLOAT,
+            index_count: 6,
+            vertex_count: 4,
+            index_va: 0x2000,
+            vertex_va: 0x1000,
+            vertex_stride: 12,
+        };
+        let a = geometry_signature(std::slice::from_ref(&g));
+        let mut g2 = g.clone();
+        g2.vertex_va = 0x1008;
+        assert_ne!(a, geometry_signature(std::slice::from_ref(&g2)));
+        // Build flags are not part of the geometry signature.
+        assert_eq!(a, geometry_signature(std::slice::from_ref(&g)));
     }
 }

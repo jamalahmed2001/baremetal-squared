@@ -55,6 +55,7 @@ fn maybe_log_feed(title: &MetalTitle, _drained_instances: u64) {
     let (blas_live, tlas_live, tlas_instances, tlas_max_instances, blas_aliases) =
         title.host.backend.hw_rt_feed_stats();
     let missed = FEED_MISSED_BLAS.load(Ordering::Relaxed);
+    let blas_deduped = title.host.backend.hw_rt_blas_deduped();
     tracing::info!(
         frame,
         blas_live,
@@ -63,9 +64,10 @@ fn maybe_log_feed(title: &MetalTitle, _drained_instances: u64) {
         tlas_max_instances,
         blas_aliases,
         missed_blas = missed,
+        blas_deduped,
         blas_recorded = blas_rec,
         tlas_recorded = tlas_rec,
-        "hw_rt: feed frame={frame} blas_live={blas_live} tlas_live={tlas_live} tlas_instances={tlas_instances} tlas_max_instances={tlas_max_instances} blas_aliases={blas_aliases} missed_blas={missed}"
+        "hw_rt: feed frame={frame} blas_live={blas_live} tlas_live={tlas_live} tlas_instances={tlas_instances} tlas_max_instances={tlas_max_instances} blas_aliases={blas_aliases} missed_blas={missed} blas_deduped={blas_deduped}"
     );
 }
 
@@ -158,10 +160,17 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
             opaque: g.flags & 1 != 0,
         })
         .collect();
+    let geom_sig = hw_rt::geometry_signature(supported.iter().copied());
     title
         .host
         .backend
-        .hw_rt_ensure_blas(build.dest_va, content_hash_blas(build), &geoms)
+        .hw_rt_ensure_blas(
+            build.dest_va,
+            content_hash_blas(build),
+            &geoms,
+            geom_sig,
+            hw_rt::is_blas_update(build.flags),
+        )
         .map_err(|_| ())
 }
 

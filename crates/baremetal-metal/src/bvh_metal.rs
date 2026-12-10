@@ -242,6 +242,8 @@ pub struct BvhMetalCache {
     blas_touch_gen: u64,
     /// Compact/copy/rehydrate aliases: `dst → root` (chains resolve to the root VA).
     blas_alias: HashMap<u64, u64>,
+    /// Guest VA → geometry-descriptor signature for static BLAS input dedup.
+    blas_sig: HashMap<u64, u64>,
     top: HashMap<(u64, u64), MetalTlas>,
     top_generation: HashMap<u64, u64>,
     /// Highest-instance-count TLAS key (for `BAREMETAL_HW_RT` / `USER_HW_RT_TLAS` bind).
@@ -264,6 +266,8 @@ pub struct BvhMetalCache {
     pending_hold: Vec<Retained<AnyObject>>,
     built: u64,
     cached: u64,
+    /// Static BLAS rebuilds skipped (`geom_sig` match, `!is_update`).
+    deduped: u64,
     fallback_reason: Option<Fallback>,
     fallback_counts: HashMap<Fallback, u64>,
     last_summary: Option<Instant>,
@@ -282,6 +286,10 @@ impl BvhMetalCache {
 
     pub fn cached(&self) -> u64 {
         self.cached
+    }
+
+    pub fn deduped(&self) -> u64 {
+        self.deduped
     }
 
     pub fn fallback_reason(&self) -> Option<Fallback> {
@@ -591,18 +599,36 @@ impl BvhMetalCache {
     }
 
     /// Build or reuse a BLAS from live title triangle buffers (Stage 4; batched, no sync wait).
+    /// `geom_sig` is the geometry-descriptor signature; `is_update` is ALLOW/PERFORM_UPDATE.
     pub fn ensure_blas<'a>(
         &'a mut self,
         queue: &CommandQueue,
         guest_va: u64,
         content_hash: u64,
         geometries: &[LiveTriangleGeom<'_>],
+        geom_sig: u64,
+        is_update: bool,
     ) -> Result<&'a MetalBvh, Fallback> {
         let key = (guest_va, content_hash);
         if self.bottom.contains_key(&key) {
             self.cached += 1;
+            self.blas_sig.insert(guest_va, geom_sig);
             self.touch_blas(guest_va);
             return Ok(self.bottom.get(&key).expect("contains"));
+        }
+        // Static mesh re-submitted with identical geometry: skip Metal rebuild (touch LRU only).
+        if !is_update
+            && self.blas_sig.get(&guest_va) == Some(&geom_sig)
+            && let Some(&live_hash) = self.bottom_generation.get(&guest_va)
+            && self.bottom.contains_key(&(guest_va, live_hash))
+        {
+            self.deduped += 1;
+            self.cached += 1;
+            self.touch_blas(guest_va);
+            return Ok(self
+                .bottom
+                .get(&(guest_va, live_hash))
+                .expect("live sig hit"));
         }
         if let Some(old) = self.bottom_generation.insert(guest_va, content_hash)
             && old != content_hash
@@ -614,6 +640,7 @@ impl BvhMetalCache {
         let bvh = build_live_blas(self, queue, geometries)?;
         self.evict_blas_if_needed();
         self.built += 1;
+        self.blas_sig.insert(guest_va, geom_sig);
         self.bottom.insert(key, Rc::new(bvh));
         self.touch_blas(guest_va);
         Ok(self.bottom.get(&key).expect("just inserted"))
@@ -693,6 +720,7 @@ impl BvhMetalCache {
             }
             self.bottom_lru.remove(&old_va);
             self.blas_alias.remove(&old_va);
+            self.blas_sig.remove(&old_va);
         }
     }
 
@@ -759,6 +787,9 @@ impl BvhMetalCache {
                 } else {
                     self.blas_alias.remove(&dst);
                 }
+                if let Some(sig) = self.blas_sig.get(&root).copied() {
+                    self.blas_sig.insert(dst, sig);
+                }
                 self.touch_blas(dst);
                 self.evict_blas_if_needed();
             }
@@ -783,6 +814,7 @@ impl BvhMetalCache {
         }
         self.bottom_lru.remove(&guest_va);
         self.blas_alias.remove(&guest_va);
+        self.blas_sig.remove(&guest_va);
     }
 
     fn maybe_log(&mut self, mode: Mode) {
@@ -834,12 +866,26 @@ impl crate::metal::Metal {
         guest_va: u64,
         content_hash: u64,
         geometries: &[LiveTriangleGeom<'_>],
+        geom_sig: u64,
+        is_update: bool,
     ) -> Result<(), Fallback> {
         let queue = self.dev.newCommandQueue().ok_or(Fallback::MetalBuildFailed)?;
         self.bvh_metal
             .borrow_mut()
-            .ensure_blas(&queue, guest_va, content_hash, geometries)
+            .ensure_blas(
+                &queue,
+                guest_va,
+                content_hash,
+                geometries,
+                geom_sig,
+                is_update,
+            )
             .map(|_| ())
+    }
+
+    /// Static BLAS rebuilds skipped by geometry-signature dedup.
+    pub fn hw_rt_blas_deduped(&self) -> u64 {
+        self.bvh_metal.borrow().deduped()
     }
 
     /// Live TLAS; publishes as latest bind target.

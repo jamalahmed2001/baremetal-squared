@@ -337,7 +337,7 @@ fn hw_rt_live_blas_tlas_feed_rayquery_hits_on_apple9() {
     {
         let mut cache = metal.bvh_metal.borrow_mut();
         cache
-            .ensure_blas(&queue, 0xB100, 1, &[geom])
+            .ensure_blas(&queue, 0xB100, 1, &[geom], 0, false)
             .expect("live BLAS");
         let instances = [
             LiveInstance {
@@ -525,7 +525,7 @@ fn hw_rt_chained_blas_alias_survives_root_eviction_on_apple9() {
     let geom = live_quad(&vbuf, &ibuf);
     let mut cache = metal.bvh_metal.borrow_mut();
     cache
-        .ensure_blas(&queue, 0xA000, 1, &[geom])
+        .ensure_blas(&queue, 0xA000, 1, &[geom], 0, false)
         .expect("root BLAS A");
     cache.copy_guest_as(0xB000, 0xA000);
     cache.copy_guest_as(0xC000, 0xB000);
@@ -633,14 +633,14 @@ fn hw_rt_batched_async_blas_tlas_rayquery_hits_on_apple9() {
     let (bound, children) = {
         let mut cache = metal.bvh_metal.borrow_mut();
         cache
-            .ensure_blas(&queue, 0xB100, 1, &[geom_a])
+            .ensure_blas(&queue, 0xB100, 1, &[geom_a], 0, false)
             .expect("batched BLAS A");
         assert!(
             cache.has_pending_builds(),
             "BLAS A must stay on the open batched CB (no sync wait)"
         );
         cache
-            .ensure_blas(&queue, 0xB200, 2, &[geom_b])
+            .ensure_blas(&queue, 0xB200, 2, &[geom_b], 0, false)
             .expect("batched BLAS B");
         assert!(
             cache.has_pending_builds(),
@@ -752,7 +752,7 @@ fn hw_rt_world_tlas_keeps_highest_instance_count() {
     let geom = live_quad(&vbuf, &ibuf);
     let mut cache = metal.bvh_metal.borrow_mut();
     cache
-        .ensure_blas(&queue, 0xB100, 1, &[geom])
+        .ensure_blas(&queue, 0xB100, 1, &[geom], 0, false)
         .expect("BLAS");
 
     let world = [
@@ -782,4 +782,69 @@ fn hw_rt_world_tlas_keeps_highest_instance_count() {
         Some((0xC100, 1)),
         "USER_HW_RT_TLAS stays on the world TLAS"
     );
+}
+
+#[test]
+fn hw_rt_static_blas_geom_sig_dedup_skips_rebuild_on_apple9() {
+    let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+        return;
+    };
+    let queue = metal.dev.newCommandQueue().unwrap();
+    if !metal.dev.supportsFamily(MTLGPUFamily::Apple9) || !metal.dev.supportsRaytracing() {
+        eprintln!("hardware ray tracing requires Apple9 or later");
+        return;
+    }
+    let (vbuf, ibuf) = unit_quad_buffers(&metal);
+    let geom = live_quad(&vbuf, &ibuf);
+    let sig = 0xA11CEu64;
+    let mut cache = metal.bvh_metal.borrow_mut();
+    cache
+        .ensure_blas(&queue, 0xD100, 1, &[geom], sig, false)
+        .expect("first static BLAS");
+    assert_eq!(cache.built(), 1);
+    assert_eq!(cache.deduped(), 0);
+
+    // Same dest VA + geometry signature, different content_hash, static (!is_update): skip rebuild.
+    let geom = live_quad(&vbuf, &ibuf);
+    cache
+        .ensure_blas(&queue, 0xD100, 99, &[geom], sig, false)
+        .expect("deduped static BLAS");
+    assert_eq!(cache.built(), 1, "static geom-sig hit must not rebuild");
+    assert_eq!(cache.deduped(), 1);
+    assert_eq!(cache.cached(), 1);
+}
+
+#[test]
+fn hw_rt_dynamic_blas_allow_or_perform_update_still_rebuilds_on_apple9() {
+    let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+        return;
+    };
+    let queue = metal.dev.newCommandQueue().unwrap();
+    if !metal.dev.supportsFamily(MTLGPUFamily::Apple9) || !metal.dev.supportsRaytracing() {
+        eprintln!("hardware ray tracing requires Apple9 or later");
+        return;
+    }
+    let (vbuf, ibuf) = unit_quad_buffers(&metal);
+    let geom = live_quad(&vbuf, &ibuf);
+    let sig = 0xBEEFu64;
+    let mut cache = metal.bvh_metal.borrow_mut();
+    cache
+        .ensure_blas(&queue, 0xE100, 1, &[geom], sig, false)
+        .expect("base BLAS");
+    assert_eq!(cache.built(), 1);
+
+    // ALLOW_UPDATE / PERFORM_UPDATE (is_update): always rebuild so skinned meshes stay live.
+    let geom = live_quad(&vbuf, &ibuf);
+    cache
+        .ensure_blas(&queue, 0xE100, 2, &[geom], sig, true)
+        .expect("ALLOW_UPDATE rebuild");
+    assert_eq!(cache.built(), 2, "dynamic update must rebuild");
+    assert_eq!(cache.deduped(), 0);
+
+    let geom = live_quad(&vbuf, &ibuf);
+    cache
+        .ensure_blas(&queue, 0xE100, 3, &[geom], sig, true)
+        .expect("PERFORM_UPDATE rebuild");
+    assert_eq!(cache.built(), 3);
+    assert_eq!(cache.deduped(), 0);
 }
