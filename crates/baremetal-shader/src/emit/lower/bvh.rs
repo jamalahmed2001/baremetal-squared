@@ -385,11 +385,12 @@ impl Lower<'_> {
         if let Some(q) = self.hw_rt_query {
             return Ok(q);
         }
-        let c = self.cur;
+        // Emit in the entry block so every loop/branch BVH site is dominated (no forward-ref).
+        let entry = self.s.entry;
         let flags_v = self.s.m.i32(rayquery::DEFAULT_RAY_FLAGS);
         let q = {
             let mut rq = RayQueryEmit::new(&mut self.s);
-            rq.allocate(c, flags_v)
+            rq.allocate(entry, flags_v)
         };
         self.hw_rt_query = Some(q);
         Ok(q)
@@ -405,7 +406,9 @@ impl Lower<'_> {
             root: RootType::Constants,
             dword: 0,
         });
-        let h = self.s.heap_handle(self.cur, index, false, false, STRUCTURE);
+        // Emit in the entry block so all GPURT sites share one dominating TLAS handle.
+        let entry = self.s.entry;
+        let h = self.s.heap_handle(entry, index, false, false, STRUCTURE);
         self.heap[0] = true;
         self.hw_rt_accel = Some(h);
         Ok(h)
