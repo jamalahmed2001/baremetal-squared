@@ -24,6 +24,10 @@
 //!   requests depth-before-shader and its inputs and outputs support that order.
 //! - **2048, safe legacy mul** (#1009): scrub NaN-producing `0 * Inf` in legacy mul/FMA.
 //! - **4096, fast min/max** (#1009): direct IEEE DXIL FMax/FMin + 4-op med3.
+//! - **8, exact flush**: fold constant flushes and omit flushes of values already known flushed
+//!   (Apple9 bit-exact; free bit, off in the usual `253696` default).
+//! - **8192, exact math**: omit an operation on a known operand when that cannot change the
+//!   result (Apple9 bit-exact; free bit, off in the usual `253696` default).
 //! - **16384, guarded scalar loads**: group a wave32 scalar raw load only when its complete span
 //!   is aligned and inside one bound raw view. Use dword loads for partial or wrapping spans.
 //! - **32768, saturating casts**: keep out-of-range floats away from LLVM integer casts.
@@ -41,6 +45,8 @@ use crate::emit::bitcode::{Attr, Bin, Cast, Term, V, pred};
 use crate::ir::Program;
 use crate::native::{NativeProgram, StageIo};
 
+/// Fold constant flushes and skip redundant flushes (Apple9 bit-exact).
+pub(super) const FAST_FLUSH: u32 = 8;
 /// The bit of the wide loads.
 pub(super) const WIDE_LOADS: u32 = 64;
 /// The bit of the quad swaps.
@@ -55,6 +61,8 @@ pub(super) const EARLY_DEPTH: u32 = 1024;
 pub(super) const SAFE_LEGACY_MUL: u32 = 2048;
 /// Direct IEEE DXIL FMax/FMin + 4-op med3 (`#1009`).
 pub(super) const FAST_MINMAX: u32 = 4096;
+/// Exact min/max and legacy-mul shortcuts on known operands (Apple9 bit-exact).
+pub(super) const FAST_MATH: u32 = 8192;
 /// Group dynamic scalar raw loads only inside a bound view.
 pub(super) const GUARDED_SCALAR_LOADS: u32 = 16384;
 /// Keep out-of-range floats away from LLVM integer casts.
@@ -128,6 +136,7 @@ fn paired_target_requires_the_profiled_workgroup_shape() {
 #[test]
 fn shader_opt_bits_are_unique_powers_of_two() {
     let bits = [
+        FAST_FLUSH,
         WIDE_LOADS,
         QUAD_SWAP,
         PAIRED_HOT,
@@ -135,6 +144,7 @@ fn shader_opt_bits_are_unique_powers_of_two() {
         EARLY_DEPTH,
         SAFE_LEGACY_MUL,
         FAST_MINMAX,
+        FAST_MATH,
         GUARDED_SCALAR_LOADS,
         SATURATING_CASTS,
         MIN_MAX3,
