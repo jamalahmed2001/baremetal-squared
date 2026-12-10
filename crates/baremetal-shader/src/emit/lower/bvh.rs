@@ -453,6 +453,16 @@ impl Lower<'_> {
             self.s.m.new_block(),
         );
 
+        // Whole-wave vote open (metalx `rt_vote_open`) before soft/image diverge,
+        // so WaveActiveMin at join never sees stale votes from inactive lanes.
+        let vrt1 = self.hw_rt_query_vrt1()?;
+        if shared {
+            if let Some(vote) = vrt1.vote {
+                let none_vote = self.s.m.i32(rayquery::NO_VOTE);
+                self.s.m.store(c, vote, none_vote);
+            }
+        }
+
         let stub_words = match (&nodes, image_base) {
             (Nodes::Raw(node_addr), ImageBase::Raw) => {
                 let c = self.cur;
@@ -510,14 +520,7 @@ impl Lower<'_> {
 
         // --- image path ---
         self.cur = image_bb;
-        let vrt1 = self.hw_rt_query_vrt1()?;
         let query = vrt1.query;
-        if shared {
-            let none_vote = self.s.m.i32(rayquery::NO_VOTE);
-            if let Some(vote) = vrt1.vote {
-                self.s.m.store(image_bb, vote, none_vote);
-            }
-        }
 
         let seven = self.s.m.i32(7);
         let kind = self.s.m.bin(image_bb, Bin::And, node, seven);
@@ -599,6 +602,48 @@ impl Lower<'_> {
             l.cur
         };
 
+        // Present a candidate (shown=0) or hardware-committed opaque hit (shown=1).
+        let present_hit = |l: &mut Self,
+                           bb: usize,
+                           idx: V,
+                           committed: bool,
+                           presents: &mut Vec<(V, usize)>|
+         -> usize {
+            let zero = l.s.m.i32(0);
+            let one = l.s.m.i32(1);
+            l.s.m.store(bb, vrt1.state, waits_k);
+            l.s.m
+                .store(bb, vrt1.shown, if committed { one } else { zero });
+            if let Some(cell) = vrt1.instance {
+                l.s.m.store(bb, cell, idx);
+            }
+            let after = store_inst_flags(l, bb, idx);
+            l.s.m.terminate(after, Term::Br(present));
+            presents.push((idx, after));
+            after
+        };
+
+        // Proceed==false: present CommittedStatus triangle unless title already committed it.
+        let finish_step = |l: &mut Self, miss: usize, presents: &mut Vec<(V, usize)>| {
+            let status = {
+                let mut rq = RayQueryEmit::new(&mut l.s);
+                rq.committed_status(miss, query)
+            };
+            let title = l.s.m.load(miss, vrt1.title_committed);
+            let zero = l.s.m.i32(0);
+            let not_title = l.s.m.cmp(miss, pred::EQ, title, zero);
+            let status_hit = rayquery::committed_triangle_hit(&mut l.s.m, miss, status, None);
+            let show = l.s.m.bin(miss, Bin::And, status_hit, not_title);
+            let (show_bb, done_bb) = (l.s.m.new_block(), l.s.m.new_block());
+            l.s.m.terminate(miss, Term::CondBr(show, show_bb, done_bb));
+            let idx = {
+                let mut rq = RayQueryEmit::new(&mut l.s);
+                rq.committed_instance_index(show_bb, query)
+            };
+            present_hit(l, show_bb, idx, true, presents);
+            l.s.m.terminate(done_bb, Term::Br(nothing));
+        };
+
         // Top root: TraceRayInline + Proceed.
         {
             let base_idx = self.user_at(UserData {
@@ -614,6 +659,9 @@ impl Lower<'_> {
             let mask = self.s.m.i32(0xff);
             let tmin = self.s.m.f32(0);
             let tmax = rayquery::trace_extent(&mut self.s.m, top_bb, ray.extent);
+            self.s.m.store(top_bb, vrt1.steps, zero);
+            self.s.m.store(top_bb, vrt1.shown, zero);
+            self.s.m.store(top_bb, vrt1.title_committed, zero);
             {
                 let mut rq = RayQueryEmit::new(&mut self.s);
                 rq.trace_ray_inline(
@@ -632,19 +680,8 @@ impl Lower<'_> {
                 let mut rq = RayQueryEmit::new(&mut self.s);
                 rq.candidate_instance_index(cand, query)
             };
-            self.s.m.store(cand, vrt1.state, waits_k);
-            if let Some(cell) = vrt1.instance {
-                self.s.m.store(cand, cell, idx);
-            }
-            let after = store_inst_flags(self, cand, idx);
-            if shared {
-                if let Some(vote) = vrt1.vote {
-                    self.s.m.store(after, vote, idx);
-                }
-            }
-            self.s.m.terminate(after, Term::Br(present));
-            presents.push((idx, after));
-            self.s.m.terminate(miss, Term::Br(nothing));
+            present_hit(self, cand, idx, false, &mut presents);
+            finish_step(self, miss, &mut presents);
         }
 
         // Mark: commit if given & extent<=cand_t; else step when elected/waits; Shared waits re-presents.
@@ -666,6 +703,8 @@ impl Lower<'_> {
                 let mut rq = RayQueryEmit::new(&mut self.s);
                 rq.commit_non_opaque_triangle_hit(commit, query);
             }
+            let one = self.s.m.i32(1);
+            self.s.m.store(commit, vrt1.title_committed, one);
             self.s.m.terminate(commit, Term::Br(step));
 
             let left_state = if shared { elected_k } else { waits_k };
@@ -703,31 +742,41 @@ impl Lower<'_> {
                 let mut rq = RayQueryEmit::new(&mut self.s);
                 rq.candidate_instance_index(cand, query)
             };
-            self.s.m.store(cand, vrt1.state, waits_k);
-            if let Some(cell) = vrt1.instance {
-                self.s.m.store(cand, cell, idx);
-            }
-            let after = store_inst_flags(self, cand, idx);
-            if shared {
-                if let Some(vote) = vrt1.vote {
-                    self.s.m.store(after, vote, idx);
-                }
-            }
-            self.s.m.terminate(after, Term::Br(present));
-            presents.push((idx, after));
-            self.s.m.terminate(miss, Term::Br(nothing));
+            present_hit(self, cand, idx, false, &mut presents);
+            finish_step(self, miss, &mut presents);
         }
 
         {
             let index = self.s.m.phi(present, self.s.t.i32);
             self.s.m.set_phi(index, presents);
+            // Re-store vote here (including Shared WAITS re-present) so election
+            // cannot see NO_VOTE after the whole-wave vote open.
+            if shared {
+                if let Some(vote) = vrt1.vote {
+                    self.s.m.store(present, vote, index);
+                }
+            }
             let first = if shared {
                 none
             } else {
                 rayquery::instance_node(&mut self.s.m, present, index)
             };
-            ends.push(([first, mark_pointer, none, none], present));
-            self.s.m.terminate(present, Term::Br(join));
+            // MAX_RQ_STEPS: force DONE + INVALID so VRT1 cannot hang Metal.
+            let steps = self.s.m.load(present, vrt1.steps);
+            let one = self.s.m.i32(1);
+            let next = self.s.m.bin(present, Bin::Add, steps, one);
+            self.s.m.store(present, vrt1.steps, next);
+            let max = self.s.m.i32(rayquery::MAX_RQ_STEPS);
+            let over = self.s.m.cmp(present, pred::IUGE, next, max);
+            let (ok, capped) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s
+                .m
+                .terminate(present, Term::CondBr(over, capped, ok));
+            self.s.m.store(capped, vrt1.state, zero);
+            ends.push(([none; 4], capped));
+            self.s.m.terminate(capped, Term::Br(join));
+            ends.push(([first, mark_pointer, none, none], ok));
+            self.s.m.terminate(ok, Term::Br(join));
             self.s.m.store(nothing, vrt1.state, zero);
             ends.push(([none; 4], nothing));
             self.s.m.terminate(nothing, Term::Br(join));
@@ -789,31 +838,65 @@ impl Lower<'_> {
             self.s
                 .m
                 .terminate(tri_bb, Term::CondBr(ours, cand, soft_tri));
-            let (t, front, u, v) = {
-                let mut rq = RayQueryEmit::new(&mut self.s);
-                let t = rq.candidate_ray_t(cand, query);
-                let front = rq.candidate_triangle_front_face(cand, query);
-                let zero_i = rq.s.m.i32(0);
-                let one_i = rq.s.m.i32(1);
-                let u = rq.candidate_triangle_barycentrics(cand, query, zero_i);
-                let v = rq.candidate_triangle_barycentrics(cand, query, one_i);
-                (t, front, u, v)
+            // metalx rq_hit: committed accessors when shown, else candidate.
+            let shown_flag = self.s.m.load(cand, vrt1.shown);
+            let is_shown = self.s.m.cmp(cand, pred::NE, shown_flag, zero);
+            let (comm_bb, cand_bb, hit_join) = (
+                self.s.m.new_block(),
+                self.s.m.new_block(),
+                self.s.m.new_block(),
+            );
+            self.s
+                .m
+                .terminate(cand, Term::CondBr(is_shown, comm_bb, cand_bb));
+            let hit_from = |l: &mut Self, bb: usize, committed: bool| -> ([V; 4], usize) {
+                let (t, front, u, v) = {
+                    let mut rq = RayQueryEmit::new(&mut l.s);
+                    let zero_i = rq.s.m.i32(0);
+                    let one_i = rq.s.m.i32(1);
+                    if committed {
+                        (
+                            rq.committed_ray_t(bb, query),
+                            rq.committed_triangle_front_face(bb, query),
+                            rq.committed_triangle_barycentrics(bb, query, zero_i),
+                            rq.committed_triangle_barycentrics(bb, query, one_i),
+                        )
+                    } else {
+                        (
+                            rq.candidate_ray_t(bb, query),
+                            rq.candidate_triangle_front_face(bb, query),
+                            rq.candidate_triangle_barycentrics(bb, query, zero_i),
+                            rq.candidate_triangle_barycentrics(bb, query, one_i),
+                        )
+                    }
+                };
+                let inst_flags = l.s.m.load(bb, vrt1.instance_flags);
+                let den = rayquery::triangle_denominator(&mut l.s.m, bb, front, inst_flags);
+                let t_num = l.s.m.bin(bb, Bin::Mul, t, den);
+                let u_num = l.s.m.bin(bb, Bin::Mul, u, den);
+                let v_num = l.s.m.bin(bb, Bin::Mul, v, den);
+                let row = [
+                    l.s.m.cast(bb, Cast::Bitcast, t_num, l.s.t.i32),
+                    l.s.m.cast(bb, Cast::Bitcast, den, l.s.t.i32),
+                    l.s.m.cast(bb, Cast::Bitcast, u_num, l.s.t.i32),
+                    l.s.m.cast(bb, Cast::Bitcast, v_num, l.s.t.i32),
+                ];
+                l.s.m.terminate(bb, Term::Br(hit_join));
+                (row, bb)
             };
-            let inst_flags = self.s.m.load(cand, vrt1.instance_flags);
-            let den = rayquery::triangle_denominator(&mut self.s.m, cand, front, inst_flags);
-            let t_num = self.s.m.bin(cand, Bin::Mul, t, den);
-            let u_num = self.s.m.bin(cand, Bin::Mul, u, den);
-            let v_num = self.s.m.bin(cand, Bin::Mul, v, den);
-            ends.push((
-                [
-                    self.s.m.cast(cand, Cast::Bitcast, t_num, self.s.t.i32),
-                    self.s.m.cast(cand, Cast::Bitcast, den, self.s.t.i32),
-                    self.s.m.cast(cand, Cast::Bitcast, u_num, self.s.t.i32),
-                    self.s.m.cast(cand, Cast::Bitcast, v_num, self.s.t.i32),
-                ],
-                cand,
-            ));
-            self.s.m.terminate(cand, Term::Br(join));
+            let (comm_row, comm_end) = hit_from(self, comm_bb, true);
+            let (cand_row, cand_end) = hit_from(self, cand_bb, false);
+            self.cur = hit_join;
+            let hit_row: [V; 4] = std::array::from_fn(|n| {
+                let phi = self.s.m.phi(hit_join, self.s.t.i32);
+                self.s.m.set_phi(
+                    phi,
+                    vec![(comm_row[n], comm_end), (cand_row[n], cand_end)],
+                );
+                phi
+            });
+            ends.push((hit_row, hit_join));
+            self.s.m.terminate(hit_join, Term::Br(join));
             ends.push((
                 [
                     self.s.m.i32(f32::INFINITY.to_bits()),
@@ -1073,6 +1156,9 @@ impl Lower<'_> {
         let elected = cell(self, none);
         let elect_root = (cell(self, zero), cell(self, zero));
         let instance = cell(self, none);
+        let steps = cell(self, zero);
+        let shown = cell(self, zero);
+        let title_committed = cell(self, zero);
         self.s.flags |= super::flags::WAVE_OPS;
         let vrt1 = rayquery::Vrt1State {
             query,
@@ -1083,6 +1169,9 @@ impl Lower<'_> {
             elected: Some(elected),
             elect_root: Some(elect_root),
             instance: Some(instance),
+            steps,
+            shown,
+            title_committed,
         };
         self.hw_rt_query = Some(query);
         self.hw_rt_vrt1 = Some(vrt1);
@@ -1118,32 +1207,77 @@ impl Lower<'_> {
         let (cand, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(head, Term::CondBr(ours, cand, join));
         self.cur = cand;
-        let (geom, prim) = {
-            let mut rq = RayQueryEmit::new(&mut self.s);
-            (
-                rq.candidate_geometry_index(cand, vrt1.query),
-                rq.candidate_primitive_index(cand, vrt1.query),
-            )
+        let shown_flag = self.s.m.load(cand, vrt1.shown);
+        let zero_i = self.s.m.i32(0);
+        let is_shown = self.s.m.cmp(cand, pred::NE, shown_flag, zero_i);
+        let (comm_bb, cand_bb, meta_join) = (
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+        );
+        self.s
+            .m
+            .terminate(cand, Term::CondBr(is_shown, comm_bb, cand_bb));
+        let meta_from = |l: &mut Self, bb: usize, committed: bool| -> (V, V, V, usize) {
+            let (geom, prim) = {
+                let mut rq = RayQueryEmit::new(&mut l.s);
+                if committed {
+                    (
+                        rq.committed_geometry_index(bb, vrt1.query),
+                        rq.committed_primitive_index(bb, vrt1.query),
+                    )
+                } else {
+                    (
+                        rq.candidate_geometry_index(bb, vrt1.query),
+                        rq.candidate_primitive_index(bb, vrt1.query),
+                    )
+                }
+            };
+            // Opaque in C5 only when hardware committed (shown); FORCE_NON_OPAQUE candidates stay 0.
+            let opaque = l.s.m.i32(u32::from(committed));
+            let geometry = rayquery::geometry_dword(&mut l.s.m, bb, geom, opaque);
+            l.s.m.terminate(bb, Term::Br(meta_join));
+            (geometry, prim, opaque, bb)
         };
-        let opaque = self.s.m.i32(0);
-        let geometry = rayquery::geometry_dword(&mut self.s.m, cand, geom, opaque);
+        let (g0, p0, _, e0) = meta_from(self, comm_bb, true);
+        let (g1, p1, _, e1) = meta_from(self, cand_bb, false);
+        self.cur = meta_join;
+        let geom = {
+            let phi = self.s.m.phi(meta_join, i32t);
+            self.s.m.set_phi(phi, vec![(g0, e0), (g1, e1)]);
+            phi
+        };
+        let prim = {
+            let phi = self.s.m.phi(meta_join, i32t);
+            self.s.m.set_phi(phi, vec![(p0, e0), (p1, e1)]);
+            phi
+        };
         let [_, _, pair, selector] = abi::triangle_dwords(0, 0, false).map(|w| self.s.m.i32(w));
-        let metadata = [geometry, prim, pair, selector];
+        let metadata = [geom, prim, pair, selector];
         let replaced: Vec<V> = words
             .iter()
             .enumerate()
             .map(|(n, &loaded)| {
-                rayquery::triangle_node_dword(&mut self.s.m, cand, start, n as u32, loaded, metadata)
+                rayquery::triangle_node_dword(
+                    &mut self.s.m,
+                    meta_join,
+                    start,
+                    n as u32,
+                    loaded,
+                    metadata,
+                )
             })
             .collect();
-        self.s.m.terminate(cand, Term::Br(join));
+        self.s.m.terminate(meta_join, Term::Br(join));
         self.cur = join;
         words
             .iter()
             .zip(replaced)
             .map(|(&loaded, given)| {
                 let phi = self.s.m.phi(join, i32t);
-                self.s.m.set_phi(phi, vec![(given, cand), (loaded, head)]);
+                self.s
+                    .m
+                    .set_phi(phi, vec![(given, meta_join), (loaded, head)]);
                 phi
             })
             .collect()

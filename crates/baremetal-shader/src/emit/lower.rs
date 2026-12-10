@@ -177,6 +177,15 @@ pub(crate) struct Lowered {
     /// The wave reduction calls, with their constant arguments.
     #[cfg(test)]
     pub wave_active_calls: Vec<(String, Vec<Option<i64>>)>,
+    /// RayQuery dx.op calls (TraceRayInline / Proceed / Committed* / Candidate*).
+    #[cfg(test)]
+    pub rayquery_calls: Vec<(String, Vec<Option<i64>>)>,
+    /// VRT1 hang guard: `MAX_RQ_STEPS` i32 const is in the module.
+    #[cfg(test)]
+    pub rq_step_cap: bool,
+    /// VRT1 opaque delivery: `DEFAULT_RAY_FLAGS` (`FORCE_NON_OPAQUE|SKIP_PROCEDURAL`) present.
+    #[cfg(test)]
+    pub rq_force_non_opaque: bool,
     /// The raw buffer loads, with their constant arguments.
     #[cfg(test)]
     pub raw_loads: Vec<(String, Vec<Option<i64>>)>,
@@ -3020,6 +3029,15 @@ impl<'a> Lower<'a> {
             wave_read_lane_calls: self.s.m.written_call_args("dx.op.waveReadLaneAt"),
             #[cfg(test)]
             wave_active_calls: self.s.m.written_call_args("dx.op.waveActiveOp"),
+            #[cfg(test)]
+            rayquery_calls: self.s.m.written_call_args("dx.op.rayQuery"),
+            #[cfg(test)]
+            rq_step_cap: self.s.m.has_i32_const(crate::emit::rayquery::MAX_RQ_STEPS),
+            #[cfg(test)]
+            rq_force_non_opaque: self
+                .s
+                .m
+                .has_i32_const(crate::emit::rayquery::DEFAULT_RAY_FLAGS),
             #[cfg(test)]
             raw_loads: self.s.m.written_call_args("dx.op.rawBufferLoad"),
             #[cfg(test)]

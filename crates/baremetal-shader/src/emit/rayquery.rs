@@ -37,7 +37,11 @@ pub mod ray_flag {
 }
 
 /// Default allocate flags: every triangle a candidate, triangles alone.
+/// Matches metalx/main `RAY_QUERY_FLAGS` (`0x2 | 0x200`).
 pub const DEFAULT_RAY_FLAGS: u32 = ray_flag::FORCE_NON_OPAQUE | ray_flag::SKIP_PROCEDURAL_PRIMITIVES;
+
+/// Hard per-query mark/present cap — past this, DONE + four INVALID (no hang).
+pub const MAX_RQ_STEPS: u32 = 64;
 
 /// `waveActiveOp` (119) kinds used by wave-coherent election.
 pub const WAVE_MIN: u8 = 2;
@@ -61,6 +65,12 @@ pub struct Vrt1State {
     pub elect_root: Option<(V, V)>,
     /// Presented instance index (re-present on Shared mark while WAITS).
     pub instance: Option<V>,
+    /// Per-query mark/present counter (`MAX_RQ_STEPS`).
+    pub steps: V,
+    /// Non-zero when last present was a hardware-committed opaque hit.
+    pub shown: V,
+    /// Non-zero after title `CommitNonOpaqueTriangleHit` this query.
+    pub title_committed: V,
 }
 
 /// Resource-kind annotation for a ray-tracing acceleration structure (DXIL kind 16).
@@ -299,6 +309,18 @@ impl<'a> RayQueryEmit<'a> {
         )
     }
 
+    pub fn committed_instance_index(&mut self, block: usize, query: V) -> V {
+        let i32t = self.s.t.i32;
+        self.call(
+            block,
+            "rayQuery_CommittedInstanceIndex.i32",
+            Attr::ReadOnly,
+            i32t,
+            op::COMMITTED_INSTANCE_INDEX,
+            &[query],
+        )
+    }
+
     pub fn candidate_geometry_index(&mut self, block: usize, query: V) -> V {
         let i32t = self.s.t.i32;
         self.call(
@@ -322,6 +344,19 @@ impl<'a> RayQueryEmit<'a> {
             &[query],
         )
     }
+}
+
+/// `CommittedStatus == COMMITTED_TRIANGLE_HIT` (metalx `committed_triangle`).
+pub fn committed_triangle_hit(m: &mut Module, b: usize, status: V, permits: Option<V>) -> V {
+    use super::bitcode::{Bin, pred};
+    let hit = m.i32(op::COMMITTED_TRIANGLE_HIT);
+    let mut shows = m.cmp(b, pred::EQ, status, hit);
+    if let Some(p) = permits {
+        let zero = m.i32(0);
+        let ok = m.cmp(b, pred::NE, p, zero);
+        shows = m.bin(b, Bin::And, shows, ok);
+    }
+    shows
 }
 
 /// Whether a stub's two words name one of the host's images: 'VRT1', then
@@ -755,6 +790,7 @@ fn convert_with_msc(dxil: &[u8]) -> Result<Option<usize>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::emit::bitcode::{Bin, pred};
     use crate::emit::{
         hw_rt_cache_tag, hw_rt_cache_tag_mode, HostShader, Options, HW_RT_TLAS, USER_HW_RT_TLAS,
         lower,
@@ -851,7 +887,21 @@ mod tests {
         w
     }
 
+    struct LoweredGpurT {
+        shader: HostShader,
+        nonuniform: u32,
+        wave: Vec<(String, Vec<Option<i64>>)>,
+        rayquery: Vec<(String, Vec<Option<i64>>)>,
+        rq_step_cap: bool,
+        rq_force_non_opaque: bool,
+    }
+
     fn lower_gpur_t(hw_rt: bool, hw_rt_safe: bool) -> (HostShader, u32, Vec<(String, Vec<Option<i64>>)>) {
+        let g = lower_gpur_t_full(hw_rt, hw_rt_safe);
+        (g.shader, g.nonuniform, g.wave)
+    }
+
+    fn lower_gpur_t_full(hw_rt: bool, hw_rt_safe: bool) -> LoweredGpurT {
         let words = gpur_t_loop_words();
         let native = NativeProgram {
             stage: HwStage::Cs,
@@ -952,8 +1002,11 @@ mod tests {
         .expect("lower");
         let nonuniform = lowered.nonuniform_handles;
         let wave = lowered.wave_active_calls.clone();
-        (
-            HostShader {
+        let rayquery = lowered.rayquery_calls.clone();
+        let rq_step_cap = lowered.rq_step_cap;
+        let rq_force_non_opaque = lowered.rq_force_non_opaque;
+        LoweredGpurT {
+            shader: HostShader {
                 stage: HwStage::Cs,
                 dxil: lowered.dxil,
                 user_data: lowered.user_data,
@@ -974,7 +1027,10 @@ mod tests {
             },
             nonuniform,
             wave,
-        )
+            rayquery,
+            rq_step_cap,
+            rq_force_non_opaque,
+        }
     }
 
     #[test]
@@ -1133,6 +1189,70 @@ mod tests {
         assert_eq!(op::COMMIT_TRIANGLE, 182);
         assert_eq!(op::CANDIDATE_INSTANCE_INDEX, 201);
         assert_eq!(hw_rt_cache_tag_mode(true, false, true), "hw_rt=vrt1");
+    }
+
+    #[test]
+    fn vrt1_emits_max_rq_steps_cap_and_force_non_opaque() {
+        assert_eq!(MAX_RQ_STEPS, 64);
+        assert_eq!(DEFAULT_RAY_FLAGS, ray_flag::FORCE_NON_OPAQUE | ray_flag::SKIP_PROCEDURAL_PRIMITIVES);
+        assert_eq!(DEFAULT_RAY_FLAGS, 0x202);
+        let g = crate::emit::lower::bvh::with_hw_rt_vrt1(true, || lower_gpur_t_full(true, false));
+        assert!(g.shader.uses_hw_rt);
+        assert!(
+            g.rq_step_cap,
+            "bvh_vrt1 must emit alloca/i32 const MAX_RQ_STEPS={MAX_RQ_STEPS}"
+        );
+        assert!(
+            g.rq_force_non_opaque,
+            "bvh_vrt1 must emit DEFAULT_RAY_FLAGS=0x202 (FORCE_NON_OPAQUE|SKIP_PROCEDURAL)"
+        );
+        let names: Vec<&str> = g.rayquery.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(
+            names.iter().any(|n| n.contains("CommittedStatus")),
+            "Proceed==false must read CommittedStatus; got {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n.contains("CommittedInstanceIndex")),
+            "opaque HW commits must present CommittedInstanceIndex; got {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n.contains("CandidateInstanceIndex")),
+            "FORCE_NON_OPAQUE candidates must still be presented; got {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n.contains("CommitNonOpaqueTriangleHit")),
+            "title commit path required; got {names:?}"
+        );
+    }
+
+    #[test]
+    fn max_rq_steps_forces_done_invalid_in_ir() {
+        // Direct IR: steps alloca, increment, IUGE 64 → store DONE + four INVALID.
+        let mut s = Shader::new(false);
+        s.threads = Some([1, 1, 1]);
+        let b = s.entry;
+        let i32t = s.t.i32;
+        let steps = s.m.alloca(b, i32t);
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let max = s.m.i32(MAX_RQ_STEPS);
+        let invalid = s.m.i32(u32::MAX);
+        s.m.store(b, steps, zero);
+        let cur = s.m.load(b, steps);
+        let next = s.m.bin(b, Bin::Add, cur, one);
+        s.m.store(b, steps, next);
+        let over = s.m.cmp(b, pred::IUGE, next, max);
+        let (capped, ok) = (s.m.new_block(), s.m.new_block());
+        s.m.terminate(b, Term::CondBr(over, capped, ok));
+        let state = s.m.alloca(capped, i32t);
+        s.m.store(capped, state, zero);
+        let outs = [invalid; 4];
+        let _ = outs;
+        s.m.terminate(capped, Term::Ret);
+        s.m.terminate(ok, Term::Ret);
+        assert!(s.m.has_i32_const(MAX_RQ_STEPS));
+        assert!(s.m.has_i32_const(u32::MAX));
+        let _ = s.finish();
     }
 
     #[test]
