@@ -313,8 +313,16 @@ fn hw_rt_live_blas_tlas_feed_rayquery_hits_on_apple9() {
         cache
             .ensure_tlas(&queue, 0xC000, 2, &instances)
             .expect("live TLAS");
+        assert!(cache.has_blas(0xB100));
+        assert!(!cache.has_blas(0xDEAD));
+        let (blas_live, tlas_live, tlas_instances) = cache.feed_stats();
+        assert_eq!(blas_live, 1);
+        assert_eq!(tlas_live, 1);
+        assert_eq!(tlas_instances, 2);
     }
 
+    assert_eq!(metal.hw_rt_feed_stats(), (1, 1, 2));
+    assert!(metal.hw_rt_has_blas(0xB100));
     let (bound, children) = metal.hw_rt_tlas_bind().expect("TLAS for bind");
     assert_ne!(resource_id(bound.gpuResourceID()), 0);
     assert_eq!(children.len(), 1);

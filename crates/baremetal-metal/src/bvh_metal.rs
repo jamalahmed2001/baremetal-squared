@@ -464,6 +464,21 @@ impl BvhMetalCache {
         self.bottom_generation.get(&guest_va).copied()
     }
 
+    /// Whether a live BLAS is cached for `guest_va`.
+    pub fn has_blas(&self, guest_va: u64) -> bool {
+        self.bottom_generation.contains_key(&guest_va)
+    }
+
+    /// `(blas_live, tlas_live, latest_tlas_instances)` for the 64-frame feed log.
+    pub fn feed_stats(&self) -> (u64, u64, u64) {
+        let instances = self
+            .latest_top
+            .and_then(|key| self.top.get(&key))
+            .map(|t| t.instance_nodes.len() as u64)
+            .unwrap_or(0);
+        (self.bottom.len() as u64, self.top.len() as u64, instances)
+    }
+
     /// Alias `dst` to the AS currently at `src` (compacting copy / clone).
     pub fn copy_guest_as(&mut self, dst: u64, src: u64) {
         if dst == src {
@@ -566,6 +581,16 @@ impl crate::metal::Metal {
             .borrow_mut()
             .ensure_tlas(&queue, guest_va, content_hash, instances)
             .map(|_| ())
+    }
+
+    /// Whether a BLAS for `guest_va` is already in the live cache.
+    pub fn hw_rt_has_blas(&self, guest_va: u64) -> bool {
+        self.bvh_metal.borrow().has_blas(guest_va)
+    }
+
+    /// `(blas_live, tlas_live, latest_tlas_instances)` for periodic feed diagnostics.
+    pub fn hw_rt_feed_stats(&self) -> (u64, u64, u64) {
+        self.bvh_metal.borrow().feed_stats()
     }
 
     /// Alias AS guest addresses after a builder copy.
@@ -713,17 +738,22 @@ fn build_live_tlas<'b>(
     let mut indices = HashMap::new();
     let mut children = Vec::new();
     let mut records = Vec::with_capacity(instances.len());
+    // Skip missing BLASes rather than refusing the whole TLAS (partial scene > empty).
     for inst in instances {
-        let child = resolve(inst.blas_va).ok_or(Fallback::MissingBottomLevel)?;
+        let Some(child) = resolve(inst.blas_va) else {
+            continue;
+        };
         if !std::ptr::eq(&*child.structure.device(), &*dev) {
-            return Err(Fallback::MissingBottomLevel);
+            continue;
         }
         let index = *indices.entry(inst.blas_va).or_insert_with(|| {
             let index = children.len() as u32;
             children.push(child.structure.clone());
             index
         });
-        records.push(live_instance_record(inst, index)?);
+        if let Ok(rec) = live_instance_record(inst, index) {
+            records.push(rec);
+        }
     }
     if records.is_empty() {
         return Err(Fallback::Empty);
@@ -737,7 +767,8 @@ fn build_live_tlas<'b>(
     let structure = finish(queue, &dev, &desc)?;
     Ok(MetalTlas {
         structure,
-        instance_nodes: Vec::new(),
+        // Length is the live instance count for feed diagnostics.
+        instance_nodes: vec![0; records.len()],
         children,
     })
 }
