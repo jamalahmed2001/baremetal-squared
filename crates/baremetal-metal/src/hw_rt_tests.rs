@@ -2,14 +2,19 @@
 
 use super::*;
 use crate::bvh_decode::Mode;
-use crate::bvh_metal::{BvhBuilder, Fallback, LiveInstance, LiveTriangleGeom};
+use crate::bvh_metal::{
+    ir_as_slot_header, BvhBuilder, Fallback, LiveInstance, LiveTriangleGeom, IR_AS_HEADER_BYTES,
+};
+use crate::gfx::Heap;
 use baremetal_backend::backend::{RootLayout, RootParam};
+use baremetal_backend::resources::{HeapKind, ResourceBackend};
 use baremetal_shader::emit::{USER_DATA_SPACE, USER_HW_RT_TLAS};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::*;
 
 const INVALID: u32 = u32::MAX;
+const ENTRY: usize = 24;
 
 fn tree() -> [u8; 256] {
     let mut bytes = [0u8; 256];
@@ -119,22 +124,46 @@ fn hw_rt_two_instance_tlas_rayquery_hits_on_apple9() {
 
     metal.bvh_metal.borrow_mut().set_latest_tlas(0xDEAD, 1, tlas);
 
-    let (bound, children) = metal.hw_rt_tlas_bind().expect("TLAS for bind");
-    assert_ne!(resource_id(bound.gpuResourceID()), 0);
+    let (bound, children, header, header_va) = metal.hw_rt_tlas_bind().expect("TLAS for bind");
+    let id = resource_id(bound.gpuResourceID());
+    assert_ne!(id, 0);
     assert_eq!(children.len(), 2);
+    assert_eq!(header.gpuAddress(), header_va);
 
-    // USER_HW_RT_TLAS offset receives the 8-byte gpuResourceID (encode patch contract).
+    // Header contract: +0 = tlas.gpuResourceID, +8 = contributions VA, +16..64 = 0.
+    // SAFETY: shared CPU buffer just written by ensure_ir_as_header.
+    let header_bytes = unsafe {
+        std::slice::from_raw_parts(header.contents().as_ptr().cast::<u8>(), IR_AS_HEADER_BYTES)
+    };
+    let expect = ir_as_slot_header(id, header_va + IR_AS_HEADER_BYTES as u64);
+    assert_eq!(header_bytes, &expect);
+
+    // Resource heap with reserved slot at `count` (create_heap allocates count+1).
+    let heap_slots = 4usize;
+    let heap: Heap = metal.create_heap(HeapKind::Resource, heap_slots).unwrap();
+    assert!(
+        heap.buf().length() >= (heap_slots + 1) * ENTRY,
+        "resource heap must reserve slot heap.count for IR AS"
+    );
+    let reserved = heap.count;
+    assert_eq!(reserved, heap_slots);
+    // SAFETY: reserved slot past game descriptors.
+    unsafe {
+        let p = heap.buf().contents().as_ptr().cast::<u64>().add(reserved * (ENTRY / 8));
+        p.write(header_va);
+        p.add(1).write(0);
+        p.add(2).write(0);
+    }
+
+    // USER_HW_RT_TLAS receives the heap slot index (bvh.rs heap_handle STRUCTURE path).
     let offset = USER_HW_RT_TLAS as usize * 4;
     let mut scratch = vec![0u8; offset + 16];
-    let id = resource_id(bound.gpuResourceID());
-    scratch[offset..offset + 8].copy_from_slice(&id.to_le_bytes());
+    scratch[offset..offset + 4].copy_from_slice(&(reserved as u32).to_le_bytes());
     assert_eq!(
-        u64::from_le_bytes(scratch[offset..offset + 8].try_into().unwrap()),
-        id
+        u32::from_le_bytes(scratch[offset..offset + 4].try_into().unwrap()),
+        reserved as u32
     );
 
-    // Pipeline carries uses_hw_rt + tlas_root_offset from RootLayout (Options::hw_rt path).
-    // RayQuery DXIL MSC convert is covered by baremetal-shader `rayquery` tests.
     let layout = RootLayout {
         params: vec![RootParam::Constants {
             register: 0,
@@ -171,16 +200,24 @@ fn hw_rt_two_instance_tlas_rayquery_hits_on_apple9() {
     assert!(pipeline.3, "Pipeline.uses_hw_rt");
     assert_eq!(pipeline.4, Some(USER_HW_RT_TLAS * 4));
 
-    // Dispatch against the 2-instance TLAS on Apple9 RT cores (RayQuery / TraceRayInline equiv).
+    // MSC-equivalent: heap entry → IRRaytracingAccelerationStructureGPUHeader → TLAS.
     let shader = NSString::from_str(
         r#"
 #include <metal_stdlib>
 #include <metal_raytracing>
 using namespace metal;
 using namespace raytracing;
-kernel void hw_rt_probe(instance_acceleration_structure accel [[buffer(0)]],
+struct VEntry { ulong va; ulong view; ulong meta; };
+struct VAsRef { instance_acceleration_structure a; };
+static inline instance_acceleration_structure heap_as(constant uchar* res, uint i) {
+    constant VEntry* e = (constant VEntry*)(res + ulong(i) * 24ul);
+    return ((device VAsRef*)e->va)->a;
+}
+kernel void hw_rt_probe(constant uchar* heap [[buffer(0)]],
+                        constant uint& slot [[buffer(2)]],
                         device uint *out [[buffer(1)]],
                         uint id [[thread_position_in_grid]]) {
+    instance_acceleration_structure accel = heap_as(heap, slot);
     float xs[3] = {0.25f, 3.25f, 10.0f};
     ray r;
     r.origin = float3(xs[id], 0.25f, 1.0f);
@@ -209,18 +246,28 @@ kernel void hw_rt_probe(instance_acceleration_structure accel [[buffer(0)]],
         .dev
         .newBufferWithLength_options(24, MTLResourceOptions::StorageModeShared)
         .unwrap();
+    let slot_buf = metal
+        .dev
+        .newBufferWithLength_options(4, MTLResourceOptions::StorageModeShared)
+        .unwrap();
+    // SAFETY: shared buffer for the reserved slot index.
+    unsafe {
+        slot_buf.contents().as_ptr().cast::<u32>().write(reserved as u32);
+    }
     let cb = queue.commandBuffer().unwrap();
     let encoder = cb.computeCommandEncoder().unwrap();
     encoder.setComputePipelineState(&pso);
     // SAFETY: bindings match the kernel; out holds six words.
     unsafe {
-        encoder.setAccelerationStructure_atBufferIndex(Some(&bound), 0);
+        encoder.setBuffer_offset_atIndex(Some(heap.buf()), 0, 0);
         encoder.setBuffer_offset_atIndex(Some(&out), 0, 1);
+        encoder.setBuffer_offset_atIndex(Some(&slot_buf), 0, 2);
     }
+    encoder.useResource_usage(ProtocolObject::from_ref(&*header), MTLResourceUsage::Read);
+    encoder.useResource_usage(ProtocolObject::from_ref(&*bound), MTLResourceUsage::Read);
     for child in &children {
         encoder.useResource_usage(ProtocolObject::from_ref(&**child), MTLResourceUsage::Read);
     }
-    encoder.useResource_usage(ProtocolObject::from_ref(&*bound), MTLResourceUsage::Read);
     let size = MTLSize {
         width: 3,
         height: 1,
@@ -244,7 +291,7 @@ kernel void hw_rt_probe(instance_acceleration_structure accel [[buffer(0)]],
     assert_eq!(words[3], 1.0f32.to_bits(), "instance B RayT");
     assert_eq!(words[4], INVALID, "miss InstanceID");
     println!(
-        "hw_rt Apple9 RayQuery hits: InstanceID=[{}, {}, miss] RayT=[{}, {}, {}] tlas_id={id:#x} uses_hw_rt={}",
+        "hw_rt Apple9 IR-header+heap hits: InstanceID=[{}, {}, miss] RayT=[{}, {}, {}] tlas_id={id:#x} slot={reserved} header_va={header_va:#x} uses_hw_rt={}",
         words[0],
         words[2],
         f32::from_bits(words[1]),
@@ -325,7 +372,7 @@ fn hw_rt_live_blas_tlas_feed_rayquery_hits_on_apple9() {
 
     assert_eq!(metal.hw_rt_feed_stats(), (1, 1, 2, 2, 0));
     assert!(metal.hw_rt_has_blas(0xB100));
-    let (bound, children) = metal.hw_rt_tlas_bind().expect("TLAS for bind");
+    let (bound, children, _header, _header_va) = metal.hw_rt_tlas_bind().expect("TLAS for bind");
     assert_ne!(resource_id(bound.gpuResourceID()), 0);
     assert_eq!(children.len(), 1);
 
