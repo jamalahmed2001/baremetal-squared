@@ -137,7 +137,12 @@ fn plain_reads() -> bool {
 #[cfg(target_os = "macos")]
 fn pool_reads() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_POOL_READS").as_deref() != Ok("0"))
+    // shortcut: off in unit tests, whose pools free their memory without `pool_released` (the
+    // runtime never does); `read_pool` has tests of its own. Upgrade if tests release their pools.
+    *ON.get_or_init(|| match std::env::var("BAREMETAL_POOL_READS").as_deref() {
+        Ok(v) => v != "0",
+        Err(_) => !cfg!(test),
+    })
 }
 
 /// Reads `out.len()` bytes at `at` from this process, false if they cannot be read (unmapped
