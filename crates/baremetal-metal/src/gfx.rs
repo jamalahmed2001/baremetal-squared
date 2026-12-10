@@ -1336,6 +1336,13 @@ impl EncoderScratch {
     }
 }
 
+/// Opt-in `useResource` residency dedup (`BAREMETAL_METAL_USED_RES_DEDUP=1`). Default off so
+/// encoder residency matches the proven-pristine path; `EncoderScratch` still reuses
+/// `root_scratch` / `res_batch`.
+fn used_resources_dedup() -> bool {
+    baremetal_core::env_on!("BAREMETAL_METAL_USED_RES_DEDUP")
+}
+
 /// Resources already named with `useResource` on one encoder, keyed by pointer with OR-upgraded
 /// `(usage, stages)` masks so a subset call is skipped and a superset upgrades.
 #[derive(Default)]
@@ -1359,6 +1366,21 @@ impl UsedResources {
         entry.0 |= usage;
         entry.1 |= stages;
         Some(*entry)
+    }
+
+    /// Whether to emit `useResource` for `ptr`. Always true unless
+    /// `BAREMETAL_METAL_USED_RES_DEDUP=1` enables skipping via [`Self::need`].
+    #[inline]
+    fn request(&mut self, ptr: usize, usage: usize, stages: usize) -> bool {
+        !used_resources_dedup() || self.need(ptr, usage, stages).is_some()
+    }
+
+    /// Record residency already issued (heap pre-seed) when dedup is on; no-op when off.
+    #[inline]
+    fn mark(&mut self, ptr: usize, usage: usize, stages: usize) {
+        if used_resources_dedup() {
+            let _ = self.need(ptr, usage, stages);
+        }
     }
 }
 
@@ -2490,7 +2512,7 @@ impl Metal {
         }
         if let Some(t) = StaticSamplers::table(statics) {
             let key = t as *const ProtocolObject<dyn MTLResource> as usize;
-            if used.need(key, MTLResourceUsage::Read.0, 0).is_some() {
+            if used.request(key, MTLResourceUsage::Read.0, 0) {
                 e.useResource_usage(t, MTLResourceUsage::Read);
             }
         }
@@ -2581,7 +2603,7 @@ impl Metal {
         ] {
             if let Some(t) = StaticSamplers::table(t) {
                 let key = t as *const ProtocolObject<dyn MTLResource> as usize;
-                if used.need(key, MTLResourceUsage::Read.0, stage.0).is_some() {
+                if used.request(key, MTLResourceUsage::Read.0, stage.0) {
                     e.useResource_usage_stages(t, MTLResourceUsage::Read, stage);
                 }
             }
@@ -6339,7 +6361,7 @@ impl Metal {
             if self.needs_use(b, set_on_queue) {
                 let res = ProtocolObject::from_ref(&*b.buf);
                 let ptr = (res as *const ProtocolObject<dyn MTLResource>) as usize;
-                if used.need(ptr, MTLResourceUsage::Read.0, 0).is_some() {
+                if used.request(ptr, MTLResourceUsage::Read.0, 0) {
                     self.count(|c| c.use_resource += 1);
                     e.useResource_usage(res, MTLResourceUsage::Read);
                 }
@@ -6349,7 +6371,7 @@ impl Metal {
             let res = ProtocolObject::from_ref(&**stats);
             let ptr = (res as *const ProtocolObject<dyn MTLResource>) as usize;
             let usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
-            if used.need(ptr, usage.0, 0).is_some() {
+            if used.request(ptr, usage.0, 0) {
                 e.useResource_usage(res, usage);
             }
         }
@@ -6425,7 +6447,7 @@ impl Metal {
                 if self.needs_use(b, set_on_queue) {
                     let res = ProtocolObject::from_ref(&*b.buf);
                     let ptr = (res as *const ProtocolObject<dyn MTLResource>) as usize;
-                    if used.need(ptr, MTLResourceUsage::Read.0, 0).is_some() {
+                    if used.request(ptr, MTLResourceUsage::Read.0, 0) {
                         batch.push(NonNull::from(res));
                     }
                 }
@@ -6466,7 +6488,7 @@ impl Metal {
             let res = ProtocolObject::from_ref(&**stats);
             let ptr = (res as *const ProtocolObject<dyn MTLResource>) as usize;
             let usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
-            if used.need(ptr, usage.0, 0).is_some() {
+            if used.request(ptr, usage.0, 0) {
                 e.useResource_usage(res, usage);
             }
         }
@@ -6593,7 +6615,7 @@ impl Metal {
                     // SAFETY: `slice` holds live non-null `MTLResource` pointers retained by `Heap`.
                     unsafe { e.useResources_count_usage(ptr, slice.len(), usage) };
                     for r in slice {
-                        let _ = used.need(r.as_ptr() as usize, usage.0, 0);
+                        used.mark(r.as_ptr() as usize, usage.0, 0);
                     }
                 }
             },
@@ -6664,7 +6686,7 @@ impl Metal {
                 if self.needs_use(buf, set_on_queue) {
                     let r = ProtocolObject::from_ref(&*buf.buf);
                     let ptr = (r as *const ProtocolObject<dyn MTLResource>) as usize;
-                    if used.need(ptr, MTLResourceUsage::Read.0, 0).is_some() {
+                    if used.request(ptr, MTLResourceUsage::Read.0, 0) {
                         self.count(|c| c.use_resource += 1);
                         e.useResource_usage(r, MTLResourceUsage::Read);
                     }
@@ -6729,7 +6751,7 @@ impl Metal {
             for b in d.resources.iter().filter(|b| self.needs_use(b, set_on_queue)) {
                 let res = ProtocolObject::from_ref(&*b.buf);
                 let ptr = (res as *const ProtocolObject<dyn MTLResource>) as usize;
-                if used.need(ptr, usage.0, 0).is_some() {
+                if used.request(ptr, usage.0, 0) {
                     res_batch.push(NonNull::from(res));
                 }
             }
@@ -7164,7 +7186,7 @@ impl Metal {
                     // SAFETY: `slice` holds live non-null `MTLResource` pointers retained by `Heap`.
                     unsafe { e.useResources_count_usage_stages(ptr, slice.len(), usage, stages) };
                     for r in slice {
-                        let _ = used.need(r.as_ptr() as usize, usage.0, stages.0);
+                        used.mark(r.as_ptr() as usize, usage.0, stages.0);
                     }
                 }
             },
@@ -7353,7 +7375,7 @@ impl Metal {
                 let r = ProtocolObject::from_ref(&**scratch);
                 let stages = producer | MTLRenderStages::Fragment;
                 let ptr = (r as *const ProtocolObject<dyn MTLResource>) as usize;
-                if used.need(ptr, MTLResourceUsage::Read.0, stages.0).is_some() {
+                if used.request(ptr, MTLResourceUsage::Read.0, stages.0) {
                     self.count(|c| c.use_resource += 1);
                     e.useResource_usage_stages(r, MTLResourceUsage::Read, stages);
                 }
@@ -7362,7 +7384,7 @@ impl Metal {
                 for b in d.resources.iter().filter(|b| self.needs_use(b, set_on_queue)) {
                     let res = ProtocolObject::from_ref(&*b.buf);
                     let ptr = (res as *const ProtocolObject<dyn MTLResource>) as usize;
-                    if used.need(ptr, draw_usage.0, stages.0).is_some() {
+                    if used.request(ptr, draw_usage.0, stages.0) {
                         res_batch.push(NonNull::from(res));
                     }
                 }
@@ -7395,7 +7417,7 @@ impl Metal {
             for b in d.resources.iter().filter(|b| self.needs_use(b, set_on_queue)) {
                 let res = ProtocolObject::from_ref(&*b.buf);
                 let ptr = (res as *const ProtocolObject<dyn MTLResource>) as usize;
-                if used.need(ptr, draw_usage.0, draw_stages.0).is_some() {
+                if used.request(ptr, draw_usage.0, draw_stages.0) {
                     res_batch.push(NonNull::from(res));
                 }
             }
@@ -7419,7 +7441,7 @@ impl Metal {
                     if self.needs_use(ab, set_on_queue) {
                         let r = ProtocolObject::from_ref(&*ab.buf);
                         let ptr = (r as *const ProtocolObject<dyn MTLResource>) as usize;
-                        if used.need(ptr, MTLResourceUsage::Read.0, producer.0).is_some() {
+                        if used.request(ptr, MTLResourceUsage::Read.0, producer.0) {
                             self.count(|c| c.use_resource += 1);
                             e.useResource_usage_stages(r, MTLResourceUsage::Read, producer);
                         }
@@ -7459,7 +7481,7 @@ impl Metal {
                 if self.needs_use(b, set_on_queue) {
                     let r = ProtocolObject::from_ref(&*b.buf);
                     let ptr = (r as *const ProtocolObject<dyn MTLResource>) as usize;
-                    if used.need(ptr, MTLResourceUsage::Read.0, MTLRenderStages::Vertex.0).is_some() {
+                    if used.request(ptr, MTLResourceUsage::Read.0, MTLRenderStages::Vertex.0) {
                         self.count(|c| c.use_resource += 1);
                         e.useResource_usage_stages(r, MTLResourceUsage::Read, MTLRenderStages::Vertex);
                     }
@@ -7482,7 +7504,7 @@ impl Metal {
                 if self.needs_use(ab, set_on_queue) {
                     let r = ProtocolObject::from_ref(&*ab.buf);
                     let ptr = (r as *const ProtocolObject<dyn MTLResource>) as usize;
-                    if used.need(ptr, MTLResourceUsage::Read.0, first.0).is_some() {
+                    if used.request(ptr, MTLResourceUsage::Read.0, first.0) {
                         self.count(|c| c.use_resource += 1);
                         e.useResource_usage_stages(r, MTLResourceUsage::Read, first);
                     }
@@ -7506,7 +7528,7 @@ impl Metal {
                         if self.needs_use(b, set_on_queue) {
                             let r = ProtocolObject::from_ref(&*b.buf);
                             let ptr = (r as *const ProtocolObject<dyn MTLResource>) as usize;
-                            if used.need(ptr, MTLResourceUsage::Read.0, MTLRenderStages::Vertex.0).is_some() {
+                            if used.request(ptr, MTLResourceUsage::Read.0, MTLRenderStages::Vertex.0) {
                                 self.count(|c| c.use_resource += 1);
                                 e.useResource_usage_stages(r, MTLResourceUsage::Read, MTLRenderStages::Vertex);
                             }
@@ -7591,7 +7613,7 @@ impl Metal {
                     if self.needs_use(b, set_on_queue) {
                         let r = ProtocolObject::from_ref(&*b.buf);
                         let ptr = (r as *const ProtocolObject<dyn MTLResource>) as usize;
-                        if used.need(ptr, MTLResourceUsage::Read.0, MTLRenderStages::Vertex.0).is_some() {
+                        if used.request(ptr, MTLResourceUsage::Read.0, MTLRenderStages::Vertex.0) {
                             self.count(|c| c.use_resource += 1);
                             e.useResource_usage_stages(r, MTLResourceUsage::Read, MTLRenderStages::Vertex);
                         }
