@@ -16,6 +16,9 @@ const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 const RAW_SLOT: usize = 32;
 const ENTRY: usize = 24;
 const THREADS: usize = 256;
+/// Hard ceiling for each grow-only BufPool MTLBuffer (indices / pool / fallback).
+/// Remirror batches stay well under this; a runaway append must not allocate multi-GB heaps.
+const BUF_POOL_CEILING: usize = 1024 * 1024;
 
 const MSL: &str = r#"
 #include <metal_stdlib>
@@ -39,6 +42,8 @@ struct TranslateParams {
     // Byte offset of heap.start inside the raw pool MTLBuffer, in u32 units.
     // Avoids Metal setBuffer offset alignment limits for arbitrary 4B-aligned heaps.
     uint raw_base_u32;
+    // IR heap capacity in 24-byte entries. Reject OOB slot indices before any write.
+    uint out_heap_slots;
 };
 
 struct IRDescriptorTableEntry {
@@ -90,6 +95,12 @@ kernel void translate_descriptor_slots(
         return;
     }
     uint slot = params.use_indices != 0 ? slot_indices[tid] : (params.base_slot + tid);
+    // Guard against a bad compact-index / base that would write past the IR heap
+    // (and the matching raw_records read at raw_base + slot*32).
+    if (slot >= params.out_heap_slots) {
+        fallback_mask[tid] = 1;
+        return;
+    }
     // 32-byte title slot: 12-byte record at offset 0 → three u32 words, then padding.
     // raw_base_u32 shifts from pool.base to heap.start inside the same MTLBuffer.
     uint base = params.raw_base_u32 + slot * 8u; // 32 bytes / 4
@@ -142,6 +153,7 @@ struct TranslateParams {
     pool_count: u32,
     use_indices: u32,
     raw_base_u32: u32,
+    out_heap_slots: u32,
 }
 
 pub struct GpuDescTranslator {
@@ -152,37 +164,40 @@ struct Pending {
     raw: Retained<ProtocolObject<dyn MTLBuffer>>,
     /// Byte offset of heap.start inside `raw` (multiple of 4).
     raw_byte_offset: u64,
-    indices: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
-    /// Byte offset of this job's indices inside the shared staging buffer.
+    /// Compact slot indices kept on the CPU until encode so staging never grows MTLBuffers.
+    indices: Option<Vec<u32>>,
+    /// Ring MTLBuffer holding `indices` for this submission (set at encode; keeps GPU reads live).
+    indices_buf: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
     indices_byte_offset: usize,
-    pool_table: Retained<ProtocolObject<dyn MTLBuffer>>,
+    /// Host pool map copied into the submission's pool-table ring slot at encode.
+    pool_map: Vec<PoolMapEntry>,
+    pool_table: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
     out_heap: Retained<ProtocolObject<dyn MTLBuffer>>,
-    fallback: Retained<ProtocolObject<dyn MTLBuffer>>,
+    /// Fallback mask uploaded at encode (one byte per tid).
+    fallback: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
     base_slot: u32,
     count: u32,
-    pool_count: u32,
     verify: bool,
     /// CPU reference words for verify (count × 3 u64), or empty.
     cpu_words: Vec<u64>,
     sink: Arc<Mutex<GpuDescFeedback>>,
 }
 
-/// Grow-only reusable shared MTLBuffers (no per-dispatch `newBufferWithLength`).
+/// Grow-only BufPool MTLBuffers capped at [`BUF_POOL_CEILING`]; 4-slot rings avoid CPU/GPU races.
 #[derive(Default)]
 struct BufPool {
-    pool_table: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
-    /// Fingerprint of the last `pool_map` copied into `pool_table` (len ^ first VA).
-    pool_fingerprint: u64,
-    /// Staging ring for slot indices: append within a pending batch, rotate on drain.
+    pool_ring: [Option<Retained<ProtocolObject<dyn MTLBuffer>>>; 4],
+    pool_ring_i: usize,
+    pool_fingerprint: [u64; 4],
+    /// Fingerprint already written into the current pool slot this submission (multi-job encode).
+    pool_written_fp: Option<u64>,
     indices_ring: [Option<Retained<ProtocolObject<dyn MTLBuffer>>>; 4],
     indices_ring_i: usize,
-    /// Next free byte in the current indices ring slot (reset on drain).
     indices_offset: usize,
-    fallback: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
-    /// Small ring so verify / overlapping pending jobs do not alias one buffer.
     ring: [Option<Retained<ProtocolObject<dyn MTLBuffer>>>; 4],
     ring_i: usize,
-    /// CPU scratch used when coalescing many Pending index lists into one dispatch.
+    /// Fallback ring slots consumed this submission; overflow uses a fresh shared buffer.
+    fallback_in_submit: usize,
     coalesce_scratch: Vec<u32>,
 }
 
@@ -193,6 +208,11 @@ impl BufPool {
         len: usize,
     ) -> Retained<ProtocolObject<dyn MTLBuffer>> {
         let need = len.max(1);
+        debug_assert!(
+            need <= BUF_POOL_CEILING,
+            "desc_translate BufPool request {need} exceeds ceiling {BUF_POOL_CEILING}"
+        );
+        let need = need.min(BUF_POOL_CEILING);
         if let Some(buf) = slot.as_ref()
             && buf.length() >= need
         {
@@ -203,44 +223,135 @@ impl BufPool {
         buf
     }
 
-    fn ring_buf(
+    fn fallback_for_job(
         &mut self,
         dev: &ProtocolObject<dyn MTLDevice>,
         len: usize,
     ) -> Retained<ProtocolObject<dyn MTLBuffer>> {
-        let i = self.ring_i % self.ring.len();
-        self.ring_i = self.ring_i.wrapping_add(1);
-        Self::ensure(&mut self.ring[i], dev, len)
+        // Stay inside the 4-slot ring across submits; within one encode with >4 jobs,
+        // overflow to a fresh buffer so we never clobber an earlier job's mask.
+        if self.fallback_in_submit < self.ring.len() {
+            self.fallback_in_submit += 1;
+            let i = self.ring_i % self.ring.len();
+            self.ring_i = self.ring_i.wrapping_add(1);
+            Self::ensure(&mut self.ring[i], dev, len)
+        } else {
+            make_shared(dev, len.max(1).min(BUF_POOL_CEILING))
+        }
     }
 
-    /// Append `ix` into the current indices staging ring slot; returns (buffer, byte_offset).
-    fn append_indices(
+    fn write_indices(
         &mut self,
         dev: &ProtocolObject<dyn MTLDevice>,
         ix: &[u32],
     ) -> (Retained<ProtocolObject<dyn MTLBuffer>>, usize) {
         let bytes = ix.len() * 4;
         let start = self.indices_offset;
-        let need = start + bytes;
+        let need = start.saturating_add(bytes).min(BUF_POOL_CEILING).max(1);
         let slot = self.indices_ring_i % self.indices_ring.len();
-        let buf = Self::ensure(&mut self.indices_ring[slot], dev, need.max(1));
-        // SAFETY: shared buffer grown to `need`; exclusive CPU write before encode.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                ix.as_ptr().cast::<u8>(),
-                buf.contents().as_ptr().cast::<u8>().add(start),
-                bytes,
-            );
+        let buf = Self::ensure(&mut self.indices_ring[slot], dev, need);
+        let writable = (buf.length().saturating_sub(start)).min(bytes);
+        if writable > 0 {
+            // SAFETY: shared buffer grown to `need`; exclusive CPU write before encode.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    ix.as_ptr().cast::<u8>(),
+                    buf.contents().as_ptr().cast::<u8>().add(start),
+                    writable,
+                );
+            }
         }
-        self.indices_offset = need;
+        self.indices_offset = start.saturating_add(writable);
         (buf, start)
     }
 
-    /// Rotate indices staging after draining pending so the next batch cannot overwrite
-    /// an in-flight command buffer's indices.
-    fn rotate_indices_staging(&mut self) {
+    fn write_pool_table(
+        &mut self,
+        dev: &ProtocolObject<dyn MTLDevice>,
+        pool_map: &[PoolMapEntry],
+    ) -> Retained<ProtocolObject<dyn MTLBuffer>> {
+        let pool_bytes = (pool_map.len() * std::mem::size_of::<PoolMapEntry>())
+            .max(1)
+            .min(BUF_POOL_CEILING);
+        let fingerprint = pool_map
+            .first()
+            .map(|e| e.title_va ^ e.len ^ e.metal_gpu_va ^ (pool_map.len() as u64))
+            .unwrap_or(0);
+        // Same fingerprint already uploaded this submit: reuse without rewriting.
+        if self.pool_written_fp == Some(fingerprint) {
+            let i = self.pool_ring_i % self.pool_ring.len();
+            if let Some(buf) = self.pool_ring[i].as_ref() {
+                return buf.clone();
+            }
+        }
+        // Different map in the same submit would clobber the ring slot the earlier job still
+        // reads — give that rare path its own buffer.
+        if self.pool_written_fp.is_some() && self.pool_written_fp != Some(fingerprint) {
+            let buf = make_shared(dev, pool_bytes);
+            if !pool_map.is_empty() {
+                let nbytes = pool_map.len() * std::mem::size_of::<PoolMapEntry>();
+                // SAFETY: fresh shared buffer sized for `pool_map`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        pool_map.as_ptr().cast::<u8>(),
+                        buf.contents().as_ptr().cast::<u8>(),
+                        nbytes.min(buf.length()),
+                    );
+                }
+            }
+            return buf;
+        }
+        let i = self.pool_ring_i % self.pool_ring.len();
+        let buf = Self::ensure(&mut self.pool_ring[i], dev, pool_bytes);
+        if !pool_map.is_empty() && self.pool_fingerprint[i] != fingerprint {
+            let nbytes = pool_map.len() * std::mem::size_of::<PoolMapEntry>();
+            // SAFETY: shared buffer sized for `pool_map` (clamped to ceiling).
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    pool_map.as_ptr().cast::<u8>(),
+                    buf.contents().as_ptr().cast::<u8>(),
+                    nbytes.min(buf.length()),
+                );
+            }
+            self.pool_fingerprint[i] = fingerprint;
+        }
+        self.pool_written_fp = Some(fingerprint);
+        buf
+    }
+
+    fn rotate_submission(&mut self) {
         self.indices_ring_i = self.indices_ring_i.wrapping_add(1);
         self.indices_offset = 0;
+        self.pool_ring_i = self.pool_ring_i.wrapping_add(1);
+        self.pool_written_fp = None;
+        self.fallback_in_submit = 0;
+    }
+
+    /// Total allocated bytes across every pooled MTLBuffer (for leak tests).
+    fn total_allocated(&self) -> usize {
+        let mut n = 0usize;
+        for b in self.pool_ring.iter().flatten() {
+            n = n.saturating_add(b.length());
+        }
+        for b in self.indices_ring.iter().flatten() {
+            n = n.saturating_add(b.length());
+        }
+        for b in self.ring.iter().flatten() {
+            n = n.saturating_add(b.length());
+        }
+        n
+    }
+
+    /// Distinct Retained pointers currently held in the indices ring (race test).
+    fn indices_ring_ptrs(&self) -> [usize; 4] {
+        let mut out = [0usize; 4];
+        for (i, slot) in self.indices_ring.iter().enumerate() {
+            out[i] = slot
+                .as_ref()
+                .map(|b| Retained::as_ptr(b) as usize)
+                .unwrap_or(0);
+        }
+        out
     }
 }
 
@@ -315,6 +426,7 @@ impl GpuDescTranslator {
             0,
             "raw_byte_offset must be 4-byte aligned"
         );
+        let out_heap_slots = (out_heap.length() / ENTRY) as u32;
         let encoder = cb.computeCommandEncoder().expect("desc_translate encoder");
         encoder.setComputePipelineState(&self.pso);
         // SAFETY: buffers outlive the command buffer. Raw heap offset is applied via
@@ -341,6 +453,7 @@ impl GpuDescTranslator {
             pool_count,
             use_indices: u32::from(slot_indices.is_some()),
             raw_base_u32: (raw_byte_offset / 4) as u32,
+            out_heap_slots,
         };
         // SAFETY: setBytes copies `params` before returning.
         unsafe {
@@ -421,75 +534,49 @@ impl crate::metal::Metal {
         let Ok(translator) = self.desc_translate.translator(&self.dev) else {
             return false;
         };
-        let pool_bytes = pool_map.len() * std::mem::size_of::<PoolMapEntry>();
-        let pool_fingerprint = pool_map
-            .first()
-            .map(|e| e.title_va ^ e.len ^ e.metal_gpu_va ^ (pool_map.len() as u64))
-            .unwrap_or(0);
-        let mut bufs = self.desc_translate.bufs.borrow_mut();
-        let pool_buf = BufPool::ensure(&mut bufs.pool_table, &self.dev, pool_bytes.max(1));
-        if !pool_map.is_empty() && bufs.pool_fingerprint != pool_fingerprint {
-            // SAFETY: shared buffer sized for `pool_map`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    pool_map.as_ptr().cast::<u8>(),
-                    pool_buf.contents().as_ptr().cast::<u8>(),
-                    pool_bytes,
-                );
-            }
-            bufs.pool_fingerprint = pool_fingerprint;
-        }
-        let (indices_buf, indices_byte_offset, base_slot) = match slots {
-            GpuDescSlots::Range { base, .. } => (None, 0usize, base),
-            GpuDescSlots::Indices(ix) => {
-                let (buf, off) = bufs.append_indices(&self.dev, ix);
-                (Some(buf), off, 0)
-            }
+        let (indices, base_slot) = match slots {
+            GpuDescSlots::Range { base, .. } => (None, base),
+            GpuDescSlots::Indices(ix) => (Some(ix.to_vec()), 0),
         };
-        // Fallback mask uses the ring so a pending job's buffer stays live until CB complete
-        // while the next stage can borrow another slot.
-        let mask_buf = bufs.ring_buf(&self.dev, count as usize);
-        drop(bufs);
-        // SAFETY: exclusive shared buffer before encode.
-        unsafe {
-            std::slice::from_raw_parts_mut(mask_buf.contents().as_ptr().cast::<u8>(), count as usize)
-                .fill(0xFF);
-        }
         let sink = self.desc_translate.feedback_sink();
         let cpu_flat: Vec<u64> = cpu_words
             .map(|w| w.iter().flat_map(|e| e.iter().copied()).collect())
             .unwrap_or_default();
-        let pending = Pending {
+        let mut pending = Pending {
             raw: raw_records.buf.clone(),
             raw_byte_offset,
-            indices: indices_buf,
-            indices_byte_offset,
-            pool_table: pool_buf,
+            indices,
+            indices_buf: None,
+            indices_byte_offset: 0,
+            pool_map: pool_map.to_vec(),
+            pool_table: None,
             out_heap: heap.buf().clone(),
-            fallback: mask_buf.clone(),
+            fallback: None,
             base_slot,
             count,
-            pool_count: pool_map.len() as u32,
             verify,
             cpu_words: cpu_flat,
             sink,
         };
         if verify {
             // Verify needs the mask (and optional word compare) before remirror continues.
+            let mut bufs = self.desc_translate.bufs.borrow_mut();
+            upload_pending(&self.dev, &mut bufs, &mut pending);
+            drop(bufs);
             let queue = self.dev.newCommandQueue().expect("desc_translate verify queue");
             let cb = queue.commandBuffer().expect("desc_translate verify cb");
             translator.encode_translate(
                 &cb,
                 &pending.raw,
                 pending.raw_byte_offset,
-                pending.indices.as_deref(),
+                pending.indices_buf.as_deref(),
                 pending.indices_byte_offset,
                 pending.base_slot,
                 pending.count,
-                &pending.pool_table,
-                pending.pool_count,
+                pending.pool_table.as_ref().expect("verify pool_table"),
+                pending.pool_map.len() as u32,
                 &pending.out_heap,
-                &pending.fallback,
+                pending.fallback.as_ref().expect("verify fallback"),
             );
             cb.commit();
             cb.waitUntilCompleted();
@@ -498,7 +585,16 @@ impl crate::metal::Metal {
             }
             // SAFETY: GPU finished; shared fallback buffer.
             let mask = unsafe {
-                std::slice::from_raw_parts(mask_buf.contents().as_ptr().cast::<u8>(), count as usize)
+                std::slice::from_raw_parts(
+                    pending
+                        .fallback
+                        .as_ref()
+                        .expect("verify fallback")
+                        .contents()
+                        .as_ptr()
+                        .cast::<u8>(),
+                    count as usize,
+                )
             };
             fallback_mask[..count as usize].copy_from_slice(mask);
             let mut feedback = GpuDescFeedback::default();
@@ -550,6 +646,8 @@ impl crate::metal::Metal {
                 );
             }
             *pending.sink.lock().unwrap_or_else(|e| e.into_inner()) = feedback;
+            // Verify used the current ring slot synchronously; rotate so the next stage is clean.
+            self.desc_translate.bufs.borrow_mut().rotate_submission();
             true
         } else {
             // Production path: encode on the next submission CB (no CPU wait).
@@ -581,33 +679,46 @@ impl crate::metal::Metal {
             self.desc_translate.last_encode_dispatches.set(0);
             return Ok(());
         }
-        let translator = self.desc_translate.translator(&self.dev)?;
+        let translator = match self.desc_translate.translator(&self.dev) {
+            Ok(t) => t,
+            Err(e) => {
+                // Put jobs back so a later submit can retry; do not grow rings on failure.
+                *self.desc_translate.pending.borrow_mut() = pending;
+                return Err(e);
+            }
+        };
         // Merge Pending jobs that share the same raw heap + IR heap + byte offset into one
         // contiguous indices list and one MTLComputeCommandEncoder (GTA VI's main resource heap).
-        let pending = {
+        let mut pending = {
             let mut bufs = self.desc_translate.bufs.borrow_mut();
-            coalesce_pending(&self.dev, &mut bufs, pending)
+            coalesce_pending(&mut bufs, pending)
         };
+        {
+            let mut bufs = self.desc_translate.bufs.borrow_mut();
+            for job in &mut pending {
+                upload_pending(&self.dev, &mut bufs, job);
+            }
+        }
         let mut dispatches = 0u64;
         for job in &pending {
             translator.encode_translate(
                 cb,
                 &job.raw,
                 job.raw_byte_offset,
-                job.indices.as_deref(),
+                job.indices_buf.as_deref(),
                 job.indices_byte_offset,
                 job.base_slot,
                 job.count,
-                &job.pool_table,
-                job.pool_count,
+                job.pool_table.as_ref().expect("pool_table"),
+                job.pool_map.len() as u32,
                 &job.out_heap,
-                &job.fallback,
+                job.fallback.as_ref().expect("fallback"),
             );
             dispatches += 1;
         }
         self.desc_translate.last_encode_dispatches.set(dispatches);
         // Next stage batch appends into a fresh ring slot so in-flight CBs keep their indices.
-        self.desc_translate.bufs.borrow_mut().rotate_indices_staging();
+        self.desc_translate.bufs.borrow_mut().rotate_submission();
         let pending = Mutex::new(pending);
         let complete =
             block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
@@ -618,10 +729,13 @@ impl crate::metal::Metal {
                         if !ok {
                             continue;
                         }
+                        let Some(fallback) = job.fallback.as_ref() else {
+                            continue;
+                        };
                         // SAFETY: GPU finished; shared fallback buffer.
                         let mask = unsafe {
                             std::slice::from_raw_parts(
-                                job.fallback.contents().as_ptr().cast::<u8>(),
+                                fallback.contents().as_ptr().cast::<u8>(),
                                 job.count as usize,
                             )
                         };
@@ -640,6 +754,31 @@ impl crate::metal::Metal {
     }
 }
 
+/// Upload one Pending job's CPU payloads into BufPool ring slots for this submission.
+fn upload_pending(dev: &ProtocolObject<dyn MTLDevice>, bufs: &mut BufPool, job: &mut Pending) {
+    let pool_buf = bufs.write_pool_table(dev, &job.pool_map);
+    let (idx_mtl, idx_off) = match job.indices.as_deref() {
+        Some(ix) => {
+            let (b, o) = bufs.write_indices(dev, ix);
+            (Some(b), o)
+        }
+        None => (None, 0usize),
+    };
+    let mask_buf = bufs.fallback_for_job(dev, (job.count as usize).max(1));
+    // SAFETY: exclusive shared buffer before encode.
+    unsafe {
+        std::slice::from_raw_parts_mut(
+            mask_buf.contents().as_ptr().cast::<u8>(),
+            job.count as usize,
+        )
+        .fill(0xFF);
+    }
+    job.pool_table = Some(pool_buf);
+    job.indices_buf = idx_mtl;
+    job.indices_byte_offset = idx_off;
+    job.fallback = Some(mask_buf);
+}
+
 /// Identity of a Pending job that can share one compute dispatch.
 fn coalesce_key(job: &Pending) -> (usize, usize, u64) {
     (
@@ -650,11 +789,8 @@ fn coalesce_key(job: &Pending) -> (usize, usize, u64) {
 }
 
 /// Fold Pending index-jobs that share `(raw, out_heap, raw_byte_offset)` into one dispatch each.
-fn coalesce_pending(
-    dev: &ProtocolObject<dyn MTLDevice>,
-    bufs: &mut BufPool,
-    pending: Vec<Pending>,
-) -> Vec<Pending> {
+/// Concatenation is CPU-only (Pending holds `Vec<u32>`), so coalesce never grows MTLBuffers.
+fn coalesce_pending(bufs: &mut BufPool, pending: Vec<Pending>) -> Vec<Pending> {
     if pending.len() <= 1 {
         return pending;
     }
@@ -681,48 +817,29 @@ fn coalesce_pending(
         scratch.clear();
         scratch.reserve(total);
         for job in &jobs {
-            let Some(idx_buf) = job.indices.as_ref() else {
-                continue;
-            };
-            // SAFETY: indices were CPU-written before encode; exclusive until CB commits.
-            let slice = unsafe {
-                std::slice::from_raw_parts(
-                    idx_buf
-                        .contents()
-                        .as_ptr()
-                        .cast::<u8>()
-                        .add(job.indices_byte_offset)
-                        .cast::<u32>(),
-                    job.count as usize,
-                )
-            };
-            scratch.extend_from_slice(slice);
+            if let Some(ix) = job.indices.as_ref() {
+                scratch.extend_from_slice(ix);
+            }
         }
         debug_assert_eq!(scratch.len(), total);
-        let (indices_buf, indices_byte_offset) = bufs.append_indices(dev, &scratch);
-        bufs.coalesce_scratch = scratch;
-        let mask_buf = bufs.ring_buf(dev, total.max(1));
-        // SAFETY: exclusive shared buffer before encode.
-        unsafe {
-            std::slice::from_raw_parts_mut(mask_buf.contents().as_ptr().cast::<u8>(), total)
-                .fill(0xFF);
-        }
         let first = &jobs[0];
         out.push(Pending {
             raw: first.raw.clone(),
             raw_byte_offset: first.raw_byte_offset,
-            indices: Some(indices_buf),
-            indices_byte_offset,
-            pool_table: first.pool_table.clone(),
+            indices: Some(std::mem::take(&mut scratch)),
+            indices_buf: None,
+            indices_byte_offset: 0,
+            pool_map: first.pool_map.clone(),
+            pool_table: None,
             out_heap: first.out_heap.clone(),
-            fallback: mask_buf,
+            fallback: None,
             base_slot: 0,
             count: total as u32,
-            pool_count: first.pool_count,
             verify: false,
             cpu_words: Vec::new(),
             sink: first.sink.clone(),
         });
+        bufs.coalesce_scratch = scratch;
     }
     out
 }
@@ -1209,14 +1326,9 @@ mod tests {
             false,
             None,
         ));
-        let pool_len = metal
-            .desc_translate
-            .bufs
-            .borrow()
-            .pool_table
-            .as_ref()
-            .map(|b| b.length());
-        // Fill the 4-slot ring, then wrap: lengths must stay flat (grow-only reuse).
+        // Staging is CPU-only: BufPool stays empty until encode.
+        assert_eq!(metal.desc_translate.bufs.borrow().total_allocated(), 0);
+        // Fill several pending jobs, then drain: lengths must stay flat (grow-only reuse).
         for _ in 0..6 {
             assert!(metal.gpu_translate_descriptors(
                 &heap,
@@ -1229,18 +1341,6 @@ mod tests {
                 None,
             ));
         }
-        let bufs = metal.desc_translate.bufs.borrow();
-        assert_eq!(
-            bufs.pool_table.as_ref().map(|b| b.length()),
-            pool_len,
-            "pool_table must reuse the same MTLBuffer"
-        );
-        assert_eq!(bufs.ring.iter().flatten().count(), 4, "ring is fixed at 4");
-        for b in bufs.ring.iter().flatten() {
-            assert!(b.length() >= 8, "fallback ring entries sized for count");
-        }
-        drop(bufs);
-        // Drain pending so they never accumulate when a submit skips compute.
         let cb = metal
             .dev
             .newCommandQueue()
@@ -1252,9 +1352,14 @@ mod tests {
             metal.desc_translate.pending.borrow().is_empty(),
             "encode_desc_translate must clear pending"
         );
+        let allocated = metal.desc_translate.bufs.borrow().total_allocated();
+        assert!(
+            allocated > 0 && allocated < BUF_POOL_CEILING,
+            "pooled MTLBuffers must stay under 1 MiB (got {allocated})"
+        );
         metal.encode_desc_translate(&cb).unwrap();
         assert!(metal.desc_translate.pending.borrow().is_empty());
-        println!("desc_translate buffer reuse: pool stable, ring=4, pending drained");
+        println!("desc_translate buffer reuse: allocated={allocated}, pending drained");
     }
 
     #[test]
@@ -1452,6 +1557,12 @@ mod tests {
             BATCHES,
             "50 remirror stages must queue 50 Pending jobs before encode"
         );
+        // Staging must not have allocated any MTLBuffer yet (CPU Vec only).
+        assert_eq!(
+            metal.desc_translate.bufs.borrow().total_allocated(),
+            0,
+            "staging must not grow BufPool MTLBuffers"
+        );
 
         let stage_batches = |metal: &Metal| {
             let mut slot = 0usize;
@@ -1537,5 +1648,217 @@ mod tests {
         }
         let _ = pool_base;
         println!("desc_translate 50-batch coalesce: bit-exact ok");
+    }
+
+    /// 1,000 consecutive submits must keep BufPool under 1 MiB and use 4 distinct ring slots
+    /// so GPU CB N-1 never shares an indices MTLBuffer with CPU writing CB N.
+    #[test]
+    fn gpu_translate_1000_submits_stay_under_1mib_and_ring_4() {
+        let metal = Metal::new().expect("Metal device");
+        let queue = metal.dev.newCommandQueue().expect("queue");
+        let (pool_host, pool_base) = metal.host_buffer(4096).expect("pool");
+        let pool_entry = PoolMapEntry {
+            title_va: 0x0000_9000_0000,
+            len: 4096,
+            metal_gpu_va: pool_host.buf.gpuAddress(),
+        };
+        const HEAP: usize = 256;
+        let heap = metal
+            .create_heap(HeapKind::Resource, HEAP)
+            .expect("heap");
+        let (raw_buf, raw_ptr) = metal.host_buffer(HEAP * RAW_SLOT).expect("raw");
+        // SAFETY: exclusive host buffer before encode.
+        let raw_bytes = unsafe { std::slice::from_raw_parts_mut(raw_ptr, HEAP * RAW_SLOT) };
+        for slot in 0..HEAP {
+            let title_va = pool_entry.title_va + (slot as u64) * 16;
+            write_raw_slot(raw_bytes, slot, encode_cbv(title_va, 32));
+        }
+        let _ = (pool_host, pool_base);
+
+        let mut peak = 0usize;
+        let mut seen_ptrs = std::collections::HashSet::new();
+        let mut in_flight: Vec<(Retained<ProtocolObject<dyn MTLCommandBuffer>>, usize, usize)> =
+            Vec::new();
+
+        for n in 0..1000u32 {
+            // Several remirror batches per submit (coalesce path), CPU-only staging.
+            for b in 0..8u32 {
+                let indices: Vec<u32> = (0..32).map(|i| (b * 32 + i) % HEAP as u32).collect();
+                let mut mask = Vec::new();
+                assert!(metal.gpu_translate_descriptors(
+                    &heap,
+                    &raw_buf,
+                    0,
+                    GpuDescSlots::Indices(&indices),
+                    &[pool_entry],
+                    &mut mask,
+                    false,
+                    None,
+                ));
+            }
+            let before_encode = metal.desc_translate.bufs.borrow().total_allocated();
+            if n > 0 {
+                assert_eq!(
+                    before_encode, peak,
+                    "submit {n}: staging must not grow BufPool (peak={peak}, now={before_encode})"
+                );
+            }
+
+            let cb = queue.commandBuffer().expect("cb");
+            // Snapshot the indices ring slot about to be written (pre-rotate index).
+            let write_slot = metal.desc_translate.bufs.borrow().indices_ring_i % 4;
+            metal.encode_desc_translate(&cb).unwrap();
+            assert!(metal.desc_translate.pending.borrow().is_empty());
+            let ptrs = metal.desc_translate.bufs.borrow().indices_ring_ptrs();
+            let allocated = metal.desc_translate.bufs.borrow().total_allocated();
+            peak = peak.max(allocated);
+            assert!(
+                allocated < BUF_POOL_CEILING,
+                "submit {n}: BufPool {allocated} bytes exceeds 1 MiB ceiling"
+            );
+            for &p in &ptrs {
+                if p != 0 {
+                    seen_ptrs.insert(p);
+                }
+            }
+            // Across 4 in-flight CBs, the indices MTLBuffer written for each submission must
+            // be a distinct ring slot so CPU writing CB N never races GPU reading CB N-1.
+            if in_flight.len() >= 3 {
+                let mut live_slots = Vec::new();
+                for &(_, slot, ptr) in in_flight.iter().rev().take(3) {
+                    live_slots.push((slot, ptr));
+                }
+                live_slots.push((write_slot, ptrs[write_slot]));
+                let unique_ptrs: std::collections::HashSet<_> =
+                    live_slots.iter().map(|&(_, p)| p).filter(|&p| p != 0).collect();
+                let unique_slots: std::collections::HashSet<_> =
+                    live_slots.iter().map(|&(s, _)| s).collect();
+                assert_eq!(
+                    unique_slots.len(),
+                    live_slots.len(),
+                    "submit {n}: in-flight writes must use distinct ring indices, got {live_slots:?}"
+                );
+                assert_eq!(
+                    unique_ptrs.len(),
+                    live_slots.len(),
+                    "submit {n}: in-flight writes must use distinct MTLBuffers, got {live_slots:?}"
+                );
+            }
+            cb.commit();
+            in_flight.push((cb, write_slot, ptrs[write_slot]));
+            while in_flight.len() > 4 {
+                let (old, _, _) = in_flight.remove(0);
+                old.waitUntilCompleted();
+            }
+        }
+        for (cb, _, _) in in_flight {
+            cb.waitUntilCompleted();
+            assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "{:?}", cb.error());
+        }
+        let final_alloc = metal.desc_translate.bufs.borrow().total_allocated();
+        assert!(
+            final_alloc < BUF_POOL_CEILING,
+            "final BufPool {final_alloc} exceeds 1 MiB"
+        );
+        assert!(
+            seen_ptrs.len() >= 4,
+            "expected 4 distinct indices ring MTLBuffers over 1000 submits, got {}",
+            seen_ptrs.len()
+        );
+        println!(
+            "desc_translate 1000-submit ceiling: peak={peak} final={final_alloc} ring_bufs={}",
+            seen_ptrs.len()
+        );
+    }
+
+    /// An out-of-bounds compact slot index must set fallback and leave out_heap untouched.
+    #[test]
+    fn gpu_translate_rejects_out_of_bounds_slot_without_writing_past_heap() {
+        let metal = Metal::new().expect("Metal device");
+        let translator = GpuDescTranslator::new(&metal.dev).expect("compile");
+        let queue = metal.dev.newCommandQueue().expect("queue");
+
+        const HEAP: usize = 8;
+        let (pool_host, pool_base) = metal.host_buffer(4096).expect("pool");
+        let pool_entry = PoolMapEntry {
+            title_va: 0x0000_A000_0000,
+            len: 4096,
+            metal_gpu_va: pool_host.buf.gpuAddress(),
+        };
+        let pool_buf = make_shared(&metal.dev, std::mem::size_of::<PoolMapEntry>());
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&pool_entry as *const PoolMapEntry).cast::<u8>(),
+                pool_buf.contents().as_ptr().cast::<u8>(),
+                std::mem::size_of::<PoolMapEntry>(),
+            );
+        }
+        let raw = make_shared(&metal.dev, HEAP * RAW_SLOT);
+        let out = make_shared(&metal.dev, HEAP * ENTRY);
+        // One in-range CBV and one OOB slot index (far past the 8-entry heap).
+        let indices: [u32; 2] = [1, 0xFFFF_FF00];
+        let idx_buf = make_shared(&metal.dev, indices.len() * 4);
+        let mask = make_shared(&metal.dev, indices.len());
+        let sentinel = [0x1111_1111_1111_1111u64, 0x2222_2222_2222_2222, 0x3333_3333_3333_3333];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                indices.as_ptr().cast::<u8>(),
+                idx_buf.contents().as_ptr().cast::<u8>(),
+                indices.len() * 4,
+            );
+            let words =
+                std::slice::from_raw_parts_mut(out.contents().as_ptr().cast::<u64>(), HEAP * 3);
+            for i in 0..HEAP {
+                words[i * 3..i * 3 + 3].copy_from_slice(&sentinel);
+            }
+            // Poison a page past the heap so an OOB write would be detectable if the guard fails
+            // and somehow the buffer were larger — here we only check in-heap sentinels stay put.
+        }
+        let raw_bytes = buf_bytes_mut(&raw);
+        write_raw_slot(
+            raw_bytes,
+            1,
+            encode_cbv(pool_entry.title_va + 16, 32),
+        );
+
+        let cb = queue.commandBuffer().expect("cb");
+        translator.encode_translate(
+            &cb,
+            &raw,
+            0,
+            Some(&idx_buf),
+            0,
+            0,
+            indices.len() as u32,
+            &pool_buf,
+            1,
+            &out,
+            &mask,
+        );
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "{:?}", cb.error());
+
+        let mask_bytes = buf_bytes(&mask);
+        assert_eq!(mask_bytes[0], 0, "in-range slot must translate");
+        assert_eq!(mask_bytes[1], 1, "OOB slot must fallback without writing");
+
+        let ref_heap = metal.create_heap(HeapKind::Resource, HEAP).expect("ref");
+        let title = unsafe { pool_base.add(16) };
+        metal.write_buffer(&ref_heap, 1, &pool_host, title, 32);
+        let out_words = buf_words(&out);
+        let got = [out_words[1 * 3], out_words[1 * 3 + 1], out_words[1 * 3 + 2]];
+        assert_eq!(got, ref_heap.capture_descriptor(1).words);
+        // Every other heap slot must still hold the sentinel (no wild write).
+        for slot in [0usize, 2, 3, 4, 5, 6, 7] {
+            let got = [
+                out_words[slot * 3],
+                out_words[slot * 3 + 1],
+                out_words[slot * 3 + 2],
+            ];
+            assert_eq!(got, sentinel, "slot {slot} must stay untouched");
+        }
+        let _ = pool_base;
+        println!("desc_translate OOB slot guard: ok");
     }
 }
