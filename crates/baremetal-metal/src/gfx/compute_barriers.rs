@@ -51,12 +51,14 @@ fn full_scope() -> MTLBarrierScope {
     MTLBarrierScope::Buffers | MTLBarrierScope::Textures
 }
 
-/// Texture UAV / texture-capable bindless / all-writes → full scope; buffer-only bindless stays narrow.
+/// Texture UAV, bindless, all-writes, or pool-pair alias writes → full Buffers|Textures.
+/// Bindless/`buffer_only` still forces Textures: DXIL cannot prove placed-resource aliases.
 /// Title-memory (`has_root_buffers`) stays Buffers-scoped — never omit that barrier in hazards.
 fn access_forces_full_scope(access: &HeapAccess<'_>) -> bool {
     access.writes_textures
         || access.all_writes
-        || (access.all_stages != 0 && !access.buffer_only)
+        || access.all_stages != 0
+        || access.ranges.iter().any(|r| r.pool_pairs && r.writes)
 }
 
 /// One flag per emitted barrier: `true` → full L2 scope, `false` → buffer-only (Rules 3–4).
@@ -300,14 +302,37 @@ mod tests {
         assert!(!access_forces_full_scope(&access(false, false, 0, true)));
         assert!(access_forces_full_scope(&access(true, false, 0, false)));
         assert!(access_forces_full_scope(&access(false, true, 0, false)));
-        // Buffer-only bindless (heap_write_mask buffers only): no texture flush.
+        // Bindless may hit texture-aliased memory even when DXIL says buffer_only.
         let buffer_only_bindless = access(false, false, 1, true);
         assert!(buffer_only_bindless.buffer_only);
-        assert!(!access_forces_full_scope(&buffer_only_bindless));
-        // Texture-capable bindless still forces full Buffers|Textures.
+        assert!(access_forces_full_scope(&buffer_only_bindless));
         let mut tex_bindless = access(false, false, 1, false);
         tex_bindless.buffer_only = false;
         assert!(access_forces_full_scope(&tex_bindless));
+    }
+
+    #[test]
+    fn access_forces_full_scope_on_pool_pair_alias_writes() {
+        static POOL_WRITE: [HeapRange; 1] = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: true,
+            fragment: false,
+            pool_pairs: true,
+        }];
+        let mut alias = access(false, false, 0, true);
+        alias.ranges = &POOL_WRITE;
+        alias.buffer_only = true;
+        assert!(access_forces_full_scope(&alias));
+        static POOL_READ: [HeapRange; 1] = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: false,
+            fragment: false,
+            pool_pairs: true,
+        }];
+        alias.ranges = &POOL_READ;
+        assert!(!access_forces_full_scope(&alias));
     }
 
     #[test]

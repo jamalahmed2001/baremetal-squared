@@ -149,11 +149,14 @@ struct Wave {
     unknown: u16,
     /// Any buffer or texture write in this wave (descriptor flags and resolved spans).
     written_any: bool,
+    /// Any heap slot named a texture (UAV or SRV), including typed buffer+texture views.
+    touches_textures: bool,
 }
 
 /// Raw `[gpu,0,size]`, typed `[gpu,tex,len|(skip<<32)]`, or pure texture `[0,tex,_]`.
 fn push_descriptor_span(
     spans: &mut Vec<Access>,
+    touches_textures: &mut bool,
     resolve: impl Fn(u64, u64) -> Option<std::ops::Range<u64>>,
     gpu: u64,
     texture: u64,
@@ -164,9 +167,18 @@ fn push_descriptor_span(
         return None;
     }
     let byte_len = size & 0xffff_ffff;
-    if gpu == 0 {
-        // Pure texture UAV writes are untracked here; RO texture slots are residency-only.
-        return if texture != 0 && writes { None } else { Some(()) };
+    if texture != 0 {
+        *touches_textures = true;
+        // Texture UAV / typed write may alias a placed texture — fail closed (HEAP_UNKNOWN).
+        if writes {
+            return None;
+        }
+        if gpu == 0 {
+            // Pure RO texture SRV: residency only (Rule 1); still blocks joins with writers.
+            return Some(());
+        }
+    } else if gpu == 0 {
+        return Some(());
     }
     if byte_len != 0 {
         let span = resolve(gpu, byte_len)?;
@@ -208,10 +220,11 @@ impl Wave {
         {
             self.written_any = true;
         }
-        // Texture UAV waves stay unknown; RO texture SRVs are skipped in add_bound_views.
+        // Texture UAV waves stay unknown; RO texture SRVs still mark touches_textures.
         if access.writes_textures {
             self.unknown |= HEAP_UNKNOWN;
             self.written_any = true;
+            self.touches_textures = true;
         } else if self.add_bound_views(metal, d).is_none() {
             self.unknown |= HEAP_UNKNOWN;
         }
@@ -227,6 +240,11 @@ impl Wave {
         {
             return None;
         }
+        // Pool-pair spans are whole-heap aliases; a write through them can hit texture memory.
+        if access.ranges.iter().any(|r| r.pool_pairs && r.writes) {
+            self.touches_textures = true;
+            return None;
+        }
         let roots = d.root_heap_views.as_deref()?;
         let slots = access
             .ranges
@@ -237,7 +255,15 @@ impl Wave {
         for (index, writes) in slots.chain(roots.iter().copied()) {
             let heap = d.heaps.resource.filter(|h| index < h.count)?;
             let [gpu, texture, size] = heap.effective_argument_words(index)?;
-            push_descriptor_span(&mut self.spans, resolve, gpu, texture, size, writes)?;
+            push_descriptor_span(
+                &mut self.spans,
+                &mut self.touches_textures,
+                resolve,
+                gpu,
+                texture,
+                size,
+                writes,
+            )?;
         }
         // Joining waves can move the next wave's gate reads before earlier dispatches.
         for (buffer, at, len) in d
@@ -248,6 +274,7 @@ impl Wave {
         {
             push_descriptor_span(
                 &mut self.spans,
+                &mut self.touches_textures,
                 resolve,
                 metal.gpu_address(buffer, at),
                 0,
@@ -259,6 +286,13 @@ impl Wave {
     }
 
     fn can_join(&self, next: &Self) -> bool {
+        // Buffer UAV ↔ texture SRV/UAV can alias via placed resources; fail closed whenever
+        // either wave writes and either wave touches a texture.
+        if (self.written_any || next.written_any)
+            && (self.touches_textures || next.touches_textures)
+        {
+            return false;
+        }
         // Rule 1: pure RAR only when no title-memory WHOLE_BUFFER (page-table stores are invisible).
         if (self.unknown | next.unknown) & WHOLE_BUFFER == 0
             && !self.written_any
@@ -453,12 +487,14 @@ fn plan_waves<T: Copy>(
             prior.spans.append(&mut next.spans);
             prior.unknown |= next.unknown;
             prior.written_any |= next.written_any;
+            prior.touches_textures |= next.touches_textures;
         } else {
             std::mem::swap(&mut prior, &mut next);
         }
         next.spans.clear();
         next.unknown = 0;
         next.written_any = false;
+        next.touches_textures = false;
         start = end;
     }
     dropped
@@ -580,6 +616,16 @@ mod tests {
         synthetic: &[usize],
         accesses: &[(Access, u16)],
     ) -> (u64, Vec<BarrierBefore>) {
+        check_tex(mode, boundaries, synthetic, accesses, &[])
+    }
+
+    fn check_tex(
+        mode: DependencyMode,
+        boundaries: &[BarrierBefore],
+        synthetic: &[usize],
+        accesses: &[(Access, u16)],
+        touches_textures: &[usize],
+    ) -> (u64, Vec<BarrierBefore>) {
         let mut active: Vec<_> = boundaries.iter().copied().enumerate().collect();
         let synthetic: Vec<_> = synthetic.iter().map(|&index| (index, 0)).collect();
         let dropped = plan_waves(mode, &mut active, &synthetic, false, |wave, index| {
@@ -592,6 +638,8 @@ mod tests {
             wave.written_any |= access.writes
                 || access.title_memory
                 || unknown & (ALL_WRITES | RAW_BINDLESS | WHOLE_BUFFER) != 0
+                || (unknown & HEAP_UNKNOWN != 0 && access.writes);
+            wave.touches_textures |= touches_textures.contains(&index)
                 || (unknown & HEAP_UNKNOWN != 0 && access.writes);
         });
         (
@@ -770,6 +818,7 @@ mod tests {
             spans: vec![a],
             unknown: 0,
             written_any: a.writes,
+            touches_textures: false,
         };
         let mut history = History::default();
         let write = span(100, 120, true);
@@ -843,16 +892,131 @@ mod tests {
     fn push_descriptor_span_skips_readonly_textures_and_resolves_typed_buffers() {
         let resolve = |gpu: u64, len: u64| Some(gpu..gpu + len);
         let mut spans = Vec::new();
-        assert!(push_descriptor_span(&mut spans, resolve, 0, 0xabc, 0, false).is_some());
+        let mut tex = false;
+        assert!(push_descriptor_span(&mut spans, &mut tex, resolve, 0, 0xabc, 0, false).is_some());
         assert!(spans.is_empty());
-        assert!(push_descriptor_span(&mut spans, resolve, 0, 0xabc, 0, true).is_none());
-        assert!(push_descriptor_span(&mut spans, resolve, 0x1100, 0, 64, true).is_some());
+        assert!(tex);
+        tex = false;
+        assert!(push_descriptor_span(&mut spans, &mut tex, resolve, 0, 0xabc, 0, true).is_none());
+        assert!(tex);
+        tex = false;
+        assert!(push_descriptor_span(&mut spans, &mut tex, resolve, 0x1100, 0, 64, true).is_some());
         assert_eq!(spans, vec![span(0x1100, 0x1140, true)]);
+        assert!(!tex);
         spans.clear();
         let meta = 64u64 | (3u64 << 32);
-        assert!(push_descriptor_span(&mut spans, resolve, 0x1100, 0xdead, meta, false).is_some());
+        assert!(
+            push_descriptor_span(&mut spans, &mut tex, resolve, 0x1100, 0xdead, meta, false)
+                .is_some()
+        );
         assert_eq!(spans, vec![span(0x1100, 0x1140, false)]);
-        assert!(push_descriptor_span(&mut spans, resolve, 0x1100, 0, u64::from(u32::MAX) + 1, false).is_none());
+        assert!(tex);
+        // Typed buffer+texture UAV write: fail closed (placed-resource alias).
+        tex = false;
+        assert!(
+            push_descriptor_span(&mut spans, &mut tex, resolve, 0x1100, 0xdead, meta, true)
+                .is_none()
+        );
+        assert!(tex);
+        assert!(
+            push_descriptor_span(
+                &mut spans,
+                &mut tex,
+                resolve,
+                0x1100,
+                0,
+                u64::from(u32::MAX) + 1,
+                false
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn exact_hazards_keep_barrier_when_buffer_write_aliases_texture_read() {
+        let writer = Wave {
+            spans: vec![span(100, 164, true)],
+            unknown: 0,
+            written_any: true,
+            touches_textures: false,
+        };
+        let tex_read = Wave {
+            spans: vec![span(200, 264, false)],
+            unknown: 0,
+            written_any: false,
+            touches_textures: true,
+        };
+        assert!(!writer.can_join(&tex_read));
+        let tex_write = Wave {
+            spans: vec![span(100, 164, true)],
+            unknown: 0,
+            written_any: true,
+            touches_textures: true,
+        };
+        let buf_read = Wave {
+            spans: vec![span(200, 264, false)],
+            unknown: 0,
+            written_any: false,
+            touches_textures: false,
+        };
+        assert!(!tex_write.can_join(&buf_read));
+        let ro_a = Wave {
+            spans: vec![span(100, 164, false)],
+            unknown: 0,
+            written_any: false,
+            touches_textures: true,
+        };
+        let ro_b = Wave {
+            spans: vec![span(100, 200, false)],
+            unknown: 0,
+            written_any: false,
+            touches_textures: true,
+        };
+        assert!(ro_a.can_join(&ro_b), "pure RO texture waves still join");
+
+        // Writer: buffer UAV only. Reader: texture SRV (different heap slot / view alias).
+        let baseline = [None, Title];
+        assert_eq!(
+            check_tex(
+                DependencyMode::Elide,
+                &baseline,
+                &[1],
+                &[
+                    (span(100, 164, true), 0),
+                    (span(200, 264, false), 0),
+                ],
+                &[1], // next wave touches textures
+            ),
+            (0, baseline.to_vec())
+        );
+        // Symmetric: texture-touching writer then buffer reader.
+        assert_eq!(
+            check_tex(
+                DependencyMode::Elide,
+                &baseline,
+                &[1],
+                &[
+                    (span(100, 164, true), 0),
+                    (span(200, 264, false), 0),
+                ],
+                &[0],
+            ),
+            (0, baseline.to_vec())
+        );
+        // Pure RO texture waves still join (Rule 1).
+        assert_eq!(
+            check_tex(
+                DependencyMode::Elide,
+                &baseline,
+                &[1],
+                &[
+                    (span(100, 164, false), 0),
+                    (span(100, 200, false), 0),
+                ],
+                &[0, 1],
+            ),
+            (1, vec![None, None])
+        );
     }
 
     #[test]
