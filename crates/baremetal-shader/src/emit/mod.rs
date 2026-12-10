@@ -691,6 +691,25 @@ pub struct Options {
     pub merged_draws: bool,
 }
 
+/// `BAREMETAL_TRACE_TRANSLATE_STEPS=1`: each step of a translation (structure, resources, every
+/// lowering and retry of [`emit_kept`]'s chain) on stderr with its wall time and outcome, indented
+/// by nesting; `[dead lanes]` marks the demanded-lanes retry. A diagnostic: it changes no output.
+fn step<T, E: std::fmt::Display>(name: &str, f: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    thread_local! { static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_TRACE_TRANSLATE_STEPS")) {
+        return f();
+    }
+    let depth = DEPTH.replace(DEPTH.get() + 1);
+    let t = std::time::Instant::now();
+    let r = f();
+    DEPTH.set(depth);
+    let dead = if lower::DEAD_LANES.get() { " [dead lanes]" } else { "" };
+    let how = match &r { Ok(_) => "ok".to_string(), Err(e) => format!("refused: {e}") };
+    eprintln!("translate step {:indent$}{name}{dead}: {:.0} ms, {how}", "", t.elapsed().as_secs_f64() * 1e3, indent = depth * 2);
+    r
+}
+
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container, without write marks.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -813,6 +832,12 @@ struct EmitFailure {
     unmade_mask_join: bool,
 }
 
+impl std::fmt::Display for EmitFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
 impl From<ShaderError> for EmitFailure {
     fn from(error: ShaderError) -> Self {
         let unmade_mask_join = is_unmade_mask_join(&error);
@@ -857,21 +882,21 @@ fn translate_kept(container: &[u8], options: Options, keep: Option<&lower::KeptO
     }
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
-    let (p, st) = crate::range::build_with_thread_counts(
+    let (p, st) = step("structure", || crate::range::build_with_thread_counts(
         &native.patched_code(),
         native.wave64,
         native.vgprs,
         options.thread_counts && native.stage == HwStage::Cs,
-    )?;
+    ))?;
     let guessed = graphics::is_guessed(&c);
     let computed_buffers =
         (guessed || native.stage == HwStage::Cs) && options.zero_copy_memory;
     let emit = |st: Result<structure::Structured, ShaderError>| -> Result<HostShader, EmitFailure> {
-        let res = resource::track_graphics(
+        let res = step("resources", || resource::track_graphics(
             &p, &native.layout, native.stage, st.as_ref().ok(), computed_buffers,
-        )?;
+        ))?;
         let io = io::raise_graphics(&p, &native, guessed)?;
-        emit_kept(&c, &native, &p, &st?, &io, &res, options, keep, fit)
+        step("emit", || emit_kept(&c, &native, &p, &st?, &io, &res, options, keep, fit))
     };
     let result = emit(st);
     if native.stage == HwStage::Ms
@@ -1412,8 +1437,10 @@ fn emit_fast(
     };
     let guessed = graphics::is_guessed(c);
     // `BAREMETAL_HW_RT=safe`/`2` selects find_bvh_walks sites (TLS also set by tests).
-    let first = lower::bvh::with_hw_rt_safe_sites(lower::bvh::hw_rt_safe_env(), || {
-        lower::lower_graphics_pruned(&parts(st, res), guessed, keep, options)
+    let first = step("lower", || {
+        lower::bvh::with_hw_rt_safe_sites(lower::bvh::hw_rt_safe_env(), || {
+            lower::lower_graphics_pruned(&parts(st, res), guessed, keep, options)
+        })
     });
     let l = match first {
         // A console wave the host splits needs both halves at each group
@@ -1612,6 +1639,11 @@ mod tests {
         const NOT_TRANSLATION: &[&str] = &[
             "BAREMETAL_SHADER_LOOP_LIMIT",
             "BAREMETAL_TRACE_CONSOLE_FLOW",
+            "BAREMETAL_TRACE_TRANSLATE_STEPS",
+            "BAREMETAL_NO_DEAD_EDGE_MEMO",
+            "BAREMETAL_MSC_DYLIB",
+            "BAREMETAL_PAIRED_MAX_VGPRS",
+            "BAREMETAL_HW_RT",
             "BAREMETAL_WARP",
             "BAREMETAL_PC_DXC",
             "BAREMETAL_DXIL",

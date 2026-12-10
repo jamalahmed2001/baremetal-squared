@@ -255,6 +255,8 @@ thread_local! {
     /// Reads of a kept value with no DXIL form in this thread's last lowering, which read 0
     /// ([`Lower::write_placed`]).
     pub(super) static KEPT_ZEROS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Searches [`Lower::dead_on_edge_from`] made on this thread (its memo's misses).
+    pub(super) static DEAD_EDGE_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(any(test, all(windows, feature = "host")))]
@@ -383,10 +385,12 @@ fn lower_program_with(
     // Descriptor dwords of a CBV read as data come from the view address table: asked for when
     // the first try is refused for one, so programs that never read them keep their code.
     let mut table_words = false;
+    let dead_edges = std::rc::Rc::default();
     loop {
         #[cfg(test)]
         PASSES.set(PASSES.get() + 1);
         let mut lower = Lower::new(parts, &bad, console, guessed, keep, !matches!(flow, Flow::Host | Flow::Native32), options.particle_local_waves);
+        lower.dead_edges = std::rc::Rc::clone(&dead_edges);
         lower.split_lds_schedule = lower.synchronized && matches!(flow, Flow::SplitLdsRetry);
         lower.barrier_fence = options.barrier_fence;
         lower.lds_bounds = options.lds_bounds;
@@ -604,6 +608,26 @@ fn stale_ok(why: Why) -> bool {
 thread_local! {
     /// [`stale_joins`] for the test running on this thread.
     pub(crate) static STALE_JOINS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`Lower::dead_on_edge_from`]'s answers by its arguments (block, edge, register, `bits`, slot).
+type DeadEdges = HashMap<(usize, usize, Reg, bool, Option<u32>), bool>;
+
+/// Whether [`Lower::dead_on_edge_from`] keeps its answers for the lowering's later passes
+/// (`BAREMETAL_NO_DEAD_EDGE_MEMO=1` searches every time, as before).
+fn dead_edge_memo() -> bool {
+    #[cfg(test)]
+    if let Some(on) = DEAD_EDGE_MEMO.get() {
+        return on;
+    }
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*OFF.get_or_init(|| baremetal_core::env_on("BAREMETAL_NO_DEAD_EDGE_MEMO"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`dead_edge_memo`] for the test running on this thread.
+    static DEAD_EDGE_MEMO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 fn prove_descriptor_relays() -> bool {
@@ -903,6 +927,11 @@ struct Lower<'a> {
     balloting: Set<Value>,
     /// Block writing each value.
     def_block: Map<Value, usize>,
+    /// [`Self::dead_on_edge_from`]'s answers by its arguments, shared by the passes of one
+    /// `lower_program_with`: the search reads only what no pass changes (the program, its
+    /// structure and resources, the flow, the block order `run` sets first), and each pass asks
+    /// the same edges again (a refused lockstep program asked 5,074 times for 548 edges).
+    dead_edges: std::rc::Rc<std::cell::RefCell<DeadEdges>>,
     /// IR block being lowered.
     cur_ir: usize,
     here: usize,
@@ -1883,6 +1912,7 @@ impl<'a> Lower<'a> {
                         .chain(block.phis.iter().map(move |phi| (phi.value, b)))
                 })
                 .collect(),
+            dead_edges: Default::default(),
             cur_ir: 0,
             here: 0,
             sections: HashMap::new(),
@@ -20079,7 +20109,27 @@ impl<'a> Lower<'a> {
         if bits && !DEAD_LANES.get() {
             return false;
         }
-        if self.console_cf { return false; }
+        // Console flow does not use this proof; gate before the memo so a host-flow pass's
+        // answers are not reused after `lower_program_with` retries with `console_cf`.
+        if self.console_cf {
+            return false;
+        }
+        if !dead_edge_memo() {
+            return self.dead_on_edge_search(b, n, reg, bits, slot);
+        }
+        let key = (b, n, reg, bits, slot);
+        if let Some(&dead) = self.dead_edges.borrow().get(&key) {
+            return dead;
+        }
+        let dead = self.dead_on_edge_search(b, n, reg, bits, slot);
+        self.dead_edges.borrow_mut().insert(key, dead);
+        dead
+    }
+
+    /// [`Self::dead_on_edge_from`] without its memo.
+    fn dead_on_edge_search(&self, b: usize, n: usize, reg: Reg, bits: bool, slot: Option<u32>) -> bool {
+        #[cfg(test)]
+        DEAD_EDGE_SEARCHES.set(DEAD_EDGE_SEARCHES.get() + 1);
         let p = self.x.p;
         let st = self.x.st;
         // Values computed from the stale one on some path followed.
@@ -25232,6 +25282,25 @@ mod tests {
             slot: 0,
         });
         (layout, used)
+    }
+
+    /// The passes of one lowering ask the same join edges again: the dead-value search answers
+    /// each once (`Lower::dead_edges`), and the program is the one made without the memo.
+    #[test]
+    fn a_lowerings_passes_search_each_dead_edge_once() {
+        use crate::resource::tests::WATERFALL_JOINED_MIXED_WAVE32;
+        let lowered = |memo: bool| {
+            super::DEAD_EDGE_MEMO.set(Some(memo));
+            super::DEAD_EDGE_SEARCHES.set(0);
+            let (layout, used) = texture_and_uav_tables();
+            let l = lower_wave(WATERFALL_JOINED_MIXED_WAVE32, layout, used, false).unwrap();
+            super::DEAD_EDGE_MEMO.set(None);
+            (l.dxil, super::DEAD_EDGE_SEARCHES.get())
+        };
+        let (with, searched) = lowered(true);
+        let (without, searched_without) = lowered(false);
+        assert!(with == without, "the memo changed the program");
+        assert!(searched < searched_without, "{searched} searches with the memo, {searched_without} without");
     }
 
     #[test]
