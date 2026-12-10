@@ -4598,6 +4598,29 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     return;
                 }
             }
+            // Stamped ring slot overwritten with zeros / foreign: skip classify_miss_kind.
+            if is_zero_record(&record) {
+                quick.push((
+                    index,
+                    record,
+                    Quick::Nothing {
+                        kind: Nothing::Empty,
+                        words: Some(([0; 8], 0)),
+                    },
+                ));
+                return;
+            }
+            if !crate::descriptor::is_view_record(record) {
+                quick.push((
+                    index,
+                    record,
+                    Quick::Nothing {
+                        kind: Nothing::Foreign,
+                        words: Some(([0; 8], 0)),
+                    },
+                ));
+                return;
+            }
             let kind = self.classify_miss_kind(
                 heap,
                 index,

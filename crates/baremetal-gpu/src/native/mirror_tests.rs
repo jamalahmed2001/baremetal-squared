@@ -2521,6 +2521,83 @@ fn classify_changes_guest_loaded_matches_classify_changes() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn classify_guest_loaded_fast_path_zero_and_foreign_overwrite() {
+    // Stamped slot → zeros/foreign: same Empty/Foreign + mirrored/null_slots as classify_miss_kind.
+    use crate::descriptor::{View, record_with_guest};
+    const N: usize = 8;
+    let mut records = [[0u32; 8]; N];
+    let (mut host, heap) = guest_test_heap(&mut records);
+    host.guest_mode = PrepMode::On;
+    host.dense_entries = true;
+    host.fast_buffers = true;
+    host.quick_run = quick_run::Switch::new(PrepMode::On);
+
+    let key = 0x801;
+    host.register_texture(key, &Rc::new(13));
+    // CPU-owned stamps (guest=false → no guest check word → not guest-claimed).
+    record_with_guest(heap.start, View::Shader(key, None), false);
+    record_with_guest(heap.start + 32, View::Shader(key, None), false);
+    record_with_guest(heap.start + 64, View::Constant(0x7000_0100, 64), false);
+    record_with_guest(heap.start + 96, View::Constant(0x7000_0140, 64), false);
+    records[4][..3].copy_from_slice(&[0xDEAD_BEEF, 1, 2]);
+    records[5][..3].copy_from_slice(&[0xCAFE_BABE, 3, 4]);
+
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    let binding = Binding {
+        table_entries: vec![(0, N)],
+        ..Binding::default()
+    };
+    host.remirror_tables(&roots, Some(&binding));
+    for i in 0..4 {
+        assert!(
+            heap.mirrored.borrow().contains_key(&i),
+            "slot {i} must be stamped before overwrite"
+        );
+    }
+
+    // Overwrite stamped slots: 0,2 → zeros; 1,3 → foreign (stamps.contains_fast still true).
+    records[0] = [0; 8];
+    records[2] = [0; 8];
+    records[1] = [0; 8];
+    records[1][..3].copy_from_slice(&[0x1111_2222, 0x3333_4444, 0x5555_6666]);
+    records[3] = [0; 8];
+    records[3][..3].copy_from_slice(&[0xABCD_EF01, 0x2345_6789, 0xDEAD_F00D]);
+
+    let (quick, _, _) = host.classify_guest_span_for_test(&heap, N, true);
+    let kinds: std::collections::BTreeMap<usize, String> =
+        quick.into_iter().map(|(i, _, k)| (i, k)).collect();
+    for &i in &[0usize, 2] {
+        let k = kinds.get(&i).unwrap_or_else(|| panic!("slot {i} missing from quick"));
+        assert!(
+            k.contains("Empty"),
+            "slot {i} zero overwrite → Empty, got {k}"
+        );
+    }
+    for &i in &[1usize, 3] {
+        let k = kinds.get(&i).unwrap_or_else(|| panic!("slot {i} missing from quick"));
+        assert!(
+            k.contains("Foreign"),
+            "slot {i} foreign overwrite → Foreign, got {k}"
+        );
+    }
+
+    host.clean_tables.invalidate(heap.start, 0, N);
+    host.bust_seen_tables();
+    host.remirror_tables(&roots, Some(&binding));
+    for i in 0..4 {
+        assert!(
+            !heap.mirrored.borrow().contains_key(&i),
+            "slot {i}: Empty/Foreign must clear MirrorStamp"
+        );
+        assert!(
+            heap.null_slots.borrow().is_set(i),
+            "slot {i}: Empty/Foreign must set null_slots"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn parallel_remirror_prefilter_matches_serial_classify() {
     use crate::descriptor::{View, record_with_guest};
     use super::remirror_pool;
