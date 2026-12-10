@@ -107,16 +107,33 @@ const TEXTURE_MIN_LOD_CLAMP: u32 = 1 << 2;
 /// `IRCompatibilityFlagSamplerLODBias`: samples add the LOD bias a sampler entry carries
 /// (`IRDescriptorTableSetSampler`'s `lodBias`). Without it the converter ignores it.
 const SAMPLER_LOD_BIAS: u32 = 1 << 3;
-/// `IRCompatibilityFlagSampleNaNToZero` (cleared by `BAREMETAL_METAL_FAST_IR=1` when present).
+/// `IRCompatibilityFlagSampleNaNToZero` (cleared by `BAREMETAL_METAL_FAST_IR=1` / `safe` when present).
 const SAMPLE_NAN_TO_ZERO: u32 = 1 << 5;
-/// Bits `BAREMETAL_METAL_FAST_IR=1` clears from the default compatibility mask.
+/// Bits `BAREMETAL_METAL_FAST_IR=1` clears (includes bounds-check — unsafe for Apple 7/8/9 geometry).
 const FAST_IR_CLEAR: u32 = BOUNDS_CHECK | SAMPLE_NAN_TO_ZERO;
+/// Bits `BAREMETAL_METAL_FAST_IR=safe` / `2` clears: Apple 9 handles LOD bias / NaN-to-zero natively;
+/// bounds-check stays on so OOB mesh/vertex reads cannot return garbage vertices.
+const FAST_IR_SAFE_CLEAR: u32 = SAMPLE_NAN_TO_ZERO | SAMPLER_LOD_BIAS;
 
-/// `BAREMETAL_METAL_FAST_IR=1`: strip bounds-check and sample-NaN-to-zero from MSC compat flags
-/// (−4.1 ms GPU on M1 Max in the metal-bridge probe). Default off.
-fn metal_fast_ir() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_METAL_FAST_IR").as_deref() == Ok("1"))
+/// `BAREMETAL_METAL_FAST_IR` mode. Default off (`0` / unset).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FastIrMode {
+    /// Unset / `0`: today's default compatibility mask.
+    Off,
+    /// `1`: strip bounds-check and sample-NaN-to-zero (−4.1 ms GPU; black bunk shards on Apple 9).
+    Full,
+    /// `safe` / `2`: keep bounds-check; strip only Apple9-safe redundant flags.
+    Safe,
+}
+
+/// `BAREMETAL_METAL_FAST_IR`: `1` = full, `safe`/`2` = Apple9-safe, else off. Default off.
+fn metal_fast_ir() -> FastIrMode {
+    static MODE: std::sync::OnceLock<FastIrMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("BAREMETAL_METAL_FAST_IR").as_deref() {
+        Ok("1") => FastIrMode::Full,
+        Ok("safe" | "2") => FastIrMode::Safe,
+        _ => FastIrMode::Off,
+    })
 }
 
 /// `BAREMETAL_METAL_MSC_FLAGS=<u32>` (hex `0x…` or decimal): exact `IRCompilerSetCompatibilityFlags`
@@ -140,12 +157,24 @@ fn metal_msc_flags() -> Option<u32> {
 /// Resolve the converter compatibility flags. `custom` is set when `BAREMETAL_METAL_FAST_IR` or
 /// `BAREMETAL_METAL_MSC_FLAGS` altered the default — those conversions must enter the IR disk
 /// cache under a distinct key so they never collide with today's libraries.
-pub(crate) fn resolve_compat_flags(bounds_checked: bool, fast_ir: bool, msc_flags: Option<u32>) -> (u32, bool) {
-    let mut flags = (if bounds_checked { BOUNDS_CHECK } else { 0 }) | TEXTURE_MIN_LOD_CLAMP | SAMPLER_LOD_BIAS;
+pub(crate) fn resolve_compat_flags(
+    bounds_checked: bool,
+    fast_ir: FastIrMode,
+    msc_flags: Option<u32>,
+) -> (u32, bool) {
+    let mut flags =
+        (if bounds_checked { BOUNDS_CHECK } else { 0 }) | TEXTURE_MIN_LOD_CLAMP | SAMPLER_LOD_BIAS;
     let mut custom = false;
-    if fast_ir {
-        flags &= !FAST_IR_CLEAR;
-        custom = true;
+    match fast_ir {
+        FastIrMode::Off => {}
+        FastIrMode::Full => {
+            flags &= !FAST_IR_CLEAR;
+            custom = true;
+        }
+        FastIrMode::Safe => {
+            flags &= !FAST_IR_SAFE_CLEAR;
+            custom = true;
+        }
     }
     if let Some(mask) = msc_flags {
         flags = mask;
@@ -1090,9 +1119,17 @@ fn setup_parts<'a>(
 }
 
 /// Tag included in the IR disk cache key when FAST_IR / MSC_FLAGS customized the mask.
-fn compat_cache_tag(bounds_checked: bool, fast_ir: bool, msc_flags: Option<u32>) -> Option<String> {
+fn compat_cache_tag(
+    bounds_checked: bool,
+    fast_ir: FastIrMode,
+    msc_flags: Option<u32>,
+) -> Option<String> {
     let (flags, custom) = resolve_compat_flags(bounds_checked, fast_ir, msc_flags);
-    custom.then(|| format!("msc-flags {flags:#x}"))
+    custom.then(|| match fast_ir {
+        // Isolate safe Apple9 keys from full fast-ir even if a future mask collided numerically.
+        FastIrMode::Safe if msc_flags.is_none() => format!("msc-flags-safe {flags:#x}"),
+        _ => format!("msc-flags {flags:#x}"),
+    })
 }
 
 /// The cache key of [`Msc::convert_with`]'s library: `unaligned_typed` is
@@ -1221,40 +1258,103 @@ mod tests {
 
     #[test]
     fn msc_compat_flags_fast_ir_and_override() {
-        let default = resolve_compat_flags(true, false, None);
+        let default = resolve_compat_flags(true, FastIrMode::Off, None);
         assert_eq!(
             default,
             (BOUNDS_CHECK | TEXTURE_MIN_LOD_CLAMP | SAMPLER_LOD_BIAS, false),
             "default mask matches today's IRCompilerSetCompatibilityFlags"
         );
         assert_eq!(
-            resolve_compat_flags(false, false, None),
+            resolve_compat_flags(false, FastIrMode::Off, None),
             (TEXTURE_MIN_LOD_CLAMP | SAMPLER_LOD_BIAS, false)
         );
 
-        let (fast, custom) = resolve_compat_flags(true, true, None);
+        let (fast, custom) = resolve_compat_flags(true, FastIrMode::Full, None);
         assert!(custom);
-        assert_eq!(fast & BOUNDS_CHECK, 0, "FAST_IR strips BOUNDS_CHECK");
-        assert_eq!(fast & SAMPLE_NAN_TO_ZERO, 0, "FAST_IR strips SAMPLE_NAN_TO_ZERO when present");
+        assert_eq!(fast & BOUNDS_CHECK, 0, "FAST_IR=1 strips BOUNDS_CHECK");
+        assert_eq!(
+            fast & SAMPLE_NAN_TO_ZERO,
+            0,
+            "FAST_IR=1 strips SAMPLE_NAN_TO_ZERO when present"
+        );
         assert_eq!(fast, TEXTURE_MIN_LOD_CLAMP | SAMPLER_LOD_BIAS);
 
-        let (exact, custom) = resolve_compat_flags(true, true, Some(0x4));
+        let (exact, custom) = resolve_compat_flags(true, FastIrMode::Full, Some(0x4));
         assert!(custom);
         assert_eq!(exact, 0x4, "MSC_FLAGS sets the exact mask over FAST_IR");
 
         let (dxil, layout, id) = (&b"dxil"[..], "None", "/x/converter 1 t");
         let default_key = library_key(dxil, None, layout, false, false, None, id, true);
-        let tag = compat_cache_tag(true, true, None).expect("FAST_IR is custom");
+        let tag = compat_cache_tag(true, FastIrMode::Full, None).expect("FAST_IR is custom");
         let mut parts = setup_parts(false, false, None, Some(tag.as_bytes()));
         parts.extend([dxil, b"", layout.as_bytes(), id.as_bytes()]);
         let fast_key = crate::disk::key(&parts);
         assert_ne!(default_key, fast_key, "FAST_IR must not share the default IR disk cache key");
 
-        let tag = compat_cache_tag(true, false, Some(0x4)).expect("MSC_FLAGS is custom");
+        let tag = compat_cache_tag(true, FastIrMode::Off, Some(0x4)).expect("MSC_FLAGS is custom");
         let mut parts = setup_parts(false, false, None, Some(tag.as_bytes()));
         parts.extend([dxil, b"", layout.as_bytes(), id.as_bytes()]);
         assert_ne!(default_key, crate::disk::key(&parts));
-        assert_eq!(compat_cache_tag(true, false, None), None, "default leaves the cache key alone");
+        assert_eq!(
+            compat_cache_tag(true, FastIrMode::Off, None),
+            None,
+            "default leaves the cache key alone"
+        );
+    }
+
+    /// `BAREMETAL_METAL_FAST_IR=safe` / `2`: keep BOUNDS_CHECK, strip only Apple9-safe redundant
+    /// flags, and isolate the IR disk cache key from both default and full fast-ir.
+    #[test]
+    fn msc_compat_flags_safe_apple9_fast_ir() {
+        let (safe, custom) = resolve_compat_flags(true, FastIrMode::Safe, None);
+        assert!(custom);
+        assert_eq!(
+            safe & BOUNDS_CHECK,
+            BOUNDS_CHECK,
+            "safe fast-ir must keep BOUNDS_CHECK for solid geometry"
+        );
+        assert_eq!(
+            safe & SAMPLER_LOD_BIAS,
+            0,
+            "safe fast-ir strips SAMPLER_LOD_BIAS (Apple9-native)"
+        );
+        assert_eq!(
+            safe & SAMPLE_NAN_TO_ZERO,
+            0,
+            "safe fast-ir strips SAMPLE_NAN_TO_ZERO when present"
+        );
+        assert_eq!(safe, BOUNDS_CHECK | TEXTURE_MIN_LOD_CLAMP);
+
+        let (full, _) = resolve_compat_flags(true, FastIrMode::Full, None);
+        assert_ne!(safe, full, "safe and full fast-ir must differ");
+
+        let (exact, _) = resolve_compat_flags(true, FastIrMode::Safe, Some(0x21));
+        assert_eq!(exact, 0x21, "MSC_FLAGS still wins over safe fast-ir");
+
+        let tag_safe = compat_cache_tag(true, FastIrMode::Safe, None).expect("safe is custom");
+        let tag_full = compat_cache_tag(true, FastIrMode::Full, None).expect("full is custom");
+        assert!(
+            tag_safe.starts_with("msc-flags-safe "),
+            "safe mode gets an isolated cache tag: {tag_safe}"
+        );
+        assert_ne!(tag_safe, tag_full, "safe and full must not share a cache tag");
+
+        let (dxil, layout, id) = (&b"dxil"[..], "None", "/x/converter 1 t");
+        let mut parts_default = setup_parts(false, false, None, None);
+        parts_default.extend([dxil, b"", layout.as_bytes(), id.as_bytes()]);
+        let default_key = crate::disk::key(&parts_default);
+
+        let mut parts_safe = setup_parts(false, false, None, Some(tag_safe.as_bytes()));
+        parts_safe.extend([dxil, b"", layout.as_bytes(), id.as_bytes()]);
+        let safe_key = crate::disk::key(&parts_safe);
+
+        let mut parts_full = setup_parts(false, false, None, Some(tag_full.as_bytes()));
+        parts_full.extend([dxil, b"", layout.as_bytes(), id.as_bytes()]);
+        let full_key = crate::disk::key(&parts_full);
+
+        assert_ne!(safe_key, default_key);
+        assert_ne!(safe_key, full_key);
+        assert_ne!(full_key, default_key);
     }
 
     /// A library made for a GPU family and macOS (`BAREMETAL_MSC_TARGET=1`) is cached apart
