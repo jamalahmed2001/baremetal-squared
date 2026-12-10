@@ -115,7 +115,7 @@ fn resolve_vrt1_dest(title: &MetalTitle, dest_va: u64) -> Option<(*mut u8, usize
     let min = hw_rt::VRT1_MIN_IMAGE_BYTES as u64;
     // Pool mapping: exact remaining writable bytes from PoolInfo.len − offset.
     if let Some((pool, ptr)) = title.host.memory().resolve(dest_va, min) {
-        let offset = (dest_va as usize).checked_sub(pool.base)?;
+        let offset = (ptr as usize).checked_sub(pool.base)?;
         let avail = pool.len.saturating_sub(offset);
         if avail < hw_rt::VRT1_MIN_IMAGE_BYTES {
             return None;
