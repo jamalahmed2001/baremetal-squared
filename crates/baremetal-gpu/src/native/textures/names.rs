@@ -105,6 +105,12 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     pub(in crate::native) fn finish_submission_names(&mut self, named: FxHashSet<usize>) {
+        // BAKE_SCAN_FAST returns no pins from names_for_frame; keep in_flight so is_named still
+        // covers the cached key set until the next names_for_frame (async begin_sync/give_up
+        // otherwise reclaims mid-frame and bake later sees mir=none).
+        let keep_inflight = named.is_empty()
+            && super::bake::scan_fast_mode() == super::bake::FastMode::On
+            && !self.budget.frame_names.keys.is_empty();
         let restore = self.budget.frame_names.keys.is_empty()
             && self.budget.frame_names.frame != 0
             && !named.is_empty();
@@ -121,7 +127,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         } else if !named.is_empty() {
             self.let_named_go(named);
         }
-        self.budget.frame_names.in_flight = false;
+        if !keep_inflight {
+            self.budget.frame_names.in_flight = false;
+        }
     }
 
     #[cfg(test)]

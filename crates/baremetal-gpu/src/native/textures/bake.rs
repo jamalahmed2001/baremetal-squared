@@ -2629,6 +2629,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             };
             if let Some(found) = hit {
                 skipped += 1;
+                // Buffer/table fingerprints can stay equal while bindless heap slots go
+                // mir=none/pending/rec_stale (title byte-copies, deferred mirror, covered clear).
+                // Remirror those slots before absorb so ensure does not count null_sources and the
+                // dispatch/draw samples a live view.
+                self.refresh_held_found_mirrors(found);
                 scan.absorb(self, found);
                 if verify {
                     let (fresh, _, fresh_bufs, _) =
@@ -2680,6 +2685,29 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
         if missed != 0 {
             tracing::warn!(missed, "BAREMETAL_BAKE_RESCAN_AGE or BAREMETAL_BAKE_HELD_ONCE: a skipped held segment would have missed textures");
+        }
+    }
+
+    /// Remirrors cached held indices whose heap slots are no longer `mir=ok`.
+    fn refresh_held_found_mirrors(&mut self, found: &HeapFound<B>) {
+        for (heap, indices, ..) in found {
+            for &index in indices {
+                let Some((key, placed)) = self.host.entry_texture(heap, index) else {
+                    continue;
+                };
+                let shown = heap.shows_at(index) == Some(key)
+                    && self.host.texture_at(key).is_some()
+                    && self.host.entry_mirror_status(heap, index, Some(key)).1 == "mir=ok";
+                if shown {
+                    continue;
+                }
+                self.make_for_heap_read(key, placed);
+                let _ = self.host.mirror_index(heap, index);
+                self.ensure_memo.remove(&(heap.start, index));
+                if let Some(dense) = self.ensure_dense.get_mut(&heap.start).filter(|d| index < d.len()) {
+                    dense[index] = EnsureFastSlot::Empty;
+                }
+            }
         }
     }
 

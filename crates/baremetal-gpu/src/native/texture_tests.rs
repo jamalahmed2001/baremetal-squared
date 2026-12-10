@@ -4639,6 +4639,71 @@ fn a_held_segment_is_scanned_once_and_its_indices_found_again() {
     drop(views);
 }
 
+/// Held-once cache hit must remirror bindless slots that went `mir=none` without a CBV change.
+#[test]
+fn held_once_cache_hit_remirrors_stale_bindless_slots() {
+    use super::super::textures::bake::{self, HeapDrawScan, HeldHashMode};
+    use crate::hold::Item;
+    use crate::native::list::{Binding, ComputePso, NativeList};
+    use std::rc::Rc;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let Some((mut t, pool)) = budget_title() else { return };
+    let views = vec![0u32; 64 * 8];
+    let at = views.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, at, 64).unwrap();
+
+    let key = budget_placed(&mut t, &pool, 0, 32, 0x55);
+    let res = crate::resource::test_texture_at(pool.va(0), (32, 32), 1, 28, Swizzle::LINEAR.0, 0);
+    let words = crate::resource::texture_desc(res).unwrap();
+    assert_eq!(placed_srv(pool.va(0), &words, at + 40 * 32), key);
+    assert!(t.host.mirror(at + 40 * 32).unwrap());
+    assert_eq!(t.host.entry_mirror_status(&heap, 40, Some(key)).1, "mir=ok");
+
+    let made = t.host.compute_pipeline(&super::fixture("heap_rw"), [64, 1, 1]).unwrap();
+    let pso = Rc::new(ComputePso {
+        binding: Some(Binding { name: "held_stale_mir".into(), heap: true, ..Default::default() }),
+        ..Rc::into_inner(made).unwrap()
+    });
+    let mut list = NativeList::default();
+    list.set_heaps(Some(&heap), None);
+    list.set_compute_pipeline(&pso);
+    list.set_compute_root_constants(0, &[40, 0x7fff_ffff]);
+    list.dispatch(1, 1, 1).unwrap();
+    t.held.push(1, Item::Segment(Rc::new(list), Vec::new()));
+
+    let mut scan = HeapDrawScan::new(t.host.memory());
+    t.scan_held_in(&mut scan, Some(false), None, HeldHashMode::Legacy);
+    t.finish_heap_draw_scan(scan);
+    assert_eq!(heap.shows_at(40), Some(key));
+    assert_eq!(t.host.entry_mirror_status(&heap, 40, Some(key)).1, "mir=ok");
+
+    // Drop the mirror without touching the dispatch's root constants (held fingerprint unchanged).
+    heap.mirrored.borrow_mut().remove(&40);
+    heap.pending_mirror.borrow_mut().remove(&40);
+    heap.shows(40, None);
+    assert_eq!(t.host.entry_mirror_status(&heap, 40, Some(key)).1, "mir=none");
+
+    bake::BAKE_DISPATCH[2].store(0, Relaxed);
+    t.sync_serial += 1;
+    let before_null = bake::BAKE_DISPATCH[2].load(Relaxed);
+    let mut scan = HeapDrawScan::new(t.host.memory());
+    t.scan_held_in(&mut scan, Some(false), None, HeldHashMode::Legacy);
+    t.finish_heap_draw_scan(scan);
+    assert_eq!(
+        t.host.entry_mirror_status(&heap, 40, Some(key)).1,
+        "mir=ok",
+        "held cache hit must remirror the stale bindless slot"
+    );
+    assert_eq!(heap.shows_at(40), Some(key));
+    assert_eq!(
+        bake::BAKE_DISPATCH[2].load(Relaxed),
+        before_null,
+        "remirror before ensure must not count null_sources"
+    );
+    drop(views);
+}
+
 /// Direct visit (`once=None`) finds the same indices as a cold `BAKE_HELD_ONCE` miss (`fresh_found`+absorb).
 #[test]
 fn scan_held_direct_matches_cold_held_once_miss() {
