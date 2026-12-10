@@ -9,6 +9,7 @@ use objc2_metal::*;
 use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 /// Cap live BLASes so a long session cannot unbounded-grow AS memory on 36 GB hosts.
@@ -278,6 +279,10 @@ pub struct BvhMetalCache {
     pending_encoder: Option<AccelEncoder>,
     /// Reused Metal queue for batched live AS builds (avoids allocating a queue per BLAS/TLAS).
     build_queue: Option<Retained<CommandQueue>>,
+    /// Cross-queue GPU fence: `build_queue` signals; compute/render RTGI waits (`MTLSharedEvent`).
+    build_event: Option<Retained<ProtocolObject<dyn MTLSharedEvent>>>,
+    /// Monotonic value last signaled on [`Self::build_event`] (0 = never signaled).
+    build_serial: AtomicU64,
     /// Queue pointer the pending CB was created on (flush if a different queue arrives).
     pending_queue: usize,
     /// Descriptors / upload buffers retained until the pending CB is committed.
@@ -319,12 +324,27 @@ impl BvhMetalCache {
         self.pending_cb.is_some()
     }
 
-    /// Commit batched live AS builds (async; no `waitUntilCompleted`). Same-queue CBs see them done.
+    /// Last value signaled on the AS-build shared event (0 if none yet).
+    pub fn build_serial(&self) -> u64 {
+        self.build_serial.load(Ordering::Acquire)
+    }
+
+    /// Shared event used to order `build_queue` ahead of RTGI compute/render queues.
+    pub fn build_event(&self) -> Option<Retained<ProtocolObject<dyn MTLSharedEvent>>> {
+        self.build_event.clone()
+    }
+
+    /// Commit batched live AS builds (async; no `waitUntilCompleted`).
+    /// Signals [`Self::build_event`] so other `MTLCommandQueue`s can GPU-wait before tracing.
     pub fn flush_pending_builds(&mut self) {
         if let Some(encoder) = self.pending_encoder.take() {
             encoder.endEncoding();
         }
         if let Some(cb) = self.pending_cb.take() {
+            if let Some(event) = self.build_event.as_ref() {
+                let next = self.build_serial.fetch_add(1, Ordering::AcqRel) + 1;
+                cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), next);
+            }
             cb.commit();
         }
         self.pending_queue = 0;
@@ -732,7 +752,7 @@ impl BvhMetalCache {
     }
 
     /// Build or reuse a BLAS from live title triangle buffers (Stage 4; batched, no sync wait).
-    /// `geom_sig` is the geometry-descriptor signature; `is_update` is ALLOW/PERFORM_UPDATE.
+    /// `geom_sig` is the geometry-descriptor signature; `is_update` is `PERFORM_UPDATE` only.
     pub fn ensure_blas<'a>(
         &'a mut self,
         queue: &CommandQueue,
@@ -1008,12 +1028,30 @@ pub fn live_enabled() -> bool {
 impl crate::metal::Metal {
     fn hw_rt_build_queue(&self) -> Result<Retained<CommandQueue>, Fallback> {
         let mut cache = self.bvh_metal.borrow_mut();
+        if cache.build_event.is_none() {
+            cache.build_event = Some(
+                self.dev
+                    .newSharedEvent()
+                    .ok_or(Fallback::MetalBuildFailed)?,
+            );
+        }
         if let Some(q) = cache.build_queue.as_ref() {
             return Ok(q.clone());
         }
         let q = self.dev.newCommandQueue().ok_or(Fallback::MetalBuildFailed)?;
         cache.build_queue = Some(q.clone());
         Ok(q)
+    }
+
+    /// Cross-queue sync for HW RT: wait on this event/value before tracing a TLAS built on `build_queue`.
+    /// `value == 0` means no build has signaled yet (caller should skip the wait).
+    pub(crate) fn hw_rt_sync_event(
+        &self,
+    ) -> Option<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> {
+        let cache = self.bvh_metal.borrow();
+        let event = cache.build_event()?;
+        let value = cache.build_serial();
+        Some((event, value))
     }
 
     /// Live BLAS from resolved Metal buffers (`BAREMETAL_HW_RT`).

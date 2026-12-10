@@ -2587,6 +2587,15 @@ impl Metal {
         Some(index)
     }
 
+    /// GPU-side wait for AS builds committed on `BvhMetalCache::build_queue` (zero CPU stall).
+    fn encode_hw_rt_build_wait(&self, cb: &ProtocolObject<dyn MTLCommandBuffer>) {
+        if let Some((event, val)) = self.hw_rt_sync_event()
+            && val > 0
+        {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*event), val);
+        }
+    }
+
     fn use_hw_rt_tlas_compute(
         &self,
         e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
@@ -6875,6 +6884,10 @@ impl Metal {
         if active.is_empty() {
             return Ok(());
         }
+        // Cross-queue: AS builds land on `build_queue`; wait before opening the RTGI encoder.
+        if active.iter().any(|(d, _)| d.pipeline.3) {
+            self.encode_hw_rt_build_wait(cb);
+        }
         use compute_barriers::{ComputeBarriers, Mode};
         static NARROW_BARRIERS: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
         let mode = *NARROW_BARRIERS.get_or_init(|| {
@@ -7223,6 +7236,9 @@ impl Metal {
         folded: Option<&clear_fold::ClearLoads>,
         elide: Option<&store_elide::StoreElide>,
     ) -> Result<(), String> {
+        if rp.draws.iter().any(|d| d.pipeline.uses_hw_rt) {
+            self.encode_hw_rt_build_wait(cb);
+        }
         // Attachments must agree in sample count. Their sizes may differ (a 1920x1080 colour
         // target over a 3840x2160 depth target in the title's story load): the console draws into
         // the area all of them cover, and so does the pass, constrained to that intersection.
