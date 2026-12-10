@@ -5775,3 +5775,156 @@ fn offlock_sync_upload_applies_levels_and_clears_in_flight() {
     assert_eq!(t.uploads_of(k1), 1);
     assert_eq!(t.uploads_of(k2), 1);
 }
+
+fn zero_copy_pool(id: usize, pages: usize) -> Option<Pool> {
+    let pool = pool(id, pages);
+    if pool.is_none() {
+        baremetal_metal::msc::skip_or_fail("the zero-copy texture tests require a Metal device");
+    }
+    pool
+}
+
+#[test]
+fn zero_copy_linear_texture_reads_the_same_bytes_without_uploading() {
+    use crate::native::textures::over_memory::{Mode, compared_bytes, with_test_mode};
+
+    let Some(pool) = zero_copy_pool(65502, 8) else { return };
+    let mut textures = Vec::new();
+    for (i, mode) in [Mode::On, Mode::Check].into_iter().enumerate() {
+        let offset = 0x10000 * i + 256;
+        let res = crate::resource::test_texture_at(
+            pool.va(offset), (61, 32), 1, 28, Swizzle::LINEAR.0, 0,
+        );
+        let info = crate::resource::texture_info(res).unwrap();
+        tile(&pool, offset, &info.layout);
+        with_test_mode(mode, || with_title(|t| {
+            let key = res as usize;
+            assert_eq!(compared_bytes(&t.host.backend, &t.host.memory(), &info), 0);
+            assert!(t.realize(key));
+            t.sync_textures();
+            assert_eq!(t.uploads_of(key), u64::from(mode == Mode::Check));
+        }).unwrap());
+        let expected: Vec<_> = (0..32)
+            .flat_map(|y| (0..61).flat_map(move |x| texel(0, x, y))).collect();
+        assert_eq!(read_mip(res as usize, 0, 61, 32), expected);
+        textures.push((res, offset));
+    }
+    let (direct, offset) = textures[0];
+    pool.write(offset, &[41u8, 42, 43, 44]);
+    assert_eq!(&read_mip(direct as usize, 0, 61, 32)[..4], &[41, 42, 43, 44]);
+}
+
+#[test]
+fn zero_copy_uses_the_copied_path_for_unsupported_layouts() {
+    use crate::native::textures::over_memory::{Mode, with_test_mode};
+
+    let Some(pool) = zero_copy_pool(65503, 16) else { return };
+    with_test_mode(Mode::On, || {
+        for (offset, mips, swizzle, flags) in [
+            (1, 1, Swizzle::LINEAR, 0),
+            (0x10000, 2, Swizzle::LINEAR, 0),
+            (0x20000, 1, Swizzle::SW_4KB_S_X, 0),
+            (0x30000, 1, Swizzle::LINEAR, 4),
+        ] {
+            let res = crate::resource::test_texture_at(pool.va(offset), (64, 32), mips, 28, swizzle.0, flags);
+            tile(&pool, offset, &crate::resource::texture_info(res).unwrap().layout);
+            with_title(|t| {
+                assert!(t.realize(res as usize));
+                assert!(t.textures[&(res as usize)].host_bytes > 0);
+                t.sync_textures();
+                assert_eq!(t.uploads_of(res as usize), 1);
+            }).unwrap();
+        }
+    });
+}
+
+#[test]
+fn zero_copy_gpu_reads_work_and_partial_copies_leave_title_pages_untouched() {
+    use crate::native::textures::over_memory::{Mode, with_test_mode};
+
+    let Some(pool) = zero_copy_pool(65504, 8) else { return };
+    with_test_mode(Mode::On, || {
+        let src = crate::resource::test_texture_at(pool.va(0), (64, 32), 1, 28, Swizzle::LINEAR.0, 0);
+        let dst = crate::resource::test_texture_at(pool.va(0x10000), (64, 32), 1, 28, Swizzle::LINEAR.0, 0);
+        tile(&pool, 0, &crate::resource::texture_info(src).unwrap().layout);
+        tile(&pool, 0x10000, &crate::resource::texture_info(dst).unwrap().layout);
+        with_title(|t| {
+            for res in [src, dst] {
+                assert!(t.realize(res as usize));
+                assert_eq!(t.textures[&(res as usize)].host_bytes, 0);
+            }
+        });
+        let list = crate::list::test_list(false, std::ptr::null());
+        let src_location = crate::list::CopyLocation::whole(src);
+        let dst_location = crate::list::CopyLocation::whole(dst);
+        let region = [1, 2, 0, 2, 3, 1];
+        slot::<CopyRegion>(list, 0x80)(list, &dst_location, 0, 0, 0, &src_location, &region);
+        run_title_list(list);
+        let result = read_mip(dst as usize, 0, 64, 32);
+        assert_eq!(&result[..8], &[1, 2, 0, 255, 1, 0, 0, 255]);
+        let mut original = [0; 4];
+        assert!(crate::native::safe_read(pool.va(0x10000) as *const u8, &mut original));
+        assert_eq!(original, [0, 0, 0, 255]);
+        assert_eq!(with_title(|t| t.uploads_of(src as usize)), Some(0));
+    });
+}
+
+#[test]
+fn zero_copy_pins_old_pages_and_switches_to_a_copy_after_remap() {
+    use super::TitlePages;
+    use crate::native::textures::over_memory::{Mode, with_test_mode};
+
+    let (Some(a), Some(b)) = (zero_copy_pool(65505, 8), zero_copy_pool(65506, 8)) else { return };
+    with_test_mode(Mode::On, || {
+        let page = page_size().max(16384);
+        let pool_info = |id, pool: &Pool| PoolInfo {
+            id, base: pool.mem.primary as usize, len: pool.mem.len, memory_entry: None,
+        };
+        let pages = with_title(|t| {
+            TitlePages::new(&t.host, &a.mem, &pool_info(65505, &a), &[0], page)
+        }).unwrap();
+        let res = crate::resource::test_texture_at(pages.va, (64, 32), 1, 28, Swizzle::LINEAR.0, 0);
+        a.write(0, &[1u8, 2, 3, 4]);
+        b.write(0, &[5u8, 6, 7, 8]);
+        let old = with_title(|t| {
+            assert!(t.realize(res as usize));
+            assert_eq!(t.textures[&(res as usize)].host_bytes, 0);
+            t.texture_of(res as usize).unwrap()
+        }).unwrap();
+        with_title(|t| pages.remap(&t.host, &pool_info(65506, &b), &b.mem, 0, 0, page));
+        drop(a);
+        with_title(|t| {
+            t.sync_dirty();
+            assert!(t.textures[&(res as usize)].host_bytes > 0);
+            let mut bytes = vec![0; 64 * 32 * 4];
+            t.host.backend.read_texture(&old, 0, 0, &mut bytes, 64 * 4, 0);
+            assert_eq!(&bytes[..4], &[1, 2, 3, 4]);
+        });
+        assert_eq!(&read_mip(res as usize, 0, 64, 32)[..4], &[5, 6, 7, 8]);
+        with_title(|t| pages.unmap(&t.host, 0, page));
+    });
+}
+
+#[test]
+fn zero_copy_falls_back_when_two_objects_need_shared_gpu_copy_semantics() {
+    use crate::native::textures::over_memory::{Mode, with_test_mode};
+
+    let Some(pool) = zero_copy_pool(65507, 8) else { return };
+    with_test_mode(Mode::On, || {
+        let make = || crate::resource::test_texture_at(pool.va(0), (64, 32), 1, 28, Swizzle::LINEAR.0, 0);
+        let first = make();
+        tile(&pool, 0, &crate::resource::texture_info(first).unwrap().layout);
+        with_title(|t| {
+            assert!(t.realize(first as usize));
+            assert_eq!(t.textures[&(first as usize)].host_bytes, 0);
+        });
+        let second = make();
+        with_title(|t| {
+            assert!(t.realize(second as usize));
+            assert_eq!(t.owner_of(second as usize), first as usize);
+            assert!(t.textures[&(first as usize)].host_bytes > 0);
+            t.sync_textures();
+            assert_eq!(t.uploads_of(second as usize), 1);
+        });
+    });
+}

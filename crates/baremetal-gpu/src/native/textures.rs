@@ -54,6 +54,8 @@ pub(crate) mod helpers;
 mod memory_trace;
 #[cfg(target_os = "macos")]
 pub(super) mod names;
+#[cfg(target_os = "macos")]
+pub(super) mod over_memory;
 pub(super) mod shared_views;
 
 /// Submissions a texture a heap-indexed draw named stays exempt from being given up (`bake.rs`).
@@ -1477,6 +1479,8 @@ pub struct Tracked<B: ResourceBackend> {
     #[cfg(target_os = "macos")]
     write_watch: write_watch::TextureState,
     pub texture: Rc<B::Texture>,
+    #[cfg(target_os = "macos")]
+    over_memory: Option<over_memory::Mapping>,
     info: TextureInfo,
     /// Which texture this is: its key (an object's address, a placement) names another one later.
     serial: u64,
@@ -1573,11 +1577,17 @@ impl<B: ResourceBackend> Tracked<B> {
         keep
     }
 
-    /// Whether the host texture is no longer filled from title memory: the GPU wrote it
-    /// ([`Title::gpu_written`]) or an enhanced barrier took ownership (`barrier_owned`).
-    /// Otherwise one never uploaded and not a render target takes its first upload.
+    /// Whether the texture skips CPU uploads. A direct view already shows title memory.
+    /// A GPU-written or barrier-owned texture keeps its GPU contents.
     fn kept_from_memory(&self) -> bool {
-        self.barrier_owned || (self.gpu_written && (self.uploads > 0 || self.info.render_target()))
+        self.is_over_memory() || self.barrier_owned || (self.gpu_written && (self.uploads > 0 || self.info.render_target()))
+    }
+
+    fn is_over_memory(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.over_memory.is_some();
+        #[cfg(not(target_os = "macos"))]
+        false
     }
 }
 
@@ -2374,9 +2384,10 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         }
         let pool_origin = info.pool_origin(&pools);
         let owned = switch::on(switch::BARRIER_OWNERSHIP) && self.barrier_owned.contains(&key);
-        if !owned
-            && let Some(owner) = self.identical_copy(&info, pool_origin)
-        {
+        let owner = if owned { None } else { self.identical_copy(&info, pool_origin) };
+        #[cfg(target_os = "macos")]
+        let owner = owner.filter(|&owner| self.detach_over_memory(owner));
+        if let Some(owner) = owner {
             let tex = self.textures[&owner].texture.clone();
             self.host.register_texture(key, &tex);
             self.host.register_depth(key, &tex, &desc);
@@ -2394,16 +2405,30 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             }
             return true;
         }
-        let tex = match self.host.texture(&desc) {
+        #[cfg(target_os = "macos")]
+        let (direct, over_memory) = if !owned && dropped == 0 && pool_origin.is_some() && !is_placed_key(key) {
+            over_memory::realize(&self.host.backend, &pools, &info, &desc)
+                .map_or((None, None), |(texture, mapping)| (Some(texture), Some(mapping)))
+        } else {
+            (None, None)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let direct: Option<Rc<B::Texture>> = None;
+        let is_direct = direct.is_some();
+        let tex = match direct.map_or_else(|| self.host.texture(&desc), Ok) {
             Ok(t) => t,
             Err(e) => {
                 tracing::warn!(error = %e, ?desc, "no host texture");
                 return false;
             }
         };
-        let host_bytes = match self.host.backend.texture_bytes(&tex) {
-            0 => host_texture_bytes(&desc),
-            b => b,
+        let host_bytes = if is_direct {
+            0
+        } else {
+            match self.host.backend.texture_bytes(&tex) {
+                0 => host_texture_bytes(&desc),
+                b => b,
+            }
         };
         self.at_memory.entry(info.memory as usize).or_default().push(key);
         if let Some(origin) = pool_origin {
@@ -2425,7 +2450,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         // Depth-stencil textures are GPU-written depth targets whose CPU tile layout (e.g.
         // 4-byte or 2-byte plane 0) does not match Metal's combined depth-stencil texel layout,
         // so watching or uploading CPU memory cannot produce valid replaceRegion transfers.
-        if !desc.format.is_depth() && !owned {
+        if !desc.format.is_depth() && !owned && !is_direct {
             start_scanner();
             if info.render_target() {
                 // Render targets are not read at first submission (`unloaded`), so the scanner
@@ -2464,6 +2489,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 #[cfg(target_os = "macos")]
                 write_watch: Default::default(),
                 texture: tex,
+                #[cfg(target_os = "macos")]
+                over_memory,
                 info,
                 serial,
                 last: None,
@@ -2567,11 +2594,20 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub fn texture_of(&mut self, key: usize) -> Option<Rc<B::Texture>> {
         self.realize(key);
         let key = self.owner_of(key);
+        #[cfg(target_os = "macos")]
+        if self.textures.get(&key).is_some_and(Tracked::is_over_memory) {
+            self.refresh_pool_aliases();
+        }
         let serial = self.budget.serial;
         self.textures.get_mut(&key).map(|t| {
             t.used = serial;
             t.texture.clone()
         })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn prepare_texture_copy_destination(&mut self, key: usize) -> bool {
+        self.detach_over_memory(self.owner_of(key))
     }
 
     /// The GPU writes title texture `key` (made already): a copy, draw or clear recorded into it,
@@ -2638,9 +2674,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// with `DISCARD` (`BAREMETAL_BARRIER_OWNERSHIP=1`). Even an `rt=false` texture with
     /// `uploads == 0` stays out of `unloaded` and `Watch` unless the CPU writes it later.
     pub fn gpu_owned_by_barrier(&mut self, key: usize) {
+        let target = self.sharing_object(self.owner_of(key)).unwrap_or_else(|| self.owner_of(key));
+        #[cfg(target_os = "macos")]
+        self.detach_over_memory(target);
         self.barrier_owned.insert(key);
         self.barrier_mapped.remove(&key);
-        let target = self.sharing_object(self.owner_of(key)).unwrap_or_else(|| self.owner_of(key));
         self.barrier_mapped.remove(&target);
         self.unloaded.remove(&key);
         self.unloaded.remove(&target);
@@ -3762,9 +3800,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 .iter()
                 .copied()
                 .filter(|&key| {
-                    self.textures
-                        .get(&key)
-                        .is_some_and(|t| t.pool_origin.is_some() && touched(&t.info))
+                    self.textures.get(&key).is_some_and(|t| {
+                        (t.pool_origin.is_some() || t.is_over_memory()) && touched(&t.info)
+                    })
                 })
                 .collect(),
             None => pool_owners_touched(&self.at_pool, &self.textures, &touched),
@@ -3790,6 +3828,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 }
                 self.textures.get_mut(&key).expect("listed").pool_origin = new_origin;
             }
+            #[cfg(target_os = "macos")]
+            self.refresh_over_memory(key, &pools);
         }
         // A share is checked again when its own range or its owner's changed.
         let owners_touched: FastSet<usize> = owner_keys.into_iter().collect();
@@ -5315,7 +5355,11 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// access), that no heap entry shows and no recorded or submitted work holds (the host's two
     /// references are all there are: `Title::textures` and the host's resources).
     fn evictable(&self, key: usize, t: &Tracked<B>) -> bool {
-        self.holds_only_memory(key, t) && Rc::strong_count(&t.texture) <= 2 && !self.host.texture_in_use(key) && !self.heap_read_lately(key)
+        !t.is_over_memory()
+            && self.holds_only_memory(key, t)
+            && Rc::strong_count(&t.texture) <= 2
+            && !self.host.texture_in_use(key)
+            && !self.heap_read_lately(key)
     }
 
     /// Whether copy `t` (title texture `key`) holds only what title memory does: a sampled texture
@@ -5634,7 +5678,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             } else if self.host.texture_in_use(key) {
                 shown += t.host_bytes;
                 if self.cold_heap_evict {
-                    if self.holds_only_memory(key, t)
+                    if !t.is_over_memory()
+                        && self.holds_only_memory(key, t)
                         && Rc::strong_count(&t.texture) <= 2
                         && !self.heap_read_lately(key)
                         && self.retired_epoch > 0
