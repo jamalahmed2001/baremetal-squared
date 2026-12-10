@@ -65,6 +65,8 @@ pub struct Request {
 
 struct Settings {
     level: f32,
+    tint: [f32; 3],
+    ground: [f32; 3],
     shade: [f32; 4],
     sky: [f32; 3],
     hold: f32,
@@ -79,6 +81,15 @@ struct Settings {
     radiance: Option<Binding>,
     air_pass: Option<Binding>,
     sky_hash: Option<String>,
+}
+
+const DEFAULT_TINT: [f32; 3] = [1.0, 0.98, 0.94];
+const WARM_SKY_TINT: [f32; 3] = [1.0, 0.82, 0.55];
+const WARM_GROUND_TINT: [f32; 3] = [0.55, 0.32, 0.18];
+
+#[cfg(test)]
+fn luma(rgb: [f32; 3]) -> f32 {
+    0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
 }
 
 fn nonnegative(value: &str) -> Option<f32> {
@@ -114,9 +125,11 @@ impl Settings {
             None if builder_on => return None,
             None => "1".to_owned(),
         };
-        if !matches!(mode.trim(), "1" | "estimate") {
+        let mode = mode.trim();
+        if !matches!(mode, "1" | "estimate" | "warm") {
             return None;
         }
+        let warm = mode == "warm";
         // Pass selectors for each console pipeline profile, measured in game
         // (docs/switches/BAREMETAL_AMBIENT.md). With `BAREMETAL_CONSOLE_PIPELINES=0` the
         // title uses its stream pipelines, whose passes are other containers. An explicit
@@ -128,14 +141,16 @@ impl Settings {
         let pick = |console: &str, streamed: &str| {
             Some(if stream { streamed } else { console }.to_owned())
         };
-        let default_selector = |key: &str| match (mode.trim(), key) {
-            ("1", "BAREMETAL_AMBIENT_PASS") => {
+        let default_selector = |key: &str| match (mode, key) {
+            ("1" | "warm", "BAREMETAL_AMBIENT_PASS") => {
                 pick("546300fd7f197dfe:5.22", "34fb51b8a0312e82:5.22")
             }
-            ("1", "BAREMETAL_AMBIENT_REFLECT_PASS") => {
+            ("1" | "warm", "BAREMETAL_AMBIENT_REFLECT_PASS") => {
                 pick("2843d1ad7bad2a96:5.5", "6fad2980c2774c90:5.5")
             }
-            ("1", "BAREMETAL_AMBIENT_SKY_PASS") => pick("816c71f1835ba589", "a7cfe758751c20aa"),
+            ("1" | "warm", "BAREMETAL_AMBIENT_SKY_PASS") => {
+                pick("816c71f1835ba589", "a7cfe758751c20aa")
+            }
             _ => None,
         };
         let get = |key: &str| get(key).or_else(|| default_selector(key));
@@ -158,25 +173,44 @@ impl Settings {
         };
         let shade = numbers(
             get("BAREMETAL_AMBIENT_SHADE").as_deref(),
-            [1.0, 0.6, 0.1, 0.45],
+            if warm {
+                [1.15, 0.65, 0.1, 0.45]
+            } else {
+                [1.0, 0.6, 0.1, 0.45]
+            },
         );
         let sky = get("BAREMETAL_AMBIENT_SKY");
+        // Warm defaults sky-follow off so golden tint drives the fill (sky mean reads cool).
         let sky = if sky.as_deref() == Some("off") {
             [0.0, 0.0, 1.0]
         } else {
-            numbers(sky.as_deref(), [0.36, 0.05, 0.4])
+            numbers(
+                sky.as_deref(),
+                if warm {
+                    [0.0, 0.0, 1.0]
+                } else {
+                    [0.36, 0.05, 0.4]
+                },
+            )
+        };
+        let (tint, ground) = if warm {
+            (WARM_SKY_TINT, WARM_GROUND_TINT)
+        } else {
+            (DEFAULT_TINT, DEFAULT_TINT)
         };
         let hold = scalar("BAREMETAL_AMBIENT_REFLECT", 0.5);
         let sky_hash = get("BAREMETAL_AMBIENT_SKY_PASS").filter(|hash| valid_hash(hash));
         Some(Self {
             level: scalar("BAREMETAL_AMBIENT_LEVEL", 0.6),
+            tint,
+            ground,
             shade: [shade[0], shade[1], shade[2].max(0.001), shade[3].max(0.001)],
             sky,
             hold,
             reflect_floor: scalar("BAREMETAL_AMBIENT_REFLECT_FLOOR", 0.15).min(hold),
             keep: get("BAREMETAL_AMBIENT_KEEP").as_deref() == Some("1"),
             keep_cap: scalar("BAREMETAL_AMBIENT_KEEP_CAP", 0.0),
-            estimate: mode.trim() == "estimate",
+            estimate: mode == "estimate",
             floor: scalar("BAREMETAL_AMBIENT_FLOOR", 0.1),
             air: scalar("BAREMETAL_AMBIENT_AIR", 1.5),
             resolve: selector("BAREMETAL_AMBIENT_PASS"),
@@ -231,7 +265,7 @@ impl Settings {
     fn constants(&self, stage: AmbientStage) -> AmbientConstants {
         let [strength, radius, near, tan_y] = self.shade;
         let [gain, least, power] = self.sky;
-        let [r, g, b] = [1.0, 0.98, 0.94].map(|value| value * self.level);
+        let [fr, fg, fb] = self.ground.map(|value| value * self.level * self.floor);
         if self.estimate {
             let mut words = [0; 29];
             words[..7].copy_from_slice(
@@ -248,9 +282,9 @@ impl Settings {
                     gain * self.floor,
                     least,
                     power,
-                    r * self.floor,
-                    g * self.floor,
-                    b * self.floor,
+                    fr,
+                    fg,
+                    fb,
                 ]
                 .map(f32::to_bits),
             );
@@ -262,13 +296,25 @@ impl Settings {
                 AmbientStage::Raise if self.keep => -(1.0 + self.keep_cap),
                 _ => 0.0,
             };
+            // Warm + sky-follow off: blend a little ground umber into the fill tint.
+            let [tr, tg, tb] = if gain <= 0.0 && self.ground != self.tint {
+                let sky = self.tint;
+                let ground = self.ground;
+                [
+                    sky[0] * 0.78 + ground[0] * 0.22,
+                    sky[1] * 0.78 + ground[1] * 0.22,
+                    sky[2] * 0.78 + ground[2] * 0.22,
+                ]
+            } else {
+                self.tint
+            };
             let mut words = [0; 17];
             words[..13].copy_from_slice(
                 &[
                     self.level,
-                    1.0,
-                    0.98,
-                    0.94,
+                    tr,
+                    tg,
+                    tb,
                     strength,
                     radius,
                     near,
@@ -598,5 +644,88 @@ mod tests {
             entry: 22,
         };
         assert_eq!(Binding::parse("0123456789ABCDEF:r1.22"), Some(expected));
+    }
+
+    #[test]
+    fn settings_warm_mode_uses_golden_hemisphere_tints() {
+        let warm = |key: &str| (key == "BAREMETAL_AMBIENT").then(|| "warm".to_owned());
+        let settings = Settings::read(warm).unwrap();
+        assert!(!settings.estimate);
+        assert_eq!(settings.tint, WARM_SKY_TINT);
+        assert_eq!(settings.ground, WARM_GROUND_TINT);
+        let [sr, sg, sb] = settings.tint;
+        assert!(sr > sg && sg > sb, "warm sky tint must be amber/gold (R > G > B)");
+        let [gr, gg, gb] = settings.ground;
+        assert!(gr > gg && gg > gb, "warm ground tint must stay warm-umber (R > G > B)");
+        assert!(
+            luma(settings.ground) < luma(settings.tint),
+            "ground bounce must be darker than sky for indoor depth"
+        );
+        // Sky-follow off so the golden tint drives the constant fill.
+        assert_eq!(settings.sky[0], 0.0);
+        assert_eq!(
+            settings.role("compute", b"", "546300fd7f197dfe"),
+            Some(Role::Resolve)
+        );
+        assert_eq!(settings.sky_hash.as_deref(), Some("816c71f1835ba589"));
+        let AmbientConstants::Constant(words) = settings.constants(AmbientStage::Raise) else {
+            panic!("warm mode is constant ambient, not estimate");
+        };
+        let [tr, tg, tb] = [
+            f32::from_bits(words[1]),
+            f32::from_bits(words[2]),
+            f32::from_bits(words[3]),
+        ];
+        assert!(tr > tg && tg > tb, "packed fill tint stays golden (R > G > B)");
+        assert!(tr < sr, "fill blends a little ground umber into the sky tint");
+        assert!(f32::from_bits(words[4]) > 1.0, "warm crease shading is slightly stronger");
+    }
+
+    #[test]
+    fn settings_warm_keeps_mode_one_unchanged_and_rejects_unknown() {
+        let mode_one = Settings::read(|key| (key == "BAREMETAL_AMBIENT").then(|| "1".to_owned())).unwrap();
+        assert_eq!(mode_one.tint, DEFAULT_TINT);
+        assert_eq!(mode_one.ground, DEFAULT_TINT);
+        assert_eq!(mode_one.sky, [0.36, 0.05, 0.4]);
+        assert_eq!(mode_one.shade[0], 1.0);
+        let AmbientConstants::Constant(words) = mode_one.constants(AmbientStage::Raise) else {
+            panic!("mode 1 is constant");
+        };
+        assert_eq!(
+            [
+                f32::from_bits(words[1]),
+                f32::from_bits(words[2]),
+                f32::from_bits(words[3])
+            ],
+            DEFAULT_TINT
+        );
+        let unknown = |key: &str| (key == "BAREMETAL_AMBIENT").then(|| "hot".to_owned());
+        assert!(Settings::read(unknown).is_none());
+        let off = |key: &str| (key == "BAREMETAL_AMBIENT").then(|| "0".to_owned());
+        assert!(Settings::read(off).is_none());
+    }
+
+    #[test]
+    fn settings_warm_honours_explicit_sky_follow_override() {
+        let settings = Settings::read(|key| match key {
+            "BAREMETAL_AMBIENT" => Some("warm".into()),
+            "BAREMETAL_AMBIENT_SKY" => Some("0.4,0.05,0.35".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(settings.sky, [0.4, 0.05, 0.35]);
+        assert_eq!(settings.tint, WARM_SKY_TINT);
+        let AmbientConstants::Constant(words) = settings.constants(AmbientStage::Raise) else {
+            panic!("warm mode is constant");
+        };
+        // Sky-follow on: packed tint is the pure upper hemisphere (no ground blend).
+        assert_eq!(
+            [
+                f32::from_bits(words[1]),
+                f32::from_bits(words[2]),
+                f32::from_bits(words[3])
+            ],
+            WARM_SKY_TINT
+        );
     }
 }
