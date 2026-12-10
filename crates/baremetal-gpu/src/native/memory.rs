@@ -62,9 +62,15 @@ pub(crate) fn let_go_of_pool(id: usize) {
     #[cfg(test)]
     LET_GO.with(|l| l.borrow_mut().push(id));
     if let Some(hook) = POOL_HOOK.get() {
+        // The hook unmaps the pool's own mapping: wait for copies out of it ([`PoolTable::read_pool`]).
+        let _gate = UNMAP_GATE.write().unwrap_or_else(|e| e.into_inner());
         hook(id);
     }
 }
+
+/// Held for reading while [`PoolTable::read_pool`] copies out of a pool's own mapping, for writing
+/// while [`let_go_of_pool`] unmaps one.
+static UNMAP_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 #[derive(Clone, Copy)]
 struct Map {
@@ -1263,6 +1269,50 @@ impl PoolTable {
         true
     }
 
+    /// [`Self::read_plain`] of any length without holding the table's lock while copying
+    /// (`BAREMETAL_POOL_READS=1`): title threads that map and unmap memory never wait for it.
+    ///
+    /// Why the mapping stays: the gate is taken before the lookup, so a pool the lookup finds
+    /// (`pools` still holds it, so it is not released, let alone let go) cannot be let go, and so
+    /// not unmapped, until the copy is done ([`let_go_of_pool`] takes the gate for writing).
+    pub fn read_pool(&self, addr: usize, out: &mut [u8]) -> bool {
+        let Some(end) = addr.checked_add(out.len()) else { return false };
+        if out.is_empty() {
+            return false;
+        }
+        let _gate = UNMAP_GATE.read().unwrap_or_else(|e| e.into_inner());
+        // `(offset in out, pool-mapping address, length)`: a texture's pages map one by one, from
+        // anywhere in a pool (or several), so the range is copied piece by piece.
+        let mut pieces: Vec<(usize, usize, usize)> = Vec::with_capacity(4);
+        {
+            let g = self.read();
+            let first = g.maps.range(..=addr).next_back().map_or(addr, |(&at, _)| at);
+            let mut cur = addr;
+            for (&at, m) in g.maps.range(first..end) {
+                let stop = (at + m.len).min(end);
+                if stop <= cur {
+                    continue;
+                }
+                let Some(pool) = g.pools.get(&m.pool).filter(|p| p.base != 0) else { return false };
+                if at > cur {
+                    return false;
+                }
+                pieces.push((cur - addr, pool.base + m.offset + (cur - at), stop - cur));
+                cur = stop;
+            }
+            if cur != end {
+                return false;
+            }
+        }
+        for (off, src, len) in pieces {
+            // SAFETY: each piece lies in a pool's own read-write mapping (the walk above), which
+            // stays mapped while the gate is held (see above). Concurrent stores by title threads
+            // or the GPU are read as they come, as in `read_plain`.
+            unsafe { copy_volatile(src as *const u8, &mut out[off..off + len]) };
+        }
+        true
+    }
+
     /// Bytes of `[addr, addr + len)` currently mapped in a live pool, coalescing adjacent
     /// mappings like [`Self::read_mapped_with`]. 0 when no mapping overlaps the range.
     pub fn mapped_len(&self, addr: usize, len: usize) -> usize {
@@ -2152,6 +2202,34 @@ mod plain_read_tests {
         assert!(!t.read_plain(at, &mut []));
         let mut long = vec![0u8; PLAIN_READ_MAX + 1];
         assert!(!t.read_plain(at, &mut long));
+    }
+
+    #[test]
+    fn read_pool_reads_any_length_one_pool_shows_and_refuses_the_rest() {
+        let pool_bytes: Vec<u8> = (0..0x30000u32).map(|i| (i * 13 + 1) as u8).collect();
+        let title_bytes = vec![0u8; 0x30000];
+        let (t, pool) = table_over(&pool_bytes, &title_bytes, 0x30000);
+        let at = title_bytes.as_ptr() as usize;
+        let mut long = vec![0u8; PLAIN_READ_MAX * 2 + 5];
+        assert!(t.read_pool(at + 3, &mut long));
+        assert_eq!(long, pool_bytes[3..3 + long.len()]);
+        let mut out = [9u8; 64];
+        assert!(!t.read_pool(at + 0x30000, &mut out), "past the mapping");
+        // Pages of the pool out of order: read piece by piece.
+        t.mapped(at, 0x1000, &pool, 0x2000);
+        t.mapped(at + 0x1000, 0x1000, &pool, 0x0);
+        let mut two = vec![0u8; 0x1100];
+        assert!(t.read_pool(at + 0xf00, &mut two));
+        assert_eq!(two[..0x100], pool_bytes[0x2f00..0x3000]);
+        assert_eq!(two[0x100..], pool_bytes[..0x1000]);
+        assert_eq!(two[0x1000..], pool_bytes[0xf00..0x1000]);
+        // A gap: refused.
+        t.unmapped(at + 0x1000, 0x10);
+        assert!(!t.read_pool(at + 0xf00, &mut two));
+        assert!(!t.read_pool(at, &mut []));
+        t.pool_released(&pool);
+        assert!(!t.read_pool(at, &mut out), "released");
+        assert_eq!(out, [9u8; 64]);
     }
 
     #[test]

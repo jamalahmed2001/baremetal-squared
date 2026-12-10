@@ -131,6 +131,14 @@ fn plain_reads() -> bool {
     ab::Switch::PlainReads.enabled(*ON.get_or_init(|| baremetal_core::switches::PLAIN_READS.on()))
 }
 
+/// Whether reads that one title pool shows, of any length, copy from the pool's own mapping
+/// without the table's lock (`BAREMETAL_POOL_READS=1`, off by default; [`memory::PoolTable::read_pool`]).
+#[cfg(target_os = "macos")]
+fn pool_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_POOL_READS").as_deref() == Ok("1"))
+}
+
 /// Reads `out.len()` bytes at `at` from this process, false if they cannot be read (unmapped
 /// memory: the kernel checks, nothing faults).
 ///
@@ -143,6 +151,10 @@ pub fn safe_read(at: *const u8, out: &mut [u8]) -> bool {
     #[cfg(target_os = "macos")]
     {
         use baremetal_metal::frame_time::{Metric, count};
+        if pool_reads() && glue::pools().read_pool(at as usize, out) {
+            count(Metric::PlainReads, 1);
+            return true;
+        }
         if plain_reads() && glue::pools().read_plain(at as usize, out) {
             count(Metric::PlainReads, 1);
             return true;
