@@ -53,7 +53,8 @@ use baremetal_core::fast_hash::{FxHashMap as FastMap, FxHashSet as FastSet};
 use std::collections::{HashMap, HashSet};
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Mutex, OnceLock};
 
 pub(crate) type Res = Retained<ProtocolObject<dyn MTLResource>>;
 pub(crate) type TextureObject = Retained<ProtocolObject<dyn MTLTexture>>;
@@ -5903,6 +5904,46 @@ fn trace_done(serial: u64, done: &ProtocolObject<dyn MTLCommandBuffer>) {
 
 pub(crate) static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+fn rtgi_half_rate() -> u32 {
+    static RATE: OnceLock<u32> = OnceLock::new();
+    *RATE.get_or_init(|| match std::env::var("BAREMETAL_RTGI_HALF_RATE").ok().as_deref().map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    })
+}
+
+static RTGI_HALF_RATE_FRAME: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn should_skip_rtgi_compute(rate: u32, frame: u64, uses_hw_rt: bool) -> bool {
+    uses_hw_rt && rate > 0 && frame % u64::from(rate.saturating_add(1)) != 0
+}
+
+#[cfg(test)]
+mod rtgi_half_rate_tests {
+    use super::should_skip_rtgi_compute;
+
+    #[test]
+    fn rtgi_half_rate_default_runs_every_frame() {
+        for frame in 0..8u64 {
+            assert!(
+                !should_skip_rtgi_compute(0, frame, true),
+                "rate 0 must never skip HW-RT compute (frame {frame})"
+            );
+        }
+    }
+
+    #[test]
+    fn rtgi_half_rate_one_skips_alternating_frames() {
+        assert!(!should_skip_rtgi_compute(1, 0, true));
+        assert!(should_skip_rtgi_compute(1, 1, true));
+        assert!(!should_skip_rtgi_compute(1, 2, true));
+        assert!(should_skip_rtgi_compute(1, 3, true));
+        assert!(!should_skip_rtgi_compute(1, 1, false));
+    }
+}
+
 #[cfg(test)]
 std::thread_local! {
     /// Tests: the piece of this thread's split submissions that the GPU drops, as one it fails.
@@ -6916,6 +6957,15 @@ impl Metal {
             d.indirect.is_some() || !d.groups.contains(&0)
         };
         let mut active = compute_hazards::plan(self, dispatches, buffer_barriers, batch_gates || concurrent);
+        let hw_rt_half_rate = rtgi_half_rate();
+        let rtgi_frame = if hw_rt_half_rate > 0 && active.iter().any(|(d, _)| d.pipeline.3) {
+            RTGI_HALF_RATE_FRAME.fetch_add(1, AtomicOrdering::Relaxed)
+        } else {
+            RTGI_HALF_RATE_FRAME.load(AtomicOrdering::Relaxed)
+        };
+        if hw_rt_half_rate > 0 {
+            active.retain(|(d, _)| !should_skip_rtgi_compute(hw_rt_half_rate, rtgi_frame, d.pipeline.3));
+        }
         if active.is_empty() {
             return Ok(());
         }
