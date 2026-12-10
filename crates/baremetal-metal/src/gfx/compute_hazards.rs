@@ -5,6 +5,8 @@ use crate::backend::{BarrierBefore, ComputeBackend, Dispatch};
 use crate::frame_time::{self, Metric};
 use crate::metal::Metal;
 use baremetal_core::fast_hash::FxHashMap as HashMap;
+use objc2::rc::Retained;
+use std::sync::OnceLock;
 
 const RAW: u16 = 1 << 0;
 const WAW: u16 = 1 << 1;
@@ -27,15 +29,28 @@ struct Access {
     end: u64,
     writes: bool,
     pool_pairs: bool,
+    /// The dispatch's pipeline (its state object's address). `0` when unknown.
+    pipeline: usize,
+}
+
+/// `BAREMETAL_COMPUTE_SAME_PIPELINE_WAVES=1`: consecutive dispatches of one pipeline share a wave
+/// even when their buffer ranges overlap (#745). Default off; does not touch `switches/list.rs`.
+fn same_pipeline_waves() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_COMPUTE_SAME_PIPELINE_WAVES").as_deref() == Ok("1"))
 }
 
 impl Access {
-    fn conflicts(self, next: Self) -> bool {
+    /// Overlapping write/read ranges conflict unless `same_pipeline_waves` and both name one pipeline (#745 / #329).
+    fn conflicts(self, next: Self, same_pipeline_waves: bool) -> bool {
+        if same_pipeline_waves && self.pipeline != 0 && self.pipeline == next.pipeline {
+            return false;
+        }
         (self.writes || next.writes) && self.start < next.end && next.start < self.end
     }
 
     fn classify(self, next: Self) -> u16 {
-        if !self.conflicts(next) {
+        if !self.conflicts(next, false) {
             return 0;
         }
         let hazard = match (self.writes, next.writes) {
@@ -57,11 +72,13 @@ impl Access {
     }
 }
 
-fn conflicts(prior: &[Access], next: &[Access]) -> bool {
-    next.iter().any(|n| prior.iter().any(|p| p.conflicts(*n)))
+fn conflicts(prior: &[Access], next: &[Access], same_pipeline_waves: bool) -> bool {
+    next.iter()
+        .any(|n| prior.iter().any(|p| p.conflicts(*n, same_pipeline_waves)))
 }
 
 fn legacy_accesses(d: &Dispatch<'_, Metal>, out: &mut Vec<Access>) -> bool {
+    let pipeline = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
     let Some(heap) = d.heaps.resource else { return true };
     if heap.guest.has_active() {
         return heap.guest.for_each_effective_range(
@@ -74,6 +91,7 @@ fn legacy_accesses(d: &Dispatch<'_, Metal>, out: &mut Vec<Access>) -> bool {
                     end,
                     writes,
                     pool_pairs,
+                    pipeline,
                 });
             },
         );
@@ -90,6 +108,7 @@ fn legacy_accesses(d: &Dispatch<'_, Metal>, out: &mut Vec<Access>) -> bool {
                     end: start.saturating_add(size),
                     writes: range.writes,
                     pool_pairs: range.pool_pairs,
+                    pipeline,
                 });
             }
         }
@@ -129,6 +148,7 @@ fn push_descriptor_span(
             end: span.end,
             writes,
             pool_pairs: false,
+            pipeline: 0,
         });
     }
     Some(())
@@ -213,7 +233,7 @@ impl Wave {
             return true;
         }
         // Rule 2: proven-disjoint known buffer ranges only. Rule 4: unknown/bindless/texture stay closed.
-        self.unknown == 0 && next.unknown == 0 && !conflicts(&self.spans, &next.spans)
+        self.unknown == 0 && next.unknown == 0 && !conflicts(&self.spans, &next.spans, false)
     }
 }
 
@@ -248,12 +268,17 @@ pub(super) fn plan<'d, 'r>(
             if unknown {
                 barrier = true;
             }
-            static SAME_PIPE_FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let same_pipe_free = *SAME_PIPE_FREE.get_or_init(|| baremetal_core::switches::COMPUTE_HAZARD_SAME_PIPE_FREE.on());
-            // Bisection aid for #329: skip only hazard barriers between back-to-back dispatches of one pipeline.
+            static SAME_PIPE_FREE: OnceLock<bool> = OnceLock::new();
+            let same_pipe_free = *SAME_PIPE_FREE.get_or_init(|| {
+                baremetal_core::switches::COMPUTE_HAZARD_SAME_PIPE_FREE.on()
+            });
+            let waves = same_pipeline_waves();
+            // Bisection aid for #329: skip hazard barriers between back-to-back dispatches of one pipeline.
             let same_pipe = same_pipe_free
-                && active.last().is_some_and(|(p, _)| std::ptr::eq(&*p.pipeline.0, &*d.pipeline.0));
-            if !barrier && !same_pipe && conflicts(&wave, &next) {
+                && active
+                    .last()
+                    .is_some_and(|(p, _)| std::ptr::eq(&*p.pipeline.0, &*d.pipeline.0));
+            if !barrier && !same_pipe && conflicts(&wave, &next, waves) {
                 barrier = true;
                 synthetic = true;
                 if trace || mode != DependencyMode::Off {
@@ -310,7 +335,7 @@ struct History {
 impl History {
     fn classify(&self, next: &[Access], unknown: u16, legacy: u16) -> u16 {
         let mut flags = legacy | unknown | self.prior.unknown;
-        if conflicts(&self.prior.spans, next) {
+        if conflicts(&self.prior.spans, next, false) {
             flags |= EXACT;
         }
         if flags & (EXACT | WHOLE_BUFFER | HEAP_UNKNOWN | ALL_WRITES | RAW_BINDLESS) != EXACT {
@@ -320,7 +345,7 @@ impl History {
             if flags & self.cover_kinds == self.cover_kinds {
                 break;
             }
-            if flags & cover != *cover && next.iter().any(|n| span.conflicts(*n)) {
+            if flags & cover != *cover && next.iter().any(|n| span.conflicts(*n, false)) {
                 flags |= cover;
             }
         }
@@ -432,7 +457,75 @@ mod tests {
             end,
             writes,
             pool_pairs: false,
+            pipeline: 0,
         }
+    }
+
+    fn span_pipe(start: u64, end: u64, writes: bool, pipeline: usize) -> Access {
+        Access {
+            pipeline,
+            ..span(start, end, writes)
+        }
+    }
+
+    /// Mirror of the legacy buffer-overlap wave join used by `plan` when buffer barriers are on.
+    fn order_compute_buffers(
+        wave: &mut Vec<Access>,
+        next: &[Access],
+        barrier_before: bool,
+        same_pipeline_waves: bool,
+    ) -> bool {
+        let barrier =
+            barrier_before || conflicts(wave, next, same_pipeline_waves);
+        if barrier {
+            wave.clear();
+        }
+        wave.extend_from_slice(next);
+        barrier
+    }
+
+    #[test]
+    fn compute_buffer_barriers_order_overlapping_reads_and_writes() {
+        let clear = span_pipe(0x1000, 0x1400, true, 1);
+        let atomic_alias = span_pipe(0x1100, 0x1400, true, 1);
+        let adjacent = span_pipe(0x1400, 0x1800, true, 1);
+        let read = Access {
+            writes: false,
+            ..clear
+        };
+        let mut wave = Vec::new();
+        assert!(!order_compute_buffers(&mut wave, &[clear], false, false));
+        assert!(!order_compute_buffers(&mut wave, &[adjacent], false, false));
+        assert!(order_compute_buffers(&mut wave, &[atomic_alias], false, false));
+        assert!(order_compute_buffers(&mut wave, &[read], false, false));
+        assert!(!order_compute_buffers(&mut wave, &[read], false, false));
+        assert!(order_compute_buffers(&mut wave, &[], true, false));
+        assert!(!order_compute_buffers(&mut wave, &[clear], false, false));
+    }
+
+    // SAME_PIPELINE_WAVES: one pipeline's overlaps share a wave; another pipeline still barriers (#329).
+    #[test]
+    fn one_pipelines_overlapping_dispatches_share_a_wave_but_another_pipeline_is_ordered() {
+        let slice = span_pipe(0x1000, 0x9000, true, 1);
+        let clear = span_pipe(0x1000, 0x1400, true, 2);
+        let adds = span_pipe(0x1000, 0x1400, true, 3);
+        let read = Access {
+            writes: false,
+            pipeline: 4,
+            ..slice
+        };
+        let mut wave = Vec::new();
+        assert!(!order_compute_buffers(&mut wave, &[slice], false, true));
+        assert!(!order_compute_buffers(&mut wave, &[slice], false, true));
+        assert!(!order_compute_buffers(&mut wave, &[slice], false, true));
+        assert!(order_compute_buffers(&mut wave, &[read], false, true));
+        assert!(!order_compute_buffers(&mut wave, &[read], false, true));
+        assert!(order_compute_buffers(&mut wave, &[clear], false, true));
+        assert!(order_compute_buffers(&mut wave, &[adds], false, true));
+        // Off, the same dispatches of one pipeline are ordered as before.
+        let mut wave = Vec::new();
+        assert!(!order_compute_buffers(&mut wave, &[slice], false, false));
+        assert!(order_compute_buffers(&mut wave, &[slice], false, false));
     }
 
     fn check(
