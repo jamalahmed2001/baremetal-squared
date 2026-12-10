@@ -21,6 +21,7 @@ pub mod op {
     pub const CANDIDATE_INSTANCE_INDEX: u32 = 201;
     pub const CANDIDATE_GEOMETRY_INDEX: u32 = 203;
     pub const CANDIDATE_PRIMITIVE_INDEX: u32 = 204;
+    pub const COMMITTED_INSTANCE_INDEX: u32 = 207;
     pub const COMMITTED_INSTANCE_ID: u32 = 208;
     pub const COMMITTED_GEOMETRY_INDEX: u32 = 209;
     pub const COMMITTED_PRIMITIVE_INDEX: u32 = 210;
@@ -31,11 +32,36 @@ pub mod op {
 /// DXR `RAY_FLAG_*` bits Stage 1 allocates with by default.
 pub mod ray_flag {
     pub const FORCE_NON_OPAQUE: u32 = 0x2;
+    pub const ACCEPT_FIRST_HIT_AND_END_SEARCH: u32 = 0x4;
     pub const SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
 }
 
 /// Default allocate flags: every triangle a candidate, triangles alone.
 pub const DEFAULT_RAY_FLAGS: u32 = ray_flag::FORCE_NON_OPAQUE | ray_flag::SKIP_PROCEDURAL_PRIMITIVES;
+
+/// `waveActiveOp` (119) kinds used by wave-coherent election.
+pub const WAVE_MIN: u8 = 2;
+pub const WAVE_MAX: u8 = 3;
+
+/// No vote / no election (above every instance index).
+pub const NO_VOTE: u32 = u32::MAX;
+
+/// Per-thread VRT1 lift state (MetalX `Lifted` / `RayQuery` cells).
+#[derive(Clone, Copy)]
+pub struct Vrt1State {
+    pub query: V,
+    /// DONE / WAITS / ELECTED / triangle-node address (low).
+    pub state: V,
+    pub state_high: V,
+    /// Hit instance's C3.1 flags dword (`INSTANCE_FLAGS_OFFSET`).
+    pub instance_flags: V,
+    /// Wave-coherent: lane's vote / last election / elected root.
+    pub vote: Option<V>,
+    pub elected: Option<V>,
+    pub elect_root: Option<(V, V)>,
+    /// Presented instance index (re-present on Shared mark while WAITS).
+    pub instance: Option<V>,
+}
 
 /// Resource-kind annotation for a ray-tracing acceleration structure (DXIL kind 16).
 pub const STRUCTURE: (u32, u32) = (16, 0);
@@ -339,6 +365,7 @@ pub fn geometry_dword(m: &mut Module, b: usize, geometry: V, opaque: V) -> V {
 }
 
 /// A ray's extent as `TraceRayInline`'s TMax: above zero (incl. infinity), else zero.
+/// Bits test (`1..=0x7f800000`) so NaN / ≤0 become 0 (no Inf/NaN rays).
 pub fn trace_extent(m: &mut Module, b: usize, extent: V) -> V {
     use super::bitcode::{Bin, Cast, pred};
     let i32t = m.int(32);
@@ -347,6 +374,114 @@ pub fn trace_extent(m: &mut Module, b: usize, extent: V) -> V {
     let less = m.bin(b, Bin::Sub, bits, one);
     let above_zero = m.cmp(b, pred::IULT, less, infinity);
     m.select(b, above_zero, extent, zero)
+}
+
+/// Whether state (low, high) names the triangle node at `node` with kind 0.
+pub fn gives_triangle(m: &mut Module, b: usize, state: [V; 2], node: [V; 2], kind: V) -> V {
+    use super::bitcode::{Bin, pred};
+    use crate::rays::abi;
+    let (zero, given_above) = (m.i32(0), m.i32(abi::GIVEN_ABOVE));
+    let given = m.cmp(b, pred::IUGT, state[0], given_above);
+    let same_low = m.cmp(b, pred::EQ, state[0], node[0]);
+    let same_high = m.cmp(b, pred::EQ, state[1], node[1]);
+    let first = m.cmp(b, pred::EQ, kind, zero);
+    let ours = m.bin(b, Bin::And, given, same_low);
+    let ours = m.bin(b, Bin::And, ours, same_high);
+    m.bin(b, Bin::And, ours, first)
+}
+
+/// Whether a global load of `count` dwords at `at` overlaps the given triangle node.
+/// Returns `(ours, start_byte_into_node)`.
+pub fn reads_triangle_node(
+    m: &mut Module,
+    b: usize,
+    at: [V; 2],
+    count: u32,
+    state: [V; 2],
+) -> (V, V) {
+    use super::bitcode::{Bin, pred};
+    use crate::rays::abi;
+    let span = 4 * count;
+    let (given_above, last, reach) = (
+        m.i32(abi::GIVEN_ABOVE),
+        m.i32(span - 1),
+        m.i32(64 + span - 1),
+    );
+    let given = m.cmp(b, pred::IUGT, state[0], given_above);
+    let start = m.bin(b, Bin::Sub, at[0], state[0]);
+    let end = m.bin(b, Bin::Add, start, last);
+    let meets = m.cmp(b, pred::IULT, end, reach);
+    let same_high = m.cmp(b, pred::EQ, at[1], state[1]);
+    let ours = m.bin(b, Bin::And, given, meets);
+    (m.bin(b, Bin::And, ours, same_high), start)
+}
+
+/// C5 dword of a load that starts `start` bytes into the triangle node.
+pub fn triangle_node_dword(
+    m: &mut Module,
+    b: usize,
+    start: V,
+    n: u32,
+    loaded: V,
+    metadata: [V; 4],
+) -> V {
+    use super::bitcode::{Bin, pred};
+    let (offset, size, k2, zero) = (m.i32(4 * n), m.i32(64), m.i32(2), m.i32(0));
+    let byte = m.bin(b, Bin::Add, start, offset);
+    let inside = m.cmp(b, pred::IULT, byte, size);
+    let dword = m.bin(b, Bin::LShr, byte, k2);
+    let mut v = zero;
+    for (k, &value) in metadata.iter().enumerate() {
+        let at = m.i32(12 + k as u32);
+        let here = m.cmp(b, pred::EQ, dword, at);
+        v = m.select(b, here, value, v);
+    }
+    m.select(b, inside, v, loaded)
+}
+
+/// Whether a scalar load at `at` reads the children of elected image root `root`.
+pub fn children_of_election(
+    m: &mut Module,
+    b: usize,
+    at: [V; 2],
+    root: [V; 2],
+    elected: V,
+) -> V {
+    use super::bitcode::{Bin, pred};
+    let none = m.i32(NO_VOTE);
+    let some = m.cmp(b, pred::NE, elected, none);
+    let same_low = m.cmp(b, pred::EQ, at[0], root[0]);
+    let same_high = m.cmp(b, pred::EQ, at[1], root[1]);
+    let ours = m.bin(b, Bin::And, some, same_low);
+    m.bin(b, Bin::And, ours, same_high)
+}
+
+/// WaveActiveMin of `vote` (unsigned).
+pub fn wave_active_min(s: &mut Shader, b: usize, vote: V) -> V {
+    let i32t = s.t.i32;
+    let (kind, unsigned) = (s.m.i8(WAVE_MIN), s.m.i8(1));
+    s.op(
+        b,
+        "waveActiveOp.i32",
+        Attr::NoUnwind,
+        i32t,
+        119,
+        &[vote, kind, unsigned],
+    )
+}
+
+/// WaveActiveMax of `v` (unsigned) — used to broadcast the elected root.
+pub fn wave_active_max(s: &mut Shader, b: usize, v: V) -> V {
+    let i32t = s.t.i32;
+    let (kind, unsigned) = (s.m.i8(WAVE_MAX), s.m.i8(1));
+    s.op(
+        b,
+        "waveActiveOp.i32",
+        Attr::NoUnwind,
+        i32t,
+        119,
+        &[v, kind, unsigned],
+    )
 }
 
 /// Build the Stage 1 RayQuery probe into `s` (compute, heap RTAS + UAV).
@@ -716,7 +851,7 @@ mod tests {
         w
     }
 
-    fn lower_gpur_t(hw_rt: bool, hw_rt_safe: bool) -> (HostShader, u32) {
+    fn lower_gpur_t(hw_rt: bool, hw_rt_safe: bool) -> (HostShader, u32, Vec<(String, Vec<Option<i64>>)>) {
         let words = gpur_t_loop_words();
         let native = NativeProgram {
             stage: HwStage::Cs,
@@ -816,6 +951,7 @@ mod tests {
         })
         .expect("lower");
         let nonuniform = lowered.nonuniform_handles;
+        let wave = lowered.wave_active_calls.clone();
         (
             HostShader {
                 stage: HwStage::Cs,
@@ -837,12 +973,13 @@ mod tests {
                 uses_hw_rt: lowered.uses_hw_rt,
             },
             nonuniform,
+            wave,
         )
     }
 
     #[test]
     fn gpur_t_loop_hw_rt_emits_rayquery_and_converts() {
-        let (shader, _) = lower_gpur_t(true, false);
+        let (shader, _, _) = lower_gpur_t(true, false);
         assert!(shader.uses_hw_rt, "hw_rt path must set uses_hw_rt");
         assert!(shader.heap, "TLAS comes from the resource heap");
         assert!(
@@ -863,7 +1000,7 @@ mod tests {
 
     #[test]
     fn gpur_t_loop_hw_rt_off_keeps_software_bvh() {
-        let (shader, _) = lower_gpur_t(false, false);
+        let (shader, _, _) = lower_gpur_t(false, false);
         assert!(!shader.uses_hw_rt);
         assert!(
             !shader.user_data.iter().any(|u| u.slot == HW_RT_TLAS),
@@ -885,12 +1022,22 @@ mod tests {
 
     #[test]
     fn gpur_t_loop_vrt1_emits_candidate_commit_and_converts() {
-        let (shader, nonuniform) =
+        let (shader, nonuniform, wave) =
             crate::emit::lower::bvh::with_hw_rt_vrt1(true, || lower_gpur_t(true, false));
         assert!(shader.uses_hw_rt, "vrt1 path must set uses_hw_rt");
         assert!(
             nonuniform >= 1,
             "VRT1 heap_handle must pass non_uniform=true (metalx/main)"
+        );
+        // Shared family (image_bvh_intersect_ray): WaveActiveMin election.
+        assert!(
+            !wave.is_empty(),
+            "Shared VRT1 must emit dx.op.waveActiveOp; got {wave:?}"
+        );
+        assert!(
+            wave.iter()
+                .any(|(_, args)| args.get(2) == Some(&Some(i64::from(WAVE_MIN)))),
+            "expected WaveActiveMin kind={WAVE_MIN}; got {wave:?}"
         );
         assert!(
             shader
@@ -981,7 +1128,7 @@ mod tests {
     #[test]
     fn vrt1_non_stub_keeps_software_path_available() {
         // Soft path is always emitted beside the VRT1 branch; with hw_rt off, no RayQuery.
-        let (off, _) = lower_gpur_t(false, false);
+        let (off, _, _) = lower_gpur_t(false, false);
         assert!(!off.uses_hw_rt);
         assert_eq!(op::COMMIT_TRIANGLE, 182);
         assert_eq!(op::CANDIDATE_INSTANCE_INDEX, 201);
@@ -991,7 +1138,7 @@ mod tests {
     #[test]
     fn hw_rt_safe_rejects_gpur_t_loop_with_buffer_store() {
         // gpur_t_loop_words stores the hit record inside the loop → not a pure visibility walk.
-        let (shader, _) = lower_gpur_t(true, true);
+        let (shader, _, _) = lower_gpur_t(true, true);
         assert!(
             !shader.uses_hw_rt,
             "BAREMETAL_HW_RT=safe must leave GI/store loops on software BVH"

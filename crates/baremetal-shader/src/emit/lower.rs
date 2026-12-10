@@ -894,7 +894,8 @@ struct Lower<'a> {
     hw_rt_query: Option<V>,
     /// TLAS acceleration-structure heap handle.
     hw_rt_accel: Option<V>,
-    /// VRT1 lift state cell (DONE / WAITS / TRIANGLE marker).
+    /// VRT1 per-thread state (DONE/WAITS/ELECTED/GIVEN + election cells).
+    hw_rt_vrt1: Option<crate::emit::rayquery::Vrt1State>,
     /// Set when a site used the hardware path.
     uses_hw_rt: bool,
     lds_bounds: bool,
@@ -1886,6 +1887,7 @@ impl<'a> Lower<'a> {
             hw_rt_sites: HashSet::new(),
             hw_rt_query: None,
             hw_rt_accel: None,
+            hw_rt_vrt1: None,
             uses_hw_rt: false,
             frame_seconds_at: None,
             native_f16: false,

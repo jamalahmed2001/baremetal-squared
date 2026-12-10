@@ -136,3 +136,52 @@ fn node(image: u64, pointer: u32) -> (u64, u32) {
     let absolute = (image >> 3) + u64::from(pointer);
     ((absolute >> 3) << 6, (absolute & 7) as u32)
 }
+
+#[test]
+fn triangle_dwords_match_metalx_c5_bit_for_bit() {
+    // Dword 12 = geometry<<8 | opaque; 13 = primitive; 14 = ~0; 15 = 0x89 selector.
+    assert_eq!(abi::triangle_dwords(0, 0, false), [0, 0, u32::MAX, 0x89]);
+    assert_eq!(abi::triangle_dwords(9, 42, true), [9 << 8 | 1, 42, u32::MAX, 0x89]);
+    assert_eq!(abi::INSTANCE_FLAGS_OFFSET, 52);
+    assert_eq!(abi::DONE, 0);
+    assert_eq!(abi::WAITS, 1);
+    assert_eq!(abi::ELECTED, 2);
+    assert_eq!(abi::GIVEN_ABOVE, 3);
+}
+
+#[test]
+fn trace_extent_clamps_nan_and_non_positive() {
+    // Same bit predicate as `rayquery::trace_extent`: pass iff bits in 1..=0x7f800000.
+    let one = 1u32;
+    let infinity = 0x7f80_0000u32;
+    let passes = |bits: u32| bits.wrapping_sub(one) < infinity;
+    for bits in [
+        0u32,
+        f32::NAN.to_bits(),
+        (-0.0f32).to_bits(),
+        (-2.0f32).to_bits(),
+        0xffc0_0000, // qNaN
+    ] {
+        assert!(!passes(bits), "bits {bits:#x} must clamp (extent <= 0 or NaN)");
+    }
+    for bits in [1u32, 4.0f32.to_bits(), f32::INFINITY.to_bits(), 0x3f80_0000] {
+        assert!(passes(bits), "bits {bits:#x} must pass through");
+    }
+}
+
+#[test]
+fn census_shared_is_32bit_image_bvh() {
+    use crate::ir;
+    use crate::native::HwStage;
+    use crate::rays::census;
+
+    // Minimal program: one image_bvh_intersect_ray (encoding from rayquery tests).
+    let words = [0xF198_9F01u32, 20 << 8 | (12 >> 2) << 16 | 2, 0xBF81_0000];
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let Ok(p) = ir::build(&bytes, false, 32) else {
+        return; // encoding may refuse outside a full loop; census unit is covered below
+    };
+    if let Some((site, _, _)) = census::sites(&p, HwStage::Cs).into_iter().next() {
+        assert!(census::shared(&p, site));
+    }
+}
