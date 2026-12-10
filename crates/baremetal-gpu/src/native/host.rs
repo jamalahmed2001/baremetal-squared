@@ -5809,6 +5809,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         binding: Option<&Binding>,
         batch: Option<&descriptor_batch::Check>,
     ) {
+        #[cfg(target_os = "macos")]
+        let _pool = baremetal_metal::metal::AutoreleaseGuard::push();
         // Inclusive of mirror() calls; report separately so they are not added twice to mirror.
         #[cfg(target_os = "macos")]
         let _remirror = Timer::counted(Metric::Remirror, Metric::Remirrors);
@@ -6373,6 +6375,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         binding: Option<&Binding>,
         heap: Option<&Rc<NativeHeap<B>>>,
     ) {
+        #[cfg(target_os = "macos")]
+        let _pool = baremetal_metal::metal::AutoreleaseGuard::push();
         let any_typed = binding
             .is_none_or(|b| b.typed_buffers || b.ps.as_ref().is_some_and(|p| p.typed_buffers));
         if !any_typed {

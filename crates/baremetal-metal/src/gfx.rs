@@ -912,6 +912,23 @@ fn gpu_detile_blit(
     slice_pitch: usize,
     linear_len: usize,
 ) -> bool {
+    objc2::rc::autoreleasepool(|_| {
+        gpu_detile_blit_inner(dev, t, mip, slice, tiled, tiled_len, runs, row_pitch, slice_pitch, linear_len)
+    })
+}
+
+fn gpu_detile_blit_inner(
+    dev: &ProtocolObject<dyn MTLDevice>,
+    t: &Texture,
+    mip: usize,
+    slice: usize,
+    tiled: *const u8,
+    tiled_len: usize,
+    runs: &[(usize, usize, usize)],
+    row_pitch: usize,
+    slice_pitch: usize,
+    linear_len: usize,
+) -> bool {
     if tiled.is_null() || tiled_len == 0 || linear_len == 0 || runs.is_empty() || runs.len() > 16_384 {
         return false;
     }
@@ -1004,6 +1021,20 @@ enum Stage<'a> {
 }
 
 fn stage_texture_raw(
+    tex: &ProtocolObject<dyn MTLTexture>,
+    queue_opt: Option<&ProtocolObject<dyn MTLCommandQueue>>,
+    (mip, slice): (usize, usize),
+    origin: [usize; 2],
+    [w, h]: [usize; 2],
+    row_pitch: usize,
+    stage: Stage<'_>,
+) {
+    objc2::rc::autoreleasepool(|_| {
+        stage_texture_raw_inner(tex, queue_opt, (mip, slice), origin, [w, h], row_pitch, stage)
+    })
+}
+
+fn stage_texture_raw_inner(
     tex: &ProtocolObject<dyn MTLTexture>,
     queue_opt: Option<&ProtocolObject<dyn MTLCommandQueue>>,
     (mip, slice): (usize, usize),
@@ -3176,6 +3207,8 @@ impl ResourceBackend for Metal {
     fn flush_heap(&self, heap: &Heap) {
         if heap.dirty.get() {
             heap.commit_set(self);
+        } else if heap.views_dirty.get() {
+            heap.flush_retired_views(self);
         }
     }
 
@@ -3567,10 +3600,12 @@ impl ResourceBackend for Metal {
         }
         td.setUsage(usage);
         let offset = title as usize - buffer.base as usize;
-        let tex = buffer
-            .buf
-            .newTextureWithDescriptor_offset_bytesPerRow(&td, offset, row_pitch)
-            .ok_or("buffer-backed texture refused (offset, pitch or format)")?;
+        let tex = objc2::rc::autoreleasepool(|_| {
+            buffer
+                .buf
+                .newTextureWithDescriptor_offset_bytesPerRow(&td, offset, row_pitch)
+        })
+        .ok_or("buffer-backed texture refused (offset, pitch or format)")?;
         Ok(Texture {
             tex,
             staged_upload: false,
@@ -11872,6 +11907,71 @@ mod typed_view_tests {
             after <= baseline.saturating_add(slack),
             "allocated_bytes grew without bound: before={baseline} after={after} delta={}",
             after.saturating_sub(baseline)
+        );
+    }
+
+    /// Ring-unique read-only offsets (RTGI warm path) over 500 frames must keep
+    /// `currentAllocatedSize` flat once windowing + `let_go_of_done` are in play.
+    #[test]
+    fn ring_unique_typed_views_keep_current_allocated_size_flat() {
+        let _order = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let mut m = Metal::new().unwrap().with_heap_sets();
+        m.texbuf_window = true;
+        let ring = 4 * page_size();
+        let region = Region::new(ring, None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let heap = m.create_heap(HeapKind::Resource, 32).unwrap();
+        let align = m
+            .dev
+            .minimumTextureBufferAlignmentForPixelFormat(pixel_format(Format::R32Float))
+            .max(4);
+        // SAFETY: offsets stay inside `region`.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+
+        let mut cursor = 0usize;
+        let promote = |m: &Metal, heap: &Heap, buf: &Buffer, cursor: &mut usize, n: usize| {
+            objc2::rc::autoreleasepool(|_| {
+                for slot in 0..32 {
+                    let offset = (*cursor + slot * align) % (ring - 256);
+                    let offset = offset / align * align;
+                    assert!(m.write_typed_buffer(
+                        heap,
+                        slot,
+                        buf,
+                        at(offset),
+                        80,
+                        Format::R32Float,
+                        false
+                    ));
+                }
+                *cursor = (*cursor + 32 * align + (n % 7) * align) % (ring - 256);
+                m.use_heap_cb(heap, &mut Vec::new(), |_| {});
+                m.flush_heap(heap);
+                m.let_go_of_done();
+            });
+        };
+
+        for n in 0..100 {
+            promote(&m, &heap, &buf, &mut cursor, n);
+        }
+        let baseline = m.allocated_bytes();
+        for n in 100..500 {
+            promote(&m, &heap, &buf, &mut cursor, n);
+        }
+        let after = m.allocated_bytes();
+        let delta = after.saturating_sub(baseline);
+        let slack = 8 << 20;
+        eprintln!(
+            "ring_unique_typed_views: baseline={baseline} after={after} delta={delta} cache={}",
+            buf.views.borrow().len()
+        );
+        assert!(
+            delta < slack,
+            "currentAllocatedSize climbed across ring remirrors: baseline={baseline} after={after} delta={delta} (limit {slack})"
+        );
+        assert!(
+            buf.views.borrow().len() <= BUFFER_VIEWS,
+            "per-buffer texbuf cache must stay capped"
         );
     }
 

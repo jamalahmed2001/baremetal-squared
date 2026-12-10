@@ -13,6 +13,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 type Dev = Retained<ProtocolObject<dyn MTLDevice>>;
 
+/// RAII autorelease pool for title/submit/remirror threads that have no AppKit pool.
+pub struct AutoreleaseGuard(*mut std::ffi::c_void);
+
+impl AutoreleaseGuard {
+    pub fn push() -> Self {
+        // SAFETY: popped once in Drop on this thread; not Send.
+        Self(unsafe { objc2::ffi::objc_autoreleasePoolPush() })
+    }
+}
+
+impl Drop for AutoreleaseGuard {
+    fn drop(&mut self) {
+        // SAFETY: token from `push`, popped once.
+        unsafe { objc2::ffi::objc_autoreleasePoolPop(self.0) }
+    }
+}
+
 pub struct Metal {
     pub(crate) dev: Dev,
     /// Opened at creation when installed; shader compilation reports the error if absent.
@@ -170,6 +187,14 @@ fn private_targets() -> usize {
         tracing::info!(width, "metal: colour render targets this wide or wider use private storage (BAREMETAL_PRIVATE_TARGETS)");
     }
     width
+}
+
+/// Unset defaults on (~2,300 unique texbuf views/frame otherwise); `=0` kills.
+fn texbuf_window_asked() -> bool {
+    match baremetal_core::switches::TEXBUF_WINDOW.var_os() {
+        None => true,
+        Some(v) => baremetal_core::switches::TEXBUF_WINDOW.on_for(Some(&v)),
+    }
 }
 
 /// `BAREMETAL_TEXBUF_WINDOW` as asked, but off (with a log line) when the converter does not
@@ -802,9 +827,14 @@ impl Metal {
             .ok_or("Metal made no default depth-stencil state")?;
         let msc = Msc::try_open_default().map(std::sync::Arc::new);
         let texbuf_window = texbuf_window_on(
-            baremetal_core::switches::TEXBUF_WINDOW.on(),
+            texbuf_window_asked(),
             msc.as_ref().is_ok_and(|m| m.converts_unaligned_typed()),
         );
+        if texbuf_window {
+            tracing::info!(
+                "metal: read-only typed views share a 256-element texture window (BAREMETAL_TEXBUF_WINDOW default on; set 0 to kill)"
+            );
+        }
         let aux_residency = residency_sets
             && pool_sets
             && baremetal_core::env_on("BAREMETAL_AUX_RESIDENCY_SET");
@@ -1838,6 +1868,15 @@ mod tests {
         assert!(!super::texbuf_window_on(true, false));
         assert!(!super::texbuf_window_on(false, true));
         assert!(!super::texbuf_window_on(false, false));
+    }
+
+    /// Explicit 0/off kill; `on_for(None)` stays the switch's listed default (off) — `asked()`
+    /// overrides unset to on so production does not need `BAREMETAL_TEXBUF_WINDOW=1`.
+    #[test]
+    fn texbuf_window_kill_switch_is_explicit_zero() {
+        assert!(!baremetal_core::switches::TEXBUF_WINDOW.on_for(Some(std::ffi::OsStr::new("0"))));
+        assert!(!baremetal_core::switches::TEXBUF_WINDOW.on_for(Some(std::ffi::OsStr::new("off"))));
+        assert!(baremetal_core::switches::TEXBUF_WINDOW.on_for(Some(std::ffi::OsStr::new("1"))));
     }
 
     /// A compute pipeline's crash memo is apart with a converter target, and as before without
