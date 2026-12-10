@@ -1,6 +1,6 @@
 //! Drain Stage-4 BVH build requests into `BvhMetalCache` (PoolTable → MTLBuffer).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::hw_rt::{
     self, HwRtBlasBuild, HwRtCommand, HwRtGeometry, HwRtInstance, HwRtTlasBuild, geometry_supported,
@@ -15,6 +15,9 @@ type MetalTitle = Title<Metal>;
 static FEED_FRAMES: AtomicU64 = AtomicU64::new(0);
 static FEED_MISSED_BLAS: AtomicU64 = AtomicU64::new(0);
 static FEED_TLAS_INSTANCES: AtomicU64 = AtomicU64::new(0);
+static FEED_ALLOW_UPDATE: AtomicU64 = AtomicU64::new(0);
+static FEED_PERFORM_UPDATE: AtomicU64 = AtomicU64::new(0);
+static FEED_FLAGS_DIAG: AtomicBool = AtomicBool::new(false);
 
 /// Apply pending Xbox BVH builds to the Metal AS cache. No-op when HW RT is off.
 pub(crate) fn drain(title: &mut MetalTitle) {
@@ -56,6 +59,8 @@ fn maybe_log_feed(title: &MetalTitle, _drained_instances: u64) {
         title.host.backend.hw_rt_feed_stats();
     let missed = FEED_MISSED_BLAS.load(Ordering::Relaxed);
     let blas_deduped = title.host.backend.hw_rt_blas_deduped();
+    let allow_update = FEED_ALLOW_UPDATE.load(Ordering::Relaxed);
+    let perform_update = FEED_PERFORM_UPDATE.load(Ordering::Relaxed);
     tracing::info!(
         frame,
         blas_live,
@@ -67,7 +72,9 @@ fn maybe_log_feed(title: &MetalTitle, _drained_instances: u64) {
         blas_deduped,
         blas_recorded = blas_rec,
         tlas_recorded = tlas_rec,
-        "hw_rt: feed frame={frame} blas_live={blas_live} tlas_live={tlas_live} tlas_instances={tlas_instances} tlas_max_instances={tlas_max_instances} blas_aliases={blas_aliases} missed_blas={missed} blas_deduped={blas_deduped}"
+        allow_update,
+        perform_update,
+        "hw_rt: feed frame={frame} blas_live={blas_live} tlas_live={tlas_live} tlas_instances={tlas_instances} tlas_max_instances={tlas_max_instances} blas_aliases={blas_aliases} missed_blas={missed} blas_deduped={blas_deduped} allow_update={allow_update} perform_update={perform_update}"
     );
 }
 
@@ -111,7 +118,25 @@ fn index_len(g: &HwRtGeometry) -> u64 {
     u64::from(g.index_count).saturating_mul(stride).max(6)
 }
 
+fn note_blas_flags(flags: u32) {
+    if flags & hw_rt::build_flags::ALLOW_UPDATE != 0 {
+        FEED_ALLOW_UPDATE.fetch_add(1, Ordering::Relaxed);
+    }
+    if flags & hw_rt::build_flags::PERFORM_UPDATE != 0 {
+        FEED_PERFORM_UPDATE.fetch_add(1, Ordering::Relaxed);
+    }
+    if !FEED_FLAGS_DIAG.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            flags,
+            allow_update = flags & hw_rt::build_flags::ALLOW_UPDATE != 0,
+            perform_update = flags & hw_rt::build_flags::PERFORM_UPDATE != 0,
+            "hw_rt: feed first BLAS build flags (ALLOW_UPDATE=0x1 PERFORM_UPDATE=0x8)"
+        );
+    }
+}
+
 fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
+    note_blas_flags(build.flags);
     let supported: Vec<&HwRtGeometry> = build
         .geometries
         .iter()

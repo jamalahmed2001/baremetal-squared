@@ -345,10 +345,10 @@ pub mod build_flags {
     pub const PERFORM_UPDATE: u32 = 0x8;
 }
 
-/// Dynamic/skinned BLAS: `ALLOW_UPDATE` or `PERFORM_UPDATE` — always rebuild (never freeze Lucia).
+/// True only for `PERFORM_UPDATE` (in-place refit). `ALLOW_UPDATE` alone still allows geom-sig dedup.
 #[inline]
 pub fn is_blas_update(flags: u32) -> bool {
-    flags & (build_flags::ALLOW_UPDATE | build_flags::PERFORM_UPDATE) != 0
+    flags & build_flags::PERFORM_UPDATE != 0
 }
 
 /// Fast geometry-descriptor signature (VAs, counts, formats, strides, transform) — ignores build flags.
@@ -1114,7 +1114,10 @@ mod tests {
     fn hw_rt_blas_update_flags_and_geometry_signature() {
         assert!(!is_blas_update(0));
         assert!(!is_blas_update(0x4)); // PREFER_FAST_TRACE only
-        assert!(is_blas_update(build_flags::ALLOW_UPDATE));
+        assert!(
+            !is_blas_update(build_flags::ALLOW_UPDATE),
+            "ALLOW_UPDATE alone is not an in-place refit"
+        );
         assert!(is_blas_update(build_flags::PERFORM_UPDATE));
         assert!(is_blas_update(
             build_flags::ALLOW_UPDATE | build_flags::PERFORM_UPDATE
