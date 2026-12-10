@@ -403,11 +403,13 @@ pub fn resolve_tlas_instances(build: &HwRtTlasBuild) -> Vec<HwRtInstance> {
 pub fn command_metal_supported(cmd: &HwRtCommand) -> bool {
     match cmd {
         HwRtCommand::Blas(b) => {
-            !b.geometries.is_empty() && b.geometries.iter().any(geometry_supported)
+            if b.geometries.iter().any(geometry_supported) {
+                return true;
+            }
+            // Rehydrate with no inline geometry still aliases SourceAccelerationStructureData.
+            b.rehydrate && b.source_va != 0
         }
-        HwRtCommand::Tlas(t) => {
-            t.instance_count > 0 || !t.instances.is_empty()
-        }
+        HwRtCommand::Tlas(t) => t.instance_count > 0 || !t.instances.is_empty(),
         HwRtCommand::Copy { .. } => true,
     }
 }
@@ -439,18 +441,29 @@ pub fn parse_batched_bytes(all: &[u8]) -> Option<Vec<HwRtCommand>> {
     Some(out)
 }
 
-/// Parse rehydrate (plain BuildDesc array); skip individual bad builds.
-pub fn parse_rehydrate(descs: *const u8, count: u32) -> Option<Vec<HwRtCommand>> {
+/// Parse rehydrate BuildDesc array; `extra[i]` fills source when `SourceAccelerationStructureData` is 0.
+pub fn parse_rehydrate(
+    descs: *const u8,
+    count: u32,
+    extra: *const u64,
+) -> Option<Vec<HwRtCommand>> {
     let count = count as usize;
     if count == 0 {
         return Some(Vec::new());
     }
     let all = read_title(descs as u64, array_len(BUILD_DESC_BYTES, count)?)?;
     let mut out = Vec::new();
-    for bytes in all.chunks_exact(BUILD_DESC_BYTES) {
-        let Some(desc) = RawBuildDesc::parse(bytes) else {
+    for (i, bytes) in all.chunks_exact(BUILD_DESC_BYTES).enumerate() {
+        let Some(mut desc) = RawBuildDesc::parse(bytes) else {
             continue;
         };
+        if desc.source == 0 && !extra.is_null() {
+            // SAFETY: title passes `count` parallel source VAs (or readable zeroes).
+            let src = unsafe { *extra.add(i) };
+            if src != 0 {
+                desc.source = src;
+            }
+        }
         if let Some(cmd) = parse_build(&desc, true) {
             out.push(cmd);
         }
@@ -565,11 +578,11 @@ pub fn record_bvh_batched_build(descs: *const u8, count: u32) -> bool {
 }
 
 /// Record a rehydrate batch. Returns whether the DLL may be skipped.
-pub fn record_bvh_rehydrate(descs: *const u8, count: u32) -> bool {
+pub fn record_bvh_rehydrate(descs: *const u8, count: u32, extra: *const u64) -> bool {
     if !enabled() {
         return false;
     }
-    match parse_rehydrate(descs, count) {
+    match parse_rehydrate(descs, count, extra) {
         Some(commands) if !commands.is_empty() => {
             let skip = commands.iter().all(command_metal_supported);
             push(commands);
@@ -799,5 +812,27 @@ mod tests {
         let mut g = [0u8; GEOMETRY_DESC_BYTES];
         put32(&mut g, 0, 1); // AABB
         assert!(parse_triangle_geometry(&g).is_none());
+    }
+
+    #[test]
+    fn hw_rt_rehydrate_without_geometry_is_alias_supported() {
+        let cmd = HwRtCommand::Blas(HwRtBlasBuild {
+            dest_va: 0xB000,
+            source_va: 0xA000,
+            scratch_va: 0,
+            flags: 0,
+            geometries: Vec::new(),
+            rehydrate: true,
+        });
+        assert!(command_metal_supported(&cmd));
+        let no_source = HwRtCommand::Blas(HwRtBlasBuild {
+            dest_va: 0xB000,
+            source_va: 0,
+            scratch_va: 0,
+            flags: 0,
+            geometries: Vec::new(),
+            rehydrate: true,
+        });
+        assert!(!command_metal_supported(&no_source));
     }
 }

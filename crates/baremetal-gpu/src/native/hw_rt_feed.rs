@@ -52,17 +52,20 @@ fn maybe_log_feed(title: &MetalTitle, _drained_instances: u64) {
         return;
     }
     let (blas_rec, tlas_rec) = hw_rt::recorded_blas_tlas();
-    let (blas_live, tlas_live, tlas_instances) = title.host.backend.hw_rt_feed_stats();
+    let (blas_live, tlas_live, tlas_instances, tlas_max_instances, blas_aliases) =
+        title.host.backend.hw_rt_feed_stats();
     let missed = FEED_MISSED_BLAS.load(Ordering::Relaxed);
     tracing::info!(
         frame,
         blas_live,
         tlas_live,
         tlas_instances,
+        tlas_max_instances,
+        blas_aliases,
         missed_blas = missed,
         blas_recorded = blas_rec,
         tlas_recorded = tlas_rec,
-        "hw_rt: feed frame={frame} blas_live={blas_live} tlas_live={tlas_live} tlas_instances={tlas_instances} missed_blas={missed}"
+        "hw_rt: feed frame={frame} blas_live={blas_live} tlas_live={tlas_live} tlas_instances={tlas_instances} tlas_max_instances={tlas_max_instances} blas_aliases={blas_aliases} missed_blas={missed}"
     );
 }
 
@@ -113,6 +116,14 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
         .filter(|g| geometry_supported(g))
         .collect();
     if supported.is_empty() {
+        // Rehydrate without inline geometry: alias dest → SourceAccelerationStructureData.
+        if build.rehydrate && build.source_va != 0 {
+            title
+                .host
+                .backend
+                .hw_rt_copy_as(build.dest_va, build.source_va);
+            return Ok(());
+        }
         return Err(());
     }
     let mut resolved = Vec::with_capacity(supported.len());

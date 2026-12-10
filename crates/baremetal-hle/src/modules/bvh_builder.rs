@@ -78,7 +78,7 @@ extern "system" fn rehydrate(
     extra: *const u64,
 ) -> i32 {
     CALLS[1].fetch_add(1, Ordering::Relaxed);
-    if armed() && hw_rt::record_bvh_rehydrate(descs, count) {
+    if armed() && hw_rt::record_bvh_rehydrate(descs, count, extra) {
         SKIPPED_DLL.fetch_add(1, Ordering::Relaxed);
         return 0;
     }
