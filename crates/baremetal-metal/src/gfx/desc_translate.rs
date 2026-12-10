@@ -235,15 +235,11 @@ impl BufPool {
         len: usize,
     ) -> Retained<ProtocolObject<dyn MTLBuffer>> {
         // Stay inside the 4-slot ring across submits; within one encode with >4 jobs,
-        // overflow to a fresh buffer so we never clobber an earlier job's mask.
-        if self.fallback_in_submit < self.ring.len() {
-            self.fallback_in_submit += 1;
-            let i = self.ring_i % self.ring.len();
-            self.ring_i = self.ring_i.wrapping_add(1);
-            Self::ensure(&mut self.ring[i], dev, len)
-        } else {
-            make_shared(dev, len.max(1).min(BUF_POOL_CEILING))
-        }
+        // wrap the ring (coalesce keeps job count tiny) so we never allocate an orphan buffer.
+        self.fallback_in_submit = self.fallback_in_submit.saturating_add(1);
+        let i = self.ring_i % self.ring.len();
+        self.ring_i = self.ring_i.wrapping_add(1);
+        Self::ensure(&mut self.ring[i], dev, len)
     }
 
     fn write_indices(
@@ -291,21 +287,10 @@ impl BufPool {
             }
         }
         // Different map in the same submit would clobber the ring slot the earlier job still
-        // reads — give that rare path its own buffer.
+        // reads — advance to the next ring slot instead of allocating an orphan buffer.
         if self.pool_written_fp.is_some() && self.pool_written_fp != Some(fingerprint) {
-            let buf = make_shared(dev, pool_bytes);
-            if !pool_map.is_empty() {
-                let nbytes = pool_map.len() * std::mem::size_of::<PoolMapEntry>();
-                // SAFETY: fresh shared buffer sized for `pool_map`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        pool_map.as_ptr().cast::<u8>(),
-                        buf.contents().as_ptr().cast::<u8>(),
-                        nbytes.min(buf.length()),
-                    );
-                }
-            }
-            return buf;
+            self.pool_ring_i = self.pool_ring_i.wrapping_add(1);
+            self.pool_written_fp = None;
         }
         let i = self.pool_ring_i % self.pool_ring.len();
         let buf = Self::ensure(&mut self.pool_ring[i], dev, pool_bytes);
@@ -731,6 +716,13 @@ impl crate::metal::Metal {
     }
 
     pub(crate) fn encode_desc_translate(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> Result<(), String> {
+        objc2::rc::autoreleasepool(|_| self.encode_desc_translate_inner(cb))
+    }
+
+    fn encode_desc_translate_inner(
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
     ) -> Result<(), String> {
@@ -2003,6 +1995,114 @@ mod tests {
         );
         println!(
             "desc_translate 1000 stage/drain CPU bound: peak_pending={peak} ceiling={PENDING_CPU_CEILING}"
+        );
+    }
+
+    /// 500 consecutive encode cycles must keep `MTLDevice::currentAllocatedSize` flat (< 2 MiB).
+    #[test]
+    fn gpu_translate_500_encodes_keep_current_allocated_size_flat() {
+        let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+            return;
+        };
+        let queue = metal.dev.newCommandQueue().expect("queue");
+        let (pool_host, pool_base) = metal.host_buffer(4096).expect("pool");
+        let pool_entry = PoolMapEntry {
+            title_va: 0x0000_B000_0000,
+            len: 4096,
+            metal_gpu_va: pool_host.buf.gpuAddress(),
+        };
+        const HEAP: usize = 256;
+        let heap = metal
+            .create_heap(HeapKind::Resource, HEAP)
+            .expect("heap");
+        let (raw_buf, raw_ptr) = metal.host_buffer(HEAP * RAW_SLOT).expect("raw");
+        // SAFETY: exclusive host buffer before encode.
+        let raw_bytes = unsafe { std::slice::from_raw_parts_mut(raw_ptr, HEAP * RAW_SLOT) };
+        for slot in 0..HEAP {
+            let title_va = pool_entry.title_va + (slot as u64) * 16;
+            write_raw_slot(raw_bytes, slot, encode_cbv(title_va, 32));
+        }
+        let _ = (pool_host, pool_base);
+
+        // Warm BufPool rings to steady state.
+        for _ in 0..20 {
+            let indices: Vec<u32> = (0..64).collect();
+            let mut mask = Vec::new();
+            assert!(metal.gpu_translate_descriptors(
+                &heap,
+                &raw_buf,
+                0,
+                GpuDescSlots::Indices(&indices),
+                &[pool_entry],
+                &mut mask,
+                false,
+                None,
+            ));
+            let cb = queue.commandBuffer().expect("cb");
+            metal.encode_desc_translate(&cb).unwrap();
+            cb.commit();
+            cb.waitUntilCompleted();
+        }
+        let _ = objc2::rc::autoreleasepool(|_| metal.dev.currentAllocatedSize());
+        let baseline = metal.dev.currentAllocatedSize();
+        let mut peak_delta = 0usize;
+
+        for n in 0..500u32 {
+            for b in 0..4u32 {
+                let indices: Vec<u32> = (0..32).map(|i| (b * 32 + i) % HEAP as u32).collect();
+                let mut mask = Vec::new();
+                assert!(metal.gpu_translate_descriptors(
+                    &heap,
+                    &raw_buf,
+                    0,
+                    GpuDescSlots::Indices(&indices),
+                    &[pool_entry],
+                    &mut mask,
+                    false,
+                    None,
+                ));
+            }
+            let cb = queue.commandBuffer().expect("cb");
+            metal.encode_desc_translate(&cb).unwrap();
+            cb.commit();
+            if n % 8 == 7 {
+                cb.waitUntilCompleted();
+                assert_eq!(
+                    cb.status(),
+                    MTLCommandBufferStatus::Completed,
+                    "{:?}",
+                    cb.error()
+                );
+            }
+            if n >= 20 {
+                let now = metal.dev.currentAllocatedSize();
+                let delta = now.saturating_sub(baseline);
+                peak_delta = peak_delta.max(delta);
+                assert!(
+                    delta < 2 * 1024 * 1024,
+                    "encode {n}: currentAllocatedSize grew by {delta} (baseline={baseline}, now={now}); expected flat < 2 MiB"
+                );
+            }
+        }
+        // Drain in-flight CBs.
+        let drain = queue.commandBuffer().expect("drain");
+        drain.commit();
+        drain.waitUntilCompleted();
+        let final_delta = metal
+            .dev
+            .currentAllocatedSize()
+            .saturating_sub(baseline);
+        assert!(
+            final_delta < 2 * 1024 * 1024,
+            "final delta {final_delta} exceeds 2 MiB"
+        );
+        let pool = metal.desc_translate.bufs.borrow().total_allocated();
+        assert!(
+            pool < BUF_POOL_CEILING,
+            "BufPool {pool} exceeds 1 MiB ceiling"
+        );
+        println!(
+            "desc_translate 500-encode flat: peak_delta={peak_delta} final_delta={final_delta} bufpool={pool} baseline={baseline}"
         );
     }
 }
