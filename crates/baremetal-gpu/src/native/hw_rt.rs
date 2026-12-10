@@ -48,14 +48,32 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8"))
 }
 
-/// Whether Stage 4 recording is armed (`BAREMETAL_HW_RT=1`). Cached once per process.
+/// Whether Stage 4 recording is armed (`BAREMETAL_HW_RT=1`, `safe`, or `2`). Cached once per process.
 #[inline]
 pub fn enabled() -> bool {
     #[cfg(test)]
     if TEST_ARM.load(Ordering::Relaxed) {
         return true;
     }
-    baremetal_core::switch_on!(baremetal_core::switches::HW_RT)
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("BAREMETAL_HW_RT").ok().as_deref(),
+            Some("1") | Some("safe") | Some("2")
+        )
+    })
+}
+
+/// Whether `BAREMETAL_HW_RT=safe` or `2` (visibility/shadow walks only) is selected.
+#[inline]
+pub fn safe_mode() -> bool {
+    static SAFE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SAFE.get_or_init(|| {
+        matches!(
+            std::env::var("BAREMETAL_HW_RT").ok().as_deref(),
+            Some("safe") | Some("2")
+        )
+    })
 }
 
 #[cfg(test)]

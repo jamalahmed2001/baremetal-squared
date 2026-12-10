@@ -101,15 +101,17 @@ pub(super) fn sample_mask_on() -> bool {
     *ON.get_or_init(|| baremetal_core::switches::SAMPLE_MASK.on())
 }
 
-/// `BAREMETAL_HW_RT=1`: GPURT loops lower through DXIL `RayQuery` and the Metal encoder binds a
-/// TLAS (`HostShader::uses_hw_rt`). Off by default; part of the shader cache key.
+/// `BAREMETAL_HW_RT=1`/`safe`/`2`: GPURT loops (or visibility walks in `safe` mode) lower through
+/// DXIL `RayQuery` and the Metal encoder binds a TLAS (`HostShader::uses_hw_rt`). Off by default.
 pub(crate) fn hw_rt() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = baremetal_core::switch_on!(baremetal_core::switches::HW_RT);
+        let on = super::hw_rt::enabled();
         if on {
+            let mode = if super::hw_rt::safe_mode() { "safe" } else { "1" };
             tracing::info!(
-                "BAREMETAL_HW_RT=1: GPURT image_bvh loops use RayQuery; Metal binds a TLAS"
+                mode,
+                "BAREMETAL_HW_RT={mode}: GPURT RayQuery lowering active; Metal binds a TLAS"
             );
         }
         on
@@ -307,7 +309,15 @@ fn translate_cached_on_miss(
         baremetal_shader::emit::translate_with(c, o).map_err(|e| e.to_string())
     };
     #[cfg(target_os = "macos")]
-    return crate::shader_cache::native_shader(container, &format!("{o:?}"), translate);
+    {
+        let key = if o.hw_rt {
+            let tag = baremetal_shader::emit::hw_rt_cache_tag(true, super::hw_rt::safe_mode());
+            format!("{o:?} {tag}")
+        } else {
+            format!("{o:?}")
+        };
+        return crate::shader_cache::native_shader(container, &key, translate);
+    }
     #[cfg(not(target_os = "macos"))]
     return translate(container);
 }
