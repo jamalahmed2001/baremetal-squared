@@ -15,10 +15,24 @@ use std::time::Instant;
 /// GTA VI records ~10k BLASes; 2,048 was far too small (`missed_blas` in the tens of thousands).
 const MAX_LIVE_BLAS: usize = 8192;
 
+/// `IRRaytracingAccelerationStructureGPUHeader` (metal_irconverter_runtime.h / MetalX C4).
+pub(crate) const IR_AS_HEADER_BYTES: usize = 64;
+/// Zeroed `contribution[]` room after the header (covers the live 2,304-instance world TLAS).
+const IR_AS_CONTRIB_ENTRIES: usize = 8192;
+const IR_AS_BUFFER_BYTES: usize = IR_AS_HEADER_BYTES + IR_AS_CONTRIB_ENTRIES * 4;
+
 type CommandQueue = ProtocolObject<dyn MTLCommandQueue>;
 type Device = ProtocolObject<dyn MTLDevice>;
 type AccelerationStructure = Retained<ProtocolObject<dyn MTLAccelerationStructure>>;
+type SharedBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 
+/// Pack MetalX's `IRRaytracingAccelerationStructureGPUHeader`.
+pub(crate) fn ir_as_slot_header(resource_id: u64, contributions_va: u64) -> [u8; IR_AS_HEADER_BYTES] {
+    let mut h = [0u8; IR_AS_HEADER_BYTES];
+    h[0..8].copy_from_slice(&resource_id.to_le_bytes());
+    h[8..16].copy_from_slice(&contributions_va.to_le_bytes());
+    h
+}
 fn mode(value: Option<&str>) -> Option<Mode> {
     match value {
         Some("1") => Some(Mode::Build),
@@ -230,6 +244,9 @@ pub struct BvhMetalCache {
     tlas_max_instances: u64,
     /// Zero-instance TLAS so Metal never sees a null `gpuResourceID` before the first rebuild.
     empty_top: Option<MetalTlas>,
+    /// 64 B IR AS header + zeroed contribution[] (MSC STRUCTURE heap entry points here).
+    ir_as_header: Option<SharedBuffer>,
+    ir_as_header_rid: u64,
     built: u64,
     cached: u64,
     fallback_reason: Option<Fallback>,
@@ -432,7 +449,42 @@ impl BvhMetalCache {
         };
         if replace {
             self.latest_top = Some(key);
+            // Header rid is refreshed on the next bind (needs the Metal device).
+            self.ir_as_header_rid = 0;
         }
+    }
+
+    /// Ensure the IR AS header buffer exists and names `resource_id`.
+    pub(crate) fn ensure_ir_as_header(
+        &mut self,
+        dev: &Device,
+        resource_id: u64,
+    ) -> Option<&SharedBuffer> {
+        if self.ir_as_header.is_none() {
+            let buf = dev
+                .newBufferWithLength_options(
+                    IR_AS_BUFFER_BYTES,
+                    MTLResourceOptions::StorageModeShared,
+                )?;
+            // Zeroed: header + contribution[] start empty until written below.
+            self.ir_as_header = Some(buf);
+            self.ir_as_header_rid = 0;
+        }
+        let buf = self.ir_as_header.as_ref()?;
+        if self.ir_as_header_rid != resource_id {
+            let contrib_va = buf.gpuAddress() + IR_AS_HEADER_BYTES as u64;
+            let header = ir_as_slot_header(resource_id, contrib_va);
+            // SAFETY: shared buffer, CPU-writable; GPU reads only after encode patches it.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    header.as_ptr(),
+                    buf.contents().as_ptr().cast::<u8>(),
+                    IR_AS_HEADER_BYTES,
+                );
+            }
+            self.ir_as_header_rid = resource_id;
+        }
+        self.ir_as_header.as_ref()
     }
 
     /// Build or reuse a BLAS from live title triangle buffers (Stage 4).
@@ -710,25 +762,30 @@ impl crate::metal::Metal {
         self.bvh_metal.borrow_mut().copy_guest_as(dst, src);
     }
 
-    /// TLAS (or empty fallback) for `BAREMETAL_HW_RT` encoder bind: structure + resident BLASes.
+    /// TLAS + BLASes + IR AS header (MSC STRUCTURE heap entry points at the header, not the raw id).
     pub(crate) fn hw_rt_tlas_bind(
         &self,
-    ) -> Option<(AccelerationStructure, Vec<AccelerationStructure>)> {
+    ) -> Option<(AccelerationStructure, Vec<AccelerationStructure>, SharedBuffer, u64)> {
         let mut cache = self.bvh_metal.borrow_mut();
-        if let Some(key) = cache.latest_top
+        let (tlas, children) = if let Some(key) = cache.latest_top
             && let Some(tlas) = cache.top.get(&key)
         {
-            return Some((tlas.structure.clone(), tlas.children.clone()));
-        }
-        if cache.empty_top.is_none() {
-            let queue = self.dev.newCommandQueue()?;
-            match empty_tlas(&queue) {
-                Ok(tlas) => cache.empty_top = Some(tlas),
-                Err(_) => return None,
+            (tlas.structure.clone(), tlas.children.clone())
+        } else {
+            if cache.empty_top.is_none() {
+                let queue = self.dev.newCommandQueue()?;
+                match empty_tlas(&queue) {
+                    Ok(tlas) => cache.empty_top = Some(tlas),
+                    Err(_) => return None,
+                }
             }
-        }
-        let tlas = cache.empty_top.as_ref()?;
-        Some((tlas.structure.clone(), tlas.children.clone()))
+            let tlas = cache.empty_top.as_ref()?;
+            (tlas.structure.clone(), tlas.children.clone())
+        };
+        let rid = resource_id_public(tlas.gpuResourceID());
+        let header = cache.ensure_ir_as_header(&self.dev, rid)?.clone();
+        let header_va = header.gpuAddress();
+        Some((tlas, children, header, header_va))
     }
 
     /// Opt-in rebuild of a completed BLAS snapshot into a cached Metal acceleration structure.
@@ -975,10 +1032,14 @@ fn instance_record(
 }
 
 /// `MTLResourceID` is a transparent u64 whose field is crate-private in `objc2-metal`.
-#[cfg(test)]
-fn resource_id(id: MTLResourceID) -> u64 {
+fn resource_id_public(id: MTLResourceID) -> u64 {
     // SAFETY: MTLResourceID is one u64 (`Encode`d as such).
     unsafe { std::mem::transmute::<MTLResourceID, u64>(id) }
+}
+
+#[cfg(test)]
+fn resource_id(id: MTLResourceID) -> u64 {
+    resource_id_public(id)
 }
 
 #[cfg(test)]

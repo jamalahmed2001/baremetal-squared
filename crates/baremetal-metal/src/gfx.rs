@@ -481,7 +481,7 @@ impl Descriptor {
 
 impl Heap {
     #[inline]
-    fn buf(&self) -> &Retained<ProtocolObject<dyn MTLBuffer>> {
+    pub(crate) fn buf(&self) -> &Retained<ProtocolObject<dyn MTLBuffer>> {
         self.buf.as_ref().expect("live heap")
     }
 
@@ -2161,12 +2161,17 @@ impl Metal {
         }
     }
 
-    /// A descriptor heap whose entry ownership is dense arrays (`dense`) or the reference maps.
+    /// Descriptor heap; Resource heaps keep one extra slot at `count` for the HW-RT IR AS entry.
     fn create_heap_as(&self, kind: HeapKind, count: usize, dense: bool) -> Result<Heap, String> {
         self.let_go_of_done();
+        let slots = if kind == HeapKind::Resource {
+            count.checked_add(1).ok_or("descriptor heap too large")?
+        } else {
+            count
+        };
         let buf = self
             .dev
-            .newBufferWithLength_options(count * ENTRY, self.buffer_options(MTLResourceOptions::StorageModeShared))
+            .newBufferWithLength_options(slots * ENTRY, self.buffer_options(MTLResourceOptions::StorageModeShared))
             .ok_or("descriptor heap allocation failed")?;
         let set = if self.residency_sets {
             let d = MTLResidencySetDescriptor::new();
@@ -2515,22 +2520,48 @@ impl Metal {
         }))
     }
 
-    /// Patch TLAS `gpuResourceID` into root args and name the structures for residency.
+    /// Reserved heap slot ← IR AS header entry; `USER_HW_RT_TLAS` ← that slot index.
+    fn patch_hw_rt_ir_header(
+        &self,
+        resource_heap: Option<EncoderHeap<'_>>,
+        root_scratch: &mut Vec<u8>,
+        tlas_root_offset: u32,
+        header_va: u64,
+    ) -> Option<u32> {
+        let heap = resource_heap?;
+        let slot = heap.count();
+        let buf = heap.buffer();
+        if buf.length() < (slot + 1) * ENTRY {
+            return None;
+        }
+        // SAFETY: reserved slot past game `count`; CPU-writable shared heap buffer.
+        unsafe {
+            let p = buf.contents().as_ptr().cast::<u64>().add(slot * (ENTRY / 8));
+            p.write(header_va);
+            p.add(1).write(0);
+            p.add(2).write(0);
+        }
+        let offset = tlas_root_offset as usize;
+        if root_scratch.len() < offset + 4 {
+            root_scratch.resize(offset + 4, 0);
+        }
+        let index = slot as u32;
+        root_scratch[offset..offset + 4].copy_from_slice(&index.to_le_bytes());
+        Some(index)
+    }
+
     fn use_hw_rt_tlas_compute(
         &self,
         e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        resource_heap: Option<EncoderHeap<'_>>,
         root_scratch: &mut Vec<u8>,
         tlas_root_offset: u32,
     ) {
-        let Some((tlas, children)) = self.hw_rt_tlas_bind() else {
+        let Some((tlas, children, header, header_va)) = self.hw_rt_tlas_bind() else {
             return;
         };
-        let id = resource_id(tlas.gpuResourceID());
-        let offset = tlas_root_offset as usize;
-        if root_scratch.len() < offset + 8 {
-            root_scratch.resize(offset + 8, 0);
-        }
-        root_scratch[offset..offset + 8].copy_from_slice(&id.to_le_bytes());
+        let _ = self.patch_hw_rt_ir_header(resource_heap, root_scratch, tlas_root_offset, header_va);
+        e.useResource_usage(ProtocolObject::from_ref(&*header), MTLResourceUsage::Read);
         e.useResource_usage(ProtocolObject::from_ref(&*tlas), MTLResourceUsage::Read);
         for child in &children {
             e.useResource_usage(ProtocolObject::from_ref(&**child), MTLResourceUsage::Read);
@@ -2551,37 +2582,25 @@ impl Metal {
         roots: &mut RootReplay<'a, 1>,
         root_scratch: &mut Vec<u8>,
     ) {
+        let resource_heap = heaps.0[0];
+        let hw_rt = uses_hw_rt.then_some(tlas_root_offset).flatten();
         // ROOT_REPLAY_CACHE (default off) owns the skip; else keep ENCODE_DEDUP/Held unchanged.
-        if roots.active() {
+        // HW-RT always rebuilds bytes so the IR AS heap index lands before setBytes.
+        if roots.active() && hw_rt.is_none() {
             roots.bind(0, &root.0, statics, root_scratch, |ptr, len| {
                 // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
                 unsafe { e.setBytes_length_atIndex(ptr, len, ARGUMENT_BUFFER) };
             });
-            if uses_hw_rt
-                && let Some(offset) = tlas_root_offset
-            {
-                // Replay already uploaded bytes; still name AS residency.
-                if let Some((tlas, children)) = self.hw_rt_tlas_bind() {
-                    e.useResource_usage(ProtocolObject::from_ref(&*tlas), MTLResourceUsage::Read);
-                    for child in &children {
-                        e.useResource_usage(ProtocolObject::from_ref(&**child), MTLResourceUsage::Read);
-                    }
-                    let _ = offset;
-                }
-            }
         } else {
-            // Always copy into a local so HW-RT can patch without aliasing `root_scratch`.
             let mut bytes = StaticSamplers::args_into(statics, &root.0, root_scratch).to_vec();
-            if uses_hw_rt
-                && let Some(offset) = tlas_root_offset
-            {
+            if let Some(offset) = hw_rt {
                 root_scratch.clear();
                 root_scratch.extend_from_slice(&bytes);
-                self.use_hw_rt_tlas_compute(e, root_scratch, offset);
+                self.use_hw_rt_tlas_compute(e, resource_heap, root_scratch, offset);
                 bytes.clear();
                 bytes.extend_from_slice(root_scratch);
             }
-            if !bytes.is_empty() && held.args_changed(0, &bytes) {
+            if !bytes.is_empty() && (hw_rt.is_some() || held.args_changed(0, &bytes)) {
                 // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
                 unsafe {
                     e.setBytes_length_atIndex(
@@ -2712,9 +2731,29 @@ impl Metal {
             && let Some(offset) = pipeline.tlas_root_offset
         {
             let stages = producer_stages(mesh) | MTLRenderStages::Fragment;
-            // Bytes already uploaded; still name the TLAS for residency.
-            let _ = offset;
-            if let Some((tlas, children)) = self.hw_rt_tlas_bind() {
+            if let Some((tlas, children, header, header_va)) = self.hw_rt_tlas_bind() {
+                // Patch reserved IR AS entry + re-upload fragment roots with the heap index.
+                root_scratch.clear();
+                root_scratch.extend_from_slice(&fragment.0);
+                if self
+                    .patch_hw_rt_ir_header(heaps.0[0], root_scratch, offset, header_va)
+                    .is_some()
+                    && !root_scratch.is_empty()
+                {
+                    // SAFETY: setBytes copies before returning.
+                    unsafe {
+                        e.setFragmentBytes_length_atIndex(
+                            NonNull::new(root_scratch.as_ptr().cast_mut().cast()).unwrap(),
+                            root_scratch.len(),
+                            ARGUMENT_BUFFER,
+                        );
+                    }
+                }
+                e.useResource_usage_stages(
+                    ProtocolObject::from_ref(&*header),
+                    MTLResourceUsage::Read,
+                    stages,
+                );
                 e.useResource_usage_stages(
                     ProtocolObject::from_ref(&*tlas),
                     MTLResourceUsage::Read,

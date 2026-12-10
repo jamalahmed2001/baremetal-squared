@@ -450,6 +450,7 @@ impl Lower<'_> {
         Ok(q)
     }
 
+    /// `USER_HW_RT_TLAS` is the resource-heap slot index of an IR AS header entry (not a raw id).
     fn hw_rt_accel(&mut self) -> Result<V, Why> {
         if let Some(h) = self.hw_rt_accel {
             return Ok(h);
