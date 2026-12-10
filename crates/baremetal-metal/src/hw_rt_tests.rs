@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::bvh_decode::Mode;
-use crate::bvh_metal::{BvhBuilder, Fallback};
+use crate::bvh_metal::{BvhBuilder, Fallback, LiveInstance, LiveTriangleGeom};
 use baremetal_backend::backend::{RootLayout, RootParam};
 use baremetal_shader::emit::{USER_DATA_SPACE, USER_HW_RT_TLAS};
 use objc2::runtime::ProtocolObject;
@@ -252,4 +252,160 @@ kernel void hw_rt_probe(instance_acceleration_structure accel [[buffer(0)]],
         f32::from_bits(words[5]),
         pipeline.3,
     );
+}
+
+#[test]
+fn hw_rt_live_blas_tlas_feed_rayquery_hits_on_apple9() {
+    let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+        return;
+    };
+    let queue = metal.dev.newCommandQueue().unwrap();
+    if !metal.dev.supportsFamily(MTLGPUFamily::Apple9) || !metal.dev.supportsRaytracing() {
+        eprintln!("hardware ray tracing requires Apple9 or later");
+        return;
+    }
+
+    // Unit square in XY at z=0: (0,0,0)-(1,0,0)-(0,1,0)-(1,1,0), two triangles.
+    let verts: [[f32; 3]; 4] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 1.0, 0.0],
+    ];
+    let indices: [u32; 6] = [0, 1, 2, 1, 3, 2];
+    let vbuf = upload_bytes(&metal.dev, &verts);
+    let ibuf = upload_bytes(&metal.dev, &indices);
+
+    let geom = LiveTriangleGeom {
+        vertex: &vbuf,
+        vertex_offset: 0,
+        vertex_stride: 12,
+        vertex_count: 4,
+        vertex_format: MTLAttributeFormat::Float3.0 as u32,
+        index: Some((&ibuf, 0)),
+        index_stride: 4,
+        index_count: 6,
+        opaque: true,
+    };
+    {
+        let mut cache = metal.bvh_metal.borrow_mut();
+        cache
+            .ensure_blas(&queue, 0xB100, 1, &[geom])
+            .expect("live BLAS");
+        let instances = [
+            LiveInstance {
+                transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+                instance_id: 7,
+                mask: 0xff,
+                contribution: 0,
+                flags: 0,
+                blas_va: 0xB100,
+            },
+            LiveInstance {
+                transform: [[1.0, 0.0, 0.0, 3.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+                instance_id: 9,
+                mask: 0xff,
+                contribution: 0,
+                flags: 0,
+                blas_va: 0xB100,
+            },
+        ];
+        cache
+            .ensure_tlas(&queue, 0xC000, 2, &instances)
+            .expect("live TLAS");
+    }
+
+    let (bound, children) = metal.hw_rt_tlas_bind().expect("TLAS for bind");
+    assert_ne!(resource_id(bound.gpuResourceID()), 0);
+    assert_eq!(children.len(), 1);
+
+    let shader = NSString::from_str(
+        r#"
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace raytracing;
+kernel void hw_rt_live(instance_acceleration_structure accel [[buffer(0)]],
+                       device uint *out [[buffer(1)]],
+                       uint id [[thread_position_in_grid]]) {
+    float xs[3] = {0.25f, 3.25f, 10.0f};
+    ray r;
+    r.origin = float3(xs[id], 0.25f, 1.0f);
+    r.direction = float3(0, 0, -1);
+    r.min_distance = 0.0f;
+    r.max_distance = 10.0f;
+    intersector<triangle_data, instancing> tester;
+    auto hit = tester.intersect(r, accel);
+    out[id * 2] = hit.type == intersection_type::triangle ? hit.user_instance_id : 0xffffffffu;
+    out[id * 2 + 1] = as_type<uint>(hit.distance);
+}
+"#,
+    );
+    let lib = metal
+        .dev
+        .newLibraryWithSource_options_error(&shader, None)
+        .unwrap();
+    let function = lib
+        .newFunctionWithName(&NSString::from_str("hw_rt_live"))
+        .unwrap();
+    let pso = metal
+        .dev
+        .newComputePipelineStateWithFunction_error(&function)
+        .unwrap();
+    let out = metal
+        .dev
+        .newBufferWithLength_options(24, MTLResourceOptions::StorageModeShared)
+        .unwrap();
+    let cb = queue.commandBuffer().unwrap();
+    let encoder = cb.computeCommandEncoder().unwrap();
+    encoder.setComputePipelineState(&pso);
+    // SAFETY: bindings match the kernel.
+    unsafe {
+        encoder.setAccelerationStructure_atBufferIndex(Some(&bound), 0);
+        encoder.setBuffer_offset_atIndex(Some(&out), 0, 1);
+    }
+    for child in &children {
+        encoder.useResource_usage(ProtocolObject::from_ref(&**child), MTLResourceUsage::Read);
+    }
+    encoder.useResource_usage(ProtocolObject::from_ref(&*bound), MTLResourceUsage::Read);
+    let size = MTLSize {
+        width: 3,
+        height: 1,
+        depth: 1,
+    };
+    encoder.dispatchThreads_threadsPerThreadgroup(size, size);
+    encoder.endEncoding();
+    cb.commit();
+    cb.waitUntilCompleted();
+    assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "{:?}", cb.error());
+    // SAFETY: GPU finished.
+    let words = unsafe { std::slice::from_raw_parts(out.contents().as_ptr().cast::<u32>(), 6) };
+    assert_eq!(words[0], 7, "live instance A InstanceID");
+    assert_eq!(words[1], 1.0f32.to_bits(), "live instance A RayT");
+    assert_eq!(words[2], 9, "live instance B InstanceID");
+    assert_eq!(words[3], 1.0f32.to_bits(), "live instance B RayT");
+    assert_eq!(words[4], INVALID, "miss InstanceID");
+    println!(
+        "hw_rt live feed hits: InstanceID=[{}, {}, miss] RayT=[{}, {}, {}]",
+        words[0],
+        words[2],
+        f32::from_bits(words[1]),
+        f32::from_bits(words[3]),
+        f32::from_bits(words[5]),
+    );
+}
+
+fn upload_bytes<T>(
+    dev: &ProtocolObject<dyn MTLDevice>,
+    records: &[T],
+) -> objc2::rc::Retained<ProtocolObject<dyn MTLBuffer>> {
+    // SAFETY: contiguous POD upload into a shared Metal buffer.
+    unsafe {
+        dev.newBufferWithBytes_length_options(
+            std::ptr::NonNull::from(records).cast(),
+            std::mem::size_of_val(records),
+            MTLResourceOptions::StorageModeShared,
+        )
+    }
+    .expect("upload")
 }

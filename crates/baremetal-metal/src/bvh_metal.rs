@@ -1,8 +1,4 @@
-//! Rebuild Metal primitive and instance acceleration structures from completed RDNA2 BVH
-//! snapshots (#745, E3.1). Callers supply completed snapshots and keep guest data intact.
-//! Node decode lives in [`crate::bvh_decode`].
-//!
-//! Live hook: [`BvhMetalCache`] / [`Metal::rebuild_bvh_snapshot`] behind `BAREMETAL_BVH_METAL_AS`.
+//! RDNA2 BVH snapshots and Stage-4 live Xbox BLAS/TLAS → Metal AS (`BvhMetalCache`).
 
 use crate::bvh_decode::{self, Instance, Mode, POINTER_BITS, Snapshot};
 pub use crate::bvh_decode::Fallback;
@@ -10,9 +6,12 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSArray;
 use objc2_metal::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ptr::NonNull;
 use std::time::Instant;
+
+/// Cap live BLASes so a long session cannot unbounded-grow AS memory on 36 GB hosts.
+const MAX_LIVE_BLAS: usize = 2048;
 
 type CommandQueue = ProtocolObject<dyn MTLCommandQueue>;
 type Device = ProtocolObject<dyn MTLDevice>;
@@ -181,12 +180,40 @@ pub struct MetalTlas {
     pub children: Vec<AccelerationStructure>,
 }
 
+/// One triangle geometry already resolved to a Metal buffer + byte offset.
+pub struct LiveTriangleGeom<'a> {
+    pub vertex: &'a ProtocolObject<dyn MTLBuffer>,
+    pub vertex_offset: usize,
+    pub vertex_stride: usize,
+    pub vertex_count: u32,
+    /// `MTLAttributeFormat` raw value (e.g. Float3 = 30).
+    pub vertex_format: u32,
+    pub index: Option<(&'a ProtocolObject<dyn MTLBuffer>, usize)>,
+    /// 2 = UInt16, 4 = UInt32.
+    pub index_stride: u32,
+    pub index_count: u32,
+    pub opaque: bool,
+}
+
+/// One D3D12 instance desc for a live TLAS build.
+#[derive(Clone, Copy, Debug)]
+pub struct LiveInstance {
+    pub transform: [[f32; 4]; 3],
+    pub instance_id: u32,
+    pub mask: u8,
+    pub contribution: u32,
+    pub flags: u8,
+    pub blas_va: u64,
+}
+
 /// Cached Metal acceleration structures keyed by guest VA + content hash (#745 E3.1).
 #[derive(Default)]
 pub struct BvhMetalCache {
     bottom: HashMap<(u64, u64), MetalBvh>,
     /// Guest VA → last content hash, so a new hash drops the stale entry.
     bottom_generation: HashMap<u64, u64>,
+    /// Insertion order of live BLAS guest VAs for bounded eviction.
+    bottom_order: VecDeque<u64>,
     top: HashMap<(u64, u64), MetalTlas>,
     top_generation: HashMap<u64, u64>,
     /// Most recently inserted TLAS key (for `BAREMETAL_HW_RT` encoder bind).
@@ -357,11 +384,117 @@ impl BvhMetalCache {
         Ok(self.empty_top.as_ref().expect("just set"))
     }
 
-    /// Test/helper: remember a built TLAS as the latest bind target.
+    /// Remember a built TLAS as the latest bind target (`USER_HW_RT_TLAS`).
     pub fn set_latest_tlas(&mut self, guest_va: u64, content_hash: u64, tlas: MetalTlas) {
         let key = (guest_va, content_hash);
+        if let Some(old) = self.top_generation.insert(guest_va, content_hash)
+            && old != content_hash
+        {
+            self.top.remove(&(guest_va, old));
+        }
         self.top.insert(key, tlas);
         self.latest_top = Some(key);
+    }
+
+    /// Build or reuse a BLAS from live title triangle buffers (Stage 4).
+    pub fn ensure_blas<'a>(
+        &'a mut self,
+        queue: &CommandQueue,
+        guest_va: u64,
+        content_hash: u64,
+        geometries: &[LiveTriangleGeom<'_>],
+    ) -> Result<&'a MetalBvh, Fallback> {
+        let key = (guest_va, content_hash);
+        if self.bottom.contains_key(&key) {
+            self.cached += 1;
+            return Ok(self.bottom.get(&key).expect("contains"));
+        }
+        if let Some(old) = self.bottom_generation.insert(guest_va, content_hash)
+            && old != content_hash
+        {
+            self.bottom.remove(&(guest_va, old));
+            self.bottom_order.retain(|&v| v != guest_va);
+        }
+        let bvh = build_live_blas(queue, geometries)?;
+        self.evict_blas_if_needed();
+        self.built += 1;
+        self.bottom.insert(key, bvh);
+        self.bottom_order.push_back(guest_va);
+        Ok(self.bottom.get(&key).expect("just inserted"))
+    }
+
+    /// Build a TLAS from live instance descs, map `blas_va` → cached BLAS, publish as latest.
+    pub fn ensure_tlas(
+        &mut self,
+        queue: &CommandQueue,
+        guest_va: u64,
+        content_hash: u64,
+        instances: &[LiveInstance],
+    ) -> Result<&MetalTlas, Fallback> {
+        let key = (guest_va, content_hash);
+        if self.top.contains_key(&key) {
+            self.cached += 1;
+            self.latest_top = Some(key);
+            return Ok(self.top.get(&key).expect("contains"));
+        }
+        let bottoms = &self.bottom;
+        let gens = &self.bottom_generation;
+        let tlas = build_live_tlas(queue, instances, |blas_va| {
+            let hash = gens.get(&blas_va).copied()?;
+            bottoms.get(&(blas_va, hash))
+        })?;
+        self.built += 1;
+        self.set_latest_tlas(guest_va, content_hash, tlas);
+        Ok(self.top.get(&key).expect("just inserted"))
+    }
+
+    fn evict_blas_if_needed(&mut self) {
+        while self.bottom.len() >= MAX_LIVE_BLAS {
+            let Some(old_va) = self.bottom_order.pop_front() else {
+                break;
+            };
+            if let Some(hash) = self.bottom_generation.remove(&old_va) {
+                self.bottom.remove(&(old_va, hash));
+            }
+        }
+    }
+
+    /// Latest BLAS content hash for `guest_va`, if any.
+    pub fn blas_hash(&self, guest_va: u64) -> Option<u64> {
+        self.bottom_generation.get(&guest_va).copied()
+    }
+
+    /// Alias `dst` to the AS currently at `src` (compacting copy / clone).
+    pub fn copy_guest_as(&mut self, dst: u64, src: u64) {
+        if dst == src {
+            return;
+        }
+        if let Some(hash) = self.bottom_generation.get(&src).copied()
+            && let Some(bvh) = self.bottom.get(&(src, hash))
+        {
+            let clone = MetalBvh {
+                structure: bvh.structure.clone(),
+                primitive_nodes: bvh.primitive_nodes.clone(),
+                bounds: bvh.bounds,
+                root: bvh.root,
+            };
+            if let Some(old) = self.bottom_generation.insert(dst, hash) {
+                self.bottom.remove(&(dst, old));
+            }
+            self.bottom.insert((dst, hash), clone);
+            self.bottom_order.push_back(dst);
+            self.evict_blas_if_needed();
+        }
+        if let Some(hash) = self.top_generation.get(&src).copied()
+            && let Some(tlas) = self.top.get(&(src, hash))
+        {
+            let clone = MetalTlas {
+                structure: tlas.structure.clone(),
+                instance_nodes: tlas.instance_nodes.clone(),
+                children: tlas.children.clone(),
+            };
+            self.set_latest_tlas(dst, hash, clone);
+        }
     }
 
     fn maybe_log(&mut self, mode: Mode) {
@@ -407,6 +540,39 @@ pub fn live_enabled() -> bool {
 }
 
 impl crate::metal::Metal {
+    /// Live BLAS from resolved Metal buffers (`BAREMETAL_HW_RT`).
+    pub fn hw_rt_ensure_blas(
+        &self,
+        guest_va: u64,
+        content_hash: u64,
+        geometries: &[LiveTriangleGeom<'_>],
+    ) -> Result<(), Fallback> {
+        let queue = self.dev.newCommandQueue().ok_or(Fallback::MetalBuildFailed)?;
+        self.bvh_metal
+            .borrow_mut()
+            .ensure_blas(&queue, guest_va, content_hash, geometries)
+            .map(|_| ())
+    }
+
+    /// Live TLAS; publishes as latest bind target.
+    pub fn hw_rt_ensure_tlas(
+        &self,
+        guest_va: u64,
+        content_hash: u64,
+        instances: &[LiveInstance],
+    ) -> Result<(), Fallback> {
+        let queue = self.dev.newCommandQueue().ok_or(Fallback::MetalBuildFailed)?;
+        self.bvh_metal
+            .borrow_mut()
+            .ensure_tlas(&queue, guest_va, content_hash, instances)
+            .map(|_| ())
+    }
+
+    /// Alias AS guest addresses after a builder copy.
+    pub fn hw_rt_copy_as(&self, dst: u64, src: u64) {
+        self.bvh_metal.borrow_mut().copy_guest_as(dst, src);
+    }
+
     /// TLAS (or empty fallback) for `BAREMETAL_HW_RT` encoder bind: structure + resident BLASes.
     pub(crate) fn hw_rt_tlas_bind(
         &self,
@@ -464,6 +630,145 @@ impl crate::metal::Metal {
             .rebuild_top(&queue.0, guest_va, content_hash, bytes, blas_hash)
             .map(|tlas| tlas.structure.clone())
     }
+}
+
+fn build_live_blas(
+    queue: &CommandQueue,
+    geometries: &[LiveTriangleGeom<'_>],
+) -> Result<MetalBvh, Fallback> {
+    let dev = queue.device();
+    if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
+        return Err(Fallback::UnsupportedDevice);
+    }
+    if geometries.is_empty() {
+        return Err(Fallback::Empty);
+    }
+    let mut descriptors: Vec<Retained<MTLAccelerationStructureTriangleGeometryDescriptor>> =
+        Vec::with_capacity(geometries.len());
+    for g in geometries {
+        if g.vertex_count == 0 {
+            continue;
+        }
+        let triangles = MTLAccelerationStructureTriangleGeometryDescriptor::new();
+        triangles.setVertexBuffer(Some(g.vertex));
+        // SAFETY: offsets are within the resolved title buffers the feed validated.
+        unsafe {
+            triangles.setVertexBufferOffset(g.vertex_offset);
+        }
+        triangles.setVertexStride(g.vertex_stride);
+        triangles.setVertexFormat(MTLAttributeFormat(g.vertex_format as _));
+        triangles.setOpaque(g.opaque);
+        let tri_count = if g.index_count >= 3 && g.index_stride > 0 {
+            triangles.setIndexBuffer(g.index.map(|(b, _)| b));
+            if let Some((_, off)) = g.index {
+                // SAFETY: index offset from PoolTable resolve.
+                unsafe {
+                    triangles.setIndexBufferOffset(off);
+                }
+            }
+            triangles.setIndexType(match g.index_stride {
+                4 => MTLIndexType::UInt32,
+                _ => MTLIndexType::UInt16,
+            });
+            g.index_count / 3
+        } else {
+            g.vertex_count / 3
+        };
+        if tri_count == 0 {
+            continue;
+        }
+        triangles.setTriangleCount(tri_count as usize);
+        descriptors.push(triangles);
+    }
+    if descriptors.is_empty() {
+        return Err(Fallback::Empty);
+    }
+    let refs: Vec<&MTLAccelerationStructureGeometryDescriptor> = descriptors
+        .iter()
+        .map(|d| {
+            let g: &MTLAccelerationStructureGeometryDescriptor = d;
+            g
+        })
+        .collect();
+    let desc = MTLPrimitiveAccelerationStructureDescriptor::new();
+    desc.setGeometryDescriptors(Some(&NSArray::from_slice(&refs)));
+    let structure = finish(queue, &dev, &desc)?;
+    Ok(MetalBvh {
+        structure,
+        primitive_nodes: Vec::new(),
+        bounds: ([0.0; 3], [0.0; 3]),
+        root: 0,
+    })
+}
+
+fn build_live_tlas<'b>(
+    queue: &CommandQueue,
+    instances: &[LiveInstance],
+    resolve: impl Fn(u64) -> Option<&'b MetalBvh>,
+) -> Result<MetalTlas, Fallback> {
+    let dev = queue.device();
+    if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
+        return Err(Fallback::UnsupportedDevice);
+    }
+    let mut indices = HashMap::new();
+    let mut children = Vec::new();
+    let mut records = Vec::with_capacity(instances.len());
+    for inst in instances {
+        let child = resolve(inst.blas_va).ok_or(Fallback::MissingBottomLevel)?;
+        if !std::ptr::eq(&*child.structure.device(), &*dev) {
+            return Err(Fallback::MissingBottomLevel);
+        }
+        let index = *indices.entry(inst.blas_va).or_insert_with(|| {
+            let index = children.len() as u32;
+            children.push(child.structure.clone());
+            index
+        });
+        records.push(live_instance_record(inst, index)?);
+    }
+    if records.is_empty() {
+        return Err(Fallback::Empty);
+    }
+    let buf = upload(&dev, &records)?;
+    let desc = MTLInstanceAccelerationStructureDescriptor::new();
+    desc.setInstanceDescriptorType(MTLAccelerationStructureInstanceDescriptorType::UserID);
+    desc.setInstanceDescriptorBuffer(Some(&buf));
+    desc.setInstanceCount(records.len());
+    desc.setInstancedAccelerationStructures(Some(&NSArray::from_retained_slice(&children)));
+    let structure = finish(queue, &dev, &desc)?;
+    Ok(MetalTlas {
+        structure,
+        instance_nodes: Vec::new(),
+        children,
+    })
+}
+
+fn live_instance_record(
+    inst: &LiveInstance,
+    acceleration_index: u32,
+) -> Result<MTLAccelerationStructureUserIDInstanceDescriptor, Fallback> {
+    let options = MTLAccelerationStructureInstanceOptions::from_bits(u32::from(inst.flags))
+        .ok_or(Fallback::UnsupportedNode)?;
+    if options.contains(
+        MTLAccelerationStructureInstanceOptions::Opaque
+            | MTLAccelerationStructureInstanceOptions::NonOpaque,
+    ) {
+        return Err(Fallback::InvalidGeometry);
+    }
+    let transform = &inst.transform;
+    Ok(MTLAccelerationStructureUserIDInstanceDescriptor {
+        transformationMatrix: MTLPackedFloat4x3 {
+            columns: std::array::from_fn(|i| MTLPackedFloat3 {
+                x: transform[0][i],
+                y: transform[1][i],
+                z: transform[2][i],
+            }),
+        },
+        options,
+        mask: u32::from(inst.mask),
+        intersectionFunctionTableOffset: inst.contribution,
+        accelerationStructureIndex: acceleration_index,
+        userID: inst.instance_id,
+    })
 }
 
 fn empty_tlas(queue: &CommandQueue) -> Result<MetalTlas, Fallback> {

@@ -581,6 +581,18 @@ impl Clone for Buffer {
     }
 }
 
+impl Buffer {
+    /// Title-memory base this buffer wraps (for byte-offset from a resolved pointer).
+    pub fn title_base(&self) -> *const u8 {
+        self.base
+    }
+
+    /// Underlying Metal buffer for acceleration-structure geometry.
+    pub fn metal_buffer(&self) -> &ProtocolObject<dyn MTLBuffer> {
+        &self.buf
+    }
+}
+
 
 struct RetiredQueueAlloc {
     set: Retained<ProtocolObject<dyn MTLResidencySet>>,
