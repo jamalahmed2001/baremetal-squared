@@ -25,10 +25,6 @@ const BUILD: usize = 4;
 const REHYDRATE: usize = 5;
 const COPY: usize = 6;
 
-type BuildBatched = extern "system" fn(*mut c_void, *mut c_void, u32, *const u8);
-type Rehydrate = extern "system" fn(*mut c_void, *mut c_void, u32, *const u8, *const u64) -> i32;
-type CopyFn = extern "system" fn(*mut c_void, *mut c_void, u64, u64, u32);
-
 #[derive(Clone, Copy, Debug, Default)]
 struct Builder {
     base: usize,
@@ -61,8 +57,13 @@ extern "system" fn build_batched(
         hw_rt::record_bvh_batched_build(descs, count);
     }
     if let address @ 1.. = real(BUILD) {
-        // SAFETY: title DLL export with the title's arguments.
-        unsafe { std::mem::transmute::<usize, BuildBatched>(address)(this, list, count, descs) }
+        // SAFETY: title DLL export (lifted on macOS via title::call) with the title's arguments.
+        unsafe {
+            crate::title::call(
+                address,
+                &[this as u64, list as u64, u64::from(count), descs as u64],
+            );
+        }
     }
 }
 
@@ -79,9 +80,18 @@ extern "system" fn rehydrate(
     }
     match real(REHYDRATE) {
         0 => 0,
-        // SAFETY: title DLL export with the title's arguments.
+        // SAFETY: title DLL export (lifted on macOS via title::call) with the title's arguments.
         address => unsafe {
-            std::mem::transmute::<usize, Rehydrate>(address)(this, list, count, descs, extra)
+            crate::title::call(
+                address,
+                &[
+                    this as u64,
+                    list as u64,
+                    u64::from(count),
+                    descs as u64,
+                    extra as u64,
+                ],
+            ) as u32 as i32
         },
     }
 }
@@ -92,8 +102,13 @@ extern "system" fn copy(this: *mut c_void, list: *mut c_void, dst: u64, src: u64
         hw_rt::record_bvh_copy(dst, src, mode);
     }
     if let address @ 1.. = real(COPY) {
-        // SAFETY: title DLL export with the title's arguments.
-        unsafe { std::mem::transmute::<usize, CopyFn>(address)(this, list, dst, src, mode) }
+        // SAFETY: title DLL export (lifted on macOS via title::call) with the title's arguments.
+        unsafe {
+            crate::title::call(
+                address,
+                &[this as u64, list as u64, dst, src, u64::from(mode)],
+            );
+        }
     }
 }
 
