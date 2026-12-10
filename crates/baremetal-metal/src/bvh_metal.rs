@@ -276,6 +276,8 @@ pub struct BvhMetalCache {
     /// Open batched AS-build command buffer (committed by [`Self::flush_pending_builds`]).
     pending_cb: Option<CommandBuffer>,
     pending_encoder: Option<AccelEncoder>,
+    /// Reused Metal queue for batched live AS builds (avoids allocating a queue per BLAS/TLAS).
+    build_queue: Option<Retained<CommandQueue>>,
     /// Queue pointer the pending CB was created on (flush if a different queue arrives).
     pending_queue: usize,
     /// Descriptors / upload buffers retained until the pending CB is committed.
@@ -1004,6 +1006,16 @@ pub fn live_enabled() -> bool {
 }
 
 impl crate::metal::Metal {
+    fn hw_rt_build_queue(&self) -> Result<Retained<CommandQueue>, Fallback> {
+        let mut cache = self.bvh_metal.borrow_mut();
+        if let Some(q) = cache.build_queue.as_ref() {
+            return Ok(q.clone());
+        }
+        let q = self.dev.newCommandQueue().ok_or(Fallback::MetalBuildFailed)?;
+        cache.build_queue = Some(q.clone());
+        Ok(q)
+    }
+
     /// Live BLAS from resolved Metal buffers (`BAREMETAL_HW_RT`).
     pub fn hw_rt_ensure_blas(
         &self,
@@ -1013,7 +1025,7 @@ impl crate::metal::Metal {
         geom_sig: u64,
         is_update: bool,
     ) -> Result<(), Fallback> {
-        let queue = self.dev.newCommandQueue().ok_or(Fallback::MetalBuildFailed)?;
+        let queue = self.hw_rt_build_queue()?;
         self.bvh_metal
             .borrow_mut()
             .ensure_blas(
@@ -1039,7 +1051,7 @@ impl crate::metal::Metal {
         content_hash: u64,
         instances: &[LiveInstance],
     ) -> Result<(), Fallback> {
-        let queue = self.dev.newCommandQueue().ok_or(Fallback::MetalBuildFailed)?;
+        let queue = self.hw_rt_build_queue()?;
         self.bvh_metal
             .borrow_mut()
             .ensure_tlas(&queue, guest_va, content_hash, instances)
@@ -1048,7 +1060,7 @@ impl crate::metal::Metal {
 
     /// Allocate the nine-slot VRT1 IR header table (slot 0 = empty TLAS).
     pub fn hw_rt_ensure_vrt1_slots(&self) -> Result<(), Fallback> {
-        let queue = self.dev.newCommandQueue().ok_or(Fallback::MetalBuildFailed)?;
+        let queue = self.hw_rt_build_queue()?;
         self.bvh_metal.borrow_mut().ensure_vrt1_slot_table(&queue)
     }
 
@@ -1103,6 +1115,52 @@ impl crate::metal::Metal {
         let header = cache.ensure_ir_as_header(&self.dev, rid)?.clone();
         let header_va = header.gpuAddress();
         Some((tlas, children, header, header_va))
+    }
+
+    /// VRT1 multi-slot bind: all live TLASes (empty + slots 1..=8), their BLAS children,
+    /// the 9-slot IR header buffer, and its 9 GPU VAs. Active when `BAREMETAL_HW_RT=vrt1|3`.
+    pub(crate) fn hw_rt_vrt1_bind(
+        &self,
+    ) -> Option<(
+        Vec<AccelerationStructure>,
+        Vec<AccelerationStructure>,
+        SharedBuffer,
+        [u64; VRT1_HEADER_COUNT],
+    )> {
+        static VRT1: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *VRT1.get_or_init(|| {
+            matches!(
+                std::env::var("BAREMETAL_HW_RT").ok().as_deref(),
+                Some("vrt1") | Some("3")
+            )
+        });
+        if !on {
+            return None;
+        }
+        let _ = self.hw_rt_ensure_vrt1_slots();
+        let mut cache = self.bvh_metal.borrow_mut();
+        cache.flush_pending_builds();
+        let headers = cache.vrt1_headers.as_ref()?.clone();
+        let vas = cache.vrt1_header_vas();
+        let mut tlases = Vec::with_capacity(VRT1_HEADER_COUNT);
+        let mut children = Vec::new();
+        if let Some(empty) = cache.empty_top.as_ref() {
+            tlases.push(empty.structure.clone());
+        }
+        for slot in 1..=TOP_SLOTS {
+            let Some(guest) = cache.slot_to_guest[slot] else {
+                continue;
+            };
+            let Some(&hash) = cache.top_generation.get(&guest) else {
+                continue;
+            };
+            let Some(tlas) = cache.top.get(&(guest, hash)) else {
+                continue;
+            };
+            tlases.push(tlas.structure.clone());
+            children.extend(tlas.children.iter().cloned());
+        }
+        Some((tlases, children, headers, vas))
     }
 
     /// Opt-in rebuild of a completed BLAS snapshot into a cached Metal acceleration structure.

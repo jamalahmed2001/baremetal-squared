@@ -2163,11 +2163,13 @@ impl Metal {
         }
     }
 
-    /// Descriptor heap; Resource heaps keep one extra slot at `count` for the HW-RT IR AS entry.
+    /// Descriptor heap; Resource heaps keep VRT1_HEADER_COUNT extra slots at `count` for HW-RT IR AS entries.
     fn create_heap_as(&self, kind: HeapKind, count: usize, dense: bool) -> Result<Heap, String> {
         self.let_go_of_done();
         let slots = if kind == HeapKind::Resource {
-            count.checked_add(1).ok_or("descriptor heap too large")?
+            count
+                .checked_add(crate::bvh_metal::VRT1_HEADER_COUNT)
+                .ok_or("descriptor heap too large")?
         } else {
             count
         };
@@ -2552,6 +2554,39 @@ impl Metal {
         Some(index)
     }
 
+    /// Reserved heap slots ← nine VRT1 IR AS header entries (0=empty, 1..=8=live); `USER_HW_RT_TLAS` ← base slot.
+    fn patch_hw_rt_vrt1_headers(
+        &self,
+        resource_heap: Option<EncoderHeap<'_>>,
+        root_scratch: &mut Vec<u8>,
+        tlas_root_offset: u32,
+        header_vas: &[u64; crate::bvh_metal::VRT1_HEADER_COUNT],
+    ) -> Option<u32> {
+        let heap = resource_heap?;
+        let base_slot = heap.count();
+        let buf = heap.buffer();
+        if buf.length() < (base_slot + header_vas.len()) * ENTRY {
+            return None;
+        }
+        // SAFETY: reserved slots past game `count`; CPU-writable shared heap buffer.
+        unsafe {
+            let base = buf.contents().as_ptr().cast::<u64>();
+            for (i, &va) in header_vas.iter().enumerate() {
+                let p = base.add((base_slot + i) * (ENTRY / 8));
+                p.write(va);
+                p.add(1).write(0);
+                p.add(2).write(0);
+            }
+        }
+        let offset = tlas_root_offset as usize;
+        if root_scratch.len() < offset + 4 {
+            root_scratch.resize(offset + 4, 0);
+        }
+        let index = base_slot as u32;
+        root_scratch[offset..offset + 4].copy_from_slice(&index.to_le_bytes());
+        Some(index)
+    }
+
     fn use_hw_rt_tlas_compute(
         &self,
         e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
@@ -2559,6 +2594,22 @@ impl Metal {
         root_scratch: &mut Vec<u8>,
         tlas_root_offset: u32,
     ) {
+        if let Some((tlases, children, headers, header_vas)) = self.hw_rt_vrt1_bind() {
+            let _ = self.patch_hw_rt_vrt1_headers(
+                resource_heap,
+                root_scratch,
+                tlas_root_offset,
+                &header_vas,
+            );
+            e.useResource_usage(ProtocolObject::from_ref(&*headers), MTLResourceUsage::Read);
+            for tlas in &tlases {
+                e.useResource_usage(ProtocolObject::from_ref(&**tlas), MTLResourceUsage::Read);
+            }
+            for child in &children {
+                e.useResource_usage(ProtocolObject::from_ref(&**child), MTLResourceUsage::Read);
+            }
+            return;
+        }
         let Some((tlas, children, header, header_va)) = self.hw_rt_tlas_bind() else {
             return;
         };
@@ -2733,7 +2784,43 @@ impl Metal {
             && let Some(offset) = pipeline.tlas_root_offset
         {
             let stages = producer_stages(mesh) | MTLRenderStages::Fragment;
-            if let Some((tlas, children, header, header_va)) = self.hw_rt_tlas_bind() {
+            if let Some((tlases, children, headers, header_vas)) = self.hw_rt_vrt1_bind() {
+                root_scratch.clear();
+                root_scratch.extend_from_slice(&fragment.0);
+                if self
+                    .patch_hw_rt_vrt1_headers(heaps.0[0], root_scratch, offset, &header_vas)
+                    .is_some()
+                    && !root_scratch.is_empty()
+                {
+                    // SAFETY: setBytes copies before returning.
+                    unsafe {
+                        e.setFragmentBytes_length_atIndex(
+                            NonNull::new(root_scratch.as_ptr().cast_mut().cast()).unwrap(),
+                            root_scratch.len(),
+                            ARGUMENT_BUFFER,
+                        );
+                    }
+                }
+                e.useResource_usage_stages(
+                    ProtocolObject::from_ref(&*headers),
+                    MTLResourceUsage::Read,
+                    stages,
+                );
+                for tlas in &tlases {
+                    e.useResource_usage_stages(
+                        ProtocolObject::from_ref(&**tlas),
+                        MTLResourceUsage::Read,
+                        stages,
+                    );
+                }
+                for child in &children {
+                    e.useResource_usage_stages(
+                        ProtocolObject::from_ref(&**child),
+                        MTLResourceUsage::Read,
+                        stages,
+                    );
+                }
+            } else if let Some((tlas, children, header, header_va)) = self.hw_rt_tlas_bind() {
                 // Patch reserved IR AS entry + re-upload fragment roots with the heap index.
                 root_scratch.clear();
                 root_scratch.extend_from_slice(&fragment.0);
