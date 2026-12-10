@@ -4,6 +4,7 @@ use super::*;
 use crate::bvh_decode::Mode;
 use crate::bvh_metal::{
     ir_as_slot_header, BvhBuilder, Fallback, LiveInstance, LiveTriangleGeom, IR_AS_HEADER_BYTES,
+    TOP_SLOTS, VRT1_HEADER_COUNT,
 };
 use crate::gfx::Heap;
 use baremetal_backend::backend::{RootLayout, RootParam};
@@ -847,4 +848,78 @@ fn hw_rt_dynamic_blas_allow_or_perform_update_still_rebuilds_on_apple9() {
         .expect("PERFORM_UPDATE rebuild");
     assert_eq!(cache.built(), 3);
     assert_eq!(cache.deduped(), 0);
+}
+
+#[test]
+fn hw_rt_vrt1_nine_slot_header_vas_on_apple9() {
+    let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+        return;
+    };
+    if !metal.dev.supportsFamily(MTLGPUFamily::Apple9) || !metal.dev.supportsRaytracing() {
+        eprintln!("hardware ray tracing requires Apple9 or later");
+        return;
+    }
+    metal
+        .hw_rt_ensure_vrt1_slots()
+        .expect("VRT1 slot table");
+    let vas = metal.hw_rt_vrt1_header_vas();
+    assert_eq!(vas.len(), VRT1_HEADER_COUNT);
+    assert!(vas.iter().all(|&v| v != 0), "all 9 header VAs must be live: {vas:?}");
+    for i in 1..VRT1_HEADER_COUNT {
+        assert_eq!(
+            vas[i],
+            vas[0] + (i * IR_AS_HEADER_BYTES) as u64,
+            "headers are packed 64 B apart"
+        );
+    }
+    // Slot 0 header names the empty TLAS resource id (non-zero).
+    let rid = {
+        let cache = metal.bvh_metal.borrow();
+        let buf = cache.vrt1_headers_for_test().expect("vrt1 headers");
+        // SAFETY: shared buffer CPU mapping; first 8 bytes are accelerationStructureID.
+        let mut words = [0u8; 8];
+        unsafe {
+            std::ptr::copy_nonoverlapping(buf.contents().as_ptr().cast::<u8>(), words.as_mut_ptr(), 8);
+        }
+        u64::from_le_bytes(words)
+    };
+    assert_ne!(rid, 0, "slot 0 empty TLAS header must carry a Metal resource id");
+}
+
+#[test]
+fn hw_rt_vrt1_tlas_slot_ring_assigns_1_through_8_on_apple9() {
+    let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+        return;
+    };
+    let queue = metal.dev.newCommandQueue().unwrap();
+    if !metal.dev.supportsFamily(MTLGPUFamily::Apple9) || !metal.dev.supportsRaytracing() {
+        eprintln!("hardware ray tracing requires Apple9 or later");
+        return;
+    }
+    metal.hw_rt_ensure_vrt1_slots().expect("VRT1 slots");
+    let (vbuf, ibuf) = unit_quad_buffers(&metal);
+    let geom = live_quad(&vbuf, &ibuf);
+    let mut cache = metal.bvh_metal.borrow_mut();
+    cache
+        .ensure_blas(&queue, 0xB100, 1, &[geom], 0, false)
+        .expect("BLAS");
+
+    let mut seen = [false; VRT1_HEADER_COUNT];
+    for i in 0..TOP_SLOTS {
+        let guest = 0xC100 + i as u64 * 0x100;
+        let inst = [identity_instance(i as u32 + 1, 0xB100, i as f32)];
+        cache
+            .ensure_tlas(&queue, guest, i as u64 + 1, &inst)
+            .expect("TLAS");
+        let slot = cache.tlas_slot(guest).expect("slot assigned");
+        assert!((1..=TOP_SLOTS as u32).contains(&slot), "slot={slot}");
+        assert!(!seen[slot as usize], "duplicate slot {slot}");
+        seen[slot as usize] = true;
+    }
+    assert_eq!(seen.iter().filter(|&&s| s).count(), TOP_SLOTS);
+    let vas = cache.vrt1_header_vas();
+    assert!(vas[0] != 0 && vas[1] != 0);
+    // Re-query through the Metal wrapper after drop(cache).
+    drop(cache);
+    assert_eq!(metal.hw_rt_tlas_slot(0xC100), Some(1));
 }

@@ -24,6 +24,12 @@ pub(crate) const IR_AS_HEADER_BYTES: usize = 64;
 const IR_AS_CONTRIB_ENTRIES: usize = 8192;
 const IR_AS_BUFFER_BYTES: usize = IR_AS_HEADER_BYTES + IR_AS_CONTRIB_ENTRIES * 4;
 
+/// MetalX C4 / VRT1: live top-level slots `1..=TOP_SLOTS`; slot `0` is the empty TLAS.
+pub const TOP_SLOTS: usize = 8;
+/// Slot 0 (empty) + live slots 1..=8 → nine `IRRaytracingAccelerationStructureGPUHeader`s.
+pub const VRT1_HEADER_COUNT: usize = TOP_SLOTS + 1;
+const VRT1_HEADERS_BYTES: usize = VRT1_HEADER_COUNT * IR_AS_HEADER_BYTES;
+
 type CommandQueue = ProtocolObject<dyn MTLCommandQueue>;
 type Device = ProtocolObject<dyn MTLDevice>;
 type AccelerationStructure = Retained<ProtocolObject<dyn MTLAccelerationStructure>>;
@@ -255,6 +261,16 @@ pub struct BvhMetalCache {
     /// 64 B IR AS header + zeroed contribution[] (MSC STRUCTURE heap entry points here).
     ir_as_header: Option<SharedBuffer>,
     ir_as_header_rid: u64,
+    /// VRT1 multi-slot ring: nine packed 64 B IR headers (slot 0 = empty TLAS, 1..=8 = live).
+    vrt1_headers: Option<SharedBuffer>,
+    /// Resource id last written into each VRT1 header slot.
+    vrt1_rids: [u64; VRT1_HEADER_COUNT],
+    /// `guest_va → slot 1..=8` for live TLASes (title builds ~5 TLASes/frame).
+    tlas_slots: HashMap<u64, u32>,
+    /// Slot `1..=8` → guest VA currently owning that VRT1 stub / IR header.
+    slot_to_guest: [Option<u64>; VRT1_HEADER_COUNT],
+    /// Next slot to steal when all 1..=8 are taken (round-robin).
+    vrt1_steal: u32,
     /// Reusable private scratch for batched live AS builds (grown on demand, capped).
     scratch: Option<SharedBuffer>,
     /// Open batched AS-build command buffer (committed by [`Self::flush_pending_builds`]).
@@ -534,12 +550,15 @@ impl BvhMetalCache {
     pub fn set_latest_tlas(&mut self, guest_va: u64, content_hash: u64, tlas: MetalTlas) {
         let key = (guest_va, content_hash);
         let instances = tlas.instance_nodes.len() as u64;
+        let rid = resource_id_public(tlas.structure.gpuResourceID());
         if let Some(old) = self.top_generation.insert(guest_va, content_hash)
             && old != content_hash
         {
             self.top.remove(&(guest_va, old));
         }
         self.top.insert(key, tlas);
+        // Each title TLAS needs its own VRT1 stub / IR header slot (shadow ≠ GI).
+        let _ = self.assign_tlas_slot(guest_va, rid);
         self.consider_latest_tlas(key, instances);
     }
 
@@ -596,6 +615,118 @@ impl BvhMetalCache {
             self.ir_as_header_rid = resource_id;
         }
         self.ir_as_header.as_ref()
+    }
+
+    /// Allocate the nine-slot VRT1 IR header table (slot 0 = empty TLAS). Idempotent.
+    pub fn ensure_vrt1_slot_table(&mut self, queue: &CommandQueue) -> Result<(), Fallback> {
+        let dev = queue.device();
+        if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
+            return Err(Fallback::UnsupportedDevice);
+        }
+        if self.vrt1_headers.is_none() {
+            let buf = dev
+                .newBufferWithLength_options(
+                    VRT1_HEADERS_BYTES,
+                    MTLResourceOptions::StorageModeShared,
+                )
+                .ok_or(Fallback::MetalBuildFailed)?;
+            self.vrt1_headers = Some(buf);
+            self.vrt1_rids = [0; VRT1_HEADER_COUNT];
+        }
+        if self.empty_top.is_none() {
+            self.empty_top = Some(empty_tlas(queue)?);
+        }
+        let rid = resource_id_public(self.empty_top.as_ref().expect("empty").structure.gpuResourceID());
+        let mut live: Vec<(usize, u64)> = Vec::new();
+        for slot in 1..=TOP_SLOTS {
+            let Some(guest) = self.slot_to_guest[slot] else {
+                continue;
+            };
+            let Some(&hash) = self.top_generation.get(&guest) else {
+                continue;
+            };
+            let Some(tlas) = self.top.get(&(guest, hash)) else {
+                continue;
+            };
+            live.push((slot, resource_id_public(tlas.structure.gpuResourceID())));
+        }
+        self.write_vrt1_header_slot(0, rid);
+        for (slot, live_rid) in live {
+            self.write_vrt1_header_slot(slot, live_rid);
+        }
+        Ok(())
+    }
+
+    /// GPU VAs of the nine `IRRaytracingAccelerationStructureGPUHeader`s (0 if not allocated).
+    pub fn vrt1_header_vas(&self) -> [u64; VRT1_HEADER_COUNT] {
+        let base = self
+            .vrt1_headers
+            .as_ref()
+            .map(|b| b.gpuAddress())
+            .unwrap_or(0);
+        std::array::from_fn(|i| {
+            if base == 0 {
+                0
+            } else {
+                base + (i * IR_AS_HEADER_BYTES) as u64
+            }
+        })
+    }
+
+    /// VRT1 live slot `1..=8` for a TLAS guest VA, if assigned.
+    pub fn tlas_slot(&self, guest_va: u64) -> Option<u32> {
+        self.tlas_slots.get(&guest_va).copied()
+    }
+
+    /// Assign (or reuse) a live VRT1 slot `1..=8` for `guest_va` and refresh its IR header.
+    fn assign_tlas_slot(&mut self, guest_va: u64, resource_id: u64) -> u32 {
+        let slot = if let Some(&s) = self.tlas_slots.get(&guest_va) {
+            s
+        } else {
+            let free = (1..=TOP_SLOTS as u32).find(|&s| self.slot_to_guest[s as usize].is_none());
+            let slot = free.unwrap_or_else(|| {
+                let mut s = self.vrt1_steal;
+                if s < 1 || s > TOP_SLOTS as u32 {
+                    s = 1;
+                }
+                self.vrt1_steal = if s >= TOP_SLOTS as u32 { 1 } else { s + 1 };
+                s
+            });
+            if let Some(old) = self.slot_to_guest[slot as usize] {
+                self.tlas_slots.remove(&old);
+            }
+            self.slot_to_guest[slot as usize] = Some(guest_va);
+            self.tlas_slots.insert(guest_va, slot);
+            slot
+        };
+        self.write_vrt1_header_slot(slot as usize, resource_id);
+        slot
+    }
+
+    fn write_vrt1_header_slot(&mut self, slot: usize, resource_id: u64) {
+        if slot >= VRT1_HEADER_COUNT {
+            return;
+        }
+        let Some(buf) = self.vrt1_headers.as_ref() else {
+            return;
+        };
+        if self.vrt1_rids[slot] == resource_id && resource_id != 0 {
+            return;
+        }
+        // Tiny table: contributions stay 0 (gfx fills reserved heap slots from header VAs).
+        let header = ir_as_slot_header(resource_id, 0);
+        // SAFETY: shared buffer, CPU-writable; GPU reads after the feed publishes the slot.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                header.as_ptr(),
+                buf.contents()
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(slot * IR_AS_HEADER_BYTES),
+                IR_AS_HEADER_BYTES,
+            );
+        }
+        self.vrt1_rids[slot] = resource_id;
     }
 
     /// Build or reuse a BLAS from live title triangle buffers (Stage 4; batched, no sync wait).
@@ -657,7 +788,14 @@ impl BvhMetalCache {
         let key = (guest_va, content_hash);
         if self.top.contains_key(&key) {
             self.cached += 1;
-            let n = self.top.get(&key).expect("contains").instance_nodes.len() as u64;
+            let (n, rid) = {
+                let tlas = self.top.get(&key).expect("contains");
+                (
+                    tlas.instance_nodes.len() as u64,
+                    resource_id_public(tlas.structure.gpuResourceID()),
+                )
+            };
+            let _ = self.assign_tlas_slot(guest_va, rid);
             self.consider_latest_tlas(key, n);
             self.touch_tlas_blas_refs(instances);
             return Ok(self.top.get(&key).expect("contains"));
@@ -817,6 +955,12 @@ impl BvhMetalCache {
         self.blas_sig.remove(&guest_va);
     }
 
+    /// Shared VRT1 IR header table (tests read slot 0's resource id).
+    #[cfg(test)]
+    pub(crate) fn vrt1_headers_for_test(&self) -> Option<&SharedBuffer> {
+        self.vrt1_headers.as_ref()
+    }
+
     fn maybe_log(&mut self, mode: Mode) {
         let now = Instant::now();
         if self
@@ -900,6 +1044,22 @@ impl crate::metal::Metal {
             .borrow_mut()
             .ensure_tlas(&queue, guest_va, content_hash, instances)
             .map(|_| ())
+    }
+
+    /// Allocate the nine-slot VRT1 IR header table (slot 0 = empty TLAS).
+    pub fn hw_rt_ensure_vrt1_slots(&self) -> Result<(), Fallback> {
+        let queue = self.dev.newCommandQueue().ok_or(Fallback::MetalBuildFailed)?;
+        self.bvh_metal.borrow_mut().ensure_vrt1_slot_table(&queue)
+    }
+
+    /// GPU VAs of the nine VRT1 `IRRaytracingAccelerationStructureGPUHeader`s.
+    pub fn hw_rt_vrt1_header_vas(&self) -> [u64; VRT1_HEADER_COUNT] {
+        self.bvh_metal.borrow().vrt1_header_vas()
+    }
+
+    /// VRT1 live slot `1..=8` for a TLAS guest VA, if assigned.
+    pub fn hw_rt_tlas_slot(&self, guest_va: u64) -> Option<u32> {
+        self.bvh_metal.borrow().tlas_slot(guest_va)
     }
 
     /// Whether a BLAS for `guest_va` is already in the live cache.
