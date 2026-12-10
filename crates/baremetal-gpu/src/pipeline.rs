@@ -135,6 +135,23 @@ fn held_sub(stage: &str, bytes: usize) {
     HELD[at + 1].fetch_sub(bytes, Relaxed);
 }
 
+/// `BAREMETAL_ZERO_RAM_SHADERS`: off with `0`/`false`/`off`; on otherwise. Default on outside tests
+/// (readers always reload via [`Shader::container_from`] when the Vec is empty).
+#[cfg(target_os = "macos")]
+fn zero_ram_kept_shaders() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("BAREMETAL_ZERO_RAM_SHADERS") {
+        Ok(v) if v.is_empty() || v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
+        Ok(_) => true,
+        Err(_) => !cfg!(test),
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn drop_kept_container_at_birth(hash: &str, kept: Option<&std::path::Path>) -> bool {
+    zero_ram_kept_shaders() && kept.is_some_and(|d| d.join(hash).is_file())
+}
+
 #[cfg(target_os = "macos")]
 impl Drop for Shader {
     fn drop(&mut self) {
@@ -295,11 +312,7 @@ impl Shader {
         #[cfg(target_os = "macos")]
         let builder = if stage == "compute" { builder_container(bytes) } else { (false, false) };
         #[cfg(target_os = "macos")]
-        let already_kept = !cfg!(test)
-            && baremetal_metal::low_memory_host()
-            && crate::prewarm::kept_dir()
-                .as_deref()
-                .is_some_and(|d| d.join(&hash).is_file());
+        let already_kept = drop_kept_container_at_birth(&hash, crate::prewarm::kept_dir().as_deref());
         #[cfg(target_os = "macos")]
         if !already_kept {
             held_add(stage, bytes.len());
@@ -530,13 +543,23 @@ impl Shader {
         if self.native.get().is_some() || keeps_translation(self.wanted.load(Relaxed), true, dumping) {
             return self.native().map_or(0, |h| h.dxil.len());
         }
-        let container = self.container.lock().unwrap_or_else(|e| e.into_inner());
-        if self.native.get().is_some() || container.is_empty() {
-            return 0;
-        }
+        // Born empty (zero-RAM kept) still warms from disk; already-released containers skip.
+        let container = {
+            let held = self.container.lock().unwrap_or_else(|e| e.into_inner());
+            if !held.is_empty() {
+                held.clone()
+            } else if self.ahead.load(Relaxed) || self.native.get().is_some() {
+                return 0;
+            } else {
+                drop(held);
+                match self.container_from(crate::prewarm::kept_dir().as_deref()) {
+                    Ok(bytes) if !bytes.is_empty() => bytes,
+                    _ => return 0,
+                }
+            }
+        };
         crate::native::shaders::keep(&container);
         if crate::native::shaders::cached(&container) {
-            drop(container);
             self.release_if_kept(crate::prewarm::kept_dir().as_deref());
             self.ahead.store(true, Relaxed);
             return 0;
@@ -545,12 +568,10 @@ impl Shader {
         let made = crate::native::shaders::translate(&container);
         if keeps_translation(false, crate::native::shaders::cached(&container), false) {
             // No disk cache: keep what was made, as `native()` would have.
-            drop(container);
             let held = made.as_ref().map_or(0, |h| h.dxil.len());
             let _ = self.native.set(made.map(Arc::new));
             return held;
         }
-        drop(container);
         self.release_if_kept(crate::prewarm::kept_dir().as_deref());
         self.ahead.store(true, Relaxed);
         0
@@ -1886,6 +1907,28 @@ mod pieces_tests {
         let s = Shader::new("vertex", &b);
         crate::prewarm::keep(dir, &s.hash, &b);
         s.release_if_kept(Some(dir));
+        assert!(s.container.lock().unwrap().is_empty());
+        assert_eq!(s.container_from(Some(dir)).unwrap(), b);
+    }
+
+    #[test]
+    fn zero_ram_birth_drops_container_and_reloads_from_kept_dir() {
+        let b = test_compute_container(&[0xBF81_0000], &[], 5);
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let hash = blake3::hash(&b).to_hex()[..16].to_owned();
+        assert!(!dir.join(&hash).is_file());
+        crate::prewarm::keep(dir, &hash, &b);
+        assert!(dir.join(&hash).is_file());
+        // Birth with an empty Vec (zero-RAM kept) must still reload through container_from.
+        let s = Shader::new("vertex", &b);
+        {
+            let mut held = s.container.lock().unwrap();
+            if !held.is_empty() {
+                held_sub(s.stage, held.len());
+                *held = Vec::new();
+            }
+        }
         assert!(s.container.lock().unwrap().is_empty());
         assert_eq!(s.container_from(Some(dir)).unwrap(), b);
     }
