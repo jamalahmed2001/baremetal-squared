@@ -1528,9 +1528,22 @@ fn submit_now(queue: This, lists: &Lists) {
         let hand_over = worker.is_some_and(ProbeWorker::idle);
         let prepared_bake = super::packet_prep::bake::prepare(lists)
             .and_then(super::packet_prep::bake::validate_prepared);
+        // Snapshot barrier-owned keys outside TITLE; apply them under HoldSync.
+        let barrier_owned = if super::textures::barrier_ownership() {
+            std::mem::take(&mut *BARRIER_OWNED.lock().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            Default::default()
+        };
         let mut jobs = with_title_kind(Metric::HoldSync, |t| {
             let _t = Timer::new(Metric::SyncJobs);
-            take_dispatch_writes(t);
+            for key in barrier_owned {
+                t.gpu_owned_by_barrier(key);
+            }
+            if super::textures::barrier_ownership() || super::textures::written_before_sync() {
+                for key in t.host.take_gpu_written() {
+                    t.gpu_written(key);
+                }
+            }
             {
                 let _named = Timer::new(Metric::SyncNamed);
                 named = t.keep_submission_names(lists, prepared_bake, |t| segments(t, None));
@@ -1570,17 +1583,16 @@ fn submit_now(queue: This, lists: &Lists) {
             jobs
         })
         .unwrap_or_default();
+        // Dedup sync jobs outside TITLE (worker merge, dirty∪unloaded, and probe extras).
         thread_local! {
             static JOB_KEYS: std::cell::RefCell<baremetal_core::fast_hash::FxHashSet<usize>> =
                 std::cell::RefCell::new(baremetal_core::fast_hash::FxHashSet::default());
         }
-        if worker.is_some() {
-            JOB_KEYS.with(|keys| {
-                let mut keys = keys.borrow_mut();
-                keys.clear();
-                jobs.retain(|j| keys.insert(j.key));
-            });
-        }
+        JOB_KEYS.with(|keys| {
+            let mut keys = keys.borrow_mut();
+            keys.clear();
+            jobs.retain(|j| keys.insert(j.key));
+        });
         if let Some(probes) = probes {
             let timer = Timer::new(Metric::SyncProbe);
             let results = super::textures::read_probes(probes);
@@ -1636,10 +1648,19 @@ fn submit_now(queue: This, lists: &Lists) {
         Lists::Live(live) => super::packet_prep::prepare(live),
         Lists::Owned(owned) => super::packet_prep::prepare_owned(owned),
     };
+    // DREW keys and (locked-path) barrier-owned keys: snapshot before HoldSubmit.
+    let drew = std::mem::take(&mut *DREW.lock().unwrap_or_else(|e| e.into_inner()));
+    let submit_barrier_owned = if !unlocked && super::textures::barrier_ownership() {
+        std::mem::take(&mut *BARRIER_OWNED.lock().unwrap_or_else(|e| e.into_inner()))
+    } else {
+        Default::default()
+    };
     handoff.arm();
     with_title_kind(Metric::HoldSubmit, |t| {
         if super::textures::barrier_ownership() {
-            drain_barrier_owned(t);
+            for key in submit_barrier_owned {
+                t.gpu_owned_by_barrier(key);
+            }
             if !unlocked {
                 for key in t.host.take_gpu_written() {
                     t.gpu_written(key);
@@ -1648,7 +1669,6 @@ fn submit_now(queue: This, lists: &Lists) {
         }
         // What the GPU drew, cleared or wrote through views is no longer filled from title
         // memory, which the title changes under its render targets (noise uploaded over them).
-        let drew = std::mem::take(&mut *DREW.lock().unwrap_or_else(|e| e.into_inner()));
         for key in drew.into_iter().chain(t.host.take_gpu_written()) {
             t.gpu_written(key);
         }
