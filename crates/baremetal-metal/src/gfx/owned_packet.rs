@@ -720,6 +720,8 @@ impl Texture {
             present_view: Default::default(),
             views: Default::default(),
             lazy_usage: Cell::new(self.lazy_usage.get()),
+            // Snapshots must not re-enter the depth-twin pool (the live texture still owns it).
+            twin_pool: None,
         }
     }
 }

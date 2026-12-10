@@ -51,6 +51,7 @@ use baremetal_core::fast_hash::{FxHashMap as FastMap, FxHashSet as FastSet};
 use std::collections::{HashMap, HashSet};
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::Mutex;
 
 pub(crate) type Res = Retained<ProtocolObject<dyn MTLResource>>;
 pub(crate) type TextureObject = Retained<ProtocolObject<dyn MTLTexture>>;
@@ -745,6 +746,87 @@ pub struct Texture {
     views: RefCell<FastMap<TextureViewKey, TextureObject>>,
     /// `BAREMETAL_METAL_RT_LAZY_USAGE`: made without ShaderWrite / PixelFormatView; promote on need.
     lazy_usage: Cell<bool>,
+    /// When set, recycle this MTLTexture into [`DEPTH_TWIN_POOL`] on drop (writable depth-twin plane).
+    twin_pool: Option<TwinPoolKey>,
+}
+
+/// Pool key for writable depth-twin plane textures (`R16Unorm` / `R32Float` / `R8Uint`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TwinPoolKey {
+    format: Format,
+    width: usize,
+    height: usize,
+    mips: usize,
+    usage: MTLTextureUsage,
+}
+
+/// Retained twin-plane MTLTexture held in the process-wide pool.
+struct PooledTwinTex(TextureObject);
+// SAFETY: pooled textures are only created/destroyed under DEPTH_TWIN_POOL; Metal textures are
+// safe to retain across threads when not encoded concurrently with their recycle path.
+unsafe impl Send for PooledTwinTex {}
+unsafe impl Sync for PooledTwinTex {}
+
+/// Recycle freed writable depth-twin planes instead of reallocating every frame.
+static DEPTH_TWIN_POOL: Mutex<Vec<(TwinPoolKey, PooledTwinTex)>> = Mutex::new(Vec::new());
+const MAX_DEPTH_TWIN_POOL: usize = 64;
+
+fn twin_plane_formats(format: Format) -> bool {
+    matches!(format, Format::R16Unorm | Format::R32Float | Format::R8Uint)
+}
+
+/// `MTLTextureUsageShaderAtomic` for native integer UAV formats (Metal may still strip it on Shared).
+fn shader_atomic_usage(format: Format) -> MTLTextureUsage {
+    if matches!(
+        format,
+        Format::R32Uint | Format::R32Sint | Format::Rg32Uint | Format::Rg32Sint
+    ) {
+        MTLTextureUsage::ShaderAtomic
+    } else {
+        MTLTextureUsage::empty()
+    }
+}
+
+fn twin_pool_key(d: &TextureDesc, usage: MTLTextureUsage) -> Option<TwinPoolKey> {
+    if !(d.unordered_access && d.render_target && twin_plane_formats(d.format) && d.dim == TexDim::D2) {
+        return None;
+    }
+    Some(TwinPoolKey {
+        format: d.format,
+        width: d.width,
+        height: d.height,
+        mips: d.mips,
+        usage,
+    })
+}
+
+fn take_pooled_twin(key: TwinPoolKey) -> Option<TextureObject> {
+    let Ok(mut pool) = DEPTH_TWIN_POOL.lock() else {
+        return None;
+    };
+    let pos = pool.iter().position(|(k, _)| *k == key)?;
+    Some(pool.swap_remove(pos).1.0)
+}
+
+fn push_pooled_twin(key: TwinPoolKey, tex: TextureObject) {
+    let Ok(mut pool) = DEPTH_TWIN_POOL.lock() else {
+        return;
+    };
+    if pool.len() < MAX_DEPTH_TWIN_POOL {
+        pool.push((key, PooledTwinTex(tex)));
+    }
+}
+
+impl Drop for Texture {
+    fn drop(&mut self) {
+        let Some(key) = self.twin_pool.take() else {
+            return;
+        };
+        self.views.borrow_mut().clear();
+        let _ = self.present_view.take();
+        // Clone keeps the MTLTexture alive in the pool after this Retained drops.
+        push_pooled_twin(key, self.tex.clone());
+    }
 }
 
 /// Thread-safe handle for off-lock `MTLTexture::replaceRegion` uploads.
@@ -3001,25 +3083,6 @@ impl ResourceBackend for Metal {
     }
 
     fn create_texture(&self, d: &TextureDesc) -> Result<Texture, String> {
-        let td = MTLTextureDescriptor::new();
-        td.setTextureType(tex_type(d.dim));
-        td.setPixelFormat(pixel_format(d.format));
-        // SAFETY: plain size properties of a fresh descriptor; Metal validates them at creation.
-        unsafe {
-            td.setWidth(d.width);
-            td.setHeight(d.height);
-            td.setDepth(if d.dim == TexDim::D3 {
-                d.depth_or_layers
-            } else {
-                1
-            });
-            td.setArrayLength(if d.dim == TexDim::D2Array {
-                d.depth_or_layers
-            } else {
-                1
-            });
-            td.setMipmapLevelCount(d.mips);
-        }
         let private = self.private_target(d);
         let lazy = self.rt_lazy_usage
             && d.render_target
@@ -3050,16 +3113,56 @@ impl ResourceBackend for Metal {
         }
         if d.unordered_access {
             usage |= MTLTextureUsage::ShaderWrite;
-            // Atomics on a texture need Metal's `ShaderAtomic` usage. Without it, an atomic on a
-            // 3D R32_UINT texture took effect at depth slice 0 whatever slice it named, while a
-            // store reached the slice (#54, `heap_tests::a_targetless_draw_ors_into_a_3d_unordered_view`).
-            // R32_UINT is the format the title's 32-bit image atomics use here.
-            if matches!(d.format, Format::R32Uint) {
-                usage |= MTLTextureUsage::ShaderAtomic;
-            }
+            // ShaderAtomic only on single-sample native integer UAV formats (#54).
+            usage |= shader_atomic_usage(d.format);
         }
         if d.render_target {
             usage |= MTLTextureUsage::RenderTarget;
+        }
+        let twin_key = twin_pool_key(d, usage);
+        if let Some(key) = twin_key
+            && let Some(tex) = take_pooled_twin(key)
+        {
+            return Ok(Texture {
+                tex,
+                staged_upload: false,
+                format: d.format,
+                target_layers: 1,
+                present_view: Default::default(),
+                views: Default::default(),
+                lazy_usage: Cell::new(false),
+                twin_pool: Some(key),
+            });
+        }
+        let td = MTLTextureDescriptor::new();
+        // D16 depth-twin UAVs: Type2DArray so write_texture_2d_array is not silently dropped.
+        let d16_twin_uav = d.unordered_access
+            && matches!(d.format, Format::R16Unorm)
+            && d.dim == TexDim::D2
+            && d.depth_or_layers <= 1;
+        td.setTextureType(if d16_twin_uav {
+            MTLTextureType::Type2DArray
+        } else {
+            tex_type(d.dim)
+        });
+        td.setPixelFormat(pixel_format(d.format));
+        // SAFETY: plain size properties of a fresh descriptor; Metal validates them at creation.
+        unsafe {
+            td.setWidth(d.width);
+            td.setHeight(d.height);
+            td.setDepth(if d.dim == TexDim::D3 {
+                d.depth_or_layers
+            } else {
+                1
+            });
+            td.setArrayLength(if d16_twin_uav {
+                1
+            } else if d.dim == TexDim::D2Array {
+                d.depth_or_layers
+            } else {
+                1
+            });
+            td.setMipmapLevelCount(d.mips);
         }
         // Lazy colour RTs stay without ShaderWrite so TBDR can keep lossless framebuffer compression.
         td.setUsage(usage);
@@ -3082,6 +3185,7 @@ impl ResourceBackend for Metal {
             present_view: Default::default(),
             views: Default::default(),
             lazy_usage: Cell::new(lazy),
+            twin_pool: twin_key,
         })
     }
 
@@ -3177,7 +3281,14 @@ impl ResourceBackend for Metal {
             match v.dim {
                 Some(ViewDim::D2) => {
                     layers.length = 1;
-                    MTLTextureType::Type2D
+                    // D16 depth-twin UAVs stay Type2DArray so write_texture_2d_array is not dropped.
+                    if matches!(v.format, Format::R16Unorm)
+                        && t.tex.usage().contains(MTLTextureUsage::ShaderWrite)
+                    {
+                        MTLTextureType::Type2DArray
+                    } else {
+                        MTLTextureType::Type2D
+                    }
                 }
                 Some(ViewDim::D2Array) => MTLTextureType::Type2DArray,
                 Some(ViewDim::Cube) => {
@@ -3271,6 +3382,7 @@ impl ResourceBackend for Metal {
             present_view: Default::default(),
             views: Default::default(),
             lazy_usage: Cell::new(false),
+            twin_pool: None,
         })
     }
 
@@ -3322,6 +3434,7 @@ impl ResourceBackend for Metal {
             present_view: Default::default(),
             views: Default::default(),
             lazy_usage: Cell::new(false),
+            twin_pool: None,
         })
     }
 
@@ -6863,6 +6976,7 @@ impl Metal {
             present_view: Default::default(),
             views: Default::default(),
             lazy_usage: Cell::new(false),
+            twin_pool: None,
         };
         self.encode_render::<false>(
             cb,
@@ -11689,5 +11803,75 @@ mod unaligned_typed_view_tests {
         let patched2 = patch_static_sampler_args(0, addr, &[9, 9, 9, 9, 9, 9, 9, 9], &mut scratch);
         assert_eq!(patched2, &addr);
         assert_eq!(scratch.capacity(), cap, "second patch reuses scratch without reallocation");
+    }
+}
+
+#[cfg(test)]
+mod depth_twin_pool_tests {
+    use super::*;
+
+    fn twin_desc(format: Format, w: usize, h: usize) -> TextureDesc {
+        TextureDesc {
+            render_target: true,
+            unordered_access: true,
+            ..TextureDesc::d2(format, w, h)
+        }
+    }
+
+    #[test]
+    fn writable_depth_twin_planes_recycle_through_the_pool() {
+        let m = Metal::new().expect("Metal device");
+        let desc = twin_desc(Format::R16Unorm, 64, 64);
+        let first = m.create_texture(&desc).unwrap();
+        assert!(first.twin_pool.is_some());
+        assert_eq!(first.tex.textureType(), MTLTextureType::Type2DArray);
+        assert_eq!(first.tex.arrayLength(), 1);
+        let id = Retained::as_ptr(&first.tex) as usize;
+        drop(first);
+        let reused = m.create_texture(&desc).unwrap();
+        assert_eq!(Retained::as_ptr(&reused.tex) as usize, id, "pooled twin plane reused");
+        let other = twin_desc(Format::R32Float, 64, 64);
+        let different = m.create_texture(&other).unwrap();
+        assert_ne!(Retained::as_ptr(&different.tex) as usize, id, "different key allocates");
+    }
+
+    #[test]
+    fn d16_twin_uav_view_stays_type_2d_array() {
+        let m = Metal::new().expect("Metal device");
+        let tex = m.create_texture(&twin_desc(Format::R16Unorm, 32, 32)).unwrap();
+        let view = m
+            .create_texture_view(
+                &tex,
+                &ViewDesc {
+                    format: Format::R16Unorm,
+                    dim: Some(ViewDim::D2),
+                    mips: (0, 1),
+                    slices: (0, 1),
+                    swizzle: ViewDesc::IDENTITY,
+                },
+            )
+            .unwrap();
+        assert_eq!(view.tex.textureType(), MTLTextureType::Type2DArray);
+    }
+
+    #[test]
+    fn shader_atomic_usage_only_on_integer_uavs() {
+        for format in [Format::R32Uint, Format::R32Sint, Format::Rg32Uint, Format::Rg32Sint] {
+            assert_eq!(shader_atomic_usage(format), MTLTextureUsage::ShaderAtomic, "{format:?}");
+        }
+        for format in [Format::Rgba8Unorm, Format::R32Float, Format::R16Unorm, Format::Rgb9e5Float] {
+            assert_eq!(shader_atomic_usage(format), MTLTextureUsage::empty(), "{format:?}");
+        }
+        // Metal may strip ShaderAtomic on Shared textures; non-integer UAVs must never request it.
+        let m = Metal::new().expect("Metal device");
+        for format in [Format::Rgba8Unorm, Format::R32Float] {
+            let tex = m
+                .create_texture(&TextureDesc {
+                    unordered_access: true,
+                    ..TextureDesc::d2(format, 8, 8)
+                })
+                .unwrap();
+            assert!(!tex.tex.usage().contains(MTLTextureUsage::ShaderAtomic), "{format:?}");
+        }
     }
 }
