@@ -315,13 +315,15 @@ fn hw_rt_live_blas_tlas_feed_rayquery_hits_on_apple9() {
             .expect("live TLAS");
         assert!(cache.has_blas(0xB100));
         assert!(!cache.has_blas(0xDEAD));
-        let (blas_live, tlas_live, tlas_instances) = cache.feed_stats();
+        let (blas_live, tlas_live, tlas_instances, tlas_max, aliases) = cache.feed_stats();
         assert_eq!(blas_live, 1);
         assert_eq!(tlas_live, 1);
         assert_eq!(tlas_instances, 2);
+        assert_eq!(tlas_max, 2);
+        assert_eq!(aliases, 0);
     }
 
-    assert_eq!(metal.hw_rt_feed_stats(), (1, 1, 2));
+    assert_eq!(metal.hw_rt_feed_stats(), (1, 1, 2, 2, 0));
     assert!(metal.hw_rt_has_blas(0xB100));
     let (bound, children) = metal.hw_rt_tlas_bind().expect("TLAS for bind");
     assert_ne!(resource_id(bound.gpuResourceID()), 0);
@@ -416,4 +418,197 @@ fn upload_bytes<T>(
         )
     }
     .expect("upload")
+}
+
+fn unit_quad_buffers(
+    metal: &crate::metal::Metal,
+) -> (
+    objc2::rc::Retained<ProtocolObject<dyn MTLBuffer>>,
+    objc2::rc::Retained<ProtocolObject<dyn MTLBuffer>>,
+) {
+    let verts: [[f32; 3]; 4] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 1.0, 0.0],
+    ];
+    let indices: [u32; 6] = [0, 1, 2, 1, 3, 2];
+    (upload_bytes(&metal.dev, &verts), upload_bytes(&metal.dev, &indices))
+}
+
+fn live_quad<'a>(
+    vbuf: &'a ProtocolObject<dyn MTLBuffer>,
+    ibuf: &'a ProtocolObject<dyn MTLBuffer>,
+) -> LiveTriangleGeom<'a> {
+    LiveTriangleGeom {
+        vertex: vbuf,
+        vertex_offset: 0,
+        vertex_stride: 12,
+        vertex_count: 4,
+        vertex_format: MTLAttributeFormat::Float3.0 as u32,
+        index: Some((ibuf, 0)),
+        index_stride: 4,
+        index_count: 6,
+        opaque: true,
+    }
+}
+
+fn identity_instance(id: u32, blas_va: u64, tx: f32) -> LiveInstance {
+    LiveInstance {
+        transform: [[1.0, 0.0, 0.0, tx], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+        instance_id: id,
+        mask: 0xff,
+        contribution: 0,
+        flags: 0,
+        blas_va,
+    }
+}
+
+#[test]
+fn hw_rt_chained_blas_alias_survives_root_eviction_on_apple9() {
+    let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+        return;
+    };
+    let queue = metal.dev.newCommandQueue().unwrap();
+    if !metal.dev.supportsFamily(MTLGPUFamily::Apple9) || !metal.dev.supportsRaytracing() {
+        eprintln!("hardware ray tracing requires Apple9 or later");
+        return;
+    }
+    let (vbuf, ibuf) = unit_quad_buffers(&metal);
+    let geom = live_quad(&vbuf, &ibuf);
+    let mut cache = metal.bvh_metal.borrow_mut();
+    cache
+        .ensure_blas(&queue, 0xA000, 1, &[geom])
+        .expect("root BLAS A");
+    cache.copy_guest_as(0xB000, 0xA000);
+    cache.copy_guest_as(0xC000, 0xB000);
+    assert!(cache.has_blas(0xA000));
+    assert!(cache.has_blas(0xB000));
+    assert!(cache.has_blas(0xC000));
+    let (_live, _tlas, _inst, _max, aliases) = cache.feed_stats();
+    assert!(aliases >= 2, "B and C should be aliases of A, got {aliases}");
+
+    // Evict/overwrite root A while chained aliases B→C keep the shared Metal AS.
+    cache.drop_blas_for_test(0xA000);
+    assert!(!cache.has_blas(0xA000));
+    assert!(cache.has_blas(0xC000), "C must survive after A is dropped");
+
+    let instances = [identity_instance(7, 0xC000, 0.0)];
+    cache
+        .ensure_tlas(&queue, 0xD000, 1, &instances)
+        .expect("TLAS via chained alias C");
+    let (bound, children) = {
+        let key = cache.latest_top.expect("latest");
+        let tlas = cache.top.get(&key).expect("tlas");
+        (tlas.structure.clone(), tlas.children.clone())
+    };
+    drop(cache);
+
+    let shader = NSString::from_str(
+        r#"
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace raytracing;
+kernel void hw_rt_alias(instance_acceleration_structure accel [[buffer(0)]],
+                        device uint *out [[buffer(1)]]) {
+    ray r;
+    r.origin = float3(0.25f, 0.25f, 1.0f);
+    r.direction = float3(0, 0, -1);
+    r.min_distance = 0.0f;
+    r.max_distance = 10.0f;
+    intersector<triangle_data, instancing> tester;
+    auto hit = tester.intersect(r, accel);
+    out[0] = hit.type == intersection_type::triangle ? hit.user_instance_id : 0xffffffffu;
+    out[1] = as_type<uint>(hit.distance);
+}
+"#,
+    );
+    let lib = metal
+        .dev
+        .newLibraryWithSource_options_error(&shader, None)
+        .unwrap();
+    let function = lib
+        .newFunctionWithName(&NSString::from_str("hw_rt_alias"))
+        .unwrap();
+    let pso = metal
+        .dev
+        .newComputePipelineStateWithFunction_error(&function)
+        .unwrap();
+    let out = metal
+        .dev
+        .newBufferWithLength_options(8, MTLResourceOptions::StorageModeShared)
+        .unwrap();
+    let cb = queue.commandBuffer().unwrap();
+    let encoder = cb.computeCommandEncoder().unwrap();
+    encoder.setComputePipelineState(&pso);
+    // SAFETY: bindings match the kernel.
+    unsafe {
+        encoder.setAccelerationStructure_atBufferIndex(Some(&bound), 0);
+        encoder.setBuffer_offset_atIndex(Some(&out), 0, 1);
+    }
+    for child in &children {
+        encoder.useResource_usage(ProtocolObject::from_ref(&**child), MTLResourceUsage::Read);
+    }
+    encoder.useResource_usage(ProtocolObject::from_ref(&*bound), MTLResourceUsage::Read);
+    let size = MTLSize {
+        width: 1,
+        height: 1,
+        depth: 1,
+    };
+    encoder.dispatchThreads_threadsPerThreadgroup(size, size);
+    encoder.endEncoding();
+    cb.commit();
+    cb.waitUntilCompleted();
+    assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "{:?}", cb.error());
+    // SAFETY: GPU finished.
+    let words = unsafe { std::slice::from_raw_parts(out.contents().as_ptr().cast::<u32>(), 2) };
+    assert_eq!(words[0], 7, "chained alias C must still hit on Apple9 RT cores");
+    assert_eq!(words[1], 1.0f32.to_bits());
+}
+
+#[test]
+fn hw_rt_world_tlas_keeps_highest_instance_count() {
+    let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+        return;
+    };
+    let queue = metal.dev.newCommandQueue().unwrap();
+    if !metal.dev.supportsFamily(MTLGPUFamily::Apple9) || !metal.dev.supportsRaytracing() {
+        eprintln!("hardware ray tracing requires Apple9 or later");
+        return;
+    }
+    let (vbuf, ibuf) = unit_quad_buffers(&metal);
+    let geom = live_quad(&vbuf, &ibuf);
+    let mut cache = metal.bvh_metal.borrow_mut();
+    cache
+        .ensure_blas(&queue, 0xB100, 1, &[geom])
+        .expect("BLAS");
+
+    let world = [
+        identity_instance(7, 0xB100, 0.0),
+        identity_instance(9, 0xB100, 3.0),
+    ];
+    cache
+        .ensure_tlas(&queue, 0xC100, 1, &world)
+        .expect("world TLAS");
+    let (_, _, instances_after_world, max_after_world, _) = cache.feed_stats();
+    assert_eq!(instances_after_world, 2);
+    assert_eq!(max_after_world, 2);
+
+    let shadow = [identity_instance(1, 0xB100, 0.0)];
+    cache
+        .ensure_tlas(&queue, 0xC200, 2, &shadow)
+        .expect("shadow TLAS");
+    let (_, tlas_live, instances, tlas_max, _) = cache.feed_stats();
+    assert_eq!(tlas_live, 2, "both TLASes stay cached");
+    assert_eq!(
+        instances, 2,
+        "latest_tlas must keep the 2-instance world TLAS, not the 1-instance shadow"
+    );
+    assert_eq!(tlas_max, 2);
+    assert_eq!(
+        cache.latest_top,
+        Some((0xC100, 1)),
+        "USER_HW_RT_TLAS stays on the world TLAS"
+    );
 }

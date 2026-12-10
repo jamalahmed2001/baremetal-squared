@@ -6,12 +6,14 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSArray;
 use objc2_metal::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ptr::NonNull;
+use std::rc::Rc;
 use std::time::Instant;
 
 /// Cap live BLASes so a long session cannot unbounded-grow AS memory on 36 GB hosts.
-const MAX_LIVE_BLAS: usize = 2048;
+/// GTA VI records ~10k BLASes; 2,048 was far too small (`missed_blas` in the tens of thousands).
+const MAX_LIVE_BLAS: usize = 8192;
 
 type CommandQueue = ProtocolObject<dyn MTLCommandQueue>;
 type Device = ProtocolObject<dyn MTLDevice>;
@@ -209,15 +211,23 @@ pub struct LiveInstance {
 /// Cached Metal acceleration structures keyed by guest VA + content hash (#745 E3.1).
 #[derive(Default)]
 pub struct BvhMetalCache {
-    bottom: HashMap<(u64, u64), MetalBvh>,
+    /// Live BLASes keyed by (guest VA, content hash). Shared via `Rc` so compacting
+    /// copies (`A → B → C`) keep the Metal AS alive after the root VA is overwritten.
+    bottom: HashMap<(u64, u64), Rc<MetalBvh>>,
     /// Guest VA → last content hash, so a new hash drops the stale entry.
     bottom_generation: HashMap<u64, u64>,
-    /// Insertion order of live BLAS guest VAs for bounded eviction.
-    bottom_order: VecDeque<u64>,
+    /// Guest VA → last TLAS-reference generation (LRU; higher = more recent).
+    bottom_lru: HashMap<u64, u64>,
+    /// Monotonic tick bumped on every TLAS reference / ensure touch.
+    blas_touch_gen: u64,
+    /// Compact/copy/rehydrate aliases: `dst → root` (chains resolve to the root VA).
+    blas_alias: HashMap<u64, u64>,
     top: HashMap<(u64, u64), MetalTlas>,
     top_generation: HashMap<u64, u64>,
-    /// Most recently inserted TLAS key (for `BAREMETAL_HW_RT` encoder bind).
+    /// Highest-instance-count TLAS key (for `BAREMETAL_HW_RT` / `USER_HW_RT_TLAS` bind).
     latest_top: Option<(u64, u64)>,
+    /// Peak instance count among TLASes considered for `latest_top` this process.
+    tlas_max_instances: u64,
     /// Zero-instance TLAS so Metal never sees a null `gpuResourceID` before the first rebuild.
     empty_top: Option<MetalTlas>,
     built: u64,
@@ -282,6 +292,8 @@ impl BvhMetalCache {
         {
             self.bottom.remove(&(guest_va, old));
         }
+        // Fresh build at this VA: it is a root, not an alias of something else.
+        self.blas_alias.remove(&guest_va);
         let builder = match BvhBuilder::with_mode(queue, mode) {
             Ok(builder) => builder,
             Err(reason) => {
@@ -297,7 +309,7 @@ impl BvhMetalCache {
             }
         };
         self.built += 1;
-        self.bottom.insert(key, bvh);
+        self.bottom.insert(key, Rc::new(bvh));
         self.maybe_log(mode);
         Ok(self.bottom.get(&key).expect("just inserted"))
     }
@@ -351,9 +363,14 @@ impl BvhMetalCache {
         // Collect BLAS keys first so the resolve closure can look them up without borrowing self
         // across the build (the map may not grow during resolve).
         let bottoms = &self.bottom;
+        let aliases = &self.blas_alias;
         let tlas = match builder.build_top(bytes, |address| {
-            let hash = blas_hash(address)?;
-            bottoms.get(&(address, hash))
+            let root = resolve_alias(aliases, address);
+            let hash = blas_hash(address).or_else(|| blas_hash(root))?;
+            bottoms
+                .get(&(address, hash))
+                .or_else(|| bottoms.get(&(root, hash)))
+                .map(|r| r.as_ref())
         }) {
             Ok(tlas) => tlas,
             Err(reason) => {
@@ -362,8 +379,9 @@ impl BvhMetalCache {
             }
         };
         self.built += 1;
+        let instances = tlas.instance_nodes.len() as u64;
         self.top.insert(key, tlas);
-        self.latest_top = Some(key);
+        self.consider_latest_tlas(key, instances);
         self.maybe_log(mode);
         Ok(self.top.get(&key).expect("just inserted"))
     }
@@ -384,16 +402,37 @@ impl BvhMetalCache {
         Ok(self.empty_top.as_ref().expect("just set"))
     }
 
-    /// Remember a built TLAS as the latest bind target (`USER_HW_RT_TLAS`).
+    /// Remember a built TLAS; `USER_HW_RT_TLAS` keeps the highest instance-count TLAS.
     pub fn set_latest_tlas(&mut self, guest_va: u64, content_hash: u64, tlas: MetalTlas) {
         let key = (guest_va, content_hash);
+        let instances = tlas.instance_nodes.len() as u64;
         if let Some(old) = self.top_generation.insert(guest_va, content_hash)
             && old != content_hash
         {
             self.top.remove(&(guest_va, old));
         }
         self.top.insert(key, tlas);
-        self.latest_top = Some(key);
+        self.consider_latest_tlas(key, instances);
+    }
+
+    /// Prefer the largest TLAS so a 1-instance shadow TLAS cannot displace the world TLAS.
+    fn consider_latest_tlas(&mut self, key: (u64, u64), instances: u64) {
+        self.tlas_max_instances = self.tlas_max_instances.max(instances);
+        let replace = match self.latest_top {
+            None => true,
+            Some(prev) if prev == key => true,
+            Some(prev) => {
+                let prev_n = self
+                    .top
+                    .get(&prev)
+                    .map(|t| t.instance_nodes.len() as u64)
+                    .unwrap_or(0);
+                instances >= prev_n
+            }
+        };
+        if replace {
+            self.latest_top = Some(key);
+        }
     }
 
     /// Build or reuse a BLAS from live title triangle buffers (Stage 4).
@@ -407,19 +446,21 @@ impl BvhMetalCache {
         let key = (guest_va, content_hash);
         if self.bottom.contains_key(&key) {
             self.cached += 1;
+            self.touch_blas(guest_va);
             return Ok(self.bottom.get(&key).expect("contains"));
         }
         if let Some(old) = self.bottom_generation.insert(guest_va, content_hash)
             && old != content_hash
         {
             self.bottom.remove(&(guest_va, old));
-            self.bottom_order.retain(|&v| v != guest_va);
         }
+        // Fresh geometry build: this VA is a root again (clear any prior alias role).
+        self.blas_alias.remove(&guest_va);
         let bvh = build_live_blas(queue, geometries)?;
         self.evict_blas_if_needed();
         self.built += 1;
-        self.bottom.insert(key, bvh);
-        self.bottom_order.push_back(guest_va);
+        self.bottom.insert(key, Rc::new(bvh));
+        self.touch_blas(guest_va);
         Ok(self.bottom.get(&key).expect("just inserted"))
     }
 
@@ -434,71 +475,132 @@ impl BvhMetalCache {
         let key = (guest_va, content_hash);
         if self.top.contains_key(&key) {
             self.cached += 1;
-            self.latest_top = Some(key);
+            let n = self.top.get(&key).expect("contains").instance_nodes.len() as u64;
+            self.consider_latest_tlas(key, n);
+            self.touch_tlas_blas_refs(instances);
             return Ok(self.top.get(&key).expect("contains"));
         }
         let bottoms = &self.bottom;
         let gens = &self.bottom_generation;
+        let aliases = &self.blas_alias;
         let tlas = build_live_tlas(queue, instances, |blas_va| {
-            let hash = gens.get(&blas_va).copied()?;
-            bottoms.get(&(blas_va, hash))
+            let root = resolve_alias(aliases, blas_va);
+            let hash = gens
+                .get(&blas_va)
+                .copied()
+                .or_else(|| gens.get(&root).copied())?;
+            bottoms
+                .get(&(blas_va, hash))
+                .or_else(|| bottoms.get(&(root, hash)))
+                .map(|r| r.as_ref())
         })?;
         self.built += 1;
+        self.touch_tlas_blas_refs(instances);
         self.set_latest_tlas(guest_va, content_hash, tlas);
         Ok(self.top.get(&key).expect("just inserted"))
     }
 
+    fn touch_tlas_blas_refs(&mut self, instances: &[LiveInstance]) {
+        for inst in instances {
+            self.touch_blas(inst.blas_va);
+        }
+    }
+
+    fn touch_blas(&mut self, guest_va: u64) {
+        self.blas_touch_gen = self.blas_touch_gen.saturating_add(1);
+        let tick = self.blas_touch_gen;
+        self.bottom_lru.insert(guest_va, tick);
+        let root = resolve_alias(&self.blas_alias, guest_va);
+        if root != guest_va {
+            self.bottom_lru.insert(root, tick);
+        }
+    }
+
+    /// Evict least-recently-referenced-by-TLAS BLASes (not FIFO of static world geometry).
     fn evict_blas_if_needed(&mut self) {
         while self.bottom.len() >= MAX_LIVE_BLAS {
-            let Some(old_va) = self.bottom_order.pop_front() else {
+            let victim = self
+                .bottom_generation
+                .keys()
+                .copied()
+                .min_by_key(|va| self.bottom_lru.get(va).copied().unwrap_or(0));
+            let Some(old_va) = victim else {
                 break;
             };
             if let Some(hash) = self.bottom_generation.remove(&old_va) {
                 self.bottom.remove(&(old_va, hash));
             }
+            self.bottom_lru.remove(&old_va);
+            self.blas_alias.remove(&old_va);
         }
     }
 
-    /// Latest BLAS content hash for `guest_va`, if any.
+    /// Latest BLAS content hash for `guest_va`, if any (follows compact aliases).
     pub fn blas_hash(&self, guest_va: u64) -> Option<u64> {
-        self.bottom_generation.get(&guest_va).copied()
+        self.bottom_generation
+            .get(&guest_va)
+            .copied()
+            .or_else(|| {
+                let root = resolve_alias(&self.blas_alias, guest_va);
+                self.bottom_generation.get(&root).copied()
+            })
     }
 
-    /// Whether a live BLAS is cached for `guest_va`.
+    /// Whether a live BLAS is cached for `guest_va` (or a resolved compact alias root).
     pub fn has_blas(&self, guest_va: u64) -> bool {
-        self.bottom_generation.contains_key(&guest_va)
+        if self.bottom_generation.contains_key(&guest_va) {
+            return true;
+        }
+        let root = resolve_alias(&self.blas_alias, guest_va);
+        root != guest_va && self.bottom_generation.contains_key(&root)
     }
 
-    /// `(blas_live, tlas_live, latest_tlas_instances)` for the 64-frame feed log.
-    pub fn feed_stats(&self) -> (u64, u64, u64) {
+    /// `(blas_live, tlas_live, latest_tlas_instances, tlas_max_instances, blas_aliases)`.
+    pub fn feed_stats(&self) -> (u64, u64, u64, u64, u64) {
         let instances = self
             .latest_top
             .and_then(|key| self.top.get(&key))
             .map(|t| t.instance_nodes.len() as u64)
             .unwrap_or(0);
-        (self.bottom.len() as u64, self.top.len() as u64, instances)
+        (
+            self.bottom.len() as u64,
+            self.top.len() as u64,
+            instances,
+            self.tlas_max_instances.max(instances),
+            self.blas_alias.len() as u64,
+        )
     }
 
-    /// Alias `dst` to the AS currently at `src` (compacting copy / clone).
+    /// Alias `dst` to `src` (compact/copy/rehydrate); chains resolve to root and share `Rc`.
     pub fn copy_guest_as(&mut self, dst: u64, src: u64) {
-        if dst == src {
+        if dst == 0 || src == 0 || dst == src {
             return;
         }
-        if let Some(hash) = self.bottom_generation.get(&src).copied()
-            && let Some(bvh) = self.bottom.get(&(src, hash))
-        {
-            let clone = MetalBvh {
-                structure: bvh.structure.clone(),
-                primitive_nodes: bvh.primitive_nodes.clone(),
-                bounds: bvh.bounds,
-                root: bvh.root,
-            };
-            if let Some(old) = self.bottom_generation.insert(dst, hash) {
-                self.bottom.remove(&(dst, old));
+        let root = resolve_alias(&self.blas_alias, src);
+        let src_hash = self
+            .bottom_generation
+            .get(&src)
+            .copied()
+            .or_else(|| self.bottom_generation.get(&root).copied());
+        if let Some(hash) = src_hash {
+            let shared = self
+                .bottom
+                .get(&(src, hash))
+                .cloned()
+                .or_else(|| self.bottom.get(&(root, hash)).cloned());
+            if let Some(bvh) = shared {
+                if let Some(old) = self.bottom_generation.insert(dst, hash) {
+                    self.bottom.remove(&(dst, old));
+                }
+                self.bottom.insert((dst, hash), bvh);
+                if root != dst {
+                    self.blas_alias.insert(dst, root);
+                } else {
+                    self.blas_alias.remove(&dst);
+                }
+                self.touch_blas(dst);
+                self.evict_blas_if_needed();
             }
-            self.bottom.insert((dst, hash), clone);
-            self.bottom_order.push_back(dst);
-            self.evict_blas_if_needed();
         }
         if let Some(hash) = self.top_generation.get(&src).copied()
             && let Some(tlas) = self.top.get(&(src, hash))
@@ -510,6 +612,16 @@ impl BvhMetalCache {
             };
             self.set_latest_tlas(dst, hash, clone);
         }
+    }
+
+    /// Drop a BLAS guest VA from the live map (tests: overwrite/evict root while aliases remain).
+    #[cfg(test)]
+    pub fn drop_blas_for_test(&mut self, guest_va: u64) {
+        if let Some(hash) = self.bottom_generation.remove(&guest_va) {
+            self.bottom.remove(&(guest_va, hash));
+        }
+        self.bottom_lru.remove(&guest_va);
+        self.blas_alias.remove(&guest_va);
     }
 
     fn maybe_log(&mut self, mode: Mode) {
@@ -588,8 +700,8 @@ impl crate::metal::Metal {
         self.bvh_metal.borrow().has_blas(guest_va)
     }
 
-    /// `(blas_live, tlas_live, latest_tlas_instances)` for periodic feed diagnostics.
-    pub fn hw_rt_feed_stats(&self) -> (u64, u64, u64) {
+    /// `(blas_live, tlas_live, latest_instances, tlas_max_instances, blas_aliases)`.
+    pub fn hw_rt_feed_stats(&self) -> (u64, u64, u64, u64, u64) {
         self.bvh_metal.borrow().feed_stats()
     }
 
@@ -655,6 +767,17 @@ impl crate::metal::Metal {
             .rebuild_top(&queue.0, guest_va, content_hash, bytes, blas_hash)
             .map(|tlas| tlas.structure.clone())
     }
+}
+
+/// Follow `dst → root` aliases (bounded) so `A → B → C` resolves to `A`.
+fn resolve_alias(aliases: &HashMap<u64, u64>, mut va: u64) -> u64 {
+    for _ in 0..8 {
+        match aliases.get(&va).copied() {
+            Some(root) if root != va => va = root,
+            _ => break,
+        }
+    }
+    va
 }
 
 fn build_live_blas(
