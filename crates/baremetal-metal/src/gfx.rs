@@ -1908,6 +1908,62 @@ pub(crate) fn size(a: [usize; 3]) -> MTLSize {
     }
 }
 
+/// Texture upload rounds the texture helpers run while the submit thread goes on
+/// (`BAREMETAL_UPLOADS_ASYNC`): a command buffer waits, before its commit, for the rounds started
+/// before its submission was handed over. Rounds end in the order they start.
+pub mod upload_rounds {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Condvar, Mutex};
+
+    static STARTED: AtomicU64 = AtomicU64::new(0);
+    static DONE: AtomicU64 = AtomicU64::new(0);
+    static LOCK: Mutex<()> = Mutex::new(());
+    static ENDED: Condvar = Condvar::new();
+
+    /// A new round's number.
+    pub fn start() -> u64 {
+        STARTED.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// The last round started.
+    pub fn started() -> u64 {
+        STARTED.load(Ordering::Acquire)
+    }
+
+    /// Round `round` (and every one before it) has ended.
+    pub fn done(round: u64) {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        DONE.fetch_max(round, Ordering::AcqRel);
+        ENDED.notify_all();
+    }
+
+    /// Waits until round `round` has ended (at once for 0).
+    pub fn wait(round: u64) {
+        if DONE.load(Ordering::Acquire) >= round {
+            return;
+        }
+        let _t = crate::frame_time::Timer::new(crate::frame_time::Metric::UploadRoundWait);
+        let mut g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        while DONE.load(Ordering::Acquire) < round {
+            g = ENDED.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_wait_ends_with_its_round_not_a_later_one() {
+        let (a, b) = (start(), start());
+        assert_eq!(b, a + 1);
+        let waiter = std::thread::spawn(move || wait(a));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!waiter.is_finished(), "round {a} has not ended");
+        done(a);
+        waiter.join().unwrap();
+        done(b);
+        wait(b);
+    }
+}
+
 /// The texture a read-only typed view at `offset` of a buffer of `buf_len` bytes shares with
 /// the views near it (`BAREMETAL_TEXBUF_WINDOW=1`): `(start, skip, width)`, where `start` is the
 /// view's window of 256 elements (a multiple of `align`), `skip` its first element in the
@@ -4282,6 +4338,8 @@ impl GraphicsBackend for Metal {
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
         }
+        // The textures this submission reads may still be uploading on the helpers.
+        upload_rounds::wait(upload_rounds::started());
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit_gate);
         drop(commit);
@@ -4606,6 +4664,8 @@ impl Metal {
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
         }
+        // The textures this submission reads may still be uploading on the helpers.
+        upload_rounds::wait(upload_rounds::started());
         crate::metal::residency_timed("cb_commit", None, || cb.commit());
         drop(commit_gate);
         drop(commit);

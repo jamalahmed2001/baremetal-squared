@@ -3884,6 +3884,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
 
     /// Reads `jobs` and uploads what changed.
     pub(super) fn sync(&mut self, jobs: Vec<Job>) {
+        // Uploads still running on the helpers may write these textures too: theirs first, from
+        // any thread (only the submit thread frees the helpers).
+        #[cfg(target_os = "macos")]
+        if !jobs.is_empty() {
+            join_uploads();
+            baremetal_metal::gfx::upload_rounds::wait(baremetal_metal::gfx::upload_rounds::started());
+        }
         for batch in batches(jobs) {
             let prepared = prepare(&batch);
             self.sync_apply(prepared);
@@ -5328,6 +5335,83 @@ impl Title<baremetal_metal::metal::Metal> {
             pending.cost.log(shared.len());
         }
     }
+}
+
+/// `BAREMETAL_UPLOADS_ASYNC=1`: a sync's uploads run on the texture helpers alone while the
+/// submit thread goes on (remirror, recording); the commits of this submission wait for them
+/// (`baremetal_metal::gfx::upload_rounds`).
+#[cfg(target_os = "macos")]
+fn uploads_async() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| baremetal_core::env_on("BAREMETAL_UPLOADS_ASYNC"))
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    static UPLOAD_ROUND: std::cell::RefCell<Option<helpers::Detached>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Waits for the uploads [`start_sync_uploads`] left running, and frees the helpers.
+#[cfg(target_os = "macos")]
+pub(super) fn join_uploads() {
+    let round = UPLOAD_ROUND.with(|r| r.borrow_mut().take());
+    if round.is_some() {
+        use baremetal_metal::frame_time::{Metric, Timer};
+        let _t = Timer::new(Metric::UploadRoundWait);
+        drop(round);
+    }
+}
+
+/// [`execute_sync_uploads`] on the helpers alone, returning at once (`BAREMETAL_UPLOADS_ASYNC`):
+/// the texels move into the work, the rest of `pending` stays for `finish_sync_apply`. False,
+/// with nothing taken, when off or too small to be worth it; the caller uploads as before.
+#[cfg(target_os = "macos")]
+pub(super) fn start_sync_uploads(pending: &mut PendingSyncApply) -> bool {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    join_uploads();
+    let bytes: usize = pending.uploads.iter().flat_map(|u| &u.levels).map(|l| l.texels.len()).sum();
+    if !uploads_async() || pending.uploads.len() < 2 || bytes < 256 * 1024 {
+        return false;
+    }
+    let jobs: Vec<_> = pending.uploads.iter_mut().map(|u| (u.target.clone(), std::mem::take(&mut u.levels))).collect();
+    let round = baremetal_metal::gfx::upload_rounds::start();
+    let next = AtomicUsize::new(0);
+    // Helpers that have not finished; the last one ends the round, so a commit waiting for it
+    // never needs this thread (which may itself be waiting for the encoder thread).
+    let left = std::sync::Arc::new(AtomicUsize::new(usize::MAX));
+    let left_in = left.clone();
+    let work = move || {
+        struct Leave<'a>(&'a AtomicUsize, u64);
+        impl Drop for Leave<'_> {
+            fn drop(&mut self) {
+                if self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+                    baremetal_metal::gfx::upload_rounds::done(self.1);
+                }
+            }
+        }
+        let _leave = Leave(&left_in, round);
+        loop {
+            let i = next.fetch_add(1, Relaxed);
+            let Some((target, levels)) = jobs.get(i) else { break };
+            upload_levels_target(target, levels);
+        }
+    };
+    match helpers::run_detached(Box::new(work)) {
+        Ok((detached, helpers)) => {
+            // `left` started at MAX so no helper could end the round before the count was known;
+            // now it is `helpers` less those done. All done already: the round ends here.
+            if left.fetch_sub(usize::MAX - helpers, std::sync::atomic::Ordering::AcqRel) == usize::MAX - helpers {
+                baremetal_metal::gfx::upload_rounds::done(round);
+            }
+            UPLOAD_ROUND.with(|r| *r.borrow_mut() = Some(detached));
+        }
+        Err(work) => {
+            // Busy helpers: here, at once; the round ends with it.
+            left.store(1, std::sync::atomic::Ordering::Release);
+            work();
+        }
+    }
+    true
 }
 
 #[cfg(target_os = "macos")]

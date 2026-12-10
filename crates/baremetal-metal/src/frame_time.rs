@@ -269,6 +269,7 @@ metrics! {
     RefreshSpans => ("refresh_spans", Ms),
     Twin => ("twin", Ms),
     Backend => ("backend", Ms),
+    UploadRoundWait => ("upload_round_wait", Ms),
     Follow => ("follow", Ms),
     FollowVisited => ("follow_visited", Count),
     Released => ("released", Ms),

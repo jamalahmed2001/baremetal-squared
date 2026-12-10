@@ -809,6 +809,8 @@ pub(super) fn encode_and_commit_chunk(
             if let (Some(stamp), Some(started)) = (&ready.committed, commit.started()) {
                 let _ = stamp.set(frame_time::GpuSubmission::begin(started));
             }
+            // The textures this submission reads may still be uploading on helper threads.
+            super::upload_rounds::wait(super::upload_rounds::started());
             crate::metal::residency_timed("cb_commit", None, || ready.cb.0.commit());
             drop(commit_gate);
             drop(commit);

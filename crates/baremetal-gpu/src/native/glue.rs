@@ -1988,6 +1988,8 @@ fn submit_now(queue: This, lists: &Lists) {
             jobs.extend(extra.into_iter().filter(|j| keys.insert(j.key)));
         }
         for batch in super::textures::batches(jobs) {
+            // The last batch's uploads may still run: this one's prepare wants the helpers.
+            super::textures::join_uploads();
             // Without the lock: the title's other threads go on recording.
             let prepare = Timer::new(Metric::SyncPrepare);
             let prepared = super::textures::prepare(&batch);
@@ -1996,7 +1998,7 @@ fn submit_now(queue: This, lists: &Lists) {
                 let _t = Timer::new(Metric::SyncUpload);
                 t.begin_sync_apply(prepared)
             });
-            if let Some(pending) = pending
+            if let Some(mut pending) = pending
                 && pending.has_uploads()
             {
                 struct ClearUploadFlag(bool);
@@ -2011,7 +2013,9 @@ fn submit_now(queue: This, lists: &Lists) {
                 }
                 let mut guard = ClearUploadFlag(true);
                 let upload_offlock = Timer::new(Metric::SyncPrepare);
-                super::textures::execute_sync_uploads(&pending);
+                if !super::textures::start_sync_uploads(&mut pending) {
+                    super::textures::execute_sync_uploads(&pending);
+                }
                 drop(upload_offlock);
                 with_title_kind(Metric::HoldSync, |t| {
                     let _t = Timer::new(Metric::SyncUpload);

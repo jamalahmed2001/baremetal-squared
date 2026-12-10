@@ -172,6 +172,59 @@ pub(crate) fn run_always(work: &(dyn Fn() + Sync)) -> bool {
     true
 }
 
+/// Work the helpers alone run while the caller goes on ([`run_detached`]). Dropping it waits for
+/// them; until then the helpers are busy, and other callers do their work their own way.
+pub(crate) struct Detached {
+    pool: &'static Pool,
+    _work: Box<dyn Fn() + Sync + Send>,
+    _busy: MutexGuard<'static, ()>,
+}
+
+impl Drop for Detached {
+    fn drop(&mut self) {
+        let mut s = self.pool.state();
+        while s.running > 0 {
+            s = self.pool.done.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        s.task = None;
+        let panicked = s.panicked;
+        drop(s);
+        assert!(!panicked || std::thread::panicking(), "a texture helper panicked");
+    }
+}
+
+/// Starts `work` once on every helper (not on the caller) and returns at once with the number
+/// of helpers that run it; `Err(work)` (not started) when they are busy or none could start.
+pub(crate) fn run_detached(
+    work: Box<dyn Fn() + Sync + Send>,
+) -> Result<(Detached, usize), Box<dyn Fn() + Sync + Send>> {
+    let Some(pool) = pool() else { return Err(work) };
+    let busy = match pool.busy.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(TryLockError::WouldBlock) => return Err(work),
+    };
+    // SAFETY: only the lifetime changes. `Detached` owns the box and its drop waits for every
+    // helper to be done with it before the box goes.
+    let task = unsafe {
+        std::mem::transmute::<*const (dyn Fn() + Sync + '_), *const (dyn Fn() + Sync + 'static)>(
+            &*work as &(dyn Fn() + Sync),
+        )
+    };
+    let helpers = pool.helpers.load(Ordering::Acquire);
+    {
+        let mut s = pool.state();
+        s.panicked = false;
+        s.task = Some(Task(task));
+        s.epoch += 1;
+        s.running = helpers;
+        pool.left.store(s.running, Ordering::Release);
+        pool.epoch_seen.store(s.epoch, Ordering::Release);
+    }
+    pool.wake.notify_all();
+    Ok((Detached { pool, _work: work, _busy: busy }, helpers))
+}
+
 /// Threads a [`run`] spreads its work over: the helpers and the caller.
 #[cfg(any(target_os = "macos", test))]
 fn threads() -> usize {
@@ -296,6 +349,29 @@ mod tests {
                 "each on its own thread"
             );
         }
+    }
+
+    #[test]
+    fn detached_work_runs_on_the_helpers_alone_and_its_drop_waits() {
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let (c, caller) = (calls.clone(), std::thread::current().id());
+        let mut work: Box<dyn Fn() + Sync + Send> = Box::new(move || {
+            assert_ne!(std::thread::current().id(), caller, "not on the caller");
+            c.fetch_add(1, Ordering::Relaxed);
+        });
+        // Another test may hold the helpers for a moment.
+        let (detached, helpers) = loop {
+            match run_detached(work) {
+                Ok(started) => break started,
+                Err(back) => {
+                    work = back;
+                    std::thread::yield_now();
+                }
+            }
+        };
+        drop(detached);
+        assert_eq!(calls.load(Ordering::Relaxed), helpers, "once on every helper, done by the drop");
+        assert_eq!(helpers + 1, threads());
     }
 
     #[test]
