@@ -17,6 +17,7 @@ static FEED_MISSED_BLAS: AtomicU64 = AtomicU64::new(0);
 static FEED_TLAS_INSTANCES: AtomicU64 = AtomicU64::new(0);
 static FEED_ALLOW_UPDATE: AtomicU64 = AtomicU64::new(0);
 static FEED_PERFORM_UPDATE: AtomicU64 = AtomicU64::new(0);
+static FEED_VRT1_SKIPPED_BOUNDS: AtomicU64 = AtomicU64::new(0);
 static FEED_FLAGS_DIAG: AtomicBool = AtomicBool::new(false);
 
 /// Apply pending Xbox BVH builds to the Metal AS cache. No-op when HW RT is off.
@@ -61,6 +62,7 @@ fn maybe_log_feed(title: &MetalTitle, _drained_instances: u64) {
     let blas_deduped = title.host.backend.hw_rt_blas_deduped();
     let allow_update = FEED_ALLOW_UPDATE.load(Ordering::Relaxed);
     let perform_update = FEED_PERFORM_UPDATE.load(Ordering::Relaxed);
+    let vrt1_skipped_bounds = FEED_VRT1_SKIPPED_BOUNDS.load(Ordering::Relaxed);
     tracing::info!(
         frame,
         blas_live,
@@ -74,7 +76,8 @@ fn maybe_log_feed(title: &MetalTitle, _drained_instances: u64) {
         tlas_recorded = tlas_rec,
         allow_update,
         perform_update,
-        "hw_rt: feed frame={frame} blas_live={blas_live} tlas_live={tlas_live} tlas_instances={tlas_instances} tlas_max_instances={tlas_max_instances} blas_aliases={blas_aliases} missed_blas={missed} blas_deduped={blas_deduped} allow_update={allow_update} perform_update={perform_update}"
+        vrt1_skipped_bounds,
+        "hw_rt: feed frame={frame} blas_live={blas_live} tlas_live={tlas_live} tlas_instances={tlas_instances} tlas_max_instances={tlas_max_instances} blas_aliases={blas_aliases} missed_blas={missed} blas_deduped={blas_deduped} allow_update={allow_update} perform_update={perform_update} vrt1_skipped_bounds={vrt1_skipped_bounds}"
     );
 }
 
@@ -105,6 +108,45 @@ fn resolve_buf(title: &MetalTitle, va: u64, len: u64) -> Option<(std::rc::Rc<Buf
     let (buf, ptr) = title.host.resolve(va, len.max(1)).ok()?;
     let offset = (ptr as usize).checked_sub(buf.title_base() as usize)?;
     Some((buf, offset))
+}
+
+/// Resolve `dest_va` to a writable pointer + remaining capacity for a VRT1 image.
+fn resolve_vrt1_dest(title: &MetalTitle, dest_va: u64) -> Option<(*mut u8, usize)> {
+    let min = hw_rt::VRT1_MIN_IMAGE_BYTES as u64;
+    // Pool mapping: exact remaining writable bytes from PoolInfo.len − offset.
+    if let Some((pool, ptr)) = title.host.memory().resolve(dest_va, min) {
+        let offset = (dest_va as usize).checked_sub(pool.base)?;
+        let avail = pool.len.saturating_sub(offset);
+        if avail < hw_rt::VRT1_MIN_IMAGE_BYTES {
+            return None;
+        }
+        return Some((ptr as *mut u8, avail));
+    }
+    // Non-pool host buffer: resolve proves ≥ MIN writable; clamp to that floor.
+    let (_buf, ptr) = title.host.resolve(dest_va, min).ok()?;
+    Some((ptr as *mut u8, hw_rt::VRT1_MIN_IMAGE_BYTES))
+}
+
+fn publish_vrt1_blas(title: &MetalTitle, dest_va: u64, flags: &[u8]) {
+    match resolve_vrt1_dest(title, dest_va) {
+        Some((ptr, avail)) => {
+            let _ = hw_rt::write_vrt1_blas_image_bounded(ptr, avail, flags);
+        }
+        None => {
+            FEED_VRT1_SKIPPED_BOUNDS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn publish_vrt1_tlas(title: &MetalTitle, dest_va: u64, slot: u32, instances: &[HwRtInstance]) {
+    match resolve_vrt1_dest(title, dest_va) {
+        Some((ptr, avail)) => {
+            let _ = hw_rt::write_vrt1_tlas_image_bounded(ptr, avail, slot, instances);
+        }
+        None => {
+            FEED_VRT1_SKIPPED_BOUNDS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 fn vertex_len(g: &HwRtGeometry) -> u64 {
@@ -204,7 +246,7 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
             .iter()
             .map(|g| (g.flags & 0xff) as u8)
             .collect();
-        let _ = hw_rt::write_vrt1_blas_image(build.dest_va, &flags);
+        publish_vrt1_blas(title, build.dest_va, &flags);
     }
     Ok(())
 }
@@ -240,7 +282,7 @@ fn feed_tlas(title: &mut MetalTitle, build: &HwRtTlasBuild) -> Result<u64, ()> {
         .map_err(|_| ())?;
     if hw_rt::vrt1_mode() {
         if let Some(slot) = title.host.backend.hw_rt_tlas_slot(build.dest_va) {
-            let _ = hw_rt::write_vrt1_tlas_image(build.dest_va, slot, &resolved);
+            publish_vrt1_tlas(title, build.dest_va, slot, &resolved);
         }
     }
     Ok(live.len() as u64)

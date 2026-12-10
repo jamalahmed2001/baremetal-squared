@@ -509,6 +509,8 @@ pub const VRT1_IMAGE_ROOT: usize = 0x100;
 /// `(IMAGE_ROOT >> 3) | 5`.
 pub const VRT1_ROOT_POINTER: u32 = 0x25;
 pub const VRT1_INSTANCE_BASE: usize = 0x180;
+/// Minimum writable span for a VRT1 image (header through instance/flag base).
+pub const VRT1_MIN_IMAGE_BYTES: usize = VRT1_INSTANCE_BASE;
 pub const VRT1_INSTANCE_STRIDE: usize = 128;
 pub const VRT1_BOX_NODE_BYTES: usize = 128;
 pub const VRT1_HEADER_VERSION: u32 = 6;
@@ -620,57 +622,85 @@ fn write_vrt1_header(
         .copy_from_slice(&vrt1_empty_box());
 }
 
-fn publish_title(dest_va: u64, bytes: &[u8]) -> bool {
-    if dest_va == 0 || bytes.is_empty() {
+/// Write a C3.1 `'VRT1'` TLAS image into `dest_ptr[..avail]` (clamps instances; never past `avail`).
+pub fn write_vrt1_tlas_image_bounded(
+    dest_ptr: *mut u8,
+    avail: usize,
+    slot: u32,
+    instances: &[HwRtInstance],
+) -> bool {
+    if dest_ptr.is_null() || !(1..=VRT1_TOP_SLOTS).contains(&slot) || avail < VRT1_MIN_IMAGE_BYTES {
         return false;
     }
-    // Title BVH dest is process-mapped when the feed runs after XboxBvhBuilder.
-    // SAFETY: dest_va names writable title memory (or a test buffer).
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dest_va as *mut u8, bytes.len());
-    }
-    true
-}
-
-/// Write a C3.1 `'VRT1'` TLAS image at `dest_va` (slot `1..=8`, InstanceNodes at `+0x180`).
-pub fn write_vrt1_tlas_image(dest_va: u64, slot: u32, instances: &[HwRtInstance]) -> bool {
-    if !(1..=VRT1_TOP_SLOTS).contains(&slot) {
-        return false;
-    }
-    let len = vrt1_image_len(true, instances.len() as u32);
+    let max_inst = (avail - VRT1_INSTANCE_BASE) / VRT1_INSTANCE_STRIDE;
+    let count = instances.len().min(max_inst);
+    let len = vrt1_image_len(true, count as u32);
+    debug_assert!(len <= avail);
     let mut image = vec![0u8; len];
     write_vrt1_header(
         &mut image,
         slot,
-        instances.len() as u32,
-        instances.len() as u32,
+        count as u32,
+        count as u32,
         len,
         0,
         1,
     );
-    for (i, inst) in instances.iter().enumerate() {
+    for (i, inst) in instances.iter().take(count).enumerate() {
         let at = VRT1_INSTANCE_BASE + i * VRT1_INSTANCE_STRIDE;
         image[at..at + VRT1_INSTANCE_STRIDE].copy_from_slice(&vrt1_instance_node(inst));
     }
-    publish_title(dest_va, &image)
+    // SAFETY: caller guarantees `dest_ptr` writable for `avail`; `len <= avail`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(image.as_ptr(), dest_ptr, len);
+    }
+    true
 }
 
-/// Write a C3.1 `'VRT1'` BLAS image at `dest_va` (slot `0`, geometry flags at `+0x180`).
-pub fn write_vrt1_blas_image(dest_va: u64, geometry_flags: &[u8]) -> bool {
-    let len = vrt1_image_len(false, geometry_flags.len() as u32);
+/// Write a C3.1 `'VRT1'` BLAS image into `dest_ptr[..avail]` (clamps flags; never past `avail`).
+pub fn write_vrt1_blas_image_bounded(
+    dest_ptr: *mut u8,
+    avail: usize,
+    geometry_flags: &[u8],
+) -> bool {
+    if dest_ptr.is_null() || avail < VRT1_MIN_IMAGE_BYTES {
+        return false;
+    }
+    let mut count = geometry_flags.len().min(avail - VRT1_INSTANCE_BASE);
+    while count > 0 && vrt1_image_len(false, count as u32) > avail {
+        count -= 1;
+    }
+    let len = vrt1_image_len(false, count as u32);
+    if len > avail {
+        return false;
+    }
     let mut image = vec![0u8; len];
-    write_vrt1_header(
-        &mut image,
-        0,
-        geometry_flags.len() as u32,
-        0,
-        len,
-        0,
-        1,
-    );
-    image[VRT1_INSTANCE_BASE..VRT1_INSTANCE_BASE + geometry_flags.len()]
-        .copy_from_slice(geometry_flags);
-    publish_title(dest_va, &image)
+    write_vrt1_header(&mut image, 0, count as u32, 0, len, 0, 1);
+    image[VRT1_INSTANCE_BASE..VRT1_INSTANCE_BASE + count]
+        .copy_from_slice(&geometry_flags[..count]);
+    // SAFETY: caller guarantees `dest_ptr` writable for `avail`; `len <= avail`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(image.as_ptr(), dest_ptr, len);
+    }
+    true
+}
+
+/// Exact-size wrapper around [`write_vrt1_tlas_image_bounded`] (slot `1..=8`).
+pub fn write_vrt1_tlas_image(dest_va: u64, slot: u32, instances: &[HwRtInstance]) -> bool {
+    if dest_va == 0 {
+        return false;
+    }
+    let len = vrt1_image_len(true, instances.len() as u32);
+    write_vrt1_tlas_image_bounded(dest_va as *mut u8, len, slot, instances)
+}
+
+/// Exact-size wrapper around [`write_vrt1_blas_image_bounded`] (slot `0`).
+pub fn write_vrt1_blas_image(dest_va: u64, geometry_flags: &[u8]) -> bool {
+    if dest_va == 0 {
+        return false;
+    }
+    let len = vrt1_image_len(false, geometry_flags.len() as u32);
+    write_vrt1_blas_image_bounded(dest_va as *mut u8, len, geometry_flags)
 }
 
 /// Whether Metal can natively take this command (skip XboxBvhBuilder DLL work).
@@ -1195,6 +1225,78 @@ mod tests {
         assert_eq!(get_u32(&buf, 0) >> 16, VRT1_MARK_BLAS);
         assert_eq!(get_u32(&buf, 14 * 4), 0x60);
         assert_eq!(&buf[VRT1_INSTANCE_BASE..VRT1_INSTANCE_BASE + 2], &[1, 0]);
+    }
+
+    #[test]
+    fn hw_rt_write_vrt1_tlas_image_bounded_canary() {
+        const CANARY: u8 = 0xA5;
+        let inst = HwRtInstance {
+            transform: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            instance_id: 1,
+            mask: 0xff,
+            contribution: 0,
+            flags: 0,
+            blas_va: 0x1000,
+        };
+        let instances = vec![inst; 10];
+
+        // avail < header: no write, canaries intact.
+        let avail_tiny = 0x100;
+        let mut tiny = vec![CANARY; avail_tiny + 64];
+        assert!(!write_vrt1_tlas_image_bounded(
+            tiny.as_mut_ptr(),
+            avail_tiny,
+            1,
+            &instances
+        ));
+        assert!(tiny.iter().all(|&b| b == CANARY));
+
+        // avail = 0x200: one InstanceNode fits; bytes past avail stay canary.
+        let avail = 0x200;
+        let mut buf = vec![CANARY; avail + 64];
+        assert!(write_vrt1_tlas_image_bounded(
+            buf.as_mut_ptr(),
+            avail,
+            2,
+            &instances
+        ));
+        assert_eq!(get_u32(&buf, VRT1_STUB), VRT1_STUB_MAGIC);
+        assert_eq!(get_u32(&buf, VRT1_HEADER_ELEMENTS), 1);
+        assert_eq!(get_u32(&buf, VRT1_STUB_INSTANCES), 1);
+        assert!(
+            buf[avail..].iter().all(|&b| b == CANARY),
+            "bounded TLAS write must not touch canary past avail"
+        );
+    }
+
+    #[test]
+    fn hw_rt_write_vrt1_blas_image_bounded_canary() {
+        const CANARY: u8 = 0x5A;
+        let flags: Vec<u8> = (0..64).map(|i| i as u8).collect();
+
+        let avail_tiny = 0x100;
+        let mut tiny = vec![CANARY; avail_tiny + 32];
+        assert!(!write_vrt1_blas_image_bounded(
+            tiny.as_mut_ptr(),
+            avail_tiny,
+            &flags
+        ));
+        assert!(tiny.iter().all(|&b| b == CANARY));
+
+        // Header only fits; padded flag payload would overflow — clamp to zero flags.
+        let avail = 0x180;
+        let mut buf = vec![CANARY; avail + 32];
+        assert!(write_vrt1_blas_image_bounded(buf.as_mut_ptr(), avail, &flags));
+        assert_eq!(get_u32(&buf, VRT1_STUB), VRT1_STUB_MAGIC);
+        assert_eq!(get_u32(&buf, VRT1_HEADER_ELEMENTS), 0);
+        assert!(
+            buf[avail..].iter().all(|&b| b == CANARY),
+            "bounded BLAS write must not touch canary past avail"
+        );
     }
 
     #[test]
