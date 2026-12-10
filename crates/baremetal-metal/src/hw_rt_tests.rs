@@ -338,7 +338,7 @@ fn hw_rt_live_blas_tlas_feed_rayquery_hits_on_apple9() {
     {
         let mut cache = metal.bvh_metal.borrow_mut();
         cache
-            .ensure_blas(&queue, 0xB100, 1, &[geom], 0, false)
+            .ensure_blas(&queue, 0xB100, 1, &[geom], 0, false, false)
             .expect("live BLAS");
         let instances = [
             LiveInstance {
@@ -526,7 +526,7 @@ fn hw_rt_chained_blas_alias_survives_root_eviction_on_apple9() {
     let geom = live_quad(&vbuf, &ibuf);
     let mut cache = metal.bvh_metal.borrow_mut();
     cache
-        .ensure_blas(&queue, 0xA000, 1, &[geom], 0, false)
+        .ensure_blas(&queue, 0xA000, 1, &[geom], 0, false, false)
         .expect("root BLAS A");
     cache.copy_guest_as(0xB000, 0xA000);
     cache.copy_guest_as(0xC000, 0xB000);
@@ -634,14 +634,14 @@ fn hw_rt_batched_async_blas_tlas_rayquery_hits_on_apple9() {
     let (bound, children) = {
         let mut cache = metal.bvh_metal.borrow_mut();
         cache
-            .ensure_blas(&queue, 0xB100, 1, &[geom_a], 0, false)
+            .ensure_blas(&queue, 0xB100, 1, &[geom_a], 0, false, false)
             .expect("batched BLAS A");
         assert!(
             cache.has_pending_builds(),
             "BLAS A must stay on the open batched CB (no sync wait)"
         );
         cache
-            .ensure_blas(&queue, 0xB200, 2, &[geom_b], 0, false)
+            .ensure_blas(&queue, 0xB200, 2, &[geom_b], 0, false, false)
             .expect("batched BLAS B");
         assert!(
             cache.has_pending_builds(),
@@ -753,7 +753,7 @@ fn hw_rt_world_tlas_keeps_highest_instance_count() {
     let geom = live_quad(&vbuf, &ibuf);
     let mut cache = metal.bvh_metal.borrow_mut();
     cache
-        .ensure_blas(&queue, 0xB100, 1, &[geom], 0, false)
+        .ensure_blas(&queue, 0xB100, 1, &[geom], 0, false, false)
         .expect("BLAS");
 
     let world = [
@@ -797,7 +797,7 @@ fn hw_rt_cross_queue_build_sync_event_rayquery_hits_on_apple9() {
     let (vbuf, ibuf) = unit_quad_buffers(&metal);
     let geom = live_quad(&vbuf, &ibuf);
     metal
-        .hw_rt_ensure_blas(0xF100, 1, &[geom], 0x51C, false)
+        .hw_rt_ensure_blas(0xF100, 1, &[geom], 0x51C, false, false)
         .expect("BLAS on build_queue");
     let instances = [identity_instance(11, 0xF100, 0.0)];
     metal
@@ -895,7 +895,7 @@ fn hw_rt_static_blas_geom_sig_dedup_skips_rebuild_on_apple9() {
     let sig = 0xA11CEu64;
     let mut cache = metal.bvh_metal.borrow_mut();
     cache
-        .ensure_blas(&queue, 0xD100, 1, &[geom], sig, false)
+        .ensure_blas(&queue, 0xD100, 1, &[geom], sig, false, false)
         .expect("first static BLAS");
     assert_eq!(cache.built(), 1);
     assert_eq!(cache.deduped(), 0);
@@ -903,7 +903,7 @@ fn hw_rt_static_blas_geom_sig_dedup_skips_rebuild_on_apple9() {
     // Same dest VA + geometry signature, different content_hash, static (!is_update): skip rebuild.
     let geom = live_quad(&vbuf, &ibuf);
     cache
-        .ensure_blas(&queue, 0xD100, 99, &[geom], sig, false)
+        .ensure_blas(&queue, 0xD100, 99, &[geom], sig, false, false)
         .expect("deduped static BLAS");
     assert_eq!(cache.built(), 1, "static geom-sig hit must not rebuild");
     assert_eq!(cache.deduped(), 1);
@@ -925,7 +925,7 @@ fn hw_rt_allow_update_alone_dedups_perform_update_rebuilds_on_apple9() {
     let sig = 0xBEEFu64;
     let mut cache = metal.bvh_metal.borrow_mut();
     cache
-        .ensure_blas(&queue, 0xE100, 1, &[geom], sig, false)
+        .ensure_blas(&queue, 0xE100, 1, &[geom], sig, false, true)
         .expect("base BLAS");
     assert_eq!(cache.built(), 1);
 
@@ -933,18 +933,234 @@ fn hw_rt_allow_update_alone_dedups_perform_update_rebuilds_on_apple9() {
     // Feed path passes is_update=false → geom-sig dedup is safe.
     let geom = live_quad(&vbuf, &ibuf);
     cache
-        .ensure_blas(&queue, 0xE100, 2, &[geom], sig, false)
+        .ensure_blas(&queue, 0xE100, 2, &[geom], sig, false, true)
         .expect("ALLOW_UPDATE-style static remirror");
     assert_eq!(cache.built(), 1, "ALLOW_UPDATE alone must dedup");
     assert_eq!(cache.deduped(), 1);
 
-    // PERFORM_UPDATE (is_update=true): vertices changed in-place — always rebuild.
+    // PERFORM_UPDATE: in-place refit into the existing Refit-capable AS (no new allocation).
     let geom = live_quad(&vbuf, &ibuf);
     cache
-        .ensure_blas(&queue, 0xE100, 3, &[geom], sig, true)
-        .expect("PERFORM_UPDATE rebuild");
-    assert_eq!(cache.built(), 2, "PERFORM_UPDATE must rebuild");
+        .ensure_blas(&queue, 0xE100, 3, &[geom], sig, true, true)
+        .expect("PERFORM_UPDATE refit");
+    assert_eq!(cache.built(), 1, "PERFORM_UPDATE must not allocate a new AS");
+    assert_eq!(cache.refitted(), 1, "PERFORM_UPDATE must refit in place");
     assert_eq!(cache.deduped(), 1);
+}
+
+#[test]
+fn hw_rt_blas_refit_and_tlas_pool_keep_allocated_size_flat_on_apple9() {
+    let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+        return;
+    };
+    let queue = metal.dev.newCommandQueue().unwrap();
+    if !metal.dev.supportsFamily(MTLGPUFamily::Apple9) || !metal.dev.supportsRaytracing() {
+        eprintln!("hardware ray tracing requires Apple9 or later");
+        return;
+    }
+
+    // Movable triangle: vertices updated in-place each iteration (skinned/dynamic path).
+    let mut verts: [[f32; 3]; 3] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+    ];
+    let vbuf = upload_bytes(&metal.dev, &verts);
+    let indices: [u32; 3] = [0, 1, 2];
+    let ibuf = upload_bytes(&metal.dev, &indices);
+
+    let write_verts = |vbuf: &ProtocolObject<dyn MTLBuffer>, verts: &[[f32; 3]; 3]| {
+        // SAFETY: shared buffer; CPU write before AS encode.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                verts.as_ptr().cast::<u8>(),
+                vbuf.contents().as_ptr().cast::<u8>(),
+                std::mem::size_of_val(verts),
+            );
+        }
+    };
+
+    {
+        let geom = LiveTriangleGeom {
+            vertex: &vbuf,
+            vertex_offset: 0,
+            vertex_stride: 12,
+            vertex_count: 3,
+            vertex_format: MTLAttributeFormat::Float3.0 as u32,
+            index: Some((&ibuf, 0)),
+            index_stride: 4,
+            index_count: 3,
+            opaque: true,
+        };
+        let mut cache = metal.bvh_metal.borrow_mut();
+        cache
+            .ensure_blas(&queue, 0xA100, 1, &[geom], 0x51C, false, true)
+            .expect("initial BLAS");
+        let instances = [identity_instance(42, 0xA100, 0.0)];
+        cache
+            .ensure_tlas(&queue, 0xA200, 1, &instances)
+            .expect("initial TLAS");
+        cache.flush_pending_builds();
+    }
+
+    // Drain any first-build autoreleases before sampling the baseline.
+    let _ = objc2::rc::autoreleasepool(|_| metal.dev.currentAllocatedSize());
+    let baseline = metal.dev.currentAllocatedSize();
+    let mut peak_delta = 0usize;
+
+    for i in 0..200u64 {
+        // Slide the triangle +3 on X each update so RayQuery can prove the new position.
+        let tx = (i % 50) as f32 * 0.05;
+        verts[0][0] = tx;
+        verts[1][0] = tx + 1.0;
+        verts[2][0] = tx;
+        write_verts(&vbuf, &verts);
+
+        let geom = LiveTriangleGeom {
+            vertex: &vbuf,
+            vertex_offset: 0,
+            vertex_stride: 12,
+            vertex_count: 3,
+            vertex_format: MTLAttributeFormat::Float3.0 as u32,
+            index: Some((&ibuf, 0)),
+            index_stride: 4,
+            index_count: 3,
+            opaque: true,
+        };
+        {
+            let mut cache = metal.bvh_metal.borrow_mut();
+            cache
+                .ensure_blas(&queue, 0xA100, 2 + i, &[geom], 0x51C, true, true)
+                .expect("BLAS refit");
+            let instances = [identity_instance(42, 0xA100, 0.0)];
+            cache
+                .ensure_tlas(&queue, 0xA200, 2 + i, &instances)
+                .expect("TLAS pool update");
+            cache.flush_pending_builds();
+        }
+        // Keep the GPU from queuing unbounded CBs; wait every few iters.
+        if i % 8 == 7 {
+            let cb = queue.commandBuffer().unwrap();
+            cb.commit();
+            cb.waitUntilCompleted();
+        }
+        if i >= 10 {
+            let now = metal.dev.currentAllocatedSize();
+            let delta = now.saturating_sub(baseline);
+            peak_delta = peak_delta.max(delta);
+            assert!(
+                delta < 8 * 1024 * 1024,
+                "iter {i}: currentAllocatedSize grew by {delta} (baseline={baseline}, now={now}); expected flat < 8 MiB"
+            );
+        }
+    }
+
+    assert!(
+        metal.bvh_metal.borrow().refitted() >= 200,
+        "expected ≥200 in-place BLAS/TLAS updates, got {}",
+        metal.bvh_metal.borrow().refitted()
+    );
+    assert_eq!(
+        metal.bvh_metal.borrow().built(),
+        2,
+        "only the initial BLAS+TLAS should allocate (built={})",
+        metal.bvh_metal.borrow().built()
+    );
+
+    // Prove Apple9 RT cores see the triangle at its last moved position.
+    let last_tx = ((200u64 - 1) % 50) as f32 * 0.05;
+    let (bound, children) = {
+        let cache = metal.bvh_metal.borrow();
+        let key = cache.latest_top.expect("latest");
+        let tlas = cache.top.get(&key).expect("tlas");
+        (tlas.structure.clone(), tlas.children.clone())
+    };
+    let shader = NSString::from_str(
+        r#"
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace raytracing;
+kernel void hw_rt_refit_probe(instance_acceleration_structure accel [[buffer(0)]],
+                              constant float& hit_x [[buffer(1)]],
+                              device uint *out [[buffer(2)]]) {
+    ray r;
+    r.origin = float3(hit_x + 0.25f, 0.25f, 1.0f);
+    r.direction = float3(0, 0, -1);
+    r.min_distance = 0.0f;
+    r.max_distance = 10.0f;
+    intersector<triangle_data, instancing> tester;
+    auto hit = tester.intersect(r, accel);
+    out[0] = hit.type == intersection_type::triangle ? hit.user_instance_id : 0xffffffffu;
+    // Miss probe: old origin (pre-move) must not hit.
+    ray miss;
+    miss.origin = float3(0.25f, 0.25f, 1.0f);
+    miss.direction = float3(0, 0, -1);
+    miss.min_distance = 0.0f;
+    miss.max_distance = 10.0f;
+    auto miss_hit = tester.intersect(miss, accel);
+    out[1] = miss_hit.type == intersection_type::triangle ? 1u : 0u;
+}
+"#,
+    );
+    let lib = metal
+        .dev
+        .newLibraryWithSource_options_error(&shader, None)
+        .unwrap();
+    let function = lib
+        .newFunctionWithName(&NSString::from_str("hw_rt_refit_probe"))
+        .unwrap();
+    let pso = metal
+        .dev
+        .newComputePipelineStateWithFunction_error(&function)
+        .unwrap();
+    let out = metal
+        .dev
+        .newBufferWithLength_options(8, MTLResourceOptions::StorageModeShared)
+        .unwrap();
+    let hit_x = metal
+        .dev
+        .newBufferWithLength_options(4, MTLResourceOptions::StorageModeShared)
+        .unwrap();
+    // SAFETY: shared constant for the moved hit X.
+    unsafe {
+        hit_x.contents().as_ptr().cast::<f32>().write(last_tx);
+    }
+    // Only assert miss-at-origin when the triangle has actually moved away.
+    let expect_miss_at_origin = last_tx > 0.5;
+    let cb = queue.commandBuffer().unwrap();
+    let encoder = cb.computeCommandEncoder().unwrap();
+    encoder.setComputePipelineState(&pso);
+    // SAFETY: bindings match the kernel.
+    unsafe {
+        encoder.setAccelerationStructure_atBufferIndex(Some(&bound), 0);
+        encoder.setBuffer_offset_atIndex(Some(&hit_x), 0, 1);
+        encoder.setBuffer_offset_atIndex(Some(&out), 0, 2);
+    }
+    for child in &children {
+        encoder.useResource_usage(ProtocolObject::from_ref(&**child), MTLResourceUsage::Read);
+    }
+    encoder.useResource_usage(ProtocolObject::from_ref(&*bound), MTLResourceUsage::Read);
+    let size = MTLSize {
+        width: 1,
+        height: 1,
+        depth: 1,
+    };
+    encoder.dispatchThreads_threadsPerThreadgroup(size, size);
+    encoder.endEncoding();
+    cb.commit();
+    cb.waitUntilCompleted();
+    assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "{:?}", cb.error());
+    // SAFETY: GPU finished.
+    let words = unsafe { std::slice::from_raw_parts(out.contents().as_ptr().cast::<u32>(), 2) };
+    assert_eq!(words[0], 42, "RayQuery must hit the refitted triangle at its new position");
+    if expect_miss_at_origin {
+        assert_eq!(words[1], 0, "old origin must miss after the triangle moved");
+    }
+    println!(
+        "hw_rt BLAS refit+TLAS pool flat: peak_delta={peak_delta} baseline={baseline} last_tx={last_tx} hit_id={} old_origin_hit={}",
+        words[0], words[1]
+    );
 }
 
 #[test]
@@ -998,7 +1214,7 @@ fn hw_rt_vrt1_tlas_slot_ring_assigns_1_through_8_on_apple9() {
     let geom = live_quad(&vbuf, &ibuf);
     let mut cache = metal.bvh_metal.borrow_mut();
     cache
-        .ensure_blas(&queue, 0xB100, 1, &[geom], 0, false)
+        .ensure_blas(&queue, 0xB100, 1, &[geom], 0, false, false)
         .expect("BLAS");
 
     let mut seen = [false; VRT1_HEADER_COUNT];

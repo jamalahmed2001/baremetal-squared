@@ -195,6 +195,7 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
             &geoms,
             geom_sig,
             hw_rt::is_blas_update(build.flags),
+            build.flags & hw_rt::build_flags::ALLOW_UPDATE != 0,
         )
         .map_err(|_| ())?;
     if hw_rt::vrt1_mode() {

@@ -19,6 +19,9 @@ const MAX_LIVE_BLAS: usize = 8192;
 /// Upper bound for the reusable private AS build scratch buffer (grows on demand up to this).
 const MAX_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
 
+/// In-flight frames that may still read a prior TLAS / instance buffer (triple-buffer).
+const TLAS_RING: usize = 3;
+
 /// `IRRaytracingAccelerationStructureGPUHeader` (metal_irconverter_runtime.h / MetalX C4).
 pub(crate) const IR_AS_HEADER_BYTES: usize = 64;
 /// Zeroed `contribution[]` room after the header (covers the live 2,304-instance world TLAS).
@@ -114,6 +117,8 @@ pub struct MetalBvh {
     /// Axis-aligned bounds of the decoded triangles (min, max).
     pub bounds: ([f32; 3], [f32; 3]),
     root: u32,
+    /// Built with `MTLAccelerationStructureUsage::Refit` (ALLOW_UPDATE / skinned updates).
+    refittable: bool,
 }
 
 /// An opt-in builder on the queue's Metal device. Build outside the render lock.
@@ -156,6 +161,7 @@ impl<'a> BvhBuilder<'a> {
             primitive_nodes: geometry.nodes,
             bounds,
             root,
+            refittable: false,
         })
     }
 
@@ -207,6 +213,24 @@ pub struct MetalTlas {
     pub structure: AccelerationStructure,
     pub instance_nodes: Vec<u32>,
     pub children: Vec<AccelerationStructure>,
+}
+
+/// Triple-buffered TLAS AS + instance-descriptor MTLBuffer for one guest VA.
+#[derive(Default)]
+struct TlasRing {
+    structures: [Option<AccelerationStructure>; TLAS_RING],
+    instance_bufs: [Option<SharedBuffer>; TLAS_RING],
+    as_sizes: [usize; TLAS_RING],
+    buf_sizes: [usize; TLAS_RING],
+    i: usize,
+}
+
+impl TlasRing {
+    fn next_slot(&mut self) -> usize {
+        let slot = self.i % TLAS_RING;
+        self.i = self.i.wrapping_add(1);
+        slot
+    }
 }
 
 /// One triangle geometry already resolved to a Metal buffer + byte offset.
@@ -287,10 +311,14 @@ pub struct BvhMetalCache {
     pending_queue: usize,
     /// Descriptors / upload buffers retained until the pending CB is committed.
     pending_hold: Vec<Retained<AnyObject>>,
+    /// Per-guest-VA 3-deep ring of reusable TLAS AS + instance descriptor buffers.
+    tlas_pool: HashMap<u64, TlasRing>,
     built: u64,
     cached: u64,
     /// Static BLAS rebuilds skipped (`geom_sig` match, `!is_update`).
     deduped: u64,
+    /// In-place BLAS refits / rebuilds that reused an existing `MTLAccelerationStructure`.
+    refitted: u64,
     fallback_reason: Option<Fallback>,
     fallback_counts: HashMap<Fallback, u64>,
     last_summary: Option<Instant>,
@@ -315,6 +343,10 @@ impl BvhMetalCache {
         self.deduped
     }
 
+    pub fn refitted(&self) -> u64 {
+        self.refitted
+    }
+
     pub fn fallback_reason(&self) -> Option<Fallback> {
         self.fallback_reason
     }
@@ -337,18 +369,20 @@ impl BvhMetalCache {
     /// Commit batched live AS builds (async; no `waitUntilCompleted`).
     /// Signals [`Self::build_event`] so other `MTLCommandQueue`s can GPU-wait before tracing.
     pub fn flush_pending_builds(&mut self) {
-        if let Some(encoder) = self.pending_encoder.take() {
-            encoder.endEncoding();
-        }
-        if let Some(cb) = self.pending_cb.take() {
-            if let Some(event) = self.build_event.as_ref() {
-                let next = self.build_serial.fetch_add(1, Ordering::AcqRel) + 1;
-                cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), next);
+        objc2::rc::autoreleasepool(|_| {
+            if let Some(encoder) = self.pending_encoder.take() {
+                encoder.endEncoding();
             }
-            cb.commit();
-        }
-        self.pending_queue = 0;
-        self.pending_hold.clear();
+            if let Some(cb) = self.pending_cb.take() {
+                if let Some(event) = self.build_event.as_ref() {
+                    let next = self.build_serial.fetch_add(1, Ordering::AcqRel) + 1;
+                    cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), next);
+                }
+                cb.commit();
+            }
+            self.pending_queue = 0;
+            self.pending_hold.clear();
+        });
     }
 
     fn note_fallback(&mut self, reason: Fallback) {
@@ -414,6 +448,35 @@ impl BvhMetalCache {
             encoder.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(
                 structure, desc, &scratch, 0,
             );
+        }
+        self.pending_hold.push(hold);
+        Ok(())
+    }
+
+    fn encode_refit(
+        &mut self,
+        queue: &CommandQueue,
+        structure: &ProtocolObject<dyn MTLAccelerationStructure>,
+        desc: &MTLAccelerationStructureDescriptor,
+        hold: Retained<AnyObject>,
+    ) -> Result<(), Fallback> {
+        let dev = queue.device();
+        let sizes = dev.accelerationStructureSizesWithDescriptor(desc);
+        let scratch_len = sizes.refitScratchBufferSize.max(1);
+        self.ensure_scratch(&dev, scratch_len)?;
+        let scratch = self.scratch.as_ref().expect("scratch ensured").clone();
+        {
+            let encoder = self.pending_encoder_for(queue)?;
+            // SAFETY: in-place refit; source == destination; scratch sized from Metal query.
+            unsafe {
+                encoder.refitAccelerationStructure_descriptor_destination_scratchBuffer_scratchBufferOffset(
+                    structure,
+                    desc,
+                    Some(structure),
+                    Some(&scratch),
+                    0,
+                );
+            }
         }
         self.pending_hold.push(hold);
         Ok(())
@@ -753,6 +816,7 @@ impl BvhMetalCache {
 
     /// Build or reuse a BLAS from live title triangle buffers (Stage 4; batched, no sync wait).
     /// `geom_sig` is the geometry-descriptor signature; `is_update` is `PERFORM_UPDATE` only.
+    /// `allow_update` (`ALLOW_UPDATE`) marks the AS refittable for later skinned updates.
     pub fn ensure_blas<'a>(
         &'a mut self,
         queue: &CommandQueue,
@@ -761,6 +825,30 @@ impl BvhMetalCache {
         geometries: &[LiveTriangleGeom<'_>],
         geom_sig: u64,
         is_update: bool,
+        allow_update: bool,
+    ) -> Result<&'a MetalBvh, Fallback> {
+        objc2::rc::autoreleasepool(|_| {
+            self.ensure_blas_inner(
+                queue,
+                guest_va,
+                content_hash,
+                geometries,
+                geom_sig,
+                is_update,
+                allow_update,
+            )
+        })
+    }
+
+    fn ensure_blas_inner<'a>(
+        &'a mut self,
+        queue: &CommandQueue,
+        guest_va: u64,
+        content_hash: u64,
+        geometries: &[LiveTriangleGeom<'_>],
+        geom_sig: u64,
+        is_update: bool,
+        allow_update: bool,
     ) -> Result<&'a MetalBvh, Fallback> {
         let key = (guest_va, content_hash);
         if self.bottom.contains_key(&key) {
@@ -783,6 +871,24 @@ impl BvhMetalCache {
                 .get(&(guest_va, live_hash))
                 .expect("live sig hit"));
         }
+        // PERFORM_UPDATE: refit / rebuild in-place into the live AS (no newAccelerationStructure).
+        if is_update
+            && let Some(&live_hash) = self.bottom_generation.get(&guest_va)
+            && let Some(existing) = self.bottom.get(&(guest_va, live_hash)).cloned()
+        {
+            let updated = update_live_blas(self, queue, geometries, &existing)?;
+            if let Some(old) = self.bottom_generation.insert(guest_va, content_hash)
+                && old != content_hash
+            {
+                self.bottom.remove(&(guest_va, old));
+            }
+            self.blas_alias.remove(&guest_va);
+            self.refitted += 1;
+            self.blas_sig.insert(guest_va, geom_sig);
+            self.bottom.insert(key, updated);
+            self.touch_blas(guest_va);
+            return Ok(self.bottom.get(&key).expect("just inserted"));
+        }
         if let Some(old) = self.bottom_generation.insert(guest_va, content_hash)
             && old != content_hash
         {
@@ -790,7 +896,8 @@ impl BvhMetalCache {
         }
         // Fresh geometry build: this VA is a root again (clear any prior alias role).
         self.blas_alias.remove(&guest_va);
-        let bvh = build_live_blas(self, queue, geometries)?;
+        let refittable = allow_update || is_update;
+        let bvh = build_live_blas(self, queue, geometries, refittable, None)?;
         self.evict_blas_if_needed();
         self.built += 1;
         self.blas_sig.insert(guest_va, geom_sig);
@@ -801,6 +908,18 @@ impl BvhMetalCache {
 
     /// Build a TLAS from live instance descs (batched); publishes as latest. No sync wait.
     pub fn ensure_tlas(
+        &mut self,
+        queue: &CommandQueue,
+        guest_va: u64,
+        content_hash: u64,
+        instances: &[LiveInstance],
+    ) -> Result<&MetalTlas, Fallback> {
+        objc2::rc::autoreleasepool(|_| {
+            self.ensure_tlas_inner(queue, guest_va, content_hash, instances)
+        })
+    }
+
+    fn ensure_tlas_inner(
         &mut self,
         queue: &CommandQueue,
         guest_va: u64,
@@ -840,9 +959,20 @@ impl BvhMetalCache {
                         .cloned()
                 })
                 .collect();
-            build_live_tlas(self, queue, instances, |i| resolved.get(i).and_then(|o| o.as_deref()))?
+            build_live_tlas(
+                self,
+                queue,
+                guest_va,
+                instances,
+                |i| resolved.get(i).and_then(|o| o.as_deref()),
+            )?
         };
-        self.built += 1;
+        // Pooled rebuilds reuse AS memory; only count a fresh guest VA as "built".
+        if !self.top_generation.contains_key(&guest_va) {
+            self.built += 1;
+        } else {
+            self.refitted += 1;
+        }
         self.touch_tlas_blas_refs(instances);
         self.set_latest_tlas(guest_va, content_hash, tlas);
         Ok(self.top.get(&key).expect("just inserted"))
@@ -1062,6 +1192,7 @@ impl crate::metal::Metal {
         geometries: &[LiveTriangleGeom<'_>],
         geom_sig: u64,
         is_update: bool,
+        allow_update: bool,
     ) -> Result<(), Fallback> {
         let queue = self.hw_rt_build_queue()?;
         self.bvh_metal
@@ -1073,8 +1204,14 @@ impl crate::metal::Metal {
                 geometries,
                 geom_sig,
                 is_update,
+                allow_update,
             )
             .map(|_| ())
+    }
+
+    /// In-place BLAS refits that reused an existing Metal acceleration structure.
+    pub fn hw_rt_blas_refitted(&self) -> u64 {
+        self.bvh_metal.borrow().refitted()
     }
 
     /// Static BLAS rebuilds skipped by geometry-signature dedup.
@@ -1250,15 +1387,15 @@ fn resolve_alias(aliases: &HashMap<u64, u64>, mut va: u64) -> u64 {
     va
 }
 
-fn build_live_blas(
-    cache: &mut BvhMetalCache,
-    queue: &CommandQueue,
+fn live_blas_descriptor(
     geometries: &[LiveTriangleGeom<'_>],
-) -> Result<MetalBvh, Fallback> {
-    let dev = queue.device();
-    if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
-        return Err(Fallback::UnsupportedDevice);
-    }
+) -> Result<
+    (
+        Retained<MTLPrimitiveAccelerationStructureDescriptor>,
+        Vec<Retained<MTLAccelerationStructureTriangleGeometryDescriptor>>,
+    ),
+    Fallback,
+> {
     if geometries.is_empty() {
         return Err(Fallback::Empty);
     }
@@ -1311,10 +1448,34 @@ fn build_live_blas(
         .collect();
     let desc = MTLPrimitiveAccelerationStructureDescriptor::new();
     desc.setGeometryDescriptors(Some(&NSArray::from_slice(&refs)));
+    Ok((desc, descriptors))
+}
+
+fn build_live_blas(
+    cache: &mut BvhMetalCache,
+    queue: &CommandQueue,
+    geometries: &[LiveTriangleGeom<'_>],
+    refittable: bool,
+    reuse: Option<&AccelerationStructure>,
+) -> Result<MetalBvh, Fallback> {
+    let dev = queue.device();
+    if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
+        return Err(Fallback::UnsupportedDevice);
+    }
+    let (desc, _geom_hold) = live_blas_descriptor(geometries)?;
+    if refittable {
+        desc.setUsage(
+            MTLAccelerationStructureUsage::Refit | MTLAccelerationStructureUsage::PreferFastBuild,
+        );
+    }
     let sizes = dev.accelerationStructureSizesWithDescriptor(&desc);
-    let structure = dev
-        .newAccelerationStructureWithSize(sizes.accelerationStructureSize)
-        .ok_or(Fallback::MetalBuildFailed)?;
+    let need = sizes.accelerationStructureSize;
+    let structure = if let Some(existing) = reuse.filter(|s| s.size() >= need) {
+        existing.clone()
+    } else {
+        dev.newAccelerationStructureWithSize(need)
+            .ok_or(Fallback::MetalBuildFailed)?
+    };
     // SAFETY: descriptor is an NSObject subclass; retained until flush commits the CB.
     let hold: Retained<AnyObject> = unsafe { Retained::cast_unchecked(desc.clone()) };
     cache.encode_build(queue, &structure, &desc, hold)?;
@@ -1323,12 +1484,72 @@ fn build_live_blas(
         primitive_nodes: Vec::new(),
         bounds: ([0.0; 3], [0.0; 3]),
         root: 0,
+        refittable,
     })
+}
+
+/// In-place refit (preferred) or rebuild into the existing AS when size still fits.
+fn update_live_blas(
+    cache: &mut BvhMetalCache,
+    queue: &CommandQueue,
+    geometries: &[LiveTriangleGeom<'_>],
+    existing: &Rc<MetalBvh>,
+) -> Result<Rc<MetalBvh>, Fallback> {
+    let dev = queue.device();
+    if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
+        return Err(Fallback::UnsupportedDevice);
+    }
+    let (desc, _geom_hold) = live_blas_descriptor(geometries)?;
+    // Keep Refit so subsequent PERFORM_UPDATE calls stay in-place.
+    desc.setUsage(
+        MTLAccelerationStructureUsage::Refit | MTLAccelerationStructureUsage::PreferFastBuild,
+    );
+    let sizes = dev.accelerationStructureSizesWithDescriptor(&desc);
+    let need = sizes.accelerationStructureSize;
+    if existing.structure.size() < need {
+        // Geometry grew past the AS — allocate once, mark refittable for later updates.
+        let bvh = build_live_blas(cache, queue, geometries, true, None)?;
+        return Ok(Rc::new(bvh));
+    }
+    // SAFETY: descriptor retained until flush.
+    let hold: Retained<AnyObject> = unsafe { Retained::cast_unchecked(desc.clone()) };
+    if existing.refittable {
+        cache.encode_refit(queue, &existing.structure, &desc, hold)?;
+    } else {
+        cache.encode_build(queue, &existing.structure, &desc, hold)?;
+    }
+    if existing.refittable {
+        Ok(existing.clone())
+    } else {
+        Ok(Rc::new(MetalBvh {
+            structure: existing.structure.clone(),
+            primitive_nodes: Vec::new(),
+            bounds: ([0.0; 3], [0.0; 3]),
+            root: 0,
+            refittable: true,
+        }))
+    }
+}
+
+fn write_instance_records(
+    buf: &ProtocolObject<dyn MTLBuffer>,
+    records: &[MTLAccelerationStructureUserIDInstanceDescriptor],
+) {
+    let nbytes = std::mem::size_of_val(records);
+    // SAFETY: shared buffer sized for `records`; exclusive CPU write before encode.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            records.as_ptr().cast::<u8>(),
+            buf.contents().as_ptr().cast::<u8>(),
+            nbytes.min(buf.length()),
+        );
+    }
 }
 
 fn build_live_tlas<'a>(
     cache: &mut BvhMetalCache,
     queue: &CommandQueue,
+    guest_va: u64,
     instances: &[LiveInstance],
     resolve: impl Fn(usize) -> Option<&'a MetalBvh>,
 ) -> Result<MetalTlas, Fallback> {
@@ -1359,16 +1580,47 @@ fn build_live_tlas<'a>(
     if records.is_empty() {
         return Err(Fallback::Empty);
     }
-    let buf = upload(&dev, &records)?;
+    let need_buf = std::mem::size_of_val(records.as_slice()).max(1);
+    let (slot, reused_buf, reused_as) = {
+        let ring = cache.tlas_pool.entry(guest_va).or_default();
+        let slot = ring.next_slot();
+        let buf = ring.instance_bufs[slot]
+            .as_ref()
+            .filter(|b| b.length() >= need_buf)
+            .cloned();
+        let structure = ring.structures[slot].clone();
+        (slot, buf, structure)
+    };
+    let buf = if let Some(existing) = reused_buf {
+        write_instance_records(&existing, &records);
+        existing
+    } else {
+        let buf = upload(&dev, &records)?;
+        let ring = cache.tlas_pool.entry(guest_va).or_default();
+        ring.buf_sizes[slot] = buf.length();
+        ring.instance_bufs[slot] = Some(buf.clone());
+        buf
+    };
     let desc = MTLInstanceAccelerationStructureDescriptor::new();
     desc.setInstanceDescriptorType(MTLAccelerationStructureInstanceDescriptorType::UserID);
     desc.setInstanceDescriptorBuffer(Some(&buf));
     desc.setInstanceCount(records.len());
     desc.setInstancedAccelerationStructures(Some(&NSArray::from_retained_slice(&children)));
+    // Prefer fast rebuilds: TLAS is rebuilt every frame; quality tradeoff is fine for RTGI.
+    desc.setUsage(MTLAccelerationStructureUsage::PreferFastBuild);
     let sizes = dev.accelerationStructureSizesWithDescriptor(&desc);
-    let structure = dev
-        .newAccelerationStructureWithSize(sizes.accelerationStructureSize)
-        .ok_or(Fallback::MetalBuildFailed)?;
+    let need_as = sizes.accelerationStructureSize;
+    let structure = if let Some(existing) = reused_as.filter(|s| s.size() >= need_as) {
+        existing
+    } else {
+        let structure = dev
+            .newAccelerationStructureWithSize(need_as)
+            .ok_or(Fallback::MetalBuildFailed)?;
+        let ring = cache.tlas_pool.entry(guest_va).or_default();
+        ring.as_sizes[slot] = need_as;
+        ring.structures[slot] = Some(structure.clone());
+        structure
+    };
     // SAFETY: buffer + descriptor are NSObject subclasses; retained until flush.
     let hold_buf: Retained<AnyObject> = unsafe { Retained::cast_unchecked(buf) };
     let hold_desc: Retained<AnyObject> = unsafe { Retained::cast_unchecked(desc.clone()) };
