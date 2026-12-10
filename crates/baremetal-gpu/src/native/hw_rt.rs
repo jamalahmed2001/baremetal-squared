@@ -129,14 +129,18 @@ pub struct HwRtBlasBuild {
     pub rehydrate: bool,
 }
 
-/// Top-level build request (instances already copied out of title memory).
+/// Top-level build: instances resolved at drain (title VA kept for that).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HwRtTlasBuild {
     pub dest_va: u64,
     pub source_va: u64,
     pub scratch_va: u64,
     pub flags: u32,
+    /// Eager copy when already mapped (tests); drain re-reads via VA when empty.
     pub instances: Vec<HwRtInstance>,
+    pub instance_descs_va: u64,
+    pub instance_count: u32,
+    pub instance_layout: u32,
     pub rehydrate: bool,
 }
 
@@ -345,7 +349,8 @@ fn read_instances(inputs: &RawInputs) -> Option<Vec<HwRtInstance>> {
     }
 }
 
-/// Parse one build descriptor into a command (`None` if unreadable / unsupported kind).
+/// Parse one build descriptor (`None` if unsupported kind). TLAS instances are
+/// deferred to [`resolve_tlas_instances`] so a failed eager read cannot drop a batch.
 pub fn parse_build(desc: &RawBuildDesc, rehydrate: bool) -> Option<HwRtCommand> {
     match desc.inputs.kind {
         kind::BOTTOM => Some(HwRtCommand::Blas(HwRtBlasBuild {
@@ -353,18 +358,53 @@ pub fn parse_build(desc: &RawBuildDesc, rehydrate: bool) -> Option<HwRtCommand> 
             source_va: desc.source,
             scratch_va: desc.scratch,
             flags: desc.inputs.flags,
-            geometries: read_geometries(&desc.inputs)?,
+            geometries: read_geometries(&desc.inputs).unwrap_or_default(),
             rehydrate,
         })),
-        kind::TOP => Some(HwRtCommand::Tlas(HwRtTlasBuild {
-            dest_va: desc.dest,
-            source_va: desc.source,
-            scratch_va: desc.scratch,
-            flags: desc.inputs.flags,
-            instances: read_instances(&desc.inputs)?,
-            rehydrate,
-        })),
+        kind::TOP => {
+            let instances = read_instances(&desc.inputs).unwrap_or_default();
+            Some(HwRtCommand::Tlas(HwRtTlasBuild {
+                dest_va: desc.dest,
+                source_va: desc.source,
+                scratch_va: desc.scratch,
+                flags: desc.inputs.flags,
+                instances,
+                instance_descs_va: desc.inputs.descs,
+                instance_count: desc.inputs.count,
+                instance_layout: desc.inputs.layout,
+                rehydrate,
+            }))
+        }
         _ => None,
+    }
+}
+
+/// Resolve TLAS instance descriptors from title memory (drain path).
+pub fn resolve_tlas_instances(build: &HwRtTlasBuild) -> Vec<HwRtInstance> {
+    let inputs = RawInputs {
+        kind: kind::TOP,
+        flags: build.flags,
+        count: build.instance_count,
+        layout: build.instance_layout,
+        descs: build.instance_descs_va,
+    };
+    let fresh = read_instances(&inputs).unwrap_or_default();
+    if !fresh.is_empty() {
+        return fresh;
+    }
+    build.instances.clone()
+}
+
+/// Whether Metal can natively take this command (skip XboxBvhBuilder DLL work).
+pub fn command_metal_supported(cmd: &HwRtCommand) -> bool {
+    match cmd {
+        HwRtCommand::Blas(b) => {
+            !b.geometries.is_empty() && b.geometries.iter().any(geometry_supported)
+        }
+        HwRtCommand::Tlas(t) => {
+            t.instance_count > 0 || !t.instances.is_empty()
+        }
+        HwRtCommand::Copy { .. } => true,
     }
 }
 
@@ -378,32 +418,40 @@ pub fn parse_batched(descs: *const u8, count: u32) -> Option<Vec<HwRtCommand>> {
     parse_batched_bytes(&all)
 }
 
-/// Parse a contiguous BATCHED_DESC2 byte blob (tests / already-copied memory).
+/// Parse BATCHED_DESC2 bytes; skip individual bad builds (do not drop the batch).
 pub fn parse_batched_bytes(all: &[u8]) -> Option<Vec<HwRtCommand>> {
     if all.len() % BATCHED_DESC2_BYTES != 0 {
         return None;
     }
-    all.chunks_exact(BATCHED_DESC2_BYTES)
-        .map(|bytes| {
-            let desc = RawBatchedDesc2::parse(bytes)?;
-            parse_build(&desc.build, false)
-        })
-        .collect()
+    let mut out = Vec::new();
+    for bytes in all.chunks_exact(BATCHED_DESC2_BYTES) {
+        let Some(desc) = RawBatchedDesc2::parse(bytes) else {
+            continue;
+        };
+        if let Some(cmd) = parse_build(&desc.build, false) {
+            out.push(cmd);
+        }
+    }
+    Some(out)
 }
 
-/// Parse rehydrate (plain BuildDesc array).
+/// Parse rehydrate (plain BuildDesc array); skip individual bad builds.
 pub fn parse_rehydrate(descs: *const u8, count: u32) -> Option<Vec<HwRtCommand>> {
     let count = count as usize;
     if count == 0 {
         return Some(Vec::new());
     }
     let all = read_title(descs as u64, array_len(BUILD_DESC_BYTES, count)?)?;
-    all.chunks_exact(BUILD_DESC_BYTES)
-        .map(|bytes| {
-            let desc = RawBuildDesc::parse(bytes)?;
-            parse_build(&desc, true)
-        })
-        .collect()
+    let mut out = Vec::new();
+    for bytes in all.chunks_exact(BUILD_DESC_BYTES) {
+        let Some(desc) = RawBuildDesc::parse(bytes) else {
+            continue;
+        };
+        if let Some(cmd) = parse_build(&desc, true) {
+            out.push(cmd);
+        }
+    }
+    Some(out)
 }
 
 /// Parse builds whose geometry/instance payloads are already in host slices (unit tests).
@@ -430,16 +478,24 @@ pub fn parse_build_from_parts(
             }))
         }
         kind::TOP => {
-            let instances = instance_blob
+            let instances: Vec<HwRtInstance> = instance_blob
                 .unwrap_or(&[])
                 .chunks_exact(INSTANCE_DESC_BYTES)
                 .filter_map(HwRtInstance::parse)
                 .collect();
+            let count = if desc.inputs.count > 0 {
+                desc.inputs.count
+            } else {
+                instances.len() as u32
+            };
             Some(HwRtCommand::Tlas(HwRtTlasBuild {
                 dest_va: desc.dest,
                 source_va: desc.source,
                 scratch_va: desc.scratch,
                 flags: desc.inputs.flags,
+                instance_descs_va: desc.inputs.descs,
+                instance_count: count,
+                instance_layout: desc.inputs.layout,
                 instances,
                 rehydrate,
             }))
@@ -450,6 +506,8 @@ pub fn parse_build_from_parts(
 
 static PENDING: Mutex<Vec<HwRtCommand>> = Mutex::new(Vec::new());
 static RECORDED: AtomicU64 = AtomicU64::new(0);
+static RECORDED_BLAS: AtomicU64 = AtomicU64::new(0);
+static RECORDED_TLAS: AtomicU64 = AtomicU64::new(0);
 static SUMMARY: AtomicBool = AtomicBool::new(false);
 
 fn push(commands: Vec<HwRtCommand>) {
@@ -459,53 +517,83 @@ fn push(commands: Vec<HwRtCommand>) {
     let blas = commands
         .iter()
         .filter(|c| matches!(c, HwRtCommand::Blas(_)))
-        .count();
+        .count() as u64;
     let tlas = commands
         .iter()
         .filter(|c| matches!(c, HwRtCommand::Tlas(_)))
-        .count();
+        .count() as u64;
     RECORDED.fetch_add(commands.len() as u64, Ordering::Relaxed);
+    RECORDED_BLAS.fetch_add(blas, Ordering::Relaxed);
+    RECORDED_TLAS.fetch_add(tlas, Ordering::Relaxed);
     PENDING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .extend(commands);
-    if !SUMMARY.swap(true, Ordering::Relaxed) {
+    // v64.2: first-batch-only summary hid later TLAS; log first + any TLAS batch.
+    if !SUMMARY.swap(true, Ordering::Relaxed) || tlas > 0 {
         tracing::info!(
             blas,
             tlas,
+            blas_total = RECORDED_BLAS.load(Ordering::Relaxed),
+            tlas_total = RECORDED_TLAS.load(Ordering::Relaxed),
             "hw_rt: intercepted XboxBvhBuilder builds"
         );
     }
 }
 
-/// Record a batched build. No-op when `BAREMETAL_HW_RT` is off.
-pub fn record_bvh_batched_build(descs: *const u8, count: u32) {
+/// Record a batched build. Returns whether the DLL may be skipped (all Metal-supported).
+pub fn record_bvh_batched_build(descs: *const u8, count: u32) -> bool {
     if !enabled() {
-        return;
+        return false;
     }
     match parse_batched(descs, count) {
-        Some(commands) => push(commands),
-        None => tracing::warn!(count, "hw_rt: unreadable BATCHED_DESC2; skipped"),
+        Some(commands) if !commands.is_empty() => {
+            let skip = commands.iter().all(command_metal_supported);
+            push(commands);
+            skip
+        }
+        Some(_) => false,
+        None => {
+            tracing::warn!(count, "hw_rt: unreadable BATCHED_DESC2; skipped");
+            false
+        }
     }
 }
 
-/// Record a rehydrate batch. No-op when off.
-pub fn record_bvh_rehydrate(descs: *const u8, count: u32) {
+/// Record a rehydrate batch. Returns whether the DLL may be skipped.
+pub fn record_bvh_rehydrate(descs: *const u8, count: u32) -> bool {
     if !enabled() {
-        return;
+        return false;
     }
     match parse_rehydrate(descs, count) {
-        Some(commands) => push(commands),
-        None => tracing::warn!(count, "hw_rt: unreadable rehydrate descs; skipped"),
+        Some(commands) if !commands.is_empty() => {
+            let skip = commands.iter().all(command_metal_supported);
+            push(commands);
+            skip
+        }
+        Some(_) => false,
+        None => {
+            tracing::warn!(count, "hw_rt: unreadable rehydrate descs; skipped");
+            false
+        }
     }
 }
 
-/// Record a copy. No-op when off.
-pub fn record_bvh_copy(dst: u64, src: u64, mode: u32) {
+/// Record a copy. Returns whether the DLL may be skipped (always when armed).
+pub fn record_bvh_copy(dst: u64, src: u64, mode: u32) -> bool {
     if !enabled() {
-        return;
+        return false;
     }
     push(vec![HwRtCommand::Copy { dst, src, mode }]);
+    true
+}
+
+/// Cumulative intercepted BLAS / TLAS build counts (diagnostics).
+pub fn recorded_blas_tlas() -> (u64, u64) {
+    (
+        RECORDED_BLAS.load(Ordering::Relaxed),
+        RECORDED_TLAS.load(Ordering::Relaxed),
+    )
 }
 
 /// Drain pending commands (GPU feed path).
@@ -633,12 +721,46 @@ mod tests {
         let geo = triangles();
         let mut blob = Vec::new();
         blob.extend_from_slice(&batched(build_desc(0xA000, kind::BOTTOM, 1, 0)));
-        // Tail fields of BATCHED_DESC2
         let parsed = RawBatchedDesc2::parse(&blob).unwrap();
         assert_eq!(parsed.build.dest, 0xA000);
         assert_eq!(parsed.build.inputs.kind, kind::BOTTOM);
         assert_eq!(parsed.postbuild_count, 0);
         let _ = geo;
+    }
+
+    #[test]
+    fn hw_rt_d3d12_as_type_top_is_zero() {
+        // MetalX / D3D12: TOP_LEVEL = 0, BOTTOM_LEVEL = 1 (InstanceDescs at inputs+16).
+        assert_eq!(kind::TOP, 0);
+        assert_eq!(kind::BOTTOM, 1);
+        let mut build = [0u8; BUILD_DESC_BYTES];
+        put64(&mut build, 0, 0xC000);
+        put32(&mut build, 8, kind::TOP);
+        put32(&mut build, 16, 3);
+        put32(&mut build, 20, LAYOUT_ARRAY);
+        put64(&mut build, 24, 0xABCD_0000);
+        let raw = RawBuildDesc::parse(&build).unwrap();
+        assert_eq!(raw.inputs.kind, 0);
+        assert_eq!(raw.inputs.descs, 0xABCD_0000);
+        assert_eq!(raw.inputs.count, 3);
+    }
+
+    #[test]
+    fn hw_rt_batched_keeps_blas_when_tlas_instances_unread() {
+        // A TOP build with a null InstanceDescs VA must not drop a neighbouring BLAS.
+        let geo = triangles();
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&batched(build_desc(0xA000, kind::BOTTOM, 1, geo.as_ptr() as u64)));
+        blob.extend_from_slice(&batched(build_desc(0xC000, kind::TOP, 2, 0)));
+        let cmds = parse_batched_bytes(&blob).unwrap();
+        assert!(cmds.iter().any(|c| matches!(c, HwRtCommand::Blas(_))));
+        assert!(cmds.iter().any(|c| matches!(c, HwRtCommand::Tlas(_))));
+        let HwRtCommand::Tlas(t) = cmds.iter().find(|c| matches!(c, HwRtCommand::Tlas(_))).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(t.instance_count, 2);
+        assert_eq!(t.instance_descs_va, 0);
+        assert!(t.instances.is_empty());
     }
 
     #[test]

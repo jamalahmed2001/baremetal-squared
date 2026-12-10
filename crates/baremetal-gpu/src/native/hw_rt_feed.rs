@@ -1,14 +1,20 @@
 //! Drain Stage-4 BVH build requests into `BvhMetalCache` (PoolTable → MTLBuffer).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::hw_rt::{
     self, HwRtBlasBuild, HwRtCommand, HwRtGeometry, HwRtInstance, HwRtTlasBuild, geometry_supported,
-    index_stride, metal_vertex_format,
+    index_stride, metal_vertex_format, resolve_tlas_instances,
 };
 use super::title::Title;
 use baremetal_metal::bvh_metal::{LiveInstance, LiveTriangleGeom};
 use baremetal_metal::metal::{Buffer, Metal};
 
 type MetalTitle = Title<Metal>;
+
+static FEED_FRAMES: AtomicU64 = AtomicU64::new(0);
+static FEED_MISSED_BLAS: AtomicU64 = AtomicU64::new(0);
+static FEED_TLAS_INSTANCES: AtomicU64 = AtomicU64::new(0);
 
 /// Apply pending Xbox BVH builds to the Metal AS cache. No-op when HW RT is off.
 pub(crate) fn drain(title: &mut MetalTitle) {
@@ -17,21 +23,47 @@ pub(crate) fn drain(title: &mut MetalTitle) {
     }
     let pending = hw_rt::take_pending();
     if pending.is_empty() {
+        maybe_log_feed(title, 0);
         return;
     }
+    let mut drained_instances = 0u64;
     for cmd in pending {
         match cmd {
             HwRtCommand::Blas(b) => {
                 let _ = feed_blas(title, &b);
             }
             HwRtCommand::Tlas(t) => {
-                let _ = feed_tlas(title, &t);
+                if let Ok(n) = feed_tlas(title, &t) {
+                    drained_instances = drained_instances.saturating_add(n);
+                }
             }
             HwRtCommand::Copy { dst, src, .. } => {
                 title.host.backend.hw_rt_copy_as(dst, src);
             }
         }
     }
+    FEED_TLAS_INSTANCES.fetch_add(drained_instances, Ordering::Relaxed);
+    maybe_log_feed(title, drained_instances);
+}
+
+fn maybe_log_feed(title: &MetalTitle, _drained_instances: u64) {
+    let frame = FEED_FRAMES.fetch_add(1, Ordering::Relaxed);
+    if frame % 64 != 0 {
+        return;
+    }
+    let (blas_rec, tlas_rec) = hw_rt::recorded_blas_tlas();
+    let (blas_live, tlas_live, tlas_instances) = title.host.backend.hw_rt_feed_stats();
+    let missed = FEED_MISSED_BLAS.load(Ordering::Relaxed);
+    tracing::info!(
+        frame,
+        blas_live,
+        tlas_live,
+        tlas_instances,
+        missed_blas = missed,
+        blas_recorded = blas_rec,
+        tlas_recorded = tlas_rec,
+        "hw_rt: feed frame={frame} blas_live={blas_live} tlas_live={tlas_live} tlas_instances={tlas_instances} missed_blas={missed}"
+    );
 }
 
 fn content_hash_blas(b: &HwRtBlasBuild) -> u64 {
@@ -47,11 +79,11 @@ fn content_hash_blas(b: &HwRtBlasBuild) -> u64 {
     h
 }
 
-fn content_hash_tlas(t: &HwRtTlasBuild) -> u64 {
+fn content_hash_tlas(t: &HwRtTlasBuild, instances: &[HwRtInstance]) -> u64 {
     let mut h = t
         .dest_va
-        .wrapping_add((t.instances.len() as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F));
-    for i in t.instances.iter().take(8) {
+        .wrapping_add((instances.len() as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F));
+    for i in instances.iter().take(8) {
         h ^= i.blas_va ^ (u64::from(i.instance_id) << 32);
     }
     h
@@ -114,16 +146,33 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
         .map_err(|_| ())
 }
 
-fn feed_tlas(title: &mut MetalTitle, build: &HwRtTlasBuild) -> Result<(), ()> {
-    let instances: Vec<LiveInstance> = build.instances.iter().map(live_instance).collect();
-    if instances.is_empty() {
+/// Returns the number of instances published into the live TLAS.
+fn feed_tlas(title: &mut MetalTitle, build: &HwRtTlasBuild) -> Result<u64, ()> {
+    let resolved = resolve_tlas_instances(build);
+    if resolved.is_empty() {
+        return Err(());
+    }
+    let mut missed = 0u64;
+    let mut live = Vec::with_capacity(resolved.len());
+    for i in &resolved {
+        if title.host.backend.hw_rt_has_blas(i.blas_va) {
+            live.push(live_instance(i));
+        } else {
+            missed += 1;
+        }
+    }
+    if missed > 0 {
+        FEED_MISSED_BLAS.fetch_add(missed, Ordering::Relaxed);
+    }
+    if live.is_empty() {
         return Err(());
     }
     title
         .host
         .backend
-        .hw_rt_ensure_tlas(build.dest_va, content_hash_tlas(build), &instances)
-        .map_err(|_| ())
+        .hw_rt_ensure_tlas(build.dest_va, content_hash_tlas(build, &resolved), &live)
+        .map_err(|_| ())?;
+    Ok(live.len() as u64)
 }
 
 fn live_instance(i: &HwRtInstance) -> LiveInstance {
