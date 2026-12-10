@@ -1660,6 +1660,7 @@ fn submit_now(queue: This, lists: &Lists) {
         // A queue that cannot be made yet still takes the work: the pump makes it when the work
         // may run, or pays the work's value writes on the CPU (#532).
         let _ = t.ensure_queue(queue as usize);
+        super::hw_rt_feed::drain(t);
         let segments = {
             let _t = Timer::new(Metric::SubmitPrepTitle);
             segments(t, packets.as_deref_mut())
