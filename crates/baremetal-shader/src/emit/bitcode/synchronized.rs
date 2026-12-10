@@ -650,6 +650,7 @@ pub(super) fn remap_op(op: Op, f: &impl Fn(V) -> V) -> Op {
         Op::Call(fun, args) => Op::Call(fun, args.into_iter().map(f).collect()),
         Op::Phi(inc) => Op::Phi(inc.into_iter().map(|(v, b)| (f(v), b)).collect()),
         Op::Gep(t, p, idx) => Op::Gep(t, f(p), idx.into_iter().map(f).collect()),
+        Op::Alloca(t, n) => Op::Alloca(t, f(n)),
         Op::Load(p) => Op::Load(f(p)),
         Op::Store(p, v) => Op::Store(f(p), f(v)),
         Op::AtomicRmw(op, p, v) => Op::AtomicRmw(op, f(p), f(v)),

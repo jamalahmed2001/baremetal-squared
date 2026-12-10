@@ -55,16 +55,19 @@ use crate::emit::{HW_RT_TLAS, USER_HW_RT_TLAS, UserData};
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Inst, Program, Reg};
 use crate::native::RootType;
+use crate::rays::abi;
 use crate::resource::Source;
 
 const INVALID: u32 = u32::MAX;
 
-/// Synthetic triangle child: byte offset 64, kind 0 (MetalX bottom-level give).
+/// Synthetic triangle child: byte offset 64, kind 0 (legacy MetalX bottom-level give).
 const SYNTH_TRI: u32 = 8;
 
 thread_local! {
     /// Set while lowering with [`crate::emit::Options::hw_rt_safe`] (or env `safe`/`2`).
     static HW_RT_SAFE_SITES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set while lowering with `BAREMETAL_HW_RT=vrt1`/`3` (tests via [`with_hw_rt_vrt1`]).
+    static HW_RT_VRT1: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Scope that selects structurally-safe BVH walk sites for the duration of `f`.
@@ -85,7 +88,31 @@ pub(crate) fn hw_rt_safe_env() -> bool {
     )
 }
 
+/// Scope that selects the VRT1 structure-image lift for the duration of `f`.
+#[cfg(test)]
+pub(crate) fn with_hw_rt_vrt1<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    HW_RT_VRT1.with(|c| {
+        let prev = c.replace(on);
+        let out = f();
+        c.set(prev);
+        out
+    })
+}
+
+/// `BAREMETAL_HW_RT=vrt1` or `=3` (host/env); tests also set the TLS via [`with_hw_rt_vrt1`].
+pub(crate) fn hw_rt_vrt1_env() -> bool {
+    HW_RT_VRT1.get()
+        || matches!(
+            std::env::var("BAREMETAL_HW_RT").ok().as_deref(),
+            Some("vrt1") | Some("3")
+        )
+}
+
 fn hw_rt_safe_sites_active() -> bool {
+    // vrt1 owns every GPURT loop site (not the safe visibility subset).
+    if hw_rt_vrt1_env() {
+        return false;
+    }
     HW_RT_SAFE_SITES.get() || hw_rt_safe_env()
 }
 
@@ -155,6 +182,13 @@ enum Nodes {
     Raw(V),
 }
 
+/// Structure image base for VRT1 stub / instance-flag loads.
+#[derive(Clone, Copy)]
+enum ImageBase {
+    Raw(V),
+    Buffer(V),
+}
+
 /// A ray: extent, origin, direction, inverse direction (f32).
 struct Ray {
     extent: V,
@@ -193,6 +227,9 @@ impl Lower<'_> {
             l.i32_of(v)
         };
         if self.hw_rt && self.hw_rt_sites.contains(&(b, i)) {
+            if hw_rt_vrt1_env() {
+                return self.bvh_vrt1(inst, &regs, wide, b, i);
+            }
             return self.bvh_hw_rt(inst, &regs, wide, b, i);
         }
         let node = word(self, 0)?;
@@ -310,6 +347,342 @@ impl Lower<'_> {
         for (k, &x) in r.iter().enumerate() {
             self.write(inst, Reg::V(out + k as u8), x, guard);
         }
+        Ok(())
+    }
+
+    /// VRT1 structure-image lift (`BAREMETAL_HW_RT=vrt1`/`3`): stub check, then
+    /// top-root / mark / bottom-root / triangle, else the console software test.
+    fn bvh_vrt1(
+        &mut self,
+        inst: &Inst,
+        regs: &[u8],
+        wide: bool,
+        b: usize,
+        i: usize,
+    ) -> Result<(), Why> {
+        let Fields::Image { data, rsrc, .. } = &inst.fields else {
+            unreachable!()
+        };
+        let Operand::Vector { reg: out, .. } = *data else {
+            return Err("a BVH intersection result");
+        };
+        let word = |l: &mut Self, k: usize| -> Result<V, Why> {
+            let v = regs
+                .get(k)
+                .and_then(|&r| inst.read(Reg::V(r)))
+                .ok_or("a BVH intersection operand")?;
+            l.i32_of(v)
+        };
+        let node = word(self, 0)?;
+        let node_hi = if wide { Some(word(self, 1)?) } else { None };
+        let first = 1 + usize::from(wide);
+        let mut f = [self.s.m.f32(0); 10];
+        for (k, x) in f.iter_mut().enumerate() {
+            let w = word(self, first + k)?;
+            *x = self.as_float(w);
+        }
+        let ray = Ray {
+            extent: f[0],
+            origin: [f[1], f[2], f[3]],
+            dir: [f[4], f[5], f[6]],
+            inv: [f[7], f[8], f[9]],
+        };
+        let guard = self.guard(b, i)?;
+        let c = self.cur;
+        let i64t = self.s.m.int(64);
+        let not7 = self.s.m.i32(!7);
+        let lo = self.s.m.bin(c, Bin::And, node, not7);
+
+        // Structure base and node address (same rules as the software path).
+        let (nodes, image_base) = match self.descriptors.get(&((b, i), false)).copied() {
+            Some(src) if matches!(src, Source::Built { .. }) => {
+                let (k, dynamic) = self.built_offset(src)?;
+                let three = self.s.m.i32(3);
+                let mut at = self.s.m.bin(c, Bin::Shl, lo, three);
+                let k = self.s.m.i32(k);
+                at = self.s.m.bin(c, Bin::Add, at, k);
+                if let Some(d) = dynamic {
+                    at = self.s.m.bin(c, Bin::Add, at, d);
+                }
+                match self.root_address(src) {
+                    Some((root_lo, root_hi)) => {
+                        self.s.flags |= super::flags::INT64;
+                        let base = wide64(self, root_lo, root_hi);
+                        let zero = self.s.m.i32(0);
+                        let at64 = wide64(self, at, zero);
+                        (
+                            Nodes::Raw(self.s.m.bin(c, Bin::Add, base, at64)),
+                            ImageBase::Raw(base),
+                        )
+                    }
+                    None => {
+                        let h = self.handle((b, i), src, false, (11, 0))?;
+                        (Nodes::Buffer(h, at), ImageBase::Buffer(h))
+                    }
+                }
+            }
+            Some(_) => return Err("a BVH descriptor"),
+            None => {
+                let Operand::Scalar { code, .. } = *rsrc else {
+                    return Err("a BVH descriptor");
+                };
+                let mut d = Vec::new();
+                for k in 0..2 {
+                    let v = inst.read(Reg::S(code + k)).ok_or("a BVH descriptor")?;
+                    d.push(self.i32_of(v)?);
+                }
+                self.s.flags |= super::flags::INT64;
+                let ff = self.s.m.i32(0xFF);
+                let hi = self.s.m.bin(c, Bin::And, d[1], ff);
+                let base = wide64(self, d[0], hi);
+                let k8 = self.s.m.int_const(i64t, 8);
+                let base = self.s.m.bin(c, Bin::Shl, base, k8);
+                let zero = self.s.m.i32(0);
+                let ptr = wide64(self, lo, node_hi.unwrap_or(zero));
+                let k3 = self.s.m.int_const(i64t, 3);
+                let off = self.s.m.bin(c, Bin::Shl, ptr, k3);
+                (
+                    Nodes::Raw(self.s.m.bin(c, Bin::Add, base, off)),
+                    ImageBase::Raw(base),
+                )
+            }
+        };
+
+        let (soft_bb, image_bb, join) = (
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+        );
+
+        // Stub at +0x40; branch from raw_load's end block (memory may split cur).
+        let stub_words = match image_base {
+            ImageBase::Raw(base) => {
+                let c = self.cur;
+                let off = self.s.m.int_const(i64t, i64::from(abi::STUB));
+                let stub_addr = self.s.m.bin(c, Bin::Add, base, off);
+                self.raw_load(stub_addr, 0, 2)?
+            }
+            ImageBase::Buffer(h) => {
+                let zero_off = self.s.m.i32(0);
+                self.node_dwords(&Nodes::Buffer(h, zero_off), abi::STUB / 4, 2)?
+            }
+        };
+        let stub_end = self.cur;
+        let (magic, slot) = (stub_words[0], stub_words[1]);
+        let ours = rayquery::names_image(&mut self.s.m, stub_end, magic, slot);
+        self.s
+            .m
+            .terminate(stub_end, Term::CondBr(ours, image_bb, soft_bb));
+
+        // Soft: console software node test.
+        self.cur = soft_bb;
+        let at = self.begin_guarded(guard);
+        let soft = match self.bvh_lanes(&nodes, node, &ray) {
+            Ok(r) => r,
+            Err(why) => {
+                self.end_guarded(at, &[]);
+                return Err(why);
+            }
+        };
+        let zero = self.s.m.i32(0);
+        let soft_v = self.end_guarded(at, &soft.map(|x| (x, zero)));
+        let soft: [V; 4] = std::array::from_fn(|n| soft_v[n]);
+        let soft_end = self.cur;
+        self.s.m.terminate(soft_end, Term::Br(join));
+
+        // VRT1 image path.
+        self.cur = image_bb;
+        let query = self.hw_rt_query_vrt1()?;
+        // Instance flags default to 0 (no CCW); title memory loads fill this later via C5.
+        let inst_flags = self.s.m.i32(0);
+        let seven = self.s.m.i32(7);
+        let kind = self.s.m.bin(image_bb, Bin::And, node, seven);
+        let (top_bb, bottom_bb, mark_bb, tri_bb, other_bb) = (
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+        );
+        let is_top = self.s.m.cmp(image_bb, pred::NE, slot, zero);
+        let k5 = self.s.m.i32(5);
+        let k4 = self.s.m.i32(4);
+        let is_root_kind = self.s.m.cmp(image_bb, pred::EQ, kind, k5);
+        let is_mark_kind = self.s.m.cmp(image_bb, pred::EQ, kind, k4);
+        let is_tri_kind = self.s.m.cmp(image_bb, pred::IULT, kind, k4);
+        // Relative pointers (32-bit form) and kind-based (64-bit / absolute).
+        let root_ptr = self.s.m.i32(abi::ROOT_POINTER);
+        let mark_ptr = self.s.m.i32(abi::MARK_POINTER);
+        let tri_ptr = self.s.m.i32(abi::TRIANGLE_POINTER);
+        let is_root_rel = self.s.m.cmp(image_bb, pred::EQ, node, root_ptr);
+        let is_mark_rel = self.s.m.cmp(image_bb, pred::EQ, node, mark_ptr);
+        let is_tri_rel = self.s.m.cmp(image_bb, pred::EQ, node, tri_ptr);
+        let is_root = self.s.m.bin(image_bb, Bin::Or, is_root_kind, is_root_rel);
+        let is_mark = self.s.m.bin(image_bb, Bin::Or, is_mark_kind, is_mark_rel);
+        let is_tri = self.s.m.bin(image_bb, Bin::Or, is_tri_kind, is_tri_rel);
+
+        let not_tri = self.s.m.new_block();
+        self.s
+            .m
+            .terminate(image_bb, Term::CondBr(is_tri, tri_bb, not_tri));
+        let not_mark = self.s.m.new_block();
+        self.s
+            .m
+            .terminate(not_tri, Term::CondBr(is_mark, mark_bb, not_mark));
+        let not_root = self.s.m.new_block();
+        self.s
+            .m
+            .terminate(not_mark, Term::CondBr(is_root, not_root, other_bb));
+        self.s
+            .m
+            .terminate(not_root, Term::CondBr(is_top, top_bb, bottom_bb));
+
+        let none = self.s.m.i32(INVALID);
+        let mut ends: Vec<([V; 4], usize)> = Vec::new();
+
+        // Top-level root: TraceRayInline(USER_HW_RT_TLAS + slot) → Proceed → instance+mark.
+        {
+            let base_idx = self.user_at(UserData {
+                index: USER_HW_RT_TLAS,
+                slot: HW_RT_TLAS,
+                root: RootType::Constants,
+                dword: 0,
+            });
+            let index = self.s.m.bin(top_bb, Bin::Add, base_idx, slot);
+            let accel = self.s.heap_handle(top_bb, index, false, false, STRUCTURE);
+            self.heap[0] = true;
+            let flags_v = self.s.m.i32(rayquery::DEFAULT_RAY_FLAGS);
+            let mask = self.s.m.i32(0xff);
+            let tmin = self.s.m.f32(0);
+            let tmax = rayquery::trace_extent(&mut self.s.m, top_bb, ray.extent);
+            {
+                let mut rq = RayQueryEmit::new(&mut self.s);
+                rq.trace_ray_inline(
+                    top_bb,
+                    query,
+                    accel,
+                    flags_v,
+                    mask,
+                    ray.origin,
+                    tmin,
+                    ray.dir,
+                    tmax,
+                );
+            }
+            let step = self.s.m.new_block();
+            self.s.m.terminate(top_bb, Term::Br(step));
+            let more = {
+                let mut rq = RayQueryEmit::new(&mut self.s);
+                rq.proceed(step, query)
+            };
+            let (cand, miss) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(step, Term::CondBr(more, cand, miss));
+            let idx = {
+                let mut rq = RayQueryEmit::new(&mut self.s);
+                rq.candidate_instance_index(cand, query)
+            };
+            let first = rayquery::instance_node(&mut self.s.m, cand, idx);
+            let mark = self.s.m.i32(abi::MARK_POINTER);
+            ends.push(([first, mark, none, none], cand));
+            self.s.m.terminate(cand, Term::Br(join));
+            ends.push(([none; 4], miss));
+            self.s.m.terminate(miss, Term::Br(join));
+        }
+
+        // Top-level mark: commit if title narrowed extent to candidate T, then Proceed.
+        {
+            let far = {
+                let mut rq = RayQueryEmit::new(&mut self.s);
+                rq.candidate_ray_t(mark_bb, query)
+            };
+            let kept = self.s.m.cmp(mark_bb, pred::OLE, ray.extent, far);
+            let (commit, step) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(mark_bb, Term::CondBr(kept, commit, step));
+            {
+                let mut rq = RayQueryEmit::new(&mut self.s);
+                rq.commit_non_opaque_triangle_hit(commit, query);
+            }
+            self.s.m.terminate(commit, Term::Br(step));
+            let more = {
+                let mut rq = RayQueryEmit::new(&mut self.s);
+                rq.proceed(step, query)
+            };
+            let (cand, miss) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(step, Term::CondBr(more, cand, miss));
+            let idx = {
+                let mut rq = RayQueryEmit::new(&mut self.s);
+                rq.candidate_instance_index(cand, query)
+            };
+            let first = rayquery::instance_node(&mut self.s.m, cand, idx);
+            let mark = self.s.m.i32(abi::MARK_POINTER);
+            ends.push(([first, mark, none, none], cand));
+            self.s.m.terminate(cand, Term::Br(join));
+            ends.push(([none; 4], miss));
+            self.s.m.terminate(miss, Term::Br(join));
+        }
+
+        // Bottom-level root: give the candidate triangle pointer.
+        {
+            let tri = self.s.m.i32(abi::TRIANGLE_POINTER);
+            ends.push(([tri, none, none, none], bottom_bb));
+            self.s.m.terminate(bottom_bb, Term::Br(join));
+        }
+
+        // Candidate triangle: [t*den, den, u*den, v*den] with CCW facing undo.
+        {
+            let (t, front, u, v) = {
+                let mut rq = RayQueryEmit::new(&mut self.s);
+                let t = rq.candidate_ray_t(tri_bb, query);
+                let front = rq.candidate_triangle_front_face(tri_bb, query);
+                let zero_i = rq.s.m.i32(0);
+                let one_i = rq.s.m.i32(1);
+                let u = rq.candidate_triangle_barycentrics(tri_bb, query, zero_i);
+                let v = rq.candidate_triangle_barycentrics(tri_bb, query, one_i);
+                (t, front, u, v)
+            };
+            let den = rayquery::triangle_denominator(&mut self.s.m, tri_bb, front, inst_flags);
+            let t_num = self.s.m.bin(tri_bb, Bin::Mul, t, den);
+            let u_num = self.s.m.bin(tri_bb, Bin::Mul, u, den);
+            let v_num = self.s.m.bin(tri_bb, Bin::Mul, v, den);
+            let tri_result = [
+                self.s.m.cast(tri_bb, Cast::Bitcast, t_num, self.s.t.i32),
+                self.s.m.cast(tri_bb, Cast::Bitcast, den, self.s.t.i32),
+                self.s.m.cast(tri_bb, Cast::Bitcast, u_num, self.s.t.i32),
+                self.s.m.cast(tri_bb, Cast::Bitcast, v_num, self.s.t.i32),
+            ];
+            ends.push((tri_result, tri_bb));
+            self.s.m.terminate(tri_bb, Term::Br(join));
+        }
+
+        // Any other node inside a VRT1 image: software test.
+        self.cur = other_bb;
+        let at = self.begin_guarded(guard);
+        let other = match self.bvh_lanes(&nodes, node, &ray) {
+            Ok(r) => r,
+            Err(why) => {
+                self.end_guarded(at, &[]);
+                return Err(why);
+            }
+        };
+        let other_v = self.end_guarded(at, &other.map(|x| (x, zero)));
+        let other: [V; 4] = std::array::from_fn(|n| other_v[n]);
+        let other_end = self.cur;
+        ends.push((other, other_end));
+        self.s.m.terminate(other_end, Term::Br(join));
+
+        self.cur = join;
+        let i32t = self.s.t.i32;
+        let result: [V; 4] = std::array::from_fn(|n| {
+            let phi = self.s.m.phi(join, i32t);
+            let mut incoming: Vec<(V, usize)> = ends.iter().map(|(row, bb)| (row[n], *bb)).collect();
+            incoming.push((soft[n], soft_end));
+            self.s.m.set_phi(phi, incoming);
+            phi
+        });
+        for (k, value) in result.into_iter().enumerate() {
+            self.write(inst, Reg::V(out + k as u8), value, guard);
+        }
+        self.uses_hw_rt = true;
         Ok(())
     }
 
@@ -485,6 +858,92 @@ impl Lower<'_> {
         };
         self.hw_rt_query = Some(q);
         Ok(q)
+    }
+
+    /// RayQuery allocated with FORCE_NON_OPAQUE | SKIP_PROCEDURAL (every triangle a candidate).
+    fn hw_rt_query_vrt1(&mut self) -> Result<V, Why> {
+        if let Some(q) = self.hw_rt_query {
+            return Ok(q);
+        }
+        let entry = self.s.entry;
+        let flags_v = self.s.m.i32(rayquery::DEFAULT_RAY_FLAGS);
+        let q = {
+            let mut rq = RayQueryEmit::new(&mut self.s);
+            rq.allocate(entry, flags_v)
+        };
+        self.hw_rt_query = Some(q);
+        Ok(q)
+    }
+
+    /// C5: replace title-memory loads that read the synthetic triangle node's metadata.
+    pub(super) fn vrt1_triangle_loads(
+        &mut self,
+        lo: V,
+        hi: V,
+        words: Vec<V>,
+        guard: Option<V>,
+    ) -> Vec<V> {
+        let Some(query) = self.hw_rt_query else {
+            return words;
+        };
+        let (i32t, head) = (self.s.t.i32, self.cur);
+        // Loads whose low byte falls in TRIANGLE..TRIANGLE+64 of a 256-aligned image.
+        let page = self.s.m.i32(0xff);
+        let low = self.s.m.bin(head, Bin::And, lo, page);
+        let tri_lo = self.s.m.i32(abi::TRIANGLE & 0xff);
+        let tri_hi = self.s.m.i32((abi::TRIANGLE + 64) & 0xff);
+        let in_lo = self.s.m.cmp(head, pred::IUGE, low, tri_lo);
+        let in_hi = self.s.m.cmp(head, pred::IULT, low, tri_hi);
+        let mut ours = self.s.m.bin(head, Bin::And, in_lo, in_hi);
+        if let Some(g) = guard {
+            ours = self.s.m.bin(head, Bin::And, ours, g);
+        }
+        let _ = hi;
+        let (cand, join) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(head, Term::CondBr(ours, cand, join));
+        self.cur = cand;
+        let (geom, prim) = {
+            let mut rq = RayQueryEmit::new(&mut self.s);
+            (
+                rq.candidate_geometry_index(cand, query),
+                rq.candidate_primitive_index(cand, query),
+            )
+        };
+        let opaque = self.s.m.i32(0);
+        let geometry = rayquery::geometry_dword(&mut self.s.m, cand, geom, opaque);
+        let [_, _, pair, selector] = abi::triangle_dwords(0, 0, false).map(|w| self.s.m.i32(w));
+        let metadata = [geometry, prim, pair, selector];
+        let start = self.s.m.bin(cand, Bin::Sub, low, tri_lo);
+        let replaced: Vec<V> = words
+            .iter()
+            .enumerate()
+            .map(|(n, &loaded)| {
+                let offset = self.s.m.i32(4 * n as u32);
+                let byte = self.s.m.bin(cand, Bin::Add, start, offset);
+                let size = self.s.m.i32(64);
+                let inside = self.s.m.cmp(cand, pred::IULT, byte, size);
+                let two = self.s.m.i32(2);
+                let dword = self.s.m.bin(cand, Bin::LShr, byte, two);
+                let mut v = self.s.m.i32(0);
+                for (k, &value) in metadata.iter().enumerate() {
+                    let at = self.s.m.i32(12 + k as u32);
+                    let here = self.s.m.cmp(cand, pred::EQ, dword, at);
+                    v = self.s.m.select(cand, here, value, v);
+                }
+                self.s.m.select(cand, inside, v, loaded)
+            })
+            .collect();
+        self.s.m.terminate(cand, Term::Br(join));
+        self.cur = join;
+        words
+            .iter()
+            .zip(replaced)
+            .map(|(&loaded, given)| {
+                let phi = self.s.m.phi(join, i32t);
+                self.s.m.set_phi(phi, vec![(given, cand), (loaded, head)]);
+                phi
+            })
+            .collect()
     }
 
     /// `USER_HW_RT_TLAS` is the resource-heap slot index of an IR AS header entry (not a raw id).

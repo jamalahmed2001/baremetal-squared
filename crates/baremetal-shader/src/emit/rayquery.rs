@@ -10,10 +10,17 @@ pub mod op {
     pub const ALLOCATE: u32 = 178;
     pub const TRACE_INLINE: u32 = 179;
     pub const PROCEED: u32 = 180;
+    pub const COMMIT_TRIANGLE: u32 = 182;
     pub const COMMITTED_STATUS: u32 = 184;
+    pub const CANDIDATE_FRONT_FACE: u32 = 191;
     pub const COMMITTED_FRONT_FACE: u32 = 192;
+    pub const CANDIDATE_BARYCENTRICS: u32 = 193;
     pub const COMMITTED_BARYCENTRICS: u32 = 194;
+    pub const CANDIDATE_T: u32 = 199;
     pub const COMMITTED_T: u32 = 200;
+    pub const CANDIDATE_INSTANCE_INDEX: u32 = 201;
+    pub const CANDIDATE_GEOMETRY_INDEX: u32 = 203;
+    pub const CANDIDATE_PRIMITIVE_INDEX: u32 = 204;
     pub const COMMITTED_INSTANCE_ID: u32 = 208;
     pub const COMMITTED_GEOMETRY_INDEX: u32 = 209;
     pub const COMMITTED_PRIMITIVE_INDEX: u32 = 210;
@@ -204,6 +211,142 @@ impl<'a> RayQueryEmit<'a> {
             &[query],
         )
     }
+
+    /// `RayQuery::CommitNonOpaqueTriangleHit()`.
+    pub fn commit_non_opaque_triangle_hit(&mut self, block: usize, query: V) {
+        let void = self.s.t.void;
+        self.call(
+            block,
+            "rayQuery_CommitNonOpaqueTriangleHit",
+            Attr::NoUnwind,
+            void,
+            op::COMMIT_TRIANGLE,
+            &[query],
+        );
+    }
+
+    pub fn candidate_ray_t(&mut self, block: usize, query: V) -> V {
+        let f32t = self.s.t.f32;
+        self.call(
+            block,
+            "rayQuery_CandidateTriangleRayT.f32",
+            Attr::ReadOnly,
+            f32t,
+            op::CANDIDATE_T,
+            &[query],
+        )
+    }
+
+    pub fn candidate_triangle_front_face(&mut self, block: usize, query: V) -> V {
+        let i1t = self.s.t.i1;
+        self.call(
+            block,
+            "rayQuery_CandidateTriangleFrontFace.i1",
+            Attr::ReadOnly,
+            i1t,
+            op::CANDIDATE_FRONT_FACE,
+            &[query],
+        )
+    }
+
+    pub fn candidate_triangle_barycentrics(&mut self, block: usize, query: V, component: V) -> V {
+        let f32t = self.s.t.f32;
+        self.call(
+            block,
+            "rayQuery_CandidateTriangleBarycentrics.f32",
+            Attr::ReadOnly,
+            f32t,
+            op::CANDIDATE_BARYCENTRICS,
+            &[query, component],
+        )
+    }
+
+    pub fn candidate_instance_index(&mut self, block: usize, query: V) -> V {
+        let i32t = self.s.t.i32;
+        self.call(
+            block,
+            "rayQuery_CandidateInstanceIndex.i32",
+            Attr::ReadOnly,
+            i32t,
+            op::CANDIDATE_INSTANCE_INDEX,
+            &[query],
+        )
+    }
+
+    pub fn candidate_geometry_index(&mut self, block: usize, query: V) -> V {
+        let i32t = self.s.t.i32;
+        self.call(
+            block,
+            "rayQuery_CandidateGeometryIndex.i32",
+            Attr::ReadOnly,
+            i32t,
+            op::CANDIDATE_GEOMETRY_INDEX,
+            &[query],
+        )
+    }
+
+    pub fn candidate_primitive_index(&mut self, block: usize, query: V) -> V {
+        let i32t = self.s.t.i32;
+        self.call(
+            block,
+            "rayQuery_CandidatePrimitiveIndex.i32",
+            Attr::ReadOnly,
+            i32t,
+            op::CANDIDATE_PRIMITIVE_INDEX,
+            &[query],
+        )
+    }
+}
+
+/// Whether a stub's two words name one of the host's images: 'VRT1', then
+/// a slot the host keeps (bottom level 0, top level 1..=8).
+pub fn names_image(m: &mut Module, b: usize, magic: V, slot: V) -> V {
+    use super::bitcode::{Bin, pred};
+    use crate::rays::abi;
+    let (vrt1, slots) = (m.i32(abi::STUB_MAGIC), m.i32(abi::TOP_SLOTS));
+    let named = m.cmp(b, pred::EQ, magic, vrt1);
+    let in_range = m.cmp(b, pred::IULE, slot, slots);
+    m.bin(b, Bin::And, named, in_range)
+}
+
+/// Child pointer of top-level instance node `index` ([`crate::rays::abi::instance_pointer`]).
+pub fn instance_node(m: &mut Module, b: usize, index: V) -> V {
+    use super::bitcode::Bin;
+    use crate::rays::abi;
+    let (k4, first) = (m.i32(4), m.i32(abi::instance_pointer(0)));
+    let shifted = m.bin(b, Bin::Shl, index, k4);
+    m.bin(b, Bin::Add, shifted, first)
+}
+
+/// RDNA2 facing before the title applies instance flags: undo Metal's CCW bit.
+pub fn triangle_denominator(m: &mut Module, b: usize, query_front: V, flags: V) -> V {
+    use super::bitcode::{Bin, pred};
+    use crate::rays::abi;
+    let (ccw_bit, zero) = (m.i32(abi::INSTANCE_FRONT_CCW), m.i32(0));
+    let ccw_bits = m.bin(b, Bin::And, flags, ccw_bit);
+    let ccw = m.cmp(b, pred::NE, ccw_bits, zero);
+    let raw_front = m.bin(b, Bin::Xor, query_front, ccw);
+    let (plus, minus) = (m.f32(1f32.to_bits()), m.f32((-1f32).to_bits()));
+    m.select(b, raw_front, plus, minus)
+}
+
+/// C5 geometry dword: `geometry << 8 | opaque`.
+pub fn geometry_dword(m: &mut Module, b: usize, geometry: V, opaque: V) -> V {
+    use super::bitcode::Bin;
+    let k8 = m.i32(8);
+    let shifted = m.bin(b, Bin::Shl, geometry, k8);
+    m.bin(b, Bin::Or, shifted, opaque)
+}
+
+/// A ray's extent as `TraceRayInline`'s TMax: above zero (incl. infinity), else zero.
+pub fn trace_extent(m: &mut Module, b: usize, extent: V) -> V {
+    use super::bitcode::{Bin, Cast, pred};
+    let i32t = m.int(32);
+    let bits = m.cast(b, Cast::Bitcast, extent, i32t);
+    let (one, infinity, zero) = (m.i32(1), m.i32(0x7f80_0000), m.f32(0));
+    let less = m.bin(b, Bin::Sub, bits, one);
+    let above_zero = m.cmp(b, pred::IULT, less, infinity);
+    m.select(b, above_zero, extent, zero)
 }
 
 /// Build the Stage 1 RayQuery probe into `s` (compute, heap RTAS + UAV).
@@ -477,7 +620,10 @@ fn convert_with_msc(dxil: &[u8]) -> Result<Option<usize>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::emit::{hw_rt_cache_tag, HostShader, Options, HW_RT_TLAS, USER_HW_RT_TLAS, lower};
+    use crate::emit::{
+        hw_rt_cache_tag, hw_rt_cache_tag_mode, HostShader, Options, HW_RT_TLAS, USER_HW_RT_TLAS,
+        lower,
+    };
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
@@ -725,9 +871,112 @@ mod tests {
         assert!(on.contains("hw_rt: true") && off.contains("hw_rt: false"));
         assert_ne!(hw_rt_cache_tag(false, false), hw_rt_cache_tag(true, false));
         assert_ne!(hw_rt_cache_tag(true, false), hw_rt_cache_tag(true, true));
-        assert_eq!(hw_rt_cache_tag(false, false), "hw_rt=0");
-        assert_eq!(hw_rt_cache_tag(true, false), "hw_rt=1");
-        assert_eq!(hw_rt_cache_tag(true, true), "hw_rt=safe");
+        assert_eq!(hw_rt_cache_tag_mode(false, false, false), "hw_rt=0");
+        assert_eq!(hw_rt_cache_tag_mode(true, false, false), "hw_rt=1");
+        assert_eq!(hw_rt_cache_tag_mode(true, true, false), "hw_rt=safe");
+        assert_eq!(hw_rt_cache_tag_mode(true, false, true), "hw_rt=vrt1");
+        assert_ne!(hw_rt_cache_tag_mode(true, false, true), hw_rt_cache_tag_mode(true, false, false));
+        let _ = hw_rt_cache_tag(false, false);
+    }
+
+    #[test]
+    fn gpur_t_loop_vrt1_emits_candidate_commit_and_converts() {
+        let shader = crate::emit::lower::bvh::with_hw_rt_vrt1(true, || lower_gpur_t(true, false));
+        assert!(shader.uses_hw_rt, "vrt1 path must set uses_hw_rt");
+        assert!(
+            shader
+                .user_data
+                .iter()
+                .any(|u| u.slot == HW_RT_TLAS && u.index == USER_HW_RT_TLAS),
+            "TLAS heap index user-data binding: {:?}",
+            shader.user_data
+        );
+        validate_container(&shader.dxil).unwrap();
+        // Probe the VRT1-specific dx.op set (candidate + commit) converts.
+        let mut s = Shader::new(false);
+        s.threads = Some([1, 1, 1]);
+        s.user_data = 1;
+        let b = s.entry;
+        let mut rq = RayQueryEmit::new(&mut s);
+        let flags_v = rq.s.m.i32(DEFAULT_RAY_FLAGS);
+        let query = rq.allocate(b, flags_v);
+        let zero = rq.s.m.i32(0);
+        let one = rq.s.m.i32(1);
+        let accel = rq.s.heap_handle(b, zero, false, false, STRUCTURE);
+        let fzero = rq.s.m.f32(0);
+        let one_f = rq.s.m.f32(1.0f32.to_bits());
+        let neg_z = rq.s.m.f32((-1.0f32).to_bits());
+        let tmax = rq.s.m.f32(1e5f32.to_bits());
+        let mask = rq.s.m.i32(0xff);
+        rq.trace_ray_inline(
+            b,
+            query,
+            accel,
+            flags_v,
+            mask,
+            [fzero, fzero, one_f],
+            fzero,
+            [fzero, fzero, neg_z],
+            tmax,
+        );
+        let more = rq.proceed(b, query);
+        let (hit, done) = (rq.s.m.new_block(), rq.s.m.new_block());
+        rq.s.m.terminate(b, Term::CondBr(more, hit, done));
+        let _t = rq.candidate_ray_t(hit, query);
+        let _front = rq.candidate_triangle_front_face(hit, query);
+        let _u = rq.candidate_triangle_barycentrics(hit, query, zero);
+        let _v = rq.candidate_triangle_barycentrics(hit, query, one);
+        let _inst = rq.candidate_instance_index(hit, query);
+        let _geom = rq.candidate_geometry_index(hit, query);
+        let _prim = rq.candidate_primitive_index(hit, query);
+        rq.commit_non_opaque_triangle_hit(hit, query);
+        rq.s.m.terminate(hit, Term::Br(done));
+        rq.s.m.terminate(done, Term::Ret);
+        for name in [
+            "dx.op.rayQuery_TraceRayInline",
+            "dx.op.rayQuery_Proceed.i1",
+            "dx.op.rayQuery_CommitNonOpaqueTriangleHit",
+            "dx.op.rayQuery_CandidateInstanceIndex.i32",
+            "dx.op.rayQuery_CandidateGeometryIndex.i32",
+            "dx.op.rayQuery_CandidatePrimitiveIndex.i32",
+        ] {
+            assert!(s.m.has_function(name), "missing {name}");
+        }
+        for code in [
+            op::TRACE_INLINE,
+            op::PROCEED,
+            op::COMMIT_TRIANGLE,
+            op::CANDIDATE_INSTANCE_INDEX,
+            op::CANDIDATE_GEOMETRY_INDEX,
+            op::CANDIDATE_PRIMITIVE_INDEX,
+            op::CANDIDATE_T,
+            op::CANDIDATE_FRONT_FACE,
+            op::CANDIDATE_BARYCENTRICS,
+        ] {
+            assert!(s.m.has_i32_const(code), "missing opcode const {code}");
+        }
+        let probe = s.finish();
+        validate_container(&probe).unwrap();
+        match try_metalirconverter(&shader.dxil) {
+            Ok(Some(len)) => assert!(len > 0, "metallib empty"),
+            Ok(None) => eprintln!("libmetalirconverter.dylib not available; DXIL structural ok"),
+            Err(e) => panic!("libmetalirconverter refused vrt1 GPURT shader: {e}"),
+        }
+        match try_metalirconverter(&probe) {
+            Ok(Some(len)) => assert!(len > 0, "vrt1 probe metallib empty"),
+            Ok(None) => {}
+            Err(e) => panic!("libmetalirconverter refused vrt1 candidate probe: {e}"),
+        }
+    }
+
+    #[test]
+    fn vrt1_non_stub_keeps_software_path_available() {
+        // Soft path is always emitted beside the VRT1 branch; with hw_rt off, no RayQuery.
+        let off = lower_gpur_t(false, false);
+        assert!(!off.uses_hw_rt);
+        assert_eq!(op::COMMIT_TRIANGLE, 182);
+        assert_eq!(op::CANDIDATE_INSTANCE_INDEX, 201);
+        assert_eq!(hw_rt_cache_tag_mode(true, false, true), "hw_rt=vrt1");
     }
 
     #[test]

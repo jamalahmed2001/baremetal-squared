@@ -119,6 +119,7 @@ impl Module {
                         Op::Gep(t, value(p), idx.into_iter().map(value).collect())
                     }
                     Op::Load(p) => Op::Load(value(p)),
+                    Op::Alloca(t, n) => Op::Alloca(t, value(n)),
                     Op::Store(p, v) => Op::Store(value(p), value(v)),
                     Op::AtomicRmw(op, p, v) => Op::AtomicRmw(op, value(p), value(v)),
                     Op::CmpXchg(p, a, b) => Op::CmpXchg(value(p), value(a), value(b)),

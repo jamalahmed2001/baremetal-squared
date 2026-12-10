@@ -488,12 +488,21 @@ pub const HW_RT_TLAS: u8 = u8::MAX - 3;
 /// [`UserData::index`] that holds the TLAS heap index for [`HW_RT_TLAS`].
 pub const USER_HW_RT_TLAS: u32 = 0x120;
 
-/// Cache-key tag for `BAREMETAL_HW_RT` modes so `0` / `1` / `safe` never collide.
+/// Cache-key tag for `BAREMETAL_HW_RT` modes so `0` / `1` / `safe` / `vrt1` never collide.
 pub fn hw_rt_cache_tag(hw_rt: bool, safe: bool) -> &'static str {
-    match (hw_rt, safe) {
-        (false, _) => "hw_rt=0",
-        (true, false) => "hw_rt=1",
-        (true, true) => "hw_rt=safe",
+    hw_rt_cache_tag_mode(hw_rt, safe, lower::bvh::hw_rt_vrt1_env())
+}
+
+/// Cache-key tag with an explicit `vrt1` flag (tests; avoids reading the process env).
+pub fn hw_rt_cache_tag_mode(hw_rt: bool, safe: bool, vrt1: bool) -> &'static str {
+    if hw_rt && vrt1 {
+        "hw_rt=vrt1"
+    } else {
+        match (hw_rt, safe) {
+            (false, _) => "hw_rt=0",
+            (true, false) => "hw_rt=1",
+            (true, true) => "hw_rt=safe",
+        }
     }
 }
 
@@ -579,8 +588,9 @@ pub struct Options {
     pub bvh_no_hit: bool,
     /// Lower recognized RDNA2 GPURT `image_bvh*_intersect_ray` traversal loops with DXIL
     /// `RayQuery` / `TraceRayInline` instead of the software node test (`lower/bvh.rs`).
-    /// Off by default (`BAREMETAL_HW_RT=0`); `=1` is full/legacy. Part of the shader cache key.
-    /// Use [`hw_rt_cache_tag`] with safe-site TLS/`BAREMETAL_HW_RT=safe` so `0`/`1`/`safe` never collide.
+    /// Off by default (`BAREMETAL_HW_RT=0`); `=1` is full/legacy; `=safe`/`2` visibility walks;
+    /// `=vrt1`/`3` is the console-accurate VRT1 structure-image lift. Part of the shader cache key.
+    /// Use [`hw_rt_cache_tag`] so `0`/`1`/`safe`/`vrt1` never collide.
     pub hw_rt: bool,
     /// Synthesize an occluder for shadow-ray programs when the BVH builder is suppressed.
     pub shadow_occlusion: bool,

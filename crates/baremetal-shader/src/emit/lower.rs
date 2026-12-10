@@ -894,6 +894,7 @@ struct Lower<'a> {
     hw_rt_query: Option<V>,
     /// TLAS acceleration-structure heap handle.
     hw_rt_accel: Option<V>,
+    /// VRT1 lift state cell (DONE / WAITS / TRIANGLE marker).
     /// Set when a site used the hardware path.
     uses_hw_rt: bool,
     lds_bounds: bool,
@@ -2031,8 +2032,12 @@ impl<'a> Lower<'a> {
         // A half at a dword's last byte: the next page's view for the next dword, where that
         // lies on the next 64 KiB page (#5).
         let mut half_tail = None;
+        let mut vrt1_addr = None;
         let (h, off) = if a.param == MEMORY {
             let (lo, hi) = self.global_address(inst)?;
+            if self.uses_hw_rt && crate::emit::lower::bvh::hw_rt_vrt1_env() && sub.is_none() {
+                vrt1_addr = Some((lo, hi));
+            }
             tail = self.memory_tail(lo, hi, bytes, false);
             if half {
                 let not3 = self.s.m.i32(!3);
@@ -2094,11 +2099,16 @@ impl<'a> Lower<'a> {
         };
         // `BAREMETAL_SHADER_OPT` bit 64: the dwords of the load four a call.
         if let (None, Some(h), true) = (sub, h, n > 1 && shader_opt::on(shader_opt::WIDE_LOADS)) {
-            for (k, x) in self.wide_dwords(h, off, n, tail).into_iter().enumerate() {
+            let mut words: Vec<V> = self.wide_dwords(h, off, n, tail);
+            if let Some((lo, hi)) = vrt1_addr {
+                words = self.vrt1_triangle_loads(lo, hi, words, guard);
+            }
+            for (k, x) in words.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
         }
+        let mut words = Vec::with_capacity(n as usize);
         for k in 0..n {
             let x = match sub {
                 None => {
@@ -2136,6 +2146,12 @@ impl<'a> Lower<'a> {
                         .bin(c, if signed { Bin::AShr } else { Bin::LShr }, x, left)
                 }
             };
+            words.push(x);
+        }
+        if let Some((lo, hi)) = vrt1_addr {
+            words = self.vrt1_triangle_loads(lo, hi, words, guard);
+        }
+        for (k, x) in words.into_iter().enumerate() {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
