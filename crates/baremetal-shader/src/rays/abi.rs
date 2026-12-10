@@ -85,6 +85,29 @@ pub const fn instance_pointer(index: u32) -> u32 {
 /// 64-bit form (the pointer is absolute).
 pub const DESCRIPTOR: [u32; 4] = [0, 0x8000_0000, 0xffff_ffff, 0x8900_03ff];
 
+/// `base = (word0 | (word1 & 0xff) << 32) << 8` plus `(pointer >> 3) << 6`.
+/// 64-bit form: `word0 = 0`, address folded into the pointer.
+pub const fn node_address(word0: u32, word1: u32, pointer: u64) -> u64 {
+    let base = ((word1 as u64 & 0xff) << 32 | word0 as u64) << 8;
+    base.wrapping_add((pointer >> 3) << 6)
+}
+
+/// Absolute 64-bit pointer for a relative child of 256-aligned `image`.
+pub const fn absolute_pointer(image: u64, relative: u32) -> u64 {
+    (image >> 3) + relative as u64
+}
+
+/// Stub VA for a VRT1-aligned node (`IMAGE_ROOT` low 0 / `TRIANGLE` low 0x40).
+/// `None` otherwise — never use bare `base + STUB` when base may be 0.
+pub const fn stub_addr(node_addr: u64) -> Option<u64> {
+    let back = match node_addr & 0xff {
+        0 => (IMAGE_ROOT - STUB) as u64,
+        b if b == (TRIANGLE & 0xff) as u64 => (TRIANGLE - STUB) as u64,
+        _ => return None,
+    };
+    Some(node_addr.wrapping_sub(back))
+}
+
 /// The four dwords at bytes 48..64 of the given triangle node (C5): the
 /// geometry index over the opaque bit (`D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE`,
 /// which the title's code reads: an opaque triangle is accepted without its

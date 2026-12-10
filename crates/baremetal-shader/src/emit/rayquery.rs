@@ -716,7 +716,7 @@ mod tests {
         w
     }
 
-    fn lower_gpur_t(hw_rt: bool, hw_rt_safe: bool) -> HostShader {
+    fn lower_gpur_t(hw_rt: bool, hw_rt_safe: bool) -> (HostShader, u32) {
         let words = gpur_t_loop_words();
         let native = NativeProgram {
             stage: HwStage::Cs,
@@ -815,30 +815,34 @@ mod tests {
             )
         })
         .expect("lower");
-        HostShader {
-            stage: HwStage::Cs,
-            dxil: lowered.dxil,
-            user_data: lowered.user_data,
-            samplers: lowered.samplers,
-            static_samplers: Vec::new(),
-            root_cbvs: lowered.root_cbvs,
-            root_srvs: lowered.root_srvs,
-            root_uavs: lowered.root_uavs,
-            memory: lowered.memory,
-            memory_writes: lowered.memory_writes,
-            view_addresses: lowered.view_addresses,
-            heap: lowered.heap,
-            heap_writes: lowered.heap_writes,
-            view_marks: lowered.view_marks,
-            splits: Vec::new(),
-            table_entries: lowered.table_entries,
-            uses_hw_rt: lowered.uses_hw_rt,
-        }
+        let nonuniform = lowered.nonuniform_handles;
+        (
+            HostShader {
+                stage: HwStage::Cs,
+                dxil: lowered.dxil,
+                user_data: lowered.user_data,
+                samplers: lowered.samplers,
+                static_samplers: Vec::new(),
+                root_cbvs: lowered.root_cbvs,
+                root_srvs: lowered.root_srvs,
+                root_uavs: lowered.root_uavs,
+                memory: lowered.memory,
+                memory_writes: lowered.memory_writes,
+                view_addresses: lowered.view_addresses,
+                heap: lowered.heap,
+                heap_writes: lowered.heap_writes,
+                view_marks: lowered.view_marks,
+                splits: Vec::new(),
+                table_entries: lowered.table_entries,
+                uses_hw_rt: lowered.uses_hw_rt,
+            },
+            nonuniform,
+        )
     }
 
     #[test]
     fn gpur_t_loop_hw_rt_emits_rayquery_and_converts() {
-        let shader = lower_gpur_t(true, false);
+        let (shader, _) = lower_gpur_t(true, false);
         assert!(shader.uses_hw_rt, "hw_rt path must set uses_hw_rt");
         assert!(shader.heap, "TLAS comes from the resource heap");
         assert!(
@@ -859,7 +863,7 @@ mod tests {
 
     #[test]
     fn gpur_t_loop_hw_rt_off_keeps_software_bvh() {
-        let shader = lower_gpur_t(false, false);
+        let (shader, _) = lower_gpur_t(false, false);
         assert!(!shader.uses_hw_rt);
         assert!(
             !shader.user_data.iter().any(|u| u.slot == HW_RT_TLAS),
@@ -881,8 +885,13 @@ mod tests {
 
     #[test]
     fn gpur_t_loop_vrt1_emits_candidate_commit_and_converts() {
-        let shader = crate::emit::lower::bvh::with_hw_rt_vrt1(true, || lower_gpur_t(true, false));
+        let (shader, nonuniform) =
+            crate::emit::lower::bvh::with_hw_rt_vrt1(true, || lower_gpur_t(true, false));
         assert!(shader.uses_hw_rt, "vrt1 path must set uses_hw_rt");
+        assert!(
+            nonuniform >= 1,
+            "VRT1 heap_handle must pass non_uniform=true (metalx/main)"
+        );
         assert!(
             shader
                 .user_data
@@ -972,7 +981,7 @@ mod tests {
     #[test]
     fn vrt1_non_stub_keeps_software_path_available() {
         // Soft path is always emitted beside the VRT1 branch; with hw_rt off, no RayQuery.
-        let off = lower_gpur_t(false, false);
+        let (off, _) = lower_gpur_t(false, false);
         assert!(!off.uses_hw_rt);
         assert_eq!(op::COMMIT_TRIANGLE, 182);
         assert_eq!(op::CANDIDATE_INSTANCE_INDEX, 201);
@@ -982,7 +991,7 @@ mod tests {
     #[test]
     fn hw_rt_safe_rejects_gpur_t_loop_with_buffer_store() {
         // gpur_t_loop_words stores the hit record inside the loop → not a pure visibility walk.
-        let shader = lower_gpur_t(true, true);
+        let (shader, _) = lower_gpur_t(true, true);
         assert!(
             !shader.uses_hw_rt,
             "BAREMETAL_HW_RT=safe must leave GI/store loops on software BVH"

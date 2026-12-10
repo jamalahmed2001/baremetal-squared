@@ -182,10 +182,9 @@ enum Nodes {
     Raw(V),
 }
 
-/// Structure image base for VRT1 stub / instance-flag loads.
 #[derive(Clone, Copy)]
 enum ImageBase {
-    Raw(V),
+    Raw,
     Buffer(V),
 }
 
@@ -412,7 +411,7 @@ impl Lower<'_> {
                         let at64 = wide64(self, at, zero);
                         (
                             Nodes::Raw(self.s.m.bin(c, Bin::Add, base, at64)),
-                            ImageBase::Raw(base),
+                            ImageBase::Raw,
                         )
                     }
                     None => {
@@ -443,7 +442,7 @@ impl Lower<'_> {
                 let off = self.s.m.bin(c, Bin::Shl, ptr, k3);
                 (
                     Nodes::Raw(self.s.m.bin(c, Bin::Add, base, off)),
-                    ImageBase::Raw(base),
+                    ImageBase::Raw,
                 )
             }
         };
@@ -454,18 +453,39 @@ impl Lower<'_> {
             self.s.m.new_block(),
         );
 
-        // Stub at +0x40; branch from raw_load's end block (memory may split cur).
-        let stub_words = match image_base {
-            ImageBase::Raw(base) => {
+        // Stub from node_addr (not base+STUB): 64-bit base may be 0.
+        let stub_words = match (&nodes, image_base) {
+            (Nodes::Raw(node_addr), ImageBase::Raw) => {
                 let c = self.cur;
-                let off = self.s.m.int_const(i64t, i64::from(abi::STUB));
-                let stub_addr = self.s.m.bin(c, Bin::Add, base, off);
+                let page = self.s.m.int_const(i64t, 0xff);
+                let low_byte = self.s.m.bin(c, Bin::And, *node_addr, page);
+                let zero64 = self.s.m.int_const(i64t, 0);
+                let tri_align = self.s.m.int_const(i64t, i64::from(abi::TRIANGLE & 0xff));
+                let aligned_box = self.s.m.cmp(c, pred::EQ, low_byte, zero64);
+                let aligned_tri = self.s.m.cmp(c, pred::EQ, low_byte, tri_align);
+                let aligned = self.s.m.bin(c, Bin::Or, aligned_box, aligned_tri);
+                let stub_bb = self.s.m.new_block();
+                self.s
+                    .m
+                    .terminate(c, Term::CondBr(aligned, stub_bb, soft_bb));
+                self.cur = stub_bb;
+                let back_box =
+                    self.s
+                        .m
+                        .int_const(i64t, -i64::from(abi::IMAGE_ROOT - abi::STUB));
+                let back_tri = self
+                    .s
+                    .m
+                    .int_const(i64t, -i64::from(abi::TRIANGLE - abi::STUB));
+                let back = self.s.m.select(stub_bb, aligned_tri, back_tri, back_box);
+                let stub_addr = self.s.m.bin(stub_bb, Bin::Add, *node_addr, back);
                 self.raw_load(stub_addr, 0, 2)?
             }
-            ImageBase::Buffer(h) => {
+            (_, ImageBase::Buffer(h)) => {
                 let zero_off = self.s.m.i32(0);
                 self.node_dwords(&Nodes::Buffer(h, zero_off), abi::STUB / 4, 2)?
             }
+            (Nodes::Buffer(..), ImageBase::Raw) => unreachable!("raw image base needs raw node"),
         };
         let stub_end = self.cur;
         let (magic, slot) = (stub_words[0], stub_words[1]);
@@ -549,7 +569,7 @@ impl Lower<'_> {
                 dword: 0,
             });
             let index = self.s.m.bin(top_bb, Bin::Add, base_idx, slot);
-            let accel = self.s.heap_handle(top_bb, index, false, false, STRUCTURE);
+            let accel = self.s.heap_handle(top_bb, index, false, true, STRUCTURE);
             self.heap[0] = true;
             let flags_v = self.s.m.i32(rayquery::DEFAULT_RAY_FLAGS);
             let mask = self.s.m.i32(0xff);
