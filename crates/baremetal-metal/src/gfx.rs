@@ -743,6 +743,8 @@ pub struct Texture {
     /// Fitted format/type/mip/slice views. A view retains the Metal parent; that parent does
     /// not retain the view. Heap entries retain views independently when this cache is cleared.
     views: RefCell<FastMap<TextureViewKey, TextureObject>>,
+    /// `BAREMETAL_METAL_RT_LAZY_USAGE`: made without ShaderWrite / PixelFormatView; promote on need.
+    lazy_usage: Cell<bool>,
 }
 
 /// Thread-safe handle for off-lock `MTLTexture::replaceRegion` uploads.
@@ -993,6 +995,102 @@ impl Metal {
         self.stage_queue.get_or_init(|| self.dev.newCommandQueue()).as_deref()
     }
 
+    /// Promote a lazy colour RT to include `need` (ShaderWrite and/or PixelFormatView), blitting
+    /// every level/slice so texels are preserved. No-op when the live texture already has `need`.
+    pub(crate) fn ensure_texture_usage(&self, t: &Texture, need: MTLTextureUsage) -> Result<(), String> {
+        if t.tex.usage().contains(need) {
+            if need.intersects(MTLTextureUsage::ShaderWrite | MTLTextureUsage::PixelFormatView) {
+                t.lazy_usage.set(false);
+            }
+            return Ok(());
+        }
+        if !t.lazy_usage.get() {
+            return Err(format!(
+                "texture usage {:?} missing and texture is not a lazy RT candidate",
+                need
+            ));
+        }
+        self.promote_lazy_texture(t, need)
+    }
+
+    fn promote_lazy_texture(&self, t: &Texture, need: MTLTextureUsage) -> Result<(), String> {
+        let old = t.tex.clone();
+        if old.sampleCount() != 1 || old.buffer().is_some() {
+            return Err("lazy RT promotion refuses multisample or buffer-backed textures".into());
+        }
+        let td = MTLTextureDescriptor::new();
+        td.setTextureType(old.textureType());
+        td.setPixelFormat(old.pixelFormat());
+        // SAFETY: sizes copied from a live texture Metal already accepted.
+        unsafe {
+            td.setWidth(old.width());
+            td.setHeight(old.height());
+            td.setDepth(old.depth());
+            td.setArrayLength(old.arrayLength());
+            td.setMipmapLevelCount(old.mipmapLevelCount());
+        }
+        td.setStorageMode(old.storageMode());
+        let usage = old.usage()
+            | need
+            | MTLTextureUsage::ShaderRead
+            | MTLTextureUsage::RenderTarget
+            | MTLTextureUsage::ShaderWrite
+            | MTLTextureUsage::PixelFormatView;
+        td.setUsage(usage);
+        self.apply_texture_hazard(&td);
+        let new = self
+            .dev
+            .newTextureWithDescriptor(&td)
+            .ok_or("lazy RT promotion: newTextureWithDescriptor failed")?;
+        let q = self.dev.newCommandQueue().ok_or("lazy RT promotion: no command queue")?;
+        let cb = q.commandBuffer().ok_or("lazy RT promotion: no command buffer")?;
+        let blit = cb.blitCommandEncoder().ok_or("lazy RT promotion: no blit encoder")?;
+        let levels = old.mipmapLevelCount();
+        let slices = mtl_texture_slices(&old);
+        // SAFETY: same shape; every level/slice exists on both textures.
+        unsafe {
+            for level in 0..levels {
+                let w = (old.width() >> level).max(1);
+                let h = (old.height() >> level).max(1);
+                let d = if old.textureType() == MTLTextureType::Type3D {
+                    (old.depth() >> level).max(1)
+                } else {
+                    1
+                };
+                for slice in 0..slices {
+                    blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                        &old,
+                        slice,
+                        level,
+                        MTLOrigin { x: 0, y: 0, z: 0 },
+                        MTLSize { width: w, height: h, depth: d },
+                        &new,
+                        slice,
+                        level,
+                        MTLOrigin { x: 0, y: 0, z: 0 },
+                    );
+                }
+            }
+        }
+        blit.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        if cb.status() != MTLCommandBufferStatus::Completed {
+            return Err(format!(
+                "lazy RT promotion blit failed: status {:?}",
+                cb.status()
+            ));
+        }
+        // SAFETY: Metal encoding is single-threaded per Texture; `old` holds the prior object.
+        unsafe {
+            let slot = &t.tex as *const Retained<ProtocolObject<dyn MTLTexture>>
+                as *mut Retained<ProtocolObject<dyn MTLTexture>>;
+            drop(std::ptr::replace(slot, new));
+        }
+        t.lazy_usage.set(false);
+        t.views.borrow_mut().clear();
+        Ok(())
+    }
 }
 
 fn upload_texture_raw(
@@ -2900,23 +2998,30 @@ impl ResourceBackend for Metal {
             });
             td.setMipmapLevelCount(d.mips);
         }
-        let omit_format_view = self.minimal_tex_usage
+        let private = self.private_target(d);
+        let lazy = self.rt_lazy_usage
             && d.render_target
             && !d.unordered_access
-            && self.private_target(d)
-            && matches!(
-                d.format,
-                Format::R16Float
-                    | Format::Rg16Float
-                    | Format::Rgba16Float
-                    | Format::R32Float
-                    | Format::Rg32Float
-                    | Format::Rgba32Float
-                    | Format::Rg11b10Float
-                    | Format::Rgb10a2Unorm
-                    | Format::D32Float
-                    | Format::D16Unorm
-            );
+            && !d.format.is_depth()
+            && private;
+        let omit_format_view = lazy
+            || (self.minimal_tex_usage
+                && d.render_target
+                && !d.unordered_access
+                && private
+                && matches!(
+                    d.format,
+                    Format::R16Float
+                        | Format::Rg16Float
+                        | Format::Rgba16Float
+                        | Format::R32Float
+                        | Format::Rg32Float
+                        | Format::Rgba32Float
+                        | Format::Rg11b10Float
+                        | Format::Rgb10a2Unorm
+                        | Format::D32Float
+                        | Format::D16Unorm
+                ));
         let mut usage = MTLTextureUsage::ShaderRead;
         if !omit_format_view {
             usage |= MTLTextureUsage::PixelFormatView;
@@ -2934,8 +3039,9 @@ impl ResourceBackend for Metal {
         if d.render_target {
             usage |= MTLTextureUsage::RenderTarget;
         }
+        // Lazy colour RTs stay without ShaderWrite so TBDR can keep lossless framebuffer compression.
         td.setUsage(usage);
-        td.setStorageMode(if self.private_target(d) {
+        td.setStorageMode(if private {
             MTLStorageMode::Private
         } else {
             MTLStorageMode::Shared
@@ -2946,7 +3052,15 @@ impl ResourceBackend for Metal {
             .newTextureWithDescriptor(&td)
             .ok_or("newTextureWithDescriptor failed")?;
         let staged_upload = !d.render_target && !d.unordered_access && !d.format.is_depth();
-        Ok(Texture { tex, staged_upload, format: d.format, target_layers: 1, present_view: Default::default(), views: Default::default() })
+        Ok(Texture {
+            tex,
+            staged_upload,
+            format: d.format,
+            target_layers: 1,
+            present_view: Default::default(),
+            views: Default::default(),
+            lazy_usage: Cell::new(lazy),
+        })
     }
 
     fn create_texture_view(&self, t: &Texture, v: &ViewDesc) -> Result<Texture, String> {
@@ -2973,18 +3087,22 @@ impl ResourceBackend for Metal {
             return Err(format!("a {:?} view of a {:?} texture", v.format, t.format));
         }
         if format != source && !t.tex.usage().contains(MTLTextureUsage::PixelFormatView) {
-            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                tracing::warn!(
-                    source = ?t.format,
-                    view = ?v.format,
-                    "texture view needs PixelFormatView but the texture was created without it (BAREMETAL_MINIMAL_TEX_USAGE)"
-                );
+            if t.lazy_usage.get() {
+                self.ensure_texture_usage(t, MTLTextureUsage::PixelFormatView)?;
+            } else {
+                static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!(
+                        source = ?t.format,
+                        view = ?v.format,
+                        "texture view needs PixelFormatView but the texture was created without it (BAREMETAL_MINIMAL_TEX_USAGE)"
+                    );
+                }
+                return Err(format!(
+                    "a {:?} view of a {:?} texture needs PixelFormatView",
+                    v.format, t.format
+                ));
             }
-            return Err(format!(
-                "a {:?} view of a {:?} texture needs PixelFormatView",
-                v.format, t.format
-            ));
         }
         // Metal asserts (it does not return nil) on a range past the texture, which a
         // title view asks for over a texture we made with fewer levels or layers (one
@@ -3129,7 +3247,8 @@ impl ResourceBackend for Metal {
             format: title_format,
             target_layers: 1,
             present_view: Default::default(),
-            views: Default::default()
+            views: Default::default(),
+            lazy_usage: Cell::new(false),
         })
     }
 
@@ -3179,7 +3298,8 @@ impl ResourceBackend for Metal {
             format: d.format,
             target_layers: 1,
             present_view: Default::default(),
-            views: Default::default()
+            views: Default::default(),
+            lazy_usage: Cell::new(false),
         })
     }
 
@@ -6719,7 +6839,8 @@ impl Metal {
             format: target.format,
             target_layers: 1,
             present_view: Default::default(),
-            views: Default::default()
+            views: Default::default(),
+            lazy_usage: Cell::new(false),
         };
         self.encode_render::<false>(
             cb,
@@ -10548,6 +10669,50 @@ mod heap_set_tests {
         );
     }
 
+    /// `BAREMETAL_METAL_RT_LAZY_USAGE`: private colour RTs omit ShaderWrite/PixelFormatView; promoting
+    /// for ShaderWrite keeps texels (TBDR lossless compression until the first write need).
+    #[test]
+    fn lazy_usage_omits_shader_write_and_promotes_preserving_pixels() {
+        let mut m = Metal::new().unwrap();
+        m.rt_lazy_usage = true;
+        m.private_targets = 1;
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
+        desc.render_target = true;
+        let t = m.create_texture(&desc).unwrap();
+        assert_eq!(t.tex.storageMode(), MTLStorageMode::Private);
+        assert!(t.lazy_usage.get(), "lazy colour RT is marked for promotion");
+        assert!(
+            !t.tex.usage().contains(MTLTextureUsage::ShaderWrite),
+            "lazy RT omits ShaderWrite"
+        );
+        assert!(
+            !t.tex.usage().contains(MTLTextureUsage::PixelFormatView),
+            "lazy RT omits PixelFormatView"
+        );
+
+        // Seed one texel via a shared staging upload into the private texture.
+        let mut pixels = vec![0u8; 8 * 8 * 4];
+        pixels[0] = 0x11;
+        pixels[1] = 0x22;
+        pixels[2] = 0x33;
+        pixels[3] = 0x44;
+        m.upload_texture(&t, 0, 0, &pixels, 8 * 4, 8 * 8 * 4);
+
+        m.ensure_texture_usage(&t, MTLTextureUsage::ShaderWrite).unwrap();
+        assert!(!t.lazy_usage.get(), "promotion clears the lazy flag");
+        assert!(
+            t.tex.usage().contains(MTLTextureUsage::ShaderWrite),
+            "promoted texture has ShaderWrite"
+        );
+        assert!(
+            t.tex.usage().contains(MTLTextureUsage::PixelFormatView),
+            "promoted texture has PixelFormatView"
+        );
+
+        let mut out = vec![0u8; 8 * 8 * 4];
+        m.read_texture(&t, 0, 0, &mut out, 8 * 4, 8 * 8 * 4);
+        assert_eq!(&out[..4], &[0x11, 0x22, 0x33, 0x44], "promotion preserves pixel contents");
+    }
 
     #[test]
     fn tracked_title_wrap_stays_off_pool_set_and_signals_deallocator_after_heap_and_gpu_finish() {

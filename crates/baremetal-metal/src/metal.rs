@@ -122,6 +122,8 @@ pub struct Metal {
     pub(crate) private_targets: usize,
     /// `BAREMETAL_MINIMAL_TEX_USAGE=1`: omit `PixelFormatView` on private float/depth RTs that never need cross-format views.
     pub(crate) minimal_tex_usage: bool,
+    /// `BAREMETAL_METAL_RT_LAZY_USAGE=1`: private colour RTs omit ShaderWrite + PixelFormatView until needed.
+    pub(crate) rt_lazy_usage: bool,
     /// Dedicated queue for CPU staging blits to/from private render targets.
     pub(crate) stage_queue: std::cell::OnceCell<Option<Retained<ProtocolObject<dyn MTLCommandQueue>>>>,
     /// `BAREMETAL_SIDE_QUEUE` (#745 C5.1): hex hashes of compute programs moved to a second queue.
@@ -792,11 +794,18 @@ impl Metal {
             && pool_sets
             && baremetal_core::env_on("BAREMETAL_AUX_RESIDENCY_SET");
         let minimal_tex_usage = baremetal_core::env_on("BAREMETAL_MINIMAL_TEX_USAGE");
+        let rt_lazy_usage = {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| std::env::var("BAREMETAL_METAL_RT_LAZY_USAGE").as_deref() == Ok("1"))
+        };
         if aux_residency {
             tracing::info!("metal: stable host buffers join an aux residency set on the queues (BAREMETAL_AUX_RESIDENCY_SET)");
         }
         if minimal_tex_usage {
             tracing::info!("metal: private float/depth render targets omit PixelFormatView (BAREMETAL_MINIMAL_TEX_USAGE)");
+        }
+        if rt_lazy_usage {
+            tracing::info!("metal: private colour render targets omit ShaderWrite/PixelFormatView until promoted (BAREMETAL_METAL_RT_LAZY_USAGE)");
         }
         Ok(Metal {
             dev,
@@ -866,6 +875,7 @@ impl Metal {
             texbuf_window,
             private_targets: private_targets(),
             minimal_tex_usage,
+            rt_lazy_usage,
             stage_queue: Default::default(),
             side_programs: side_programs(),
             sides: Default::default(),

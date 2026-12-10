@@ -10,6 +10,7 @@ use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLSamplerState};
+use std::cell::Cell;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -718,6 +719,7 @@ impl Texture {
             target_layers: self.target_layers,
             present_view: Default::default(),
             views: Default::default(),
+            lazy_usage: Cell::new(self.lazy_usage.get()),
         }
     }
 }
