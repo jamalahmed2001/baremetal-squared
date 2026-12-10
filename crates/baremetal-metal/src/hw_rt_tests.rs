@@ -544,6 +544,7 @@ fn hw_rt_chained_blas_alias_survives_root_eviction_on_apple9() {
     cache
         .ensure_tlas(&queue, 0xD000, 1, &instances)
         .expect("TLAS via chained alias C");
+    cache.flush_pending_builds();
     let (bound, children) = {
         let key = cache.latest_top.expect("latest");
         let tlas = cache.top.get(&key).expect("tlas");
@@ -612,6 +613,129 @@ kernel void hw_rt_alias(instance_acceleration_structure accel [[buffer(0)]],
     let words = unsafe { std::slice::from_raw_parts(out.contents().as_ptr().cast::<u32>(), 2) };
     assert_eq!(words[0], 7, "chained alias C must still hit on Apple9 RT cores");
     assert_eq!(words[1], 1.0f32.to_bits());
+}
+
+#[test]
+fn hw_rt_batched_async_blas_tlas_rayquery_hits_on_apple9() {
+    let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+        return;
+    };
+    let queue = metal.dev.newCommandQueue().unwrap();
+    if !metal.dev.supportsFamily(MTLGPUFamily::Apple9) || !metal.dev.supportsRaytracing() {
+        eprintln!("hardware ray tracing requires Apple9 or later");
+        return;
+    }
+    let (vbuf_a, ibuf_a) = unit_quad_buffers(&metal);
+    let (vbuf_b, ibuf_b) = unit_quad_buffers(&metal);
+    let geom_a = live_quad(&vbuf_a, &ibuf_a);
+    let geom_b = live_quad(&vbuf_b, &ibuf_b);
+
+    let (bound, children) = {
+        let mut cache = metal.bvh_metal.borrow_mut();
+        cache
+            .ensure_blas(&queue, 0xB100, 1, &[geom_a])
+            .expect("batched BLAS A");
+        assert!(
+            cache.has_pending_builds(),
+            "BLAS A must stay on the open batched CB (no sync wait)"
+        );
+        cache
+            .ensure_blas(&queue, 0xB200, 2, &[geom_b])
+            .expect("batched BLAS B");
+        assert!(
+            cache.has_pending_builds(),
+            "0 sync waits between BLASes; still one pending CB"
+        );
+        let instances = [
+            identity_instance(7, 0xB100, 0.0),
+            identity_instance(9, 0xB200, 3.0),
+        ];
+        cache
+            .ensure_tlas(&queue, 0xC000, 3, &instances)
+            .expect("batched TLAS");
+        assert!(cache.has_pending_builds(), "TLAS joins the same batched CB");
+        // Single flush before any RayQuery CB on this queue (no waitUntilCompleted).
+        cache.flush_pending_builds();
+        assert!(!cache.has_pending_builds());
+        let key = cache.latest_top.expect("latest TLAS");
+        let tlas = cache.top.get(&key).expect("tlas");
+        (tlas.structure.clone(), tlas.children.clone())
+    };
+
+    let shader = NSString::from_str(
+        r#"
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace raytracing;
+kernel void hw_rt_batched(instance_acceleration_structure accel [[buffer(0)]],
+                          device uint *out [[buffer(1)]],
+                          uint id [[thread_position_in_grid]]) {
+    float xs[3] = {0.25f, 3.25f, 10.0f};
+    ray r;
+    r.origin = float3(xs[id], 0.25f, 1.0f);
+    r.direction = float3(0, 0, -1);
+    r.min_distance = 0.0f;
+    r.max_distance = 10.0f;
+    intersector<triangle_data, instancing> tester;
+    auto hit = tester.intersect(r, accel);
+    out[id * 2] = hit.type == intersection_type::triangle ? hit.user_instance_id : 0xffffffffu;
+    out[id * 2 + 1] = as_type<uint>(hit.distance);
+}
+"#,
+    );
+    let lib = metal
+        .dev
+        .newLibraryWithSource_options_error(&shader, None)
+        .unwrap();
+    let function = lib
+        .newFunctionWithName(&NSString::from_str("hw_rt_batched"))
+        .unwrap();
+    let pso = metal
+        .dev
+        .newComputePipelineStateWithFunction_error(&function)
+        .unwrap();
+    let out = metal
+        .dev
+        .newBufferWithLength_options(24, MTLResourceOptions::StorageModeShared)
+        .unwrap();
+    let cb = queue.commandBuffer().unwrap();
+    let encoder = cb.computeCommandEncoder().unwrap();
+    encoder.setComputePipelineState(&pso);
+    // SAFETY: bindings match the kernel; same queue as the flushed AS builds.
+    unsafe {
+        encoder.setAccelerationStructure_atBufferIndex(Some(&bound), 0);
+        encoder.setBuffer_offset_atIndex(Some(&out), 0, 1);
+    }
+    for child in &children {
+        encoder.useResource_usage(ProtocolObject::from_ref(&**child), MTLResourceUsage::Read);
+    }
+    encoder.useResource_usage(ProtocolObject::from_ref(&*bound), MTLResourceUsage::Read);
+    let size = MTLSize {
+        width: 3,
+        height: 1,
+        depth: 1,
+    };
+    encoder.dispatchThreads_threadsPerThreadgroup(size, size);
+    encoder.endEncoding();
+    cb.commit();
+    cb.waitUntilCompleted();
+    assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "{:?}", cb.error());
+    // SAFETY: GPU finished; six u32 results.
+    let words = unsafe { std::slice::from_raw_parts(out.contents().as_ptr().cast::<u32>(), 6) };
+    assert_eq!(words[0], 7, "batched instance A InstanceID");
+    assert_eq!(words[1], 1.0f32.to_bits(), "batched instance A RayT");
+    assert_eq!(words[2], 9, "batched instance B InstanceID");
+    assert_eq!(words[3], 1.0f32.to_bits(), "batched instance B RayT");
+    assert_eq!(words[4], INVALID, "miss InstanceID");
+    println!(
+        "hw_rt batched async hits: InstanceID=[{}, {}, miss] RayT=[{}, {}, {}]",
+        words[0],
+        words[2],
+        f32::from_bits(words[1]),
+        f32::from_bits(words[3]),
+        f32::from_bits(words[5]),
+    );
 }
 
 #[test]

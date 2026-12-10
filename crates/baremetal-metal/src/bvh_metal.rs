@@ -3,7 +3,7 @@
 use crate::bvh_decode::{self, Instance, Mode, POINTER_BITS, Snapshot};
 pub use crate::bvh_decode::Fallback;
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_foundation::NSArray;
 use objc2_metal::*;
 use std::collections::HashMap;
@@ -15,6 +15,9 @@ use std::time::Instant;
 /// GTA VI records ~10k BLASes; 2,048 was far too small (`missed_blas` in the tens of thousands).
 const MAX_LIVE_BLAS: usize = 8192;
 
+/// Upper bound for the reusable private AS build scratch buffer (grows on demand up to this).
+const MAX_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
+
 /// `IRRaytracingAccelerationStructureGPUHeader` (metal_irconverter_runtime.h / MetalX C4).
 pub(crate) const IR_AS_HEADER_BYTES: usize = 64;
 /// Zeroed `contribution[]` room after the header (covers the live 2,304-instance world TLAS).
@@ -25,6 +28,8 @@ type CommandQueue = ProtocolObject<dyn MTLCommandQueue>;
 type Device = ProtocolObject<dyn MTLDevice>;
 type AccelerationStructure = Retained<ProtocolObject<dyn MTLAccelerationStructure>>;
 type SharedBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+type CommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
+type AccelEncoder = Retained<ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>>;
 
 /// Pack MetalX's `IRRaytracingAccelerationStructureGPUHeader`.
 pub(crate) fn ir_as_slot_header(resource_id: u64, contributions_va: u64) -> [u8; IR_AS_HEADER_BYTES] {
@@ -64,6 +69,7 @@ fn upload<T>(
     .ok_or(Fallback::MetalBuildFailed)
 }
 
+/// Synchronous one-shot build (standalone [`BvhBuilder`] / unit tests). Allocates a fresh scratch.
 fn finish(
     queue: &CommandQueue,
     dev: &Device,
@@ -75,7 +81,7 @@ fn finish(
         .ok_or(Fallback::MetalBuildFailed)?;
     let scratch = dev
         .newBufferWithLength_options(
-            sizes.buildScratchBufferSize,
+            sizes.buildScratchBufferSize.max(1),
             MTLResourceOptions::StorageModePrivate,
         )
         .ok_or(Fallback::MetalBuildFailed)?;
@@ -247,11 +253,26 @@ pub struct BvhMetalCache {
     /// 64 B IR AS header + zeroed contribution[] (MSC STRUCTURE heap entry points here).
     ir_as_header: Option<SharedBuffer>,
     ir_as_header_rid: u64,
+    /// Reusable private scratch for batched live AS builds (grown on demand, capped).
+    scratch: Option<SharedBuffer>,
+    /// Open batched AS-build command buffer (committed by [`Self::flush_pending_builds`]).
+    pending_cb: Option<CommandBuffer>,
+    pending_encoder: Option<AccelEncoder>,
+    /// Queue pointer the pending CB was created on (flush if a different queue arrives).
+    pending_queue: usize,
+    /// Descriptors / upload buffers retained until the pending CB is committed.
+    pending_hold: Vec<Retained<AnyObject>>,
     built: u64,
     cached: u64,
     fallback_reason: Option<Fallback>,
     fallback_counts: HashMap<Fallback, u64>,
     last_summary: Option<Instant>,
+}
+
+impl Drop for BvhMetalCache {
+    fn drop(&mut self) {
+        self.flush_pending_builds();
+    }
 }
 
 impl BvhMetalCache {
@@ -267,9 +288,89 @@ impl BvhMetalCache {
         self.fallback_reason
     }
 
+    /// Whether a batched AS-build command buffer is open (tests: no sync between BLASes).
+    pub fn has_pending_builds(&self) -> bool {
+        self.pending_cb.is_some()
+    }
+
+    /// Commit batched live AS builds (async; no `waitUntilCompleted`). Same-queue CBs see them done.
+    pub fn flush_pending_builds(&mut self) {
+        if let Some(encoder) = self.pending_encoder.take() {
+            encoder.endEncoding();
+        }
+        if let Some(cb) = self.pending_cb.take() {
+            cb.commit();
+        }
+        self.pending_queue = 0;
+        self.pending_hold.clear();
+    }
+
     fn note_fallback(&mut self, reason: Fallback) {
         self.fallback_reason = Some(reason);
         *self.fallback_counts.entry(reason).or_default() += 1;
+    }
+
+    fn ensure_scratch(
+        &mut self,
+        dev: &Device,
+        need: usize,
+    ) -> Result<&ProtocolObject<dyn MTLBuffer>, Fallback> {
+        let need = need.max(1).min(MAX_SCRATCH_BYTES);
+        let cur = self.scratch.as_ref().map(|b| b.length()).unwrap_or(0);
+        if cur < need {
+            // Growing invalidates in-flight encodes that still reference the old scratch.
+            self.flush_pending_builds();
+            let buf = dev
+                .newBufferWithLength_options(need, MTLResourceOptions::StorageModePrivate)
+                .ok_or(Fallback::MetalBuildFailed)?;
+            self.scratch = Some(buf);
+        }
+        Ok(self.scratch.as_ref().expect("scratch just ensured"))
+    }
+
+    fn pending_encoder_for(
+        &mut self,
+        queue: &CommandQueue,
+    ) -> Result<&ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>, Fallback> {
+        let q = queue as *const CommandQueue as usize;
+        if self.pending_cb.is_some() && self.pending_queue != q {
+            self.flush_pending_builds();
+        }
+        if self.pending_cb.is_none() {
+            let cb = queue.commandBuffer().ok_or(Fallback::MetalBuildFailed)?;
+            let encoder = cb
+                .accelerationStructureCommandEncoder()
+                .ok_or(Fallback::MetalBuildFailed)?;
+            self.pending_cb = Some(cb);
+            self.pending_encoder = Some(encoder);
+            self.pending_queue = q;
+        }
+        Ok(self
+            .pending_encoder
+            .as_ref()
+            .expect("pending encoder just opened"))
+    }
+
+    fn encode_build(
+        &mut self,
+        queue: &CommandQueue,
+        structure: &ProtocolObject<dyn MTLAccelerationStructure>,
+        desc: &MTLAccelerationStructureDescriptor,
+        hold: Retained<AnyObject>,
+    ) -> Result<(), Fallback> {
+        let dev = queue.device();
+        let sizes = dev.accelerationStructureSizesWithDescriptor(desc);
+        let scratch_len = sizes.buildScratchBufferSize.max(1);
+        self.ensure_scratch(&dev, scratch_len)?;
+        let scratch = self.scratch.as_ref().expect("scratch ensured").clone();
+        {
+            let encoder = self.pending_encoder_for(queue)?;
+            encoder.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(
+                structure, desc, &scratch, 0,
+            );
+        }
+        self.pending_hold.push(hold);
+        Ok(())
     }
 
     /// Rebuild or reuse a bottom-level structure. No-op cost when the switch is off.
@@ -408,6 +509,8 @@ impl BvhMetalCache {
         &'a mut self,
         queue: &CommandQueue,
     ) -> Result<&'a MetalTlas, Fallback> {
+        // Flush before any shader bind so the TLAS build CB precedes readers on this queue.
+        self.flush_pending_builds();
         if let Some(key) = self.latest_top
             && self.top.contains_key(&key)
         {
@@ -487,7 +590,7 @@ impl BvhMetalCache {
         self.ir_as_header.as_ref()
     }
 
-    /// Build or reuse a BLAS from live title triangle buffers (Stage 4).
+    /// Build or reuse a BLAS from live title triangle buffers (Stage 4; batched, no sync wait).
     pub fn ensure_blas<'a>(
         &'a mut self,
         queue: &CommandQueue,
@@ -508,7 +611,7 @@ impl BvhMetalCache {
         }
         // Fresh geometry build: this VA is a root again (clear any prior alias role).
         self.blas_alias.remove(&guest_va);
-        let bvh = build_live_blas(queue, geometries)?;
+        let bvh = build_live_blas(self, queue, geometries)?;
         self.evict_blas_if_needed();
         self.built += 1;
         self.bottom.insert(key, Rc::new(bvh));
@@ -516,7 +619,7 @@ impl BvhMetalCache {
         Ok(self.bottom.get(&key).expect("just inserted"))
     }
 
-    /// Build a TLAS from live instance descs, map `blas_va` → cached BLAS, publish as latest.
+    /// Build a TLAS from live instance descs (batched); publishes as latest. No sync wait.
     pub fn ensure_tlas(
         &mut self,
         queue: &CommandQueue,
@@ -532,20 +635,26 @@ impl BvhMetalCache {
             self.touch_tlas_blas_refs(instances);
             return Ok(self.top.get(&key).expect("contains"));
         }
-        let bottoms = &self.bottom;
-        let gens = &self.bottom_generation;
-        let aliases = &self.blas_alias;
-        let tlas = build_live_tlas(queue, instances, |blas_va| {
-            let root = resolve_alias(aliases, blas_va);
-            let hash = gens
-                .get(&blas_va)
-                .copied()
-                .or_else(|| gens.get(&root).copied())?;
-            bottoms
-                .get(&(blas_va, hash))
-                .or_else(|| bottoms.get(&(root, hash)))
-                .map(|r| r.as_ref())
-        })?;
+        let tlas = {
+            let bottoms = &self.bottom;
+            let gens = &self.bottom_generation;
+            let aliases = &self.blas_alias;
+            let resolved: Vec<Option<Rc<MetalBvh>>> = instances
+                .iter()
+                .map(|inst| {
+                    let root = resolve_alias(aliases, inst.blas_va);
+                    let hash = gens
+                        .get(&inst.blas_va)
+                        .copied()
+                        .or_else(|| gens.get(&root).copied())?;
+                    bottoms
+                        .get(&(inst.blas_va, hash))
+                        .or_else(|| bottoms.get(&(root, hash)))
+                        .cloned()
+                })
+                .collect();
+            build_live_tlas(self, queue, instances, |i| resolved.get(i).and_then(|o| o.as_deref()))?
+        };
         self.built += 1;
         self.touch_tlas_blas_refs(instances);
         self.set_latest_tlas(guest_va, content_hash, tlas);
@@ -767,6 +876,8 @@ impl crate::metal::Metal {
         &self,
     ) -> Option<(AccelerationStructure, Vec<AccelerationStructure>, SharedBuffer, u64)> {
         let mut cache = self.bvh_metal.borrow_mut();
+        // Commit any batched AS builds before shaders read the TLAS (no GPU wait here).
+        cache.flush_pending_builds();
         let (tlas, children) = if let Some(key) = cache.latest_top
             && let Some(tlas) = cache.top.get(&key)
         {
@@ -838,6 +949,7 @@ fn resolve_alias(aliases: &HashMap<u64, u64>, mut va: u64) -> u64 {
 }
 
 fn build_live_blas(
+    cache: &mut BvhMetalCache,
     queue: &CommandQueue,
     geometries: &[LiveTriangleGeom<'_>],
 ) -> Result<MetalBvh, Fallback> {
@@ -897,7 +1009,13 @@ fn build_live_blas(
         .collect();
     let desc = MTLPrimitiveAccelerationStructureDescriptor::new();
     desc.setGeometryDescriptors(Some(&NSArray::from_slice(&refs)));
-    let structure = finish(queue, &dev, &desc)?;
+    let sizes = dev.accelerationStructureSizesWithDescriptor(&desc);
+    let structure = dev
+        .newAccelerationStructureWithSize(sizes.accelerationStructureSize)
+        .ok_or(Fallback::MetalBuildFailed)?;
+    // SAFETY: descriptor is an NSObject subclass; retained until flush commits the CB.
+    let hold: Retained<AnyObject> = unsafe { Retained::cast_unchecked(desc.clone()) };
+    cache.encode_build(queue, &structure, &desc, hold)?;
     Ok(MetalBvh {
         structure,
         primitive_nodes: Vec::new(),
@@ -906,10 +1024,11 @@ fn build_live_blas(
     })
 }
 
-fn build_live_tlas<'b>(
+fn build_live_tlas<'a>(
+    cache: &mut BvhMetalCache,
     queue: &CommandQueue,
     instances: &[LiveInstance],
-    resolve: impl Fn(u64) -> Option<&'b MetalBvh>,
+    resolve: impl Fn(usize) -> Option<&'a MetalBvh>,
 ) -> Result<MetalTlas, Fallback> {
     let dev = queue.device();
     if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
@@ -919,8 +1038,8 @@ fn build_live_tlas<'b>(
     let mut children = Vec::new();
     let mut records = Vec::with_capacity(instances.len());
     // Skip missing BLASes rather than refusing the whole TLAS (partial scene > empty).
-    for inst in instances {
-        let Some(child) = resolve(inst.blas_va) else {
+    for (i, inst) in instances.iter().enumerate() {
+        let Some(child) = resolve(i) else {
             continue;
         };
         if !std::ptr::eq(&*child.structure.device(), &*dev) {
@@ -944,7 +1063,15 @@ fn build_live_tlas<'b>(
     desc.setInstanceDescriptorBuffer(Some(&buf));
     desc.setInstanceCount(records.len());
     desc.setInstancedAccelerationStructures(Some(&NSArray::from_retained_slice(&children)));
-    let structure = finish(queue, &dev, &desc)?;
+    let sizes = dev.accelerationStructureSizesWithDescriptor(&desc);
+    let structure = dev
+        .newAccelerationStructureWithSize(sizes.accelerationStructureSize)
+        .ok_or(Fallback::MetalBuildFailed)?;
+    // SAFETY: buffer + descriptor are NSObject subclasses; retained until flush.
+    let hold_buf: Retained<AnyObject> = unsafe { Retained::cast_unchecked(buf) };
+    let hold_desc: Retained<AnyObject> = unsafe { Retained::cast_unchecked(desc.clone()) };
+    cache.encode_build(queue, &structure, &desc, hold_desc)?;
+    cache.pending_hold.push(hold_buf);
     Ok(MetalTlas {
         structure,
         // Length is the live instance count for feed diagnostics.
