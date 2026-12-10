@@ -955,7 +955,7 @@ fn emit_kept(
             return if wins { Ok(lock) } else { chain };
         }
     }
-    if options.paired_waves
+    if paired_allowed(native, &options)
         && lower::prefer_paired_hot(native)
         && lockstep::fits(native, st, &options)
         && let Ok(shader) = lockstep::retry(c, native, p, io, res, options, false)
@@ -1002,6 +1002,47 @@ fn lockstep_wins(lockstep: Option<usize>, chain: Option<usize>) -> bool {
     matches!((lockstep, chain), (Some(l), Some(c)) if l < c)
 }
 
+/// Default VGPR budget for the paired form: pairing doubles live VGPR pressure, and shaders
+/// above this spill catastrophically on Apple Silicon (>100 ms GPU spikes). Override with
+/// `BAREMETAL_PAIRED_MAX_VGPRS` (0 disables the cap).
+const PAIRED_MAX_VGPRS_DEFAULT: u16 = 64;
+
+fn paired_max_vgprs() -> u16 {
+    #[cfg(test)]
+    if let Some(max) = PAIRED_MAX_VGPRS_OVERRIDE.get() {
+        return max;
+    }
+    static MAX: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("BAREMETAL_PAIRED_MAX_VGPRS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(PAIRED_MAX_VGPRS_DEFAULT)
+    })
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static PAIRED_MAX_VGPRS_OVERRIDE: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the paired form is allowed for this program.
+///
+/// Pairing two console lanes per SIMD32 thread doubles live VGPR pressure. When the communicating
+/// schedule (`!no_comm_waves`) is available as a fallback, skip pairing on high-VGPR shaders so
+/// Apple Silicon never hits register-spill stalls while lightweight GI/lighting shaders still run
+/// with exact wave64 semantics (rmacbox `480768812`).
+pub(super) fn paired_allowed(native: &NativeProgram, options: &Options) -> bool {
+    if !options.paired_waves {
+        return false;
+    }
+    let max = paired_max_vgprs();
+    if max > 0 && !options.no_comm_waves && native.vgprs > max {
+        return false;
+    }
+    true
+}
+
 /// Whether a program the communicating schedule may take (round 3: LDS, title barriers or
 /// atomics in a wave64 group of several console waves on a 32-lane host) tries lockstep's paired
 /// form first. Both run every console wave's branches alike, but the schedule makes each
@@ -1021,12 +1062,59 @@ fn paired_first(native: &NativeProgram, p: &ir::Program, st: &structure::Structu
     let crate::native::StageIo::Cs(cs) = &native.io else { return false };
     let lanes = cs.threads.iter().product::<u32>();
     !options.no_comm_waves
-        && options.paired_waves
+        && paired_allowed(native, options)
         && native.wave64
         && lanes > 64
         && lockstep::fits(native, st, options)
         && lower::communicates(native, p)
         && !p.blocks.iter().flat_map(|b| &b.insts).any(lower::atomic)
+}
+
+#[cfg(test)]
+mod paired_vgpr_tests {
+    use super::*;
+    use crate::native::{HwStage, NativeProgram, StageIo};
+
+    fn native_with_vgprs(vgprs: u16) -> NativeProgram {
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: 2 << 1,
+                threads: [8, 8, 1],
+            }),
+            code: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn paired_waves_skip_high_vgpr_when_halves_fallback_exists() {
+        let low = native_with_vgprs(32);
+        let high = native_with_vgprs(96);
+        let paired = Options {
+            paired_waves: true,
+            no_comm_waves: false,
+            ..Default::default()
+        };
+        let old = PAIRED_MAX_VGPRS_OVERRIDE.replace(Some(64));
+        assert!(paired_allowed(&low, &paired));
+        assert!(!paired_allowed(&high, &paired));
+        // No communicating-schedule fallback: keep pairing even above the budget.
+        let forced = Options {
+            paired_waves: true,
+            no_comm_waves: true,
+            ..Default::default()
+        };
+        assert!(paired_allowed(&high, &forced));
+        // Cap of 0 disables the budget check.
+        PAIRED_MAX_VGPRS_OVERRIDE.set(Some(0));
+        assert!(paired_allowed(&high, &paired));
+        PAIRED_MAX_VGPRS_OVERRIDE.set(old);
+        assert!(!paired_allowed(&low, &Options::default()));
+    }
 }
 
 /// [`emit_kept`] with `options` as they are: [`emit_plain`], then lockstep's swap retry.

@@ -45,7 +45,9 @@ pub(super) fn fits(native: &NativeProgram, st: &Structured, options: &Options) -
     options.wave32_host
         && native.stage == HwStage::Cs
         && !st.lockstep
-        && (!native.wave64 || lanes <= 64 || options.paired_waves && lanes.is_multiple_of(64))
+        && (!native.wave64
+            || lanes <= 64
+            || super::paired_allowed(native, options) && lanes.is_multiple_of(64))
 }
 
 /// A title barrier in a block a group of several console waves may reach unevenly: each wave
