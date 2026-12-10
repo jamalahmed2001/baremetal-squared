@@ -51,9 +51,11 @@ fn full_scope() -> MTLBarrierScope {
     MTLBarrierScope::Buffers | MTLBarrierScope::Textures
 }
 
-/// Texture UAV, bindless, or all-writes force a full Buffers|Textures barrier (Rule 4).
+/// Texture UAV / texture-capable bindless / all-writes → full scope; buffer-only bindless stays narrow.
 fn access_forces_full_scope(access: &HeapAccess<'_>) -> bool {
-    access.writes_textures || access.all_writes || access.all_stages != 0
+    access.writes_textures
+        || access.all_writes
+        || (access.all_stages != 0 && !access.buffer_only)
 }
 
 /// One flag per emitted barrier: `true` → full L2 scope, `false` → buffer-only (Rules 3–4).
@@ -297,7 +299,24 @@ mod tests {
         assert!(!access_forces_full_scope(&access(false, false, 0, true)));
         assert!(access_forces_full_scope(&access(true, false, 0, false)));
         assert!(access_forces_full_scope(&access(false, true, 0, false)));
-        assert!(access_forces_full_scope(&access(false, false, 1, false)));
+        // Buffer-only bindless (heap_write_mask buffers only): no texture flush.
+        let buffer_only_bindless = access(false, false, 1, true);
+        assert!(buffer_only_bindless.buffer_only);
+        assert!(!access_forces_full_scope(&buffer_only_bindless));
+        // Texture-capable bindless still forces full Buffers|Textures.
+        let mut tex_bindless = access(false, false, 1, false);
+        tex_bindless.buffer_only = false;
+        assert!(access_forces_full_scope(&tex_bindless));
+    }
+
+    #[test]
+    fn pure_read_to_read_access_never_forces_full_scope() {
+        // Mirrors skipping pure READ->READ compute barriers: no write flag on either side.
+        let read = access(false, false, 0, false);
+        assert!(!read.writes_textures);
+        assert!(!read.all_writes);
+        assert_eq!(read.all_stages, 0);
+        assert!(!access_forces_full_scope(&read));
     }
 
     #[test]
