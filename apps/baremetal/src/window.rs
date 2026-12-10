@@ -492,6 +492,75 @@ static CAPTURED: AtomicBool = AtomicBool::new(false);
 /// The saved WindowMode asks for full screen and the window has not entered it yet (#837).
 static FULLSCREEN_PENDING: AtomicBool = AtomicBool::new(false);
 
+/// How long to wait after the window first becomes key+active before the first
+/// `toggleFullScreen:` (AppKit drops an early call while the window is still placing).
+const FULLSCREEN_FIRST_WAIT: Duration = Duration::from_millis(400);
+/// How long after a failed first attempt to retry once more.
+const FULLSCREEN_RETRY_WAIT: Duration = Duration::from_millis(1200);
+/// Cap attempts so the user can always exit fullscreen manually without fighting the host.
+const FULLSCREEN_MAX_ATTEMPTS: u8 = 2;
+
+/// Pure state machine for delayed auto-fullscreen into macOS Game Mode (#837).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum FullscreenEnter {
+    #[default]
+    Idle,
+    /// Window became key+active; waiting before the first toggle.
+    Waiting { since: Instant },
+    /// Sent `toggleFullScreen:`; may retry if still windowed.
+    Attempted { at: Instant, count: u8 },
+    Done,
+}
+
+impl FullscreenEnter {
+    /// Returns whether to call `toggleFullScreen:` now.
+    fn poll(&mut self, now: Instant, want: bool, key_and_active: bool, is_fullscreen: bool) -> bool {
+        if !want || is_fullscreen {
+            *self = Self::Done;
+            return false;
+        }
+        match *self {
+            Self::Idle => {
+                if key_and_active {
+                    *self = Self::Waiting { since: now };
+                }
+                false
+            }
+            Self::Waiting { since } => {
+                if !key_and_active {
+                    *self = Self::Idle;
+                    return false;
+                }
+                if now.duration_since(since) < FULLSCREEN_FIRST_WAIT {
+                    return false;
+                }
+                *self = Self::Attempted { at: now, count: 1 };
+                true
+            }
+            Self::Attempted { at, count } => {
+                if count >= FULLSCREEN_MAX_ATTEMPTS {
+                    *self = Self::Done;
+                    return false;
+                }
+                if !key_and_active {
+                    return false;
+                }
+                if now.duration_since(at) < FULLSCREEN_RETRY_WAIT {
+                    return false;
+                }
+                let next = count + 1;
+                *self = if next >= FULLSCREEN_MAX_ATTEMPTS {
+                    Self::Done
+                } else {
+                    Self::Attempted { at: now, count: next }
+                };
+                true
+            }
+            Self::Done => false,
+        }
+    }
+}
+
 /// Enters full screen for the saved WindowMode, unless the window is in it already.
 ///
 /// # Safety
@@ -506,6 +575,18 @@ unsafe fn enter_full_screen(window: &AnyObject) {
             tracing::info!("window: entering full screen (the saved WindowMode)");
             let _: () = msg_send![window, toggleFullScreen: std::ptr::null::<AnyObject>()];
         }
+    }
+}
+
+/// Whether `window` is currently in AppKit fullscreen (`NSWindowStyleMaskFullScreen`).
+///
+/// # Safety
+/// On the AppKit main thread, with a live window.
+unsafe fn window_is_fullscreen(window: &AnyObject) -> bool {
+    // SAFETY: styleMask of a live window on the main thread.
+    unsafe {
+        let style: usize = msg_send![window, styleMask];
+        style & (1 << 14) != 0
     }
 }
 
@@ -1117,6 +1198,9 @@ unsafe fn event_loop(
         (view, msg_send![view, layer])
     };
     let now = Instant::now();
+    // Armed in `open`; delay the first toggle until the window is key+active (#837).
+    let want_fullscreen = FULLSCREEN_PENDING.swap(false, Ordering::Relaxed);
+    let mut fullscreen_enter = FullscreenEnter::default();
     let mut host_stats = HostStats::UNAVAILABLE;
     let mut next_host_sample = now;
     let mut next_menu_check = now;
@@ -1233,9 +1317,11 @@ unsafe fn event_loop(
                     baremetal_hle::modules::gameinput::release_live_keys();
                     baremetal_hle::modules::gameinput::release_live_pad();
                     set_capture(window, false);
+                    let _ = fullscreen_enter.poll(now, want_fullscreen, false, false);
                 } else {
                     poll_controller();
-                    if FULLSCREEN_PENDING.swap(false, Ordering::Relaxed) {
+                    let fullscreen = window_is_fullscreen(window);
+                    if fullscreen_enter.poll(now, want_fullscreen, true, fullscreen) {
                         enter_full_screen(window);
                     }
                 }
@@ -1616,6 +1702,48 @@ mod tests {
             unsafe { super::poll_controller() };
             baremetal_hle::modules::gameinput::release_live_pad();
         });
+    }
+
+    #[test]
+    fn auto_fullscreen_waits_retries_once_then_stops() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut plan = FullscreenEnter::default();
+
+        // Not key yet: stay idle.
+        assert!(!plan.poll(at(0), true, false, false));
+        assert_eq!(plan, FullscreenEnter::Idle);
+
+        // Becomes key: arm the 400 ms wait; no toggle yet.
+        assert!(!plan.poll(at(10), true, true, false));
+        assert!(matches!(plan, FullscreenEnter::Waiting { .. }));
+        assert!(!plan.poll(at(399), true, true, false));
+
+        // First attempt at 400 ms after key.
+        assert!(plan.poll(at(410), true, true, false));
+        assert!(matches!(plan, FullscreenEnter::Attempted { count: 1, .. }));
+
+        // Still windowed, but retry wait not elapsed.
+        assert!(!plan.poll(at(410 + 1_199), true, true, false));
+
+        // Second (final) attempt 1,200 ms after the first.
+        assert!(plan.poll(at(410 + 1_200), true, true, false));
+        assert_eq!(plan, FullscreenEnter::Done);
+
+        // No further toggles even if still windowed.
+        assert!(!plan.poll(at(410 + 5_000), true, true, false));
+
+        // Fresh plan that reaches fullscreen after the first attempt stops.
+        let mut ok = FullscreenEnter::default();
+        assert!(!ok.poll(at(0), true, true, false));
+        assert!(ok.poll(at(400), true, true, false));
+        assert!(!ok.poll(at(401), true, true, true));
+        assert_eq!(ok, FullscreenEnter::Done);
+
+        // want=false never toggles.
+        let mut off = FullscreenEnter::default();
+        assert!(!off.poll(at(0), false, true, false));
+        assert_eq!(off, FullscreenEnter::Done);
     }
 
     #[test]
