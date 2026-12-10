@@ -59,6 +59,9 @@ use crate::resource::Source;
 
 const INVALID: u32 = u32::MAX;
 
+/// Synthetic triangle child: byte offset 64, kind 0 (MetalX bottom-level give).
+const SYNTH_TRI: u32 = 8;
+
 /// Sites of `image_bvh*_intersect_ray` inside a natural loop (supported GPURT form).
 pub(crate) fn gpur_t_loop_sites(p: &Program) -> HashSet<(usize, usize)> {
     let order = crate::ir::reverse_postorder(&p.blocks);
@@ -273,7 +276,7 @@ impl Lower<'_> {
         Ok(())
     }
 
-    /// Hardware `TraceRayInline` for a GPURT loop site under [`Options::hw_rt`].
+    /// MetalX-style lift: box→Trace+SYNTH_TRI, triangle→committed hit, else NONE.
     fn bvh_hw_rt(
         &mut self,
         inst: &Inst,
@@ -295,6 +298,7 @@ impl Lower<'_> {
                 .ok_or("a BVH intersection operand")?;
             l.i32_of(v)
         };
+        let node = word(self, 0)?;
         let first = 1 + usize::from(wide);
         let mut f = [self.s.m.f32(0); 10];
         for (k, x) in f.iter_mut().enumerate() {
@@ -311,14 +315,32 @@ impl Lower<'_> {
         let query = self.hw_rt_query()?;
         let accel = self.hw_rt_accel()?;
         let c = self.cur;
-        // Opaque triangles auto-commit; avoid FORCE_NON_OPAQUE so Proceed terminates.
+        let seven = self.s.m.i32(7);
+        let kind = self.s.m.bin(c, Bin::And, node, seven);
+        let four = self.s.m.i32(4);
+        let six = self.s.m.i32(6);
+        let is_tri = self.s.m.cmp(c, pred::IULT, kind, four);
+        let t6 = self.s.m.bin(c, Bin::And, kind, six);
+        let is_box = self.s.m.cmp(c, pred::EQ, t6, four);
+
+        let (box_bb, tri_bb, other_bb, join) = (
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+        );
+        let not_tri = self.s.m.new_block();
+        self.s.m.terminate(c, Term::CondBr(is_tri, tri_bb, not_tri));
+        self.s.m.terminate(not_tri, Term::CondBr(is_box, box_bb, other_bb));
+
+        // Box: Trace the live TLAS; present a synthetic triangle child on hit.
         let flags_v = self.s.m.i32(rayquery::ray_flag::SKIP_PROCEDURAL_PRIMITIVES);
         let mask = self.s.m.i32(0xff);
         let tmin = self.s.m.f32(0);
         {
             let mut rq = RayQueryEmit::new(&mut self.s);
             rq.trace_ray_inline(
-                c,
+                box_bb,
                 query,
                 accel,
                 flags_v,
@@ -331,49 +353,82 @@ impl Lower<'_> {
         }
         let more = {
             let mut rq = RayQueryEmit::new(&mut self.s);
-            rq.proceed(c, query)
+            rq.proceed(box_bb, query)
         };
-        let (step, cont) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(c, Term::CondBr(more, step, cont));
-        // Keep draining while Proceed reports work (opaque hits usually finish in cont).
+        let (step, after_trace) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(box_bb, Term::CondBr(more, step, after_trace));
         let hdr = self.s.m.new_block();
         self.s.m.terminate(step, Term::Br(hdr));
         let again = {
             let mut rq = RayQueryEmit::new(&mut self.s);
             rq.proceed(hdr, query)
         };
-        self.s.m.terminate(hdr, Term::CondBr(again, hdr, cont));
-        self.cur = cont;
-        let (status, t, u, v, instance, prim) = {
+        self.s.m.terminate(hdr, Term::CondBr(again, hdr, after_trace));
+
+        let status = {
             let mut rq = RayQueryEmit::new(&mut self.s);
-            let status = rq.committed_status(cont, query);
-            let t = rq.committed_ray_t(cont, query);
+            rq.committed_status(after_trace, query)
+        };
+        let tri_hit = self.s.m.i32(rayquery::op::COMMITTED_TRIANGLE_HIT);
+        let got = self.s.m.cmp(after_trace, pred::EQ, status, tri_hit);
+        let none = self.s.m.i32(INVALID);
+        let child = self.s.m.i32(SYNTH_TRI);
+        let first_child = self.s.m.select(after_trace, got, child, none);
+        let box_result = [first_child, none, none, none];
+        self.s.m.terminate(after_trace, Term::Br(join));
+
+        // Triangle: committed hit as GPURT numerators (den = ±1 from front face).
+        let (t, front, u, v) = {
+            let mut rq = RayQueryEmit::new(&mut self.s);
+            let t = rq.committed_ray_t(tri_bb, query);
+            let front = rq.committed_triangle_front_face(tri_bb, query);
             let zero = rq.s.m.i32(0);
             let one = rq.s.m.i32(1);
-            let u = rq.committed_triangle_barycentrics(cont, query, zero);
-            let v = rq.committed_triangle_barycentrics(cont, query, one);
-            let instance = rq.committed_instance_id(cont, query);
-            let prim = rq.committed_primitive_index(cont, query);
-            (status, t, u, v, instance, prim)
+            let u = rq.committed_triangle_barycentrics(tri_bb, query, zero);
+            let v = rq.committed_triangle_barycentrics(tri_bb, query, one);
+            (t, front, u, v)
         };
-        let c = self.cur;
-        let triangle_hit = self.s.m.i32(rayquery::op::COMMITTED_TRIANGLE_HIT);
-        let hit = self.s.m.cmp(c, pred::EQ, status, triangle_hit);
-        // GPURT triangle encoding: (t * den, den, u * den, v * den), den = +1.
+        let status_t = {
+            let mut rq = RayQueryEmit::new(&mut self.s);
+            rq.committed_status(tri_bb, query)
+        };
+        let got_t = self.s.m.cmp(tri_bb, pred::EQ, status_t, tri_hit);
         let one_f = self.s.m.f32(1.0f32.to_bits());
-        let miss_t = self.s.m.f32(f32::INFINITY.to_bits());
+        let neg_f = self.s.m.f32((-1.0f32).to_bits());
+        let den = self.s.m.select(tri_bb, front, one_f, neg_f);
+        let t_num = self.s.m.bin(tri_bb, Bin::Mul, t, den);
+        let u_num = self.s.m.bin(tri_bb, Bin::Mul, u, den);
+        let v_num = self.s.m.bin(tri_bb, Bin::Mul, v, den);
+        let inf = self.s.m.f32(f32::INFINITY.to_bits());
         let zero_f = self.s.m.f32(0);
-        let t_hit = self.s.m.select(c, hit, t, miss_t);
-        let den = self.s.m.select(c, hit, one_f, one_f);
-        let u_hit = self.s.m.select(c, hit, u, zero_f);
-        let v_hit = self.s.m.select(c, hit, v, zero_f);
-        let t_bits = self.s.m.cast(c, Cast::Bitcast, t_hit, self.s.t.i32);
-        let den_bits = self.s.m.cast(c, Cast::Bitcast, den, self.s.t.i32);
-        let u_bits = self.s.m.cast(c, Cast::Bitcast, u_hit, self.s.t.i32);
-        let v_bits = self.s.m.cast(c, Cast::Bitcast, v_hit, self.s.t.i32);
-        // Keep instance/prim available for hosts that inspect the module; triangle path uses barys.
-        let _ = (instance, prim);
-        let result = [t_bits, den_bits, u_bits, v_bits];
+        let t_out = self.s.m.select(tri_bb, got_t, t_num, inf);
+        let den_out = self.s.m.select(tri_bb, got_t, den, one_f);
+        let u_out = self.s.m.select(tri_bb, got_t, u_num, zero_f);
+        let v_out = self.s.m.select(tri_bb, got_t, v_num, zero_f);
+        let tri_result = [
+            self.s.m.cast(tri_bb, Cast::Bitcast, t_out, self.s.t.i32),
+            self.s.m.cast(tri_bb, Cast::Bitcast, den_out, self.s.t.i32),
+            self.s.m.cast(tri_bb, Cast::Bitcast, u_out, self.s.t.i32),
+            self.s.m.cast(tri_bb, Cast::Bitcast, v_out, self.s.t.i32),
+        ];
+        self.s.m.terminate(tri_bb, Term::Br(join));
+
+        self.s.m.terminate(other_bb, Term::Br(join));
+
+        self.cur = join;
+        let i32t = self.s.t.i32;
+        let result: [V; 4] = std::array::from_fn(|n| {
+            let phi = self.s.m.phi(join, i32t);
+            self.s.m.set_phi(
+                phi,
+                vec![
+                    (box_result[n], after_trace),
+                    (tri_result[n], tri_bb),
+                    (none, other_bb),
+                ],
+            );
+            phi
+        });
         for (k, value) in result.into_iter().enumerate() {
             self.write(inst, Reg::V(out + k as u8), value, guard);
         }
@@ -385,9 +440,8 @@ impl Lower<'_> {
         if let Some(q) = self.hw_rt_query {
             return Ok(q);
         }
-        // Emit in the entry block so every loop/branch BVH site is dominated (no forward-ref).
         let entry = self.s.entry;
-        let flags_v = self.s.m.i32(rayquery::DEFAULT_RAY_FLAGS);
+        let flags_v = self.s.m.i32(rayquery::ray_flag::SKIP_PROCEDURAL_PRIMITIVES);
         let q = {
             let mut rq = RayQueryEmit::new(&mut self.s);
             rq.allocate(entry, flags_v)
@@ -406,7 +460,6 @@ impl Lower<'_> {
             root: RootType::Constants,
             dword: 0,
         });
-        // Emit in the entry block so all GPURT sites share one dominating TLAS handle.
         let entry = self.s.entry;
         let h = self.s.heap_handle(entry, index, false, false, STRUCTURE);
         self.heap[0] = true;

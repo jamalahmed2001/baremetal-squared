@@ -11,6 +11,7 @@ pub mod op {
     pub const TRACE_INLINE: u32 = 179;
     pub const PROCEED: u32 = 180;
     pub const COMMITTED_STATUS: u32 = 184;
+    pub const COMMITTED_FRONT_FACE: u32 = 192;
     pub const COMMITTED_BARYCENTRICS: u32 = 194;
     pub const COMMITTED_T: u32 = 200;
     pub const COMMITTED_INSTANCE_ID: u32 = 208;
@@ -142,6 +143,19 @@ impl<'a> RayQueryEmit<'a> {
         )
     }
 
+    /// `RayQuery::CommittedTriangleFrontFace()` → i1.
+    pub fn committed_triangle_front_face(&mut self, block: usize, query: V) -> V {
+        let i1t = self.s.t.i1;
+        self.call(
+            block,
+            "rayQuery_CommittedTriangleFrontFace.i1",
+            Attr::ReadOnly,
+            i1t,
+            op::COMMITTED_FRONT_FACE,
+            &[query],
+        )
+    }
+
     /// Barycentric component `component` (0 = u, 1 = v).
     pub fn committed_triangle_barycentrics(&mut self, block: usize, query: V, component: V) -> V {
         let f32t = self.s.t.f32;
@@ -228,6 +242,8 @@ pub fn build_probe(s: &mut Shader) {
 
     let status = rq.committed_status(hit, query);
     let t = rq.committed_ray_t(hit, query);
+    let front = rq.committed_triangle_front_face(hit, query);
+    let front_i = rq.s.m.cast(hit, Cast::ZExt, front, rq.s.t.i32);
     let u = rq.committed_triangle_barycentrics(hit, query, zero);
     let v = rq.committed_triangle_barycentrics(hit, query, one);
     let instance = rq.committed_instance_id(hit, query);
@@ -241,8 +257,8 @@ pub fn build_probe(s: &mut Shader) {
     let t_bits = rq.s.m.cast(hit, Cast::Bitcast, t, rq.s.t.i32);
     let u_bits = rq.s.m.cast(hit, Cast::Bitcast, u, rq.s.t.i32);
     let v_bits = rq.s.m.cast(hit, Cast::Bitcast, v, rq.s.t.i32);
-    let offs = [0u32, 4, 8, 12, 16, 20, 24].map(|o| rq.s.m.i32(o));
-    let vals = [status, t_bits, u_bits, v_bits, instance, prim, geom];
+    let offs = [0u32, 4, 8, 12, 16, 20, 24, 28].map(|o| rq.s.m.i32(o));
+    let vals = [status, t_bits, u_bits, v_bits, instance, prim, geom, front_i];
     for (&offset, &value) in offs.iter().zip(&vals) {
         rq.s.op(
             hit,
@@ -275,6 +291,7 @@ pub fn validate_module(m: &Module) -> Result<(), String> {
         "dx.op.rayQuery_Proceed.i1",
         "dx.op.rayQuery_CommittedStatus.i32",
         "dx.op.rayQuery_CommittedRayT.f32",
+        "dx.op.rayQuery_CommittedTriangleFrontFace.i1",
         "dx.op.rayQuery_CommittedTriangleBarycentrics.f32",
         "dx.op.rayQuery_CommittedInstanceID.i32",
         "dx.op.rayQuery_CommittedPrimitiveIndex.i32",
@@ -289,6 +306,7 @@ pub fn validate_module(m: &Module) -> Result<(), String> {
         op::TRACE_INLINE,
         op::PROCEED,
         op::COMMITTED_STATUS,
+        op::COMMITTED_FRONT_FACE,
         op::COMMITTED_T,
         op::COMMITTED_BARYCENTRICS,
         op::COMMITTED_INSTANCE_ID,
@@ -498,6 +516,7 @@ mod tests {
         assert_eq!(op::TRACE_INLINE, 179);
         assert_eq!(op::PROCEED, 180);
         assert_eq!(op::COMMITTED_STATUS, 184);
+        assert_eq!(op::COMMITTED_FRONT_FACE, 192);
         assert_eq!(op::COMMITTED_BARYCENTRICS, 194);
         assert_eq!(op::COMMITTED_T, 200);
         assert_eq!(op::COMMITTED_INSTANCE_ID, 208);
