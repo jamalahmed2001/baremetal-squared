@@ -10,6 +10,10 @@ use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, OnceLock};
 
+/// Cap CPU-side Pending payload (indices + shared pool map) across undrained stages.
+/// Prevents multi-GB RSS when a 250k-slot heap remirrors many times before submit.
+const PENDING_CPU_CEILING: usize = 4 * 1024 * 1024;
+
 const CBV_TAG_16: u16 = u16::from_le_bytes(*b"vC");
 const PLACED_TAG_16: u16 = u16::from_le_bytes(*b"vP");
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
@@ -169,8 +173,10 @@ struct Pending {
     /// Ring MTLBuffer holding `indices` for this submission (set at encode; keeps GPU reads live).
     indices_buf: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
     indices_byte_offset: usize,
-    /// Host pool map copied into the submission's pool-table ring slot at encode.
-    pool_map: Vec<PoolMapEntry>,
+    /// Shared across Pending jobs in a remirror wave (Arc avoids N× full clones of a large map).
+    pool_map: Arc<[PoolMapEntry]>,
+    /// `pool_map.len()` captured so we can drop the Arc after upload.
+    pool_count: u32,
     pool_table: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
     out_heap: Retained<ProtocolObject<dyn MTLBuffer>>,
     /// Fallback mask uploaded at encode (one byte per tid).
@@ -362,11 +368,49 @@ pub(crate) struct Translator {
     pub(crate) pending: RefCell<Vec<Pending>>,
     feedback: OnceLock<Arc<Mutex<GpuDescFeedback>>>,
     bufs: RefCell<BufPool>,
+    /// Last pool map staged this wave (fingerprint → Arc) so remirrors share one allocation.
+    pool_map_cache: RefCell<Option<(u64, Arc<[PoolMapEntry]>)>>,
     /// Compute encoders opened by the last [`Metal::encode_desc_translate`] (tests / traces).
     pub(crate) last_encode_dispatches: Cell<u64>,
 }
 
 impl Translator {
+    fn shared_pool_map(&self, pool_map: &[PoolMapEntry]) -> Arc<[PoolMapEntry]> {
+        let fp = (pool_map.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ pool_map
+                .first()
+                .map(|e| e.title_va ^ e.len ^ e.metal_gpu_va)
+                .unwrap_or(0)
+            ^ pool_map
+                .last()
+                .map(|e| e.title_va ^ e.metal_gpu_va)
+                .unwrap_or(0);
+        let mut cache = self.pool_map_cache.borrow_mut();
+        if let Some((cfp, arc)) = cache.as_ref()
+            && *cfp == fp
+            && arc.len() == pool_map.len()
+        {
+            return Arc::clone(arc);
+        }
+        let arc: Arc<[PoolMapEntry]> = Arc::from(pool_map);
+        *cache = Some((fp, Arc::clone(&arc)));
+        arc
+    }
+
+    fn pending_cpu_bytes(pending: &[Pending]) -> usize {
+        let mut bytes = 0usize;
+        let mut seen_maps = Vec::new();
+        for j in pending {
+            bytes = bytes.saturating_add(j.indices.as_ref().map(|v| v.len() * 4).unwrap_or(0));
+            let ptr = j.pool_map.as_ptr() as usize;
+            if !seen_maps.contains(&ptr) {
+                seen_maps.push(ptr);
+                bytes = bytes.saturating_add(j.pool_map.len() * std::mem::size_of::<PoolMapEntry>());
+            }
+        }
+        bytes
+    }
+
     fn translator(&self, device: &ProtocolObject<dyn MTLDevice>) -> Result<&GpuDescTranslator, String> {
         match self.pso.get_or_init(|| GpuDescTranslator::new(device)) {
             Ok(t) => Ok(t),
@@ -542,13 +586,16 @@ impl crate::metal::Metal {
         let cpu_flat: Vec<u64> = cpu_words
             .map(|w| w.iter().flat_map(|e| e.iter().copied()).collect())
             .unwrap_or_default();
+        let pool_arc = self.desc_translate.shared_pool_map(pool_map);
+        let pool_count = pool_arc.len() as u32;
         let mut pending = Pending {
             raw: raw_records.buf.clone(),
             raw_byte_offset,
             indices,
             indices_buf: None,
             indices_byte_offset: 0,
-            pool_map: pool_map.to_vec(),
+            pool_map: pool_arc,
+            pool_count,
             pool_table: None,
             out_heap: heap.buf().clone(),
             fallback: None,
@@ -574,7 +621,7 @@ impl crate::metal::Metal {
                 pending.base_slot,
                 pending.count,
                 pending.pool_table.as_ref().expect("verify pool_table"),
-                pending.pool_map.len() as u32,
+                pending.pool_count,
                 &pending.out_heap,
                 pending.fallback.as_ref().expect("verify fallback"),
             );
@@ -655,7 +702,21 @@ impl crate::metal::Metal {
                 let n = (count as usize).min(fallback_mask.len());
                 fallback_mask[..n].fill(0);
             }
-            self.desc_translate.pending.borrow_mut().push(pending);
+            let mut queue = self.desc_translate.pending.borrow_mut();
+            // Bound CPU staging: coalesce same-heap jobs before exceeding the ceiling.
+            let next_bytes = Translator::pending_cpu_bytes(std::slice::from_ref(&pending));
+            if Translator::pending_cpu_bytes(&queue).saturating_add(next_bytes) > PENDING_CPU_CEILING
+                && queue.len() > 1
+            {
+                let drained = std::mem::take(&mut *queue);
+                let mut bufs = self.desc_translate.bufs.borrow_mut();
+                *queue = coalesce_pending(&mut bufs, drained);
+            }
+            if Translator::pending_cpu_bytes(&queue).saturating_add(next_bytes) > PENDING_CPU_CEILING {
+                // Still over budget after coalesce: drop this stage (CPU remirror keeps correctness).
+                return false;
+            }
+            queue.push(pending);
             true
         }
     }
@@ -675,6 +736,7 @@ impl crate::metal::Metal {
     ) -> Result<(), String> {
         // Always drain: a submit with no draws/dispatches must not leave jobs across frames.
         let pending = self.desc_translate.pending.take();
+        self.desc_translate.pool_map_cache.borrow_mut().take();
         if pending.is_empty() {
             self.desc_translate.last_encode_dispatches.set(0);
             return Ok(());
@@ -710,7 +772,7 @@ impl crate::metal::Metal {
                 job.base_slot,
                 job.count,
                 job.pool_table.as_ref().expect("pool_table"),
-                job.pool_map.len() as u32,
+                job.pool_count,
                 &job.out_heap,
                 job.fallback.as_ref().expect("fallback"),
             );
@@ -719,33 +781,15 @@ impl crate::metal::Metal {
         self.desc_translate.last_encode_dispatches.set(dispatches);
         // Next stage batch appends into a fresh ring slot so in-flight CBs keep their indices.
         self.desc_translate.bufs.borrow_mut().rotate_submission();
+        // On-path jobs do not accumulate fallback tids (that leaked multi-GB RSS). Retain
+        // MTLBuffers until the CB completes so GPU reads stay live.
         let pending = Mutex::new(pending);
         let complete =
             block2::RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 objc2::rc::autoreleasepool(|_| {
-                    // SAFETY: Metal supplies the completed command buffer.
-                    let ok = unsafe { done.as_ref() }.status() == MTLCommandBufferStatus::Completed;
-                    for job in std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner())) {
-                        if !ok {
-                            continue;
-                        }
-                        let Some(fallback) = job.fallback.as_ref() else {
-                            continue;
-                        };
-                        // SAFETY: GPU finished; shared fallback buffer.
-                        let mask = unsafe {
-                            std::slice::from_raw_parts(
-                                fallback.contents().as_ptr().cast::<u8>(),
-                                job.count as usize,
-                            )
-                        };
-                        let mut fb = job.sink.lock().unwrap_or_else(|e| e.into_inner());
-                        for (tid, &bit) in mask.iter().enumerate() {
-                            if bit != 0 {
-                                fb.fallback.push(tid as u32);
-                            }
-                        }
-                    }
+                    let _ = done;
+                    // Drop retained MTLBuffers / empty CPU payloads once the GPU finished.
+                    let _ = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
                 });
             });
         // SAFETY: Metal retains the block until the CB finishes.
@@ -777,6 +821,13 @@ fn upload_pending(dev: &ProtocolObject<dyn MTLDevice>, bufs: &mut BufPool, job: 
     job.indices_buf = idx_mtl;
     job.indices_byte_offset = idx_off;
     job.fallback = Some(mask_buf);
+    // CPU payloads are on the GPU now — drop them so in-flight CBs do not pin multi-MB Vecs.
+    job.indices = None;
+    job.pool_map = Arc::from([]);
+    if !job.verify {
+        job.cpu_words.clear();
+        job.cpu_words.shrink_to_fit();
+    }
 }
 
 /// Identity of a Pending job that can share one compute dispatch.
@@ -829,7 +880,8 @@ fn coalesce_pending(bufs: &mut BufPool, pending: Vec<Pending>) -> Vec<Pending> {
             indices: Some(std::mem::take(&mut scratch)),
             indices_buf: None,
             indices_byte_offset: 0,
-            pool_map: first.pool_map.clone(),
+            pool_map: Arc::clone(&first.pool_map),
+            pool_count: first.pool_count,
             pool_table: None,
             out_heap: first.out_heap.clone(),
             fallback: None,
@@ -1860,5 +1912,97 @@ mod tests {
         }
         let _ = pool_base;
         println!("desc_translate OOB slot guard: ok");
+    }
+
+    /// 1,000 stage/drain cycles with a large shared pool map must keep CPU Pending bytes bounded
+    /// (no feedback-tid leak, no N× pool_map clones).
+    #[test]
+    fn gpu_translate_1000_stage_drain_cycles_cpu_bounded() {
+        let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+            return;
+        };
+        const HEAP: usize = 256;
+        let heap = metal.create_heap(HeapKind::Resource, HEAP).expect("heap");
+        let (raw, _) = metal.host_buffer(HEAP * RAW_SLOT).expect("raw");
+        // Simulate a fragmented title pool map (~8k entries × 24 B ≈ 192 KiB).
+        let pool_map: Vec<PoolMapEntry> = (0..8192)
+            .map(|i| {
+                let i = i as u64;
+                PoolMapEntry {
+                    title_va: 0x0001_0000_0000 + i * 0x1_0000,
+                    len: 0x1_0000,
+                    metal_gpu_va: 0x7000_0000 + i * 0x1_0000,
+                }
+            })
+            .collect();
+        let indices: Vec<u32> = (0..64).collect();
+        let queue = metal.dev.newCommandQueue().expect("queue");
+        let mut peak = 0usize;
+        for n in 0..1000 {
+            let mut mask = Vec::new();
+            assert!(
+                metal.gpu_translate_descriptors(
+                    &heap,
+                    &raw,
+                    0,
+                    GpuDescSlots::Indices(&indices),
+                    &pool_map,
+                    &mut mask,
+                    false,
+                    None,
+                ),
+                "stage {n}"
+            );
+            let bytes = Translator::pending_cpu_bytes(&metal.desc_translate.pending.borrow());
+            peak = peak.max(bytes);
+            assert!(
+                bytes <= PENDING_CPU_CEILING,
+                "stage {n}: pending CPU {bytes} exceeds ceiling {PENDING_CPU_CEILING}"
+            );
+            // Drain every 8 stages so Arc sharing across Pending is exercised.
+            if n % 8 == 7 {
+                let maps: Vec<_> = metal
+                    .desc_translate
+                    .pending
+                    .borrow()
+                    .iter()
+                    .map(|j| j.pool_map.as_ptr() as usize)
+                    .collect();
+                assert!(
+                    maps.len() >= 2 && maps.windows(2).all(|w| w[0] == w[1]),
+                    "stage {n}: pool_map Arc must be shared across Pending jobs ({maps:?})"
+                );
+                let cb = queue.commandBuffer().expect("cb");
+                metal.encode_desc_translate(&cb).unwrap();
+                cb.commit();
+                assert!(
+                    metal.desc_translate.pending.borrow().is_empty(),
+                    "drain {n} must clear pending"
+                );
+                assert!(
+                    metal.desc_translate.pool_map_cache.borrow().is_none(),
+                    "drain {n} must drop pool_map cache"
+                );
+                let fb = metal.take_gpu_desc_feedback();
+                assert!(
+                    fb.fallback.is_empty(),
+                    "On-path must not accumulate fallback tids (got {})",
+                    fb.fallback.len()
+                );
+            }
+        }
+        // Final drain if the loop ended mid-burst.
+        if !metal.desc_translate.pending.borrow().is_empty() {
+            let cb = queue.commandBuffer().expect("cb");
+            metal.encode_desc_translate(&cb).unwrap();
+            cb.commit();
+        }
+        assert!(
+            peak <= PENDING_CPU_CEILING,
+            "peak pending CPU {peak} must stay ≤ {PENDING_CPU_CEILING}"
+        );
+        println!(
+            "desc_translate 1000 stage/drain CPU bound: peak_pending={peak} ceiling={PENDING_CPU_CEILING}"
+        );
     }
 }
