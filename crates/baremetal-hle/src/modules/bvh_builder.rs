@@ -37,6 +37,7 @@ static REAL: RwLock<Builder> = RwLock::new(Builder {
 });
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static SKIPPED_DLL: AtomicU64 = AtomicU64::new(0);
 
 fn armed() -> bool {
     ACTIVE.load(Ordering::Relaxed) && hw_rt::enabled()
@@ -53,8 +54,10 @@ extern "system" fn build_batched(
     descs: *const u8,
 ) {
     CALLS[0].fetch_add(1, Ordering::Relaxed);
-    if armed() {
-        hw_rt::record_bvh_batched_build(descs, count);
+    // MetalX native: take supported builds and skip the software BVH dispatches.
+    if armed() && hw_rt::record_bvh_batched_build(descs, count) {
+        SKIPPED_DLL.fetch_add(1, Ordering::Relaxed);
+        return;
     }
     if let address @ 1.. = real(BUILD) {
         // SAFETY: title DLL export (lifted on macOS via title::call) with the title's arguments.
@@ -75,8 +78,9 @@ extern "system" fn rehydrate(
     extra: *const u64,
 ) -> i32 {
     CALLS[1].fetch_add(1, Ordering::Relaxed);
-    if armed() {
-        hw_rt::record_bvh_rehydrate(descs, count);
+    if armed() && hw_rt::record_bvh_rehydrate(descs, count) {
+        SKIPPED_DLL.fetch_add(1, Ordering::Relaxed);
+        return 0;
     }
     match real(REHYDRATE) {
         0 => 0,
@@ -98,8 +102,10 @@ extern "system" fn rehydrate(
 
 extern "system" fn copy(this: *mut c_void, list: *mut c_void, dst: u64, src: u64, mode: u32) {
     CALLS[2].fetch_add(1, Ordering::Relaxed);
-    if armed() {
-        hw_rt::record_bvh_copy(dst, src, mode);
+    // Compact/clone copies: Metal aliases guest VAs; skip software when armed.
+    if armed() && hw_rt::record_bvh_copy(dst, src, mode) {
+        SKIPPED_DLL.fetch_add(1, Ordering::Relaxed);
+        return;
     }
     if let address @ 1.. = real(COPY) {
         // SAFETY: title DLL export (lifted on macOS via title::call) with the title's arguments.
@@ -185,6 +191,11 @@ pub fn calls() -> [u64; 3] {
     std::array::from_fn(|i| CALLS[i].load(Ordering::Relaxed))
 }
 
+/// How many hooked calls skipped the software XboxBvhBuilder DLL path.
+pub fn skipped_dll() -> u64 {
+    SKIPPED_DLL.load(Ordering::Relaxed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,6 +266,8 @@ mod tests {
         };
         assert_eq!(t.dest_va, 0xC0_FFEE);
         assert_eq!(t.instances[0].blas_va, 0xDEAD_0001);
+        assert_eq!(t.instance_count, 1);
+        assert_eq!(t.instance_descs_va, inst.as_ptr() as u64);
 
         let mut batched = [0u8; BATCHED_DESC2_BYTES];
         batched[..BUILD_DESC_BYTES].copy_from_slice(&build);
