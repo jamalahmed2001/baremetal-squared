@@ -2391,6 +2391,8 @@ pub struct NativeList<B: GraphicsBackend> {
     /// Pass-trace lines (`BAREMETAL_TRACE_PASSES`), each with the command count when it was recorded;
     /// empty unless the trace's window is open.
     pub(super) notes: Vec<(usize, String)>,
+    /// Whole-resource `DiscardResource` marks at command boundary `cmds.len()` (`BAREMETAL_DISCARD_DONTCARE`).
+    pub(super) discard_marks: Vec<(usize, Rc<B::Texture>)>,
     #[cfg(target_os = "macos")]
     heap_work: std::cell::Cell<Option<bool>>,
     state: State<B>,
@@ -2412,6 +2414,7 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
             #[cfg(target_os = "macos")]
             writes_texture_memory: false,
             notes: Vec::new(),
+            discard_marks: Vec::new(),
             #[cfg(target_os = "macos")]
             heap_work: std::cell::Cell::new(None),
             state: State {
@@ -2662,6 +2665,7 @@ impl<B: GraphicsBackend> NativeList<B> {
             #[cfg(target_os = "macos")]
             writes_texture_memory: std::mem::take(&mut self.writes_texture_memory),
             notes: std::mem::take(&mut self.notes),
+            discard_marks: std::mem::take(&mut self.discard_marks),
             ..NativeList::default()
         }
     }
@@ -2679,8 +2683,25 @@ impl<B: GraphicsBackend> NativeList<B> {
             #[cfg(target_os = "macos")]
             writes_texture_memory: self.writes_texture_memory,
             notes: self.notes.clone(),
+            discard_marks: self.discard_marks.clone(),
             ..NativeList::default()
         }
+    }
+
+    /// `DiscardResource(resource, NULL)`: next attachment load of `tex` may use DontCare
+    /// (`BAREMETAL_DISCARD_DONTCARE` gates the Metal load action).
+    pub fn discard_resource(&mut self, tex: &Rc<B::Texture>) {
+        let open = self.state.targets.color.iter().any(|t| Rc::ptr_eq(t, tex))
+            || self.state.targets.depth.as_ref().is_some_and(|t| Rc::ptr_eq(t, tex));
+        if open {
+            return;
+        }
+        self.forget_discard(tex);
+        self.discard_marks.push((self.cmds.len(), tex.clone()));
+    }
+
+    fn forget_discard(&mut self, tex: &Rc<B::Texture>) {
+        self.discard_marks.retain(|(_, t)| !Rc::ptr_eq(t, tex));
     }
 
     /// A write of `value`'s low `bytes` (little endian) at title address `at`, in order with the
@@ -2921,6 +2942,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         if size.contains(&0) {
             return;
         }
+        self.forget_discard(dst);
         self.cmds.push(Cmd::CopyTexture {
             src: src.clone(),
             src_mip,
@@ -2951,6 +2973,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         if len == 0 || size.contains(&0) {
             return;
         }
+        self.forget_discard(dst);
         self.cmds.push(Cmd::CopyBufferToTexture {
             src,
             len,
@@ -3024,6 +3047,7 @@ impl<B: GraphicsBackend> NativeList<B> {
 
     /// The same, to a clear colour in doubles: an integer target's 32-bit values exactly.
     pub fn clear_render_target_exact(&mut self, target: &Rc<B::Texture>, color: [f64; 4]) {
+        self.forget_discard(target);
         self.cmds.push(Cmd::Clear {
             color: Some((target.clone(), color)),
             depth: None,
@@ -3046,6 +3070,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         color: [f64; 4],
         rects: &[ClearRect],
     ) {
+        self.forget_discard(target);
         self.cmds.push(Cmd::Clear {
             color: Some((target.clone(), color)),
             depth: None,
@@ -3065,6 +3090,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         stencil: Option<u8>,
     ) {
         if depth.is_some() || stencil.is_some() {
+            self.forget_discard(target);
             self.cmds.push(Cmd::Clear {
                 color: None,
                 depth: Some((target.clone(), depth, stencil)),
@@ -3459,6 +3485,34 @@ mod cap_tests {
         note_capped(Capped::Mesh, &"first");
         assert!(!note_capped(Capped::Mesh, &"second"));
         assert!(!note_capped(Capped::Mesh, &"third"));
+    }
+}
+
+#[cfg(test)]
+mod discard_tests {
+    use super::*;
+    use baremetal_backend::resources::{Format, TextureDesc};
+    use crate::native::vertex_tests::Capture;
+
+    #[test]
+    fn discard_resource_records_a_mark_that_a_clear_forgets() {
+        let tex = Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 4, 4));
+        let mut list = NativeList::<Capture>::default();
+        list.discard_resource(&tex);
+        assert_eq!(list.discard_marks.len(), 1);
+        assert_eq!(list.discard_marks[0].0, 0);
+        list.clear_render_target(&tex, [0.0; 4]);
+        assert!(list.discard_marks.is_empty(), "clear invalidates the discard mark");
+        assert_eq!(list.cmds.len(), 1);
+    }
+
+    #[test]
+    fn discard_resource_skips_textures_currently_bound_as_targets() {
+        let tex = Rc::new(TextureDesc::d2(Format::Rgba8Unorm, 4, 4));
+        let mut list = NativeList::<Capture>::default();
+        list.set_render_targets(&[tex.clone()], None);
+        list.discard_resource(&tex);
+        assert!(list.discard_marks.is_empty());
     }
 }
 

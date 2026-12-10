@@ -1122,6 +1122,14 @@ pub trait GraphicsBackend: ResourceBackend {
     fn same_attachment(&self, _a: &Self::Texture, _b: &Self::Texture) -> bool {
         false
     }
+    /// `BAREMETAL_DISCARD_DONTCARE`: mark `tex` so its next colour or depth attachment load may use
+    /// DontCare when no intervening clear or write defines the contents. The default ignores it.
+    fn note_discarded_attachment(&self, _tex: &Self::Texture) {}
+    /// Consume a prior [`Self::note_discarded_attachment`] mark. `true` means the next load may be
+    /// DontCare. The default never has a mark.
+    fn take_discarded_attachment(&self, _tex: &Self::Texture) -> bool {
+        false
+    }
     /// `BAREMETAL_MERGE_DRAWS`: whether a merged-draw check already ran on `base`.
     fn merged_render_pipeline_checked(&self, _base: &Self::RenderPipeline) -> bool {
         true

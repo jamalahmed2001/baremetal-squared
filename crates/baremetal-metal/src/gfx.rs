@@ -29,6 +29,7 @@ pub use owned_packet::OwnedPassPacket;
 pub use pass_heaps::SealedHeaps;
 pub use sealed_heap::SealedHeap;
 mod clear_fold;
+pub(crate) mod command_buffer_cuts;
 pub(crate) mod desc_translate;
 mod compute_barriers;
 #[cfg(test)]
@@ -3677,6 +3678,36 @@ fn attachment_key(t: &Texture) -> (usize, u64, u64, u64, u64, u64, u64) {
     )
 }
 
+type AttachmentKey = (usize, u64, u64, u64, u64, u64, u64);
+
+/// Attachment keys marked by `DiscardResource` for a DontCare load (`BAREMETAL_DISCARD_DONTCARE`).
+#[derive(Default)]
+pub(crate) struct DiscardedAttachments(FastSet<AttachmentKey>);
+
+fn discard_dontcare_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ON.get_or_init(|| std::env::var("BAREMETAL_DISCARD_DONTCARE").as_deref() == Ok("1"));
+    #[cfg(test)]
+    let enabled = DISCARD_DONTCARE_TEST.with(|mode| mode.get()).unwrap_or(enabled);
+    enabled
+}
+
+#[cfg(test)]
+thread_local! {
+    static DISCARD_DONTCARE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Load action for a colour/depth attachment: Clear, else DontCare when discarded, else Load.
+pub(crate) fn discard_dontcare_load(clear: bool, discarded: bool) -> MTLLoadAction {
+    if clear {
+        MTLLoadAction::Clear
+    } else if discarded {
+        MTLLoadAction::DontCare
+    } else {
+        MTLLoadAction::Load
+    }
+}
+
 impl GraphicsBackend for Metal {
     type RenderPipeline = RenderPipeline;
 
@@ -3706,6 +3737,20 @@ impl GraphicsBackend for Metal {
 
     fn same_attachment(&self, a: &Texture, b: &Texture) -> bool {
         a.target_layers == b.target_layers && attachment_key(a) == attachment_key(b)
+    }
+
+    fn note_discarded_attachment(&self, tex: &Texture) {
+        if !discard_dontcare_enabled() {
+            return;
+        }
+        self.discarded_attachments.borrow_mut().0.insert(attachment_key(tex));
+    }
+
+    fn take_discarded_attachment(&self, tex: &Texture) -> bool {
+        if !discard_dontcare_enabled() {
+            return false;
+        }
+        self.discarded_attachments.borrow_mut().0.remove(&attachment_key(tex))
     }
 
     fn merged_render_pipeline_checked(&self, base: &RenderPipeline) -> bool {
@@ -3812,6 +3857,10 @@ impl Metal {
             guest.extend(extra_guest);
         }
         self.let_go_of_done();
+        if command_buffer_cuts::signal_after_completed(self, queue, work)? {
+            return Ok(());
+        }
+        let signal_tail = queue.4.begin();
         self.log_gate_stats();
         if self.trace_fails {
             report_in_flight();
@@ -3824,7 +3873,8 @@ impl Metal {
         // value was raised, a failure lost that value, and every later command buffer of the
         // queue waited for it until `recover_lost` paid it 30 s later (#10).
         let per = self.passes_per_buffer(work.passes.len());
-        let pieces = if per > 0 && work.passes.len() > per {
+        let mut cuts = command_buffer_cuts::Cuts::new(work.passes, per);
+        let pieces = if cuts.splits() {
             #[cfg(test)]
             let event = if FAIL_PIECE_EVENT.with(|f| f.replace(false)) { None } else { self.dev.newSharedEvent() };
             #[cfg(not(test))]
@@ -4082,10 +4132,8 @@ impl Metal {
                 }
             }
             if let Some(event) = &pieces
-                && (n + 1) % per == 0
-                && n + 1 < work.passes.len()
+                && let Some(piece) = cuts.after(n)
             {
-                let piece = ((n + 1) / per) as u64;
                 // This piece's refused fills first, then its piece event (#80, GPU order); fills
                 // Metal will not re-encode hold it for the piece's completion (#478).
                 let held = !refused_fills.is_empty()
@@ -4335,6 +4383,9 @@ impl Metal {
             // Done is published last: a waiter that sees it (`work_done`) may free or reuse the
             // title memory the writes above went to.
             completion::finish(&owed, serial, queue_id, error.is_some());
+            if !held && done.status() == MTLCommandBufferStatus::Completed {
+                command_buffer_cuts::Tail::complete(&signal_tail);
+            }
             });
         });
         // SAFETY: the block is retained by Metal until it has run.
@@ -4342,6 +4393,7 @@ impl Metal {
         if let Some(lease) = lease {
             lease.keep(&cb);
         }
+        frame_time::count(Metric::GraphicsCbs, 1);
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
@@ -4635,6 +4687,7 @@ impl Metal {
         };
         // SAFETY: the block is retained by Metal until it has run.
         unsafe { cb.addCompletedHandler(&*failed as *const _ as *mut _) };
+        frame_time::count(Metric::GraphicsCbs, 1);
         let commit = Timer::counted(Metric::Commit, Metric::Cbs);
         if let (Some(stamp), Some(started)) = (&committed, commit.started()) {
             let _ = stamp.set(frame_time::GpuSubmission::begin(started));
@@ -7158,7 +7211,9 @@ impl Metal {
             a.setTexture(Some(&c.texture.tex));
             let skip_store = elide.is_some_and(|e| e.color.get(i).copied().unwrap_or(false));
             a.setStoreAction(if skip_store { MTLStoreAction::DontCare } else { MTLStoreAction::Store });
-            match c.clear.or_else(|| folded.and_then(|loads| loads.color[i])) {
+            let clear = c.clear.or_else(|| folded.and_then(|loads| loads.color[i]));
+            let discarded = clear.is_none() && self.take_discarded_attachment(c.texture);
+            match clear {
                 Some(v) => {
                     a.setLoadAction(MTLLoadAction::Clear);
                     a.setClearColor(MTLClearColor {
@@ -7168,7 +7223,7 @@ impl Metal {
                         alpha: v[3],
                     });
                 }
-                None => a.setLoadAction(MTLLoadAction::Load),
+                None => a.setLoadAction(discard_dontcare_load(false, discarded)),
             }
         }
         // Indirect draws are gated first, in a compute pass of their own: the count buffer's
@@ -7249,6 +7304,10 @@ impl Metal {
             let single_plane_clear = folded.is_none() && rp.draws.is_empty() && combined
                 && (dp.clear.is_some() != dp.clear_stencil.is_some())
                 && baremetal_core::switch_on!(baremetal_core::switches::DEPTH_CLEAR_SKIP_UNUSED_PLANE);
+            let depth_clear = dp.clear.or_else(|| folded.and_then(|loads| loads.depth));
+            let depth_discarded = !single_plane_clear
+                && depth_clear.is_none()
+                && self.take_discarded_attachment(dp.texture);
             let a = desc.depthAttachment();
             if single_plane_clear && dp.clear.is_none() {
                 // Leave this plane unbound so its contents remain available to later passes.
@@ -7261,12 +7320,12 @@ impl Metal {
                 } else {
                     MTLStoreAction::Store
                 });
-                match dp.clear.or_else(|| folded.and_then(|loads| loads.depth)) {
+                match depth_clear {
                     Some(v) => {
                         a.setLoadAction(MTLLoadAction::Clear);
                         a.setClearDepth(v as f64);
                     }
-                    None => a.setLoadAction(MTLLoadAction::Load),
+                    None => a.setLoadAction(discard_dontcare_load(false, depth_discarded)),
                 }
             }
             // A combined depth and stencil texture is attached as both.
@@ -7282,12 +7341,13 @@ impl Metal {
                     } else {
                         MTLStoreAction::Store
                     });
-                    match dp.clear_stencil.or_else(|| folded.and_then(|loads| loads.stencil)) {
+                    let stencil_clear = dp.clear_stencil.or_else(|| folded.and_then(|loads| loads.stencil));
+                    match stencil_clear {
                         Some(v) => {
                             a.setLoadAction(MTLLoadAction::Clear);
                             a.setClearStencil(u32::from(v));
                         }
-                        None => a.setLoadAction(MTLLoadAction::Load),
+                        None => a.setLoadAction(discard_dontcare_load(false, depth_discarded)),
                     }
                 }
             }
@@ -8619,6 +8679,46 @@ mod render_target_tests {
         assert!(plan[0].color[0], "next pass clears this colour");
         assert!(!plan[1].color[0], "next clear is a different target");
         assert!(!plan[2].color[0], "last pass has no follower");
+    }
+
+    #[test]
+    fn discard_dontcare_load_picks_dontcare_only_when_discarded_without_clear() {
+        assert_eq!(discard_dontcare_load(true, true), MTLLoadAction::Clear);
+        assert_eq!(discard_dontcare_load(true, false), MTLLoadAction::Clear);
+        assert_eq!(discard_dontcare_load(false, true), MTLLoadAction::DontCare);
+        assert_eq!(discard_dontcare_load(false, false), MTLLoadAction::Load);
+    }
+
+    #[test]
+    fn discard_dontcare_marks_color_and_depth_until_taken() {
+        DISCARD_DONTCARE_TEST.with(|mode| mode.set(Some(true)));
+        let metal = Metal::new().expect("Metal device");
+        let mut color_desc = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        color_desc.render_target = true;
+        let color = metal.create_texture(&color_desc).unwrap();
+        let mut depth_desc = TextureDesc::d2(Format::D32Float, 4, 4);
+        depth_desc.render_target = true;
+        let depth = metal.create_texture(&depth_desc).unwrap();
+        metal.note_discarded_attachment(&color);
+        metal.note_discarded_attachment(&depth);
+        assert!(metal.take_discarded_attachment(&color));
+        assert!(!metal.take_discarded_attachment(&color), "mark is consumed");
+        assert!(metal.take_discarded_attachment(&depth));
+        assert!(!metal.take_discarded_attachment(&depth));
+        DISCARD_DONTCARE_TEST.with(|mode| mode.set(None));
+    }
+
+    #[test]
+    fn discard_dontcare_keeps_load_when_gate_is_off() {
+        DISCARD_DONTCARE_TEST.with(|mode| mode.set(Some(false)));
+        let metal = Metal::new().expect("Metal device");
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        desc.render_target = true;
+        let color = metal.create_texture(&desc).unwrap();
+        metal.note_discarded_attachment(&color);
+        assert!(!metal.take_discarded_attachment(&color));
+        assert_eq!(discard_dontcare_load(false, false), MTLLoadAction::Load);
+        DISCARD_DONTCARE_TEST.with(|mode| mode.set(None));
     }
 
     #[test]

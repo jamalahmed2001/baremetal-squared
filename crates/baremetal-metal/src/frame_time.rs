@@ -282,6 +282,8 @@ metrics! {
     Resident => ("resident", Ms),
     Build => ("build", Ms),
     Cbs => ("cbs", Count),
+    GraphicsCbs => ("graphics_cbs", Count),
+    CbsCoalesced => ("cbs_coalesced", Count),
     PassesCompute => ("passes_compute", Count),
     PassesRender => ("passes_render", Count),
     PassesBlit => ("passes_blit", Count),

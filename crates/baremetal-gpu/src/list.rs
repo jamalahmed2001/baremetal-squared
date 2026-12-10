@@ -1021,6 +1021,22 @@ unsafe impl Send for Upload {}
 /// arguments, nothing returned.
 extern "system" fn ignored_state(_: This) {}
 
+/// `DiscardResource(resource, region)`: whole-resource (`region == null`) marks the texture so the
+/// next render-pass attachment load may use DontCare (`BAREMETAL_DISCARD_DONTCARE`).
+#[inline(never)]
+extern "system" fn discard_resource(this: This, resource: This, region: *const u32) {
+    #[cfg(target_os = "macos")]
+    if region.is_null() && !resource.is_null() {
+        crate::native::glue::with_list(this, |t, l| {
+            if let Some(tex) = t.texture_of(resource as usize) {
+                l.list.discard_resource(&tex);
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (this, resource, region);
+}
+
 /// On the native host: the calls it runs are recorded, the rest is ignored.
 #[cfg(target_os = "macos")]
 mod state {
@@ -1681,7 +1697,7 @@ const METHODS: [(usize, *const ()); 52] = [
 const MORE_METHODS: [(usize, *const ()); 12] = [
     (53, state::clear_unordered_uint as *const ()), // 0x1a8
     (54, state::clear_unordered_float as *const ()), // 0x1b0
-    (55, ignored_state as *const ()),               // 0x1b8 DiscardResource
+    (55, discard_resource as *const ()),            // 0x1b8 DiscardResource
     (28, query_mark as *const ()),                  // 0xe0 BeginQuery
     (29, query_mark as *const ()),                  // 0xe8 EndQuery
     (30, resolve_queries as *const ()),             // 0xf0
@@ -2061,10 +2077,7 @@ mod tests {
                 table.f[0x1b0 / 8],
                 state::clear_unordered_float as *const ()
             );
-            // The empty ignored_state may have separate addresses in different codegen
-            // units. Compare stored entries: DiscardResource uses the ignored root-signature
-            // handler, rather than a fresh function-pointer coercion in this test's unit.
-            assert_eq!(table.f[0x1b8 / 8], table.f[0x108 / 8]);
+            assert_eq!(table.f[0x1b8 / 8], discard_resource as *const ());
         }
     }
 

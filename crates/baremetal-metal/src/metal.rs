@@ -133,6 +133,8 @@ pub struct Metal {
     pub(crate) packet_backing: std::cell::RefCell<crate::packet_backing::Leases>,
     pub(crate) texture_upload_ring: std::sync::Arc<std::sync::Mutex<Option<crate::texture_upload::Ring>>>,
     pub(crate) texture_present_reads: std::cell::RefCell<Vec<crate::texture_upload::PresentRead>>,
+    /// `BAREMETAL_DISCARD_DONTCARE`: attachment keys awaiting a DontCare load.
+    pub(crate) discarded_attachments: std::cell::RefCell<crate::gfx::DiscardedAttachments>,
 }
 
 fn side_programs() -> Vec<String> {
@@ -342,6 +344,7 @@ pub struct Queue(
     /// not re-encode, which the CPU pays (`submit_passes`, #478).
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub(crate) std::sync::Arc<AtomicU64>,
+    pub(crate) crate::gfx::command_buffer_cuts::Tail,
 );
 #[derive(Clone)]
 pub struct Fence(
@@ -895,6 +898,7 @@ impl Metal {
             packet_backing: Default::default(),
             texture_upload_ring: Default::default(),
             texture_present_reads: Default::default(),
+            discarded_attachments: Default::default(),
         })
     }
 
@@ -1403,6 +1407,7 @@ impl ComputeBackend for Metal {
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(ordered)),
             order,
             std::sync::Arc::new(AtomicU64::new(0)),
+            Default::default(),
         ))
     }
 

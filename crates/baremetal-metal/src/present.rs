@@ -765,6 +765,8 @@ impl PresentBackend for Metal {
                 }
             }
             self.track_texture_present(&cb, sources);
+            queue.4.invalidate();
+            crate::frame_time::count(Metric::GraphicsCbs, 1);
             cb.commit();
             surface.pacing.track_commit(&cb);
             if counting_green() {

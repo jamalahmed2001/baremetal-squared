@@ -8527,6 +8527,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // the last kept one.
         let mut cut: Vec<bool> = Vec::new();
         let mut cmd_barriers = Vec::new();
+        // Per kept command: colour-attachment and depth discard marks for DontCare loads.
+        let mut cmd_discards: Vec<(Vec<bool>, bool)> = Vec::new();
         let mut pending_barrier = BarrierBefore::None;
         let mut dropped: Vec<&Cmd<B>> = Vec::new();
         #[cfg(target_os = "macos")]
@@ -8553,7 +8555,29 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if li > 0 && !*BOUNDARY_FREE.get_or_init(|| baremetal_core::switches::LIST_BOUNDARY_FREE.on()) {
                 pending_barrier = BarrierBefore::Required;
             }
+            let mut discarded: Vec<Rc<B::Texture>> = Vec::new();
+            let mut discard_i = 0usize;
+            let take_discard = |discarded: &mut Vec<Rc<B::Texture>>, tex: &Rc<B::Texture>, backend: &B| -> bool {
+                let hit = discarded.iter().position(|d| {
+                    Rc::ptr_eq(d, tex) || backend.same_attachment(d, tex)
+                });
+                if let Some(i) = hit {
+                    discarded.swap_remove(i);
+                    true
+                } else {
+                    false
+                }
+            };
+            let drop_discard = |discarded: &mut Vec<Rc<B::Texture>>, tex: &Rc<B::Texture>, backend: &B| {
+                discarded.retain(|d| !Rc::ptr_eq(d, tex) && !backend.same_attachment(d, tex));
+            };
             for (ci, c) in l.cmds.iter().enumerate() {
+            while discard_i < l.discard_marks.len() && l.discard_marks[discard_i].0 <= ci {
+                let tex = l.discard_marks[discard_i].1.clone();
+                drop_discard(&mut discarded, &tex, &self.backend);
+                discarded.push(tex);
+                discard_i += 1;
+            }
             if c.submit_barrier() {
                 pending_barrier = pending_barrier.max(BarrierBefore::Title);
                 continue;
@@ -8616,11 +8640,40 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let _note = Timer::new(Metric::NoteWritten);
                         self.note_written(root, pso.binding.as_ref());
                     }
+                    let disc = match c {
+                        Cmd::Draw { targets, .. } => {
+                            let color: Vec<bool> = targets
+                                .color
+                                .iter()
+                                .map(|t| take_discard(&mut discarded, t, &self.backend))
+                                .collect();
+                            let depth = targets
+                                .depth
+                                .as_ref()
+                                .is_some_and(|t| take_discard(&mut discarded, t, &self.backend));
+                            (color, depth)
+                        }
+                        Cmd::Clear { color, depth, .. } => {
+                            if let Some((t, _)) = color {
+                                drop_discard(&mut discarded, t, &self.backend);
+                            }
+                            if let Some((t, _, _)) = depth {
+                                drop_discard(&mut discarded, t, &self.backend);
+                            }
+                            (Vec::new(), false)
+                        }
+                        Cmd::CopyTexture { dst, .. } | Cmd::CopyBufferToTexture { dst, .. } => {
+                            drop_discard(&mut discarded, dst, &self.backend);
+                            (Vec::new(), false)
+                        }
+                        _ => (Vec::new(), false),
+                    };
                     cut.push(dropped.drain(..).any(|d| !same(d, c)));
                     cmd_barriers.push(std::mem::take(&mut pending_barrier));
                     let prep_idx = preps.len();
                     let has_count = p.count.is_some();
                     cmds.push(c);
+                    cmd_discards.push(disc);
                     slots.push(PrepSlot::base(prep_idx));
                     preps.push(p);
                     // The other records of an `ExecuteIndirect`: share the preparation by index,
@@ -8632,6 +8685,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             cut.push(false);
                             cmd_barriers.push(BarrierBefore::None);
                             cmds.push(c);
+                            cmd_discards.push((Vec::new(), false));
                             slots.push(PrepSlot::record(prep_idx, record));
                         }
                         Err(e) => {
@@ -9012,18 +9066,30 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     else {
                         unreachable!()
                     };
+                    let (color_disc, depth_disc) = &cmd_discards[*a];
                     Pass::Render(RenderPass {
                         color: color
                             .iter()
-                            .map(|t| ColorTarget {
-                                texture: &**t,
-                                clear: None,
+                            .enumerate()
+                            .map(|(i, t)| {
+                                if color_disc.get(i).copied().unwrap_or(false) {
+                                    self.backend.note_discarded_attachment(&**t);
+                                }
+                                ColorTarget {
+                                    texture: &**t,
+                                    clear: None,
+                                }
                             })
                             .collect(),
-                        depth: depth.as_ref().map(|t| DepthTarget {
-                            texture: &**t,
-                            clear: None,
-                            clear_stencil: None,
+                        depth: depth.as_ref().map(|t| {
+                            if *depth_disc {
+                                self.backend.note_discarded_attachment(&**t);
+                            }
+                            DepthTarget {
+                                texture: &**t,
+                                clear: None,
+                                clear_stencil: None,
+                            }
                         }),
                         draws: (*a..*b)
                             .map(|k| {
