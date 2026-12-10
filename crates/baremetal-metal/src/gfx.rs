@@ -1918,13 +1918,14 @@ fn size(a: [usize; 3]) -> MTLSize {
     }
 }
 
-/// The texture a read-only typed view at `offset` of a buffer of `buf_len` bytes shares with
-/// the views near it (`BAREMETAL_TEXBUF_WINDOW=1`): `(start, skip, width)`, where `start` is the
+/// The texture a typed view at `offset` of a buffer of `buf_len` bytes shares with the views
+/// near it (`BAREMETAL_TEXBUF_WINDOW`, default on): `(start, skip, width)`, where `start` is the
 /// view's window of 256 elements (a multiple of `align`), `skip` its first element in the
 /// texture (at most 255, what the entry's metadata holds) and `width` a power of two of at least
 /// a window that holds the whole view. `None` when no such texture fits (the view starts inside
 /// an element, or the buffer ends first): the exact texture then. Ring-allocated views start
-/// somewhere new every frame, so an exact texture each is ~2,300 new Metal objects a frame.
+/// somewhere new every frame, so an exact texture each is ~2,300 new Metal objects a frame
+/// (read-only *and* writable/`UAV` — both use the same window; usage stays in the cache key).
 /// Guess (#23; docs/switches/BAREMETAL_TEXBUF_WINDOW.md): a typed load past the view's end but inside
 /// the shared texture, and a `getDimensions` the translator kept, see the wider texture.
 fn texbuf_window(offset: usize, elems: usize, elem_bytes: usize, align: usize, buf_len: usize) -> Option<(usize, usize, usize)> {
@@ -3120,16 +3121,19 @@ impl ResourceBackend for Metal {
             self.write_buffer(heap, index, buffer, title, size);
             return false;
         }
-        let (start, skip, width) = match self.texbuf_window && !writable {
+        // Window RO and UAV typed views the same way. Writable used to skip this and remade a
+        // unique MTLTextureBuffer per ring offset (~+75 MB/frame into currentAllocatedSize after
+        // the RO-only fix). Usage stays in the key so ShaderRead and ShaderWrite never share.
+        let (start, skip, width) = match self.texbuf_window {
             true => texbuf_window(offset, elems, elem_bytes, align, buffer.buf.length()).unwrap_or((start, skip, width)),
             false => (start, skip, width),
         };
         // Keyed by the texture's own start: views that share a unit and a width share a texture.
         let key = (start, width, pf.0, writable);
         let mut views = buffer.views.borrow_mut();
-        let tex = if let Some(tex) = views.get(&key) {
+        let (tex, evicted) = if let Some(tex) = views.get(&key) {
             frame_time::count(Metric::TexbufCached, 1);
-            tex.clone()
+            (tex.clone(), None)
         } else {
             let _texbuf = Timer::new(Metric::Texbuf);
             // Drain ObjC temps from descriptor + view creation; a long remirror thread has no pool.
@@ -3156,16 +3160,20 @@ impl ResourceBackend for Metal {
             };
             frame_time::count(Metric::TexbufMade, 1);
             // One eviction, never clear-all: clear-all remade every hot key while keep_until_done
-            // still held the old views (RTGI: metal_mb → 74.7 GB).
-            if views.len() >= BUFFER_VIEWS {
-                if let Some(old) = views.keys().next().copied() {
-                    views.remove(&old);
-                }
-            }
+            // still held the old views (RTGI: metal_mb → 74.7 GB). Hold the evicted view until
+            // in-flight work finishes — dropping it here while a CB still names it faults the GPU.
+            let evicted = if views.len() >= BUFFER_VIEWS {
+                views.keys().next().copied().and_then(|old| views.remove(&old))
+            } else {
+                None
+            };
             views.insert(key, tex.clone());
-            tex
+            (tex, evicted)
         };
         drop(views);
+        if let Some(old) = evicted {
+            self.keep_until_done(Vec::new(), vec![old]);
+        }
         let gpu = self.gpu_address(buffer, title);
         let tex_id = resource_id(tex.gpuResourceID());
         let keep_buf: Res = ProtocolObject::from_ref(&*buffer.buf).retain();
@@ -3260,6 +3268,9 @@ impl ResourceBackend for Metal {
     }
 
     fn create_texture(&self, d: &TextureDesc) -> Result<Texture, String> {
+        // Same drain as create_heap: twin-pool churn and RT churn must not leave retired views
+        // in kept_until_done across hundreds of frames (metal_mb → tens of GB).
+        self.let_go_of_done();
         let private = self.private_target(d);
         let lazy = self.rt_lazy_usage
             && d.render_target
@@ -12025,6 +12036,88 @@ mod typed_view_tests {
         );
     }
 
+    /// RO + UAV ring remirrors, depth-twin pool churn, and encode-worker-style autorelease
+    /// packets over 300 frames must keep `currentAllocatedSize` strictly flat (delta < 8 MiB).
+    /// Regresses the remaining +75 MB/frame climb after the RO-only TEXBUF_WINDOW fix.
+    #[test]
+    fn ring_ro_uav_twins_and_encode_packets_keep_allocated_size_flat() {
+        let _order = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let mut m = Metal::new().unwrap().with_heap_sets();
+        m.texbuf_window = true;
+        let ring = 4 * page_size();
+        let region = Region::new(ring, None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let heap = m.create_heap(HeapKind::Resource, 64).unwrap();
+        let align = m
+            .dev
+            .minimumTextureBufferAlignmentForPixelFormat(pixel_format(Format::R32Float))
+            .max(4);
+        // SAFETY: offsets stay inside `region`.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        let twin_desc = TextureDesc {
+            render_target: true,
+            unordered_access: true,
+            ..TextureDesc::d2(Format::R16Unorm, 64, 64)
+        };
+
+        let mut cursor = 0usize;
+        let frame = |m: &Metal, heap: &Heap, buf: &Buffer, cursor: &mut usize, n: usize| {
+            // Match encode_worker: every packet drains ObjC temps in its own pool.
+            objc2::rc::autoreleasepool(|_| {
+                for slot in 0..32 {
+                    let offset = (*cursor + slot * align) % (ring - 256);
+                    let offset = offset / align * align;
+                    let writable = slot % 2 == 1;
+                    assert!(m.write_typed_buffer(
+                        heap,
+                        slot,
+                        buf,
+                        at(offset),
+                        80,
+                        Format::R32Float,
+                        writable
+                    ));
+                }
+                *cursor = (*cursor + 32 * align + (n % 7) * align) % (ring - 256);
+                // Twin-plane create/drop exercises DEPTH_TWIN_POOL + create_texture's let_go_of_done.
+                let twin = m.create_texture(&twin_desc).unwrap();
+                assert!(twin.twin_pool.is_some());
+                drop(twin);
+                m.use_heap_cb(heap, &mut Vec::new(), |_| {});
+                m.flush_heap(heap);
+                // Submit/present path drains kept_until_done every frame.
+                m.let_go_of_done();
+            });
+        };
+
+        for n in 0..60 {
+            frame(&m, &heap, &buf, &mut cursor, n);
+        }
+        let baseline = m.allocated_bytes();
+        for n in 60..360 {
+            frame(&m, &heap, &buf, &mut cursor, n);
+        }
+        let after = m.allocated_bytes();
+        let delta = after.saturating_sub(baseline);
+        let slack = 8 << 20;
+        eprintln!(
+            "ring_ro_uav_twins_encode: baseline={baseline} after={after} delta={delta} cache={}",
+            buf.views.borrow().len()
+        );
+        assert!(
+            delta < slack,
+            "currentAllocatedSize climbed across RO+UAV+twin frames: baseline={baseline} after={after} delta={delta} (limit {slack})"
+        );
+        assert!(
+            buf.views.borrow().len() <= BUFFER_VIEWS,
+            "per-buffer texbuf cache must stay capped"
+        );
+        assert!(
+            DEPTH_TWIN_POOL.lock().map(|p| p.len()).unwrap_or(0) <= MAX_DEPTH_TWIN_POOL,
+            "depth twin pool must stay capped"
+        );
+    }
+
     /// What a typed view costs made fresh and taken from the cache, after the raw views a
     /// remirror writes in between. `cargo test -p baremetal-metal --release --lib typed_view_cost
     /// -- --ignored --nocapture`.
@@ -12184,10 +12277,10 @@ mod unaligned_typed_view_tests {
     use super::*;
     use crate::mem::{Region, page_size};
 
-    /// `BAREMETAL_TEXBUF_WINDOW`: read-only views that start in one window of 256 elements get
-    /// the same texture (start and width), each with its own element offset (at most 255) and a
-    /// width that holds all of it; a view that starts inside an element, or that the buffer's
-    /// end cuts, gets none (the exact texture).
+    /// `BAREMETAL_TEXBUF_WINDOW`: views that start in one window of 256 elements get the same
+    /// texture (start and width), each with its own element offset (at most 255) and a width that
+    /// holds all of it; a view that starts inside an element, or that the buffer's end cuts, gets
+    /// none (the exact texture).
     #[test]
     fn views_in_one_window_share_a_texture_that_holds_each() {
         const MB: usize = 1 << 20;
@@ -12211,10 +12304,11 @@ mod unaligned_typed_view_tests {
         assert_eq!(texbuf_window(16 * MB - 64, 32, 4, 16, 16 * MB), None);
     }
 
-    /// With the switch, two read-only views in one window name the same texture with their
-    /// own element offsets; writable views keep a texture each. Without it, each view has its own.
+    /// With the switch, two views in one window (RO *or* UAV) name the same texture with their
+    /// own element offsets; RO and UAV of the same window stay distinct (usage is in the key).
+    /// Without the switch, each view has its own texture.
     #[test]
-    fn read_only_views_in_one_window_share_one_texture_with_the_switch() {
+    fn views_in_one_window_share_one_texture_with_the_switch() {
         for window in [false, true] {
             let mut m = Metal::new().unwrap();
             m.texbuf_window = window;
@@ -12232,8 +12326,10 @@ mod unaligned_typed_view_tests {
             }
             let skip = |i: usize| words(i)[2] >> 32;
             assert_eq!(words(0)[1] == words(1)[1], window, "read-only views share a texture only with the switch");
-            assert_ne!(words(2)[1], words(3)[1], "writable views never share");
+            assert_eq!(words(2)[1] == words(3)[1], window, "writable views share a texture only with the switch");
+            assert_ne!(words(0)[1], words(2)[1], "RO and UAV keep distinct textures (usage in key)");
             assert_eq!((skip(0), skip(1)), if window { (0x118 / 4, 0x228 / 4) } else { (2, 2) });
+            assert_eq!((skip(2), skip(3)), if window { (0x118 / 4, 0x228 / 4) } else { (2, 2) });
             assert_eq!(words(1)[0], m.gpu_address(&buf, at(0x1228)), "the view's own address");
         }
     }

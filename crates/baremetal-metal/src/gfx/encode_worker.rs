@@ -160,6 +160,9 @@ fn start() -> Option<mpsc::SyncSender<Job>> {
                             )
                         })
                     };
+                    // Drain the worker Metal's kept_until_done every packet (submit_passes_inner
+                    // already does; this catches packets that bail before encode).
+                    metal.let_go_of_done();
                     record_committed(job.seq);
                     if let Err(error) = &result {
                         frame_time::count(Metric::EncodeWorkerRefused, 1);

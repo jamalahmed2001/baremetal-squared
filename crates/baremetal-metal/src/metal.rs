@@ -131,8 +131,8 @@ pub struct Metal {
     /// The depth-stencil state of a default descriptor, bound by a render encoder when a draw
     /// without one follows a draw with one (`gfx.rs`): made here, so encoding allocates none.
     pub(crate) default_depth: crate::gfx::DepthState,
-    /// `BAREMETAL_TEXBUF_WINDOW=1`: read-only typed views that start in the same window of 256
-    /// elements share one texture buffer (`write_typed_buffer`).
+    /// `BAREMETAL_TEXBUF_WINDOW` (default on): typed views (read-only *and* writable/UAV) that
+    /// start in the same window of 256 elements share one texture buffer (`write_typed_buffer`).
     pub(crate) texbuf_window: bool,
     /// `BAREMETAL_PRIVATE_TARGETS=N` (#745 C4.1): colour render targets at least `N` pixels wide
     /// use private storage so Apple Silicon can keep them compressed in tile/GPU memory.
@@ -832,7 +832,7 @@ impl Metal {
         );
         if texbuf_window {
             tracing::info!(
-                "metal: read-only typed views share a 256-element texture window (BAREMETAL_TEXBUF_WINDOW default on; set 0 to kill)"
+                "metal: typed views (RO + UAV) share a 256-element texture window (BAREMETAL_TEXBUF_WINDOW default on; set 0 to kill)"
             );
         }
         let aux_residency = residency_sets
