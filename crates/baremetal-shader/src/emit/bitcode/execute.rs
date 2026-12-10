@@ -484,9 +484,17 @@ impl TestProgram {
                                     out.atomics.push((at, old));
                                     vec![old as u64]
                                 }
-                                "dx.op.unary.f32" => match a[0] {
-                                    6 => vec![f32::from_bits(a[1] as u32).abs().to_bits() as u64],
-                                    _ => panic!("unary.f32 opcode {}", a[0]),
+                                "dx.op.unary.f32" => {
+                                    let x = f32::from_bits(a[1] as u32);
+                                    vec![match a[0] {
+                                        6 => x.abs(),
+                                        // DXIL Frac is x - floor(x) in [0, 1); Rust's fract keeps sign.
+                                        22 => x - x.floor(),
+                                        27 => x.floor(),
+                                        28 => x.ceil(),
+                                        _ => panic!("unary.f32 opcode {}", a[0]),
+                                    }
+                                    .to_bits() as u64]
                                 },
                                 "dx.op.tertiary.f32" => match a[0] {
                                     46 => vec![f32::from_bits(a[1] as u32)

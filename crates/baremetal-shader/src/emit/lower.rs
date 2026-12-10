@@ -12441,8 +12441,11 @@ impl<'a> Lower<'a> {
             "v_cubeid_f32" | "v_cubesc_f32" | "v_cubetc_f32" | "v_cubema_f32" => {
                 // Cube-map face coordinates (AMD's ISA): the major axis is z
                 // when |z| >= |x| and |z| >= |y|, else y when |y| >= |x|,
-                // else x.
+                // else x. Denormal coordinates read as zeros of their sign,
+                // as the console's float mode reads them: picked and negated
+                // as they are, they would come out as the host's.
                 let (x, y, z) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
+                let (x, y, z) = (self.ftz(x), self.ftz(y), self.ftz(z));
                 let (ax, ay, az) = (self.unary(6, x), self.unary(6, y), self.unary(6, z));
                 let zx = self.s.m.cmp(c, pred::OGE, az, ax);
                 let zy = self.s.m.cmp(c, pred::OGE, az, ay);
@@ -12766,7 +12769,18 @@ impl<'a> Lower<'a> {
                 };
                 let r = match op {
                     12 | 13 => self.trig_turns(a, op == 12),
-                    22 => self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF)),
+                    // The console reads f32 denormals as zeros of their sign.
+                    // DXIL floor/ceil/fract need not do that, so flush on the
+                    // bits first, as for max/min and the floor conversions.
+                    // trunc and rndne already round subnormals to signed zero.
+                    22 => {
+                        let flushed = self.ftz(a);
+                        self.fract(flushed, 1.0, f32::from_bits(0x3F7F_FFFF))
+                    }
+                    27 | 28 => {
+                        let flushed = self.ftz(a);
+                        self.unary(op, flushed)
+                    }
                     _ => self.unary(op, a),
                 };
                 float(self, r)
@@ -27696,5 +27710,98 @@ mod narrow16_tests {
         assert_eq!(run_case(0, 1, false, 0x0000_0001, 1 << 4), 1, "NEG(+denorm) is -denorm");
         assert_eq!(run_case(1, 0, false, 0x8000_0001, 1 << 7), 1, "ABS(-denorm) is +denorm");
         assert_eq!(run_case(0, 0, true, 0x7F80_0001, 1 << 0), 1, "v_mov_b32 -(+sNaN) is sNaN");
+    }
+
+    fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | u32::from(vdst) << 17 | u32::from(op) << 9 | u32::from(src0 & 0x1FF)
+    }
+
+    fn vop3(op: u16, vdst: u8, src: [u16; 3]) -> [u32; 2] {
+        [
+            0xD400_0000 | u32::from(op) << 16 | u32::from(vdst),
+            u32::from(src[2] & 0x1FF) << 18
+                | u32::from(src[1] & 0x1FF) << 9
+                | u32::from(src[0] & 0x1FF),
+        ]
+    }
+
+    #[test]
+    fn floor_ceil_fract_flush_denormals_to_signed_zero() {
+        // Without FTZ, floor(-denorm) is -1 and ceil(+denorm) is +1.
+        let cases = [
+            (0x0000_0001u32, 0x0000_0000u32, 0x0000_0000u32, 0x0000_0000u32),
+            (0x8000_0001, 0x8000_0000, 0x8000_0000, 0x0000_0000),
+            (0x807F_FFFF, 0x8000_0000, 0x8000_0000, 0x0000_0000),
+            (0x3FC0_0000, 0x3F80_0000, 0x4000_0000, 0x3F00_0000), // 1.5
+            (0xBFC0_0000, 0xC000_0000, 0xBF80_0000, 0x3F00_0000), // -1.5
+        ];
+        let mut input = vec![0u32; 64 * 4];
+        for (lane, &(x, _, _, _)) in cases.iter().enumerate() {
+            input[lane * 4] = x;
+        }
+
+        let run = |op: u16| {
+            let mut body = load_v4_v7_prologue().to_vec();
+            body.push(vop1(op, 2, 260)); // v_*_f32 v2, v4
+            let lowered = crate::emit::console_tests::lower_body(&body, 64, false).unwrap();
+            lowered.values.as_ref().unwrap().run(64, &input, false)
+        };
+
+        let floor = run(0x24);
+        let ceil = run(0x22);
+        let fract = run(0x20);
+        for (lane, &(x, want_floor, want_ceil, want_fract)) in cases.iter().enumerate() {
+            assert_eq!(
+                floor.output[lane], want_floor,
+                "v_floor_f32({x:#010x}) = {:#010x}, want {want_floor:#010x}",
+                floor.output[lane]
+            );
+            assert_eq!(
+                ceil.output[lane], want_ceil,
+                "v_ceil_f32({x:#010x}) = {:#010x}, want {want_ceil:#010x}",
+                ceil.output[lane]
+            );
+            assert_eq!(
+                fract.output[lane], want_fract,
+                "v_fract_f32({x:#010x}) = {:#010x}, want {want_fract:#010x}",
+                fract.output[lane]
+            );
+        }
+    }
+
+    #[test]
+    fn cubeid_reads_denormal_axes_as_signed_zero() {
+        // A lone denormal flushes to zero, so z wins the all-zero tie (face 4).
+        // Without FTZ it would keep x/y as major. Denormal noise on a normal
+        // axis must not change the face.
+        let cases = [
+            (0x0000_0001u32, 0u32, 0u32, 4.0f32.to_bits()),
+            (0x8000_0001, 0, 0, 4.0f32.to_bits()),
+            (0, 0x0000_0001, 0, 4.0f32.to_bits()),
+            (0, 0x8000_0001, 0, 4.0f32.to_bits()),
+            (0, 0, 0x0000_0001, 4.0f32.to_bits()),
+            (0, 0, 0x8000_0001, 4.0f32.to_bits()),
+            (1.0f32.to_bits(), 0x0000_0001, 0x8000_0001, 0.0f32.to_bits()),
+            (0x0000_0001, (-2.0f32).to_bits(), 0x8000_0001, 3.0f32.to_bits()),
+            (0x0000_0001, 0x8000_0001, 3.0f32.to_bits(), 4.0f32.to_bits()),
+            (1.0f32.to_bits(), 0, 0, 0.0f32.to_bits()),
+        ];
+        let mut body = load_v4_v7_prologue().to_vec();
+        body.extend(vop3(0x144, 2, [260, 261, 262])); // v_cubeid_f32 v2, v4, v5, v6
+        let lowered = crate::emit::console_tests::lower_body(&body, 64, false).unwrap();
+        let mut input = vec![0u32; 64 * 4];
+        for (lane, &(x, y, z, _)) in cases.iter().enumerate() {
+            input[lane * 4] = x;
+            input[lane * 4 + 1] = y;
+            input[lane * 4 + 2] = z;
+        }
+        let exec = lowered.values.as_ref().unwrap().run(64, &input, false);
+        for (lane, &(x, y, z, want)) in cases.iter().enumerate() {
+            assert_eq!(
+                exec.output[lane], want,
+                "v_cubeid_f32({x:#010x}, {y:#010x}, {z:#010x}) = {:#010x}, want {want:#010x}",
+                exec.output[lane]
+            );
+        }
     }
 }
