@@ -107,6 +107,66 @@ const TEXTURE_MIN_LOD_CLAMP: u32 = 1 << 2;
 /// `IRCompatibilityFlagSamplerLODBias`: samples add the LOD bias a sampler entry carries
 /// (`IRDescriptorTableSetSampler`'s `lodBias`). Without it the converter ignores it.
 const SAMPLER_LOD_BIAS: u32 = 1 << 3;
+/// `IRCompatibilityFlagSampleNaNToZero` (cleared by `BAREMETAL_METAL_FAST_IR=1` when present).
+const SAMPLE_NAN_TO_ZERO: u32 = 1 << 5;
+/// Bits `BAREMETAL_METAL_FAST_IR=1` clears from the default compatibility mask.
+const FAST_IR_CLEAR: u32 = BOUNDS_CHECK | SAMPLE_NAN_TO_ZERO;
+
+/// `BAREMETAL_METAL_FAST_IR=1`: strip bounds-check and sample-NaN-to-zero from MSC compat flags
+/// (−4.1 ms GPU on M1 Max in the metal-bridge probe). Default off.
+fn metal_fast_ir() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_METAL_FAST_IR").as_deref() == Ok("1"))
+}
+
+/// `BAREMETAL_METAL_MSC_FLAGS=<u32>` (hex `0x…` or decimal): exact `IRCompilerSetCompatibilityFlags`
+/// mask, overriding the default and `BAREMETAL_METAL_FAST_IR`. Default unset.
+fn metal_msc_flags() -> Option<u32> {
+    static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let raw = std::env::var("BAREMETAL_METAL_MSC_FLAGS").ok()?;
+        let t = raw.trim();
+        if t.is_empty() {
+            return None;
+        }
+        if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+            u32::from_str_radix(hex, 16).ok()
+        } else {
+            t.parse().ok()
+        }
+    })
+}
+
+/// Resolve the converter compatibility flags. `custom` is set when `BAREMETAL_METAL_FAST_IR` or
+/// `BAREMETAL_METAL_MSC_FLAGS` altered the default — those conversions must enter the IR disk
+/// cache under a distinct key so they never collide with today's libraries.
+pub(crate) fn resolve_compat_flags(bounds_checked: bool, fast_ir: bool, msc_flags: Option<u32>) -> (u32, bool) {
+    let mut flags = (if bounds_checked { BOUNDS_CHECK } else { 0 }) | TEXTURE_MIN_LOD_CLAMP | SAMPLER_LOD_BIAS;
+    let mut custom = false;
+    if fast_ir {
+        flags &= !FAST_IR_CLEAR;
+        custom = true;
+    }
+    if let Some(mask) = msc_flags {
+        flags = mask;
+        custom = true;
+    }
+    (flags, custom)
+}
+
+fn compat_flags(bounds_checked: bool) -> (u32, bool) {
+    resolve_compat_flags(bounds_checked, metal_fast_ir(), metal_msc_flags())
+}
+
+fn log_compat_override_once(flags: u32) {
+    static TOLD: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    let _ = TOLD.get_or_init(|| {
+        tracing::info!(
+            flags = format_args!("0x{flags:x}"),
+            "metal: MSC compat flags override (BAREMETAL_METAL_FAST_IR / BAREMETAL_METAL_MSC_FLAGS)"
+        );
+    });
+}
 
 impl Parameter {
     fn of(p: &RootParam) -> Parameter {
@@ -604,6 +664,7 @@ impl Msc {
         entry: Option<&str>,
         layout: &str,
         dual_source: bool,
+        bounds_checked: bool,
     ) -> String {
         library_key(
             dxil,
@@ -613,14 +674,22 @@ impl Msc {
             self.unaligned_typed(dxil),
             self.applied_target(dxil),
             &self.id,
+            bounds_checked,
         )
     }
 
     /// The cache key of [`Self::convert_mesh_with`]'s library and reflection, made as
     /// [`Self::library_cache_key`] is: the only way it is made, with the switch the conversion
     /// itself uses (#476 was a mesh key without it).
-    fn mesh_cache_key(&self, dxil: &[u8], layout: &str) -> String {
-        mesh_key(dxil, layout, self.unaligned_typed(dxil), self.applied_target(dxil), &self.id)
+    fn mesh_cache_key(&self, dxil: &[u8], layout: &str, bounds_checked: bool) -> String {
+        mesh_key(
+            dxil,
+            layout,
+            self.unaligned_typed(dxil),
+            self.applied_target(dxil),
+            &self.id,
+            bounds_checked,
+        )
     }
 
     /// DXIL (a DXBC-wrapped container) -> (shader stage, metallib bytes). Stage 8 is compute (`IRShaderStage`).
@@ -689,7 +758,8 @@ impl Msc {
         };
         let started = std::time::Instant::now();
         let layout_text = format!("{layout:?}");
-        let key = self.library_cache_key(dxil, entry, &layout_text, dual_source);
+        let bounds_checked = layout.is_some_and(|l| l.bounds_checked);
+        let key = self.library_cache_key(dxil, entry, &layout_text, dual_source, bounds_checked);
         if let Some((stage, lib)) = crate::disk::read(dir, &key).and_then(|b| {
             let (stage, lib) = b.split_at_checked(4)?;
             Some((i32::from_le_bytes(stage.try_into().ok()?), lib.to_vec()))
@@ -732,7 +802,8 @@ impl Msc {
             STAGE_MESH
         };
         let layout_text = format!("{layout:?}");
-        let key = self.mesh_cache_key(dxil, &layout_text);
+        let bounds_checked = layout.is_some_and(|l| l.bounds_checked);
+        let key = self.mesh_cache_key(dxil, &layout_text, bounds_checked);
         if let Some(b) = crate::disk::dir().and_then(|dir| crate::disk::read(dir, &key))
             && let Some((stage, lib)) = decode_mesh_cache(&b, wanted)
         {
@@ -933,8 +1004,12 @@ impl Msc {
                 };
                 sym::<SetSignature>(h, "IRCompilerSetGlobalRootSignature")(comp, signature);
             }
-            let bounds = if layout.is_some_and(|l| l.bounds_checked) { BOUNDS_CHECK } else { 0 };
-            sym::<SetFlags>(h, "IRCompilerSetCompatibilityFlags")(comp, bounds | TEXTURE_MIN_LOD_CLAMP | SAMPLER_LOD_BIAS);
+            let bounds_checked = layout.is_some_and(|l| l.bounds_checked);
+            let (flags, custom) = compat_flags(bounds_checked);
+            if custom {
+                log_compat_override_once(flags);
+            }
+            sym::<SetFlags>(h, "IRCompilerSetCompatibilityFlags")(comp, flags);
             if let Some(e) = entry {
                 let e = CString::new(e).unwrap();
                 sym::<SetEntry>(h, "IRCompilerSetEntryPointName")(comp, e.as_ptr());
@@ -981,8 +1056,14 @@ impl Msc {
 }
 
 /// The parts of a library's cache key that say how [`Msc::compiled`] set the converter up, which
-/// come before the DXIL, entry, root layout and converter.
-fn setup_parts(dual_source: bool, unaligned_typed: bool, target: Option<&Target>) -> Vec<&[u8]> {
+/// come before the DXIL, entry, root layout and converter. `compat_tag` is only set when
+/// `BAREMETAL_METAL_FAST_IR` / `BAREMETAL_METAL_MSC_FLAGS` customized the mask.
+fn setup_parts<'a>(
+    dual_source: bool,
+    unaligned_typed: bool,
+    target: Option<&'a Target>,
+    compat_tag: Option<&'a [u8]>,
+) -> Vec<&'a [u8]> {
     // Conversions made before the min-LOD clamp flag and the LOD bias flag
     // ([`TEXTURE_MIN_LOD_CLAMP`], [`SAMPLER_LOD_BIAS`]) ignore both: every key changed so none is
     // read back.
@@ -1002,7 +1083,16 @@ fn setup_parts(dual_source: bool, unaligned_typed: bool, target: Option<&Target>
     if let Some(t) = target {
         parts.push(t.key.as_bytes());
     }
+    if let Some(tag) = compat_tag {
+        parts.push(tag);
+    }
     parts
+}
+
+/// Tag included in the IR disk cache key when FAST_IR / MSC_FLAGS customized the mask.
+fn compat_cache_tag(bounds_checked: bool, fast_ir: bool, msc_flags: Option<u32>) -> Option<String> {
+    let (flags, custom) = resolve_compat_flags(bounds_checked, fast_ir, msc_flags);
+    custom.then(|| format!("msc-flags {flags:#x}"))
 }
 
 /// The cache key of [`Msc::convert_with`]'s library: `unaligned_typed` is
@@ -1016,8 +1106,10 @@ fn library_key(
     unaligned_typed: bool,
     target: Option<&Target>,
     id: &str,
+    bounds_checked: bool,
 ) -> String {
-    let mut parts = setup_parts(dual_source, unaligned_typed, target);
+    let tag = compat_cache_tag(bounds_checked, metal_fast_ir(), metal_msc_flags());
+    let mut parts = setup_parts(dual_source, unaligned_typed, target, tag.as_deref().map(str::as_bytes));
     parts.extend([
         dxil,
         entry.unwrap_or("").as_bytes(),
@@ -1031,9 +1123,22 @@ fn library_key(
 /// with the same converter setup parts as [`library_key`]. `v1` records had none of them, so a
 /// mesh program with typed buffers kept a conversion made without the unaligned typed-buffer
 /// switch, whatever `BAREMETAL_MSC_UNALIGNED_TYPED` said (#476); `v2` reads none of them back.
-fn mesh_key(dxil: &[u8], layout: &str, unaligned_typed: bool, target: Option<&Target>, id: &str) -> String {
+fn mesh_key(
+    dxil: &[u8],
+    layout: &str,
+    unaligned_typed: bool,
+    target: Option<&Target>,
+    id: &str,
+    bounds_checked: bool,
+) -> String {
+    let tag = compat_cache_tag(bounds_checked, metal_fast_ir(), metal_msc_flags());
     let mut parts: Vec<&[u8]> = vec![b"mesh-reflection-v2"];
-    parts.extend(setup_parts(false, unaligned_typed, target));
+    parts.extend(setup_parts(
+        false,
+        unaligned_typed,
+        target,
+        tag.as_deref().map(str::as_bytes),
+    ));
     parts.extend([dxil, layout.as_bytes(), id.as_bytes()]);
     crate::disk::key(&parts)
 }
@@ -1109,9 +1214,47 @@ mod tests {
             crate::disk::key(&parts)
         };
         for (dual, unaligned) in [(false, false), (true, false), (false, true), (true, true)] {
-            let key = library_key(dxil, Some("main"), layout, dual, unaligned, None, id);
+            let key = library_key(dxil, Some("main"), layout, dual, unaligned, None, id, false);
             assert_eq!(key, old(dual, unaligned));
         }
+    }
+
+    #[test]
+    fn msc_compat_flags_fast_ir_and_override() {
+        let default = resolve_compat_flags(true, false, None);
+        assert_eq!(
+            default,
+            (BOUNDS_CHECK | TEXTURE_MIN_LOD_CLAMP | SAMPLER_LOD_BIAS, false),
+            "default mask matches today's IRCompilerSetCompatibilityFlags"
+        );
+        assert_eq!(
+            resolve_compat_flags(false, false, None),
+            (TEXTURE_MIN_LOD_CLAMP | SAMPLER_LOD_BIAS, false)
+        );
+
+        let (fast, custom) = resolve_compat_flags(true, true, None);
+        assert!(custom);
+        assert_eq!(fast & BOUNDS_CHECK, 0, "FAST_IR strips BOUNDS_CHECK");
+        assert_eq!(fast & SAMPLE_NAN_TO_ZERO, 0, "FAST_IR strips SAMPLE_NAN_TO_ZERO when present");
+        assert_eq!(fast, TEXTURE_MIN_LOD_CLAMP | SAMPLER_LOD_BIAS);
+
+        let (exact, custom) = resolve_compat_flags(true, true, Some(0x4));
+        assert!(custom);
+        assert_eq!(exact, 0x4, "MSC_FLAGS sets the exact mask over FAST_IR");
+
+        let (dxil, layout, id) = (&b"dxil"[..], "None", "/x/converter 1 t");
+        let default_key = library_key(dxil, None, layout, false, false, None, id, true);
+        let tag = compat_cache_tag(true, true, None).expect("FAST_IR is custom");
+        let mut parts = setup_parts(false, false, None, Some(tag.as_bytes()));
+        parts.extend([dxil, b"", layout.as_bytes(), id.as_bytes()]);
+        let fast_key = crate::disk::key(&parts);
+        assert_ne!(default_key, fast_key, "FAST_IR must not share the default IR disk cache key");
+
+        let tag = compat_cache_tag(true, false, Some(0x4)).expect("MSC_FLAGS is custom");
+        let mut parts = setup_parts(false, false, None, Some(tag.as_bytes()));
+        parts.extend([dxil, b"", layout.as_bytes(), id.as_bytes()]);
+        assert_ne!(default_key, crate::disk::key(&parts));
+        assert_eq!(compat_cache_tag(true, false, None), None, "default leaves the cache key alone");
     }
 
     /// A library made for a GPU family and macOS (`BAREMETAL_MSC_TARGET=1`) is cached apart
@@ -1121,8 +1264,14 @@ mod tests {
     fn a_converter_target_gets_keys_of_its_own() {
         let (dxil, layout, id) = (&b"dxil"[..], "None", "/x/converter 1 t");
         let targets = [None, Some(Target::new(1009, 26)), Some(Target::new(1010, 26)), Some(Target::new(1009, 27))];
-        let library: Vec<_> = targets.iter().map(|t| library_key(dxil, None, layout, false, true, t.as_ref(), id)).collect();
-        let mesh: Vec<_> = targets.iter().map(|t| mesh_key(dxil, layout, true, t.as_ref(), id)).collect();
+        let library: Vec<_> = targets
+            .iter()
+            .map(|t| library_key(dxil, None, layout, false, true, t.as_ref(), id, false))
+            .collect();
+        let mesh: Vec<_> = targets
+            .iter()
+            .map(|t| mesh_key(dxil, layout, true, t.as_ref(), id, false))
+            .collect();
         for keys in [&library, &mesh] {
             for (i, a) in keys.iter().enumerate() {
                 assert!(keys[i + 1..].iter().all(|b| a != b), "{keys:?}");
@@ -1143,9 +1292,9 @@ mod tests {
         let selected = Msc { h: apple.h, id: apple.id.clone(), target: selected };
         assert_eq!(selected.target_key(dxil), Some("min-gpu-family 1010"));
         assert_eq!(selected.target_key(other), None);
-        assert_ne!(normal.mesh_cache_key(dxil, "None"), selected.mesh_cache_key(dxil, "None"));
-        assert_eq!(normal.mesh_cache_key(other, "None"), selected.mesh_cache_key(other, "None"));
-        let key = |msc: &Msc, dxil| msc.library_cache_key(dxil, None, "None", false);
+        assert_ne!(normal.mesh_cache_key(dxil, "None", false), selected.mesh_cache_key(dxil, "None", false));
+        assert_eq!(normal.mesh_cache_key(other, "None", false), selected.mesh_cache_key(other, "None", false));
+        let key = |msc: &Msc, dxil| msc.library_cache_key(dxil, None, "None", false, false);
         assert_ne!(key(&normal, dxil), key(&selected, dxil));
         assert_eq!(key(&normal, other), key(&selected, other));
         let stages: &[&[u8]] = &[dxil, other];
@@ -1165,10 +1314,13 @@ mod tests {
         for (mode, used) in [(TargetMode::Off, None), (TargetMode::On(t.clone()), Some(&t)), (TargetMode::Check(t.clone()), None)] {
             let msc = Msc { h: apple.h, id: apple.id.clone(), target: mode };
             let typed = msc.unaligned_typed(dxil);
-            assert_eq!(msc.mesh_cache_key(dxil, layout), mesh_key(dxil, layout, typed, used, &msc.id));
+            assert_eq!(
+                msc.mesh_cache_key(dxil, layout, false),
+                mesh_key(dxil, layout, typed, used, &msc.id, false)
+            );
             for dual in [false, true] {
-                let key = library_key(dxil, Some("main"), layout, dual, typed, used, &msc.id);
-                assert_eq!(msc.library_cache_key(dxil, Some("main"), layout, dual), key);
+                let key = library_key(dxil, Some("main"), layout, dual, typed, used, &msc.id, false);
+                assert_eq!(msc.library_cache_key(dxil, Some("main"), layout, dual, false), key);
             }
         }
     }
@@ -1260,13 +1412,13 @@ mod tests {
             layout.as_bytes(),
             id.as_bytes(),
         ]);
-        let off = mesh_key(dxil, layout, false, None, id);
-        let on = mesh_key(dxil, layout, true, None, id);
+        let off = mesh_key(dxil, layout, false, None, id, false);
+        let on = mesh_key(dxil, layout, true, None, id, false);
         assert_ne!(off, on);
         assert_ne!(off, v1);
         assert_ne!(on, v1);
         // Not one of the library keys either: the mesh record holds the reflection too.
-        assert_ne!(on, library_key(dxil, None, layout, false, true, None, id));
+        assert_ne!(on, library_key(dxil, None, layout, false, true, None, id, false));
     }
 
     /// The keys `convert_with` and `convert_mesh_with` look up hold the switch the conversion is
@@ -1291,13 +1443,13 @@ mod tests {
         for (msc, on) in [(&apple, wanted), (&without, false)] {
             assert_eq!(msc.unaligned_typed(dxil), on);
             assert_eq!(
-                msc.mesh_cache_key(dxil, layout),
-                mesh_key(dxil, layout, on, msc.applied_target(dxil), &msc.id)
+                msc.mesh_cache_key(dxil, layout, false),
+                mesh_key(dxil, layout, on, msc.applied_target(dxil), &msc.id, false)
             );
             for dual in [false, true] {
                 assert_eq!(
-                    msc.library_cache_key(dxil, Some("main"), layout, dual),
-                    library_key(dxil, Some("main"), layout, dual, on, msc.applied_target(dxil), &msc.id)
+                    msc.library_cache_key(dxil, Some("main"), layout, dual, false),
+                    library_key(dxil, Some("main"), layout, dual, on, msc.applied_target(dxil), &msc.id, false)
                 );
             }
         }
