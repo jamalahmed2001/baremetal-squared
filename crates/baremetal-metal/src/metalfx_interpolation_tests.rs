@@ -20,19 +20,26 @@ fn wired_present_path_passthrough_when_off_or_incomplete() {
 }
 
 #[test]
-fn midpoint_passthrough_when_more_than_one_drawable_is_in_flight() {
+fn drawable_budget_gate_allows_at_most_one_inflight() {
     // Reset any leftover count from other tests in this process.
     while inflight_drawables() > 0 {
         end_drawable();
     }
-    let ctrl = PresentInterpolation::default();
+    assert!(drawable_budget_allows_interpolation());
     begin_drawable();
+    assert_eq!(inflight_drawables(), 1);
+    assert!(drawable_budget_allows_interpolation());
     begin_drawable();
     assert_eq!(inflight_drawables(), 2);
+    assert!(!drawable_budget_allows_interpolation());
+    let ctrl = PresentInterpolation::default();
+    // >= 2 in flight: skip interpolation cleanly rather than stalling on nextDrawable.
     assert_eq!(ctrl.decide_unchecked(Instant::now()), MidpointDecision::PassThrough);
     end_drawable();
+    assert!(drawable_budget_allows_interpolation());
     end_drawable();
     assert_eq!(inflight_drawables(), 0);
+    assert!(drawable_budget_allows_interpolation());
 }
 
 #[test]

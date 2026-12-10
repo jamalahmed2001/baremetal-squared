@@ -14,15 +14,20 @@ use objc2_metal::{
 use objc2_metal_fx::{
     MTLFXFrameInterpolator, MTLFXFrameInterpolatorBase, MTLFXFrameInterpolatorDescriptor,
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 /// In-flight real + interpolated drawables committed but not yet completed.
 /// macOS caps CAMetalLayer at 3; past 1 in flight, midpoint encode risks a 90–560 ms stall.
-static INFLIGHT_DRAWABLES: AtomicUsize = AtomicUsize::new(0);
+static INFLIGHT_DRAWABLES: AtomicU32 = AtomicU32::new(0);
 
-pub fn inflight_drawables() -> usize {
+pub fn inflight_drawables() -> u32 {
     INFLIGHT_DRAWABLES.load(Ordering::Acquire)
+}
+
+/// True when a midpoint drawable is safe to acquire (`inflight <= 1`; else `nextDrawable` stalls).
+pub fn drawable_budget_allows_interpolation() -> bool {
+    inflight_drawables() <= 1
 }
 
 pub fn begin_drawable() {
@@ -390,7 +395,7 @@ impl PresentInterpolation {
             return MidpointDecision::PassThrough;
         }
         // Keep a free drawable slot: never race the 3-drawable CAMetalLayer cap.
-        if inflight_drawables() > 1 {
+        if !drawable_budget_allows_interpolation() {
             return MidpointDecision::PassThrough;
         }
         let (Some(previous), Some(current)) = (&self.previous, &self.current) else {

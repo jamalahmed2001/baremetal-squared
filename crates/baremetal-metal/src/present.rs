@@ -446,7 +446,7 @@ impl Layer {
 
 impl Metal {
     /// A layer drawing to this device: `width` by `height` drawables in BGRA, readable (not
-    /// frame-buffer only), vsync off.
+    /// frame-buffer only). Vsync off unless MetalFX FG is on (`afterMinimumDuration` needs sync).
     pub fn create_layer(&self, width: usize, height: usize) -> Layer {
         let layer = CAMetalLayer::new();
         layer.setDevice(Some(&self.dev));
@@ -456,9 +456,25 @@ impl Metal {
             width: width as f64,
             height: height as f64,
         });
-        // SAFETY: a plain BOOL property of CAMetalLayer.
-        let _: () = unsafe { msg_send![&*layer, setDisplaySyncEnabled: false] };
+        configure_layer_for_present(&layer);
         Layer(layer)
+    }
+}
+
+/// FG needs `displaySyncEnabled` and a 3-drawable pool; without FG, keep vsync off.
+fn configure_layer_for_present(layer: &CAMetalLayer) {
+    let fg = crate::metalfx_interpolation::enabled();
+    // SAFETY: plain CAMetalLayer BOOL / NSUInteger properties.
+    unsafe {
+        if fg {
+            let _: () = msg_send![layer, setDisplaySyncEnabled: true];
+            let max: usize = msg_send![layer, maximumDrawableCount];
+            if max < 3 {
+                let _: () = msg_send![layer, setMaximumDrawableCount: 3usize];
+            }
+        } else {
+            let _: () = msg_send![layer, setDisplaySyncEnabled: false];
+        }
     }
 }
 
@@ -509,6 +525,7 @@ impl PresentBackend for Metal {
         if layer.device().is_none() {
             layer.setDevice(Some(&self.dev));
         }
+        configure_layer_for_present(&layer);
         // Drawn into, so the layer cannot be frame-buffer only for reading back; presenting
         // works either way.
         let library = self
@@ -891,6 +908,18 @@ mod tests {
             crate::metalfx_interpolation::MidpointDecision::PassThrough
         );
         assert_eq!(ctrl.encoded(), 0);
+    }
+
+    #[test]
+    fn create_layer_keeps_display_sync_off_when_frame_interpolation_is_off() {
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        assert!(!crate::metalfx_interpolation::enabled());
+        let layer = metal.create_layer(4, 4);
+        // SAFETY: plain CAMetalLayer BOOL getter.
+        let sync: bool = unsafe { msg_send![&*layer.0, displaySyncEnabled] };
+        assert!(!sync);
     }
 
     #[test]
