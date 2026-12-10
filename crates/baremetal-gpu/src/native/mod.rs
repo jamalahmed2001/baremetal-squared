@@ -132,11 +132,12 @@ fn plain_reads() -> bool {
 }
 
 /// Whether reads that one title pool shows, of any length, copy from the pool's own mapping
-/// without the table's lock (`BAREMETAL_POOL_READS=1`, off by default; [`memory::PoolTable::read_pool`]).
+/// without the table's lock ([`memory::PoolTable::read_pool`]). On by default since 10.12.: reading
+/// fell from 15–20 % to 5–7 % of the submit thread (7 profiles); `BAREMETAL_POOL_READS=0` turns it off.
 #[cfg(target_os = "macos")]
 fn pool_reads() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_POOL_READS").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("BAREMETAL_POOL_READS").as_deref() != Ok("0"))
 }
 
 /// Reads `out.len()` bytes at `at` from this process, false if they cannot be read (unmapped
