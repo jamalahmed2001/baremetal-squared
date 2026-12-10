@@ -144,6 +144,21 @@ pub struct Resources {
     /// (`Tracer::stride_cleared`): the index adds nothing to the address (index × stride, RDNA2
     /// ISA 8.1.5).
     pub unstrided: Vec<Site>,
+    /// Ray-tracing node tests and where they read their nodes ([`BvhNodes`]).
+    pub bvh: Vec<(Site, BvhNodes)>,
+    /// Descriptor dwords of those node tests that the code sets as numbers
+    /// (`None`: computed); the ray-query lift checks them.
+    pub bvh_words: Vec<(Site, [Option<u32>; 4])>,
+}
+
+/// Where a ray-tracing node test reads its nodes. Its descriptor operand
+/// names a range of memory, not a texture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BvhNodes {
+    /// A buffer of the host: the descriptor is loaded from a table.
+    Resource,
+    /// Title memory by address: the code makes the descriptor from numbers.
+    Memory { word1: u32, word3: u32 },
 }
 
 /// Waterfall loops over descriptors that differ between lanes: each pass
@@ -239,12 +254,37 @@ pub(crate) fn track_graphics(
             };
             match &inst.fields {
                 Fields::Image { rsrc, .. } if inst.name().starts_with("image_bvh") => {
-                    if let Some(source) = t.bvh_descriptor(inst, rsrc).map_err(fail)? {
-                        out.descriptors.push(Descriptor {
-                            site,
-                            role: Role::Resource,
-                            source,
-                        });
+                    // Type 8 in dword-3 bits 124..127: a ray-tracing structure
+                    // whose flag dwords the code set as numbers is title memory.
+                    const DESCRIPTOR_TYPE: u32 = 8;
+                    let word = |k: u8| match *rsrc {
+                        Operand::Scalar { code, dwords } if k < dwords => {
+                            inst.read(Reg::S(code + k)).map(|v| t.origin(v))
+                        }
+                        _ => None,
+                    };
+                    let constant = |k: u8| match word(k) {
+                        Some(Term::Const(c)) => Some(c),
+                        _ => None,
+                    };
+                    out.bvh_words
+                        .push((site, [constant(0), constant(1), constant(2), constant(3)]));
+                    match (word(1), word(3)) {
+                        (Some(Term::Const(word1)), Some(Term::Const(word3)))
+                            if word3 >> 28 == DESCRIPTOR_TYPE =>
+                        {
+                            out.bvh.push((site, BvhNodes::Memory { word1, word3 }));
+                        }
+                        _ => {
+                            if let Some(source) = t.bvh_descriptor(inst, rsrc).map_err(fail)? {
+                                out.descriptors.push(Descriptor {
+                                    site,
+                                    role: Role::Resource,
+                                    source,
+                                });
+                            }
+                            out.bvh.push((site, BvhNodes::Resource));
+                        }
                     }
                 }
                 Fields::Image { rsrc, sampler, .. } => {

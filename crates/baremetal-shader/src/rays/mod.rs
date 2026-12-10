@@ -27,6 +27,8 @@
 
 pub mod abi;
 pub mod census;
+pub mod flags;
+pub mod taint;
 
 #[cfg(test)]
 mod rays_tests;
