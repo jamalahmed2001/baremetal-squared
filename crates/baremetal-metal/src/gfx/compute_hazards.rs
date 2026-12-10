@@ -31,19 +31,28 @@ struct Access {
     pool_pairs: bool,
     /// The dispatch's pipeline (its state object's address). `0` when unknown.
     pipeline: usize,
+    /// Page-table title memory (`memory` / `memory_writes` → `has_root_buffers`); untracked by ranges.
+    title_memory: bool,
 }
 
-/// `BAREMETAL_COMPUTE_SAME_PIPELINE_WAVES=1`: consecutive dispatches of one pipeline share a wave
-/// even when their buffer ranges overlap (#745). Default off; does not touch `switches/list.rs`.
+/// `BAREMETAL_COMPUTE_SAME_PIPELINE_WAVES=1`: same-PSO buffer overlaps share a wave (#745); never title memory.
 fn same_pipeline_waves() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_COMPUTE_SAME_PIPELINE_WAVES").as_deref() == Ok("1"))
 }
 
 impl Access {
-    /// Overlapping write/read ranges conflict unless `same_pipeline_waves` and both name one pipeline (#745 / #329).
+    /// Buffer overlaps conflict unless same-pipeline waves (#745); title-memory always conflicts on write.
     fn conflicts(self, next: Self, same_pipeline_waves: bool) -> bool {
-        if same_pipeline_waves && self.pipeline != 0 && self.pipeline == next.pipeline {
+        if self.title_memory && next.title_memory {
+            return self.writes || next.writes;
+        }
+        if same_pipeline_waves
+            && !self.title_memory
+            && !next.title_memory
+            && self.pipeline != 0
+            && self.pipeline == next.pipeline
+        {
             return false;
         }
         (self.writes || next.writes) && self.start < next.end && next.start < self.end
@@ -63,7 +72,8 @@ impl Access {
         } else {
             PARTIAL
         };
-        let broad = if self.pool_pairs || next.pool_pairs {
+        let broad = if self.pool_pairs || next.pool_pairs || self.title_memory || next.title_memory
+        {
             WHOLE_BUFFER | CONSERVATIVE
         } else {
             0
@@ -77,8 +87,23 @@ fn conflicts(prior: &[Access], next: &[Access], same_pipeline_waves: bool) -> bo
         .any(|n| prior.iter().any(|p| p.conflicts(*n, same_pipeline_waves)))
 }
 
+fn title_memory_access(pipeline: usize, writes: bool) -> Access {
+    Access {
+        start: 0,
+        end: 0,
+        writes,
+        pool_pairs: false,
+        pipeline,
+        title_memory: true,
+    }
+}
+
 fn legacy_accesses(d: &Dispatch<'_, Metal>, out: &mut Vec<Access>) -> bool {
     let pipeline = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
+    // Fail closed as write: page-table stores are unranged; same-PSO BVH stages still need RAW/WAW.
+    if d.heap_access.has_root_buffers {
+        out.push(title_memory_access(pipeline, true));
+    }
     let Some(heap) = d.heaps.resource else { return true };
     if heap.guest.has_active() {
         return heap.guest.for_each_effective_range(
@@ -92,6 +117,7 @@ fn legacy_accesses(d: &Dispatch<'_, Metal>, out: &mut Vec<Access>) -> bool {
                     writes,
                     pool_pairs,
                     pipeline,
+                    title_memory: false,
                 });
             },
         );
@@ -109,6 +135,7 @@ fn legacy_accesses(d: &Dispatch<'_, Metal>, out: &mut Vec<Access>) -> bool {
                     writes: range.writes,
                     pool_pairs: range.pool_pairs,
                     pipeline,
+                    title_memory: false,
                 });
             }
         }
@@ -149,6 +176,7 @@ fn push_descriptor_span(
             writes,
             pool_pairs: false,
             pipeline: 0,
+            title_memory: false,
         });
     }
     Some(())
@@ -157,9 +185,12 @@ fn push_descriptor_span(
 impl Wave {
     fn add(&mut self, metal: &Metal, d: &Dispatch<'_, Metal>) {
         let access = d.heap_access;
-        // Title root / lock / page-table buffers are not ranged; metadata-only residency is fine.
+        // Title roots / page table: fail closed as write so Rule 1 cannot drop BVH/RTGI RAW/WAW.
         if access.has_root_buffers {
             self.unknown |= WHOLE_BUFFER;
+            self.written_any = true;
+            let pipeline = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
+            self.spans.push(title_memory_access(pipeline, true));
         }
         if access.all_writes {
             self.unknown |= ALL_WRITES;
@@ -228,12 +259,17 @@ impl Wave {
     }
 
     fn can_join(&self, next: &Self) -> bool {
-        // Rule 1: no writes since the previous barrier → pure read-after-read, barrier redundant.
-        if !self.written_any && !next.written_any {
+        // Rule 1: pure RAR only when no title-memory WHOLE_BUFFER (page-table stores are invisible).
+        if (self.unknown | next.unknown) & WHOLE_BUFFER == 0
+            && !self.written_any
+            && !next.written_any
+        {
             return true;
         }
-        // Rule 2: proven-disjoint known buffer ranges only. Rule 4: unknown/bindless/texture stay closed.
-        self.unknown == 0 && next.unknown == 0 && !conflicts(&self.spans, &next.spans, false)
+        // Rule 2 / 4: known disjoint buffers only; unknown/bindless/texture/title stay closed.
+        self.unknown == 0
+            && next.unknown == 0
+            && !conflicts(&self.spans, &next.spans, false)
     }
 }
 
@@ -248,8 +284,8 @@ pub(super) fn plan<'d, 'r>(
     let mut active: Vec<(&Dispatch<'_, Metal>, BarrierBefore)> =
         Vec::with_capacity(dispatches.len());
     let mut carry = BarrierBefore::None;
-    let mut wave = Vec::new();
-    let mut next = Vec::new();
+    let mut wave: Vec<Access> = Vec::new();
+    let mut next: Vec<Access> = Vec::new();
     let mut candidates = Vec::new();
     let mut previous_unknown = false;
     for d in dispatches {
@@ -273,8 +309,13 @@ pub(super) fn plan<'d, 'r>(
                 baremetal_core::switches::COMPUTE_HAZARD_SAME_PIPE_FREE.on()
             });
             let waves = same_pipeline_waves();
-            // Bisection aid for #329: skip hazard barriers between back-to-back dispatches of one pipeline.
+            // Bisection aid for #329: skip hazard barriers between back-to-back dispatches of one
+            // pipeline — never when either side touches title memory (BVH builder / RTGI).
+            let title_mem = d.heap_access.has_root_buffers
+                || wave.iter().any(|a| a.title_memory)
+                || next.iter().any(|a| a.title_memory);
             let same_pipe = same_pipe_free
+                && !title_mem
                 && active
                     .last()
                     .is_some_and(|(p, _)| std::ptr::eq(&*p.pipeline.0, &*d.pipeline.0));
@@ -458,6 +499,7 @@ mod tests {
             writes,
             pool_pairs: false,
             pipeline: 0,
+            title_memory: false,
         }
     }
 
@@ -466,6 +508,10 @@ mod tests {
             pipeline,
             ..span(start, end, writes)
         }
+    }
+
+    fn title_mem(writes: bool, pipeline: usize) -> Access {
+        title_memory_access(pipeline, writes)
     }
 
     /// Mirror of the legacy buffer-overlap wave join used by `plan` when buffer barriers are on.
@@ -542,8 +588,10 @@ mod tests {
             wave.unknown |= unknown;
             // Mirror Wave::add: bindless / all-writes / texture-unknown imply a write; bare
             // HEAP_UNKNOWN alone can be untracked reads and must not block Rule 1.
+            // WHOLE_BUFFER (title roots / page table) fails closed as a write — mirrors Wave::add.
             wave.written_any |= access.writes
-                || unknown & (ALL_WRITES | RAW_BINDLESS) != 0
+                || access.title_memory
+                || unknown & (ALL_WRITES | RAW_BINDLESS | WHOLE_BUFFER) != 0
                 || (unknown & HEAP_UNKNOWN != 0 && access.writes);
         });
         (
@@ -809,15 +857,75 @@ mod tests {
 
     #[test]
     fn exact_hazards_rule1_skips_readonly_waves_even_when_ranges_are_untracked() {
+        // HEAP_UNKNOWN alone can still be untracked reads; WHOLE_BUFFER (title roots) cannot.
         let baseline = [None, Title, Title];
         let ranges = [
-            (span(100, 164, false), HEAP_UNKNOWN | WHOLE_BUFFER),
+            (span(100, 164, false), HEAP_UNKNOWN),
             (span(100, 200, false), HEAP_UNKNOWN),
-            (span(50, 80, false), WHOLE_BUFFER),
+            (span(50, 80, false), HEAP_UNKNOWN),
         ];
         assert_eq!(
             check(DependencyMode::Elide, &baseline, &[1, 2], &ranges),
             (2, vec![None, None, None])
+        );
+    }
+
+    #[test]
+    fn exact_hazards_never_elide_title_memory_bvh_or_rtgi_waves() {
+        // BVH builder memory_writes → RTGI memory (RAW), same-pipeline WAW, and WAR.
+        let baseline = [None, Title];
+        for pair in [
+            [title_mem(true, 1), title_mem(false, 2)],  // RAW builder → RTGI read
+            [title_mem(true, 1), title_mem(true, 1)],   // WAW same PSO (builder stages)
+            [title_mem(false, 1), title_mem(true, 2)],  // WAR
+        ] {
+            assert_eq!(
+                check(
+                    DependencyMode::Elide,
+                    &baseline,
+                    &[1],
+                    &pair.map(|a| (a, WHOLE_BUFFER))
+                ),
+                (0, baseline.to_vec()),
+                "{pair:?}"
+            );
+        }
+        // Same-pipeline waves must still order title-memory RAW/WAW.
+        let mut wave = Vec::new();
+        assert!(!order_compute_buffers(
+            &mut wave,
+            &[title_mem(true, 7)],
+            false,
+            true
+        ));
+        assert!(order_compute_buffers(
+            &mut wave,
+            &[title_mem(true, 7)],
+            false,
+            true
+        ));
+        assert!(order_compute_buffers(
+            &mut wave,
+            &[title_mem(false, 7)],
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn exact_hazards_keep_whole_buffer_title_root_barriers() {
+        let baseline = [None, Title];
+        assert_eq!(
+            check(
+                DependencyMode::Elide,
+                &baseline,
+                &[1],
+                &[
+                    (span(100, 164, false), WHOLE_BUFFER),
+                    (span(100, 200, false), WHOLE_BUFFER),
+                ]
+            ),
+            (0, baseline.to_vec())
         );
     }
 

@@ -52,6 +52,7 @@ fn full_scope() -> MTLBarrierScope {
 }
 
 /// Texture UAV / texture-capable bindless / all-writes → full scope; buffer-only bindless stays narrow.
+/// Title-memory (`has_root_buffers`) stays Buffers-scoped — never omit that barrier in hazards.
 fn access_forces_full_scope(access: &HeapAccess<'_>) -> bool {
     access.writes_textures
         || access.all_writes
@@ -357,5 +358,22 @@ mod tests {
         // No prior writes → barrier (e.g. Required list) does not need a texture flush.
         let flags = exact_barrier_full_flags([(false, false), (true, false)]);
         assert_eq!(flags, VecDeque::from([false]));
+    }
+
+    #[test]
+    fn title_memory_root_buffers_keep_buffers_scope_not_omitted() {
+        // BVH builder / RTGI page-table stores: has_root_buffers, no texture UAV.
+        let title = access(false, false, 0, true);
+        let mut title = title;
+        title.has_root_buffers = true;
+        assert!(!access_forces_full_scope(&title));
+        let flags = exact_barrier_full_flags([
+            (false, access_forces_full_scope(&title)),
+            (true, false), // RAW/WAW barrier before next title-memory wave
+        ]);
+        assert_eq!(flags, VecDeque::from([false]));
+        let barriers = ComputeBarriers::for_pass(Mode::Off, true, false, Some(flags));
+        assert_eq!(barriers.next_scope(), MTLBarrierScope::Buffers);
+        assert!(barriers.next_scope().contains(MTLBarrierScope::Buffers));
     }
 }
