@@ -161,32 +161,49 @@ fn wired_present_path_encodes_midpoint_when_history_and_cadence_allow() {
 }
 
 #[test]
-fn plans_midpoint_from_20_base_fps_including_22_fps() {
+fn plans_midpoint_from_10_base_fps_through_60_fps() {
     let t = Instant::now();
     let ms = |n| Duration::from_millis(n);
-    // 22 fps (~45 ms): engages under the 50 ms base window.
-    let c22 = Cadence {
-        previous_real_ready: t,
-        real_ready: t + ms(45),
-        previous_real_present: t + ms(27),
-        real_deadline: t + ms(72),
-        work_budget: ms(4),
+    // previous_present ≈ previous_ready + small hold (decide wires deadline = present + delta).
+    let plan_ok = |delta_ms: u64, hold_ms: u64| {
+        let c = Cadence {
+            previous_real_ready: t,
+            real_ready: t + ms(delta_ms),
+            previous_real_present: t + ms(hold_ms),
+            real_deadline: t + ms(hold_ms) + ms(delta_ms),
+            work_budget: ms(1),
+        };
+        let p = c.plan(c.real_ready).unwrap_or_else(|| {
+            panic!("expected midpoint plan at {delta_ms} ms (hold {hold_ms} ms)")
+        });
+        let interval = c.real_deadline - c.previous_real_present;
+        assert_eq!(p.midpoint, c.previous_real_present + interval / 2);
+        assert_eq!(p.real_deadline, c.real_deadline);
+        assert_eq!(p.delta, ms(delta_ms));
     };
-    let p = c22.plan(c22.real_ready).unwrap();
-    let interval = c22.real_deadline - c22.previous_real_present;
-    assert_eq!(p.midpoint, c22.previous_real_present + interval / 2);
-    assert_eq!(p.real_deadline, c22.real_deadline);
-    assert_eq!(p.delta, ms(45));
+    // Heavy GTA VI scenes (prison / diner) sit in the former dead zone of 12–18 real fps.
+    // hold must satisfy hold + delta/2 >= delta + work_budget so the midpoint is still reachable.
+    plan_ok(83, 48); // 12 fps
+    plan_ok(66, 40); // 15 fps
+    plan_ok(55, 32); // 18 fps
+    plan_ok(45, 27); // ~22 fps (previous 20 fps floor)
+    plan_ok(33, 20); // 30 fps
+    plan_ok(16, 10); // ~60 fps upper engagement
 
-    // <20 fps (>50 ms interval): clean fallback.
-    let c19 = Cadence {
-        previous_real_ready: t,
-        real_ready: t + ms(51),
-        previous_real_present: t + ms(27),
-        real_deadline: t + ms(78),
-        work_budget: ms(4),
-    };
-    assert!(c19.plan(c19.real_ready).is_none());
+    // Stall / loading frame: <10 fps (>100 ms interval) must refuse the synthetic frame.
+    for delta_ms in [101_u64, 120, 250] {
+        let c = Cadence {
+            previous_real_ready: t,
+            real_ready: t + ms(delta_ms),
+            previous_real_present: t + ms(8),
+            real_deadline: t + ms(8) + ms(delta_ms),
+            work_budget: ms(1),
+        };
+        assert!(
+            c.plan(c.real_ready).is_none(),
+            "{delta_ms} ms base interval must refuse interpolation"
+        );
+    }
 
     let mut c = Cadence {
         previous_real_ready: t,
@@ -201,12 +218,15 @@ fn plans_midpoint_from_20_base_fps_including_22_fps() {
     assert!(c.plan(c.real_ready + ms(1)).is_none());
     c.real_ready += Duration::from_nanos(1);
     assert!(c.plan(c.real_ready).is_none());
-    // hold = deadline - ready; 31 ms exceeds MAX_REAL_HOLD (30).
-    c.real_ready = t + ms(33);
+    // hold = deadline - ready; 56 ms exceeds MAX_REAL_HOLD (55).
+    c.previous_real_present = t + ms(24);
+    c.real_deadline = t + ms(64);
+    c.real_ready = t + ms(8); // hold = 56 ms
     assert!(c.plan(c.real_ready).is_none());
     c.real_ready = t;
     assert!(c.plan(c.real_ready).is_none()); // no independent real frame
 }
+
 
 #[test]
 fn encodes_synthetic_color_depth_and_motion() {

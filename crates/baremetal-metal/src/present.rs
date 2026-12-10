@@ -977,6 +977,52 @@ mod tests {
         assert_eq!(surface.frames(), 2);
     }
 
+    /// With `BAREMETAL_PRESENT_PACING=overlap`, a full in-flight budget blocks the whole present
+    /// entry (midpoint and real) so interpolated and real blits never race the 3-drawable pool.
+    /// `try_present` always runs [`Metal::try_present_midpoint`] before the real drawable.
+    #[test]
+    fn overlap_pacing_holds_before_midpoint_and_real_and_preserves_order() {
+        let _turn = PRESENTING.lock().unwrap_or_else(|e| e.into_inner());
+        let _flight = crate::gfx::FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        while crate::metalfx_interpolation::inflight_drawables() > 0 {
+            crate::metalfx_interpolation::end_drawable();
+        }
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else { return };
+        let layer = metal.create_layer(4, 4);
+        let mut surface = metal.create_surface(layer.as_ptr()).unwrap();
+        surface.pacing = Pacing::from_switch("overlap");
+        let queue = metal.create_queue().unwrap();
+        let source = metal
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4))
+            .unwrap();
+
+        let gate = metal.dev.newSharedEvent().unwrap();
+        let hold = |value: u64| {
+            let cb = queue.0.commandBuffer().unwrap();
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*gate), value);
+            cb.commit();
+            cb
+        };
+        if let Pacing::Overlap { in_flight, .. } = &surface.pacing {
+            in_flight.borrow_mut().extend([hold(1), hold(2)]);
+        } else {
+            panic!("expected overlap pacing");
+        }
+        assert!(!surface.pacing.ready());
+        // Shared entry gate: try_present runs midpoint before the real drawable, and both stay
+        // blocked while overlap is full — no interpolated/real starve or reorder under the cap.
+        assert_eq!(metal.try_present(&queue, &surface, &[&source]), Ok(false));
+        assert_eq!(surface.frames(), 0);
+
+        gate.setSignaledValue(1);
+        gate.setSignaledValue(2);
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while !surface.pacing.ready() {
+            assert!(Instant::now() < deadline, "overlap blits never completed");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// `overlap` allows two present blits in flight (CPU/GPU pipelining) and holds a third so
     /// CAMetalLayer's three-drawable pool is never exhausted.
     #[test]
