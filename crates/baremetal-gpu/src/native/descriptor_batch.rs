@@ -242,6 +242,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut ordered = Vec::new();
             let mut writes = Vec::new();
             let mut quick = self.quick.take();
+            // Hoist once per heap: addresses/strides presence (typed_pending stays per-span —
+            // stage_batch_entry mutably borrows it while mirroring).
+            let need_tables =
+                heap.addresses.borrow().is_some() || heap.strides.borrow().is_some();
             for span in union(&mut spans) {
                 let first = ordered.len();
                 ordered.extend(heap.typed_pending.borrow().batch_ordered(span.clone()));
@@ -252,8 +256,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     frame_time::count(Metric::RecordLoads, 1);
                 }
                 quick.clear();
-                let need_tables =
-                    heap.addresses.borrow().is_some() || heap.strides.borrow().is_some();
                 self.classify_changes(heap, span, dependencies, &mut quick, None, need_tables, |index| {
                     // Guest slots are claimed/kept here so batched marks never skip their state.
                     self.scan_record(heap, index, true, None, guest_heap)
@@ -352,7 +354,16 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return false;
         };
         if !mirrored {
-            heap.pending_mirror.borrow_mut().insert(index, state);
+            let settled = heap.slot_is_null(index)
+                && !crate::descriptor::is_view_record(record)
+                && heap
+                    .mirrored
+                    .borrow()
+                    .get(&index)
+                    .is_some_and(|s| s.fixed_null());
+            if !settled {
+                heap.pending_mirror.borrow_mut().insert(index, state);
+            }
         }
         #[cfg(target_os = "macos")]
         if self.trace_mirrors {

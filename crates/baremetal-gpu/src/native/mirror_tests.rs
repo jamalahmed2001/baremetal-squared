@@ -524,7 +524,21 @@ fn quick_run_matches_ordered_mirrors_on_a_mixed_ring() {
                     assert_eq!(words(a.as_deref().unwrap()), words(b.as_deref().unwrap()));
                 }
             }
-            assert!(want.pending_mirror.borrow().len() >= 100);
+            // Cases 3+5 (~1/3 of the ring) are Foreign/Empty: stamp fixed_null, not pending.
+            let settled_nulls = (0..N)
+                .filter(|&i| {
+                    want.null_slots.borrow().is_set(i)
+                        && want
+                            .mirrored
+                            .borrow()
+                            .get(&i)
+                            .is_some_and(|s| s.fixed_null())
+                })
+                .count();
+            assert!(
+                settled_nulls >= 100,
+                "Empty/Foreign slots must stamp fixed_null, got {settled_nulls}"
+            );
             // A Constant slot this pass: (i + pass) % 6 == 1.
             let constant = (1i32 - pass as i32).rem_euclid(6) as usize;
             assert!(
@@ -2586,8 +2600,8 @@ fn classify_guest_loaded_fast_path_zero_and_foreign_overwrite() {
     host.remirror_tables(&roots, Some(&binding));
     for i in 0..4 {
         assert!(
-            !heap.mirrored.borrow().contains_key(&i),
-            "slot {i}: Empty/Foreign must clear MirrorStamp"
+            heap.mirrored.borrow().get(&i).is_some_and(|s| s.fixed_null()),
+            "slot {i}: Empty/Foreign must stamp fixed_null (raw→null cache)"
         );
         assert!(
             heap.null_slots.borrow().is_set(i),
@@ -5440,11 +5454,13 @@ fn classify_changes_skips_pending_lookup_when_empty() {
         ..Binding::default()
     };
     h.remirror_tables(&roots, Some(&binding));
-    assert!(heap.pending_mirror.borrow().contains_key(&1));
-    assert!(heap.pending_mirror.borrow().contains_key(&3));
-    // Empty slots stay unstamped / un-pending.
+    // Empty/Foreign clear once then stamp fixed_null (no pending).
+    assert!(!heap.pending_mirror.borrow().contains_key(&1));
+    assert!(!heap.pending_mirror.borrow().contains_key(&3));
+    assert!(heap.mirrored.borrow().get(&1).is_some_and(|s| s.fixed_null()));
+    assert!(heap.mirrored.borrow().get(&3).is_some_and(|s| s.fixed_null()));
     assert!(!heap.pending_mirror.borrow().contains_key(&0));
-    assert!(!heap.mirrored.borrow().contains_key(&0));
+    assert!(heap.mirrored.borrow().get(&0).is_some_and(|s| s.fixed_null()));
 }
 
 #[test]
@@ -5461,13 +5477,17 @@ fn foreign_and_empty_records_fast_path_in_classify_changes() {
     let roots = [Some(Root::Table(heap.clone(), 0))];
     let binding = Binding { table_entries: vec![(0, 4)], ..Binding::default() };
     h.remirror_tables(&roots, Some(&binding));
-    assert!(heap.pending_mirror.borrow().contains_key(&1));
+    assert!(heap.mirrored.borrow().get(&1).is_some_and(|s| s.fixed_null()));
+    assert!(heap.mirrored.borrow().get(&2).is_some_and(|s| s.fixed_null()));
+    assert!(!heap.pending_mirror.borrow().contains_key(&1));
     assert!(!heap.pending_mirror.borrow().contains_key(&2));
 
     // Overwriting a foreign record with another foreign record leaves zeroed side tables untouched.
     records[1][..3].copy_from_slice(&[0xCAFE_BABE, 1, 2]);
+    h.bust_seen_tables();
+    h.clean_tables.invalidate(heap.start, 0, 4);
     h.remirror_tables(&roots, Some(&binding));
-    assert!(heap.pending_mirror.borrow().contains_key(&1));
+    assert!(heap.mirrored.borrow().get(&1).is_some_and(|s| s.fixed_null()));
     let addresses = heap.addresses.borrow();
     // SAFETY: slot 1's 8 dwords were initialized by Pages::new.
     let addr_words = unsafe { std::slice::from_raw_parts(addresses.as_ref().unwrap().ptr().cast::<u32>().add(8), 8) };
