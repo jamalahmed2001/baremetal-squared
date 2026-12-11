@@ -233,17 +233,62 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
     }
     let decode_on = hw_rt_decode::enabled();
     let is_update = hw_rt::is_blas_update(build.flags);
+    let geom_sig = hw_rt::geometry_signature(supported.iter().copied());
+    if !is_update && title.host.backend.hw_rt_blas_matches(build.dest_va, geom_sig) {
+        if hw_rt::vrt1_mode() {
+            let flags: Vec<u8> = build
+                .geometries
+                .iter()
+                .map(|g| (g.flags & 0xff) as u8)
+                .collect();
+            publish_vrt1_blas(title, build.dest_va, &flags);
+        }
+        return Ok(());
+    }
     let mut resolved = Vec::with_capacity(supported.len());
     for g in &supported {
         if decode_on && hw_rt_decode::needs_decode(g) {
             let plan = DecodePlan::from_geometry(g);
             let sig = hw_rt_decode::content_signature(g);
-            let read = |va: u64, len: usize| read_title(title, va, len);
-            let decoded =
-                match hw_rt_decode::decode_cached(sig, &plan, &read, !is_update) {
-                    Ok(d) => d,
-                    Err(_) => continue,
+            if plan.q16 {
+                if let Some((vbuf, vertex_count, ibuf, index_count)) =
+                    title.host.backend.hw_rt_get_decoded(sig)
+                {
+                    resolved.push(ResolvedBlasGeom::Decoded {
+                        g: (*g).clone(),
+                        vbuf,
+                        ibuf,
+                        vertex_count,
+                        index_count,
+                    });
+                    continue;
+                }
+            } else if let Some((ibuf, index_count)) =
+                title.host.backend.hw_rt_get_decoded_indices(sig)
+            {
+                let vertex_count = g.vertex_count;
+                let vlen = u64::from(vertex_count)
+                    .saturating_mul(g.vertex_stride.max(1))
+                    .max(12);
+                let Some((vbuf, voff)) = resolve_buf(title, g.vertex_va, vlen) else {
+                    continue;
                 };
+                resolved.push(ResolvedBlasGeom::TitleVertsDecodedIdx {
+                    g: (*g).clone(),
+                    vbuf,
+                    voff,
+                    vertex_count,
+                    ibuf,
+                    index_count,
+                });
+                continue;
+            }
+            let read = |va: u64, len: usize| read_title(title, va, len);
+            // Metal caches the uploaded MTLBuffer by `sig`, so avoid keeping a second Vec<u8> copy in Rust heap.
+            let decoded = match hw_rt_decode::decode_cached(sig, &plan, &read, false) {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
             let vertex_count = decoded.used.unwrap_or(g.vertex_count);
             let index_count = decoded
                 .indices
@@ -374,7 +419,6 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
             },
         })
         .collect();
-    let geom_sig = hw_rt::geometry_signature(supported.iter().copied());
     title
         .host
         .backend

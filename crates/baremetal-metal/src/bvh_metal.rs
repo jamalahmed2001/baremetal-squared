@@ -73,19 +73,22 @@ impl SanitizePass {
 
     fn take_out(&mut self, dev: &Device, need: usize) -> Result<SharedBuffer, Fallback> {
         let need = sanitize::quantize_out(need);
-        while self.out_cursor < self.out_pool.len() {
-            if self.out_pool[self.out_cursor].length() >= need {
-                let buf = self.out_pool[self.out_cursor].clone();
-                self.out_cursor += 1;
-                return Ok(buf);
-            }
+        if let Some(best) = (self.out_cursor..self.out_pool.len())
+            .filter(|&i| self.out_pool[i].length() >= need)
+            .min_by_key(|&i| self.out_pool[i].length())
+        {
+            self.out_pool.swap(self.out_cursor, best);
+            let buf = self.out_pool[self.out_cursor].clone();
             self.out_cursor += 1;
+            return Ok(buf);
         }
         let buf = dev
             .newBufferWithLength_options(need, MTLResourceOptions::StorageModeShared)
             .ok_or(Fallback::MetalBuildFailed)?;
         self.out_pool.push(buf.clone());
-        self.out_cursor = self.out_pool.len();
+        let last = self.out_pool.len() - 1;
+        self.out_pool.swap(self.out_cursor, last);
+        self.out_cursor += 1;
         Ok(buf)
     }
 }
@@ -484,6 +487,9 @@ impl BvhMetalCache {
             }
             self.pending_queue = 0;
             self.pending_hold.clear();
+            if let Some(pass) = self.sanitize.as_mut() {
+                pass.reset_pool_cursor();
+            }
         });
     }
 
@@ -594,6 +600,45 @@ impl BvhMetalCache {
             }
         }
         self.sanitize.as_mut()
+    }
+
+    /// Fast static BLAS dedup check before CPU geometry decode.
+    pub fn blas_matches_static(&mut self, guest_va: u64, geom_sig: u64) -> bool {
+        if self.blas_sig.get(&guest_va) == Some(&geom_sig)
+            && let Some(&live_hash) = self.bottom_generation.get(&guest_va)
+            && self.bottom.contains_key(&(guest_va, live_hash))
+        {
+            self.deduped += 1;
+            self.cached += 1;
+            self.touch_blas(guest_va);
+            return true;
+        }
+        false
+    }
+
+    /// Look up cached Xbox-decoded Float3 vertices (+ optional u16 indices) with exact element counts.
+    pub fn get_decoded_upload(
+        &self,
+        sig: u64,
+    ) -> Option<(SharedBuffer, u32, Option<SharedBuffer>, u32)> {
+        let (v, i) = self.decoded_uploads.get(&sig)?;
+        let vc = (v.length() / 12) as u32;
+        let ic = i.as_ref().map(|b| (b.length() / 2) as u32).unwrap_or(0);
+        Some((v.clone(), vc, i.clone(), ic))
+    }
+
+    /// Look up cached decoded meshlet u16 indices with exact index count.
+    pub fn get_decoded_index_upload(&self, sig: u64) -> Option<(SharedBuffer, u32)> {
+        let i = self.decoded_index_uploads.get(&sig)?;
+        Some((i.clone(), (i.length() / 2) as u32))
+    }
+
+    /// Whether `buf` is one of our already-finite CPU-decoded format-16 vertex buffers.
+    fn is_decoded_vertex_buf(&self, buf: &ProtocolObject<dyn MTLBuffer>) -> bool {
+        let ptr = std::ptr::from_ref(buf) as *const () as usize;
+        self.decoded_uploads
+            .values()
+            .any(|(v, _)| std::ptr::from_ref::<ProtocolObject<dyn MTLBuffer>>(v.as_ref()) as *const () as usize == ptr)
     }
 
     /// Upload Xbox-decoded Float3 vertices (+ optional u16 indices); cached by `sig`.
@@ -1428,6 +1473,26 @@ impl crate::metal::Metal {
             .map(|_| ())
     }
 
+    /// Fast static BLAS dedup check before decoding or building.
+    pub fn hw_rt_blas_matches(&self, guest_va: u64, geom_sig: u64) -> bool {
+        self.bvh_metal
+            .borrow_mut()
+            .blas_matches_static(guest_va, geom_sig)
+    }
+
+    /// Look up cached Xbox-decoded Float3 vertices (+ optional u16 indices) with element counts.
+    pub fn hw_rt_get_decoded(
+        &self,
+        sig: u64,
+    ) -> Option<(SharedBuffer, u32, Option<SharedBuffer>, u32)> {
+        self.bvh_metal.borrow().get_decoded_upload(sig)
+    }
+
+    /// Look up cached decoded meshlet u16 index triples with index count.
+    pub fn hw_rt_get_decoded_indices(&self, sig: u64) -> Option<(SharedBuffer, u32)> {
+        self.bvh_metal.borrow().get_decoded_index_upload(sig)
+    }
+
     /// Cache Xbox-decoded Float3 vertices (+ optional u16 indices) by content signature.
     pub fn hw_rt_ensure_decoded(
         &self,
@@ -1735,22 +1800,25 @@ fn prepare_sanitized_overrides(
 ) -> Result<Vec<Option<SanitizedGeom>>, Fallback> {
     let mode = sanitize::mode();
     let mut overrides: Vec<Option<SanitizedGeom>> = (0..geometries.len()).map(|_| None).collect();
-    if mode == SanitizeMode::Off || !geometries.iter().any(needs_vf6_sanitize) {
+    let any_need = geometries
+        .iter()
+        .any(|g| needs_vf6_sanitize(g) && !cache.is_decoded_vertex_buf(g.vertex));
+    if mode == SanitizeMode::Off || !any_need {
         return Ok(overrides);
     }
     let dev = queue.device();
     if cache.ensure_sanitize(&dev).is_none() {
         return Ok(overrides);
     }
-    if let Some(pass) = cache.sanitize.as_mut() {
-        pass.reset_pool_cursor();
-    }
     cache.end_pending_as_encoder();
     let _ = cache.pending_cb_for(queue)?;
 
     let mut jobs: Vec<(usize, sanitize::Job)> = Vec::new();
     for (i, g) in geometries.iter().enumerate() {
-        if !needs_vf6_sanitize(g) || mode == SanitizeMode::Count {
+        if !needs_vf6_sanitize(g)
+            || cache.is_decoded_vertex_buf(g.vertex)
+            || mode == SanitizeMode::Count
+        {
             continue;
         }
         let tri_count = if g.index_count >= 3 && g.index_stride > 0 {
