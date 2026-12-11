@@ -4695,6 +4695,17 @@ static RTGI_SOFT_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static RTGI_SOFT_FRAME: AtomicU64 = AtomicU64::new(0);
 static RTGI_SOFT_LAST_PRESENT: AtomicU64 = AtomicU64::new(u64::MAX);
 
+/// Default builder-active frames at full rate before cadence can skip (`BAREMETAL_BVH_REFIT_WARMUP`).
+pub(crate) const BVH_REFIT_DEFAULT_WARMUP: u64 = 160;
+/// Full-rate burst when a brand-new `is_builder` pipeline is first seen.
+pub(crate) const BVH_REFIT_NEW_PIPE_BURST: u64 = 8;
+
+static BVH_REFIT_FRAME: AtomicU64 = AtomicU64::new(0);
+static BVH_REFIT_LAST_PRESENT: AtomicU64 = AtomicU64::new(u64::MAX);
+static BVH_REFIT_DECIDED_PRESENT: AtomicU64 = AtomicU64::new(u64::MAX);
+static BVH_REFIT_SKIP_FRAME: AtomicBool = AtomicBool::new(false);
+static BVH_REFIT_BURST_LEFT: AtomicU64 = AtomicU64::new(0);
+
 /// `BAREMETAL_RTGI_SOFT_HALF_RATE`: 0/unset off; 2 (and "1") every 2nd soft world frame; 3 every 3rd.
 #[inline]
 fn rtgi_soft_half_rate() -> u32 {
@@ -4712,6 +4723,25 @@ pub(crate) fn parse_rtgi_soft_half_rate(value: Option<&str>) -> u32 {
         Some("1") | Some("2") => 2,
         Some("3") => 3,
         Some(other) => other.parse::<u32>().ok().filter(|&n| n >= 2).unwrap_or(0),
+    }
+}
+
+/// `BAREMETAL_BVH_REFIT_CADENCE`: 0/1/unset off; N≥2 → run all builder dispatches every Nth
+/// builder-active world frame (atomic all-or-nothing per present).
+#[inline]
+pub(crate) fn parse_bvh_refit_cadence(value: Option<&str>) -> u32 {
+    match value.map(str::trim) {
+        None | Some("") | Some("0") | Some("1") => 0,
+        Some(other) => other.parse::<u32>().ok().filter(|&n| n >= 2).unwrap_or(0),
+    }
+}
+
+/// `BAREMETAL_BVH_REFIT_WARMUP`: builder-active frames at full rate; unset/empty → 160.
+#[inline]
+pub(crate) fn parse_bvh_refit_warmup(value: Option<&str>) -> u64 {
+    match value.map(str::trim) {
+        None | Some("") => BVH_REFIT_DEFAULT_WARMUP,
+        Some(other) => other.parse::<u64>().unwrap_or(BVH_REFIT_DEFAULT_WARMUP),
     }
 }
 
@@ -4756,6 +4786,34 @@ pub(crate) fn should_skip_rtgi_soft_with(rate: u32, soft_frame: u64, is_soft_rtg
     soft_frame % u64::from(rate) != 0
 }
 
+/// Pure BVH builder refit-cadence predicate. After `warmup`, run when
+/// `(builder_frame - warmup) % cadence == 0`; a non-zero `burst_remaining` forces full rate
+/// (new `is_builder` pipeline window). Cadence below 2 never skips.
+#[inline]
+pub(crate) fn should_skip_bvh_refit_with(
+    cadence: u32,
+    builder_frame: u64,
+    warmup: u64,
+    burst_remaining: u64,
+) -> bool {
+    if cadence < 2 {
+        return false;
+    }
+    if builder_frame < warmup {
+        return false;
+    }
+    if burst_remaining > 0 {
+        return false;
+    }
+    (builder_frame - warmup) % u64::from(cadence) != 0
+}
+
+/// Re-arm length when a brand-new builder pipeline appears (`>=` [`BVH_REFIT_NEW_PIPE_BURST`]).
+#[inline]
+pub(crate) fn bvh_refit_burst_on_new_pipeline(_prev: u64) -> u64 {
+    BVH_REFIT_NEW_PIPE_BURST
+}
+
 fn note_rtgi_soft_world_frame(present: u64) -> u64 {
     let last = RTGI_SOFT_LAST_PRESENT.load(Ordering::Relaxed);
     if last == present {
@@ -4771,6 +4829,24 @@ fn note_rtgi_soft_world_frame(present: u64) -> u64 {
             }
         }
         Err(_) => RTGI_SOFT_FRAME.load(Ordering::Relaxed),
+    }
+}
+
+fn note_bvh_refit_world_frame(present: u64) -> u64 {
+    let last = BVH_REFIT_LAST_PRESENT.load(Ordering::Relaxed);
+    if last == present {
+        return BVH_REFIT_FRAME.load(Ordering::Relaxed);
+    }
+    match BVH_REFIT_LAST_PRESENT.compare_exchange(last, present, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => {
+            if last == u64::MAX {
+                BVH_REFIT_FRAME.store(0, Ordering::Relaxed);
+                0
+            } else {
+                BVH_REFIT_FRAME.fetch_add(1, Ordering::Relaxed) + 1
+            }
+        }
+        Err(_) => BVH_REFIT_FRAME.load(Ordering::Relaxed),
     }
 }
 
@@ -4805,17 +4881,98 @@ pub(super) fn skip_rtgi_soft_dispatches(pipeline: usize, count: u32) -> bool {
     if !should_skip_rtgi_soft_with(rate, soft_frame, true) {
         return false;
     }
-    RTGI_SOFT_SKIPPED.fetch_add(u64::from(count), Ordering::Relaxed);
+    let prev = RTGI_SOFT_SKIPPED.fetch_add(u64::from(count), Ordering::Relaxed);
+    let total = prev + u64::from(count);
+    if prev == 0 || total / 1024 > prev / 1024 {
+        tracing::info!(
+            skipped = total,
+            rate,
+            soft_frame,
+            "soft software-RTGI half-rate skipped dispatches"
+        );
+    }
+    true
+}
+
+#[inline]
+fn bvh_refit_cadence() -> u32 {
+    static CADENCE: OnceLock<u32> = OnceLock::new();
+    *CADENCE.get_or_init(|| {
+        parse_bvh_refit_cadence(std::env::var("BAREMETAL_BVH_REFIT_CADENCE").ok().as_deref())
+    })
+}
+
+#[inline]
+fn bvh_refit_warmup() -> u64 {
+    static WARMUP: OnceLock<u64> = OnceLock::new();
+    *WARMUP.get_or_init(|| {
+        parse_bvh_refit_warmup(std::env::var("BAREMETAL_BVH_REFIT_WARMUP").ok().as_deref())
+    })
+}
+
+/// Remember `pipeline` as seen; on first sight re-arm the new-pipe full-rate burst.
+fn note_bvh_refit_builder_pipeline(pipeline: usize) {
+    static SEEN: OnceLock<Mutex<baremetal_core::fast_hash::FxHashSet<usize>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(|| Mutex::new(baremetal_core::fast_hash::FxHashSet::default()));
+    let mut guard = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.insert(pipeline) {
+        let burst = bvh_refit_burst_on_new_pipeline(BVH_REFIT_BURST_LEFT.load(Ordering::Relaxed));
+        BVH_REFIT_BURST_LEFT.store(burst, Ordering::Relaxed);
+    }
+}
+
+/// Latch the all-or-nothing run/skip bit for this present (opt-in path only).
+fn latch_bvh_refit_frame(present: u64, cadence: u32) {
+    if BVH_REFIT_DECIDED_PRESENT.load(Ordering::Relaxed) == present {
+        return;
+    }
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if BVH_REFIT_DECIDED_PRESENT.load(Ordering::Relaxed) == present {
+        return;
+    }
+    let frame = note_bvh_refit_world_frame(present);
+    let warmup = bvh_refit_warmup();
+    let burst = BVH_REFIT_BURST_LEFT.load(Ordering::Relaxed);
+    let skip = should_skip_bvh_refit_with(cadence, frame, warmup, burst);
+    BVH_REFIT_SKIP_FRAME.store(skip, Ordering::Relaxed);
+    if burst > 0 {
+        BVH_REFIT_BURST_LEFT.store(burst - 1, Ordering::Relaxed);
+    }
+    BVH_REFIT_DECIDED_PRESENT.store(present, Ordering::Relaxed);
+}
+
+/// Opt-in BVH builder refit cadence; off = one OnceLock load. Decision is latched once per
+/// present so every `is_builder` dispatch in a frame runs or skips together.
+fn skip_bvh_refit_dispatches(pipeline: usize, count: u32) -> bool {
+    let cadence = bvh_refit_cadence();
+    if cadence == 0 {
+        return false;
+    }
+    note_bvh_refit_builder_pipeline(pipeline);
+    let present = PRESENTS.load(Ordering::Relaxed);
+    latch_bvh_refit_frame(present, cadence);
+    if !BVH_REFIT_SKIP_FRAME.load(Ordering::Relaxed) {
+        return false;
+    }
+    BVH_BUILDER_SKIPPED.fetch_add(u64::from(count), Ordering::Relaxed);
     true
 }
 
 /// Whether a dispatch of `pipeline` is dropped as the builder's: the builder is off
 /// (`BAREMETAL_BVH_BUILDER`), or held back since one of its pipelines was not made ([`builder_made`]);
-/// or by opt-in soft software-RTGI half-rate ([`skip_rtgi_soft_dispatches`]).
+/// or by opt-in BVH refit cadence ([`skip_bvh_refit_dispatches`]); or by opt-in soft software-RTGI
+/// half-rate ([`skip_rtgi_soft_dispatches`]).
 pub(super) fn skip_builder_dispatches(pipeline: usize, count: u32) -> bool {
-    if crate::pipeline::is_builder(pipeline as This) && (!super::shaders::builder_runs() || builder_held()) {
-        BVH_BUILDER_SKIPPED.fetch_add(u64::from(count), Ordering::Relaxed);
-        return true;
+    if crate::pipeline::is_builder(pipeline as This) {
+        if !super::shaders::builder_runs() || builder_held() {
+            BVH_BUILDER_SKIPPED.fetch_add(u64::from(count), Ordering::Relaxed);
+            return true;
+        }
+        if skip_bvh_refit_dispatches(pipeline, count) {
+            return true;
+        }
+        return false;
     }
     skip_rtgi_soft_dispatches(pipeline, count)
 }
@@ -8106,6 +8263,69 @@ fn rtgi_soft_half_rate_every_third_frame() {
     assert!(should_skip_rtgi_soft_with(3, 67, true));
     assert!(should_skip_rtgi_soft_with(3, 68, true));
     assert!(!should_skip_rtgi_soft_with(3, 69, true));
+}
+
+#[cfg(test)]
+#[test]
+fn bvh_refit_cadence_default_never_skips() {
+    assert_eq!(parse_bvh_refit_cadence(None), 0);
+    assert_eq!(parse_bvh_refit_cadence(Some("")), 0);
+    assert_eq!(parse_bvh_refit_cadence(Some("0")), 0);
+    assert_eq!(parse_bvh_refit_cadence(Some("1")), 0);
+    assert_eq!(parse_bvh_refit_warmup(None), BVH_REFIT_DEFAULT_WARMUP);
+    assert_eq!(parse_bvh_refit_warmup(Some("")), BVH_REFIT_DEFAULT_WARMUP);
+    assert_eq!(parse_bvh_refit_warmup(Some("80")), 80);
+    for frame in [0, 160, 999] {
+        assert!(
+            !should_skip_bvh_refit_with(0, frame, 160, 0),
+            "cadence 0 must never skip frame {frame}"
+        );
+        assert!(!should_skip_bvh_refit_with(1, frame, 160, 0));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn bvh_refit_cadence_warmup_then_every_third_atomic() {
+    assert_eq!(parse_bvh_refit_cadence(Some("3")), 3);
+    let warmup = 160u64;
+    let cadence = 3u32;
+    for frame in 0..warmup {
+        assert!(
+            !should_skip_bvh_refit_with(cadence, frame, warmup, 0),
+            "warmup frame {frame} must run 100%"
+        );
+    }
+    // After warmup: frames 160, 163, 166… run; intermediates skip (whole frame).
+    for frame in warmup..warmup + 12 {
+        let skip = should_skip_bvh_refit_with(cadence, frame, warmup, 0);
+        let expect_run = (frame - warmup) % u64::from(cadence) == 0;
+        assert_eq!(!skip, expect_run, "frame {frame}");
+    }
+    assert!(!should_skip_bvh_refit_with(cadence, 160, warmup, 0));
+    assert!(should_skip_bvh_refit_with(cadence, 161, warmup, 0));
+    assert!(should_skip_bvh_refit_with(cadence, 162, warmup, 0));
+    assert!(!should_skip_bvh_refit_with(cadence, 163, warmup, 0));
+    assert!(!should_skip_bvh_refit_with(cadence, 166, warmup, 0));
+}
+
+#[cfg(test)]
+#[test]
+fn bvh_refit_cadence_new_pipeline_rearms_burst() {
+    let cadence = 3u32;
+    let warmup = 160u64;
+    // Past warmup, a skip-eligible frame would skip without burst…
+    assert!(should_skip_bvh_refit_with(cadence, 161, warmup, 0));
+    // …but a brand-new is_builder pipeline re-arms >= 8 full-rate frames.
+    let burst = bvh_refit_burst_on_new_pipeline(0);
+    assert!(burst >= BVH_REFIT_NEW_PIPE_BURST);
+    for left in (1..=burst).rev() {
+        assert!(
+            !should_skip_bvh_refit_with(cadence, 161, warmup, left),
+            "burst left={left} must force full rate"
+        );
+    }
+    assert!(should_skip_bvh_refit_with(cadence, 161, warmup, 0));
 }
 
 #[cfg(test)]
