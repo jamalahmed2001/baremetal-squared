@@ -1390,3 +1390,201 @@ fn hw_rt_five_tlas_jitter_instances_keep_allocated_size_flat_on_apple9() {
         "hw_rt 5-TLAS jitter flat: peak_delta={peak_delta} baseline={baseline} frames={FRAMES} tlas_live={tlas_live}"
     );
 }
+
+/// VF6 GPU sanitize: NaN/Inf vertices never produce NaN hits; clean triangles keep exact `t`;
+/// 100× sanitized build/refit keeps `currentAllocatedSize` flat (256 KiB pooled scratch).
+#[test]
+fn hw_rt_vf6_gpu_sanitize_nan_safe_and_flat_on_apple9() {
+    let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+        return;
+    };
+    let queue = metal.dev.newCommandQueue().unwrap();
+    if !metal.dev.supportsFamily(MTLGPUFamily::Apple9) || !metal.dev.supportsRaytracing() {
+        eprintln!("hardware ray tracing requires Apple9 or later");
+        return;
+    }
+    crate::rt_gpu_sanitize::arm_mode_for_test(crate::rt_gpu_sanitize::Mode::Fix);
+
+    let mut verts: [[f32; 3]; 6] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [f32::NAN, 0.0, 0.0],
+        [4.0, 0.0, 0.0],
+        [4.0, 1.0, 0.0],
+    ];
+    let indices: [u32; 6] = [0, 1, 2, 3, 4, 5];
+    let vbuf = upload_bytes(&metal.dev, &verts);
+    let ibuf = upload_bytes(&metal.dev, &indices);
+
+    let write_verts = |vbuf: &ProtocolObject<dyn MTLBuffer>, verts: &[[f32; 3]; 6]| {
+        // SAFETY: shared buffer; CPU write before AS encode.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                verts.as_ptr().cast::<u8>(),
+                vbuf.contents().as_ptr().cast::<u8>(),
+                std::mem::size_of_val(verts),
+            );
+        }
+    };
+
+    {
+        let geom = LiveTriangleGeom {
+            vertex: &vbuf,
+            vertex_offset: 0,
+            vertex_stride: 12,
+            vertex_count: 6,
+            vertex_format: MTLAttributeFormat::Float3.0 as u32,
+            index: Some((&ibuf, 0)),
+            index_stride: 4,
+            index_count: 6,
+            opaque: true,
+        };
+        let mut cache = metal.bvh_metal.borrow_mut();
+        cache
+            .ensure_blas(&queue, 0x5100, 1, &[geom], 0x5A1, false, true)
+            .expect("sanitized BLAS");
+        let instances = [identity_instance(11, 0x5100, 0.0)];
+        cache
+            .ensure_tlas(&queue, 0x5200, 1, &instances)
+            .expect("TLAS");
+        cache.flush_pending_builds();
+    }
+
+    // (a)+(b): clean triangle hits at t=1; NaN triangle never yields a NaN hit distance.
+    let (bound, children) = {
+        let cache = metal.bvh_metal.borrow();
+        let key = cache.latest_top.expect("latest");
+        let tlas = cache.top.get(&key).expect("tlas");
+        (tlas.structure.clone(), tlas.children.clone())
+    };
+    let shader = NSString::from_str(
+        r#"
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace raytracing;
+kernel void sanitize_probe(instance_acceleration_structure accel [[buffer(0)]],
+                           device uint *out [[buffer(1)]],
+                           uint id [[thread_position_in_grid]]) {
+    // id0 → clean tri at (0.25,0.25); id1 → former NaN tri at (4.25,0.25).
+    float xs[2] = {0.25f, 4.25f};
+    ray r;
+    r.origin = float3(xs[id], 0.25f, 1.0f);
+    r.direction = float3(0, 0, -1);
+    r.min_distance = 0.0f;
+    r.max_distance = 10.0f;
+    intersector<triangle_data, instancing> tester;
+    auto hit = tester.intersect(r, accel);
+    out[id * 2] = hit.type == intersection_type::triangle ? hit.user_instance_id : 0xffffffffu;
+    out[id * 2 + 1] = as_type<uint>(hit.distance);
+}
+"#,
+    );
+    let lib = metal
+        .dev
+        .newLibraryWithSource_options_error(&shader, None)
+        .unwrap();
+    let function = lib
+        .newFunctionWithName(&NSString::from_str("sanitize_probe"))
+        .unwrap();
+    let pso = metal
+        .dev
+        .newComputePipelineStateWithFunction_error(&function)
+        .unwrap();
+    let out = metal
+        .dev
+        .newBufferWithLength_options(16, MTLResourceOptions::StorageModeShared)
+        .unwrap();
+    {
+        let cb = queue.commandBuffer().unwrap();
+        if let Some((event, value)) = metal.hw_rt_sync_event() {
+            if value > 0 {
+                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*event), value);
+            }
+        }
+        let encoder = cb.computeCommandEncoder().unwrap();
+        encoder.setComputePipelineState(&pso);
+        // SAFETY: bindings match the kernel.
+        unsafe {
+            encoder.setAccelerationStructure_atBufferIndex(Some(&bound), 0);
+            encoder.setBuffer_offset_atIndex(Some(&out), 0, 1);
+        }
+        for child in &children {
+            encoder.useResource_usage(ProtocolObject::from_ref(&**child), MTLResourceUsage::Read);
+        }
+        encoder.useResource_usage(ProtocolObject::from_ref(&*bound), MTLResourceUsage::Read);
+        let size = MTLSize {
+            width: 2,
+            height: 1,
+            depth: 1,
+        };
+        encoder.dispatchThreads_threadsPerThreadgroup(size, size);
+        encoder.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "{:?}", cb.error());
+    }
+    // SAFETY: GPU finished; four u32 results.
+    let words = unsafe { std::slice::from_raw_parts(out.contents().as_ptr().cast::<u32>(), 4) };
+    assert_eq!(words[0], 11, "clean triangle must hit");
+    assert_eq!(words[1], 1.0f32.to_bits(), "clean triangle RayT must be exactly 1.0");
+    let nan_t = f32::from_bits(words[3]);
+    assert!(
+        !nan_t.is_nan(),
+        "sanitized NaN triangle must not produce a NaN hit distance (got {nan_t})"
+    );
+    // Collapsed degenerate: miss (or a finite non-hit). Prefer miss.
+    assert_eq!(words[2], INVALID, "NaN triangle should miss after sanitize collapse");
+
+    // (c): 100× sanitized BLAS build/refit — allocated size stays flat.
+    let _ = objc2::rc::autoreleasepool(|_| metal.dev.currentAllocatedSize());
+    let baseline = metal.dev.currentAllocatedSize();
+    for i in 0..100u64 {
+        // Nudge the clean triangle slightly so refit has work; keep NaN corner.
+        let tx = (i % 10) as f32 * 0.01;
+        verts[0][0] = tx;
+        verts[1][0] = tx + 1.0;
+        verts[2][0] = tx;
+        write_verts(&vbuf, &verts);
+        let geom = LiveTriangleGeom {
+            vertex: &vbuf,
+            vertex_offset: 0,
+            vertex_stride: 12,
+            vertex_count: 6,
+            vertex_format: MTLAttributeFormat::Float3.0 as u32,
+            index: Some((&ibuf, 0)),
+            index_stride: 4,
+            index_count: 6,
+            opaque: true,
+        };
+        {
+            let mut cache = metal.bvh_metal.borrow_mut();
+            cache
+                .ensure_blas(&queue, 0x5100, 2 + i, &[geom], 0x5A1, true, true)
+                .expect("sanitized refit");
+            let instances = [identity_instance(11, 0x5100, 0.0)];
+            cache
+                .ensure_tlas(&queue, 0x5200, 2 + i, &instances)
+                .expect("TLAS update");
+            cache.flush_pending_builds();
+        }
+        if i % 8 == 7 {
+            let cb = queue.commandBuffer().unwrap();
+            cb.commit();
+            cb.waitUntilCompleted();
+        }
+        if i >= 8 {
+            let now = metal.dev.currentAllocatedSize();
+            let delta = now.saturating_sub(baseline);
+            assert!(
+                delta < 8 * 1024 * 1024,
+                "iter {i}: currentAllocatedSize grew by {delta} (baseline={baseline}, now={now})"
+            );
+        }
+    }
+    crate::rt_gpu_sanitize::disarm_mode_for_test();
+    println!(
+        "hw_rt vf6 sanitize: clean hit t=1, nan collapsed miss, 100x flat ok"
+    );
+}

@@ -6,8 +6,9 @@ use super::hw_rt::{
     self, HwRtBlasBuild, HwRtCommand, HwRtGeometry, HwRtInstance, HwRtTlasBuild, geometry_supported,
     index_stride, metal_vertex_format, resolve_tlas_instances,
 };
+use super::hw_rt_decode::{self, DecodePlan};
 use super::title::Title;
-use baremetal_metal::bvh_metal::{LiveInstance, LiveTriangleGeom};
+use baremetal_metal::bvh_metal::{HwRtMetalBuffer, LiveInstance, LiveTriangleGeom};
 use baremetal_metal::metal::{Buffer, Metal};
 
 type MetalTitle = Title<Metal>;
@@ -177,6 +178,42 @@ fn note_blas_flags(flags: u32) {
     }
 }
 
+fn read_title(title: &MetalTitle, va: u64, len: usize) -> Option<Vec<u8>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let (_buf, ptr) = title.host.resolve(va, len as u64).ok()?;
+    // SAFETY: resolve proved `len` bytes readable at `ptr`.
+    Some(unsafe { std::slice::from_raw_parts(ptr, len).to_vec() })
+}
+
+/// Title-resolved or Xbox-decoded geometry ready for `LiveTriangleGeom`.
+enum ResolvedBlasGeom {
+    Title {
+        g: HwRtGeometry,
+        vbuf: std::rc::Rc<Buffer>,
+        voff: usize,
+        index: Option<(std::rc::Rc<Buffer>, usize)>,
+    },
+    /// Fully decoded (format-16 vertices ± format-53 indices) into cached Metal buffers.
+    Decoded {
+        g: HwRtGeometry,
+        vbuf: HwRtMetalBuffer,
+        ibuf: Option<HwRtMetalBuffer>,
+        vertex_count: u32,
+        index_count: u32,
+    },
+    /// Title Float3 vertices + decoded meshlet indices (format 53 only).
+    TitleVertsDecodedIdx {
+        g: HwRtGeometry,
+        vbuf: std::rc::Rc<Buffer>,
+        voff: usize,
+        vertex_count: u32,
+        ibuf: HwRtMetalBuffer,
+        index_count: u32,
+    },
+}
+
 fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
     note_blas_flags(build.flags);
     let supported: Vec<&HwRtGeometry> = build
@@ -185,7 +222,6 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
         .filter(|g| geometry_supported(g))
         .collect();
     if supported.is_empty() {
-        // Rehydrate without inline geometry: alias dest → SourceAccelerationStructureData.
         if build.rehydrate && build.source_va != 0 {
             title
                 .host
@@ -195,8 +231,72 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
         }
         return Err(());
     }
+    let decode_on = hw_rt_decode::enabled();
+    let is_update = hw_rt::is_blas_update(build.flags);
     let mut resolved = Vec::with_capacity(supported.len());
     for g in &supported {
+        if decode_on && hw_rt_decode::needs_decode(g) {
+            let plan = DecodePlan::from_geometry(g);
+            let sig = hw_rt_decode::content_signature(g);
+            let read = |va: u64, len: usize| read_title(title, va, len);
+            let decoded =
+                match hw_rt_decode::decode_cached(sig, &plan, &read, !is_update) {
+                    Ok(d) => d,
+                    Err(_) => continue,
+                };
+            let vertex_count = decoded.used.unwrap_or(g.vertex_count);
+            let index_count = decoded
+                .indices
+                .as_ref()
+                .map(|b| (b.len() / 2) as u32)
+                .unwrap_or(0);
+            if plan.q16 {
+                let Some(verts) = decoded.vertices.as_deref() else {
+                    continue;
+                };
+                let Some((vbuf, ibuf)) = title.host.backend.hw_rt_ensure_decoded(
+                    sig,
+                    verts,
+                    decoded.indices.as_deref(),
+                ) else {
+                    continue;
+                };
+                resolved.push(ResolvedBlasGeom::Decoded {
+                    g: (*g).clone(),
+                    vbuf,
+                    ibuf,
+                    vertex_count,
+                    index_count,
+                });
+                continue;
+            }
+            // Meshlet indices only: keep title Float3 vertices.
+            let Some(inds) = decoded.indices.as_deref() else {
+                continue;
+            };
+            let vlen = u64::from(vertex_count)
+                .saturating_mul(g.vertex_stride.max(1))
+                .max(12);
+            let Some((vbuf, voff)) = resolve_buf(title, g.vertex_va, vlen) else {
+                continue;
+            };
+            let Some(ibuf) = title
+                .host
+                .backend
+                .hw_rt_ensure_decoded_indices(sig, inds)
+            else {
+                continue;
+            };
+            resolved.push(ResolvedBlasGeom::TitleVertsDecodedIdx {
+                g: (*g).clone(),
+                vbuf,
+                voff,
+                vertex_count,
+                ibuf,
+                index_count,
+            });
+            continue;
+        }
         let Some((vbuf, voff)) = resolve_buf(title, g.vertex_va, vertex_len(g)) else {
             continue;
         };
@@ -208,23 +308,70 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
         } else {
             None
         };
-        resolved.push((*g, vbuf, voff, index));
+        resolved.push(ResolvedBlasGeom::Title {
+            g: (*g).clone(),
+            vbuf,
+            voff,
+            index,
+        });
     }
     if resolved.is_empty() {
         return Err(());
     }
     let geoms: Vec<LiveTriangleGeom<'_>> = resolved
         .iter()
-        .map(|(g, vbuf, voff, index)| LiveTriangleGeom {
-            vertex: vbuf.metal_buffer(),
-            vertex_offset: *voff,
-            vertex_stride: g.vertex_stride as usize,
-            vertex_count: g.vertex_count,
-            vertex_format: metal_vertex_format(g.vertex_format).unwrap_or(30),
-            index: index.as_ref().map(|(b, o)| (b.metal_buffer(), *o)),
-            index_stride: index_stride(g.index_format).unwrap_or(0),
-            index_count: g.index_count,
-            opaque: g.flags & 1 != 0,
+        .map(|r| match r {
+            ResolvedBlasGeom::Title {
+                g,
+                vbuf,
+                voff,
+                index,
+            } => LiveTriangleGeom {
+                vertex: vbuf.metal_buffer(),
+                vertex_offset: *voff,
+                vertex_stride: g.vertex_stride as usize,
+                vertex_count: g.vertex_count,
+                vertex_format: metal_vertex_format(g.vertex_format).unwrap_or(30),
+                index: index.as_ref().map(|(b, o)| (b.metal_buffer(), *o)),
+                index_stride: index_stride(g.index_format).unwrap_or(0),
+                index_count: g.index_count,
+                opaque: g.flags & 1 != 0,
+            },
+            ResolvedBlasGeom::Decoded {
+                g,
+                vbuf,
+                ibuf,
+                vertex_count,
+                index_count,
+            } => LiveTriangleGeom {
+                vertex: vbuf.as_ref(),
+                vertex_offset: 0,
+                vertex_stride: 12,
+                vertex_count: *vertex_count,
+                vertex_format: 30,
+                index: ibuf.as_ref().map(|b| (b.as_ref(), 0usize)),
+                index_stride: if *index_count >= 3 { 2 } else { 0 },
+                index_count: *index_count,
+                opaque: g.flags & 1 != 0,
+            },
+            ResolvedBlasGeom::TitleVertsDecodedIdx {
+                g,
+                vbuf,
+                voff,
+                vertex_count,
+                ibuf,
+                index_count,
+            } => LiveTriangleGeom {
+                vertex: vbuf.metal_buffer(),
+                vertex_offset: *voff,
+                vertex_stride: g.vertex_stride as usize,
+                vertex_count: *vertex_count,
+                vertex_format: metal_vertex_format(g.vertex_format).unwrap_or(30),
+                index: Some((ibuf.as_ref(), 0)),
+                index_stride: 2,
+                index_count: *index_count,
+                opaque: g.flags & 1 != 0,
+            },
         })
         .collect();
     let geom_sig = hw_rt::geometry_signature(supported.iter().copied());
@@ -236,7 +383,7 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
             content_hash_blas(build),
             &geoms,
             geom_sig,
-            hw_rt::is_blas_update(build.flags),
+            is_update,
             build.flags & hw_rt::build_flags::ALLOW_UPDATE != 0,
         )
         .map_err(|_| ())?;

@@ -307,15 +307,17 @@ pub fn parse_triangle_geometry(bytes: &[u8]) -> Option<HwRtGeometry> {
 }
 
 /// Metal vertex attribute format for a DXGI vertex format, when supported.
+/// Format 16 → Float3 (30) when Xbox decode is on; Float2 (29) legacy otherwise.
 pub fn metal_vertex_format(dxgi_format: u32) -> Option<u32> {
     match dxgi_format {
-        2 | dxgi::R32G32B32_FLOAT => Some(30),       // Float3 (RGBA32F reads XYZ)
-        dxgi::R16G16B16A16_FLOAT => Some(26),        // Half3
-        11 => Some(24),                              // R16G16B16A16_UNORM -> UShort3Normalized
-        dxgi::R16G16B16A16_SNORM => Some(23),        // Short3Normalized
-        dxgi::R32G32_FLOAT => Some(29),              // Float2
-        dxgi::R16G16_FLOAT => Some(25),              // Half2
-        dxgi::R16G16_SNORM => Some(22),              // Short2Normalized
+        2 | dxgi::R32G32B32_FLOAT => Some(30), // Float3 (RGBA32F reads XYZ)
+        dxgi::R16G16B16A16_FLOAT => Some(26),  // Half3
+        11 => Some(24),                       // R16G16B16A16_UNORM -> UShort3Normalized
+        dxgi::R16G16B16A16_SNORM => Some(23),  // Short3Normalized
+        dxgi::R32G32_FLOAT if super::hw_rt_decode::enabled() => Some(30), // Float3 after Xbox decode
+        dxgi::R32G32_FLOAT => Some(29),                                  // Float2 (legacy)
+        dxgi::R16G16_FLOAT => Some(25),                                  // Half2
+        dxgi::R16G16_SNORM => Some(22),                                  // Short2Normalized
         _ => None,
     }
 }

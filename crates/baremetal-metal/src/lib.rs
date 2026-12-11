@@ -23,6 +23,8 @@ mod bvh_decode;
 #[cfg(target_os = "macos")]
 pub mod bvh_metal;
 #[cfg(target_os = "macos")]
+pub(crate) mod rt_gpu_sanitize;
+#[cfg(target_os = "macos")]
 pub mod frame_time;
 #[cfg(target_os = "macos")]
 pub mod gfx;

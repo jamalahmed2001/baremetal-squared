@@ -55,6 +55,8 @@ pub(crate) mod bvh_copy_trace;
 #[cfg(target_os = "macos")]
 pub mod hw_rt;
 #[cfg(target_os = "macos")]
+pub mod hw_rt_decode;
+#[cfg(target_os = "macos")]
 mod hw_rt_feed;
 #[cfg(target_os = "macos")]
 mod dispatch_how;

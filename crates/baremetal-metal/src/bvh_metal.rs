@@ -2,9 +2,10 @@
 
 use crate::bvh_decode::{self, Instance, Mode, POINTER_BITS, Snapshot};
 pub use crate::bvh_decode::Fallback;
+use crate::rt_gpu_sanitize::{self as sanitize, Mode as SanitizeMode};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2_foundation::NSArray;
+use objc2_foundation::{NSArray, NSString};
 use objc2_metal::*;
 use std::collections::HashMap;
 use std::ptr::NonNull;
@@ -28,6 +29,66 @@ const TLAS_BUF_QUANTUM: usize = 256 * 1024;
 const AS_SIZE_QUANTUM: usize = 1024 * 1024;
 /// Scratch buffer growth quantum (shared across batched builds).
 const SCRATCH_QUANTUM: usize = 1024 * 1024;
+/// Metal `MTLAttributeFormatFloat3`.
+const MTL_FLOAT3: u32 = 30;
+
+type ComputePipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
+
+/// Lazily compiled VF6 sanitize kernels + reusable scratch outputs (256 KiB quantum).
+struct SanitizePass {
+    scan: ComputePipeline,
+    write: ComputePipeline,
+    records: SharedBuffer,
+    /// Pooled output buffers (vertex/index), grown by [`sanitize::OUT_QUANTUM`].
+    out_pool: Vec<SharedBuffer>,
+    out_cursor: usize,
+}
+
+impl SanitizePass {
+    fn try_new(dev: &Device) -> Option<Self> {
+        let lib = dev
+            .newLibraryWithSource_options_error(&NSString::from_str(sanitize::MSL), None)
+            .ok()?;
+        let scan_fn = lib.newFunctionWithName(&NSString::from_str(sanitize::SCAN_FUNCTION))?;
+        let write_fn = lib.newFunctionWithName(&NSString::from_str(sanitize::WRITE_FUNCTION))?;
+        let scan = dev.newComputePipelineStateWithFunction_error(&scan_fn).ok()?;
+        let write = dev.newComputePipelineStateWithFunction_error(&write_fn).ok()?;
+        let records = dev
+            .newBufferWithLength_options(
+                sanitize::RECORD_BYTES as usize,
+                MTLResourceOptions::StorageModeShared,
+            )?;
+        Some(Self {
+            scan,
+            write,
+            records,
+            out_pool: Vec::new(),
+            out_cursor: 0,
+        })
+    }
+
+    fn reset_pool_cursor(&mut self) {
+        self.out_cursor = 0;
+    }
+
+    fn take_out(&mut self, dev: &Device, need: usize) -> Result<SharedBuffer, Fallback> {
+        let need = sanitize::quantize_out(need);
+        while self.out_cursor < self.out_pool.len() {
+            if self.out_pool[self.out_cursor].length() >= need {
+                let buf = self.out_pool[self.out_cursor].clone();
+                self.out_cursor += 1;
+                return Ok(buf);
+            }
+            self.out_cursor += 1;
+        }
+        let buf = dev
+            .newBufferWithLength_options(need, MTLResourceOptions::StorageModeShared)
+            .ok_or(Fallback::MetalBuildFailed)?;
+        self.out_pool.push(buf.clone());
+        self.out_cursor = self.out_pool.len();
+        Ok(buf)
+    }
+}
 
 /// Round `need` up to a multiple of `quantum` (at least `quantum`).
 fn quantize_cap(need: usize, quantum: usize) -> usize {
@@ -51,7 +112,9 @@ const VRT1_HEADERS_BYTES: usize = VRT1_HEADER_COUNT * IR_AS_HEADER_BYTES;
 type CommandQueue = ProtocolObject<dyn MTLCommandQueue>;
 type Device = ProtocolObject<dyn MTLDevice>;
 type AccelerationStructure = Retained<ProtocolObject<dyn MTLAccelerationStructure>>;
-type SharedBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+/// Shared MTLBuffer retained for Xbox-decoded geometry uploads (visible to baremetal-gpu feed).
+pub type HwRtMetalBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+type SharedBuffer = HwRtMetalBuffer;
 type CommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 type AccelEncoder = Retained<ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>>;
 
@@ -87,6 +150,24 @@ fn upload<T>(
         dev.newBufferWithBytes_length_options(
             NonNull::from(records).cast(),
             std::mem::size_of_val(records),
+            MTLResourceOptions::StorageModeShared,
+        )
+    }
+    .ok_or(Fallback::MetalBuildFailed)
+}
+
+fn upload_bytes(
+    dev: &Device,
+    bytes: &[u8],
+) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, Fallback> {
+    if bytes.is_empty() {
+        return Err(Fallback::Empty);
+    }
+    // SAFETY: nonempty byte slice; Metal copies.
+    unsafe {
+        dev.newBufferWithBytes_length_options(
+            NonNull::from(bytes).cast(),
+            bytes.len(),
             MTLResourceOptions::StorageModeShared,
         )
     }
@@ -312,6 +393,13 @@ pub struct BvhMetalCache {
     vrt1_steal: u32,
     /// Reusable private scratch for batched live AS builds (grown on demand, capped).
     scratch: Option<SharedBuffer>,
+    /// Cached Xbox-decoded vertex/index uploads (static buildings decode once).
+    decoded_uploads: HashMap<u64, (SharedBuffer, Option<SharedBuffer>)>,
+    /// Cached meshlet-only index uploads.
+    decoded_index_uploads: HashMap<u64, SharedBuffer>,
+    /// VF6 GPU sanitize (lazy; None when off or kernels unavailable).
+    sanitize: Option<SanitizePass>,
+    sanitize_init: bool,
     /// Open batched AS-build command buffer (committed by [`Self::flush_pending_builds`]).
     pending_cb: Option<CommandBuffer>,
     pending_encoder: Option<AccelEncoder>,
@@ -453,27 +541,101 @@ impl BvhMetalCache {
         self.top.retain(|(va, _), _| keep.contains_key(va));
     }
 
-    fn pending_encoder_for(
+    fn end_pending_as_encoder(&mut self) {
+        if let Some(encoder) = self.pending_encoder.take() {
+            encoder.endEncoding();
+        }
+    }
+
+    fn pending_cb_for(
         &mut self,
         queue: &CommandQueue,
-    ) -> Result<&ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>, Fallback> {
+    ) -> Result<&CommandBuffer, Fallback> {
         let q = queue as *const CommandQueue as usize;
         if self.pending_cb.is_some() && self.pending_queue != q {
             self.flush_pending_builds();
         }
         if self.pending_cb.is_none() {
             let cb = queue.commandBuffer().ok_or(Fallback::MetalBuildFailed)?;
-            let encoder = cb
+            self.pending_cb = Some(cb);
+            self.pending_queue = q;
+        }
+        Ok(self.pending_cb.as_ref().expect("pending CB just opened"))
+    }
+
+    fn pending_encoder_for(
+        &mut self,
+        queue: &CommandQueue,
+    ) -> Result<&ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>, Fallback> {
+        let _ = self.pending_cb_for(queue)?;
+        if self.pending_encoder.is_none() {
+            let encoder = self
+                .pending_cb
+                .as_ref()
+                .expect("CB open")
                 .accelerationStructureCommandEncoder()
                 .ok_or(Fallback::MetalBuildFailed)?;
-            self.pending_cb = Some(cb);
             self.pending_encoder = Some(encoder);
-            self.pending_queue = q;
         }
         Ok(self
             .pending_encoder
             .as_ref()
             .expect("pending encoder just opened"))
+    }
+
+    fn ensure_sanitize(&mut self, dev: &Device) -> Option<&mut SanitizePass> {
+        if !self.sanitize_init {
+            self.sanitize_init = true;
+            if sanitize::mode() != SanitizeMode::Off {
+                self.sanitize = SanitizePass::try_new(dev);
+                if self.sanitize.is_none() {
+                    tracing::warn!("hw_rt: BAREMETAL_RT_GPU_SANITIZE kernels unavailable; off");
+                }
+            }
+        }
+        self.sanitize.as_mut()
+    }
+
+    /// Upload Xbox-decoded Float3 vertices (+ optional u16 indices); cached by `sig`.
+    pub fn ensure_decoded_upload(
+        &mut self,
+        dev: &Device,
+        sig: u64,
+        vertices: &[u8],
+        indices: Option<&[u8]>,
+    ) -> Result<(SharedBuffer, Option<SharedBuffer>), Fallback> {
+        if let Some(hit) = self.decoded_uploads.get(&sig) {
+            return Ok(hit.clone());
+        }
+        if vertices.is_empty() {
+            return Err(Fallback::Empty);
+        }
+        let vbuf = upload_bytes(dev, vertices)?;
+        let ibuf = match indices {
+            Some(i) if !i.is_empty() => Some(upload_bytes(dev, i)?),
+            _ => None,
+        };
+        self.decoded_uploads
+            .insert(sig, (vbuf.clone(), ibuf.clone()));
+        Ok((vbuf, ibuf))
+    }
+
+    /// Upload decoded meshlet u16 indices only; cached by `sig`.
+    pub fn ensure_decoded_index_upload(
+        &mut self,
+        dev: &Device,
+        sig: u64,
+        indices: &[u8],
+    ) -> Result<SharedBuffer, Fallback> {
+        if let Some(hit) = self.decoded_index_uploads.get(&sig) {
+            return Ok(hit.clone());
+        }
+        if indices.is_empty() {
+            return Err(Fallback::Empty);
+        }
+        let ibuf = upload_bytes(dev, indices)?;
+        self.decoded_index_uploads.insert(sig, ibuf.clone());
+        Ok(ibuf)
     }
 
     fn encode_build(
@@ -1266,6 +1428,27 @@ impl crate::metal::Metal {
             .map(|_| ())
     }
 
+    /// Cache Xbox-decoded Float3 vertices (+ optional u16 indices) by content signature.
+    pub fn hw_rt_ensure_decoded(
+        &self,
+        sig: u64,
+        vertices: &[u8],
+        indices: Option<&[u8]>,
+    ) -> Option<(SharedBuffer, Option<SharedBuffer>)> {
+        self.bvh_metal
+            .borrow_mut()
+            .ensure_decoded_upload(&self.dev, sig, vertices, indices)
+            .ok()
+    }
+
+    /// Cache decoded meshlet u16 index triples by content signature.
+    pub fn hw_rt_ensure_decoded_indices(&self, sig: u64, indices: &[u8]) -> Option<SharedBuffer> {
+        self.bvh_metal
+            .borrow_mut()
+            .ensure_decoded_index_upload(&self.dev, sig, indices)
+            .ok()
+    }
+
     /// In-place BLAS refits that reused an existing Metal acceleration structure.
     pub fn hw_rt_blas_refitted(&self) -> u64 {
         self.bvh_metal.borrow().refitted()
@@ -1508,6 +1691,266 @@ fn live_blas_descriptor(
     Ok((desc, descriptors))
 }
 
+/// Owned sanitized triangle geometry (buffers held until AS CB flush).
+struct SanitizedGeom {
+    vertex: SharedBuffer,
+    vertex_offset: usize,
+    vertex_stride: usize,
+    vertex_count: u32,
+    vertex_format: u32,
+    index: Option<(SharedBuffer, usize)>,
+    index_stride: u32,
+    index_count: u32,
+    opaque: bool,
+}
+
+impl SanitizedGeom {
+    fn as_live(&self) -> LiveTriangleGeom<'_> {
+        LiveTriangleGeom {
+            vertex: &self.vertex,
+            vertex_offset: self.vertex_offset,
+            vertex_stride: self.vertex_stride,
+            vertex_count: self.vertex_count,
+            vertex_format: self.vertex_format,
+            index: self.index.as_ref().map(|(b, o)| (&**b, *o)),
+            index_stride: self.index_stride,
+            index_count: self.index_count,
+            opaque: self.opaque,
+        }
+    }
+}
+
+fn needs_vf6_sanitize(g: &LiveTriangleGeom<'_>) -> bool {
+    g.vertex_format == MTL_FLOAT3 && g.vertex_count > 0 && g.vertex_stride >= 12
+}
+
+/// Sanitize Float3 geometries onto pooled scratch buffers. Returns per-geometry
+/// overrides (`None` = use the original title buffer). Caller must keep the
+/// `SanitizedGeom` values alive while building live descriptors from them.
+fn prepare_sanitized_overrides(
+    cache: &mut BvhMetalCache,
+    queue: &CommandQueue,
+    geometries: &[LiveTriangleGeom<'_>],
+    stable_indices: bool,
+) -> Result<Vec<Option<SanitizedGeom>>, Fallback> {
+    let mode = sanitize::mode();
+    let mut overrides: Vec<Option<SanitizedGeom>> = (0..geometries.len()).map(|_| None).collect();
+    if mode == SanitizeMode::Off || !geometries.iter().any(needs_vf6_sanitize) {
+        return Ok(overrides);
+    }
+    let dev = queue.device();
+    if cache.ensure_sanitize(&dev).is_none() {
+        return Ok(overrides);
+    }
+    if let Some(pass) = cache.sanitize.as_mut() {
+        pass.reset_pool_cursor();
+    }
+    cache.end_pending_as_encoder();
+    let _ = cache.pending_cb_for(queue)?;
+
+    let mut jobs: Vec<(usize, sanitize::Job)> = Vec::new();
+    for (i, g) in geometries.iter().enumerate() {
+        if !needs_vf6_sanitize(g) || mode == SanitizeMode::Count {
+            continue;
+        }
+        let tri_count = if g.index_count >= 3 && g.index_stride > 0 {
+            g.index_count / 3
+        } else {
+            g.vertex_count / 3
+        };
+        if tri_count == 0 {
+            continue;
+        }
+        let index_kind = sanitize::IndexKind::from_stride(g.index_stride);
+        let source = sanitize::Source {
+            vertex_offset: g.vertex_offset as u64,
+            vertex_stride: g.vertex_stride as u64,
+            vertex_count: g.vertex_count,
+            triangle_count: tri_count,
+            index: index_kind,
+            index_offset: g.index.map(|(_, o)| o as u64).unwrap_or(0),
+        };
+        let pass = cache.sanitize.as_mut().expect("ensured");
+        let out_v = pass.take_out(&dev, source.out_vertex_bytes() as usize)?;
+        let out_i = if index_kind != sanitize::IndexKind::None {
+            Some(pass.take_out(&dev, source.out_index_bytes() as usize)?)
+        } else {
+            None
+        };
+        let flags = if stable_indices && index_kind != sanitize::IndexKind::None {
+            sanitize::FLAG_STABLE_INDICES
+        } else {
+            0
+        };
+        let Ok(mut job) = source.job(0, Some((0, 0)), sanitize::LIMIT, flags) else {
+            continue;
+        };
+        job.out_vertex_bind = 0;
+        job.out_index_bind = 0;
+        job.params.out_vertex_skip = 0;
+        job.params.out_index_skip = 0;
+        overrides[i] = Some(SanitizedGeom {
+            vertex: out_v,
+            vertex_offset: 0,
+            vertex_stride: 12,
+            vertex_count: g.vertex_count,
+            vertex_format: MTL_FLOAT3,
+            index: out_i.map(|b| (b, 0)),
+            index_stride: if index_kind == sanitize::IndexKind::None {
+                0
+            } else {
+                g.index_stride
+            },
+            index_count: if index_kind == sanitize::IndexKind::None {
+                0
+            } else {
+                tri_count * 3
+            },
+            opaque: g.opaque,
+        });
+        jobs.push((i, job));
+    }
+
+    if !jobs.is_empty() {
+        encode_sanitize_jobs(cache, queue, geometries, &overrides, &jobs)?;
+    }
+    Ok(overrides)
+}
+
+fn live_geoms_with_overrides<'a>(
+    geometries: &'a [LiveTriangleGeom<'a>],
+    overrides: &'a [Option<SanitizedGeom>],
+) -> Vec<LiveTriangleGeom<'a>> {
+    geometries
+        .iter()
+        .enumerate()
+        .map(|(i, g)| {
+            if let Some(s) = overrides.get(i).and_then(|o| o.as_ref()) {
+                s.as_live()
+            } else {
+                LiveTriangleGeom {
+                    vertex: g.vertex,
+                    vertex_offset: g.vertex_offset,
+                    vertex_stride: g.vertex_stride,
+                    vertex_count: g.vertex_count,
+                    vertex_format: g.vertex_format,
+                    index: g.index,
+                    index_stride: g.index_stride,
+                    index_count: g.index_count,
+                    opaque: g.opaque,
+                }
+            }
+        })
+        .collect()
+}
+
+fn encode_sanitize_jobs(
+    cache: &mut BvhMetalCache,
+    queue: &CommandQueue,
+    geometries: &[LiveTriangleGeom<'_>],
+    overrides: &[Option<SanitizedGeom>],
+    jobs: &[(usize, sanitize::Job)],
+) -> Result<(), Fallback> {
+    let (scan, write, records) = {
+        let pass = cache.sanitize.as_ref().ok_or(Fallback::MetalBuildFailed)?;
+        // SAFETY: shared record buffer exclusive to this encode.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                sanitize::record_init().as_ptr(),
+                pass.records.contents().as_ptr().cast::<u8>(),
+                sanitize::RECORD_BYTES as usize,
+            );
+        }
+        (pass.scan.clone(), pass.write.clone(), pass.records.clone())
+    };
+    let cb = cache.pending_cb_for(queue)?;
+    let encoder = cb
+        .computeCommandEncoder()
+        .ok_or(Fallback::MetalBuildFailed)?;
+
+    for &(geom_i, ref job) in jobs {
+        let g = &geometries[geom_i];
+        let s = overrides[geom_i].as_ref().expect("job has override");
+        let params = job.params.bytes();
+        for (pso, is_write) in [(&scan, false), (&write, true)] {
+            encoder.setComputePipelineState(pso);
+            // SAFETY: offsets within resolved title / staging buffers.
+            unsafe {
+                encoder.setBuffer_offset_atIndex(
+                    Some(g.vertex),
+                    job.vertex_bind as usize,
+                    sanitize::VERTICES_INDEX as usize,
+                );
+                let idx_buf = g.index.map(|(b, _)| b);
+                encoder.setBuffer_offset_atIndex(
+                    idx_buf,
+                    job.index_bind as usize,
+                    sanitize::INDICES_INDEX as usize,
+                );
+                if is_write {
+                    encoder.setBuffer_offset_atIndex(
+                        Some(&s.vertex),
+                        job.out_vertex_bind as usize,
+                        sanitize::OUT_VERTICES_INDEX as usize,
+                    );
+                    encoder.setBuffer_offset_atIndex(
+                        s.index.as_ref().map(|(b, _)| &**b),
+                        job.out_index_bind as usize,
+                        sanitize::OUT_INDICES_INDEX as usize,
+                    );
+                } else {
+                    encoder.setBuffer_offset_atIndex(
+                        None,
+                        0,
+                        sanitize::OUT_VERTICES_INDEX as usize,
+                    );
+                    encoder.setBuffer_offset_atIndex(
+                        None,
+                        0,
+                        sanitize::OUT_INDICES_INDEX as usize,
+                    );
+                }
+                encoder.setBuffer_offset_atIndex(
+                    Some(&records),
+                    job.record_bind as usize,
+                    sanitize::RECORDS_INDEX as usize,
+                );
+                encoder.setBytes_length_atIndex(
+                    NonNull::from(&params).cast(),
+                    sanitize::PARAMS_BYTES,
+                    sanitize::PARAMS_INDEX as usize,
+                );
+            }
+            encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                MTLSize {
+                    width: job.groups[0] as usize,
+                    height: job.groups[1] as usize,
+                    depth: job.groups[2] as usize,
+                },
+                MTLSize {
+                    width: sanitize::THREADS as usize,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+        }
+    }
+    encoder.endEncoding();
+    Ok(())
+}
+
+fn hold_sanitized(cache: &mut BvhMetalCache, overrides: &[Option<SanitizedGeom>]) {
+    for o in overrides.iter().flatten() {
+        // SAFETY: MTLBuffer is an NSObject subclass.
+        let v: Retained<AnyObject> = unsafe { Retained::cast_unchecked(o.vertex.clone()) };
+        cache.pending_hold.push(v);
+        if let Some((ref b, _)) = o.index {
+            let i: Retained<AnyObject> = unsafe { Retained::cast_unchecked(b.clone()) };
+            cache.pending_hold.push(i);
+        }
+    }
+}
+
 fn build_live_blas(
     cache: &mut BvhMetalCache,
     queue: &CommandQueue,
@@ -1519,7 +1962,10 @@ fn build_live_blas(
     if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
         return Err(Fallback::UnsupportedDevice);
     }
-    let (desc, _geom_hold) = live_blas_descriptor(geometries)?;
+    let overrides = prepare_sanitized_overrides(cache, queue, geometries, refittable)?;
+    hold_sanitized(cache, &overrides);
+    let sanitized = live_geoms_with_overrides(geometries, &overrides);
+    let (desc, _geom_hold) = live_blas_descriptor(&sanitized)?;
     if refittable {
         desc.setUsage(
             MTLAccelerationStructureUsage::Refit | MTLAccelerationStructureUsage::PreferFastBuild,
@@ -1557,19 +2003,19 @@ fn update_live_blas(
     if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
         return Err(Fallback::UnsupportedDevice);
     }
-    let (desc, _geom_hold) = live_blas_descriptor(geometries)?;
-    // Keep Refit so subsequent PERFORM_UPDATE calls stay in-place.
+    let overrides = prepare_sanitized_overrides(cache, queue, geometries, true)?;
+    hold_sanitized(cache, &overrides);
+    let sanitized = live_geoms_with_overrides(geometries, &overrides);
+    let (desc, _geom_hold) = live_blas_descriptor(&sanitized)?;
     desc.setUsage(
         MTLAccelerationStructureUsage::Refit | MTLAccelerationStructureUsage::PreferFastBuild,
     );
     let sizes = dev.accelerationStructureSizesWithDescriptor(&desc);
     let need = sizes.accelerationStructureSize;
     if existing.structure.size() < need {
-        // Geometry grew past the AS — allocate once, mark refittable for later updates.
         let bvh = build_live_blas(cache, queue, geometries, true, None)?;
         return Ok(Rc::new(bvh));
     }
-    // SAFETY: descriptor retained until flush.
     let hold: Retained<AnyObject> = unsafe { Retained::cast_unchecked(desc.clone()) };
     if existing.refittable {
         cache.encode_refit(queue, &existing.structure, &desc, hold)?;
