@@ -467,21 +467,23 @@ impl Lower<'_> {
             }
         };
 
+        // Whole-wave vote open (metalx `rt_vote_open`) BEFORE the lane guard,
+        // so inactive lanes keep NO_VOTE and never hijack `WaveActiveMin` in `vrt1_elect`.
+        let vrt1 = self.hw_rt_query_vrt1()?;
+        if shared {
+            if let Some(vote) = vrt1.vote {
+                let none_vote = self.s.m.i32(rayquery::NO_VOTE);
+                self.s.m.store(self.cur, vote, none_vote);
+            }
+        }
+
+        // Guard ALL per-lane stub loads, RayQuery calls, state transitions, and votes by `EXEC`.
+        let at_guard = self.begin_guarded(guard);
         let (soft_bb, image_bb, join) = (
             self.s.m.new_block(),
             self.s.m.new_block(),
             self.s.m.new_block(),
         );
-
-        // Whole-wave vote open (metalx `rt_vote_open`) before soft/image diverge,
-        // so WaveActiveMin at join never sees stale votes from inactive lanes.
-        let vrt1 = self.hw_rt_query_vrt1()?;
-        if shared {
-            if let Some(vote) = vrt1.vote {
-                let none_vote = self.s.m.i32(rayquery::NO_VOTE);
-                self.s.m.store(c, vote, none_vote);
-            }
-        }
 
         let stub_words = match (&nodes, image_base) {
             (Nodes::Raw(node_addr), ImageBase::Raw) => {
@@ -508,11 +510,23 @@ impl Lower<'_> {
                     .int_const(i64t, -i64::from(abi::TRIANGLE - abi::STUB));
                 let back = self.s.m.select(stub_bb, aligned_tri, back_tri, back_box);
                 let stub_addr = self.s.m.bin(stub_bb, Bin::Add, *node_addr, back);
-                self.raw_load(stub_addr, 0, 2)?
+                match self.raw_load(stub_addr, 0, 2) {
+                    Ok(v) => v,
+                    Err(why) => {
+                        self.end_guarded(at_guard, &[]);
+                        return Err(why);
+                    }
+                }
             }
             (_, ImageBase::Buffer(h)) => {
                 let zero_off = self.s.m.i32(0);
-                self.node_dwords(&Nodes::Buffer(h, zero_off), abi::STUB / 4, 2)?
+                match self.node_dwords(&Nodes::Buffer(h, zero_off), abi::STUB / 4, 2) {
+                    Ok(v) => v,
+                    Err(why) => {
+                        self.end_guarded(at_guard, &[]);
+                        return Err(why);
+                    }
+                }
             }
             (Nodes::Buffer(..), ImageBase::Raw) => unreachable!("raw image base needs raw node"),
         };
@@ -524,17 +538,14 @@ impl Lower<'_> {
             .terminate(stub_end, Term::CondBr(ours, image_bb, soft_bb));
 
         self.cur = soft_bb;
-        let at = self.begin_guarded(guard);
         let soft = match self.bvh_lanes(&nodes, node, &ray) {
             Ok(r) => r,
             Err(why) => {
-                self.end_guarded(at, &[]);
+                self.end_guarded(at_guard, &[]);
                 return Err(why);
             }
         };
         let zero = self.s.m.i32(0);
-        let soft_v = self.end_guarded(at, &soft.map(|x| (x, zero)));
-        let soft: [V; 4] = std::array::from_fn(|n| soft_v[n]);
         let soft_end = self.cur;
         self.s.m.terminate(soft_end, Term::Br(join));
 
@@ -705,14 +716,21 @@ impl Lower<'_> {
             finish_step(self, miss, &mut presents);
         }
 
-        // Mark: commit if given & extent<=cand_t; else step when elected/waits; Shared waits re-presents.
+        // Mark: if hardware-committed hit was already shown, query is done (`nothing`);
+        // else commit if given & extent<=cand_t; else step when elected/waits; Shared waits re-presents.
         {
-            let state = self.s.m.load(mark_bb, vrt1.state);
-            let is_given = self.s.m.cmp(mark_bb, pred::IUGT, state, given_k);
+            let shown_flag = self.s.m.load(mark_bb, vrt1.shown);
+            let is_shown = self.s.m.cmp(mark_bb, pred::NE, shown_flag, zero);
+            let mark_live = self.s.m.new_block();
+            self.s
+                .m
+                .terminate(mark_bb, Term::CondBr(is_shown, nothing, mark_live));
+            let state = self.s.m.load(mark_live, vrt1.state);
+            let is_given = self.s.m.cmp(mark_live, pred::IUGT, state, given_k);
             let (given, not_given) = (self.s.m.new_block(), self.s.m.new_block());
             self.s
                 .m
-                .terminate(mark_bb, Term::CondBr(is_given, given, not_given));
+                .terminate(mark_live, Term::CondBr(is_given, given, not_given));
             let far = {
                 let mut rq = RayQueryEmit::new(&mut self.s);
                 rq.candidate_ray_t(given, query)
@@ -916,23 +934,20 @@ impl Lower<'_> {
         }
 
         self.cur = other_bb;
-        let at = self.begin_guarded(guard);
         let other = match self.bvh_lanes(&nodes, node, &ray) {
             Ok(r) => r,
             Err(why) => {
-                self.end_guarded(at, &[]);
+                self.end_guarded(at_guard, &[]);
                 return Err(why);
             }
         };
-        let other_v = self.end_guarded(at, &other.map(|x| (x, zero)));
-        let other: [V; 4] = std::array::from_fn(|n| other_v[n]);
         let other_end = self.cur;
         ends.push((other, other_end));
         self.s.m.terminate(other_end, Term::Br(join));
 
         self.cur = join;
         let i32t = self.s.t.i32;
-        let mut result: [V; 4] = std::array::from_fn(|n| {
+        let inner: [V; 4] = std::array::from_fn(|n| {
             let phi = self.s.m.phi(join, i32t);
             let mut incoming: Vec<(V, usize)> =
                 ends.iter().map(|(row, bb)| (row[n], *bb)).collect();
@@ -940,14 +955,17 @@ impl Lower<'_> {
             self.s.m.set_phi(phi, incoming);
             phi
         });
+        let guarded_v = self.end_guarded(at_guard, &inner.map(|x| (x, none)));
+        let mut result: [V; 4] = std::array::from_fn(|n| guarded_v[n]);
 
         if shared {
+            let after = self.cur;
             let node_pair = match &nodes {
                 Nodes::Raw(addr) => {
-                    let lo = self.s.m.cast(join, Cast::Trunc, *addr, self.s.t.i32);
+                    let lo = self.s.m.cast(after, Cast::Trunc, *addr, self.s.t.i32);
                     let shift = self.s.m.int_const(i64t, 32);
-                    let hi64 = self.s.m.bin(join, Bin::LShr, *addr, shift);
-                    let hi = self.s.m.cast(join, Cast::Trunc, hi64, self.s.t.i32);
+                    let hi64 = self.s.m.bin(after, Bin::LShr, *addr, shift);
+                    let hi = self.s.m.cast(after, Cast::Trunc, hi64, self.s.t.i32);
                     (lo, hi)
                 }
                 Nodes::Buffer(_, at) => (*at, zero),
