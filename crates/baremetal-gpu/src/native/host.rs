@@ -3339,10 +3339,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if !same_record(&stamp.record, &record) {
             return false;
         }
-        // Empty/Foreign fixed_null is a remirror skip cache, not a successful view mirror.
-        if stamp.fixed_null() && !crate::descriptor::is_view_record(stamp.record) {
-            return false;
-        }
         self.stamp_current(stamp, memory, epoch)
     }
 
@@ -4069,7 +4065,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         heap.note_null_written(index);
     }
 
-    /// Foreign/empty already null: bit-pattern only (`RecordError`), safe until raw bytes change.
+    /// Foreign/empty with no stamp: host already holds cleared null and pending has no stale view.
     #[inline]
     fn skip_redundant_null(
         null_slots: &super::list::NullSlots,
@@ -4088,44 +4084,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             || pending
                 .get(&index)
                 .is_none_or(|&(rec, ..)| !crate::descriptor::is_view_record(rec))
-    }
-
-    /// Non-view stamp + already-null Metal + still-non-view bytes: skip re-clear (view stamps remirror once).
-    #[inline]
-    fn skip_stale_null_stamp(
-        stamp: &MirrorStamp,
-        record: [u8; 12],
-        null_slots: &super::list::NullSlots,
-        index: usize,
-    ) -> bool {
-        null_slots.is_set(index)
-            && !crate::descriptor::is_view_record(record)
-            && (stamp.fixed_null() || !crate::descriptor::is_view_record(stamp.record))
-    }
-
-    /// `quick_run` drops Empty/Foreign stamps; re-publish fixed_null stamps from pending+null_slots.
-    fn settle_empty_foreign_nulls(&self, heap: &NativeHeap<B>) {
-        let null_slots = heap.null_slots.borrow();
-        let mut pending = heap.pending_mirror.borrow_mut();
-        if pending.is_empty() {
-            return;
-        }
-        let mut settle = Vec::new();
-        pending.for_each_in(0..heap.count, |index, &(record, memory, epoch)| {
-            if null_slots.is_set(index) && !crate::descriptor::is_view_record(record) {
-                settle.push((index, record, memory, epoch));
-            }
-        });
-        if settle.is_empty() {
-            return;
-        }
-        let mut mirrored = heap.mirrored.borrow_mut();
-        for (index, record, memory, epoch) in settle {
-            pending.remove(&index);
-            let mut stamp = MirrorStamp::new(record, memory, epoch, None, false);
-            stamp.set_fixed_null(true);
-            mirrored.insert(index, stamp);
-        }
     }
 
     /// [`Self::forget_entry`] without the stamp.
@@ -4374,9 +4332,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             for &index in &to_clear {
                 self.clear_guest_entry(heap, index);
             }
-            // ClearAndCpu nulls Metal without dropping stamps; fold into stale so the next
-            // Empty/Foreign scan cannot keep a view stamp over a cleared slot.
-            stale.extend_from_slice(&to_clear);
             self.forget_guest_stamps(heap, &stale);
             stale.clear();
             to_clear.clear();
@@ -4443,9 +4398,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if same_record(&record, &stamp.record)
                     && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
                 {
-                    return;
-                }
-                if Self::skip_stale_null_stamp(stamp, record, &null_slots, index) {
                     return;
                 }
             } else if Self::skip_redundant_null(&null_slots, index, record, &pending, false) {
@@ -4612,10 +4564,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
             if !stamps.contains_fast(index) {
-                if !cleared_guest
-                    && null_slots.is_set(index)
-                    && !crate::descriptor::is_view_record(record)
-                {
+                if !cleared_guest && is_zero_record(&record) && null_slots.is_set(index) {
                     return;
                 }
                 if !cleared_guest
@@ -4637,9 +4586,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if same_record(&stamp.record, &record)
                     && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
                 {
-                    return;
-                }
-                if !cleared_guest && Self::skip_stale_null_stamp(stamp, record, &null_slots, index) {
                     return;
                 }
                 if !cleared_guest
@@ -4713,7 +4659,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
         for &index in &to_clear {
             self.clear_guest_entry(heap, index);
         }
-        stale.extend_from_slice(&to_clear);
         self.forget_guest_stamps(heap, &stale);
         stale.clear();
         to_clear.clear();
@@ -4746,21 +4691,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let has_stamp = stamps.contains_fast(index);
         let current = if has_stamp {
             let stamp = stamps.get(index).expect("present bit");
-            if same_record(&stamp.record, &record)
+            same_record(&stamp.record, &record)
                 && self.stamp_current(stamp, dependencies.memory, dependencies.resources)
-            {
-                true
-            } else if !cleared_guest && Self::skip_stale_null_stamp(stamp, record, null_slots, index)
-            {
-                true
-            } else {
-                false
-            }
         } else {
-            // Empty/Foreign + host already null: current until raw bytes become a view record.
-            !cleared_guest
-                && null_slots.is_set(index)
-                && !crate::descriptor::is_view_record(record)
+            // Empty + host already null: current. Empty without null bit falls through to write once.
+            !cleared_guest && is_zero_record(&record) && null_slots.is_set(index)
         };
         if current {
             return true;
@@ -4912,22 +4847,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 {
                     return None;
                 }
-                // Empty/Foreign already null: skip clear + miss counters; stamp raw bytes → null.
-                // Ok(false): not a successful view mirror (mirror() API); remirror skips via stamp.
-                if matches!(kind, Nothing::Empty | Nothing::Foreign) && heap.slot_is_null(index) {
-                    let already = heap.mirrored.borrow().get(&index).is_some_and(|s| {
-                        same_record(&s.record, &record) && s.fixed_null()
-                    });
-                    if already {
-                        return Some(Ok(false));
-                    }
-                    Self::forget_entry(heap, index);
-                    tables(words);
-                    let mut stamp = self.quick_stamp(record, memory, epoch, None);
-                    stamp.set_fixed_null(true);
-                    heap.mark_mirrored(index, stamp);
-                    return Some(Ok(false));
-                }
                 Self::forget_entry(heap, index);
                 tables(words);
                 // Only empty/foreign need a cleared Metal null; unregistered/pending views keep
@@ -4938,11 +4857,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     } else {
                         self.clear_slot_to_null(heap, index);
                     }
-                    let mut stamp = self.quick_stamp(record, memory, epoch, None);
-                    stamp.set_fixed_null(true);
-                    heap.mark_mirrored(index, stamp);
-                    self.count_quick(record, Some(kind), false);
-                    return Some(Ok(false));
                 }
                 self.count_quick(record, Some(kind), false);
                 Some(Ok(false))
@@ -5371,14 +5285,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let Some(view) = view else {
             if matches!(nothing, Nothing::Empty | Nothing::Foreign) {
-                if !heap.slot_is_null(index) {
-                    self.clear_slot_to_null(heap, index);
-                    let _miss = self.miss_counter(miss, None, None, nothing);
-                }
-                let mut stamp = MirrorStamp::new(record, memory, epoch, None, false);
-                stamp.set_fixed_null(true);
-                heap.mark_mirrored(index, stamp);
-                return Ok(false);
+                self.clear_slot_to_null(heap, index);
             }
             let _miss = self.miss_counter(miss, None, None, nothing);
             return Ok(false);
@@ -6180,15 +6087,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     Ok(false) => {
                         if trace { causes.put_off += 1; }
-                        // Empty/Foreign fixed_null stamps are settled; do not re-queue pending.
-                        let settled = h.slot_is_null(index)
-                            && !crate::descriptor::is_view_record(record)
-                            && h.mirrored.borrow().get(&index).is_some_and(|s| s.fixed_null());
-                        if !settled {
-                            h.pending_mirror
-                                .borrow_mut()
-                                .insert(index, (record, pool_gen, res_gen));
-                        }
+                        h.pending_mirror
+                            .borrow_mut()
+                            .insert(index, (record, pool_gen, res_gen));
                     }
                     Err(e) => {
                         if trace { causes.failed += 1; }
@@ -6312,8 +6213,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                     }).unwrap_or(end);
                     self.gpu_desc_verify_after(h, &quick);
-                    // quick_run strips Empty/Foreign stamps; republish fixed_null from pending.
-                    self.settle_empty_foreign_nulls(h);
                     exact
                 };
                 checked += (exact_from - *at) as u64;
@@ -10174,86 +10073,6 @@ mod tests {
         assert_eq!(twin.newer.get(), newer_legacy);
         assert_eq!(h.twin_copies(), copies_legacy);
         assert_eq!(pre_verify.len(), pre_legacy.len());
-    }
-
-    /// Empty/Foreign: clear once, then N remirrors must not clear again; mutate to valid then back.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn empty_foreign_null_cache_skips_reclear_and_tracks_mutations() {
-        use crate::descriptor::View;
-        use crate::native::memory::{PoolInfo, PoolObserver};
-
-        let h = NativeHost::new(super::mirror_tests::Recording::default());
-        let mut bytes = vec![0u8; 4096];
-        h.memory().mapped(
-            0x7000_0000,
-            bytes.len(),
-            &PoolInfo {
-                id: 1,
-                base: bytes.as_mut_ptr() as usize,
-                len: bytes.len(),
-                memory_entry: None,
-            },
-            0,
-        );
-        let mut records = [[0u32; 8]; 4];
-        let start = records.as_mut_ptr() as u64;
-        let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
-        records[1][..3].copy_from_slice(&[0xDEAD_BEEF, 7, 9]);
-        let roots = [Some(Root::Table(heap.clone(), 0))];
-        let binding = Binding {
-            table_entries: vec![(0, 4)],
-            ..Binding::default()
-        };
-
-        h.remirror_tables(&roots, Some(&binding));
-        let after_first = h.backend.writes.get();
-        assert!(heap.slot_is_null(0) && heap.slot_is_null(1));
-        assert!(heap.mirrored.borrow().get(&0).is_some_and(|s| s.fixed_null()));
-        assert!(heap.mirrored.borrow().get(&1).is_some_and(|s| s.fixed_null()));
-        assert!(after_first >= 2, "first Empty+Foreign must clear once each");
-
-        for _ in 0..8 {
-            h.bust_seen_tables();
-            h.clean_tables.invalidate(heap.start, 0, 4);
-            h.remirror_tables(&roots, Some(&binding));
-        }
-        assert_eq!(
-            h.backend.writes.get(),
-            after_first,
-            "unchanged Empty/Foreign must not re-clear"
-        );
-
-        crate::descriptor::record(start + 32, View::Constant(0x7000_0100, 256));
-        h.bust_seen_tables();
-        h.clean_tables.invalidate(heap.start, 0, 4);
-        h.remirror_tables(&roots, Some(&binding));
-        assert!(
-            !heap.slot_is_null(1),
-            "Foreign→valid must mirror immediately"
-        );
-        assert!(heap.mirrored.borrow().contains_key(&1));
-        let after_valid = h.backend.writes.get();
-        assert!(after_valid > after_first);
-
-        records[1] = [0u32; 8];
-        records[1][..3].copy_from_slice(&[0xBADD_CAFE, 3, 4]);
-        h.bust_seen_tables();
-        h.clean_tables.invalidate(heap.start, 0, 4);
-        h.remirror_tables(&roots, Some(&binding));
-        assert!(heap.slot_is_null(1), "valid→Foreign must clear immediately");
-        assert!(heap.mirrored.borrow().get(&1).is_some_and(|s| s.fixed_null()));
-        let after_foreign_again = h.backend.writes.get();
-        assert!(after_foreign_again > after_valid);
-
-        h.bust_seen_tables();
-        h.clean_tables.invalidate(heap.start, 0, 4);
-        h.remirror_tables(&roots, Some(&binding));
-        assert_eq!(
-            h.backend.writes.get(),
-            after_foreign_again,
-            "stable Foreign after clear must not re-clear"
-        );
     }
 }
 

@@ -268,48 +268,40 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if !crate::descriptor::is_view_record(record)
                         || !snapshots.as_ref().is_some_and(|c| c.contains_key(&record)) =>
                 {
-                    let zero_nothing = matches!(reason, Nothing::Empty | Nothing::Foreign);
-                    let prev = mirrored.get(&index);
-                    if zero_nothing
-                        && null_slots.is_set(index)
-                        && prev.is_some_and(|s| same_record(&s.record, &record) && s.fixed_null())
-                    {
-                        // Unchanged Empty/Foreign over cleared Metal: stamp hit.
+                    // Bitset probe: foreign/empty slots must not touch MirrorStamp pages.
+                    let previous = if mirrored.contains_fast(index) {
+                        mirrored.remove(&index)
                     } else {
-                        let previous = if mirrored.contains_fast(index) {
-                            mirrored.remove(&index)
-                        } else {
-                            None
-                        };
-                        let had_pending = pending.remove(&index).is_some();
-                        let skip_views = previous.as_ref().is_some_and(|s| s.quick_buffer())
-                            || (previous.is_none() && !had_pending);
-                        if has_views && !skip_views {
-                            clear_aux_views(
-                                &mut spanned, &mut unmapped, &mut own, &mut uavs, &mut srvs,
-                                &mut depth, index,
-                            );
-                        }
-                        // Always rewrite side tables when the slot changes (match mirror_quick).
-                        tables(index, kind);
-                        let skip_backend = gpu_handled
-                            && gpu_desc_translate::is_gpu_candidate(record, &kind);
-                        if zero_nothing {
-                            if !null_slots.is_set(index) {
-                                if !skip_backend {
-                                    self.backend.clear_entry(&heap.heap, index);
-                                }
-                                null_slots.set(index);
-                                self.count_quick(record, Some(reason), false);
-                            }
-                            let mut stamp = self.quick_stamp(record, memory, epoch, None);
-                            stamp.set_fixed_null(true);
-                            mirrored.insert(index, stamp);
-                        } else {
-                            pending.insert(index, (record, memory, epoch));
-                            self.count_quick(record, Some(reason), false);
-                        }
+                        None
+                    };
+                    let prev_pending = pending.insert(index, (record, memory, epoch));
+                    // Fresh or prior quick_buffer: no aux views. Pending-only (e.g. unmapped) may.
+                    let skip_views = previous.as_ref().is_some_and(|s| s.quick_buffer())
+                        || (previous.is_none() && prev_pending.is_none());
+                    if has_views && !skip_views {
+                        clear_aux_views(
+                            &mut spanned, &mut unmapped, &mut own, &mut uavs, &mut srvs, &mut depth,
+                            index,
+                        );
                     }
+                    let zero_nothing = matches!(reason, Nothing::Empty | Nothing::Foreign);
+                    let already_zeroed = previous.is_none()
+                        && zero_nothing
+                        && prev_pending.is_some_and(|(old_record, ..)| {
+                            !crate::descriptor::is_view_record(old_record)
+                        });
+                    if !already_zeroed {
+                        tables(index, kind);
+                    }
+                    let skip_backend = gpu_handled
+                        && gpu_desc_translate::is_gpu_candidate(record, &kind);
+                    if zero_nothing && !null_slots.is_set(index) {
+                        if !skip_backend {
+                            self.backend.clear_entry(&heap.heap, index);
+                        }
+                        null_slots.set(index);
+                    }
+                    self.count_quick(record, Some(reason), false);
                 }
                 Quick::Null { fixed, key, words: _ } => {
                     // publish_inplace re-borrows mirrored/typed; keep exact equivalence via ordered.
@@ -730,12 +722,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 } else {
                     self.backend.argument_words(&heap.heap, index)
                 };
-                let stamp = matches!(reason, Nothing::Empty | Nothing::Foreign).then(|| {
-                    let mut s = self.quick_stamp(record, memory, epoch, None);
-                    s.set_fixed_null(true);
-                    s
-                });
-                (words, stamp)
+                (words, None)
             }
             _ => return None,
         };
