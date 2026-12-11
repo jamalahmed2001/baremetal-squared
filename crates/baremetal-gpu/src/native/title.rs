@@ -130,6 +130,23 @@ impl<B: GraphicsBackend> TitleList<B> {
         }
     }
 
+    /// Record an `XboxBvhBuilder` HW-RT batch at the current position of this command list:
+    /// cuts a segment so all preceding dispatches (e.g., skinning / instance-transform shaders)
+    /// complete on the GPU before the Metal BLAS/TLAS build runs, and all following dispatches
+    /// (RT shadows / RTGI) see the freshly built structures.
+    pub fn hw_rt_batch(&mut self, batch_id: u64) {
+        #[cfg(target_os = "macos")]
+        let has_fast = self.fast.segment_has_cmds(self.done.len());
+        #[cfg(not(target_os = "macos"))]
+        let has_fast = false;
+        if !self.list.is_empty() || has_fast {
+            let segment = self.list.cut();
+            self.done.push((segment, std::mem::take(&mut self.waits)));
+            self.cuts += 1;
+        }
+        self.list.hw_rt_before.push(batch_id);
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn waits_slice(&self) -> &[Wait] {
         &self.waits
@@ -1790,6 +1807,18 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 },
             };
             normalize_gpu_waits(&host.backend, &mut gpu_waits);
+            if let Some(first) = lists.first()
+                && !first.hw_rt_before.is_empty()
+            {
+                // Cross-queue waits (e.g., async-compute skinning fences) must land before the
+                // HW-RT batch reads skinned vertices / instance descriptors.
+                for (f, v) in &gpu_waits {
+                    if host.backend.completed(f) < *v {
+                        let _ = host.backend.wait(f, *v, 5_000_000_000);
+                    }
+                }
+                (handles.hw_rt_drain)(host, Some(&*q), &first.hw_rt_before);
+            }
             let wait_refs: Vec<(&Rc<B::Fence>, u64)> =
                 gpu_waits.iter().map(|(f, v)| (f, *v)).collect();
             let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
@@ -2005,11 +2034,14 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     per_seg_waits.push((seg, seg_gpu_waits));
                 }
             }
-            // Split the piece at any later segment that carries lowered GPU waits so earlier
-            // segments in the same piece never wait on a later segment's event.
+            // Split the piece at any later segment that carries lowered GPU waits or per-list
+            // ordered HW-RT build batches so earlier dispatches (skinning / instance updates)
+            // land before BLAS/TLAS builds and later RTGI dispatches see the fresh structures.
             let mut cur_lists: Vec<Rc<NativeList<B>>> = Vec::new();
             for (seg, seg_waits) in per_seg_waits {
-                if !cur_lists.is_empty() && !seg_waits.is_empty() {
+                if !cur_lists.is_empty()
+                    && (!seg_waits.is_empty() || !seg.hw_rt_before.is_empty())
+                {
                     let piece = std::mem::take(&mut cur_lists);
                     let waits = std::mem::take(&mut cur_waits);
                     execute_piece(queue, piece, waits);

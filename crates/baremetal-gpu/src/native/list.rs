@@ -2842,6 +2842,8 @@ pub struct NativeList<B: GraphicsBackend> {
     /// preserved across `cut`/`snapshot`/`with_cmds_and_notes` so adjacent 8-byte semaphore writes
     /// and mid-list writes are tracked cleanly without reconstructing them from raw 1-byte fills.
     pub(super) value_writes: Vec<(u64, u8, u64)>,
+    /// Per-list ordered HW-RT build/refit/copy batch IDs to run right before this segment.
+    pub(super) hw_rt_before: Vec<u64>,
     #[cfg(target_os = "macos")]
     heap_work: std::cell::Cell<Option<bool>>,
     state: State<B>,
@@ -2860,6 +2862,7 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
             cmds: Vec::new(),
             notes: Vec::new(),
             value_writes: Vec::new(),
+            hw_rt_before: Vec::new(),
             #[cfg(target_os = "macos")]
             heap_work: std::cell::Cell::new(None),
             state: State {
@@ -3020,6 +3023,7 @@ impl<B: GraphicsBackend> NativeList<B> {
             cmds,
             notes: self.notes.clone(),
             value_writes: self.value_writes.clone(),
+            hw_rt_before: self.hw_rt_before.clone(),
             ..NativeList::default()
         }
     }
@@ -3167,6 +3171,7 @@ impl<B: GraphicsBackend> NativeList<B> {
             cmds: std::mem::take(&mut self.cmds),
             notes: std::mem::take(&mut self.notes),
             value_writes: std::mem::take(&mut self.value_writes),
+            hw_rt_before: std::mem::take(&mut self.hw_rt_before),
             ..NativeList::default()
         }
     }
@@ -3177,6 +3182,7 @@ impl<B: GraphicsBackend> NativeList<B> {
             cmds: self.cmds.clone(),
             notes: self.notes.clone(),
             value_writes: self.value_writes.clone(),
+            hw_rt_before: self.hw_rt_before.clone(),
             ..NativeList::default()
         }
     }

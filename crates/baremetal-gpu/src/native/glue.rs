@@ -1130,6 +1130,7 @@ fn with_title_untraced<R>(
                 );
                 let mut title = Title::new(metal, pools().clone());
                 title.set_texture_budget(budget);
+                title.handles.hw_rt_drain = super::hw_rt_feed::drain_batches_on_host;
                 fence_access::install(&mut title);
                 super::list_local::reset_all();
                 *guard = Some(Shared(title, TitleDeferScratch::default()));
@@ -8963,6 +8964,11 @@ pub(crate) fn wait_value(this: This, w: Wait) {
         tracing::warn!("list wait at {:#x} cmp {} ref {:#x}, list {this:p}", w.address, w.comparison, w.reference);
     }
     with_plain_list(this, |l| l.wait(w));
+}
+
+/// An `XboxBvhBuilder` HW-RT batch recorded at the current position of `this` list.
+pub(crate) fn record_hw_rt_batch(this: This, batch_id: u64) {
+    with_plain_list(this, |l| l.hw_rt_batch(batch_id));
 }
 
 /// `Reset`: forgets what was recorded; retired `Rc`s are dropped by the next `TITLE` holder.

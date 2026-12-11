@@ -55,7 +55,7 @@ extern "system" fn build_batched(
 ) {
     CALLS[0].fetch_add(1, Ordering::Relaxed);
     // MetalX native: take supported builds and skip the software BVH dispatches.
-    if armed() && hw_rt::record_bvh_batched_build(descs, count) {
+    if armed() && hw_rt::record_bvh_batched_build_on(list, descs, count) {
         SKIPPED_DLL.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -78,7 +78,7 @@ extern "system" fn rehydrate(
     extra: *const u64,
 ) -> i32 {
     CALLS[1].fetch_add(1, Ordering::Relaxed);
-    if armed() && hw_rt::record_bvh_rehydrate(descs, count, extra) {
+    if armed() && hw_rt::record_bvh_rehydrate_on(list, descs, count, extra) {
         SKIPPED_DLL.fetch_add(1, Ordering::Relaxed);
         return 0;
     }
@@ -103,7 +103,7 @@ extern "system" fn rehydrate(
 extern "system" fn copy(this: *mut c_void, list: *mut c_void, dst: u64, src: u64, mode: u32) {
     CALLS[2].fetch_add(1, Ordering::Relaxed);
     // Compact/clone copies: Metal aliases guest VAs; skip software when armed.
-    if armed() && hw_rt::record_bvh_copy(dst, src, mode) {
+    if armed() && hw_rt::record_bvh_copy_on(list, dst, src, mode) {
         SKIPPED_DLL.fetch_add(1, Ordering::Relaxed);
         return;
     }

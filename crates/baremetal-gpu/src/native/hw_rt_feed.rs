@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use super::host::NativeHost;
 use super::hw_rt::{
     self, HwRtBlasBuild, HwRtCommand, HwRtGeometry, HwRtInstance, HwRtPostbuild, HwRtTlasBuild,
     geometry_supported, index_stride, metal_vertex_format, postbuild_info, resolve_tlas_instances,
@@ -9,9 +10,10 @@ use super::hw_rt::{
 use super::hw_rt_decode::{self, DecodePlan};
 use super::title::Title;
 use baremetal_metal::bvh_metal::{HwRtMetalBuffer, LiveInstance, LiveTriangleGeom};
-use baremetal_metal::metal::{Buffer, Metal};
+use baremetal_metal::metal::{Buffer, Metal, Queue};
 
 type MetalTitle = Title<Metal>;
+type MetalHost = NativeHost<Metal>;
 
 static FEED_FRAMES: AtomicU64 = AtomicU64::new(0);
 static FEED_MISSED_BLAS: AtomicU64 = AtomicU64::new(0);
@@ -29,13 +31,24 @@ static FEED_TRANSFORM_GEOMS: AtomicU64 = AtomicU64::new(0);
 static FEED_EMPTY_GEOMS: AtomicU64 = AtomicU64::new(0);
 static FEED_Q16_TYPED_IDX: AtomicU64 = AtomicU64::new(0);
 static FEED_PAST_VTX: AtomicU64 = AtomicU64::new(0);
+static FEED_TLAS_TRUNC: AtomicU64 = AtomicU64::new(0);
+static FEED_BLAS_TRUNC: AtomicU64 = AtomicU64::new(0);
+static FEED_FLIP_NON_M53: AtomicU64 = AtomicU64::new(0);
+static FEED_REHYD_EMPTY: AtomicU64 = AtomicU64::new(0);
+static FEED_REHYD_GEOMS: AtomicU64 = AtomicU64::new(0);
+static FEED_DIAG_TLAS_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn diag_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_HW_RT_DIAG").ok().as_deref() == Some("1"))
+}
 static FEED_FLAGS_DIAG: AtomicBool = AtomicBool::new(false);
 
 const MAX_TYPED_IDX_CACHE: usize = 4096;
 
 /// Cached `max_idx + 1` for typed U16/U32 index buffers so `vf6_scan` never culls
 /// valid Xbox triangles whose index reaches past the pool-bucket `VertexCount`.
-fn typed_index_used(title: &MetalTitle, g: &HwRtGeometry) -> Option<u32> {
+fn typed_index_used(host: &MetalHost, g: &HwRtGeometry) -> Option<u32> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     let stride = index_stride(g.index_format)?;
@@ -48,7 +61,7 @@ fn typed_index_used(title: &MetalTitle, g: &HwRtGeometry) -> Option<u32> {
     if let Some(&used) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return Some(used);
     }
-    let bytes = read_title(title, g.index_va, index_len(g) as usize)?;
+    let bytes = read_title(host, g.index_va, index_len(g) as usize)?;
     let used = hw_rt_decode::index_max(&bytes, u64::from(stride))?.checked_add(1)?;
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     if guard.len() >= MAX_TYPED_IDX_CACHE {
@@ -59,15 +72,15 @@ fn typed_index_used(title: &MetalTitle, g: &HwRtGeometry) -> Option<u32> {
 }
 
 /// Copy a VRT1 BLAS image from `src` to `dst` (or publish a fresh VRT1 BLAS stub at `dst`).
-fn publish_vrt1_copy(title: &MetalTitle, dst: u64, src: u64) {
+fn publish_vrt1_copy(host: &MetalHost, dst: u64, src: u64) {
     if !hw_rt::vrt1_mode() {
         return;
     }
-    let Some((dst_ptr, dst_avail)) = resolve_vrt1_dest(title, dst) else {
+    let Some((dst_ptr, dst_avail)) = resolve_vrt1_dest(host, dst) else {
         FEED_VRT1_SKIPPED_BOUNDS.fetch_add(1, Ordering::Relaxed);
         return;
     };
-    if let Some((src_ptr, src_avail)) = resolve_vrt1_dest(title, src) {
+    if let Some((src_ptr, src_avail)) = resolve_vrt1_dest(host, src) {
         // SAFETY: both pointers validated for at least VRT1_MIN_IMAGE_BYTES.
         let hdr = unsafe { std::slice::from_raw_parts(src_ptr as *const u8, hw_rt::VRT1_MIN_IMAGE_BYTES) };
         let magic = u32::from_le_bytes(hdr[0x40..0x44].try_into().unwrap_or([0; 4]));
@@ -90,47 +103,74 @@ fn publish_vrt1_copy(title: &MetalTitle, dst: u64, src: u64) {
     FEED_VRT1_COPIES.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Apply pending Xbox BVH builds to the Metal AS cache. No-op when HW RT is off.
+/// Apply pending unattached Xbox BVH builds (fallback / unit tests). No-op when HW RT is off.
 pub(crate) fn drain(title: &mut MetalTitle) {
     if !hw_rt::enabled() {
         return;
     }
     let pending = hw_rt::take_pending();
     if pending.is_empty() {
-        maybe_log_feed(title, 0);
         return;
     }
+    drain_commands(&title.host, pending);
+}
+
+/// Apply per-list ordered HW-RT batches right at their command-list position: waits for
+/// preceding work on `queue` (skinning & instance-transform compute shaders) before reading
+/// vertices/transforms and building/refitting Metal BLASes & TLASes.
+pub(crate) fn drain_batches_on_host(
+    host: &MetalHost,
+    queue: Option<&Queue>,
+    batch_ids: &[u64],
+) {
+    if !hw_rt::enabled() || batch_ids.is_empty() {
+        return;
+    }
+    let mut commands = Vec::new();
+    for &id in batch_ids {
+        commands.extend(hw_rt::take_batch(id));
+    }
+    if commands.is_empty() {
+        return;
+    }
+    if let Some(q) = queue {
+        q.wait_idle();
+    }
+    drain_commands(host, commands);
+}
+
+fn drain_commands(host: &MetalHost, pending: Vec<HwRtCommand>) {
     let mut drained_instances = 0u64;
     for cmd in pending {
         match cmd {
             HwRtCommand::Blas(b) => {
-                let _ = feed_blas(title, &b);
+                let _ = feed_blas(host, &b);
             }
             HwRtCommand::Tlas(t) => {
-                if let Ok(n) = feed_tlas(title, &t) {
+                if let Ok(n) = feed_tlas(host, &t) {
                     drained_instances = drained_instances.saturating_add(n);
                 }
             }
             HwRtCommand::Copy { dst, src, .. } => {
-                title.host.backend.hw_rt_copy_as(dst, src);
-                publish_vrt1_copy(title, dst, src);
+                host.backend.hw_rt_copy_as(dst, src);
+                publish_vrt1_copy(host, dst, src);
             }
         }
     }
     FEED_TLAS_INSTANCES.fetch_add(drained_instances, Ordering::Relaxed);
-    maybe_log_feed(title, drained_instances);
+    maybe_log_feed(host, drained_instances);
 }
 
-fn maybe_log_feed(title: &MetalTitle, _drained_instances: u64) {
+fn maybe_log_feed(host: &MetalHost, _drained_instances: u64) {
     let frame = FEED_FRAMES.fetch_add(1, Ordering::Relaxed);
     if frame % 64 != 0 {
         return;
     }
     let (blas_rec, tlas_rec) = hw_rt::recorded_blas_tlas();
     let (blas_live, tlas_live, tlas_instances, tlas_max_instances, blas_aliases) =
-        title.host.backend.hw_rt_feed_stats();
+        host.backend.hw_rt_feed_stats();
     let missed = FEED_MISSED_BLAS.load(Ordering::Relaxed);
-    let blas_deduped = title.host.backend.hw_rt_blas_deduped();
+    let blas_deduped = host.backend.hw_rt_blas_deduped();
     let allow_update = FEED_ALLOW_UPDATE.load(Ordering::Relaxed);
     let perform_update = FEED_PERFORM_UPDATE.load(Ordering::Relaxed);
     let vrt1_skipped_bounds = FEED_VRT1_SKIPPED_BOUNDS.load(Ordering::Relaxed);
@@ -143,7 +183,12 @@ fn maybe_log_feed(title: &MetalTitle, _drained_instances: u64) {
     let empty_geoms = FEED_EMPTY_GEOMS.load(Ordering::Relaxed);
     let q16_typed_idx = FEED_Q16_TYPED_IDX.load(Ordering::Relaxed);
     let past_vtx = FEED_PAST_VTX.load(Ordering::Relaxed);
-    let blas_refitted = title.host.backend.hw_rt_blas_refitted();
+    let tlas_trunc = FEED_TLAS_TRUNC.load(Ordering::Relaxed);
+    let blas_trunc = FEED_BLAS_TRUNC.load(Ordering::Relaxed);
+    let flip_non_m53 = FEED_FLIP_NON_M53.load(Ordering::Relaxed);
+    let rehyd_empty = FEED_REHYD_EMPTY.load(Ordering::Relaxed);
+    let rehyd_geoms = FEED_REHYD_GEOMS.load(Ordering::Relaxed);
+    let blas_refitted = host.backend.hw_rt_blas_refitted();
     tracing::info!(
         frame,
         blas_live,
@@ -168,11 +213,16 @@ fn maybe_log_feed(title: &MetalTitle, _drained_instances: u64) {
         empty_geoms,
         q16_typed_idx,
         past_vtx,
-        "hw_rt: feed frame={frame} blas_live={blas_live} tlas_live={tlas_live} tlas_instances={tlas_instances} tlas_max_instances={tlas_max_instances} blas_aliases={blas_aliases} missed_blas={missed} blas_deduped={blas_deduped} blas_refitted={blas_refitted} allow_update={allow_update} perform_update={perform_update} vrt1_skipped_bounds={vrt1_skipped_bounds} vrt1_copies={vrt1_copies} decode_q16={decode_q16} decode_m53={decode_m53} decode_err={decode_err} postbuild={postbuild} transform_geoms={transform_geoms} empty_geoms={empty_geoms} q16_typed_idx={q16_typed_idx} past_vtx={past_vtx}"
+        tlas_trunc,
+        blas_trunc,
+        flip_non_m53,
+        rehyd_empty,
+        rehyd_geoms,
+        "hw_rt: feed frame={frame} blas_live={blas_live} tlas_live={tlas_live} tlas_instances={tlas_instances} tlas_max_instances={tlas_max_instances} blas_aliases={blas_aliases} missed_blas={missed} blas_deduped={blas_deduped} blas_refitted={blas_refitted} allow_update={allow_update} perform_update={perform_update} vrt1_skipped_bounds={vrt1_skipped_bounds} vrt1_copies={vrt1_copies} decode_q16={decode_q16} decode_m53={decode_m53} decode_err={decode_err} postbuild={postbuild} transform_geoms={transform_geoms} empty_geoms={empty_geoms} q16_typed_idx={q16_typed_idx} past_vtx={past_vtx} tlas_trunc={tlas_trunc} blas_trunc={blas_trunc} flip_non_m53={flip_non_m53} rehyd_empty={rehyd_empty} rehyd_geoms={rehyd_geoms}"
     );
 }
 
-fn write_postbuild(title: &MetalTitle, postbuild: &[HwRtPostbuild], is_tlas: bool, elements: u32) {
+fn write_postbuild(host: &MetalHost, postbuild: &[HwRtPostbuild], is_tlas: bool, elements: u32) {
     if postbuild.is_empty() {
         return;
     }
@@ -189,7 +239,7 @@ fn write_postbuild(title: &MetalTitle, postbuild: &[HwRtPostbuild], is_tlas: boo
         }
         match p.info_type {
             postbuild_info::COMPACTED_SIZE | postbuild_info::CURRENT_SIZE => {
-                if let Ok((_buf, ptr)) = title.host.resolve(p.dest_va, 8) {
+                if let Ok((_buf, ptr)) = host.resolve(p.dest_va, 8) {
                     // SAFETY: resolved 8 writable bytes in title memory.
                     unsafe {
                         std::ptr::copy_nonoverlapping(
@@ -202,7 +252,7 @@ fn write_postbuild(title: &MetalTitle, postbuild: &[HwRtPostbuild], is_tlas: boo
                 }
             }
             postbuild_info::SERIALIZATION => {
-                if let Ok((_buf, ptr)) = title.host.resolve(p.dest_va, 16) {
+                if let Ok((_buf, ptr)) = host.resolve(p.dest_va, 16) {
                     let pointers: u64 = if is_tlas { u64::from(elements) } else { 0 };
                     let mut out = [0u8; 16];
                     out[0..8].copy_from_slice(&compact_size.to_le_bytes());
@@ -255,17 +305,17 @@ fn content_hash_tlas(t: &HwRtTlasBuild, instances: &[HwRtInstance]) -> u64 {
     h
 }
 
-fn resolve_buf(title: &MetalTitle, va: u64, len: u64) -> Option<(std::rc::Rc<Buffer>, usize)> {
-    let (buf, ptr) = title.host.resolve(va, len.max(1)).ok()?;
+fn resolve_buf(host: &MetalHost, va: u64, len: u64) -> Option<(std::rc::Rc<Buffer>, usize)> {
+    let (buf, ptr) = host.resolve(va, len.max(1)).ok()?;
     let offset = (ptr as usize).checked_sub(buf.title_base() as usize)?;
     Some((buf, offset))
 }
 
 /// Resolve `dest_va` to a writable pointer + remaining capacity for a VRT1 image.
-fn resolve_vrt1_dest(title: &MetalTitle, dest_va: u64) -> Option<(*mut u8, usize)> {
+fn resolve_vrt1_dest(host: &MetalHost, dest_va: u64) -> Option<(*mut u8, usize)> {
     let min = hw_rt::VRT1_MIN_IMAGE_BYTES as u64;
     // Pool mapping: exact remaining writable bytes from PoolInfo.len − offset.
-    if let Some((pool, ptr)) = title.host.memory().resolve(dest_va, min) {
+    if let Some((pool, ptr)) = host.memory().resolve(dest_va, min) {
         let offset = (ptr as usize).checked_sub(pool.base)?;
         let avail = pool.len.saturating_sub(offset);
         if avail < hw_rt::VRT1_MIN_IMAGE_BYTES {
@@ -274,7 +324,7 @@ fn resolve_vrt1_dest(title: &MetalTitle, dest_va: u64) -> Option<(*mut u8, usize
         return Some((ptr as *mut u8, avail));
     }
     // Non-pool host buffer: use exact remaining buffer bytes so TLAS instance nodes are never truncated.
-    let (buf, ptr) = title.host.resolve(dest_va, min).ok()?;
+    let (buf, ptr) = host.resolve(dest_va, min).ok()?;
     let offset = (ptr as usize).checked_sub(buf.title_base() as usize)?;
     let avail = buf.byte_len().saturating_sub(offset);
     if avail < hw_rt::VRT1_MIN_IMAGE_BYTES {
@@ -283,9 +333,12 @@ fn resolve_vrt1_dest(title: &MetalTitle, dest_va: u64) -> Option<(*mut u8, usize
     Some((ptr as *mut u8, avail))
 }
 
-fn publish_vrt1_blas(title: &MetalTitle, dest_va: u64, flags: &[u8]) {
-    match resolve_vrt1_dest(title, dest_va) {
+fn publish_vrt1_blas(host: &MetalHost, dest_va: u64, flags: &[u8]) {
+    match resolve_vrt1_dest(host, dest_va) {
         Some((ptr, avail)) => {
+            if avail < hw_rt::vrt1_image_len(false, flags.len() as u32) {
+                FEED_BLAS_TRUNC.fetch_add(1, Ordering::Relaxed);
+            }
             let _ = hw_rt::write_vrt1_blas_image_bounded(ptr, avail, flags);
         }
         None => {
@@ -294,9 +347,49 @@ fn publish_vrt1_blas(title: &MetalTitle, dest_va: u64, flags: &[u8]) {
     }
 }
 
-fn publish_vrt1_tlas(title: &MetalTitle, dest_va: u64, slot: u32, instances: &[HwRtInstance]) {
-    match resolve_vrt1_dest(title, dest_va) {
+fn publish_vrt1_tlas(host: &MetalHost, dest_va: u64, slot: u32, instances: &[HwRtInstance]) {
+    match resolve_vrt1_dest(host, dest_va) {
         Some((ptr, avail)) => {
+            let max_inst = (avail.saturating_sub(hw_rt::VRT1_INSTANCE_BASE))
+                / hw_rt::VRT1_INSTANCE_STRIDE;
+            if max_inst < instances.len() {
+                FEED_TLAS_TRUNC.fetch_add(
+                    (instances.len() - max_inst) as u64,
+                    Ordering::Relaxed,
+                );
+            }
+            if diag_enabled() {
+                let n = FEED_DIAG_TLAS_COUNT.fetch_add(1, Ordering::Relaxed);
+                if n < 10 || (n % 500 < 5) {
+                    let mut cull_dis = 0u32;
+                    let mut ccw = 0u32;
+                    let mut f_op = 0u32;
+                    let mut f_no = 0u32;
+                    let mut zero_mask = 0u32;
+                    let mut nonfin = 0u32;
+                    let mut det_neg = 0u32;
+                    for inst in instances {
+                        if inst.flags & 1 != 0 { cull_dis += 1; }
+                        if inst.flags & 2 != 0 { ccw += 1; }
+                        if inst.flags & 4 != 0 { f_op += 1; }
+                        if inst.flags & 8 != 0 { f_no += 1; }
+                        if inst.mask == 0 { zero_mask += 1; }
+                        if !inst.transform.iter().flatten().all(|v| v.is_finite()) {
+                            nonfin += 1;
+                        } else {
+                            let m = &inst.transform;
+                            let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+                                - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+                                + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+                            if det < 0.0 { det_neg += 1; }
+                        }
+                    }
+                    tracing::info!(
+                        "hw_rt: DIAG tlas#{n} dest={dest_va:#x} slot={slot} count={} avail={avail} max_inst={max_inst} flags=[cull_dis={cull_dis},ccw={ccw},op={f_op},nonop={f_no}] zero_mask={zero_mask} nonfin={nonfin} det_neg={det_neg}",
+                        instances.len()
+                    );
+                }
+            }
             let _ = hw_rt::write_vrt1_tlas_image_bounded(ptr, avail, slot, instances);
         }
         None => {
@@ -333,11 +426,11 @@ fn note_blas_flags(flags: u32) {
     }
 }
 
-fn read_title(title: &MetalTitle, va: u64, len: usize) -> Option<Vec<u8>> {
+fn read_title(host: &MetalHost, va: u64, len: usize) -> Option<Vec<u8>> {
     if len == 0 {
         return Some(Vec::new());
     }
-    let (_buf, ptr) = title.host.resolve(va, len as u64).ok()?;
+    let (_buf, ptr) = host.resolve(va, len as u64).ok()?;
     // SAFETY: resolve proved `len` bytes readable at `ptr`.
     Some(unsafe { std::slice::from_raw_parts(ptr, len).to_vec() })
 }
@@ -376,28 +469,34 @@ enum ResolvedBlasGeom {
     },
 }
 
-fn resolve_transform(title: &MetalTitle, va: u64) -> Option<(std::rc::Rc<Buffer>, usize)> {
+fn resolve_transform(host: &MetalHost, va: u64) -> Option<(std::rc::Rc<Buffer>, usize)> {
     if va == 0 {
         return None;
     }
-    let hit = resolve_buf(title, va, 48);
+    let hit = resolve_buf(host, va, 48);
     if hit.is_some() {
         FEED_TRANSFORM_GEOMS.fetch_add(1, Ordering::Relaxed);
     }
     hit
 }
 
-fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
+fn feed_blas(host: &MetalHost, build: &HwRtBlasBuild) -> Result<(), ()> {
     note_blas_flags(build.flags);
     let any_supported = build.geometries.iter().any(geometry_supported);
+    if build.rehydrate {
+        if any_supported {
+            FEED_REHYD_GEOMS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            FEED_REHYD_EMPTY.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     if !any_supported {
         if build.rehydrate && build.source_va != 0 {
-            title
-                .host
+            host
                 .backend
                 .hw_rt_copy_as(build.dest_va, build.source_va);
-            publish_vrt1_copy(title, build.dest_va, build.source_va);
-            write_postbuild(title, &build.postbuild, false, build.geometries.len() as u32);
+            publish_vrt1_copy(host, build.dest_va, build.source_va);
+            write_postbuild(host, &build.postbuild, false, build.geometries.len() as u32);
             return Ok(());
         }
         return Err(());
@@ -406,16 +505,16 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
     let is_update = hw_rt::is_blas_update(build.flags);
     let allow_update = build.flags & hw_rt::build_flags::ALLOW_UPDATE != 0;
     let geom_sig = hw_rt::geometry_signature(build.geometries.iter());
-    if !is_update && !allow_update && title.host.backend.hw_rt_blas_matches(build.dest_va, geom_sig) {
+    if !is_update && !allow_update && host.backend.hw_rt_blas_matches(build.dest_va, geom_sig) {
         if hw_rt::vrt1_mode() {
             let flags: Vec<u8> = build
                 .geometries
                 .iter()
                 .map(|g| (g.flags & 0xff) as u8)
                 .collect();
-            publish_vrt1_blas(title, build.dest_va, &flags);
+            publish_vrt1_blas(host, build.dest_va, &flags);
         }
-        write_postbuild(title, &build.postbuild, false, build.geometries.len() as u32);
+        write_postbuild(host, &build.postbuild, false, build.geometries.len() as u32);
         return Ok(());
     }
     let mut resolved = Vec::with_capacity(build.geometries.len());
@@ -427,18 +526,18 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
             resolved.push(ResolvedBlasGeom::Empty { opaque });
             continue;
         }
-        let transform = resolve_transform(title, g.transform_va);
+        let transform = resolve_transform(host, g.transform_va);
         if decode_on && hw_rt_decode::needs_decode(g) {
             let plan = DecodePlan::from_geometry(g);
             let sig = hw_rt_decode::content_signature(g);
             if plan.q16 {
                 if let Some((vbuf, vertex_count, ibuf, index_count)) =
-                    title.host.backend.hw_rt_get_decoded(sig)
+                    host.backend.hw_rt_get_decoded(sig)
                 {
                     let (title_index, eff_index_count) = if ibuf.is_some() {
                         (None, index_count)
                     } else if index_stride(g.index_format).unwrap_or(0) > 0 && g.index_count >= 3 {
-                        let Some(ib) = resolve_buf(title, g.index_va, index_len(g)) else {
+                        let Some(ib) = resolve_buf(host, g.index_va, index_len(g)) else {
                             FEED_EMPTY_GEOMS.fetch_add(1, Ordering::Relaxed);
                             resolved.push(ResolvedBlasGeom::Empty { opaque });
                             continue;
@@ -461,7 +560,7 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
                     continue;
                 }
             } else if let Some((ibuf, index_count, used_verts)) =
-                title.host.backend.hw_rt_get_decoded_indices(sig)
+                host.backend.hw_rt_get_decoded_indices(sig)
             {
                 let vertex_count = used_verts.max(g.vertex_count);
                 if vertex_count > g.vertex_count {
@@ -470,7 +569,7 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
                 let vlen = u64::from(vertex_count)
                     .saturating_mul((g.vertex_stride & 0x7fff).max(1))
                     .max(12);
-                let Some((vbuf, voff)) = resolve_buf(title, g.vertex_va, vlen) else {
+                let Some((vbuf, voff)) = resolve_buf(host, g.vertex_va, vlen) else {
                     FEED_EMPTY_GEOMS.fetch_add(1, Ordering::Relaxed);
                     resolved.push(ResolvedBlasGeom::Empty { opaque });
                     continue;
@@ -487,7 +586,7 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
                 });
                 continue;
             }
-            let read = |va: u64, len: usize| read_title(title, va, len);
+            let read = |va: u64, len: usize| read_title(host, va, len);
             let decoded = match hw_rt_decode::decode_cached(sig, &plan, &read, false) {
                 Ok(d) => {
                     if plan.q16 {
@@ -516,7 +615,7 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
                     resolved.push(ResolvedBlasGeom::Empty { opaque });
                     continue;
                 };
-                let Some((vbuf, ibuf)) = title.host.backend.hw_rt_ensure_decoded(
+                let Some((vbuf, ibuf)) = host.backend.hw_rt_ensure_decoded(
                     sig,
                     verts,
                     decoded.indices.as_deref(),
@@ -528,7 +627,7 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
                 let (title_index, eff_index_count) = if ibuf.is_some() {
                     (None, index_count)
                 } else if index_stride(g.index_format).unwrap_or(0) > 0 && g.index_count >= 3 {
-                    let Some(ib) = resolve_buf(title, g.index_va, index_len(g)) else {
+                    let Some(ib) = resolve_buf(host, g.index_va, index_len(g)) else {
                         FEED_EMPTY_GEOMS.fetch_add(1, Ordering::Relaxed);
                         resolved.push(ResolvedBlasGeom::Empty { opaque });
                         continue;
@@ -562,13 +661,12 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
             let vlen = u64::from(vertex_count)
                 .saturating_mul((g.vertex_stride & 0x7fff).max(1))
                 .max(12);
-            let Some((vbuf, voff)) = resolve_buf(title, g.vertex_va, vlen) else {
+            let Some((vbuf, voff)) = resolve_buf(host, g.vertex_va, vlen) else {
                 FEED_EMPTY_GEOMS.fetch_add(1, Ordering::Relaxed);
                 resolved.push(ResolvedBlasGeom::Empty { opaque });
                 continue;
             };
-            let Some(ibuf) = title
-                .host
+            let Some(ibuf) = host
                 .backend
                 .hw_rt_ensure_decoded_indices(sig, inds, vertex_count)
             else {
@@ -588,9 +686,12 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
             });
             continue;
         }
+        if g.index_format != hw_rt::dxgi::R16_TYPELESS && (g.vertex_stride & 0x8000) != 0 {
+            FEED_FLIP_NON_M53.fetch_add(1, Ordering::Relaxed);
+        }
         let mut eff_vertex_count = g.vertex_count;
         if decode_on
-            && let Some(used) = typed_index_used(title, g)
+            && let Some(used) = typed_index_used(host, g)
             && used > eff_vertex_count
         {
             eff_vertex_count = used;
@@ -599,10 +700,10 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
         let eff_vlen = u64::from(eff_vertex_count)
             .saturating_mul((g.vertex_stride & 0x7fff).max(1))
             .max(12);
-        let Some((vbuf, voff)) = resolve_buf(title, g.vertex_va, eff_vlen)
+        let Some((vbuf, voff)) = resolve_buf(host, g.vertex_va, eff_vlen)
             .or_else(|| {
                 eff_vertex_count = g.vertex_count;
-                resolve_buf(title, g.vertex_va, vertex_len(g))
+                resolve_buf(host, g.vertex_va, vertex_len(g))
             })
         else {
             FEED_EMPTY_GEOMS.fetch_add(1, Ordering::Relaxed);
@@ -610,7 +711,7 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
             continue;
         };
         let index = if index_stride(g.index_format).unwrap_or(0) > 0 && g.index_count >= 3 {
-            let Some(ib) = resolve_buf(title, g.index_va, index_len(g)) else {
+            let Some(ib) = resolve_buf(host, g.index_va, index_len(g)) else {
                 FEED_EMPTY_GEOMS.fetch_add(1, Ordering::Relaxed);
                 resolved.push(ResolvedBlasGeom::Empty { opaque });
                 continue;
@@ -726,8 +827,7 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
             },
         })
         .collect();
-    title
-        .host
+    host
         .backend
         .hw_rt_ensure_blas(
             build.dest_va,
@@ -745,14 +845,14 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
             .iter()
             .map(|g| (g.flags & 0xff) as u8)
             .collect();
-        publish_vrt1_blas(title, build.dest_va, &flags);
+        publish_vrt1_blas(host, build.dest_va, &flags);
     }
-    write_postbuild(title, &build.postbuild, false, build.geometries.len() as u32);
+    write_postbuild(host, &build.postbuild, false, build.geometries.len() as u32);
     Ok(())
 }
 
 /// Returns the number of instances published into the live TLAS.
-fn feed_tlas(title: &mut MetalTitle, build: &HwRtTlasBuild) -> Result<u64, ()> {
+fn feed_tlas(host: &MetalHost, build: &HwRtTlasBuild) -> Result<u64, ()> {
     let resolved = resolve_tlas_instances(build);
     if resolved.is_empty() {
         return Err(());
@@ -763,7 +863,7 @@ fn feed_tlas(title: &mut MetalTitle, build: &HwRtTlasBuild) -> Result<u64, ()> {
     // emits masked-out dummy descriptors for any unresolved BLAS.
     let mut live = Vec::with_capacity(resolved.len());
     for i in &resolved {
-        if title.host.backend.hw_rt_has_blas(i.blas_va) {
+        if host.backend.hw_rt_has_blas(i.blas_va) {
             present += 1;
         } else {
             missed += 1;
@@ -777,19 +877,18 @@ fn feed_tlas(title: &mut MetalTitle, build: &HwRtTlasBuild) -> Result<u64, ()> {
         return Err(());
     }
     if hw_rt::vrt1_mode() {
-        let _ = title.host.backend.hw_rt_ensure_vrt1_slots();
+        let _ = host.backend.hw_rt_ensure_vrt1_slots();
     }
-    title
-        .host
+    host
         .backend
         .hw_rt_ensure_tlas(build.dest_va, content_hash_tlas(build, &resolved), &live)
         .map_err(|_| ())?;
     if hw_rt::vrt1_mode() {
-        if let Some(slot) = title.host.backend.hw_rt_tlas_slot(build.dest_va) {
-            publish_vrt1_tlas(title, build.dest_va, slot, &resolved);
+        if let Some(slot) = host.backend.hw_rt_tlas_slot(build.dest_va) {
+            publish_vrt1_tlas(host, build.dest_va, slot, &resolved);
         }
     }
-    write_postbuild(title, &build.postbuild, true, resolved.len() as u32);
+    write_postbuild(host, &build.postbuild, true, resolved.len() as u32);
     Ok(present)
 }
 

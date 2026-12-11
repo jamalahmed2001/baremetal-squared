@@ -27,8 +27,8 @@ const MAX_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
 
 /// In-flight frames that may still read a prior TLAS / instance buffer (4-deep ring).
 const TLAS_RING: usize = 4;
-/// 4-deep sanitize ring so async `flush_pending_builds()` never overwrites in-flight GPU buffers.
-const SANITIZE_RING: usize = 4;
+/// 8-deep sanitize ring so async `flush_pending_builds()` never overwrites in-flight GPU buffers.
+const SANITIZE_RING: usize = 8;
 /// Per-ring VF6 record slots (`4 × 512 × 32 B = 64 KiB` shared buffer).
 const SANITIZE_RECORDS_PER_RING: usize = 512;
 
@@ -172,7 +172,7 @@ pub const TOP_SLOTS: usize = 8;
 /// Nine-slot VRT1 header table (slot 0 = empty TLAS, slots 1..=8 = live TLASes),
 /// rotated across a 4-deep ring so CPU updates never overwrite an in-flight GPU frame's headers.
 pub const VRT1_HEADER_COUNT: usize = TOP_SLOTS + 1;
-pub const VRT1_HEADER_RING: usize = 4;
+pub const VRT1_HEADER_RING: usize = 16;
 pub const VRT1_RESERVED_SLOTS: usize = VRT1_HEADER_COUNT * VRT1_HEADER_RING;
 const VRT1_HEADERS_BYTES: usize = VRT1_RESERVED_SLOTS * IR_AS_HEADER_BYTES;
 /// Shared zeroed `contribution[]` tail after the VRT1 header ring so
@@ -571,16 +571,27 @@ impl BvhMetalCache {
             if let Some(encoder) = self.pending_encoder.take() {
                 encoder.endEncoding();
             }
-            if let Some(cb) = self.pending_cb.take() {
+            let committed = if let Some(cb) = self.pending_cb.take() {
                 if let Some(event) = self.build_event.as_ref() {
                     let next = self.build_serial.fetch_add(1, Ordering::AcqRel) + 1;
                     cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), next);
                 }
                 cb.commit();
-            }
+                static SYNC_BUILD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *SYNC_BUILD.get_or_init(|| {
+                    std::env::var("BAREMETAL_HW_RT_SYNC_BUILD").as_deref() == Ok("1")
+                }) {
+                    cb.waitUntilCompleted();
+                }
+                true
+            } else {
+                false
+            };
             self.pending_queue = 0;
             self.pending_hold.clear();
-            if let Some(pass) = self.sanitize.as_mut() {
+            if committed
+                && let Some(pass) = self.sanitize.as_mut()
+            {
                 pass.advance_ring();
             }
         });
@@ -2272,7 +2283,13 @@ fn update_live_blas(
         s
     };
     let hold: Retained<AnyObject> = unsafe { Retained::cast_unchecked(desc.clone()) };
-    if existing.refittable && existing.structure.size() >= need {
+    let no_refit = {
+        static NO_REFIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *NO_REFIT.get_or_init(|| {
+            std::env::var("BAREMETAL_HW_RT_NO_REFIT").ok().as_deref() == Some("1")
+        })
+    };
+    if !no_refit && existing.refittable && existing.structure.size() >= need {
         // Retain source AS until the refit CB commits.
         let hold_src: Retained<AnyObject> =
             unsafe { Retained::cast_unchecked(existing.structure.clone()) };
@@ -2396,6 +2413,9 @@ fn build_live_tlas<'a>(
         ring.structures[slot] = Some(structure.clone());
         structure
     };
+    // Op::Split (matches metalx): end BLAS encoder so Metal finishes BLAS builds/refits
+    // before the TLAS encoder reads them.
+    cache.end_pending_as_encoder();
     // SAFETY: buffer + descriptor are NSObject subclasses; retained until flush.
     let hold_buf: Retained<AnyObject> = unsafe { Retained::cast_unchecked(buf) };
     let hold_desc: Retained<AnyObject> = unsafe { Retained::cast_unchecked(desc.clone()) };
@@ -2446,7 +2466,7 @@ fn live_instance_record(
         },
         options,
         mask,
-        intersectionFunctionTableOffset: inst.contribution,
+        intersectionFunctionTableOffset: 0,
         accelerationStructureIndex: acceleration_index,
         userID: inst.instance_id,
     })

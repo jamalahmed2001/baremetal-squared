@@ -2,18 +2,20 @@
 
 use baremetal_backend::backend::ComputeBackend;
 
-pub(super) struct Factories<B: ComputeBackend> {
+pub(super) struct Factories<B: super::host::DescriptorBackend> {
     pub(super) queue: fn(&B, usize) -> Result<B::Queue, String>,
     pub(super) fence: fn(&B, usize, u64) -> Result<B::Fence, String>,
     pub(super) pause: fn(),
+    pub(super) hw_rt_drain: fn(&super::host::NativeHost<B>, Option<&B::Queue>, &[u64]),
 }
 
-impl<B: ComputeBackend> Default for Factories<B> {
+impl<B: super::host::DescriptorBackend> Default for Factories<B> {
     fn default() -> Self {
         Self {
             queue: |b, _| b.create_queue(),
             fence: |b, _, initial| b.create_fence(initial),
             pause: || {},
+            hw_rt_drain: |_, _, _| {},
         }
     }
 }
@@ -101,6 +103,7 @@ mod metal {
                         CHANGING.store(true, Ordering::Release);
                     }
                 },
+                hw_rt_drain: title.handles.hw_rt_drain,
             };
         }
     }

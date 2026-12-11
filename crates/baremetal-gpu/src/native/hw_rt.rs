@@ -631,9 +631,28 @@ pub const fn vrt1_w2o_offset(row: usize, col: usize) -> usize {
     }
 }
 
-/// RDNA2 128-byte instance node (world-to-object at +64, flags at +52, BLAS base>>8 at +60).
+/// RDNA2 128-byte instance node: object-to-world at +0..+48, id/flags/root/blas at +48..+64,
+/// world-to-object at +64..+112, and TLAS `instance_index` at +112 (`+0x70`, read by all 24
+/// Wide `image_bvh64_intersect_ray` RTGI hit-buffer shaders).
 pub fn vrt1_instance_node(inst: &HwRtInstance) -> [u8; VRT1_INSTANCE_STRIDE] {
+    vrt1_instance_node_at(inst, 0)
+}
+
+/// RDNA2 128-byte instance node at TLAS ordinal `instance_index` (written at `+112` / `+0x70`).
+pub fn vrt1_instance_node_at(
+    inst: &HwRtInstance,
+    instance_index: u32,
+) -> [u8; VRT1_INSTANCE_STRIDE] {
     let mut node = [0u8; VRT1_INSTANCE_STRIDE];
+    for row in 0..3 {
+        for col in 0..4 {
+            put_u32(
+                &mut node,
+                16 * row + 4 * col,
+                inst.transform[row][col].to_bits(),
+            );
+        }
+    }
     put_u32(
         &mut node,
         48,
@@ -652,6 +671,7 @@ pub fn vrt1_instance_node(inst: &HwRtInstance) -> [u8; VRT1_INSTANCE_STRIDE] {
             put_u32(&mut node, vrt1_w2o_offset(row, col), w2o[row][col].to_bits());
         }
     }
+    put_u32(&mut node, 112, instance_index);
     node
 }
 
@@ -708,7 +728,8 @@ pub fn write_vrt1_tlas_image_bounded(
     );
     for (i, inst) in instances.iter().take(count).enumerate() {
         let at = VRT1_INSTANCE_BASE + i * VRT1_INSTANCE_STRIDE;
-        image[at..at + VRT1_INSTANCE_STRIDE].copy_from_slice(&vrt1_instance_node(inst));
+        image[at..at + VRT1_INSTANCE_STRIDE]
+            .copy_from_slice(&vrt1_instance_node_at(inst, i as u32));
     }
     // SAFETY: caller guarantees `dest_ptr` writable for `avail`; `len <= avail`.
     unsafe {
@@ -889,15 +910,19 @@ pub fn parse_build_from_parts(
 }
 
 static PENDING: Mutex<Vec<HwRtCommand>> = Mutex::new(Vec::new());
+static BATCHES: std::sync::OnceLock<Mutex<std::collections::HashMap<u64, Vec<HwRtCommand>>>> =
+    std::sync::OnceLock::new();
+static NEXT_BATCH: AtomicU64 = AtomicU64::new(1);
 static RECORDED: AtomicU64 = AtomicU64::new(0);
 static RECORDED_BLAS: AtomicU64 = AtomicU64::new(0);
 static RECORDED_TLAS: AtomicU64 = AtomicU64::new(0);
 static SUMMARY: AtomicBool = AtomicBool::new(false);
 
-fn push(commands: Vec<HwRtCommand>) {
-    if commands.is_empty() {
-        return;
-    }
+fn batches() -> &'static Mutex<std::collections::HashMap<u64, Vec<HwRtCommand>>> {
+    BATCHES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn count_recorded(commands: &[HwRtCommand]) {
     let blas = commands
         .iter()
         .filter(|c| matches!(c, HwRtCommand::Blas(_)))
@@ -909,11 +934,6 @@ fn push(commands: Vec<HwRtCommand>) {
     RECORDED.fetch_add(commands.len() as u64, Ordering::Relaxed);
     RECORDED_BLAS.fetch_add(blas, Ordering::Relaxed);
     RECORDED_TLAS.fetch_add(tlas, Ordering::Relaxed);
-    PENDING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .extend(commands);
-    // v64.2: first-batch-only summary hid later TLAS; log first + any TLAS batch.
     if !SUMMARY.swap(true, Ordering::Relaxed) || tlas > 0 {
         tracing::info!(
             blas,
@@ -925,15 +945,62 @@ fn push(commands: Vec<HwRtCommand>) {
     }
 }
 
-/// Record a batched build. Returns whether the DLL may be skipped (all Metal-supported).
-pub fn record_bvh_batched_build(descs: *const u8, count: u32) -> bool {
+fn push(commands: Vec<HwRtCommand>) {
+    if commands.is_empty() {
+        return;
+    }
+    count_recorded(&commands);
+    PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(commands);
+}
+
+#[cfg(target_os = "macos")]
+fn push_on_list(list: *mut std::ffi::c_void, commands: Vec<HwRtCommand>) {
+    if commands.is_empty() {
+        return;
+    }
+    if list.is_null() {
+        push(commands);
+        return;
+    }
+    count_recorded(&commands);
+    let id = NEXT_BATCH.fetch_add(1, Ordering::Relaxed);
+    batches()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, commands);
+    super::glue::record_hw_rt_batch(list as crate::object::This, id);
+}
+
+#[cfg(not(target_os = "macos"))]
+fn push_on_list(_list: *mut std::ffi::c_void, commands: Vec<HwRtCommand>) {
+    push(commands);
+}
+
+/// Take a per-list recorded batch by ID (empty if already taken or unknown).
+pub fn take_batch(id: u64) -> Vec<HwRtCommand> {
+    batches()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id)
+        .unwrap_or_default()
+}
+
+/// Record a batched build at the exact position of `list`. Returns whether the DLL may be skipped.
+pub fn record_bvh_batched_build_on(
+    list: *mut std::ffi::c_void,
+    descs: *const u8,
+    count: u32,
+) -> bool {
     if !enabled() {
         return false;
     }
     match parse_batched(descs, count) {
         Some(commands) if !commands.is_empty() => {
             let skip = commands.iter().all(command_metal_supported);
-            push(commands);
+            push_on_list(list, commands);
             skip
         }
         Some(_) => false,
@@ -944,15 +1011,25 @@ pub fn record_bvh_batched_build(descs: *const u8, count: u32) -> bool {
     }
 }
 
-/// Record a rehydrate batch. Returns whether the DLL may be skipped.
-pub fn record_bvh_rehydrate(descs: *const u8, count: u32, extra: *const u64) -> bool {
+/// Record a batched build (unattached fallback / unit tests).
+pub fn record_bvh_batched_build(descs: *const u8, count: u32) -> bool {
+    record_bvh_batched_build_on(std::ptr::null_mut(), descs, count)
+}
+
+/// Record a rehydrate batch at the exact position of `list`.
+pub fn record_bvh_rehydrate_on(
+    list: *mut std::ffi::c_void,
+    descs: *const u8,
+    count: u32,
+    extra: *const u64,
+) -> bool {
     if !enabled() {
         return false;
     }
     match parse_rehydrate(descs, count, extra) {
         Some(commands) if !commands.is_empty() => {
             let skip = commands.iter().all(command_metal_supported);
-            push(commands);
+            push_on_list(list, commands);
             skip
         }
         Some(_) => false,
@@ -963,13 +1040,23 @@ pub fn record_bvh_rehydrate(descs: *const u8, count: u32, extra: *const u64) -> 
     }
 }
 
-/// Record a copy. Returns whether the DLL may be skipped (always when armed).
-pub fn record_bvh_copy(dst: u64, src: u64, mode: u32) -> bool {
+/// Record a rehydrate batch (unattached fallback / unit tests).
+pub fn record_bvh_rehydrate(descs: *const u8, count: u32, extra: *const u64) -> bool {
+    record_bvh_rehydrate_on(std::ptr::null_mut(), descs, count, extra)
+}
+
+/// Record a copy at the exact position of `list`.
+pub fn record_bvh_copy_on(list: *mut std::ffi::c_void, dst: u64, src: u64, mode: u32) -> bool {
     if !enabled() {
         return false;
     }
-    push(vec![HwRtCommand::Copy { dst, src, mode }]);
+    push_on_list(list, vec![HwRtCommand::Copy { dst, src, mode }]);
     true
+}
+
+/// Record a copy (unattached fallback / unit tests).
+pub fn record_bvh_copy(dst: u64, src: u64, mode: u32) -> bool {
+    record_bvh_copy_on(std::ptr::null_mut(), dst, src, mode)
 }
 
 /// Cumulative intercepted BLAS / TLAS build counts (diagnostics).
@@ -1405,10 +1492,31 @@ mod tests {
         };
         let node = vrt1_instance_node(&inst);
         let f = |off: usize| f32::from_bits(get_u32(&node, off));
-        // RDNA2 LoadInstances layout: T at +64/+68/+72, then R⁻¹ rows at +76, +88, +100.
+        // RDNA2 LoadInstances layout: O2W at +0..+48, T at +64/+68/+72, R⁻¹ rows at +76, +88, +100.
+        assert_eq!([f(0), f(4), f(8), f(12)], [1.0, 0.0, 0.0, 10.0]);
+        assert_eq!([f(16), f(20), f(24), f(28)], [0.0, 1.0, 0.0, 20.0]);
+        assert_eq!([f(32), f(36), f(40), f(44)], [0.0, 0.0, 1.0, 30.0]);
         assert_eq!([f(64), f(68), f(72)], [-10.0, -20.0, -30.0]);
         assert_eq!([f(76), f(80), f(84)], [1.0, 0.0, 0.0]);
         assert_eq!([f(88), f(92), f(96)], [0.0, 1.0, 0.0]);
         assert_eq!([f(100), f(104), f(108)], [0.0, 0.0, 1.0]);
+        assert_eq!(get_u32(&node, 112), 0);
+
+        let mut buf = vec![0u8; vrt1_image_len(true, 3)];
+        let list = [inst, inst, inst];
+        assert!(write_vrt1_tlas_image_bounded(
+            buf.as_mut_ptr(),
+            buf.len(),
+            1,
+            &list
+        ));
+        for i in 0..3 {
+            let at = VRT1_INSTANCE_BASE + i * VRT1_INSTANCE_STRIDE;
+            assert_eq!(
+                get_u32(&buf, at + 112),
+                i as u32,
+                "InstanceNode +0x70 must store TLAS instance_index for Wide RTGI shaders"
+            );
+        }
     }
 }

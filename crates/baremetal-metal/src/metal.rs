@@ -333,6 +333,26 @@ impl Queue {
             crate::gfx::queue_flights_in_flight(queue_id)
         }
     }
+
+    /// Block until every command buffer already committed to this queue has completed on the GPU.
+    pub fn wait_idle(&self) {
+        objc2::rc::autoreleasepool(|_| {
+            if self.1.get() {
+                let target = self.3.get();
+                if target == 0 || self.2.signaledValue() >= target {
+                    return;
+                }
+                if let Some(cb) = self.0.commandBuffer() {
+                    cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*self.2), target);
+                    cb.commit();
+                    cb.waitUntilCompleted();
+                }
+            } else if let Some(cb) = self.0.commandBuffer() {
+                cb.commit();
+                cb.waitUntilCompleted();
+            }
+        });
+    }
 }
 pub type Fence = std::sync::Arc<FenceEvents>;
 
