@@ -254,38 +254,65 @@ impl Lower<'_> {
 
     /// The four result dwords of `ray` against the node `node` points to.
     fn bvh_lanes(&mut self, nodes: &Nodes, node: V, ray: &Ray) -> Result<[V; 4], Why> {
-        let w = self.node_dwords(nodes, 0, 16)?;
         let c = self.cur;
         let seven = self.s.m.i32(7);
+        let six = self.s.m.i32(6);
+        let none = self.s.m.i32(INVALID);
         let ty = self.s.m.bin(c, Bin::And, node, seven);
-        // The rest of a box32 node, read only for one.
+        // Only types 0..=3 (triangle) and 4..=5 (box16/box32) touch node memory;
+        // instance (6) and invalid (7) skip the 64-byte header load entirely.
+        let valid = self.s.m.cmp(c, pred::IULT, ty, six);
+        let at_valid = self.begin_guarded(Some(valid));
+        let w0 = match self.node_dwords(nodes, 0, 16) {
+            Ok(v) => v,
+            Err(why) => {
+                self.end_guarded(at_valid, &[]);
+                return Err(why);
+            }
+        };
+        // Hoist type tests so only one of box / triangle runs.
+        let c = self.cur;
+        let four = self.s.m.i32(4);
+        // Inside `ty < 6`, `ty >= 4` cleanly partitions box (4, 5) vs triangle (0..=3).
+        let is_box = self.s.m.cmp(c, pred::IUGE, ty, four);
+        let is_tri = self.s.m.cmp(c, pred::IULT, ty, four);
+
+        // Box path (is32 ⊂ is_box): optional box32 tail + slab test.
+        let at_box = self.begin_guarded(Some(is_box));
+        let c = self.cur;
         let five = self.s.m.i32(5);
         let is32 = self.s.m.cmp(c, pred::EQ, ty, five);
-        let at = self.begin_guarded(Some(is32));
+        let at32 = self.begin_guarded(Some(is32));
         let tail = match self.node_dwords(nodes, 16, 12) {
             Ok(t) => t,
             Err(why) => {
-                self.end_guarded(at, &[]);
+                self.end_guarded(at32, &[]);
+                self.end_guarded(at_box, &[]);
+                self.end_guarded(at_valid, &[]);
                 return Err(why);
             }
         };
         let zero = self.s.m.i32(0);
         let pairs: Vec<(V, V)> = tail.iter().map(|&t| (t, zero)).collect();
-        let tail = self.end_guarded(at, &pairs);
-        let w: Vec<V> = w.into_iter().chain(tail).collect();
+        let tail = self.end_guarded(at32, &pairs);
+        let w: Vec<V> = w0.iter().copied().chain(tail).collect();
         let boxes = self.bvh_box(&w, ty, ray);
-        let tri = self.bvh_triangle(&w, ty, ray);
-        let c = self.cur;
-        let four = self.s.m.i32(4);
-        let six = self.s.m.i32(6);
-        let is_tri = self.s.m.cmp(c, pred::IULT, ty, four);
-        let t6 = self.s.m.bin(c, Bin::And, ty, six);
-        let is_box = self.s.m.cmp(c, pred::EQ, t6, four);
-        let none = self.s.m.i32(INVALID);
-        Ok(std::array::from_fn(|k| {
-            let x = self.s.m.select(c, is_box, boxes[k], none);
-            self.s.m.select(c, is_tri, tri[k], x)
-        }))
+        let boxes = self.end_guarded(at_box, &boxes.map(|x| (x, none)));
+        let boxes: [V; 4] = std::array::from_fn(|k| boxes[k]);
+
+        // Triangle path; skip edge keeps the box/none phi.
+        let at_tri = self.begin_guarded(Some(is_tri));
+        let tri = self.bvh_triangle(&w0, ty, ray);
+        let pairs = [
+            (tri[0], boxes[0]),
+            (tri[1], boxes[1]),
+            (tri[2], boxes[2]),
+            (tri[3], boxes[3]),
+        ];
+        let out = self.end_guarded(at_tri, &pairs);
+        let pairs = [(out[0], none), (out[1], none), (out[2], none), (out[3], none)];
+        let out = self.end_guarded(at_valid, &pairs);
+        Ok([out[0], out[1], out[2], out[3]])
     }
 
     /// `n` dwords of the node from dword `from`.
@@ -371,39 +398,68 @@ impl Lower<'_> {
             self.s.m.f32(f32::NEG_INFINITY.to_bits()),
         );
         let none = self.s.m.i32(INVALID);
+        // Inv-sign compares are identical for all four children.
+        let pos = [
+            self.s.m.cmp(c, pred::OGE, ray.inv[0], zero),
+            self.s.m.cmp(c, pred::OGE, ray.inv[1], zero),
+            self.s.m.cmp(c, pred::OGE, ray.inv[2], zero),
+        ];
+
+        // Only unpack the encoding that matches `ty`.
+        let t = self.s.m.bool(true);
+        let is32 = self.s.m.bin(c, Bin::Xor, is16, t);
+        let at16 = self.begin_guarded(Some(is16));
+        let c = self.cur;
+        let mut half = [[zero; 6]; 4];
+        for (i, box_h) in half.iter_mut().enumerate() {
+            for (j, x) in box_h.iter_mut().enumerate() {
+                let h = w[4 + 3 * i + j / 2];
+                let h = if j % 2 == 1 {
+                    let k16 = self.s.m.i32(16);
+                    self.s.m.bin(c, Bin::LShr, h, k16)
+                } else {
+                    h
+                };
+                *x = self
+                    .s
+                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
+            }
+        }
+        let half_pairs: Vec<(V, V)> = half.iter().flatten().map(|&h| (h, zero)).collect();
+        let half = self.end_guarded(at16, &half_pairs);
+
+        let at32 = self.begin_guarded(Some(is32));
+        let mut wide = [[zero; 6]; 4];
+        for (i, box_w) in wide.iter_mut().enumerate() {
+            for (j, x) in box_w.iter_mut().enumerate() {
+                *x = self.as_float(w[4 + 6 * i + j]);
+            }
+        }
+        let wide_pairs: Vec<(V, V)> = wide.iter().flatten().map(|&x| (x, zero)).collect();
+        let wide = self.end_guarded(at32, &wide_pairs);
+
+        let c = self.cur;
         let mut child = [none; 4];
         let mut key = [zero; 4];
         for i in 0..4 {
-            // min xyz, max xyz.
-            let mut b = [zero; 6];
-            for (j, x) in b.iter_mut().enumerate() {
-                let wide = self.as_float(w[4 + 6 * i + j]);
-                // f16 pairs: minx|miny, minz|maxx, maxy|maxz.
-                let half = w[4 + 3 * i + j / 2];
-                let half = if j % 2 == 1 {
-                    let k16 = self.s.m.i32(16);
-                    self.s.m.bin(c, Bin::LShr, half, k16)
-                } else {
-                    half
-                };
-                let half = self
-                    .s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[half]);
-                *x = self.s.m.select(c, is16, half, wide);
-            }
+            let b: [V; 6] = std::array::from_fn(|j| {
+                self.s
+                    .m
+                    .select(c, is16, half[6 * i + j], wide[6 * i + j])
+            });
             let mut nan = self.s.m.bool(false);
             let (mut near, mut far) = (zero, inf);
             for a in 0..3 {
+                // `(plane - origin) * inv` keeps exact `0 * inf` plane detection.
                 let dlo = self.s.m.bin(c, Bin::Sub, b[a], ray.origin[a]);
                 let dhi = self.s.m.bin(c, Bin::Sub, b[3 + a], ray.origin[a]);
                 let tlo = self.s.m.bin(c, Bin::Mul, dlo, ray.inv[a]);
                 let thi = self.s.m.bin(c, Bin::Mul, dhi, ray.inv[a]);
-                let pos = self.s.m.cmp(c, pred::OGE, ray.inv[a], zero);
-                let mut n = self.s.m.select(c, pos, tlo, thi);
-                let mut x = self.s.m.select(c, pos, thi, tlo);
+                let mut n = self.s.m.select(c, pos[a], tlo, thi);
+                let mut x = self.s.m.select(c, pos[a], thi, tlo);
                 // A ray in the plane (0 * inf) is not bounded by it.
                 for (t, d, open) in [(&mut n, [dlo, dhi], ninf), (&mut x, [dhi, dlo], inf)] {
-                    let d = self.s.m.select(c, pos, d[0], d[1]);
+                    let d = self.s.m.select(c, pos[a], d[0], d[1]);
                     let on = self.s.m.cmp(c, pred::OEQ, d, zero);
                     let undefined = self.s.m.cmp(c, pred::UNO, *t, *t);
                     let both = self.s.m.bin(c, Bin::And, on, undefined);
@@ -413,14 +469,11 @@ impl Lower<'_> {
                     let undefined = self.s.m.cmp(c, pred::UNO, t, t);
                     nan = self.s.m.bin(c, Bin::Or, nan, undefined);
                 }
-                let more = self.s.m.cmp(c, pred::OGT, n, near);
-                near = self.s.m.select(c, more, n, near);
-                let less = self.s.m.cmp(c, pred::OLT, x, far);
-                far = self.s.m.select(c, less, x, far);
+                // FMax/FMin; NaN extents are tracked in `nan` and force a miss.
+                near = self.binary(35, n, near);
+                far = self.binary(36, x, far);
             }
-            // A NaN extent bounds nothing.
-            let less = self.s.m.cmp(c, pred::OLT, ray.extent, far);
-            far = self.s.m.select(c, less, ray.extent, far);
+            far = self.binary(36, ray.extent, far);
             let within = self.s.m.cmp(c, pred::OLE, near, far);
             let t = self.s.m.bool(true);
             let not_nan = self.s.m.bin(c, Bin::Xor, nan, t);

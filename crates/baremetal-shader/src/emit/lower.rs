@@ -261,6 +261,27 @@ thread_local! {
     /// Reads of a kept value with no DXIL form in this thread's last lowering, which read 0
     /// ([`Lower::write_placed`]).
     pub(super) static KEPT_ZEROS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Test override for [`Lower::host_daz`] (`Some` wins over the env OnceLock).
+    pub(crate) static HOST_DAZ_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// `BAREMETAL_HOST_DAZ=1`, read once per process (cache-keyed via `TRANSLATION_SWITCHES`).
+static HOST_DAZ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Whether translations rest on the host reading FP32 denormals as zeros.
+pub(crate) fn host_daz_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = HOST_DAZ_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    *HOST_DAZ.get_or_init(|| {
+        std::env::var("BAREMETAL_HOST_DAZ")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            == Some("1")
+    })
 }
 
 #[cfg(any(test, all(windows, feature = "host")))]
@@ -680,6 +701,9 @@ struct Lower<'a> {
     lane_fail: Map<Value, Why>,
     vals: Map<Value, Val>,
     floats: Map<Value, V>,
+    /// Values known to hold no FP32 denormal (`BAREMETAL_HOST_DAZ`): skip a
+    /// later software flush.
+    flushed: HashSet<V>,
     /// Values (missing in `vals`) whose low 16 bits are known: a 16-bit
     /// result written over a value with no DXIL form keeps its high half.
     low16: Map<Value, V>,
@@ -1752,6 +1776,7 @@ impl<'a> Lower<'a> {
             lane_fail: Map::default(),
             vals: Map::default(),
             floats: Map::default(),
+            flushed: HashSet::new(),
             low16: Map::default(),
             high16: Map::default(),
             block: vec![None; p.blocks.len()],
@@ -5466,11 +5491,37 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// Host compares/adds `operands` with denormals as zeros (`BAREMETAL_HOST_DAZ`),
+    /// and none of them is a foldable constant.
+    fn daz(&self, operands: &[V]) -> bool {
+        host_daz_enabled() && !operands.iter().any(|&v| self.s.m.maybe_constant(v))
+    }
+
+    fn note_flushed(&mut self, f: V) {
+        if host_daz_enabled() {
+            self.flushed.insert(f);
+        }
+    }
+
     /// A 32-bit denormal as the console's float mode reads it: a zero of its
-    /// sign, decided on the bits (the host's own denormal mode varies).
+    /// sign, decided on the bits (the host's own denormal mode varies), or by
+    /// a compare with zero when the host reads denormals as zeros ([`Self::daz`]).
     fn ftz(&mut self, f: V) -> V {
+        if self.flushed.contains(&f) {
+            return f;
+        }
         let c = self.cur;
         let x = self.as_int(f);
+        if self.daz(&[f]) {
+            let zero = self.s.m.f32(0);
+            let tiny = self.s.m.cmp(c, pred::OEQ, f, zero);
+            let sign = self.s.m.i32(0x8000_0000);
+            let s = self.s.m.bin(c, Bin::And, x, sign);
+            let r = self.s.m.select(c, tiny, s, x);
+            let r = self.as_float(r);
+            self.note_flushed(r);
+            return r;
+        }
         let (exp, sign, zero) = (
             self.s.m.i32(0x7F80_0000),
             self.s.m.i32(0x8000_0000),
@@ -5531,15 +5582,32 @@ impl<'a> Lower<'a> {
     /// -0 ordered below +0 (RDNA2 ISA, `v_max_f32`), where the compare and
     /// select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
-        let (a, b) = (self.ftz(a), self.ftz(b));
-        self.max_min_flushed(max, a, b)
+        let flushed = |l: &Self, v: V| l.flushed.contains(&v);
+        if flushed(self, a) && flushed(self, b) && host_daz_enabled() {
+            self.max_min_flushed(max, a, b)
+        } else if self.daz(&[a, b]) {
+            // Host reads denormals as zeros: one result flush, not both operands.
+            let r = self.max_min_flushed(max, a, b);
+            self.ftz(r)
+        } else {
+            let (a, b) = (self.ftz(a), self.ftz(b));
+            self.max_min_flushed(max, a, b)
+        }
     }
 
-    /// [`Self::max_min`] of operands without denormals.
+    /// [`Self::max_min`] of operands without denormals. With [`host_daz_enabled`],
+    /// equal operands take the signed-zero tie from their bits via a host
+    /// compare (denormals among them read as zeros).
     fn max_min_flushed(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
         let (ia, ib) = (self.as_int(a), self.as_int(b));
+        if host_daz_enabled() {
+            let tie = self.s.m.bin(c, if max { Bin::And } else { Bin::Or }, ia, ib);
+            let tie = self.as_float(tie);
+            let equal = self.s.m.cmp(c, pred::OEQ, a, b);
+            return self.s.m.select(c, equal, tie, r);
+        }
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
         let either = self.s.m.bin(c, Bin::And, either, magnitude);
@@ -7241,6 +7309,10 @@ impl<'a> Lower<'a> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
+        // Host arithmetic never yields an FP32 denormal (`BAREMETAL_HOST_DAZ`).
+        if self.daz(&[]) && self.s.m.arith_of_unknowns(f, self.s.t.f32) {
+            self.note_flushed(f);
+        }
         let mut f = f;
         match v.omod {
             0 => {}

@@ -224,6 +224,8 @@ mod bvh_tests;
 mod builder_tests;
 #[cfg(test)]
 mod bvh_no_hit_tests;
+#[cfg(test)]
+mod host_daz_tests;
 mod bvh_visibility;
 mod container;
 pub(crate) use container::{SigElement as TestSigElement, signature as test_signature};
@@ -350,6 +352,8 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_PROVE_DESCRIPTOR_RELAYS",
     "BAREMETAL_PROVE_MESH_SPILL_COPIES",
     "BAREMETAL_GUESS_VERTEX_CONSTANT_TAIL",
+    // Apple GPUs flush FP32 denormals in compares/arithmetic (`lower::host_daz`); off by default.
+    "BAREMETAL_HOST_DAZ",
 ];
 
 /// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the
@@ -363,7 +367,7 @@ pub fn translation_switches() -> &'static str {
 
 /// [`translation_switches`] from `get` instead of the environment. Pure, for
 /// testing.
-fn switches_from(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> String {
+pub(crate) fn switches_from(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> String {
     TRANSLATION_SWITCHES
         .iter()
         .filter_map(|name| get(name).map(|v| format!("{name}={}\n", v.to_string_lossy())))
