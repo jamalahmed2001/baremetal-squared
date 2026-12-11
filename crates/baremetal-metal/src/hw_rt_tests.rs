@@ -1236,3 +1236,157 @@ fn hw_rt_vrt1_tlas_slot_ring_assigns_1_through_8_on_apple9() {
     drop(cache);
     assert_eq!(metal.hw_rt_tlas_slot(0xC100), Some(1));
 }
+
+/// Live-shaped soak: 5 TLASes/frame × 300 frames with instance-count jitter 1700..1850
+/// plus BLAS refits. `currentAllocatedSize` must stay flat after warmup (the v77 +6 GB/64f leak).
+#[test]
+fn hw_rt_five_tlas_jitter_instances_keep_allocated_size_flat_on_apple9() {
+    let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+        return;
+    };
+    let queue = metal.dev.newCommandQueue().unwrap();
+    if !metal.dev.supportsFamily(MTLGPUFamily::Apple9) || !metal.dev.supportsRaytracing() {
+        eprintln!("hardware ray tracing requires Apple9 or later");
+        return;
+    }
+
+    const TLAS_COUNT: usize = 5;
+    const FRAMES: u64 = 300;
+    const BLAS_COUNT: usize = 8;
+    const INST_LO: usize = 1700;
+    const INST_HI: usize = 1850;
+
+    let (vbuf, ibuf) = unit_quad_buffers(&metal);
+    let mut verts: [[f32; 3]; 4] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 1.0, 0.0],
+    ];
+    // Movable verts for PERFORM_UPDATE refits (skinned path).
+    let dyn_vbuf = upload_bytes(&metal.dev, &verts);
+
+    let blas_vas: [u64; BLAS_COUNT] =
+        std::array::from_fn(|i| 0xB000 + (i as u64) * 0x100);
+    let tlas_vas: [u64; TLAS_COUNT] =
+        std::array::from_fn(|i| 0xE000 + (i as u64) * 0x100);
+
+    {
+        let mut cache = metal.bvh_metal.borrow_mut();
+        for (i, &va) in blas_vas.iter().enumerate() {
+            let geom = live_quad(&vbuf, &ibuf);
+            cache
+                .ensure_blas(&queue, va, 1, &[geom], 0x51C0 + i as u64, false, true)
+                .expect("warmup BLAS");
+        }
+        // Fill every TLAS_RING slot at max instance count so steady-state never grows.
+        let mut instances = Vec::with_capacity(INST_HI);
+        for ring_i in 0..3u64 {
+            for t in 0..TLAS_COUNT {
+                instances.clear();
+                for i in 0..INST_HI {
+                    let blas = blas_vas[i % BLAS_COUNT];
+                    instances.push(identity_instance(i as u32, blas, (i % 64) as f32 * 0.01));
+                }
+                cache
+                    .ensure_tlas(&queue, tlas_vas[t], 1 + ring_i, &instances)
+                    .expect("warmup TLAS");
+            }
+            cache.flush_pending_builds();
+        }
+    }
+    let cb = queue.commandBuffer().unwrap();
+    cb.commit();
+    cb.waitUntilCompleted();
+    let _ = objc2::rc::autoreleasepool(|_| metal.dev.currentAllocatedSize());
+    let baseline = metal.dev.currentAllocatedSize();
+    let mut peak_delta = 0usize;
+
+    let mut instances = Vec::with_capacity(INST_HI);
+    for frame in 0..FRAMES {
+        let n = INST_LO + ((frame as usize * 7) % (INST_HI - INST_LO + 1));
+        // Slide dynamic BLAS verts and refit.
+        let tx = (frame % 40) as f32 * 0.05;
+        verts[0][0] = tx;
+        verts[1][0] = tx + 1.0;
+        verts[2][0] = tx;
+        verts[3][0] = tx + 1.0;
+        // SAFETY: shared buffer; CPU write before AS encode.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                verts.as_ptr().cast::<u8>(),
+                dyn_vbuf.contents().as_ptr().cast::<u8>(),
+                std::mem::size_of_val(&verts),
+            );
+        }
+        {
+            let mut cache = metal.bvh_metal.borrow_mut();
+            let dyn_geom = LiveTriangleGeom {
+                vertex: &dyn_vbuf,
+                vertex_offset: 0,
+                vertex_stride: 12,
+                vertex_count: 4,
+                vertex_format: MTLAttributeFormat::Float3.0 as u32,
+                index: Some((&ibuf, 0)),
+                index_stride: 4,
+                index_count: 6,
+                opaque: true,
+            };
+            cache
+                .ensure_blas(
+                    &queue,
+                    blas_vas[0],
+                    2 + frame,
+                    &[dyn_geom],
+                    0x51C0,
+                    true,
+                    true,
+                )
+                .expect("BLAS refit");
+            for (t, &tlas_va) in tlas_vas.iter().enumerate() {
+                instances.clear();
+                // Slight per-TLAS phase so counts differ across the five rebuilds.
+                let count = (n + t * 3).min(INST_HI).max(INST_LO);
+                for i in 0..count {
+                    let blas = blas_vas[i % BLAS_COUNT];
+                    instances.push(identity_instance(
+                        i as u32,
+                        blas,
+                        (i % 64) as f32 * 0.01,
+                    ));
+                }
+                cache
+                    .ensure_tlas(&queue, tlas_va, 100 + frame, &instances)
+                    .expect("TLAS rebuild");
+            }
+            cache.flush_pending_builds();
+        }
+        if frame % 8 == 7 {
+            let cb = queue.commandBuffer().unwrap();
+            cb.commit();
+            cb.waitUntilCompleted();
+            let _ = objc2::rc::autoreleasepool(|_| ());
+        }
+        if frame >= 16 {
+            let now = metal.dev.currentAllocatedSize();
+            let delta = now.saturating_sub(baseline);
+            peak_delta = peak_delta.max(delta);
+            assert!(
+                delta < 8 * 1024 * 1024,
+                "frame {frame}: currentAllocatedSize grew by {delta} (baseline={baseline}, now={now}); expected flat < 8 MiB"
+            );
+        }
+    }
+
+    let (blas_live, tlas_live, _, _, _) = metal.hw_rt_feed_stats();
+    assert_eq!(tlas_live, TLAS_COUNT as u64, "exactly 5 live TLASes");
+    assert!(blas_live >= BLAS_COUNT as u64);
+    assert!(
+        metal.bvh_metal.borrow().refitted() >= FRAMES,
+        "expected pooled TLAS/BLAS reuse each frame, refitted={}",
+        metal.bvh_metal.borrow().refitted()
+    );
+    println!(
+        "hw_rt 5-TLAS jitter flat: peak_delta={peak_delta} baseline={baseline} frames={FRAMES} tlas_live={tlas_live}"
+    );
+}

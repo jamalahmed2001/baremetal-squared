@@ -22,6 +22,20 @@ const MAX_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
 /// In-flight frames that may still read a prior TLAS / instance buffer (triple-buffer).
 const TLAS_RING: usize = 3;
 
+/// Instance-descriptor MTLBuffer growth quantum (absorbs 1796↔1804 instance jitter).
+const TLAS_BUF_QUANTUM: usize = 256 * 1024;
+/// TLAS / BLAS `MTLAccelerationStructure` growth quantum.
+const AS_SIZE_QUANTUM: usize = 1024 * 1024;
+/// Scratch buffer growth quantum (shared across batched builds).
+const SCRATCH_QUANTUM: usize = 1024 * 1024;
+
+/// Round `need` up to a multiple of `quantum` (at least `quantum`).
+fn quantize_cap(need: usize, quantum: usize) -> usize {
+    let need = need.max(1);
+    let q = quantum.max(1);
+    need.div_ceil(q).saturating_mul(q)
+}
+
 /// `IRRaytracingAccelerationStructureGPUHeader` (metal_irconverter_runtime.h / MetalX C4).
 pub(crate) const IR_AS_HEADER_BYTES: usize = 64;
 /// Zeroed `contribution[]` room after the header (covers the live 2,304-instance world TLAS).
@@ -395,7 +409,8 @@ impl BvhMetalCache {
         dev: &Device,
         need: usize,
     ) -> Result<&ProtocolObject<dyn MTLBuffer>, Fallback> {
-        let need = need.max(1).min(MAX_SCRATCH_BYTES);
+        let need = quantize_cap(need.max(1).min(MAX_SCRATCH_BYTES), SCRATCH_QUANTUM)
+            .min(MAX_SCRATCH_BYTES);
         let cur = self.scratch.as_ref().map(|b| b.length()).unwrap_or(0);
         if cur < need {
             // Growing invalidates in-flight encodes that still reference the old scratch.
@@ -406,6 +421,36 @@ impl BvhMetalCache {
             self.scratch = Some(buf);
         }
         Ok(self.scratch.as_ref().expect("scratch just ensured"))
+    }
+
+    /// Drop TLAS cache / ring entries for guest VAs that no longer own a VRT1 slot (or latest).
+    fn prune_stale_tlas(&mut self) {
+        let mut keep: HashMap<u64, ()> = HashMap::new();
+        for slot in 1..=TOP_SLOTS {
+            if let Some(va) = self.slot_to_guest[slot] {
+                keep.insert(va, ());
+            }
+        }
+        if let Some((va, _)) = self.latest_top {
+            keep.insert(va, ());
+        }
+        if keep.is_empty() {
+            return;
+        }
+        let stale: Vec<(u64, u64)> = self
+            .top_generation
+            .iter()
+            .filter(|(va, _)| !keep.contains_key(va))
+            .map(|(&va, &hash)| (va, hash))
+            .collect();
+        for (va, hash) in stale {
+            self.top_generation.remove(&va);
+            self.top.remove(&(va, hash));
+            self.tlas_pool.remove(&va);
+            self.tlas_slots.remove(&va);
+        }
+        self.tlas_pool.retain(|va, _| keep.contains_key(va));
+        self.top.retain(|(va, _), _| keep.contains_key(va));
     }
 
     fn pending_encoder_for(
@@ -645,6 +690,10 @@ impl BvhMetalCache {
         // Each title TLAS needs its own VRT1 stub / IR header slot (shadow ≠ GI).
         let _ = self.assign_tlas_slot(guest_va, rid);
         self.consider_latest_tlas(key, instances);
+        // Slot steal can orphan prior guest VAs — drop their pooled AS / top entries.
+        if self.top_generation.len() > VRT1_HEADER_COUNT {
+            self.prune_stale_tlas();
+        }
     }
 
     /// Prefer the largest TLAS so a 1-instance shadow TLAS cannot displace the world TLAS.
@@ -779,6 +828,14 @@ impl BvhMetalCache {
             });
             if let Some(old) = self.slot_to_guest[slot as usize] {
                 self.tlas_slots.remove(&old);
+                if let Some(hash) = self.top_generation.remove(&old) {
+                    self.top.remove(&(old, hash));
+                }
+                self.tlas_pool.remove(&old);
+                if self.latest_top.is_some_and(|(va, _)| va == old) {
+                    self.latest_top = None;
+                    self.ir_as_header_rid = 0;
+                }
             }
             self.slot_to_guest[slot as usize] = Some(guest_va);
             self.tlas_slots.insert(guest_va, slot);
@@ -1473,7 +1530,8 @@ fn build_live_blas(
     let structure = if let Some(existing) = reuse.filter(|s| s.size() >= need) {
         existing.clone()
     } else {
-        dev.newAccelerationStructureWithSize(need)
+        let cap = quantize_cap(need, AS_SIZE_QUANTUM);
+        dev.newAccelerationStructureWithSize(cap)
             .ok_or(Fallback::MetalBuildFailed)?
     };
     // SAFETY: descriptor is an NSObject subclass; retained until flush commits the CB.
@@ -1595,7 +1653,12 @@ fn build_live_tlas<'a>(
         write_instance_records(&existing, &records);
         existing
     } else {
-        let buf = upload(&dev, &records)?;
+        // Quantized length so instance-count jitter never reallocates the ring slot.
+        let cap = quantize_cap(need_buf, TLAS_BUF_QUANTUM);
+        let buf = dev
+            .newBufferWithLength_options(cap, MTLResourceOptions::StorageModeShared)
+            .ok_or(Fallback::MetalBuildFailed)?;
+        write_instance_records(&buf, &records);
         let ring = cache.tlas_pool.entry(guest_va).or_default();
         ring.buf_sizes[slot] = buf.length();
         ring.instance_bufs[slot] = Some(buf.clone());
@@ -1613,11 +1676,12 @@ fn build_live_tlas<'a>(
     let structure = if let Some(existing) = reused_as.filter(|s| s.size() >= need_as) {
         existing
     } else {
+        let cap = quantize_cap(need_as, AS_SIZE_QUANTUM);
         let structure = dev
-            .newAccelerationStructureWithSize(need_as)
+            .newAccelerationStructureWithSize(cap)
             .ok_or(Fallback::MetalBuildFailed)?;
         let ring = cache.tlas_pool.entry(guest_va).or_default();
-        ring.as_sizes[slot] = need_as;
+        ring.as_sizes[slot] = structure.size();
         ring.structures[slot] = Some(structure.clone());
         structure
     };
@@ -1664,21 +1728,23 @@ fn live_instance_record(
 }
 
 fn empty_tlas(queue: &CommandQueue) -> Result<MetalTlas, Fallback> {
-    let dev = queue.device();
-    if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
-        return Err(Fallback::UnsupportedDevice);
-    }
-    let desc = MTLInstanceAccelerationStructureDescriptor::new();
-    desc.setInstanceDescriptorType(MTLAccelerationStructureInstanceDescriptorType::UserID);
-    desc.setInstanceCount(0);
-    desc.setInstancedAccelerationStructures(Some(&NSArray::from_slice(
-        &[] as &[&ProtocolObject<dyn MTLAccelerationStructure>],
-    )));
-    let structure = finish(queue, &dev, &desc)?;
-    Ok(MetalTlas {
-        structure,
-        instance_nodes: Vec::new(),
-        children: Vec::new(),
+    objc2::rc::autoreleasepool(|_| {
+        let dev = queue.device();
+        if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
+            return Err(Fallback::UnsupportedDevice);
+        }
+        let desc = MTLInstanceAccelerationStructureDescriptor::new();
+        desc.setInstanceDescriptorType(MTLAccelerationStructureInstanceDescriptorType::UserID);
+        desc.setInstanceCount(0);
+        desc.setInstancedAccelerationStructures(Some(&NSArray::from_slice(
+            &[] as &[&ProtocolObject<dyn MTLAccelerationStructure>],
+        )));
+        let structure = finish(queue, &dev, &desc)?;
+        Ok(MetalTlas {
+            structure,
+            instance_nodes: Vec::new(),
+            children: Vec::new(),
+        })
     })
 }
 
