@@ -19,6 +19,10 @@ pub(crate) mod encode_parallel;
 pub mod disk;
 pub mod present_pair;
 #[cfg(target_os = "macos")]
+mod bvh_decode;
+#[cfg(target_os = "macos")]
+pub mod bvh_metal;
+#[cfg(target_os = "macos")]
 pub mod frame_time;
 #[cfg(target_os = "macos")]
 pub mod gfx;

@@ -1,0 +1,300 @@
+//! Drain Stage-4 BVH build requests into `BvhMetalCache` (PoolTable → MTLBuffer).
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use super::hw_rt::{
+    self, HwRtBlasBuild, HwRtCommand, HwRtGeometry, HwRtInstance, HwRtTlasBuild, geometry_supported,
+    index_stride, metal_vertex_format, resolve_tlas_instances,
+};
+use super::title::Title;
+use baremetal_metal::bvh_metal::{LiveInstance, LiveTriangleGeom};
+use baremetal_metal::metal::{Buffer, Metal};
+
+type MetalTitle = Title<Metal>;
+
+static FEED_FRAMES: AtomicU64 = AtomicU64::new(0);
+static FEED_MISSED_BLAS: AtomicU64 = AtomicU64::new(0);
+static FEED_TLAS_INSTANCES: AtomicU64 = AtomicU64::new(0);
+static FEED_ALLOW_UPDATE: AtomicU64 = AtomicU64::new(0);
+static FEED_PERFORM_UPDATE: AtomicU64 = AtomicU64::new(0);
+static FEED_VRT1_SKIPPED_BOUNDS: AtomicU64 = AtomicU64::new(0);
+static FEED_FLAGS_DIAG: AtomicBool = AtomicBool::new(false);
+
+/// Apply pending Xbox BVH builds to the Metal AS cache. No-op when HW RT is off.
+pub(crate) fn drain(title: &mut MetalTitle) {
+    if !hw_rt::enabled() {
+        return;
+    }
+    let pending = hw_rt::take_pending();
+    if pending.is_empty() {
+        maybe_log_feed(title, 0);
+        return;
+    }
+    let mut drained_instances = 0u64;
+    for cmd in pending {
+        match cmd {
+            HwRtCommand::Blas(b) => {
+                let _ = feed_blas(title, &b);
+            }
+            HwRtCommand::Tlas(t) => {
+                if let Ok(n) = feed_tlas(title, &t) {
+                    drained_instances = drained_instances.saturating_add(n);
+                }
+            }
+            HwRtCommand::Copy { dst, src, .. } => {
+                title.host.backend.hw_rt_copy_as(dst, src);
+            }
+        }
+    }
+    FEED_TLAS_INSTANCES.fetch_add(drained_instances, Ordering::Relaxed);
+    maybe_log_feed(title, drained_instances);
+}
+
+fn maybe_log_feed(title: &MetalTitle, _drained_instances: u64) {
+    let frame = FEED_FRAMES.fetch_add(1, Ordering::Relaxed);
+    if frame % 64 != 0 {
+        return;
+    }
+    let (blas_rec, tlas_rec) = hw_rt::recorded_blas_tlas();
+    let (blas_live, tlas_live, tlas_instances, tlas_max_instances, blas_aliases) =
+        title.host.backend.hw_rt_feed_stats();
+    let missed = FEED_MISSED_BLAS.load(Ordering::Relaxed);
+    let blas_deduped = title.host.backend.hw_rt_blas_deduped();
+    let allow_update = FEED_ALLOW_UPDATE.load(Ordering::Relaxed);
+    let perform_update = FEED_PERFORM_UPDATE.load(Ordering::Relaxed);
+    let vrt1_skipped_bounds = FEED_VRT1_SKIPPED_BOUNDS.load(Ordering::Relaxed);
+    tracing::info!(
+        frame,
+        blas_live,
+        tlas_live,
+        tlas_instances,
+        tlas_max_instances,
+        blas_aliases,
+        missed_blas = missed,
+        blas_deduped,
+        blas_recorded = blas_rec,
+        tlas_recorded = tlas_rec,
+        allow_update,
+        perform_update,
+        vrt1_skipped_bounds,
+        "hw_rt: feed frame={frame} blas_live={blas_live} tlas_live={tlas_live} tlas_instances={tlas_instances} tlas_max_instances={tlas_max_instances} blas_aliases={blas_aliases} missed_blas={missed} blas_deduped={blas_deduped} allow_update={allow_update} perform_update={perform_update} vrt1_skipped_bounds={vrt1_skipped_bounds}"
+    );
+}
+
+fn content_hash_blas(b: &HwRtBlasBuild) -> u64 {
+    let mut h = b.dest_va ^ u64::from(b.flags);
+    for g in &b.geometries {
+        h ^= g
+            .vertex_va
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ g.index_va
+            ^ (u64::from(g.vertex_count) << 32)
+            ^ u64::from(g.index_count);
+    }
+    h
+}
+
+fn content_hash_tlas(t: &HwRtTlasBuild, instances: &[HwRtInstance]) -> u64 {
+    let mut h = t
+        .dest_va
+        .wrapping_add((instances.len() as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F));
+    for i in instances.iter().take(8) {
+        h ^= i.blas_va ^ (u64::from(i.instance_id) << 32);
+    }
+    h
+}
+
+fn resolve_buf(title: &MetalTitle, va: u64, len: u64) -> Option<(std::rc::Rc<Buffer>, usize)> {
+    let (buf, ptr) = title.host.resolve(va, len.max(1)).ok()?;
+    let offset = (ptr as usize).checked_sub(buf.title_base() as usize)?;
+    Some((buf, offset))
+}
+
+/// Resolve `dest_va` to a writable pointer + remaining capacity for a VRT1 image.
+fn resolve_vrt1_dest(title: &MetalTitle, dest_va: u64) -> Option<(*mut u8, usize)> {
+    let min = hw_rt::VRT1_MIN_IMAGE_BYTES as u64;
+    // Pool mapping: exact remaining writable bytes from PoolInfo.len − offset.
+    if let Some((pool, ptr)) = title.host.memory().resolve(dest_va, min) {
+        let offset = (ptr as usize).checked_sub(pool.base)?;
+        let avail = pool.len.saturating_sub(offset);
+        if avail < hw_rt::VRT1_MIN_IMAGE_BYTES {
+            return None;
+        }
+        return Some((ptr as *mut u8, avail));
+    }
+    // Non-pool host buffer: resolve proves ≥ MIN writable; clamp to that floor.
+    let (_buf, ptr) = title.host.resolve(dest_va, min).ok()?;
+    Some((ptr as *mut u8, hw_rt::VRT1_MIN_IMAGE_BYTES))
+}
+
+fn publish_vrt1_blas(title: &MetalTitle, dest_va: u64, flags: &[u8]) {
+    match resolve_vrt1_dest(title, dest_va) {
+        Some((ptr, avail)) => {
+            let _ = hw_rt::write_vrt1_blas_image_bounded(ptr, avail, flags);
+        }
+        None => {
+            FEED_VRT1_SKIPPED_BOUNDS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn publish_vrt1_tlas(title: &MetalTitle, dest_va: u64, slot: u32, instances: &[HwRtInstance]) {
+    match resolve_vrt1_dest(title, dest_va) {
+        Some((ptr, avail)) => {
+            let _ = hw_rt::write_vrt1_tlas_image_bounded(ptr, avail, slot, instances);
+        }
+        None => {
+            FEED_VRT1_SKIPPED_BOUNDS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn vertex_len(g: &HwRtGeometry) -> u64 {
+    u64::from(g.vertex_count)
+        .saturating_mul(g.vertex_stride.max(1))
+        .max(12)
+}
+
+fn index_len(g: &HwRtGeometry) -> u64 {
+    let stride = u64::from(index_stride(g.index_format).unwrap_or(0));
+    u64::from(g.index_count).saturating_mul(stride).max(6)
+}
+
+fn note_blas_flags(flags: u32) {
+    if flags & hw_rt::build_flags::ALLOW_UPDATE != 0 {
+        FEED_ALLOW_UPDATE.fetch_add(1, Ordering::Relaxed);
+    }
+    if flags & hw_rt::build_flags::PERFORM_UPDATE != 0 {
+        FEED_PERFORM_UPDATE.fetch_add(1, Ordering::Relaxed);
+    }
+    if !FEED_FLAGS_DIAG.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            flags,
+            allow_update = flags & hw_rt::build_flags::ALLOW_UPDATE != 0,
+            perform_update = flags & hw_rt::build_flags::PERFORM_UPDATE != 0,
+            "hw_rt: feed first BLAS build flags (ALLOW_UPDATE=0x1 PERFORM_UPDATE=0x8)"
+        );
+    }
+}
+
+fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
+    note_blas_flags(build.flags);
+    let supported: Vec<&HwRtGeometry> = build
+        .geometries
+        .iter()
+        .filter(|g| geometry_supported(g))
+        .collect();
+    if supported.is_empty() {
+        // Rehydrate without inline geometry: alias dest → SourceAccelerationStructureData.
+        if build.rehydrate && build.source_va != 0 {
+            title
+                .host
+                .backend
+                .hw_rt_copy_as(build.dest_va, build.source_va);
+            return Ok(());
+        }
+        return Err(());
+    }
+    let mut resolved = Vec::with_capacity(supported.len());
+    for g in &supported {
+        let Some((vbuf, voff)) = resolve_buf(title, g.vertex_va, vertex_len(g)) else {
+            continue;
+        };
+        let index = if index_stride(g.index_format).unwrap_or(0) > 0 && g.index_count >= 3 {
+            let Some(ib) = resolve_buf(title, g.index_va, index_len(g)) else {
+                continue;
+            };
+            Some(ib)
+        } else {
+            None
+        };
+        resolved.push((*g, vbuf, voff, index));
+    }
+    if resolved.is_empty() {
+        return Err(());
+    }
+    let geoms: Vec<LiveTriangleGeom<'_>> = resolved
+        .iter()
+        .map(|(g, vbuf, voff, index)| LiveTriangleGeom {
+            vertex: vbuf.metal_buffer(),
+            vertex_offset: *voff,
+            vertex_stride: g.vertex_stride as usize,
+            vertex_count: g.vertex_count,
+            vertex_format: metal_vertex_format(g.vertex_format).unwrap_or(30),
+            index: index.as_ref().map(|(b, o)| (b.metal_buffer(), *o)),
+            index_stride: index_stride(g.index_format).unwrap_or(0),
+            index_count: g.index_count,
+            opaque: g.flags & 1 != 0,
+        })
+        .collect();
+    let geom_sig = hw_rt::geometry_signature(supported.iter().copied());
+    title
+        .host
+        .backend
+        .hw_rt_ensure_blas(
+            build.dest_va,
+            content_hash_blas(build),
+            &geoms,
+            geom_sig,
+            hw_rt::is_blas_update(build.flags),
+            build.flags & hw_rt::build_flags::ALLOW_UPDATE != 0,
+        )
+        .map_err(|_| ())?;
+    if hw_rt::vrt1_mode() {
+        let flags: Vec<u8> = build
+            .geometries
+            .iter()
+            .map(|g| (g.flags & 0xff) as u8)
+            .collect();
+        publish_vrt1_blas(title, build.dest_va, &flags);
+    }
+    Ok(())
+}
+
+/// Returns the number of instances published into the live TLAS.
+fn feed_tlas(title: &mut MetalTitle, build: &HwRtTlasBuild) -> Result<u64, ()> {
+    let resolved = resolve_tlas_instances(build);
+    if resolved.is_empty() {
+        return Err(());
+    }
+    let mut missed = 0u64;
+    let mut live = Vec::with_capacity(resolved.len());
+    for i in &resolved {
+        if title.host.backend.hw_rt_has_blas(i.blas_va) {
+            live.push(live_instance(i));
+        } else {
+            missed += 1;
+        }
+    }
+    if missed > 0 {
+        FEED_MISSED_BLAS.fetch_add(missed, Ordering::Relaxed);
+    }
+    if live.is_empty() {
+        return Err(());
+    }
+    if hw_rt::vrt1_mode() {
+        let _ = title.host.backend.hw_rt_ensure_vrt1_slots();
+    }
+    title
+        .host
+        .backend
+        .hw_rt_ensure_tlas(build.dest_va, content_hash_tlas(build, &resolved), &live)
+        .map_err(|_| ())?;
+    if hw_rt::vrt1_mode() {
+        if let Some(slot) = title.host.backend.hw_rt_tlas_slot(build.dest_va) {
+            publish_vrt1_tlas(title, build.dest_va, slot, &resolved);
+        }
+    }
+    Ok(live.len() as u64)
+}
+
+fn live_instance(i: &HwRtInstance) -> LiveInstance {
+    LiveInstance {
+        transform: i.transform,
+        instance_id: i.instance_id,
+        mask: i.mask,
+        contribution: i.contribution,
+        flags: i.flags,
+        blas_va: i.blas_va,
+    }
+}

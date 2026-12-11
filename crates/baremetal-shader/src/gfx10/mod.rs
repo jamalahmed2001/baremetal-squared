@@ -69,6 +69,17 @@ impl Instruction {
     pub fn name(&self) -> Option<&'static str> {
         self.name
     }
+
+    /// Probe an encoding/opcode pair for its table name (test/asm helpers).
+    pub(crate) fn probe(encoding: Encoding, opcode: u16) -> Self {
+        Self {
+            offset: 0,
+            encoding,
+            opcode,
+            words: vec![0, 0],
+            name: name(encoding, opcode),
+        }
+    }
 }
 
 /// Decodes every instruction reachable from offset 0, sorted by offset.

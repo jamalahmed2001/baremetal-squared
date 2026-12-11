@@ -1131,10 +1131,10 @@ mod tests {
         ).unwrap();
         let function = library.newFunctionWithName(&NSString::from_str("no_work")).unwrap();
         let pipeline = crate::metal::Pipeline(
-            metal.dev.newComputePipelineStateWithFunction_error(&function).unwrap(), Option::None, true,
+            metal.dev.newComputePipelineStateWithFunction_error(&function).unwrap(), Option::None, true, false, Option::None,
         );
         let pipeline2 = crate::metal::Pipeline(
-            metal.dev.newComputePipelineStateWithFunction_error(&function).unwrap(), Option::None, true,
+            metal.dev.newComputePipelineStateWithFunction_error(&function).unwrap(), Option::None, true, false, Option::None,
         );
         let ranges = [HeapRange { start: 0, end: 1, writes: false, fragment: false, pool_pairs: false }];
         let dispatch = || Dispatch {
@@ -1442,11 +1442,15 @@ mod tests {
             metal.dev.newComputePipelineStateWithFunction_error(&function).unwrap(),
             Option::None,
             true,
+            false,
+            Option::None,
         );
         let pipeline2 = crate::metal::Pipeline(
             metal.dev.newComputePipelineStateWithFunction_error(&function).unwrap(),
             Option::None,
             true,
+            false,
+            Option::None,
         );
         let r0 = [HeapRange { start: 0, end: 1, writes: true, fragment: false, pool_pairs: false }];
         let r1 = [HeapRange { start: 1, end: 2, writes: false, fragment: false, pool_pairs: false }];
@@ -1624,6 +1628,8 @@ mod tests {
                 .unwrap(),
             Option::None,
             true,
+            false,
+            Option::None,
         );
         let p2 = crate::metal::Pipeline(
             metal
@@ -1632,6 +1638,8 @@ mod tests {
                 .unwrap(),
             Option::None,
             true,
+            false,
+            Option::None,
         );
         (p1, p2)
     }

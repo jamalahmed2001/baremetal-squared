@@ -150,6 +150,8 @@ enum Op {
     Phi(Vec<(V, usize)>),
     /// `getelementptr` over the pointee type, from a pointer.
     Gep(Ty, V, Vec<V>),
+    /// Private storage for one per-thread value (VRT1 ray-query state).
+    Alloca(Ty, V),
     Load(V),
     /// Pointer, value.
     Store(V, V),
@@ -314,6 +316,28 @@ impl Module {
         let t = self.float();
         self.constant(t, Const::Float(bits))
     }
+
+    /// The IEEE 754 bits of a constant `f32` (including through a bitcast of an integer constant).
+    pub fn f32_bits(&self, mut v: V) -> Option<u32> {
+        for _ in 0..4 {
+            match v {
+                V::Const(i) => {
+                    return match self.consts[i as usize].1 {
+                        Const::Float(bits) => Some(bits),
+                        Const::Int(x) => Some(x as u32),
+                        _ => None,
+                    };
+                }
+                V::Inst(i) => match self.insts[i as usize].op {
+                    Op::Cast(Cast::Bitcast, x) => v = x,
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+        None
+    }
+
     pub fn undef(&mut self, ty: Ty) -> V {
         self.constant(ty, Const::Undef)
     }
@@ -538,6 +562,13 @@ impl Module {
         let zero = self.i32(0);
         self.push(block, ty, Op::Gep(arr, ptr, vec![zero, index]))
     }
+    /// Private per-thread storage of one `ty` value.
+    pub(super) fn alloca(&mut self, block: usize, ty: Ty) -> V {
+        let ptr = self.ptr(ty);
+        let one = self.i32(1);
+        self.push(block, ptr, Op::Alloca(ty, one))
+    }
+
     pub fn load(&mut self, block: usize, ptr: V) -> V {
         let TypeDef::Ptr(ty, _) = self.types[self.type_of(ptr).0 as usize] else {
             panic!("load from a non-pointer")
@@ -1013,6 +1044,27 @@ impl Module {
         plan
     }
 
+    /// Whether a named struct type was declared (RayQuery emitter / tests).
+    pub fn has_named_struct(&self, name: &str) -> bool {
+        self.types
+            .iter()
+            .any(|t| matches!(t, TypeDef::Struct(Some(n), _) if n == name))
+    }
+
+    /// Whether a function with this exact name was declared.
+    pub fn has_function(&self, name: &str) -> bool {
+        self.func_ids.contains_key(name)
+    }
+
+    /// Whether an i32 constant with this bit pattern exists.
+    pub fn has_i32_const(&self, bits: u32) -> bool {
+        let want = i64::from(bits as i32);
+        self.consts.iter().any(|(ty, c)| {
+            matches!(self.types[ty.0 as usize], TypeDef::Int(32))
+                && matches!(c, Const::Int(v) if *v == want)
+        })
+    }
+
     #[cfg(test)]
     pub fn write(&self) -> Vec<u8> {
         self.write_with_plan(self.plan())
@@ -1280,6 +1332,16 @@ impl Module {
                         r.extend(idx.iter().map(|&i| rel(i)));
                         w.record(43, &r);
                     }
+                    // Explicit allocated type (bit 6), byte alignment 8.
+                    Op::Alloca(ty, size) => w.record(
+                        19,
+                        &[
+                            u64::from(ty.0),
+                            u64::from(self.type_of(*size).0),
+                            u64::from(abs(*size)),
+                            (1 << 6) | 4,
+                        ],
+                    ),
                     // Alignment 4 (log2 + 1), not volatile.
                     Op::Load(p) => w.record(20, &[rel(*p), u64::from(inst.ty.0), 3, 0]),
                     Op::Store(p, v) => w.record(44, &[rel(*p), rel(*v), 3, 0]),
@@ -1389,7 +1451,7 @@ fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
             f(*a);
             f(*b);
         }
-        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) => f(*v),
+        Op::Cast(_, v) | Op::Extract(v, _) | Op::Alloca(_, v) | Op::Load(v) => f(*v),
         Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
             f(*a);
             f(*b);

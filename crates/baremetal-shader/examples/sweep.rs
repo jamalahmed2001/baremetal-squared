@@ -435,6 +435,7 @@ mod tests {
         assert_eq!((f.len(), f[1]), (4, "ok"));
         assert!(f[2].starts_with("HostShader { stage: Ps, dxil: [], "), "{}", f[2]);
         std::fs::remove_dir_all(dir).unwrap();
+        uses_hw_rt: false,
     }
 
     #[test]
@@ -452,7 +453,8 @@ mod tests {
         // std's default hasher. Sweeps already posted were made with it, so it must not move.
         let mut k = std::collections::hash_map::DefaultHasher::new();
         h.dxil.hash(&mut k);
-        format!("{:?}", HostShader { dxil: Vec::new(), ..h.clone() }).hash(&mut k);
+        format!("{:?}",         uses_hw_rt: false,
+HostShader { dxil: Vec::new(), ..h.clone() }).hash(&mut k);
         assert_eq!(print, k.finish());
         let mut k = std::collections::hash_map::DefaultHasher::new();
         vec![1u8, 2, 3].hash(&mut k);

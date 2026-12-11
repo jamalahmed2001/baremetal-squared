@@ -65,6 +65,11 @@ pub struct RootLayout {
     /// `D3D12_STATIC_SAMPLER_DESC` up to `MaxLOD` (filter, address U, V, W, LOD bias as f32 bits,
     /// anisotropy, comparison, border, minimum and maximum LOD as f32 bits).
     pub static_samplers: Vec<[u32; 10]>,
+    /// Hardware RayQuery path (`BAREMETAL_HW_RT=1`): encoder patches a TLAS `gpuResourceID` and
+    /// names the structure for residency.
+    pub uses_hw_rt: bool,
+    /// Byte offset of [`baremetal_shader::emit::USER_HW_RT_TLAS`] in the root argument block.
+    pub tlas_root_offset: Option<u32>,
 }
 
 /// Stage bit in [`HeapAccess::all_stages`] for compute, vertex, or mesh shaders.

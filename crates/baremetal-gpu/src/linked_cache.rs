@@ -286,6 +286,7 @@ fn encode_shader(out: &mut Vec<u8>, s: &HostShader) {
         heap,
         heap_writes,
         view_marks,
+        uses_hw_rt,
         splits,
         table_entries,
     } = s;
@@ -336,7 +337,8 @@ fn encode_shader(out: &mut Vec<u8>, s: &HostShader) {
             | u32::from(*heap) << 3
             | u32::from(*heap_writes) << 4
             | u32::from(*view_marks) << 5
-            | u32::from(*sampler_words) << 6,
+            | u32::from(*sampler_words) << 6
+            | u32::from(*uses_hw_rt) << 7,
     );
     word(out, splits.len() as u32);
     for &(a, b) in splits {
@@ -477,6 +479,7 @@ fn decode_shader(r: &mut Reader<'_>) -> Option<HostShader> {
         heap: flags & 8 != 0,
         heap_writes: flags & 16 != 0,
         view_marks: flags & 32 != 0,
+        uses_hw_rt: flags & 128 != 0,
         splits,
         table_entries,
     })
@@ -550,6 +553,7 @@ mod tests {
             heap: true,
             heap_writes: false,
             view_marks: false,
+            uses_hw_rt: false,
             splits: vec![(1, 5)],
             table_entries: vec![(2, 16)],
         }

@@ -802,6 +802,11 @@ const DROPPED: &[&str] = &[
 /// Registers read, registers written.
 type Effects = (Vec<Reg>, Vec<Reg>);
 
+/// Register dwords `inst` reads (order matches [`Inst::reads`]).
+pub(crate) fn operand_reads(_p: &Program, inst: &Inst) -> Vec<Reg> {
+    inst.reads.iter().map(|r| r.0).collect()
+}
+
 /// Registers an instruction reads and writes, one per dword, or `None` if
 /// the IR drops it.
 fn effects(

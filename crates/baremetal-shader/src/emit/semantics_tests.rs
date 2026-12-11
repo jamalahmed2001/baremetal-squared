@@ -308,6 +308,7 @@ fn lower_program(words: &[u32]) -> Result<HostShader, String> {
     Ok(HostShader {
         splits: Vec::new(),
         table_entries: lowered.table_entries,
+        uses_hw_rt: false,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,

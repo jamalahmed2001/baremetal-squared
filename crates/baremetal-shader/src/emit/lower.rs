@@ -24,7 +24,7 @@ use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usa
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source, USER_DATA};
 use crate::structure::{Atom, Bool, LaneExit, Map, Set, Structured};
 
-mod bvh;
+pub(crate) mod bvh;
 mod lds_prefix;
 mod halves;
 mod lds_bounds;
@@ -113,6 +113,8 @@ pub(crate) struct Lowered {
     /// Marks the pages it writes through buffer views (`emit`, "Write
     /// marks").
     pub view_marks: bool,
+    /// Hardware ray-query lowering was used ([`Options::hw_rt`](super::Options)).
+    pub uses_hw_rt: bool,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// Heap handles made with a non-uniform index.
@@ -171,6 +173,15 @@ pub(crate) struct Lowered {
     /// The wave reduction calls, with their constant arguments.
     #[cfg(test)]
     pub wave_active_calls: Vec<(String, Vec<Option<i64>>)>,
+    /// RayQuery dx.op calls (TraceRayInline / Proceed / Committed* / Candidate*).
+    #[cfg(test)]
+    pub rayquery_calls: Vec<(String, Vec<Option<i64>>)>,
+    /// VRT1 hang guard: `MAX_RQ_STEPS` i32 const is in the module.
+    #[cfg(test)]
+    pub rq_step_cap: bool,
+    /// VRT1 opaque delivery: `DEFAULT_RAY_FLAGS` (`FORCE_NON_OPAQUE|SKIP_PROCEDURAL`) present.
+    #[cfg(test)]
+    pub rq_force_non_opaque: bool,
     /// The raw buffer loads, with their constant arguments.
     #[cfg(test)]
     pub raw_loads: Vec<(String, Vec<Option<i64>>)>,
@@ -422,6 +433,10 @@ fn lower_program_with(
         lower.lds_bounds = options.lds_bounds;
         lower.lds_first_init = options.lds_first_init;
         lower.shadow_occlusion = options.shadow_occlusion;
+        lower.hw_rt = options.hw_rt;
+        if options.hw_rt {
+            lower.hw_rt_sites = bvh::gpur_t_loop_sites(parts.p);
+        }
         lower.frame_seconds_at = if lower.s.pixel { options.frame_seconds_at } else { None };
         if options.quad_sample_mask && lower.s.pixel {
             lower.apply_quad_sample_mask().map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
@@ -909,6 +924,18 @@ struct Lower<'a> {
     barrier_fence: BarrierFence,
     /// Whether the disabled BVH returns synthetic hits for the shadow pass.
     shadow_occlusion: bool,
+    /// [`Options::hw_rt`](super::Options): replace GPURT loops with `RayQuery`.
+    hw_rt: bool,
+    /// Sites lowered by [`Self::bvh_hw_rt`] when [`Self::hw_rt`].
+    hw_rt_sites: HashSet<(usize, usize)>,
+    /// Allocated ray query handle (once per program).
+    hw_rt_query: Option<V>,
+    /// TLAS acceleration-structure heap handle.
+    hw_rt_accel: Option<V>,
+    /// VRT1 per-thread state (DONE/WAITS/ELECTED/GIVEN + election cells).
+    hw_rt_vrt1: Option<crate::emit::rayquery::Vrt1State>,
+    /// Set when a site used the hardware path.
+    uses_hw_rt: bool,
     lds_bounds: bool,
     lds_first_init: bool,
     frame_seconds_at: Option<u32>,
@@ -1881,6 +1908,12 @@ impl<'a> Lower<'a> {
             lds_bounds: false,
             lds_first_init: false,
             shadow_occlusion: false,
+            hw_rt: false,
+            hw_rt_sites: HashSet::new(),
+            hw_rt_query: None,
+            hw_rt_accel: None,
+            hw_rt_vrt1: None,
+            uses_hw_rt: false,
             frame_seconds_at: None,
             native_f16: false,
             half_outputs: half_outputs(&x.native.io),
@@ -2027,8 +2060,12 @@ impl<'a> Lower<'a> {
         // A half at a dword's last byte: the next page's view for the next dword, where that
         // lies on the next 64 KiB page (#5).
         let mut half_tail = None;
+        let mut vrt1_addr = None;
         let (h, off) = if a.param == MEMORY {
             let (lo, hi) = self.global_address(inst)?;
+            if self.uses_hw_rt && crate::emit::lower::bvh::hw_rt_vrt1_env() && sub.is_none() {
+                vrt1_addr = Some((lo, hi));
+            }
             tail = self.memory_tail(lo, hi, bytes, false);
             if half {
                 let not3 = self.s.m.i32(!3);
@@ -2090,7 +2127,11 @@ impl<'a> Lower<'a> {
         };
         // `BAREMETAL_SHADER_OPT` bit 64: the dwords of the load four a call.
         if let (None, Some(h), true) = (sub, h, n > 1 && shader_opt::on(shader_opt::WIDE_LOADS)) {
-            for (k, x) in self.wide_dwords(h, off, n, tail).into_iter().enumerate() {
+            let mut words: Vec<V> = self.wide_dwords(h, off, n, tail);
+            if let Some((lo, hi)) = vrt1_addr {
+                words = self.vrt1_triangle_loads(lo, hi, words, guard);
+            }
+            for (k, x) in words.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -2102,8 +2143,11 @@ impl<'a> Lower<'a> {
                 let at = self.s.m.bin(c, Bin::Add, off, four);
                 raw.push((k, dword(self, at)?));
             }
-            let picked = self.tail_pick_many(tail, &raw);
-            for (k, x) in picked.into_iter().enumerate() {
+            let mut words = self.tail_pick_many(tail, &raw);
+            if let Some((lo, hi)) = vrt1_addr {
+                words = self.vrt1_triangle_loads(lo, hi, words, guard);
+            }
+            for (k, x) in words.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -2959,6 +3003,7 @@ impl<'a> Lower<'a> {
             heap: self.heap[0],
             heap_writes: self.heap[1],
             view_marks: self.s.view_writes.is_some(),
+            uses_hw_rt: self.uses_hw_rt,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
@@ -3004,6 +3049,15 @@ impl<'a> Lower<'a> {
             wave_read_lane_calls: self.s.m.written_call_args("dx.op.waveReadLaneAt"),
             #[cfg(test)]
             wave_active_calls: self.s.m.written_call_args("dx.op.waveActiveOp"),
+            #[cfg(test)]
+            rayquery_calls: self.s.m.written_call_args("dx.op.rayQuery"),
+            #[cfg(test)]
+            rq_step_cap: self.s.m.has_i32_const(crate::emit::rayquery::MAX_RQ_STEPS),
+            #[cfg(test)]
+            rq_force_non_opaque: self
+                .s
+                .m
+                .has_i32_const(crate::emit::rayquery::DEFAULT_RAY_FLAGS),
             #[cfg(test)]
             raw_loads: self.s.m.written_call_args("dx.op.rawBufferLoad"),
             #[cfg(test)]

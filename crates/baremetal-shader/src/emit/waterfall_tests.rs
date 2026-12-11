@@ -88,6 +88,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
     let shader = HostShader {
         splits: Vec::new(),
         table_entries: lowered.table_entries,
+        uses_hw_rt: false,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,

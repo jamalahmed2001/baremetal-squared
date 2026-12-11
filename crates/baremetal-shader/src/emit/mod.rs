@@ -218,6 +218,8 @@
 //!   console never exports them).
 
 mod bitcode;
+mod rayquery;
+pub(crate) mod rayquery_match;
 #[cfg(all(test, windows))]
 mod bvh_tests;
 #[cfg(test)]
@@ -354,6 +356,7 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_GUESS_VERTEX_CONSTANT_TAIL",
     // Apple GPUs flush FP32 denormals in compares/arithmetic (`lower::host_daz`); off by default.
     "BAREMETAL_HOST_DAZ",
+    "BAREMETAL_HW_RT",
 ];
 
 /// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the
@@ -444,6 +447,10 @@ pub struct HostShader {
     pub splits: Vec<(u32, u32)>,
     /// Minimum descriptor-table entries needed for each `RootType::Table` root slot: `(slot, count)`.
     pub table_entries: Vec<(u8, u32)>,
+    /// The program was lowered with hardware ray queries ([`Options::hw_rt`]): the host should
+    /// bind a `RaytracingAccelerationStructure` (TLAS) for the heap index in user data at
+    /// [`HW_RT_TLAS`] / [`USER_HW_RT_TLAS`].
+    pub uses_hw_rt: bool,
 }
 
 impl HostShader {
@@ -498,6 +505,31 @@ pub const QUAD_SAMPLE_MASK: u8 = u8::MAX - 1;
 
 /// [`UserData::slot`] for the host frame interval as f32 seconds.
 pub const FRAME_SECONDS: u8 = u8::MAX - 2;
+
+/// [`UserData::slot`] for the resource-heap index of the TLAS acceleration structure when
+/// [`HostShader::uses_hw_rt`] (filled by the host under `BAREMETAL_HW_RT=1`).
+pub const HW_RT_TLAS: u8 = u8::MAX - 3;
+
+/// [`UserData::index`] that holds the TLAS heap index for [`HW_RT_TLAS`].
+pub const USER_HW_RT_TLAS: u32 = 0x120;
+
+/// Cache-key tag for `BAREMETAL_HW_RT` modes so `0` / `1` / `safe` / `vrt1` never collide.
+pub fn hw_rt_cache_tag(hw_rt: bool, safe: bool) -> &'static str {
+    hw_rt_cache_tag_mode(hw_rt, safe, lower::bvh::hw_rt_vrt1_env())
+}
+
+/// Cache-key tag with an explicit `vrt1` flag (tests; avoids reading the process env).
+pub fn hw_rt_cache_tag_mode(hw_rt: bool, safe: bool, vrt1: bool) -> &'static str {
+    if hw_rt && vrt1 {
+        "hw_rt=vrt1"
+    } else {
+        match (hw_rt, safe) {
+            (false, _) => "hw_rt=0",
+            (true, false) => "hw_rt=1",
+            (true, true) => "hw_rt=safe",
+        }
+    }
+}
 
 /// One dword of user data and the root parameter that fills it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -579,6 +611,12 @@ pub struct Options {
     /// Return misses from BVH node tests without reading node memory. Hosts that suppress
     /// the builder must enable this too; ordinary translation keeps full intersection tests.
     pub bvh_no_hit: bool,
+    /// Lower recognized RDNA2 GPURT `image_bvh*_intersect_ray` traversal loops with DXIL
+    /// `RayQuery` / `TraceRayInline` instead of the software node test (`lower/bvh.rs`).
+    /// Off by default (`BAREMETAL_HW_RT=0`); `=1` is full/legacy; `=safe`/`2` visibility walks;
+    /// `=vrt1`/`3` is the console-accurate VRT1 structure-image lift. Part of the shader cache key.
+    /// Use [`hw_rt_cache_tag`] so `0`/`1`/`safe`/`vrt1` never collide.
+    pub hw_rt: bool,
     /// Synthesize an occluder for shadow-ray programs when the BVH builder is suppressed.
     pub shadow_occlusion: bool,
     /// The ray-tracing structure builder's atomics and coherent loads run between global
@@ -691,6 +729,7 @@ impl Default for Options {
             no_sync_loops: false,
             no_comm_waves: false,
             bvh_no_hit: false,
+            hw_rt: false,
             shadow_occlusion: false,
             builder_fenced: false,
             view_marks: false,
@@ -1705,7 +1744,10 @@ fn emit_fast(
         builder_fenced: options.builder_fenced,
     };
     let guessed = graphics::is_guessed(c);
-    let l = match lower::lower_graphics_pruned(&parts(st, res), guessed, keep, options) {
+    // `BAREMETAL_HW_RT=safe`/`2` selects find_bvh_walks sites (TLS also set by tests).
+    let l = match lower::bvh::with_hw_rt_safe_sites(lower::bvh::hw_rt_safe_env(), || {
+        lower::lower_graphics_pruned(&parts(st, res), guessed, keep, options)
+    }) {
         // A console wave the host splits needs both halves at each group
         // barrier, and lanes that left early for the end never arrive.
         // Kept on to the end with EXEC off (`ir::keep_lanes_to_end`), they do.
@@ -1727,7 +1769,9 @@ fn emit_fast(
             let res = resource::track_graphics(
                 p, &native.layout, native.stage, Some(&st), guessed && options.zero_copy_memory,
             )?;
-            match lower::lower_graphics_pruned(&parts(&st, &res), guessed, keep, options) {
+            match lower::bvh::with_hw_rt_safe_sites(lower::bvh::hw_rt_safe_env(), || {
+                lower::lower_graphics_pruned(&parts(&st, &res), guessed, keep, options)
+            }) {
                 // A descriptor or sampler dword: its own retries (`retry_dead_lanes`, the
                 // `SAMPLER_*` chain) may still translate the killing form, so it stays the error.
                 l @ Err(ShaderError::Unsupported { what, .. }) if lower::no_host_value(what) => l?,
@@ -1771,6 +1815,7 @@ fn emit_fast(
         view_marks: l.view_marks,
         splits: l.splits,
         table_entries: l.table_entries,
+        uses_hw_rt: l.uses_hw_rt,
     })
 }
 
@@ -2475,6 +2520,7 @@ mod tests {
         let ps = super::HostShader {
             splits: Vec::new(),
             table_entries: Vec::new(),
+            uses_hw_rt: false,
             stage: crate::HwStage::Ps,
             dxil: constant_color(),
             user_data: Vec::new(),
@@ -2495,6 +2541,7 @@ mod tests {
             std::env::var(var).ok().map(|p| super::HostShader {
                 splits: Vec::new(),
                 table_entries: Vec::new(),
+                uses_hw_rt: false,
                 stage,
                 dxil: std::fs::read(p).unwrap(),
                 user_data: Vec::new(),

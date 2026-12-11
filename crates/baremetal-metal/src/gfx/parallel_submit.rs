@@ -82,6 +82,7 @@ impl Metal {
                 targetless,
                 set_on_queue,
                 encode_dedup(),
+                Some(self),
                 |_| {},
                 || self.count(|c| c.use_resource += 1),
             )?;
@@ -815,6 +816,7 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
     batch_gates: bool,
     set_on_queue: bool,
     dedup: bool,
+    metal: Option<&Metal>,
     gate_out: Option<(&ProtocolObject<dyn MTLBuffer>, usize)>,
     mut encode_gate_op: impl FnMut(ComputeGateOp<'_>) -> Result<(), String>,
     mut on_heaps: impl FnMut(&Heaps<'_, Metal>),
@@ -906,6 +908,9 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
             &d.root,
             &d.heaps,
             d.pipeline.1.as_ref(),
+            metal,
+            d.pipeline.3,
+            d.pipeline.4,
             &mut bound_heaps,
             &mut bound_static,
             &mut held,
@@ -1011,6 +1016,7 @@ fn encode_compute_planned_worker(
         shared.batch_gates,
         shared.set_on_queue,
         shared.dedup,
+        None,
         gate_out.as_ref().map(|(g, off)| (&**g, *off)),
         |op| match op {
             ComputeGateOp::Batch(recs, out) => {
@@ -1314,6 +1320,7 @@ fn encode_render_worker(
         targetless,
         shared.set_on_queue,
         shared.dedup,
+        None,
         |_| {},
         || ctx.use_resource_count += 1,
     )?;

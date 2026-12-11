@@ -344,6 +344,7 @@ pub(super) fn computed_subword_test_shader(op: u32, bounds: u32) -> super::HostS
     }).unwrap();
     super::HostShader {
         stage: HwStage::Cs, dxil: l.dxil, splits: l.splits, table_entries: l.table_entries,
+        uses_hw_rt: false,
         user_data: l.user_data, samplers: l.samplers, static_samplers: vec![],
         root_cbvs: l.root_cbvs, root_srvs: l.root_srvs, root_uavs: l.root_uavs,
         memory: l.memory, memory_writes: l.memory_writes, view_addresses: l.view_addresses,

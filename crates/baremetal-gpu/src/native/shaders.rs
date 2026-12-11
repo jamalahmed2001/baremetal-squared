@@ -66,13 +66,60 @@ pub(super) fn sample_mask_on() -> bool {
     *ON.get_or_init(|| baremetal_core::switches::SAMPLE_MASK.on())
 }
 
+/// `BAREMETAL_HW_RT=1`/`safe`/`2`/`vrt1`/`3`: GPURT loops lower through DXIL `RayQuery` and Metal
+/// binds a TLAS (`HostShader::uses_hw_rt`). Off by default.
+#[cfg(target_os = "macos")]
+pub(crate) fn hw_rt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = super::hw_rt::enabled();
+        if on {
+            let mode = if super::hw_rt::vrt1_mode() {
+                "vrt1"
+            } else if super::hw_rt::safe_mode() {
+                "safe"
+            } else {
+                "1"
+            };
+            tracing::info!(
+                mode,
+                "BAREMETAL_HW_RT={mode}: GPURT RayQuery lowering active; Metal binds a TLAS"
+            );
+        }
+        on
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn hw_rt() -> bool {
+    false
+}
+
+/// Distinct shader-cache tag for `BAREMETAL_HW_RT` (`hw_rt=0` / `1` / `safe` / `vrt1`).
+#[cfg(target_os = "macos")]
+pub(crate) fn hw_rt_cache_tag() -> &'static str {
+    if !super::hw_rt::enabled() {
+        return "hw_rt=0";
+    }
+    if super::hw_rt::vrt1_mode() {
+        return "hw_rt=vrt1";
+    }
+    baremetal_shader::emit::hw_rt_cache_tag(true, super::hw_rt::safe_mode())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn hw_rt_cache_tag() -> &'static str {
+    "hw_rt=0"
+}
+
 /// The translation settings of the native host.
 pub fn options() -> Options {
     Options {
         wave32_host: true,
         volume_uav_range: baremetal_core::switch_on!(baremetal_core::switches::VOLUME_UAV_RANGE),
         zero_copy_memory: true,
-        bvh_no_hit: !builder_runs(),
+        bvh_no_hit: !builder_runs() && !hw_rt(),
+        hw_rt: hw_rt(),
         shadow_occlusion: baremetal_core::switches::SHADER_SHADOW_OCCLUSION.on(),
         particle_local_waves: baremetal_core::switches::SHADER_PARTICLE_LOCAL_WAVES.on(),
         no_if_convert: baremetal_core::env_on("BAREMETAL_NO_IF_CONVERT"),
@@ -243,7 +290,14 @@ fn translate_cached_on_miss(
         baremetal_shader::emit::translate_with(c, o).map_err(|e| e.to_string())
     };
     #[cfg(target_os = "macos")]
-    return crate::shader_cache::native_shader(container, &format!("{o:?}"), translate);
+    {
+        let key = if o.hw_rt {
+            format!("{o:?} {}", hw_rt_cache_tag())
+        } else {
+            format!("{o:?}")
+        };
+        return crate::shader_cache::native_shader(container, &key, translate);
+    }
     #[cfg(not(target_os = "macos"))]
     return translate(container);
 }
@@ -468,12 +522,13 @@ fn compute_key(shader: &HostShader) -> [u8; 32] {
         heap,
         heap_writes,
         view_marks,
+        uses_hw_rt,
         splits,
         table_entries,
     } = shader;
     let mut h = blake3::Hasher::new();
     h.update(dxil);
-    h.update(format!("{stage:?} {user_data:?} {samplers:?} {static_samplers:?} {root_cbvs:?} {root_srvs:?} {root_uavs:?} {memory} {memory_writes} {view_addresses} {sampler_words} {heap} {heap_writes} {view_marks} {splits:?} {table_entries:?}").as_bytes());
+    h.update(format!("{stage:?} {user_data:?} {samplers:?} {static_samplers:?} {root_cbvs:?} {root_srvs:?} {root_uavs:?} {memory} {memory_writes} {view_addresses} {sampler_words} {heap} {heap_writes} {view_marks} {uses_hw_rt} {splits:?} {table_entries:?}").as_bytes());
     *h.finalize().as_bytes()
 }
 

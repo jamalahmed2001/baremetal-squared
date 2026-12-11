@@ -825,6 +825,7 @@ pub(crate) fn run_parallel_render_slices(
                     targetless,
                     set_on_queue,
                     dedup,
+                    None,
                     |_| {},
                     || uses += 1,
                 );
@@ -852,6 +853,7 @@ pub(crate) fn run_parallel_render_slices(
             targetless,
             set_on_queue,
             dedup,
+            None,
             |_| {},
             || uses += 1,
         );
@@ -1010,6 +1012,8 @@ mod tests {
                 .unwrap(),
             None,
             true,
+            false,
+            None,
         );
 
         let queue = metal.create_queue().unwrap();
@@ -1594,6 +1598,8 @@ mod tests {
                 .unwrap(),
             None,
             true,
+            false,
+            None,
         );
 
         let queue = metal.create_queue().unwrap();

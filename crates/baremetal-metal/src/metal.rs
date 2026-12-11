@@ -94,6 +94,8 @@ pub struct Metal {
     pub(crate) metalfx: std::cell::RefCell<crate::gfx::metalfx_check::Check>,
     /// `BAREMETAL_UPSCALER=9`'s MetalFX scaler (#745).
     pub(crate) metalfx_upscale: std::cell::RefCell<crate::gfx::metalfx_upscale::Upscale>,
+    /// `BAREMETAL_BVH_METAL_AS=1|check` acceleration-structure cache (#745 E3.1).
+    pub(crate) bvh_metal: std::cell::RefCell<crate::bvh_metal::BvhMetalCache>,
     pub(crate) pipe_names: std::cell::RefCell<std::collections::HashMap<usize, String>>,
     /// `BAREMETAL_PASS_TIMING=1`: GPU time per pass (`pass_timing.rs`).
     pub(crate) pass_timing: Option<crate::pass_timing::PassTiming>,
@@ -513,6 +515,10 @@ pub struct Pipeline(
     pub(crate) Option<crate::gfx::StaticSamplers>,
     /// Whether the converter checks accesses against the buffer descriptor's length.
     pub(crate) bool,
+    /// Hardware RayQuery path: encoder patches TLAS `gpuResourceID` + `useResource`.
+    pub(crate) bool,
+    /// Byte offset of `USER_HW_RT_TLAS` in the root argument block.
+    pub(crate) Option<u32>,
 );
 
 /// A wrapped range of title memory.
@@ -556,6 +562,16 @@ impl Drop for Buffer {
 }
 
 impl Buffer {
+    /// Title-memory base this buffer wraps (for byte-offset from a resolved pointer).
+    pub fn title_base(&self) -> *const u8 {
+        self.base
+    }
+
+    /// Underlying Metal buffer for acceleration-structure geometry.
+    pub fn metal_buffer(&self) -> &ProtocolObject<dyn MTLBuffer> {
+        &self.buf
+    }
+
     #[inline]
     pub(crate) fn is_resident(&self) -> bool {
         self.is_resident.load(Ordering::Relaxed)
@@ -742,6 +758,7 @@ impl Metal {
             ambient: std::cell::RefCell::new(ambient),
             metalfx: Default::default(),
             metalfx_upscale: Default::default(),
+            bvh_metal: Default::default(),
             pipe_names: Default::default(),
             pass_timing,
             samples: Default::default(),
@@ -1482,7 +1499,13 @@ impl ComputeBackend for Metal {
     }
 
     fn create_compute_pipeline(&self, dxil: &[u8]) -> Result<Pipeline, String> {
-        Ok(Pipeline(self.compiler()?.compute(dxil, None)?, self.static_samplers(None)?, false))
+        Ok(Pipeline(
+            self.compiler()?.compute(dxil, None)?,
+            self.static_samplers(None)?,
+            false,
+            false,
+            None,
+        ))
     }
 
     fn create_compute_pipeline_with(
@@ -1490,7 +1513,13 @@ impl ComputeBackend for Metal {
         dxil: &[u8],
         layout: &RootLayout,
     ) -> Result<Pipeline, String> {
-        Ok(Pipeline(self.compiler()?.compute(dxil, Some(layout))?, self.static_samplers(Some(layout))?, layout.bounds_checked))
+        Ok(Pipeline(
+            self.compiler()?.compute(dxil, Some(layout))?,
+            self.static_samplers(Some(layout))?,
+            layout.bounds_checked,
+            layout.uses_hw_rt,
+            layout.tlas_root_offset,
+        ))
     }
 
     /// Converted and compiled on a `pipeline-compile` thread, so pipelines put off past `wait`
@@ -1505,7 +1534,16 @@ impl ComputeBackend for Metal {
             let (compiler, dxil, layout) = (self.compiler()?, dxil.to_vec(), layout.cloned());
             Ok(move || compiler.compute(&dxil, layout.as_ref()))
         })?;
-        made.map(|state| Ok(Pipeline(state?, self.static_samplers(layout)?, layout.is_some_and(|l| l.bounds_checked)))).transpose()
+        made.map(|state| {
+            Ok(Pipeline(
+                state?,
+                self.static_samplers(layout)?,
+                layout.is_some_and(|l| l.bounds_checked),
+                layout.is_some_and(|l| l.uses_hw_rt),
+                layout.and_then(|l| l.tlas_root_offset),
+            ))
+        })
+        .transpose()
     }
 
     fn submit(&self, queue: &Queue, work: &Submission<'_, Self>) -> Result<(), String> {

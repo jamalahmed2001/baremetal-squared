@@ -226,6 +226,7 @@ fn lowered(
     let shader = HostShader {
         splits: Vec::new(),
         table_entries: l.table_entries,
+        uses_hw_rt: false,
         stage: HwStage::Cs,
         dxil: l.dxil,
         user_data: l.user_data,
@@ -476,6 +477,7 @@ fn root_views_read_their_copy_and_zeros_past_it() {
     let shader = HostShader {
         splits: Vec::new(),
         table_entries: l.table_entries,
+        uses_hw_rt: false,
         stage: HwStage::Cs,
         dxil: l.dxil,
         user_data: l.user_data,
@@ -623,6 +625,7 @@ fn writes_through_views_mark_their_pages() {
     let shader = HostShader {
         splits: Vec::new(),
         table_entries: l.table_entries,
+        uses_hw_rt: false,
         stage: HwStage::Cs,
         dxil: l.dxil,
         user_data: l.user_data,
@@ -768,6 +771,7 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
     let shader = HostShader {
         splits: Vec::new(),
         table_entries: l.table_entries,
+        uses_hw_rt: false,
         stage: HwStage::Cs,
         dxil: l.dxil,
         user_data: l.user_data,

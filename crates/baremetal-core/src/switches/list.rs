@@ -201,6 +201,10 @@ super::switches! {
         "Fast buffer path in the host-lock pass and the Metal heap; 0 restores the old path";
     BVH_BUILDER: Bool = "off", Gpu, Experimental, Number,
         "Runs the title's ray-tracing structure builder, its atomics fenced (#920); off, ray tests use the empty scene fallback";
+    BVH_METAL_AS: Enum = "off", Metal, Experimental, Value,
+        "1: rebuild supported BVH snapshots in Metal; check: also validate bounds (#745; review by 2026-12-16)", requires BVH_BUILDER;
+    HW_RT: Enum = "off", Gpu, Experimental, Value,
+        "0: off; safe/2: lift visibility BVH walks with DXIL RayQuery; 1/vrt1/3: GPURT RayQuery / VRT1 (part of shader cache key)";
     CLOCK_SLOW: Float = "1.0", Gpu, Diagnostic, Value,
         "Guest clock rate, for example 0.25 for quarter speed; a non-number or a value <= 0 keeps 1.0";
     CLOCK_SLOW_AFTER: Float = "0", Gpu, Diagnostic, Value,

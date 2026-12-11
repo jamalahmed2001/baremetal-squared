@@ -851,6 +851,10 @@ pub struct Binding {
     /// attributes (`state::rect_strip`): its draws are four-vertex strip instances, a rectangle
     /// each, as a guessed pipeline's rectangles are.
     pub rect_strip: bool,
+    /// Hardware RayQuery path (`HostShader::uses_hw_rt` under `BAREMETAL_HW_RT=1`).
+    pub uses_hw_rt: bool,
+    /// Byte offset of [`baremetal_shader::emit::USER_HW_RT_TLAS`] in the root argument block.
+    pub tlas_root_offset: Option<u32>,
     /// Whether the shader writes to any buffer UAV (root UAV or heap/table raw, structured, or
     /// typed buffer UAV — excluding texture UAVs which Metal hardware bounds-checks natively).
     pub has_buffer_uav: bool,
@@ -890,6 +894,8 @@ impl Default for Binding {
             split_mesh: false,
             name: Rc::from(""),
             rect_strip: false,
+            uses_hw_rt: false,
+            tlas_root_offset: None,
             has_buffer_uav: false,
             bake_buf_masks: None,
             bake_meta_cache: BakeMetaCell::default(),
@@ -1217,6 +1223,10 @@ impl Binding {
             split_mesh: false,
             name: "".into(),
             rect_strip: false,
+            uses_hw_rt: shader.uses_hw_rt,
+            tlas_root_offset: shader.uses_hw_rt.then_some(
+                baremetal_shader::emit::USER_HW_RT_TLAS.saturating_mul(4),
+            ),
             has_buffer_uav: info.has_buffer_uav || !shader.root_uavs.is_empty(),
             bake_buf_masks: info.bake_buf_masks,
             bake_meta_cache: BakeMetaCell::default(),
@@ -1269,10 +1279,12 @@ impl Binding {
                 space: MEMORY_SPACE,
             });
         }
-        (!params.is_empty() || !self.static_samplers.is_empty()).then(|| RootLayout {
+        (!params.is_empty() || !self.static_samplers.is_empty() || self.uses_hw_rt).then(|| RootLayout {
             params,
             bounds_checked: self.needs_bounds_check(),
             static_samplers: self.static_samplers.clone(),
+            uses_hw_rt: self.uses_hw_rt,
+            tlas_root_offset: self.tlas_root_offset,
         })
     }
 

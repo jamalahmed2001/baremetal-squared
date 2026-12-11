@@ -18,6 +18,7 @@ pub mod native;
 pub mod range;
 #[cfg(test)]
 mod range_tests;
+pub mod rays;
 pub mod resource;
 pub mod structure;
 

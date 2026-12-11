@@ -12,6 +12,9 @@ baremetal-core.workspace = true
 thiserror.workspace = true
 miniz_oxide.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [features]
 # Host D3D12 pipeline checks (`emit::host`).
 host = ["dep:windows"]

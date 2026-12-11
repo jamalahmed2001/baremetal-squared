@@ -180,6 +180,8 @@ impl LoaderLock {
 fn note(dll: &TitleDll) {
     println!("title dll      {} at {:#x}", dll.name, dll.image.base());
     baremetal_hle::runtime::set_image_path(dll.image.base(), &dll.path);
+    #[cfg(target_os = "macos")]
+    baremetal_hle::modules::bvh_builder::observe(&dll.name, &dll.image);
 }
 
 /// `LoadLibrary` of a title DLL nothing imported (or that an import did not
@@ -199,7 +201,11 @@ fn load_late(
             return Ok(Some(base));
         }
         let new = dll::map_title_dll(file, title_dir, &title_dll)?;
-        let resolver = WithTitleDlls { inner: hle };
+        let with_dlls = WithTitleDlls { inner: hle };
+        #[cfg(target_os = "macos")]
+        let resolver = baremetal_hle::modules::bvh_builder::Intercept(&with_dlls);
+        #[cfg(not(target_os = "macos"))]
+        let resolver = with_dlls;
         // Every unit first: a refused one (lifted from another build) must leave no name behind, or the
         // next `LoadLibrary` would find it and report a DLL that was never bound or started.
         for d in &new {
@@ -328,7 +334,11 @@ pub fn run(
         note(d);
         crate::native_arch::attach(&d.name, &d.image)?;
     }
-    let chain = WithTitleDlls { inner: resolver };
+    let with_dlls = WithTitleDlls { inner: resolver };
+    #[cfg(target_os = "macos")]
+    let chain = baremetal_hle::modules::bvh_builder::Intercept(&with_dlls);
+    #[cfg(not(target_os = "macos"))]
+    let chain = with_dlls;
     let mut stubbed_from = Vec::new();
     let binding = totals_clock();
     for d in &dlls {

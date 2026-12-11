@@ -10,6 +10,8 @@ use crate::frame_time::{self, Metric, Timer};
 use crate::metal::{Buffer, Metal, Queue};
 use crate::resources::*;
 
+pub use crate::bvh_metal::{BvhMetalCache, Fallback as BvhMetalFallback};
+
 pub(crate) mod ambient;
 pub(crate) mod metalfx_check;
 pub mod metalfx_upscale;
@@ -371,7 +373,7 @@ pub struct Heap {
     contents: NonNull<[u64; 3]>,
     gpu_address: u64,
     kind: HeapKind,
-    count: usize,
+    pub(crate) count: usize,
     guest: guest::HeapState,
     trace_mirrors: bool,
     fast_buffers: bool,
@@ -490,8 +492,13 @@ pub struct Descriptor {
 
 impl Heap {
     #[inline]
-    fn buf(&self) -> &Retained<ProtocolObject<dyn MTLBuffer>> {
+    pub(crate) fn buf(&self) -> &Retained<ProtocolObject<dyn MTLBuffer>> {
         self.buf.as_ref().expect("live heap")
+    }
+
+    #[inline]
+    pub fn count(&self) -> usize {
+        self.count
     }
 
     #[inline]
@@ -1188,6 +1195,10 @@ pub struct RenderPipeline {
     /// Each stage's static samplers, which the stage's argument buffer points at.
     vs_static: Option<StaticSamplers>,
     ps_static: Option<StaticSamplers>,
+    /// Hardware RayQuery path (`BAREMETAL_HW_RT=1`).
+    uses_hw_rt: bool,
+    /// Byte offset of `USER_HW_RT_TLAS` in the root argument block.
+    tlas_root_offset: Option<u32>,
 }
 
 /// One shader stage's static samplers, as Apple's converter reads them: not built into the
@@ -1905,12 +1916,19 @@ impl Metal {
         }
     }
 
-    /// A descriptor heap whose entry ownership is dense arrays (`dense`) or the reference maps.
+    /// Descriptor heap; Resource heaps keep VRT1_HEADER_COUNT extra slots at `count` for HW-RT IR AS entries.
     fn create_heap_as(&self, kind: HeapKind, count: usize, dense: bool) -> Result<Heap, String> {
         self.let_go_of_done();
+        let slots = if kind == HeapKind::Resource {
+            count
+                .checked_add(crate::bvh_metal::VRT1_HEADER_COUNT)
+                .ok_or("descriptor heap too large")?
+        } else {
+            count
+        };
         let buf = self
             .dev
-            .newBufferWithLength_options(count * ENTRY, MTLResourceOptions::StorageModeShared)
+            .newBufferWithLength_options(slots * ENTRY, MTLResourceOptions::StorageModeShared)
             .ok_or("descriptor heap allocation failed")?;
         let set = if self.residency_sets {
             let d = MTLResidencySetDescriptor::new();
@@ -2262,6 +2280,112 @@ impl Metal {
         }))
     }
 
+    /// Reserved heap slot ← IR AS header entry; `USER_HW_RT_TLAS` ← that slot index.
+    fn patch_hw_rt_ir_header(
+        &self,
+        resource_heap: Option<&Heap>,
+        root_scratch: &mut Vec<u8>,
+        tlas_root_offset: u32,
+        header_va: u64,
+    ) -> Option<u32> {
+        let heap = resource_heap?;
+        let slot = heap.count();
+        let buf = heap.buf();
+        if buf.length() < (slot + 1) * ENTRY {
+            return None;
+        }
+        // SAFETY: reserved slot past game `count`; CPU-writable shared heap buffer.
+        unsafe {
+            let p = buf.contents().as_ptr().cast::<u64>().add(slot * (ENTRY / 8));
+            p.write(header_va);
+            p.add(1).write(0);
+            p.add(2).write(0);
+        }
+        let offset = tlas_root_offset as usize;
+        if root_scratch.len() < offset + 4 {
+            root_scratch.resize(offset + 4, 0);
+        }
+        let index = slot as u32;
+        root_scratch[offset..offset + 4].copy_from_slice(&index.to_le_bytes());
+        Some(index)
+    }
+
+    /// Reserved heap slots ← nine VRT1 IR AS header entries (0=empty, 1..=8=live); `USER_HW_RT_TLAS` ← base slot.
+    fn patch_hw_rt_vrt1_headers(
+        &self,
+        resource_heap: Option<&Heap>,
+        root_scratch: &mut Vec<u8>,
+        tlas_root_offset: u32,
+        header_vas: &[u64; crate::bvh_metal::VRT1_HEADER_COUNT],
+    ) -> Option<u32> {
+        let heap = resource_heap?;
+        let base_slot = heap.count();
+        let buf = heap.buf();
+        if buf.length() < (base_slot + header_vas.len()) * ENTRY {
+            return None;
+        }
+        // SAFETY: reserved slots past game `count`; CPU-writable shared heap buffer.
+        unsafe {
+            let base = buf.contents().as_ptr().cast::<u64>();
+            for (i, &va) in header_vas.iter().enumerate() {
+                let p = base.add((base_slot + i) * (ENTRY / 8));
+                p.write(va);
+                p.add(1).write(0);
+                p.add(2).write(0);
+            }
+        }
+        let offset = tlas_root_offset as usize;
+        if root_scratch.len() < offset + 4 {
+            root_scratch.resize(offset + 4, 0);
+        }
+        let index = base_slot as u32;
+        root_scratch[offset..offset + 4].copy_from_slice(&index.to_le_bytes());
+        Some(index)
+    }
+
+    /// GPU-side wait for AS builds committed on `BvhMetalCache::build_queue` (zero CPU stall).
+    fn encode_hw_rt_build_wait(&self, cb: &ProtocolObject<dyn MTLCommandBuffer>) {
+        if let Some((event, val)) = self.hw_rt_sync_event()
+            && val > 0
+        {
+            cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*event), val);
+        }
+    }
+
+    fn use_hw_rt_tlas_compute(
+        &self,
+        e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        resource_heap: Option<&Heap>,
+        root_scratch: &mut Vec<u8>,
+        tlas_root_offset: u32,
+    ) {
+        if let Some((tlases, children, headers, header_vas)) = self.hw_rt_vrt1_bind() {
+            let _ = self.patch_hw_rt_vrt1_headers(
+                resource_heap,
+                root_scratch,
+                tlas_root_offset,
+                &header_vas,
+            );
+            e.useResource_usage(ProtocolObject::from_ref(&*headers), MTLResourceUsage::Read);
+            for tlas in &tlases {
+                e.useResource_usage(ProtocolObject::from_ref(&**tlas), MTLResourceUsage::Read);
+            }
+            for child in &children {
+                e.useResource_usage(ProtocolObject::from_ref(&**child), MTLResourceUsage::Read);
+            }
+            return;
+        }
+        let Some((tlas, children, header, header_va)) = self.hw_rt_tlas_bind() else {
+            return;
+        };
+        let _ = self.patch_hw_rt_ir_header(resource_heap, root_scratch, tlas_root_offset, header_va);
+        e.useResource_usage(ProtocolObject::from_ref(&*header), MTLResourceUsage::Read);
+        e.useResource_usage(ProtocolObject::from_ref(&*tlas), MTLResourceUsage::Read);
+        for child in &children {
+            e.useResource_usage(ProtocolObject::from_ref(&**child), MTLResourceUsage::Read);
+        }
+    }
+
     #[cfg(test)]
     fn bind_root_compute(
         &self,
@@ -2273,7 +2397,18 @@ impl Metal {
         bound_static: &mut Option<usize>,
         held: &mut Held,
     ) {
-        bind_root_compute_into(e, root, heaps, statics, bound_heaps, bound_static, held);
+        bind_root_compute_into(
+            e,
+            root,
+            heaps,
+            statics,
+            Some(self),
+            false,
+            None,
+            bound_heaps,
+            bound_static,
+            held,
+        );
     }
 }
 
@@ -3862,6 +3997,8 @@ impl RenderPipeline {
             object_static: None,
             vs_static: None,
             ps_static: None,
+            uses_hw_rt: false,
+            tlas_root_offset: None,
         }
     }
 
@@ -4185,6 +4322,15 @@ impl Metal {
             // Metal has no mode for both: such a pipeline's draws are not encoded.
             Cull::All => None,
         };
+        let vs_layout = d.mesh.as_ref().map_or(d.vs_layout, |m| m.layout);
+        let uses_hw_rt = [vs_layout, d.ps_layout]
+            .into_iter()
+            .flatten()
+            .any(|l| l.uses_hw_rt);
+        let tlas_root_offset = [vs_layout, d.ps_layout]
+            .into_iter()
+            .flatten()
+            .find_map(|l| l.tlas_root_offset);
         Ok(RenderPipeline {
             pso,
             depth,
@@ -4194,7 +4340,7 @@ impl Metal {
             // (A mesh pipeline is not given the pass's sample count: it stays a pipeline with targets.)
             targetless: d.mesh.is_none() && d.color.is_empty() && d.depth.is_none(),
             mesh,
-            vs_static: self.static_samplers(d.mesh.as_ref().map_or(d.vs_layout, |m| m.layout))?,
+            vs_static: self.static_samplers(vs_layout)?,
             object_static: match d.mesh.as_ref().filter(|m| m.amplification.is_some()) {
                 Some(m) => self.static_samplers(m.amplification_layout)?,
                 None => None,
@@ -4204,6 +4350,8 @@ impl Metal {
             } else {
                 None
             },
+            uses_hw_rt,
+            tlas_root_offset,
         })
     }
 }
@@ -6279,6 +6427,14 @@ impl Metal {
         } else {
             MTLDispatchType::Serial
         };
+        for pass in passes {
+            if let Pass::Compute(dispatches) = pass
+                && dispatches.iter().any(|d| d.pipeline.3)
+            {
+                self.encode_hw_rt_build_wait(cb);
+                break;
+            }
+        }
         let e = Encoding(
             cb.computeCommandEncoderWithDispatchType(dispatch_type)
                 .ok_or("no compute encoder")?,
@@ -6356,6 +6512,10 @@ impl Metal {
             compute_dependencies::plan(self, &mut planned.active);
         }
         let active = &planned.active;
+        // Cross-queue: AS builds land on `build_queue`; wait before opening the HW-RT encoder.
+        if shared.is_none() && active.iter().any(|(d, _)| d.pipeline.3) {
+            self.encode_hw_rt_build_wait(cb);
+        }
         let pass_buffer_only = barriers_enabled
             && !matches!(mode, Mode::Off)
             && active.iter().all(|(d, _)| d.heap_access.buffer_only);
@@ -6419,6 +6579,7 @@ impl Metal {
             batch_gates,
             set_on_queue,
             encode_dedup(),
+            Some(self),
             gate_out.as_ref().map(|(g, off)| (&**g, *off)),
             |op| match op {
                 ComputeGateOp::Batch(recs, out) => {
@@ -6591,6 +6752,9 @@ impl Metal {
         order: Ordering<'_>,
         attached_heaps: &mut Vec<*const Heap>,
     ) -> Result<(), String> {
+        if rp.draws.iter().any(|d| d.pipeline.uses_hw_rt) {
+            self.encode_hw_rt_build_wait(cb);
+        }
         let Some((desc, rt_size, targetless)) = prepare_render_pass_desc(&self.dev, rp, true)? else {
             return Ok(());
         };
@@ -6699,6 +6863,7 @@ impl Metal {
             targetless,
             set_on_queue,
             encode_dedup(),
+            Some(self),
             |heaps| {
                 for h in [heaps.resource, heaps.sampler].into_iter().flatten() {
                     self.use_heap_cb(h, attached_heaps, |set| cb.useResidencySet(set));
@@ -6792,22 +6957,47 @@ fn bind_root_compute_into(
     root: &RootArgs,
     heaps: &Heaps<'_, Metal>,
     statics: Option<&StaticSamplers>,
+    metal: Option<&Metal>,
+    uses_hw_rt: bool,
+    tlas_root_offset: Option<u32>,
     bound_heaps: &mut [Option<usize>; 2],
     bound_static: &mut Option<usize>,
     held: &mut Held,
 ) {
-    StaticSamplers::with_args(statics, &root.0, |root| {
-        if !root.is_empty() && held.args_changed(0, root) {
-            // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
-            unsafe {
-                e.setBytes_length_atIndex(
-                    NonNull::new(root.as_ptr().cast_mut().cast()).unwrap(),
-                    root.len(),
-                    ARGUMENT_BUFFER,
-                )
-            };
-        }
-    });
+    let hw_rt = uses_hw_rt
+        .then_some(tlas_root_offset)
+        .flatten()
+        .filter(|_| metal.is_some());
+    if let (Some(offset), Some(metal)) = (hw_rt, metal) {
+        // HW-RT always rebuilds bytes so the IR AS heap index lands before setBytes.
+        StaticSamplers::with_args(statics, &root.0, |root| {
+            let mut scratch = root.to_vec();
+            metal.use_hw_rt_tlas_compute(e, heaps.resource, &mut scratch, offset);
+            if !scratch.is_empty() {
+                // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
+                unsafe {
+                    e.setBytes_length_atIndex(
+                        NonNull::new(scratch.as_ptr().cast_mut().cast()).unwrap(),
+                        scratch.len(),
+                        ARGUMENT_BUFFER,
+                    )
+                };
+            }
+        });
+    } else {
+        StaticSamplers::with_args(statics, &root.0, |root| {
+            if !root.is_empty() && held.args_changed(0, root) {
+                // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
+                unsafe {
+                    e.setBytes_length_atIndex(
+                        NonNull::new(root.as_ptr().cast_mut().cast()).unwrap(),
+                        root.len(),
+                        ARGUMENT_BUFFER,
+                    )
+                };
+            }
+        });
+    }
     if let Some(t) = StaticSamplers::table(statics) {
         let need = if held.on {
             held.use_changed(t, MTLResourceUsage::Read.0, 0)
@@ -6841,6 +7031,7 @@ fn bind_root_render_into(
     e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     d: &Draw<'_, Metal>,
     sent: &mut SentRender,
+    metal: Option<&Metal>,
 ) {
     let (root, heaps, pipeline) = (&d.root, &d.heaps, d.pipeline);
     let mesh = pipeline.mesh.as_ref();
@@ -6922,6 +7113,81 @@ fn bind_root_render_into(
             }
         }
     }
+    if pipeline.uses_hw_rt
+        && let Some(offset) = pipeline.tlas_root_offset
+        && let Some(metal) = metal
+    {
+        let stages = producer_stages(mesh) | MTLRenderStages::Fragment;
+        if let Some((tlases, children, headers, header_vas)) = metal.hw_rt_vrt1_bind() {
+            let mut scratch = fragment.0.clone();
+            if metal
+                .patch_hw_rt_vrt1_headers(heaps.resource, &mut scratch, offset, &header_vas)
+                .is_some()
+                && !scratch.is_empty()
+            {
+                // SAFETY: setBytes copies before returning.
+                unsafe {
+                    e.setFragmentBytes_length_atIndex(
+                        NonNull::new(scratch.as_ptr().cast_mut().cast()).unwrap(),
+                        scratch.len(),
+                        ARGUMENT_BUFFER,
+                    );
+                }
+            }
+            e.useResource_usage_stages(
+                ProtocolObject::from_ref(&*headers),
+                MTLResourceUsage::Read,
+                stages,
+            );
+            for tlas in &tlases {
+                e.useResource_usage_stages(
+                    ProtocolObject::from_ref(&**tlas),
+                    MTLResourceUsage::Read,
+                    stages,
+                );
+            }
+            for child in &children {
+                e.useResource_usage_stages(
+                    ProtocolObject::from_ref(&**child),
+                    MTLResourceUsage::Read,
+                    stages,
+                );
+            }
+        } else if let Some((tlas, children, header, header_va)) = metal.hw_rt_tlas_bind() {
+            let mut scratch = fragment.0.clone();
+            if metal
+                .patch_hw_rt_ir_header(heaps.resource, &mut scratch, offset, header_va)
+                .is_some()
+                && !scratch.is_empty()
+            {
+                // SAFETY: setBytes copies before returning.
+                unsafe {
+                    e.setFragmentBytes_length_atIndex(
+                        NonNull::new(scratch.as_ptr().cast_mut().cast()).unwrap(),
+                        scratch.len(),
+                        ARGUMENT_BUFFER,
+                    );
+                }
+            }
+            e.useResource_usage_stages(
+                ProtocolObject::from_ref(&*header),
+                MTLResourceUsage::Read,
+                stages,
+            );
+            e.useResource_usage_stages(
+                ProtocolObject::from_ref(&*tlas),
+                MTLResourceUsage::Read,
+                stages,
+            );
+            for child in &children {
+                e.useResource_usage_stages(
+                    ProtocolObject::from_ref(&**child),
+                    MTLResourceUsage::Read,
+                    stages,
+                );
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6935,6 +7201,7 @@ pub(crate) fn encode_render_draws_slice(
     targetless: bool,
     set_on_queue: bool,
     dedup: bool,
+    metal: Option<&Metal>,
     mut on_heaps: impl FnMut(&Heaps<'_, Metal>),
     mut on_use_resource: impl FnMut(),
 ) -> Result<(), String> {
@@ -7087,7 +7354,7 @@ pub(crate) fn encode_render_draws_slice(
         if set_if_changed(&mut sent.scissor, scissor) {
             e.setScissorRect(scissor);
         }
-        bind_root_render_into(e, d, &mut sent);
+        bind_root_render_into(e, d, &mut sent, metal);
         let producer = producer_stages(d.pipeline.mesh.as_ref());
         for b in d.resources.iter().filter(|b| names(b)) {
             let (r, stages) = (
@@ -7887,6 +8154,8 @@ mod render_target_tests {
             object_static: None,
             vs_static: None,
             ps_static: None,
+            uses_hw_rt: false,
+            tlas_root_offset: None,
         }
     }
 
