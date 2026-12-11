@@ -61,10 +61,91 @@ pub(crate) type TextureObject = Retained<ProtocolObject<dyn MTLTexture>>;
 type HeapRef = (Res, Option<TextureObject>);
 type TextureViewKey = (usize, usize, usize, usize, usize, usize, [u8; 4]);
 
-const BUFFER_VIEWS: usize = 8192;
+// Count + virtual-byte caps: each MTLTextureBuffer still adds width*elem_bytes to
+// currentAllocatedSize (aliases parent). Random eviction under 8192 let cold ring views pin ~80 GB.
+const BUFFER_VIEWS: usize = 2048;
+const BUFFER_VIEW_BYTES: usize = 128 << 20;
 const TEXTURE_VIEWS: usize = 64;
 const RETIRED_OBJECTS: usize = 512;
 type RawRes = NonNull<ProtocolObject<dyn MTLResource>>;
+type TexbufKey = (usize, usize, usize, bool);
+
+/// LRU + byte-budget cache for [`Buffer::views`]. Evictions go through `keep_texbuf_until_done`.
+#[derive(Default)]
+pub(crate) struct TexbufViewCache {
+    map: FastMap<TexbufKey, CachedTexbuf>,
+    clock: u64,
+    bytes: usize,
+}
+
+struct CachedTexbuf {
+    tex: TextureObject,
+    touch: u64,
+    bytes: usize,
+}
+
+impl TexbufViewCache {
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.map.clear();
+        self.bytes = 0;
+    }
+
+    fn contains_exact(&self, key: &TexbufKey) -> bool {
+        self.map.contains_key(key)
+    }
+
+    fn peek(&self, key: &TexbufKey) -> Option<TextureObject> {
+        self.map.get(key).map(|e| e.tex.clone())
+    }
+
+    fn touch(&mut self, key: &TexbufKey) -> Option<TextureObject> {
+        let entry = self.map.get_mut(key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.touch = self.clock;
+        Some(entry.tex.clone())
+    }
+
+    fn insert(&mut self, key: TexbufKey, tex: TextureObject, bytes: usize) -> Vec<TextureObject> {
+        let mut evicted = Vec::new();
+        if let Some(old) = self.map.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+            evicted.push(old.tex);
+        }
+        while !self.map.is_empty()
+            && (self.map.len() >= BUFFER_VIEWS || self.bytes.saturating_add(bytes) > BUFFER_VIEW_BYTES)
+        {
+            let victim = self
+                .map
+                .iter()
+                .min_by_key(|(_, v)| v.touch)
+                .map(|(k, _)| *k);
+            let Some(k) = victim else { break };
+            if let Some(old) = self.map.remove(&k) {
+                self.bytes = self.bytes.saturating_sub(old.bytes);
+                evicted.push(old.tex);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.map.insert(
+            key,
+            CachedTexbuf {
+                tex,
+                touch: self.clock,
+                bytes,
+            },
+        );
+        evicted
+    }
+}
 
 /// The stage bits [`use_heaps_encoder`] and [`emit_scoped_ranges`] pass a batch with.
 const STAGE_BIT_VERTEX: u8 = 1;
@@ -416,6 +497,9 @@ pub struct Heap {
 
 pub(crate) struct KeptEntry {
     mark: u64,
+    /// When set, also wait for [`encode_retire_idle`] so a packet sitting in the encode-worker
+    /// channel before `ENQUEUED_SEQ` advances cannot race past texbuf-view retirement.
+    require_encode_idle: bool,
     resources: Vec<Res>,
     views: Vec<TextureObject>,
     heaps: Vec<RetiredHeap>,
@@ -725,6 +809,7 @@ impl Drop for Heap {
                 Some(entry) if entry.mark == mark => entry.heaps.push(retired),
                 _ => kept.push_back(KeptEntry {
                     mark,
+                    require_encode_idle: false,
                     resources: Vec::new(),
                     views: Vec::new(),
                     heaps: vec![retired],
@@ -3129,11 +3214,11 @@ impl ResourceBackend for Metal {
             false => (start, skip, width),
         };
         // Keyed by the texture's own start: views that share a unit and a width share a texture.
-        let key = (start, width, pf.0, writable);
+        let key = (start, width, pf.0 as usize, writable);
         let mut views = buffer.views.borrow_mut();
-        let (tex, evicted) = if let Some(tex) = views.get(&key) {
+        let (tex, evicted) = if let Some(tex) = views.touch(&key) {
             frame_time::count(Metric::TexbufCached, 1);
-            (tex.clone(), None)
+            (tex, Vec::new())
         } else {
             let _texbuf = Timer::new(Metric::Texbuf);
             // Drain ObjC temps from descriptor + view creation; a long remirror thread has no pool.
@@ -3159,20 +3244,16 @@ impl ResourceBackend for Metal {
                 return false;
             };
             frame_time::count(Metric::TexbufMade, 1);
-            // One eviction, never clear-all: clear-all remade every hot key while keep_until_done
-            // still held the old views (RTGI: metal_mb → 74.7 GB). Hold the evicted view until
-            // in-flight work finishes — dropping it here while a CB still names it faults the GPU.
-            let evicted = if views.len() >= BUFFER_VIEWS {
-                views.keys().next().copied().and_then(|old| views.remove(&old))
-            } else {
-                None
-            };
-            views.insert(key, tex.clone());
+            // LRU + count/byte budget: never clear-all (that remade every hot key while
+            // keep_until_done still held old views — RTGI metal_mb → 74.7 GB). Evicted views stay
+            // alive until encode-worker packets and in-flight CBs finish.
+            let view_bytes = width.saturating_mul(elem_bytes);
+            let evicted = views.insert(key, tex.clone(), view_bytes);
             (tex, evicted)
         };
         drop(views);
-        if let Some(old) = evicted {
-            self.keep_until_done(Vec::new(), vec![old]);
+        if !evicted.is_empty() {
+            self.keep_texbuf_until_done(evicted);
         }
         let gpu = self.gpu_address(buffer, title);
         let tex_id = resource_id(tex.gpuResourceID());
@@ -5430,7 +5511,33 @@ impl Metal {
             }
             _ => kept.push_back(KeptEntry {
                 mark,
+                require_encode_idle: false,
                 resources,
+                views,
+                heaps: Vec::new(),
+            }),
+        }
+    }
+
+    /// Like [`Self::keep_until_done`], but also waits for the encode worker to finish every packet
+    /// already reserved/queued. `work_mark()` alone can take the idle `SERIAL` path in the window
+    /// after `try_send` and before `ENQUEUED_SEQ` stores — a queued packet could still name these
+    /// MTLTextureBuffer views.
+    pub(crate) fn keep_texbuf_until_done(&self, views: Vec<TextureObject>) {
+        if views.is_empty() {
+            return;
+        }
+        let mark = work_mark();
+        let mut kept = self.kept_until_done.borrow_mut();
+        match kept.back_mut() {
+            Some(entry) if entry.mark == mark => {
+                entry.require_encode_idle = true;
+                entry.views.extend(views);
+            }
+            _ => kept.push_back(KeptEntry {
+                mark,
+                require_encode_idle: true,
+                resources: Vec::new(),
                 views,
                 heaps: Vec::new(),
             }),
@@ -5444,7 +5551,9 @@ impl Metal {
         {
             let mut kept = self.kept_until_done.borrow_mut();
             // Marks only grow: the oldest goes first.
-            while kept.front().is_some_and(|entry| work_done(entry.mark)) {
+            while kept.front().is_some_and(|entry| {
+                (!entry.require_encode_idle || encode_retire_idle()) && work_done(entry.mark)
+            }) {
                 if let Some(entry) = kept.pop_front() {
                     done.push(entry);
                 }
@@ -5461,6 +5570,20 @@ impl Metal {
         crate::metal::drain_retired_queue_buffers();
     }
 }
+
+/// Encode-worker idle check for texbuf retirement. Tests can force busy via [`TEST_ENCODE_BUSY`].
+fn encode_retire_idle() -> bool {
+    #[cfg(test)]
+    if TEST_ENCODE_BUSY.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    encode_worker::is_idle()
+}
+
+/// Test seam: pretend the encode worker still holds a reserved/queued packet.
+#[cfg(test)]
+pub(crate) static TEST_ENCODE_BUSY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// The serial the next command buffer takes: every command buffer made before this call has a
 /// smaller one (`ComputeBackend::work_mark`). When the background encode worker has packets
@@ -12101,8 +12224,9 @@ mod typed_view_tests {
         let delta = after.saturating_sub(baseline);
         let slack = 8 << 20;
         eprintln!(
-            "ring_ro_uav_twins_encode: baseline={baseline} after={after} delta={delta} cache={}",
-            buf.views.borrow().len()
+            "ring_ro_uav_twins_encode: baseline={baseline} after={after} delta={delta} cache={} cache_bytes={}",
+            buf.views.borrow().len(),
+            buf.views.borrow().bytes()
         );
         assert!(
             delta < slack,
@@ -12113,9 +12237,235 @@ mod typed_view_tests {
             "per-buffer texbuf cache must stay capped"
         );
         assert!(
+            buf.views.borrow().bytes() <= BUFFER_VIEW_BYTES,
+            "per-buffer texbuf byte budget must hold"
+        );
+        assert!(
             DEPTH_TWIN_POOL.lock().map(|p| p.len()).unwrap_or(0) <= MAX_DEPTH_TWIN_POOL,
             "depth twin pool must stay capped"
         );
+    }
+
+    /// 300 frames × ~700 ring typed views/frame with varying RO/UAV widths (up to ~4 MiB) must keep
+    /// `currentAllocatedSize` growth at zero after warmup and retain a hot LRU set.
+    #[test]
+    fn ring_ro_uav_lru_byte_budget_keeps_metal_mb_bounded() {
+        let _order = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let mut m = Metal::new().unwrap().with_heap_sets();
+        m.texbuf_window = true;
+        const RING: usize = 64 << 20;
+        // Cold thrash stays in the low half; hot LRU keys live in a reserved high band.
+        const HOT_BASE: usize = RING - (8 << 20);
+        let region = Region::new(RING, None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let heap = m.create_heap(HeapKind::Resource, 64).unwrap();
+        let pf = pixel_format(Format::R32Float);
+        let align = m.dev.minimumTextureBufferAlignmentForPixelFormat(pf).max(4);
+        let elem = 4usize;
+        // SAFETY: offsets stay inside `region`.
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+
+        let hot: [(usize, u32, bool); 8] = [
+            (HOT_BASE, 256, false),
+            (HOT_BASE + align * 16, 1024, true),
+            (HOT_BASE + align * 64, 4096, false),
+            (HOT_BASE + align * 128, 16 * 1024, true),
+            (HOT_BASE + align * 256, 64 * 1024, false),
+            (HOT_BASE + align * 512, 256 * 1024, true),
+            (HOT_BASE + align * 1024, 1024 * 1024, false),
+            (HOT_BASE + align * 2048, 4 * 1024 * 1024, true),
+        ];
+        for (i, &(off, size, writable)) in hot.iter().enumerate() {
+            assert!(m.write_typed_buffer(&heap, i, &buf, at(off), size, Format::R32Float, writable));
+        }
+        let hot_keys: Vec<_> = hot
+            .iter()
+            .map(|&(off, size, writable)| {
+                let elems = size as usize / elem;
+                let (start, _, width) = texbuf_window(off, elems, elem, align, RING).unwrap_or_else(|| {
+                    let start = off / align * align;
+                    let skip = (off - start) / elem;
+                    (start, skip, (elems + skip).next_power_of_two())
+                });
+                (start, width, pf.0 as usize, writable)
+            })
+            .collect();
+        for key in &hot_keys {
+            assert!(
+                buf.views.borrow().contains_exact(key),
+                "hot key must be cached before pressure: {key:?}"
+            );
+        }
+
+        let mut cursor = 0usize;
+        let cold_limit = HOT_BASE / 2;
+        let frame = |m: &Metal, heap: &Heap, buf: &Buffer, cursor: &mut usize, n: usize| {
+            objc2::rc::autoreleasepool(|_| {
+                for slot in 0..700 {
+                    let span = match slot % 5 {
+                        0 => 256usize,
+                        1 => 64 * 1024,
+                        2 => 256 * 1024,
+                        3 => 1024 * 1024,
+                        _ => 4 * 1024 * 1024,
+                    };
+                    let offset = (*cursor + slot * align) % (cold_limit - span.max(256));
+                    let offset = offset / align * align;
+                    let writable = slot % 2 == 1;
+                    assert!(m.write_typed_buffer(
+                        heap,
+                        slot % 64,
+                        buf,
+                        at(offset),
+                        span as u32,
+                        Format::R32Float,
+                        writable
+                    ));
+                }
+                // Re-touch the hot set every frame so true LRU keeps them.
+                for (i, &(off, size, writable)) in hot.iter().enumerate() {
+                    assert!(m.write_typed_buffer(
+                        heap,
+                        i,
+                        buf,
+                        at(off),
+                        size,
+                        Format::R32Float,
+                        writable
+                    ));
+                }
+                *cursor = (*cursor + 700 * align + (n % 11) * align) % (cold_limit / 2);
+                m.use_heap_cb(heap, &mut Vec::new(), |_| {});
+                m.flush_heap(heap);
+                m.let_go_of_done();
+            });
+        };
+
+        for n in 0..40 {
+            frame(&m, &heap, &buf, &mut cursor, n);
+        }
+        let _ = objc2::rc::autoreleasepool(|_| m.dev.currentAllocatedSize());
+        let baseline = m.allocated_bytes();
+        for n in 40..340 {
+            frame(&m, &heap, &buf, &mut cursor, n);
+        }
+        m.let_go_of_done();
+        let after = m.allocated_bytes();
+        let delta = after.saturating_sub(baseline);
+        let cache = buf.views.borrow();
+        eprintln!(
+            "ring_ro_uav_lru_budget: baseline={baseline} after={after} delta={delta} cache={} cache_bytes={}",
+            cache.len(),
+            cache.bytes()
+        );
+        assert_eq!(
+            delta, 0,
+            "currentAllocatedSize climbed under ring LRU pressure: baseline={baseline} after={after} delta={delta}"
+        );
+        assert!(cache.len() <= BUFFER_VIEWS, "count cap");
+        assert!(cache.bytes() <= BUFFER_VIEW_BYTES, "byte budget");
+        for key in &hot_keys {
+            assert!(
+                cache.contains_exact(key),
+                "hot view must survive LRU pressure (not random eviction): {key:?}"
+            );
+        }
+    }
+
+    /// Evicted texbuf views stay in `kept_until_done` until encode-worker idle *and* the retirement
+    /// serial's in-flight CBs complete (not merely `current_completed + 1`).
+    #[test]
+    fn evicted_texbuf_view_waits_for_encode_idle_and_retirement_serial() {
+        let _order = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let mut m = Metal::new().unwrap().with_heap_sets();
+        // Deterministic keys: skip windowing so width == element count.
+        m.texbuf_window = false;
+        let (buf, ptr) = m.host_buffer((BUFFER_VIEWS + 4) * 16).unwrap();
+        let heap = m.create_heap(HeapKind::Resource, 4).unwrap();
+        let pf = pixel_format(Format::Rgba32Uint).0 as usize;
+        let victim_key = (0usize, 1usize, pf, true);
+
+        assert!(m.write_typed_buffer(&heap, 0, &buf, ptr, 16, Format::Rgba32Uint, true));
+        // Overwrite the heap slot so only the cache retains the victim texture.
+        assert!(m.write_typed_buffer(&heap, 0, &buf, ptr, 32, Format::Rgba32Uint, true));
+        let weak = {
+            let tex = buf.views.borrow().peek(&victim_key).expect("victim still cached");
+            objc2::rc::Weak::from_retained(&tex)
+        };
+
+        // In-flight CB committed before eviction; encode worker pretended busy.
+        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let owed = std::sync::Arc::new(Owed::of(Vec::new(), &[], 0));
+        flights().push_back(Flight {
+            serial,
+            explicit_wait: false,
+            queue: 0,
+            since: std::time::Instant::now(),
+            owed,
+        });
+        TEST_ENCODE_BUSY.store(true, std::sync::atomic::Ordering::Release);
+        struct ClearBusy;
+        impl Drop for ClearBusy {
+            fn drop(&mut self) {
+                TEST_ENCODE_BUSY.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _busy = ClearBusy;
+
+        // Pressure past the count cap without re-touching the victim → LRU eviction.
+        for k in 3..=BUFFER_VIEWS + 3 {
+            assert!(m.write_typed_buffer(
+                &heap,
+                0,
+                &buf,
+                ptr,
+                (k * 16) as u32,
+                Format::Rgba32Uint,
+                true
+            ));
+        }
+        assert!(
+            !buf.views.borrow().contains_exact(&victim_key),
+            "victim must leave the live cache"
+        );
+        assert!(
+            weak.load().is_some(),
+            "evicted view must be held in kept_until_done"
+        );
+        assert!(
+            m.kept_until_done
+                .borrow()
+                .iter()
+                .any(|e| e.require_encode_idle && !e.views.is_empty()),
+            "texbuf eviction must set require_encode_idle on its KeptEntry"
+        );
+
+        m.let_go_of_done();
+        assert!(
+            weak.load().is_some(),
+            "must not retire while encode worker is still busy"
+        );
+
+        TEST_ENCODE_BUSY.store(false, std::sync::atomic::Ordering::Release);
+        m.let_go_of_done();
+        assert!(
+            weak.load().is_some(),
+            "must not retire while a pre-eviction CB is still in flight"
+        );
+
+        landed(serial, 0, false);
+        let started = std::time::Instant::now();
+        loop {
+            m.let_go_of_done();
+            if weak.load().is_none() {
+                break;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "evicted texbuf view must release after encode idle + retirement serial"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     /// What a typed view costs made fresh and taken from the cache, after the raw views a
@@ -12340,7 +12690,9 @@ mod unaligned_typed_view_tests {
     /// element, or more than 255 elements in, still falls back to a raw entry.
     #[test]
     fn a_typed_view_inside_a_16_byte_unit_names_a_texture_and_its_element_offset() {
-        let m = Metal::new().unwrap();
+        // Windowing off: this asserts the align-unit skip path; windowed skips are covered above.
+        let mut m = Metal::new().unwrap();
+        m.texbuf_window = false;
         let region = Region::new(4 * page_size(), None).unwrap();
         let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
         let heap = m.create_heap(HeapKind::Resource, 8).unwrap();
