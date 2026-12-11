@@ -424,3 +424,147 @@ fn bvh_refit_cadence_helpers_match_glue_policy() {
     assert!(!should_skip_bvh_refit_with(3, 161, warmup, burst));
     assert!(!should_skip_bvh_refit_with(3, 161, warmup, 1));
 }
+
+#[test]
+fn vrt1_bvh64_probe_tracer_hits_on_apple9() {
+    use crate::native::hw_rt::{self, HwRtInstance};
+    use baremetal_metal::bvh_metal::{LiveInstance, LiveTriangleGeom};
+
+    if !hw_rt::vrt1_mode() {
+        eprintln!("skipped: set BAREMETAL_HW_RT=vrt1 to run VRT1 Apple9 probe");
+        return;
+    }
+    let Some(mut t) = title() else { return };
+    let fx = Fixture::new(&t);
+
+    // 1. Put a real triangle at z=5 (corners (-1,-1,5), (3,-1,5), (-1,3,5)) in title memory,
+    //    build a real Apple9 Metal BLAS + TLAS via the exact live host path, and write VRT1 stubs!
+    let verts: [[f32; 3]; 3] = [[-1.0, -1.0, 5.0], [3.0, -1.0, 5.0], [-1.0, 3.0, 5.0]];
+    let vert_words: Vec<u32> = verts.iter().flatten().map(|x| x.to_bits()).collect();
+    const VERTS: usize = 0x2_8000;
+    const TLAS_OFF: usize = 0x3_0000;
+    const BLAS_OFF: usize = 0x3_4000;
+    fx.put(VERTS, &vert_words);
+    let vert_va = VA_A + (VERTS - RAYS) as u64;
+    let tlas_va = VA_A + (TLAS_OFF - RAYS) as u64;
+    let blas_va = VA_A + (BLAS_OFF - RAYS) as u64;
+
+    let (vbuf, vptr) = t.host.resolve(vert_va, 36).expect("resolve verts");
+    let voff = (vptr as usize) - (vbuf.title_base() as usize);
+    let geom = LiveTriangleGeom {
+        vertex: vbuf.metal_buffer(),
+        vertex_offset: voff,
+        vertex_stride: 12,
+        vertex_count: 3,
+        vertex_format: 30, // Float3
+        index: None,
+        index_stride: 0,
+        index_count: 0,
+        transform: None,
+        opaque: true,
+    };
+    t.host
+        .backend
+        .hw_rt_ensure_blas(blas_va, 1, &[geom], 0x1111, false, false)
+        .expect("ensure_blas");
+    t.host
+        .backend
+        .hw_rt_ensure_vrt1_slots()
+        .expect("ensure_vrt1_slots");
+    let live_inst = LiveInstance {
+        transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+        instance_id: 7,
+        mask: 0xff,
+        contribution: 0,
+        flags: 0,
+        blas_va,
+    };
+    t.host
+        .backend
+        .hw_rt_ensure_tlas(tlas_va, 1, &[live_inst])
+        .expect("ensure_tlas");
+    let slot = t.host.backend.hw_rt_tlas_slot(tlas_va).expect("tlas slot");
+    assert_eq!(slot, 1);
+
+    // Write VRT1 TLAS & BLAS images into title memory at tlas_va and blas_va!
+    let hw_inst = HwRtInstance {
+        transform: live_inst.transform,
+        instance_id: 7,
+        mask: 0xff,
+        contribution: 0,
+        flags: 0,
+        blas_va,
+    };
+    let (_, tlas_ptr) = t.host.resolve(tlas_va, 0x1000).expect("tlas ptr");
+    assert!(hw_rt::write_vrt1_tlas_image_bounded(
+        tlas_ptr as *mut u8,
+        0x1000,
+        slot,
+        &[hw_inst]
+    ));
+    // Put a canary box32 at IMAGE_ROOT (+0x100) so soft_bb would return 0x11223344 (distinguishes soft_bb vs image_bb->nothing!).
+    let mut canary_box = [0u32; 32];
+    canary_box[0] = 0x1122_3344;
+    canary_box[1..4].fill(INVALID);
+    // Box 0 encompasses z in [1, 10]
+    let b0: [f32; 6] = [-10.0, -10.0, 1.0, 10.0, 10.0, 10.0];
+    for (j, &x) in b0.iter().enumerate() {
+        canary_box[4 + j] = f(x);
+    }
+    fx.put(TLAS_OFF + 0x100, &canary_box);
+    let (_, blas_ptr) = t.host.resolve(blas_va, 0x1000).expect("blas ptr");
+    assert!(hw_rt::write_vrt1_blas_image_bounded(
+        blas_ptr as *mut u8,
+        0x1000,
+        &[1u8]
+    ));
+
+    // Put rays: lane 0 hits (0,0,0)->(0,0,1) t=5; lane 1 misses (0,0,0)->(0,0,-1)
+    let mut data = vec![0u32; 32 * 16];
+    for n in 0..32 {
+        let (o, d) = if n % 2 == 0 {
+            ([0.0f32, 0.0, 0.0], [0.0f32, 0.0, 1.0])
+        } else {
+            ([0.0f32, 0.0, 0.0], [0.0f32, 0.0, -1.0])
+        };
+        let r = &mut data[16 * n..16 * n + 10];
+        r[0] = f(100.0);
+        for k in 0..3 {
+            r[1 + k] = f(o[k]);
+            r[4 + k] = f(d[k]);
+            r[7 + k] = f(1.0 / d[k]);
+        }
+    }
+    fx.put(RAYS, &data);
+
+    // Lower WALK with BAREMETAL_HW_RT=vrt1!
+    let options = baremetal_shader::emit::Options {
+        hw_rt: true,
+        bvh_no_hit: false,
+        ..shaders::options()
+    };
+    let cs = translate_wave(WALK, 6, 0, 32, false, options);
+    assert!(cs.uses_hw_rt, "WALK must lower with uses_hw_rt=true under VRT1");
+
+    // Pass tlas_va + 0x100 so WALK's `(base>>3) + 5` lands directly on IMAGE_ROOT (0x100 | 5 = ROOT_POINTER)!
+    let [a, b] = halves(VA_A);
+    let [c, d] = halves(tlas_va + 0x100);
+    let [e, g] = halves(VA_A + (OUT - RAYS) as u64);
+    dispatch(&mut t, &cs, &[a, b, c, d, e, g], true);
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+
+    let out = fx.get(OUT, 4 * 8);
+    println!("VRT1 WALK lane 0 (HIT):  r0={:08x?} r1={:08x?}", &out[0..4], &out[4..8]);
+    println!("VRT1 WALK lane 1 (MISS): r0={:08x?} r1={:08x?}", &out[8..12], &out[12..16]);
+    // Lane 0 MUST return [instance_pointer(0) = 0x36, MARK_POINTER = 0x24, INVALID, INVALID]!
+    assert_eq!(
+        &out[0..4],
+        &[0x36, 0x24, INVALID, INVALID],
+        "VRT1 top_bb MUST return [instance_node(0)=0x36, MARK_POINTER=0x24, -1, -1] for hitting ray!"
+    );
+    assert_eq!(
+        &out[8..12],
+        &[INVALID, INVALID, INVALID, INVALID],
+        "VRT1 top_bb MUST return 4x INVALID for missing ray!"
+    );
+}

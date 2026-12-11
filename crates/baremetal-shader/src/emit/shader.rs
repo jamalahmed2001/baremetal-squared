@@ -620,9 +620,17 @@ impl Shader {
         self.nonuniform_handles += u32::from(nonuniform);
         // An index past the host's heap faults the device (a console shader
         // reads whatever memory follows its heap): the last slot instead.
-        let last = self.m.i32(if sampler { HEAP_SAMPLERS } else { HEAP_VIEWS } - 1);
-        let over = self.m.cmp(block, pred::IUGT, index, last);
-        let index = self.m.select(block, over, last, index);
+        // Acceleration-structure slots (DXIL kind 16) live in the host's reserved
+        // VRT1 ring slots right past `HEAP_VIEWS` (`USER_HW_RT_TLAS + 0..=8`),
+        // already range-checked by `names_image` (`slot <= TOP_SLOTS`), so never
+        // clamp them down to `HEAP_VIEWS - 1`.
+        let index = if !sampler && (props.0 & 0xFF) == 16 {
+            index
+        } else {
+            let last = self.m.i32(if sampler { HEAP_SAMPLERS } else { HEAP_VIEWS } - 1);
+            let over = self.m.cmp(block, pred::IUGT, index, last);
+            self.m.select(block, over, last, index)
+        };
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
             block,

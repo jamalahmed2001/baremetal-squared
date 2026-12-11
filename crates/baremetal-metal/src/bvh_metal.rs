@@ -123,6 +123,9 @@ pub const VRT1_HEADER_COUNT: usize = TOP_SLOTS + 1;
 pub const VRT1_HEADER_RING: usize = 4;
 pub const VRT1_RESERVED_SLOTS: usize = VRT1_HEADER_COUNT * VRT1_HEADER_RING;
 const VRT1_HEADERS_BYTES: usize = VRT1_RESERVED_SLOTS * IR_AS_HEADER_BYTES;
+/// Shared zeroed `contribution[]` tail after the VRT1 header ring so
+/// `IRRaytracingAccelerationStructureGPUHeader::addressOfInstanceContributions` is never null.
+const VRT1_BUFFER_BYTES: usize = VRT1_HEADERS_BYTES + IR_AS_CONTRIB_ENTRIES * 4;
 
 type CommandQueue = ProtocolObject<dyn MTLCommandQueue>;
 type Device = ProtocolObject<dyn MTLDevice>;
@@ -994,7 +997,7 @@ impl BvhMetalCache {
         if self.vrt1_headers.is_none() {
             let buf = dev
                 .newBufferWithLength_options(
-                    VRT1_HEADERS_BYTES,
+                    VRT1_BUFFER_BYTES,
                     MTLResourceOptions::StorageModeShared,
                 )
                 .ok_or(Fallback::MetalBuildFailed)?;
@@ -1060,8 +1063,9 @@ impl BvhMetalCache {
             let ring = self.vrt1_ring_cursor;
             if let Some(buf) = self.vrt1_headers.as_ref() {
                 let part_byte_off = ring * VRT1_HEADER_COUNT * IR_AS_HEADER_BYTES;
+                let contrib_va = buf.gpuAddress() + VRT1_HEADERS_BYTES as u64;
                 for (slot, &rid) in self.vrt1_rids.iter().enumerate() {
-                    let header = ir_as_slot_header(rid, 0);
+                    let header = ir_as_slot_header(rid, contrib_va);
                     // SAFETY: shared buffer sized for VRT1_HEADER_RING * VRT1_HEADER_COUNT headers;
                     // ring partition is distinct from in-flight frames (4-deep vs 2-3 frames in flight).
                     unsafe {
