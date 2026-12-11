@@ -333,6 +333,7 @@ fn hw_rt_live_blas_tlas_feed_rayquery_hits_on_apple9() {
         index: Some((&ibuf, 0)),
         index_stride: 4,
         index_count: 6,
+        transform: None,
         opaque: true,
     };
     {
@@ -497,6 +498,7 @@ fn live_quad<'a>(
         index: Some((ibuf, 0)),
         index_stride: 4,
         index_count: 6,
+        transform: None,
         opaque: true,
     }
 }
@@ -991,6 +993,7 @@ fn hw_rt_blas_refit_and_tlas_pool_keep_allocated_size_flat_on_apple9() {
             index_stride: 4,
             index_count: 3,
             opaque: true,
+            transform: None,
         };
         let mut cache = metal.bvh_metal.borrow_mut();
         cache
@@ -1026,6 +1029,7 @@ fn hw_rt_blas_refit_and_tlas_pool_keep_allocated_size_flat_on_apple9() {
             index_stride: 4,
             index_count: 3,
             opaque: true,
+            transform: None,
         };
         {
             let mut cache = metal.bvh_metal.borrow_mut();
@@ -1331,6 +1335,7 @@ fn hw_rt_five_tlas_jitter_instances_keep_allocated_size_flat_on_apple9() {
                 index_stride: 4,
                 index_count: 6,
                 opaque: true,
+            transform: None,
             };
             cache
                 .ensure_blas(
@@ -1439,6 +1444,7 @@ fn hw_rt_vf6_gpu_sanitize_nan_safe_and_flat_on_apple9() {
             index_stride: 4,
             index_count: 6,
             opaque: true,
+            transform: None,
         };
         let mut cache = metal.bvh_metal.borrow_mut();
         cache
@@ -1557,6 +1563,7 @@ kernel void sanitize_probe(instance_acceleration_structure accel [[buffer(0)]],
             index_stride: 4,
             index_count: 6,
             opaque: true,
+            transform: None,
         };
         {
             let mut cache = metal.bvh_metal.borrow_mut();

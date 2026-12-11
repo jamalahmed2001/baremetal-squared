@@ -138,7 +138,7 @@ pub fn disarm_for_test() {
 }
 
 /// Triangle geometry inside a BLAS build.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct HwRtGeometry {
     pub flags: u32,
     pub transform_va: u64,
@@ -149,6 +149,19 @@ pub struct HwRtGeometry {
     pub index_va: u64,
     pub vertex_va: u64,
     pub vertex_stride: u64,
+}
+
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC` (16 bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HwRtPostbuild {
+    pub dest_va: u64,
+    pub info_type: u32,
+}
+
+pub mod postbuild_info {
+    pub const COMPACTED_SIZE: u32 = 0;
+    pub const CURRENT_SIZE: u32 = 3;
+    pub const SERIALIZATION: u32 = 2;
 }
 
 /// One `D3D12_RAYTRACING_INSTANCE_DESC` (64 bytes).
@@ -191,6 +204,7 @@ pub struct HwRtBlasBuild {
     pub scratch_va: u64,
     pub flags: u32,
     pub geometries: Vec<HwRtGeometry>,
+    pub postbuild: Vec<HwRtPostbuild>,
     pub rehydrate: bool,
 }
 
@@ -206,6 +220,7 @@ pub struct HwRtTlasBuild {
     pub instance_descs_va: u64,
     pub instance_count: u32,
     pub instance_layout: u32,
+    pub postbuild: Vec<HwRtPostbuild>,
     pub rehydrate: bool,
 }
 
@@ -344,7 +359,11 @@ pub fn geometry_supported(g: &HwRtGeometry) -> bool {
 /// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS`.
 pub mod build_flags {
     pub const ALLOW_UPDATE: u32 = 0x1;
-    pub const PERFORM_UPDATE: u32 = 0x8;
+    pub const ALLOW_COMPACTION: u32 = 0x2;
+    pub const PREFER_FAST_TRACE: u32 = 0x4;
+    pub const PREFER_FAST_BUILD: u32 = 0x8;
+    pub const MINIMIZE_MEMORY: u32 = 0x10;
+    pub const PERFORM_UPDATE: u32 = 0x20;
 }
 
 /// True only for `PERFORM_UPDATE` (in-place refit). `ALLOW_UPDATE` alone still allows geom-sig dedup.
@@ -397,8 +416,9 @@ fn read_geometries(inputs: &RawInputs) -> Option<Vec<HwRtGeometry>> {
         LAYOUT_ARRAY => {
             let all = read_title(inputs.descs, array_len(GEOMETRY_DESC_BYTES, count)?)?;
             Some(
+                // Preserve 1:1 geometry indices: non-triangle/empty descriptors stay as empty placeholders.
                 all.chunks_exact(GEOMETRY_DESC_BYTES)
-                    .filter_map(parse_triangle_geometry)
+                    .map(|b| parse_triangle_geometry(b).unwrap_or_default())
                     .collect(),
             )
         }
@@ -408,9 +428,7 @@ fn read_geometries(inputs: &RawInputs) -> Option<Vec<HwRtGeometry>> {
             for p in table.chunks_exact(8) {
                 let va = u64_at(p, 0);
                 let desc = read_title(va, GEOMETRY_DESC_BYTES)?;
-                if let Some(g) = parse_triangle_geometry(&desc) {
-                    out.push(g);
-                }
+                out.push(parse_triangle_geometry(&desc).unwrap_or_default());
             }
             Some(out)
         }
@@ -448,9 +466,37 @@ fn read_instances(inputs: &RawInputs) -> Option<Vec<HwRtInstance>> {
     }
 }
 
+fn read_postbuild(va: u64, count: u32) -> Vec<HwRtPostbuild> {
+    let n = count as usize;
+    if n == 0 || va == 0 {
+        return Vec::new();
+    }
+    let Some(len) = array_len(POSTBUILD_DESC_BYTES, n) else {
+        return Vec::new();
+    };
+    let Some(bytes) = read_title(va, len) else {
+        return Vec::new();
+    };
+    bytes
+        .chunks_exact(POSTBUILD_DESC_BYTES)
+        .map(|b| HwRtPostbuild {
+            dest_va: u64_at(b, 0),
+            info_type: u32_at(b, 8),
+        })
+        .collect()
+}
+
 /// Parse one build descriptor (`None` if unsupported kind). TLAS instances are
 /// deferred to [`resolve_tlas_instances`] so a failed eager read cannot drop a batch.
 pub fn parse_build(desc: &RawBuildDesc, rehydrate: bool) -> Option<HwRtCommand> {
+    parse_build_with_postbuild(desc, Vec::new(), rehydrate)
+}
+
+pub fn parse_build_with_postbuild(
+    desc: &RawBuildDesc,
+    postbuild: Vec<HwRtPostbuild>,
+    rehydrate: bool,
+) -> Option<HwRtCommand> {
     match desc.inputs.kind {
         kind::BOTTOM => Some(HwRtCommand::Blas(HwRtBlasBuild {
             dest_va: desc.dest,
@@ -458,6 +504,7 @@ pub fn parse_build(desc: &RawBuildDesc, rehydrate: bool) -> Option<HwRtCommand> 
             scratch_va: desc.scratch,
             flags: desc.inputs.flags,
             geometries: read_geometries(&desc.inputs).unwrap_or_default(),
+            postbuild,
             rehydrate,
         })),
         kind::TOP => {
@@ -471,6 +518,7 @@ pub fn parse_build(desc: &RawBuildDesc, rehydrate: bool) -> Option<HwRtCommand> 
                 instance_descs_va: desc.inputs.descs,
                 instance_count: desc.inputs.count,
                 instance_layout: desc.inputs.layout,
+                postbuild,
                 rehydrate,
             }))
         }
@@ -750,7 +798,8 @@ pub fn parse_batched_bytes(all: &[u8]) -> Option<Vec<HwRtCommand>> {
         let Some(desc) = RawBatchedDesc2::parse(bytes) else {
             continue;
         };
-        if let Some(cmd) = parse_build(&desc.build, false) {
+        let postbuild = read_postbuild(desc.postbuild, desc.postbuild_count);
+        if let Some(cmd) = parse_build_with_postbuild(&desc.build, postbuild, false) {
             out.push(cmd);
         }
     }
@@ -807,6 +856,7 @@ pub fn parse_build_from_parts(
                 scratch_va: desc.scratch,
                 flags: desc.inputs.flags,
                 geometries,
+                postbuild: Vec::new(),
                 rehydrate,
             }))
         }
@@ -830,6 +880,7 @@ pub fn parse_build_from_parts(
                 instance_count: count,
                 instance_layout: desc.inputs.layout,
                 instances,
+                postbuild: Vec::new(),
                 rehydrate,
             }))
         }
@@ -1138,6 +1189,7 @@ mod tests {
             scratch_va: 0,
             flags: 0,
             geometries: Vec::new(),
+            postbuild: Vec::new(),
             rehydrate: true,
         });
         assert!(command_metal_supported(&cmd));
@@ -1147,6 +1199,7 @@ mod tests {
             scratch_va: 0,
             flags: 0,
             geometries: Vec::new(),
+            postbuild: Vec::new(),
             rehydrate: true,
         });
         assert!(!command_metal_supported(&no_source));

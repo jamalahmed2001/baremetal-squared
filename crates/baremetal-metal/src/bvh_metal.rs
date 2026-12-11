@@ -351,6 +351,8 @@ pub struct LiveTriangleGeom<'a> {
     /// 2 = UInt16, 4 = UInt32.
     pub index_stride: u32,
     pub index_count: u32,
+    /// Optional 48-byte row-major 3x4 `D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC::Transform3x4`.
+    pub transform: Option<(&'a ProtocolObject<dyn MTLBuffer>, usize)>,
     pub opaque: bool,
 }
 
@@ -1726,11 +1728,19 @@ fn live_blas_descriptor(
     }
     let mut descriptors: Vec<Retained<MTLAccelerationStructureTriangleGeometryDescriptor>> =
         Vec::with_capacity(geometries.len());
+    let mut non_empty = 0usize;
     for g in geometries {
+        let triangles = MTLAccelerationStructureTriangleGeometryDescriptor::new();
+        triangles.setOpaque(g.opaque);
         if g.vertex_count == 0 {
+            // Preserve 1:1 D3D12 geometry index with a 0-triangle placeholder (matches metalx).
+            triangles.setVertexBuffer(Some(g.vertex));
+            triangles.setVertexStride(12);
+            triangles.setVertexFormat(MTLAttributeFormat::Float3);
+            triangles.setTriangleCount(0);
+            descriptors.push(triangles);
             continue;
         }
-        let triangles = MTLAccelerationStructureTriangleGeometryDescriptor::new();
         triangles.setVertexBuffer(Some(g.vertex));
         // SAFETY: offsets are within the resolved title buffers the feed validated.
         unsafe {
@@ -1738,7 +1748,14 @@ fn live_blas_descriptor(
         }
         triangles.setVertexStride(g.vertex_stride);
         triangles.setVertexFormat(MTLAttributeFormat(g.vertex_format as _));
-        triangles.setOpaque(g.opaque);
+        if let Some((tbuf, toff)) = g.transform {
+            // SAFETY: 48-byte row-major 3x4 transform validated by feed.
+            unsafe {
+                triangles.setTransformationMatrixBuffer(Some(tbuf));
+                triangles.setTransformationMatrixBufferOffset(toff);
+            }
+            triangles.setTransformationMatrixLayout(MTLMatrixLayout::RowMajor);
+        }
         let tri_count = if g.index_count >= 3 && g.index_stride > 0 {
             triangles.setIndexBuffer(g.index.map(|(b, _)| b));
             if let Some((_, off)) = g.index {
@@ -1756,12 +1773,15 @@ fn live_blas_descriptor(
             g.vertex_count / 3
         };
         if tri_count == 0 {
+            triangles.setTriangleCount(0);
+            descriptors.push(triangles);
             continue;
         }
+        non_empty += 1;
         triangles.setTriangleCount(tri_count as usize);
         descriptors.push(triangles);
     }
-    if descriptors.is_empty() {
+    if non_empty == 0 {
         return Err(Fallback::Empty);
     }
     let refs: Vec<&MTLAccelerationStructureGeometryDescriptor> = descriptors
@@ -1790,7 +1810,10 @@ struct SanitizedGeom {
 }
 
 impl SanitizedGeom {
-    fn as_live(&self) -> LiveTriangleGeom<'_> {
+    fn as_live<'a>(
+        &'a self,
+        transform: Option<(&'a ProtocolObject<dyn MTLBuffer>, usize)>,
+    ) -> LiveTriangleGeom<'a> {
         LiveTriangleGeom {
             vertex: &self.vertex,
             vertex_offset: self.vertex_offset,
@@ -1800,6 +1823,7 @@ impl SanitizedGeom {
             index: self.index.as_ref().map(|(b, o)| (&**b, *o)),
             index_stride: self.index_stride,
             index_count: self.index_count,
+            transform,
             opaque: self.opaque,
         }
     }
@@ -1914,7 +1938,7 @@ fn live_geoms_with_overrides<'a>(
         .enumerate()
         .map(|(i, g)| {
             if let Some(s) = overrides.get(i).and_then(|o| o.as_ref()) {
-                s.as_live()
+                s.as_live(g.transform)
             } else {
                 LiveTriangleGeom {
                     vertex: g.vertex,
@@ -1925,6 +1949,7 @@ fn live_geoms_with_overrides<'a>(
                     index: g.index,
                     index_stride: g.index_stride,
                     index_count: g.index_count,
+                    transform: g.transform,
                     opaque: g.opaque,
                 }
             }
