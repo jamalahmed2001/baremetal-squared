@@ -23,7 +23,6 @@ impl Mode {
     }
 }
 
-type Slot = (*const (), usize);
 type Words = [u64; 3];
 
 #[derive(Default)]
@@ -32,7 +31,7 @@ pub(super) struct Check {
     // Each certified table points into its heap's sorted list of ordered typed slots.
     covered: CacheMap<table_clean::Table, Range<usize>>,
     ordered: CacheMap<*const (), Vec<usize>>,
-    writes: CacheMap<Slot, Words>,
+    writes: CacheMap<*const (), super::PagedSlots<Words>>,
     compared: usize,
     differences: usize,
     invalidated: usize,
@@ -86,14 +85,14 @@ impl Check {
             let covered = self.covered_slots((heap.start, identity, span.start, span.end));
             let mut ordered = covered.unwrap_or_default().iter().copied().peekable();
             ordered_slots += ordered.len();
+            let heap_writes = self.writes.get(&identity);
             for index in span {
                 if ordered.next_if_eq(&index).is_some() {
                     continue;
                 }
-                let key = (identity, index);
-                let words = self.writes.get(&key).copied().or_else(|| {
-                    covered.and_then(|_| host.backend.argument_words(&heap.heap, index))
-                });
+                let words = heap_writes
+                    .and_then(|w| w.get(index).copied())
+                    .or_else(|| covered.and_then(|_| host.backend.argument_words(&heap.heap, index)));
                 if let Some(words) = words {
                     expected.push((heap, index, words));
                 }
@@ -108,7 +107,10 @@ impl Check {
             return;
         }
         for (heap, index, expected) in expected {
-            self.writes.remove(&(Rc::as_ptr(heap).cast(), index));
+            let identity: *const () = Rc::as_ptr(heap).cast();
+            if let Some(w) = self.writes.get_mut(&identity) {
+                w.remove(index);
+            }
             let Some(actual) = host.backend.argument_words(&heap.heap, index) else {
                 continue;
             };
@@ -242,6 +244,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut ordered = Vec::new();
             let mut writes = Vec::new();
             let mut quick = self.quick.take();
+            let need_tables =
+                heap.addresses.borrow().is_some() || heap.strides.borrow().is_some();
             for span in union(&mut spans) {
                 let first = ordered.len();
                 ordered.extend(heap.typed_pending.borrow().batch_ordered(span.clone()));
@@ -252,8 +256,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     frame_time::count(Metric::RecordLoads, 1);
                 }
                 quick.clear();
-                let need_tables =
-                    heap.addresses.borrow().is_some() || heap.strides.borrow().is_some();
                 self.classify_changes(heap, span, dependencies, &mut quick, None, need_tables, |index| {
                     // Guest slots are claimed/kept here so batched marks never skip their state.
                     self.scan_record(heap, index, true, None, guest_heap)
@@ -330,10 +332,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         return false;
                     };
                     let gpu = self.backend.gpu_address(&buffer, address);
-                    check.writes.insert(
-                        ((heap as *const NativeHeap<B>).cast(), index),
-                        [gpu, 0, u64::from(size)],
-                    );
+                    let identity: *const () = (heap as *const NativeHeap<B>).cast();
+                    check
+                        .writes
+                        .entry(identity)
+                        .or_default()
+                        .insert(index, [gpu, 0, u64::from(size)]);
                     true
                 }
                 Quick::Nothing { words: Some(_), .. } => {

@@ -272,6 +272,241 @@ type TwinPlane<T> = (usize, usize, Rc<T>, [usize; 3]);
 #[cfg(target_os = "macos")]
 type TwinDepth<T> = (usize, Rc<T>, Rc<T>, [usize; 3]);
 
+/// O(1) sparse slot table: `pages[idx >> 10][idx & 1023]` (empty pages = one `None`).
+pub(crate) mod paged_slots {
+    pub const PAGE: usize = 1024;
+
+    #[derive(Clone)]
+    pub struct PagedSlots<T> {
+        pages: Vec<Option<Box<[Option<T>]>>>,
+        live_pages: Vec<usize>,
+        occupied: usize,
+    }
+
+    impl<T> Default for PagedSlots<T> {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl<T> PagedSlots<T> {
+        pub fn new() -> Self {
+            Self {
+                pages: Vec::new(),
+                live_pages: Vec::new(),
+                occupied: 0,
+            }
+        }
+
+        #[inline]
+        fn page_i(index: usize) -> usize {
+            index >> 10
+        }
+
+        #[inline]
+        fn slot_i(index: usize) -> usize {
+            index & (PAGE - 1)
+        }
+
+        #[inline]
+        fn ensure_page_slot(&mut self, index: usize) {
+            let p = Self::page_i(index);
+            if p >= self.pages.len() {
+                self.pages.resize_with(p + 1, || None);
+            }
+        }
+
+        #[inline]
+        fn make_page(&mut self, p: usize) -> &mut [Option<T>] {
+            if self.pages[p].is_none() {
+                let page: Box<[Option<T>]> =
+                    std::iter::repeat_with(|| None).take(PAGE).collect();
+                self.pages[p] = Some(page);
+                self.live_pages.push(p);
+            }
+            self.pages[p].as_mut().expect("page just made").as_mut()
+        }
+
+        #[inline]
+        pub fn get(&self, index: usize) -> Option<&T> {
+            let page = self.pages.get(Self::page_i(index))?.as_ref()?;
+            page.get(Self::slot_i(index))?.as_ref()
+        }
+
+        #[inline]
+        pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+            let page = self.pages.get_mut(Self::page_i(index))?.as_mut()?;
+            page.get_mut(Self::slot_i(index))?.as_mut()
+        }
+
+        #[inline]
+        pub fn contains_key(&self, index: usize) -> bool {
+            self.get(index).is_some()
+        }
+
+        #[inline]
+        pub fn len(&self) -> usize {
+            self.occupied
+        }
+
+        #[inline]
+        pub fn is_empty(&self) -> bool {
+            self.occupied == 0
+        }
+
+        pub fn pages_allocated(&self) -> usize {
+            self.live_pages.len()
+        }
+
+        #[inline]
+        pub fn insert(&mut self, index: usize, value: T) -> Option<T> {
+            self.ensure_page_slot(index);
+            let p = Self::page_i(index);
+            let slot = &mut self.make_page(p)[Self::slot_i(index)];
+            let old = slot.replace(value);
+            if old.is_none() {
+                self.occupied += 1;
+            }
+            old
+        }
+
+        #[inline]
+        pub fn remove(&mut self, index: usize) -> Option<T> {
+            let p = Self::page_i(index);
+            let page = self.pages.get_mut(p)?.as_mut()?;
+            let old = page.get_mut(Self::slot_i(index))?.take();
+            if old.is_some() {
+                self.occupied -= 1;
+            }
+            old
+        }
+
+        pub fn clear(&mut self) {
+            for &p in &self.live_pages {
+                self.pages[p] = None;
+            }
+            self.live_pages.clear();
+            self.occupied = 0;
+        }
+
+        pub fn iter(&self) -> impl Iterator<Item = (usize, &T)> + '_ {
+            self.pages.iter().enumerate().flat_map(|(p, page)| {
+                page.iter().flat_map(move |slots| {
+                    slots.iter().enumerate().filter_map(move |(i, slot)| {
+                        slot.as_ref().map(|v| ((p << 10) | i, v))
+                    })
+                })
+            })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use baremetal_core::fast_hash::FxHashMap;
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        #[test]
+        fn sparse_high_index_parity_with_hashmap() {
+            let mut dense = PagedSlots::new();
+            let mut hash = FxHashMap::default();
+            let idx = 1_200_000usize;
+            assert_eq!(dense.insert(idx, 42u32), hash.insert(idx, 42));
+            assert_eq!(dense.get(idx), hash.get(&idx));
+            assert_eq!(dense.get_mut(idx).copied(), hash.get_mut(&idx).copied());
+            assert_eq!(dense.contains_key(idx), hash.contains_key(&idx));
+            assert_eq!(dense.len(), hash.len());
+            *dense.get_mut(idx).unwrap() = 7;
+            *hash.get_mut(&idx).unwrap() = 7;
+            assert_eq!(dense.get(idx), hash.get(&idx));
+            assert_eq!(dense.remove(idx), hash.remove(&idx));
+            assert!(dense.is_empty() && hash.is_empty());
+            dense.insert(idx, 1);
+            dense.insert(idx + 1, 2);
+            dense.insert(3, 3);
+            hash.insert(idx, 1);
+            hash.insert(idx + 1, 2);
+            hash.insert(3, 3);
+            let mut from_dense: Vec<_> = dense.iter().map(|(i, &v)| (i, v)).collect();
+            let mut from_hash: Vec<_> = hash.iter().map(|(&i, &v)| (i, v)).collect();
+            from_dense.sort_unstable();
+            from_hash.sort_unstable();
+            assert_eq!(from_dense, from_hash);
+            dense.clear();
+            hash.clear();
+            assert!(dense.is_empty() && dense.pages_allocated() == 0);
+            assert_eq!(dense.len(), hash.len());
+        }
+
+        #[test]
+        fn allocating_slot_1_200_000_makes_one_page_not_1_2m_slots() {
+            let mut slots = PagedSlots::new();
+            slots.insert(1_200_000, 99u8);
+            assert_eq!(slots.pages_allocated(), 1);
+            assert_eq!(slots.len(), 1);
+            // Page table grows to cover the index, but only one live page body exists.
+            assert!(slots.pages.len() > 1);
+            assert_eq!(slots.pages.iter().filter(|p| p.is_some()).count(), 1);
+            slots.insert(0, 1);
+            assert_eq!(slots.pages_allocated(), 2);
+            slots.insert(1023, 2);
+            assert_eq!(slots.pages_allocated(), 2, "same page as index 0");
+            slots.insert(1024, 3);
+            assert_eq!(slots.pages_allocated(), 3);
+        }
+
+        #[test]
+        fn lookup_100k_matches_hashmap_and_stays_o1() {
+            const N: usize = 100_000;
+            let mut dense = PagedSlots::new();
+            let mut hash = FxHashMap::default();
+            // Spread across many pages (and one very high index) like a large resource heap.
+            for i in 0..N {
+                let index = if i == N - 1 {
+                    1_200_000
+                } else {
+                    (i * 17) % 500_000
+                };
+                dense.insert(index, i as u32);
+                hash.insert(index, i as u32);
+            }
+            let start = Instant::now();
+            let mut sum = 0u64;
+            for i in 0..N {
+                let index = if i == N - 1 {
+                    1_200_000
+                } else {
+                    (i * 17) % 500_000
+                };
+                sum += u64::from(*black_box(dense.get(index)).unwrap_or(&0));
+                assert_eq!(dense.get(index), hash.get(&index));
+            }
+            let dense_ns = start.elapsed().as_nanos() as f64 / N as f64;
+            let start = Instant::now();
+            let mut hash_sum = 0u64;
+            for i in 0..N {
+                let index = if i == N - 1 {
+                    1_200_000
+                } else {
+                    (i * 17) % 500_000
+                };
+                hash_sum += u64::from(*black_box(hash.get(&index)).unwrap_or(&0));
+            }
+            let hash_ns = start.elapsed().as_nanos() as f64 / N as f64;
+            assert_eq!(sum, hash_sum);
+            // Soft bound: paged O(1) must not be catastrophically slower than FxHash on this machine.
+            assert!(
+                dense_ns < hash_ns * 8.0 + 200.0,
+                "PagedSlots {dense_ns:.1} ns/lookup vs HashMap {hash_ns:.1} ns/lookup"
+            );
+            black_box((dense_ns, hash_ns));
+        }
+    }
+}
+
+pub(crate) use paged_slots::PagedSlots;
+
 #[path = "descriptor_batch.rs"]
 mod descriptor_batch;
 #[path = "desc_sites.rs"]
@@ -4864,12 +5099,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Quick::Null { fixed, key, words } => {
                 // Metal slot already holds the buffer null: refresh the stamp only.
                 // Guests never reach here (classify/claim filter them); pending means incomplete.
-                let already_buffer_null = !heap.pending_mirror.borrow().contains_key(&index)
-                    && heap
-                        .mirrored
-                        .borrow()
-                        .get(&index)
-                        .is_some_and(|s| s.null_kind() == 1);
+                let already_buffer_null = {
+                    let pending = heap.pending_mirror.borrow();
+                    let mirrored = heap.mirrored.borrow();
+                    !pending.contains_fast(index)
+                        && mirrored.get(&index).is_some_and(|s| s.null_kind() == 1)
+                };
                 if already_buffer_null {
                     let mut stamp = self.quick_stamp(record, memory, epoch, key);
                     stamp.set_fixed_null(fixed);
@@ -4903,12 +5138,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Some(Ok(true))
             }
             Quick::ImageNull { key } => {
-                let already_image_null = !heap.pending_mirror.borrow().contains_key(&index)
-                    && heap
-                        .mirrored
-                        .borrow()
-                        .get(&index)
-                        .is_some_and(|s| s.null_kind() == 2);
+                let already_image_null = {
+                    let pending = heap.pending_mirror.borrow();
+                    let mirrored = heap.mirrored.borrow();
+                    !pending.contains_fast(index)
+                        && mirrored.get(&index).is_some_and(|s| s.null_kind() == 2)
+                };
                 if already_image_null {
                     let mut stamp = self.quick_stamp(record, memory, epoch, key);
                     stamp.set_fixed_null(true);
@@ -6218,8 +6453,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 checked += (exact_from - *at) as u64;
                 self.quick.replace(quick);
             }
-            // Hoist mirrored/pending shared borrows across the fallback span; re-borrow only
-            // after a real mirror_entry (RefCell). Guest heaps keep the per-entry path.
+            // Hoist mirrored/pending across the fallback span; re-borrow after mirror_entry.
             if guest_heap {
                 for index in exact_from..end {
                     let (record, read, guest) = record_of(index);
@@ -6230,14 +6464,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         continue;
                     }
                     let res_gen = self.resources_epoch.get();
-                    if (is_zero_record(&record) && !h.mirrored.borrow().contains_key(&index))
-                        || self.mirror_current(h, index, record, pool_gen, res_gen)
-                        || h.pending_mirror.borrow().get(&index).is_some_and(|&(rec, mem, res)| {
-                            (!crate::descriptor::is_view_record(rec)
-                                && !crate::descriptor::is_view_record(record))
-                                || (same_record(&rec, &record) && mem == pool_gen && res == res_gen)
+                    let mirrored = h.mirrored.borrow();
+                    let pending = h.pending_mirror.borrow();
+                    let skip = (is_zero_record(&record) && !mirrored.contains_fast(index))
+                        || mirrored.get(&index).is_some_and(|stamp| {
+                            same_record(&stamp.record, &record)
+                                && self.stamp_current(stamp, pool_gen, res_gen)
                         })
-                    {
+                        || (!pending.is_empty()
+                            && pending.get(&index).is_some_and(|&(rec, mem, res)| {
+                                (!crate::descriptor::is_view_record(rec)
+                                    && !crate::descriptor::is_view_record(record))
+                                    || (same_record(&rec, &record)
+                                        && mem == pool_gen
+                                        && res == res_gen)
+                            }));
+                    drop((mirrored, pending));
+                    if skip {
                         continue;
                     }
                     note_miss(index);
