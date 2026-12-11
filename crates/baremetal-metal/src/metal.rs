@@ -572,6 +572,10 @@ impl Buffer {
         &self.buf
     }
 
+    pub fn byte_len(&self) -> usize {
+        self.buf.length()
+    }
+
     #[inline]
     pub(crate) fn is_resident(&self) -> bool {
         self.is_resident.load(Ordering::Relaxed)

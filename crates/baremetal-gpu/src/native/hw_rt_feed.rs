@@ -27,6 +27,7 @@ static FEED_BLAS_EPOCH: AtomicU64 = AtomicU64::new(0);
 static FEED_POSTBUILD: AtomicU64 = AtomicU64::new(0);
 static FEED_TRANSFORM_GEOMS: AtomicU64 = AtomicU64::new(0);
 static FEED_EMPTY_GEOMS: AtomicU64 = AtomicU64::new(0);
+static FEED_Q16_TYPED_IDX: AtomicU64 = AtomicU64::new(0);
 static FEED_FLAGS_DIAG: AtomicBool = AtomicBool::new(false);
 
 /// Copy a VRT1 BLAS image from `src` to `dst` (or publish a fresh VRT1 BLAS stub at `dst`).
@@ -112,6 +113,7 @@ fn maybe_log_feed(title: &MetalTitle, _drained_instances: u64) {
     let postbuild = FEED_POSTBUILD.load(Ordering::Relaxed);
     let transform_geoms = FEED_TRANSFORM_GEOMS.load(Ordering::Relaxed);
     let empty_geoms = FEED_EMPTY_GEOMS.load(Ordering::Relaxed);
+    let q16_typed_idx = FEED_Q16_TYPED_IDX.load(Ordering::Relaxed);
     tracing::info!(
         frame,
         blas_live,
@@ -133,7 +135,8 @@ fn maybe_log_feed(title: &MetalTitle, _drained_instances: u64) {
         postbuild,
         transform_geoms,
         empty_geoms,
-        "hw_rt: feed frame={frame} blas_live={blas_live} tlas_live={tlas_live} tlas_instances={tlas_instances} tlas_max_instances={tlas_max_instances} blas_aliases={blas_aliases} missed_blas={missed} blas_deduped={blas_deduped} allow_update={allow_update} perform_update={perform_update} vrt1_skipped_bounds={vrt1_skipped_bounds} vrt1_copies={vrt1_copies} decode_q16={decode_q16} decode_m53={decode_m53} decode_err={decode_err} postbuild={postbuild} transform_geoms={transform_geoms} empty_geoms={empty_geoms}"
+        q16_typed_idx,
+        "hw_rt: feed frame={frame} blas_live={blas_live} tlas_live={tlas_live} tlas_instances={tlas_instances} tlas_max_instances={tlas_max_instances} blas_aliases={blas_aliases} missed_blas={missed} blas_deduped={blas_deduped} allow_update={allow_update} perform_update={perform_update} vrt1_skipped_bounds={vrt1_skipped_bounds} vrt1_copies={vrt1_copies} decode_q16={decode_q16} decode_m53={decode_m53} decode_err={decode_err} postbuild={postbuild} transform_geoms={transform_geoms} empty_geoms={empty_geoms} q16_typed_idx={q16_typed_idx}"
     );
 }
 
@@ -238,9 +241,14 @@ fn resolve_vrt1_dest(title: &MetalTitle, dest_va: u64) -> Option<(*mut u8, usize
         }
         return Some((ptr as *mut u8, avail));
     }
-    // Non-pool host buffer: resolve proves ≥ MIN writable; clamp to that floor.
-    let (_buf, ptr) = title.host.resolve(dest_va, min).ok()?;
-    Some((ptr as *mut u8, hw_rt::VRT1_MIN_IMAGE_BYTES))
+    // Non-pool host buffer: use exact remaining buffer bytes so TLAS instance nodes are never truncated.
+    let (buf, ptr) = title.host.resolve(dest_va, min).ok()?;
+    let offset = (ptr as usize).checked_sub(buf.title_base() as usize)?;
+    let avail = buf.byte_len().saturating_sub(offset);
+    if avail < hw_rt::VRT1_MIN_IMAGE_BYTES {
+        return None;
+    }
+    Some((ptr as *mut u8, avail))
 }
 
 fn publish_vrt1_blas(title: &MetalTitle, dest_va: u64, flags: &[u8]) {
@@ -313,11 +321,12 @@ enum ResolvedBlasGeom {
         index: Option<(std::rc::Rc<Buffer>, usize)>,
         transform: Option<(std::rc::Rc<Buffer>, usize)>,
     },
-    /// Fully decoded (format-16 vertices ± format-53 indices) into cached Metal buffers.
+    /// Fully decoded (format-16 vertices ± format-53 meshlet or title U16/U32 indices).
     Decoded {
         g: HwRtGeometry,
         vbuf: HwRtMetalBuffer,
         ibuf: Option<HwRtMetalBuffer>,
+        title_index: Option<(std::rc::Rc<Buffer>, usize)>,
         vertex_count: u32,
         index_count: u32,
         transform: Option<(std::rc::Rc<Buffer>, usize)>,
@@ -362,8 +371,9 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
     }
     let decode_on = hw_rt_decode::enabled();
     let is_update = hw_rt::is_blas_update(build.flags);
+    let allow_update = build.flags & hw_rt::build_flags::ALLOW_UPDATE != 0;
     let geom_sig = hw_rt::geometry_signature(build.geometries.iter());
-    if !is_update && title.host.backend.hw_rt_blas_matches(build.dest_va, geom_sig) {
+    if !is_update && !allow_update && title.host.backend.hw_rt_blas_matches(build.dest_va, geom_sig) {
         if hw_rt::vrt1_mode() {
             let flags: Vec<u8> = build
                 .geometries
@@ -392,13 +402,27 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
                 if let Some((vbuf, vertex_count, ibuf, index_count)) =
                     title.host.backend.hw_rt_get_decoded(sig)
                 {
+                    let (title_index, eff_index_count) = if ibuf.is_some() {
+                        (None, index_count)
+                    } else if index_stride(g.index_format).unwrap_or(0) > 0 && g.index_count >= 3 {
+                        let Some(ib) = resolve_buf(title, g.index_va, index_len(g)) else {
+                            FEED_EMPTY_GEOMS.fetch_add(1, Ordering::Relaxed);
+                            resolved.push(ResolvedBlasGeom::Empty { opaque });
+                            continue;
+                        };
+                        FEED_Q16_TYPED_IDX.fetch_add(1, Ordering::Relaxed);
+                        (Some(ib), g.index_count)
+                    } else {
+                        (None, 0)
+                    };
                     non_empty += 1;
                     resolved.push(ResolvedBlasGeom::Decoded {
                         g: g.clone(),
                         vbuf,
                         ibuf,
+                        title_index,
                         vertex_count,
-                        index_count,
+                        index_count: eff_index_count,
                         transform,
                     });
                     continue;
@@ -465,13 +489,27 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
                     resolved.push(ResolvedBlasGeom::Empty { opaque });
                     continue;
                 };
+                let (title_index, eff_index_count) = if ibuf.is_some() {
+                    (None, index_count)
+                } else if index_stride(g.index_format).unwrap_or(0) > 0 && g.index_count >= 3 {
+                    let Some(ib) = resolve_buf(title, g.index_va, index_len(g)) else {
+                        FEED_EMPTY_GEOMS.fetch_add(1, Ordering::Relaxed);
+                        resolved.push(ResolvedBlasGeom::Empty { opaque });
+                        continue;
+                    };
+                    FEED_Q16_TYPED_IDX.fetch_add(1, Ordering::Relaxed);
+                    (Some(ib), g.index_count)
+                } else {
+                    (None, 0)
+                };
                 non_empty += 1;
                 resolved.push(ResolvedBlasGeom::Decoded {
                     g: g.clone(),
                     vbuf,
                     ibuf,
+                    title_index,
                     vertex_count,
-                    index_count,
+                    index_count: eff_index_count,
                     transform,
                 });
                 continue;
@@ -583,21 +621,31 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
                 g,
                 vbuf,
                 ibuf,
+                title_index,
                 vertex_count,
                 index_count,
                 transform,
-            } => LiveTriangleGeom {
-                vertex: vbuf.as_ref(),
-                vertex_offset: 0,
-                vertex_stride: 12,
-                vertex_count: *vertex_count,
-                vertex_format: 30,
-                index: ibuf.as_ref().map(|b| (b.as_ref(), 0usize)),
-                index_stride: if *index_count >= 3 { 2 } else { 0 },
-                index_count: *index_count,
-                transform: transform.as_ref().map(|(b, o)| (b.metal_buffer(), *o)),
-                opaque: g.flags & 1 != 0,
-            },
+            } => {
+                let (index, idx_stride) = if let Some(b) = ibuf.as_ref() {
+                    (Some((b.as_ref(), 0usize)), if *index_count >= 3 { 2 } else { 0 })
+                } else if let Some((b, o)) = title_index.as_ref() {
+                    (Some((b.metal_buffer(), *o)), index_stride(g.index_format).unwrap_or(0))
+                } else {
+                    (None, 0)
+                };
+                LiveTriangleGeom {
+                    vertex: vbuf.as_ref(),
+                    vertex_offset: 0,
+                    vertex_stride: 12,
+                    vertex_count: *vertex_count,
+                    vertex_format: 30,
+                    index,
+                    index_stride: idx_stride,
+                    index_count: *index_count,
+                    transform: transform.as_ref().map(|(b, o)| (b.metal_buffer(), *o)),
+                    opaque: g.flags & 1 != 0,
+                }
+            }
             ResolvedBlasGeom::TitleVertsDecodedIdx {
                 g,
                 vbuf,

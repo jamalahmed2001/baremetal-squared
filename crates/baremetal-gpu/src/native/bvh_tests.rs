@@ -568,3 +568,164 @@ fn vrt1_bvh64_probe_tracer_hits_on_apple9() {
         "VRT1 top_bb MUST return 4x INVALID for missing ray!"
     );
 }
+
+#[test]
+fn vrt1_shared_full_four_step_and_c5_on_apple9() {
+    use crate::native::hw_rt::{self, HwRtInstance};
+    use baremetal_metal::bvh_metal::{LiveInstance, LiveTriangleGeom};
+
+    if !hw_rt::vrt1_mode() {
+        eprintln!("skipped: set BAREMETAL_HW_RT=vrt1 to run VRT1 Shared 4-step Apple9 probe");
+        return;
+    }
+    let Some(mut t) = title() else { return };
+    let fx = Fixture::new(&t);
+
+    // 2-geometry BLAS: geom 0 is empty placeholder, geom 1 has triangle at z=5 with known barycentrics!
+    // Ray (0,0,0)->(0,0,1) hits (-1,-1,5), (3,-1,5), (-1,3,5) at t=5.0, u=0.25, v=0.25!
+    let verts: [[f32; 3]; 3] = [[-1.0, -1.0, 5.0], [3.0, -1.0, 5.0], [-1.0, 3.0, 5.0]];
+    let vert_words: Vec<u32> = verts.iter().flatten().map(|x| x.to_bits()).collect();
+    const VERTS: usize = 0x2_8000;
+    const TLAS_OFF: usize = 0x3_0000;
+    const BLAS_OFF: usize = 0x3_4000;
+    fx.put(VERTS, &vert_words);
+    let vert_va = VA_A + (VERTS - RAYS) as u64;
+    let tlas_va = VA_A + (TLAS_OFF - RAYS) as u64;
+    let blas_va = VA_A + (BLAS_OFF - RAYS) as u64;
+
+    let (vbuf, vptr) = t.host.resolve(vert_va, 36).expect("resolve verts");
+    let voff = (vptr as usize) - (vbuf.title_base() as usize);
+    let empty_geom = LiveTriangleGeom {
+        vertex: vbuf.metal_buffer(),
+        vertex_offset: voff,
+        vertex_stride: 12,
+        vertex_count: 0,
+        vertex_format: 30,
+        index: None,
+        index_stride: 0,
+        index_count: 0,
+        transform: None,
+        opaque: false,
+    };
+    let hit_geom = LiveTriangleGeom {
+        vertex: vbuf.metal_buffer(),
+        vertex_offset: voff,
+        vertex_stride: 12,
+        vertex_count: 3,
+        vertex_format: 30,
+        index: None,
+        index_stride: 0,
+        index_count: 0,
+        transform: None,
+        opaque: true,
+    };
+    t.host
+        .backend
+        .hw_rt_ensure_blas(blas_va, 1, &[empty_geom, hit_geom], 0x2222, false, false)
+        .expect("ensure_blas");
+    t.host
+        .backend
+        .hw_rt_ensure_vrt1_slots()
+        .expect("ensure_vrt1_slots");
+    let live_inst = LiveInstance {
+        transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+        instance_id: 7,
+        mask: 0xff,
+        contribution: 0,
+        flags: 0,
+        blas_va,
+    };
+    t.host
+        .backend
+        .hw_rt_ensure_tlas(tlas_va, 1, &[live_inst])
+        .expect("ensure_tlas");
+    let slot = t.host.backend.hw_rt_tlas_slot(tlas_va).expect("tlas slot");
+    let hw_inst = HwRtInstance {
+        transform: live_inst.transform,
+        instance_id: 7,
+        mask: 0xff,
+        contribution: 0,
+        flags: 0,
+        blas_va,
+    };
+    let (_, tlas_ptr) = t.host.resolve(tlas_va, 0x1000).expect("tlas ptr");
+    assert!(hw_rt::write_vrt1_tlas_image_bounded(
+        tlas_ptr as *mut u8,
+        0x1000,
+        slot,
+        &[hw_inst]
+    ));
+    let (_, blas_ptr) = t.host.resolve(blas_va, 0x1000).expect("blas ptr");
+    assert!(hw_rt::write_vrt1_blas_image_bounded(
+        blas_ptr as *mut u8,
+        0x1000,
+        &[0u8, 1u8]
+    ));
+
+    let mut data = vec![0u32; 32 * 16];
+    for n in 0..32 {
+        let (o, d) = if n % 2 == 0 {
+            ([0.0f32, 0.0, 0.0], [0.0f32, 0.0, 1.0])
+        } else {
+            ([0.0f32, 0.0, 0.0], [0.0f32, 0.0, -1.0])
+        };
+        let r = &mut data[16 * n..16 * n + 10];
+        r[0] = f(100.0);
+        for k in 0..3 {
+            r[1 + k] = f(o[k]);
+            r[4 + k] = f(d[k]);
+            r[7 + k] = f(1.0 / d[k]);
+        }
+    }
+    fx.put(RAYS, &data);
+
+    const SHARED_4STEP: &[u32] = &[
+        0x34020086, 0xDC388000, 0x02000001, 0xDC388010, 0x06000001, 0xDC348020,
+        0x0A000001, 0x90888802, 0x8809FF09, 0x80000000, 0xBE8A03C1, 0xBE8B03FF,
+        0x890003FF, 0x7E1C02A5, 0xBF8C3F70, 0xF1989F07, 0x0002100E, 0x05040302,
+        0x09080706, 0x00000B0A, 0xBF8C3F70, 0xF4080301, 0xFA000100, 0xF4000501,
+        0xFA0001BC, 0xBF8CC07F, 0xBE950380, 0xBE980314, 0xBE9903FF, 0x80000000,
+        0xBE9A03C1, 0xBE9B03FF, 0x890003FF, 0x7E1C02A5, 0xF1989F07, 0x0006140E,
+        0x05040302, 0x09080706, 0x00000B0A, 0xBF8C3F70, 0xF1989F07, 0x00061814,
+        0x05040302, 0x09080706, 0x00000B0A, 0xBF8C3F70, 0x8F9C8814, 0x363C28C8,
+        0x343C3C83, 0x4A3C3CB0, 0xDC388000, 0x201C001E, 0xBF8C3F70, 0x34480087,
+        0xDC788000, 0x00041024, 0x7E20020C, 0x7E22020D, 0x7E24020E, 0x7E26020F,
+        0xDC788010, 0x00041024, 0xDC788020, 0x00041424, 0xDC788030, 0x00041824,
+        0xDC788040, 0x00042024, 0xBF810000,
+    ];
+    let options = baremetal_shader::emit::Options {
+        hw_rt: true,
+        bvh_no_hit: false,
+        ..shaders::options()
+    };
+    let cs = translate_wave(SHARED_4STEP, 6, 0, 32, false, options);
+    assert!(cs.uses_hw_rt);
+
+    let [a, b] = halves(VA_A);
+    let [c, d] = halves(tlas_va);
+    let [e, g] = halves(VA_A + (OUT - RAYS) as u64);
+    dispatch(&mut t, &cs, &[a, b, c, d, e, g], true);
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+
+    let out = fx.get(OUT, 2 * 32);
+    let l0 = &out[0..20];
+    let l1 = &out[32..52];
+    println!("SHARED L0 top ={:08x?}", &l0[0..4]);
+    println!("SHARED L0 smem={:08x?}", &l0[4..8]);
+    println!("SHARED L0 bot ={:08x?}", &l0[8..12]);
+    let t_num = f32::from_bits(l0[12]);
+    let t_den = f32::from_bits(l0[13]);
+    let u_num = f32::from_bits(l0[14]);
+    let v_num = f32::from_bits(l0[15]);
+    println!("SHARED L0 tri ={:08x?} (t={} den={} u={} v={})", &l0[12..16], t_num/t_den, t_den, u_num/t_den, v_num/t_den);
+    println!("SHARED L0 c5  ={:08x?}", &l0[16..20]);
+    println!("SHARED L1 top ={:08x?} bot={:08x?} tri={:08x?}", &l1[0..4], &l1[8..12], &l1[12..16]);
+
+    assert_eq!(&l0[0..4], &[0x36, 0x24, INVALID, INVALID], "top_bb + vrt1_elect");
+    assert_eq!(&l0[4..8], &[0x36, 0x24, INVALID, INVALID], "s_load_dwordx4 vrt1_root_children");
+    assert_eq!(&l0[8..12], &[0x28, INVALID, INVALID, INVALID], "bottom_bb TRIANGLE_POINTER");
+    assert!((t_num / t_den - 5.0).abs() < 1e-3, "t={}", t_num / t_den);
+    assert!((u_num / t_den - 0.25).abs() < 1e-3, "u={}", u_num / t_den);
+    assert!((v_num / t_den - 0.25).abs() < 1e-3, "v={}", v_num / t_den);
+    assert_eq!(&l0[16..20], &[1 << 8, 0, INVALID, 0x89], "C5 metadata [geom=1<<8|0, prim=0, -1, 0x89]");
+}

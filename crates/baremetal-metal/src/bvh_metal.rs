@@ -25,8 +25,12 @@ const MAX_DECODED_INDEX_UPLOADS: usize = 1024;
 /// Upper bound for the reusable private AS build scratch buffer (grows on demand up to this).
 const MAX_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
 
-/// In-flight frames that may still read a prior TLAS / instance buffer (triple-buffer).
-const TLAS_RING: usize = 3;
+/// In-flight frames that may still read a prior TLAS / instance buffer (4-deep ring).
+const TLAS_RING: usize = 4;
+/// 4-deep sanitize ring so async `flush_pending_builds()` never overwrites in-flight GPU buffers.
+const SANITIZE_RING: usize = 4;
+/// Per-ring VF6 record slots (`4 × 512 × 32 B = 64 KiB` shared buffer).
+const SANITIZE_RECORDS_PER_RING: usize = 512;
 
 /// Instance-descriptor MTLBuffer growth quantum (absorbs 1796↔1804 instance jitter).
 const TLAS_BUF_QUANTUM: usize = 256 * 1024;
@@ -42,14 +46,16 @@ const MTL_FLOAT3: u32 = 30;
 
 type ComputePipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
-/// Lazily compiled VF6 sanitize kernels + reusable scratch outputs (256 KiB quantum).
+/// Lazily compiled VF6 sanitize kernels + 4-deep ringed scratch outputs & per-job records.
 struct SanitizePass {
     scan: ComputePipeline,
     write: ComputePipeline,
     records: SharedBuffer,
-    /// Pooled output buffers (vertex/index), grown by [`sanitize::OUT_QUANTUM`].
-    out_pool: Vec<SharedBuffer>,
-    out_cursor: usize,
+    /// 4-deep ringed pooled output buffers (vertex/index), grown by [`sanitize::OUT_QUANTUM`].
+    out_pools: [Vec<SharedBuffer>; SANITIZE_RING],
+    out_cursors: [usize; SANITIZE_RING],
+    ring: usize,
+    record_cursor: usize,
 }
 
 impl SanitizePass {
@@ -61,42 +67,88 @@ impl SanitizePass {
         let write_fn = lib.newFunctionWithName(&NSString::from_str(sanitize::WRITE_FUNCTION))?;
         let scan = dev.newComputePipelineStateWithFunction_error(&scan_fn).ok()?;
         let write = dev.newComputePipelineStateWithFunction_error(&write_fn).ok()?;
-        let records = dev
-            .newBufferWithLength_options(
-                sanitize::RECORD_BYTES as usize,
-                MTLResourceOptions::StorageModeShared,
-            )?;
+        let records = dev.newBufferWithLength_options(
+            SANITIZE_RING * SANITIZE_RECORDS_PER_RING * sanitize::RECORD_BYTES as usize,
+            MTLResourceOptions::StorageModeShared,
+        )?;
         Some(Self {
             scan,
             write,
             records,
-            out_pool: Vec::new(),
-            out_cursor: 0,
+            out_pools: std::array::from_fn(|_| Vec::new()),
+            out_cursors: [0; SANITIZE_RING],
+            ring: 0,
+            record_cursor: 0,
         })
     }
 
-    fn reset_pool_cursor(&mut self) {
-        self.out_cursor = 0;
+    /// Advance to the next ring partition after `cb.commit()` so in-flight GPU work
+    /// never races with the next batch's `vf6_scan` / `vf6_write` outputs or records.
+    fn advance_ring(&mut self) {
+        self.ring = (self.ring + 1) % SANITIZE_RING;
+        self.out_cursors[self.ring] = 0;
+        self.record_cursor = 0;
+    }
+
+    /// Allocate & initialize a fresh 32-byte VF6 record slot in the active ring partition.
+    fn take_record_offset(&mut self, dev: &Device) -> Result<(SharedBuffer, u64), Fallback> {
+        let init = sanitize::record_init();
+        if self.record_cursor < SANITIZE_RECORDS_PER_RING {
+            let slot = self.ring * SANITIZE_RECORDS_PER_RING + self.record_cursor;
+            self.record_cursor += 1;
+            let byte_off = (slot * sanitize::RECORD_BYTES as usize) as u64;
+            // SAFETY: active ring partition is disjoint from in-flight CBs; slot is exclusive to this job.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    init.as_ptr(),
+                    self.records
+                        .contents()
+                        .as_ptr()
+                        .cast::<u8>()
+                        .add(byte_off as usize),
+                    sanitize::RECORD_BYTES as usize,
+                );
+            }
+            return Ok((self.records.clone(), byte_off));
+        }
+        // Overflow past 512 geometries in one CB: allocate a fresh single-use record buffer.
+        let buf = dev
+            .newBufferWithLength_options(
+                sanitize::RECORD_BYTES as usize,
+                MTLResourceOptions::StorageModeShared,
+            )
+            .ok_or(Fallback::MetalBuildFailed)?;
+        // SAFETY: brand new buffer, exclusive CPU init before encode.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                init.as_ptr(),
+                buf.contents().as_ptr().cast::<u8>(),
+                sanitize::RECORD_BYTES as usize,
+            );
+        }
+        Ok((buf, 0))
     }
 
     fn take_out(&mut self, dev: &Device, need: usize) -> Result<SharedBuffer, Fallback> {
         let need = sanitize::quantize_out(need);
-        if let Some(best) = (self.out_cursor..self.out_pool.len())
-            .filter(|&i| self.out_pool[i].length() >= need)
-            .min_by_key(|&i| self.out_pool[i].length())
+        let pool = &mut self.out_pools[self.ring];
+        let cursor = &mut self.out_cursors[self.ring];
+        if let Some(best) = (*cursor..pool.len())
+            .filter(|&i| pool[i].length() >= need)
+            .min_by_key(|&i| pool[i].length())
         {
-            self.out_pool.swap(self.out_cursor, best);
-            let buf = self.out_pool[self.out_cursor].clone();
-            self.out_cursor += 1;
+            pool.swap(*cursor, best);
+            let buf = pool[*cursor].clone();
+            *cursor += 1;
             return Ok(buf);
         }
         let buf = dev
             .newBufferWithLength_options(need, MTLResourceOptions::StorageModeShared)
             .ok_or(Fallback::MetalBuildFailed)?;
-        self.out_pool.push(buf.clone());
-        let last = self.out_pool.len() - 1;
-        self.out_pool.swap(self.out_cursor, last);
-        self.out_cursor += 1;
+        pool.push(buf.clone());
+        let last = pool.len() - 1;
+        pool.swap(*cursor, last);
+        *cursor += 1;
         Ok(buf)
     }
 }
@@ -511,7 +563,7 @@ impl BvhMetalCache {
             self.pending_queue = 0;
             self.pending_hold.clear();
             if let Some(pass) = self.sanitize.as_mut() {
-                pass.reset_pool_cursor();
+                pass.advance_ring();
             }
         });
     }
@@ -1894,7 +1946,7 @@ fn prepare_sanitized_overrides(
     cache.end_pending_as_encoder();
     let _ = cache.pending_cb_for(queue)?;
 
-    let mut jobs: Vec<(usize, sanitize::Job)> = Vec::new();
+    let mut jobs: Vec<(usize, sanitize::Job, SharedBuffer)> = Vec::new();
     for (i, g) in geometries.iter().enumerate() {
         if !needs_vf6_sanitize(g)
             || cache.is_decoded_vertex_buf(g.vertex)
@@ -1926,12 +1978,13 @@ fn prepare_sanitized_overrides(
         } else {
             None
         };
+        let (rec_buf, rec_off) = pass.take_record_offset(&dev)?;
         let flags = if stable_indices && index_kind != sanitize::IndexKind::None {
             sanitize::FLAG_STABLE_INDICES
         } else {
             0
         };
-        let Ok(mut job) = source.job(0, Some((0, 0)), sanitize::LIMIT, flags) else {
+        let Ok(mut job) = source.job(rec_off, Some((0, 0)), sanitize::LIMIT, flags) else {
             continue;
         };
         job.out_vertex_bind = 0;
@@ -1957,7 +2010,7 @@ fn prepare_sanitized_overrides(
             },
             opaque: g.opaque,
         });
-        jobs.push((i, job));
+        jobs.push((i, job, rec_buf));
     }
 
     if !jobs.is_empty() {
@@ -1999,28 +2052,20 @@ fn encode_sanitize_jobs(
     queue: &CommandQueue,
     geometries: &[LiveTriangleGeom<'_>],
     overrides: &[Option<SanitizedGeom>],
-    jobs: &[(usize, sanitize::Job)],
+    jobs: &[(usize, sanitize::Job, SharedBuffer)],
 ) -> Result<(), Fallback> {
-    let (scan, write, records) = {
+    let (scan, write) = {
         let pass = cache.sanitize.as_ref().ok_or(Fallback::MetalBuildFailed)?;
-        // SAFETY: shared record buffer exclusive to this encode.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                sanitize::record_init().as_ptr(),
-                pass.records.contents().as_ptr().cast::<u8>(),
-                sanitize::RECORD_BYTES as usize,
-            );
-        }
-        (pass.scan.clone(), pass.write.clone(), pass.records.clone())
+        (pass.scan.clone(), pass.write.clone())
     };
     let cb = cache.pending_cb_for(queue)?;
     let encoder = cb
         .computeCommandEncoder()
         .ok_or(Fallback::MetalBuildFailed)?;
 
-    for &(geom_i, ref job) in jobs {
-        let g = &geometries[geom_i];
-        let s = overrides[geom_i].as_ref().expect("job has override");
+    for (geom_i, job, rec_buf) in jobs {
+        let g = &geometries[*geom_i];
+        let s = overrides[*geom_i].as_ref().expect("job has override");
         let params = job.params.bytes();
         for (pso, is_write) in [(&scan, false), (&write, true)] {
             encoder.setComputePipelineState(pso);
@@ -2061,7 +2106,7 @@ fn encode_sanitize_jobs(
                     );
                 }
                 encoder.setBuffer_offset_atIndex(
-                    Some(&records),
+                    Some(rec_buf),
                     job.record_bind as usize,
                     sanitize::RECORDS_INDEX as usize,
                 );
@@ -2084,6 +2129,10 @@ fn encode_sanitize_jobs(
                 },
             );
         }
+        // Hold any overflow single-use record buffer until CB flush.
+        // SAFETY: MTLBuffer is an NSObject subclass.
+        let hold_rec: Retained<AnyObject> = unsafe { Retained::cast_unchecked(rec_buf.clone()) };
+        cache.pending_hold.push(hold_rec);
     }
     encoder.endEncoding();
     Ok(())
