@@ -913,7 +913,7 @@ fn hw_rt_static_blas_geom_sig_dedup_skips_rebuild_on_apple9() {
 }
 
 #[test]
-fn hw_rt_allow_update_alone_dedups_perform_update_rebuilds_on_apple9() {
+fn hw_rt_allow_update_and_repeated_perform_update_same_hash_refit_on_apple9() {
     let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
         return;
     };
@@ -931,23 +931,29 @@ fn hw_rt_allow_update_alone_dedups_perform_update_rebuilds_on_apple9() {
         .expect("base BLAS");
     assert_eq!(cache.built(), 1);
 
-    // ALLOW_UPDATE alone is not an in-place refit — static/semi-static remirrors may set it.
-    // Feed path passes is_update=false → geom-sig dedup is safe.
+    // ALLOW_UPDATE dynamic rebuilds must not return a stale static cache hit even with same hash/sig.
     let geom = live_quad(&vbuf, &ibuf);
     cache
-        .ensure_blas(&queue, 0xE100, 2, &[geom], sig, false, true)
-        .expect("ALLOW_UPDATE-style static remirror");
-    assert_eq!(cache.built(), 1, "ALLOW_UPDATE alone must dedup");
-    assert_eq!(cache.deduped(), 1);
+        .ensure_blas(&queue, 0xE100, 1, &[geom], sig, false, true)
+        .expect("ALLOW_UPDATE dynamic rebuild");
+    assert_eq!(cache.built(), 2, "ALLOW_UPDATE rebuild must not dedup");
+    assert_eq!(cache.deduped(), 0);
 
-    // PERFORM_UPDATE: in-place refit into the existing Refit-capable AS (no new allocation).
-    let geom = live_quad(&vbuf, &ibuf);
-    cache
-        .ensure_blas(&queue, 0xE100, 3, &[geom], sig, true, true)
-        .expect("PERFORM_UPDATE refit");
-    assert_eq!(cache.built(), 1, "PERFORM_UPDATE must not allocate a new AS");
-    assert_eq!(cache.refitted(), 1, "PERFORM_UPDATE must refit in place");
-    assert_eq!(cache.deduped(), 1);
+    // Repeated PERFORM_UPDATE with IDENTICAL content_hash (real game `content_hash_blas`) must
+    // refit on EVERY frame into the 4-deep refit ring (never skipped by `bottom.contains_key`).
+    let mut prev_rid = 0u64;
+    for frame in 0..4 {
+        let geom = live_quad(&vbuf, &ibuf);
+        let bvh = cache
+            .ensure_blas(&queue, 0xE100, 3, &[geom], sig, true, true)
+            .expect("PERFORM_UPDATE refit");
+        let rid = resource_id(bvh.structure.gpuResourceID());
+        assert_ne!(rid, prev_rid, "frame {frame}: refit must target a distinct ring slot");
+        prev_rid = rid;
+    }
+    assert_eq!(cache.built(), 2, "PERFORM_UPDATE must not trigger full builds");
+    assert_eq!(cache.refitted(), 4, "every PERFORM_UPDATE frame must refit");
+    assert_eq!(cache.deduped(), 0);
 }
 
 #[test]
@@ -1034,7 +1040,7 @@ fn hw_rt_blas_refit_and_tlas_pool_keep_allocated_size_flat_on_apple9() {
         {
             let mut cache = metal.bvh_metal.borrow_mut();
             cache
-                .ensure_blas(&queue, 0xA100, 2 + i, &[geom], 0x51C, true, true)
+                .ensure_blas(&queue, 0xA100, 2, &[geom], 0x51C, true, true)
                 .expect("BLAS refit");
             let instances = [identity_instance(42, 0xA100, 0.0)];
             cache

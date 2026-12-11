@@ -380,6 +380,22 @@ pub struct MetalTlas {
     pub children: Vec<AccelerationStructure>,
 }
 
+/// 4-deep ring of reusable refit-destination BLASes for one dynamic guest VA so
+/// `build_queue` refits never mutate a BLAS still read by an in-flight RTGI frame.
+#[derive(Default)]
+struct BlasRefitRing {
+    structures: [Option<AccelerationStructure>; TLAS_RING],
+    i: usize,
+}
+
+impl BlasRefitRing {
+    fn next_slot(&mut self) -> usize {
+        let slot = self.i % TLAS_RING;
+        self.i = self.i.wrapping_add(1);
+        slot
+    }
+}
+
 /// Triple-buffered TLAS AS + instance-descriptor MTLBuffer for one guest VA.
 #[derive(Default)]
 struct TlasRing {
@@ -473,8 +489,10 @@ pub struct BvhMetalCache {
     decoded_uploads: HashMap<u64, (SharedBuffer, Option<SharedBuffer>)>,
     /// O(1) set of live `decoded_uploads` vertex MTLBuffer pointers for `is_decoded_vertex_buf`.
     decoded_vertex_ptrs: HashSet<usize>,
-    /// Cached meshlet-only index uploads (bounded).
-    decoded_index_uploads: HashMap<u64, SharedBuffer>,
+    /// Cached meshlet-only index uploads + `used` vertex count (`max_idx + 1`), bounded.
+    decoded_index_uploads: HashMap<u64, (SharedBuffer, u32)>,
+    /// Per-dynamic-VA 4-deep ring of refit destination BLASes (zero in-flight read/refit race).
+    blas_refit_pool: HashMap<u64, BlasRefitRing>,
     /// VF6 GPU sanitize (lazy; None when off or kernels unavailable).
     sanitize: Option<SanitizePass>,
     sanitize_init: bool,
@@ -702,10 +720,10 @@ impl BvhMetalCache {
         Some((v.clone(), vc, i.clone(), ic))
     }
 
-    /// Look up cached decoded meshlet u16 indices with exact index count.
-    pub fn get_decoded_index_upload(&self, sig: u64) -> Option<(SharedBuffer, u32)> {
-        let i = self.decoded_index_uploads.get(&sig)?;
-        Some((i.clone(), (i.length() / 2) as u32))
+    /// Look up cached decoded meshlet u16 indices with `(ibuf, index_count, used_vertices)`.
+    pub fn get_decoded_index_upload(&self, sig: u64) -> Option<(SharedBuffer, u32, u32)> {
+        let (i, used) = self.decoded_index_uploads.get(&sig)?;
+        Some((i.clone(), (i.length() / 2) as u32, *used))
     }
 
     /// Whether `buf` is one of our already-finite CPU-decoded format-16 vertex buffers.
@@ -744,14 +762,15 @@ impl BvhMetalCache {
         Ok((vbuf, ibuf))
     }
 
-    /// Upload decoded meshlet u16 indices only; cached by `sig`.
+    /// Upload decoded meshlet u16 indices only (recording `used` = `max_idx + 1`); cached by `sig`.
     pub fn ensure_decoded_index_upload(
         &mut self,
         dev: &Device,
         sig: u64,
         indices: &[u8],
+        used: u32,
     ) -> Result<SharedBuffer, Fallback> {
-        if let Some(hit) = self.decoded_index_uploads.get(&sig) {
+        if let Some((hit, _)) = self.decoded_index_uploads.get(&sig) {
             return Ok(hit.clone());
         }
         if indices.is_empty() {
@@ -761,7 +780,7 @@ impl BvhMetalCache {
             self.decoded_index_uploads.clear();
         }
         let ibuf = upload_bytes(dev, indices)?;
-        self.decoded_index_uploads.insert(sig, ibuf.clone());
+        self.decoded_index_uploads.insert(sig, (ibuf.clone(), used));
         Ok(ibuf)
     }
 
@@ -790,7 +809,8 @@ impl BvhMetalCache {
     fn encode_refit(
         &mut self,
         queue: &CommandQueue,
-        structure: &ProtocolObject<dyn MTLAccelerationStructure>,
+        source: &ProtocolObject<dyn MTLAccelerationStructure>,
+        dest: &ProtocolObject<dyn MTLAccelerationStructure>,
         desc: &MTLAccelerationStructureDescriptor,
         hold: Retained<AnyObject>,
     ) -> Result<(), Fallback> {
@@ -801,12 +821,13 @@ impl BvhMetalCache {
         let scratch = self.scratch.as_ref().expect("scratch ensured").clone();
         {
             let encoder = self.pending_encoder_for(queue)?;
-            // SAFETY: in-place refit; source == destination; scratch sized from Metal query.
+            // SAFETY: source previously built with Refit; dest sized >= accelerationStructureSize;
+            // scratch sized from Metal query.
             unsafe {
                 encoder.refitAccelerationStructure_descriptor_destination_scratchBuffer_scratchBufferOffset(
-                    structure,
+                    source,
                     desc,
-                    Some(structure),
+                    Some(dest),
                     Some(&scratch),
                     0,
                 );
@@ -1222,7 +1243,9 @@ impl BvhMetalCache {
         allow_update: bool,
     ) -> Result<&'a MetalBvh, Fallback> {
         let key = (guest_va, content_hash);
-        if self.bottom.contains_key(&key) {
+        // Dynamic/skinned BLASes (`is_update` or `allow_update`) keep the same descriptor hash
+        // across frames while GPU skinning updates their vertices; never return a stale cache hit.
+        if !is_update && !allow_update && self.bottom.contains_key(&key) {
             self.cached += 1;
             self.blas_sig.insert(guest_va, geom_sig);
             self.touch_blas(guest_va);
@@ -1230,6 +1253,7 @@ impl BvhMetalCache {
         }
         // Static mesh re-submitted with identical geometry: skip Metal rebuild (touch LRU only).
         if !is_update
+            && !allow_update
             && self.blas_sig.get(&guest_va) == Some(&geom_sig)
             && let Some(&live_hash) = self.bottom_generation.get(&guest_va)
             && self.bottom.contains_key(&(guest_va, live_hash))
@@ -1242,12 +1266,12 @@ impl BvhMetalCache {
                 .get(&(guest_va, live_hash))
                 .expect("live sig hit"));
         }
-        // PERFORM_UPDATE: refit / rebuild in-place into the live AS (no newAccelerationStructure).
+        // PERFORM_UPDATE: refit/rebuild into a 4-deep ring slot (never mutating an in-flight BLAS).
         if is_update
             && let Some(&live_hash) = self.bottom_generation.get(&guest_va)
             && let Some(existing) = self.bottom.get(&(guest_va, live_hash)).cloned()
         {
-            let updated = update_live_blas(self, queue, geometries, &existing)?;
+            let updated = update_live_blas(self, queue, guest_va, geometries, &existing)?;
             if let Some(old) = self.bottom_generation.insert(guest_va, content_hash)
                 && old != content_hash
             {
@@ -1382,6 +1406,7 @@ impl BvhMetalCache {
             self.bottom_lru.remove(&old_va);
             self.blas_alias.remove(&old_va);
             self.blas_sig.remove(&old_va);
+            self.blas_refit_pool.remove(&old_va);
         }
     }
 
@@ -1598,8 +1623,8 @@ impl crate::metal::Metal {
         self.bvh_metal.borrow().get_decoded_upload(sig)
     }
 
-    /// Look up cached decoded meshlet u16 index triples with index count.
-    pub fn hw_rt_get_decoded_indices(&self, sig: u64) -> Option<(SharedBuffer, u32)> {
+    /// Look up cached decoded meshlet u16 index triples with `(ibuf, index_count, used_vertices)`.
+    pub fn hw_rt_get_decoded_indices(&self, sig: u64) -> Option<(SharedBuffer, u32, u32)> {
         self.bvh_metal.borrow().get_decoded_index_upload(sig)
     }
 
@@ -1616,11 +1641,16 @@ impl crate::metal::Metal {
             .ok()
     }
 
-    /// Cache decoded meshlet u16 index triples by content signature.
-    pub fn hw_rt_ensure_decoded_indices(&self, sig: u64, indices: &[u8]) -> Option<SharedBuffer> {
+    /// Cache decoded meshlet u16 index triples (with `used` = `max_idx + 1`) by content signature.
+    pub fn hw_rt_ensure_decoded_indices(
+        &self,
+        sig: u64,
+        indices: &[u8],
+        used: u32,
+    ) -> Option<SharedBuffer> {
         self.bvh_metal
             .borrow_mut()
-            .ensure_decoded_index_upload(&self.dev, sig, indices)
+            .ensure_decoded_index_upload(&self.dev, sig, indices, used)
             .ok()
     }
 
@@ -2199,10 +2229,12 @@ fn build_live_blas(
     })
 }
 
-/// In-place refit (preferred) or rebuild into the existing AS when size still fits.
+/// Refit (or rebuild) into the next slot of a 4-deep per-VA ring so `build_queue`
+/// never overwrites a BLAS still read by an in-flight RTGI frame on the main queue.
 fn update_live_blas(
     cache: &mut BvhMetalCache,
     queue: &CommandQueue,
+    guest_va: u64,
     geometries: &[LiveTriangleGeom<'_>],
     existing: &Rc<MetalBvh>,
 ) -> Result<Rc<MetalBvh>, Fallback> {
@@ -2219,27 +2251,43 @@ fn update_live_blas(
     );
     let sizes = dev.accelerationStructureSizesWithDescriptor(&desc);
     let need = sizes.accelerationStructureSize;
-    if existing.structure.size() < need {
-        let bvh = build_live_blas(cache, queue, geometries, true, None)?;
-        return Ok(Rc::new(bvh));
-    }
+    let (slot, reused) = {
+        let ring = cache.blas_refit_pool.entry(guest_va).or_default();
+        let slot = ring.next_slot();
+        let s = ring.structures[slot]
+            .as_ref()
+            .filter(|s| s.size() >= need && !std::ptr::eq(Retained::as_ptr(s), Retained::as_ptr(&existing.structure)))
+            .cloned();
+        (slot, s)
+    };
+    let dest = if let Some(s) = reused {
+        s
+    } else {
+        let cap = quantize_cap(need, BLAS_REFIT_QUANTUM);
+        let s = dev
+            .newAccelerationStructureWithSize(cap)
+            .ok_or(Fallback::MetalBuildFailed)?;
+        let ring = cache.blas_refit_pool.entry(guest_va).or_default();
+        ring.structures[slot] = Some(s.clone());
+        s
+    };
     let hold: Retained<AnyObject> = unsafe { Retained::cast_unchecked(desc.clone()) };
-    if existing.refittable {
-        cache.encode_refit(queue, &existing.structure, &desc, hold)?;
+    if existing.refittable && existing.structure.size() >= need {
+        // Retain source AS until the refit CB commits.
+        let hold_src: Retained<AnyObject> =
+            unsafe { Retained::cast_unchecked(existing.structure.clone()) };
+        cache.encode_refit(queue, &existing.structure, &dest, &desc, hold)?;
+        cache.pending_hold.push(hold_src);
     } else {
-        cache.encode_build(queue, &existing.structure, &desc, hold)?;
+        cache.encode_build(queue, &dest, &desc, hold)?;
     }
-    if existing.refittable {
-        Ok(existing.clone())
-    } else {
-        Ok(Rc::new(MetalBvh {
-            structure: existing.structure.clone(),
-            primitive_nodes: Vec::new(),
-            bounds: ([0.0; 3], [0.0; 3]),
-            root: 0,
-            refittable: true,
-        }))
-    }
+    Ok(Rc::new(MetalBvh {
+        structure: dest,
+        primitive_nodes: Vec::new(),
+        bounds: ([0.0; 3], [0.0; 3]),
+        root: 0,
+        refittable: true,
+    }))
 }
 
 fn write_instance_records(
