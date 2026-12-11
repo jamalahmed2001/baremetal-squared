@@ -1160,6 +1160,9 @@ impl Texture {
             _ => return self.tex.clone(),
         };
         self.present_view.get_or_init(|| {
+            if !self.tex.usage().contains(MTLTextureUsage::PixelFormatView) {
+                return self.tex.clone();
+            }
             self.tex.newTextureViewWithPixelFormat(plain).unwrap_or_else(|| self.tex.clone())
         }).clone()
     }
@@ -2353,6 +2356,53 @@ fn emit_scoped_ranges(
     distinct
 }
 
+/// `BAREMETAL_RT_NO_PFV=1` (default off): omit `PixelFormatView` on safe concrete RTs for TBDR compression.
+fn rt_no_pfv_enabled() -> bool {
+    baremetal_core::env_on!("BAREMETAL_RT_NO_PFV")
+}
+
+fn rt_no_pfv_safe_format(format: Format) -> bool {
+    matches!(
+        format,
+        Format::Rgba16Float
+            | Format::Rg11b10Float
+            | Format::Rgb10a2Unorm
+            | Format::Rg16Float
+            | Format::R16Float
+            | Format::R32Float
+            | Format::D32Float
+            | Format::D16Unorm
+    )
+}
+
+fn omits_pixel_format_view(d: &TextureDesc, sample_count: usize, no_pfv: bool) -> bool {
+    no_pfv
+        && d.render_target
+        && !d.unordered_access
+        && d.dim == TexDim::D2
+        && d.depth_or_layers.max(1) == 1
+        && d.mips.max(1) == 1
+        && sample_count.max(1) == 1
+        && rt_no_pfv_safe_format(d.format)
+}
+
+fn texture_usage_for(d: &TextureDesc, sample_count: usize, no_pfv: bool) -> MTLTextureUsage {
+    let mut usage = MTLTextureUsage::ShaderRead;
+    if !omits_pixel_format_view(d, sample_count, no_pfv) {
+        usage |= MTLTextureUsage::PixelFormatView;
+    }
+    if d.unordered_access {
+        usage |= MTLTextureUsage::ShaderWrite;
+        if matches!(d.format, Format::R32Uint) {
+            usage |= MTLTextureUsage::ShaderAtomic;
+        }
+    }
+    if d.render_target {
+        usage |= MTLTextureUsage::RenderTarget;
+    }
+    usage
+}
+
 impl ResourceBackend for Metal {
     type Texture = Texture;
     type Sampler = Sampler;
@@ -2791,20 +2841,7 @@ impl ResourceBackend for Metal {
             });
             td.setMipmapLevelCount(d.mips);
         }
-        let mut usage = MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView;
-        if d.unordered_access {
-            usage |= MTLTextureUsage::ShaderWrite;
-            // Atomics on a texture need Metal's `ShaderAtomic` usage. Without it, an atomic on a
-            // 3D R32_UINT texture took effect at depth slice 0 whatever slice it named, while a
-            // store reached the slice (#54, `heap_tests::a_targetless_draw_ors_into_a_3d_unordered_view`).
-            // R32_UINT is the format the title's 32-bit image atomics use here.
-            if matches!(d.format, Format::R32Uint) {
-                usage |= MTLTextureUsage::ShaderAtomic;
-            }
-        }
-        if d.render_target {
-            usage |= MTLTextureUsage::RenderTarget;
-        }
+        let usage = texture_usage_for(d, 1, rt_no_pfv_enabled());
         td.setUsage(usage);
         td.setStorageMode(MTLStorageMode::Shared);
         let tex = self
@@ -3011,6 +3048,39 @@ impl ResourceBackend for Metal {
                 views: Default::default(),
             });
         }
+        let has_pfv = t.tex.usage().contains(MTLTextureUsage::PixelFormatView);
+        let cross_format = format != source || stencil;
+        let cross_type = ty != src_ty;
+        let swizzled = swizzle != ViewDesc::IDENTITY;
+        if !has_pfv && (cross_format || cross_type || swizzled) {
+            return Err(format!(
+                "texture view needs PixelFormatView (format {:?}→{:?}, type {:?}→{:?})",
+                t.format, title_format, src_ty, ty
+            ));
+        }
+        // Same-format / same-type identity (full mip+slice range): reuse the parent without a view.
+        if !has_pfv
+            && !cross_format
+            && !cross_type
+            && !swizzled
+            && levels.location == 0
+            && levels.length == t.meta.mip_levels
+            && layers.location == 0
+            && layers.length == t.meta.slices
+        {
+            return Ok(Texture {
+                tex: t.tex.clone(),
+                gpu_id: t.gpu_id,
+                root_ptr: t.root_ptr,
+                can_write: t.can_write,
+                format: title_format,
+                meta: t.meta,
+                alive: t.alive.clone(),
+                target_layers: 1,
+                present_view: Default::default(),
+                views: Default::default(),
+            });
+        }
         // SAFETY: the ranges and reinterpreted texture type are validated against `t.tex`.
         let tex = unsafe {
             if swizzle == ViewDesc::IDENTITY {
@@ -3091,7 +3161,11 @@ impl ResourceBackend for Metal {
             )
         };
         td.setStorageMode(MTLStorageMode::Shared);
-        let mut usage = MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView;
+        // Buffer-backed textures never take RenderTarget; only gate PixelFormatView like create_texture.
+        let mut usage = MTLTextureUsage::ShaderRead;
+        if !omits_pixel_format_view(d, 1, rt_no_pfv_enabled()) {
+            usage |= MTLTextureUsage::PixelFormatView;
+        }
         if d.unordered_access {
             usage |= MTLTextureUsage::ShaderWrite;
         }
@@ -3416,13 +3490,38 @@ impl GraphicsBackend for Metal {
         };
         let mut first = 0;
         let mut wave_has_render = false;
+        let mut inline_encoded_until = 0;
         for (n, pass) in work.passes.iter().enumerate() {
             compute_barriers::order_before_pass(order, pass, &mut wave_has_render);
-            let encoded = match pass {
+            let already_inlined = n < inline_encoded_until;
+            let encoded = if already_inlined {
+                Ok(())
+            } else {
+                match pass {
                 Pass::Compute(dispatches) => {
                     let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
                     let pass_guest = if n == 0 { std::mem::take(&mut guest) } else { Vec::new() };
-                    self.encode_compute(&cb, dispatches, set_on_queue, order, &mut attached_heaps, pass_guest)
+                    let run = if self.inline_compute_fills {
+                        inline_fill_run_len(work.passes, n, per)
+                    } else {
+                        0
+                    };
+                    if run > 1 {
+                        let result = self.encode_compute_inline_run(
+                            &cb,
+                            &work.passes[n..n + run],
+                            set_on_queue,
+                            order,
+                            &mut attached_heaps,
+                            pass_guest,
+                        );
+                        if result.is_ok() {
+                            inline_encoded_until = n + run;
+                        }
+                        result
+                    } else {
+                        self.encode_compute(&cb, dispatches, set_on_queue, order, &mut attached_heaps, pass_guest)
+                    }
                 }
                 Pass::Upscale(pass) => {
                     self.encode_upscale(&cb, pass, order);
@@ -3449,6 +3548,7 @@ impl GraphicsBackend for Metal {
                     // Include the scratch render and copies here, without timing them twice.
                     let _encode = Timer::counted(Metric::EncRender, Metric::PassesClear);
                     self.encode_color_clear_rects(&cb, target, *color, rects, set_on_queue, order, &mut attached_heaps)
+                }
                 }
             };
             if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
@@ -5145,6 +5245,11 @@ impl Metal {
         if REFUSE_BLITS.with(|r| r.replace(r.get() >> 1) & 1 != 0) {
             return Err("no blit encoder (test)".to_string());
         }
+        #[cfg(test)]
+        {
+            let (c, b) = self.test_encode_counts.get();
+            self.test_encode_counts.set((c, b + 1));
+        }
         let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
             let n = ops.iter().filter(|o| nonzero(o)).count();
             s.blit(crate::pass_timing::key("blit", "ops", n, &[]))
@@ -5375,6 +5480,7 @@ fn encode_blit_core(
                     && !is_depth(dst.tex.pixelFormat())
                     && castable(src.format, dst.format)
                     && src.tex.textureType() == dst.tex.textureType()
+                    && src.tex.usage().contains(MTLTextureUsage::PixelFormatView)
                 {
                     src.tex.newTextureViewWithPixelFormat(dst.tex.pixelFormat())
                 } else {
@@ -5653,6 +5759,74 @@ fn rectangle_arguments([vertices, instances, first, instance]: [u32; 4]) -> Opti
     (first.is_multiple_of(3)).then_some([vertices, instances, start, instance])
 }
 
+/// Opt-in (`BAREMETAL_INLINE_COMPUTE_FILLS`): tiny fill-only blits between compute passes.
+const INLINE_FILL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct InlineBytesArgs {
+    uint64_t offset;
+    uint len;
+    uint pad;
+    uchar bytes[64];
+};
+kernel void baremetal_inline_fill(
+    device uchar* dst [[buffer(0)]],
+    constant InlineBytesArgs& args [[buffer(1)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid < args.len) {
+        dst[args.offset + tid] = args.bytes[tid];
+    }
+}
+"#;
+
+const INLINE_FILL_MAX_OPS: usize = 32;
+const INLINE_FILL_MAX_LEN: usize = 64;
+const INLINE_FILL_MAX_BYTES: usize = 256;
+
+fn inline_fill_eligible(ops: &[BlitOp<'_, Metal>]) -> bool {
+    if ops.is_empty() || ops.len() > INLINE_FILL_MAX_OPS {
+        return false;
+    }
+    let mut total = 0usize;
+    for op in ops {
+        match op {
+            BlitOp::Fill { len, .. } if *len == 0 => {}
+            BlitOp::Fill { len, .. } if *len <= INLINE_FILL_MAX_LEN => {
+                total = total.saturating_add(*len);
+                if total > INLINE_FILL_MAX_BYTES {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    total > 0
+}
+
+/// How many passes from `start` form one compute encoder when inline fills are on.
+fn inline_fill_run_len(passes: &[Pass<'_, Metal>], start: usize, per: usize) -> usize {
+    let Some(Pass::Compute(_)) = passes.get(start) else {
+        return 0;
+    };
+    let mut i = start + 1;
+    let mut saw_fill = false;
+    while i < passes.len() {
+        if per != 0 && i / per != start / per {
+            break;
+        }
+        match &passes[i] {
+            Pass::Blit(ops) if inline_fill_eligible(ops) => {
+                saw_fill = true;
+                i += 1;
+            }
+            Pass::Compute(_) if saw_fill => i += 1,
+            _ => break,
+        }
+    }
+    if saw_fill { i - start } else { 0 }
+}
+
 /// `ExecuteIndirect` with a count buffer runs record `index` only while `index < count`, both read
 /// on the GPU: this one-thread kernel copies the record's `words`, or zeros (no groups, no
 /// vertices or instances), into a buffer of its own, which the indirect command then reads.
@@ -5855,6 +6029,112 @@ impl Metal {
             .map_err(Clone::clone)
     }
 
+    fn inline_fill_pipeline(&self) -> Result<&ProtocolObject<dyn MTLComputePipelineState>, String> {
+        self.inline_fill_pso
+            .get_or_init(|| {
+                let lib = self
+                    .dev
+                    .newLibraryWithSource_options_error(
+                        &objc2_foundation::NSString::from_str(INLINE_FILL),
+                        None,
+                    )
+                    .map_err(|e| e.localizedDescription().to_string())?;
+                let f = lib
+                    .newFunctionWithName(&objc2_foundation::NSString::from_str("baremetal_inline_fill"))
+                    .ok_or("no inline fill function")?;
+                self.dev
+                    .newComputePipelineStateWithFunction_error(&f)
+                    .map_err(|e| e.localizedDescription().to_string())
+            })
+            .as_deref()
+            .map_err(Clone::clone)
+    }
+
+    /// Pack eligible fills into one or more 1..64-thread dispatches on an open compute encoder.
+    fn encode_inline_fills(
+        &self,
+        e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        ops: &[BlitOp<'_, Metal>],
+    ) -> Result<(), String> {
+        let pso = self.inline_fill_pipeline()?;
+        let off = |b: &Buffer, p: *const u8| p as usize - b.base as usize;
+        e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        e.setComputePipelineState(pso);
+
+        #[repr(C)]
+        struct InlineBytesArgs {
+            offset: u64,
+            len: u32,
+            pad: u32,
+            bytes: [u8; 64],
+        }
+
+        let mut i = 0;
+        while i < ops.len() {
+            let BlitOp::Fill { dst, len, value } = &ops[i] else {
+                i += 1;
+                continue;
+            };
+            if *len == 0 {
+                i += 1;
+                continue;
+            }
+            if self.gate_stats.is_some() {
+                let o = off(dst.0, dst.1);
+                let note = self.fill_notes.borrow_mut().remove(&(dst.1 as usize)).unwrap_or_default();
+                self.cb_fills.borrow_mut().push(format!(
+                    "[{note}; inline buffer {:#x} len {:#x} pool {} off {o:#x} n {len} value {value:#x}]",
+                    dst.0.base as usize,
+                    dst.0.buf.length(),
+                    dst.0.pool,
+                ));
+            }
+            let mut args = InlineBytesArgs {
+                offset: off(dst.0, dst.1) as u64,
+                len: 0,
+                pad: 0,
+                bytes: [0; 64],
+            };
+            let mut packed = 0usize;
+            let mut j = i;
+            while j < ops.len() && packed < INLINE_FILL_MAX_LEN {
+                let BlitOp::Fill { dst: d2, len: l2, value: v2 } = &ops[j] else {
+                    break;
+                };
+                if *l2 == 0 {
+                    j += 1;
+                    continue;
+                }
+                if !std::ptr::eq(d2.0, dst.0) {
+                    break;
+                }
+                let next_off = off(d2.0, d2.1);
+                if next_off != args.offset as usize + packed || packed + *l2 > INLINE_FILL_MAX_LEN {
+                    break;
+                }
+                args.bytes[packed..packed + *l2].fill(*v2);
+                packed += *l2;
+                j += 1;
+            }
+            args.len = packed as u32;
+            // SAFETY: dst is a live title buffer; args bytes are copied before return.
+            unsafe {
+                e.setBuffer_offset_atIndex(Some(&dst.0.buf), 0, 0);
+                e.setBytes_length_atIndex(
+                    NonNull::new((&args as *const InlineBytesArgs).cast_mut().cast()).unwrap(),
+                    std::mem::size_of::<InlineBytesArgs>(),
+                    1,
+                );
+            }
+            let threads = packed.max(1);
+            e.dispatchThreadgroups_threadsPerThreadgroup(size([1, 1, 1]), size([threads, 1, 1]));
+            frame_time::count(Metric::Dispatches, 1);
+            i = j.max(i + 1);
+        }
+        e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        Ok(())
+    }
+
     /// Suballocates a slice for `records` gated indirect records (each [`GATE_STRIDE`] bytes)
     /// from the per-frame ring buffer instead of allocating a fresh `MTLBuffer` per pass.
     fn gate_buffer(&self, records: usize) -> Result<(Retained<ProtocolObject<dyn MTLBuffer>>, usize), String> {
@@ -5980,6 +6260,79 @@ impl Metal {
         attached_heaps: &mut Vec<*const Heap>,
         guest: Vec<guest::Pending>,
     ) -> Result<(), String> {
+        self.encode_compute_ex(cb, dispatches, set_on_queue, order, attached_heaps, guest, None)
+    }
+
+    /// One compute encoder for `Compute` + eligible fill-only `Blit` + `Compute`… runs.
+    fn encode_compute_inline_run(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        passes: &[Pass<'_, Metal>],
+        set_on_queue: bool,
+        order: Ordering<'_>,
+        attached_heaps: &mut Vec<*const Heap>,
+        mut guest: Vec<guest::Pending>,
+    ) -> Result<(), String> {
+        let concurrent = concurrent_compute();
+        let dispatch_type = if concurrent {
+            MTLDispatchType::Concurrent
+        } else {
+            MTLDispatchType::Serial
+        };
+        let e = Encoding(
+            cb.computeCommandEncoderWithDispatchType(dispatch_type)
+                .ok_or("no compute encoder")?,
+        );
+        #[cfg(test)]
+        {
+            let (c, b) = self.test_encode_counts.get();
+            self.test_encode_counts.set((c + 1, b));
+        }
+        if let Some(o) = order {
+            o.wait_compute(&e);
+        }
+        for pass in passes {
+            match pass {
+                Pass::Compute(dispatches) => {
+                    let g = std::mem::take(&mut guest);
+                    self.encode_compute_ex(
+                        cb,
+                        dispatches,
+                        set_on_queue,
+                        order,
+                        attached_heaps,
+                        g,
+                        Some(&e),
+                    )?;
+                }
+                Pass::Blit(ops) => self.encode_inline_fills(&e, ops)?,
+                _ => return Err("inline fill run met a non-compute/blit pass".into()),
+            }
+        }
+        if let Some(o) = order {
+            o.update_compute(&e);
+        }
+        if self.trace_fails {
+            e.setLabel(Some(&self.cap_label(format!(
+                "compute+inline_fills: {} passes",
+                passes.len()
+            ))));
+        }
+        e.end();
+        Ok(())
+    }
+
+    /// `shared`: encode into an already-open compute encoder (inline-fill runs); skip open/wait/update/end.
+    pub(crate) fn encode_compute_ex(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        dispatches: &[crate::backend::Dispatch<'_, Metal>],
+        set_on_queue: bool,
+        order: Ordering<'_>,
+        attached_heaps: &mut Vec<*const Heap>,
+        guest: Vec<guest::Pending>,
+        shared: Option<&ProtocolObject<dyn MTLComputeCommandEncoder>>,
+    ) -> Result<(), String> {
         let batch_gates = compute_batch_gates();
         let concurrent = concurrent_compute();
         let buffer_barriers = compute_buffer_barriers(concurrent);
@@ -6007,23 +6360,35 @@ impl Metal {
             && !matches!(mode, Mode::Off)
             && active.iter().all(|(d, _)| d.heap_access.buffer_only);
         let barriers = ComputeBarriers::new(mode, active, barriers_enabled);
-        let timed = self.samples.borrow_mut().as_mut().and_then(|s| {
+        let timed = shared.is_none().then(|| self.samples.borrow_mut().as_mut().and_then(|s| {
             let ids = crate::pass_timing::tally(active.iter().map(|(d, _)| Retained::as_ptr(&d.pipeline.0) as *const u8 as usize));
             let pipes: Vec<_> = ids.into_iter().map(|(k, n)| (self.pipe_name(k), n)).collect();
             s.compute(crate::pass_timing::key("compute", "dispatches", active.len(), &pipes), dispatch_type)
-        });
-        let e = Encoding(
-            match &timed {
-                Some(d) => cb.computeCommandEncoderWithDescriptor(d),
-                None => cb.computeCommandEncoderWithDispatchType(dispatch_type),
+        })).flatten();
+        let owned = if shared.is_some() {
+            None
+        } else {
+            let enc = Encoding(
+                match &timed {
+                    Some(d) => cb.computeCommandEncoderWithDescriptor(d),
+                    None => cb.computeCommandEncoderWithDispatchType(dispatch_type),
+                }
+                .ok_or("no compute encoder")?,
+            );
+            #[cfg(test)]
+            {
+                let (c, b) = self.test_encode_counts.get();
+                self.test_encode_counts.set((c + 1, b));
             }
-            .ok_or("no compute encoder")?,
-        );
-        if let Some(o) = order {
-            o.wait_compute(&e);
-        }
+            if let Some(o) = order {
+                o.wait_compute(&enc);
+            }
+            Some(enc)
+        };
+        let e: &ProtocolObject<dyn MTLComputeCommandEncoder> =
+            owned.as_deref().unwrap_or_else(|| shared.expect("shared or owned compute encoder"));
         if !guest.is_empty() {
-            self.encode_guest_dispatches(cb, &e, guest)?;
+            self.encode_guest_dispatches(cb, e, guest)?;
             e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
         }
         if !self.residency_sets {
@@ -6045,7 +6410,7 @@ impl Metal {
         let records = active.iter().filter(|(d, _)| d.indirect.is_some()).count();
         let gate_out = if records > 0 { Some(self.gate_buffer(records)?) } else { None };
         encode_compute_dispatches_into(
-            &e,
+            e,
             &planned,
             &barriers,
             mode,
@@ -6057,10 +6422,10 @@ impl Metal {
             gate_out.as_ref().map(|(g, off)| (&**g, *off)),
             |op| match op {
                 ComputeGateOp::Batch(recs, out) => {
-                    self.encode_gates_into(&e, recs, set_on_queue, out, None, true)
+                    self.encode_gates_into(e, recs, set_on_queue, out, None, true)
                 }
                 ComputeGateOp::Single(count, rec, pipe, out) => {
-                    self.encode_gate(&e, count, rec, 3, 2, set_on_queue, pipe, out)
+                    self.encode_gate(e, count, rec, 3, 2, set_on_queue, pipe, out)
                 }
             },
             |heaps| {
@@ -6079,32 +6444,34 @@ impl Metal {
                 }
             },
         )?;
-        if let Some(o) = order {
-            o.update_compute(&e);
-        }
-        if self.trace_fails {
-            let names = self.pipe_names.borrow();
-            let mut l = String::from("compute: ");
-            for d in dispatches.iter().filter(|d| runs(d)) {
-                let k = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
-                match names.get(&k) {
-                    Some(n) => l.push_str(n),
-                    None => l.push_str(&format!("{k:#x}")),
-                }
-                match d.indirect {
-                    // The record as title memory holds it now: what earlier command buffers
-                    // left there, not what this one's earlier passes will write.
-                    Some((_, title)) => {
-                        // SAFETY: the caller resolved three words at `title` inside the live buffer.
-                        let w: [u32; 3] = unsafe { title.cast::<[u32; 3]>().read_unaligned() };
-                        l.push_str(&format!(" indirect{w:?}; "));
-                    }
-                    None => l.push_str(&format!(" {}x{}x{}; ", d.groups[0], d.groups[1], d.groups[2])),
-                }
+        if shared.is_none() {
+            if let Some(o) = order {
+                o.update_compute(e);
             }
-            e.setLabel(Some(&self.cap_label(l)));
+            if self.trace_fails {
+                let names = self.pipe_names.borrow();
+                let mut l = String::from("compute: ");
+                for d in dispatches.iter().filter(|d| runs(d)) {
+                    let k = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
+                    match names.get(&k) {
+                        Some(n) => l.push_str(n),
+                        None => l.push_str(&format!("{k:#x}")),
+                    }
+                    match d.indirect {
+                        // The record as title memory holds it now: what earlier command buffers
+                        // left there, not what this one's earlier passes will write.
+                        Some((_, title)) => {
+                            // SAFETY: the caller resolved three words at `title` inside the live buffer.
+                            let w: [u32; 3] = unsafe { title.cast::<[u32; 3]>().read_unaligned() };
+                            l.push_str(&format!(" indirect{w:?}; "));
+                        }
+                        None => l.push_str(&format!(" {}x{}x{}; ", d.groups[0], d.groups[1], d.groups[2])),
+                    }
+                }
+                e.setLabel(Some(&self.cap_label(l)));
+            }
+            drop(owned);
         }
-        e.end();
         Ok(())
     }
 
@@ -7719,6 +8086,329 @@ mod render_target_tests {
             let want = if green { [0, 255, 0, 255] } else { [0; 4] };
             assert_eq!(px[y * 16 + x], want, "pixel ({x}, {y})");
         }
+    }
+}
+
+#[cfg(test)]
+mod rt_no_pfv_tests {
+    use super::*;
+
+    fn rt(format: Format) -> TextureDesc {
+        let mut d = TextureDesc::d2(format, 64, 64);
+        d.render_target = true;
+        d
+    }
+
+    fn make(m: &Metal, d: &TextureDesc, sample_count: usize, no_pfv: bool) -> Retained<ProtocolObject<dyn MTLTexture>> {
+        let td = MTLTextureDescriptor::new();
+        td.setTextureType(tex_type(d.dim));
+        td.setPixelFormat(pixel_format(d.format));
+        unsafe {
+            td.setWidth(d.width);
+            td.setHeight(d.height);
+            td.setDepth(1);
+            td.setArrayLength(if d.dim == TexDim::D2Array { d.depth_or_layers } else { 1 });
+            td.setMipmapLevelCount(d.mips);
+            if sample_count > 1 {
+                td.setTextureType(MTLTextureType::Type2DMultisample);
+                td.setSampleCount(sample_count);
+            }
+        }
+        td.setUsage(texture_usage_for(d, sample_count, no_pfv));
+        td.setStorageMode(MTLStorageMode::Private);
+        m.dev.newTextureWithDescriptor(&td).expect("test texture")
+    }
+
+    #[test]
+    fn rt_no_pfv_omits_pixel_format_view_only_on_safe_concrete_rt_and_depth() {
+        let m = Metal::new().expect("Metal device");
+        let pfv = MTLTextureUsage::PixelFormatView;
+
+        for format in [
+            Format::Rgba16Float,
+            Format::Rg11b10Float,
+            Format::Rgb10a2Unorm,
+            Format::Rg16Float,
+            Format::R16Float,
+            Format::R32Float,
+            Format::D32Float,
+            Format::D16Unorm,
+        ] {
+            let d = rt(format);
+            assert!(texture_usage_for(&d, 1, false).contains(pfv), "{format:?}");
+            assert!(!omits_pixel_format_view(&d, 1, false));
+            assert!(omits_pixel_format_view(&d, 1, true), "{format:?}");
+            let tex = make(&m, &d, 1, true);
+            assert!(!tex.usage().contains(pfv), "{format:?} should omit PixelFormatView");
+            let keep = make(&m, &d, 1, false);
+            assert!(keep.usage().contains(pfv), "{format:?} default keeps PixelFormatView");
+        }
+
+        for format in [
+            Format::Rgba8Unorm,
+            Format::Bgra8Unorm,
+            Format::Rgba8UnormSrgb,
+            Format::Bgra8UnormSrgb,
+            Format::D32FloatS8,
+            Format::Rgb9e5Float,
+            Format::R32Uint,
+        ] {
+            let d = rt(format);
+            assert!(!omits_pixel_format_view(&d, 1, true), "{format:?}");
+            let tex = make(&m, &d, 1, true);
+            assert!(tex.usage().contains(pfv), "{format:?} must keep PixelFormatView");
+        }
+        assert!(!omits_pixel_format_view(&rt(Format::Bc1), 1, true));
+        assert!(texture_usage_for(&rt(Format::Bc1), 1, true).contains(pfv));
+
+        let mut uav = rt(Format::Rgba16Float);
+        uav.unordered_access = true;
+        assert!(!omits_pixel_format_view(&uav, 1, true));
+        assert!(make(&m, &uav, 1, true).usage().contains(pfv));
+
+        let safe = rt(Format::Rgba16Float);
+        assert!(!omits_pixel_format_view(&safe, 4, true), "MSAA");
+        assert!(make(&m, &safe, 4, true).usage().contains(pfv));
+
+        let mut array = rt(Format::Rgba16Float);
+        array.dim = TexDim::D2Array;
+        array.depth_or_layers = 2;
+        assert!(!omits_pixel_format_view(&array, 1, true));
+        assert!(make(&m, &array, 1, true).usage().contains(pfv));
+
+        let mut mips = rt(Format::Rgba16Float);
+        mips.mips = 4;
+        assert!(!omits_pixel_format_view(&mips, 1, true));
+        assert!(make(&m, &mips, 1, true).usage().contains(pfv));
+    }
+}
+
+#[cfg(test)]
+mod inline_fill_tests {
+    use super::*;
+    use crate::backend::{BarrierBefore, ComputeBackend, Dispatch, RootArgs};
+    use crate::mem::{Region, page_size};
+
+    const AFFINE: &[u8] = include_bytes!("../tests/affine.dxil");
+    const N: usize = 64;
+    const DEADBEEF: u32 = 0xDEAD_BEEF;
+
+    fn metal() -> Option<Metal> {
+        let mut m = crate::msc::test_resource(Metal::new())?;
+        m.inline_compute_fills = true;
+        Some(m)
+    }
+
+    fn dispatch<'a>(
+        m: &Metal,
+        p: &'a crate::metal::Pipeline,
+        buf: &'a Buffer,
+        src: *const u8,
+        dst: *const u8,
+    ) -> Dispatch<'a, Metal> {
+        Dispatch {
+            pipeline: p,
+            root: RootArgs::default()
+                .constants(&[1u32, 0])
+                .address(m.gpu_address(buf, src))
+                .address(m.gpu_address(buf, dst)),
+            resources: vec![buf],
+            heaps: Default::default(),
+            heap_access: Default::default(),
+            root_heap_views: None,
+            groups: [1, 1, 1],
+            threads_per_group: [64, 1, 1],
+            indirect: None,
+            count: None,
+            barrier_before: BarrierBefore::None,
+        }
+    }
+
+    #[test]
+    fn inline_fill_eligibility_rejects_copies_and_oversized_fills() {
+        let m = Metal::new().unwrap();
+        let region = Region::new(page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        assert!(inline_fill_eligible(&[
+            BlitOp::Fill { dst: (&buf, at(0)), len: 1, value: 0xEF },
+            BlitOp::Fill { dst: (&buf, at(1)), len: 1, value: 0xBE },
+            BlitOp::Fill { dst: (&buf, at(2)), len: 1, value: 0xAD },
+            BlitOp::Fill { dst: (&buf, at(3)), len: 1, value: 0xDE },
+        ]));
+        assert!(!inline_fill_eligible(&[BlitOp::Fill {
+            dst: (&buf, at(0)),
+            len: 65,
+            value: 1,
+        }]));
+        assert!(!inline_fill_eligible(&[BlitOp::Copy {
+            src: (&buf, at(0)),
+            dst: (&buf, at(8)),
+            len: 4,
+        }]));
+        assert!(!inline_fill_eligible(&[]));
+    }
+
+    #[test]
+    fn inline_fill_keeps_one_compute_encoder_for_compute_blit_compute() {
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = metal() else { return };
+        let p = m.create_compute_pipeline(AFFINE).unwrap();
+        let part = (N * 4).next_multiple_of(page_size());
+        let region = Region::new(3 * part, None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let at = |i: usize, o: usize| unsafe { region.ptr.add(i * part + o) as *const u8 };
+        // SAFETY: region is live shared memory for the test.
+        unsafe {
+            std::ptr::write_bytes(region.ptr, 0, 3 * part);
+            for i in 0..N {
+                region.ptr.cast::<u32>().add(i).write_volatile(0x1111_1111);
+            }
+        }
+        let marker = part;
+        let bytes = DEADBEEF.to_le_bytes();
+        let d0 = dispatch(&m, &p, &buf, at(0, 0), at(0, 0));
+        let d1 = dispatch(&m, &p, &buf, at(1, 0), at(2, 0));
+        let fills: Vec<_> = bytes
+            .iter()
+            .enumerate()
+            .map(|(i, &value)| BlitOp::Fill {
+                dst: (&buf, at(1, i)),
+                len: 1,
+                value,
+            })
+            .collect();
+        let passes = [
+            Pass::Compute(std::slice::from_ref(&d0)),
+            Pass::Blit(fills),
+            Pass::Compute(std::slice::from_ref(&d1)),
+        ];
+        let q = m.create_queue().unwrap();
+        let fence = m.create_fence(0).unwrap();
+        m.test_encode_counts.set((0, 0));
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes,
+                signals: &[(&fence, 1)],
+            },
+        )
+        .unwrap();
+        assert!(m.wait(&fence, 1, 5000));
+        assert_eq!(m.test_encode_counts.get(), (1, 0), "one compute encoder, no blit");
+        // SAFETY: GPU finished; marker and copy are inside the region.
+        let got = unsafe { region.ptr.add(marker).cast::<u32>().read_volatile() };
+        let copied = unsafe { region.ptr.add(2 * part).cast::<u32>().read_volatile() };
+        assert_eq!(got, DEADBEEF, "inline fills wrote the marker");
+        assert_eq!(copied, DEADBEEF, "second compute read the marker");
+    }
+
+    #[test]
+    fn inline_fill_writes_noncontiguous_offsets_and_buffers() {
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = metal() else { return };
+        let p = m.create_compute_pipeline(AFFINE).unwrap();
+        let region = Region::new(2 * page_size(), None).unwrap();
+        let buf_a = m.wrap_title_memory(region.ptr, page_size()).unwrap();
+        let buf_b = m
+            .wrap_title_memory(unsafe { region.ptr.add(page_size()) }, page_size())
+            .unwrap();
+        let at_a = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        let at_b = |o: usize| unsafe { region.ptr.add(page_size() + o) as *const u8 };
+        unsafe {
+            std::ptr::write_bytes(region.ptr, 0, 2 * page_size());
+        }
+        let d0 = dispatch(&m, &p, &buf_a, at_a(0), at_a(0));
+        let d1 = dispatch(&m, &p, &buf_a, at_a(0), at_a(0));
+        let fills = vec![
+            BlitOp::Fill { dst: (&buf_a, at_a(0)), len: 1, value: 0x11 },
+            BlitOp::Fill { dst: (&buf_a, at_a(8)), len: 1, value: 0x22 },
+            BlitOp::Fill { dst: (&buf_b, at_b(4)), len: 2, value: 0x33 },
+        ];
+        let passes = [
+            Pass::Compute(std::slice::from_ref(&d0)),
+            Pass::Blit(fills),
+            Pass::Compute(std::slice::from_ref(&d1)),
+        ];
+        let q = m.create_queue().unwrap();
+        let fence = m.create_fence(0).unwrap();
+        m.test_encode_counts.set((0, 0));
+        m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &passes,
+                signals: &[(&fence, 1)],
+            },
+        )
+        .unwrap();
+        assert!(m.wait(&fence, 1, 5000));
+        assert_eq!(m.test_encode_counts.get().1, 0);
+        unsafe {
+            assert_eq!(region.ptr.read_volatile(), 0x11);
+            assert_eq!(region.ptr.add(8).read_volatile(), 0x22);
+            assert_eq!(region.ptr.add(page_size() + 4).read_volatile(), 0x33);
+            assert_eq!(region.ptr.add(page_size() + 5).read_volatile(), 0x33);
+        }
+    }
+
+    #[test]
+    fn oversized_or_copy_blit_falls_back_to_blit_encoder() {
+        let _flight = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = metal() else { return };
+        let p = m.create_compute_pipeline(AFFINE).unwrap();
+        let region = Region::new(page_size(), None).unwrap();
+        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
+        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
+        unsafe {
+            std::ptr::write_bytes(region.ptr, 0, page_size());
+        }
+        let d0 = dispatch(&m, &p, &buf, at(0), at(0));
+        let d1 = dispatch(&m, &p, &buf, at(0), at(0));
+        for (label, blits) in [
+            (
+                "copy",
+                vec![BlitOp::Copy {
+                    src: (&buf, at(0)),
+                    dst: (&buf, at(64)),
+                    len: 4,
+                }],
+            ),
+            (
+                "large fill",
+                vec![BlitOp::Fill {
+                    dst: (&buf, at(128)),
+                    len: 65,
+                    value: 0xAB,
+                }],
+            ),
+        ] {
+            let passes = [
+                Pass::Compute(std::slice::from_ref(&d0)),
+                Pass::Blit(blits),
+                Pass::Compute(std::slice::from_ref(&d1)),
+            ];
+            let q = m.create_queue().unwrap();
+            let fence = m.create_fence(0).unwrap();
+            m.test_encode_counts.set((0, 0));
+            m.submit_passes(
+                &q,
+                &PassSubmission {
+                    waits: &[],
+                    passes: &passes,
+                    signals: &[(&fence, 1)],
+                },
+            )
+            .unwrap();
+            assert!(m.wait(&fence, 1, 5000), "{label}");
+            let (computes, blits) = m.test_encode_counts.get();
+            assert!(computes >= 2, "{label}: expected separate compute encoders, got {computes}");
+            assert_eq!(blits, 1, "{label}: expected a real blit encoder");
+        }
+        // SAFETY: GPU finished; fill range is inside the region.
+        let filled = unsafe { std::slice::from_raw_parts(region.ptr.add(128), 65) };
+        assert!(filled.iter().all(|&b| b == 0xAB));
     }
 }
 

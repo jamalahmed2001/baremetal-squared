@@ -69,6 +69,15 @@ pub struct Metal {
     pub(crate) encoder_status: bool,
     /// An explicit command-buffer pass limit, including 0 for no limit.
     pub(crate) passes_per_buffer: Option<usize>,
+    /// `BAREMETAL_INLINE_COMPUTE_FILLS=1`: tiny fill-only blits between compute passes stay inside
+    /// the open compute encoder (avoids blit↔compute drains on WriteBufferImmediate breadcrumbs).
+    pub(crate) inline_compute_fills: bool,
+    /// Built-in fill kernel for [`Self::inline_compute_fills`], compiled once on first use.
+    pub(crate) inline_fill_pso:
+        std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
+    /// Tests: compute / blit command encoders opened by `submit_passes`.
+    #[cfg(test)]
+    pub(crate) test_encode_counts: std::cell::Cell<(u64, u64)>,
     frame_overlap: bool,
     /// `BAREMETAL_METAL_REQUEST_RESIDENCY=1`: each heap's set asks to stay resident between the
     /// command buffers that use it (`requestResidency` after each commit), instead of being made
@@ -715,6 +724,18 @@ impl Metal {
                 .var()
                 .ok()
                 .map(|v| v.parse().unwrap_or(0)),
+            inline_compute_fills: {
+                let on = baremetal_core::env_on("BAREMETAL_INLINE_COMPUTE_FILLS");
+                if on {
+                    tracing::info!(
+                        "metal: tiny fill-only blits between compute stay in the compute encoder (BAREMETAL_INLINE_COMPUTE_FILLS)"
+                    );
+                }
+                on
+            },
+            inline_fill_pso: Default::default(),
+            #[cfg(test)]
+            test_encode_counts: Default::default(),
             frame_overlap: baremetal_core::switches::FRAME_OVERLAP.on(),
             request_residency: baremetal_core::env_on("BAREMETAL_METAL_REQUEST_RESIDENCY"),
             committed: Default::default(),
