@@ -49,8 +49,41 @@ fn the_image_pointers_name_the_contract_bytes() {
 fn candidate_dwords_encode_facing_as_denominator_sign() {
     let front = abi::candidate_dwords(2.0, 0.25, 0.5, true).map(f32::from_bits);
     assert_eq!(front, [2.0, 1.0, 0.25, 0.5]);
+    // Title ratios: t_num/t_den == +t, i_num/t_den == +u, j_num/t_den == +v.
+    assert_eq!(front[0] / front[1], 2.0);
+    assert_eq!(front[2] / front[1], 0.25);
+    assert_eq!(front[3] / front[1], 0.5);
+
     let back = abi::candidate_dwords(2.0, 0.25, 0.5, false).map(f32::from_bits);
+    // Back-face: all three numerators share t_den's sign (not [+t,-1,+u,+v]).
     assert_eq!(back, [-2.0, -1.0, -0.25, -0.5]);
+    assert_eq!(back[0] / back[1], 2.0);
+    assert_eq!(back[2] / back[1], 0.25);
+    assert_eq!(back[3] / back[1], 0.5);
+}
+
+#[test]
+fn triangle_hit_dwords_miss_is_inf_never_nan_bits() {
+    assert_eq!(abi::TRIANGLE_MISS, abi::triangle_hit_dwords(f32::NAN, 0.1, 0.2, true));
+    assert_eq!(abi::TRIANGLE_MISS, abi::triangle_hit_dwords(0.0, 0.1, 0.2, true));
+    assert_eq!(abi::TRIANGLE_MISS, abi::triangle_hit_dwords(-1.0, 0.1, 0.2, true));
+    assert_eq!(
+        abi::TRIANGLE_MISS,
+        abi::triangle_hit_dwords(f32::INFINITY, 0.1, 0.2, true)
+    );
+    assert_eq!(abi::TRIANGLE_MISS, abi::triangle_hit_dwords(1.0, f32::NAN, 0.2, false));
+    assert_eq!(abi::TRIANGLE_MISS[0], f32::INFINITY.to_bits());
+    assert_ne!(abi::TRIANGLE_MISS[0], u32::MAX, "0xffffffff is NaN float");
+    let hit = abi::triangle_hit_dwords(3.0, 0.1, 0.2, false).map(f32::from_bits);
+    assert_eq!(hit, [-3.0, -1.0, -0.1, -0.2]);
+}
+
+#[test]
+fn triangle_dwords_selector_is_radv_plain_order() {
+    // Low nibble 9 = identity I=1,J=2 (RADV plain order); high keeps type-1.
+    let [geom, prim, pair, selector] = abi::triangle_dwords(0, 0, false);
+    assert_eq!([geom, prim, pair, selector], [0, 0, u32::MAX, 0x89]);
+    assert_eq!(selector & 0xf, 0x9);
 }
 
 /// GTA VI `image_bvh64_intersect_ray`: base 0, absolute node pointer.

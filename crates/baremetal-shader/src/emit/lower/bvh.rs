@@ -871,16 +871,8 @@ impl Lower<'_> {
                     }
                 };
                 let inst_flags = l.s.m.load(bb, vrt1.instance_flags);
-                let den = rayquery::triangle_denominator(&mut l.s.m, bb, front, inst_flags);
-                let t_num = l.s.m.bin(bb, Bin::Mul, t, den);
-                let u_num = l.s.m.bin(bb, Bin::Mul, u, den);
-                let v_num = l.s.m.bin(bb, Bin::Mul, v, den);
-                let row = [
-                    l.s.m.cast(bb, Cast::Bitcast, t_num, l.s.t.i32),
-                    l.s.m.cast(bb, Cast::Bitcast, den, l.s.t.i32),
-                    l.s.m.cast(bb, Cast::Bitcast, u_num, l.s.t.i32),
-                    l.s.m.cast(bb, Cast::Bitcast, v_num, l.s.t.i32),
-                ];
+                let row =
+                    rayquery::encode_triangle_hit(&mut l.s.m, bb, t, front, u, v, inst_flags);
                 l.s.m.terminate(bb, Term::Br(hit_join));
                 (row, bb)
             };
@@ -897,15 +889,8 @@ impl Lower<'_> {
             });
             ends.push((hit_row, hit_join));
             self.s.m.terminate(hit_join, Term::Br(join));
-            ends.push((
-                [
-                    self.s.m.i32(f32::INFINITY.to_bits()),
-                    self.s.m.i32(1f32.to_bits()),
-                    zero,
-                    zero,
-                ],
-                soft_tri,
-            ));
+            let miss = abi::TRIANGLE_MISS.map(|w| self.s.m.i32(w));
+            ends.push((miss, soft_tri));
             self.s.m.terminate(soft_tri, Term::Br(join));
         }
 
@@ -1073,24 +1058,12 @@ impl Lower<'_> {
             rq.committed_status(tri_bb, query)
         };
         let got_t = self.s.m.cmp(tri_bb, pred::EQ, status_t, tri_hit);
-        let one_f = self.s.m.f32(1.0f32.to_bits());
-        let neg_f = self.s.m.f32((-1.0f32).to_bits());
-        let den = self.s.m.select(tri_bb, front, one_f, neg_f);
-        let t_num = self.s.m.bin(tri_bb, Bin::Mul, t, den);
-        let u_num = self.s.m.bin(tri_bb, Bin::Mul, u, den);
-        let v_num = self.s.m.bin(tri_bb, Bin::Mul, v, den);
-        let inf = self.s.m.f32(f32::INFINITY.to_bits());
-        let zero_f = self.s.m.f32(0);
-        let t_out = self.s.m.select(tri_bb, got_t, t_num, inf);
-        let den_out = self.s.m.select(tri_bb, got_t, den, one_f);
-        let u_out = self.s.m.select(tri_bb, got_t, u_num, zero_f);
-        let v_out = self.s.m.select(tri_bb, got_t, v_num, zero_f);
-        let tri_result = [
-            self.s.m.cast(tri_bb, Cast::Bitcast, t_out, self.s.t.i32),
-            self.s.m.cast(tri_bb, Cast::Bitcast, den_out, self.s.t.i32),
-            self.s.m.cast(tri_bb, Cast::Bitcast, u_out, self.s.t.i32),
-            self.s.m.cast(tri_bb, Cast::Bitcast, v_out, self.s.t.i32),
-        ];
+        let flags0 = self.s.m.i32(0);
+        let encoded =
+            rayquery::encode_triangle_hit(&mut self.s.m, tri_bb, t, front, u, v, flags0);
+        let miss = abi::TRIANGLE_MISS.map(|w| self.s.m.i32(w));
+        let tri_result: [V; 4] =
+            std::array::from_fn(|n| self.s.m.select(tri_bb, got_t, encoded[n], miss[n]));
         self.s.m.terminate(tri_bb, Term::Br(join));
 
         self.s.m.terminate(other_bb, Term::Br(join));

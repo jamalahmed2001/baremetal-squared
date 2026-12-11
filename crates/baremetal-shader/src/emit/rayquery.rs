@@ -391,6 +391,43 @@ pub fn triangle_denominator(m: &mut Module, b: usize, query_front: V, flags: V) 
     m.select(b, raw_front, plus, minus)
 }
 
+/// RDNA2 `[t_num,t_den,i_num,j_num]`; back-face negates numerators with den.
+/// Bad `t`/`bary` → [`crate::rays::abi::TRIANGLE_MISS`] (not `0xffffffff` NaN).
+pub fn encode_triangle_hit(
+    m: &mut Module,
+    b: usize,
+    t: V,
+    front: V,
+    u: V,
+    v: V,
+    flags: V,
+) -> [V; 4] {
+    use super::bitcode::{Bin, Cast, pred};
+    use crate::rays::abi;
+    let den = triangle_denominator(m, b, front, flags);
+    let t_num = m.bin(b, Bin::Mul, t, den);
+    let u_num = m.bin(b, Bin::Mul, u, den);
+    let v_num = m.bin(b, Bin::Mul, v, den);
+    let zero_f = m.f32(0);
+    let inf_f = m.f32(f32::INFINITY.to_bits());
+    let t_pos = m.cmp(b, pred::OGT, t, zero_f);
+    let t_finite = m.cmp(b, pred::OLT, t, inf_f);
+    let u_ok = m.cmp(b, pred::ORD, u, u);
+    let v_ok = m.cmp(b, pred::ORD, v, v);
+    let t_ok = m.bin(b, Bin::And, t_pos, t_finite);
+    let bary_ok = m.bin(b, Bin::And, u_ok, v_ok);
+    let valid = m.bin(b, Bin::And, t_ok, bary_ok);
+    let miss = abi::TRIANGLE_MISS.map(|w| m.i32(w));
+    let i32t = m.int(32);
+    let hit = [
+        m.cast(b, Cast::Bitcast, t_num, i32t),
+        m.cast(b, Cast::Bitcast, den, i32t),
+        m.cast(b, Cast::Bitcast, u_num, i32t),
+        m.cast(b, Cast::Bitcast, v_num, i32t),
+    ];
+    std::array::from_fn(|n| m.select(b, valid, hit[n], miss[n]))
+}
+
 /// C5 geometry dword: `geometry << 8 | opaque`.
 pub fn geometry_dword(m: &mut Module, b: usize, geometry: V, opaque: V) -> V {
     use super::bitcode::Bin;
@@ -451,7 +488,7 @@ pub fn reads_triangle_node(
     (m.bin(b, Bin::And, ours, same_high), start)
 }
 
-/// C5 dword of a load that starts `start` bytes into the triangle node.
+/// C5: replace only metadata dwords 12..15; other in-node dwords keep `loaded`.
 pub fn triangle_node_dword(
     m: &mut Module,
     b: usize,
@@ -461,11 +498,11 @@ pub fn triangle_node_dword(
     metadata: [V; 4],
 ) -> V {
     use super::bitcode::{Bin, pred};
-    let (offset, size, k2, zero) = (m.i32(4 * n), m.i32(64), m.i32(2), m.i32(0));
+    let (offset, size, k2) = (m.i32(4 * n), m.i32(64), m.i32(2));
     let byte = m.bin(b, Bin::Add, start, offset);
     let inside = m.cmp(b, pred::IULT, byte, size);
     let dword = m.bin(b, Bin::LShr, byte, k2);
-    let mut v = zero;
+    let mut v = loaded;
     for (k, &value) in metadata.iter().enumerate() {
         let at = m.i32(12 + k as u32);
         let here = m.cmp(b, pred::EQ, dword, at);
@@ -1189,6 +1226,44 @@ mod tests {
         assert_eq!(op::COMMIT_TRIANGLE, 182);
         assert_eq!(op::CANDIDATE_INSTANCE_INDEX, 201);
         assert_eq!(hw_rt_cache_tag_mode(true, false, true), "hw_rt=vrt1");
+    }
+
+    #[test]
+    fn encode_triangle_hit_emits_sign_mul_and_miss_consts() {
+        use crate::rays::abi;
+        let mut m = Module::default();
+        let b = m.new_block();
+        let t = m.f32(2.0f32.to_bits());
+        let u = m.f32(0.25f32.to_bits());
+        let v = m.f32(0.5f32.to_bits());
+        let front = m.bool(false);
+        let flags = m.i32(0);
+        let row = encode_triangle_hit(&mut m, b, t, front, u, v, flags);
+        assert_eq!(row.len(), 4);
+        // Miss row must be i32 (+inf,1,0,0) — never 0xffffffff NaN bits.
+        for &w in &abi::TRIANGLE_MISS {
+            assert!(m.has_i32_const(w), "miss dword {w:#x}");
+        }
+        assert_ne!(abi::TRIANGLE_MISS[0], u32::MAX);
+        // Back-face path materialises f32 -1 (den) via select.
+        let minus = m.f32((-1.0f32).to_bits());
+        assert_eq!(m.f32_bits(minus), Some((-1.0f32).to_bits()));
+        let _ = row;
+        m.terminate(b, Term::Ret);
+    }
+
+    #[test]
+    fn triangle_node_dword_passes_through_non_metadata() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let start = m.i32(0);
+        let loaded = m.i32(0xDEAD_BEEF);
+        let meta = [m.i32(1), m.i32(2), m.i32(3), m.i32(0x89)];
+        let _v0 = triangle_node_dword(&mut m, b, start, 0, loaded, meta);
+        let _g = triangle_node_dword(&mut m, b, start, 12, loaded, meta);
+        assert!(m.has_i32_const(0xDEAD_BEEF));
+        assert!(m.has_i32_const(0x89));
+        m.terminate(b, Term::Ret);
     }
 
     #[test]

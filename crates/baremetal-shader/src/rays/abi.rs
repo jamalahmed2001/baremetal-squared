@@ -141,9 +141,16 @@ pub const GIVEN_ABOVE: u32 = 3;
 /// committed itself (an opaque triangle, not a candidate).
 pub const SHOWN: u32 = 1;
 
-/// The four result dwords of a triangle node test for a candidate at
-/// parametric distance `t` with barycentrics `(u, v)`: the denominator
-/// is ±1, its sign the triangle's raw facing before instance flags.
+/// Software triangle miss `(+inf, 1, 0, 0)` — never `0xffffffff` (NaN → green).
+pub const TRIANGLE_MISS: [u32; 4] = [
+    f32::INFINITY.to_bits(),
+    1.0f32.to_bits(),
+    0,
+    0,
+];
+
+/// Triangle hit as `[t_num, t_den, i_num, j_num]`; back-face negates all three
+/// numerators with `t_den = -1` so title ratios stay ≥ 0 (software `bvh_triangle`).
 pub fn candidate_dwords(t: f32, u: f32, v: f32, front: bool) -> [u32; 4] {
     let den = if front { 1.0f32 } else { -1.0 };
     [
@@ -152,4 +159,12 @@ pub fn candidate_dwords(t: f32, u: f32, v: f32, front: bool) -> [u32; 4] {
         (u * den).to_bits(),
         (v * den).to_bits(),
     ]
+}
+
+/// [`candidate_dwords`], or [`TRIANGLE_MISS`] when `t`/`u`/`v` are unusable.
+pub fn triangle_hit_dwords(t: f32, u: f32, v: f32, front: bool) -> [u32; 4] {
+    if !(t.is_finite() && t > 0.0 && u.is_finite() && v.is_finite()) {
+        return TRIANGLE_MISS;
+    }
+    candidate_dwords(t, u, v, front)
 }
