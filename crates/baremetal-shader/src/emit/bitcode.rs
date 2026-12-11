@@ -12,6 +12,7 @@ use crate::structure::Map;
 mod rect;
 mod synchronized;
 mod exchanges;
+mod rt_diet;
 #[cfg(test)]
 mod execute;
 #[cfg(test)]
@@ -21,7 +22,7 @@ pub(crate) use execute::TestProgram;
 pub(crate) struct Ty(u32);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum TypeDef {
+pub(super) enum TypeDef {
     Void,
     Int(u32),
     Float,
@@ -56,7 +57,7 @@ struct Global {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Const {
+pub(super) enum Const {
     Int(i64),
     Float(u32),
     Undef,
@@ -139,7 +140,7 @@ pub(crate) mod pred {
 }
 
 #[derive(Debug, Clone)]
-enum Op {
+pub(super) enum Op {
     Bin(Bin, V, V),
     Cast(Cast, V),
     Cmp(u8, V, V),
@@ -161,7 +162,7 @@ enum Op {
 }
 
 #[derive(Debug, Clone)]
-struct Inst {
+pub(super) struct Inst {
     ty: Ty,
     op: Op,
 }
@@ -174,7 +175,7 @@ pub(crate) enum Term {
 }
 
 #[derive(Debug, Clone, Default)]
-struct Block {
+pub(super) struct Block {
     phis: Vec<u32>,
     body: Vec<u32>,
     term: Option<Term>,
@@ -190,7 +191,7 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
-struct Func {
+pub(super) struct Func {
     name: String,
     ty: Ty,
     attr: Option<Attr>,
@@ -211,7 +212,7 @@ pub(crate) struct WrittenCall {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Md(u32);
 
-enum MdDef {
+pub(super) enum MdDef {
     Str(String),
     Value(Ty, V),
     Node(Vec<Option<Md>>),
@@ -493,12 +494,22 @@ impl Module {
         }
     }
 
-    fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
+    fn append_inst(&mut self, inst: Inst) -> u32 {
         let i = self.insts.len() as u32;
-        self.insts.push(Inst { ty, op });
+        self.insts.push(inst);
+        i
+    }
+
+    fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
+        let i = self.append_inst(Inst { ty, op });
         // Terminators are kept apart, so a block can still grow at its end.
         self.blocks[block].body.push(i);
         V::Inst(i)
+    }
+
+    /// Whether a function `name` is declared (a `dx.op` the module calls).
+    pub fn declares(&self, name: &str) -> bool {
+        self.func_ids.contains_key(name)
     }
 
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
@@ -1371,6 +1382,293 @@ impl Module {
         w.exit();
         w.finish()
     }
+
+    /// Blocks reached from the entry (for [`rt_diet`]).
+    pub(super) fn reached(&self) -> Vec<bool> {
+        let mut seen = vec![false; self.blocks.len()];
+        if self.blocks.is_empty() {
+            return seen;
+        }
+        let mut stack = vec![0usize];
+        seen[0] = true;
+        while let Some(b) = stack.pop() {
+            for &s in successors(self.blocks[b].term).iter() {
+                if !seen[s] {
+                    seen[s] = true;
+                    stack.push(s);
+                }
+            }
+        }
+        seen
+    }
+
+    fn int_bits(&self, ty: Ty) -> Option<u32> {
+        match self.types[ty.0 as usize] {
+            TypeDef::Int(bits) => Some(bits),
+            _ => None,
+        }
+    }
+
+    fn int_k(&self, v: V) -> Option<(u32, u64)> {
+        let V::Const(i) = v else {
+            return None;
+        };
+        let (ty, Const::Int(x)) = &self.consts[i as usize] else {
+            return None;
+        };
+        let bits = self.int_bits(*ty)?;
+        let mask = if bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
+        Some((bits, *x as u64 & mask))
+    }
+
+    fn halves(&self, ty: Ty) -> u32 {
+        match &self.types[ty.0 as usize] {
+            TypeDef::Int(bits) if *bits <= 16 => 1,
+            TypeDef::Int(bits) if *bits <= 32 => 2,
+            TypeDef::Int(_) => 4,
+            TypeDef::Half => 1,
+            TypeDef::Float => 2,
+            TypeDef::Ptr(..) => 4,
+            TypeDef::Struct(_, fields) => fields.iter().map(|&f| self.halves(f)).sum(),
+            TypeDef::Array(n, of) => n * self.halves(*of),
+            TypeDef::Void | TypeDef::Func(..) => 0,
+        }
+    }
+
+    /// Peak live 32-bit registers over reached blocks (rt_diet register guard).
+    pub(crate) fn max_live(&self) -> u32 {
+        self.try_max_live().unwrap_or(0)
+    }
+
+    pub(super) fn try_max_live(&self) -> Option<u32> {
+        let reached = self.reached();
+        let n = self.insts.len();
+        let mut last_use = vec![0u32; n];
+        let mut def_at = vec![u32::MAX; n];
+        let mut point = 0u32;
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in blk.phis.iter().chain(&blk.body) {
+                def_at[i as usize] = point;
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(j) = v {
+                        last_use[j as usize] = last_use[j as usize].max(point);
+                    }
+                });
+                point += 1;
+            }
+            if let Some(Term::CondBr(V::Inst(c), ..)) = blk.term {
+                last_use[c as usize] = last_use[c as usize].max(point);
+            }
+            point += 1;
+        }
+        let mut live = vec![false; n];
+        let mut cur = 0u32;
+        let mut peak = 0u32;
+        let mut at = 0u32;
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in blk.phis.iter().chain(&blk.body) {
+                let h = self.halves(self.insts[i as usize].ty);
+                if h != 0 && !live[i as usize] {
+                    live[i as usize] = true;
+                    cur = cur.saturating_add(h);
+                    peak = peak.max(cur);
+                }
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(j) = v
+                        && last_use[j as usize] == at
+                        && live[j as usize]
+                    {
+                        live[j as usize] = false;
+                        cur = cur.saturating_sub(self.halves(self.insts[j as usize].ty));
+                    }
+                });
+                at += 1;
+            }
+            if let Some(Term::CondBr(V::Inst(c), ..)) = blk.term
+                && last_use[c as usize] == at
+                && live[c as usize]
+            {
+                live[c as usize] = false;
+                cur = cur.saturating_sub(self.halves(self.insts[c as usize].ty));
+            }
+            at += 1;
+        }
+        let _ = def_at;
+        Some(peak.div_ceil(2))
+    }
+
+    fn effects(&self) -> Vec<Effect> {
+        self.funcs.iter().map(effect).collect()
+    }
+
+    fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
+        match &self.insts[i as usize].op {
+            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
+            Op::Call(f, _) => effects[*f as usize] == Effect::Writes,
+            _ => false,
+        }
+    }
+
+    fn live_instructions(&self, keep: &[V], reached: &[bool]) -> Vec<bool> {
+        let effects = self.effects();
+        let mut live = vec![false; self.insts.len()];
+        let mut work: Vec<u32> = Vec::new();
+        let mark = |live: &mut [bool], work: &mut Vec<u32>, v: V| {
+            if let V::Inst(i) = v
+                && !live[i as usize]
+            {
+                live[i as usize] = true;
+                work.push(i);
+            }
+        };
+        for &v in keep {
+            mark(&mut live, &mut work, v);
+        }
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &blk.body {
+                if self.has_effect(&effects, i) {
+                    mark(&mut live, &mut work, V::Inst(i));
+                }
+            }
+            if let Some(Term::CondBr(c, ..)) = blk.term {
+                mark(&mut live, &mut work, c);
+            }
+        }
+        while let Some(i) = work.pop() {
+            for_each_operand(&self.insts[i as usize].op, |v| {
+                mark(&mut live, &mut work, v)
+            });
+        }
+        live
+    }
+
+    pub(super) fn drop_unused_functions(&mut self) {
+        let mut used: Vec<bool> = self.funcs.iter().map(|f| f.body).collect();
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                if let Op::Call(f, _) = self.insts[i as usize].op {
+                    used[f as usize] = true;
+                }
+            }
+        }
+        for md in &self.mds {
+            if let MdDef::Value(_, V::Func(f)) = md {
+                used[*f as usize] = true;
+            }
+        }
+        if used.iter().all(|&u| u) {
+            return;
+        }
+        let mut new = vec![u32::MAX; used.len()];
+        for (next, (old, _)) in used.iter().enumerate().filter(|u| *u.1).enumerate() {
+            new[old] = next as u32;
+        }
+        let mut old = 0;
+        self.funcs.retain(|_| {
+            old += 1;
+            used[old - 1]
+        });
+        self.func_ids = self
+            .funcs
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.name.clone(), i as u32))
+            .collect();
+        for inst in &mut self.insts {
+            if let Op::Call(f, _) = &mut inst.op
+                && used[*f as usize]
+            {
+                *f = new[*f as usize];
+            }
+        }
+        for md in &mut self.mds {
+            if let MdDef::Value(_, V::Func(f)) = md {
+                *f = new[*f as usize];
+            }
+        }
+    }
+
+    fn drop_unused_tables(&mut self) {
+        let mut used: Vec<bool> = self.globals.iter().map(|g| g.init.is_none()).collect();
+        if used.iter().all(|&u| u) {
+            return;
+        }
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Global(g) = v {
+                        used[g as usize] = true;
+                    }
+                });
+            }
+        }
+        for md in &self.mds {
+            if let MdDef::Value(_, V::Global(g)) = md {
+                used[*g as usize] = true;
+            }
+        }
+        if used.iter().all(|&u| u) {
+            return;
+        }
+        let mut new = vec![u32::MAX; used.len()];
+        for (next, (old, _)) in used.iter().enumerate().filter(|u| *u.1).enumerate() {
+            new[old] = next as u32;
+        }
+        let mut old = 0;
+        self.globals.retain(|_| {
+            old += 1;
+            used[old - 1]
+        });
+        let renumber = |v: V| match v {
+            V::Global(g) if used[g as usize] => V::Global(new[g as usize]),
+            v => v,
+        };
+        for inst in &mut self.insts {
+            map_operands(&mut inst.op, renumber);
+        }
+        for md in &mut self.mds {
+            if let MdDef::Value(_, v) = md {
+                *v = renumber(*v);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Effect {
+    Pure,
+    Reads,
+    Lanes,
+    Writes,
+}
+
+fn effect(f: &Func) -> Effect {
+    let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
+    match f.attr {
+        Some(Attr::ReadNone) => Effect::Pure,
+        Some(Attr::ReadOnly)
+            if name.starts_with("cbufferLoadLegacy") || name.starts_with("getDimensions") =>
+        {
+            Effect::Pure
+        }
+        Some(Attr::ReadOnly) if name.starts_with("wave") => Effect::Lanes,
+        Some(Attr::ReadOnly) => Effect::Reads,
+        _ if name.starts_with("wave") || name.starts_with("quad") => Effect::Lanes,
+        _ => Effect::Writes,
+    }
 }
 
 const MODULE_BLOCK: u64 = 8;
@@ -1444,8 +1742,30 @@ impl Plan {
     }
 }
 
+/// Rewrites every value `op` reads through `f`.
+pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
+    match op {
+        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+            *a = f(*a);
+            *b = f(*b);
+        }
+        Op::Cast(_, v) | Op::Extract(v, _) | Op::Alloca(_, v) | Op::Load(v) => *v = f(*v),
+        Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
+            *a = f(*a);
+            *b = f(*b);
+            *c = f(*c);
+        }
+        Op::Call(_, args) => args.iter_mut().for_each(|a| *a = f(*a)),
+        Op::Phi(inc) => inc.iter_mut().for_each(|x| x.0 = f(x.0)),
+        Op::Gep(_, p, idx) => {
+            *p = f(*p);
+            idx.iter_mut().for_each(|i| *i = f(*i));
+        }
+    }
+}
+
 /// Calls `f` with every value `op` reads, in operand order.
-fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
+pub(super) fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             f(*a);
@@ -1467,7 +1787,7 @@ fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
 }
 
 /// A block's successors (at most two), without allocating.
-struct Succs {
+pub(super) struct Succs {
     to: [usize; 2],
     len: usize,
 }
@@ -1479,7 +1799,7 @@ impl std::ops::Deref for Succs {
     }
 }
 
-fn successors(term: Option<Term>) -> Succs {
+pub(super) fn successors(term: Option<Term>) -> Succs {
     match term {
         Some(Term::Br(t)) => Succs { to: [t, 0], len: 1 },
         Some(Term::CondBr(_, t, f)) => Succs { to: [t, f], len: 2 },

@@ -650,6 +650,9 @@ impl Shader {
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        if crate::emit::rt_diet_enabled() {
+            let _ = self.m.rt_diet();
+        }
         // The instruction graph is final. Adding metadata below can still retain globals.
         let plan = self.m.plan();
         // The flags of what lowering made, as the module writes it: what only

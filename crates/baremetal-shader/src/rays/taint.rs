@@ -1132,7 +1132,7 @@ impl Dirty {
 
 /// A small GFX10 encoder for the analyses' tests (opcodes by name, wave32).
 #[cfg(test)]
-pub(super) mod asm {
+pub(crate) mod asm {
     use crate::gfx10::{Encoding, Instruction};
 
     /// A source operand.

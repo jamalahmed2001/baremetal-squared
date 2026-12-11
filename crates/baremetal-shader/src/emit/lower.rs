@@ -934,6 +934,12 @@ struct Lower<'a> {
     hw_rt_accel: Option<V>,
     /// VRT1 per-thread state (DONE/WAITS/ELECTED/GIVEN + election cells).
     hw_rt_vrt1: Option<crate::emit::rayquery::Vrt1State>,
+    /// C5 triangle-load sites (`None` outer: unset; inner `None`: fail-closed all loads).
+    hw_rt_c5: Option<Option<std::collections::HashSet<(usize, usize)>>>,
+    /// Per lifted site: proven TraceRayInline flags + mask (`None`: M1 DEFAULT).
+    hw_rt_site_flags: std::collections::HashMap<(usize, usize), Option<crate::rays::flags::SiteFlags>>,
+    /// Flags passed to AllocateRayQuery (intersection of site flags, or DEFAULT).
+    hw_rt_allocated_flags: u32,
     /// Set when a site used the hardware path.
     uses_hw_rt: bool,
     lds_bounds: bool,
@@ -1913,6 +1919,9 @@ impl<'a> Lower<'a> {
             hw_rt_query: None,
             hw_rt_accel: None,
             hw_rt_vrt1: None,
+            hw_rt_c5: None,
+            hw_rt_site_flags: std::collections::HashMap::new(),
+            hw_rt_allocated_flags: crate::emit::rayquery::DEFAULT_RAY_FLAGS,
             uses_hw_rt: false,
             frame_seconds_at: None,
             native_f16: false,
@@ -2129,7 +2138,9 @@ impl<'a> Lower<'a> {
         if let (None, Some(h), true) = (sub, h, n > 1 && shader_opt::on(shader_opt::WIDE_LOADS)) {
             let mut words: Vec<V> = self.wide_dwords(h, off, n, tail);
             if let Some((lo, hi)) = vrt1_addr {
-                words = self.vrt1_triangle_loads(lo, hi, words, guard);
+                if self.vrt1_c5((b, i)) {
+                    words = self.vrt1_triangle_loads(lo, hi, words, guard);
+                }
             }
             for (k, x) in words.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
@@ -2145,7 +2156,9 @@ impl<'a> Lower<'a> {
             }
             let mut words = self.tail_pick_many(tail, &raw);
             if let Some((lo, hi)) = vrt1_addr {
-                words = self.vrt1_triangle_loads(lo, hi, words, guard);
+                if self.vrt1_c5((b, i)) {
+                    words = self.vrt1_triangle_loads(lo, hi, words, guard);
+                }
             }
             for (k, x) in words.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);

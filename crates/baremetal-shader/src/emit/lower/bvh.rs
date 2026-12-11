@@ -56,6 +56,7 @@ use crate::gfx10::{Fields, Operand};
 use crate::ir::{Inst, Program, Reg};
 use crate::native::RootType;
 use crate::rays::abi;
+use crate::rays::{flags as rt_flags, taint};
 use crate::resource::Source;
 
 const INVALID: u32 = u32::MAX;
@@ -69,6 +70,25 @@ thread_local! {
     /// Set while lowering with `BAREMETAL_HW_RT=vrt1`/`3` (tests via [`with_hw_rt_vrt1`]).
     static HW_RT_VRT1: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+#[cfg(test)]
+thread_local! {
+    /// Tests' stand-in for [`rt_flags::site_flags`] (every site).
+    pub(crate) static TEST_SITE_FLAGS: std::cell::Cell<Option<Option<rt_flags::SiteFlags>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn test_site_flags() -> Option<Option<rt_flags::SiteFlags>> {
+    #[cfg(test)]
+    {
+        TEST_SITE_FLAGS.get()
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
+}
+
 
 /// Scope that selects structurally-safe BVH walk sites for the duration of `f`.
 pub(crate) fn with_hw_rt_safe_sites<R>(safe: bool, f: impl FnOnce() -> R) -> R {
@@ -655,8 +675,9 @@ impl Lower<'_> {
             let index = self.s.m.bin(top_bb, Bin::Add, base_idx, slot);
             let accel = self.s.heap_handle(top_bb, index, false, true, STRUCTURE);
             self.heap[0] = true;
-            let flags_v = self.s.m.i32(rayquery::DEFAULT_RAY_FLAGS);
-            let mask = self.s.m.i32(0xff);
+            let (trace_flags, mask_u8) = self.vrt1_trace_flags((b, i));
+            let flags_v = self.s.m.i32(trace_flags);
+            let mask = self.s.m.i32(u32::from(mask_u8));
             let tmin = self.s.m.f32(0);
             let tmax = rayquery::trace_extent(&mut self.s.m, top_bb, ray.extent);
             self.s.m.store(top_bb, vrt1.steps, zero);
@@ -1110,7 +1131,8 @@ impl Lower<'_> {
         }
         let entry = self.s.entry;
         let i32t = self.s.t.i32;
-        let flags_v = self.s.m.i32(rayquery::DEFAULT_RAY_FLAGS);
+        self.ensure_vrt1_analyses();
+        let flags_v = self.s.m.i32(self.hw_rt_allocated_flags);
         let query = {
             let mut rq = RayQueryEmit::new(&mut self.s);
             rq.allocate(entry, flags_v)
@@ -1149,6 +1171,74 @@ impl Lower<'_> {
         self.hw_rt_query = Some(query);
         self.hw_rt_vrt1 = Some(vrt1);
         Ok(vrt1)
+    }
+
+    /// Once per program: taint C5 sites + rays::flags analysis for VRT1.
+    fn ensure_vrt1_analyses(&mut self) {
+        if self.hw_rt_c5.is_some() {
+            return;
+        }
+        let lifted: std::collections::HashSet<_> = self.hw_rt_sites.iter().copied().collect();
+        let prep = taint::Prep::new(self.x.p, Some(self.x.st));
+        self.hw_rt_c5 = Some(taint::c5_loads(self.x.p, self.x.res, &prep, &lifted));
+
+        let flags_on = crate::emit::rt_flags_enabled();
+        let mut allocated = u32::MAX;
+        for &site in &self.hw_rt_sites {
+            let sf = if !flags_on {
+                None
+            } else {
+                match test_site_flags() {
+                    Some(f) => f,
+                    None => rt_flags::site_flags(self.x.p, self.x.res, &prep, site),
+                }
+            };
+            let ray_flags = match sf {
+                Some(f) => {
+                    let mut flags = f.ray_flags | rayquery::ray_flag::SKIP_PROCEDURAL_PRIMITIVES;
+                    if f.first_hit {
+                        flags |= rayquery::ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH;
+                    }
+                    flags
+                }
+                None => rayquery::DEFAULT_RAY_FLAGS,
+            };
+            allocated &= ray_flags;
+            self.hw_rt_site_flags.insert(site, sf);
+        }
+        if allocated == u32::MAX {
+            allocated = rayquery::DEFAULT_RAY_FLAGS;
+        }
+        // AllocateRayQuery needs every site's bits; keep SKIP_PROCEDURAL at least.
+        self.hw_rt_allocated_flags = allocated | rayquery::ray_flag::SKIP_PROCEDURAL_PRIMITIVES;
+    }
+
+    /// Whether the global load at `site` may read a lifted triangle node (C5).
+    pub(super) fn vrt1_c5(&mut self, site: (usize, usize)) -> bool {
+        if !self.uses_hw_rt && self.hw_rt_vrt1.is_none() {
+            return false;
+        }
+        self.ensure_vrt1_analyses();
+        match self.hw_rt_c5.as_ref() {
+            None => true,
+            Some(None) => true,
+            Some(Some(set)) => set.contains(&site),
+        }
+    }
+
+    /// TraceRayInline flags + mask for the lifted site (M1 when unproven / kill-switch).
+    fn vrt1_trace_flags(&mut self, site: (usize, usize)) -> (u32, u8) {
+        self.ensure_vrt1_analyses();
+        match self.hw_rt_site_flags.get(&site).copied().flatten() {
+            Some(f) => {
+                let mut flags = f.ray_flags | rayquery::ray_flag::SKIP_PROCEDURAL_PRIMITIVES;
+                if f.first_hit {
+                    flags |= rayquery::ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH;
+                }
+                (flags, f.mask)
+            }
+            None => (rayquery::DEFAULT_RAY_FLAGS, 0xff),
+        }
     }
 
     /// C5: intercept loads that overlap the triangle node named by VRT1 state.
@@ -1752,4 +1842,90 @@ fn wide64(l: &mut Lower<'_>, lo: V, hi: V) -> V {
     let k32 = l.s.m.int_const(i64t, 32);
     let hi = l.s.m.bin(c, Bin::Shl, hi, k32);
     l.s.m.bin(c, Bin::Or, lo, hi)
+}
+
+
+
+
+#[cfg(test)]
+mod vrt1_taint_flags_tests {
+    use super::*;
+    use crate::emit::rayquery;
+    use crate::rays::flags::{self as rt_flags, SiteFlags};
+    use crate::rays::taint::asm::{Asm, Src::*, site};
+    use crate::rays::taint::{self, Prep};
+    use crate::resource::Resources;
+    use std::collections::HashSet;
+
+    #[test]
+    fn untainted_loads_are_excluded_from_c5_while_triangle_metadata_stays() {
+        let mut a = Asm::default();
+        let test = a.bvh64(0, 40, 0);
+        a.vop2("v_lshrrev_b32", 4, K(3), 0);
+        a.vop1("v_mov_b32", 5, K(0));
+        a.vop3("v_lshlrev_b64", 4, &[K(6), V(4)]);
+        a.vop2("v_or_b32", 6, K(48), 4);
+        a.vop1("v_mov_b32", 7, V(5));
+        let metadata = a.global("global_load_dwordx4", 8, 6, 0, 0);
+        let other = a.global("global_load_dword", 16, 20, 0, 48);
+        a.end();
+        let prog = crate::ir::build(&a.bytes(), false, 64).unwrap();
+        let lifted = HashSet::from([site(&prog, test)]);
+        let lanes = crate::structure::structure(&prog).ok();
+        let prep = Prep::new(&prog, lanes.as_ref());
+        let c5 = taint::c5_loads(&prog, &Resources::default(), &prep, &lifted).unwrap();
+        assert!(
+            c5.contains(&site(&prog, metadata)),
+            "tainted triangle-node metadata load must stay a C5 site"
+        );
+        assert!(
+            !c5.contains(&site(&prog, other)),
+            "untainted load must emit zero triangle_node_dword / C5 checks"
+        );
+    }
+
+    #[test]
+    fn opaque_first_hit_trace_flags_drop_force_non_opaque() {
+        let opaque = SiteFlags {
+            ray_flags: rt_flags::ray::SKIP_PROCEDURAL_PRIMITIVES
+                | rt_flags::ray::FORCE_OPAQUE
+                | rt_flags::ray::ACCEPT_FIRST_HIT_AND_END_SEARCH,
+            mask: 0xff,
+            first_hit: true,
+            opaque_path: true,
+        };
+        assert!(rt_flags::permits_hw_opaque(opaque.ray_flags));
+        assert_eq!(opaque.ray_flags & rt_flags::ray::FORCE_NON_OPAQUE, 0);
+        assert_ne!(opaque.ray_flags, rayquery::DEFAULT_RAY_FLAGS);
+    }
+
+    #[test]
+    fn unknown_judge_stays_fail_closed_at_force_non_opaque() {
+        assert_eq!(
+            rayquery::DEFAULT_RAY_FLAGS & rayquery::ray_flag::FORCE_NON_OPAQUE,
+            rayquery::ray_flag::FORCE_NON_OPAQUE
+        );
+        assert!(!rt_flags::permits_hw_opaque(rayquery::DEFAULT_RAY_FLAGS));
+        assert!(!crate::emit::rt_flags_enabled_for(Some("0")));
+        assert!(crate::emit::rt_flags_enabled_for(None));
+    }
+
+    #[test]
+    fn with_test_site_flags_override_is_consulted() {
+        let opaque = SiteFlags {
+            ray_flags: rt_flags::ray::SKIP_PROCEDURAL_PRIMITIVES
+                | rt_flags::ray::FORCE_OPAQUE
+                | rt_flags::ray::ACCEPT_FIRST_HIT_AND_END_SEARCH,
+            mask: 0xd5,
+            first_hit: true,
+            opaque_path: true,
+        };
+        TEST_SITE_FLAGS.set(Some(Some(opaque)));
+        assert_eq!(test_site_flags(), Some(Some(opaque)));
+        TEST_SITE_FLAGS.set(Some(None));
+        assert_eq!(test_site_flags(), Some(None));
+        TEST_SITE_FLAGS.set(None);
+        assert_eq!(test_site_flags(), None);
+        assert!(rt_flags::permits_hw_opaque(opaque.ray_flags));
+    }
 }

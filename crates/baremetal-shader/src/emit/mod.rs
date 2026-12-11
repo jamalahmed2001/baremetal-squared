@@ -357,6 +357,8 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     // Apple GPUs flush FP32 denormals in compares/arithmetic (`lower::host_daz`); off by default.
     "BAREMETAL_HOST_DAZ",
     "BAREMETAL_HW_RT",
+    "BAREMETAL_RT_FLAGS",
+    "BAREMETAL_SHADER_RT_DIET",
 ];
 
 /// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the
@@ -529,6 +531,26 @@ pub fn hw_rt_cache_tag_mode(hw_rt: bool, safe: bool, vrt1: bool) -> &'static str
             (true, true) => "hw_rt=safe",
         }
     }
+}
+
+/// `BAREMETAL_SHADER_RT_DIET`: default on for RayQuery modules; `"0"` kills it.
+pub fn rt_diet_enabled() -> bool {
+    rt_diet_enabled_for(std::env::var("BAREMETAL_SHADER_RT_DIET").ok().as_deref())
+}
+
+/// Pure form of [`rt_diet_enabled`] for tests.
+pub fn rt_diet_enabled_for(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+/// `BAREMETAL_RT_FLAGS`: default on under VRT1; `"0"` keeps M1 `DEFAULT_RAY_FLAGS`.
+pub fn rt_flags_enabled() -> bool {
+    rt_flags_enabled_for(std::env::var("BAREMETAL_RT_FLAGS").ok().as_deref())
+}
+
+/// Pure form of [`rt_flags_enabled`] for tests.
+pub fn rt_flags_enabled_for(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
 }
 
 /// One dword of user data and the root parameter that fills it.
@@ -1959,6 +1981,7 @@ mod tests {
             "BAREMETAL_PC_DXC",
             "BAREMETAL_DXIL",
             "BAREMETAL_DEBUG_MISSING",
+            "BAREMETAL_MSC_DYLIB",
         ];
         fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap() {
