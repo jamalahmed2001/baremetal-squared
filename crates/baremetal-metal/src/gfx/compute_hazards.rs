@@ -41,10 +41,20 @@ fn same_pipeline_waves() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_COMPUTE_SAME_PIPELINE_WAVES").as_deref() == Ok("1"))
 }
 
+/// `BAREMETAL_BVH_PARALLEL_WAVES=1`: same-PSO title-memory BVH mesh builds share a wave (default off).
+fn bvh_parallel_waves() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_BVH_PARALLEL_WAVES").as_deref() == Ok("1"))
+}
+
 impl Access {
-    /// Buffer overlaps conflict unless same-pipeline waves (#745); title-memory always conflicts on write.
-    fn conflicts(self, next: Self, same_pipeline_waves: bool) -> bool {
+    /// Buffer overlaps conflict unless same-pipeline waves (#745); title-memory WAW unless BVH parallel.
+    fn conflicts(self, next: Self, same_pipeline_waves: bool, bvh_parallel_waves: bool) -> bool {
         if self.title_memory && next.title_memory {
+            // Same known PSO only; cross-pipeline (builder→RTGI / stage A→B) stays conflicted.
+            if bvh_parallel_waves && self.pipeline != 0 && self.pipeline == next.pipeline {
+                return false;
+            }
             return self.writes || next.writes;
         }
         if same_pipeline_waves
@@ -59,7 +69,7 @@ impl Access {
     }
 
     fn classify(self, next: Self) -> u16 {
-        if !self.conflicts(next, false) {
+        if !self.conflicts(next, false, false) {
             return 0;
         }
         let hazard = match (self.writes, next.writes) {
@@ -82,9 +92,28 @@ impl Access {
     }
 }
 
-fn conflicts(prior: &[Access], next: &[Access], same_pipeline_waves: bool) -> bool {
-    next.iter()
-        .any(|n| prior.iter().any(|p| p.conflicts(*n, same_pipeline_waves)))
+fn conflicts(
+    prior: &[Access],
+    next: &[Access],
+    same_pipeline_waves: bool,
+    bvh_parallel_waves: bool,
+) -> bool {
+    next.iter().any(|n| {
+        prior
+            .iter()
+            .any(|p| p.conflicts(*n, same_pipeline_waves, bvh_parallel_waves))
+    })
+}
+
+/// Wave is pure for BVH parallel join: every prior title-memory access shares `next`'s pipeline.
+fn bvh_wave_same_pipeline(wave: &[Access], next: &[Access]) -> bool {
+    next.iter().filter(|n| n.title_memory).all(|n| {
+        n.pipeline != 0
+            && wave
+                .iter()
+                .filter(|p| p.title_memory)
+                .all(|p| p.pipeline == n.pipeline)
+    })
 }
 
 fn title_memory_access(pipeline: usize, writes: bool) -> Access {
@@ -303,7 +332,7 @@ impl Wave {
         // Rule 2 / 4: known disjoint buffers only; unknown/bindless/texture/title stay closed.
         self.unknown == 0
             && next.unknown == 0
-            && !conflicts(&self.spans, &next.spans, false)
+            && !conflicts(&self.spans, &next.spans, false, false)
     }
 }
 
@@ -343,6 +372,7 @@ pub(super) fn plan<'d, 'r>(
                 baremetal_core::switches::COMPUTE_HAZARD_SAME_PIPE_FREE.on()
             });
             let waves = same_pipeline_waves();
+            let bvh_waves = bvh_parallel_waves();
             // Bisection aid for #329: skip hazard barriers between back-to-back dispatches of one
             // pipeline — never when either side touches title memory (BVH builder / RTGI).
             let title_mem = d.heap_access.has_root_buffers
@@ -353,7 +383,13 @@ pub(super) fn plan<'d, 'r>(
                 && active
                     .last()
                     .is_some_and(|(p, _)| std::ptr::eq(&*p.pipeline.0, &*d.pipeline.0));
-            if !barrier && !same_pipe && conflicts(&wave, &next, waves) {
+            // BVH parallel: same-PSO title-memory mesh builds share a wave when title issued none.
+            // Title/Required (`recorded.is_set()`) already set `barrier`; never dropped here.
+            let allow_bvh_parallel = bvh_waves
+                && recorded == BarrierBefore::None
+                && title_mem
+                && bvh_wave_same_pipeline(&wave, &next);
+            if !barrier && !same_pipe && conflicts(&wave, &next, waves, allow_bvh_parallel) {
                 barrier = true;
                 synthetic = true;
                 if trace || mode != DependencyMode::Off {
@@ -410,7 +446,7 @@ struct History {
 impl History {
     fn classify(&self, next: &[Access], unknown: u16, legacy: u16) -> u16 {
         let mut flags = legacy | unknown | self.prior.unknown;
-        if conflicts(&self.prior.spans, next, false) {
+        if conflicts(&self.prior.spans, next, false, false) {
             flags |= EXACT;
         }
         if flags & (EXACT | WHOLE_BUFFER | HEAP_UNKNOWN | ALL_WRITES | RAW_BINDLESS) != EXACT {
@@ -420,7 +456,7 @@ impl History {
             if flags & self.cover_kinds == self.cover_kinds {
                 break;
             }
-            if flags & cover != *cover && next.iter().any(|n| span.conflicts(*n, false)) {
+            if flags & cover != *cover && next.iter().any(|n| span.conflicts(*n, false, false)) {
                 flags |= cover;
             }
         }
@@ -556,9 +592,13 @@ mod tests {
         next: &[Access],
         barrier_before: bool,
         same_pipeline_waves: bool,
+        bvh_parallel_waves: bool,
     ) -> bool {
+        let allow_bvh = bvh_parallel_waves
+            && !barrier_before
+            && bvh_wave_same_pipeline(wave, next);
         let barrier =
-            barrier_before || conflicts(wave, next, same_pipeline_waves);
+            barrier_before || conflicts(wave, next, same_pipeline_waves, allow_bvh);
         if barrier {
             wave.clear();
         }
@@ -576,13 +616,13 @@ mod tests {
             ..clear
         };
         let mut wave = Vec::new();
-        assert!(!order_compute_buffers(&mut wave, &[clear], false, false));
-        assert!(!order_compute_buffers(&mut wave, &[adjacent], false, false));
-        assert!(order_compute_buffers(&mut wave, &[atomic_alias], false, false));
-        assert!(order_compute_buffers(&mut wave, &[read], false, false));
-        assert!(!order_compute_buffers(&mut wave, &[read], false, false));
-        assert!(order_compute_buffers(&mut wave, &[], true, false));
-        assert!(!order_compute_buffers(&mut wave, &[clear], false, false));
+        assert!(!order_compute_buffers(&mut wave, &[clear], false, false, false));
+        assert!(!order_compute_buffers(&mut wave, &[adjacent], false, false, false));
+        assert!(order_compute_buffers(&mut wave, &[atomic_alias], false, false, false));
+        assert!(order_compute_buffers(&mut wave, &[read], false, false, false));
+        assert!(!order_compute_buffers(&mut wave, &[read], false, false, false));
+        assert!(order_compute_buffers(&mut wave, &[], true, false, false));
+        assert!(!order_compute_buffers(&mut wave, &[clear], false, false, false));
     }
 
     // SAME_PIPELINE_WAVES: one pipeline's overlaps share a wave; another pipeline still barriers (#329).
@@ -597,17 +637,17 @@ mod tests {
             ..slice
         };
         let mut wave = Vec::new();
-        assert!(!order_compute_buffers(&mut wave, &[slice], false, true));
-        assert!(!order_compute_buffers(&mut wave, &[slice], false, true));
-        assert!(!order_compute_buffers(&mut wave, &[slice], false, true));
-        assert!(order_compute_buffers(&mut wave, &[read], false, true));
-        assert!(!order_compute_buffers(&mut wave, &[read], false, true));
-        assert!(order_compute_buffers(&mut wave, &[clear], false, true));
-        assert!(order_compute_buffers(&mut wave, &[adds], false, true));
+        assert!(!order_compute_buffers(&mut wave, &[slice], false, true, false));
+        assert!(!order_compute_buffers(&mut wave, &[slice], false, true, false));
+        assert!(!order_compute_buffers(&mut wave, &[slice], false, true, false));
+        assert!(order_compute_buffers(&mut wave, &[read], false, true, false));
+        assert!(!order_compute_buffers(&mut wave, &[read], false, true, false));
+        assert!(order_compute_buffers(&mut wave, &[clear], false, true, false));
+        assert!(order_compute_buffers(&mut wave, &[adds], false, true, false));
         // Off, the same dispatches of one pipeline are ordered as before.
         let mut wave = Vec::new();
-        assert!(!order_compute_buffers(&mut wave, &[slice], false, false));
-        assert!(order_compute_buffers(&mut wave, &[slice], false, false));
+        assert!(!order_compute_buffers(&mut wave, &[slice], false, false, false));
+        assert!(order_compute_buffers(&mut wave, &[slice], false, false, false));
     }
 
     fn check(
@@ -1054,26 +1094,117 @@ mod tests {
                 "{pair:?}"
             );
         }
-        // Same-pipeline waves must still order title-memory RAW/WAW.
+        // Same-pipeline waves must still order title-memory RAW/WAW (BVH parallel off).
         let mut wave = Vec::new();
         assert!(!order_compute_buffers(
             &mut wave,
             &[title_mem(true, 7)],
             false,
-            true
+            true,
+            false
         ));
         assert!(order_compute_buffers(
             &mut wave,
             &[title_mem(true, 7)],
             false,
-            true
+            true,
+            false
         ));
         assert!(order_compute_buffers(
             &mut wave,
             &[title_mem(false, 7)],
             false,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn bvh_parallel_waves_default_off_keeps_title_memory_waw() {
+        // Default (bvh_parallel=false): same-PSO title-memory writes still barrier.
+        let mut wave = Vec::new();
+        assert!(!order_compute_buffers(
+            &mut wave,
+            &[title_mem(true, 1)],
+            false,
+            false,
+            false
+        ));
+        assert!(order_compute_buffers(
+            &mut wave,
+            &[title_mem(true, 1)],
+            false,
+            false,
+            false
+        ));
+        assert!(title_mem(true, 1).conflicts(title_mem(true, 1), false, false));
+        assert!(!title_mem(true, 1).conflicts(title_mem(true, 1), false, true));
+    }
+
+    #[test]
+    fn bvh_parallel_waves_same_pipeline_title_memory_shares_one_wave() {
+        // 10 back-to-back same-PSO title-memory writes with no title barrier → 0 synthetic.
+        let mut wave = Vec::new();
+        let mut synthetic = 0u32;
+        for _ in 0..10 {
+            if order_compute_buffers(&mut wave, &[title_mem(true, 42)], false, false, true) {
+                synthetic += 1;
+            }
+        }
+        assert_eq!(synthetic, 0);
+        assert_eq!(wave.len(), 10);
+        assert!(wave.iter().all(|a| a.pipeline == 42 && a.title_memory));
+    }
+
+    #[test]
+    fn bvh_parallel_waves_different_pipeline_still_barriers() {
+        // Same-PSO parallel wave, then a different PSO (BVH stage 2 / RTGI) → barrier.
+        let mut wave = Vec::new();
+        for _ in 0..5 {
+            assert!(!order_compute_buffers(
+                &mut wave,
+                &[title_mem(true, 1)],
+                false,
+                false,
+                true
+            ));
+        }
+        assert!(order_compute_buffers(
+            &mut wave,
+            &[title_mem(true, 2)],
+            false,
+            false,
             true
         ));
+        // After flush, the new pipeline can start its own parallel wave.
+        assert!(!order_compute_buffers(
+            &mut wave,
+            &[title_mem(true, 2)],
+            false,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn bvh_parallel_waves_never_drops_title_barrier() {
+        // Title-issued barrier between same-PSO title-memory dispatches must stay.
+        let mut wave = Vec::new();
+        assert!(!order_compute_buffers(
+            &mut wave,
+            &[title_mem(true, 1)],
+            false,
+            false,
+            true
+        ));
+        assert!(order_compute_buffers(
+            &mut wave,
+            &[title_mem(true, 1)],
+            true, // BarrierBefore::Title / Required
+            false,
+            true
+        ));
+        assert_eq!(wave.len(), 1);
     }
 
     #[test]

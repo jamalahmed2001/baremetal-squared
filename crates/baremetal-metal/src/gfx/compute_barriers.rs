@@ -51,6 +51,12 @@ fn full_scope() -> MTLBarrierScope {
     MTLBarrierScope::Buffers | MTLBarrierScope::Textures
 }
 
+/// `BAREMETAL_BVH_PARALLEL_WAVES=1`: enable per-barrier Buffers scope for title-memory-only waves.
+fn bvh_parallel_waves() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_BVH_PARALLEL_WAVES").as_deref() == Ok("1"))
+}
+
 /// Texture UAV, bindless, all-writes, or pool-pair alias writes → full Buffers|Textures.
 /// Bindless/`buffer_only` still forces Textures: DXIL cannot prove placed-resource aliases.
 /// Title-memory (`has_root_buffers`) stays Buffers-scoped — never omit that barrier in hazards.
@@ -98,11 +104,14 @@ impl ComputeBarriers {
         let buffer_only = enabled
             && !matches!(mode, Mode::Off)
             && active.iter().all(|(d, _)| !d.heap_access.writes_textures);
-        let exact_full = (exact_hazard_mode() == DependencyMode::Elide).then(|| {
-            exact_barrier_full_flags(active.iter().map(|(d, before)| {
-                (before.is_set(), access_forces_full_scope(&d.heap_access))
-            }))
-        });
+        // Exact-hazard elide, or BVH parallel waves: narrow proven buffer/title-memory barriers.
+        // Fail closed to Textures|Buffers whenever any wave forces full scope (textures/bindless).
+        let exact_full = (exact_hazard_mode() == DependencyMode::Elide || bvh_parallel_waves())
+            .then(|| {
+                exact_barrier_full_flags(active.iter().map(|(d, before)| {
+                    (before.is_set(), access_forces_full_scope(&d.heap_access))
+                }))
+            });
         Self::for_pass(mode, enabled, buffer_only, exact_full)
     }
 
@@ -400,5 +409,26 @@ mod tests {
         let barriers = ComputeBarriers::for_pass(Mode::Off, true, false, Some(flags));
         assert_eq!(barriers.next_scope(), MTLBarrierScope::Buffers);
         assert!(barriers.next_scope().contains(MTLBarrierScope::Buffers));
+    }
+
+    #[test]
+    fn bvh_parallel_waves_title_memory_only_narrows_to_buffers() {
+        // Pure title-memory BVH waves: no texture → Buffers. Texture write → full.
+        let mut title = access(false, false, 0, true);
+        title.has_root_buffers = true;
+        assert!(!access_forces_full_scope(&title));
+        let narrow = exact_barrier_full_flags([
+            (false, access_forces_full_scope(&title)),
+            (true, access_forces_full_scope(&title)),
+            (false, access_forces_full_scope(&title)),
+        ]);
+        assert_eq!(narrow, VecDeque::from([false]));
+        let mixed = exact_barrier_full_flags([
+            (false, true), // texture / bindless prior wave
+            (true, false),
+        ]);
+        assert_eq!(mixed, VecDeque::from([true]));
+        let barriers = ComputeBarriers::for_pass(Mode::Off, true, false, Some(mixed));
+        assert_eq!(barriers.next_scope(), full_scope());
     }
 }
