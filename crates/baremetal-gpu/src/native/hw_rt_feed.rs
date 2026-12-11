@@ -19,7 +19,43 @@ static FEED_TLAS_INSTANCES: AtomicU64 = AtomicU64::new(0);
 static FEED_ALLOW_UPDATE: AtomicU64 = AtomicU64::new(0);
 static FEED_PERFORM_UPDATE: AtomicU64 = AtomicU64::new(0);
 static FEED_VRT1_SKIPPED_BOUNDS: AtomicU64 = AtomicU64::new(0);
+static FEED_VRT1_COPIES: AtomicU64 = AtomicU64::new(0);
+static FEED_DECODE_Q16: AtomicU64 = AtomicU64::new(0);
+static FEED_DECODE_M53: AtomicU64 = AtomicU64::new(0);
+static FEED_DECODE_ERR: AtomicU64 = AtomicU64::new(0);
 static FEED_FLAGS_DIAG: AtomicBool = AtomicBool::new(false);
+
+/// Copy a VRT1 BLAS image from `src` to `dst` (or publish a fresh VRT1 BLAS stub at `dst`).
+fn publish_vrt1_copy(title: &MetalTitle, dst: u64, src: u64) {
+    if !hw_rt::vrt1_mode() {
+        return;
+    }
+    let Some((dst_ptr, dst_avail)) = resolve_vrt1_dest(title, dst) else {
+        FEED_VRT1_SKIPPED_BOUNDS.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    if let Some((src_ptr, src_avail)) = resolve_vrt1_dest(title, src) {
+        // SAFETY: both pointers validated for at least VRT1_MIN_IMAGE_BYTES.
+        let hdr = unsafe { std::slice::from_raw_parts(src_ptr as *const u8, hw_rt::VRT1_MIN_IMAGE_BYTES) };
+        let magic = u32::from_le_bytes(hdr[0x40..0x44].try_into().unwrap_or([0; 4]));
+        if magic == hw_rt::VRT1_STUB_MAGIC {
+            let last_node = u32::from_le_bytes(hdr[4..8].try_into().unwrap_or([0; 4])) as usize;
+            let image_len = (last_node + 1)
+                .saturating_mul(64)
+                .max(hw_rt::VRT1_MIN_IMAGE_BYTES)
+                .min(src_avail)
+                .min(dst_avail);
+            // SAFETY: non-overlapping or overlapping title memory; use ptr::copy.
+            unsafe {
+                std::ptr::copy(src_ptr as *const u8, dst_ptr, image_len);
+            }
+            FEED_VRT1_COPIES.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    let _ = hw_rt::write_vrt1_blas_image_bounded(dst_ptr, dst_avail, &[]);
+    FEED_VRT1_COPIES.fetch_add(1, Ordering::Relaxed);
+}
 
 /// Apply pending Xbox BVH builds to the Metal AS cache. No-op when HW RT is off.
 pub(crate) fn drain(title: &mut MetalTitle) {
@@ -44,6 +80,7 @@ pub(crate) fn drain(title: &mut MetalTitle) {
             }
             HwRtCommand::Copy { dst, src, .. } => {
                 title.host.backend.hw_rt_copy_as(dst, src);
+                publish_vrt1_copy(title, dst, src);
             }
         }
     }
@@ -64,6 +101,10 @@ fn maybe_log_feed(title: &MetalTitle, _drained_instances: u64) {
     let allow_update = FEED_ALLOW_UPDATE.load(Ordering::Relaxed);
     let perform_update = FEED_PERFORM_UPDATE.load(Ordering::Relaxed);
     let vrt1_skipped_bounds = FEED_VRT1_SKIPPED_BOUNDS.load(Ordering::Relaxed);
+    let vrt1_copies = FEED_VRT1_COPIES.load(Ordering::Relaxed);
+    let decode_q16 = FEED_DECODE_Q16.load(Ordering::Relaxed);
+    let decode_m53 = FEED_DECODE_M53.load(Ordering::Relaxed);
+    let decode_err = FEED_DECODE_ERR.load(Ordering::Relaxed);
     tracing::info!(
         frame,
         blas_live,
@@ -78,7 +119,11 @@ fn maybe_log_feed(title: &MetalTitle, _drained_instances: u64) {
         allow_update,
         perform_update,
         vrt1_skipped_bounds,
-        "hw_rt: feed frame={frame} blas_live={blas_live} tlas_live={tlas_live} tlas_instances={tlas_instances} tlas_max_instances={tlas_max_instances} blas_aliases={blas_aliases} missed_blas={missed} blas_deduped={blas_deduped} allow_update={allow_update} perform_update={perform_update} vrt1_skipped_bounds={vrt1_skipped_bounds}"
+        vrt1_copies,
+        decode_q16,
+        decode_m53,
+        decode_err,
+        "hw_rt: feed frame={frame} blas_live={blas_live} tlas_live={tlas_live} tlas_instances={tlas_instances} tlas_max_instances={tlas_max_instances} blas_aliases={blas_aliases} missed_blas={missed} blas_deduped={blas_deduped} allow_update={allow_update} perform_update={perform_update} vrt1_skipped_bounds={vrt1_skipped_bounds} vrt1_copies={vrt1_copies} decode_q16={decode_q16} decode_m53={decode_m53} decode_err={decode_err}"
     );
 }
 
@@ -152,7 +197,7 @@ fn publish_vrt1_tlas(title: &MetalTitle, dest_va: u64, slot: u32, instances: &[H
 
 fn vertex_len(g: &HwRtGeometry) -> u64 {
     u64::from(g.vertex_count)
-        .saturating_mul(g.vertex_stride.max(1))
+        .saturating_mul((g.vertex_stride & 0x7fff).max(1))
         .max(12)
 }
 
@@ -227,6 +272,7 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
                 .host
                 .backend
                 .hw_rt_copy_as(build.dest_va, build.source_va);
+            publish_vrt1_copy(title, build.dest_va, build.source_va);
             return Ok(());
         }
         return Err(());
@@ -268,7 +314,7 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
             {
                 let vertex_count = g.vertex_count;
                 let vlen = u64::from(vertex_count)
-                    .saturating_mul(g.vertex_stride.max(1))
+                    .saturating_mul((g.vertex_stride & 0x7fff).max(1))
                     .max(12);
                 let Some((vbuf, voff)) = resolve_buf(title, g.vertex_va, vlen) else {
                     continue;
@@ -286,8 +332,18 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
             let read = |va: u64, len: usize| read_title(title, va, len);
             // Metal caches the uploaded MTLBuffer by `sig`, so avoid keeping a second Vec<u8> copy in Rust heap.
             let decoded = match hw_rt_decode::decode_cached(sig, &plan, &read, false) {
-                Ok(d) => d,
-                Err(_) => continue,
+                Ok(d) => {
+                    if plan.q16 {
+                        FEED_DECODE_Q16.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        FEED_DECODE_M53.fetch_add(1, Ordering::Relaxed);
+                    }
+                    d
+                }
+                Err(_) => {
+                    FEED_DECODE_ERR.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
             };
             let vertex_count = decoded.used.unwrap_or(g.vertex_count);
             let index_count = decoded
@@ -320,7 +376,7 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
                 continue;
             };
             let vlen = u64::from(vertex_count)
-                .saturating_mul(g.vertex_stride.max(1))
+                .saturating_mul((g.vertex_stride & 0x7fff).max(1))
                 .max(12);
             let Some((vbuf, voff)) = resolve_buf(title, g.vertex_va, vlen) else {
                 continue;
@@ -374,7 +430,7 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
             } => LiveTriangleGeom {
                 vertex: vbuf.metal_buffer(),
                 vertex_offset: *voff,
-                vertex_stride: g.vertex_stride as usize,
+                vertex_stride: (g.vertex_stride & 0x7fff) as usize,
                 vertex_count: g.vertex_count,
                 vertex_format: metal_vertex_format(g.vertex_format).unwrap_or(30),
                 index: index.as_ref().map(|(b, o)| (b.metal_buffer(), *o)),
@@ -409,7 +465,7 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
             } => LiveTriangleGeom {
                 vertex: vbuf.metal_buffer(),
                 vertex_offset: *voff,
-                vertex_stride: g.vertex_stride as usize,
+                vertex_stride: (g.vertex_stride & 0x7fff) as usize,
                 vertex_count: *vertex_count,
                 vertex_format: metal_vertex_format(g.vertex_format).unwrap_or(30),
                 index: Some((ibuf.as_ref(), 0)),

@@ -2132,24 +2132,34 @@ fn build_live_tlas<'a>(
     let mut indices = HashMap::new();
     let mut children = Vec::new();
     let mut records = Vec::with_capacity(instances.len());
-    // Skip missing BLASes rather than refusing the whole TLAS (partial scene > empty).
+    let mut first_valid: Option<u32> = None;
     for (i, inst) in instances.iter().enumerate() {
-        let Some(child) = resolve(i) else {
-            continue;
-        };
-        if !std::ptr::eq(&*child.structure.device(), &*dev) {
-            continue;
+        let child = resolve(i).filter(|c| std::ptr::eq(&*c.structure.device(), &*dev));
+        if let Some(child) = child {
+            let index = *indices.entry(inst.blas_va).or_insert_with(|| {
+                let index = children.len() as u32;
+                children.push(child.structure.clone());
+                index
+            });
+            first_valid.get_or_insert(index);
+            if let Ok(rec) = live_instance_record(inst, index) {
+                records.push(rec);
+                continue;
+            }
         }
-        let index = *indices.entry(inst.blas_va).or_insert_with(|| {
-            let index = children.len() as u32;
-            children.push(child.structure.clone());
-            index
+        // Keep 1-to-1 Metal instance ordinal == VRT1 instance node index with a masked-out slot.
+        records.push(MTLAccelerationStructureUserIDInstanceDescriptor {
+            transformationMatrix: MTLPackedFloat4x3 {
+                columns: [MTLPackedFloat3 { x: 0.0, y: 0.0, z: 0.0 }; 4],
+            },
+            options: MTLAccelerationStructureInstanceOptions::None,
+            mask: 0,
+            intersectionFunctionTableOffset: 0,
+            accelerationStructureIndex: 0,
+            userID: inst.instance_id,
         });
-        if let Ok(rec) = live_instance_record(inst, index) {
-            records.push(rec);
-        }
     }
-    if records.is_empty() {
+    if children.is_empty() {
         return Err(Fallback::Empty);
     }
     let need_buf = std::mem::size_of_val(records.as_slice()).max(1);
@@ -2216,14 +2226,16 @@ fn live_instance_record(
     inst: &LiveInstance,
     acceleration_index: u32,
 ) -> Result<MTLAccelerationStructureUserIDInstanceDescriptor, Fallback> {
-    let options = MTLAccelerationStructureInstanceOptions::from_bits(u32::from(inst.flags))
-        .ok_or(Fallback::UnsupportedNode)?;
-    if options.contains(
+    let options =
+        MTLAccelerationStructureInstanceOptions::from_bits_truncate(u32::from(inst.flags) & 0x0f);
+    let options = if options.contains(
         MTLAccelerationStructureInstanceOptions::Opaque
             | MTLAccelerationStructureInstanceOptions::NonOpaque,
     ) {
-        return Err(Fallback::InvalidGeometry);
-    }
+        options.difference(MTLAccelerationStructureInstanceOptions::Opaque)
+    } else {
+        options
+    };
     let transform = &inst.transform;
     Ok(MTLAccelerationStructureUserIDInstanceDescriptor {
         transformationMatrix: MTLPackedFloat4x3 {

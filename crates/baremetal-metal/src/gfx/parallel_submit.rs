@@ -214,6 +214,11 @@ impl Metal {
                 .passes
                 .iter()
                 .all(|p| matches!(p, Pass::Compute(_) | Pass::Render(_) | Pass::Blit(_)))
+            || work.passes.iter().any(|p| match p {
+                Pass::Compute(d) => d.iter().any(|x| x.pipeline.3),
+                Pass::Render(rp) => rp.draws.iter().any(|x| x.pipeline.uses_hw_rt),
+                _ => false,
+            })
         {
             return None;
         }
