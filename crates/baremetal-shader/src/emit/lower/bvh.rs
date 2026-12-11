@@ -148,6 +148,19 @@ pub(crate) fn gpur_t_loop_sites(p: &Program) -> HashSet<(usize, usize)> {
             .map(|s| s.bvh_site)
             .collect();
     }
+    if hw_rt_vrt1_env() {
+        // VRT1 lifts every supported `image_bvh*` site in compute programs (matching metalx census),
+        // including any unrolled or pre-loop root tests that would otherwise hit the empty VRT1 box.
+        let mut sites = HashSet::new();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if inst.name().starts_with("image_bvh") && supported_hw_rt_form(inst) {
+                    sites.insert((b, i));
+                }
+            }
+        }
+        return sites;
+    }
     let order = crate::ir::reverse_postorder(&p.blocks);
     let mut rank = vec![usize::MAX; p.blocks.len()];
     for (n, &b) in order.iter().enumerate() {
@@ -926,21 +939,19 @@ impl Lower<'_> {
             let hit_from = |l: &mut Self, bb: usize, committed: bool| -> ([V; 4], usize) {
                 let (t, front, u, v) = {
                     let mut rq = RayQueryEmit::new(&mut l.s);
-                    let zero_i = rq.s.m.i32(0);
-                    let one_i = rq.s.m.i32(1);
                     if committed {
                         (
                             rq.committed_ray_t(bb, query),
                             rq.committed_triangle_front_face(bb, query),
-                            rq.committed_triangle_barycentrics(bb, query, zero_i),
-                            rq.committed_triangle_barycentrics(bb, query, one_i),
+                            rq.committed_triangle_barycentrics(bb, query, 0),
+                            rq.committed_triangle_barycentrics(bb, query, 1),
                         )
                     } else {
                         (
                             rq.candidate_ray_t(bb, query),
                             rq.candidate_triangle_front_face(bb, query),
-                            rq.candidate_triangle_barycentrics(bb, query, zero_i),
-                            rq.candidate_triangle_barycentrics(bb, query, one_i),
+                            rq.candidate_triangle_barycentrics(bb, query, 0),
+                            rq.candidate_triangle_barycentrics(bb, query, 1),
                         )
                     }
                 };
@@ -1121,10 +1132,8 @@ impl Lower<'_> {
             let mut rq = RayQueryEmit::new(&mut self.s);
             let t = rq.committed_ray_t(tri_bb, query);
             let front = rq.committed_triangle_front_face(tri_bb, query);
-            let zero = rq.s.m.i32(0);
-            let one = rq.s.m.i32(1);
-            let u = rq.committed_triangle_barycentrics(tri_bb, query, zero);
-            let v = rq.committed_triangle_barycentrics(tri_bb, query, one);
+            let u = rq.committed_triangle_barycentrics(tri_bb, query, 0);
+            let v = rq.committed_triangle_barycentrics(tri_bb, query, 1);
             (t, front, u, v)
         };
         let status_t = {

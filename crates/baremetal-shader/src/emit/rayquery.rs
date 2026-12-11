@@ -170,7 +170,7 @@ impl<'a> RayQueryEmit<'a> {
         let i32t = self.s.t.i32;
         self.call(
             block,
-            "rayQuery_CommittedStatus.i32",
+            "rayQuery_StateScalar.i32",
             Attr::ReadOnly,
             i32t,
             op::COMMITTED_STATUS,
@@ -182,7 +182,7 @@ impl<'a> RayQueryEmit<'a> {
         let f32t = self.s.t.f32;
         self.call(
             block,
-            "rayQuery_CommittedRayT.f32",
+            "rayQuery_StateScalar.f32",
             Attr::ReadOnly,
             f32t,
             op::COMMITTED_T,
@@ -195,7 +195,7 @@ impl<'a> RayQueryEmit<'a> {
         let i1t = self.s.t.i1;
         self.call(
             block,
-            "rayQuery_CommittedTriangleFrontFace.i1",
+            "rayQuery_StateScalar.i1",
             Attr::ReadOnly,
             i1t,
             op::COMMITTED_FRONT_FACE,
@@ -203,16 +203,17 @@ impl<'a> RayQueryEmit<'a> {
         )
     }
 
-    /// Barycentric component `component` (0 = u, 1 = v).
-    pub fn committed_triangle_barycentrics(&mut self, block: usize, query: V, component: V) -> V {
+    /// Barycentric component `component` (`i8`: 0 = u, 1 = v).
+    pub fn committed_triangle_barycentrics(&mut self, block: usize, query: V, component: u8) -> V {
         let f32t = self.s.t.f32;
+        let comp = self.s.m.i8(component);
         self.call(
             block,
-            "rayQuery_CommittedTriangleBarycentrics.f32",
+            "rayQuery_StateVector.f32",
             Attr::ReadOnly,
             f32t,
             op::COMMITTED_BARYCENTRICS,
-            &[query, component],
+            &[query, comp],
         )
     }
 
@@ -220,7 +221,7 @@ impl<'a> RayQueryEmit<'a> {
         let i32t = self.s.t.i32;
         self.call(
             block,
-            "rayQuery_CommittedInstanceID.i32",
+            "rayQuery_StateScalar.i32",
             Attr::ReadOnly,
             i32t,
             op::COMMITTED_INSTANCE_ID,
@@ -232,7 +233,7 @@ impl<'a> RayQueryEmit<'a> {
         let i32t = self.s.t.i32;
         self.call(
             block,
-            "rayQuery_CommittedPrimitiveIndex.i32",
+            "rayQuery_StateScalar.i32",
             Attr::ReadOnly,
             i32t,
             op::COMMITTED_PRIMITIVE_INDEX,
@@ -244,7 +245,7 @@ impl<'a> RayQueryEmit<'a> {
         let i32t = self.s.t.i32;
         self.call(
             block,
-            "rayQuery_CommittedGeometryIndex.i32",
+            "rayQuery_StateScalar.i32",
             Attr::ReadOnly,
             i32t,
             op::COMMITTED_GEOMETRY_INDEX,
@@ -269,7 +270,7 @@ impl<'a> RayQueryEmit<'a> {
         let f32t = self.s.t.f32;
         self.call(
             block,
-            "rayQuery_CandidateTriangleRayT.f32",
+            "rayQuery_StateScalar.f32",
             Attr::ReadOnly,
             f32t,
             op::CANDIDATE_T,
@@ -281,7 +282,7 @@ impl<'a> RayQueryEmit<'a> {
         let i1t = self.s.t.i1;
         self.call(
             block,
-            "rayQuery_CandidateTriangleFrontFace.i1",
+            "rayQuery_StateScalar.i1",
             Attr::ReadOnly,
             i1t,
             op::CANDIDATE_FRONT_FACE,
@@ -289,15 +290,17 @@ impl<'a> RayQueryEmit<'a> {
         )
     }
 
-    pub fn candidate_triangle_barycentrics(&mut self, block: usize, query: V, component: V) -> V {
+    /// Barycentric component `component` (`i8`: 0 = u, 1 = v).
+    pub fn candidate_triangle_barycentrics(&mut self, block: usize, query: V, component: u8) -> V {
         let f32t = self.s.t.f32;
+        let comp = self.s.m.i8(component);
         self.call(
             block,
-            "rayQuery_CandidateTriangleBarycentrics.f32",
+            "rayQuery_StateVector.f32",
             Attr::ReadOnly,
             f32t,
             op::CANDIDATE_BARYCENTRICS,
-            &[query, component],
+            &[query, comp],
         )
     }
 
@@ -305,7 +308,7 @@ impl<'a> RayQueryEmit<'a> {
         let i32t = self.s.t.i32;
         self.call(
             block,
-            "rayQuery_CandidateInstanceIndex.i32",
+            "rayQuery_StateScalar.i32",
             Attr::ReadOnly,
             i32t,
             op::CANDIDATE_INSTANCE_INDEX,
@@ -317,7 +320,7 @@ impl<'a> RayQueryEmit<'a> {
         let i32t = self.s.t.i32;
         self.call(
             block,
-            "rayQuery_CommittedInstanceIndex.i32",
+            "rayQuery_StateScalar.i32",
             Attr::ReadOnly,
             i32t,
             op::COMMITTED_INSTANCE_INDEX,
@@ -329,7 +332,7 @@ impl<'a> RayQueryEmit<'a> {
         let i32t = self.s.t.i32;
         self.call(
             block,
-            "rayQuery_CandidateGeometryIndex.i32",
+            "rayQuery_StateScalar.i32",
             Attr::ReadOnly,
             i32t,
             op::CANDIDATE_GEOMETRY_INDEX,
@@ -341,7 +344,7 @@ impl<'a> RayQueryEmit<'a> {
         let i32t = self.s.t.i32;
         self.call(
             block,
-            "rayQuery_CandidatePrimitiveIndex.i32",
+            "rayQuery_StateScalar.i32",
             Attr::ReadOnly,
             i32t,
             op::CANDIDATE_PRIMITIVE_INDEX,
@@ -609,8 +612,8 @@ pub fn build_probe(s: &mut Shader) {
     let t = rq.committed_ray_t(hit, query);
     let front = rq.committed_triangle_front_face(hit, query);
     let front_i = rq.s.m.cast(hit, Cast::ZExt, front, rq.s.t.i32);
-    let u = rq.committed_triangle_barycentrics(hit, query, zero);
-    let v = rq.committed_triangle_barycentrics(hit, query, one);
+    let u = rq.committed_triangle_barycentrics(hit, query, 0);
+    let v = rq.committed_triangle_barycentrics(hit, query, 1);
     let instance = rq.committed_instance_id(hit, query);
     let prim = rq.committed_primitive_index(hit, query);
     let geom = rq.committed_geometry_index(hit, query);
@@ -654,13 +657,10 @@ pub fn validate_module(m: &Module) -> Result<(), String> {
         "dx.op.allocateRayQuery",
         "dx.op.rayQuery_TraceRayInline",
         "dx.op.rayQuery_Proceed.i1",
-        "dx.op.rayQuery_CommittedStatus.i32",
-        "dx.op.rayQuery_CommittedRayT.f32",
-        "dx.op.rayQuery_CommittedTriangleFrontFace.i1",
-        "dx.op.rayQuery_CommittedTriangleBarycentrics.f32",
-        "dx.op.rayQuery_CommittedInstanceID.i32",
-        "dx.op.rayQuery_CommittedPrimitiveIndex.i32",
-        "dx.op.rayQuery_CommittedGeometryIndex.i32",
+        "dx.op.rayQuery_StateScalar.i32",
+        "dx.op.rayQuery_StateScalar.f32",
+        "dx.op.rayQuery_StateScalar.i1",
+        "dx.op.rayQuery_StateVector.f32",
     ] {
         if !m.has_function(name) {
             return Err(format!("missing {name}"));
@@ -1188,8 +1188,8 @@ mod tests {
         rq.s.m.terminate(b, Term::CondBr(more, hit, done));
         let _t = rq.candidate_ray_t(hit, query);
         let _front = rq.candidate_triangle_front_face(hit, query);
-        let _u = rq.candidate_triangle_barycentrics(hit, query, zero);
-        let _v = rq.candidate_triangle_barycentrics(hit, query, one);
+        let _u = rq.candidate_triangle_barycentrics(hit, query, 0);
+        let _v = rq.candidate_triangle_barycentrics(hit, query, 1);
         let _inst = rq.candidate_instance_index(hit, query);
         let _geom = rq.candidate_geometry_index(hit, query);
         let _prim = rq.candidate_primitive_index(hit, query);
@@ -1200,9 +1200,10 @@ mod tests {
             "dx.op.rayQuery_TraceRayInline",
             "dx.op.rayQuery_Proceed.i1",
             "dx.op.rayQuery_CommitNonOpaqueTriangleHit",
-            "dx.op.rayQuery_CandidateInstanceIndex.i32",
-            "dx.op.rayQuery_CandidateGeometryIndex.i32",
-            "dx.op.rayQuery_CandidatePrimitiveIndex.i32",
+            "dx.op.rayQuery_StateScalar.i32",
+            "dx.op.rayQuery_StateScalar.f32",
+            "dx.op.rayQuery_StateScalar.i1",
+            "dx.op.rayQuery_StateVector.f32",
         ] {
             assert!(s.m.has_function(name), "missing {name}");
         }
@@ -1296,19 +1297,20 @@ mod tests {
             g.rq_force_non_opaque,
             "bvh_vrt1 must emit DEFAULT_RAY_FLAGS=0x202 (FORCE_NON_OPAQUE|SKIP_PROCEDURAL)"
         );
+        let opcodes: Vec<i64> = g.rayquery.iter().filter_map(|(_, args)| args.first().copied().flatten()).collect();
+        assert!(
+            opcodes.contains(&i64::from(op::COMMITTED_STATUS)),
+            "Proceed==false must read COMMITTED_STATUS; got {opcodes:?}"
+        );
+        assert!(
+            opcodes.contains(&i64::from(op::COMMITTED_INSTANCE_INDEX)),
+            "opaque HW commits must present COMMITTED_INSTANCE_INDEX; got {opcodes:?}"
+        );
+        assert!(
+            opcodes.contains(&i64::from(op::CANDIDATE_INSTANCE_INDEX)),
+            "FORCE_NON_OPAQUE candidates must still be presented; got {opcodes:?}"
+        );
         let names: Vec<&str> = g.rayquery.iter().map(|(n, _)| n.as_str()).collect();
-        assert!(
-            names.iter().any(|n| n.contains("CommittedStatus")),
-            "Proceed==false must read CommittedStatus; got {names:?}"
-        );
-        assert!(
-            names.iter().any(|n| n.contains("CommittedInstanceIndex")),
-            "opaque HW commits must present CommittedInstanceIndex; got {names:?}"
-        );
-        assert!(
-            names.iter().any(|n| n.contains("CandidateInstanceIndex")),
-            "FORCE_NON_OPAQUE candidates must still be presented; got {names:?}"
-        );
         assert!(
             names.iter().any(|n| n.contains("CommitNonOpaqueTriangleHit")),
             "title commit path required; got {names:?}"
