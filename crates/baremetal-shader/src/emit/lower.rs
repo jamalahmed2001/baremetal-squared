@@ -436,6 +436,9 @@ fn lower_program_with(
         lower.hw_rt = options.hw_rt;
         if options.hw_rt {
             lower.hw_rt_sites = bvh::gpur_t_loop_sites(parts.p);
+            if bvh::hw_rt_vrt1_env() && !lower.hw_rt_sites.is_empty() {
+                lower.hw_rt_query_vrt1().map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
+            }
         }
         lower.frame_seconds_at = if lower.s.pixel { options.frame_seconds_at } else { None };
         if options.quad_sample_mask && lower.s.pixel {
@@ -9948,7 +9951,10 @@ impl<'a> Lower<'a> {
             let at = self.s.m.bin(self.cur, Bin::Add, off, four);
             loaded.push((k, self.raw_dword(h, at)));
         }
-        let picked = self.tail_pick_many(tail, &loaded);
+        let mut picked = self.tail_pick_many(tail, &loaded);
+        if self.hw_rt_vrt1.is_some() {
+            picked = self.vrt1_root_children(lo, hi, picked);
+        }
         for (k, x) in picked.into_iter().enumerate() {
             self.write(inst, Reg::S(code + k as u8), x, None);
         }

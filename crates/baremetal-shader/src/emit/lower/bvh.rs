@@ -1125,7 +1125,7 @@ impl Lower<'_> {
     }
 
     /// RayQuery + VRT1 state cells (DONE/WAITS/ELECTED/GIVEN, instance flags, election).
-    fn hw_rt_query_vrt1(&mut self) -> Result<rayquery::Vrt1State, Why> {
+    pub(super) fn hw_rt_query_vrt1(&mut self) -> Result<rayquery::Vrt1State, Why> {
         if let Some(s) = self.hw_rt_vrt1 {
             return Ok(s);
         }
@@ -1390,6 +1390,31 @@ impl Lower<'_> {
             let v = self.s.m.select(c, some, new, old);
             self.s.m.store(c, cell, v);
         }
+    }
+
+    /// Wave-coherent (`Shared`) scalar load of the elected image root's children:
+    /// returns `[instance_node(e), MARK_POINTER, INVALID, INVALID]` when `(lo, hi)`
+    /// matches `elect_root` and some lane voted (MetalX M2 `rt_children`).
+    pub(super) fn vrt1_root_children(&mut self, lo: V, hi: V, mut words: Vec<V>) -> Vec<V> {
+        let Some(vrt1) = self.hw_rt_vrt1 else {
+            return words;
+        };
+        let (Some(elected_cell), Some(root_cells)) = (vrt1.elected, vrt1.elect_root) else {
+            return words;
+        };
+        let c = self.cur;
+        let e = self.s.m.load(c, elected_cell);
+        let root_lo = self.s.m.load(c, root_cells.0);
+        let root_hi = self.s.m.load(c, root_cells.1);
+        let ours =
+            rayquery::children_of_election(&mut self.s.m, c, [lo, hi], [root_lo, root_hi], e);
+        let node_e = rayquery::instance_node(&mut self.s.m, c, e);
+        let mark = self.s.m.i32(abi::MARK_POINTER);
+        let none = self.s.m.i32(INVALID);
+        for (w, given) in words.iter_mut().zip([node_e, mark, none, none]) {
+            *w = self.s.m.select(c, ours, given, *w);
+        }
+        words
     }
 
     /// `USER_HW_RT_TLAS` is the resource-heap slot index of an IR AS header entry (not a raw id).
