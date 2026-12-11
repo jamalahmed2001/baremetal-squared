@@ -759,154 +759,6 @@ fn fold_record_fast(h: u64, r: &[u8; 12]) -> u64 {
     fold_record_wide(h, r)
 }
 
-/// Aligned block size for held table-record digests. Overlapping `[at, end)` binds share these
-/// digests so a ~65K-entry heap is re-hashed O(blocks) once per submission, not O(records) per list.
-const HELD_RECORD_BLOCK: usize = 64;
-
-#[inline]
-fn fold_held_record(mode: HeldHashMode, h: HeldHash, r: &[u8; 12]) -> HeldHash {
-    match mode {
-        HeldHashMode::Legacy => HeldHash::new(fold_record(h.used, r)),
-        HeldHashMode::Wide => HeldHash::new(fold_record_wide(h.used, r)),
-        HeldHashMode::Fast => HeldHash::new(fold_record_fast(h.used, r)),
-        HeldHashMode::Verify => fold_record_verify(h, r),
-    }
-}
-
-#[inline]
-fn fold_held_block(mode: HeldHashMode, h: HeldHash, block: HeldHash) -> HeldHash {
-    match mode {
-        HeldHashMode::Verify => HeldHash {
-            used: fold(h.used, block.used),
-            wide_in_verify: fold(h.wide_in_verify, block.wide_in_verify),
-        },
-        _ => HeldHash::new(fold(h.used, block.used)),
-    }
-}
-
-#[inline]
-fn held_range_lead_end(at: usize, end: usize) -> usize {
-    if at >= end || at % HELD_RECORD_BLOCK == 0 {
-        at.min(end)
-    } else {
-        end.min(at - at % HELD_RECORD_BLOCK + HELD_RECORD_BLOCK)
-    }
-}
-
-#[inline]
-fn held_range_trail_start(lead_end: usize, end: usize) -> usize {
-    let aligned = end - end % HELD_RECORD_BLOCK;
-    if aligned < lead_end { lead_end } else { aligned }
-}
-
-/// Chunked hash of records `[at, end)`: edge records fold one-by-one; each complete aligned
-/// `HELD_RECORD_BLOCK` folds in as `fold(acc, block_digest)`. Capture and revalidation must use
-/// this same scheme so stored `deps.records` hashes compare equal for unchanged bytes.
-fn hash_held_record_range_cached(
-    mode: HeldHashMode,
-    heap_start: u64,
-    at: usize,
-    end: usize,
-    mut load: impl FnMut(usize) -> [u8; 12],
-    blocks: &mut HashMap<(u64, usize), HeldHash>,
-) -> (HeldHash, u64) {
-    let mut acc = HeldHash::default();
-    let mut records_read = 0u64;
-    if at >= end {
-        return (acc, 0);
-    }
-    let lead_end = held_range_lead_end(at, end);
-    let trail_start = held_range_trail_start(lead_end, end);
-    let mut i = at;
-    while i < lead_end {
-        let r = load(i);
-        records_read += 1;
-        acc = fold_held_record(mode, acc, &r);
-        i += 1;
-    }
-    while i < trail_start {
-        let bi = i / HELD_RECORD_BLOCK;
-        let bh = match blocks.entry((heap_start, bi)) {
-            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-            std::collections::hash_map::Entry::Vacant(v) => {
-                let block_at = bi * HELD_RECORD_BLOCK;
-                let mut h = HeldHash::default();
-                for j in 0..HELD_RECORD_BLOCK {
-                    let r = load(block_at + j);
-                    h = fold_held_record(mode, h, &r);
-                }
-                records_read += HELD_RECORD_BLOCK as u64;
-                *v.insert(h)
-            }
-        };
-        acc = fold_held_block(mode, acc, bh);
-        i += HELD_RECORD_BLOCK;
-    }
-    while i < end {
-        let r = load(i);
-        records_read += 1;
-        acc = fold_held_record(mode, acc, &r);
-        i += 1;
-    }
-    (acc, records_read)
-}
-
-/// Streaming capture hasher: push every record index in `[at, end)` in order; `finish` matches
-/// [`hash_held_record_range_cached`] for the same bytes and block map.
-struct ChunkedHeldHasher {
-    mode: HeldHashMode,
-    heap_start: u64,
-    end: usize,
-    i: usize,
-    acc: HeldHash,
-    block_acc: HeldHash,
-    lead_end: usize,
-    trail_start: usize,
-}
-
-impl ChunkedHeldHasher {
-    fn new(mode: HeldHashMode, heap_start: u64, at: usize, end: usize) -> Self {
-        let lead_end = held_range_lead_end(at, end);
-        let trail_start = held_range_trail_start(lead_end, end);
-        Self {
-            mode,
-            heap_start,
-            end,
-            i: at,
-            acc: HeldHash::default(),
-            block_acc: HeldHash::default(),
-            lead_end,
-            trail_start,
-        }
-    }
-
-    #[inline]
-    fn push(&mut self, index: usize, rec: &[u8; 12], blocks: &mut HashMap<(u64, usize), HeldHash>) {
-        debug_assert_eq!(index, self.i);
-        if index < self.lead_end || index >= self.trail_start {
-            self.acc = fold_held_record(self.mode, self.acc, rec);
-        } else {
-            let pos = index % HELD_RECORD_BLOCK;
-            self.block_acc = if pos == 0 {
-                fold_held_record(self.mode, HeldHash::default(), rec)
-            } else {
-                fold_held_record(self.mode, self.block_acc, rec)
-            };
-            if pos == HELD_RECORD_BLOCK - 1 {
-                let bi = index / HELD_RECORD_BLOCK;
-                let bh = *blocks.entry((self.heap_start, bi)).or_insert(self.block_acc);
-                self.acc = fold_held_block(self.mode, self.acc, bh);
-            }
-        }
-        self.i += 1;
-    }
-
-    fn finish(self) -> HeldHash {
-        debug_assert_eq!(self.i, self.end);
-        self.acc
-    }
-}
-
 #[inline]
 fn hash_ptr_fast(ptr: *const u8, len: usize) -> HeldHash {
     let mut h0 = 0u64;
@@ -953,10 +805,6 @@ pub(crate) struct HeldRevalScratch<B: PresentBackend + DescriptorBackend> {
     held: Vec<Rc<NativeList<B>>>,
     hashed: HashMap<(u64, usize, bool), HeldHash>,
     records_hashed: HashMap<(u64, usize, usize), HeldHash>,
-    /// `(heap.start, block_idx) →` digest of the aligned [`HELD_RECORD_BLOCK`] records.
-    block_hashed: HashMap<(u64, usize), HeldHash>,
-    /// Indices already remirror-checked this submission (`heap.start` → bitset).
-    refreshed: HashMap<u64, Vec<u64>>,
     scratch: Vec<u8>,
     readable_heaps: HashMap<u64, bool>,
 }
@@ -967,8 +815,6 @@ impl<B: PresentBackend + DescriptorBackend> Default for HeldRevalScratch<B> {
             held: Vec::new(),
             hashed: HashMap::default(),
             records_hashed: HashMap::default(),
-            block_hashed: HashMap::default(),
-            refreshed: HashMap::default(),
             scratch: Vec::with_capacity(CBV_BYTES),
             readable_heaps: HashMap::default(),
         }
@@ -985,7 +831,7 @@ fn fold_record_verify(h: HeldHash, r: &[u8; 12]) -> HeldHash {
     HeldHash { used: fold_record(h.used, r), wide_in_verify: fold_record_wide(h.wide_in_verify, r) }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum HeldHashMode {
     #[default]
     Legacy,
@@ -1069,111 +915,6 @@ fn held_reval_folds_records_without_a_vec_and_hashes_each_range_once() {
     let second = *records_hashed.entry(key).or_insert_with(|| HeldHash::new(0xdead));
     assert_eq!(first, second);
     assert_eq!(records_hashed.len(), 1);
-}
-
-#[cfg(test)]
-fn test_held_records(n: usize) -> Vec<[u8; 12]> {
-    (0..n)
-        .map(|i| {
-            let mut r = [0u8; 12];
-            r[..8].copy_from_slice(&(i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes());
-            r[8..].copy_from_slice(&(i as u32).wrapping_mul(0x85eb_ca87).to_le_bytes());
-            r
-        })
-        .collect()
-}
-
-#[cfg(test)]
-fn capture_held_range_hash(mode: HeldHashMode, heap: u64, at: usize, end: usize, records: &[[u8; 12]], blocks: &mut HashMap<(u64, usize), HeldHash>) -> HeldHash {
-    let mut hasher = ChunkedHeldHasher::new(mode, heap, at, end);
-    for i in at..end {
-        hasher.push(i, &records[i], blocks);
-    }
-    hasher.finish()
-}
-
-/// Overlapping ranges reuse aligned block digests; streaming capture matches cached revalidation.
-#[cfg(test)]
-#[test]
-fn held_chunked_hash_matches_across_overlapping_ranges_and_modes() {
-    let records = test_held_records(256);
-    let heap = 0xABCDu64;
-    let ranges = [(0usize, 200usize), (16, 200), (64, 192), (4, 1024.min(256)), (0, 64), (32, 96)];
-    for mode in [HeldHashMode::Legacy, HeldHashMode::Wide, HeldHashMode::Fast, HeldHashMode::Verify] {
-        let mut capture_blocks = HashMap::default();
-        let mut reval_blocks = HashMap::default();
-        for &(at, end) in &ranges {
-            let end = end.min(records.len());
-            let captured = capture_held_range_hash(mode, heap, at, end, &records, &mut capture_blocks);
-            let (revalidated, _) = hash_held_record_range_cached(mode, heap, at, end, |i| records[i], &mut reval_blocks);
-            assert!(mode.matches(captured, revalidated, Metric::HeldHashRecordDisagreements), "mode={mode:?} {at}..{end}");
-            let (again, read) = hash_held_record_range_cached(mode, heap, at, end, |i| records[i], &mut reval_blocks);
-            // Full blocks are cached; only leading/trailing edge records are re-read.
-            let lead = held_range_lead_end(at, end);
-            let trail = held_range_trail_start(lead, end);
-            let edge = (lead - at) + (end - trail);
-            assert_eq!(read, edge as u64, "mode={mode:?} {at}..{end}");
-            assert!(mode.matches(captured, again, Metric::HeldHashRecordDisagreements));
-        }
-    }
-}
-
-/// A single-byte edit anywhere in a covered block or edge flips the range digest.
-#[cfg(test)]
-#[test]
-fn held_chunked_hash_detects_single_byte_mutation() {
-    let base = test_held_records(200);
-    let heap = 0x1000u64;
-    let ranges = [(0usize, 200usize), (16, 200), (64, 192), (0, 50), (100, 150)];
-    let positions = [0usize, 15, 63, 64, 65, 127, 128, 191, 199];
-    for mode in [HeldHashMode::Legacy, HeldHashMode::Fast, HeldHashMode::Verify] {
-        for &(at, end) in &ranges {
-            let mut blocks = HashMap::default();
-            let before = capture_held_range_hash(mode, heap, at, end, &base, &mut blocks);
-            for &pos in &positions {
-                if pos < at || pos >= end {
-                    continue;
-                }
-                let mut edited = base.clone();
-                edited[pos][pos % 12] ^= 0x5a;
-                let mut blocks2 = HashMap::default();
-                let after = capture_held_range_hash(mode, heap, at, end, &edited, &mut blocks2);
-                assert!(!mode.matches(before, after, Metric::HeldHashRecordDisagreements), "mode={mode:?} range={at}..{end} pos={pos}");
-                let (reval, _) = hash_held_record_range_cached(mode, heap, at, end, |i| edited[i], &mut HashMap::default());
-                assert!(!mode.matches(before, reval, Metric::HeldHashRecordDisagreements));
-            }
-        }
-    }
-}
-
-/// 64 overlapping binds over one heap read each aligned block at most once per submission.
-#[cfg(test)]
-#[test]
-fn held_chunked_blocks_read_at_most_once_across_64_overlapping_ranges() {
-    let records = test_held_records(1024);
-    let heap = 0xBEEFu64;
-    let mode = HeldHashMode::Fast;
-    let mut blocks = HashMap::default();
-    let mut loads = vec![0u32; records.len()];
-    let mut total_read = 0u64;
-    // 64 overlapping windows across the same 0..1024 span (prison-cell shaped).
-    for i in 0..64usize {
-        let at = (i * 4).min(512);
-        let end = 1024usize;
-        let (h, read) = hash_held_record_range_cached(mode, heap, at, end, |idx| {
-            loads[idx] += 1;
-            records[idx]
-        }, &mut blocks);
-        total_read += read;
-        let captured = capture_held_range_hash(mode, heap, at, end, &records, &mut HashMap::default());
-        assert!(mode.matches(h, captured, Metric::HeldHashRecordDisagreements), "range {at}..{end}");
-    }
-    // Without chunking: 64 × ~1024 ≈ 65K record reads. With chunking: one fill per block + edges.
-    assert_eq!(blocks.len(), 1024 / HELD_RECORD_BLOCK);
-    assert!(total_read < 8_000, "total_read={total_read}");
-    assert!(total_read < 64 * 1024 / 4, "no 15× redundant whole-range hashing: total_read={total_read}");
-    // Block 0 is filled once as a full block (first at=0 range); later partial leads re-read edges only.
-    assert_eq!(loads[0], 1, "aligned start of block 0 should not be an edge reload");
 }
 
 #[cfg(test)]
@@ -1778,8 +1519,6 @@ pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     bufs: Option<Vec<BufRec>>,
     /// With `bufs`: the records and words read besides.
     deps: Option<HeldDeps<B>>,
-    /// Per-submission aligned record-block digests shared by held capture and revalidation.
-    held_block_hashed: HashMap<(u64, usize), HeldHash>,
     since: Option<std::time::Instant>,
 }
 
@@ -1831,7 +1570,6 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             fast,
             bufs: None,
             deps: None,
-            held_block_hashed: HashMap::default(),
             since: None,
         }
     }
@@ -1872,7 +1610,6 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.fast = fast;
         self.bufs = None;
         self.deps = None;
-        // Block digests are submission-scoped; `scan_held_in` swaps/clears them explicitly.
         self.since = None;
     }
 
@@ -1966,7 +1703,6 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             fast,
             bufs,
             deps,
-            held_block_hashed,
             ..
         } = self;
         let ScanPart {
@@ -2295,7 +2031,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                             if let Some(d) = deps.as_mut() {
                                 let fold_fp = hash_mode == HeldHashMode::Legacy && (probe_only || has_bufs || !fast);
                                 let mut fp_val = fp.get();
-                                let mut hasher = ChunkedHeldHasher::new(d.hash_mode, th.start, at, end);
+                                let mut rec_hash = HeldHash::default();
                                 if readable {
                                     for e in at..end {
                                         let handle = th.start + e as u64 * step;
@@ -2305,7 +2041,12 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                         if fold_fp {
                                             fp_val = fold_record(fp_val, &rec);
                                         }
-                                        hasher.push(e, &rec, held_block_hashed);
+                                        rec_hash = match d.hash_mode {
+                                            HeldHashMode::Legacy => HeldHash::new(fold_record(rec_hash.used, &rec)),
+                                            HeldHashMode::Wide => HeldHash::new(fold_record_wide(rec_hash.used, &rec)),
+                                            HeldHashMode::Fast => HeldHash::new(fold_record_fast(rec_hash.used, &rec)),
+                                            HeldHashMode::Verify => fold_record_verify(rec_hash, &rec),
+                                        };
                                         if &rec[..4] != b"vVIE" {
                                             continue;
                                         }
@@ -2345,7 +2086,12 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                         if fold_fp {
                                             fp_val = fold_record(fp_val, &rec);
                                         }
-                                        hasher.push(e, &rec, held_block_hashed);
+                                        rec_hash = match d.hash_mode {
+                                            HeldHashMode::Legacy => HeldHash::new(fold_record(rec_hash.used, &rec)),
+                                            HeldHashMode::Wide => HeldHash::new(fold_record_wide(rec_hash.used, &rec)),
+                                            HeldHashMode::Fast => HeldHash::new(fold_record_fast(rec_hash.used, &rec)),
+                                            HeldHashMode::Verify => fold_record_verify(rec_hash, &rec),
+                                        };
                                         if let Some(ticket) = vvie_ticket(&rec) {
                                             if let Some(&cached) = record_buf_cache.get(&ticket) {
                                                 cached_push(e - at, cached);
@@ -2358,7 +2104,6 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                 if fold_fp {
                                     fp.set(fp_val);
                                 }
-                                let rec_hash = hasher.finish();
                                 if seen_dep_records.insert((th.start, at, end)) {
                                     d.records.push((th.clone(), at, end, rec_hash));
                                 }
@@ -2472,15 +2217,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                             if let Some(d) = deps.as_mut()
                                 && seen_dep_records.insert((th.start, at, end))
                             {
-                                let (rec_hash, _) = hash_held_record_range_cached(
-                                    d.hash_mode,
-                                    th.start,
-                                    at,
-                                    end,
-                                    |i| records[i - at],
-                                    held_block_hashed,
-                                );
-                                d.records.push((th.clone(), at, end, rec_hash));
+                                d.records.push((th.clone(), at, end, d.hash_mode.records(records)));
                             }
                             if any_vvie {
                                 let views = crate::descriptor::view_records();
@@ -2828,21 +2565,11 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         };
         let serial = self.sync_serial;
         let mut cache = std::mem::take(&mut self.held_scanned);
-        // Buffers, exact record ranges, and aligned 64-record blocks are hashed once per
-        // submission; overlapping binds reuse block digests instead of re-reading each record.
-        let HeldRevalScratch {
-            held,
-            hashed,
-            records_hashed,
-            block_hashed,
-            refreshed,
-            scratch,
-            readable_heaps,
-        } = &mut rs;
+        // A buffer's hash once per submission, whichever segments list it; table record ranges
+        // likewise, since many held segments bind the same ranges.
+        let HeldRevalScratch { held, hashed, records_hashed, scratch, readable_heaps } = &mut rs;
         hashed.clear();
         records_hashed.clear();
-        block_hashed.clear();
-        refreshed.clear();
         readable_heaps.clear();
         let (mut revalidated, mut changed) = (0u64, 0u64);
         cache.retain(|_, (w, ..)| w.strong_count() > 0);
@@ -2858,8 +2585,6 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         std::mem::swap(&mut scan.record_buf_cache, &mut sub.record_buf_cache);
         std::mem::swap(&mut scan.record_buf_cache_epoch, &mut sub.record_buf_cache_epoch);
         sub.clear_reuse_with_maps(self.host.memory(), sub_fast, sub_maps.clone());
-        // Capture (`fresh_found`) and revalidation share one block-digest map for the submission.
-        std::mem::swap(block_hashed, &mut sub.held_block_hashed);
         let mut reval_map_cache = [(0u64, 0u64, 0usize, 0usize, 0u64, 0u64); 4];
         for (n, list) in held.iter().enumerate() {
             if !list.has_heap_work() {
@@ -2886,7 +2611,6 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                         &e.6,
                         hashed,
                         records_hashed,
-                        &mut sub.held_block_hashed,
                         scratch,
                         sub_fast,
                         &sub_maps,
@@ -2909,7 +2633,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 // mir=none/pending/rec_stale (title byte-copies, deferred mirror, covered clear).
                 // Remirror those slots before absorb so ensure does not count null_sources and the
                 // dispatch/draw samples a live view.
-                self.refresh_held_found_mirrors(found, refreshed);
+                self.refresh_held_found_mirrors(found);
                 scan.absorb(self, found);
                 if verify {
                     let (fresh, _, fresh_bufs, _) =
@@ -2939,11 +2663,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             scan.absorb(self, &found);
             cache.insert(key, (Rc::downgrade(list), serial, found, fp, bufs, 0, deps));
         }
-        std::mem::swap(block_hashed, &mut sub.held_block_hashed);
         std::mem::swap(&mut scan.record_buf_cache, &mut sub.record_buf_cache);
         std::mem::swap(&mut scan.record_buf_cache_epoch, &mut sub.record_buf_cache_epoch);
         sub.clear_reuse(self.host.memory(), false);
-        sub.held_block_hashed.clear();
         self.held_scan_scratch = Some(sub);
         self.held_scanned = cache;
         // The lists themselves are not kept alive past the scan.
@@ -2967,27 +2689,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// Remirrors cached held indices whose heap slots are no longer `mir=ok`.
-    /// `refreshed` dedupes `(heap, index)` across the ~400 overlapping held lists in one submission.
-    fn refresh_held_found_mirrors(&mut self, found: &HeapFound<B>, refreshed: &mut HashMap<u64, Vec<u64>>) {
+    fn refresh_held_found_mirrors(&mut self, found: &HeapFound<B>) {
         for (heap, indices, ..) in found {
-            if indices.is_empty() {
-                continue;
-            }
-            let need = heap.count.div_ceil(64).max(1);
-            let bits = refreshed.entry(heap.start).or_insert_with(|| vec![0; need]);
-            if bits.len() < need {
-                bits.resize(need, 0);
-            }
             for &index in indices {
-                if index >= heap.count {
-                    continue;
-                }
-                let word = index >> 6;
-                let mask = 1u64 << (index & 63);
-                if bits[word] & mask != 0 {
-                    continue;
-                }
-                bits[word] |= mask;
                 let Some((key, placed)) = self.host.entry_texture(heap, index) else {
                     continue;
                 };
@@ -3047,7 +2751,6 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         deps: &HeldDeps<B>,
         hashed: &mut HashMap<(u64, usize, bool), HeldHash>,
         records_hashed: &mut HashMap<(u64, usize, usize), HeldHash>,
-        block_hashed: &mut HashMap<(u64, usize), HeldHash>,
         scratch: &mut Vec<u8>,
         sub_fast: bool,
         sub_maps: &[crate::native::addr::Mapping],
@@ -3060,24 +2763,34 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             let _t = ft::Timer::new(Metric::HeldRevalRecords);
             for (heap, at, end, hash) in &deps.records {
                 let now = *records_hashed.entry((heap.start, *at, *end)).or_insert_with(|| {
-                    let readable = sub_fast
+                    ft::count(Metric::HeldRevalRecordCount, end.saturating_sub(*at) as u64);
+                    if sub_fast
                         && *end <= heap.count
                         && *readable_heaps
                             .entry(heap.start)
-                            .or_insert_with(|| self.host.records_readable_heap(heap));
-                    let (now, read) = if readable {
+                            .or_insert_with(|| self.host.records_readable_heap(heap))
+                    {
                         let step = crate::native::host::NativeHost::<B>::step_bytes(heap.kind);
-                        hash_held_record_range_cached(mode, heap.start, *at, *end, |index| {
-                            // SAFETY: `readable_heaps` confirmed `0..heap.count` and `*end <= heap.count`.
-                            unsafe { crate::native::host::record_loaded(heap.start + index as u64 * step) }
-                        }, block_hashed)
+                        let mut acc = HeldHash::default();
+                        for index in *at..*end {
+                            // SAFETY: `readable_heaps` confirmed `0..heap.count` is readable and `*end <= heap.count`.
+                            let r = unsafe { crate::native::host::record_loaded(heap.start + index as u64 * step) };
+                            acc = match mode {
+                                HeldHashMode::Legacy => HeldHash::new(fold_record(acc.used, &r)),
+                                HeldHashMode::Wide => HeldHash::new(fold_record_wide(acc.used, &r)),
+                                HeldHashMode::Fast => HeldHash::new(fold_record_fast(acc.used, &r)),
+                                HeldHashMode::Verify => fold_record_verify(acc, &r),
+                            };
+                        }
+                        acc
                     } else {
-                        hash_held_record_range_cached(mode, heap.start, *at, *end, |index| {
-                            self.host.entry_record(heap, index)
-                        }, block_hashed)
-                    };
-                    ft::count(Metric::HeldRevalRecordCount, read);
-                    now
+                        match mode {
+                            HeldHashMode::Legacy => HeldHash::new(self.host.fold_entry_records(heap, *at, *end, 0, fold_record)),
+                            HeldHashMode::Wide => HeldHash::new(self.host.fold_entry_records(heap, *at, *end, 0, fold_record_wide)),
+                            HeldHashMode::Fast => HeldHash::new(self.host.fold_entry_records(heap, *at, *end, 0, fold_record_fast)),
+                            HeldHashMode::Verify => self.host.fold_entry_records(heap, *at, *end, HeldHash::default(), fold_record_verify),
+                        }
+                    }
                 });
                 if !mode.matches(*hash, now, Metric::HeldHashRecordDisagreements) {
                     return false;
