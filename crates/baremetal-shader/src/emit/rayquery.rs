@@ -69,8 +69,10 @@ pub struct Vrt1State {
     pub steps: V,
     /// Non-zero when last present was a hardware-committed opaque hit.
     pub shown: V,
-    /// Non-zero after title `CommitNonOpaqueTriangleHit` this query.
-    pub title_committed: V,
+    /// Non-zero when the current trace allows hardware-committed opaque hits (`!FORCE_NON_OPAQUE`).
+    pub permits: V,
+    /// `[instance, geometry, primitive]` last explicitly committed by the title (NO_VOTE if none).
+    pub explicit: [V; 3],
 }
 
 /// Resource-kind annotation for a ray-tracing acceleration structure (DXIL kind 16).
@@ -357,6 +359,17 @@ pub fn committed_triangle_hit(m: &mut Module, b: usize, status: V, permits: Opti
         shows = m.bin(b, Bin::And, shows, ok);
     }
     shows
+}
+
+/// Whether `committed = [instance, geometry, primitive]` is NOT the triangle
+/// `explicit` that the title already committed itself via `CommitNonOpaqueTriangleHit`.
+pub fn not_explicit(m: &mut Module, b: usize, explicit: [V; 3], committed: [V; 3]) -> V {
+    use super::bitcode::{Bin, pred};
+    let d0 = m.cmp(b, pred::NE, committed[0], explicit[0]);
+    let d1 = m.cmp(b, pred::NE, committed[1], explicit[1]);
+    let d2 = m.cmp(b, pred::NE, committed[2], explicit[2]);
+    let d01 = m.bin(b, Bin::Or, d0, d1);
+    m.bin(b, Bin::Or, d01, d2)
 }
 
 /// Whether a stub's two words name one of the host's images: 'VRT1', then

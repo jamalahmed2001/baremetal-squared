@@ -654,23 +654,34 @@ impl Lower<'_> {
             after
         };
 
-        // Proceed==false: present CommittedStatus triangle unless title already committed it.
+        // Proceed==false: present CommittedStatus triangle unless FORCE_NON_OPAQUE or title-committed.
         let finish_step = |l: &mut Self, miss: usize, presents: &mut Vec<(V, usize)>| {
             let status = {
                 let mut rq = RayQueryEmit::new(&mut l.s);
                 rq.committed_status(miss, query)
             };
-            let title = l.s.m.load(miss, vrt1.title_committed);
-            let zero = l.s.m.i32(0);
-            let not_title = l.s.m.cmp(miss, pred::EQ, title, zero);
-            let status_hit = rayquery::committed_triangle_hit(&mut l.s.m, miss, status, None);
-            let show = l.s.m.bin(miss, Bin::And, status_hit, not_title);
-            let (show_bb, done_bb) = (l.s.m.new_block(), l.s.m.new_block());
-            l.s.m.terminate(miss, Term::CondBr(show, show_bb, done_bb));
-            let idx = {
+            let permits = l.s.m.load(miss, vrt1.permits);
+            let status_hit =
+                rayquery::committed_triangle_hit(&mut l.s.m, miss, status, Some(permits));
+            let (check_bb, show_bb, done_bb) = (
+                l.s.m.new_block(),
+                l.s.m.new_block(),
+                l.s.m.new_block(),
+            );
+            l.s.m
+                .terminate(miss, Term::CondBr(status_hit, check_bb, done_bb));
+            let (idx, geom, prim) = {
                 let mut rq = RayQueryEmit::new(&mut l.s);
-                rq.committed_instance_index(show_bb, query)
+                (
+                    rq.committed_instance_index(check_bb, query),
+                    rq.committed_geometry_index(check_bb, query),
+                    rq.committed_primitive_index(check_bb, query),
+                )
             };
+            let explicit = vrt1.explicit.map(|cell| l.s.m.load(check_bb, cell));
+            let other = rayquery::not_explicit(&mut l.s.m, check_bb, explicit, [idx, geom, prim]);
+            l.s.m
+                .terminate(check_bb, Term::CondBr(other, show_bb, done_bb));
             present_hit(l, show_bb, idx, true, presents);
             l.s.m.terminate(done_bb, Term::Br(nothing));
         };
@@ -691,9 +702,18 @@ impl Lower<'_> {
             let mask = self.s.m.i32(u32::from(mask_u8));
             let tmin = self.s.m.f32(0);
             let tmax = rayquery::trace_extent(&mut self.s.m, top_bb, ray.extent);
+            let permits_val = self.s.m.i32(u32::from(
+                ((self.hw_rt_allocated_flags | trace_flags)
+                    & rayquery::ray_flag::FORCE_NON_OPAQUE)
+                    == 0,
+            ));
+            let no_vote = self.s.m.i32(rayquery::NO_VOTE);
             self.s.m.store(top_bb, vrt1.steps, zero);
             self.s.m.store(top_bb, vrt1.shown, zero);
-            self.s.m.store(top_bb, vrt1.title_committed, zero);
+            self.s.m.store(top_bb, vrt1.permits, permits_val);
+            self.s.m.store(top_bb, vrt1.explicit[0], no_vote);
+            self.s.m.store(top_bb, vrt1.explicit[1], zero);
+            self.s.m.store(top_bb, vrt1.explicit[2], zero);
             {
                 let mut rq = RayQueryEmit::new(&mut self.s);
                 rq.trace_ray_inline(
@@ -716,34 +736,46 @@ impl Lower<'_> {
             finish_step(self, miss, &mut presents);
         }
 
-        // Mark: if hardware-committed hit was already shown, query is done (`nothing`);
-        // else commit if given & extent<=cand_t; else step when elected/waits; Shared waits re-presents.
+        // Mark: commit if given & extent<=cand_t; else step when elected/waits; Shared waits
+        // re-presents even when `shown == 1` (matches metalx `unless_shown` on given/left only).
         {
+            let state = self.s.m.load(mark_bb, vrt1.state);
             let shown_flag = self.s.m.load(mark_bb, vrt1.shown);
             let is_shown = self.s.m.cmp(mark_bb, pred::NE, shown_flag, zero);
-            let mark_live = self.s.m.new_block();
+            let is_given = self.s.m.cmp(mark_bb, pred::IUGT, state, given_k);
+            let (given, not_given, judge) = (
+                self.s.m.new_block(),
+                self.s.m.new_block(),
+                self.s.m.new_block(),
+            );
             self.s
                 .m
-                .terminate(mark_bb, Term::CondBr(is_shown, nothing, mark_live));
-            let state = self.s.m.load(mark_live, vrt1.state);
-            let is_given = self.s.m.cmp(mark_live, pred::IUGT, state, given_k);
-            let (given, not_given) = (self.s.m.new_block(), self.s.m.new_block());
+                .terminate(mark_bb, Term::CondBr(is_given, given, not_given));
             self.s
                 .m
-                .terminate(mark_live, Term::CondBr(is_given, given, not_given));
+                .terminate(given, Term::CondBr(is_shown, nothing, judge));
             let far = {
                 let mut rq = RayQueryEmit::new(&mut self.s);
-                rq.candidate_ray_t(given, query)
+                rq.candidate_ray_t(judge, query)
             };
-            let kept = self.s.m.cmp(given, pred::OLE, ray.extent, far);
+            let kept = self.s.m.cmp(judge, pred::OLE, ray.extent, far);
             let (commit, step) = (self.s.m.new_block(), self.s.m.new_block());
-            self.s.m.terminate(given, Term::CondBr(kept, commit, step));
+            self.s.m.terminate(judge, Term::CondBr(kept, commit, step));
             {
                 let mut rq = RayQueryEmit::new(&mut self.s);
                 rq.commit_non_opaque_triangle_hit(commit, query);
             }
-            let one = self.s.m.i32(1);
-            self.s.m.store(commit, vrt1.title_committed, one);
+            let (c_inst, c_geom, c_prim) = {
+                let mut rq = RayQueryEmit::new(&mut self.s);
+                (
+                    rq.candidate_instance_index(commit, query),
+                    rq.candidate_geometry_index(commit, query),
+                    rq.candidate_primitive_index(commit, query),
+                )
+            };
+            self.s.m.store(commit, vrt1.explicit[0], c_inst);
+            self.s.m.store(commit, vrt1.explicit[1], c_geom);
+            self.s.m.store(commit, vrt1.explicit[2], c_prim);
             self.s.m.terminate(commit, Term::Br(step));
 
             let left_state = if shared { elected_k } else { waits_k };
@@ -769,7 +801,9 @@ impl Lower<'_> {
                     .m
                     .terminate(not_given, Term::CondBr(is_left, left, nothing));
             }
-            self.s.m.terminate(left, Term::Br(step));
+            self.s
+                .m
+                .terminate(left, Term::CondBr(is_shown, nothing, step));
 
             let more = {
                 let mut rq = RayQueryEmit::new(&mut self.s);
@@ -1171,7 +1205,8 @@ impl Lower<'_> {
         let instance = cell(self, none);
         let steps = cell(self, zero);
         let shown = cell(self, zero);
-        let title_committed = cell(self, zero);
+        let permits = cell(self, zero);
+        let explicit = [cell(self, none), cell(self, zero), cell(self, zero)];
         self.s.flags |= super::flags::WAVE_OPS;
         let vrt1 = rayquery::Vrt1State {
             query,
@@ -1184,7 +1219,8 @@ impl Lower<'_> {
             instance: Some(instance),
             steps,
             shown,
-            title_committed,
+            permits,
+            explicit,
         };
         self.hw_rt_query = Some(query);
         self.hw_rt_vrt1 = Some(vrt1);

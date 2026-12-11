@@ -573,6 +573,16 @@ pub fn inverse_3x4(m: &[[f32; 4]; 3]) -> [[f32; 4]; 3] {
     })
 }
 
+/// RDNA2 instance-node world-to-object 3x4 offset (`LoadInstances`):
+/// translation `T` first at `+64, +68, +72`, then `R⁻¹` rows at `+76, +88, +100`.
+pub const fn vrt1_w2o_offset(row: usize, col: usize) -> usize {
+    if col == 3 {
+        64 + 4 * row
+    } else {
+        76 + 12 * row + 4 * col
+    }
+}
+
 /// RDNA2 128-byte instance node (world-to-object at +64, flags at +52, BLAS base>>8 at +60).
 pub fn vrt1_instance_node(inst: &HwRtInstance) -> [u8; VRT1_INSTANCE_STRIDE] {
     let mut node = [0u8; VRT1_INSTANCE_STRIDE];
@@ -591,7 +601,7 @@ pub fn vrt1_instance_node(inst: &HwRtInstance) -> [u8; VRT1_INSTANCE_STRIDE] {
     let w2o = inverse_3x4(&inst.transform);
     for row in 0..3 {
         for col in 0..4 {
-            put_u32(&mut node, 64 + 16 * row + 4 * col, w2o[row][col].to_bits());
+            put_u32(&mut node, vrt1_w2o_offset(row, col), w2o[row][col].to_bits());
         }
     }
     node
@@ -1212,9 +1222,9 @@ mod tests {
         assert_eq!(get_u32(node, VRT1_INSTANCE_FLAGS_OFFSET), 0x0400_0002);
         assert_eq!(get_u32(node, 56), VRT1_ROOT_POINTER);
         assert_eq!(get_u32(node, 60), (0xB100 >> 8) as u32);
-        // World-to-object: identity with −tx translation.
-        assert_eq!(f32::from_bits(get_u32(node, 64)), 1.0);
-        assert_eq!(f32::from_bits(get_u32(node, 64 + 12)), -3.0);
+        // RDNA2 LoadInstances world-to-object layout: T at +64/+68/+72, R⁻¹ rows at +76/+88/+100.
+        assert_eq!(f32::from_bits(get_u32(node, 64)), -3.0);
+        assert_eq!(f32::from_bits(get_u32(node, 76)), 1.0);
         assert_eq!(buf.len(), VRT1_INSTANCE_BASE + VRT1_INSTANCE_STRIDE);
     }
 
@@ -1323,5 +1333,29 @@ mod tests {
         // Process default (env unset) stays off.
         assert!(!should_skip_rtgi_frame(7, true));
         assert!(!should_skip_rtgi_frame(7, false));
+    }
+
+    #[test]
+    fn vrt1_instance_node_rdna2_w2o_layout() {
+        // Pure translation by (10, 20, 30): inverse has T = (-10, -20, -30) and R⁻¹ = I.
+        let inst = HwRtInstance {
+            transform: [
+                [1.0, 0.0, 0.0, 10.0],
+                [0.0, 1.0, 0.0, 20.0],
+                [0.0, 0.0, 1.0, 30.0],
+            ],
+            instance_id: 7,
+            mask: 0xff,
+            contribution: 3,
+            flags: 0x4,
+            blas_va: 0x4000_1200,
+        };
+        let node = vrt1_instance_node(&inst);
+        let f = |off: usize| f32::from_bits(get_u32(&node, off));
+        // RDNA2 LoadInstances layout: T at +64/+68/+72, then R⁻¹ rows at +76, +88, +100.
+        assert_eq!([f(64), f(68), f(72)], [-10.0, -20.0, -30.0]);
+        assert_eq!([f(76), f(80), f(84)], [1.0, 0.0, 0.0]);
+        assert_eq!([f(88), f(92), f(96)], [0.0, 1.0, 0.0]);
+        assert_eq!([f(100), f(104), f(108)], [0.0, 0.0, 1.0]);
     }
 }

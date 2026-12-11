@@ -7,7 +7,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_foundation::{NSArray, NSString};
 use objc2_metal::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +17,11 @@ use std::time::Instant;
 /// GTA VI records ~10k BLASes; 2,048 was far too small (`missed_blas` in the tens of thousands).
 const MAX_LIVE_BLAS: usize = 8192;
 
+/// Cap cached CPU-decoded Xbox geometry upload buffers (static BLASes already retain their own
+/// Metal BVH; once built, keeping 20k raw upload buffers wastes ~1 GiB of unified memory).
+const MAX_DECODED_UPLOADS: usize = 512;
+const MAX_DECODED_INDEX_UPLOADS: usize = 1024;
+
 /// Upper bound for the reusable private AS build scratch buffer (grows on demand up to this).
 const MAX_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
 
@@ -25,8 +30,11 @@ const TLAS_RING: usize = 3;
 
 /// Instance-descriptor MTLBuffer growth quantum (absorbs 1796↔1804 instance jitter).
 const TLAS_BUF_QUANTUM: usize = 256 * 1024;
-/// TLAS / BLAS `MTLAccelerationStructure` growth quantum.
+/// TLAS `MTLAccelerationStructure` growth quantum (only ~5 live TLASes).
 const AS_SIZE_QUANTUM: usize = 1024 * 1024;
+/// Refittable BLAS growth quantum (16 KiB; static BLASes allocate exact `need` — quantizing
+/// 6,250 static BLASes to 1 MiB wasted ~6.25 GiB of unified RAM!).
+const BLAS_REFIT_QUANTUM: usize = 16 * 1024;
 /// Scratch buffer growth quantum (shared across batched builds).
 const SCRATCH_QUANTUM: usize = 1024 * 1024;
 /// Metal `MTLAttributeFormatFloat3`.
@@ -396,9 +404,11 @@ pub struct BvhMetalCache {
     vrt1_steal: u32,
     /// Reusable private scratch for batched live AS builds (grown on demand, capped).
     scratch: Option<SharedBuffer>,
-    /// Cached Xbox-decoded vertex/index uploads (static buildings decode once).
+    /// Cached Xbox-decoded vertex/index uploads (bounded so static uploads do not pin ~1 GiB).
     decoded_uploads: HashMap<u64, (SharedBuffer, Option<SharedBuffer>)>,
-    /// Cached meshlet-only index uploads.
+    /// O(1) set of live `decoded_uploads` vertex MTLBuffer pointers for `is_decoded_vertex_buf`.
+    decoded_vertex_ptrs: HashSet<usize>,
+    /// Cached meshlet-only index uploads (bounded).
     decoded_index_uploads: HashMap<u64, SharedBuffer>,
     /// VF6 GPU sanitize (lazy; None when off or kernels unavailable).
     sanitize: Option<SanitizePass>,
@@ -636,9 +646,7 @@ impl BvhMetalCache {
     /// Whether `buf` is one of our already-finite CPU-decoded format-16 vertex buffers.
     fn is_decoded_vertex_buf(&self, buf: &ProtocolObject<dyn MTLBuffer>) -> bool {
         let ptr = std::ptr::from_ref(buf) as *const () as usize;
-        self.decoded_uploads
-            .values()
-            .any(|(v, _)| std::ptr::from_ref::<ProtocolObject<dyn MTLBuffer>>(v.as_ref()) as *const () as usize == ptr)
+        self.decoded_vertex_ptrs.contains(&ptr)
     }
 
     /// Upload Xbox-decoded Float3 vertices (+ optional u16 indices); cached by `sig`.
@@ -655,11 +663,17 @@ impl BvhMetalCache {
         if vertices.is_empty() {
             return Err(Fallback::Empty);
         }
+        if self.decoded_uploads.len() >= MAX_DECODED_UPLOADS {
+            self.decoded_uploads.clear();
+            self.decoded_vertex_ptrs.clear();
+        }
         let vbuf = upload_bytes(dev, vertices)?;
         let ibuf = match indices {
             Some(i) if !i.is_empty() => Some(upload_bytes(dev, i)?),
             _ => None,
         };
+        let vptr = std::ptr::from_ref::<ProtocolObject<dyn MTLBuffer>>(vbuf.as_ref()) as *const () as usize;
+        self.decoded_vertex_ptrs.insert(vptr);
         self.decoded_uploads
             .insert(sig, (vbuf.clone(), ibuf.clone()));
         Ok((vbuf, ibuf))
@@ -677,6 +691,9 @@ impl BvhMetalCache {
         }
         if indices.is_empty() {
             return Err(Fallback::Empty);
+        }
+        if self.decoded_index_uploads.len() >= MAX_DECODED_INDEX_UPLOADS {
+            self.decoded_index_uploads.clear();
         }
         let ibuf = upload_bytes(dev, indices)?;
         self.decoded_index_uploads.insert(sig, ibuf.clone());
@@ -2044,7 +2061,12 @@ fn build_live_blas(
     let structure = if let Some(existing) = reuse.filter(|s| s.size() >= need) {
         existing.clone()
     } else {
-        let cap = quantize_cap(need, AS_SIZE_QUANTUM);
+        // Static BLASes never grow: allocate exact `need` (not 1 MiB quantum) to save ~6 GiB!
+        let cap = if refittable {
+            quantize_cap(need, BLAS_REFIT_QUANTUM)
+        } else {
+            need.max(1)
+        };
         dev.newAccelerationStructureWithSize(cap)
             .ok_or(Fallback::MetalBuildFailed)?
     };
