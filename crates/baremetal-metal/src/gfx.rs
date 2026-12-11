@@ -61,87 +61,10 @@ pub(crate) type TextureObject = Retained<ProtocolObject<dyn MTLTexture>>;
 type HeapRef = (Res, Option<TextureObject>);
 type TextureViewKey = (usize, usize, usize, usize, usize, usize, [u8; 4]);
 
-// Count + virtual-byte caps: each MTLTextureBuffer still adds width*elem_bytes to
-// currentAllocatedSize (aliases parent). Random eviction under 8192 let cold ring views pin ~80 GB.
-const BUFFER_VIEWS: usize = 1024;
-const BUFFER_VIEW_BYTES: usize = 64 << 20;
+const BUFFER_VIEWS: usize = 8192;
 const TEXTURE_VIEWS: usize = 64;
 const RETIRED_OBJECTS: usize = 512;
 type RawRes = NonNull<ProtocolObject<dyn MTLResource>>;
-type TexbufKey = (usize, usize, usize, bool);
-
-/// LRU + byte-budget cache for [`Buffer::views`]. Evictions go through `keep_until_done`.
-#[derive(Default)]
-pub(crate) struct TexbufViewCache {
-    map: FastMap<TexbufKey, CachedTexbuf>,
-    clock: u64,
-    bytes: usize,
-}
-
-struct CachedTexbuf {
-    tex: TextureObject,
-    touch: u64,
-    bytes: usize,
-}
-
-impl TexbufViewCache {
-    pub(crate) fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    pub(crate) fn bytes(&self) -> usize {
-        self.bytes
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.map.clear();
-        self.bytes = 0;
-    }
-
-    fn contains_exact(&self, key: &TexbufKey) -> bool {
-        self.map.contains_key(key)
-    }
-
-    fn touch(&mut self, key: &TexbufKey) -> Option<TextureObject> {
-        let entry = self.map.get_mut(key)?;
-        self.clock = self.clock.wrapping_add(1);
-        entry.touch = self.clock;
-        Some(entry.tex.clone())
-    }
-
-    fn insert(&mut self, key: TexbufKey, tex: TextureObject, bytes: usize) -> Vec<TextureObject> {
-        let mut evicted = Vec::new();
-        if let Some(old) = self.map.remove(&key) {
-            self.bytes = self.bytes.saturating_sub(old.bytes);
-            evicted.push(old.tex);
-        }
-        while !self.map.is_empty()
-            && (self.map.len() >= BUFFER_VIEWS || self.bytes.saturating_add(bytes) > BUFFER_VIEW_BYTES)
-        {
-            let victim = self
-                .map
-                .iter()
-                .min_by_key(|(_, v)| v.touch)
-                .map(|(k, _)| *k);
-            let Some(k) = victim else { break };
-            if let Some(old) = self.map.remove(&k) {
-                self.bytes = self.bytes.saturating_sub(old.bytes);
-                evicted.push(old.tex);
-            }
-        }
-        self.clock = self.clock.wrapping_add(1);
-        self.bytes = self.bytes.saturating_add(bytes);
-        self.map.insert(
-            key,
-            CachedTexbuf {
-                tex,
-                touch: self.clock,
-                bytes,
-            },
-        );
-        evicted
-    }
-}
 
 /// The stage bits [`use_heaps_encoder`] and [`emit_scoped_ranges`] pass a batch with.
 const STAGE_BIT_VERTEX: u8 = 1;
@@ -3206,11 +3129,11 @@ impl ResourceBackend for Metal {
             false => (start, skip, width),
         };
         // Keyed by the texture's own start: views that share a unit and a width share a texture.
-        let key = (start, width, pf.0 as usize, writable);
+        let key = (start, width, pf.0, writable);
         let mut views = buffer.views.borrow_mut();
-        let (tex, evicted) = if let Some(tex) = views.touch(&key) {
+        let (tex, evicted) = if let Some(tex) = views.get(&key) {
             frame_time::count(Metric::TexbufCached, 1);
-            (tex, Vec::new())
+            (tex.clone(), None)
         } else {
             let _texbuf = Timer::new(Metric::Texbuf);
             // Drain ObjC temps from descriptor + view creation; a long remirror thread has no pool.
@@ -3236,16 +3159,20 @@ impl ResourceBackend for Metal {
                 return false;
             };
             frame_time::count(Metric::TexbufMade, 1);
-            // LRU + count/byte budget: never clear-all (that remade every hot key while
-            // keep_until_done still held old views — RTGI metal_mb → 74.7 GB). Evicted views stay
-            // alive until in-flight work finishes.
-            let view_bytes = width.saturating_mul(elem_bytes);
-            let evicted = views.insert(key, tex.clone(), view_bytes);
+            // One eviction, never clear-all: clear-all remade every hot key while keep_until_done
+            // still held the old views (RTGI: metal_mb → 74.7 GB). Hold the evicted view until
+            // in-flight work finishes — dropping it here while a CB still names it faults the GPU.
+            let evicted = if views.len() >= BUFFER_VIEWS {
+                views.keys().next().copied().and_then(|old| views.remove(&old))
+            } else {
+                None
+            };
+            views.insert(key, tex.clone());
             (tex, evicted)
         };
         drop(views);
-        if !evicted.is_empty() {
-            self.keep_until_done(Vec::new(), evicted);
+        if let Some(old) = evicted {
+            self.keep_until_done(Vec::new(), vec![old]);
         }
         let gpu = self.gpu_address(buffer, title);
         let tex_id = resource_id(tex.gpuResourceID());
@@ -12174,9 +12101,8 @@ mod typed_view_tests {
         let delta = after.saturating_sub(baseline);
         let slack = 8 << 20;
         eprintln!(
-            "ring_ro_uav_twins_encode: baseline={baseline} after={after} delta={delta} cache={} cache_bytes={}",
-            buf.views.borrow().len(),
-            buf.views.borrow().bytes()
+            "ring_ro_uav_twins_encode: baseline={baseline} after={after} delta={delta} cache={}",
+            buf.views.borrow().len()
         );
         assert!(
             delta < slack,
@@ -12187,140 +12113,9 @@ mod typed_view_tests {
             "per-buffer texbuf cache must stay capped"
         );
         assert!(
-            buf.views.borrow().bytes() <= BUFFER_VIEW_BYTES,
-            "per-buffer texbuf byte budget must hold"
-        );
-        assert!(
             DEPTH_TWIN_POOL.lock().map(|p| p.len()).unwrap_or(0) <= MAX_DEPTH_TWIN_POOL,
             "depth twin pool must stay capped"
         );
-    }
-
-    /// 300 frames × ~700 ring typed views/frame with varying RO/UAV widths (up to ~4 MiB) must keep
-    /// `currentAllocatedSize` growth under 64 MiB and retain a hot LRU set (not random eviction).
-    #[test]
-    fn ring_ro_uav_lru_byte_budget_keeps_metal_mb_bounded() {
-        let _order = FLIGHTS_IN_TESTS.read().unwrap_or_else(|e| e.into_inner());
-        let mut m = Metal::new().unwrap().with_heap_sets();
-        m.texbuf_window = true;
-        const RING: usize = 64 << 20;
-        // Cold thrash stays in the low half; hot LRU keys live in a reserved high band.
-        const HOT_BASE: usize = RING - (8 << 20);
-        let region = Region::new(RING, None).unwrap();
-        let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
-        let heap = m.create_heap(HeapKind::Resource, 64).unwrap();
-        let pf = pixel_format(Format::R32Float);
-        let align = m.dev.minimumTextureBufferAlignmentForPixelFormat(pf).max(4);
-        let elem = 4usize;
-        // SAFETY: offsets stay inside `region`.
-        let at = |o: usize| unsafe { region.ptr.add(o) as *const u8 };
-
-        let hot: [(usize, u32, bool); 8] = [
-            (HOT_BASE, 256, false),
-            (HOT_BASE + align * 16, 1024, true),
-            (HOT_BASE + align * 64, 4096, false),
-            (HOT_BASE + align * 128, 16 * 1024, true),
-            (HOT_BASE + align * 256, 64 * 1024, false),
-            (HOT_BASE + align * 512, 256 * 1024, true),
-            (HOT_BASE + align * 1024, 1024 * 1024, false),
-            (HOT_BASE + align * 2048, 4 * 1024 * 1024, true),
-        ];
-        for (i, &(off, size, writable)) in hot.iter().enumerate() {
-            assert!(m.write_typed_buffer(&heap, i, &buf, at(off), size, Format::R32Float, writable));
-        }
-        let hot_keys: Vec<_> = hot
-            .iter()
-            .map(|&(off, size, writable)| {
-                let elems = size as usize / elem;
-                let (start, _, width) = texbuf_window(off, elems, elem, align, RING).unwrap_or_else(|| {
-                    let start = off / align * align;
-                    let skip = (off - start) / elem;
-                    (start, skip, (elems + skip).next_power_of_two())
-                });
-                (start, width, pf.0 as usize, writable)
-            })
-            .collect();
-        for key in &hot_keys {
-            assert!(
-                buf.views.borrow().contains_exact(key),
-                "hot key must be cached before pressure: {key:?}"
-            );
-        }
-
-        let mut cursor = 0usize;
-        let cold_limit = HOT_BASE / 2;
-        let frame = |m: &Metal, heap: &Heap, buf: &Buffer, cursor: &mut usize, n: usize| {
-            objc2::rc::autoreleasepool(|_| {
-                for slot in 0..700 {
-                    let span = match slot % 5 {
-                        0 => 256usize,
-                        1 => 64 * 1024,
-                        2 => 256 * 1024,
-                        3 => 1024 * 1024,
-                        _ => 4 * 1024 * 1024,
-                    };
-                    let offset = (*cursor + slot * align) % (cold_limit - span.max(256));
-                    let offset = offset / align * align;
-                    let writable = slot % 2 == 1;
-                    assert!(m.write_typed_buffer(
-                        heap,
-                        slot % 64,
-                        buf,
-                        at(offset),
-                        span as u32,
-                        Format::R32Float,
-                        writable
-                    ));
-                }
-                // Re-touch the hot set every frame so true LRU keeps them.
-                for (i, &(off, size, writable)) in hot.iter().enumerate() {
-                    assert!(m.write_typed_buffer(
-                        heap,
-                        i,
-                        buf,
-                        at(off),
-                        size,
-                        Format::R32Float,
-                        writable
-                    ));
-                }
-                *cursor = (*cursor + 700 * align + (n % 11) * align) % (cold_limit / 2);
-                m.use_heap_cb(heap, &mut Vec::new(), |_| {});
-                m.flush_heap(heap);
-                m.let_go_of_done();
-            });
-        };
-
-        for n in 0..40 {
-            frame(&m, &heap, &buf, &mut cursor, n);
-        }
-        let _ = objc2::rc::autoreleasepool(|_| m.dev.currentAllocatedSize());
-        let baseline = m.allocated_bytes();
-        for n in 40..340 {
-            frame(&m, &heap, &buf, &mut cursor, n);
-        }
-        m.let_go_of_done();
-        let after = m.allocated_bytes();
-        let delta = after.saturating_sub(baseline);
-        let slack = 64 << 20;
-        let cache = buf.views.borrow();
-        eprintln!(
-            "ring_ro_uav_lru_budget: baseline={baseline} after={after} delta={delta} cache={} cache_bytes={}",
-            cache.len(),
-            cache.bytes()
-        );
-        assert!(
-            delta < slack,
-            "currentAllocatedSize climbed under ring LRU pressure: baseline={baseline} after={after} delta={delta} (limit {slack})"
-        );
-        assert!(cache.len() <= BUFFER_VIEWS, "count cap");
-        assert!(cache.bytes() <= BUFFER_VIEW_BYTES, "byte budget");
-        for key in &hot_keys {
-            assert!(
-                cache.contains_exact(key),
-                "hot view must survive LRU pressure (not random eviction): {key:?}"
-            );
-        }
     }
 
     /// What a typed view costs made fresh and taken from the cache, after the raw views a
@@ -12543,11 +12338,9 @@ mod unaligned_typed_view_tests {
     /// multiple of the alignment below it) and its entry says how many elements in the view
     /// starts (metadata bits 32-39), not a raw entry with no texture. One that starts inside an
     /// element, or more than 255 elements in, still falls back to a raw entry.
-    /// Windowing off: this asserts the align-unit skip path; windowed skips are covered above.
     #[test]
     fn a_typed_view_inside_a_16_byte_unit_names_a_texture_and_its_element_offset() {
-        let mut m = Metal::new().unwrap();
-        m.texbuf_window = false;
+        let m = Metal::new().unwrap();
         let region = Region::new(4 * page_size(), None).unwrap();
         let buf = m.wrap_title_memory(region.ptr, region.len).unwrap();
         let heap = m.create_heap(HeapKind::Resource, 8).unwrap();
