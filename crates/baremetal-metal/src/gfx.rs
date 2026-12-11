@@ -1916,12 +1916,12 @@ impl Metal {
         }
     }
 
-    /// Descriptor heap; Resource heaps keep VRT1_HEADER_COUNT extra slots at `count` for HW-RT IR AS entries.
+    /// Descriptor heap; Resource heaps keep VRT1_RESERVED_SLOTS (4-deep × 9) extra slots at `count`.
     fn create_heap_as(&self, kind: HeapKind, count: usize, dense: bool) -> Result<Heap, String> {
         self.let_go_of_done();
         let slots = if kind == HeapKind::Resource {
             count
-                .checked_add(crate::bvh_metal::VRT1_HEADER_COUNT)
+                .checked_add(crate::bvh_metal::VRT1_RESERVED_SLOTS)
                 .ok_or("descriptor heap too large")?
         } else {
             count
@@ -2310,21 +2310,24 @@ impl Metal {
         Some(index)
     }
 
-    /// Reserved heap slots ← nine VRT1 IR AS header entries (0=empty, 1..=8=live); `USER_HW_RT_TLAS` ← base slot.
+    /// Reserved heap slots (ring partition `ring_idx`) ← nine VRT1 IR AS header entries; `USER_HW_RT_TLAS` ← base slot.
     fn patch_hw_rt_vrt1_headers(
         &self,
         resource_heap: Option<&Heap>,
         root_scratch: &mut Vec<u8>,
         tlas_root_offset: u32,
+        ring_idx: usize,
         header_vas: &[u64; crate::bvh_metal::VRT1_HEADER_COUNT],
     ) -> Option<u32> {
         let heap = resource_heap?;
-        let base_slot = heap.count();
+        let base_slot = heap.count()
+            + (ring_idx % crate::bvh_metal::VRT1_HEADER_RING)
+                * crate::bvh_metal::VRT1_HEADER_COUNT;
         let buf = heap.buf();
         if buf.length() < (base_slot + header_vas.len()) * ENTRY {
             return None;
         }
-        // SAFETY: reserved slots past game `count`; CPU-writable shared heap buffer.
+        // SAFETY: reserved ring slots past game `count`; distinct per in-flight frame.
         unsafe {
             let base = buf.contents().as_ptr().cast::<u64>();
             for (i, &va) in header_vas.iter().enumerate() {
@@ -2359,11 +2362,12 @@ impl Metal {
         root_scratch: &mut Vec<u8>,
         tlas_root_offset: u32,
     ) {
-        if let Some((tlases, children, headers, header_vas)) = self.hw_rt_vrt1_bind() {
+        if let Some((tlases, children, headers, ring_idx, header_vas)) = self.hw_rt_vrt1_bind() {
             let _ = self.patch_hw_rt_vrt1_headers(
                 resource_heap,
                 root_scratch,
                 tlas_root_offset,
+                ring_idx,
                 &header_vas,
             );
             e.useResource_usage(ProtocolObject::from_ref(&*headers), MTLResourceUsage::Read);
@@ -7118,10 +7122,10 @@ fn bind_root_render_into(
         && let Some(metal) = metal
     {
         let stages = producer_stages(mesh) | MTLRenderStages::Fragment;
-        if let Some((tlases, children, headers, header_vas)) = metal.hw_rt_vrt1_bind() {
+        if let Some((tlases, children, headers, ring_idx, header_vas)) = metal.hw_rt_vrt1_bind() {
             let mut scratch = fragment.0.clone();
             if metal
-                .patch_hw_rt_vrt1_headers(heaps.resource, &mut scratch, offset, &header_vas)
+                .patch_hw_rt_vrt1_headers(heaps.resource, &mut scratch, offset, ring_idx, &header_vas)
                 .is_some()
                 && !scratch.is_empty()
             {

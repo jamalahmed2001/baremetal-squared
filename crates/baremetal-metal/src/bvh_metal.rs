@@ -117,8 +117,12 @@ const IR_AS_BUFFER_BYTES: usize = IR_AS_HEADER_BYTES + IR_AS_CONTRIB_ENTRIES * 4
 /// MetalX C4 / VRT1: live top-level slots `1..=TOP_SLOTS`; slot `0` is the empty TLAS.
 pub const TOP_SLOTS: usize = 8;
 /// Slot 0 (empty) + live slots 1..=8 → nine `IRRaytracingAccelerationStructureGPUHeader`s.
+/// Nine-slot VRT1 header table (slot 0 = empty TLAS, slots 1..=8 = live TLASes),
+/// rotated across a 4-deep ring so CPU updates never overwrite an in-flight GPU frame's headers.
 pub const VRT1_HEADER_COUNT: usize = TOP_SLOTS + 1;
-const VRT1_HEADERS_BYTES: usize = VRT1_HEADER_COUNT * IR_AS_HEADER_BYTES;
+pub const VRT1_HEADER_RING: usize = 4;
+pub const VRT1_RESERVED_SLOTS: usize = VRT1_HEADER_COUNT * VRT1_HEADER_RING;
+const VRT1_HEADERS_BYTES: usize = VRT1_RESERVED_SLOTS * IR_AS_HEADER_BYTES;
 
 type CommandQueue = ProtocolObject<dyn MTLCommandQueue>;
 type Device = ProtocolObject<dyn MTLDevice>;
@@ -394,10 +398,14 @@ pub struct BvhMetalCache {
     /// 64 B IR AS header + zeroed contribution[] (MSC STRUCTURE heap entry points here).
     ir_as_header: Option<SharedBuffer>,
     ir_as_header_rid: u64,
-    /// VRT1 multi-slot ring: nine packed 64 B IR headers (slot 0 = empty TLAS, 1..=8 = live).
+    /// VRT1 multi-slot ring: 4 partitions × 9 packed 64 B IR headers (0=empty, 1..=8=live).
     vrt1_headers: Option<SharedBuffer>,
-    /// Resource id last written into each VRT1 header slot.
+    /// Desired resource id for each VRT1 slot (latest CPU state).
     vrt1_rids: [u64; VRT1_HEADER_COUNT],
+    /// Resource ids last written into each of the 4 ring partitions.
+    vrt1_ring_rids: [[u64; VRT1_HEADER_COUNT]; VRT1_HEADER_RING],
+    /// Active ring partition index (`0..VRT1_HEADER_RING`) for the current GPU submission.
+    vrt1_ring_cursor: usize,
     /// `guest_va → slot 1..=8` for live TLASes (title builds ~5 TLASes/frame).
     tlas_slots: HashMap<u64, u32>,
     /// Slot `1..=8` → guest VA currently owning that VRT1 stub / IR header.
@@ -992,6 +1000,9 @@ impl BvhMetalCache {
                 .ok_or(Fallback::MetalBuildFailed)?;
             self.vrt1_headers = Some(buf);
             self.vrt1_rids = [0; VRT1_HEADER_COUNT];
+            self.vrt1_ring_rids = [[0; VRT1_HEADER_COUNT]; VRT1_HEADER_RING];
+            // Start at the last slot so the very first snapshot lands in partition 0.
+            self.vrt1_ring_cursor = VRT1_HEADER_RING - 1;
         }
         if self.empty_top.is_none() {
             self.empty_top = Some(empty_tlas(queue)?);
@@ -1014,23 +1025,61 @@ impl BvhMetalCache {
         for (slot, live_rid) in live {
             self.write_vrt1_header_slot(slot, live_rid);
         }
+        let _ = self.snapshot_vrt1_header_ring();
         Ok(())
     }
 
-    /// GPU VAs of the nine `IRRaytracingAccelerationStructureGPUHeader`s (0 if not allocated).
-    pub fn vrt1_header_vas(&self) -> [u64; VRT1_HEADER_COUNT] {
+    /// GPU VAs of the nine `IRRaytracingAccelerationStructureGPUHeader`s in partition `ring`.
+    pub fn vrt1_header_vas_for(&self, ring: usize) -> [u64; VRT1_HEADER_COUNT] {
         let base = self
             .vrt1_headers
             .as_ref()
             .map(|b| b.gpuAddress())
             .unwrap_or(0);
+        let ring = ring % VRT1_HEADER_RING;
+        let part_off = (ring * VRT1_HEADER_COUNT * IR_AS_HEADER_BYTES) as u64;
         std::array::from_fn(|i| {
             if base == 0 {
                 0
             } else {
-                base + (i * IR_AS_HEADER_BYTES) as u64
+                base + part_off + (i * IR_AS_HEADER_BYTES) as u64
             }
         })
+    }
+
+    /// GPU VAs of the nine `IRRaytracingAccelerationStructureGPUHeader`s in the active partition.
+    pub fn vrt1_header_vas(&self) -> [u64; VRT1_HEADER_COUNT] {
+        self.vrt1_header_vas_for(self.vrt1_ring_cursor)
+    }
+
+    /// Snapshot the current desired `vrt1_rids` into an immutable ring partition (advancing the
+    /// ring whenever any slot rid changed so in-flight GPU frames never see overwritten headers).
+    pub(crate) fn snapshot_vrt1_header_ring(&mut self) -> (usize, [u64; VRT1_HEADER_COUNT]) {
+        if self.vrt1_ring_rids[self.vrt1_ring_cursor] != self.vrt1_rids {
+            self.vrt1_ring_cursor = (self.vrt1_ring_cursor + 1) % VRT1_HEADER_RING;
+            let ring = self.vrt1_ring_cursor;
+            if let Some(buf) = self.vrt1_headers.as_ref() {
+                let part_byte_off = ring * VRT1_HEADER_COUNT * IR_AS_HEADER_BYTES;
+                for (slot, &rid) in self.vrt1_rids.iter().enumerate() {
+                    let header = ir_as_slot_header(rid, 0);
+                    // SAFETY: shared buffer sized for VRT1_HEADER_RING * VRT1_HEADER_COUNT headers;
+                    // ring partition is distinct from in-flight frames (4-deep vs 2-3 frames in flight).
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            header.as_ptr(),
+                            buf.contents()
+                                .as_ptr()
+                                .cast::<u8>()
+                                .add(part_byte_off + slot * IR_AS_HEADER_BYTES),
+                            IR_AS_HEADER_BYTES,
+                        );
+                    }
+                }
+            }
+            self.vrt1_ring_rids[ring] = self.vrt1_rids;
+        }
+        let ring = self.vrt1_ring_cursor;
+        (ring, self.vrt1_header_vas_for(ring))
     }
 
     /// VRT1 live slot `1..=8` for a TLAS guest VA, if assigned.
@@ -1075,25 +1124,8 @@ impl BvhMetalCache {
         if slot >= VRT1_HEADER_COUNT {
             return;
         }
-        let Some(buf) = self.vrt1_headers.as_ref() else {
-            return;
-        };
-        if self.vrt1_rids[slot] == resource_id && resource_id != 0 {
-            return;
-        }
-        // Tiny table: contributions stay 0 (gfx fills reserved heap slots from header VAs).
-        let header = ir_as_slot_header(resource_id, 0);
-        // SAFETY: shared buffer, CPU-writable; GPU reads after the feed publishes the slot.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                header.as_ptr(),
-                buf.contents()
-                    .as_ptr()
-                    .cast::<u8>()
-                    .add(slot * IR_AS_HEADER_BYTES),
-                IR_AS_HEADER_BYTES,
-            );
-        }
+        // Record desired resource ID; `snapshot_vrt1_header_ring` copies into a fresh ring
+        // partition at GPU encode time so in-flight GPU frames never race with CPU overwrites.
         self.vrt1_rids[slot] = resource_id;
     }
 
@@ -1620,13 +1652,14 @@ impl crate::metal::Metal {
     }
 
     /// VRT1 multi-slot bind: all live TLASes (empty + slots 1..=8), their BLAS children,
-    /// the 9-slot IR header buffer, and its 9 GPU VAs. Active when `BAREMETAL_HW_RT=vrt1|3`.
+    /// the 4-deep ring IR header buffer, the active ring index, and its 9 GPU VAs.
     pub(crate) fn hw_rt_vrt1_bind(
         &self,
     ) -> Option<(
         Vec<AccelerationStructure>,
         Vec<AccelerationStructure>,
         SharedBuffer,
+        usize,
         [u64; VRT1_HEADER_COUNT],
     )> {
         static VRT1: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1643,7 +1676,7 @@ impl crate::metal::Metal {
         let mut cache = self.bvh_metal.borrow_mut();
         cache.flush_pending_builds();
         let headers = cache.vrt1_headers.as_ref()?.clone();
-        let vas = cache.vrt1_header_vas();
+        let (ring_idx, vas) = cache.snapshot_vrt1_header_ring();
         let mut tlases = Vec::with_capacity(VRT1_HEADER_COUNT);
         let mut children = Vec::new();
         if let Some(empty) = cache.empty_top.as_ref() {
@@ -1662,7 +1695,7 @@ impl crate::metal::Metal {
             tlases.push(tlas.structure.clone());
             children.extend(tlas.children.iter().cloned());
         }
-        Some((tlases, children, headers, vas))
+        Some((tlases, children, headers, ring_idx, vas))
     }
 
     /// Opt-in rebuild of a completed BLAS snapshot into a cached Metal acceleration structure.
@@ -2083,6 +2116,9 @@ fn build_live_blas(
         desc.setUsage(
             MTLAccelerationStructureUsage::Refit | MTLAccelerationStructureUsage::PreferFastBuild,
         );
+    } else {
+        // Static world BLAS: optimize BVH layout for fast Apple9 ray traversal (metalx FAST_AS).
+        desc.setUsage(MTLAccelerationStructureUsage::PreferFastIntersection);
     }
     let sizes = dev.accelerationStructureSizesWithDescriptor(&desc);
     let need = sizes.accelerationStructureSize;
