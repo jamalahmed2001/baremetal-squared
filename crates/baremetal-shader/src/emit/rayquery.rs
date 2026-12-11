@@ -40,8 +40,10 @@ pub mod ray_flag {
 /// Matches metalx/main `RAY_QUERY_FLAGS` (`0x2 | 0x200`).
 pub const DEFAULT_RAY_FLAGS: u32 = ray_flag::FORCE_NON_OPAQUE | ray_flag::SKIP_PROCEDURAL_PRIMITIVES;
 
-/// Hard per-query mark/present cap — past this, DONE + four INVALID (no hang).
-pub const MAX_RQ_STEPS: u32 = 64;
+/// Hard per-query `Proceed()` cap — past this, DONE + four INVALID (no hang).
+/// Counts only actual `RayQuery::Proceed()` steps (never Shared `WAITS` re-presents),
+/// high enough that 32-lane wave-coherent RTGI rays never truncate prematurely.
+pub const MAX_RQ_STEPS: u32 = 4096;
 
 /// `waveActiveOp` (119) kinds used by wave-coherent election.
 pub const WAVE_MIN: u8 = 2;
@@ -1281,7 +1283,7 @@ mod tests {
 
     #[test]
     fn vrt1_emits_max_rq_steps_cap_and_force_non_opaque() {
-        assert_eq!(MAX_RQ_STEPS, 64);
+        assert_eq!(MAX_RQ_STEPS, 4096);
         assert_eq!(DEFAULT_RAY_FLAGS, ray_flag::FORCE_NON_OPAQUE | ray_flag::SKIP_PROCEDURAL_PRIMITIVES);
         assert_eq!(DEFAULT_RAY_FLAGS, 0x202);
         let g = crate::emit::lower::bvh::with_hw_rt_vrt1(true, || lower_gpur_t_full(true, false));

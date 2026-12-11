@@ -23,6 +23,7 @@ static FEED_VRT1_COPIES: AtomicU64 = AtomicU64::new(0);
 static FEED_DECODE_Q16: AtomicU64 = AtomicU64::new(0);
 static FEED_DECODE_M53: AtomicU64 = AtomicU64::new(0);
 static FEED_DECODE_ERR: AtomicU64 = AtomicU64::new(0);
+static FEED_BLAS_EPOCH: AtomicU64 = AtomicU64::new(0);
 static FEED_FLAGS_DIAG: AtomicBool = AtomicBool::new(false);
 
 /// Copy a VRT1 BLAS image from `src` to `dst` (or publish a fresh VRT1 BLAS stub at `dst`).
@@ -143,9 +144,22 @@ fn content_hash_blas(b: &HwRtBlasBuild) -> u64 {
 fn content_hash_tlas(t: &HwRtTlasBuild, instances: &[HwRtInstance]) -> u64 {
     let mut h = t
         .dest_va
-        .wrapping_add((instances.len() as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F));
-    for i in instances.iter().take(8) {
-        h ^= i.blas_va ^ (u64::from(i.instance_id) << 32);
+        .wrapping_add((instances.len() as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F))
+        ^ FEED_BLAS_EPOCH
+            .load(Ordering::Relaxed)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for i in instances {
+        h = h.rotate_left(7)
+            ^ i.blas_va
+            ^ (u64::from(i.instance_id) << 32)
+            ^ (u64::from(i.contribution) << 8)
+            ^ u64::from(i.mask)
+            ^ (u64::from(i.flags) << 56);
+        for row in &i.transform {
+            let a = u64::from(row[0].to_bits()) | (u64::from(row[1].to_bits()) << 32);
+            let b = u64::from(row[2].to_bits()) | (u64::from(row[3].to_bits()) << 32);
+            h = h.rotate_left(13) ^ a ^ b.wrapping_mul(0x517C_C1B7_2722_0A95);
+        }
     }
     h
 }
@@ -487,6 +501,7 @@ fn feed_blas(title: &mut MetalTitle, build: &HwRtBlasBuild) -> Result<(), ()> {
             build.flags & hw_rt::build_flags::ALLOW_UPDATE != 0,
         )
         .map_err(|_| ())?;
+    FEED_BLAS_EPOCH.fetch_add(1, Ordering::Relaxed);
     if hw_rt::vrt1_mode() {
         let flags: Vec<u8> = build
             .geometries
@@ -505,18 +520,22 @@ fn feed_tlas(title: &mut MetalTitle, build: &HwRtTlasBuild) -> Result<u64, ()> {
         return Err(());
     }
     let mut missed = 0u64;
+    let mut present = 0u64;
+    // Keep 1:1 ordinal alignment with `publish_vrt1_tlas(&resolved)`; `build_live_tlas`
+    // emits masked-out dummy descriptors for any unresolved BLAS.
     let mut live = Vec::with_capacity(resolved.len());
     for i in &resolved {
         if title.host.backend.hw_rt_has_blas(i.blas_va) {
-            live.push(live_instance(i));
+            present += 1;
         } else {
             missed += 1;
         }
+        live.push(live_instance(i));
     }
     if missed > 0 {
         FEED_MISSED_BLAS.fetch_add(missed, Ordering::Relaxed);
     }
-    if live.is_empty() {
+    if present == 0 {
         return Err(());
     }
     if hw_rt::vrt1_mode() {
@@ -532,7 +551,7 @@ fn feed_tlas(title: &mut MetalTitle, build: &HwRtTlasBuild) -> Result<u64, ()> {
             publish_vrt1_tlas(title, build.dest_va, slot, &resolved);
         }
     }
-    Ok(live.len() as u64)
+    Ok(present)
 }
 
 fn live_instance(i: &HwRtInstance) -> LiveInstance {

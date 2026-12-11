@@ -1459,7 +1459,10 @@ impl crate::metal::Metal {
     pub(crate) fn hw_rt_sync_event(
         &self,
     ) -> Option<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> {
-        let cache = self.bvh_metal.borrow();
+        let mut cache = self.bvh_metal.borrow_mut();
+        // Commit pending BLAS/TLAS builds BEFORE sampling build_serial so the
+        // compute/render wait actually waits for THIS frame's builds, not the previous frame's.
+        cache.flush_pending_builds();
         let event = cache.build_event()?;
         let value = cache.build_serial();
         Some((event, value))

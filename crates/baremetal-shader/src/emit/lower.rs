@@ -2075,7 +2075,7 @@ impl<'a> Lower<'a> {
         let mut vrt1_addr = None;
         let (h, off) = if a.param == MEMORY {
             let (lo, hi) = self.global_address(inst)?;
-            if self.uses_hw_rt && crate::emit::lower::bvh::hw_rt_vrt1_env() && sub.is_none() {
+            if self.hw_rt_vrt1.is_some() && sub.is_none() {
                 vrt1_addr = Some((lo, hi));
             }
             tail = self.memory_tail(lo, hi, bytes, false);

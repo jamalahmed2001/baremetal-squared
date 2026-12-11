@@ -805,12 +805,27 @@ impl Lower<'_> {
                 .m
                 .terminate(left, Term::CondBr(is_shown, nothing, step));
 
+            // Cap only actual `Proceed()` steps (never Shared WAITS re-presents) so wave-coherent
+            // RTGI rays are never truncated while waiting for other lanes' instances to be elected.
+            let steps = self.s.m.load(step, vrt1.steps);
+            let one = self.s.m.i32(1);
+            let next = self.s.m.bin(step, Bin::Add, steps, one);
+            self.s.m.store(step, vrt1.steps, next);
+            let max = self.s.m.i32(rayquery::MAX_RQ_STEPS);
+            let over = self.s.m.cmp(step, pred::IUGE, next, max);
+            let do_proceed = self.s.m.new_block();
+            self.s
+                .m
+                .terminate(step, Term::CondBr(over, nothing, do_proceed));
+
             let more = {
                 let mut rq = RayQueryEmit::new(&mut self.s);
-                rq.proceed(step, query)
+                rq.proceed(do_proceed, query)
             };
             let (cand, miss) = (self.s.m.new_block(), self.s.m.new_block());
-            self.s.m.terminate(step, Term::CondBr(more, cand, miss));
+            self.s
+                .m
+                .terminate(do_proceed, Term::CondBr(more, cand, miss));
             let idx = {
                 let mut rq = RayQueryEmit::new(&mut self.s);
                 rq.candidate_instance_index(cand, query)
@@ -834,22 +849,8 @@ impl Lower<'_> {
             } else {
                 rayquery::instance_node(&mut self.s.m, present, index)
             };
-            // MAX_RQ_STEPS: force DONE + INVALID so VRT1 cannot hang Metal.
-            let steps = self.s.m.load(present, vrt1.steps);
-            let one = self.s.m.i32(1);
-            let next = self.s.m.bin(present, Bin::Add, steps, one);
-            self.s.m.store(present, vrt1.steps, next);
-            let max = self.s.m.i32(rayquery::MAX_RQ_STEPS);
-            let over = self.s.m.cmp(present, pred::IUGE, next, max);
-            let (ok, capped) = (self.s.m.new_block(), self.s.m.new_block());
-            self.s
-                .m
-                .terminate(present, Term::CondBr(over, capped, ok));
-            self.s.m.store(capped, vrt1.state, zero);
-            ends.push(([none; 4], capped));
-            self.s.m.terminate(capped, Term::Br(join));
-            ends.push(([first, mark_pointer, none, none], ok));
-            self.s.m.terminate(ok, Term::Br(join));
+            ends.push(([first, mark_pointer, none, none], present));
+            self.s.m.terminate(present, Term::Br(join));
             self.s.m.store(nothing, vrt1.state, zero);
             ends.push(([none; 4], nothing));
             self.s.m.terminate(nothing, Term::Br(join));
