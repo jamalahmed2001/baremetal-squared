@@ -957,6 +957,8 @@ pub(crate) struct HeldRevalScratch<B: PresentBackend + DescriptorBackend> {
     block_hashed: HashMap<(u64, usize), HeldHash>,
     scratch: Vec<u8>,
     readable_heaps: HashMap<u64, bool>,
+    /// `(heap.start → bitset of indices)` already verified/refreshed this submission.
+    refreshed_slots: HashMap<u64, Vec<u64>>,
 }
 
 impl<B: PresentBackend + DescriptorBackend> Default for HeldRevalScratch<B> {
@@ -968,7 +970,30 @@ impl<B: PresentBackend + DescriptorBackend> Default for HeldRevalScratch<B> {
             block_hashed: HashMap::default(),
             scratch: Vec::with_capacity(CBV_BYTES),
             readable_heaps: HashMap::default(),
+            refreshed_slots: HashMap::default(),
         }
+    }
+}
+
+/// Mark `(heap_start, index)` as refreshed this submission. Returns `true` if it was already marked.
+#[inline(always)]
+fn held_slot_seen(slots: &mut HashMap<u64, Vec<u64>>, heap_start: u64, index: usize) -> bool {
+    let bits = slots.entry(heap_start).or_default();
+    let word = index >> 6;
+    let mask = 1u64 << (index & 63);
+    if word >= bits.len() {
+        bits.resize(word + 1, 0);
+    }
+    let seen = (bits[word] & mask) != 0;
+    bits[word] |= mask;
+    seen
+}
+
+/// Zero every bitset in place so capacity (map buckets + `Vec<u64>` words) is kept across submissions.
+#[inline]
+fn clear_refreshed_slots(slots: &mut HashMap<u64, Vec<u64>>) {
+    for bits in slots.values_mut() {
+        bits.fill(0);
     }
 }
 
@@ -2834,11 +2859,13 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             block_hashed,
             scratch,
             readable_heaps,
+            refreshed_slots,
         } = &mut rs;
         hashed.clear();
         records_hashed.clear();
         block_hashed.clear();
         readable_heaps.clear();
+        clear_refreshed_slots(refreshed_slots);
         let (mut revalidated, mut changed) = (0u64, 0u64);
         cache.retain(|_, (w, ..)| w.strong_count() > 0);
         let mut missed_segs = 0u64;
@@ -2904,7 +2931,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 // mir=none/pending/rec_stale (title byte-copies, deferred mirror, covered clear).
                 // Remirror those slots before absorb so ensure does not count null_sources and the
                 // dispatch/draw samples a live view.
-                self.refresh_held_found_mirrors(found);
+                self.refresh_held_found_mirrors(found, refreshed_slots);
                 scan.absorb(self, found);
                 if verify {
                     let (fresh, _, fresh_bufs, _) =
@@ -2962,18 +2989,31 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// Remirrors cached held indices whose heap slots are no longer `mir=ok`.
-    fn refresh_held_found_mirrors(&mut self, found: &HeapFound<B>) {
+    /// `refreshed` dedupes `(heap.start, index)` once per submission across overlapping held lists.
+    fn refresh_held_found_mirrors(&mut self, found: &HeapFound<B>, refreshed: &mut HashMap<u64, Vec<u64>>) {
         for (heap, indices, ..) in found {
-            for &index in indices {
-                let Some((key, placed)) = self.host.entry_texture(heap, index) else {
-                    continue;
-                };
-                let shown = heap.shows_at(index) == Some(key)
-                    && self.host.texture_at(key).is_some()
-                    && self.host.entry_mirror_status(heap, index, Some(key)).1 == "mir=ok";
-                if shown {
-                    continue;
+            // Hoist mirrored + resource_versions for the common mir=ok path; drop only to remirror.
+            let mut need = Vec::new();
+            {
+                let mirrored = heap.mirrored.borrow();
+                let versions = self.host.resource_versions_borrow();
+                for &index in indices {
+                    if held_slot_seen(refreshed, heap.start, index) {
+                        continue;
+                    }
+                    let Some((key, placed)) = self.host.entry_texture(heap, index) else {
+                        continue;
+                    };
+                    let shown = heap.shows_at(index) == Some(key)
+                        && self.host.texture_at(key).is_some()
+                        && self.host.is_entry_mir_ok_from(&mirrored, &versions, heap, index, key);
+                    if shown {
+                        continue;
+                    }
+                    need.push((index, key, placed));
                 }
+            }
+            for (index, key, placed) in need {
                 self.make_for_heap_read(key, placed);
                 let _ = self.host.mirror_index(heap, index);
                 self.ensure_memo.remove(&(heap.start, index));
@@ -4251,6 +4291,38 @@ fn should_log_named_draw(name: &str, frame: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Overlapping held lists share `(heap, index)`: the bitset checks each slot once per submission.
+    #[test]
+    fn held_refreshed_slots_bitset_checks_each_heap_index_once_across_400_lists() {
+        let mut slots = HashMap::default();
+        let heap = 0xDEAD_BEEFu64;
+        let indices = [7usize, 40, 63, 64, 200, 7, 40];
+        let unique = [7usize, 40, 63, 64, 200];
+        let mut checks = 0u64;
+        let mut first_stale_remirrors = 0u64;
+        // First visit is stale (would remirror); later lists must skip without another remirror.
+        for list in 0..400 {
+            for &index in &indices {
+                if held_slot_seen(&mut slots, heap, index) {
+                    continue;
+                }
+                checks += 1;
+                if list == 0 && matches!(index, 40 | 200) {
+                    first_stale_remirrors += 1;
+                }
+            }
+        }
+        assert_eq!(checks, unique.len() as u64);
+        assert_eq!(first_stale_remirrors, 2, "stale slots remirror on first visit only");
+        // Capacity is reused: clear zeros bits without dropping the Vec words.
+        let before_cap = slots[&heap].capacity();
+        clear_refreshed_slots(&mut slots);
+        assert_eq!(slots[&heap].capacity(), before_cap);
+        assert!(slots[&heap].iter().all(|&w| w == 0));
+        assert!(!held_slot_seen(&mut slots, heap, 40));
+        assert!(held_slot_seen(&mut slots, heap, 40));
+    }
 
     /// A guest V# is decoded once per slot and check word; a rewritten slot is decoded again.
     #[test]

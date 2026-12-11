@@ -3135,6 +3135,49 @@ impl<B: DescriptorBackend> NativeHost<B> {
         (rec, status)
     }
 
+    /// Whether [`Self::entry_mirror_status`]`(heap, index, Some(key)).1 == "mir=ok"`, without the
+    /// `pending_mirror` borrow or status string: one `mirrored` lookup, a fast record read, and a
+    /// resource key/version compare. Callers that already hold `mirrored` / `resource_versions`
+    /// should use [`Self::is_entry_mir_ok_from`] instead.
+    #[cfg(target_os = "macos")]
+    #[inline(always)]
+    pub(crate) fn is_entry_mir_ok_fast(&self, heap: &NativeHeap<B>, index: usize, key: usize) -> bool {
+        if index >= heap.count {
+            return false;
+        }
+        self.is_entry_mir_ok_from(
+            &heap.mirrored.borrow(),
+            &self.resource_versions.borrow(),
+            heap,
+            index,
+            key,
+        )
+    }
+
+    /// [`Self::is_entry_mir_ok_fast`] with hoisted `mirrored` and `resource_versions` borrows for
+    /// a batch of indices (held refresh: drop them only on the rare remirror path).
+    #[cfg(target_os = "macos")]
+    #[inline(always)]
+    pub(crate) fn is_entry_mir_ok_from(
+        &self,
+        mirrored: &super::list::MirrorStamps,
+        versions: &CacheMap<usize, u64>,
+        heap: &NativeHeap<B>,
+        index: usize,
+        key: usize,
+    ) -> bool {
+        let Some(st) = mirrored.get(&index) else {
+            return false;
+        };
+        let rec = self.entry_record(heap, index);
+        if st.record != rec {
+            return false;
+        }
+        !st.resources().is_some_and(|(rk, rv)| {
+            rk != key || rv != versions.get(&key).copied().unwrap_or(0)
+        })
+    }
+
     /// Whether the mirror of entry `index` of `heap` was made from `record` and texture `key` at `version`.
     #[cfg(target_os = "macos")]
     pub(crate) fn mirror_carries(&self, heap: &NativeHeap<B>, index: usize, record: &[u8; 12], key: usize, version: u64) -> bool {
@@ -10316,6 +10359,71 @@ mod tests {
         assert_eq!(twin.newer.get(), newer_legacy);
         assert_eq!(h.twin_copies(), copies_legacy);
         assert_eq!(pre_verify.len(), pre_legacy.len());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod is_entry_mir_ok_fast_tests {
+    use super::*;
+    use baremetal_backend::resources::HeapKind;
+
+    /// `is_entry_mir_ok_fast` matches `entry_mirror_status(...).1 == "mir=ok"` for every status.
+    #[test]
+    fn is_entry_mir_ok_fast_matches_entry_mirror_status_across_all_six_states() {
+        let h = NativeHost::new(mirror_tests::Recording::default());
+        let mut records = vec![0u8; 32 * 8];
+        let start = records.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, 8).unwrap();
+        let key = 0x42usize;
+        let ver = 7u64;
+        let mut rec = [0u8; 12];
+        rec[..4].copy_from_slice(b"vVIE");
+        rec[4..8].copy_from_slice(&0x1111_2222u32.to_le_bytes());
+        records[..12].copy_from_slice(&rec);
+
+        let status = |h: &NativeHost<mirror_tests::Recording>, index, k| {
+            h.entry_mirror_status(&heap, index, Some(k)).1
+        };
+        let fast = |h: &NativeHost<mirror_tests::Recording>, index, k| {
+            h.is_entry_mir_ok_fast(&heap, index, k)
+        };
+        let expect = |h: &NativeHost<mirror_tests::Recording>, index, k, want: &str| {
+            assert_eq!(status(h, index, k), want, "status at {index}");
+            assert_eq!(fast(h, index, k), want == "mir=ok", "fast at {index} want {want}");
+        };
+
+        // out
+        expect(&h, 99, key, "out");
+
+        // mir=none
+        expect(&h, 0, key, "mir=none");
+
+        // mir=pending
+        heap.pending_mirror.borrow_mut().insert(0, (rec, 0, 0));
+        expect(&h, 0, key, "mir=pending");
+        heap.pending_mirror.borrow_mut().remove(&0);
+
+        // mir=ok
+        heap.mark_mirrored(0, MirrorStamp::new(rec, 0, 0, Some((key, ver)), false));
+        h.set_resource_version_for_test(key, ver);
+        expect(&h, 0, key, "mir=ok");
+
+        // mir=ver_stale
+        h.set_resource_version_for_test(key, ver + 1);
+        expect(&h, 0, key, "mir=ver_stale");
+        h.set_resource_version_for_test(key, ver);
+        expect(&h, 0, key, "mir=ok");
+
+        // mir=rec_stale
+        records[4] = 0xAB;
+        expect(&h, 0, key, "mir=rec_stale");
+        records[..12].copy_from_slice(&rec);
+        expect(&h, 0, key, "mir=ok");
+
+        // Stamp with no resources still counts as mir=ok (matches entry_mirror_status).
+        heap.mark_mirrored(1, MirrorStamp::new(rec, 0, 0, None, false));
+        records[32..44].copy_from_slice(&rec);
+        expect(&h, 1, key, "mir=ok");
     }
 }
 
