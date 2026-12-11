@@ -2375,7 +2375,19 @@ fn live_instance_record(
     } else {
         options
     };
-    let transform = &inst.transform;
+    let finite = inst.transform.iter().flatten().all(|v| v.is_finite());
+    let (transform, mask) = if finite {
+        (&inst.transform, u32::from(inst.mask))
+    } else {
+        // Metal's TLAS builder reads the matrix regardless of mask; replace NaN/Inf with
+        // identity and mask=0 so no ray hits it and the BVH stays finite (matches metalx).
+        const IDENTITY: [[f32; 4]; 3] = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        (&IDENTITY, 0u32)
+    };
     Ok(MTLAccelerationStructureUserIDInstanceDescriptor {
         transformationMatrix: MTLPackedFloat4x3 {
             columns: std::array::from_fn(|i| MTLPackedFloat3 {
@@ -2385,7 +2397,7 @@ fn live_instance_record(
             }),
         },
         options,
-        mask: u32::from(inst.mask),
+        mask,
         intersectionFunctionTableOffset: inst.contribution,
         accelerationStructureIndex: acceleration_index,
         userID: inst.instance_id,

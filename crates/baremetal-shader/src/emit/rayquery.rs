@@ -75,6 +75,11 @@ pub struct Vrt1State {
     pub permits: V,
     /// `[instance, geometry, primitive]` last explicitly committed by the title (NO_VOTE if none).
     pub explicit: [V; 3],
+    /// Triangle-node address (`blas_va + 0x140`) of the last committed hit so post-loop
+    /// C5 metadata loads (e.g. `52f01bcb9deb1536:187c`, `0b6e985768705551:20408/20484`)
+    /// still answer `CommittedGeometryIndex` / `CommittedPrimitiveIndex` after `state == DONE`.
+    pub committed_lo: V,
+    pub committed_hi: V,
 }
 
 /// Resource-kind annotation for a ray-tracing acceleration structure (DXIL kind 16).

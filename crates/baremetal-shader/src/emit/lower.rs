@@ -433,8 +433,8 @@ fn lower_program_with(
         lower.lds_bounds = options.lds_bounds;
         lower.lds_first_init = options.lds_first_init;
         lower.shadow_occlusion = options.shadow_occlusion;
-        lower.hw_rt = options.hw_rt;
-        if options.hw_rt {
+        lower.hw_rt = options.hw_rt && !lower.paired;
+        if lower.hw_rt {
             lower.hw_rt_sites = bvh::gpur_t_loop_sites(parts.p);
             if bvh::hw_rt_vrt1_env() && !lower.hw_rt_sites.is_empty() {
                 lower.hw_rt_query_vrt1().map_err(|what| ShaderError::Unsupported { offset: 0, what })?;

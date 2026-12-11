@@ -688,10 +688,13 @@ fn vrt1_shared_full_four_step_and_c5_on_apple9() {
         0xBE9A03C1, 0xBE9B03FF, 0x890003FF, 0x7E1C02A5, 0xF1989F07, 0x0006140E,
         0x05040302, 0x09080706, 0x00000B0A, 0xBF8C3F70, 0xF1989F07, 0x00061814,
         0x05040302, 0x09080706, 0x00000B0A, 0xBF8C3F70, 0x8F9C8814, 0x363C28C8,
-        0x343C3C83, 0x4A3C3CB0, 0xDC388000, 0x201C001E, 0xBF8C3F70, 0x34480087,
+        0x343C3C83, 0x4A3C3CB0, 0xDC388000, 0x201C001E, 0xBF8C3F70, 0x7E0402FF,
+        0x40A00000, 0x7E1C02A4, 0xF1989F07, 0x0002260E, 0x05040302, 0x09080706,
+        0x00000B0A, 0xBF8C3F70, 0xDC388000, 0x2A1C001E, 0xBF8C3F70, 0x34480087,
         0xDC788000, 0x00041024, 0x7E20020C, 0x7E22020D, 0x7E24020E, 0x7E26020F,
         0xDC788010, 0x00041024, 0xDC788020, 0x00041424, 0xDC788030, 0x00041824,
-        0xDC788040, 0x00042024, 0xBF810000,
+        0xDC788040, 0x00042024, 0xDC788050, 0x00042624, 0xDC788060, 0x00042A24,
+        0xBF810000,
     ];
     let options = baremetal_shader::emit::Options {
         hw_rt: true,
@@ -708,18 +711,20 @@ fn vrt1_shared_full_four_step_and_c5_on_apple9() {
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
 
     let out = fx.get(OUT, 2 * 32);
-    let l0 = &out[0..20];
-    let l1 = &out[32..52];
-    println!("SHARED L0 top ={:08x?}", &l0[0..4]);
-    println!("SHARED L0 smem={:08x?}", &l0[4..8]);
-    println!("SHARED L0 bot ={:08x?}", &l0[8..12]);
+    let l0 = &out[0..28];
+    let l1 = &out[32..60];
+    println!("SHARED L0 top      ={:08x?}", &l0[0..4]);
+    println!("SHARED L0 smem     ={:08x?}", &l0[4..8]);
+    println!("SHARED L0 bot      ={:08x?}", &l0[8..12]);
     let t_num = f32::from_bits(l0[12]);
     let t_den = f32::from_bits(l0[13]);
     let u_num = f32::from_bits(l0[14]);
     let v_num = f32::from_bits(l0[15]);
-    println!("SHARED L0 tri ={:08x?} (t={} den={} u={} v={})", &l0[12..16], t_num/t_den, t_den, u_num/t_den, v_num/t_den);
-    println!("SHARED L0 c5  ={:08x?}", &l0[16..20]);
-    println!("SHARED L1 top ={:08x?} bot={:08x?} tri={:08x?}", &l1[0..4], &l1[8..12], &l1[12..16]);
+    println!("SHARED L0 tri      ={:08x?} (t={} den={} u={} v={})", &l0[12..16], t_num/t_den, t_den, u_num/t_den, v_num/t_den);
+    println!("SHARED L0 c5_loop  ={:08x?}", &l0[16..20]);
+    println!("SHARED L0 mark     ={:08x?}", &l0[20..24]);
+    println!("SHARED L0 c5_post  ={:08x?}", &l0[24..28]);
+    println!("SHARED L1 top      ={:08x?} bot={:08x?} tri={:08x?}", &l1[0..4], &l1[8..12], &l1[12..16]);
 
     assert_eq!(&l0[0..4], &[0x36, 0x24, INVALID, INVALID], "top_bb + vrt1_elect");
     assert_eq!(&l0[4..8], &[0x36, 0x24, INVALID, INVALID], "s_load_dwordx4 vrt1_root_children");
@@ -727,5 +732,7 @@ fn vrt1_shared_full_four_step_and_c5_on_apple9() {
     assert!((t_num / t_den - 5.0).abs() < 1e-3, "t={}", t_num / t_den);
     assert!((u_num / t_den - 0.25).abs() < 1e-3, "u={}", u_num / t_den);
     assert!((v_num / t_den - 0.25).abs() < 1e-3, "v={}", v_num / t_den);
-    assert_eq!(&l0[16..20], &[1 << 8, 0, INVALID, 0x89], "C5 metadata [geom=1<<8|0, prim=0, -1, 0x89]");
+    assert_eq!(&l0[16..20], &[1 << 8, 0, INVALID, 0x89], "in-loop C5 metadata [geom=1<<8|0, prim=0, -1, 0x89]");
+    assert_eq!(&l0[20..24], &[INVALID, INVALID, INVALID, INVALID], "mark_bb commit + finish -> DONE");
+    assert_eq!(&l0[24..28], &[(1 << 8) | 1, 0, INVALID, 0x89], "POST-LOOP C5 metadata after state==DONE!");
 }

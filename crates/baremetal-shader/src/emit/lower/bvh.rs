@@ -599,17 +599,23 @@ impl Lower<'_> {
         self.s
             .m
             .terminate(image_bb, Term::CondBr(is_tri, tri_bb, not_tri));
-        let not_mark = self.s.m.new_block();
+        // Dispatch top vs bottom first (matches metalx) so a bottom-level box16 never routes to mark_bb.
+        let top_dispatch = self.s.m.new_block();
+        let bottom_dispatch = self.s.m.new_block();
         self.s
             .m
-            .terminate(not_tri, Term::CondBr(is_mark, mark_bb, not_mark));
-        let not_root = self.s.m.new_block();
+            .terminate(not_tri, Term::CondBr(is_top, top_dispatch, bottom_dispatch));
+        let top_not_root = self.s.m.new_block();
         self.s
             .m
-            .terminate(not_mark, Term::CondBr(is_root, not_root, other_bb));
+            .terminate(top_dispatch, Term::CondBr(is_root, top_bb, top_not_root));
         self.s
             .m
-            .terminate(not_root, Term::CondBr(is_top, top_bb, bottom_bb));
+            .terminate(top_not_root, Term::CondBr(is_mark, mark_bb, other_bb));
+        let is_box = self.s.m.bin(bottom_dispatch, Bin::Or, is_root, is_mark);
+        self.s
+            .m
+            .terminate(bottom_dispatch, Term::CondBr(is_box, bottom_bb, other_bb));
 
         let none = self.s.m.i32(INVALID);
         let (waits_k, elected_k, given_k) = (
@@ -727,6 +733,8 @@ impl Lower<'_> {
             self.s.m.store(top_bb, vrt1.explicit[0], no_vote);
             self.s.m.store(top_bb, vrt1.explicit[1], zero);
             self.s.m.store(top_bb, vrt1.explicit[2], zero);
+            self.s.m.store(top_bb, vrt1.committed_lo, zero);
+            self.s.m.store(top_bb, vrt1.committed_hi, zero);
             {
                 let mut rq = RayQueryEmit::new(&mut self.s);
                 rq.trace_ray_inline(
@@ -789,6 +797,11 @@ impl Lower<'_> {
             self.s.m.store(commit, vrt1.explicit[0], c_inst);
             self.s.m.store(commit, vrt1.explicit[1], c_geom);
             self.s.m.store(commit, vrt1.explicit[2], c_prim);
+            // Remember the committed triangle node address so post-loop C5 loads
+            // still resolve CommittedGeometryIndex / CommittedPrimitiveIndex after DONE.
+            let state_hi = self.s.m.load(commit, vrt1.state_high);
+            self.s.m.store(commit, vrt1.committed_lo, state);
+            self.s.m.store(commit, vrt1.committed_hi, state_hi);
             self.s.m.terminate(commit, Term::Br(step));
 
             let left_state = if shared { elected_k } else { waits_k };
@@ -879,7 +892,7 @@ impl Lower<'_> {
                 .m
                 .terminate(bottom_bb, Term::CondBr(ready, give, empty));
             let tri = self.s.m.i32(abi::TRIANGLE_POINTER);
-            if let Nodes::Raw(node_addr) = &nodes {
+            let (tri_lo, tri_hi) = if let Nodes::Raw(node_addr) = &nodes {
                 let off = self
                     .s
                     .m
@@ -889,13 +902,22 @@ impl Lower<'_> {
                 let shift = self.s.m.int_const(i64t, 32);
                 let hi64 = self.s.m.bin(give, Bin::LShr, tri_addr, shift);
                 let hi = self.s.m.cast(give, Cast::Trunc, hi64, self.s.t.i32);
-                self.s.m.store(give, vrt1.state, lo);
-                self.s.m.store(give, vrt1.state_high, hi);
+                (lo, hi)
             } else {
-                let tri_abs = self.s.m.i32(abi::TRIANGLE);
-                self.s.m.store(give, vrt1.state, tri_abs);
-                self.s.m.store(give, vrt1.state_high, zero);
-            }
+                (self.s.m.i32(abi::TRIANGLE), zero)
+            };
+            self.s.m.store(give, vrt1.state, tri_lo);
+            self.s.m.store(give, vrt1.state_high, tri_hi);
+            // Hardware-committed opaque hit (`shown != 0`) also records its triangle-node VA
+            // for post-loop C5 metadata loads after `nothing` resets `state` to DONE.
+            let shown_give = self.s.m.load(give, vrt1.shown);
+            let is_shown_give = self.s.m.cmp(give, pred::NE, shown_give, zero);
+            let old_clo = self.s.m.load(give, vrt1.committed_lo);
+            let old_chi = self.s.m.load(give, vrt1.committed_hi);
+            let new_clo = self.s.m.select(give, is_shown_give, tri_lo, old_clo);
+            let new_chi = self.s.m.select(give, is_shown_give, tri_hi, old_chi);
+            self.s.m.store(give, vrt1.committed_lo, new_clo);
+            self.s.m.store(give, vrt1.committed_hi, new_chi);
             ends.push(([tri, none, none, none], give));
             self.s.m.terminate(give, Term::Br(join));
             ends.push(([none; 4], empty));
@@ -1217,6 +1239,8 @@ impl Lower<'_> {
         let shown = cell(self, zero);
         let permits = cell(self, zero);
         let explicit = [cell(self, none), cell(self, zero), cell(self, zero)];
+        let committed_lo = cell(self, zero);
+        let committed_hi = cell(self, zero);
         self.s.flags |= super::flags::WAVE_OPS;
         let vrt1 = rayquery::Vrt1State {
             query,
@@ -1231,6 +1255,8 @@ impl Lower<'_> {
             shown,
             permits,
             explicit,
+            committed_lo,
+            committed_hi,
         };
         self.hw_rt_query = Some(query);
         self.hw_rt_vrt1 = Some(vrt1);
@@ -1321,13 +1347,29 @@ impl Lower<'_> {
             self.s.m.load(head, vrt1.state),
             self.s.m.load(head, vrt1.state_high),
         ];
-        let (mut ours, start) = rayquery::reads_triangle_node(
+        let (in_loop, start_in_loop) = rayquery::reads_triangle_node(
             &mut self.s.m,
             head,
             [lo, hi],
             words.len() as u32,
             state,
         );
+        let committed_state = [
+            self.s.m.load(head, vrt1.committed_lo),
+            self.s.m.load(head, vrt1.committed_hi),
+        ];
+        let (post_loop, start_post_loop) = rayquery::reads_triangle_node(
+            &mut self.s.m,
+            head,
+            [lo, hi],
+            words.len() as u32,
+            committed_state,
+        );
+        let mut ours = self.s.m.bin(head, Bin::Or, in_loop, post_loop);
+        let start = self
+            .s
+            .m
+            .select(head, in_loop, start_in_loop, start_post_loop);
         if let Some(g) = guard {
             ours = self.s.m.bin(head, Bin::And, ours, g);
         }
@@ -1337,6 +1379,11 @@ impl Lower<'_> {
         let shown_flag = self.s.m.load(cand, vrt1.shown);
         let zero_i = self.s.m.i32(0);
         let is_shown = self.s.m.cmp(cand, pred::NE, shown_flag, zero_i);
+        // Use CommittedGeometryIndex/CommittedPrimitiveIndex when either hardware-committed
+        // (`shown != 0`) OR post-loop (`!in_loop`, matched via `committed_lo/hi` after DONE).
+        let t_bool = self.s.m.bool(true);
+        let not_in_loop = self.s.m.bin(cand, Bin::Xor, in_loop, t_bool);
+        let use_committed = self.s.m.bin(cand, Bin::Or, is_shown, not_in_loop);
         let (comm_bb, cand_bb, meta_join) = (
             self.s.m.new_block(),
             self.s.m.new_block(),
@@ -1344,7 +1391,7 @@ impl Lower<'_> {
         );
         self.s
             .m
-            .terminate(cand, Term::CondBr(is_shown, comm_bb, cand_bb));
+            .terminate(cand, Term::CondBr(use_committed, comm_bb, cand_bb));
         let meta_from = |l: &mut Self, bb: usize, committed: bool| -> (V, V, V, usize) {
             let (geom, prim) = {
                 let mut rq = RayQueryEmit::new(&mut l.s);
