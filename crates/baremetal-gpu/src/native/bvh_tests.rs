@@ -357,3 +357,70 @@ fn the_bvh_builders_pipelines_are_made_past_the_frames_budget_or_held_back_toget
     });
     drop((a, b, c, refused));
 }
+
+/// Soft software-RTGI half-rate helpers (`BAREMETAL_RTGI_SOFT_HALF_RATE`) stay off by default and
+/// only cadence-match listed shader hashes after a 64-frame warmup.
+#[test]
+fn rtgi_soft_half_rate_helpers_match_glue_policy() {
+    use crate::native::glue::{
+        parse_rtgi_soft_half_rate, parse_rtgi_soft_hashes, should_skip_rtgi_soft_with,
+    };
+
+    assert_eq!(parse_rtgi_soft_half_rate(None), 0);
+    assert_eq!(parse_rtgi_soft_half_rate(Some("1")), 2);
+    assert_eq!(parse_rtgi_soft_half_rate(Some("2")), 2);
+    assert_eq!(parse_rtgi_soft_half_rate(Some("3")), 3);
+
+    assert!(!should_skip_rtgi_soft_with(0, 99, true));
+    assert!(!should_skip_rtgi_soft_with(2, 63, true));
+    assert!(!should_skip_rtgi_soft_with(2, 64, true));
+    assert!(should_skip_rtgi_soft_with(2, 65, true));
+    assert!(!should_skip_rtgi_soft_with(2, 65, false), "non-matching compute never skips");
+
+    assert!(should_skip_rtgi_soft_with(3, 64, true));
+    assert!(should_skip_rtgi_soft_with(3, 65, true));
+    assert!(!should_skip_rtgi_soft_with(3, 66, true));
+
+    let hashes = parse_rtgi_soft_hashes(None);
+    assert!(hashes.contains(&"5fd877ee998f6c60".to_owned()));
+    assert_eq!(
+        parse_rtgi_soft_hashes(Some("deadbeefdeadbeef")),
+        vec!["deadbeefdeadbeef"]
+    );
+}
+
+/// BVH builder refit cadence (`BAREMETAL_BVH_REFIT_CADENCE`) stays off by default (`0`/`1`/unset),
+/// runs every builder dispatch through warmup, then skips whole builder-active frames atomically.
+#[test]
+fn bvh_refit_cadence_helpers_match_glue_policy() {
+    use crate::native::glue::{
+        bvh_refit_burst_on_new_pipeline, parse_bvh_refit_cadence, parse_bvh_refit_warmup,
+        should_skip_bvh_refit_with, BVH_REFIT_DEFAULT_WARMUP, BVH_REFIT_NEW_PIPE_BURST,
+    };
+
+    assert_eq!(parse_bvh_refit_cadence(None), 0);
+    assert_eq!(parse_bvh_refit_cadence(Some("0")), 0);
+    assert_eq!(parse_bvh_refit_cadence(Some("1")), 0);
+    assert_eq!(parse_bvh_refit_cadence(Some("2")), 2);
+    assert_eq!(parse_bvh_refit_cadence(Some("3")), 3);
+    assert_eq!(parse_bvh_refit_cadence(Some("4")), 4);
+    assert_eq!(parse_bvh_refit_warmup(None), BVH_REFIT_DEFAULT_WARMUP);
+
+    let warmup = 160u64;
+    for frame in 0..warmup {
+        assert!(!should_skip_bvh_refit_with(3, frame, warmup, 0));
+    }
+    // cadence=3 after warmup: 160/163/166 run; 161/162/164/165 skip (never half a frame).
+    assert!(!should_skip_bvh_refit_with(3, 160, warmup, 0));
+    assert!(should_skip_bvh_refit_with(3, 161, warmup, 0));
+    assert!(should_skip_bvh_refit_with(3, 162, warmup, 0));
+    assert!(!should_skip_bvh_refit_with(3, 163, warmup, 0));
+    assert!(should_skip_bvh_refit_with(3, 164, warmup, 0));
+    assert!(should_skip_bvh_refit_with(3, 165, warmup, 0));
+    assert!(!should_skip_bvh_refit_with(3, 166, warmup, 0));
+
+    let burst = bvh_refit_burst_on_new_pipeline(0);
+    assert!(burst >= BVH_REFIT_NEW_PIPE_BURST);
+    assert!(!should_skip_bvh_refit_with(3, 161, warmup, burst));
+    assert!(!should_skip_bvh_refit_with(3, 161, warmup, 1));
+}
