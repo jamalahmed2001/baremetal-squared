@@ -357,3 +357,34 @@ fn the_bvh_builders_pipelines_are_made_past_the_frames_budget_or_held_back_toget
     });
     drop((a, b, c, refused));
 }
+
+/// Soft software-RTGI half-rate helpers (`BAREMETAL_RTGI_SOFT_HALF_RATE`) stay off by default and
+/// only cadence-match listed shader hashes after a 64-frame warmup.
+#[test]
+fn rtgi_soft_half_rate_helpers_match_glue_policy() {
+    use crate::native::glue::{
+        parse_rtgi_soft_half_rate, parse_rtgi_soft_hashes, should_skip_rtgi_soft_with,
+    };
+
+    assert_eq!(parse_rtgi_soft_half_rate(None), 0);
+    assert_eq!(parse_rtgi_soft_half_rate(Some("1")), 2);
+    assert_eq!(parse_rtgi_soft_half_rate(Some("2")), 2);
+    assert_eq!(parse_rtgi_soft_half_rate(Some("3")), 3);
+
+    assert!(!should_skip_rtgi_soft_with(0, 99, true));
+    assert!(!should_skip_rtgi_soft_with(2, 63, true));
+    assert!(!should_skip_rtgi_soft_with(2, 64, true));
+    assert!(should_skip_rtgi_soft_with(2, 65, true));
+    assert!(!should_skip_rtgi_soft_with(2, 65, false), "non-matching compute never skips");
+
+    assert!(should_skip_rtgi_soft_with(3, 64, true));
+    assert!(should_skip_rtgi_soft_with(3, 65, true));
+    assert!(!should_skip_rtgi_soft_with(3, 66, true));
+
+    let hashes = parse_rtgi_soft_hashes(None);
+    assert!(hashes.contains(&"5fd877ee998f6c60".to_owned()));
+    assert_eq!(
+        parse_rtgi_soft_hashes(Some("deadbeefdeadbeef")),
+        vec!["deadbeefdeadbeef"]
+    );
+}

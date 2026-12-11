@@ -17,7 +17,7 @@ use super::title::{why, Guessed, Pipe, TargetFormats, Title, TitleList, Wait};
 use crate::object::This;
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use baremetal_backend::resources::{HeapKind};
 use baremetal_metal::frame_time::{self, Metric, Timer};
@@ -4681,14 +4681,143 @@ pub fn install_compute_pipeline(key: usize, dxil: &[u8], threads: [usize; 3]) ->
 /// records requested, since the count buffer belongs to the GPU and is never read on the CPU.
 static BVH_BUILDER_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// Soft software-RTGI ray-march hashes; override with BAREMETAL_RTGI_SOFT_HASHES.
+const RTGI_SOFT_DEFAULT_HASHES: &[&str] = &[
+    "b5aeed17cd88c433",
+    "894806380e7f04bd",
+    "5fd877ee998f6c60",
+    "3048643ae4211a69",
+    "2a08ee16bcd5e3a8",
+];
+const RTGI_SOFT_WARMUP_FRAMES: u64 = 64;
+
+static RTGI_SOFT_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static RTGI_SOFT_FRAME: AtomicU64 = AtomicU64::new(0);
+static RTGI_SOFT_LAST_PRESENT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// `BAREMETAL_RTGI_SOFT_HALF_RATE`: 0/unset off; 2 (and "1") every 2nd soft world frame; 3 every 3rd.
+#[inline]
+fn rtgi_soft_half_rate() -> u32 {
+    static RATE: OnceLock<u32> = OnceLock::new();
+    *RATE.get_or_init(|| {
+        parse_rtgi_soft_half_rate(std::env::var("BAREMETAL_RTGI_SOFT_HALF_RATE").ok().as_deref())
+    })
+}
+
+/// Parse `BAREMETAL_RTGI_SOFT_HALF_RATE` (`0`/`unset` → off; `"1"` aliases `"2"`).
+#[inline]
+pub(crate) fn parse_rtgi_soft_half_rate(value: Option<&str>) -> u32 {
+    match value.map(str::trim) {
+        None | Some("") | Some("0") => 0,
+        Some("1") | Some("2") => 2,
+        Some("3") => 3,
+        Some(other) => other.parse::<u32>().ok().filter(|&n| n >= 2).unwrap_or(0),
+    }
+}
+
+/// Parse `BAREMETAL_RTGI_SOFT_HASHES` (comma-separated 16-hex); unset/empty → the five defaults.
+pub(crate) fn parse_rtgi_soft_hashes(value: Option<&str>) -> Vec<String> {
+    let raw = value.map(str::trim).unwrap_or("");
+    if raw.is_empty() {
+        return RTGI_SOFT_DEFAULT_HASHES.iter().map(|s| (*s).to_owned()).collect();
+    }
+    raw.split(',')
+        .map(str::trim)
+        .filter(|hash| !hash.is_empty())
+        .filter_map(|hash| {
+            if hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                Some(hash.to_ascii_lowercase())
+            } else {
+                tracing::warn!(hash, "BAREMETAL_RTGI_SOFT_HASHES expects 16-digit shader hashes");
+                None
+            }
+        })
+        .collect()
+}
+
+fn rtgi_soft_hashes() -> &'static std::collections::HashSet<String> {
+    static HASHES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        parse_rtgi_soft_hashes(std::env::var("BAREMETAL_RTGI_SOFT_HASHES").ok().as_deref())
+            .into_iter()
+            .collect()
+    })
+}
+
+/// Pure soft half-rate predicate (`rate` from [`parse_rtgi_soft_half_rate`]).
+#[inline]
+pub(crate) fn should_skip_rtgi_soft_with(rate: u32, soft_frame: u64, is_soft_rtgi: bool) -> bool {
+    if rate == 0 || !is_soft_rtgi {
+        return false;
+    }
+    if soft_frame < RTGI_SOFT_WARMUP_FRAMES {
+        return false;
+    }
+    soft_frame % u64::from(rate) != 0
+}
+
+fn note_rtgi_soft_world_frame(present: u64) -> u64 {
+    let last = RTGI_SOFT_LAST_PRESENT.load(Ordering::Relaxed);
+    if last == present {
+        return RTGI_SOFT_FRAME.load(Ordering::Relaxed);
+    }
+    match RTGI_SOFT_LAST_PRESENT.compare_exchange(last, present, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => {
+            if last == u64::MAX {
+                RTGI_SOFT_FRAME.store(0, Ordering::Relaxed);
+                0
+            } else {
+                RTGI_SOFT_FRAME.fetch_add(1, Ordering::Relaxed) + 1
+            }
+        }
+        Err(_) => RTGI_SOFT_FRAME.load(Ordering::Relaxed),
+    }
+}
+
+fn pipeline_is_rtgi_soft(pipeline: usize) -> bool {
+    static CACHE: OnceLock<Mutex<baremetal_core::fast_hash::FxHashMap<usize, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(baremetal_core::fast_hash::FxHashMap::default()));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&hit) = guard.get(&pipeline) {
+            return hit;
+        }
+    }
+    let Some((stages, _)) = crate::pipeline::native_stages(pipeline as This) else {
+        return false;
+    };
+    let hashes = rtgi_soft_hashes();
+    let hit = stages.iter().any(|(_, sh)| hashes.contains(&sh.hash));
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(pipeline, hit);
+    hit
+}
+
+/// Opt-in soft RTGI half-rate; off = one OnceLock load.
+pub(super) fn skip_rtgi_soft_dispatches(pipeline: usize, count: u32) -> bool {
+    let rate = rtgi_soft_half_rate();
+    if rate == 0 {
+        return false;
+    }
+    if !pipeline_is_rtgi_soft(pipeline) {
+        return false;
+    }
+    let soft_frame = note_rtgi_soft_world_frame(PRESENTS.load(Ordering::Relaxed));
+    if !should_skip_rtgi_soft_with(rate, soft_frame, true) {
+        return false;
+    }
+    RTGI_SOFT_SKIPPED.fetch_add(u64::from(count), Ordering::Relaxed);
+    true
+}
+
 /// Whether a dispatch of `pipeline` is dropped as the builder's: the builder is off
-/// (`BAREMETAL_BVH_BUILDER`), or held back since one of its pipelines was not made ([`builder_made`]).
+/// (`BAREMETAL_BVH_BUILDER`), or held back since one of its pipelines was not made ([`builder_made`]);
+/// or by opt-in soft software-RTGI half-rate ([`skip_rtgi_soft_dispatches`]).
 pub(super) fn skip_builder_dispatches(pipeline: usize, count: u32) -> bool {
     if crate::pipeline::is_builder(pipeline as This) && (!super::shaders::builder_runs() || builder_held()) {
         BVH_BUILDER_SKIPPED.fetch_add(u64::from(count), Ordering::Relaxed);
         return true;
     }
-    false
+    skip_rtgi_soft_dispatches(pipeline, count)
 }
 
 /// How long one of the builder's pipelines may take to translate and compile: it is not put off.
@@ -7932,4 +8061,65 @@ fn a_list_executed_again_resubmits_its_kept_recording() {
     // Recorded anew after a reset: the old recording is given back to be retired.
     let (_, replaced) = kept.store(vec![(1, Some("again"))]);
     assert_eq!(replaced, vec!["draws"]);
+}
+
+#[cfg(test)]
+#[test]
+fn rtgi_soft_half_rate_default_never_skips() {
+    assert_eq!(parse_rtgi_soft_half_rate(None), 0);
+    assert_eq!(parse_rtgi_soft_half_rate(Some("")), 0);
+    assert_eq!(parse_rtgi_soft_half_rate(Some("0")), 0);
+    assert!(!should_skip_rtgi_soft_with(0, 0, true));
+    assert!(!should_skip_rtgi_soft_with(0, 100, true));
+    assert!(!should_skip_rtgi_soft_with(2, 100, false));
+}
+
+#[cfg(test)]
+#[test]
+fn rtgi_soft_half_rate_warmup_then_even_odd() {
+    assert_eq!(parse_rtgi_soft_half_rate(Some("1")), 2);
+    assert_eq!(parse_rtgi_soft_half_rate(Some("2")), 2);
+    for frame in 0..RTGI_SOFT_WARMUP_FRAMES {
+        assert!(
+            !should_skip_rtgi_soft_with(2, frame, true),
+            "warmup frame {frame} must run"
+        );
+    }
+    // After warmup: even frames run, odd frames skip.
+    assert!(!should_skip_rtgi_soft_with(2, 64, true));
+    assert!(should_skip_rtgi_soft_with(2, 65, true));
+    assert!(!should_skip_rtgi_soft_with(2, 66, true));
+    assert!(should_skip_rtgi_soft_with(2, 67, true));
+}
+
+#[cfg(test)]
+#[test]
+fn rtgi_soft_half_rate_every_third_frame() {
+    assert_eq!(parse_rtgi_soft_half_rate(Some("3")), 3);
+    for frame in 0..RTGI_SOFT_WARMUP_FRAMES {
+        assert!(!should_skip_rtgi_soft_with(3, frame, true));
+    }
+    // rate=3 → run frames 66, 69, … (mod 3 == 0); skip the rest after warmup.
+    assert!(should_skip_rtgi_soft_with(3, 64, true));
+    assert!(should_skip_rtgi_soft_with(3, 65, true));
+    assert!(!should_skip_rtgi_soft_with(3, 66, true));
+    assert!(should_skip_rtgi_soft_with(3, 67, true));
+    assert!(should_skip_rtgi_soft_with(3, 68, true));
+    assert!(!should_skip_rtgi_soft_with(3, 69, true));
+}
+
+#[cfg(test)]
+#[test]
+fn rtgi_soft_hashes_parse_defaults_and_overrides() {
+    let defaults = parse_rtgi_soft_hashes(None);
+    assert_eq!(defaults.len(), 5);
+    assert_eq!(defaults[0], "b5aeed17cd88c433");
+    assert_eq!(defaults[4], "2a08ee16bcd5e3a8");
+    assert_eq!(parse_rtgi_soft_hashes(Some("")), defaults);
+
+    let custom = parse_rtgi_soft_hashes(Some("AABBCCDDEEFF0011, 1122334455667788"));
+    assert_eq!(custom, vec!["aabbccddeeff0011", "1122334455667788"]);
+
+    let mixed = parse_rtgi_soft_hashes(Some("b5aeed17cd88c433,not-a-hash,3048643ae4211a69"));
+    assert_eq!(mixed, vec!["b5aeed17cd88c433", "3048643ae4211a69"]);
 }
