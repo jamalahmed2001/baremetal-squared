@@ -137,6 +137,7 @@ struct OwnedDraw {
     call: DrawCall,
     indirect: Option<(u32, usize)>,
     count: Option<(u32, usize, u32)>,
+    pre_frag_heap_read: bool,
 }
 
 struct OwnedRenderPass {
@@ -234,6 +235,39 @@ struct OwnedPassBundle {
 // coordinator thread and zero Drop side effects on coordinator residency/liveness state).
 unsafe impl Send for OwnedPassBundle {}
 
+static RECYCLE_BUNDLES: OnceLock<Mutex<Vec<OwnedPassBundle>>> = OnceLock::new();
+
+fn take_recycled_bundle() -> OwnedPassBundle {
+    let pool = RECYCLE_BUNDLES.get_or_init(|| Mutex::new(Vec::with_capacity(8)));
+    pool.lock()
+        .ok()
+        .and_then(|mut v| v.pop())
+        .unwrap_or_else(OwnedPassBundle::empty)
+}
+
+fn return_recycled_bundle(mut bundle: OwnedPassBundle) {
+    bundle.clear();
+    let pool = RECYCLE_BUNDLES.get_or_init(|| Mutex::new(Vec::with_capacity(8)));
+    if let Ok(mut v) = pool.lock()
+        && v.len() < 8
+    {
+        v.push(bundle);
+    }
+}
+
+#[derive(Default)]
+struct InternMaps {
+    buf_map: FastMap<usize, u32>,
+    tex_map: FastMap<usize, u32>,
+    heap_map: FastMap<usize, u32>,
+    cp_map: FastMap<usize, u32>,
+    rp_map: FastMap<usize, u32>,
+}
+
+thread_local! {
+    static INTERN_MAPS: std::cell::RefCell<InternMaps> = std::cell::RefCell::new(InternMaps::default());
+}
+
 struct BundleIntern {
     buf_map: FastMap<usize, u32>,
     tex_map: FastMap<usize, u32>,
@@ -256,26 +290,74 @@ struct BundleIntern {
 }
 
 impl BundleIntern {
-    fn new(est_cmds: usize) -> Self {
-        Self {
-            buf_map: FastMap::default(),
-            tex_map: FastMap::default(),
-            heap_map: FastMap::default(),
-            cp_map: FastMap::default(),
-            rp_map: FastMap::default(),
+    fn from_recycled(bundle: OwnedPassBundle, est_cmds: usize) -> (Self, Vec<OwnedPass>, Vec<Option<OwnedPlan>>) {
+        let mut maps = INTERN_MAPS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        maps.buf_map.clear();
+        maps.tex_map.clear();
+        maps.heap_map.clear();
+        maps.cp_map.clear();
+        maps.rp_map.clear();
+        let mut buffers = bundle.buffers;
+        let mut textures = bundle.textures;
+        let mut heaps = bundle.heaps;
+        let mut compute_pipelines = bundle.compute_pipelines;
+        let mut render_pipelines = bundle.render_pipelines;
+        let mut root_bytes = bundle.root_bytes;
+        let mut buf_indices = bundle.buf_indices;
+        let mut vb_slab = bundle.vb_slab;
+        if buffers.capacity() < 64 { buffers.reserve(64 - buffers.len()); }
+        if textures.capacity() < 64 { textures.reserve(64 - textures.len()); }
+        if heaps.capacity() < 4 { heaps.reserve(4 - heaps.len()); }
+        if compute_pipelines.capacity() < 64 { compute_pipelines.reserve(64 - compute_pipelines.len()); }
+        if render_pipelines.capacity() < 64 { render_pipelines.reserve(64 - render_pipelines.len()); }
+        let want_root = est_cmds.saturating_mul(96);
+        if root_bytes.capacity() < want_root { root_bytes.reserve(want_root - root_bytes.len()); }
+        let want_bufs = est_cmds.saturating_mul(3);
+        if buf_indices.capacity() < want_bufs { buf_indices.reserve(want_bufs - buf_indices.len()); }
+        if vb_slab.capacity() < est_cmds { vb_slab.reserve(est_cmds - vb_slab.len()); }
+        let intern = Self {
+            buf_map: maps.buf_map,
+            tex_map: maps.tex_map,
+            heap_map: maps.heap_map,
+            cp_map: maps.cp_map,
+            rp_map: maps.rp_map,
             last_buf: (0, 0),
             last_tex: (0, 0),
             last_heap: (0, 0),
             last_cp: (0, 0),
             last_rp: (0, 0),
-            buffers: Vec::with_capacity(64),
-            textures: Vec::with_capacity(64),
-            heaps: Vec::with_capacity(4),
-            compute_pipelines: Vec::with_capacity(64),
-            render_pipelines: Vec::with_capacity(64),
-            root_bytes: Vec::with_capacity(est_cmds.saturating_mul(96)),
-            buf_indices: Vec::with_capacity(est_cmds.saturating_mul(3)),
-            vb_slab: Vec::with_capacity(est_cmds),
+            buffers,
+            textures,
+            heaps,
+            compute_pipelines,
+            render_pipelines,
+            root_bytes,
+            buf_indices,
+            vb_slab,
+        };
+        (intern, bundle.passes, bundle.plans)
+    }
+
+    fn finish(self, passes: Vec<OwnedPass>, plans: Vec<Option<OwnedPlan>>) -> OwnedPassBundle {
+        let maps = InternMaps {
+            buf_map: self.buf_map,
+            tex_map: self.tex_map,
+            heap_map: self.heap_map,
+            cp_map: self.cp_map,
+            rp_map: self.rp_map,
+        };
+        INTERN_MAPS.with(|cell| *cell.borrow_mut() = maps);
+        OwnedPassBundle {
+            buffers: self.buffers,
+            textures: self.textures,
+            heaps: self.heaps,
+            compute_pipelines: self.compute_pipelines,
+            render_pipelines: self.render_pipelines,
+            root_bytes: self.root_bytes,
+            buf_indices: self.buf_indices,
+            vb_slab: self.vb_slab,
+            passes,
+            plans,
         }
     }
 
@@ -430,6 +512,19 @@ impl OwnedPassBundle {
         }
     }
 
+    fn clear(&mut self) {
+        self.buffers.clear();
+        self.textures.clear();
+        self.heaps.clear();
+        self.compute_pipelines.clear();
+        self.render_pipelines.clear();
+        self.root_bytes.clear();
+        self.buf_indices.clear();
+        self.vb_slab.clear();
+        self.passes.clear();
+        self.plans.clear();
+    }
+
     fn capture(
         passes: &[Pass<'_, Metal>],
         plans: &[Option<compute_hazards::PlannedPass<'_, '_>>],
@@ -443,9 +538,10 @@ impl OwnedPassBundle {
                 _ => 0,
             })
             .sum();
-        let mut intern = BundleIntern::new(est_cmds);
-        let mut owned_passes = Vec::with_capacity(passes.len());
-        let mut owned_plans = Vec::with_capacity(plans.len());
+        let (mut intern, mut owned_passes, mut owned_plans) =
+            BundleIntern::from_recycled(take_recycled_bundle(), est_cmds);
+        owned_passes.reserve(passes.len());
+        owned_plans.reserve(plans.len());
 
         for (pass_idx, pass) in passes.iter().enumerate() {
             match pass {
@@ -516,6 +612,8 @@ impl OwnedPassBundle {
                             call: d.call,
                             indirect: d.indirect.map(|(b, ptr)| (intern.buf(b), ptr as usize)),
                             count: d.count.map(|(b, ptr, idx)| (intern.buf(b), ptr as usize, idx)),
+                            pre_frag_heap_read: (d.heap_access.all_stages & STAGE_FIRST != 0)
+                                || d.heap_access.ranges.iter().any(|r| !r.fragment && r.start < r.end),
                         });
                     }
                     owned_passes.push(OwnedPass::Render(OwnedRenderPass {
@@ -631,18 +729,7 @@ impl OwnedPassBundle {
             }
         }
 
-        OwnedPassBundle {
-            buffers: intern.buffers,
-            textures: intern.textures,
-            heaps: intern.heaps,
-            compute_pipelines: intern.compute_pipelines,
-            render_pipelines: intern.render_pipelines,
-            root_bytes: intern.root_bytes,
-            buf_indices: intern.buf_indices,
-            vb_slab: intern.vb_slab,
-            passes: owned_passes,
-            plans: owned_plans,
-        }
+        intern.finish(owned_passes, owned_plans)
     }
 
     #[inline]
@@ -741,7 +828,10 @@ impl OwnedPassBundle {
                                 resource: d.heaps.resource.map(|i| &self.heaps[i as usize]),
                                 sampler: d.heaps.sampler.map(|i| &self.heaps[i as usize]),
                             },
-                            heap_access: HeapAccess::default(),
+                            heap_access: HeapAccess {
+                                all_stages: if d.pre_frag_heap_read { STAGE_FIRST } else { 0 },
+                                ..HeapAccess::default()
+                            },
                             resources: self.resources(d.resources),
                             vertex_buffers: self.vbs(d.vertex_buffers),
                             index_buffer: d
@@ -968,6 +1058,10 @@ fn run_async_job(job: AsyncJob, single_ctx: &mut EncodeContext) {
         job.chunk_job,
         &commit_queue,
     );
+    drop(plans);
+    drop(passes);
+    drop(compute_storage);
+    return_recycled_bundle(job.bundle);
     single_ctx.retire_rings(job.end_serial);
 
     {
