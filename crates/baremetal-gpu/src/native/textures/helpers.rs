@@ -218,8 +218,6 @@ pub(crate) fn run_detached(
         s.task = Some(Task(task));
         s.epoch += 1;
         s.running = helpers;
-        pool.left.store(s.running, Ordering::Release);
-        pool.epoch_seen.store(s.epoch, Ordering::Release);
     }
     pool.wake.notify_all();
     Ok((Detached { pool, _work: work, _busy: busy }, helpers))

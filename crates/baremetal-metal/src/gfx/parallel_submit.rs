@@ -659,10 +659,23 @@ pub(super) fn encode_and_commit_chunk(
     let mut first_error: Option<String> = None;
     let mut refused_fills: Vec<BlitOp<'_, Metal>> = Vec::new();
     let mut wave_has_render = false;
-
-    for n in range.clone() {
+    let mut folded_clear: Option<&RenderPass<'_, Metal>> = None;
+    let mut n = range.start;
+    while n < range.end {
         let pass = &passes[n];
+        if let Pass::Render(clear) = pass
+            && clear_fold_enabled()
+            && n + 1 < range.end
+            && let Pass::Render(next) = &passes[n + 1]
+            && render_clear_folds_into(clear, next)
+        {
+            compute_barriers::order_before_pass(order_ref, pass, &mut wave_has_render);
+            folded_clear = Some(clear);
+            n += 1;
+            continue;
+        }
         compute_barriers::order_before_pass(order_ref, pass, &mut wave_has_render);
+        let mut consumed = 1usize;
         let encoded = match pass {
             Pass::Compute(_) => {
                 let _encode = Timer::counted(Metric::EncCompute, Metric::PassesCompute);
@@ -673,7 +686,21 @@ pub(super) fn encode_and_commit_chunk(
             }
             Pass::Render(rp) => {
                 let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
-                encode_render_worker(shared, ctx, cb, rp, order_ref)
+                let fc = folded_clear.take();
+                let mut merged_tail: Vec<&RenderPass<'_, Metal>> = Vec::new();
+                if merge_render_passes_enabled() && !rp.draws.is_empty() {
+                    while n + consumed < range.end {
+                        if let Pass::Render(next) = &passes[n + consumed]
+                            && can_merge_render_passes(rp, next)
+                        {
+                            merged_tail.push(next);
+                            consumed += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                encode_render_worker(shared, ctx, cb, rp, fc, &merged_tail, order_ref)
             }
             Pass::Blit(ops) => {
                 let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);
@@ -704,6 +731,7 @@ pub(super) fn encode_and_commit_chunk(
                 first_error = Some(e);
             }
         }
+        n += consumed;
     }
 
     let held = !refused_fills.is_empty()
@@ -1373,16 +1401,137 @@ pub(super) fn finish_gate_compute_fence(
     }
 }
 
+fn clear_fold_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_CLEAR_FOLD").as_deref() == Ok("1"))
+}
+
+fn merge_render_passes_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_MERGE_RENDER_PASSES").as_deref() == Ok("1"))
+}
+
+#[inline]
+fn tex_ptr(t: &Texture) -> *const ProtocolObject<dyn MTLTexture> {
+    Retained::as_ptr(&t.tex)
+}
+
+fn render_clear_folds_into(clear: &RenderPass<'_, Metal>, next: &RenderPass<'_, Metal>) -> bool {
+    if !clear.draws.is_empty()
+        || next.draws.is_empty()
+        || next.barrier_before
+        || (clear.color.is_empty() && clear.depth.is_none())
+    {
+        return false;
+    }
+    let mut area = (usize::MAX, usize::MAX);
+    for t in next
+        .color
+        .iter()
+        .map(|c| c.texture)
+        .chain(next.depth.iter().map(|d| d.texture))
+    {
+        area = (area.0.min(t.tex.width()), area.1.min(t.tex.height()));
+    }
+    let fits = |t: &Texture| t.tex.width() == area.0 && t.tex.height() == area.1;
+    let colors_ok = clear.color.iter().all(|c| {
+        c.clear.is_some()
+            && fits(c.texture)
+            && next
+                .color
+                .iter()
+                .any(|n| n.clear.is_none() && tex_ptr(n.texture) == tex_ptr(c.texture))
+    });
+    let depth_ok = match (&clear.depth, &next.depth) {
+        (None, _) => true,
+        (Some(c), Some(n)) => {
+            tex_ptr(c.texture) == tex_ptr(n.texture)
+                && n.clear.is_none()
+                && n.clear_stencil.is_none()
+                && fits(c.texture)
+        }
+        (Some(_), None) => false,
+    };
+    colors_ok && depth_ok
+}
+
+fn can_merge_render_passes(first: &RenderPass<'_, Metal>, next: &RenderPass<'_, Metal>) -> bool {
+    if next.barrier_before
+        || next.draws.is_empty()
+        || first.color.len() != next.color.len()
+        || !first
+            .color
+            .iter()
+            .zip(&next.color)
+            .all(|(a, b)| tex_ptr(a.texture) == tex_ptr(b.texture) && b.clear.is_none())
+    {
+        return false;
+    }
+    let depth_ok = match (&first.depth, &next.depth) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            tex_ptr(a.texture) == tex_ptr(b.texture)
+                && b.clear.is_none()
+                && b.clear_stencil.is_none()
+        }
+        _ => false,
+    };
+    if !depth_ok {
+        return false;
+    }
+    // Keep merged passes free of pre-pass gate compute encoders so one render encoder stays open.
+    next.draws
+        .iter()
+        .all(|d| d.count.is_none() && d.indirect.is_none())
+}
+
+fn apply_folded_clear(
+    desc: &MTLRenderPassDescriptor,
+    clear: &RenderPass<'_, Metal>,
+    rp: &RenderPass<'_, Metal>,
+) {
+    for c in &clear.color {
+        let Some(v) = c.clear else { continue };
+        for (i, n) in rp.color.iter().enumerate() {
+            if tex_ptr(n.texture) == tex_ptr(c.texture) {
+                // SAFETY: colour attachment index below 8.
+                let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
+                a.setLoadAction(MTLLoadAction::Clear);
+                a.setClearColor(clamp_clear_color(n.texture.tex.pixelFormat(), v));
+            }
+        }
+    }
+    if let (Some(cd), Some(nd)) = (&clear.depth, &rp.depth)
+        && tex_ptr(cd.texture) == tex_ptr(nd.texture)
+    {
+        if let Some(v) = cd.clear {
+            let da = desc.depthAttachment();
+            da.setLoadAction(MTLLoadAction::Clear);
+            da.setClearDepth(f64::from(v));
+        }
+        if let Some(v) = cd.clear_stencil {
+            let sa = desc.stencilAttachment();
+            sa.setLoadAction(MTLLoadAction::Clear);
+            sa.setClearStencil(u32::from(v));
+        }
+    }
+}
+
 fn encode_render_worker(
     shared: &WorkerShared<'_>,
     ctx: &mut crate::encode_parallel::EncodeContext,
     cb: &ProtocolObject<dyn MTLCommandBuffer>,
     rp: &RenderPass<'_, Metal>,
+    folded_clear: Option<&RenderPass<'_, Metal>>,
+    merged_tail: &[&RenderPass<'_, Metal>],
     order: Ordering<'_>,
 ) -> Result<(), String> {
     let Some((desc, rt_size, targetless)) = prepare_render_pass_desc(shared.dev, rp, false)? else {
         return Ok(());
     };
+    if let Some(clear) = folded_clear {
+        apply_folded_clear(&desc, clear, rp);
+    }
     let (gates, records) = collect_render_gate_records(rp);
     let (gated, gate_fence) = if records.is_empty() {
         (None, None)
@@ -1406,7 +1555,9 @@ fn encode_render_worker(
             .ok_or_else(|| render_encoder_error(rp))?,
     );
     if let Some(o) = order {
-        o.wait_render(&e, render_allows_rr_frag_wait(rp));
+        let allow_frag = render_allows_rr_frag_wait(rp)
+            && merged_tail.iter().all(|t| render_allows_rr_frag_wait(t));
+        o.wait_render(&e, allow_frag);
     }
     if let Some(f) = &gate_fence {
         e.waitForFence_beforeStages(
@@ -1428,6 +1579,23 @@ fn encode_render_worker(
         |_| {},
         || ctx.use_resource_count += 1,
     )?;
+    for tail in merged_tail {
+        let (t_gates, _) = collect_render_gate_records(tail);
+        encode_render_draws_slice(
+            &e,
+            &tail.draws,
+            &t_gates,
+            None,
+            shared.default_depth,
+            rt_size,
+            targetless,
+            shared.set_on_queue,
+            shared.dedup,
+            None,
+            |_| {},
+            || ctx.use_resource_count += 1,
+        )?;
+    }
     if let Some(o) = order {
         o.update_render(&e);
     }
