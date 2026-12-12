@@ -137,7 +137,7 @@ fn triangle(w: &[u32], ty: u32, ray: &Ray) -> [u32; 4] {
         [r[0] - sx * r[2], r[1] - sy * r[2], sz * r[2]]
     };
     let (a, b, c) = (sheared(p0), sheared(p1), sheared(p2));
-    let edge = |p: [f32; 3], q: [f32; 3]| p[0] * q[1] - p[1] * q[0];
+    let edge = |p: [f32; 3], q: [f32; 3]| p[1] * q[0] - p[0] * q[1];
     let (u, v, ww) = (edge(c, b), edge(a, c), edge(b, a));
     let inside = u >= 0.0 && v >= 0.0 && ww >= 0.0 || u <= 0.0 && v <= 0.0 && ww <= 0.0;
     let det = u + (v + ww);
@@ -265,10 +265,10 @@ fn a_triangle_returns_t_and_barycentrics_over_one_denominator() {
     let v = [[0.0, 0.0, 2.0], [1.0, 0.0, 2.0], [0.0, 1.0, 2.0]];
     let (t, i, j, det) = ratio(triangle(&tri0(v), 0, &ray));
     assert_eq!((t, i, j), (3.0, 0.25, 0.25));
-    // The ray runs along (V1 - V0) x (V2 - V0): a back face.
-    assert!(det < 0.0);
-    let (_, _, _, det) = ratio(triangle(&tri0([v[0], v[2], v[1]]), 0, &ray));
+    // The ray runs along (V1 - V0) x (V2 - V0): a back face, a positive denominator (#54).
     assert!(det > 0.0);
+    let (_, _, _, det) = ratio(triangle(&tri0([v[0], v[2], v[1]]), 0, &ray));
+    assert!(det < 0.0);
     // Behind the origin: a miss; no extent test.
     let mut back = ray;
     back.origin[2] = 3.0;
@@ -390,7 +390,7 @@ fn the_denominators_sign_and_ratios_match_moller_trumbore() {
         let d: [f32; 3] = std::array::from_fn(|_| rng.unit() * 2.0 - 1.0);
         let ray = Ray::new(o, d, 100.0);
         let r = triangle(&tri0(v), 0, &ray);
-        // Moller-Trumbore in f64: det = (d x e2) . e1, the hardware's sign.
+        // Moller-Trumbore in f64: det = (d x e2) . e1; the hardware's sign is its opposite (#54).
         let f = |a: [f32; 3]| a.map(f64::from);
         let (v0, v1, v2, o, d) = (f(v[0]), f(v[1]), f(v[2]), f(o), f(d));
         let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
@@ -412,7 +412,7 @@ fn the_denominators_sign_and_ratios_match_moller_trumbore() {
         if inside {
             hits += 1;
             assert!(ours.0.is_finite(), "{v:?} {ray:?}");
-            assert_eq!(ours.3 > 0.0, det > 0.0);
+            assert_eq!(ours.3 > 0.0, det < 0.0);
             for (a, b) in [(ours.0, t), (ours.1, i), (ours.2, j)] {
                 assert!((f64::from(a) - b).abs() < 1e-3 * (1.0 + b.abs()), "{a} {b}");
             }

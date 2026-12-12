@@ -40,6 +40,7 @@ mod rect;
 mod early_depth;
 #[cfg(test)]
 mod early_depth_tests;
+mod fast_float;
 mod shader_opt;
 mod builder;
 /// Stub for MetalX's `fp_zero_test` opt lever (kept off for bit-exact float semantics).
@@ -724,6 +725,8 @@ struct Lower<'a> {
     lane_fail: Map<Value, Why>,
     vals: Map<Value, Val>,
     floats: Map<Value, V>,
+    /// f32 values that a second denormal flush must leave unchanged (`FAST_FLUSH`).
+    flushed_floats: Set<V>,
     /// Values known to hold no FP32 denormal (`BAREMETAL_HOST_DAZ`): skip a
     /// later software flush.
     flushed: HashSet<V>,
@@ -1819,6 +1822,7 @@ impl<'a> Lower<'a> {
             lane_fail: Map::default(),
             vals: Map::default(),
             floats: Map::default(),
+            flushed_floats: Set::default(),
             flushed: HashSet::new(),
             low16: Map::default(),
             high16: Map::default(),
@@ -5588,6 +5592,9 @@ impl<'a> Lower<'a> {
         if self.flushed.contains(&f) {
             return f;
         }
+        if let Some(result) = self.known_ftz(f) {
+            return result;
+        }
         let c = self.cur;
         let x = self.as_int(f);
         if self.daz(&[f]) {
@@ -5598,7 +5605,7 @@ impl<'a> Lower<'a> {
             let r = self.s.m.select(c, tiny, s, x);
             let r = self.as_float(r);
             self.note_flushed(r);
-            return r;
+            return self.mark_flushed(r);
         }
         let (exp, sign, zero) = (
             self.s.m.i32(0x7F80_0000),
@@ -5609,7 +5616,8 @@ impl<'a> Lower<'a> {
         let den = self.s.m.cmp(c, pred::EQ, e, zero);
         let s = self.s.m.bin(c, Bin::And, x, sign);
         let r = self.s.m.select(c, den, s, x);
-        self.as_float(r)
+        let r = self.as_float(r);
+        self.mark_flushed(r)
     }
 
     /// Scale a normal f32 by an integer power of two without overflowing
@@ -5660,8 +5668,11 @@ impl<'a> Lower<'a> {
     /// -0 ordered below +0 (RDNA2 ISA, `v_max_f32`), where the compare and
     /// select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
+        if let Some(result) = self.known_max_min(max, a, b) {
+            return result;
+        }
         let flushed = |l: &Self, v: V| l.flushed.contains(&v);
-        if flushed(self, a) && flushed(self, b) && host_daz_enabled() {
+        let result = if flushed(self, a) && flushed(self, b) && host_daz_enabled() {
             self.max_min_flushed(max, a, b)
         } else if self.daz(&[a, b]) {
             // Host reads denormals as zeros: one result flush, not both operands.
@@ -5670,7 +5681,8 @@ impl<'a> Lower<'a> {
         } else {
             let (a, b) = (self.ftz(a), self.ftz(b));
             self.max_min_flushed(max, a, b)
-        }
+        };
+        self.mark_flushed(result)
     }
 
     /// [`Self::max_min`] of operands without denormals. With [`host_daz_enabled`],
@@ -6089,7 +6101,8 @@ impl<'a> Lower<'a> {
         let ab = self.s.m.cmp(c, pred::UNO, a, b);
         let nan3 = self.s.m.cmp(c, pred::UNO, third, third);
         let nan = self.s.m.bin(c, Bin::Or, ab, nan3);
-        self.s.m.select(c, nan, least, median)
+        let result = self.s.m.select(c, nan, least, median);
+        self.mark_flushed(result)
     }
 
     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it
@@ -6185,6 +6198,9 @@ impl<'a> Lower<'a> {
 
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
+        if let Some(result) = self.known_legacy_mul(a, b) {
+            return result;
+        }
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
@@ -12900,14 +12916,7 @@ impl<'a> Lower<'a> {
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let r = match name {
-                    "v_max3_f32" => {
-                        let t = self.max_min(true, a, bb);
-                        self.max_min(true, t, cc)
-                    }
-                    "v_min3_f32" => {
-                        let t = self.max_min(false, a, bb);
-                        self.max_min(false, t, cc)
-                    }
+                    "v_max3_f32" | "v_min3_f32" => self.min_max3(name == "v_max3_f32", a, bb, cc),
                     _ => self.med3(a, bb, cc),
                 };
                 float(self, r)

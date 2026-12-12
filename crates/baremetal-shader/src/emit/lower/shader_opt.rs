@@ -58,6 +58,12 @@ fn one_split_wave_with_lds(native: &NativeProgram, p: &Program) -> bool {
 }
 /// The bit of declared early depth.
 pub(super) const EARLY_DEPTH: u32 = 1024;
+/// Exact float shortcuts on known constant operands (bit-exact; `fast_float.rs`).
+pub(super) const FAST_MATH: u32 = 2048;
+/// Omit redundant `ftz` denormal flushes on values already known flushed (bit-exact).
+pub(super) const FAST_FLUSH: u32 = 4096;
+/// Correct signed zero once for dynamic `v_min3_f32`/`v_max3_f32` (bit-exact).
+pub(super) const MIN_MAX3: u32 = 8192;
 
 /// Whether `bit` of `BAREMETAL_SHADER_OPT` is set; the variable is read once.
 pub(super) fn on(bit: u32) -> bool {

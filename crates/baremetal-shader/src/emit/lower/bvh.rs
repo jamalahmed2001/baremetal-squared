@@ -1986,9 +1986,11 @@ impl Lower<'_> {
             ]
         };
         let [a, b, cc] = p.map(|v| sheared(self, v));
+        // `p.y q.x - p.x q.y`: the hardware's sign (#54), so the denominator, t's numerator and
+        // the barycentric numerators all have it and their ratios stay.
         let edge = |l: &mut Self, p: [V; 3], q: [V; 3]| {
-            let m = l.s.m.bin(c, Bin::Mul, p[0], q[1]);
-            let n = l.s.m.bin(c, Bin::Mul, p[1], q[0]);
+            let m = l.s.m.bin(c, Bin::Mul, p[1], q[0]);
+            let n = l.s.m.bin(c, Bin::Mul, p[0], q[1]);
             l.s.m.bin(c, Bin::Sub, m, n)
         };
         let u = edge(self, cc, b);

@@ -4269,7 +4269,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let parallel_hits = {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let parallel_on = *ON.get_or_init(|| std::env::var("BAREMETAL_PARALLEL_REMIRROR").as_deref() != Ok("0"));
-            if TILE_SLOTS == 512 && parallel_on && end.saturating_sub(at) >= 512 {
+            if TILE_SLOTS == 512 && parallel_on && end.saturating_sub(at) >= 256 {
                 const PARTS: usize = 4;
                 struct FilterCtx {
                     mirrored: *const super::entries::Entries<MirrorStamp>,
