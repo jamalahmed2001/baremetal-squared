@@ -13,6 +13,7 @@ use crate::resources::*;
 pub use crate::bvh_metal::{BvhMetalCache, Fallback as BvhMetalFallback};
 
 pub(crate) mod ambient;
+pub(crate) mod async_encode;
 pub(crate) mod metalfx_check;
 pub mod metalfx_upscale;
 mod buffer_batch;
@@ -613,6 +614,41 @@ impl Heap {
         self.commit_set_mode(metal, !self.sticky.get())
     }
 
+    pub(super) fn shallow_snapshot(&self) -> Self {
+        Heap {
+            buf: self.buf.clone(),
+            contents: self.contents,
+            gpu_address: self.gpu_address,
+            kind: self.kind,
+            count: self.count,
+            guest: guest::HeapState::default(),
+            trace_mirrors: false,
+            fast_buffers: false,
+            raw_buffers: RefCell::default(),
+            refs: RefCell::default(),
+            typed_views: Cell::new(0),
+            alloc_counts: RefCell::default(),
+            read_only: RefCell::default(),
+            alloc_slices: RefCell::default(),
+            slices_dirty: Cell::new(false),
+            set: None,
+            in_set: RefCell::default(),
+            dirty: Cell::new(false),
+            views_dirty: Cell::new(false),
+            requested: false,
+            retired: RefCell::default(),
+            retired_views: RefCell::default(),
+            dense: None,
+            sticky: Cell::new(false),
+            sticky_retired: Cell::new(0),
+            seen_evicted_gen: Cell::new(0),
+            sweep_countdown: Cell::new(0),
+            sweep_threshold_bytes: Cell::new(0),
+            set_commits: Cell::new(0),
+            kept: std::rc::Weak::new(),
+        }
+    }
+
     fn commit_set_eager(&self, metal: &Metal) -> bool {
         self.commit_set_mode(metal, true)
     }
@@ -674,6 +710,7 @@ impl Heap {
             frame_time::count(Metric::SetAdds, adds);
             frame_time::count(Metric::SetRemoves, removes);
             if adds != 0 || removes != 0 {
+                async_encode::drain();
                 self.publish_set(set);
                 published = true;
             }
@@ -1263,6 +1300,21 @@ impl Texture {
         (self.meta.width, self.meta.height)
     }
 
+    pub(super) fn shallow_snapshot(&self) -> Self {
+        Texture {
+            tex: self.tex.clone(),
+            gpu_id: self.gpu_id,
+            root_ptr: 0,
+            can_write: self.can_write,
+            format: self.format,
+            meta: self.meta,
+            alive: crate::metal::Alive::new(),
+            target_layers: self.target_layers,
+            present_view: std::cell::OnceCell::new(),
+            views: RefCell::default(),
+        }
+    }
+
     /// The pixel format the host Metal texture was created with.
     pub fn format(&self) -> Format {
         self.format
@@ -1310,12 +1362,32 @@ pub struct RenderPipeline {
     tlas_root_offset: Option<u32>,
 }
 
+impl RenderPipeline {
+    pub(super) fn shallow_snapshot(&self) -> Self {
+        RenderPipeline {
+            pso: self.pso.clone(),
+            depth: self.depth.clone(),
+            cull: self.cull,
+            raster: self.raster,
+            stencil: self.stencil,
+            targetless: self.targetless,
+            mesh: self.mesh.clone(),
+            object_static: self.object_static.clone(),
+            vs_static: self.vs_static.clone(),
+            ps_static: self.ps_static.clone(),
+            uses_hw_rt: self.uses_hw_rt,
+            tlas_root_offset: self.tlas_root_offset,
+        }
+    }
+}
+
 /// One shader stage's static samplers, as Apple's converter reads them: not built into the
 /// shader, but one table of `IRDescriptorTableEntry` (sampler, 0, LOD bias), `s0` first, whose
 /// address the stage's top-level argument buffer holds at `offset`, right after the root
 /// parameters. Nothing wrote that address before: the shader read a sampler through whatever
 /// bytes followed the parameters, which sampled zeros on M1 and M2 (Apple7, Apple8) GPUs and
 /// left the window black at the title's present pass (Native-Baremetal-macOS #26).
+#[derive(Clone)]
 pub(crate) struct StaticSamplers {
     table: Retained<ProtocolObject<dyn MTLBuffer>>,
     gpu_address: u64,
@@ -1350,6 +1422,7 @@ impl StaticSamplers {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct MeshDispatch {
     threads: MTLSize,
     object_threads: MTLSize,
@@ -3537,6 +3610,7 @@ impl ResourceBackend for Metal {
         row_pitch: usize,
         slice_pitch: usize,
     ) {
+        async_encode::drain();
         let (w, h, d) = (
             (t.tex.width() >> mip).max(1),
             (t.tex.height() >> mip).max(1),
@@ -3684,6 +3758,10 @@ impl GraphicsBackend for Metal {
         let per = self.passes_per_buffer(work.passes.len());
         let allow_guest = !guest.is_empty()
             && baremetal_core::switch_on!(baremetal_core::switches::PARALLEL_ENCODE_GUEST);
+        if let Some(res) = self.try_submit_passes_async(queue, work, &mut guest, per, allow_guest) {
+            return res;
+        }
+        async_encode::drain();
         if let Some(res) = self.try_submit_passes_parallel(queue, work, &mut guest, per, allow_guest) {
             return res;
         }
@@ -5066,6 +5144,9 @@ pub(crate) fn work_mark() -> u64 {
 /// (completed, failed, or paid as lost). A command buffer is made and committed on the thread
 /// that asks, so none below `mark` is still being encoded.
 pub(crate) fn work_done(mark: u64) -> bool {
+    if !async_encode::committed_past(mark) {
+        return false;
+    }
     if MIN_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) >= mark {
         return true;
     }
@@ -5282,6 +5363,9 @@ const STOP_VALUE: u64 = 1 << 62;
 /// 20 GB "in use" by the GPU driver, owned by no process, until a reboot (#357). Woken first, they
 /// finish and the process exits with nothing pending.
 pub fn stop_gpu(wait: std::time::Duration, longest: std::time::Duration) -> (usize, usize) {
+    // Drain any queued off-lock Metal encode jobs before closing residency so enqueued CBs commit
+    // or recover cleanly.
+    async_encode::drain();
     // Close the residency/commit gate first so no concurrent submit/present/detile thread can
     // commit a new command buffer during drain or after residency sets are emptied (#357).
     drop(RESIDENCY.stop());

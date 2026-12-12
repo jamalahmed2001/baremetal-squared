@@ -612,7 +612,37 @@ impl Drop for Buffer {
     }
 }
 
+impl Pipeline {
+    pub(crate) fn shallow_snapshot(&self) -> Self {
+        Pipeline(self.0.clone(), self.1.clone(), self.2, self.3, self.4)
+    }
+}
+
 impl Buffer {
+    /// Lightweight unshared snapshot for off-lock async Metal encoding (no residency/drop side effects).
+    pub(crate) fn shallow_snapshot(&self) -> Self {
+        let gpu = self.gpu.load(std::sync::atomic::Ordering::Relaxed);
+        let gpu = if gpu != 0 {
+            gpu
+        } else {
+            let addr = self.buf.gpuAddress();
+            self.gpu.store(addr, std::sync::atomic::Ordering::Relaxed);
+            addr
+        };
+        Buffer {
+            buf: self.buf.clone(),
+            base: self.base,
+            len: self.len,
+            pool: self.pool,
+            _compute_pool_range: None,
+            gpu: AtomicU64::new(gpu),
+            is_resident: AtomicBool::new(self.is_resident.load(std::sync::atomic::Ordering::Relaxed)),
+            alive: Alive::new(),
+            resident: std::cell::RefCell::new(None),
+            views: std::cell::RefCell::default(),
+        }
+    }
+
     /// Title-memory base this buffer wraps (for byte-offset from a resolved pointer).
     pub fn title_base(&self) -> *const u8 {
         self.base
@@ -1628,6 +1658,9 @@ impl ComputeBackend for Metal {
         let Some((event, raw)) = fence.encode_wait(value) else {
             return true;
         };
+        if event.signaledValue() < raw {
+            crate::gfx::async_encode::drain();
+        }
         event.waitUntilSignaledValue_timeoutMS(raw, timeout_ms)
     }
 
@@ -1709,7 +1742,12 @@ impl<D: std::borrow::Borrow<Dev>> SyncDevice<D> {
         let Some((event, raw)) = fence.encode_wait(value) else {
             return Some(Box::new(|_| true));
         };
-        Some(Box::new(move |ms| event.waitUntilSignaledValue_timeoutMS(raw, ms)))
+        Some(Box::new(move |ms| {
+            if event.signaledValue() < raw {
+                crate::gfx::async_encode::drain();
+            }
+            event.waitUntilSignaledValue_timeoutMS(raw, ms)
+        }))
     }
 }
 

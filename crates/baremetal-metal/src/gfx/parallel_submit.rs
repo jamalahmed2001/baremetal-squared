@@ -2,19 +2,19 @@
 use super::*;
 
 /// Immutable thread-safe configuration shared across parallel Metal encode workers (never holds `&Metal`).
-struct WorkerShared<'a> {
-    dev: &'a ProtocolObject<dyn MTLDevice>,
-    gate_pso: Option<&'a ProtocolObject<dyn MTLComputePipelineState>>,
-    gates_pso: Option<&'a ProtocolObject<dyn MTLComputePipelineState>>,
-    default_depth: &'a ProtocolObject<dyn MTLDepthStencilState>,
-    set_on_queue: bool,
-    fence_on_barrier: bool,
-    narrow_mode: compute_barriers::Mode,
-    batch_gates: bool,
-    concurrent: bool,
-    dedup: bool,
+pub(super) struct WorkerShared<'a> {
+    pub(super) dev: &'a ProtocolObject<dyn MTLDevice>,
+    pub(super) gate_pso: Option<&'a ProtocolObject<dyn MTLComputePipelineState>>,
+    pub(super) gates_pso: Option<&'a ProtocolObject<dyn MTLComputePipelineState>>,
+    pub(super) default_depth: &'a ProtocolObject<dyn MTLDepthStencilState>,
+    pub(super) set_on_queue: bool,
+    pub(super) fence_on_barrier: bool,
+    pub(super) narrow_mode: compute_barriers::Mode,
+    pub(super) batch_gates: bool,
+    pub(super) concurrent: bool,
+    pub(super) dedup: bool,
     /// Pre-bound VRT1 headers buffer + ring slot index for parallel HW-RT compute dispatches.
-    rt_vrt1: Option<(&'a ProtocolObject<dyn MTLBuffer>, usize)>,
+    pub(super) rt_vrt1: Option<(&'a ProtocolObject<dyn MTLBuffer>, usize)>,
 }
 
 // SAFETY: Every reference in `WorkerShared` points to a thread-safe Metal object (`MTLDevice`,
@@ -25,7 +25,7 @@ unsafe impl Sync for WorkerShared<'_> {}
 /// Chooses the parallel command-buffer worker budget for a submission of `pass_count` passes.
 /// When `frame_overlap` sets `per > 0` (without an explicit `BAREMETAL_PASSES_PER_BUFFER` override),
 /// cap at `BAREMETAL_PARALLEL_OVERLAP_WORKERS` (default 2, matching serial overlap's 2 CBs).
-fn parallel_max_workers(pass_count: usize, per: usize, explicit_per: bool) -> usize {
+pub(super) fn parallel_max_workers(pass_count: usize, per: usize, explicit_per: bool) -> usize {
     if explicit_per || pass_count < crate::encode_parallel::PARALLEL_MIN_PASSES {
         return 1;
     }
@@ -175,7 +175,7 @@ impl Metal {
 
     /// Commits any dirty heap residency sets referenced across `passes` serially on the coordinator
     /// and returns the deduplicated list of `MTLResidencySet`s to attach to each parallel chunk CB.
-    fn commit_heaps_and_collect_sets(
+    pub(super) fn commit_heaps_and_collect_sets(
         &self,
         passes: &[Pass<'_, Metal>],
     ) -> Vec<Retained<ProtocolObject<dyn MTLResidencySet>>> {
@@ -260,7 +260,7 @@ impl Metal {
                     _ => 0,
                 })
                 .sum();
-            if encode_weight < 32 {
+            if encode_weight < 128 {
                 return None;
             }
         }
@@ -578,16 +578,16 @@ impl Metal {
     }
 }
 
-struct PendingChunkCommit {
-    serial: u64,
-    queue_id: usize,
-    cb: crate::encode_parallel::SendObj<dyn MTLCommandBuffer>,
-    flight_owed: std::sync::Arc<Owed>,
-    committed: Option<std::sync::Arc<std::sync::OnceLock<frame_time::GpuSubmission>>>,
+pub(super) struct PendingChunkCommit {
+    pub(super) serial: u64,
+    pub(super) queue_id: usize,
+    pub(super) cb: crate::encode_parallel::SendObj<dyn MTLCommandBuffer>,
+    pub(super) flight_owed: std::sync::Arc<Owed>,
+    pub(super) committed: Option<std::sync::Arc<std::sync::OnceLock<frame_time::GpuSubmission>>>,
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn encode_and_commit_chunk(
+pub(super) fn encode_and_commit_chunk(
     shared: &WorkerShared<'_>,
     ctx: &mut crate::encode_parallel::EncodeContext,
     queue_id: usize,

@@ -425,6 +425,7 @@ impl PresentBackend for Metal {
     }
 
     fn try_present(&self, queue: &Queue, surface: &Surface, sources: &[&Texture]) -> Result<bool, String> {
+        crate::gfx::async_encode::drain();
         const MAX_ORDERED_PRESENT_BACKLOG: u64 = 64;
         const MAX_GLOBAL_PRESENT_FLIGHTS: u64 = 48;
         let Some(first) = sources.first() else { return Err("nothing to present".into()) };
