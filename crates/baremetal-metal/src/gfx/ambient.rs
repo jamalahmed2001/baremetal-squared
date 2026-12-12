@@ -584,6 +584,8 @@ mod tests {
             }),
             draws: vec![],
             barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
         });
         let raise = AmbientPass {
             stage: AmbientStage::Raise,

@@ -165,6 +165,24 @@ pub(crate) struct World<'a, S> {
     pub(crate) signal: &'a mut dyn FnMut(usize, u64) -> bool,
 }
 
+/// What a coalesced pump needs from the outside world: attaches trailing same-queue fence signals
+/// directly to the preceding segment piece so `ExecuteCommandLists` + `Queue::Signal` submits ONE
+/// command buffer instead of two (eliminating empty fence-only command buffers and cross-CB stalls).
+pub(crate) struct CoalescedWorld<'a, S> {
+    /// A memory value (address, bytes).
+    pub(crate) read: &'a dyn Fn(u64, u8) -> Option<u64>,
+    /// A fence's value.
+    pub(crate) fence: &'a dyn Fn(usize) -> u64,
+    /// Whether `Signal(token, _)` can be attached to the preceding `run` on `queue` (same-queue
+    /// GPU fence signal, not a Present or Unmade action).
+    pub(crate) can_attach_signal: &'a dyn Fn(usize, usize) -> bool,
+    /// Runs a piece with any attached trailing same-queue signal tokens; returns true if the
+    /// submission succeeded (and attached signals were encoded/consumed).
+    pub(crate) run: &'a mut dyn FnMut(usize, Vec<S>, &[usize]) -> bool,
+    /// Attempts a standalone signal or ordered action; false leaves it at the FIFO head for retry.
+    pub(crate) signal: &'a mut dyn FnMut(usize, u64) -> bool,
+}
+
 impl<S> Held<S> {
     /// Appends `item` to `queue`'s FIFO, marked fresh: whether it waited is
     /// decided by its first test.
@@ -240,6 +258,124 @@ impl<S> Held<S> {
                 if !piece.is_empty() {
                     (w.run)(*queue, piece);
                     done.pieces += 1;
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        self.queues.retain(|(_, items)| !items.is_empty());
+        done
+    }
+
+    /// Like [`Self::pump`], but attaches consecutive trailing same-queue fence signals directly
+    /// onto the preceding segment piece's submission (and batches consecutive standalone fence
+    /// signals on the same queue) so each `ExecuteCommandLists + Signal` emits one command buffer.
+    pub(crate) fn pump_coalesced(&mut self, w: &mut CoalescedWorld<S>) -> Pumped {
+        let mut done = Pumped::default();
+        loop {
+            let mut moved = false;
+            for (queue, items) in &mut self.queues {
+                let mut piece = Vec::new();
+                let mut attached: Vec<(usize, u64, Instant, Option<Instant>)> = Vec::new();
+                loop {
+                    // Flush current piece + attached signals before starting a new segment after
+                    // signals so signals stay ordered between earlier and later segments.
+                    if !attached.is_empty()
+                        && !matches!(
+                            items.front(),
+                            Some((Item::Signal(tok, _), ..)) if (w.can_attach_signal)(*queue, *tok)
+                        )
+                    {
+                        let tokens: Vec<usize> = attached.iter().map(|&(t, ..)| t).collect();
+                        let ok = (w.run)(*queue, std::mem::take(&mut piece), &tokens);
+                        done.pieces += 1;
+                        if ok {
+                            for (tok, _, _, mut held_since) in attached.drain(..) {
+                                note(&mut done, *queue, &mut held_since, true, HoldKind::Action { token: tok });
+                            }
+                        } else {
+                            for (tok, val, since, mut held_since) in attached.drain(..).rev() {
+                                note(&mut done, *queue, &mut held_since, false, HoldKind::Action { token: tok });
+                                items.push_front((Item::Signal(tok, val), since, held_since));
+                            }
+                            break;
+                        }
+                    }
+                    let ready = match items.front_mut() {
+                        None => false,
+                        Some((Item::Segment(_, waits), since, held_since)) => {
+                            let mut unmet = Vec::new();
+                            for wait in waits.iter() {
+                                match wait.holds(w.read) {
+                                    Some(true) => {}
+                                    Some(false) => unmet.push(*wait),
+                                    None => done.unknown += 1,
+                                }
+                            }
+                            let ok = unmet.is_empty();
+                            if !ok {
+                                if held_since.is_none() {
+                                    *held_since = Some(Instant::now());
+                                    done.held.push((*queue, HoldKind::Value(unmet)));
+                                }
+                            } else if let Some(at) = held_since {
+                                done.waited.push((*queue, since.elapsed()));
+                                done.released.push((*queue, HoldKind::Value(waits.clone()), at.elapsed()));
+                            }
+                            ok
+                        }
+                        Some((Item::Signal(token, value), _, held_since)) => {
+                            if (w.can_attach_signal)(*queue, *token) {
+                                true
+                            } else {
+                                if !piece.is_empty() {
+                                    let _ = (w.run)(*queue, std::mem::take(&mut piece), &[]);
+                                    done.pieces += 1;
+                                }
+                                let ok = (w.signal)(*token, *value);
+                                note(&mut done, *queue, held_since, ok, HoldKind::Action { token: *token });
+                                ok
+                            }
+                        }
+                        Some((Item::FenceWait(fence, value), _, held_since)) => {
+                            let ok = (w.fence)(*fence) >= *value;
+                            note(&mut done, *queue, held_since, ok, HoldKind::Fence { token: *fence, value: *value });
+                            ok
+                        }
+                    };
+                    if !ready {
+                        break;
+                    }
+                    moved = true;
+                    match items.pop_front() {
+                        Some((Item::Segment(s, _), ..)) => {
+                            piece.push(s);
+                            done.segments += 1;
+                        }
+                        Some((Item::FenceWait(token, _), ..)) => done.retired_waits.push(token),
+                        Some((Item::Signal(tok, val), since, held_since)) => {
+                            if (w.can_attach_signal)(*queue, tok) {
+                                attached.push((tok, val, since, held_since));
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                if !piece.is_empty() || !attached.is_empty() {
+                    let tokens: Vec<usize> = attached.iter().map(|&(t, ..)| t).collect();
+                    let ok = (w.run)(*queue, piece, &tokens);
+                    done.pieces += 1;
+                    if ok {
+                        for (tok, _, _, mut held_since) in attached.drain(..) {
+                            note(&mut done, *queue, &mut held_since, true, HoldKind::Action { token: tok });
+                        }
+                    } else {
+                        for (tok, val, since, mut held_since) in attached.drain(..).rev() {
+                            note(&mut done, *queue, &mut held_since, false, HoldKind::Action { token: tok });
+                            items.push_front((Item::Signal(tok, val), since, held_since));
+                        }
+                    }
                 }
             }
             if !moved {

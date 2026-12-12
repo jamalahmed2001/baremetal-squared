@@ -24,12 +24,23 @@ unsafe impl Sync for WorkerShared<'_> {}
 
 /// Chooses the parallel command-buffer worker budget for a submission of `pass_count` passes.
 /// When `frame_overlap` sets `per > 0` (without an explicit `BAREMETAL_PASSES_PER_BUFFER` override),
-/// cap at 2 chunks so parallel encoding emits the exact same 2 command buffers as serial overlap.
+/// cap at `BAREMETAL_PARALLEL_OVERLAP_WORKERS` (default 2, matching serial overlap's 2 CBs).
 fn parallel_max_workers(pass_count: usize, per: usize, explicit_per: bool) -> usize {
     if explicit_per || pass_count < crate::encode_parallel::PARALLEL_MIN_PASSES {
         return 1;
     }
-    let max_chunks = if per > 0 { 2 } else { pass_count / 2 };
+    static OVERLAP_WORKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let overlap_cap = *OVERLAP_WORKERS.get_or_init(|| {
+        std::env::var("BAREMETAL_PARALLEL_OVERLAP_WORKERS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map_or(2, |n| n.clamp(2, 8))
+    });
+    let max_chunks = if per > 0 {
+        overlap_cap.min(pass_count / 2).max(2)
+    } else {
+        pass_count / 2
+    };
     crate::encode_parallel::worker_count(max_chunks)
 }
 
@@ -1174,6 +1185,9 @@ pub(super) fn prepare_render_pass_desc(
     if targetless {
         desc.setDefaultRasterSampleCount(targetless_samples(dev));
     }
+    static DISCARD_DONTCARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let discard_on = *DISCARD_DONTCARE
+        .get_or_init(|| std::env::var("BAREMETAL_DISCARD_DONTCARE").ok().as_deref() == Some("1"));
     for (i, c) in rp.color.iter().enumerate() {
         // SAFETY: colour attachment index below 8.
         let a = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
@@ -1183,6 +1197,9 @@ pub(super) fn prepare_render_pass_desc(
             Some(v) => {
                 a.setLoadAction(MTLLoadAction::Clear);
                 a.setClearColor(clamp_clear_color(c.texture.tex.pixelFormat(), v));
+            }
+            None if discard_on && i < 8 && (rp.discard_color_mask & (1u8 << i)) != 0 => {
+                a.setLoadAction(MTLLoadAction::DontCare);
             }
             None => a.setLoadAction(MTLLoadAction::Load),
         }
@@ -1196,6 +1213,9 @@ pub(super) fn prepare_render_pass_desc(
                 a.setLoadAction(MTLLoadAction::Clear);
                 a.setClearDepth(v as f64);
             }
+            None if discard_on && rp.discard_depth => {
+                a.setLoadAction(MTLLoadAction::DontCare);
+            }
             None => a.setLoadAction(MTLLoadAction::Load),
         }
         if dp.texture.tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8 {
@@ -1206,6 +1226,9 @@ pub(super) fn prepare_render_pass_desc(
                 Some(v) => {
                     a.setLoadAction(MTLLoadAction::Clear);
                     a.setClearStencil(u32::from(v));
+                }
+                None if discard_on && rp.discard_depth => {
+                    a.setLoadAction(MTLLoadAction::DontCare);
                 }
                 None => a.setLoadAction(MTLLoadAction::Load),
             }
@@ -1454,6 +1477,8 @@ mod clear_color_tests {
             depth: None,
             draws: Vec::new(),
             barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
         };
         let copy = BlitOp::CopyTextureToBuffer {
             src: &tex,

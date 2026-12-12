@@ -5619,36 +5619,99 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 args.set_dword(block, u.index as usize, value);
             }
         }
-        for &(slot, kind) in &b.views {
-            // The translator's own table, not a title root parameter: the strides of the views
-            // in the heap the shader indexes.
-            if slot == baremetal_shader::emit::VIEW_STRIDES {
-                let heap = match (&p.heap, heap) {
-                    (Some(h), _) | (None, Some(h)) => h.clone(),
-                    (None, None) => {
-                        let h = self.host_heap()?;
-                        p.heap = Some(h.clone());
-                        h
+        if !b.views.is_empty() {
+            if self.args_memo_on {
+                self.forget_released();
+                let mem_gen = self.memory.generation();
+                let pair_epoch = self.contract.borrow().pairs.epoch;
+                let mut memo = Some(self.args_memo.borrow_mut());
+                if let Some(m) = memo.as_mut() {
+                    m.revalidate(&self.memory, mem_gen, pair_epoch);
+                }
+                for &(slot, kind) in &b.views {
+                    if slot == baremetal_shader::emit::VIEW_STRIDES {
+                        let heap = match (&p.heap, heap) {
+                            (Some(h), _) | (None, Some(h)) => h.clone(),
+                            (None, None) => {
+                                let h = self.host_heap()?;
+                                p.heap = Some(h.clone());
+                                h
+                            }
+                        };
+                        let pages = self.view_strides(&heap)?;
+                        let gpu = self.backend.gpu_address(&pages.buf, pages.ptr());
+                        bufs.push(pages.buf.clone());
+                        args = args.address(gpu);
+                        continue;
                     }
-                };
-                let pages = self.view_strides(&heap)?;
-                let gpu = self.backend.gpu_address(&pages.buf, pages.ptr());
-                bufs.push(pages.buf.clone());
-                args = args.address(gpu);
-                continue;
-            }
-            let Root::View(a) = set(slot)? else {
-                return Err(format!("root parameter {slot} is not a root view").into());
-            };
-            let (buf, gpu) = self.root_buffer(*a)?;
-            bufs.push(buf);
-            if kind == super::list::View::Cbv {
-                // D3D12 root CBVs span at most 64 KiB of constant data (clamped to pool bounds).
-                root_cbv_reads.push((gpu, 65536));
+                    let Root::View(a) = set(slot)? else {
+                        return Err(format!("root parameter {slot} is not a root view").into());
+                    };
+                    let (buf, gpu) = if let Some(hit) = memo.as_ref().and_then(|m| m.bufs.get(a)) {
+                        hit.clone()
+                    } else {
+                        crate::native::freed::check(*a, 1, "resolve");
+                        if let Some((pool, ptr)) = self.memory.resolve(*a, 1) {
+                            let buf = self.pool_buf_at(pool.id, pool.base, pool.len, ptr, addr::PAGE)?;
+                            let made = (buf.clone(), self.backend.gpu_address(&buf, ptr));
+                            if let Some(m) = memo.as_mut() {
+                                if m.bufs.len() >= ArgsMemo::<B>::MAX_ENTRIES {
+                                    m.bufs.clear();
+                                }
+                                m.bufs.insert(*a, made.clone());
+                            }
+                            made
+                        } else {
+                            drop(memo.take());
+                            let (buf, ptr) = self.resolve(*a, 1)?;
+                            let at = self.backend.gpu_address(&buf, ptr);
+                            let mut m = self.args_memo.borrow_mut();
+                            m.revalidate(&self.memory, self.memory.generation(), self.contract.borrow().pairs.epoch);
+                            memo = Some(m);
+                            (buf, at)
+                        }
+                    };
+                    bufs.push(buf);
+                    if kind == super::list::View::Cbv {
+                        root_cbv_reads.push((gpu, 65536));
+                    } else {
+                        p.untracked_resources = true;
+                    }
+                    args = args.address(gpu);
+                }
             } else {
-                p.untracked_resources = true;
+                for &(slot, kind) in &b.views {
+                    // The translator's own table, not a title root parameter: the strides of the views
+                    // in the heap the shader indexes.
+                    if slot == baremetal_shader::emit::VIEW_STRIDES {
+                        let heap = match (&p.heap, heap) {
+                            (Some(h), _) | (None, Some(h)) => h.clone(),
+                            (None, None) => {
+                                let h = self.host_heap()?;
+                                p.heap = Some(h.clone());
+                                h
+                            }
+                        };
+                        let pages = self.view_strides(&heap)?;
+                        let gpu = self.backend.gpu_address(&pages.buf, pages.ptr());
+                        bufs.push(pages.buf.clone());
+                        args = args.address(gpu);
+                        continue;
+                    }
+                    let Root::View(a) = set(slot)? else {
+                        return Err(format!("root parameter {slot} is not a root view").into());
+                    };
+                    let (buf, gpu) = self.root_buffer(*a)?;
+                    bufs.push(buf);
+                    if kind == super::list::View::Cbv {
+                        // D3D12 root CBVs span at most 64 KiB of constant data (clamped to pool bounds).
+                        root_cbv_reads.push((gpu, 65536));
+                    } else {
+                        p.untracked_resources = true;
+                    }
+                    args = args.address(gpu);
+                }
             }
-            args = args.address(gpu);
         }
         p.root = args;
         Ok(())
@@ -7518,17 +7581,27 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let (per_list_value_fills, trailing_value_fills) =
             super::value_writes::partition_value_writes(lists);
+        // Per kept command: (discard_color_mask, discard_depth) from whole-resource DiscardResource.
+        let mut cmd_discards: Vec<(u8, bool)> = Vec::new();
         for (li, l) in lists.iter().enumerate() {
             static BOUNDARY_FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if li > 0 && !*BOUNDARY_FREE.get_or_init(|| baremetal_core::switches::LIST_BOUNDARY_FREE.on()) {
                 pending_barrier = BarrierBefore::Required;
             }
+            let mut discarded: Vec<Rc<B::Texture>> = Vec::new();
+            let mut discard_i = 0usize;
             for (ci, c) in l
                 .cmds
                 .iter()
                 .chain(per_list_value_fills.get(li).into_iter().flatten())
                 .enumerate()
             {
+            while discard_i < l.discard_marks.len() && l.discard_marks[discard_i].0 <= ci {
+                let tex = l.discard_marks[discard_i].1.clone();
+                discarded.retain(|d| !Rc::ptr_eq(d, &tex));
+                discarded.push(tex);
+                discard_i += 1;
+            }
             if let Some(kind) = c.submit_barrier_kind() {
                 pending_barrier = pending_barrier.max(kind);
                 continue;
@@ -7591,8 +7664,49 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let _note = Timer::new(Metric::NoteWritten);
                         self.note_written(root, pso.binding.as_ref());
                     }
+                    let disc = if discarded.is_empty() {
+                        (0u8, false)
+                    } else {
+                        match c {
+                            Cmd::Draw { targets, .. } => {
+                                let mut color_mask = 0u8;
+                                for (i, t) in targets.color.iter().enumerate() {
+                                    if let Some(pos) = discarded.iter().position(|d| Rc::ptr_eq(d, t)) {
+                                        discarded.swap_remove(pos);
+                                        if i < 8 {
+                                            color_mask |= 1u8 << i;
+                                        }
+                                    }
+                                }
+                                let depth = targets.depth.as_ref().is_some_and(|t| {
+                                    if let Some(pos) = discarded.iter().position(|d| Rc::ptr_eq(d, t)) {
+                                        discarded.swap_remove(pos);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                                (color_mask, depth)
+                            }
+                            Cmd::Clear { color, depth, .. } => {
+                                if let Some((t, _)) = color {
+                                    discarded.retain(|d| !Rc::ptr_eq(d, t));
+                                }
+                                if let Some((t, _, _)) = depth {
+                                    discarded.retain(|d| !Rc::ptr_eq(d, t));
+                                }
+                                (0u8, false)
+                            }
+                            Cmd::CopyTexture { dst, .. } | Cmd::CopyBufferToTexture { dst, .. } => {
+                                discarded.retain(|d| !Rc::ptr_eq(d, dst));
+                                (0u8, false)
+                            }
+                            _ => (0u8, false),
+                        }
+                    };
                     arena.prep.cut.push(dropped.drain(..).any(|d| !same(d, c)));
                     arena.prep.cmd_barriers.push(std::mem::take(&mut pending_barrier));
+                    cmd_discards.push(disc);
                     let prep_idx = arena.prep.preps.len();
                     let has_count = p.count.is_some();
                     cmds.push(c);
@@ -7611,6 +7725,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         Ok(record) => {
                             arena.prep.cut.push(false);
                             arena.prep.cmd_barriers.push(BarrierBefore::None);
+                            cmd_discards.push((0u8, false));
                             cmds.push(c);
                             arena.prep.slots.push(PrepSlot::record(prep_idx, record));
                             arena.prep.prep_uses[prep_idx] += 1;
@@ -7700,6 +7815,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Ok(mut p) => {
                     arena.prep.cut.push(dropped.drain(..).any(|d| !same(d, c)));
                     arena.prep.cmd_barriers.push(std::mem::take(&mut pending_barrier));
+                    cmd_discards.push((0u8, false));
                     let prep_idx = arena.prep.preps.len();
                     cmds.push(c);
                     arena.prep.slots.push(PrepSlot::base(prep_idx));
@@ -8084,6 +8200,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             }),
                             draws: Vec::new(),
                             barrier_before: cmd_barriers[*k].is_set(),
+                            discard_color_mask: 0,
+                            discard_depth: false,
                         })
                     }
                     _ => unreachable!(),
@@ -8202,6 +8320,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             count: entry.count(prep.count.as_ref()),
                         });
                     }
+                    let (discard_color_mask, discard_depth) = cmd_discards[*a];
                     Pass::Render(RenderPass {
                         color: color_targets,
                         depth: depth.as_ref().map(|t| DepthTarget {
@@ -8211,6 +8330,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }),
                         draws,
                         barrier_before: cmd_barriers[*a].is_set(),
+                        discard_color_mask,
+                        discard_depth,
                     })
                 }
             });

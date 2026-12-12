@@ -1304,6 +1304,8 @@ mod tests {
                 depth: None,
                 draws: make_draws(),
                 barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
             }),
             Pass::Blit(vec![BlitOp::CopyTextureToBuffer {
                 src: &rt_par,
@@ -1342,6 +1344,8 @@ mod tests {
                 depth: None,
                 draws: all_ser,
                 barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
             }),
             Pass::Render(RenderPass {
                 color: vec![ColorTarget {
@@ -1351,6 +1355,8 @@ mod tests {
                 depth: None,
                 draws: second_half,
                 barrier_before: false,
+                discard_color_mask: 0,
+                discard_depth: false,
             }),
             Pass::Blit(vec![BlitOp::CopyTextureToBuffer {
                 src: &rt_ser,

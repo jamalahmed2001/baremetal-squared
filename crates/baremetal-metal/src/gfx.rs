@@ -6886,6 +6886,8 @@ impl Metal {
                 depth: None,
                 draws: vec![],
                 barrier_before: true,
+                discard_color_mask: 0,
+                discard_depth: false,
             },
             set_on_queue,
             order,
@@ -8383,6 +8385,8 @@ mod render_target_tests {
                 count: None,
             }).collect(),
             barrier_before: true,
+            discard_color_mask: 0,
+            discard_depth: false,
         })];
         metal.submit_passes(&queue, &PassSubmission {
             passes: &passes,

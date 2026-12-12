@@ -18,7 +18,7 @@
 use super::host::NativeHost;
 use super::list::{Binding, ComputePso, NativeList};
 use super::memory::PoolTable;
-use crate::hold::{Held, HoldKind, Item, ValueWait, World};
+use crate::hold::{CoalescedWorld, Held, HoldKind, Item, ValueWait};
 use baremetal_core::fast_hash::{HashMap, HashSet};
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -1785,26 +1785,45 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
         let trace_heap = super::textures::bake::tracing_heap_draws();
         #[cfg(target_os = "macos")]
         let mut executed: Vec<Vec<Rc<NativeList<B>>>> = Vec::new();
+        let actions_cell = std::cell::RefCell::new(std::mem::take(actions));
+        let queues_cell = std::cell::RefCell::new(std::mem::take(queues));
+        let can_attach_signal = |queue: usize, token: usize| -> bool {
+            let acts = actions_cell.borrow();
+            let Some(QueuedAction::Signal(q_key, q_action, _, _)) = acts.get(&token) else {
+                return false;
+            };
+            if *q_key != queue {
+                return false;
+            }
+            let qs = queues_cell.borrow();
+            qs.get(&queue).is_some_and(|q| Rc::ptr_eq(q, q_action))
+        };
         let mut execute_piece = |queue: usize,
                                  lists: Vec<Rc<NativeList<B>>>,
-                                 mut gpu_waits: Vec<(Rc<B::Fence>, u64)>| {
-            stats.pieces += 1;
+                                 mut gpu_waits: Vec<(Rc<B::Fence>, u64)>,
+                                 attached_tokens: &[usize]| -> bool {
+            if !lists.is_empty() {
+                stats.pieces += 1;
+            }
             // A queue the title released while its work was held, or one that could not be made
             // when the work came, is made now: dropped, the work lost its value writes (#532).
-            let q = match queues.get(&queue) {
-                Some(q) => q.clone(),
-                None => match (handles.queue)(&host.backend, queue) {
-                    Ok(q) => queues.entry(queue).or_insert(Rc::new(q)).clone(),
-                    Err(e) => {
-                        // Never reaches the GPU: paid on the CPU, as a submission that never
-                        // committed is (`NativeHost::execute`).
-                        let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
-                        let paid = host.pay_fills_on_cpu(&refs);
-                        stats.refused += 1;
-                        tracing::warn!(error = %e, paid, "title work has no backend queue; its value writes were paid on the CPU");
-                        return;
-                    }
-                },
+            let q = {
+                let mut qs = queues_cell.borrow_mut();
+                match qs.get(&queue) {
+                    Some(q) => q.clone(),
+                    None => match (handles.queue)(&host.backend, queue) {
+                        Ok(q) => qs.entry(queue).or_insert(Rc::new(q)).clone(),
+                        Err(e) => {
+                            // Never reaches the GPU: paid on the CPU, as a submission that never
+                            // committed is (`NativeHost::execute`).
+                            let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
+                            let paid = host.pay_fills_on_cpu(&refs);
+                            stats.refused += 1;
+                            tracing::warn!(error = %e, paid, "title work has no backend queue; its value writes were paid on the CPU");
+                            return false;
+                        }
+                    },
+                }
             };
             normalize_gpu_waits(&host.backend, &mut gpu_waits);
             if let Some(first) = lists.first()
@@ -1826,9 +1845,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             let wait_refs: Vec<(&Rc<B::Fence>, u64)> =
                 gpu_waits.iter().map(|(f, v)| (f, *v)).collect();
             let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
-            let track_epochs = *cold_heap_evict && budget.limit > 0;
+            let track_epochs = !refs.is_empty() && *cold_heap_evict && budget.limit > 0;
             let executed_named = track_epochs.then(|| host.resources_named(refs.iter().copied()));
-            let ours = back.next(host, queue);
+            let ours = if refs.is_empty() {
+                None
+            } else {
+                back.next(host, queue)
+            };
             let epoch_sig = if track_epochs {
                 let entry = match queue_fences.entry(queue) {
                     std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
@@ -1843,7 +1866,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             } else {
                 None
             };
-            let trailing_writes = if error_safe {
+            let trailing_writes = if !refs.is_empty() && error_safe {
                 extract_trailing_value_writes(&refs)
             } else {
                 Vec::new()
@@ -1868,138 +1891,204 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             } else {
                 None
             };
-            let mut signals: Vec<(&B::Fence, u64)> = ours.iter().map(|(f, v)| (&**f, *v)).collect();
+            let attached_owned: Vec<(usize, Rc<B::Fence>, u64)> = {
+                let acts = actions_cell.borrow();
+                attached_tokens
+                    .iter()
+                    .filter_map(|&tok| match acts.get(&tok) {
+                        Some(QueuedAction::Signal(_, _, f, v)) => Some((tok, f.clone(), *v)),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let mut signals: Vec<(&B::Fence, u64)> = Vec::with_capacity(
+                usize::from(ours.is_some())
+                    + usize::from(epoch_sig.is_some())
+                    + usize::from(value_sig.is_some())
+                    + attached_owned.len(),
+            );
+            if let Some((f, v)) = &ours {
+                signals.push((&**f, *v));
+            }
             if let Some((f, v)) = &epoch_sig {
                 signals.push((&**f, *v));
             }
             if let Some((f, v)) = &value_sig {
                 signals.push((&**f, *v));
             }
+            for (_, f, v) in &attached_owned {
+                signals.push((&**f, *v));
+            }
             match host.execute(&q, &refs, &wait_refs, &signals) {
                 Ok(()) => {
-                    back.submitted(host, textures, ours);
-                    if error_safe {
-                        let mut l = lower.borrow_mut();
-                        l.committed_value_writes
-                            .retain(|w| host.backend.completed(&w.fence) < w.fence_value);
-                        // Any Fill/Copy in this piece overlapping an earlier in-flight value write
-                        // marks that earlier write ambiguous, EXCEPT when this piece is a clean
-                        // strictly-monotonic same-queue `WriteValue` to the exact same slot.
-                        if !l.committed_value_writes.is_empty() {
-                            for list in &refs {
-                                for (dst, len) in list_write_ranges(list) {
-                                    for cw in &mut l.committed_value_writes {
-                                        if ranges_overlap(cw.address, u64::from(cw.bytes), dst, len) {
-                                            let covered_by_mono = (len == 1
-                                                || (dst == cw.address && len == u64::from(cw.bytes)))
-                                                && Rc::ptr_eq(&cw.producer_queue, &q)
-                                                && trailing_writes.iter().any(|&(wa, wb, wv, wa_amb)| {
-                                                    !wa_amb
-                                                        && wa == cw.address
-                                                        && wb == cw.bytes
-                                                        && wv > cw.value
-                                                        && dst >= wa
-                                                        && dst < wa.saturating_add(u64::from(wb))
-                                                });
-                                            if !covered_by_mono {
-                                                cw.ambiguous = true;
+                    if !refs.is_empty() {
+                        back.submitted(host, textures, ours);
+                        if error_safe {
+                            let mut l = lower.borrow_mut();
+                            l.committed_value_writes
+                                .retain(|w| host.backend.completed(&w.fence) < w.fence_value);
+                            // Any Fill/Copy in this piece overlapping an earlier in-flight value write
+                            // marks that earlier write ambiguous, EXCEPT when this piece is a clean
+                            // strictly-monotonic same-queue `WriteValue` to the exact same slot.
+                            if !l.committed_value_writes.is_empty() {
+                                for list in &refs {
+                                    for (dst, len) in list_write_ranges(list) {
+                                        for cw in &mut l.committed_value_writes {
+                                            if ranges_overlap(cw.address, u64::from(cw.bytes), dst, len) {
+                                                let covered_by_mono = (len == 1
+                                                    || (dst == cw.address && len == u64::from(cw.bytes)))
+                                                    && Rc::ptr_eq(&cw.producer_queue, &q)
+                                                    && trailing_writes.iter().any(|&(wa, wb, wv, wa_amb)| {
+                                                        !wa_amb
+                                                            && wa == cw.address
+                                                            && wb == cw.bytes
+                                                            && wv > cw.value
+                                                            && dst >= wa
+                                                            && dst < wa.saturating_add(u64::from(wb))
+                                                    });
+                                                if !covered_by_mono {
+                                                    cw.ambiguous = true;
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
-                        if let Some((vf, seq)) = value_sig {
-                            let producer_commit_seq =
-                                host.backend.queue_commit_progress(&q).map(|(c, _)| c);
-                            for ((address, bytes, value, write_ambig), observed_at_commit) in
-                                trailing_writes.into_iter().zip(pre_commit_observed)
-                            {
-                                let mut overlaps_existing = false;
-                                let mut monotonic_chain = false;
-                                for cw in &mut l.committed_value_writes {
-                                    if ranges_overlap(
-                                        cw.address,
-                                        u64::from(cw.bytes),
-                                        address,
-                                        u64::from(bytes),
-                                    ) {
-                                        if !write_ambig
-                                            && !cw.ambiguous
-                                            && cw.address == address
-                                            && cw.bytes == bytes
-                                            && Rc::ptr_eq(&cw.producer_queue, &q)
-                                            && value > cw.value
-                                        {
-                                            cw.monotonic_chain = true;
-                                            monotonic_chain = true;
-                                        } else {
-                                            cw.ambiguous = true;
-                                            overlaps_existing = true;
+                            if let Some((vf, seq)) = value_sig {
+                                let producer_commit_seq =
+                                    host.backend.queue_commit_progress(&q).map(|(c, _)| c);
+                                for ((address, bytes, value, write_ambig), observed_at_commit) in
+                                    trailing_writes.into_iter().zip(pre_commit_observed)
+                                {
+                                    let mut overlaps_existing = false;
+                                    let mut monotonic_chain = false;
+                                    for cw in &mut l.committed_value_writes {
+                                        if ranges_overlap(
+                                            cw.address,
+                                            u64::from(cw.bytes),
+                                            address,
+                                            u64::from(bytes),
+                                        ) {
+                                            if !write_ambig
+                                                && !cw.ambiguous
+                                                && cw.address == address
+                                                && cw.bytes == bytes
+                                                && Rc::ptr_eq(&cw.producer_queue, &q)
+                                                && value > cw.value
+                                            {
+                                                cw.monotonic_chain = true;
+                                                monotonic_chain = true;
+                                            } else {
+                                                cw.ambiguous = true;
+                                                overlaps_existing = true;
+                                            }
                                         }
                                     }
+                                    l.committed_value_writes.push(CommittedValueWrite {
+                                        address,
+                                        bytes,
+                                        value,
+                                        observed_at_commit,
+                                        producer_queue_id: queue,
+                                        producer_queue: q.clone(),
+                                        producer_commit_seq,
+                                        fence: vf.clone(),
+                                        fence_value: seq,
+                                        ambiguous: write_ambig || overlaps_existing,
+                                        monotonic_chain,
+                                    });
                                 }
-                                l.committed_value_writes.push(CommittedValueWrite {
-                                    address,
-                                    bytes,
-                                    value,
-                                    observed_at_commit,
-                                    producer_queue_id: queue,
-                                    producer_queue: q.clone(),
-                                    producer_commit_seq,
-                                    fence: vf.clone(),
-                                    fence_value: seq,
-                                    ambiguous: write_ambig || overlaps_existing,
-                                    monotonic_chain,
-                                });
                             }
                         }
-                    }
-                    if let Some(named) = executed_named {
-                        *gpu_epoch += 1;
-                        let epoch = *gpu_epoch;
-                        let serial = budget.serial;
-                        for key in named {
-                            let owner = copies_of.get(&key).map_or(key, |&(o, _)| o);
-                            if let Some(t) = textures.get_mut(&owner) {
-                                t.used = serial;
-                                t.last_named_epoch = epoch;
-                            }
-                        }
-                        if !queue_fences.is_empty() {
-                            while let Some((_, fences)) = pending_epochs.front() {
-                                if !fences.iter().all(|(f, v)| host.backend.completed(f) >= *v) {
-                                    break;
+                        if let Some(named) = executed_named {
+                            *gpu_epoch += 1;
+                            let epoch = *gpu_epoch;
+                            let serial = budget.serial;
+                            for key in named {
+                                let owner = copies_of.get(&key).map_or(key, |&(o, _)| o);
+                                if let Some(t) = textures.get_mut(&owner) {
+                                    t.used = serial;
+                                    t.last_named_epoch = epoch;
                                 }
-                                let (e, _) = pending_epochs.pop_front().expect("front exists");
-                                *retired_epoch = (*retired_epoch).max(e);
                             }
-                            if pending_epochs.len() >= 256 {
-                                pending_epochs.pop_front();
+                            if !queue_fences.is_empty() {
+                                while let Some((_, fences)) = pending_epochs.front() {
+                                    if !fences.iter().all(|(f, v)| host.backend.completed(f) >= *v) {
+                                        break;
+                                    }
+                                    let (e, _) = pending_epochs.pop_front().expect("front exists");
+                                    *retired_epoch = (*retired_epoch).max(e);
+                                }
+                                if pending_epochs.len() >= 256 {
+                                    pending_epochs.pop_front();
+                                }
+                                pending_epochs
+                                    .push_back((epoch, queue_fences.values().cloned().collect()));
                             }
-                            pending_epochs
-                                .push_back((epoch, queue_fences.values().cloned().collect()));
+                        }
+                        #[cfg(target_os = "macos")]
+                        if trace_heap {
+                            executed.push(lists);
                         }
                     }
-                    #[cfg(target_os = "macos")]
-                    if trace_heap {
-                        executed.push(lists);
+                    if !attached_owned.is_empty() {
+                        let producer_commit_seq =
+                            host.backend.queue_commit_progress(&q).map(|(c, _)| c);
+                        let mut l = lower.borrow_mut();
+                        let mut acts = actions_cell.borrow_mut();
+                        for (tok, f, value) in &attached_owned {
+                            let ptr = Rc::as_ptr(f) as usize;
+                            let weak = Rc::downgrade(f);
+                            if l.committed_signals
+                                .get(&ptr)
+                                .is_some_and(|s| s.fence.ptr_eq(&weak) && *value < s.value)
+                            {
+                                l.committed_signals.remove(&ptr);
+                                for waits in l.pending_gpu_waits.values_mut() {
+                                    waits.retain(|(wf, wv)| !Rc::ptr_eq(wf, f) || *value >= *wv);
+                                }
+                                l.pending_gpu_waits.retain(|_, waits| !waits.is_empty());
+                            } else {
+                                l.committed_signals.insert(
+                                    ptr,
+                                    CommittedSignal {
+                                        fence: weak,
+                                        producer_queue: q.clone(),
+                                        producer_commit_seq,
+                                        value: *value,
+                                    },
+                                );
+                            }
+                            if let Some(items) = l.queue_items.get_mut(&queue) {
+                                items.retain(|it| *it != QueueItem::Action(*tok));
+                            }
+                            acts.remove(tok);
+                        }
                     }
+                    true
                 }
                 Err(e) => {
-                    host.take_written();
-                    stats.refused += 1;
-                    tracing::warn!(error = %e, "a piece of title work was refused");
-                    if let Some((f, v)) = &epoch_sig {
-                        host.backend.signal(f, *v);
+                    if refs.is_empty() {
+                        if !gpu_waits.is_empty() {
+                            lower.borrow_mut().pending_gpu_waits.insert(queue, gpu_waits);
+                        }
+                        tracing::warn!(error = %e, "a held fence signal batch was not queued; retaining it for retry");
+                    } else {
+                        host.take_written();
+                        stats.refused += 1;
+                        tracing::warn!(error = %e, "a piece of title work was refused");
+                        if let Some((f, v)) = &epoch_sig {
+                            host.backend.signal(f, *v);
+                        }
+                        if let Some((f, v)) = &value_sig {
+                            host.backend.signal(f, *v);
+                        }
                     }
-                    if let Some((f, v)) = &value_sig {
-                        host.backend.signal(f, *v);
-                    }
+                    false
                 }
             }
         };
-        let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>| {
+        let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>, attached_tokens: &[usize]| -> bool {
             let mut cur_waits: Vec<(Rc<B::Fence>, u64)>;
             let mut per_seg_waits: Vec<(Rc<NativeList<B>>, Vec<(Rc<B::Fence>, u64)>)> =
                 Vec::with_capacity(lists.len());
@@ -2038,6 +2127,9 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                     per_seg_waits.push((seg, seg_gpu_waits));
                 }
             }
+            if per_seg_waits.is_empty() {
+                return execute_piece(queue, Vec::new(), cur_waits, attached_tokens);
+            }
             // Split the piece at any later segment that carries lowered GPU waits or per-list
             // ordered HW-RT build batches so earlier dispatches (skinning / instance updates)
             // land before BLAS/TLAS builds and later RTGI dispatches see the fresh structures.
@@ -2048,102 +2140,118 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 {
                     let piece = std::mem::take(&mut cur_lists);
                     let waits = std::mem::take(&mut cur_waits);
-                    execute_piece(queue, piece, waits);
+                    let _ = execute_piece(queue, piece, waits, &[]);
                 }
                 cur_waits.extend(seg_waits);
                 cur_lists.push(seg);
             }
-            if !cur_lists.is_empty() {
-                execute_piece(queue, cur_lists, cur_waits);
-            }
+            execute_piece(queue, cur_lists, cur_waits, attached_tokens)
         };
         let mut signal = |n: usize, _: u64| {
-            match actions.get(&n) {
-                Some(QueuedAction::Signal(q_key, q, f, value)) => {
-                    let mut gpu_waits = lower
-                        .borrow_mut()
-                        .pending_gpu_waits
-                        .remove(q_key)
-                        .unwrap_or_default();
-                    normalize_gpu_waits(&host.backend, &mut gpu_waits);
-                    let wait_refs: Vec<(&Rc<B::Fence>, u64)> =
-                        gpu_waits.iter().map(|(wf, wv)| (wf, *wv)).collect();
-                    if let Err(e) = host.execute(q, &[], &wait_refs, &[(&**f, *value)]) {
-                        if !gpu_waits.is_empty() {
-                            lower.borrow_mut().pending_gpu_waits.insert(*q_key, gpu_waits);
-                        }
-                        tracing::warn!(error = %e, "a held fence signal was not queued; retaining it for retry");
-                        return false;
-                    }
-                    let mut l = lower.borrow_mut();
-                    let ptr = Rc::as_ptr(f) as usize;
-                    let weak = Rc::downgrade(f);
-                    if l.committed_signals
-                        .get(&ptr)
-                        .is_some_and(|s| s.fence.ptr_eq(&weak) && *value < s.value)
-                    {
-                        // A GPU rewind invalidates the earlier higher committed signal and any
-                        // queued GPU wait above the rewound value.
-                        l.committed_signals.remove(&ptr);
-                        for waits in l.pending_gpu_waits.values_mut() {
-                            waits.retain(|(wf, wv)| !Rc::ptr_eq(wf, f) || *value >= *wv);
-                        }
-                        l.pending_gpu_waits.retain(|_, waits| !waits.is_empty());
-                    } else {
-                        let producer_commit_seq =
-                            host.backend.queue_commit_progress(q).map(|(c, _)| c);
-                        l.committed_signals.insert(
-                            ptr,
-                            CommittedSignal {
-                                fence: weak,
-                                producer_queue: q.clone(),
-                                producer_commit_seq,
-                                value: *value,
-                            },
-                        );
-                    }
-                    if let Some(items) = l.queue_items.get_mut(q_key) {
-                        items.retain(|it| *it != QueueItem::Action(n));
-                    }
-                }
-                Some(QueuedAction::Present(q_key, queue, surface, planes)) => {
-                    let mut gpu_waits = lower
-                        .borrow_mut()
-                        .pending_gpu_waits
-                        .remove(q_key)
-                        .unwrap_or_default();
-                    normalize_gpu_waits(&host.backend, &mut gpu_waits);
-                    if !gpu_waits.is_empty() {
+            let ok = {
+                let acts = actions_cell.borrow();
+                match acts.get(&n) {
+                    Some(QueuedAction::Signal(q_key, q, f, value)) => {
+                        let mut gpu_waits = lower
+                            .borrow_mut()
+                            .pending_gpu_waits
+                            .remove(q_key)
+                            .unwrap_or_default();
+                        normalize_gpu_waits(&host.backend, &mut gpu_waits);
                         let wait_refs: Vec<(&Rc<B::Fence>, u64)> =
                             gpu_waits.iter().map(|(wf, wv)| (wf, *wv)).collect();
-                        if let Err(e) = host.execute(queue, &[], &wait_refs, &[]) {
-                            lower.borrow_mut().pending_gpu_waits.insert(*q_key, gpu_waits);
-                            tracing::warn!(error = %e, "a held present wait was not queued; retaining it for retry");
-                            return false;
+                        if let Err(e) = host.execute(q, &[], &wait_refs, &[(&**f, *value)]) {
+                            if !gpu_waits.is_empty() {
+                                lower.borrow_mut().pending_gpu_waits.insert(*q_key, gpu_waits);
+                            }
+                            tracing::warn!(error = %e, "a held fence signal was not queued; retaining it for retry");
+                            false
+                        } else {
+                            let mut l = lower.borrow_mut();
+                            let ptr = Rc::as_ptr(f) as usize;
+                            let weak = Rc::downgrade(f);
+                            if l.committed_signals
+                                .get(&ptr)
+                                .is_some_and(|s| s.fence.ptr_eq(&weak) && *value < s.value)
+                            {
+                                // A GPU rewind invalidates the earlier higher committed signal and any
+                                // queued GPU wait above the rewound value.
+                                l.committed_signals.remove(&ptr);
+                                for waits in l.pending_gpu_waits.values_mut() {
+                                    waits.retain(|(wf, wv)| !Rc::ptr_eq(wf, f) || *value >= *wv);
+                                }
+                                l.pending_gpu_waits.retain(|_, waits| !waits.is_empty());
+                            } else {
+                                let producer_commit_seq =
+                                    host.backend.queue_commit_progress(q).map(|(c, _)| c);
+                                l.committed_signals.insert(
+                                    ptr,
+                                    CommittedSignal {
+                                        fence: weak,
+                                        producer_queue: q.clone(),
+                                        producer_commit_seq,
+                                        value: *value,
+                                    },
+                                );
+                            }
+                            if let Some(items) = l.queue_items.get_mut(q_key) {
+                                items.retain(|it| *it != QueueItem::Action(n));
+                            }
+                            true
                         }
                     }
-                    let planes: Vec<&B::Texture> = planes.iter().map(|t| &**t).collect();
-                    match host.backend.try_present(queue, surface, &planes) {
-                        Ok(false) => return false,
-                        Ok(true) => {}
-                        Err(e) => tracing::warn!(error = %e, "a held present was not queued"),
+                    Some(QueuedAction::Present(q_key, queue, surface, planes)) => {
+                        let mut gpu_waits = lower
+                            .borrow_mut()
+                            .pending_gpu_waits
+                            .remove(q_key)
+                            .unwrap_or_default();
+                        normalize_gpu_waits(&host.backend, &mut gpu_waits);
+                        if !gpu_waits.is_empty() {
+                            let wait_refs: Vec<(&Rc<B::Fence>, u64)> =
+                                gpu_waits.iter().map(|(wf, wv)| (wf, *wv)).collect();
+                            if let Err(e) = host.execute(queue, &[], &wait_refs, &[]) {
+                                lower.borrow_mut().pending_gpu_waits.insert(*q_key, gpu_waits);
+                                tracing::warn!(error = %e, "a held present wait was not queued; retaining it for retry");
+                                return false;
+                            }
+                        }
+                        let planes: Vec<&B::Texture> = planes.iter().map(|t| &**t).collect();
+                        match host.backend.try_present(queue, surface, &planes) {
+                            Ok(false) => false,
+                            Ok(true) => {
+                                if let Some(items) = lower.borrow_mut().queue_items.get_mut(q_key) {
+                                    items.retain(|it| *it != QueueItem::Action(n));
+                                }
+                                true
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "a held present was not queued");
+                                if let Some(items) = lower.borrow_mut().queue_items.get_mut(q_key) {
+                                    items.retain(|it| *it != QueueItem::Action(n));
+                                }
+                                true
+                            }
+                        }
                     }
-                    if let Some(items) = lower.borrow_mut().queue_items.get_mut(q_key) {
-                        items.retain(|it| *it != QueueItem::Action(n));
-                    }
+                    Some(QueuedAction::Unmade(..)) => false,
+                    None => true,
                 }
-                Some(QueuedAction::Unmade(..)) => return false,
-                None => {}
+            };
+            if ok {
+                actions_cell.borrow_mut().remove(&n);
             }
-            actions.remove(&n);
-            true
+            ok
         };
-        let done = held.pump(&mut World {
+        let done = held.pump_coalesced(&mut CoalescedWorld {
             read: &pump_read,
             fence: &fence,
+            can_attach_signal: &can_attach_signal,
             run: &mut run,
             signal: &mut signal,
         });
+        *actions = actions_cell.into_inner();
+        *queues = queues_cell.into_inner();
         stats.waited += done.waited.len() as u64;
         #[cfg(target_os = "macos")]
         for (_, kind, held_for) in &done.released {

@@ -2844,6 +2844,8 @@ pub struct NativeList<B: GraphicsBackend> {
     pub(super) value_writes: Vec<(u64, u8, u64)>,
     /// Per-list ordered HW-RT build/refit/copy batch IDs to run right before this segment.
     pub(super) hw_rt_before: Vec<u64>,
+    /// Whole-resource `DiscardResource` marks at command boundary `cmds.len()` (`BAREMETAL_DISCARD_DONTCARE`).
+    pub(super) discard_marks: Vec<(usize, Rc<B::Texture>)>,
     #[cfg(target_os = "macos")]
     heap_work: std::cell::Cell<Option<bool>>,
     state: State<B>,
@@ -2863,6 +2865,7 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
             notes: Vec::new(),
             value_writes: Vec::new(),
             hw_rt_before: Vec::new(),
+            discard_marks: Vec::new(),
             #[cfg(target_os = "macos")]
             heap_work: std::cell::Cell::new(None),
             state: State {
@@ -3112,6 +3115,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         self.cmds.clear();
         self.notes.clear();
         self.value_writes.clear();
+        self.discard_marks.clear();
         #[cfg(target_os = "macos")]
         self.heap_work.set(None);
         self.state.compute = None;
@@ -3172,6 +3176,7 @@ impl<B: GraphicsBackend> NativeList<B> {
             notes: std::mem::take(&mut self.notes),
             value_writes: std::mem::take(&mut self.value_writes),
             hw_rt_before: std::mem::take(&mut self.hw_rt_before),
+            discard_marks: std::mem::take(&mut self.discard_marks),
             ..NativeList::default()
         }
     }
@@ -3183,8 +3188,15 @@ impl<B: GraphicsBackend> NativeList<B> {
             notes: self.notes.clone(),
             value_writes: self.value_writes.clone(),
             hw_rt_before: self.hw_rt_before.clone(),
+            discard_marks: self.discard_marks.clone(),
             ..NativeList::default()
         }
+    }
+
+    /// `DiscardResource(resource, NULL)`: next render-pass attachment load of `tex` may use
+    /// `MTLLoadAction::DontCare` when `BAREMETAL_DISCARD_DONTCARE=1` and no intervening write occurs.
+    pub fn discard_resource(&mut self, tex: &Rc<B::Texture>) {
+        self.discard_marks.push((self.cmds.len(), tex.clone()));
     }
 
     /// A write of `value`'s low `bytes` (little endian) at title address `at`, in order with the

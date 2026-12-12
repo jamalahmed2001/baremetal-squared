@@ -98,6 +98,8 @@ fn triangle_direct_and_indirect(amplified: bool) {
                 depth: None,
                 draws: vec![draw],
                 barrier_before: true,
+                discard_color_mask: 0,
+                discard_depth: false,
             }));
             let q = m.create_queue().unwrap();
             m.make_resident(&q, &[&arena.buf]).unwrap();
@@ -177,6 +179,8 @@ fn submit_mesh<'a>(
         depth: None,
         draws: vec![draw],
         barrier_before: true,
+        discard_color_mask: 0,
+        discard_depth: false,
     }));
     let f = m.create_fence(0).unwrap();
     m.submit_passes(

@@ -908,6 +908,10 @@ pub struct RenderPass<'a, B: GraphicsBackend + ?Sized> {
     pub draws: Vec<Draw<'a, B>>,
     /// True when the title recorded a barrier or pipeline sync before this pass.
     pub barrier_before: bool,
+    /// Bit `i` is set when `DiscardResource(color[i], NULL)` preceded this pass with no intervening write.
+    pub discard_color_mask: u8,
+    /// True when `DiscardResource(depth, NULL)` preceded this pass with no intervening write.
+    pub discard_depth: bool,
 }
 
 /// Signed view-relative bounds, with exclusive right and bottom edges.
