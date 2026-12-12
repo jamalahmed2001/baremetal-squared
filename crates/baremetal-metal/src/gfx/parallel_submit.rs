@@ -700,7 +700,9 @@ pub(super) fn encode_and_commit_chunk(
                         }
                     }
                 }
-                encode_render_worker(shared, ctx, cb, rp, fc, &merged_tail, order_ref)
+                let drop_color_store = opt_cb_stores_enabled()
+                    && adjacent_clear_kills_color_store(rp, passes.get(n + consumed).filter(|_| n + consumed < range.end));
+                encode_render_worker(shared, ctx, cb, rp, fc, &merged_tail, drop_color_store, order_ref)
             }
             Pass::Blit(ops) => {
                 let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);
@@ -1411,6 +1413,36 @@ fn merge_render_passes_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_MERGE_RENDER_PASSES").as_deref() == Ok("1"))
 }
 
+fn opt_cb_stores_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_OPT_CB_STORES").as_deref() == Ok("1"))
+}
+
+/// Drops a sole 2D color attachment's store (`MTLStoreAction::DontCare`) when the immediately
+/// following pass is a whole clear of that exact same texture with no depth/stencil or barrier.
+fn adjacent_clear_kills_color_store(
+    rp: &RenderPass<'_, Metal>,
+    next: Option<&Pass<'_, Metal>>,
+) -> bool {
+    let Some(Pass::Render(next)) = next else {
+        return false;
+    };
+    if rp.color.len() != 1
+        || rp.depth.is_some()
+        || next.barrier_before
+        || next.color.len() != 1
+        || next.depth.is_some()
+        || next.color[0].clear.is_none()
+    {
+        return false;
+    }
+    let ct = &rp.color[0].texture.tex;
+    tex_ptr(rp.color[0].texture) == tex_ptr(next.color[0].texture)
+        && ct.textureType() == objc2_metal::MTLTextureType::Type2D
+        && ct.sampleCount() == 1
+        && next.draws.iter().all(|d| d.count.is_none() && d.indirect.is_none())
+}
+
 #[inline]
 fn tex_ptr(t: &Texture) -> *const ProtocolObject<dyn MTLTexture> {
     Retained::as_ptr(&t.tex)
@@ -1524,6 +1556,7 @@ fn encode_render_worker(
     rp: &RenderPass<'_, Metal>,
     folded_clear: Option<&RenderPass<'_, Metal>>,
     merged_tail: &[&RenderPass<'_, Metal>],
+    drop_color_store: bool,
     order: Ordering<'_>,
 ) -> Result<(), String> {
     let Some((desc, rt_size, targetless)) = prepare_render_pass_desc(shared.dev, rp, false)? else {
@@ -1531,6 +1564,14 @@ fn encode_render_worker(
     };
     if let Some(clear) = folded_clear {
         apply_folded_clear(&desc, clear, rp);
+    }
+    if drop_color_store && !rp.color.is_empty() {
+        // SAFETY: index 0 is valid when `!rp.color.is_empty()`.
+        unsafe {
+            desc.colorAttachments()
+                .objectAtIndexedSubscript(0)
+                .setStoreAction(MTLStoreAction::DontCare);
+        }
     }
     let (gates, records) = collect_render_gate_records(rp);
     let (gated, gate_fence) = if records.is_empty() {

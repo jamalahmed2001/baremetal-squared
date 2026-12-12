@@ -7916,7 +7916,12 @@ pub(crate) fn encode_render_draws_slice(
                     continue;
                 };
                 let [vertex_count, instance_count, first_vertex, first_instance] = args;
-                if vertex_count == 0 {
+                let min_v = match d.topology {
+                    Topology::Triangles | Topology::TriangleStrip => 3,
+                    Topology::Lines | Topology::LineStrip => 2,
+                    Topology::Points | Topology::Rectangles => 1,
+                };
+                if vertex_count < min_v || instance_count == 0 {
                     continue;
                 }
                 dp[..4].copy_from_slice(&args);
@@ -7944,6 +7949,14 @@ pub(crate) fn encode_render_draws_slice(
                 first_instance,
                 wide,
             } => {
+                let min_v = match d.topology {
+                    Topology::Triangles | Topology::TriangleStrip => 3,
+                    Topology::Lines | Topology::LineStrip => 2,
+                    Topology::Points | Topology::Rectangles => 1,
+                };
+                if index_count < min_v || instance_count == 0 {
+                    continue;
+                }
                 let Some((b, title)) = d.index_buffer else {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| {

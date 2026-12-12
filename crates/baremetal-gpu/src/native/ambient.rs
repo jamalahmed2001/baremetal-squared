@@ -192,26 +192,37 @@ impl Settings {
         // switch replaces each one. The registry's rule for the switch decides, as it does for
         // the pipeline selector (`pipeline::console_pipelines`), so both pick the same profile.
         let console = get("BAREMETAL_CONSOLE_PIPELINES");
-        let stream = !baremetal_core::switches::CONSOLE_PIPELINES
+        let stream_gfx = !baremetal_core::switches::CONSOLE_PIPELINES
             .on_for(console.as_deref().map(std::ffi::OsStr::new));
-        let pick = |console: &str, streamed: &str| {
-            Some(if stream { streamed } else { console }.to_owned())
+        // When `BAREMETAL_CONSOLE_COMPUTE=1` overrides compute pipelines independently of
+        // `BAREMETAL_CONSOLE_PIPELINES=0`, compute ambient passes match console hashes while
+        // the pixel sky pass follows graphics pipelines.
+        let stream_compute = match get("BAREMETAL_CONSOLE_COMPUTE").as_deref().map(str::trim) {
+            Some("1" | "on" | "true") => false,
+            Some("0" | "off" | "false") => true,
+            _ => stream_gfx,
+        };
+        let pick_compute = |console: &str, streamed: &str| {
+            Some(if stream_compute { streamed } else { console }.to_owned())
+        };
+        let pick_gfx = |console: &str, streamed: &str| {
+            Some(if stream_gfx { streamed } else { console }.to_owned())
         };
         let default_selector = |key: &str| match (mode, key) {
             ("1" | "estimate" | "warm", "BAREMETAL_AMBIENT_PASS") => {
-                pick("546300fd7f197dfe:5.22", "34fb51b8a0312e82:5.22")
+                pick_compute("546300fd7f197dfe:5.22", "34fb51b8a0312e82:5.22")
             }
             ("1" | "estimate" | "warm", "BAREMETAL_AMBIENT_REFLECT_PASS") => {
-                pick("2843d1ad7bad2a96:5.5", "6fad2980c2774c90:5.5")
+                pick_compute("2843d1ad7bad2a96:5.5", "6fad2980c2774c90:5.5")
             }
-            ("estimate", "BAREMETAL_AMBIENT_RADIANCE_PASS") if !stream => {
+            ("estimate", "BAREMETAL_AMBIENT_RADIANCE_PASS") if !stream_compute => {
                 Some("bbdaa9795ee289a6:5.2".to_owned())
             }
-            ("estimate", "BAREMETAL_AMBIENT_AIR_PASS") if !stream => {
+            ("estimate", "BAREMETAL_AMBIENT_AIR_PASS") if !stream_compute => {
                 Some("7642806bb14db28e:5.4".to_owned())
             }
             ("1" | "estimate" | "warm", "BAREMETAL_AMBIENT_SKY_PASS") => {
-                pick("816c71f1835ba589", "a7cfe758751c20aa")
+                pick_gfx("816c71f1835ba589", "a7cfe758751c20aa")
             }
             _ => None,
         };
@@ -695,6 +706,20 @@ mod tests {
             settings.role("compute", b"CS_CacheScreenSpaceRadiance", ""),
             None
         );
+    }
+
+    #[test]
+    fn settings_console_compute_override_uses_console_compute_and_stream_sky() {
+        let s = Settings::read(|key| match key {
+            "BAREMETAL_AMBIENT" => Some("1".into()),
+            "BAREMETAL_CONSOLE_PIPELINES" => Some("0".into()),
+            "BAREMETAL_CONSOLE_COMPUTE" => Some("1".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(s.resolve.as_ref().unwrap().hash, "546300fd7f197dfe");
+        assert_eq!(s.reflect.as_ref().unwrap().hash, "2843d1ad7bad2a96");
+        assert_eq!(s.sky_hash.as_deref(), Some("a7cfe758751c20aa"));
     }
 
     #[test]
