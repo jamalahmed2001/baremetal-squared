@@ -54,7 +54,7 @@ pub(crate) fn committed_past(mark: u64) -> bool {
 
 /// Blocks until all in-flight async encode jobs have pushed their `Flight`s and called `cb.commit()`.
 #[inline]
-pub(crate) fn drain() {
+pub fn drain() {
     if ASYNC_PENDING.load(AtomicOrdering::Acquire) == 0 {
         return;
     }
@@ -240,6 +240,11 @@ struct BundleIntern {
     heap_map: FastMap<usize, u32>,
     cp_map: FastMap<usize, u32>,
     rp_map: FastMap<usize, u32>,
+    last_buf: (usize, u32),
+    last_tex: (usize, u32),
+    last_heap: (usize, u32),
+    last_cp: (usize, u32),
+    last_rp: (usize, u32),
     buffers: Vec<Buffer>,
     textures: Vec<Texture>,
     heaps: Vec<Heap>,
@@ -258,6 +263,11 @@ impl BundleIntern {
             heap_map: FastMap::default(),
             cp_map: FastMap::default(),
             rp_map: FastMap::default(),
+            last_buf: (0, 0),
+            last_tex: (0, 0),
+            last_heap: (0, 0),
+            last_cp: (0, 0),
+            last_rp: (0, 0),
             buffers: Vec::with_capacity(64),
             textures: Vec::with_capacity(64),
             heaps: Vec::with_capacity(4),
@@ -308,36 +318,54 @@ impl BundleIntern {
     #[inline]
     fn buf(&mut self, b: &Buffer) -> u32 {
         let k = b as *const Buffer as usize;
-        if let Some(&i) = self.buf_map.get(&k) {
-            return i;
+        if k == self.last_buf.0 {
+            return self.last_buf.1;
         }
-        let i = self.buffers.len() as u32;
-        self.buffers.push(b.shallow_snapshot());
-        self.buf_map.insert(k, i);
+        let i = if let Some(&i) = self.buf_map.get(&k) {
+            i
+        } else {
+            let i = self.buffers.len() as u32;
+            self.buffers.push(b.shallow_snapshot());
+            self.buf_map.insert(k, i);
+            i
+        };
+        self.last_buf = (k, i);
         i
     }
 
     #[inline]
     fn tex(&mut self, t: &Texture) -> u32 {
         let k = t as *const Texture as usize;
-        if let Some(&i) = self.tex_map.get(&k) {
-            return i;
+        if k == self.last_tex.0 {
+            return self.last_tex.1;
         }
-        let i = self.textures.len() as u32;
-        self.textures.push(t.shallow_snapshot());
-        self.tex_map.insert(k, i);
+        let i = if let Some(&i) = self.tex_map.get(&k) {
+            i
+        } else {
+            let i = self.textures.len() as u32;
+            self.textures.push(t.shallow_snapshot());
+            self.tex_map.insert(k, i);
+            i
+        };
+        self.last_tex = (k, i);
         i
     }
 
     #[inline]
     fn heap(&mut self, h: &Heap) -> u32 {
         let k = h as *const Heap as usize;
-        if let Some(&i) = self.heap_map.get(&k) {
-            return i;
+        if k == self.last_heap.0 {
+            return self.last_heap.1;
         }
-        let i = self.heaps.len() as u32;
-        self.heaps.push(h.shallow_snapshot());
-        self.heap_map.insert(k, i);
+        let i = if let Some(&i) = self.heap_map.get(&k) {
+            i
+        } else {
+            let i = self.heaps.len() as u32;
+            self.heaps.push(h.shallow_snapshot());
+            self.heap_map.insert(k, i);
+            i
+        };
+        self.last_heap = (k, i);
         i
     }
 
@@ -352,24 +380,36 @@ impl BundleIntern {
     #[inline]
     fn compute_pipe(&mut self, p: &crate::metal::Pipeline) -> u32 {
         let k = p as *const crate::metal::Pipeline as usize;
-        if let Some(&i) = self.cp_map.get(&k) {
-            return i;
+        if k == self.last_cp.0 {
+            return self.last_cp.1;
         }
-        let i = self.compute_pipelines.len() as u32;
-        self.compute_pipelines.push(p.shallow_snapshot());
-        self.cp_map.insert(k, i);
+        let i = if let Some(&i) = self.cp_map.get(&k) {
+            i
+        } else {
+            let i = self.compute_pipelines.len() as u32;
+            self.compute_pipelines.push(p.shallow_snapshot());
+            self.cp_map.insert(k, i);
+            i
+        };
+        self.last_cp = (k, i);
         i
     }
 
     #[inline]
     fn render_pipe(&mut self, p: &RenderPipeline) -> u32 {
         let k = p as *const RenderPipeline as usize;
-        if let Some(&i) = self.rp_map.get(&k) {
-            return i;
+        if k == self.last_rp.0 {
+            return self.last_rp.1;
         }
-        let i = self.render_pipelines.len() as u32;
-        self.render_pipelines.push(p.shallow_snapshot());
-        self.rp_map.insert(k, i);
+        let i = if let Some(&i) = self.rp_map.get(&k) {
+            i
+        } else {
+            let i = self.render_pipelines.len() as u32;
+            self.render_pipelines.push(p.shallow_snapshot());
+            self.rp_map.insert(k, i);
+            i
+        };
+        self.last_rp = (k, i);
         i
     }
 }

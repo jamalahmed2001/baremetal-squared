@@ -3690,6 +3690,7 @@ pub(crate) fn present(queue: This, planes: &[This]) {
 }
 
 fn present_now(queue: usize, keys: &[usize]) {
+    baremetal_metal::gfx::async_encode::drain();
     fence_access::prepare_queue(queue);
     let mut prepared = prepare_deferred_offlock();
     let shown = with_title_draining_kind(Metric::HoldOther, &mut prepared, |t| {

@@ -13,7 +13,7 @@ use crate::resources::*;
 pub use crate::bvh_metal::{BvhMetalCache, Fallback as BvhMetalFallback};
 
 pub(crate) mod ambient;
-pub(crate) mod async_encode;
+pub mod async_encode;
 pub(crate) mod metalfx_check;
 pub mod metalfx_upscale;
 mod buffer_batch;

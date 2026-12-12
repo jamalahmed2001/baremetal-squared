@@ -179,21 +179,51 @@ impl Metal {
         &self,
         passes: &[Pass<'_, Metal>],
     ) -> Vec<Retained<ProtocolObject<dyn MTLResidencySet>>> {
-        let mut seen: Vec<*const Heap> = Vec::new();
-        let mut sets: Vec<Retained<ProtocolObject<dyn MTLResidencySet>>> = Vec::new();
+        let mut seen: Vec<*const Heap> = Vec::with_capacity(4);
+        let mut sets: Vec<Retained<ProtocolObject<dyn MTLResidencySet>>> = Vec::with_capacity(4);
+        let mut last_res: *const Heap = std::ptr::null();
+        let mut last_smp: *const Heap = std::ptr::null();
+        let mut visit = |h: &Heap| {
+            let ptr = h as *const Heap;
+            if !seen.contains(&ptr) {
+                self.use_heap_cb(h, &mut seen, |set| sets.push(set.retain()));
+            }
+        };
         for pass in passes {
             match pass {
                 Pass::Compute(dispatches) => {
                     for d in *dispatches {
-                        for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
-                            self.use_heap_cb(h, &mut seen, |set| sets.push(set.retain()));
+                        if let Some(h) = d.heaps.resource {
+                            let p = h as *const Heap;
+                            if p != last_res {
+                                last_res = p;
+                                visit(h);
+                            }
+                        }
+                        if let Some(h) = d.heaps.sampler {
+                            let p = h as *const Heap;
+                            if p != last_smp {
+                                last_smp = p;
+                                visit(h);
+                            }
                         }
                     }
                 }
                 Pass::Render(rp) => {
                     for d in &rp.draws {
-                        for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
-                            self.use_heap_cb(h, &mut seen, |set| sets.push(set.retain()));
+                        if let Some(h) = d.heaps.resource {
+                            let p = h as *const Heap;
+                            if p != last_res {
+                                last_res = p;
+                                visit(h);
+                            }
+                        }
+                        if let Some(h) = d.heaps.sampler {
+                            let p = h as *const Heap;
+                            if p != last_smp {
+                                last_smp = p;
+                                visit(h);
+                            }
                         }
                     }
                 }
