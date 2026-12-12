@@ -182,11 +182,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     pub(super) fn batch_tables(&self, lists: &[&NativeList<B>]) -> Check {
         let mut check = Check::default();
-        if self.guest_mode != PrepMode::Off || self.descriptor_batch == Mode::Off
+        if self.descriptor_batch == Mode::Off
             || !self.table_clean
             || super::super::descriptor_trace::on()
             || super::super::silent::on()
         {
+            return check;
+        }
+        if self.guest_mode != PrepMode::Off {
+            if self.guest_mode == PrepMode::On
+                && self.descriptor_batch == Mode::On
+                && self.quick_run.mode(false) == PrepMode::On
+            {
+                self.batch_tables_guest(lists, &mut check);
+            }
             return check;
         }
         #[cfg(target_os = "macos")]
@@ -302,6 +311,210 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         check
+    }
+
+    /// Batched submission-wide descriptor mirroring under `GUEST_DESCRIPTORS=1` (`Mode::On`):
+    /// unions all root-table spans per heap, runs `classify_changes_tiled_guest` and `run_quick_batch`
+    /// once per merged span, and certifies clean tables so per-draw `remirror_tables` skips them in O(1).
+    fn batch_tables_guest(&self, lists: &[&NativeList<B>], check: &mut Check) {
+        #[cfg(target_os = "macos")]
+        let _remirror = Timer::new(Metric::Remirror);
+        let dependencies = self.batch_dependencies();
+        let fast = if self.remirror_fast.is_off() {
+            mirror_cache::PrepMode::Off
+        } else {
+            self.remirror_fast.mode(false)
+        };
+        struct HeapBatch<'a, B: GraphicsBackend> {
+            identity: *const (),
+            heap: &'a NativeHeap<B>,
+            spans: Vec<Range<usize>>,
+            promote_all: bool,
+            promote_slots: Vec<usize>,
+        }
+        let mut heaps: Vec<HeapBatch<'_, B>> = Vec::new();
+        for cmd in lists.iter().flat_map(|list| &list.cmds) {
+            let (root, binding) = match cmd {
+                Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
+                Cmd::Draw {
+                    root,
+                    binding,
+                    targets,
+                    pso,
+                    ..
+                } if !targets.color.is_empty()
+                    || targets.depth.is_some()
+                    || self.backend.render_pipeline_targetless(pso) =>
+                {
+                    (root, binding.as_deref())
+                }
+                _ => continue,
+            };
+            let promote_typed = binding.is_some_and(|b| {
+                b.typed_buffers || b.ps.as_ref().is_some_and(|p| p.typed_buffers)
+            });
+            let typed_masks = if promote_typed {
+                binding.and_then(|b| match &b.ps {
+                    Some(ps) => super::super::list::combine_typed_buf_masks(b.typed_buf_masks, ps.typed_buf_masks),
+                    None => b.typed_buf_masks,
+                })
+            } else {
+                None
+            };
+            for (slot, r) in root.iter().enumerate() {
+                let Some(Root::Table(heap, first)) = r else {
+                    continue;
+                };
+                let span = Self::table_span(heap, slot, *first, binding);
+                if span.is_empty()
+                    || !self.quick_mirrors(heap)
+                    || matches!(heap.records.get(), super::super::list::Records::Released)
+                {
+                    continue;
+                }
+                let ptr = Rc::as_ptr(heap).cast::<()>();
+                let hb = if let Some(hb) = heaps.iter_mut().find(|h| h.identity == ptr) {
+                    hb
+                } else {
+                    heaps.push(HeapBatch {
+                        identity: ptr,
+                        heap,
+                        spans: Vec::new(),
+                        promote_all: false,
+                        promote_slots: Vec::new(),
+                    });
+                    heaps.last_mut().unwrap()
+                };
+                hb.spans.push(span);
+                if promote_typed {
+                    if let Some(m) = typed_masks {
+                        let mut bits = m.get(slot).copied().unwrap_or(0);
+                        while bits != 0 {
+                            let b = bits.trailing_zeros() as usize;
+                            hb.promote_slots.push(first.saturating_add(b));
+                            bits &= bits - 1;
+                        }
+                    } else {
+                        hb.promote_all = true;
+                    }
+                }
+            }
+        }
+        let mut views = self.quick_views.replace(quick_run::Views::new());
+        for mut hb in heaps {
+            let (identity, heap) = (hb.identity, hb.heap);
+            if !self.records_readable(heap) || !self.guest_heap(heap) {
+                continue;
+            }
+            hb.promote_slots.sort_unstable();
+            hb.promote_slots.dedup();
+            let mut blocked: Vec<Range<usize>> = Vec::new();
+            let mut ordered: Vec<usize> = Vec::new();
+            let mut quick = self.quick.take();
+            let mut cached_hits = self.quick_cached.take();
+            let mut runnable = Vec::new();
+            for span in union(&mut hb.spans) {
+                let end = span.end.min(heap.count);
+                if span.start >= end {
+                    continue;
+                }
+                let first = ordered.len();
+                ordered.extend(heap.typed_pending.borrow().batch_ordered(span.start..end));
+                let typed = &ordered[first..];
+                #[cfg(target_os = "macos")]
+                if self.trace_mirrors {
+                    frame_time::count(Metric::TableScan, 1);
+                    frame_time::count(Metric::RecordLoads, 1);
+                    frame_time::count(Metric::TableEntriesScanned, (end - span.start) as u64);
+                }
+                quick.clear();
+                cached_hits.clear();
+                views.clear();
+                let saved = (heap.addresses.borrow().is_some() || heap.strides.borrow().is_some())
+                    .then_some(&mut views);
+                self.classify_changes_tiled_guest(
+                    heap,
+                    span.start,
+                    end,
+                    dependencies,
+                    &mut quick,
+                    &mut cached_hits,
+                    saved,
+                    fast,
+                );
+                if quick.is_empty() {
+                    continue;
+                }
+                runnable.clear();
+                for &(index, record, kind) in &quick {
+                    if typed.binary_search(&index).is_ok() {
+                        continue;
+                    }
+                    let ok = match kind {
+                        Quick::Cached(hit_idx) => {
+                            let c = &cached_hits[hit_idx as usize];
+                            !(c.typed.get().is_some()
+                                && (hb.promote_all
+                                    || hb.promote_slots.binary_search(&index).is_ok()))
+                        }
+                        Quick::Buffer { .. }
+                        | Quick::Nothing { words: Some(_), .. }
+                        | Quick::VerifyForeign => true,
+                        Quick::Nothing { words: None, .. } | Quick::General => false,
+                    };
+                    if ok {
+                        runnable.push((index, record, kind));
+                    } else {
+                        blocked.push(index..index + 1);
+                    }
+                }
+                if !runnable.is_empty() {
+                    let done = self.run_quick_batch(
+                        heap,
+                        &runnable,
+                        &cached_hits,
+                        &views,
+                        (dependencies.memory, dependencies.resources),
+                        fast,
+                    );
+                    if done < runnable.len() {
+                        for &(index, ..) in &runnable[done..] {
+                            blocked.push(index..index + 1);
+                        }
+                    }
+                }
+                if self.batch_dependencies() != dependencies {
+                    break;
+                }
+            }
+            cached_hits.clear();
+            self.quick_cached.replace(cached_hits);
+            quick.clear();
+            self.quick.replace(quick);
+            if self.batch_dependencies() != dependencies {
+                continue;
+            }
+            blocked.sort_unstable_by_key(|r| r.start);
+            for span in hb.spans {
+                let first = blocked.partition_point(|bad| bad.end <= span.start);
+                if blocked.get(first).is_some_and(|bad| bad.start < span.end) {
+                    continue;
+                }
+                let table = (heap.start, identity, span.start, span.end);
+                let typed = ordered.partition_point(|&i| i < span.start)
+                    ..ordered.partition_point(|&i| i < span.end);
+                if typed.is_empty() {
+                    self.clean_tables.mark(table, dependencies);
+                } else {
+                    self.clean_tables.mark_partial(table, dependencies, typed);
+                }
+            }
+            if !ordered.is_empty() {
+                check.ordered.insert(identity, ordered);
+            }
+        }
+        views.clear();
+        self.quick_views.replace(views);
     }
 
     #[allow(clippy::too_many_arguments)]

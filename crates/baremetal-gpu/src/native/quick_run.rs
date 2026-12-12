@@ -181,6 +181,55 @@ impl<B: DescriptorBackend> NativeHost<B> {
         None
     }
 
+    /// Processes as many leading `entries` as can complete without ordered fallback, returning the
+    /// number of entries mirrored (used by `descriptor_batch::batch_tables` under `GUEST_DESCRIPTORS=1`).
+    pub(super) fn run_quick_batch(
+        &self,
+        heap: &NativeHeap<B>,
+        entries: &[Classified],
+        cached_hits: &[Rc<mirror_cache::CachedMirror<B::Descriptor>>],
+        views: &Views,
+        deps: (u64, u64),
+        fast: PrepMode,
+    ) -> usize {
+        if entries.is_empty() {
+            return 0;
+        }
+        match fast {
+            PrepMode::Off => self.quick_run_prefix::<0, _>(
+                heap,
+                entries,
+                cached_hits,
+                views,
+                deps,
+                TypedPromote::None,
+                self.backend.begin_heap_writes(&heap.heap),
+            ),
+            PrepMode::On => self.quick_run_prefix::<1, _>(
+                heap,
+                entries,
+                cached_hits,
+                views,
+                deps,
+                TypedPromote::None,
+                LazyWriter {
+                    backend: &self.backend,
+                    heap: &heap.heap,
+                    writer: None,
+                },
+            ),
+            PrepMode::Verify => self.quick_run_prefix::<2, _>(
+                heap,
+                entries,
+                cached_hits,
+                views,
+                deps,
+                TypedPromote::None,
+                self.backend.begin_heap_writes(&heap.heap),
+            ),
+        }
+    }
+
     fn quick_run_prefix<const FAST: u8, W: mirror_cache::HeapWriteSink<B>>(
         &self,
         heap: &NativeHeap<B>,
