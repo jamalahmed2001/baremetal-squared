@@ -404,7 +404,7 @@ pub(in crate::native) fn prepare(lists: &Lists<'_>) -> Option<PreparedBake> {
     if !prepare_enabled() {
         return None;
     }
-    let snapshot = with_title(|title| title.held.is_empty().then(|| snapshot(title)))??;
+    let snapshot = with_title(|title| snapshot(title))?;
     let started = std::time::Instant::now();
     match lists {
         Lists::Live(live) => {
@@ -437,7 +437,28 @@ pub(in crate::native) fn prepare(lists: &Lists<'_>) -> Option<PreparedBake> {
             })
         }
         Lists::Owned(owned) => {
-            let pieces = owned.iter().map(|list| capture(list, &snapshot)).collect();
+            let pieces = if owned.len() < 2 {
+                owned.iter().map(|list| capture(list, &snapshot)).collect()
+            } else {
+                // SAFETY: `owned` is `&[MetalList]` owned exclusively by the submit thread during
+                // `prepare`; `capture` reads only immutable list fields (`done`, `list`, `fast`).
+                struct OwnedRef(*const MetalList);
+                unsafe impl Sync for OwnedRef {}
+                let ptrs: Vec<OwnedRef> = owned.iter().map(|l| OwnedRef(std::ptr::from_ref(l))).collect();
+                let slots: Vec<OnceLock<Piece>> = (0..ptrs.len()).map(|_| OnceLock::new()).collect();
+                let next = AtomicUsize::new(0);
+                let work = || loop {
+                    let index = next.fetch_add(1, Relaxed);
+                    let Some(r) = ptrs.get(index) else { break };
+                    // SAFETY: `owned` stays alive and unmodified until `helpers::run` joins all workers.
+                    let list = unsafe { &*r.0 };
+                    let _ = slots[index].set(capture(list, &snapshot));
+                };
+                if !helpers::run(&work) {
+                    work();
+                }
+                slots.into_iter().map(|p| p.into_inner().unwrap()).collect()
+            };
             Some(PreparedBake {
                 snapshot,
                 pieces,
@@ -484,8 +505,7 @@ fn apply_mode(
 ) -> bool {
     let Some(packet) = packet else { return false };
     let _lock = lock_timer();
-    if !title.held.is_empty()
-        || title.host.bake_buffer_epoch() != Some(packet.snapshot.resource_epoch)
+    if title.host.bake_buffer_epoch() != Some(packet.snapshot.resource_epoch)
         || packet.snapshot.memory.generation() != packet.snapshot.memory_epoch
         || !list_shapes_match(lists, &packet.pieces)
     {
@@ -573,6 +593,11 @@ fn apply_mode(
         return true;
     }
     finish_prepared_sources(title, draws, dispatches, &heaps, packet.started);
+    if !title.held.is_empty() {
+        let mut scan = title.take_bake_scan_scratch(scan_fast_mode() == FastMode::On);
+        title.scan_held(&mut scan);
+        title.finish_heap_draw_scan(scan);
+    }
     true
 }
 

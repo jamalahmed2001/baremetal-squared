@@ -4264,221 +4264,398 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes();
         let has_pending = !pending.is_empty();
-        let mut heads = [const { std::mem::MaybeUninit::<[u8; 16]>::uninit() }; TILE_SLOTS];
-        let mut guest_bits = [0u64; BIT_WORDS];
-        let mut cursor = at;
-        while cursor < end {
-            let tile_len = (end - cursor).min(TILE_SLOTS);
-            let tile_base = heap.start + cursor as u64 * 32;
-            let bit_words = (tile_len + 63) >> 6;
-            guest_bits[..bit_words].fill(0);
-            // Pass 1: read 16-byte headers across the tile into L1D without per-slot fences.
-            let mut any_guest = false;
-            for i in 0..tile_len {
-                let ptr = (tile_base + i as u64 * 32) as *const u8;
-                // SAFETY: caller verified `records_readable(heap)` and `cursor + tile_len <= heap.count`.
-                let head = unsafe { read_volatile_16(ptr) };
-                // SAFETY: `i < tile_len <= TILE_SLOTS`.
-                unsafe { heads.get_unchecked_mut(i).write(head); }
-                if head[..4] == view_tag && head[12..16] != [0; 4] {
-                    // SAFETY: `(i >> 6) < bit_words <= TILE_SLOTS / 64`.
-                    unsafe { *guest_bits.get_unchecked_mut(i >> 6) |= 1u64 << (i & 63); }
-                    any_guest = true;
+        let slot_views = heap.slot_has_views.borrow();
+        #[cfg(target_os = "macos")]
+        let parallel_hits = {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let parallel_on = *ON.get_or_init(|| std::env::var("BAREMETAL_PARALLEL_REMIRROR").as_deref() != Ok("0"));
+            if TILE_SLOTS == 512 && parallel_on && end.saturating_sub(at) >= 512 {
+                const PARTS: usize = 4;
+                struct FilterCtx {
+                    mirrored: *const super::entries::Entries<MirrorStamp>,
+                    pending: *const super::entries::Entries<([u8; 12], u64, u64)>,
+                    slot_views: *const [u64],
+                    guest: *const guest_descriptors::GuestHeap,
+                    heap_start: u64,
+                    heap_count: usize,
+                    has_pending: bool,
+                    deps: table_clean::Dependencies,
+                    view_tag: [u8; 4],
                 }
-            }
-            // ONE Acquire barrier for the entire 512-slot tile when any slot is a direct-guest slot!
-            if any_guest {
-                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-            }
-            // Pass 2: process each slot from L1D headers (and L1D payload tail only for guest slots).
-            let tile_has_guest = guest_state.has_any_in_range(cursor, cursor + tile_len);
-            for i in 0..tile_len {
-                let index = cursor + i;
-                // SAFETY: Pass 1 initialized `heads[0..tile_len]`.
-                let head = unsafe { heads.get_unchecked(i).assume_init() };
-                let record: [u8; 12] = [
-                    head[0], head[1], head[2], head[3], head[4], head[5],
-                    head[6], head[7], head[8], head[9], head[10], head[11],
+                // SAFETY: workers only perform immutable reads on `mirrored`, `pending`, `slot_views`,
+                // `guest`, and volatile reads on live readable heap memory while the caller joins them
+                // inside `textures::helpers::run` before mutating any state.
+                unsafe impl Sync for FilterCtx {}
+
+                let ctx = FilterCtx {
+                    mirrored: &*mirrored,
+                    pending: &*pending,
+                    slot_views: &slot_views[..],
+                    guest: &*guest_state,
+                    heap_start: heap.start,
+                    heap_count: heap.count,
+                    has_pending,
+                    deps: dependencies,
+                    view_tag,
+                };
+                let len = end - at;
+                let step = len.div_ceil(PARTS);
+                let out: [std::cell::UnsafeCell<Vec<(usize, [u8; 16], bool, bool)>>; PARTS] = [
+                    std::cell::UnsafeCell::new(Vec::new()),
+                    std::cell::UnsafeCell::new(Vec::new()),
+                    std::cell::UnsafeCell::new(Vec::new()),
+                    std::cell::UnsafeCell::new(Vec::new()),
                 ];
-                #[cfg(target_os = "macos")]
-                if head[12..16] == [0; 4] && crate::descriptor::is_direct_guest_record(&record) {
-                    continue;
-                }
-                let mut cleared_guest = false;
-                let mut guest_tail: Option<[u8; 16]> = None;
-                let is_guest = any_guest
-                    // SAFETY: `(i >> 6) < bit_words <= TILE_SLOTS / 64`.
-                    && unsafe { (*guest_bits.get_unchecked(i >> 6) & (1u64 << (i & 63))) != 0 };
-                let claim = if is_guest {
-                    let tail_ptr = (tile_base + i as u64 * 32 + 16) as *const u8;
-                    if FAST == 1 && !batch_ready {
-                        batch_ready = true;
-                        direct_batch = self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(heap, p, c));
-                    }
-                    if let Some(b) = direct_batch.as_mut() {
-                        let Some((c, tail)) = b.claim_tile_slot(
-                            self, heap, index, head, tail_ptr, stamps.get(index),
-                            has_pending && pending.contains_key(&index), &mut guest_state, dependencies,
-                        ) else { continue };
-                        guest_tail = tail;
-                        c
-                    } else {
-                        // SAFETY: `cursor + tile_len <= heap.count` and tile Acquire fence already ran.
-                        let tail = unsafe { read_volatile_16(tail_ptr) };
-                        if guest_descriptors::direct_record(&record)
-                            && head[12..16] != baremetal_backend::guest_descriptor::slot_check(&head[4..12], &tail).to_le_bytes()
-                        {
+                struct OutPtr(*const [std::cell::UnsafeCell<Vec<(usize, [u8; 16], bool, bool)>>; PARTS]);
+                unsafe impl Sync for OutPtr {}
+                let out_ptr = OutPtr(&out);
+                let any_guest_flag = std::sync::atomic::AtomicBool::new(false);
+                let next_part = std::sync::atomic::AtomicUsize::new(0);
+                let ctx_ref = &ctx;
+                let out_ref = &out_ptr;
+                let work = || {
+                    let ctx = ctx_ref;
+                    let out_ptr = out_ref;
+                    loop {
+                        let p = next_part.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if p >= PARTS {
+                            break;
+                        }
+                        let s = at + p * step;
+                        let e = (s + step).min(end);
+                        if s >= e {
                             continue;
                         }
-                        guest_tail = Some(tail);
-                        guest_state.claim_slot_parts(index, head, tail, self.guest_mode)
-                    }
-                } else if tile_has_guest {
-                    let tag = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
-                    guest_state.claim_non_guest(index, tag, self.guest_mode)
-                } else {
-                    GuestClaim::Cpu
-                };
-                match claim {
-                    GuestClaim::Guest => {
-                        if stamps.get(index).is_some() {
-                            guest_state.mark_dirty(index);
-                            push_lazy(&mut stale, &self.guest_stale, index);
-                        } else if has_pending && pending.get(&index).is_some() {
-                            push_lazy(&mut stale, &self.guest_stale, index);
+                        // SAFETY: each `p` is claimed at most once; `ctx` targets stay immutable until join.
+                        let (mirrored_ref, pending_ref, sv_ref, guest_ref, dst) = unsafe {
+                            (
+                                &*ctx.mirrored,
+                                &*ctx.pending,
+                                &*ctx.slot_views,
+                                &*ctx.guest,
+                                &mut *(*out_ptr.0)[p].get(),
+                            )
+                        };
+                    let mut cur = mirrored_ref.cursor();
+                    let chunk_has_guest = guest_ref.has_any_in_range(s, e);
+                    let mut local_any_guest = false;
+                    for index in s..e {
+                        let ptr = (ctx.heap_start + index as u64 * 32) as *const u8;
+                        // SAFETY: caller verified `records_readable(heap)` and `e <= heap.count`.
+                        let head = unsafe { read_volatile_16(ptr) };
+                        let is_guest = head[..4] == ctx.view_tag && head[12..16] != [0; 4];
+                        if is_guest {
+                            local_any_guest = true;
+                            dst.push((index, head, true, chunk_has_guest));
+                            continue;
                         }
-                        continue;
-                    }
-                    GuestClaim::TypedPromoted => continue,
-                    GuestClaim::ClearAndCpu => {
-                        push_lazy(&mut to_clear, &self.guest_clear, index);
-                        cleared_guest = true;
-                    }
-                    GuestClaim::Cpu => {}
-                }
-                #[cfg(target_os = "macos")]
-                let direct_guest = crate::descriptor::is_direct_guest_record(&record);
-                #[cfg(not(target_os = "macos"))]
-                let direct_guest = false;
-                let has_stamp = stamps.get(index);
-                let current = if direct_guest {
-                    false
-                } else {
-                    match has_stamp {
-                        Some(stamp) => {
-                            same_record(&stamp.record, &record)
-                                && self.stamp_current(
-                                    stamp,
-                                    dependencies.memory,
-                                    dependencies.resources,
-                                )
+                        let record: [u8; 12] = [
+                            head[0], head[1], head[2], head[3], head[4], head[5],
+                            head[6], head[7], head[8], head[9], head[10], head[11],
+                        ];
+                        if head[12..16] == [0; 4] && crate::descriptor::is_direct_guest_record(&record) {
+                            continue;
                         }
-                        None => same_record(&record, &[0; 12]) || is_freelist_slot(&record, heap.count),
-                    }
-                };
-                if current {
-                    continue;
-                }
-                let non_view = record[..4] != view_tag;
-                let mut verify_foreign = false;
-                let already_pending = if !has_pending || direct_guest || cleared_guest {
-                    false
-                } else if non_view && has_stamp.is_none() {
-                    if FAST == 0 {
-                        pending
-                            .get(&index)
-                            .is_some_and(|(prev, _, _)| same_record(prev, &record))
-                    } else {
-                        pending.get(&index).is_some_and(|(prev, _, _)| {
-                            if same_record(prev, &record) {
-                                return true;
+                        if chunk_has_guest {
+                            dst.push((index, head, false, true));
+                            continue;
+                        }
+                        let has_stamp = cur.get(index);
+                        let unchanged = match has_stamp {
+                            Some(stamp) => {
+                                same_record(&stamp.record, &record)
+                                    && (stamp.fixed_null()
+                                        || (stamp.memory == ctx.deps.memory
+                                            && (stamp.is_direct_pool()
+                                                || stamp.epoch.get() == ctx.deps.resources)))
                             }
-                            let reuse = quick_run::reusable_foreign(heap, index, prev);
-                            verify_foreign = reuse && FAST == 2;
-                            reuse && FAST == 1
-                        })
+                            None => {
+                                same_record(&record, &[0; 12])
+                                    || is_freelist_slot(&record, ctx.heap_count)
+                            }
+                        };
+                        if unchanged {
+                            continue;
+                        }
+                        let non_view = record[..4] != ctx.view_tag;
+                        let already_pending = if !ctx.has_pending {
+                            false
+                        } else if non_view && has_stamp.is_none() {
+                            if FAST == 0 {
+                                pending_ref
+                                    .get(&index)
+                                    .is_some_and(|(prev, _, _)| same_record(prev, &record))
+                            } else if FAST == 1 {
+                                pending_ref.get(&index).is_some_and(|(prev, _, _)| {
+                                    same_record(prev, &record)
+                                        || (prev[..4] != ctx.view_tag
+                                            && sv_ref
+                                                .get(index >> 6)
+                                                .is_none_or(|w| w & (1u64 << (index & 63)) == 0))
+                                })
+                            } else {
+                                false
+                            }
+                        } else {
+                            pending_ref.get(&index)
+                                == Some(&(record, ctx.deps.memory, ctx.deps.resources))
+                        };
+                        if !already_pending {
+                            dst.push((index, head, false, false));
+                        }
                     }
-                } else {
-                    pending.get(&index)
-                        == Some(&(record, dependencies.memory, dependencies.resources))
+                    if local_any_guest {
+                        any_guest_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    }
                 };
-                if !already_pending {
-                    let kind = if FAST == 2 && verify_foreign {
-                        Quick::VerifyForeign
-                    } else if record == [0; 12] {
-                        Quick::Nothing {
-                            kind: Nothing::Empty,
-                            words: Some(([0; 8], 0)),
+                if super::textures::helpers::run(&work) {
+                    if any_guest_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                    }
+                    Some(out.map(std::cell::UnsafeCell::into_inner))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let parallel_hits: Option<[Vec<(usize, [u8; 16], bool, bool)>; 4]> = None;
+
+        let span_has_guest = guest_state.has_any_in_range(at, end);
+        let mut process_slot = |index: usize, head: [u8; 16], is_guest: bool, tile_has_guest: bool| {
+            let record: [u8; 12] = [
+                head[0], head[1], head[2], head[3], head[4], head[5],
+                head[6], head[7], head[8], head[9], head[10], head[11],
+            ];
+            #[cfg(target_os = "macos")]
+            if head[12..16] == [0; 4] && crate::descriptor::is_direct_guest_record(&record) {
+                return;
+            }
+            let mut cleared_guest = false;
+            let mut guest_tail: Option<[u8; 16]> = None;
+            let claim = if is_guest {
+                let tail_ptr = (heap.start + index as u64 * 32 + 16) as *const u8;
+                if FAST == 1 && !batch_ready {
+                    batch_ready = true;
+                    direct_batch = self.direct_pool_slots(heap).map(|(p, c)| direct_vsharp::DirectVsharpBatch::new(heap, p, c));
+                }
+                if let Some(b) = direct_batch.as_mut() {
+                    let Some((c, tail)) = b.claim_tile_slot(
+                        self, heap, index, head, tail_ptr, stamps.get(index),
+                        has_pending && pending.contains_key(&index), &mut guest_state, dependencies,
+                    ) else { return };
+                    guest_tail = tail;
+                    c
+                } else {
+                    // SAFETY: `index < heap.count` and tile Acquire fence already ran.
+                    let tail = unsafe { read_volatile_16(tail_ptr) };
+                    if guest_descriptors::direct_record(&record)
+                        && head[12..16] != baremetal_backend::guest_descriptor::slot_check(&head[4..12], &tail).to_le_bytes()
+                    {
+                        return;
+                    }
+                    guest_tail = Some(tail);
+                    guest_state.claim_slot_parts(index, head, tail, self.guest_mode)
+                }
+            } else if tile_has_guest {
+                let tag = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+                guest_state.claim_non_guest(index, tag, self.guest_mode)
+            } else {
+                GuestClaim::Cpu
+            };
+            match claim {
+                GuestClaim::Guest => {
+                    if stamps.get(index).is_some() {
+                        guest_state.mark_dirty(index);
+                        push_lazy(&mut stale, &self.guest_stale, index);
+                    } else if has_pending && pending.get(&index).is_some() {
+                        push_lazy(&mut stale, &self.guest_stale, index);
+                    }
+                    return;
+                }
+                GuestClaim::TypedPromoted => return,
+                GuestClaim::ClearAndCpu => {
+                    push_lazy(&mut to_clear, &self.guest_clear, index);
+                    cleared_guest = true;
+                }
+                GuestClaim::Cpu => {}
+            }
+            #[cfg(target_os = "macos")]
+            let direct_guest = crate::descriptor::is_direct_guest_record(&record);
+            #[cfg(not(target_os = "macos"))]
+            let direct_guest = false;
+            let has_stamp = stamps.get(index);
+            let current = if direct_guest {
+                false
+            } else {
+                match has_stamp {
+                    Some(stamp) => {
+                        same_record(&stamp.record, &record)
+                            && self.stamp_current(
+                                stamp,
+                                dependencies.memory,
+                                dependencies.resources,
+                            )
+                    }
+                    None => same_record(&record, &[0; 12]) || is_freelist_slot(&record, heap.count),
+                }
+            };
+            if current {
+                return;
+            }
+            let non_view = record[..4] != view_tag;
+            let mut verify_foreign = false;
+            let already_pending = if !has_pending || direct_guest || cleared_guest {
+                false
+            } else if non_view && has_stamp.is_none() {
+                if FAST == 0 {
+                    pending
+                        .get(&index)
+                        .is_some_and(|(prev, _, _)| same_record(prev, &record))
+                } else {
+                    pending.get(&index).is_some_and(|(prev, _, _)| {
+                        if same_record(prev, &record) {
+                            return true;
                         }
-                    } else if non_view {
-                        Quick::Nothing {
-                            kind: Nothing::Foreign,
-                            words: Some(([0; 8], 0)),
-                        }
-                    } else if direct_guest {
-                        #[cfg(target_os = "macos")]
-                        {
-                            let slot = guest_tail.map(|tail| {
-                                let mut s = [0u8; 32];
-                                s[..16].copy_from_slice(&head);
-                                s[16..].copy_from_slice(&tail);
-                                s
+                        let reuse = prev[..4] != view_tag
+                            && slot_views
+                                .get(index >> 6)
+                                .is_none_or(|word| word & (1u64 << (index & 63)) == 0);
+                        verify_foreign = reuse && FAST == 2;
+                        reuse && FAST == 1
+                    })
+                }
+            } else {
+                pending.get(&index)
+                    == Some(&(record, dependencies.memory, dependencies.resources))
+            };
+            if !already_pending {
+                let kind = if FAST == 2 && verify_foreign {
+                    Quick::VerifyForeign
+                } else if record == [0; 12] {
+                    Quick::Nothing {
+                        kind: Nothing::Empty,
+                        words: Some(([0; 8], 0)),
+                    }
+                } else if non_view {
+                    Quick::Nothing {
+                        kind: Nothing::Foreign,
+                        words: Some(([0; 8], 0)),
+                    }
+                } else if direct_guest {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let slot = guest_tail.map(|tail| {
+                            let mut s = [0u8; 32];
+                            s[..16].copy_from_slice(&head);
+                            s[16..].copy_from_slice(&tail);
+                            s
+                        });
+                        let view = slot
+                            .as_ref()
+                            .and_then(crate::descriptor::direct_guest_view)
+                            .or_else(|| {
+                                self.read_direct_guest_slot(heap, index)
+                                    .and_then(|s| crate::descriptor::direct_guest_view(&s))
                             });
-                            let view = slot
-                                .as_ref()
-                                .and_then(crate::descriptor::direct_guest_view)
-                                .or_else(|| {
-                                    self.read_direct_guest_slot(heap, index)
-                                        .and_then(|s| crate::descriptor::direct_guest_view(&s))
-                                });
-                            let res = resources.get_or_insert_with(|| self.resources.borrow());
-                            view.as_ref().map_or(Quick::General, |v| Self::classify(Ok(v), res))
-                        }
-                        #[cfg(not(target_os = "macos"))]
-                        unreachable!()
-                    } else if self.cache_mirrors
-                        && let Some(c) = mirror_cache.get_or_insert_with(|| self.mirror_cache.borrow()).get(&record)
-                        && c.kind == heap.kind
-                        && self.cached_entry_current(c, dependencies.memory, dependencies.resources)
-                        && c.span.is_none_or(|(key, ver)| {
-                            spans
-                                .get_or_insert_with(|| self.spans.borrow())
-                                .get(&key)
-                                .is_some_and(|sp| sp.version == ver)
-                        })
-                        && (!self.keep_placed_srv
-                            || has_stamp.is_some_and(|s| same_record(&s.record, &record))
-                            || images_cur
-                                .as_mut()
-                                .is_none_or(|cur| cur.get(index).is_none()))
-                    {
-                        let hit_idx = cached_hits.len() as u32;
-                        cached_hits.push(Rc::clone(c));
-                        Quick::Cached(hit_idx)
-                    } else if self.entry_mode.get() == EntryMode::On
-                        && let Some(hit) = entry_cache
-                            .get_or_insert_with(|| self.entry_cache.borrow())
-                            .classify_quick(record, dependencies, freed_views)
-                    {
-                        hit
-                    } else {
-                        let views = views.get_or_insert_with(crate::descriptor::view_records);
-                        let view = views.get(record);
                         let res = resources.get_or_insert_with(|| self.resources.borrow());
-                        let kind = Self::classify(view, res);
-                        if let Quick::Nothing { words: None, .. } = kind
-                            && let (Some(saved), Ok(view)) = (saved.as_deref_mut(), view)
-                        {
-                            saved.push((index, view.clone()));
-                        }
-                        kind
-                    };
-                    quick.push((index, record, kind));
+                        view.as_ref().map_or(Quick::General, |v| Self::classify(Ok(v), res))
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    unreachable!()
+                } else if self.cache_mirrors
+                    && let Some(c) = mirror_cache.get_or_insert_with(|| self.mirror_cache.borrow()).get(&record)
+                    && c.kind == heap.kind
+                    && self.cached_entry_current(c, dependencies.memory, dependencies.resources)
+                    && c.span.is_none_or(|(key, ver)| {
+                        spans
+                            .get_or_insert_with(|| self.spans.borrow())
+                            .get(&key)
+                            .is_some_and(|sp| sp.version == ver)
+                    })
+                    && (!self.keep_placed_srv
+                        || has_stamp.is_some_and(|s| same_record(&s.record, &record))
+                        || images_cur
+                            .as_mut()
+                            .is_none_or(|cur| cur.get(index).is_none()))
+                {
+                    let hit_idx = cached_hits.len() as u32;
+                    cached_hits.push(Rc::clone(c));
+                    Quick::Cached(hit_idx)
+                } else if self.entry_mode.get() == EntryMode::On
+                    && let Some(hit) = entry_cache
+                        .get_or_insert_with(|| self.entry_cache.borrow())
+                        .classify_quick(record, dependencies, freed_views)
+                {
+                    hit
+                } else {
+                    let views = views.get_or_insert_with(crate::descriptor::view_records);
+                    let view = views.get(record);
+                    let res = resources.get_or_insert_with(|| self.resources.borrow());
+                    let kind = Self::classify(view, res);
+                    if let Quick::Nothing { words: None, .. } = kind
+                        && let (Some(saved), Ok(view)) = (saved.as_deref_mut(), view)
+                    {
+                        saved.push((index, view.clone()));
+                    }
+                    kind
+                };
+                quick.push((index, record, kind));
+            }
+        };
+
+        if let Some(chunks) = parallel_hits {
+            for chunk in chunks {
+                for (index, head, is_guest, chunk_has_guest) in chunk {
+                    process_slot(index, head, is_guest, chunk_has_guest);
                 }
             }
-            cursor += tile_len;
+        } else {
+            let mut heads = [const { std::mem::MaybeUninit::<[u8; 16]>::uninit() }; TILE_SLOTS];
+            let mut guest_bits = [0u64; BIT_WORDS];
+            let mut cursor = at;
+            while cursor < end {
+                let tile_len = (end - cursor).min(TILE_SLOTS);
+                let tile_base = heap.start + cursor as u64 * 32;
+                let bit_words = (tile_len + 63) >> 6;
+                guest_bits[..bit_words].fill(0);
+                // Pass 1: read 16-byte headers across the tile into L1D without per-slot fences.
+                let mut any_guest = false;
+                for i in 0..tile_len {
+                    let ptr = (tile_base + i as u64 * 32) as *const u8;
+                    // SAFETY: caller verified `records_readable(heap)` and `cursor + tile_len <= heap.count`.
+                    let head = unsafe { read_volatile_16(ptr) };
+                    // SAFETY: `i < tile_len <= TILE_SLOTS`.
+                    unsafe { heads.get_unchecked_mut(i).write(head); }
+                    if head[..4] == view_tag && head[12..16] != [0; 4] {
+                        // SAFETY: `(i >> 6) < bit_words <= TILE_SLOTS / 64`.
+                        unsafe { *guest_bits.get_unchecked_mut(i >> 6) |= 1u64 << (i & 63); }
+                        any_guest = true;
+                    }
+                }
+                // ONE Acquire barrier for the entire 512-slot tile when any slot is a direct-guest slot!
+                if any_guest {
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                }
+                // Pass 2: process each slot from L1D headers (and L1D payload tail only for guest slots).
+                let tile_has_guest = span_has_guest;
+                for i in 0..tile_len {
+                    let index = cursor + i;
+                    // SAFETY: Pass 1 initialized `heads[0..tile_len]`.
+                    let head = unsafe { heads.get_unchecked(i).assume_init() };
+                    let is_guest = any_guest
+                        // SAFETY: `(i >> 6) < bit_words <= TILE_SLOTS / 64`.
+                        && unsafe { (*guest_bits.get_unchecked(i >> 6) & (1u64 << (i & 63))) != 0 };
+                    process_slot(index, head, is_guest, tile_has_guest);
+                }
+                cursor += tile_len;
+            }
         }
-        drop((mirrored, pending, views, guest_state));
+        drop(process_slot);
+        drop((slot_views, mirrored, pending, views, guest_state));
         if let Some(batch) = direct_batch { batch.finish(self, heap); }
         if let Some(mut to_clear) = to_clear {
             for &index in &to_clear { self.clear_guest_entry(heap, index); }

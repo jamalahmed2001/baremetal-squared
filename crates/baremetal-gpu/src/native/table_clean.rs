@@ -182,7 +182,7 @@ impl CleanTables {
             return;
         }
         let (addr, id, first, end) = table;
-        self.seen.borrow_mut().clear();
+        self.seen.borrow_mut().remove(&(addr, id as usize, first, end));
         if let Some(clean) = self.entries.borrow_mut().get_mut(&(addr, id)) {
             Self::cut(clean, first, end);
         }
