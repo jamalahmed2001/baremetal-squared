@@ -2346,13 +2346,15 @@ impl Metal {
         Some(index)
     }
 
-    /// GPU-side wait for AS builds committed on `BvhMetalCache::build_queue` (zero CPU stall).
+    /// GPU-side wait for AS builds committed on `BvhMetalCache::build_queue` (zero CPU stall),
+    /// plus attaching the dedicated RT `MTLResidencySet` to `cb` when residency sets are on.
     fn encode_hw_rt_build_wait(&self, cb: &ProtocolObject<dyn MTLCommandBuffer>) {
         if let Some((event, val)) = self.hw_rt_sync_event()
             && val > 0
         {
             cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*event), val);
         }
+        let _ = self.hw_rt_use_residency_set(cb);
     }
 
     fn use_hw_rt_tlas_compute(
@@ -2362,6 +2364,21 @@ impl Metal {
         root_scratch: &mut Vec<u8>,
         tlas_root_offset: u32,
     ) {
+        if self.residency_sets
+            && let Some((headers, ring_idx, header_vas)) = self.hw_rt_vrt1_bind_headers_only()
+        {
+            let _ = self.patch_hw_rt_vrt1_headers(
+                resource_heap,
+                root_scratch,
+                tlas_root_offset,
+                ring_idx,
+                &header_vas,
+            );
+            // `rt_residency_set` on the CB already covers headers, TLASes, and all BLAS children;
+            // keep `headers` read-used once for safety in case `encode_hw_rt_build_wait` wasn't called.
+            e.useResource_usage(ProtocolObject::from_ref(&*headers), MTLResourceUsage::Read);
+            return;
+        }
         if let Some((tlases, children, headers, ring_idx, header_vas)) = self.hw_rt_vrt1_bind() {
             let _ = self.patch_hw_rt_vrt1_headers(
                 resource_heap,

@@ -27,6 +27,9 @@ const MAX_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
 
 /// In-flight frames that may still read a prior TLAS / instance buffer (4-deep ring).
 const TLAS_RING: usize = 4;
+/// Dedicated RT `MTLResidencySet` ring depth (matches `TLAS_RING` so in-flight CBs keep residency).
+const RT_RESIDENCY_RING: usize = 4;
+
 /// 8-deep sanitize ring so async `flush_pending_builds()` never overwrites in-flight GPU buffers.
 const SANITIZE_RING: usize = 8;
 /// Per-ring VF6 record slots (`4 × 512 × 32 B = 64 KiB` shared buffer).
@@ -505,6 +508,17 @@ pub struct BvhMetalCache {
     build_event: Option<Retained<ProtocolObject<dyn MTLSharedEvent>>>,
     /// Monotonic value last signaled on [`Self::build_event`] (0 = never signaled).
     build_serial: AtomicU64,
+    /// Reverse GPU fence (zero CPU stall): title queue signals after skinning; `build_queue` waits.
+    pre_build_event: Option<Retained<ProtocolObject<dyn MTLSharedEvent>>>,
+    pre_build_serial: u64,
+    pending_pre_wait: u64,
+    /// 4-deep ring of dedicated RT `MTLResidencySet`s holding VRT1 headers + live TLASes + live BLAS children.
+    /// Replaces ~50k per-frame ObjC `useResource` calls with one `cb.useResidencySet` per CB while
+    /// never mutating a residency set still referenced by an in-flight GPU command buffer.
+    rt_residency_sets: [Option<Retained<ProtocolObject<dyn MTLResidencySet>>>; RT_RESIDENCY_RING],
+    rt_residency_retained: [Vec<Retained<AnyObject>>; RT_RESIDENCY_RING],
+    rt_residency_cursor: usize,
+    rt_residency_serial: u64,
     /// Queue pointer the pending CB was created on (flush if a different queue arrives).
     pending_queue: usize,
     /// Descriptors / upload buffers retained until the pending CB is committed.
@@ -525,6 +539,13 @@ pub struct BvhMetalCache {
 impl Drop for BvhMetalCache {
     fn drop(&mut self) {
         self.flush_pending_builds();
+        for slot in 0..RT_RESIDENCY_RING {
+            if let Some(set) = self.rt_residency_sets[slot].take() {
+                set.removeAllAllocations();
+                set.commit();
+            }
+            self.rt_residency_retained[slot].clear();
+        }
     }
 }
 
@@ -667,6 +688,12 @@ impl BvhMetalCache {
         }
         if self.pending_cb.is_none() {
             let cb = queue.commandBuffer().ok_or(Fallback::MetalBuildFailed)?;
+            if self.pending_pre_wait > 0
+                && let Some(ev) = self.pre_build_event.as_ref()
+            {
+                let val = std::mem::take(&mut self.pending_pre_wait);
+                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&**ev), val);
+            }
             self.pending_cb = Some(cb);
             self.pending_queue = q;
         }
@@ -1592,6 +1619,163 @@ impl crate::metal::Metal {
         let event = cache.build_event()?;
         let value = cache.build_serial();
         Some((event, value))
+    }
+
+    /// Zero-stall GPU-only ordering: signal `pre_build_event` after prior work on `queue`
+    /// completes so the next `build_queue` CB waits on the GPU before VF6 sanitize / BLAS build.
+    pub fn hw_rt_order_after_queue(&self, queue: &crate::metal::Queue) {
+        let mut cache = self.bvh_metal.borrow_mut();
+        let ev = match cache.pre_build_event.as_ref() {
+            Some(e) => e.clone(),
+            None => {
+                let Some(e) = self.dev.newSharedEvent() else {
+                    return;
+                };
+                cache.pre_build_event = Some(e.clone());
+                e
+            }
+        };
+        let next = cache.pre_build_serial.wrapping_add(1);
+        if queue.signal_event_gpu(ProtocolObject::from_ref(&*ev), next) {
+            cache.pre_build_serial = next;
+            if cache.pending_cb.is_some() {
+                cache.flush_pending_builds();
+            }
+            cache.pending_pre_wait = next;
+        }
+    }
+
+    /// Attach a ring slot of the dedicated RT `MTLResidencySet` (VRT1 headers + live TLASes + live BLASes)
+    /// to `cb`, advancing and refreshing at most once per `build_serial`. Returns `true` when active.
+    pub(crate) fn hw_rt_use_residency_set(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> bool {
+        if !self.residency_sets {
+            return false;
+        }
+        let mut cache = self.bvh_metal.borrow_mut();
+        cache.flush_pending_builds();
+        let serial = cache.build_serial();
+        let cur = cache.rt_residency_cursor % RT_RESIDENCY_RING;
+        let need_refresh =
+            cache.rt_residency_sets[cur].is_none() || cache.rt_residency_serial != serial;
+        let active_slot = if need_refresh {
+            let next_slot = if cache.rt_residency_sets[cur].is_none() {
+                cur
+            } else {
+                (cur + 1) % RT_RESIDENCY_RING
+            };
+            let set = match cache.rt_residency_sets[next_slot].clone() {
+                Some(s) => s,
+                None => {
+                    let d = MTLResidencySetDescriptor::new();
+                    let Ok(s) = self.dev.newResidencySetWithDescriptor_error(&d) else {
+                        return false;
+                    };
+                    cache.rt_residency_sets[next_slot] = Some(s.clone());
+                    s
+                }
+            };
+            let mut ptrs: Vec<NonNull<ProtocolObject<dyn MTLAllocation>>> = Vec::new();
+            let mut seen: HashSet<usize> = HashSet::new();
+            let mut retained: Vec<Retained<AnyObject>> = Vec::new();
+            let mut push_alloc =
+                |a: &ProtocolObject<dyn MTLAllocation>, obj: Retained<AnyObject>| {
+                    let key = a as *const ProtocolObject<dyn MTLAllocation> as *const () as usize;
+                    if seen.insert(key) {
+                        ptrs.push(NonNull::from(a));
+                        retained.push(obj);
+                    }
+                };
+            if let Some(h) = cache.vrt1_headers.as_ref() {
+                let obj: Retained<AnyObject> = unsafe { Retained::cast_unchecked(h.clone()) };
+                push_alloc(ProtocolObject::from_ref(&**h), obj);
+            }
+            if let Some(h) = cache.ir_as_header.as_ref() {
+                let obj: Retained<AnyObject> = unsafe { Retained::cast_unchecked(h.clone()) };
+                push_alloc(ProtocolObject::from_ref(&**h), obj);
+            }
+            if let Some(empty) = cache.empty_top.as_ref() {
+                let obj: Retained<AnyObject> =
+                    unsafe { Retained::cast_unchecked(empty.structure.clone()) };
+                push_alloc(ProtocolObject::from_ref(&*empty.structure), obj);
+            }
+            for slot in 1..=TOP_SLOTS {
+                let Some(guest) = cache.slot_to_guest[slot] else {
+                    continue;
+                };
+                let Some(&hash) = cache.top_generation.get(&guest) else {
+                    continue;
+                };
+                let Some(tlas) = cache.top.get(&(guest, hash)) else {
+                    continue;
+                };
+                let tobj: Retained<AnyObject> =
+                    unsafe { Retained::cast_unchecked(tlas.structure.clone()) };
+                push_alloc(ProtocolObject::from_ref(&*tlas.structure), tobj);
+                for child in &tlas.children {
+                    let cobj: Retained<AnyObject> =
+                        unsafe { Retained::cast_unchecked(child.clone()) };
+                    push_alloc(ProtocolObject::from_ref(&**child), cobj);
+                }
+            }
+            // Also keep latest_top resident for non-VRT1 fallback paths.
+            if let Some(key) = cache.latest_top
+                && let Some(tlas) = cache.top.get(&key)
+            {
+                let tobj: Retained<AnyObject> =
+                    unsafe { Retained::cast_unchecked(tlas.structure.clone()) };
+                push_alloc(ProtocolObject::from_ref(&*tlas.structure), tobj);
+                for child in &tlas.children {
+                    let cobj: Retained<AnyObject> =
+                        unsafe { Retained::cast_unchecked(child.clone()) };
+                    push_alloc(ProtocolObject::from_ref(&**child), cobj);
+                }
+            }
+            set.removeAllAllocations();
+            if let Some(ptr) = NonNull::new(ptrs.as_mut_ptr()) {
+                // SAFETY: every allocation in `ptrs` is retained in `retained`.
+                unsafe { set.addAllocations_count(ptr, ptrs.len()) };
+            }
+            set.commit();
+            // Swap retained set AFTER commit so removed allocations stay alive until detached.
+            cache.rt_residency_retained[next_slot] = retained;
+            cache.rt_residency_cursor = next_slot;
+            cache.rt_residency_serial = serial;
+            next_slot
+        } else {
+            cur
+        };
+        if let Some(set) = cache.rt_residency_sets[active_slot].as_ref() {
+            cb.useResidencySet(&**set);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Fast VRT1 header-only bind when `rt_residency_set` already makes all TLASes/BLASes resident
+    /// on the command buffer (zero per-dispatch `Vec<AccelerationStructure>` clone or `useResource`).
+    pub(crate) fn hw_rt_vrt1_bind_headers_only(
+        &self,
+    ) -> Option<(SharedBuffer, usize, [u64; VRT1_HEADER_COUNT])> {
+        static VRT1: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *VRT1.get_or_init(|| {
+            matches!(
+                std::env::var("BAREMETAL_HW_RT").ok().as_deref(),
+                Some("vrt1") | Some("3")
+            )
+        });
+        if !on {
+            return None;
+        }
+        let _ = self.hw_rt_ensure_vrt1_slots();
+        let mut cache = self.bvh_metal.borrow_mut();
+        cache.flush_pending_builds();
+        let headers = cache.vrt1_headers.as_ref()?.clone();
+        let (ring_idx, vas) = cache.snapshot_vrt1_header_ring();
+        Some((headers, ring_idx, vas))
     }
 
     /// Live BLAS from resolved Metal buffers (`BAREMETAL_HW_RT`).

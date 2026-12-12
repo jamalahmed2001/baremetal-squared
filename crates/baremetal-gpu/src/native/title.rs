@@ -1810,11 +1810,15 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             if let Some(first) = lists.first()
                 && !first.hw_rt_before.is_empty()
             {
-                // Cross-queue waits (e.g., async-compute skinning fences) must land before the
-                // HW-RT batch reads skinned vertices / instance descriptors.
-                for (f, v) in &gpu_waits {
-                    if host.backend.completed(f) < *v {
-                        let _ = host.backend.wait(f, *v, 5_000_000_000);
+                // Optional CPU sync (`BAREMETAL_HW_RT_WAIT_IDLE=1`); default uses GPU-only event ordering.
+                static WAIT_IDLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *WAIT_IDLE.get_or_init(|| {
+                    std::env::var("BAREMETAL_HW_RT_WAIT_IDLE").ok().as_deref() == Some("1")
+                }) {
+                    for (f, v) in &gpu_waits {
+                        if host.backend.completed(f) < *v {
+                            let _ = host.backend.wait(f, *v, 5_000_000_000);
+                        }
                     }
                 }
                 (handles.hw_rt_drain)(host, Some(&*q), &first.hw_rt_before);

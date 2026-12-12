@@ -134,7 +134,15 @@ pub(crate) fn drain_batches_on_host(
         return;
     }
     if let Some(q) = queue {
-        q.wait_idle();
+        static WAIT_IDLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let cpu_wait = *WAIT_IDLE.get_or_init(|| {
+            std::env::var("BAREMETAL_HW_RT_WAIT_IDLE").ok().as_deref() == Some("1")
+        });
+        if cpu_wait {
+            q.wait_idle();
+        } else {
+            host.backend.hw_rt_order_after_queue(q);
+        }
     }
     drain_commands(host, commands);
 }

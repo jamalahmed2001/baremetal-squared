@@ -353,6 +353,37 @@ impl Queue {
             }
         });
     }
+
+    /// GPU-only ordering barrier (zero CPU stall): signal `(event, val)` after all work already
+    /// committed to this queue completes on the GPU. Returns `true` if a signal CB was committed.
+    pub fn signal_event_gpu(
+        &self,
+        event: &ProtocolObject<dyn MTLSharedEvent>,
+        val: u64,
+    ) -> bool {
+        let ev: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(event);
+        objc2::rc::autoreleasepool(|_| {
+            if self.1.get() {
+                let target = self.3.get();
+                if target == 0 || self.2.signaledValue() >= target {
+                    return false;
+                }
+                if let Some(cb) = self.0.commandBuffer() {
+                    cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*self.2), target);
+                    cb.encodeSignalEvent_value(ev, val);
+                    cb.commit();
+                    return true;
+                }
+                false
+            } else if let Some(cb) = self.0.commandBuffer() {
+                cb.encodeSignalEvent_value(ev, val);
+                cb.commit();
+                true
+            } else {
+                false
+            }
+        })
+    }
 }
 pub type Fence = std::sync::Arc<FenceEvents>;
 
