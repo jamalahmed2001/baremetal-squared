@@ -1054,6 +1054,107 @@ fn transfer_fits_raw(
     false
 }
 
+/// `BAREMETAL_PRIVATE_TARGETS=<width>`: allocate 2D colour render targets `>= width` as
+/// `MTLStorageMode::Private` to enable Apple Silicon hardware lossless framebuffer compression.
+fn private_targets_min_width() -> usize {
+    static MIN_W: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN_W.get_or_init(|| {
+        std::env::var("BAREMETAL_PRIVATE_TARGETS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    })
+}
+
+fn use_private_target(d: &TextureDesc, min_width: usize) -> bool {
+    min_width != 0
+        && d.render_target
+        && d.width >= min_width
+        && matches!(d.dim, TexDim::D2 | TexDim::D2Array)
+        && !d.format.is_depth()
+        && !is_depth(pixel_format(d.format))
+        && d.format.block().0 == 1
+}
+
+enum StageDir<'a> {
+    Upload(&'a [u8]),
+    Read(&'a mut [u8]),
+}
+
+/// Blit-stages CPU upload/readback for `MTLStorageMode::Private` textures on a dedicated queue.
+fn stage_texture_raw(
+    tex: &ProtocolObject<dyn MTLTexture>,
+    (mip, slice): (usize, usize),
+    origin: [usize; 2],
+    [w, h]: [usize; 2],
+    row_pitch: usize,
+    dir: StageDir<'_>,
+) {
+    struct SyncQueue(Retained<ProtocolObject<dyn MTLCommandQueue>>);
+    // SAFETY: MTLCommandQueue is thread-safe for commandBuffer() creation across threads.
+    unsafe impl Send for SyncQueue {}
+    unsafe impl Sync for SyncQueue {}
+    static QUEUE: std::sync::OnceLock<Option<SyncQueue>> = std::sync::OnceLock::new();
+    let dev = MTLResource::device(tex);
+    let q_slot = QUEUE.get_or_init(|| dev.newCommandQueue().map(SyncQueue));
+    let Some(SyncQueue(queue)) = q_slot else {
+        tracing::warn!("private texture stage skipped: no command queue");
+        return;
+    };
+    let bytes = row_pitch * h;
+    if bytes == 0 {
+        return;
+    }
+    let buf = match &dir {
+        StageDir::Upload(data) => {
+            let Some(ptr) = NonNull::new(data.as_ptr().cast_mut().cast()) else { return };
+            // SAFETY: `data` covers at least `bytes.min(data.len())` bytes (`transfer_fits_raw`).
+            unsafe {
+                dev.newBufferWithBytes_length_options(
+                    ptr,
+                    bytes.min(data.len()),
+                    MTLResourceOptions::StorageModeShared,
+                )
+            }
+        }
+        StageDir::Read(_) => dev.newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared),
+    };
+    let (Some(buf), Some(cb)) = (buf, queue.commandBuffer()) else {
+        tracing::warn!(bytes, "private texture stage skipped: no staging buffer or CB");
+        return;
+    };
+    let Some(blit) = cb.blitCommandEncoder() else {
+        tracing::warn!("private texture stage skipped: no blit encoder");
+        return;
+    };
+    let at = MTLOrigin { x: origin[0], y: origin[1], z: 0 };
+    let region = MTLSize { width: w, height: h, depth: 1 };
+    // SAFETY: validated region and pitches fit inside both buffer and texture mip.
+    unsafe {
+        match dir {
+            StageDir::Upload(_) => blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                &buf, 0, row_pitch, bytes, region, tex, slice, mip, at,
+            ),
+            StageDir::Read(_) => blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                tex, slice, mip, at, region, &buf, 0, row_pitch, bytes,
+            ),
+        }
+    }
+    blit.endEncoding();
+    cb.commit();
+    cb.waitUntilCompleted();
+    if cb.status() != MTLCommandBufferStatus::Completed {
+        tracing::warn!(status = ?cb.status(), "private texture stage failed");
+        return;
+    }
+    if let StageDir::Read(out) = dir {
+        let n = bytes.min(out.len());
+        // SAFETY: completed shared buffer of `bytes` bytes.
+        let src = unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>(), n) };
+        out[..n].copy_from_slice(src);
+    }
+}
+
 fn upload_texture_raw(
     tex: &ProtocolObject<dyn MTLTexture>,
     format: Format,
@@ -1069,6 +1170,10 @@ fn upload_texture_raw(
         (tex.depth() >> mip).max(1),
     );
     if !transfer_fits_raw("upload_texture", tex, format, mip, [w, h, d], row_pitch, slice_pitch, data.len()) {
+        return;
+    }
+    if MTLResource::storageMode(tex) == MTLStorageMode::Private {
+        stage_texture_raw(tex, (mip, slice), [0, 0], [w, h], row_pitch, StageDir::Upload(data));
         return;
     }
     let region = MTLRegion {
@@ -1109,6 +1214,10 @@ fn upload_texture_rows_raw(
         || (rows.end != height && !rows.end.is_multiple_of(block))
         || !transfer_fits_raw("upload_texture_rows", tex, format, mip, [width, rows.len(), 1], row_pitch, data.len(), data.len())
     {
+        return;
+    }
+    if MTLResource::storageMode(tex) == MTLStorageMode::Private {
+        stage_texture_raw(tex, (mip, slice), [0, rows.start], [width, rows.len()], row_pitch, StageDir::Upload(data));
         return;
     }
     let region = MTLRegion {
@@ -2999,7 +3108,11 @@ impl ResourceBackend for Metal {
         }
         let usage = texture_usage_for(d, 1, rt_no_pfv_enabled());
         td.setUsage(usage);
-        td.setStorageMode(MTLStorageMode::Shared);
+        td.setStorageMode(if use_private_target(d, private_targets_min_width()) {
+            MTLStorageMode::Private
+        } else {
+            MTLStorageMode::Shared
+        });
         let tex = self
             .dev
             .newTextureWithDescriptor(&td)
@@ -3403,6 +3516,10 @@ impl ResourceBackend for Metal {
             (t.tex.depth() >> mip).max(1),
         );
         if !transfer_fits("read_texture", t, mip, [w, h, d], row_pitch, slice_pitch, out.len()) {
+            return;
+        }
+        if MTLResource::storageMode(&*t.tex) == MTLStorageMode::Private {
+            stage_texture_raw(&t.tex, (mip, slice), [0, 0], [w, h], row_pitch, StageDir::Read(out));
             return;
         }
         let region = MTLRegion {
