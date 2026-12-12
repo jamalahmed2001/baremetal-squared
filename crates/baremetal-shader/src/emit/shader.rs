@@ -689,7 +689,17 @@ impl Shader {
             if opt_passes == super::bitcode::opt::RT_DIET {
                 let _ = self.m.rt_diet();
             } else {
-                self.m.optimise(opt_passes);
+                // Skip O(N^2) register-pressure passes on extreme >25k-inst modules so cold
+                // compile stays under a couple seconds while keeping all linear/core passes.
+                let effective = if self.m.inst_count() > 25_000 {
+                    opt_passes
+                        & !(super::bitcode::opt::REMAT
+                            | super::bitcode::opt::SINK_D
+                            | super::bitcode::opt::SPILL_SHRINK)
+                } else {
+                    opt_passes
+                };
+                self.m.optimise(effective);
                 let used = self.m.usage();
                 if !used.typed_uav_loads {
                     self.flags &= !flags::TYPED_UAV_LOADS;

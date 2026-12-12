@@ -12966,6 +12966,20 @@ impl<'a> Lower<'a> {
                 // D3D's conversions saturate and give 0 for NaN, as the
                 // hardware does (checked on the RX 6700 XT and WARP).
                 let ui = name == "v_cvt_u32_f32";
+                if ui && super::cvt_lean_enabled() {
+                    let bits = self.as_int(a);
+                    let from = self.s.m.i32(0x4f80_0000);
+                    let out = self.s.m.cmp(c, pred::IUGE, bits, from);
+                    let zero = self.s.m.f32(0);
+                    let safe = self.s.m.select(c, out, zero, a);
+                    let r = self.s.m.cast(c, Cast::FpToUi, safe, self.s.t.i32);
+                    let below = self.s.m.i32(0x7f80_0001);
+                    let high = self.s.m.cmp(c, pred::IULT, bits, below);
+                    let (top, bottom) = (self.s.m.i32(u32::MAX), self.s.m.i32(0));
+                    let top = self.s.m.select(c, high, top, bottom);
+                    let r = self.s.m.select(c, out, top, r);
+                    return int(self, r);
+                }
                 let op = if ui { Cast::FpToUi } else { Cast::FpToSi };
                 // The cast is poison in LLVM for a NaN and for what does not
                 // fit it, and the Metal Shader Converter folds a constant
@@ -14071,6 +14085,37 @@ impl<'a> Lower<'a> {
             return float_result(self, f);
         }
         if float2.contains(&name) {
+            if self.native_f16 && super::f16_packed_enabled() && v.omod == 0 {
+                let (i16t, f16t) = (self.s.m.int(16), self.s.m.half());
+                let half_op = |l: &mut Self, k: usize| -> Result<V, Why> {
+                    let mut x = l.half_src(inst, k)?;
+                    if v.abs >> k & 1 != 0 {
+                        let mag = l.s.m.i32(0x7FFF);
+                        x = l.s.m.bin(c, Bin::And, x, mag);
+                    }
+                    if v.neg >> k & 1 != 0 {
+                        let sign = l.s.m.i32(0x8000);
+                        x = l.s.m.bin(c, Bin::Xor, x, sign);
+                    }
+                    let bits = l.s.m.cast(c, Cast::Trunc, x, i16t);
+                    Ok(l.s.m.cast(c, Cast::Bitcast, bits, f16t))
+                };
+                let (a, b) = (half_op(self, 0)?, half_op(self, 1)?);
+                let mut r = match name {
+                    "v_add_f16" => self.s.m.bin(c, Bin::Add, a, b),
+                    "v_sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
+                    "v_subrev_f16" => self.s.m.bin(c, Bin::Sub, b, a),
+                    "v_mul_f16" => self.s.m.bin(c, Bin::Mul, a, b),
+                    "v_max_f16" => self.s.op(c, "binary.f16", Attr::ReadNone, f16t, 35, &[a, b]),
+                    _ => self.s.op(c, "binary.f16", Attr::ReadNone, f16t, 36, &[a, b]),
+                };
+                if v.clamp {
+                    r = self.s.op(c, "unary.f16", Attr::ReadNone, f16t, 7, &[r]);
+                }
+                let bits = self.s.m.cast(c, Cast::Bitcast, r, i16t);
+                let bits = self.s.m.cast(c, Cast::ZExt, bits, i32t);
+                return self.write_half(inst, bits, guard);
+            }
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
                 "v_add_f16" => self.s.m.bin(c, Bin::Add, a, b),
@@ -14418,6 +14463,47 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let f32t = self.s.t.f32;
+        if float && self.native_f16 && super::f16_packed_enabled() && v.omod == 0 {
+            let (i16t, f16t, i32t) = (self.s.m.int(16), self.s.m.half(), self.s.t.i32);
+            let mut halves = Vec::with_capacity(2);
+            for high in [false, true] {
+                let mut xs = Vec::with_capacity(n);
+                for k in 0..n {
+                    let mut h = if op == "fmac_f16" {
+                        self.fmac_half(inst, k, high)?
+                    } else {
+                        self.packed_src(inst, k, high, true)?
+                    };
+                    let neg = if high { v.neg_hi } else { v.neg };
+                    if neg >> k & 1 != 0 {
+                        let sign = self.s.m.i32(0x8000);
+                        h = self.s.m.bin(c, Bin::Xor, h, sign);
+                    }
+                    let bits = self.s.m.cast(c, Cast::Trunc, h, i16t);
+                    xs.push(self.s.m.cast(c, Cast::Bitcast, bits, f16t));
+                }
+                let mut r = match op {
+                    "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
+                    "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
+                    "max_f16" => self.s.op(c, "binary.f16", Attr::ReadNone, f16t, 35, &[xs[0], xs[1]]),
+                    "min_f16" => self.s.op(c, "binary.f16", Attr::ReadNone, f16t, 36, &[xs[0], xs[1]]),
+                    _ => self.s.op(c, "tertiary.f16", Attr::ReadNone, f16t, 46, &[xs[0], xs[1], xs[2]]),
+                };
+                if v.clamp {
+                    r = self.s.op(c, "unary.f16", Attr::ReadNone, f16t, 7, &[r]);
+                }
+                let bits = self.s.m.cast(c, Cast::Bitcast, r, i16t);
+                halves.push(self.s.m.cast(c, Cast::ZExt, bits, i32t));
+            }
+            let k16 = self.s.m.i32(16);
+            let hi = self.s.m.bin(c, Bin::Shl, halves[1], k16);
+            let packed = self.s.m.bin(c, Bin::Or, halves[0], hi);
+            let Some(Operand::Vector { reg, .. }) = v.dst else {
+                return Err("a packed result outside a VGPR");
+            };
+            self.write(inst, Reg::V(reg), packed, guard);
+            return Ok(());
+        }
         let mut halves = Vec::new();
         for high in [false, true] {
             let mut xs = Vec::new();

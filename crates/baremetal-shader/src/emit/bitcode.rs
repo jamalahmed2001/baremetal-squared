@@ -1403,6 +1403,11 @@ impl Module {
         w.finish()
     }
 
+    /// Number of instructions currently allocated in the module.
+    pub(super) fn inst_count(&self) -> usize {
+        self.insts.len()
+    }
+
     /// Attach an optimization [`Tag`] to an instruction result.
     pub(crate) fn tag(&mut self, v: V, tag: Tag) {
         if let V::Inst(i) = v {

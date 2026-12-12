@@ -1074,7 +1074,6 @@ fn use_private_target(d: &TextureDesc, min_width: usize) -> bool {
         && !d.format.is_depth()
         && !is_depth(pixel_format(d.format))
         && d.format.block().0 == 1
-        && rt_no_pfv_safe_format(d.format)
 }
 
 enum StageDir<'a> {

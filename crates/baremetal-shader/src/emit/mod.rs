@@ -366,6 +366,8 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_RT_FORCE_OPAQUE",
     "BAREMETAL_SHADER_RT_DIET",
     "BAREMETAL_BITCODE_OPT",
+    "BAREMETAL_F16_PACKED",
+    "BAREMETAL_CVT_LEAN",
 ];
 
 /// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the
@@ -548,6 +550,29 @@ pub fn rt_diet_enabled() -> bool {
 /// Pure form of [`rt_diet_enabled`] for tests.
 pub fn rt_diet_enabled_for(value: Option<&str>) -> bool {
     value.map(str::trim) != Some("0")
+}
+
+/// `BAREMETAL_F16_PACKED=1`: lower `v_{add,sub,subrev,mul,min,max}_f16` and
+/// `v_pk_{add,mul,min,max,fma,fmac}_f16` directly as native DXIL `half` (Apple9 2x FP16 ALU).
+pub fn f16_packed_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("BAREMETAL_F16_PACKED").ok().as_deref().map(str::trim),
+            Some("1" | "on")
+        )
+    })
+}
+
+/// `BAREMETAL_CVT_LEAN=1`: lower `v_cvt_u32_f32` in 6 instructions (exact bit-for-bit).
+pub fn cvt_lean_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("BAREMETAL_CVT_LEAN").ok().as_deref().map(str::trim),
+            Some("1" | "on")
+        )
+    })
 }
 
 /// Helper matching MetalX's `typed_buf_v2` gate (enabled whenever `TYPED_BUF_CSE` runs).

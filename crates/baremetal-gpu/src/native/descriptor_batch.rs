@@ -182,20 +182,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     pub(super) fn batch_tables(&self, lists: &[&NativeList<B>]) -> Check {
         let mut check = Check::default();
-        if self.descriptor_batch == Mode::Off
+        if self.guest_mode != PrepMode::Off || self.descriptor_batch == Mode::Off
             || !self.table_clean
             || super::super::descriptor_trace::on()
             || super::super::silent::on()
         {
-            return check;
-        }
-        if self.guest_mode != PrepMode::Off {
-            if self.guest_mode == PrepMode::On
-                && self.descriptor_batch == Mode::On
-                && self.quick_run.mode(false) == PrepMode::On
-            {
-                self.batch_tables_guest(lists, &mut check);
-            }
             return check;
         }
         #[cfg(target_os = "macos")]
