@@ -7,16 +7,33 @@
 
 use std::collections::HashMap;
 
+pub(super) type FxHashMap<K, V> = std::collections::HashMap<K, V>;
+pub(super) type FxHashSet<T> = std::collections::HashSet<T>;
+
 use crate::structure::Map;
 
 mod rect;
 mod synchronized;
 mod exchanges;
+pub(crate) mod census;
+pub(crate) mod opt;
 mod rt_diet;
+mod wave_schedule;
 #[cfg(test)]
 mod execute;
 #[cfg(test)]
 pub(crate) use execute::TestProgram;
+
+/// Optimization tags attached to emitted instructions (ported from MetalX).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Tag {
+    /// The select that keeps a register's old value in lanes a guard masks.
+    Guard,
+    /// An index clamp the translation adds (the console has none).
+    Clamp,
+    /// The iteration counter and limit test the translation adds to a loop.
+    Counter,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -118,6 +135,7 @@ pub(crate) mod pred {
     pub const OLE: u8 = 5;
     // Predicate 6 (ONE) is not emitted: the AMD driver treats it as UNE, so `v_cmp_lg`
     // lowers as OLT | OGT instead.
+    pub const ONE: u8 = 6;
     pub const ORD: u8 = 7;
     pub const UNO: u8 = 8;
     pub const UEQ: u8 = 9;
@@ -240,6 +258,8 @@ pub(crate) struct Module {
     /// Structures chosen between by a condition: `(cond, other)` by the
     /// one taken where `cond` holds. [`Module::extract`] chooses the field.
     pub chosen: Map<V, (V, V)>,
+    /// Optimization tags (`Tag::Guard`, `Tag::Clamp`, `Tag::Counter`) by instruction id.
+    tags: HashMap<u32, Tag>,
 }
 
 impl Module {
@@ -1383,291 +1403,47 @@ impl Module {
         w.finish()
     }
 
-    /// Blocks reached from the entry (for [`rt_diet`]).
-    pub(super) fn reached(&self) -> Vec<bool> {
-        let mut seen = vec![false; self.blocks.len()];
-        if self.blocks.is_empty() {
-            return seen;
+    /// Attach an optimization [`Tag`] to an instruction result.
+    pub(crate) fn tag(&mut self, v: V, tag: Tag) {
+        if let V::Inst(i) = v {
+            self.tags.insert(i, tag);
         }
-        let mut stack = vec![0usize];
-        seen[0] = true;
-        while let Some(b) = stack.pop() {
-            for &s in successors(self.blocks[b].term).iter() {
-                if !seen[s] {
-                    seen[s] = true;
-                    stack.push(s);
-                }
-            }
-        }
-        seen
     }
 
-    fn int_bits(&self, ty: Ty) -> Option<u32> {
-        match self.types[ty.0 as usize] {
-            TypeDef::Int(bits) => Some(bits),
+    #[cfg(test)]
+    pub(super) fn finite_or_zero_f32(&mut self, block: usize, f: V, hold_inf: bool) -> V {
+        let i32t = self.int(32);
+        let bits = self.cast(block, Cast::Bitcast, f, i32t);
+        let mask = self.i32(0x7f80_0000);
+        let exponent = self.bin(block, Bin::And, bits, mask);
+        let nonfinite = self.cmp(block, pred::EQ, exponent, mask);
+        let zero = self.f32(0);
+        let bad = if hold_inf {
+            let magnitude = self.i32(0x7fff_ffff);
+            let abs = self.bin(block, Bin::And, bits, magnitude);
+            let infinite = self.cmp(block, pred::EQ, abs, mask);
+            let sign_mask = self.i32(0x8000_0000);
+            let sign = self.bin(block, Bin::And, bits, sign_mask);
+            let half_max = self.i32(65504.0f32.to_bits());
+            let held_bits = self.bin(block, Bin::Or, sign, half_max);
+            let f32t = self.float();
+            let held = self.cast(block, Cast::Bitcast, held_bits, f32t);
+            self.select(block, infinite, held, zero)
+        } else {
+            zero
+        };
+        self.select(block, nonfinite, bad, f)
+    }
+
+    /// Raw IEEE-754 f32 bits of a float constant, or `None` if not a float constant.
+    pub(crate) fn float_bits(&self, v: V) -> Option<u32> {
+        let V::Const(i) = v else { return None };
+        match self.consts.get(i as usize) {
+            Some((ty, Const::Float(bits))) if matches!(self.types[ty.0 as usize], TypeDef::Float) => {
+                Some(*bits)
+            }
             _ => None,
         }
-    }
-
-    fn int_k(&self, v: V) -> Option<(u32, u64)> {
-        let V::Const(i) = v else {
-            return None;
-        };
-        let (ty, Const::Int(x)) = &self.consts[i as usize] else {
-            return None;
-        };
-        let bits = self.int_bits(*ty)?;
-        let mask = if bits >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << bits) - 1
-        };
-        Some((bits, *x as u64 & mask))
-    }
-
-    fn halves(&self, ty: Ty) -> u32 {
-        match &self.types[ty.0 as usize] {
-            TypeDef::Int(bits) if *bits <= 16 => 1,
-            TypeDef::Int(bits) if *bits <= 32 => 2,
-            TypeDef::Int(_) => 4,
-            TypeDef::Half => 1,
-            TypeDef::Float => 2,
-            TypeDef::Ptr(..) => 4,
-            TypeDef::Struct(_, fields) => fields.iter().map(|&f| self.halves(f)).sum(),
-            TypeDef::Array(n, of) => n * self.halves(*of),
-            TypeDef::Void | TypeDef::Func(..) => 0,
-        }
-    }
-
-    /// Peak live 32-bit registers over reached blocks (rt_diet register guard).
-    pub(crate) fn max_live(&self) -> u32 {
-        self.try_max_live().unwrap_or(0)
-    }
-
-    pub(super) fn try_max_live(&self) -> Option<u32> {
-        let reached = self.reached();
-        let n = self.insts.len();
-        let mut last_use = vec![0u32; n];
-        let mut def_at = vec![u32::MAX; n];
-        let mut point = 0u32;
-        for (b, blk) in self.blocks.iter().enumerate() {
-            if !reached[b] {
-                continue;
-            }
-            for &i in blk.phis.iter().chain(&blk.body) {
-                def_at[i as usize] = point;
-                for_each_operand(&self.insts[i as usize].op, |v| {
-                    if let V::Inst(j) = v {
-                        last_use[j as usize] = last_use[j as usize].max(point);
-                    }
-                });
-                point += 1;
-            }
-            if let Some(Term::CondBr(V::Inst(c), ..)) = blk.term {
-                last_use[c as usize] = last_use[c as usize].max(point);
-            }
-            point += 1;
-        }
-        let mut live = vec![false; n];
-        let mut cur = 0u32;
-        let mut peak = 0u32;
-        let mut at = 0u32;
-        for (b, blk) in self.blocks.iter().enumerate() {
-            if !reached[b] {
-                continue;
-            }
-            for &i in blk.phis.iter().chain(&blk.body) {
-                let h = self.halves(self.insts[i as usize].ty);
-                if h != 0 && !live[i as usize] {
-                    live[i as usize] = true;
-                    cur = cur.saturating_add(h);
-                    peak = peak.max(cur);
-                }
-                for_each_operand(&self.insts[i as usize].op, |v| {
-                    if let V::Inst(j) = v
-                        && last_use[j as usize] == at
-                        && live[j as usize]
-                    {
-                        live[j as usize] = false;
-                        cur = cur.saturating_sub(self.halves(self.insts[j as usize].ty));
-                    }
-                });
-                at += 1;
-            }
-            if let Some(Term::CondBr(V::Inst(c), ..)) = blk.term
-                && last_use[c as usize] == at
-                && live[c as usize]
-            {
-                live[c as usize] = false;
-                cur = cur.saturating_sub(self.halves(self.insts[c as usize].ty));
-            }
-            at += 1;
-        }
-        let _ = def_at;
-        Some(peak.div_ceil(2))
-    }
-
-    fn effects(&self) -> Vec<Effect> {
-        self.funcs.iter().map(effect).collect()
-    }
-
-    fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
-        match &self.insts[i as usize].op {
-            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
-            Op::Call(f, _) => effects[*f as usize] == Effect::Writes,
-            _ => false,
-        }
-    }
-
-    fn live_instructions(&self, keep: &[V], reached: &[bool]) -> Vec<bool> {
-        let effects = self.effects();
-        let mut live = vec![false; self.insts.len()];
-        let mut work: Vec<u32> = Vec::new();
-        let mark = |live: &mut [bool], work: &mut Vec<u32>, v: V| {
-            if let V::Inst(i) = v
-                && !live[i as usize]
-            {
-                live[i as usize] = true;
-                work.push(i);
-            }
-        };
-        for &v in keep {
-            mark(&mut live, &mut work, v);
-        }
-        for (b, blk) in self.blocks.iter().enumerate() {
-            if !reached[b] {
-                continue;
-            }
-            for &i in &blk.body {
-                if self.has_effect(&effects, i) {
-                    mark(&mut live, &mut work, V::Inst(i));
-                }
-            }
-            if let Some(Term::CondBr(c, ..)) = blk.term {
-                mark(&mut live, &mut work, c);
-            }
-        }
-        while let Some(i) = work.pop() {
-            for_each_operand(&self.insts[i as usize].op, |v| {
-                mark(&mut live, &mut work, v)
-            });
-        }
-        live
-    }
-
-    pub(super) fn drop_unused_functions(&mut self) {
-        let mut used: Vec<bool> = self.funcs.iter().map(|f| f.body).collect();
-        for blk in &self.blocks {
-            for &i in blk.phis.iter().chain(&blk.body) {
-                if let Op::Call(f, _) = self.insts[i as usize].op {
-                    used[f as usize] = true;
-                }
-            }
-        }
-        for md in &self.mds {
-            if let MdDef::Value(_, V::Func(f)) = md {
-                used[*f as usize] = true;
-            }
-        }
-        if used.iter().all(|&u| u) {
-            return;
-        }
-        let mut new = vec![u32::MAX; used.len()];
-        for (next, (old, _)) in used.iter().enumerate().filter(|u| *u.1).enumerate() {
-            new[old] = next as u32;
-        }
-        let mut old = 0;
-        self.funcs.retain(|_| {
-            old += 1;
-            used[old - 1]
-        });
-        self.func_ids = self
-            .funcs
-            .iter()
-            .enumerate()
-            .map(|(i, f)| (f.name.clone(), i as u32))
-            .collect();
-        for inst in &mut self.insts {
-            if let Op::Call(f, _) = &mut inst.op
-                && used[*f as usize]
-            {
-                *f = new[*f as usize];
-            }
-        }
-        for md in &mut self.mds {
-            if let MdDef::Value(_, V::Func(f)) = md {
-                *f = new[*f as usize];
-            }
-        }
-    }
-
-    fn drop_unused_tables(&mut self) {
-        let mut used: Vec<bool> = self.globals.iter().map(|g| g.init.is_none()).collect();
-        if used.iter().all(|&u| u) {
-            return;
-        }
-        for blk in &self.blocks {
-            for &i in blk.phis.iter().chain(&blk.body) {
-                for_each_operand(&self.insts[i as usize].op, |v| {
-                    if let V::Global(g) = v {
-                        used[g as usize] = true;
-                    }
-                });
-            }
-        }
-        for md in &self.mds {
-            if let MdDef::Value(_, V::Global(g)) = md {
-                used[*g as usize] = true;
-            }
-        }
-        if used.iter().all(|&u| u) {
-            return;
-        }
-        let mut new = vec![u32::MAX; used.len()];
-        for (next, (old, _)) in used.iter().enumerate().filter(|u| *u.1).enumerate() {
-            new[old] = next as u32;
-        }
-        let mut old = 0;
-        self.globals.retain(|_| {
-            old += 1;
-            used[old - 1]
-        });
-        let renumber = |v: V| match v {
-            V::Global(g) if used[g as usize] => V::Global(new[g as usize]),
-            v => v,
-        };
-        for inst in &mut self.insts {
-            map_operands(&mut inst.op, renumber);
-        }
-        for md in &mut self.mds {
-            if let MdDef::Value(_, v) = md {
-                *v = renumber(*v);
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Effect {
-    Pure,
-    Reads,
-    Lanes,
-    Writes,
-}
-
-fn effect(f: &Func) -> Effect {
-    let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
-    match f.attr {
-        Some(Attr::ReadNone) => Effect::Pure,
-        Some(Attr::ReadOnly)
-            if name.starts_with("cbufferLoadLegacy") || name.starts_with("getDimensions") =>
-        {
-            Effect::Pure
-        }
-        Some(Attr::ReadOnly) if name.starts_with("wave") => Effect::Lanes,
-        Some(Attr::ReadOnly) => Effect::Reads,
-        _ if name.starts_with("wave") || name.starts_with("quad") => Effect::Lanes,
-        _ => Effect::Writes,
     }
 }
 

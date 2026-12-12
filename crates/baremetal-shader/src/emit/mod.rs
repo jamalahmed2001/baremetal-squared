@@ -305,10 +305,12 @@ pub use heap_access::{StageHeapAccess, classify_heap_access};
 pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCKS, ATOMIC_LOCKS_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
-    ROOT_CBV_SPACE, SAMPLER_SPACE, SAMPLER_WORDS_REG, USER_DATA_SPACE, VIEW_INTEGER, VIEW_MARK_NONE,
-    VIEW_MARKS, VIEW_MIN_LOD_STEPS, VIEW_READS, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES,
-    VIEW_WRITE_BITS, VIEW_WRITES, VIEW_WRITES_BYTES,
+    ROOT_CBV_SPACE, SAMPLER_SPACE, SAMPLER_WORDS_REG, SLOT_FAULTS, SLOT_MEMORY, SLOT_SAMPLER_HEAP,
+    SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER,
+    VIEW_MARK_NONE, VIEW_MARKS, VIEW_MIN_LOD_STEPS, VIEW_READS, VIEW_SIGNED, VIEW_STRIDE_BITS,
+    VIEW_STRIDES, VIEW_WRITE_BITS, VIEW_WRITES, VIEW_WRITES_BYTES,
 };
+pub(crate) use bitcode::census;
 
 /// The loop limit without an override: 2^14.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -363,6 +365,7 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_RT_DYNAMIC_FLAGS",
     "BAREMETAL_RT_FORCE_OPAQUE",
     "BAREMETAL_SHADER_RT_DIET",
+    "BAREMETAL_BITCODE_OPT",
 ];
 
 /// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the
@@ -545,6 +548,100 @@ pub fn rt_diet_enabled() -> bool {
 /// Pure form of [`rt_diet_enabled`] for tests.
 pub fn rt_diet_enabled_for(value: Option<&str>) -> bool {
     value.map(str::trim) != Some("0")
+}
+
+/// Helper matching MetalX's `typed_buf_v2` gate (enabled whenever `TYPED_BUF_CSE` runs).
+pub(crate) fn typed_buf_v2() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_TYPED_BUF_V2.get() {
+        return on;
+    }
+    true
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_TYPED_BUF_V2: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn typed_buf_cse_for(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "on"))
+}
+
+#[cfg(test)]
+pub(crate) fn typed_buf_v2_for(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "on"))
+}
+
+#[cfg(test)]
+pub(crate) fn parse_typed_buf_v2_pass(value: Option<&str>) -> u32 {
+    if typed_buf_v2_for(value) {
+        bitcode::opt::TYPED_BUF_CSE
+    } else {
+        0
+    }
+}
+
+/// Stub for MetalX's AGX FP16 sat opt (off by default for bit-exact parity).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgxFp16SatOpt {
+    Off,
+}
+impl AgxFp16SatOpt {
+    pub(crate) fn sat(self) -> bool {
+        false
+    }
+}
+pub(crate) fn agx_fp16_sat_opt() -> AgxFp16SatOpt {
+    AgxFp16SatOpt::Off
+}
+#[cfg(test)]
+pub(crate) fn with_agx_fp16_sat_opt<R>(_mode: AgxFp16SatOpt, f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+/// `BAREMETAL_BITCODE_OPT`: bitcode optimization pass mask (`0`/unset = off; `1`/`default` =
+/// safe core + EXEC-SSA + REMAT + SINK_D + SPILL_SHRINK + INT_OPT + PURE_SLOT_STRIDES +
+/// TYPED_BUF_CSE + ZERO_SIGN; `core` = `DEAD|FOLD|REUSE|FACTS|LOADS|GUARDS|CHAINS|EXEC_SSA|EXEC_SSA_V2`;
+/// or explicit numeric/hex bitmask). Always respects `BAREMETAL_SHADER_RT_DIET`.
+pub fn bitcode_opt_passes() -> u32 {
+    static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *PASSES.get_or_init(|| {
+        bitcode_opt_passes_for(
+            std::env::var("BAREMETAL_BITCODE_OPT").ok().as_deref(),
+            rt_diet_enabled(),
+        )
+    })
+}
+
+pub fn bitcode_opt_passes_for(value: Option<&str>, rt_diet: bool) -> u32 {
+    use bitcode::opt::*;
+    let core = DEAD | FOLD | REUSE | FACTS | LOADS | GUARDS | CHAINS | EXEC_SSA | EXEC_SSA_V2;
+    let full = core
+        | REMAT
+        | SINK_D
+        | SPILL_SHRINK
+        | INT_OPT
+        | PURE_SLOT_STRIDES
+        | TYPED_BUF_CSE
+        | ZERO_SIGN;
+    let base = match value.map(str::trim) {
+        None | Some("" | "0" | "off") => 0,
+        Some("core") => core,
+        Some("1" | "on" | "default" | "all") => full,
+        Some(raw) => raw
+            .strip_prefix("0x")
+            .or_else(|| raw.strip_prefix("0X"))
+            .and_then(|h| u32::from_str_radix(h, 16).ok())
+            .or_else(|| raw.parse::<u32>().ok())
+            .unwrap_or(0),
+    };
+    if rt_diet {
+        base | RT_DIET
+    } else {
+        base & !RT_DIET
+    }
 }
 
 /// `BAREMETAL_RT_FLAGS`: default on under VRT1; `"0"` keeps M1 `DEFAULT_RAY_FLAGS`.

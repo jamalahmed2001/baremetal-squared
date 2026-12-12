@@ -5,6 +5,25 @@
 use super::bitcode::{Attr, Md, Module, Ty, Uses, V, pred};
 use super::container::{self, Binding, Psv, SigElement};
 
+/// Pass mask used by `finish()` / `opt` tests.
+pub(super) const FINISH_PASSES: u32 = super::bitcode::opt::MODULE
+    | super::bitcode::opt::REMAT
+    | super::bitcode::opt::EXEC_SSA_V2
+    | super::bitcode::opt::SINK_D
+    | super::bitcode::opt::SINK_SAMPLES
+    | super::bitcode::opt::SPILL_SHRINK
+    | super::bitcode::opt::INT_OPT
+    | super::bitcode::opt::PURE_SLOT_STRIDES
+    | super::bitcode::opt::LOCAL_REMAT
+    | super::bitcode::opt::CHAINS_FREQ
+    | super::bitcode::opt::EXEC_SSA_V3
+    | super::bitcode::opt::SPILL_DIET_V2
+    | super::bitcode::opt::RT_DIET
+    | super::bitcode::opt::POISON_EXACT
+    | super::bitcode::opt::TYPED_BUF_CSE
+    | super::bitcode::opt::POISON_BOUNDS
+    | super::bitcode::opt::ZERO_SIGN;
+
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
 /// Where immediate samplers are bound: `s<n>` in this space.
@@ -20,6 +39,13 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// view at index `i`, in 256ths of a mip ([`VIEW_MIN_LOD_STEPS`]; 0 for
 /// none).
 pub const VIEW_STRIDES: u8 = 255;
+/// Alias matching MetalX's bitcode optimizer (`t255` in `ROOT_CBV_SPACE`).
+pub const SLOT_STRIDES: u8 = VIEW_STRIDES;
+pub const SLOT_STRIDES_COUNT: u32 = HEAP_VIEWS;
+pub const SLOT_MEMORY: u8 = 254;
+pub const SLOT_FAULTS: u8 = 253;
+pub const SLOT_VIEW_ADDRESSES: u8 = 240;
+pub const SLOT_SAMPLER_HEAP: u8 = 241;
 /// The bits of a view-stride table dword holding the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// Steps of a mip in a minimum LOD clamp of the view-stride table.
@@ -658,8 +684,20 @@ impl Shader {
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
-        if crate::emit::rt_diet_enabled() {
-            let _ = self.m.rt_diet();
+        let opt_passes = crate::emit::bitcode_opt_passes();
+        if opt_passes != 0 {
+            if opt_passes == super::bitcode::opt::RT_DIET {
+                let _ = self.m.rt_diet();
+            } else {
+                self.m.optimise(opt_passes);
+                let used = self.m.usage();
+                if !used.typed_uav_loads {
+                    self.flags &= !flags::TYPED_UAV_LOADS;
+                }
+                if !used.atomic64 {
+                    self.flags &= !flags::ATOMIC64_TYPED;
+                }
+            }
         }
         // The instruction graph is final. Adding metadata below can still retain globals.
         let plan = self.m.plan();

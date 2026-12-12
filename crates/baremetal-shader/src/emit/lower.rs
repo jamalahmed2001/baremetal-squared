@@ -42,6 +42,11 @@ mod early_depth;
 mod early_depth_tests;
 mod shader_opt;
 mod builder;
+/// Stub for MetalX's `fp_zero_test` opt lever (kept off for bit-exact float semantics).
+pub(super) fn fp_zero_test() -> bool {
+    false
+}
+
 pub(in crate::emit) use shader_opt::lockstep_first;
 #[cfg(test)]
 pub(crate) use shader_opt::BITS as SHADER_OPT_BITS;
@@ -7238,7 +7243,9 @@ impl<'a> Lower<'a> {
                     }
                     self.kept.insert(new, keeps(o));
                 }
-                self.s.m.select(self.cur, g, x, old)
+                let s = self.s.m.select(self.cur, g, x, old);
+                self.s.m.tag(s, super::bitcode::Tag::Guard);
+                s
             }
             (None, Reg::V(_)) => {
                 self.whole_writes.insert(new);
