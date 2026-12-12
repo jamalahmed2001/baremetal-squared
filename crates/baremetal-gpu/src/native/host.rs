@@ -4250,6 +4250,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
             }
             // Pass 2: process each slot from L1D headers (and L1D payload tail only for guest slots).
+            let tile_has_guest = guest_state.has_any_in_range(cursor, cursor + tile_len);
             for i in 0..tile_len {
                 let index = cursor + i;
                 // SAFETY: Pass 1 initialized `heads[0..tile_len]`.
@@ -4291,7 +4292,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         guest_tail = Some(tail);
                         guest_state.claim_slot_parts(index, head, tail, self.guest_mode)
                     }
-                } else if guest_state.has_active_or_fallback() {
+                } else if tile_has_guest {
                     let tag = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
                     guest_state.claim_non_guest(index, tag, self.guest_mode)
                 } else {
@@ -5631,7 +5632,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
             #[cfg(target_os = "macos")]
-            self.promote_direct_guest_typed_range(h, *at..end, slot_mask, memory, epoch);
+            if direct_typed_candidates(h) {
+                self.promote_direct_guest_typed_range(h, *at..end, slot_mask, memory, epoch);
+            }
         }
         if heap_typed
             && let Some(h) = heap

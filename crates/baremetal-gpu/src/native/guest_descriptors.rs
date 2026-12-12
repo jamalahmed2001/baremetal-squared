@@ -85,6 +85,31 @@ impl Bits {
         })
     }
 
+    #[inline]
+    fn any_in_range(&self, start: usize, end: usize) -> bool {
+        if start >= end {
+            return false;
+        }
+        let first = start >> 6;
+        if first >= self.0.len() {
+            return false;
+        }
+        let last = ((end - 1) >> 6).min(self.0.len() - 1);
+        for w in first..=last {
+            let mut bits = self.0[w];
+            if w == first {
+                bits &= !0u64 << (start & 63);
+            }
+            if w == last && (end & 63) != 0 {
+                bits &= (1u64 << (end & 63)) - 1;
+            }
+            if bits != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
     #[cfg(target_os = "macos")]
     fn for_each_in_range(&self, start: usize, end: usize, mut f: impl FnMut(usize)) {
         if start >= end || start / 64 >= self.0.len() { return; }
@@ -260,6 +285,13 @@ impl GuestHeap {
             self.fallback_count -= 1;
             self.guest_fallback.remove(&index);
         }
+    }
+
+    #[inline]
+    pub(super) fn has_any_in_range(&self, start: usize, end: usize) -> bool {
+        (self.active_count != 0 && self.active.any_in_range(start, end))
+            || (self.fallback_count != 0 && self.fallback_bits.any_in_range(start, end))
+            || (self.promoted_count != 0 && self.promoted_bits.any_in_range(start, end))
     }
 
     #[inline]

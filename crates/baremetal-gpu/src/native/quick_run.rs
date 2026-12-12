@@ -308,8 +308,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let (mut mirrored, mut pending) =
             (heap.mirrored.borrow_mut(), heap.pending_mirror.borrow_mut());
         let (addresses, strides) = (heap.addresses.borrow(), heap.strides.borrow());
-        let mut title = heap.title_views.borrow_mut();
-        let (mut typed, mut images) = (heap.typed_pending.borrow_mut(), heap.images.borrow_mut());
+        let mut title = None;
+        let mut typed = None;
+        let mut images = None;
         let mut slot_views = heap.slot_has_views.borrow_mut();
         let mut aux: Option<AuxViews<'_>> = None;
         let mut has_pending = !pending.is_empty();
@@ -346,8 +347,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         let mut pool = None;
         let mut cache = None;
+        let mut pool_chunks = None;
         let entry_on = self.entry_mode.get() == EntryMode::On;
-        let pool_chunks = self.pool_chunks.borrow_buffers();
         let freed_views = crate::descriptor::freed_views();
         let mut processed = 0;
         let mut local_entry_hits = 0u64;
@@ -409,11 +410,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                         set_slot_view_bit(&mut slot_views, index);
                     }
+                    let title = title.get_or_insert_with(|| heap.title_views.borrow_mut());
                     if let Some(tv) = c.title {
                         title.insert(index, tv);
                     } else if !title.is_empty() {
                         title.remove(&index);
                     }
+                    let images = images.get_or_insert_with(|| heap.images.borrow_mut());
                     match c.image {
                         Some(key) => {
                             if images.of.insert(index, key) != Some(key) {
@@ -428,6 +431,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                         None => {}
                     }
+                    let typed = typed.get_or_insert_with(|| heap.typed_pending.borrow_mut());
                     if !direct_typed && (c.pending.0 || c.pending.1) {
                         typed.set(index, c.pending.0, c.pending.1);
                     } else if typed.has_slot_metadata(index) {
@@ -455,8 +459,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     } else {
                         None
                     };
+                    let pc = pool_chunks.get_or_insert_with(|| self.pool_chunks.borrow_buffers());
                     let Some(buffer) =
-                        self.quick_buffer(record, addr, size, pool, pool_chunks.as_deref(), cache_ref, freed_views)
+                        self.quick_buffer(record, addr, size, pool, pc.as_deref(), cache_ref, freed_views)
                     else {
                         // Let the ordered path drain releases or resolve a new pool or span
                         // once these borrows have been dropped.
@@ -482,6 +487,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
                     }
                     tables(index, kind);
+                    let title = title.get_or_insert_with(|| heap.title_views.borrow_mut());
                     if let Some(sig) = buffer.sig {
                         title.insert(index, (addr, u64::from(size), Some(sig)));
                     } else if !title.is_empty() {
@@ -494,9 +500,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         writer.write_buffer(index, &buffer.buf, buffer.ptr, size);
                     }
                     if clean {
+                        let typed = typed.get_or_insert_with(|| heap.typed_pending.borrow_mut());
                         if typed.has_slot_metadata(index) {
                             typed.set(index, false, false);
                         }
+                        let images = images.get_or_insert_with(|| heap.images.borrow_mut());
                         if !images.of.is_empty() {
                             images.of.remove(&index);
                         }
