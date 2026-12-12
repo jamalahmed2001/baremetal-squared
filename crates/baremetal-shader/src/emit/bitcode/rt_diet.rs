@@ -460,6 +460,6 @@ impl Module {
     }
 }
 
-#[cfg(test)]
 #[path = "rt_diet_tests.rs"]
-mod tests;
+#[cfg(test)]
+mod rt_diet_tests;

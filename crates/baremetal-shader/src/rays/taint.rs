@@ -57,7 +57,7 @@
 //! [`abi::TRIANGLE`]: super::abi::TRIANGLE
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use crate::rays::{FxHashMap, FxHashSet};
 
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{EXEC, Inst, Program, Reg, Value};
@@ -72,8 +72,8 @@ pub fn c5_loads(
     p: &Program,
     res: &Resources,
     prep: &Prep,
-    lifted: &HashSet<Site>,
-) -> Option<HashSet<Site>> {
+    lifted: &FxHashSet<Site>,
+) -> Option<FxHashSet<Site>> {
     let _ = res;
     let mut sources: Vec<Site> = lifted.iter().copied().collect();
     sources.sort_unstable();
@@ -84,7 +84,7 @@ pub fn c5_loads(
         }
     }
     let taint = Taint::of(prep, &sources);
-    let mut out = HashSet::new();
+    let mut out = FxHashSet::default();
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
             if inst.name().starts_with("global_load") && taint.may_read_triangle(inst, (b, i)) {
@@ -158,7 +158,7 @@ pub(crate) struct Taint<'a> {
     /// the lanes that ran it hold (without the old value the others keep).
     fresh: Vec<Option<(Bool, Abs)>>,
     prep: &'a Prep<'a>,
-    implied: RefCell<HashMap<(Bool, Bool), bool>>,
+    implied: RefCell<FxHashMap<(Bool, Bool), bool>>,
     /// The node tests whose results are the pointers (sorted).
     sources: Vec<Site>,
 }
@@ -182,8 +182,24 @@ pub struct Prep<'a> {
     /// The instruction that writes each value.
     defs: Vec<Option<Site>>,
     /// The arguments of each phi.
-    phis: HashMap<Value, Vec<Value>>,
+    phis: FxHashMap<Value, Vec<Value>>,
+    /// `BAREMETAL_RT_FIRST_HIT`'s per-program part of its lane walk
+    /// (`rays/flags/first_hit.rs`), made by the first site that asks.
+    pub(crate) first_hit: std::cell::OnceCell<crate::rays::flags::FirstHitPrep>,
+    /// Whether the lowering emits `p` in the form of [`Self::lanes`] (set by
+    /// `emit/rayquery.rs` `rt_setup`; true until told otherwise): the lane
+    /// walk of `rays/flags/first_hit.rs` follows that form, and a lowering
+    /// that takes branches wave-wide (`structure::structure_wide`) runs another.
+    pub(crate) lowered_as_lanes: std::cell::Cell<bool>,
+    /// [`Taint::of`]'s solutions by node tests (sorted): a program's sites
+    /// ask for the same pairs again ([`crate::rays::flags`]' `analyze` and
+    /// `site_dynamic_flags` for each site).
+    solved: RefCell<FxHashMap<Vec<Site>, Solved>>,
 }
+
+/// What [`Taint::of`] solves for some node tests: [`Taint`]'s `abs` and
+/// `fresh`.
+type Solved = (Vec<Abs>, Vec<Option<(Bool, Abs)>>);
 
 impl<'a> Prep<'a> {
     /// `lanes`: `p`'s [`crate::structure::structure`] (`None` where it failed).
@@ -245,7 +261,15 @@ impl<'a> Prep<'a> {
                 .flat_map(|block| &block.phis)
                 .map(|phi| (phi.value, phi.args.clone()))
                 .collect(),
+            first_hit: std::cell::OnceCell::new(),
+            lowered_as_lanes: std::cell::Cell::new(true),
+            solved: RefCell::default(),
         }
+    }
+
+    /// The instruction that writes each value (`None` for none).
+    pub(crate) fn defs(&self) -> &[Option<Site>] {
+        &self.defs
     }
 }
 
@@ -278,6 +302,24 @@ impl<'a> Taint<'a> {
     /// The taint of `p`'s values from the results of the node tests at
     /// `sources` (sorted), in the program of `prep`.
     pub(crate) fn of(prep: &'a Prep<'a>, sources: &[Site]) -> Taint<'a> {
+        if let Some((abs, fresh)) = prep.solved.borrow().get(sources) {
+            return Taint {
+                abs: abs.clone(),
+                fresh: fresh.clone(),
+                prep,
+                implied: RefCell::default(),
+                sources: sources.to_vec(),
+            };
+        }
+        let t = Self::solve(prep, sources);
+        prep.solved
+            .borrow_mut()
+            .insert(sources.to_vec(), (t.abs.clone(), t.fresh.clone()));
+        t
+    }
+
+    /// [`Self::of`] without [`Prep`]'s solutions.
+    fn solve(prep: &'a Prep<'a>, sources: &[Site]) -> Taint<'a> {
         let p = prep.p;
         let n = prep.defs.len();
         let mut t = Taint {
@@ -368,8 +410,30 @@ impl<'a> Taint<'a> {
 
     /// The guard of the vector instruction at `site` ([`Structured::guards`]),
     /// when there is one.
-    fn guard(&self, (b, i): Site) -> Option<Bool> {
+    pub(crate) fn guard(&self, (b, i): Site) -> Option<Bool> {
         self.prep.lanes?.guards.get(b)?.get(i).copied().flatten()
+    }
+
+    /// What every analysis of the program shares.
+    pub(crate) fn prep(&self) -> &'a Prep<'a> {
+        self.prep
+    }
+
+    /// The program's structure (`None` where it failed).
+    pub(crate) fn lanes(&self) -> Option<&'a Structured> {
+        self.prep.lanes
+    }
+
+    /// Whether every lane that runs the instruction at `reader` sees what the
+    /// instruction at `def` wrote, not an old value a guarded VGPR write
+    /// keeps ([`Self::must_node`]'s rule): `def` runs in every lane that gets
+    /// to it, or `reader`'s guard implies `def`'s.
+    pub(crate) fn fresh_for(&self, def: Site, reader: Site) -> bool {
+        self.whole(def)
+            || self
+                .guard(reader)
+                .zip(self.guard(def))
+                .is_some_and(|(at, g)| self.implies(at, g))
     }
 
     /// Whether every lane that gets to the instruction at `site` runs it.
@@ -420,7 +484,7 @@ impl<'a> Taint<'a> {
     /// operand there is an offset or a shift, no other address). A load is
     /// not: memory holds the join of what was stored.
     pub(crate) fn must_node(&self, p: &Program, v: Value, site: Site) -> bool {
-        self.must(p, v, Some(site), &mut HashSet::new())
+        self.must(p, v, Some(site), &mut FxHashSet::default())
     }
 
     fn must(
@@ -428,7 +492,7 @@ impl<'a> Taint<'a> {
         p: &Program,
         v: Value,
         reader: Option<Site>,
-        seen: &mut HashSet<(Value, Option<Site>)>,
+        seen: &mut FxHashSet<(Value, Option<Site>)>,
     ) -> bool {
         let at = |v: Value, reader: Option<Site>| match reader {
             Some(s) => self.abs_at(v, s),
@@ -489,7 +553,7 @@ impl<'a> Taint<'a> {
         .and_then(|dst| regs_of(dst).iter().position(|&r| r == w.0))
         .unwrap_or(0) as u8;
         // Every operand a selection may choose, untainted or not.
-        let chosen = |ops: &[Operand], seen: &mut HashSet<(Value, Option<Site>)>| {
+        let chosen = |ops: &[Operand], seen: &mut FxHashSet<(Value, Option<Site>)>| {
             !ops.is_empty()
                 && ops.iter().all(|op| {
                     operand_value(inst, op, k).is_some_and(|u| self.must(p, u, Some(d), seen))
@@ -1167,7 +1231,11 @@ pub(crate) mod asm {
 
     fn op(encoding: Encoding, name: &str) -> u32 {
         (0..1024u16)
-            .find(|&opcode| Instruction::probe(encoding, opcode).name() == Some(name))
+            .find(|&opcode| {
+                Instruction::probe(encoding, opcode)
+                .name()
+                    == Some(name)
+            })
             .unwrap_or_else(|| panic!("no opcode {name}")) as u32
     }
 
@@ -1288,6 +1356,15 @@ pub(crate) mod asm {
         }
 
         /// `image_bvh64_intersect_ray v[vdata:+3], v[vaddr:+11], s[srsrc:+3]`.
+        /// `image_bvh_intersect_ray v[vdata:+3], v[vaddr:+10], s[srsrc:+3]`
+        /// (the 32-bit node test; its extent is `v[vaddr + 1]`).
+        pub fn bvh(&mut self, vdata: u8, vaddr: u8, srsrc: u8) -> usize {
+            let op = op(Encoding::Mimg, "image_bvh_intersect_ray");
+            let w0 = 0x3c << 26 | (op & 0x7f) << 18 | op >> 7 | 1 << 15 | 1 << 12 | 0xf << 8;
+            let w1 = u32::from(vaddr) | u32::from(vdata) << 8 | u32::from(srsrc / 4) << 16;
+            self.put(&[w0, w1], &[])
+        }
+
         pub fn bvh64(&mut self, vdata: u8, vaddr: u8, srsrc: u8) -> usize {
             let op = op(Encoding::Mimg, "image_bvh64_intersect_ray");
             let w0 = 0x3c << 26 | (op & 0x7f) << 18 | op >> 7 | 1 << 15 | 1 << 12 | 0xf << 8;
@@ -1322,12 +1399,12 @@ mod tests {
         crate::ir::build(&a.bytes(), false, 64).unwrap()
     }
 
-    fn lifted(p: &Program, at: &[usize]) -> HashSet<Site> {
+    fn lifted(p: &Program, at: &[usize]) -> FxHashSet<Site> {
         at.iter().map(|&a| site(p, a)).collect()
     }
 
     /// [`super::c5_loads`] with `p`'s own structure.
-    fn c5_loads(p: &Program, res: &Resources, lifted: &HashSet<Site>) -> Option<HashSet<Site>> {
+    fn c5_loads(p: &Program, res: &Resources, lifted: &FxHashSet<Site>) -> Option<FxHashSet<Site>> {
         let lanes = crate::structure::structure(p).ok();
         super::c5_loads(p, res, &Prep::new(p, lanes.as_ref()), lifted)
     }
@@ -1362,7 +1439,7 @@ mod tests {
         assert_eq!(global_loads(&p).len(), 4);
         // Nothing lifted: no load reads a given triangle.
         assert!(
-            c5_loads(&p, &Resources::default(), &HashSet::new())
+            c5_loads(&p, &Resources::default(), &FxHashSet::default())
                 .unwrap()
                 .is_empty()
         );

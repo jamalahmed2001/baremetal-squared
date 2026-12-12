@@ -182,6 +182,11 @@ impl Bools {
         vars
     }
 
+    pub(crate) fn atom_node(&self, atom: Atom) -> Option<Bool> {
+        let v = *self.ids.get(&atom)?;
+        self.unique.get(&(v, Bool::FALSE, Bool::TRUE)).copied()
+    }
+
     fn atom(&mut self, atom: Atom, born: usize) -> Bool {
         let v = *self.ids.entry(atom).or_insert_with(|| {
             self.atoms.push(atom);
@@ -809,6 +814,24 @@ pub struct Structured {
 }
 
 impl Structured {
+    /// Whether `block` branches wave-wide (baremetal's `Structured` uses per-lane exits).
+    pub(crate) fn is_wave_branch(&self, _block: usize) -> bool {
+        false
+    }
+
+    /// A condition implied by taking the edge `block -> to`.
+    pub(crate) fn edge_condition(&self, block: usize, to: usize) -> Option<(Bool, bool)> {
+        let LaneExit::Branch {
+            when,
+            taken,
+            not_taken,
+        } = self.exits[block]
+        else {
+            return None;
+        };
+        (taken != not_taken && (to == taken || to == not_taken)).then_some((when, taken == to))
+    }
+
     pub(crate) fn mask_bits(&self, low: Value, high: Option<Value>) -> Option<Bool> {
         match high {
             Some(high) => self.paired_masks.get(&(low, high)),

@@ -37,8 +37,11 @@
 //!   by beyond its distance and facing (no texture, buffer or scalar load);
 //! - the end of the search: a selection of the loop's state "end" (0)
 //!   against "go on" (3), `v_cndmask_b32 s, 0, 3, c`, whose result the loop
-//!   tests against 3 (`Cx::end_of_search`); without it the search is taken
-//!   to narrow the extent (closest hit), which is right for any judge;
+//!   tests against 3 (`Cx::end_of_search`); with
+//!   `BAREMETAL_RT_FIRST_HIT=1` the title's lane-mask latches too,
+//!   where no lane that narrowed its extent tests another node
+//!   ([`first_hit`]); without either the search is taken to narrow the
+//!   extent (closest hit), which is right for any judge;
 //! - the mask: one `0xMM000000` literal and-ed with a loaded dword (the
 //!   instance's `+48`), or the compiler's shift form of a one- or two-bit
 //!   mask (`>> 31`, `>> 30` of a `+48` dword). Without exactly one, or with
@@ -50,12 +53,16 @@
 //! the judge's: the title judges a triangle only after it entered an
 //! instance, which writes the word in the traversal.
 
-use std::collections::{HashMap, HashSet};
+use crate::rays::{FxHashMap, FxHashSet};
 
 use super::taint::{Abs, Prep, Taint};
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{self, Exit, Program, Reg, Value};
 use crate::resource::{BvhNodes, Resources, Site};
+
+mod prove_v2;
+mod first_hit;
+pub(crate) use first_hit::FirstHitPrep;
 
 /// The host ray query of a lifted traversal ([module](self)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +76,36 @@ pub struct SiteFlags {
     /// The hardware accepts triangles that are opaque by their flags
     /// without asking the title (no `FORCE_NON_OPAQUE`).
     pub opaque_path: bool,
+    /// `InstanceInclusionMask` is this value's low byte, made before the
+    /// traversal (`BAREMETAL_RT_M2_PROVE_V2`'s run-time mask); `mask`
+    /// is then `0xFF`.
+    pub mask_value: Option<Value>,
+}
+
+/// The query [`forced`] gives a site whose flags are not proven
+/// (`BAREMETAL_RT_M2_FORCE=opaque`): the opaque path with no culling,
+/// every instance. Wrong by design: the title's flag word, instance mask and
+/// judge are not proven to allow it, so the hardware may accept triangles
+/// the title would refuse or judge. For measuring the ceiling of the opaque
+/// path only.
+pub const FORCED_OPAQUE: SiteFlags = SiteFlags {
+    ray_flags: ray::SKIP_PROCEDURAL_PRIMITIVES,
+    mask: 0xFF,
+    first_hit: false,
+    opaque_path: true,
+    mask_value: None,
+};
+
+/// `flags` as `BAREMETAL_RT_M2_FORCE` leaves them: with it on
+/// ([`crate::emit::rt_m2_force`]), a site without the opaque path (none
+/// proven, or M1's `FORCE_NON_OPAQUE`) gets [`FORCED_OPAQUE`]; otherwise as
+/// they are.
+pub fn forced(flags: Option<SiteFlags>) -> Option<SiteFlags> {
+    if crate::emit::rt_m2_force() && flags.is_none_or(|f| !f.opaque_path) {
+        Some(FORCED_OPAQUE)
+    } else {
+        flags
+    }
 }
 
 /// `D3D12_RAY_FLAGS`.
@@ -106,7 +143,7 @@ pub const fn combo_flags(combo: usize) -> u32 {
 }
 
 /// The host ray query of a lifted traversal whose flag word the title makes
-/// from the ray's flags in a value (`VICTORY_SHADER_RT_DYNAMIC_FLAGS`,
+/// from the ray's flags in a value (`BAREMETAL_RT_DYNAMIC_FLAGS`,
 /// [`site_dynamic_flags`]): the query's culling and opacity flags are looked
 /// up at run time from that value's [`DYNAMIC_RAY_BITS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +158,8 @@ pub struct DynamicFlags {
     pub table: [u32; 16],
     /// `InstanceInclusionMask`, as [`SiteFlags::mask`].
     pub mask: u8,
+    /// As [`SiteFlags::mask_value`].
+    pub mask_value: Option<Value>,
     /// The title ends its search at the first hit it accepts: the query
     /// does where the ray's flags hold `ACCEPT_FIRST_HIT_AND_END_SEARCH`.
     pub first_hit: bool,
@@ -219,19 +258,26 @@ pub struct Analysis {
     pub mask: Option<u8>,
     /// All mask bytes seen (more than one: no mask is proven).
     pub masks: Vec<u8>,
+    /// The run-time mask's value, where that is the one mask
+    /// ([`SiteFlags::mask_value`]).
+    pub mask_value: Option<Value>,
     /// The ray flags the title's flag word folds to.
     pub cull: Option<Cull>,
     pub opacity: Option<Opacity>,
     /// Why a part is not proven.
     pub why: Vec<&'static str>,
+    /// Why `first_hit` is not proven by the lane walk
+    /// (`BAREMETAL_RT_FIRST_HIT`, [`crate::emit::rt_first_hit`]); `None`
+    /// where it is, or the lever is off.
+    pub first_hit_why: Option<&'static str>,
 }
 
 /// The ray query for the lifted node test at `site` ([module](self)):
 /// `None` keeps M1's (`FORCE_NON_OPAQUE | SKIP_PROCEDURAL`, mask `0xFF`).
 /// `prep` is `p`'s ([`Prep::new`]), made once for all of its sites.
+/// With `BAREMETAL_RT_M2_FORCE=opaque`, [`forced`].
 pub fn site_flags(p: &Program, res: &Resources, prep: &Prep, site: Site) -> Option<SiteFlags> {
-    let a = analyze(p, res, prep, site)?;
-    flags_of(&a)
+    forced(analyze(p, res, prep, site).as_ref().and_then(flags_of))
 }
 
 /// [`SiteFlags`] from what the analysis proved: `None` where the face
@@ -253,9 +299,10 @@ pub fn flags_of(a: &Analysis) -> Option<SiteFlags> {
         Class::Dxr => a.opacity?,
     };
     // Without the title's exact mask the hardware must not accept for it.
-    let (mask, opacity) = match a.mask {
-        Some(m) => (m, opacity),
-        None => (0xff, Opacity::ForceNonOpaque),
+    let (mask, opacity) = match (a.mask, a.mask_value) {
+        (Some(m), _) => (m, opacity),
+        (None, Some(_)) => (0xff, opacity),
+        (None, None) => (0xff, Opacity::ForceNonOpaque),
     };
     flags |= match opacity {
         Opacity::None => 0,
@@ -267,6 +314,7 @@ pub fn flags_of(a: &Analysis) -> Option<SiteFlags> {
         mask,
         first_hit: a.first_hit,
         opaque_path: opacity != Opacity::ForceNonOpaque,
+        mask_value: a.mask.is_none().then_some(a.mask_value).flatten(),
     })
 }
 
@@ -295,10 +343,10 @@ pub fn site_dynamic_flags(
     if !t.one_loop || !t.unique {
         return None;
     }
-    let cx = Cx::new(p, prep, &t.body, &t.region, true, &[t.top, t.judge]);
-    let mask = match cx.masks(&t.region).as_deref() {
-        Ok(&[m]) => Some(m),
-        _ => None,
+    let cx = Cx::new(p, prep, &t.body, &t.region, true, &[t.top, t.judge]).with_v2(&t.graph);
+    let (mask, mask_value) = match cx.masks(&t.region) {
+        Ok(masks) => cx.one_mask(masks, &t).unwrap_or((None, None)),
+        Err(_) => (None, None),
     };
     let words = cx.flag_words();
     let short = cx.short_circuit(&words);
@@ -327,6 +375,7 @@ pub fn site_dynamic_flags(
             first_hit,
             mask,
             masks: Vec::new(),
+            mask_value,
             cull: if reads_cull {
                 match_cull(rows)
             } else {
@@ -334,6 +383,7 @@ pub fn site_dynamic_flags(
             },
             opacity: match_opacity(rows),
             why: Vec::new(),
+            first_hit_why: None,
         };
         if let Some(f) = flags_of(&a) {
             *entry = f.ray_flags & DYNAMIC_RAY_BITS;
@@ -344,6 +394,7 @@ pub fn site_dynamic_flags(
         ray,
         table,
         mask: mask.unwrap_or(0xff),
+        mask_value,
         first_hit,
         opaque_path,
     })
@@ -354,24 +405,54 @@ pub fn site_dynamic_flags(
 /// found (no loop around it, an unpaired 32-bit test).
 pub fn analyze(p: &Program, res: &Resources, prep: &Prep, site: Site) -> Option<Analysis> {
     let t = traversal(p, res, site)?;
-    let cx = Cx::new(p, prep, &t.body, &t.region, false, &[t.top, t.judge]);
+    let cx = Cx::new(p, prep, &t.body, &t.region, false, &[t.top, t.judge]).with_v2(&t.graph);
     let mut why = Vec::new();
-    let masks = cx.masks(&t.region).unwrap_or_else(|w| {
+    let mut mask_value = None;
+    let literal = cx.masks(&t.region);
+    // A mask test of a load whose byte is not proven proves no mask, whatever
+    // forms V2 finds beside it ([`Cx::masks`]).
+    let unproven = literal.is_err();
+    let masks = literal.unwrap_or_else(|w| {
         why.push(w);
         Vec::new()
     });
-    let mask = match masks[..] {
-        [m] => Some(m),
-        [] => {
-            why.push("no instance mask test found");
-            None
+    let mask = if cx.v2 && !unproven {
+        match cx.one_mask(masks.clone(), &t) {
+            Ok((m, v)) => {
+                mask_value = v;
+                m
+            }
+            Err(w) => {
+                why.push(w);
+                None
+            }
         }
-        _ => {
-            why.push("several instance masks");
-            None
+    } else {
+        match masks[..] {
+            [m] => Some(m),
+            [] => {
+                why.push("no instance mask test found");
+                None
+            }
+            _ => {
+                why.push("several instance masks");
+                None
+            }
         }
     };
-    let first_hit = cx.end_of_search().is_some();
+    // `BAREMETAL_RT_FIRST_HIT`: the lane walk ([`first_hit`]), where the
+    // title has no end state test and where it has one too: the shipped check
+    // reads the form of the state's end, not that the end is the accepted
+    // hit's (a loop that narrows, goes on, and ends on "no node left" has the
+    // form). Without the lever, the shipped check alone.
+    let (first_hit, first_hit_why) = if crate::emit::rt_first_hit() {
+        match cx.first_hit(&t) {
+            Ok(()) => (true, None),
+            Err(w) => (false, Some(w)),
+        }
+    } else {
+        (cx.end_of_search().is_some(), None)
+    };
     let words = cx.flag_words();
     let short = cx.short_circuit(&words);
     let (cull, opacity) = match cx.fold(&words) {
@@ -415,19 +496,21 @@ pub fn analyze(p: &Program, res: &Resources, prep: &Prep, site: Site) -> Option<
         first_hit,
         mask,
         masks,
+        mask_value,
         cull,
         opacity,
         why,
+        first_hit_why,
     })
 }
 
 /// The traversal of a node test ([`traversal`]).
 struct Traversal {
     /// The judge loop's blocks.
-    body: HashSet<usize>,
+    body: FxHashSet<usize>,
     /// The traversal's blocks: the judge loop's, and for a pair the
     /// top-level loop's too (the smallest loop around both, or the two).
-    region: HashSet<usize>,
+    region: FxHashSet<usize>,
     /// The traversal is one loop (a value made before it then comes before
     /// every node test in it).
     one_loop: bool,
@@ -523,21 +606,9 @@ fn pair(p: &Program, site: Site) -> Option<(Site, Site, bool)> {
     })
 }
 
-fn defs(p: &Program) -> HashMap<Value, Site> {
-    let mut out = HashMap::new();
-    for (b, block) in p.blocks.iter().enumerate() {
-        for (i, inst) in block.insts.iter().enumerate() {
-            for w in &inst.writes {
-                out.insert(w.1, (b, i));
-            }
-        }
-    }
-    out
-}
-
 /// Blocks, their dominators and their natural loops.
 struct Graph {
-    loops: Vec<(usize, HashSet<usize>)>,
+    loops: Vec<(usize, FxHashSet<usize>)>,
     idom: Vec<usize>,
 }
 
@@ -561,7 +632,7 @@ impl Graph {
                 if !g.dominates(h, u) {
                     continue;
                 }
-                let mut body: HashSet<usize> = [h].into();
+                let mut body = FxHashSet::from_iter([h]);
                 let mut stack = vec![u];
                 while let Some(b) = stack.pop() {
                     if body.insert(b) {
@@ -592,7 +663,7 @@ impl Graph {
     }
 
     /// The blocks of the smallest loop around block `b` and blocks `also`.
-    fn innermost_loop(&self, b: usize, also: &[usize]) -> Option<HashSet<usize>> {
+    fn innermost_loop(&self, b: usize, also: &[usize]) -> Option<FxHashSet<usize>> {
         self.loops
             .iter()
             .filter(|l| l.1.contains(&b) && also.iter().all(|a| l.1.contains(a)))
@@ -607,11 +678,11 @@ type Rows = [(i32, u32); 16];
 
 struct Cx<'a> {
     p: &'a Program,
-    defs: HashMap<Value, Site>,
+    defs: Defs<'a>,
     /// The judge loop's blocks.
-    body: &'a HashSet<usize>,
+    body: &'a FxHashSet<usize>,
     /// The traversal's blocks (the judge loop's, and a pair's top level).
-    region: &'a HashSet<usize>,
+    region: &'a FxHashSet<usize>,
     /// The flag word must be each lane's own ([`site_dynamic_flags`]): a
     /// lane broadcast (`v_readfirstlane_b32`) gives every lane the first
     /// lane's word, and is not followed ([`Self::word_web`]).
@@ -620,6 +691,29 @@ struct Cx<'a> {
     /// ([`Self::instance_flags_dword`]), and which vector instructions run
     /// in every lane that reaches them ([`Taint::whole`]).
     nodes: Taint<'a>,
+    /// `BAREMETAL_RT_M2_PROVE_V2`'s proofs ([`prove_v2`]) are on.
+    v2: bool,
+    /// The program's blocks, where [`Self::v2`] (its proofs need them).
+    graph: Option<&'a Graph>,
+}
+
+/// The instruction that writes each value ([`Prep::defs`]; the last write
+/// where several write one).
+#[derive(Clone, Copy)]
+struct Defs<'a>(&'a [Option<Site>]);
+
+impl Defs<'_> {
+    fn get(&self, v: &Value) -> Option<&Site> {
+        self.0.get(v.0 as usize)?.as_ref()
+    }
+}
+
+impl std::ops::Index<&Value> for Defs<'_> {
+    type Output = Site;
+
+    fn index(&self, v: &Value) -> &Site {
+        self.get(v).expect("a value with no def")
+    }
 }
 
 /// Operand `op` of `inst` as a value, or a constant.
@@ -828,8 +922,8 @@ impl<'a> Cx<'a> {
     fn new(
         p: &'a Program,
         prep: &'a Prep<'a>,
-        body: &'a HashSet<usize>,
-        region: &'a HashSet<usize>,
+        body: &'a FxHashSet<usize>,
+        region: &'a FxHashSet<usize>,
         lane_local: bool,
         tests: &[Site],
     ) -> Cx<'a> {
@@ -838,11 +932,59 @@ impl<'a> Cx<'a> {
         sources.dedup();
         Cx {
             p,
-            defs: defs(p),
+            defs: Defs(prep.defs()),
             body,
             region,
             lane_local,
             nodes: Taint::of(prep, &sources),
+            v2: false,
+            graph: None,
+        }
+    }
+
+    /// The context with `BAREMETAL_RT_M2_PROVE_V2`'s proofs as the
+    /// switch says ([`crate::emit::rt_m2_prove_v2`]); `g` is the program's.
+    fn with_v2(self, g: &'a Graph) -> Cx<'a> {
+        if !crate::emit::rt_m2_prove_v2() {
+            return self;
+        }
+        Cx {
+            v2: true,
+            graph: Some(g),
+            ..self
+        }
+    }
+
+    /// The one instance mask of traversal `t` ([`Self::masks`]' `literal`
+    /// and, where [`Self::v2`], [`Self::v2_masks`]'): a byte, or a run-time
+    /// value made before every node test of the pair. `Err` for none or
+    /// several.
+    fn one_mask(&self, literal: Vec<u8>, t: &Traversal) -> Result<(Option<u8>, Option<Value>), &'static str> {
+        let (mut lits, mut values) = (literal, Vec::new());
+        if self.v2 {
+            let (more, run_time) = self.v2_masks(&t.region);
+            for m in more {
+                if !lits.contains(&m) {
+                    lits.push(m);
+                }
+            }
+            values = run_time;
+        }
+        match (&lits[..], &values[..]) {
+            ([m], []) => Ok((Some(*m), None)),
+            ([], [v]) => {
+                // The lowering reads the value at every node test of the pair.
+                let before = [t.top, t.judge]
+                    .into_iter()
+                    .all(|s| self.defined_before(*v, s, &t.graph));
+                if before {
+                    Ok((None, Some(*v)))
+                } else {
+                    Err("a run-time instance mask not made before the node tests")
+                }
+            }
+            ([], []) => Err("no instance mask test found"),
+            _ => Err("several instance masks"),
         }
     }
 
@@ -914,7 +1056,7 @@ impl<'a> Cx<'a> {
     /// for a mask test, literal or shift form, of a load whose byte is not
     /// proven: it may be the mask's `+48`, so it is neither a mask nor
     /// dropped (no mask is proven, whatever the other tests).
-    fn masks(&self, region: &HashSet<usize>) -> Result<Vec<u8>, &'static str> {
+    fn masks(&self, region: &FxHashSet<usize>) -> Result<Vec<u8>, &'static str> {
         const UNPROVEN: &str = "an instance mask test of a load whose byte is not proven";
         let mut out = Vec::new();
         let mut blocks: Vec<usize> = region.iter().copied().collect();
@@ -923,7 +1065,11 @@ impl<'a> Cx<'a> {
             for inst in &self.p.blocks[b].insts {
                 let Some(src) = plain_src(inst) else { continue };
                 let loaded = |op: &Operand| match arg(inst, op) {
-                    Some(Arg::Value(v)) => self.loads_of(v),
+                    // V2: a load whose byte the address rule leaves open, proven by the node.
+                    Some(Arg::Value(v)) => match self.loads_of(v) {
+                        Some(None) if self.v2 && self.v2_mask_dword(v, b) => Some(Some(48)),
+                        l => l,
+                    },
                     _ => None,
                 };
                 let found = match (inst.name(), src) {
@@ -976,7 +1122,7 @@ impl<'a> Cx<'a> {
     /// [`Self::load_byte`]'s `byte`; `Some(None)` where one's byte is not
     /// proven or they differ.
     fn loads_of(&self, v: Value) -> Option<Option<i64>> {
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut todo = vec![v];
         let mut out: Option<Option<i64>> = None;
         while let Some(v) = todo.pop() {
@@ -1010,7 +1156,7 @@ impl<'a> Cx<'a> {
     /// `c` 0 when no such base is seen), through phis: the first path whose
     /// load's byte is known ([`Self::load_byte`]).
     fn loaded_dword(&self, v: Value) -> Option<i64> {
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut todo = vec![v];
         while let Some(v) = todo.pop() {
             if !seen.insert(v) || seen.len() > 64 {
@@ -1031,7 +1177,7 @@ impl<'a> Cx<'a> {
     /// phis (values from before it, the entry values, aside).
     fn origin(&self, v: Value) -> Option<(Site, usize)> {
         let mut found = None;
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut todo = vec![v];
         while let Some(v) = todo.pop() {
             if !seen.insert(v) {
@@ -1165,10 +1311,10 @@ impl<'a> Cx<'a> {
     /// through phis, copies, and inserts that leave bits 5:2, and the old
     /// value a copy or insert under a narrowed EXEC keeps in the lanes it
     /// leaves out ([`Self::kept_old`]).
-    fn word_web(&self, start: Value) -> Result<HashSet<Value>, &'static str> {
-        let mut web = HashSet::new();
+    fn word_web(&self, start: Value) -> Result<FxHashSet<Value>, &'static str> {
+        let mut web = FxHashSet::default();
         let mut todo = vec![start];
-        let mut words = HashSet::new();
+        let mut words = FxHashSet::default();
         while let Some(v) = todo.pop() {
             if !web.insert(v) {
                 continue;
@@ -1240,7 +1386,7 @@ impl<'a> Cx<'a> {
     /// `emit/lower.rs` `write_placed` selects it): that old value must be
     /// the lane's own too.
     fn lane_own_before(&self, v: Value) -> bool {
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut todo = vec![v];
         while let Some(v) = todo.pop() {
             if !seen.insert(v) {
@@ -1301,7 +1447,7 @@ impl<'a> Cx<'a> {
     }
 
     fn reads_field(&self, words: &[(Value, Value)], name: &str, offset: u32) -> bool {
-        let made: HashSet<Value> = words.iter().map(|w| w.0).collect();
+        let made: FxHashSet<Value> = words.iter().map(|w| w.0).collect();
         self.field_reads(name, offset).iter().any(|&(_, w)| {
             self.word_web(w)
                 .is_ok_and(|web| web.iter().any(|v| made.contains(v)))
@@ -1324,13 +1470,16 @@ impl<'a> Cx<'a> {
         if reads.is_empty() {
             return Err("no flag field read");
         }
-        let made: HashMap<Value, Value> = words.iter().copied().collect();
+        let made: FxHashMap<Value, Value> = words.iter().copied().collect();
         let mut rows: Option<Rows> = None;
         for w in reads {
-            let web = self.word_web(w)?;
+            // In value order: which reason a failure gives ([`Analysis::why`]) must not
+            // follow the hash table's order.
+            let mut web: Vec<Value> = self.word_web(w)?.into_iter().collect();
+            web.sort_unstable();
             for v in web {
                 let Some(&y) = made.get(&v) else { continue };
-                let r = self.fold_insert(y, None)?;
+                let r = self.fold_insert(y, None, self.defs.get(&v).copied())?;
                 if rows.is_some_and(|x| x != r) {
                     return Err("flag words that disagree");
                 }
@@ -1357,7 +1506,7 @@ impl<'a> Cx<'a> {
         if reads.is_empty() {
             return Err("no flag field read");
         }
-        let made: HashMap<Value, Value> = words.iter().copied().collect();
+        let made: FxHashMap<Value, Value> = words.iter().copied().collect();
         let mut out: Option<(Value, [Rows; 16])> = None;
         for w in reads {
             let web = self.word_web(w)?;
@@ -1368,8 +1517,9 @@ impl<'a> Cx<'a> {
                     return Err("a flag word made of more of the ray's flags than its culling and opacity");
                 }
                 let mut tables = [[(0i32, 0u32); 16]; 16];
+                let at = self.defs.get(&v).copied();
                 for (combo, rows) in tables.iter_mut().enumerate() {
-                    *rows = self.fold_insert(y, Some((ray, combo_flags(combo))))?;
+                    *rows = self.fold_insert(y, Some((ray, combo_flags(combo))), at)?;
                 }
                 if out.is_some_and(|o| o != (ray, tables)) {
                     return Err("flag words that disagree");
@@ -1386,7 +1536,7 @@ impl<'a> Cx<'a> {
     /// `Err` where one is not modelled. Loads, phis and inputs other than
     /// `ray` are the instance's dword ([`Self::fold_insert`] checks it).
     fn ray_bits_read(&self, y: Value, ray: Value) -> Result<u32, &'static str> {
-        let mut demand: HashMap<Value, u32> = HashMap::new();
+        let mut demand: FxHashMap<Value, u32> = FxHashMap::default();
         let mut todo = vec![(y, 0x3cu32)];
         let mut out = 0;
         let mut steps = 0;
@@ -1429,7 +1579,7 @@ impl<'a> Cx<'a> {
     /// address (an unrelated base plus 52), and a scalar load (nothing ties
     /// its base registers to the instance the traversal entered) are not.
     fn instance_flags_dword(&self, v: Value) -> bool {
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut todo = vec![v];
         let mut found = false;
         while let Some(v) = todo.pop() {
@@ -1511,7 +1661,7 @@ impl<'a> Cx<'a> {
     /// dword (the fold's other leaf).
     fn ray_leaf(&self, y: Value) -> Result<Value, &'static str> {
         let mut found: Option<Value> = None;
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let mut todo = vec![y];
         while let Some(v) = todo.pop() {
             if !seen.insert(v) {
@@ -1527,9 +1677,14 @@ impl<'a> Cx<'a> {
                 Some(&s) => {
                     let inst = self.inst(s);
                     if matches!(inst.name(), "v_readfirstlane_b32" | "v_readlane_b32") {
-                        return Err("a flag word of a value broadcast across lanes");
-                    }
-                    if is_load(inst.name()) {
+                        // V2: a broadcast made before the traversal is one
+                        // value every lane keeps throughout, the one the
+                        // title's word and the lookup both read.
+                        if !self.v2 || self.in_region(s) {
+                            return Err("a flag word of a value broadcast across lanes");
+                        }
+                        true
+                    } else if is_load(inst.name()) {
                         !self.in_region(s)
                     } else {
                         let src: &[Operand] = match &inst.fields {
@@ -1561,7 +1716,9 @@ impl<'a> Cx<'a> {
     /// traversal ([`Self::ray_leaf`]) taken to hold this. Every leaf the
     /// fold takes as the instance's dword must be its flags dword on every
     /// path ([`Self::instance_flags_dword`]), with constant ray flags too.
-    fn fold_insert(&self, y: Value, ray: Option<(Value, u32)>) -> Result<Rows, &'static str> {
+    /// `at`: the insert ([`prove_v2`] proves the flags dword for the lanes
+    /// that run it).
+    fn fold_insert(&self, y: Value, ray: Option<(Value, u32)>, at: Option<Site>) -> Result<Rows, &'static str> {
         let mut rows = [(0i32, 0u32); 16];
         for (f, row) in rows.iter_mut().enumerate() {
             let mut seen = None;
@@ -1571,7 +1728,11 @@ impl<'a> Cx<'a> {
                 let v = self
                     .eval(y, x, ray, &mut leaves, 64)
                     .ok_or("a flag word the fold does not follow")?;
-                if !leaves.iter().all(|&l| self.instance_flags_dword(l)) {
+                let flags = |l: Value| {
+                    self.instance_flags_dword(l)
+                        || self.v2 && at.is_some_and(|at| self.v2_flags_dword(l, at, y))
+                };
+                if !leaves.iter().all(|&l| flags(l)) {
                     return Err("a flag word from a dword that is not the instance's flags");
                 }
                 if seen.is_some_and(|s| s != v) {
@@ -1704,8 +1865,8 @@ impl<'a> Cx<'a> {
     /// Whether the judge short-circuits on opacity: `v_and_or_b32 x, t, 1,
     /// o` with `o` the opacity field of a flag word, and `x` compared with 1.
     fn short_circuit(&self, words: &[(Value, Value)]) -> bool {
-        let made: HashSet<Value> = words.iter().map(|w| w.0).collect();
-        let opacity: HashSet<Value> = self
+        let made: FxHashSet<Value> = words.iter().map(|w| w.0).collect();
+        let opacity: FxHashSet<Value> = self
             .field_reads("v_bfe_u32", 4)
             .into_iter()
             .filter(|&(_, w)| {
@@ -1714,7 +1875,7 @@ impl<'a> Cx<'a> {
             })
             .filter_map(|(s, _)| self.inst(s).writes.first().map(|w| w.1))
             .collect();
-        let mut tests = HashSet::new();
+        let mut tests = FxHashSet::default();
         for (_, inst) in self.body_insts() {
             if inst.name() != "v_and_or_b32" {
                 continue;
@@ -1790,8 +1951,8 @@ impl<'a> Cx<'a> {
     /// end selection picked "end"; and the loop goes round only on such a
     /// test ([`Self::goes_round_on_go_on`]).
     fn ends_unaltered(&self, ends: &[(Site, Value, Value)]) -> bool {
-        let end: HashSet<Value> = ends.iter().map(|e| e.1).collect();
-        let mut web = HashSet::new();
+        let end: FxHashSet<Value> = ends.iter().map(|e| e.1).collect();
+        let mut web = FxHashSet::default();
         for &(_, s, _) in ends {
             web.extend(self.forward_web(s));
         }
@@ -1818,7 +1979,7 @@ impl<'a> Cx<'a> {
     /// to the header exactly where the state is 3. A predicate combined
     /// with the compare (`vcc |= force`), a jump back, a branch on anything
     /// else, or the other polarity is not.
-    fn goes_round_on_go_on(&self, end: &HashSet<Value>) -> bool {
+    fn goes_round_on_go_on(&self, end: &FxHashSet<Value>) -> bool {
         let headers: Vec<usize> = self
             .body
             .iter()
@@ -1866,7 +2027,7 @@ impl<'a> Cx<'a> {
     /// one `v_cmp_eq_{u32,i32}` of 3 and a value only of `end` (through
     /// copies and phis, [`Self::only_from`]) wrote, `Some(false)` for
     /// `v_cmp_ne`; `None` for anything else.
-    fn state_test(&self, branch: &ir::Inst, end: &HashSet<Value>) -> Option<bool> {
+    fn state_test(&self, branch: &ir::Inst, end: &FxHashSet<Value>) -> Option<bool> {
         let mut at = None;
         for &(_, v) in &branch.reads {
             let &s = self.defs.get(&v)?;
@@ -1902,8 +2063,8 @@ impl<'a> Cx<'a> {
     /// copy under a narrowed EXEC keeps the register's old value in the
     /// lanes it leaves out ([`Self::kept_old`]): that must be too, the old
     /// value an end selection itself keeps under a narrowed EXEC included.
-    fn only_from(&self, v: Value, end: &HashSet<Value>) -> bool {
-        let mut seen = HashSet::new();
+    fn only_from(&self, v: Value, end: &FxHashSet<Value>) -> bool {
+        let mut seen = FxHashSet::default();
         let mut todo = vec![v];
         while let Some(v) = todo.pop() {
             if !seen.insert(v) {
@@ -2050,8 +2211,8 @@ impl<'a> Cx<'a> {
 
     /// `v` and the loop's values it flows into as is: phis, copies, and
     /// selections it is a source of.
-    fn forward_web(&self, v: Value) -> HashSet<Value> {
-        let mut web: HashSet<Value> = [v].into();
+    fn forward_web(&self, v: Value) -> FxHashSet<Value> {
+        let mut web = FxHashSet::from_iter([v]);
         loop {
             let before = web.len();
             for &b in self.body {
@@ -2305,7 +2466,7 @@ mod tests {
 
     /// The fold of the insert of the flag word made at `at`.
     fn fold_at(p: &Program, at: usize) -> Result<Rows, &'static str> {
-        let all: HashSet<usize> = (0..p.blocks.len()).collect();
+        let all: FxHashSet<usize> = (0..p.blocks.len()).collect();
         let lanes = crate::structure::structure(p).ok();
         let prep = Prep::new(p, lanes.as_ref());
         let cx = Cx::new(p, &prep, &all, &all, false, &node_tests(p));
@@ -2313,7 +2474,7 @@ mod tests {
         let Some(Arg::Value(y)) = arg(bfi, &plain_src(bfi).unwrap()[1]) else {
             panic!()
         };
-        cx.fold_insert(y, None)
+        cx.fold_insert(y, None, None)
     }
 
     #[test]
@@ -2713,7 +2874,6 @@ mod tests {
     };
 
     #[test]
-    #[ignore = "traversal IR parity with metalx asm"]
     fn a_dxr_first_hit_shadow_judge_gets_the_hardware_opaque_path() {
         let (p, test) = judge_loop(D_FIRST);
         let res = title_memory(&p, test);
@@ -2733,12 +2893,12 @@ mod tests {
                 mask: 0xd5,
                 first_hit: true,
                 opaque_path: true,
+                mask_value: None,
             })
         );
     }
 
     #[test]
-    #[ignore = "traversal IR parity with metalx asm"]
     fn a_closest_hit_judge_does_not_end_the_search() {
         let (p, test) = judge_loop(Judge {
             first_hit: false,
@@ -2755,7 +2915,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "traversal IR parity with metalx asm"]
     fn an_accept_any_judge_is_forced_opaque_and_one_that_reads_memory_is_not() {
         let o = Judge {
             short_circuit: false,
@@ -2780,7 +2939,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "traversal IR parity with metalx asm"]
     fn without_exactly_one_mask_the_title_keeps_judging_every_triangle() {
         for masks in [&[][..], &[0xa000_0000, 0xe500_0000][..]] {
             let (p, test) = judge_loop(Judge { masks, ..D_FIRST });
@@ -2849,7 +3007,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "traversal IR parity with metalx asm"]
     fn run_time_ray_flags_fold_like_constant_ones_on_all_16_combos() {
         let reg = D_DYNAMIC;
         // The register form: no constant fold, M1's query before.
@@ -2899,7 +3056,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "traversal IR parity with metalx asm"]
     fn the_run_time_lookup_is_the_table_on_every_ray() {
         let d = dynamic_at(D_DYNAMIC).unwrap();
         let packed = d.packed();
@@ -2923,7 +3079,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "traversal IR parity with metalx asm"]
     fn a_title_that_judges_every_triangle_keeps_force_non_opaque_on_every_ray() {
         // Mixed GI's constant flag word: the constant fold, FORCE_NON_OPAQUE,
         // and no run-time flags.
@@ -2961,7 +3116,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "traversal IR parity with metalx asm"]
     fn flags_from_two_values_or_a_judge_unproven_stay_m1() {
         // Culling and opacity from two registers: no one value to look up.
         assert_eq!(
@@ -2999,7 +3153,7 @@ mod tests {
         let at = dynamic_flag_word(&mut a, 1, RAY, RAY, None, junk);
         a.end();
         let p = build(&a);
-        let all: HashSet<usize> = (0..p.blocks.len()).collect();
+        let all: FxHashSet<usize> = (0..p.blocks.len()).collect();
         let cx = whole_cx(&p, &all);
         let bfi = cx.inst(site(&p, at));
         let Some(Arg::Value(y)) = arg(bfi, &plain_src(bfi).unwrap()[1]) else {
@@ -3010,7 +3164,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "traversal IR parity with metalx asm"]
     fn a_flag_word_that_reads_ray_bits_beside_culling_and_opacity_stays_m1() {
         // The culling and opacity of the ray, bit for bit.
         assert_eq!(ray_bits_of(false), Ok(DYNAMIC_RAY_BITS));
@@ -3038,7 +3191,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "traversal IR parity with metalx asm"]
     fn the_query_ends_its_search_only_where_the_title_ends_it_on_the_rays_bit() {
         let d = dynamic_at(D_DYNAMIC).unwrap();
         assert!(d.first_hit);
@@ -3073,7 +3225,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "traversal IR parity with metalx asm"]
     fn a_row_that_judges_every_triangle_never_shows_a_hit_as_opaque() {
         let d = dynamic_at(D_DYNAMIC).unwrap();
         for c in 0..16 {
@@ -3100,7 +3251,7 @@ mod tests {
     }
 
     /// The whole program as the traversal ([`fold_at`]'s context).
-    fn whole_cx<'a>(p: &'a Program, all: &'a HashSet<usize>) -> Cx<'a> {
+    fn whole_cx<'a>(p: &'a Program, all: &'a FxHashSet<usize>) -> Cx<'a> {
         // (leaked: the test's context outlives this call)
         let lanes = Box::leak(Box::new(crate::structure::structure(p).ok()));
         let prep = Box::leak(Box::new(Prep::new(p, lanes.as_ref())));
@@ -3170,7 +3321,7 @@ mod tests {
         a.vop3("v_bfi_b32", 7, &[K(60), V(5), V(8)]);
         a.end();
         let p = build(&a);
-        let all: HashSet<usize> = (0..p.blocks.len()).collect();
+        let all: FxHashSet<usize> = (0..p.blocks.len()).collect();
         let cx = whole_cx(&p, &all);
         let at = site(&p, bfe);
         let ray = p.blocks[at.0].insts[at.1].read(Reg::V(RAY)).unwrap();
@@ -3188,7 +3339,7 @@ mod tests {
         let i = a.sop2("s_bfe_i32", 6, S(1), Lit(4 | 32 << 16));
         a.end();
         let p = build(&a);
-        let all: HashSet<usize> = (0..p.blocks.len()).collect();
+        let all: FxHashSet<usize> = (0..p.blocks.len()).collect();
         let cx = whole_cx(&p, &all);
         let x = 0xdead_beef_u32;
         let mut leaves = Vec::new();
@@ -3206,7 +3357,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "traversal IR parity with metalx asm"]
     fn a_selection_after_the_end_that_may_go_on_leaves_first_hit_off() {
         // s = bit4 ? 0 : 3; state = force_continue ? 3 : s.
         let d = dynamic_at(Judge {
@@ -3234,7 +3384,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "traversal IR parity with metalx asm"]
     fn a_scalar_flags_load_is_not_the_instances_flags() {
         let at = |flags_load, flags_byte| {
             dynamic_at(Judge {
@@ -3260,7 +3409,7 @@ mod tests {
         let load = a.smem_soffset("s_load_dword", 50, 20, 48, 4);
         a.end();
         let p = build(&a);
-        let all: HashSet<usize> = (0..p.blocks.len()).collect();
+        let all: FxHashSet<usize> = (0..p.blocks.len()).collect();
         let cx = whole_cx(&p, &all);
         let v = written(&p, load);
         assert_eq!(cx.load_byte(v), Some(52));
@@ -3270,7 +3419,7 @@ mod tests {
         let load = instance_flags_load(&mut a);
         a.end();
         let p = build(&a);
-        let all: HashSet<usize> = (0..p.blocks.len()).collect();
+        let all: FxHashSet<usize> = (0..p.blocks.len()).collect();
         let cx = whole_cx(&p, &all);
         let v = written(&p, load);
         assert_eq!((cx.load_byte(v), cx.node_byte(v)), (Some(52), Some(52)));
@@ -3282,7 +3431,7 @@ mod tests {
         let load = a.global("global_load_dword", 1, 21, 0, 4);
         a.end();
         let p = build(&a);
-        let all: HashSet<usize> = (0..p.blocks.len()).collect();
+        let all: FxHashSet<usize> = (0..p.blocks.len()).collect();
         let cx = whole_cx(&p, &all);
         assert!(cx.instance_flags_dword(written(&p, load)));
         // Byte 52 of an unrelated base (an input, beside a node test): not.
@@ -3291,7 +3440,7 @@ mod tests {
         let load = a.global("global_load_dword", 1, 20, 0, 52);
         a.end();
         let p = build(&a);
-        let all: HashSet<usize> = (0..p.blocks.len()).collect();
+        let all: FxHashSet<usize> = (0..p.blocks.len()).collect();
         let cx = whole_cx(&p, &all);
         let v = written(&p, load);
         assert_eq!((cx.load_byte(v), cx.node_byte(v)), (Some(52), None));
@@ -3299,7 +3448,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "traversal IR parity with metalx asm"]
     fn a_flags_load_from_an_address_no_node_test_returned_stays_m1() {
         let unrelated = Judge {
             unrelated_base: true,
@@ -3328,7 +3476,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "traversal IR parity with metalx asm"]
     fn a_mask_test_of_a_load_of_unknown_byte_is_kept_ambiguous() {
         // `& 0x02000000` of a scalar load whose offset register is an input
         // (it may be the `+48` dword): beside `& 0x01000000` of the `+48`
@@ -3371,19 +3518,18 @@ mod tests {
         a.sop2("s_lshr_b32", 53, S(52), K(31));
         a.end();
         let p = build(&a);
-        let all: HashSet<usize> = (0..p.blocks.len()).collect();
+        let all: FxHashSet<usize> = (0..p.blocks.len()).collect();
         assert!(whole_cx(&p, &all).masks(&all).is_err());
         let mut a = Asm::default();
         a.global("global_load_dword", 9, 22, 0, 48);
         a.vop2("v_lshrrev_b32", 10, K(31), 9);
         a.end();
         let p = build(&a);
-        let all: HashSet<usize> = (0..p.blocks.len()).collect();
+        let all: FxHashSet<usize> = (0..p.blocks.len()).collect();
         assert_eq!(whole_cx(&p, &all).masks(&all), Ok(vec![0x80]));
     }
 
     #[test]
-    #[ignore = "traversal IR parity with metalx asm"]
     fn a_loop_that_goes_round_on_more_than_its_state_leaves_first_hit_off() {
         // vcc = (state == 3) | force_continue; s_cbranch_vccnz top.
         let d = dynamic_at(Judge {
@@ -3406,7 +3552,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "traversal IR parity with metalx asm"]
     fn a_flag_word_phi_from_a_broadcast_before_the_loop_stays_m1() {
         // The loop reads the word at its top: a phi of the word set before
         // the loop and the loop's own insert.
@@ -3436,7 +3581,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "traversal IR parity with metalx asm"]
     fn a_state_copy_under_a_narrowed_exec_leaves_first_hit_off() {
         // v61 = 3; s = bit4 ? 0 : 3; v61 = s (every lane); v61 == 3: the
         // copy is the end selection's alone.
@@ -3466,7 +3610,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "traversal IR parity with metalx asm"]
     fn a_flag_word_insert_under_a_narrowed_exec_over_a_broadcast_stays_m1() {
         // v7 = readfirstlane before the loop; the loop's `v_bfi_b32 v7, 60,
         // y, v8` over it in every lane: the word is the insert's.
@@ -3514,7 +3657,7 @@ mod tests {
         let load = a.global("global_load_dword", 1, 21, 0, 52);
         a.end();
         let p = build(&a);
-        let all: HashSet<usize> = (0..p.blocks.len()).collect();
+        let all: FxHashSet<usize> = (0..p.blocks.len()).collect();
         let cx = whole_cx(&p, &all);
         let v = written(&p, load);
         assert_eq!((cx.load_byte(v), cx.node_byte(v)), (Some(52), None));
@@ -3528,7 +3671,7 @@ mod tests {
         let load = a.global("global_load_dword", 1, 21, 0, 52);
         a.end();
         let p = build(&a);
-        let all: HashSet<usize> = (0..p.blocks.len()).collect();
+        let all: FxHashSet<usize> = (0..p.blocks.len()).collect();
         let cx = whole_cx(&p, &all);
         let v = written(&p, load);
         assert_eq!(cx.node_byte(v), Some(52));
@@ -3536,7 +3679,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "traversal IR parity with metalx asm"]
     fn a_node_address_overwritten_under_a_narrowed_exec_stays_m1() {
         // v20 = node; narrow EXEC; v20 = v25; restore; load v20+52: the lanes
         // left out keep the node's address, the others read byte 52 of `v25`.
@@ -3548,7 +3690,7 @@ mod tests {
         let load = a.global("global_load_dword", 1, 20, 0, 52);
         a.end();
         let p = build(&a);
-        let all: HashSet<usize> = (0..p.blocks.len()).collect();
+        let all: FxHashSet<usize> = (0..p.blocks.len()).collect();
         let cx = whole_cx(&p, &all);
         let v = written(&p, load);
         assert_eq!((cx.load_byte(v), cx.node_byte(v)), (Some(52), None));
@@ -3572,7 +3714,7 @@ mod tests {
         let load = a.global("global_load_dword", 1, 20, 0, 52);
         a.end();
         let p = build(&a);
-        let all: HashSet<usize> = (0..p.blocks.len()).collect();
+        let all: FxHashSet<usize> = (0..p.blocks.len()).collect();
         let cx = whole_cx(&p, &all);
         let v = written(&p, load);
         assert_eq!((cx.load_byte(v), cx.node_byte(v)), (Some(52), None));
@@ -3580,7 +3722,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "traversal IR parity with metalx asm"]
     fn an_end_selection_under_a_narrowed_exec_leaves_first_hit_off() {
         // v60 = 3; narrow EXEC; v60 = bit4 ? 0 : 3; restore; v60 == 3: the
         // lanes left out keep 3 and go round, whatever the ray asks.
@@ -3598,7 +3739,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "traversal IR parity with metalx asm"]
     fn a_flag_word_insert_under_a_narrowed_exec_over_a_zero_stays_m1() {
         // v7 = 0 before the loop; the loop's `v_bfi_b32 v7, 60, y, v8` only
         // where `v21 != 0`: the lanes left out judge with a zero word, no
@@ -3613,3 +3753,4 @@ mod tests {
         assert!(dynamic_at(D_DYNAMIC).is_some());
     }
 }
+

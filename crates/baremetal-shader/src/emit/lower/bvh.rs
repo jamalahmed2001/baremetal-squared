@@ -716,16 +716,9 @@ impl Lower<'_> {
             let index = self.s.m.bin(top_bb, Bin::Add, base_idx, slot);
             let accel = self.s.heap_handle(top_bb, index, false, true, STRUCTURE);
             self.heap[0] = true;
-            let (trace_flags, mask_u8) = self.vrt1_trace_flags((b, i));
-            let flags_v = self.s.m.i32(trace_flags);
-            let mask = self.s.m.i32(u32::from(mask_u8));
+            let (trace_flags_v, mask_v, permits_val) = self.vrt1_emit_trace_args(top_bb, (b, i));
             let tmin = self.s.m.f32(0);
             let tmax = rayquery::trace_extent(&mut self.s.m, top_bb, ray.extent);
-            let permits_val = self.s.m.i32(u32::from(
-                ((self.hw_rt_allocated_flags | trace_flags)
-                    & rayquery::ray_flag::FORCE_NON_OPAQUE)
-                    == 0,
-            ));
             let no_vote = self.s.m.i32(rayquery::NO_VOTE);
             self.s.m.store(top_bb, vrt1.steps, zero);
             self.s.m.store(top_bb, vrt1.shown, zero);
@@ -738,7 +731,15 @@ impl Lower<'_> {
             {
                 let mut rq = RayQueryEmit::new(&mut self.s);
                 rq.trace_ray_inline(
-                    top_bb, query, accel, flags_v, mask, ray.origin, tmin, ray.dir, tmax,
+                    top_bb,
+                    query,
+                    accel,
+                    trace_flags_v,
+                    mask_v,
+                    ray.origin,
+                    tmin,
+                    ray.dir,
+                    tmax,
                 );
             }
             let step = self.s.m.new_block();
@@ -1269,10 +1270,17 @@ impl Lower<'_> {
             return;
         }
         let lifted: std::collections::HashSet<_> = self.hw_rt_sites.iter().copied().collect();
-        let prep = taint::Prep::new(self.x.p, Some(self.x.st));
+        let lanes = crate::structure::structure(self.x.p).ok();
+        let prep = taint::Prep::new(self.x.p, lanes.as_ref());
+        // `BAREMETAL_RT_FIRST_HIT`'s lane walk models the plain per-lane form; keep it
+        // fail-closed when the lowering uses paired/host-wide branches.
+        prep.lowered_as_lanes.set(
+            lanes.is_some() && !self.x.st.paired && self.x.st.host_branches.is_empty(),
+        );
         self.hw_rt_c5 = Some(taint::c5_loads(self.x.p, self.x.res, &prep, &lifted));
 
         let flags_on = crate::emit::rt_flags_enabled();
+        let dyn_on = flags_on && crate::emit::rt_dynamic_flags();
         let mut allocated = u32::MAX;
         for &site in &self.hw_rt_sites {
             let sf = if !flags_on {
@@ -1280,21 +1288,39 @@ impl Lower<'_> {
             } else {
                 match test_site_flags() {
                     Some(f) => f,
-                    None => rt_flags::site_flags(self.x.p, self.x.res, &prep, site),
+                    None => rt_flags::forced(rt_flags::site_flags(
+                        self.x.p, self.x.res, &prep, site,
+                    )),
                 }
             };
-            let ray_flags = match sf {
-                Some(f) => {
+            let dyn_f = if sf.is_none() && dyn_on {
+                rt_flags::site_dynamic_flags(self.x.p, self.x.res, &prep, site)
+            } else {
+                None
+            };
+            let ray_flags = match (sf, dyn_f) {
+                (Some(f), _) => {
                     let mut flags = f.ray_flags | rayquery::ray_flag::SKIP_PROCEDURAL_PRIMITIVES;
                     if f.first_hit {
                         flags |= rayquery::ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH;
                     }
                     flags
                 }
-                None => rayquery::DEFAULT_RAY_FLAGS,
+                (None, Some(d)) => {
+                    // Allocate only the bits shared across every row of the dynamic table.
+                    d.table
+                        .iter()
+                        .copied()
+                        .fold(u32::MAX, |a, b| a & b)
+                        | rayquery::ray_flag::SKIP_PROCEDURAL_PRIMITIVES
+                }
+                (None, None) => rayquery::DEFAULT_RAY_FLAGS,
             };
             allocated &= ray_flags;
             self.hw_rt_site_flags.insert(site, sf);
+            if let Some(d) = dyn_f {
+                self.hw_rt_site_dynamic.insert(site, d);
+            }
         }
         if allocated == u32::MAX {
             allocated = rayquery::DEFAULT_RAY_FLAGS;
@@ -1316,19 +1342,79 @@ impl Lower<'_> {
         }
     }
 
-    /// TraceRayInline flags + mask for the lifted site (M1 when unproven / kill-switch).
-    fn vrt1_trace_flags(&mut self, site: (usize, usize)) -> (u32, u8) {
+    /// Emit `(trace_flags, mask, permits)` for `TraceRayInline` at `site`, handling
+    /// static `SiteFlags` (with optional runtime `mask_value`) and `DynamicFlags`.
+    fn vrt1_emit_trace_args(&mut self, bb: usize, site: (usize, usize)) -> (V, V, V) {
         self.ensure_vrt1_analyses();
-        match self.hw_rt_site_flags.get(&site).copied().flatten() {
-            Some(f) => {
-                let mut flags = f.ray_flags | rayquery::ray_flag::SKIP_PROCEDURAL_PRIMITIVES;
-                if f.first_hit {
-                    flags |= rayquery::ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH;
-                }
-                (flags, f.mask)
+        let allocated = self.hw_rt_allocated_flags;
+        let sf = self.hw_rt_site_flags.get(&site).copied().flatten();
+        let dyn_f = self.hw_rt_site_dynamic.get(&site).copied();
+        let zero = self.s.m.i32(0);
+        if let Some(f) = sf {
+            let mask_reg = f.mask_value.map(|v| self.i32_of(v).ok());
+            // If `mask_value` register is unavailable, fall back cleanly to M1 query.
+            if matches!(mask_reg, Some(None)) {
+                let traced = self.s.m.i32(rayquery::DEFAULT_RAY_FLAGS & !allocated);
+                let mask = self.s.m.i32(0xff);
+                return (traced, mask, zero);
             }
-            None => (rayquery::DEFAULT_RAY_FLAGS, 0xff),
+            let mut flags = f.ray_flags | rayquery::ray_flag::SKIP_PROCEDURAL_PRIMITIVES;
+            if f.first_hit {
+                flags |= rayquery::ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH;
+            }
+            let traced = self.s.m.i32(flags & !allocated);
+            let mask = match mask_reg.flatten() {
+                Some(r) => {
+                    let byte = self.s.m.i32(0xff);
+                    self.s.m.bin(bb, Bin::And, r, byte)
+                }
+                None => self.s.m.i32(u32::from(f.mask)),
+            };
+            let permits = self.s.m.i32(u32::from(
+                ((allocated | flags) & rayquery::ray_flag::FORCE_NON_OPAQUE) == 0,
+            ));
+            return (traced, mask, permits);
         }
+        if let Some(d) = dyn_f {
+            let mask_reg = d.mask_value.map(|v| self.i32_of(v).ok());
+            if let Ok(ray_reg) = self.i32_of(d.ray)
+                && !matches!(mask_reg, Some(None))
+            {
+                let mut packed = 0u64;
+                for (i, &row) in d.table.iter().enumerate() {
+                    let nib = (row & 3) | ((row >> 2) & 12);
+                    packed |= u64::from(nib) << (4 * i);
+                }
+                let fixed = rayquery::ray_flag::SKIP_PROCEDURAL_PRIMITIVES & !allocated;
+                let traced = rayquery::dynamic_trace_flags(
+                    &mut self.s.m,
+                    bb,
+                    ray_reg,
+                    packed,
+                    d.first_hit,
+                    fixed,
+                );
+                let mask = match mask_reg.flatten() {
+                    Some(r) => {
+                        let byte = self.s.m.i32(0xff);
+                        self.s.m.bin(bb, Bin::And, r, byte)
+                    }
+                    None => self.s.m.i32(u32::from(d.mask)),
+                };
+                let permits = if (allocated & rayquery::ray_flag::FORCE_NON_OPAQUE) == 0 {
+                    let non_op = self.s.m.i32(rayquery::ray_flag::FORCE_NON_OPAQUE);
+                    let bits = self.s.m.bin(bb, Bin::And, traced, non_op);
+                    let ok = self.s.m.cmp(bb, pred::EQ, bits, zero);
+                    self.s.m.cast(bb, Cast::ZExt, ok, self.s.t.i32)
+                } else {
+                    zero
+                };
+                return (traced, mask, permits);
+            }
+        }
+        let traced = self.s.m.i32(rayquery::DEFAULT_RAY_FLAGS & !allocated);
+        let mask = self.s.m.i32(0xff);
+        (traced, mask, zero)
     }
 
     /// C5: intercept loads that overlap the triangle node named by VRT1 state.
@@ -2029,6 +2115,7 @@ mod vrt1_taint_flags_tests {
             mask: 0xff,
             first_hit: true,
             opaque_path: true,
+            mask_value: None,
         };
         assert!(rt_flags::permits_hw_opaque(opaque.ray_flags));
         assert_eq!(opaque.ray_flags & rt_flags::ray::FORCE_NON_OPAQUE, 0);
@@ -2055,6 +2142,7 @@ mod vrt1_taint_flags_tests {
             mask: 0xd5,
             first_hit: true,
             opaque_path: true,
+            mask_value: None,
         };
         TEST_SITE_FLAGS.set(Some(Some(opaque)));
         assert_eq!(test_site_flags(), Some(Some(opaque)));

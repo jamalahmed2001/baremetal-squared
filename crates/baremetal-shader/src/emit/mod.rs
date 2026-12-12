@@ -358,6 +358,10 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_HOST_DAZ",
     "BAREMETAL_HW_RT",
     "BAREMETAL_RT_FLAGS",
+    "BAREMETAL_RT_PROVE_V2",
+    "BAREMETAL_RT_FIRST_HIT",
+    "BAREMETAL_RT_DYNAMIC_FLAGS",
+    "BAREMETAL_RT_FORCE_OPAQUE",
     "BAREMETAL_SHADER_RT_DIET",
 ];
 
@@ -551,6 +555,66 @@ pub fn rt_flags_enabled() -> bool {
 /// Pure form of [`rt_flags_enabled`] for tests.
 pub fn rt_flags_enabled_for(value: Option<&str>) -> bool {
     value.map(str::trim) != Some("0")
+}
+
+/// `BAREMETAL_RT_PROVE_V2=1`: enable MetalX M2 prove_v2 (dynamic masks + wider flag proofs).
+pub fn rt_m2_prove_v2() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RT_M2_PROVE_V2.get() {
+        return on;
+    }
+    rt_m2_prove_v2_for(std::env::var("BAREMETAL_RT_PROVE_V2").ok().as_deref())
+}
+
+pub fn rt_m2_prove_v2_for(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// `BAREMETAL_RT_FIRST_HIT=1`: enable MetalX lane-mask latch `ACCEPT_FIRST_HIT_AND_END_SEARCH` proof.
+pub fn rt_first_hit() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RT_FIRST_HIT.get() {
+        return on;
+    }
+    rt_first_hit_for(std::env::var("BAREMETAL_RT_FIRST_HIT").ok().as_deref())
+}
+
+pub fn rt_first_hit_for(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// `BAREMETAL_RT_DYNAMIC_FLAGS=1`: runtime 16-entry ray-flags lookup table for unprovable sites.
+pub fn rt_dynamic_flags() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RT_DYNAMIC_FLAGS.get() {
+        return on;
+    }
+    rt_dynamic_flags_for(std::env::var("BAREMETAL_RT_DYNAMIC_FLAGS").ok().as_deref())
+}
+
+pub fn rt_dynamic_flags_for(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// `BAREMETAL_RT_FORCE_OPAQUE=opaque` / `1` (off by default, diagnostic ceiling only).
+pub fn rt_m2_force() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RT_M2_FORCE.get() {
+        return on;
+    }
+    rt_m2_force_for(std::env::var("BAREMETAL_RT_FORCE_OPAQUE").ok().as_deref())
+}
+
+pub fn rt_m2_force_for(value: Option<&str>) -> bool {
+    value == Some("opaque")
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_RT_M2_PROVE_V2: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_RT_FIRST_HIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_RT_DYNAMIC_FLAGS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_RT_M2_FORCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// One dword of user data and the root parameter that fills it.

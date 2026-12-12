@@ -941,6 +941,8 @@ struct Lower<'a> {
     hw_rt_c5: Option<Option<std::collections::HashSet<(usize, usize)>>>,
     /// Per lifted site: proven TraceRayInline flags + mask (`None`: M1 DEFAULT).
     hw_rt_site_flags: std::collections::HashMap<(usize, usize), Option<crate::rays::flags::SiteFlags>>,
+    /// Per lifted site: runtime dynamic ray-flags lookup (`BAREMETAL_RT_DYNAMIC_FLAGS=1`).
+    hw_rt_site_dynamic: std::collections::HashMap<(usize, usize), crate::rays::flags::DynamicFlags>,
     /// Flags passed to AllocateRayQuery (intersection of site flags, or DEFAULT).
     hw_rt_allocated_flags: u32,
     /// Set when a site used the hardware path.
@@ -1924,6 +1926,7 @@ impl<'a> Lower<'a> {
             hw_rt_vrt1: None,
             hw_rt_c5: None,
             hw_rt_site_flags: std::collections::HashMap::new(),
+            hw_rt_site_dynamic: std::collections::HashMap::new(),
             hw_rt_allocated_flags: crate::emit::rayquery::DEFAULT_RAY_FLAGS,
             uses_hw_rt: false,
             frame_seconds_at: None,

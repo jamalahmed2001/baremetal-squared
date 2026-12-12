@@ -802,9 +802,22 @@ const DROPPED: &[&str] = &[
 /// Registers read, registers written.
 type Effects = (Vec<Reg>, Vec<Reg>);
 
-/// Register dwords `inst` reads (order matches [`Inst::reads`]).
-pub(crate) fn operand_reads(_p: &Program, inst: &Inst) -> Vec<Reg> {
-    inst.reads.iter().map(|r| r.0).collect()
+/// Registers `inst` reads as its own operands (excluding the old-value
+/// preservation reads of written VGPRs added during SSA construction).
+pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
+    let lanes = 1 + u8::from(p.wave64);
+    effects_inner(
+        &inst.machine,
+        &inst.fields,
+        inst.name(),
+        lanes,
+        p.vgprs,
+        None,
+        false,
+    )
+    .ok()
+    .flatten()
+    .map_or_else(Vec::new, |e| e.0)
 }
 
 /// Registers an instruction reads and writes, one per dword, or `None` if
@@ -816,6 +829,18 @@ fn effects(
     lanes: u8,
     vgprs: u16,
     m0_max: Option<u8>,
+) -> Result<Option<Effects>, ShaderError> {
+    effects_inner(inst, fields, name, lanes, vgprs, m0_max, true)
+}
+
+fn effects_inner(
+    inst: &Instruction,
+    fields: &Fields,
+    name: &'static str,
+    lanes: u8,
+    vgprs: u16,
+    m0_max: Option<u8>,
+    keep_old_vgpr: bool,
 ) -> Result<Option<Effects>, ShaderError> {
     if DROPPED.contains(&name) {
         return Ok(None);
@@ -1078,8 +1103,10 @@ fn effects(
     }
     if vector {
         r.extend(mask(EXEC));
-        // Lanes disabled in EXEC keep the old value.
-        r.extend(w.iter().filter(|w| matches!(w, Reg::V(_))));
+        if keep_old_vgpr {
+            // Lanes disabled in EXEC keep the old value.
+            r.extend(w.iter().filter(|w| matches!(w, Reg::V(_))));
+        }
     }
     let mut seen: RegSet = [0; REGS.div_ceil(64)];
     r.retain(|&reg| {

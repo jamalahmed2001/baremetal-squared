@@ -25,6 +25,9 @@
 //!
 //! [`census`] says which node tests are lifted and why the others are not.
 
+pub(crate) type FxHashMap<K, V> = std::collections::HashMap<K, V>;
+pub(crate) type FxHashSet<T> = std::collections::HashSet<T>;
+
 pub mod abi;
 pub mod census;
 pub mod flags;

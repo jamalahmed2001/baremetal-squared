@@ -552,6 +552,45 @@ pub fn children_of_election(
 }
 
 /// WaveActiveMin of `vote` (unsigned).
+/// Run-time ray flags for a dynamic site (MetalX `dynamic_trace_flags`): nibble of `table`
+/// indexed by `(ray & 3) | ((ray >> 2) & 12)`, plus `ACCEPT_FIRST_HIT` when `first_hit`, plus `fixed`.
+pub fn dynamic_trace_flags(
+    m: &mut Module,
+    b: usize,
+    ray: V,
+    table: u64,
+    first_hit: bool,
+    fixed: u32,
+) -> V {
+    use super::bitcode::{Bin, pred};
+    let (k2, k3, k7, k12, k15) = (m.i32(2), m.i32(3), m.i32(7), m.i32(12), m.i32(15));
+    let opacity = m.bin(b, Bin::And, ray, k3);
+    let shifted = m.bin(b, Bin::LShr, ray, k2);
+    let cull = m.bin(b, Bin::And, shifted, k12);
+    let combo = m.bin(b, Bin::Or, opacity, cull);
+    let upper = m.cmp(b, pred::IUGT, combo, k7);
+    let (low_word, high_word) = (m.i32(table as u32), m.i32((table >> 32) as u32));
+    let word = m.select(b, upper, high_word, low_word);
+    let within = m.bin(b, Bin::And, combo, k7);
+    let shift = m.bin(b, Bin::Shl, within, k2);
+    let nibble = m.bin(b, Bin::LShr, word, shift);
+    let nibble = m.bin(b, Bin::And, nibble, k15);
+    let low = m.bin(b, Bin::And, nibble, k3);
+    let high = m.bin(b, Bin::And, nibble, k12);
+    let high = m.bin(b, Bin::Shl, high, k2);
+    let mut flags = m.bin(b, Bin::Or, low, high);
+    if first_hit {
+        let end_bit = m.i32(ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH);
+        let end = m.bin(b, Bin::And, ray, end_bit);
+        flags = m.bin(b, Bin::Or, flags, end);
+    }
+    if fixed != 0 {
+        let fixed = m.i32(fixed);
+        flags = m.bin(b, Bin::Or, flags, fixed);
+    }
+    flags
+}
+
 pub fn wave_active_min(s: &mut Shader, b: usize, vote: V) -> V {
     let i32t = s.t.i32;
     let (kind, unsigned) = (s.m.i8(WAVE_MIN), s.m.i8(1));
@@ -1170,7 +1209,6 @@ mod tests {
         let flags_v = rq.s.m.i32(DEFAULT_RAY_FLAGS);
         let query = rq.allocate(b, flags_v);
         let zero = rq.s.m.i32(0);
-        let one = rq.s.m.i32(1);
         let accel = rq.s.heap_handle(b, zero, false, false, STRUCTURE);
         let fzero = rq.s.m.f32(0);
         let one_f = rq.s.m.f32(1.0f32.to_bits());
