@@ -1,23 +1,21 @@
 //! Off-lock asynchronous Metal command-buffer encoding (`BAREMETAL_METAL_ENCODE_WORKER=1`).
 //!
 //! The coordinator thread (under the title lock) commits dirty residency sets, pre-plans compute
-//! hazards/dependencies, allocates and `enqueue()`s all `MTLCommandBuffer`s on the Metal queue
-//! (locking in strict FIFO GPU order), encodes any pending guest descriptor commands on chunk 0,
-//! snapshots lightweight `Retained` Metal handles into an `OwnedPassBundle`, and immediately
-//! hands the encoding + `cb.commit()` work to a dedicated `QOS_CLASS_USER_INTERACTIVE` worker
-//! thread so Metal encoding overlaps directly with the next submission's CPU `prep`.
+//! hazards/dependencies, allocates and `enqueue()`s the `MTLCommandBuffer` on the Metal queue
+//! (locking in strict FIFO GPU order), encodes any pending guest descriptor commands, captures
+//! flat-slab `OwnedPassBundle` data (zero per-draw/per-dispatch heap allocations), and immediately
+//! hands encoding + `cb.commit()` to a dedicated `QOS_CLASS_USER_INTERACTIVE` worker thread so
+//! Metal encoding overlaps directly with the next submission's CPU `prep`.
 
-use super::parallel_submit::{
-    PendingChunkCommit, WorkerShared, encode_and_commit_chunk, parallel_max_workers,
-};
+use super::parallel_submit::{PendingChunkCommit, WorkerShared, encode_and_commit_chunk};
 use super::*;
 use crate::backend::{BarrierBefore, Dispatch};
-use crate::encode_parallel::{EncodeContext, EncodeWorkerPool, ReorderCommitQueue, SendObj};
+use crate::encode_parallel::{EncodeContext, ReorderCommitQueue, SendObj};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Condvar, Mutex, OnceLock, mpsc};
 
-const QUEUE_CAPACITY: usize = 12;
+const QUEUE_CAPACITY: usize = 24;
 
 static ASYNC_PENDING: AtomicUsize = AtomicUsize::new(0);
 static ASYNC_COMMITTED_SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -81,15 +79,28 @@ struct OwnedShared {
     rt_vrt1: Option<(SendObj<dyn MTLBuffer>, usize)>,
 }
 
+#[derive(Clone, Copy)]
 struct OwnedHeaps {
     resource: Option<u32>,
     sampler: Option<u32>,
 }
 
+#[derive(Clone, Copy)]
+struct ByteRange {
+    start: u32,
+    len: u32,
+}
+
+#[derive(Clone, Copy)]
+struct SliceRange {
+    start: u32,
+    len: u32,
+}
+
 struct OwnedDispatch {
     pipeline: u32,
-    root: RootArgs,
-    resources: Vec<u32>,
+    root: ByteRange,
+    resources: SliceRange,
     heaps: OwnedHeaps,
     buffer_only: bool,
     writes_textures: bool,
@@ -116,12 +127,12 @@ struct OwnedDraw {
     pipeline: u32,
     topology: Topology,
     state: DrawState,
-    root: RootArgs,
-    fragment_root: Option<RootArgs>,
-    object_root: Option<RootArgs>,
+    root: ByteRange,
+    fragment_root: Option<ByteRange>,
+    object_root: Option<ByteRange>,
     heaps: OwnedHeaps,
-    resources: Vec<u32>,
-    vertex_buffers: Vec<(usize, u32, usize)>,
+    resources: SliceRange,
+    vertex_buffers: SliceRange,
     index_buffer: Option<(u32, usize)>,
     call: DrawCall,
     indirect: Option<(u32, usize)>,
@@ -209,6 +220,10 @@ struct OwnedPassBundle {
     heaps: Vec<Heap>,
     compute_pipelines: Vec<crate::metal::Pipeline>,
     render_pipelines: Vec<RenderPipeline>,
+    /// Flat slabs eliminating thousands of tiny per-draw/per-dispatch heap allocations on coordinator.
+    root_bytes: Vec<u8>,
+    buf_indices: Vec<u32>,
+    vb_slab: Vec<(usize, u32, usize)>,
     passes: Vec<OwnedPass>,
     plans: Vec<Option<OwnedPlan>>,
 }
@@ -230,24 +245,67 @@ struct BundleIntern {
     heaps: Vec<Heap>,
     compute_pipelines: Vec<crate::metal::Pipeline>,
     render_pipelines: Vec<RenderPipeline>,
+    root_bytes: Vec<u8>,
+    buf_indices: Vec<u32>,
+    vb_slab: Vec<(usize, u32, usize)>,
 }
 
 impl BundleIntern {
-    fn new() -> Self {
+    fn new(est_cmds: usize) -> Self {
         Self {
             buf_map: FastMap::default(),
             tex_map: FastMap::default(),
             heap_map: FastMap::default(),
             cp_map: FastMap::default(),
             rp_map: FastMap::default(),
-            buffers: Vec::new(),
-            textures: Vec::new(),
-            heaps: Vec::new(),
-            compute_pipelines: Vec::new(),
-            render_pipelines: Vec::new(),
+            buffers: Vec::with_capacity(64),
+            textures: Vec::with_capacity(64),
+            heaps: Vec::with_capacity(4),
+            compute_pipelines: Vec::with_capacity(64),
+            render_pipelines: Vec::with_capacity(64),
+            root_bytes: Vec::with_capacity(est_cmds.saturating_mul(96)),
+            buf_indices: Vec::with_capacity(est_cmds.saturating_mul(3)),
+            vb_slab: Vec::with_capacity(est_cmds),
         }
     }
 
+    #[inline]
+    fn push_root(&mut self, root: &RootArgs) -> ByteRange {
+        let start = self.root_bytes.len() as u32;
+        self.root_bytes.extend_from_slice(&root.0);
+        ByteRange {
+            start,
+            len: root.0.len() as u32,
+        }
+    }
+
+    #[inline]
+    fn push_resources(&mut self, res: &[&Buffer]) -> SliceRange {
+        let start = self.buf_indices.len() as u32;
+        for b in res {
+            let idx = self.buf(b);
+            self.buf_indices.push(idx);
+        }
+        SliceRange {
+            start,
+            len: res.len() as u32,
+        }
+    }
+
+    #[inline]
+    fn push_vbs(&mut self, vbs: &[(usize, &Buffer, *const u8)]) -> SliceRange {
+        let start = self.vb_slab.len() as u32;
+        for &(slot, b, ptr) in vbs {
+            let idx = self.buf(b);
+            self.vb_slab.push((slot, idx, ptr as usize));
+        }
+        SliceRange {
+            start,
+            len: vbs.len() as u32,
+        }
+    }
+
+    #[inline]
     fn buf(&mut self, b: &Buffer) -> u32 {
         let k = b as *const Buffer as usize;
         if let Some(&i) = self.buf_map.get(&k) {
@@ -259,6 +317,7 @@ impl BundleIntern {
         i
     }
 
+    #[inline]
     fn tex(&mut self, t: &Texture) -> u32 {
         let k = t as *const Texture as usize;
         if let Some(&i) = self.tex_map.get(&k) {
@@ -270,6 +329,7 @@ impl BundleIntern {
         i
     }
 
+    #[inline]
     fn heap(&mut self, h: &Heap) -> u32 {
         let k = h as *const Heap as usize;
         if let Some(&i) = self.heap_map.get(&k) {
@@ -281,6 +341,7 @@ impl BundleIntern {
         i
     }
 
+    #[inline]
     fn heaps(&mut self, h: &Heaps<'_, Metal>) -> OwnedHeaps {
         OwnedHeaps {
             resource: h.resource.map(|r| self.heap(r)),
@@ -288,6 +349,7 @@ impl BundleIntern {
         }
     }
 
+    #[inline]
     fn compute_pipe(&mut self, p: &crate::metal::Pipeline) -> u32 {
         let k = p as *const crate::metal::Pipeline as usize;
         if let Some(&i) = self.cp_map.get(&k) {
@@ -299,6 +361,7 @@ impl BundleIntern {
         i
     }
 
+    #[inline]
     fn render_pipe(&mut self, p: &RenderPipeline) -> u32 {
         let k = p as *const RenderPipeline as usize;
         if let Some(&i) = self.rp_map.get(&k) {
@@ -312,11 +375,35 @@ impl BundleIntern {
 }
 
 impl OwnedPassBundle {
+    fn empty() -> Self {
+        Self {
+            buffers: Vec::new(),
+            textures: Vec::new(),
+            heaps: Vec::new(),
+            compute_pipelines: Vec::new(),
+            render_pipelines: Vec::new(),
+            root_bytes: Vec::new(),
+            buf_indices: Vec::new(),
+            vb_slab: Vec::new(),
+            passes: Vec::new(),
+            plans: Vec::new(),
+        }
+    }
+
     fn capture(
         passes: &[Pass<'_, Metal>],
         plans: &[Option<compute_hazards::PlannedPass<'_, '_>>],
     ) -> Self {
-        let mut intern = BundleIntern::new();
+        let est_cmds: usize = passes
+            .iter()
+            .map(|p| match p {
+                Pass::Compute(d) => d.len(),
+                Pass::Render(rp) => rp.draws.len(),
+                Pass::Blit(ops) => ops.len(),
+                _ => 0,
+            })
+            .sum();
+        let mut intern = BundleIntern::new(est_cmds);
         let mut owned_passes = Vec::with_capacity(passes.len());
         let mut owned_plans = Vec::with_capacity(plans.len());
 
@@ -329,8 +416,8 @@ impl OwnedPassBundle {
                     for d in *dispatches {
                         out.push(OwnedDispatch {
                             pipeline: intern.compute_pipe(d.pipeline),
-                            root: d.root.clone(),
-                            resources: d.resources.iter().map(|b| intern.buf(b)).collect(),
+                            root: intern.push_root(&d.root),
+                            resources: intern.push_resources(&d.resources),
                             heaps: intern.heaps(&d.heaps),
                             buffer_only: d.heap_access.buffer_only,
                             writes_textures: d.heap_access.writes_textures,
@@ -379,16 +466,12 @@ impl OwnedPassBundle {
                             pipeline: intern.render_pipe(d.pipeline),
                             topology: d.topology,
                             state: d.state.clone(),
-                            root: d.root.clone(),
-                            fragment_root: d.fragment_root.clone(),
-                            object_root: d.object_root.clone(),
+                            root: intern.push_root(&d.root),
+                            fragment_root: d.fragment_root.as_ref().map(|r| intern.push_root(r)),
+                            object_root: d.object_root.as_ref().map(|r| intern.push_root(r)),
                             heaps: intern.heaps(&d.heaps),
-                            resources: d.resources.iter().map(|b| intern.buf(b)).collect(),
-                            vertex_buffers: d
-                                .vertex_buffers
-                                .iter()
-                                .map(|&(slot, b, ptr)| (slot, intern.buf(b), ptr as usize))
-                                .collect(),
+                            resources: intern.push_resources(&d.resources),
+                            vertex_buffers: intern.push_vbs(&d.vertex_buffers),
                             index_buffer: d.index_buffer.map(|(b, ptr)| (intern.buf(b), ptr as usize)),
                             call: d.call,
                             indirect: d.indirect.map(|(b, ptr)| (intern.buf(b), ptr as usize)),
@@ -514,9 +597,36 @@ impl OwnedPassBundle {
             heaps: intern.heaps,
             compute_pipelines: intern.compute_pipelines,
             render_pipelines: intern.render_pipelines,
+            root_bytes: intern.root_bytes,
+            buf_indices: intern.buf_indices,
+            vb_slab: intern.vb_slab,
             passes: owned_passes,
             plans: owned_plans,
         }
+    }
+
+    #[inline]
+    fn root_args(&self, r: ByteRange) -> RootArgs {
+        let s = r.start as usize;
+        RootArgs(self.root_bytes[s..s + r.len as usize].to_vec())
+    }
+
+    #[inline]
+    fn resources(&self, r: SliceRange) -> Vec<&Buffer> {
+        let s = r.start as usize;
+        self.buf_indices[s..s + r.len as usize]
+            .iter()
+            .map(|&i| &self.buffers[i as usize])
+            .collect()
+    }
+
+    #[inline]
+    fn vbs(&self, r: SliceRange) -> Vec<(usize, &Buffer, *const u8)> {
+        let s = r.start as usize;
+        self.vb_slab[s..s + r.len as usize]
+            .iter()
+            .map(|&(slot, i, ptr)| (slot, &self.buffers[i as usize], ptr as *const u8))
+            .collect()
     }
 
     fn build_compute_storage(&self) -> Vec<Vec<Dispatch<'_, Metal>>> {
@@ -527,8 +637,8 @@ impl OwnedPassBundle {
                     .iter()
                     .map(|d| Dispatch {
                         pipeline: &self.compute_pipelines[d.pipeline as usize],
-                        root: d.root.clone(),
-                        resources: d.resources.iter().map(|&i| &self.buffers[i as usize]).collect(),
+                        root: self.root_args(d.root),
+                        resources: self.resources(d.resources),
                         heaps: Heaps {
                             resource: d.heaps.resource.map(|i| &self.heaps[i as usize]),
                             sampler: d.heaps.sampler.map(|i| &self.heaps[i as usize]),
@@ -584,20 +694,16 @@ impl OwnedPassBundle {
                             pipeline: &self.render_pipelines[d.pipeline as usize],
                             topology: d.topology,
                             state: d.state.clone(),
-                            root: d.root.clone(),
-                            fragment_root: d.fragment_root.clone(),
-                            object_root: d.object_root.clone(),
+                            root: self.root_args(d.root),
+                            fragment_root: d.fragment_root.map(|r| self.root_args(r)),
+                            object_root: d.object_root.map(|r| self.root_args(r)),
                             heaps: Heaps {
                                 resource: d.heaps.resource.map(|i| &self.heaps[i as usize]),
                                 sampler: d.heaps.sampler.map(|i| &self.heaps[i as usize]),
                             },
                             heap_access: HeapAccess::default(),
-                            resources: d.resources.iter().map(|&i| &self.buffers[i as usize]).collect(),
-                            vertex_buffers: d
-                                .vertex_buffers
-                                .iter()
-                                .map(|&(slot, i, ptr)| (slot, &self.buffers[i as usize], ptr as *const u8))
-                                .collect(),
+                            resources: self.resources(d.resources),
+                            vertex_buffers: self.vbs(d.vertex_buffers),
                             index_buffer: d
                                 .index_buffer
                                 .map(|(i, ptr)| (&self.buffers[i as usize], ptr as *const u8)),
@@ -751,7 +857,7 @@ struct AsyncJob {
     queue_id: usize,
     queue_event: SendObj<dyn MTLSharedEvent>,
     bundle: OwnedPassBundle,
-    jobs: Vec<ChunkJobSpec>,
+    chunk_job: ChunkJobSpec,
     end_serial: u64,
 }
 
@@ -767,16 +873,14 @@ fn worker_tx() -> &'static mpsc::SyncSender<AsyncJob> {
                         fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
                     }
                     const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
-                    // SAFETY: sets QoS class on this dedicated Metal encode coordinator thread.
+                    // SAFETY: sets QoS class on this dedicated Metal encode worker thread.
                     unsafe {
                         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
                     }
                 }
-                let gate_opts = MTLResourceOptions::StorageModePrivate;
-                let mut pool = EncodeWorkerPool::new(gate_opts);
-                let mut single_ctx = EncodeContext::new(gate_opts);
+                let mut single_ctx = EncodeContext::new(MTLResourceOptions::StorageModePrivate);
                 while let Ok(job) = rx.recv() {
-                    run_async_job(job, &mut pool, &mut single_ctx);
+                    run_async_job(job, &mut single_ctx);
                     let (lock, cv) = idle_sync();
                     let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
                     *pending = pending.saturating_sub(1);
@@ -791,11 +895,7 @@ fn worker_tx() -> &'static mpsc::SyncSender<AsyncJob> {
     })
 }
 
-fn run_async_job(
-    mut job: AsyncJob,
-    worker_pool: &mut EncodeWorkerPool,
-    single_ctx: &mut EncodeContext,
-) {
+fn run_async_job(job: AsyncJob, single_ctx: &mut EncodeContext) {
     let _pool = SubmitPool::push();
     let compute_storage = job.bundle.build_compute_storage();
     let passes = job.bundle.build_passes(&compute_storage);
@@ -816,67 +916,19 @@ fn run_async_job(
     };
     let queue_event = &*job.queue_event.0;
     let commit_queue = ReorderCommitQueue::<PendingChunkCommit>::new();
-    let num_chunks = job.jobs.len();
 
-    if num_chunks == 1 {
-        single_ctx.reset_counters();
-        let single_job = job.jobs.pop().expect("num_chunks == 1");
-        let _ = encode_and_commit_chunk(
-            &shared,
-            single_ctx,
-            job.queue_id,
-            queue_event,
-            &passes,
-            &plans,
-            single_job,
-            &commit_queue,
-        );
-        single_ctx.retire_rings(job.end_serial);
-    } else {
-        let queue_event_ref = crate::encode_parallel::SendRef(queue_event);
-        let passes_ref = crate::encode_parallel::SendRef(passes.as_slice());
-        let plans_ref = crate::encode_parallel::SendRef(plans.as_slice());
-        let last_job = job.jobs.pop().expect("num_chunks >= 2");
-        worker_pool.with_scoped(num_chunks, |contexts, pool| {
-            let (worker_ctxs, last_ctx_slice) = contexts.split_at_mut(num_chunks - 1);
-            let last_ctx = &mut last_ctx_slice[0];
-            let mut closures = Vec::with_capacity(num_chunks - 1);
-            for (chunk_job, ctx) in job.jobs.into_iter().zip(worker_ctxs.iter_mut()) {
-                let mut chunk_job = Some(chunk_job);
-                let shared = &shared;
-                let commit_queue = &commit_queue;
-                let queue_id = job.queue_id;
-                closures.push(move || {
-                    if let Some(chunk_job) = chunk_job.take() {
-                        let _pool = SubmitPool::push();
-                        let _ = encode_and_commit_chunk(
-                            shared,
-                            ctx,
-                            queue_id,
-                            queue_event_ref.get(),
-                            passes_ref.get(),
-                            plans_ref.get(),
-                            chunk_job,
-                            commit_queue,
-                        );
-                    }
-                });
-            }
-            pool.dispatch(closures, || {
-                let _ = encode_and_commit_chunk(
-                    &shared,
-                    last_ctx,
-                    job.queue_id,
-                    queue_event,
-                    &passes,
-                    &plans,
-                    last_job,
-                    &commit_queue,
-                );
-            });
-        });
-        worker_pool.retire_all(job.end_serial);
-    }
+    single_ctx.reset_counters();
+    let _ = encode_and_commit_chunk(
+        &shared,
+        single_ctx,
+        job.queue_id,
+        queue_event,
+        &passes,
+        &plans,
+        job.chunk_job,
+        &commit_queue,
+    );
+    single_ctx.retire_rings(job.end_serial);
 
     {
         let flying = flights();
@@ -886,18 +938,18 @@ fn run_async_job(
 }
 
 impl Metal {
-    /// Attempts to hand off a Compute/Render/Blit submission to the dedicated off-lock Metal
-    /// encode worker so encoding + `cb.commit()` overlap with the next submission's CPU `prep`.
+    /// Hands off Compute/Render/Blit (and 0-pass fence signal/wait!) submissions as 1 CB per
+    /// submission to the dedicated off-lock Metal encode worker so encoding + `cb.commit()`
+    /// overlap directly with CPU `prep` without inflating CB count or triggering mid-frame drains.
     pub(super) fn try_submit_passes_async(
         &self,
         queue: &Queue,
         work: &PassSubmission<'_, Self>,
         guest: &mut Vec<guest::Pending>,
-        per: usize,
-        allow_guest: bool,
+        _per: usize,
+        _allow_guest: bool,
     ) -> Option<Result<(), SubmitFailure>> {
         if !enabled()
-            || work.passes.is_empty()
             || !self.residency_sets
             || !queue.1.get()
             || self.trace_fails
@@ -929,53 +981,26 @@ impl Metal {
             return None;
         }
 
-        // Decide whether to split into 2..=4 parallel chunks or encode as 1 chunk on the async worker.
-        let max_workers =
-            parallel_max_workers(work.passes.len(), per, self.passes_per_buffer.is_some());
-        let allow_split = max_workers >= 2
-            && (guest.is_empty()
-                || (allow_guest
-                    && work
-                        .passes
-                        .iter()
-                        .map(|p| match p {
-                            Pass::Compute(d) => d.len(),
-                            Pass::Render(rp) => rp.draws.len(),
-                            _ => 0,
-                        })
-                        .sum::<usize>()
-                        >= 32));
-        let chunks = if allow_split {
-            let weights: Vec<usize> = work
-                .passes
-                .iter()
-                .map(|p| match p {
-                    Pass::Compute(d) => d.len().max(1),
-                    Pass::Render(rp) => rp.draws.len().max(1),
-                    Pass::Blit(ops) => ops.len().max(1),
-                    _ => 1,
-                })
-                .collect();
-            crate::encode_parallel::plan_pass_chunks(&weights, max_workers)
-        } else {
-            vec![0..work.passes.len()]
-        };
         let guest = std::mem::take(guest);
-        Some(self.submit_passes_async_chunks(queue, work, guest, &chunks, rt_bind))
+        Some(self.submit_passes_async_single(queue, work, guest, rt_bind))
     }
 
-    fn submit_passes_async_chunks(
+    fn submit_passes_async_single(
         &self,
         queue: &Queue,
         work: &PassSubmission<'_, Self>,
         guest: Vec<guest::Pending>,
-        chunks: &[Range<usize>],
         rt_bind: Option<(Retained<ProtocolObject<dyn MTLBuffer>>, usize, [u64; crate::bvh_metal::VRT1_HEADER_COUNT])>,
     ) -> Result<(), SubmitFailure> {
         let _submitting = SubmittingGuard::enter();
-        let num_chunks = chunks.len();
-        // 1. Coordinator: commit dirty heap residency sets (drains async only if membership changed).
-        let sets = self.commit_heaps_and_collect_sets(work.passes);
+        let has_passes = !work.passes.is_empty();
+
+        // 1. Coordinator: commit dirty heap residency sets.
+        let sets = if has_passes {
+            self.commit_heaps_and_collect_sets(work.passes)
+        } else {
+            Vec::new()
+        };
 
         // 2. Coordinator: pre-plan all compute passes.
         let batch_gates = compute_batch_gates();
@@ -1002,14 +1027,10 @@ impl Metal {
             }
         }
 
-        // 3. Coordinator: allocate CBs, attach residency sets + HW-RT waits, encode guest, enqueue.
-        let mut cbs = Vec::with_capacity(num_chunks);
-        for _ in 0..num_chunks {
-            let cb = self
-                .new_command_buffer(queue)
-                .map_err(SubmitFailure::uncommitted)?;
-            cbs.push(cb);
-        }
+        // 3. Coordinator: allocate 1 CB, attach residency sets + HW-RT wait, encode guest, enqueue.
+        let cb = self
+            .new_command_buffer(queue)
+            .map_err(SubmitFailure::uncommitted)?;
         let mut initial_waits: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
             Vec::with_capacity(work.waits.len());
         for (f, v) in work.waits {
@@ -1039,34 +1060,30 @@ impl Metal {
                 }
             }
         }
-        for cb in &cbs {
-            for set in &sets {
-                cb.useResidencySet(set);
-            }
-            if rt_bind.is_some() {
-                self.encode_hw_rt_build_wait(cb);
-            }
+        for set in &sets {
+            cb.useResidencySet(set);
+        }
+        if rt_bind.is_some() {
+            self.encode_hw_rt_build_wait(&cb);
         }
 
-        let base_serial = SERIAL.fetch_add(num_chunks as u64, AtomicOrdering::AcqRel);
-        let end_serial = base_serial + num_chunks as u64;
-        let mut chunk0_pre_fence: Option<SendObj<dyn MTLFence>> = None;
-        let mut chunk0_waits_encoded = false;
+        let base_serial = SERIAL.fetch_add(1, AtomicOrdering::AcqRel);
+        let end_serial = base_serial + 1;
+        let mut pre_fence: Option<SendObj<dyn MTLFence>> = None;
+        let mut waits_encoded = false;
         if !guest.is_empty() {
             for (ev, raw) in initial_waits.drain(..) {
-                cbs[0].encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), raw);
+                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), raw);
             }
             if base_seq > 0 {
-                cbs[0].encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), base_seq);
+                cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*queue.2), base_seq);
             }
             let guest_order =
                 set_on_queue.then(|| Order::new(&self.dev, false).with_fence_pool(&queue.4));
-            self.encode_guest(&cbs[0], guest_order.as_ref(), guest)
+            self.encode_guest(&cb, guest_order.as_ref(), guest)
                 .map_err(SubmitFailure::uncommitted)?;
-            chunk0_pre_fence = guest_order
-                .and_then(Order::take_guest_fence)
-                .map(SendObj);
-            chunk0_waits_encoded = true;
+            pre_fence = guest_order.and_then(Order::take_guest_fence).map(SendObj);
+            waits_encoded = true;
         }
         let mut final_signals: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)> =
             Vec::with_capacity(work.signals.len());
@@ -1079,15 +1096,25 @@ impl Metal {
                 }
             }
         }
-        for cb in &cbs {
-            cb.enqueue();
-        }
-        queue.3.set(base_seq + num_chunks as u64);
+        cb.enqueue();
+        queue.3.set(base_seq + 1);
 
-        // 4. Snapshot owned passes + plans and hand off to dedicated async Metal encode worker.
-        let bundle = OwnedPassBundle::capture(work.passes, &compute_plans);
-        let gate_pso = self.gate_pipeline().ok().map(|p| SendObj(p.retain()));
-        let gates_pso = self.gate_kernel(&self.gates, "gates").ok().map(|p| SendObj(p.retain()));
+        // 4. Capture flat-slab owned passes + plans (or empty bundle for 0-pass fence signal CBs).
+        let bundle = if has_passes {
+            OwnedPassBundle::capture(work.passes, &compute_plans)
+        } else {
+            OwnedPassBundle::empty()
+        };
+        let gate_pso = if has_passes {
+            self.gate_pipeline().ok().map(|p| SendObj(p.retain()))
+        } else {
+            None
+        };
+        let gates_pso = if has_passes {
+            self.gate_kernel(&self.gates, "gates").ok().map(|p| SendObj(p.retain()))
+        } else {
+            None
+        };
         let owned_shared = OwnedShared {
             dev: SendObj(self.dev.clone()),
             gate_pso,
@@ -1104,32 +1131,19 @@ impl Metal {
         let wrap = |v: Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>| {
             v.into_iter().map(|(e, val)| (SendObj(e), val)).collect::<Vec<_>>()
         };
-        let jobs: Vec<ChunkJobSpec> = cbs
-            .into_iter()
-            .enumerate()
-            .map(|(idx, cb)| {
-                let wait_seq = if idx == 0 {
-                    if chunk0_waits_encoded { 0 } else { base_seq }
-                } else {
-                    base_seq + idx as u64
-                };
-                let waits = if idx == 0 { std::mem::take(&mut initial_waits) } else { Vec::new() };
-                let signals = if idx + 1 == num_chunks { std::mem::take(&mut final_signals) } else { Vec::new() };
-                let pre_fence = if idx == 0 { chunk0_pre_fence.take() } else { None };
-                (
-                    idx,
-                    base_serial + idx as u64,
-                    SendObj(cb),
-                    chunks[idx].clone(),
-                    wait_seq,
-                    base_seq + idx as u64 + 1,
-                    wrap(waits),
-                    wrap(signals),
-                    if idx + 1 == num_chunks { work.signals.len() } else { 0 },
-                    pre_fence,
-                )
-            })
-            .collect();
+        let wait_seq = if waits_encoded { 0 } else { base_seq };
+        let chunk_job: ChunkJobSpec = (
+            0,
+            base_serial,
+            SendObj(cb),
+            0..work.passes.len(),
+            wait_seq,
+            base_seq + 1,
+            wrap(initial_waits),
+            wrap(final_signals),
+            work.signals.len(),
+            pre_fence,
+        );
 
         {
             let (lock, _) = idle_sync();
@@ -1143,7 +1157,7 @@ impl Metal {
             queue_id,
             queue_event: SendObj(queue.2.clone()),
             bundle,
-            jobs,
+            chunk_job,
             end_serial,
         });
         if send_res.is_err() {
@@ -1156,7 +1170,7 @@ impl Metal {
             }
             return Err(SubmitFailure::uncommitted("async encode worker stopped"));
         }
-        self.committed.set(self.committed.get() + num_chunks as u64);
+        self.committed.set(self.committed.get() + 1);
 
         match signal_error {
             Some(error) => Err(SubmitFailure {
@@ -1202,9 +1216,19 @@ mod tests {
                 signals: &[(&f, 1)],
             },
         );
+        // Also exercise 0-pass fence signal path without mid-frame drain.
+        let res_sig = m.submit_passes(
+            &q,
+            &PassSubmission {
+                waits: &[],
+                passes: &[],
+                signals: &[(&f, 2)],
+            },
+        );
         ASYNC_ENCODE_TEST.with(|c| c.set(None));
         res.expect("async submit_passes");
-        assert!(m.wait(&f, 1, 5_000), "async encode fence signaled");
+        res_sig.expect("async 0-pass signal");
+        assert!(m.wait(&f, 2, 5_000), "async encode fence signaled");
         m.read_texture(&tex, 0, 0, &mut out, 16, 0);
         assert_eq!(&out[..4], &[0, 255, 0, 255], "async clear produced green pixels");
     }

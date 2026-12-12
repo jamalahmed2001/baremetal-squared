@@ -805,7 +805,8 @@ impl Metal {
         );
         let trace_fails = {
             since_start();
-            std::env::var_os("BAREMETAL_TRACE_GPU_FAILS").is_some()
+            std::env::var_os("BAREMETAL_TRACE_GPU_FAILS")
+                .is_some_and(|v| !v.is_empty() && v != "0")
         };
         let (pre_gate, pre_gates) = crate::gfx::precompile_gate(&dev);
         let gate = std::cell::OnceCell::new();
