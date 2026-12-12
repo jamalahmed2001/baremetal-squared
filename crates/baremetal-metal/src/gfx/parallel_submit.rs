@@ -13,6 +13,8 @@ struct WorkerShared<'a> {
     batch_gates: bool,
     concurrent: bool,
     dedup: bool,
+    /// Pre-bound VRT1 headers buffer + ring slot index for parallel HW-RT compute dispatches.
+    rt_vrt1: Option<(&'a ProtocolObject<dyn MTLBuffer>, usize)>,
 }
 
 // SAFETY: Every reference in `WorkerShared` points to a thread-safe Metal object (`MTLDevice`,
@@ -215,11 +217,17 @@ impl Metal {
                 .iter()
                 .all(|p| matches!(p, Pass::Compute(_) | Pass::Render(_) | Pass::Blit(_)))
             || work.passes.iter().any(|p| match p {
-                Pass::Compute(d) => d.iter().any(|x| x.pipeline.3),
                 Pass::Render(rp) => rp.draws.iter().any(|x| x.pipeline.uses_hw_rt),
                 _ => false,
             })
         {
+            return None;
+        }
+        let has_hw_rt_compute = work.passes.iter().any(|p| match p {
+            Pass::Compute(d) => d.iter().any(|x| x.pipeline.3),
+            _ => false,
+        });
+        if has_hw_rt_compute && self.hw_rt_vrt1_bind_headers_only().is_none() {
             return None;
         }
         #[cfg(test)]
@@ -334,9 +342,41 @@ impl Metal {
         let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
         let fence_on_barrier = fence_on_barrier();
         let set_on_queue = queue.1.get();
+        let has_hw_rt_compute = work.passes.iter().any(|p| match p {
+            Pass::Compute(d) => d.iter().any(|x| x.pipeline.3),
+            _ => false,
+        });
+        let rt_bind = if has_hw_rt_compute {
+            self.hw_rt_vrt1_bind_headers_only()
+        } else {
+            None
+        };
+        if let Some((_, ring_idx, ref header_vas)) = rt_bind {
+            // Serial Coordinator: populate reserved VRT1 ring slots on every resource heap
+            // referenced by an HW-RT compute dispatch before spawning worker threads.
+            let mut patched_heaps: Vec<*const Heap> = Vec::new();
+            for pass in work.passes {
+                if let Pass::Compute(dispatches) = pass {
+                    for d in *dispatches {
+                        if d.pipeline.3
+                            && let Some(h) = d.heaps.resource
+                        {
+                            let key = h as *const Heap;
+                            if !patched_heaps.contains(&key) {
+                                patched_heaps.push(key);
+                                self.write_hw_rt_vrt1_heap_slots(h, ring_idx, header_vas);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for cb in &cbs {
             for set in &sets {
                 cb.useResidencySet(set);
+            }
+            if rt_bind.is_some() {
+                self.encode_hw_rt_build_wait(cb);
             }
         }
         // Reserve monotonic flight serials BEFORE `encode_guest` so `encode_guest`'s `work_mark()`
@@ -392,6 +432,7 @@ impl Metal {
             batch_gates,
             concurrent,
             dedup: encode_dedup(),
+            rt_vrt1: rt_bind.as_ref().map(|(h, ring_idx, _)| (&**h, *ring_idx)),
         };
         let queue_event = crate::encode_parallel::SendRef(&*queue.2);
         let passes_ref = crate::encode_parallel::SendRef(work.passes);
@@ -822,6 +863,7 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
     set_on_queue: bool,
     dedup: bool,
     metal: Option<&Metal>,
+    rt_vrt1: Option<(&ProtocolObject<dyn MTLBuffer>, usize)>,
     gate_out: Option<(&ProtocolObject<dyn MTLBuffer>, usize)>,
     mut encode_gate_op: impl FnMut(ComputeGateOp<'_>) -> Result<(), String>,
     mut on_heaps: impl FnMut(&Heaps<'_, Metal>),
@@ -914,6 +956,7 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
             &d.heaps,
             d.pipeline.1.as_ref(),
             metal,
+            rt_vrt1,
             d.pipeline.3,
             d.pipeline.4,
             &mut bound_heaps,
@@ -1022,6 +1065,7 @@ fn encode_compute_planned_worker(
         shared.set_on_queue,
         shared.dedup,
         None,
+        shared.rt_vrt1,
         gate_out.as_ref().map(|(g, off)| (&**g, *off)),
         |op| match op {
             ComputeGateOp::Batch(recs, out) => {

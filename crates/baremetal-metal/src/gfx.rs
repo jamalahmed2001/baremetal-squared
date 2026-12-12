@@ -1074,6 +1074,7 @@ fn use_private_target(d: &TextureDesc, min_width: usize) -> bool {
         && !d.format.is_depth()
         && !is_depth(pixel_format(d.format))
         && d.format.block().0 == 1
+        && rt_no_pfv_safe_format(d.format)
 }
 
 enum StageDir<'a> {
@@ -2455,6 +2456,32 @@ impl Metal {
         Some(index)
     }
 
+    /// Writes the VRT1 IR AS header VAs into `heap`'s reserved ring slots (coordinator-only).
+    pub(super) fn write_hw_rt_vrt1_heap_slots(
+        &self,
+        heap: &Heap,
+        ring_idx: usize,
+        header_vas: &[u64; crate::bvh_metal::VRT1_HEADER_COUNT],
+    ) {
+        let base_slot = heap.count()
+            + (ring_idx % crate::bvh_metal::VRT1_HEADER_RING)
+                * crate::bvh_metal::VRT1_HEADER_COUNT;
+        let buf = heap.buf();
+        if buf.length() < (base_slot + header_vas.len()) * ENTRY {
+            return;
+        }
+        // SAFETY: reserved ring slots past game `count`; distinct per in-flight frame.
+        unsafe {
+            let base = buf.contents().as_ptr().cast::<u64>();
+            for (i, &va) in header_vas.iter().enumerate() {
+                let p = base.add((base_slot + i) * (ENTRY / 8));
+                p.write(va);
+                p.add(1).write(0);
+                p.add(2).write(0);
+            }
+        }
+    }
+
     /// GPU-side wait for AS builds committed on `BvhMetalCache::build_queue` (zero CPU stall),
     /// plus attaching the dedicated RT `MTLResidencySet` to `cb` when residency sets are on.
     fn encode_hw_rt_build_wait(&self, cb: &ProtocolObject<dyn MTLCommandBuffer>) {
@@ -2533,6 +2560,7 @@ impl Metal {
             heaps,
             statics,
             Some(self),
+            None,
             false,
             None,
             bound_heaps,
@@ -6718,6 +6746,7 @@ impl Metal {
             set_on_queue,
             encode_dedup(),
             Some(self),
+            None,
             gate_out.as_ref().map(|(g, off)| (&**g, *off)),
             |op| match op {
                 ComputeGateOp::Batch(recs, out) => {
@@ -7096,21 +7125,48 @@ fn bind_root_compute_into(
     heaps: &Heaps<'_, Metal>,
     statics: Option<&StaticSamplers>,
     metal: Option<&Metal>,
+    rt_vrt1: Option<(&ProtocolObject<dyn MTLBuffer>, usize)>,
     uses_hw_rt: bool,
     tlas_root_offset: Option<u32>,
     bound_heaps: &mut [Option<usize>; 2],
     bound_static: &mut Option<usize>,
     held: &mut Held,
 ) {
-    let hw_rt = uses_hw_rt
-        .then_some(tlas_root_offset)
-        .flatten()
-        .filter(|_| metal.is_some());
+    let hw_rt = uses_hw_rt.then_some(tlas_root_offset).flatten();
     if let (Some(offset), Some(metal)) = (hw_rt, metal) {
         // HW-RT always rebuilds bytes so the IR AS heap index lands before setBytes.
         StaticSamplers::with_args(statics, &root.0, |root| {
             let mut scratch = root.to_vec();
             metal.use_hw_rt_tlas_compute(e, heaps.resource, &mut scratch, offset);
+            if !scratch.is_empty() {
+                // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
+                unsafe {
+                    e.setBytes_length_atIndex(
+                        NonNull::new(scratch.as_ptr().cast_mut().cast()).unwrap(),
+                        scratch.len(),
+                        ARGUMENT_BUFFER,
+                    )
+                };
+            }
+        });
+    } else if let (Some(offset), Some((headers, ring_idx))) = (hw_rt, rt_vrt1) {
+        // Parallel worker path: coordinator already populated reserved heap slots & CB residency.
+        StaticSamplers::with_args(statics, &root.0, |root| {
+            let mut scratch = root.to_vec();
+            if let Some(heap) = heaps.resource {
+                let base_slot = heap.count()
+                    + (ring_idx % crate::bvh_metal::VRT1_HEADER_RING)
+                        * crate::bvh_metal::VRT1_HEADER_COUNT;
+                let off = offset as usize;
+                if scratch.len() < off + 4 {
+                    scratch.resize(off + 4, 0);
+                }
+                scratch[off..off + 4].copy_from_slice(&(base_slot as u32).to_le_bytes());
+            }
+            let h_res = ProtocolObject::from_ref(headers);
+            if held.use_changed(h_res, MTLResourceUsage::Read.0, 0) {
+                e.useResource_usage(h_res, MTLResourceUsage::Read);
+            }
             if !scratch.is_empty() {
                 // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
                 unsafe {
