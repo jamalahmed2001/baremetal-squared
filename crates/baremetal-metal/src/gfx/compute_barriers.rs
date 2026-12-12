@@ -60,7 +60,7 @@ impl ComputeBarriers {
     ) -> Self {
         let buffer_only = enabled
             && !matches!(mode, Mode::Off)
-            && active.iter().all(|(d, _)| d.heap_access.buffer_only);
+            && active.iter().all(|(d, _)| !d.heap_access.writes_textures);
         Self::for_pass(mode, enabled, buffer_only)
     }
 

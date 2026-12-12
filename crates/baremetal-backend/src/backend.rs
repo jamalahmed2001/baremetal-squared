@@ -107,6 +107,8 @@ pub struct HeapAccess<'a> {
     pub guest_descriptors: bool,
     /// The compute shader is known to use only buffers and samplers, even at dynamic heap indices.
     pub buffer_only: bool,
+    /// This compute stage may write to a texture (texture/typed UAV or unproved handle).
+    pub writes_textures: bool,
     /// Whether any unbounded stage in `all_stages` may access buffer descriptors (false for
     /// texture-only bindless reads, allowing sound buffer RAW hazard elision).
     pub unbounded_buffers: bool,
@@ -130,6 +132,7 @@ impl Default for HeapAccess<'_> {
             ranges_complete: false,
             guest_descriptors: false,
             buffer_only: false,
+            writes_textures: true,
             unbounded_buffers: true,
             va_aliases: true,
             untracked_resources: false,

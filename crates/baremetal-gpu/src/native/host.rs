@@ -5069,8 +5069,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Some(ps) => super::list::combine_typed_buf_masks(b.typed_buf_masks, ps.typed_buf_masks),
             None => b.typed_buf_masks,
         });
-        let mut views = self.quick_views.replace(quick_run::Views::new());
-        views.clear();
+        let mut views: Option<quick_run::Views> = None;
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             let slot_promote = if !promote_typed {
@@ -5243,9 +5242,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 } else {
                     self.remirror_fast.mode(trace)
                 };
-                views.clear();
-                let saved = (mode != mirror_cache::PrepMode::Off
-                    && (h.addresses.borrow().is_some() || h.strides.borrow().is_some())).then_some(&mut views);
+                let need_saved = mode != mirror_cache::PrepMode::Off
+                    && (h.addresses.borrow().is_some() || h.strides.borrow().is_some());
+                let saved = if need_saved {
+                    let v = views.get_or_insert_with(|| self.quick_views.replace(quick_run::Views::new()));
+                    v.clear();
+                    Some(v)
+                } else {
+                    None
+                };
                 if let Some(batch) = batch
                     && let Some(ordered) = self.clean_tables.ordered_slots(table, dependencies)
                 {
@@ -5259,7 +5264,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 exact_from = if quick.is_empty() {
                     end
                 } else {
-                    self.run_quick(h, &quick, &cached_hits, &views, (pool_gen, classified), (mode, fast), slot_promote, |(index, record, kind)| {
+                    static EMPTY_VIEWS: quick_run::Views = quick_run::Views::new();
+                    let views_ref = views.as_ref().unwrap_or(&EMPTY_VIEWS);
+                    self.run_quick(h, &quick, &cached_hits, views_ref, (pool_gen, classified), (mode, fast), slot_promote, |(index, record, kind)| {
                         mirror_entry(index, record, true, kind, classified);
                     }).unwrap_or(end)
                 };
@@ -5314,8 +5321,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 super::descriptor_trace::past_bound(h.start, (end - from) as u64, &past);
             }
         }
-        views.clear();
-        self.quick_views.replace(views);
+        if let Some(mut v) = views {
+            v.clear();
+            self.quick_views.replace(v);
+        }
     }
 
     /// Why `remirror_tables` mirrors entry `index` of `h` again (`BAREMETAL_TRACE_DESCRIPTORS`,
@@ -7218,7 +7227,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let blit_slab = &mut prep_arena.prep_blit;
         let ranges = &mut prep_arena.heap_ranges;
         let root_cbv_reads = &mut prep_arena.root_cbv_reads;
-        { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepForget); self.forget_released(); }
+        if self.release_generation.get() != self.memory.generation() {
+            #[cfg(target_os = "macos")]
+            let _t = Timer::new(Metric::PrepForget);
+            self.forget_released();
+        }
         match cmd {
             Cmd::Dispatch {
                 root,
@@ -7980,6 +7993,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             ranges_complete: prep.heap_ranges_complete,
                             guest_descriptors,
                             buffer_only: pso.binding.as_ref().is_some_and(|b| b.buffer_only),
+                            writes_textures: pso.binding.as_ref().is_none_or(|b| b.writes_textures),
                             unbounded_buffers: pso.binding.as_ref().map_or(
                                 prep.heap_all_stages != 0,
                                 |b| prep.heap_all_stages != 0 && b.effective_unbounded_buffers(),
@@ -8298,6 +8312,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 ranges_complete: prep.heap_ranges_complete,
                                 guest_descriptors,
                                 buffer_only: false,
+                                writes_textures: true,
                                 unbounded_buffers: binding.as_ref().map_or(
                                     prep.heap_all_stages != 0,
                                     |b| {

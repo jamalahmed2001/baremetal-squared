@@ -519,8 +519,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     );
                     let before = (FAST == 2 && verify_foreign).then(snapshot);
                     let previous = mirrored.remove(&index);
-                    let prev_pending = if record != [0; 12]
-                        && super::is_freelist_slot(&record, heap.count)
+                    let prev_pending = if record == [0; 12]
+                        || super::is_freelist_slot(&record, heap.count)
                     {
                         let old = pending.remove(&index);
                         has_pending = !pending.is_empty();

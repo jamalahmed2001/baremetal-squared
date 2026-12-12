@@ -6683,7 +6683,7 @@ impl Metal {
         }
         let pass_buffer_only = barriers_enabled
             && !matches!(mode, Mode::Off)
-            && active.iter().all(|(d, _)| d.heap_access.buffer_only);
+            && active.iter().all(|(d, _)| !d.heap_access.writes_textures);
         let barriers = ComputeBarriers::new(mode, active, barriers_enabled);
         let timed = shared.is_none().then(|| self.samples.borrow_mut().as_mut().and_then(|s| {
             let ids = crate::pass_timing::tally(active.iter().map(|(d, _)| Retained::as_ptr(&d.pipeline.0) as *const u8 as usize));

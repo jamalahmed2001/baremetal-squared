@@ -724,6 +724,16 @@ impl Metal {
     /// shader pipeline creation returns the load error instead of panicking.
     pub fn new() -> Result<Metal, String> {
         let dev = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
+        if std::env::var("BAREMETAL_NO_APPNAP").as_deref() != Ok("0") {
+            let opts = objc2_foundation::NSActivityOptions::UserInitiatedAllowingIdleSystemSleep
+                | objc2_foundation::NSActivityOptions::LatencyCritical;
+            let activity = objc2_foundation::NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+                opts,
+                &objc2_foundation::NSString::from_str("BareMetal Metal GPU rendering"),
+            );
+            std::mem::forget(activity);
+            tracing::info!("metal: suppressed App Nap (UserInitiatedAllowingIdleSystemSleep | LatencyCritical)");
+        }
         let pass_timing = crate::pass_timing::PassTiming::new(&dev);
         let asked = baremetal_core::switches::METAL_RESIDENCY_SETS.var().ok();
         let memory = physical_memory();

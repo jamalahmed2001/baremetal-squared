@@ -227,6 +227,17 @@ impl ScopedPool {
                 std::thread::Builder::new()
                     .name(format!("metal-encode-{slot}"))
                     .spawn(move || {
+                        #[cfg(target_os = "macos")]
+                        {
+                            unsafe extern "C" {
+                                fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
+                            }
+                            const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+                            // SAFETY: sets QoS class on the current persistent encode worker thread only.
+                            unsafe {
+                                pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+                            }
+                        }
                         let (lock, wake, done) = &*shared;
                         let mut seen_epoch = 0u64;
                         loop {

@@ -260,7 +260,7 @@ impl Metal {
                     _ => 0,
                 })
                 .sum();
-            if encode_weight < 128 {
+            if encode_weight < 32 {
                 return None;
             }
         }
@@ -1046,7 +1046,7 @@ fn encode_compute_planned_worker(
     let active = &planned.active;
     let pass_buffer_only = barriers_enabled
         && !matches!(shared.narrow_mode, Mode::Off)
-        && active.iter().all(|(d, _)| d.heap_access.buffer_only);
+        && active.iter().all(|(d, _)| !d.heap_access.writes_textures);
     let barriers = ComputeBarriers::new(shared.narrow_mode, active, barriers_enabled);
     let e = Encoding(
         cb.computeCommandEncoderWithDispatchType(dispatch_type)

@@ -837,6 +837,8 @@ pub struct Binding {
     pub unbounded_buffers: bool,
     /// This compute stage uses only raw/structured buffers, CBVs and samplers.
     pub buffer_only: bool,
+    /// This compute stage may write to a texture (texture/typed UAV or unproved handle).
+    pub writes_textures: bool,
     /// Texture indices loaded from a table SRV at a draw-constant byte offset.
     pub texture_indices: Vec<StageTextureIndex>,
     /// Pixel stage's resource-heap access when the render pipeline has a pixel shader (kept even
@@ -889,6 +891,7 @@ impl Default for Binding {
             unbounded_textures: true,
             unbounded_buffers: true,
             buffer_only: false,
+            writes_textures: true,
             texture_indices: Vec::new(),
             ps_heap_access: None,
             split_mesh: false,
@@ -928,6 +931,7 @@ pub struct BindingMeta {
     pub unbounded_textures: bool,
     pub unbounded_buffers: bool,
     pub buffer_only: bool,
+    pub writes_textures: bool,
     pub split_mesh: bool,
     pub rect_strip: bool,
     pub table_entries: std::sync::Arc<[(u8, usize)]>,
@@ -971,6 +975,7 @@ impl Binding {
                     unbounded_textures: self.unbounded_textures,
                     unbounded_buffers: self.unbounded_buffers,
                     buffer_only: self.buffer_only,
+                    writes_textures: self.writes_textures,
                     split_mesh: self.split_mesh,
                     rect_strip: self.rect_strip,
                     table_entries: std::sync::Arc::from(self.table_entries.as_slice()),
@@ -1218,6 +1223,7 @@ impl Binding {
             unbounded_textures,
             unbounded_buffers,
             buffer_only: info.buffer_only,
+            writes_textures: info.writes_textures,
             texture_indices: info.texture_indices,
             ps_heap_access: None,
             split_mesh: false,
@@ -1326,6 +1332,7 @@ struct DxilInfo {
     typed_buffers: bool,
     typed_buf_masks: Option<[u64; 16]>,
     buffer_only: bool,
+    writes_textures: bool,
     heap_access: StageHeapAccess,
     texture_indices: Vec<StageTextureIndex>,
     has_buffer_uav: bool,
@@ -1354,6 +1361,7 @@ fn analyze_dxil(dxil: &[u8], user_data: &[baremetal_shader::emit::UserData], pro
             typed_buffers: true,
             typed_buf_masks: None,
             buffer_only: false,
+            writes_textures: true,
             heap_access: StageHeapAccess::default(),
             texture_indices: Vec::new(),
             has_buffer_uav: true,
@@ -1466,6 +1474,7 @@ fn scan_dxil_info(
     let mut has_buf_load_store = false;
     let mut has_get_dims = false;
     let mut buffer_only = prove_buffer_only;
+    let mut no_texture_writes = prove_buffer_only;
     let mut seen_symtab = false;
     let mut fn_create_from_binding: Option<u64> = None;
     let mut fn_create_from_heap: Option<u64> = None;
@@ -1653,6 +1662,7 @@ fn scan_dxil_info(
                                             fn_create_from_heap = Some(val_id);
                                         } else if scratch.starts_with(b"dx.op.createHandle") {
                                             buffer_only = false;
+                                            no_texture_writes = false;
                                             typed_buf_unbounded = true;
                                         } else if scratch == b"dx.op.annotateHandle" {
                                             fn_annotate = Some(val_id);
@@ -1686,7 +1696,7 @@ fn scan_dxil_info(
                         func_idx += 1;
                         if fn_create_from_heap.is_none() {
                             typed_buf_unbounded = true;
-                            if !buffer_only {
+                            if !buffer_only && !no_texture_writes {
                                 r.bit = sub_end;
                                 continue;
                             }
@@ -1827,17 +1837,21 @@ fn scan_dxil_info(
                                             // The emitter creates every resource handle through
                                             // these two ops and annotates it in the same function.
                                             // Kind 10 (typed buffers) can use a Metal texture view.
-                                            if buffer_only {
+                                            if buffer_only || no_texture_writes {
                                                 if Some(callee) == fn_create_from_binding || Some(callee) == fn_create_from_heap {
                                                     unannotated.push(inst_id);
                                                 } else if Some(callee) == fn_annotate {
                                                     let props = arg(2).and_then(props_raw);
-                                                    buffer_only = ops.len() == 7 && matches!(props.map(|p| p & 0xff), Some(11..=14));
+                                                    let is_buf_or_sampler = ops.len() == 7 && matches!(props.map(|p| p & 0xff), Some(11..=14));
+                                                    let is_uav = props.is_none_or(|p| p & 0x1000 != 0);
+                                                    buffer_only &= is_buf_or_sampler;
+                                                    no_texture_writes &= !is_uav || is_buf_or_sampler;
                                                     let handle = arg(1)?;
                                                     if let Some(i) = unannotated.iter().position(|&id| id == handle) {
                                                         unannotated.swap_remove(i);
                                                     } else {
                                                         buffer_only = false;
+                                                        no_texture_writes = false;
                                                     }
                                                 }
                                             }
@@ -1967,6 +1981,7 @@ fn scan_dxil_info(
                         }
                         r.bit = sub_end;
                         buffer_only &= unannotated.is_empty();
+                        no_texture_writes &= unannotated.is_empty();
                         if !unannotated_binding.is_empty() {
                             typed_buf_unbounded = true;
                         }
@@ -2379,6 +2394,7 @@ fn scan_dxil_info(
         typed_buffers,
         typed_buf_masks,
         buffer_only: buffer_only && complete,
+        writes_textures: !(no_texture_writes && complete),
         heap_access: StageHeapAccess {
             unbounded: stage_unbounded,
             unbounded_writes: stage_unbounded_writes,

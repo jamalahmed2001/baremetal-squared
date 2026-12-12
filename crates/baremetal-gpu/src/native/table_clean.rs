@@ -1,7 +1,7 @@
 //! Clean tables are valid only while preparing one submission. Plain title stores have no
 //! notification; the next submission must read the records again, even with unchanged epochs.
 //! Entries found clean are kept as ranges, so a table overlapping earlier ones reads only the rest.
-use baremetal_core::fast_hash::HashMap;
+use baremetal_core::fast_hash::{HashMap, HashSet};
 use std::{cell::{Cell, RefCell, RefMut}, collections::BTreeMap, ops::Range};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +35,9 @@ pub(super) struct Written {
 pub(super) struct CleanTables {
     active: Cell<bool>,
     entries: RefCell<HashMap<Heap, Clean>>,
+    /// O(1) exact-table hit set for `(addr, heap_id, first, end)` under `seen_deps` (bypasses BTreeMap).
+    seen: RefCell<HashSet<(u64, usize, usize, usize)>>,
+    seen_deps: Cell<Option<Dependencies>>,
     /// Tables the ordered (batched) path read only in part: the slots it still has to settle.
     partial: RefCell<HashMap<Table, (Dependencies, Range<usize>)>>,
     scratch: RefCell<Vec<(usize, usize)>>,
@@ -47,6 +50,8 @@ impl Drop for Preparation<'_> {
     fn drop(&mut self) {
         self.0.active.set(false);
         self.0.entries.borrow_mut().clear();
+        self.0.seen.borrow_mut().clear();
+        self.0.seen_deps.set(None);
         self.0.partial.borrow_mut().clear();
     }
 }
@@ -54,6 +59,8 @@ impl Drop for Preparation<'_> {
 impl CleanTables {
     pub fn begin(&self, enabled: bool) -> Preparation<'_> {
         self.entries.borrow_mut().clear();
+        self.seen.borrow_mut().clear();
+        self.seen_deps.set(None);
         self.partial.borrow_mut().clear();
         self.active.set(enabled);
         Preparation(self)
@@ -68,6 +75,12 @@ impl CleanTables {
     /// to [`Self::recycle`] when done.
     pub fn gaps(&self, (addr, id, first, end): Table, dependencies: Dependencies) -> Vec<(usize, usize)> {
         if first >= end {
+            return Vec::new();
+        }
+        if self.active.get()
+            && self.seen_deps.get() == Some(dependencies)
+            && self.seen.borrow().contains(&(addr, id as usize, first, end))
+        {
             return Vec::new();
         }
         let entries = self.entries.borrow();
@@ -137,6 +150,11 @@ impl CleanTables {
             b = b.max(e);
         }
         clean.ranges.insert(a, b);
+        if self.seen_deps.get() != Some(dependencies) {
+            self.seen.borrow_mut().clear();
+            self.seen_deps.set(Some(dependencies));
+        }
+        self.seen.borrow_mut().insert((addr, id as usize, first, end));
     }
 
     pub fn written(
@@ -164,6 +182,7 @@ impl CleanTables {
             return;
         }
         let (addr, id, first, end) = table;
+        self.seen.borrow_mut().clear();
         if let Some(clean) = self.entries.borrow_mut().get_mut(&(addr, id)) {
             Self::cut(clean, first, end);
         }
@@ -181,6 +200,7 @@ impl CleanTables {
         if !self.active.get() {
             return;
         }
+        self.seen.borrow_mut().clear();
         for (&(addr, _), clean) in self.entries.borrow_mut().iter_mut() {
             if addr == heap {
                 Self::cut(clean, first, end);
