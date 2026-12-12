@@ -159,7 +159,8 @@ pub(crate) struct TitleOwned<T> {
 // `Drop` moves `Rc<T>` by value to `RETIRED` without touching `Rc`'s refcount or `T`.
 unsafe impl<T> Send for TitleOwned<T> {}
 // SAFETY: Shared references `&TitleOwned<T>` only expose `inner` when the caller follows the
-// `TITLE`-held convention above, serialising all `Rc` accesses onto the `TITLE` holder.
+// `TITLE`-held convention above. Bake preparation borrows immutable fields while retaining the
+// surrounding Arc. It never touches an Rc count or a mutable field.
 unsafe impl<T> Sync for TitleOwned<T> {}
 
 impl<T> TitleOwned<T> {
@@ -849,6 +850,7 @@ pub(crate) struct FastState<B: GraphicsBackend> {
     targets_marked: bool,
     /// `(segment_index, insert_before_cmd_index, cmd)` in recording order.
     cmds: Vec<(usize, usize, FastCmd)>,
+    bake_draws: Vec<usize>,
     /// The recording was moved to the submit thread (`BAREMETAL_SUBMIT_THREAD`); until `Reset`,
     /// another submission of the list takes the synchronous path.
     pub(super) taken: bool,
@@ -885,7 +887,76 @@ impl<B: GraphicsBackend> Default for FastState<B> {
             pending_targets: None,
             targets_marked: false,
             cmds: Vec::new(),
+            bake_draws: Vec::new(),
             taken: false,
+        }
+    }
+}
+
+impl FastState<Metal> {
+    fn push_cmd(&mut self, entry: (usize, usize, FastCmd)) {
+        let (seg, pos, cmd) = entry;
+        if super::textures::bake::record_sources()
+            && let FastCmd::Draw { pipe, heaps: (Some(_), _), .. } = &cmd
+            && self
+                .render_pipes
+                .get(*pipe as usize)
+                .and_then(|e| e.1.as_ref())
+                .and_then(|b| b.inner.as_deref())
+                .is_some_and(super::textures::bake::is_heap_draw)
+        {
+            self.bake_draws.push(self.cmds.len());
+        }
+        self.cmds.push((seg, pos, cmd));
+    }
+
+    pub(super) fn bake_draw_count(&self) -> usize {
+        self.bake_draws.len()
+    }
+
+    pub(super) fn visit_bake_draws(
+        &self,
+        draws: &mut super::textures::bake::ReadScan,
+        dispatches: &mut super::textures::bake::ReadScan,
+        reads: &impl super::textures::bake::ReadViews,
+    ) {
+        use super::textures::bake::{HeapRead, ReadRoot};
+        let heap = |index: u32| {
+            let heap = self.heaps[index as usize].inner.as_deref().unwrap();
+            (heap.kind == baremetal_backend::resources::HeapKind::Resource).then(|| HeapRead::new(heap))
+        };
+        let mut draw_indices = self.bake_draws.iter().copied().peekable();
+        for (index, (_, _, cmd)) in self.cmds.iter().enumerate() {
+            let (scan, binding, roots, h) = match cmd {
+                FastCmd::Draw { pipe, roots, heaps: (Some(h), _), .. }
+                    if draw_indices.next_if_eq(&index).is_some() =>
+                {
+                    let Some(binding) = self.render_pipes.get(*pipe as usize).and_then(|e| e.1.as_ref()) else {
+                        continue;
+                    };
+                    let Some(binding) = binding.inner.as_deref() else { continue };
+                    (&mut *draws, binding, *roots, h)
+                }
+                FastCmd::Dispatch { pso, roots, heaps: (Some(h), _), .. } => {
+                    let Some(binding) = self.compute_pipes.get(*pso as usize).and_then(|p| p.inner.as_deref()).and_then(|p| p.binding.as_ref()) else {
+                        continue;
+                    };
+                    (&mut *dispatches, binding, *roots, h)
+                }
+                _ => continue,
+            };
+            let Some(h) = heap(*h) else { continue };
+            let root_entries = &self.root_entries[roots.range()];
+            let roots = root_entries.iter().enumerate().filter_map(|(slot, entry)| {
+                let root = match entry {
+                    FastRootEntry::None => return None,
+                    FastRootEntry::View(a) => ReadRoot::View(*a),
+                    FastRootEntry::Table(th, idx) => ReadRoot::Table(heap(*th)?, *idx),
+                    FastRootEntry::Constants(w) => ReadRoot::Constants(&self.root_words[w.range()]),
+                };
+                Some((slot, root))
+            });
+            scan.visit(reads, binding, h, roots, |_, _| {}, false);
         }
     }
 }
@@ -1451,7 +1522,7 @@ fn ambient_compute(l: &mut MetalList, pso: u32) {
     let Some(role) = crate::pipeline::ambient_role(l.pipeline as This) else { return };
     let (seg, pos) = (l.done.len(), l.list.cmds_len());
     let roots = record_compute_roots(l);
-    l.fast.cmds.push((seg, pos, FastCmd::Ambient { role, compute: Some((pso, roots)), targets: u32::MAX }));
+    l.fast.push_cmd((seg, pos, FastCmd::Ambient { role, compute: Some((pso, roots)), targets: u32::MAX }));
 }
 
 fn ambient_sky(l: &mut MetalList) {
@@ -1460,7 +1531,7 @@ fn ambient_sky(l: &mut MetalList) {
     }
     let Some(role) = crate::pipeline::ambient_role(l.pipeline as This) else { return };
     let (seg, pos) = (l.done.len(), l.list.cmds_len());
-    l.fast.cmds.push((seg, pos, FastCmd::Ambient { role, compute: None, targets: l.fast.current_targets }));
+    l.fast.push_cmd((seg, pos, FastCmd::Ambient { role, compute: None, targets: l.fast.current_targets }));
 }
 
 /// Builds submission segments directly from `l` under `TITLE` without mutating `l` or double-cloning.
@@ -1603,7 +1674,7 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
     if !super::textures::switch::on(super::textures::switch::BAKE_SOURCES) {
         return;
     }
-    use super::textures::bake::{FastMode, HeapDrawScan, RootRef, is_heap_draw, scan_fast_mode};
+    use super::textures::bake::{FastMode, HeapDrawScan, scan_fast_mode};
     let fast_mode = scan_fast_mode();
     let mut scan = t.take_bake_scan_scratch(fast_mode == FastMode::On);
     {
@@ -1612,155 +1683,13 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
         );
         let mut fast_verify = (fast_mode == FastMode::Verify)
             .then(|| HeapDrawScan::new_fast(t.host.memory(), true));
-        let mut seen_cmds: baremetal_core::fast_hash::HashSet<(usize, usize, usize, u32, bool)> =
-            baremetal_core::fast_hash::HashSet::default();
-        lists.each(|l| {
-            for (seg_list, _) in &l.done {
-                scan.visit_native_list(t, seg_list);
-                if let Some(fs) = fast_verify.as_mut() {
-                    fs.visit_native_list(t, seg_list);
-                }
-            }
-            scan.visit_native_list(t, &l.list);
-            if let Some(fs) = fast_verify.as_mut() {
-                fs.visit_native_list(t, &l.list);
-            }
-            seen_cmds.clear();
-            let mut last_seen: Option<(usize, usize, usize, u32, bool)> = None;
-            let mut root_refs: Vec<(usize, RootRef<'_, Metal>)> = Vec::new();
-            for (_, _, fcmd) in &l.fast.cmds {
-                let (b, roots, h_slot, indirect, dispatch) = match fcmd {
-                    FastCmd::Draw {
-                        pipe,
-                        roots,
-                        heaps: (Some(h_slot), _),
-                        indirect,
-                        ..
-                    } => {
-                        let Some(b_arc) = &l.fast.render_pipes[*pipe as usize].1 else { continue };
-                        (&**b_arc.get(t), *roots, *h_slot, indirect, false)
-                    }
-                    FastCmd::Dispatch { pso, roots, heaps: (Some(h_slot), _), indirect, .. } => {
-                        let Some(b) = &l.fast.compute_pipes[*pso as usize].get(t).binding else { continue };
-                        (b, *roots, *h_slot, indirect, true)
-                    }
-                    _ => continue,
-                };
-                if !is_heap_draw(b) {
-                    continue;
-                }
-                let r = roots.range();
-                if indirect.is_none() {
-                    let sig = (std::ptr::from_ref(b) as usize, r.start, r.end, h_slot, dispatch);
-                    if last_seen == Some(sig) || !seen_cmds.insert(sig) {
-                        continue;
-                    }
-                    last_seen = Some(sig);
-                } else {
-                    last_seen = None;
-                }
-                let heap = l.fast.heaps[h_slot as usize].get(t);
-                if let Some(fs) = fast_verify.as_mut() {
-                    root_refs.clear();
-                    for (slot, &entry) in l.fast.root_entries[r].iter().enumerate() {
-                        match entry {
-                            FastRootEntry::None => {}
-                            FastRootEntry::View(a) => root_refs.push((slot, RootRef::View(a))),
-                            FastRootEntry::Table(th_slot, idx) => {
-                                let th = l.fast.heaps[th_slot as usize].get(t);
-                                root_refs.push((slot, RootRef::Table(th, idx)));
-                            }
-                            FastRootEntry::Constants(w) => {
-                                root_refs.push((slot, RootRef::Constants(&l.fast.root_words[w.range()])));
-                            }
-                        }
-                    }
-                    let roots = root_refs.iter().copied();
-                    if dispatch {
-                        scan.visit_dispatch(t, b, heap, roots.clone(), *indirect);
-                        fs.visit_dispatch(t, b, heap, roots, *indirect);
-                    } else {
-                        scan.visit_draw(t, b, heap, roots.clone(), *indirect);
-                        fs.visit_draw(t, b, heap, roots, *indirect);
-                    }
-                } else {
-                    let heaps = &l.fast.heaps;
-                    let root_words = &l.fast.root_words;
-                    let roots = l.fast.root_entries[r].iter().enumerate().filter_map(|(slot, &entry)| {
-                        match entry {
-                            FastRootEntry::None => None,
-                            FastRootEntry::View(a) => Some((slot, RootRef::View(a))),
-                            FastRootEntry::Table(th_slot, idx) => {
-                                Some((slot, RootRef::Table(heaps[th_slot as usize].get(t), idx)))
-                            }
-                            FastRootEntry::Constants(w) => {
-                                Some((slot, RootRef::Constants(&root_words[w.range()])))
-                            }
-                        }
-                    });
-                    if dispatch {
-                        scan.visit_dispatch(t, b, heap, roots, *indirect);
-                    } else {
-                        scan.visit_draw(t, b, heap, roots, *indirect);
-                    }
-                }
-            }
-        });
+        scan_heap_draw_sources(t, lists, &mut scan, fast_verify.as_mut());
         if let Some(fs) = fast_verify {
             let legacy_res = scan.found_sorted_by_work();
             let fast_res = fs.found_sorted_by_work();
             if legacy_res != fast_res {
                 let mut scan2 = HeapDrawScan::new_fast(t.host.memory(), false);
-                lists.each(|l| {
-                    let mut root_refs: Vec<(usize, RootRef<'_, Metal>)> = Vec::new();
-                    for (seg_list, _) in &l.done {
-                        scan2.visit_native_list(t, seg_list);
-                    }
-                    scan2.visit_native_list(t, &l.list);
-                    for (_, _, fcmd) in &l.fast.cmds {
-                        let (b, roots, h_slot, indirect, dispatch) = match fcmd {
-                            FastCmd::Draw {
-                                pipe,
-                                roots,
-                                heaps: (Some(h_slot), _),
-                                indirect,
-                                ..
-                            } => {
-                                let Some(b_arc) = &l.fast.render_pipes[*pipe as usize].1 else { continue };
-                                (&**b_arc.get(t), *roots, h_slot, indirect, false)
-                            }
-                            FastCmd::Dispatch { pso, roots, heaps: (Some(h_slot), _), indirect, .. } => {
-                                let Some(b) = &l.fast.compute_pipes[*pso as usize].get(t).binding else { continue };
-                                (b, *roots, h_slot, indirect, true)
-                            }
-                            _ => continue,
-                        };
-                        if !is_heap_draw(b) {
-                            continue;
-                        }
-                        let heap = l.fast.heaps[*h_slot as usize].get(t);
-                        root_refs.clear();
-                        for (slot, &entry) in l.fast.root_entries[roots.range()].iter().enumerate() {
-                            match entry {
-                                FastRootEntry::None => {}
-                                FastRootEntry::View(a) => root_refs.push((slot, RootRef::View(a))),
-                                FastRootEntry::Table(th_slot, idx) => {
-                                    let th = l.fast.heaps[th_slot as usize].get(t);
-                                    root_refs.push((slot, RootRef::Table(th, idx)));
-                                }
-                                FastRootEntry::Constants(w) => {
-                                    root_refs.push((slot, RootRef::Constants(&l.fast.root_words[w.range()])));
-                                }
-                            }
-                        }
-                        let roots = root_refs.iter().copied();
-                        if dispatch {
-                            scan2.visit_dispatch(t, b, heap, roots, *indirect);
-                        } else {
-                            scan2.visit_draw(t, b, heap, roots, *indirect);
-                        }
-                    }
-                });
+                scan_heap_draw_sources(t, lists, &mut scan2, None);
                 if scan2.found_sorted_by_work() == legacy_res {
                     baremetal_metal::frame_time::count(
                         baremetal_metal::frame_time::Metric::BakeScanFastMismatch,
@@ -1781,6 +1710,82 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
     }
     t.scan_held(&mut scan);
     t.finish_heap_draw_scan(scan);
+}
+
+pub(super) fn scan_heap_draw_sources(
+    t: &MetalTitle,
+    lists: &glue::Lists,
+    scan: &mut super::textures::bake::HeapDrawScan<Metal>,
+    mut fast_verify: Option<&mut super::textures::bake::HeapDrawScan<Metal>>,
+) {
+    use super::textures::bake::{RootRef, is_heap_draw};
+    lists.each(|l| {
+        let mut root_refs: Vec<(usize, RootRef<'_, Metal>)> = Vec::new();
+        for (seg_list, _) in &l.done {
+            scan.visit_native_list(t, seg_list);
+            if let Some(fs) = fast_verify.as_mut() {
+                fs.visit_native_list(t, seg_list);
+            }
+        }
+        scan.visit_native_list(t, &l.list);
+        if let Some(fs) = fast_verify.as_mut() {
+            fs.visit_native_list(t, &l.list);
+        }
+        let mut recorded_draws = l.fast.bake_draws.iter().copied().peekable();
+        let recorded = super::textures::bake::record_sources();
+        for (index, (_, _, fcmd)) in l.fast.cmds.iter().enumerate() {
+            let (b, roots, h_slot, indirect, dispatch) = match fcmd {
+                FastCmd::Draw {
+                    pipe,
+                    roots,
+                    heaps: (Some(h_slot), _),
+                    indirect,
+                    ..
+                } => {
+                    if recorded && recorded_draws.next_if_eq(&index).is_none() {
+                        continue;
+                    }
+                    let Some(b_arc) = &l.fast.render_pipes[*pipe as usize].1 else { continue };
+                    (&**b_arc.get(t), *roots, h_slot, indirect, false)
+                }
+                FastCmd::Dispatch { pso, roots, heaps: (Some(h_slot), _), indirect, .. } => {
+                    let Some(b) = &l.fast.compute_pipes[*pso as usize].get(t).binding else { continue };
+                    (b, *roots, h_slot, indirect, true)
+                }
+                _ => continue,
+            };
+            if (!recorded || dispatch) && !is_heap_draw(b) {
+                continue;
+            }
+            let heap = l.fast.heaps[*h_slot as usize].get(t);
+            root_refs.clear();
+            for (slot, &entry) in l.fast.root_entries[roots.range()].iter().enumerate() {
+                match entry {
+                    FastRootEntry::None => {}
+                    FastRootEntry::View(a) => root_refs.push((slot, RootRef::View(a))),
+                    FastRootEntry::Table(th_slot, idx) => {
+                        let th = l.fast.heaps[th_slot as usize].get(t);
+                        root_refs.push((slot, RootRef::Table(th, idx)));
+                    }
+                    FastRootEntry::Constants(w) => {
+                        root_refs.push((slot, RootRef::Constants(&l.fast.root_words[w.range()])));
+                    }
+                }
+            }
+            let roots = root_refs.iter().copied();
+            if dispatch {
+                scan.visit_dispatch(t, b, heap, roots.clone(), *indirect);
+                if let Some(fs) = fast_verify.as_mut() {
+                    fs.visit_dispatch(t, b, heap, roots, *indirect);
+                }
+            } else {
+                scan.visit_draw(t, b, heap, roots.clone(), *indirect);
+                if let Some(fs) = fast_verify.as_mut() {
+                    fs.visit_draw(t, b, heap, roots, *indirect);
+                }
+            }
+        }
+    });
 }
 
 /// Records the current render targets into `l.fast` under `TITLE` (`OMSetRenderTargets`).
@@ -1954,6 +1959,7 @@ pub(super) fn materialize(t: &mut MetalTitle, l: &mut MetalList) {
     if l.fast.cmds.is_empty() {
         return;
     }
+    l.fast.bake_draws.clear();
     #[derive(Default)]
     struct MaterializeScratch {
         targets_cache: Vec<Option<Option<Targets<Metal>>>>,
@@ -2153,7 +2159,7 @@ pub(super) fn try_dispatch(this: This, x: u32, y: u32, z: u32) -> bool {
                     let pos = l.list.cmds_len();
                     let roots = record_compute_roots(l);
                     let heaps = l.fast.bound_heaps.unwrap_or((None, None));
-                    l.fast.cmds.push((
+                    l.fast.push_cmd((
                         seg,
                         pos,
                         FastCmd::Dispatch {
@@ -2209,7 +2215,7 @@ pub(super) fn try_dispatch_threads(this: This, threads: [u32; 3]) -> bool {
                     let pos = l.list.cmds_len();
                     let roots = record_compute_roots(l);
                     let heaps = l.fast.bound_heaps.unwrap_or((None, None));
-                    l.fast.cmds.push((
+                    l.fast.push_cmd((
                         seg,
                         pos,
                         FastCmd::Dispatch {
@@ -2269,7 +2275,7 @@ pub(super) fn try_dispatch_mesh(
                     let pos = l.list.cmds_len();
                     let (roots, vertex, index, state) = record_draw_roots_and_vertex(l, true);
                     let heaps = l.fast.bound_heaps.unwrap_or((None, None));
-                    l.fast.cmds.push((
+                    l.fast.push_cmd((
                         seg,
                         pos,
                         FastCmd::Draw {
@@ -2415,7 +2421,7 @@ pub(super) fn try_draw_instanced(
                 let pos = l.list.cmds_len();
                 let (roots, vertex, index, state) = record_draw_roots_and_vertex(l, false);
                 let heaps = l.fast.bound_heaps.unwrap_or((None, None));
-                l.fast.cmds.push((
+                l.fast.push_cmd((
                     seg,
                     pos,
                     FastCmd::Draw {
@@ -2475,7 +2481,7 @@ pub(super) fn try_draw_indexed(
                         let pos = l.list.cmds_len();
                         let (roots, vertex, index, state) = record_draw_roots_and_vertex(l, false);
                         let heaps = l.fast.bound_heaps.unwrap_or((None, None));
-                        l.fast.cmds.push((
+                        l.fast.push_cmd((
                             seg,
                             pos,
                             FastCmd::Draw {
@@ -2521,7 +2527,7 @@ pub(super) fn try_draw_indexed(
                     let pos = l.list.cmds_len();
                     let (roots, vertex, index, state) = record_draw_roots_and_vertex(l, false);
                     let heaps = l.fast.bound_heaps.unwrap_or((None, None));
-                    l.fast.cmds.push((
+                    l.fast.push_cmd((
                         seg,
                         pos,
                         FastCmd::Draw {
@@ -2582,7 +2588,7 @@ pub(super) fn try_indirect_dispatch(
                     let pos = l.list.cmds_len();
                     let roots = record_compute_roots(l);
                     let heaps = l.fast.bound_heaps.unwrap_or((None, None));
-                    l.fast.cmds.push((
+                    l.fast.push_cmd((
                         seg,
                         pos,
                         FastCmd::Dispatch {
@@ -2660,7 +2666,7 @@ pub(super) fn try_indirect_draw(
                     let pos = l.list.cmds_len();
                     let (roots, vertex, index, state) = record_draw_roots_and_vertex(l, false);
                     let heaps = l.fast.bound_heaps.unwrap_or((None, None));
-                    l.fast.cmds.push((
+                    l.fast.push_cmd((
                         seg,
                         pos,
                         FastCmd::Draw {

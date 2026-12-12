@@ -2851,6 +2851,10 @@ pub(crate) fn capped() -> [u64; 3] {
 
 pub struct NativeList<B: GraphicsBackend> {
     pub(super) cmds: Vec<Cmd<B>>,
+    #[cfg(target_os = "macos")]
+    pub(super) may_bake: bool,
+    #[cfg(target_os = "macos")]
+    pub(super) writes_texture_memory: bool,
     /// Pass-trace lines (`BAREMETAL_TRACE_PASSES`), each with the command count when it was recorded;
     /// empty unless the trace's window is open.
     pub(super) notes: Vec<(usize, String)>,
@@ -2878,6 +2882,10 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
     fn default() -> Self {
         NativeList {
             cmds: Vec::new(),
+            #[cfg(target_os = "macos")]
+            may_bake: false,
+            #[cfg(target_os = "macos")]
+            writes_texture_memory: false,
             notes: Vec::new(),
             value_writes: Vec::new(),
             hw_rt_before: Vec::new(),
@@ -3075,6 +3083,12 @@ impl<B: GraphicsBackend> NativeList<B> {
         if insertions.is_empty() {
             return;
         }
+        if super::textures::bake::record_sources() && !self.may_bake {
+            self.may_bake = insertions.iter().any(|(_, cmd)| {
+                matches!(cmd, Cmd::Draw { binding: Some(b), heaps: (Some(_), _), .. }
+                    if super::textures::bake::is_heap_draw(b))
+            });
+        }
         if self.cmds.is_empty() {
             self.cmds.reserve(insertions.len());
             for (_, cmd) in insertions.drain(..) {
@@ -3189,6 +3203,10 @@ impl<B: GraphicsBackend> NativeList<B> {
     pub fn cut(&mut self) -> NativeList<B> {
         NativeList {
             cmds: std::mem::take(&mut self.cmds),
+            #[cfg(target_os = "macos")]
+            may_bake: std::mem::take(&mut self.may_bake),
+            #[cfg(target_os = "macos")]
+            writes_texture_memory: std::mem::take(&mut self.writes_texture_memory),
             notes: std::mem::take(&mut self.notes),
             value_writes: std::mem::take(&mut self.value_writes),
             hw_rt_before: std::mem::take(&mut self.hw_rt_before),
@@ -3201,6 +3219,10 @@ impl<B: GraphicsBackend> NativeList<B> {
     pub fn snapshot(&self) -> NativeList<B> {
         NativeList {
             cmds: self.cmds.clone(),
+            #[cfg(target_os = "macos")]
+            may_bake: self.may_bake,
+            #[cfg(target_os = "macos")]
+            writes_texture_memory: self.writes_texture_memory,
             notes: self.notes.clone(),
             value_writes: self.value_writes.clone(),
             hw_rt_before: self.hw_rt_before.clone(),
@@ -3770,6 +3792,10 @@ impl<B: GraphicsBackend> NativeList<B> {
             .ok_or("draw without a graphics pipeline")?;
         if indirect.is_none() && skip_direct_draw(&call) {
             return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        if super::textures::bake::record_sources() && self.state.heaps.0.is_some() {
+            self.may_bake |= self.state.graphics_binding.as_deref().is_some_and(super::textures::bake::is_heap_draw);
         }
         self.cmds.push(Cmd::Draw {
             pso: pso.clone(),

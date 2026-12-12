@@ -1923,6 +1923,7 @@ fn submit_now(queue: This, lists: &Lists) {
         let hand_over = worker.is_some_and(ProbeWorker::idle);
         // Coalesce deferred descriptor mirrors and look up view records off `TITLE` before sync.
         let mut prepared_sync = prepare_deferred_offlock();
+        let prepared_bake = super::packet_prep::bake::prepare(lists);
         let mut jobs = with_title_draining_kind(Metric::HoldSync, &mut prepared_sync, |t| {
             let _t = Timer::new(Metric::SyncJobs);
             if t.holds() {
@@ -1932,7 +1933,7 @@ fn submit_now(queue: This, lists: &Lists) {
             take_dispatch_writes(t);
             {
                 let _named = Timer::new(Metric::SyncNamed);
-                named = t.keep_submission_names(lists, |_| Vec::new());
+                named = t.keep_submission_names(lists, prepared_bake, |_| Vec::new());
             }
             // BAREMETAL_PROBE_ONCE_A_FRAME=1 (from the Halfwave Metal fork, 0xjohnnydev): only the
             // first submission of a frame takes a round of probes; the others sync what is already

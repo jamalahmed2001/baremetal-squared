@@ -15,6 +15,7 @@ use baremetal_backend::resources::{
 };
 
 /// A registered resource: title address and size for buffers, the native texture for images.
+#[derive(Clone)]
 pub(super) enum Res<T> {
     Buffer(u64, u64),
     Texture(T),

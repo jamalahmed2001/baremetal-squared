@@ -77,6 +77,9 @@ pub struct TitleList<B: GraphicsBackend> {
     /// List-local root tables, heaps, and cached draw/dispatch commands recorded without `TITLE`.
     #[cfg(target_os = "macos")]
     pub(crate) fast: super::list_local::FastState<B>,
+    /// Monotonic reset counter so off-lock `packet_prep::bake` snapshots detect list resets.
+    #[cfg(target_os = "macos")]
+    pub(super) packet_epoch: u64,
 }
 
 /// The formats of a draw's bound colour and depth targets.
@@ -101,6 +104,8 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
             target_keys: Vec::new(),
             #[cfg(target_os = "macos")]
             fast: super::list_local::FastState::default(),
+            #[cfg(target_os = "macos")]
+            packet_epoch: 0,
         }
     }
 }
@@ -110,7 +115,13 @@ impl<B: GraphicsBackend> TitleList<B> {
     pub fn reset(&mut self) {
         #[cfg(target_os = "macos")]
         super::metalfx::forget(std::ptr::from_ref(self) as usize);
+        #[cfg(target_os = "macos")]
+        let next_epoch = self.packet_epoch.wrapping_add(1);
         *self = TitleList::default();
+        #[cfg(target_os = "macos")]
+        {
+            self.packet_epoch = next_epoch;
+        }
     }
 
     /// A wait recorded at the current position: at the start of the segment if it has no commands
