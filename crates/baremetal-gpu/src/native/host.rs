@@ -971,33 +971,165 @@ pub(super) fn is_freelist_slot(record: &[u8; 12], heap_count: usize) -> bool {
     tag == u32::MAX || (tag as usize) < heap_count
 }
 
+/// Packed bitflags for [`MirrorStamp`]; bit 0 is always 1 so `NonZeroU8` gives `Option<MirrorStamp>`
+/// a zero-byte niche (`size_of::<Option<MirrorStamp>>() == 48` vs 88 previously).
+const STAMP_PRESENT: u8 = 1 << 0;
+const STAMP_FIXED_NULL: u8 = 1 << 1;
+const STAMP_MEMORY_INDEPENDENT: u8 = 1 << 2;
+const STAMP_QUICK_BUFFER: u8 = 1 << 3;
+const STAMP_KIND_MASK: u8 = 0b11 << 4;
+const STAMP_KIND_NONE: u8 = 0 << 4;
+const STAMP_KIND_DIRECT_POOL: u8 = 1 << 4;
+const STAMP_KIND_RESOURCE: u8 = 2 << 4;
+
 /// Descriptor bytes alone do not identify a GPU view: streaming can remap the
 /// same title address to another pool slice without changing the descriptor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MirrorStamp {
-    record: [u8; 12],
     memory: u64,
-    /// An address-only buffer record naming zero cannot change without a record rewrite.
-    fixed_null: bool,
-    /// Texture and sampler stamps depend only on their resource key/version (not `memory` gen).
-    memory_independent: bool,
-    /// The quick path cleared the slot's auxiliary view state when publishing this stamp.
-    quick_buffer: bool,
-    /// Written directly into coherent pool slot storage without `Dense` ownership or aux state.
-    direct_pool: Option<[u8; 16]>,
-    /// The single key this view names and its version. None uses the global epoch instead
-    /// (address-only views, samplers, and UAVs with a separate counter resource).
-    resources: Option<(usize, u64)>,
     /// Global epoch when the dependency was last checked, so the usual table scan needs no
     /// descriptor decode or resource-version lookup. Pending mirrors always use this epoch.
     epoch: Cell<u64>,
+    /// Mutually exclusive payload selected by `flags & STAMP_KIND_MASK`:
+    /// - `STAMP_KIND_DIRECT_POOL`: 16-byte direct-pool tail written into coherent slot storage.
+    /// - `STAMP_KIND_RESOURCE`: `[key as u64, version]` of the single resource this view names.
+    payload: [u64; 2],
+    record: [u8; 12],
+    flags: std::num::NonZeroU8,
 }
 
-#[cfg(target_os = "macos")]
+const _: () = assert!(std::mem::size_of::<Option<MirrorStamp>>() == 48);
+
 impl MirrorStamp {
     #[inline]
+    pub(super) fn new(
+        record: [u8; 12],
+        memory: u64,
+        epoch: u64,
+        fixed_null: bool,
+        memory_independent: bool,
+        quick_buffer: bool,
+        resources: Option<(usize, u64)>,
+    ) -> Self {
+        let mut f = STAMP_PRESENT;
+        if fixed_null { f |= STAMP_FIXED_NULL; }
+        if memory_independent { f |= STAMP_MEMORY_INDEPENDENT; }
+        if quick_buffer { f |= STAMP_QUICK_BUFFER; }
+        let payload = match resources {
+            Some((k, v)) => {
+                f |= STAMP_KIND_RESOURCE;
+                [k as u64, v]
+            }
+            None => {
+                f |= STAMP_KIND_NONE;
+                [0, 0]
+            }
+        };
+        Self {
+            memory,
+            epoch: Cell::new(epoch),
+            payload,
+            record,
+            // SAFETY: `STAMP_PRESENT` is non-zero.
+            flags: unsafe { std::num::NonZeroU8::new_unchecked(f) },
+        }
+    }
+
+    #[inline]
+    pub(super) fn new_direct_pool(
+        record: [u8; 12],
+        tail: [u8; 16],
+        memory: u64,
+        epoch: u64,
+        fixed_null: bool,
+    ) -> Self {
+        let mut f = STAMP_PRESENT | STAMP_QUICK_BUFFER | STAMP_KIND_DIRECT_POOL;
+        if fixed_null { f |= STAMP_FIXED_NULL; }
+        let lo = u64::from_ne_bytes([
+            tail[0], tail[1], tail[2], tail[3], tail[4], tail[5], tail[6], tail[7],
+        ]);
+        let hi = u64::from_ne_bytes([
+            tail[8], tail[9], tail[10], tail[11], tail[12], tail[13], tail[14], tail[15],
+        ]);
+        Self {
+            memory,
+            epoch: Cell::new(epoch),
+            payload: [lo, hi],
+            record,
+            // SAFETY: `STAMP_PRESENT` is non-zero.
+            flags: unsafe { std::num::NonZeroU8::new_unchecked(f) },
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn fixed_null(&self) -> bool {
+        self.flags.get() & STAMP_FIXED_NULL != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn set_fixed_null(&mut self, on: bool) {
+        let f = if on { self.flags.get() | STAMP_FIXED_NULL } else { self.flags.get() & !STAMP_FIXED_NULL };
+        // SAFETY: `STAMP_PRESENT` remains set.
+        self.flags = unsafe { std::num::NonZeroU8::new_unchecked(f) };
+    }
+
+    #[inline(always)]
+    pub(super) fn memory_independent(&self) -> bool {
+        self.flags.get() & STAMP_MEMORY_INDEPENDENT != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn set_memory_independent(&mut self) {
+        // SAFETY: `STAMP_PRESENT` remains set.
+        self.flags = unsafe { std::num::NonZeroU8::new_unchecked(self.flags.get() | STAMP_MEMORY_INDEPENDENT) };
+    }
+
+    #[inline(always)]
+    pub(super) fn quick_buffer(&self) -> bool {
+        self.flags.get() & STAMP_QUICK_BUFFER != 0
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(super) fn without_quick_buffer(&self) -> Self {
+        let mut s = self.clone();
+        // SAFETY: `STAMP_PRESENT` remains set.
+        s.flags = unsafe { std::num::NonZeroU8::new_unchecked(s.flags.get() & !STAMP_QUICK_BUFFER) };
+        s
+    }
+
+    #[inline(always)]
+    pub(super) fn is_direct_pool(&self) -> bool {
+        (self.flags.get() & STAMP_KIND_MASK) == STAMP_KIND_DIRECT_POOL
+    }
+
+    #[inline(always)]
+    pub(super) fn direct_pool_eq(&self, tail: [u8; 16]) -> bool {
+        if !self.is_direct_pool() {
+            return false;
+        }
+        let lo = u64::from_ne_bytes([
+            tail[0], tail[1], tail[2], tail[3], tail[4], tail[5], tail[6], tail[7],
+        ]);
+        let hi = u64::from_ne_bytes([
+            tail[8], tail[9], tail[10], tail[11], tail[12], tail[13], tail[14], tail[15],
+        ]);
+        self.payload == [lo, hi]
+    }
+
+    #[inline(always)]
+    pub(super) fn resources(&self) -> Option<(usize, u64)> {
+        if (self.flags.get() & STAMP_KIND_MASK) == STAMP_KIND_RESOURCE {
+            Some((self.payload[0] as usize, self.payload[1]))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[inline]
     pub(crate) fn carries(&self, record: &[u8; 12], key: usize, version: u64) -> bool {
-        same_record(&self.record, record) && self.resources == Some((key, version))
+        same_record(&self.record, record) && self.resources() == Some((key, version))
     }
 }
 
@@ -2337,7 +2469,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Some(range) => *walked.entry(range).or_insert_with(|| self.alias_signature(addr, len)),
                     None => None,
                 };
-                let direct = mirrored.get(&index).is_some_and(|s| s.direct_pool.is_some());
+                let direct = mirrored.get(&index).is_some_and(|s| s.is_direct_pool());
                 (direct || now != was).then_some((index, addr, len, was, now))
             };
             let moved: Vec<_> = match &changed {
@@ -2639,7 +2771,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             Some(st) if st.record != rec => "mir=rec_stale",
             Some(st)
                 if key.is_some_and(|k| {
-                    st.resources.is_some_and(|(rk, rv)| rk != k || rv != self.resource_version(k))
+                    st.resources().is_some_and(|(rk, rv)| rk != k || rv != self.resource_version(k))
                 }) =>
             {
                 "mir=ver_stale"
@@ -2652,7 +2784,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// Whether the mirror of entry `index` of `heap` was made from `record` and texture `key` at `version`.
     #[cfg(target_os = "macos")]
     pub(crate) fn mirror_carries(&self, heap: &NativeHeap<B>, index: usize, record: &[u8; 12], key: usize, version: u64) -> bool {
-        heap.mirrored.borrow().get(&index).is_some_and(|st| st.record == *record && st.resources == Some((key, version)))
+        heap.mirrored.borrow().get(&index).is_some_and(|st| st.record == *record && st.resources() == Some((key, version)))
     }
 
     /// The title's 12-byte record in entry `index` of `heap` (`[0; 12]` when unreadable or past
@@ -3010,16 +3142,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // the record. Address-only views and samplers have no single resource key.
             _ => None,
         };
-        MirrorStamp {
+        MirrorStamp::new(
             record,
             memory,
-            fixed_null: false,
-            memory_independent: false,
-            quick_buffer: false,
-            direct_pool: None,
-            resources: key.map(|key| (key, self.resource_version(key))),
-            epoch: Cell::new(epoch),
-        }
+            epoch,
+            false,
+            false,
+            false,
+            key.map(|key| (key, self.resource_version(key))),
+        )
     }
 
     /// Fast path shared by device writes and table checks. Keep the pool generation for every
@@ -3040,13 +3171,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
     }
 
     fn stamp_current(&self, stamp: &MirrorStamp, memory: u64, epoch: u64) -> bool {
-        if stamp.fixed_null {
+        if stamp.fixed_null() {
             return true;
         }
         if stamp.memory != memory {
             return false;
         }
-        if stamp.direct_pool.is_some() { return true; }
+        if stamp.is_direct_pool() { return true; }
         self.stamp_resources_current(stamp, epoch)
     }
 
@@ -3058,10 +3189,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         memory: u64,
         epoch: u64,
     ) -> bool {
-        if c.stamp.fixed_null {
+        if c.stamp.fixed_null() {
             return true;
         }
-        if !c.stamp.memory_independent && c.memory.get() != memory {
+        if !c.stamp.memory_independent() && c.memory.get() != memory {
             return false;
         }
         self.stamp_resources_current(&c.stamp, epoch)
@@ -3072,7 +3203,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if stamp.epoch.get() == epoch {
             return true;
         }
-        if let Some((key, version)) = stamp.resources
+        if let Some((key, version)) = stamp.resources()
             && self.resource_version(key) == version
         {
             stamp.epoch.set(epoch);
@@ -3336,7 +3467,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mirrored = heap.mirrored.borrow();
             for (index, key) in heap.shown_entries() {
                 shown += 1;
-                let version = match mirrored.get(&index).and_then(|s| s.resources) {
+                let version = match mirrored.get(&index).and_then(|s| s.resources()) {
                     Some((k, v)) if k == key => v,
                     _ => continue,
                 };
@@ -4071,13 +4202,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
     ) {
         let mirrored = heap.mirrored.borrow();
         let pending = heap.pending_mirror.borrow();
-        let resources = self.resources.borrow();
-        let mirror_cache = self.cache_mirrors.then(|| self.mirror_cache.borrow());
-        let entry_cache = (self.entry_mode.get() == EntryMode::On).then(|| self.entry_cache.borrow());
-        let freed_views = crate::descriptor::freed_views();
-        let spans = self.cache_mirrors.then(|| self.spans.borrow());
+        let mut resources = None;
+        let mut mirror_cache = None;
+        let mut entry_cache = None;
+        let mut spans = None;
         let images = self.keep_placed_srv.then(|| heap.images.borrow());
         let mut images_cur = images.as_deref().map(|im| im.of.cursor());
+        let freed_views = crate::descriptor::freed_views();
         let mut guest_state = heap.guest.borrow_mut();
         guest_state.sync_promoted_memory(dependencies.memory);
         let mut batch_ready = FAST != 1;
@@ -4258,18 +4389,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     self.read_direct_guest_slot(heap, index)
                                         .and_then(|s| crate::descriptor::direct_guest_view(&s))
                                 });
-                            view.as_ref().map_or(Quick::General, |v| Self::classify(Ok(v), &resources))
+                            let res = resources.get_or_insert_with(|| self.resources.borrow());
+                            view.as_ref().map_or(Quick::General, |v| Self::classify(Ok(v), res))
                         }
                         #[cfg(not(target_os = "macos"))]
                         unreachable!()
-                    } else if let Some(cache) = mirror_cache.as_deref()
-                        && let Some(c) = cache.get(&record)
+                    } else if self.cache_mirrors
+                        && let Some(c) = mirror_cache.get_or_insert_with(|| self.mirror_cache.borrow()).get(&record)
                         && c.kind == heap.kind
                         && self.cached_entry_current(c, dependencies.memory, dependencies.resources)
                         && c.span.is_none_or(|(key, ver)| {
                             spans
-                                .as_deref()
-                                .is_some_and(|s| s.get(&key).is_some_and(|sp| sp.version == ver))
+                                .get_or_insert_with(|| self.spans.borrow())
+                                .get(&key)
+                                .is_some_and(|sp| sp.version == ver)
                         })
                         && (!self.keep_placed_srv
                             || has_stamp.is_some_and(|s| same_record(&s.record, &record))
@@ -4280,12 +4413,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let hit_idx = cached_hits.len() as u32;
                         cached_hits.push(Rc::clone(c));
                         Quick::Cached(hit_idx)
-                    } else if let Some(hit) = entry_cache.as_deref().and_then(|ec| ec.classify_quick(record, dependencies, freed_views)) {
+                    } else if self.entry_mode.get() == EntryMode::On
+                        && let Some(hit) = entry_cache
+                            .get_or_insert_with(|| self.entry_cache.borrow())
+                            .classify_quick(record, dependencies, freed_views)
+                    {
                         hit
                     } else {
                         let views = views.get_or_insert_with(crate::descriptor::view_records);
                         let view = views.get(record);
-                        let kind = Self::classify(view, &resources);
+                        let res = resources.get_or_insert_with(|| self.resources.borrow());
+                        let kind = Self::classify(view, res);
                         if let Quick::Nothing { words: None, .. } = kind
                             && let (Some(saved), Ok(view)) = (saved.as_deref_mut(), view)
                         {
@@ -4490,7 +4628,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let Some(old) = heap.shown(index) else { return false };
         let mirrored = heap.mirrored.borrow();
         let Some(stamp) = mirrored.get(&index) else { return false };
-        if stamp.resources != Some((old, self.resource_version(old))) || !self.knows(old) {
+        if stamp.resources() != Some((old, self.resource_version(old))) || !self.knows(old) {
             return false;
         }
         let views = crate::descriptor::view_records();
@@ -4594,7 +4732,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // no pool, it was tried again after every change to the pool table, which world
             // streaming makes all the time. Not a view whose title pages are followed either.
             Decoded::Buffer { addr: 0, .. } => {
-                stamp.fixed_null = matches!(view, crate::descriptor::View::Constant(..) | crate::descriptor::View::Placed(..));
+                stamp.set_fixed_null(matches!(view, crate::descriptor::View::Constant(..) | crate::descriptor::View::Placed(..)));
                 heap.title_views.borrow_mut().remove(&index);
                 let null = self.null_view()?;
                 self.backend.write_buffer(&heap.heap, index, &null.buf, null.ptr().cast_const(), 0);
@@ -4717,7 +4855,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             } => {
                 let Some(Res::Texture(tex)) = resources.get(&resource) else {
                     if self.is_covered(resource) {
-                        stamp.memory_independent = true;
+                        stamp.set_memory_independent();
                         self.backend.clear_entry(&heap.heap, index);
                         heap.shows(index, None);
                         heap.typed_pending.borrow_mut().set(index, false, false);
@@ -4736,7 +4874,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     // A view of no resource (D3D12's null descriptor): reads 0 and sizes 0, as the
                     // zeroed entry does, not as the view shown there before.
                     if resource == 0 {
-                        stamp.memory_independent = true;
+                        stamp.set_memory_independent();
                         self.backend.clear_entry(&heap.heap, index);
                         heap.shows(index, None);
                         heap.typed_pending.borrow_mut().set(index, false, false);
@@ -4746,7 +4884,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     return Ok(false);
                 };
-                stamp.memory_independent = true;
+                stamp.set_memory_independent();
                 // A depth texture: an unordered access view shows a plane of its writable twin
                 // (in the plane's own format, whatever the view's), any other view the texture.
                 let plane = self.twin_plane(resource, tex, &view);
@@ -4795,7 +4933,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 heap.shows(index, Some(resource));
             }
             Decoded::Sampler { desc, lod_bias } => {
-                stamp.memory_independent = true;
+                stamp.set_memory_independent();
                 let s = self.backend.create_sampler(&desc)?;
                 self.backend.write_sampler(&heap.heap, index, &s, lod_bias);
                 heap.typed_pending.borrow_mut().set(index, false, false);
@@ -5339,8 +5477,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mirrored = h.mirrored.borrow();
         let stamp = mirrored.get(&index).map(|s| Stamp {
             record: &s.record,
-            memory_moved: !s.fixed_null && s.memory != memory,
-            resource_moved: s.resources.map(|(key, version)| self.resource_version(key) != version),
+            memory_moved: !s.fixed_null() && s.memory != memory,
+            resource_moved: s.resources().map(|(key, version)| self.resource_version(key) != version),
             epoch_moved: s.epoch.get() != epoch,
         });
         why(record.as_ref(), pending.as_ref(), stamp, after_unreadable)

@@ -701,7 +701,7 @@ fn quick_run_matches_ordered_mirrors_on_a_mixed_ring() {
                 want.mirrored
                     .borrow()
                     .get(&(6 - pass))
-                    .is_some_and(|s| s.quick_buffer)
+                    .is_some_and(|s| s.quick_buffer())
             );
         }
     }
@@ -866,7 +866,7 @@ fn dense_quick_mirrors_match_the_reference_host_through_random_writes() {
         let pending = heap.typed_pending.borrow();
         let notes: Vec<_> = (0..N).map(|i| (
             // The optimization hint describes how the stamp was written, not its dependencies.
-            heap.mirrored.borrow().get(&i).map(|stamp| MirrorStamp { quick_buffer: false, ..stamp.clone() }),
+            heap.mirrored.borrow().get(&i).map(|stamp| stamp.without_quick_buffer()),
             heap.pending_mirror.borrow().get(&i).copied(),
             heap.title_views.borrow().get(&i).copied(),
             heap.spanned.borrow().get(&i).copied(),

@@ -201,6 +201,10 @@ pub(crate) struct Order<'a> {
     pool_cursor: Cell<usize>,
     prev_wave: RefCell<Vec<MtlFence>>,
     curr_wave: RefCell<Vec<MtlFence>>,
+    /// Wave-mode: `prev_wave` fences were published only by render encoders.
+    prev_wave_render_only: Cell<bool>,
+    /// Wave-mode current wave / single-fence last signal is render-only (empty starts true).
+    curr_wave_render_only: Cell<bool>,
 }
 
 impl<'a> Order<'a> {
@@ -212,6 +216,8 @@ impl<'a> Order<'a> {
             pool_cursor: Cell::new(0),
             prev_wave: RefCell::new(Vec::new()),
             curr_wave: RefCell::new(Vec::new()),
+            prev_wave_render_only: Cell::new(false),
+            curr_wave_render_only: Cell::new(true),
         }
     }
 
@@ -226,8 +232,10 @@ impl<'a> Order<'a> {
         if let Some(f) = pre_fence {
             if self.single.is_some() {
                 self.single = Some((f, Cell::new(true)));
+                self.curr_wave_render_only.set(false);
             } else {
                 self.prev_wave.borrow_mut().push(f);
+                self.prev_wave_render_only.set(false);
             }
         }
         self
@@ -266,6 +274,8 @@ impl<'a> Order<'a> {
         let mut prev = self.prev_wave.borrow_mut();
         prev.clear();
         std::mem::swap(&mut *prev, &mut *curr);
+        self.prev_wave_render_only.set(self.curr_wave_render_only.get());
+        self.curr_wave_render_only.set(true);
         true
     }
 
@@ -275,7 +285,13 @@ impl<'a> Order<'a> {
         }
         self.prev_wave.borrow_mut().clear();
         self.curr_wave.borrow_mut().clear();
+        self.prev_wave_render_only.set(false);
+        self.curr_wave_render_only.set(true);
         self.pool_cursor.set(0);
+    }
+
+    fn mark_wave_non_render(&self) {
+        self.curr_wave_render_only.set(false);
     }
 
     fn wait_compute(&self, e: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
@@ -291,6 +307,7 @@ impl<'a> Order<'a> {
     }
 
     fn update_compute(&self, e: &ProtocolObject<dyn MTLComputeCommandEncoder>) -> bool {
+        self.mark_wave_non_render();
         if let Some((f, started)) = &self.single {
             e.updateFence(f);
             started.set(true);
@@ -317,6 +334,7 @@ impl<'a> Order<'a> {
     }
 
     fn update_blit(&self, e: &ProtocolObject<dyn MTLBlitCommandEncoder>) {
+        self.mark_wave_non_render();
         if let Some((f, started)) = &self.single {
             e.updateFence(f);
             started.set(true);
@@ -328,8 +346,17 @@ impl<'a> Order<'a> {
         }
     }
 
-    fn wait_render(&self, e: &ProtocolObject<dyn MTLRenderCommandEncoder>) {
-        let stages = MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh;
+    fn render_wait_stages(&self, allow_frag: bool) -> MTLRenderStages {
+        let signal_render_only = if self.single.is_some() {
+            self.curr_wave_render_only.get()
+        } else {
+            self.prev_wave_render_only.get()
+        };
+        rr_frag_wait_stages(rr_frag_wait_enabled(), signal_render_only, allow_frag)
+    }
+
+    fn wait_render(&self, e: &ProtocolObject<dyn MTLRenderCommandEncoder>, allow_frag: bool) {
+        let stages = self.render_wait_stages(allow_frag);
         if let Some((f, started)) = &self.single {
             if started.get() {
                 e.waitForFence_beforeStages(f, stages);
@@ -345,6 +372,7 @@ impl<'a> Order<'a> {
         if let Some((f, started)) = &self.single {
             e.updateFence_afterStages(f, MTLRenderStages::Fragment);
             started.set(true);
+            self.curr_wave_render_only.set(true);
             return;
         }
         if let Some(f) = self.next_fence() {
@@ -352,6 +380,34 @@ impl<'a> Order<'a> {
             self.curr_wave.borrow_mut().push(f);
         }
     }
+}
+
+fn rr_frag_wait_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_RR_FRAG_WAIT").as_deref() == Ok("1"))
+}
+
+fn rr_frag_wait_stages(enabled: bool, signal_render_only: bool, allow_frag: bool) -> MTLRenderStages {
+    if enabled && signal_render_only && allow_frag {
+        MTLRenderStages::Fragment
+    } else {
+        MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh
+    }
+}
+
+fn draw_blocks_rr_frag_wait(d: &Draw<'_, Metal>) -> bool {
+    if d.indirect.is_some() || d.count.is_some() || !d.resources.is_empty() {
+        return true;
+    }
+    let access = &d.heap_access;
+    if access.all_stages & STAGE_FIRST != 0 {
+        return true;
+    }
+    access.ranges.iter().any(|r| !r.fragment && r.start < r.end)
+}
+
+fn render_allows_rr_frag_wait(rp: &RenderPass<'_, Metal>) -> bool {
+    rp.draws.iter().all(|d| !draw_blocks_rr_frag_wait(d))
 }
 
 type Ordering<'a> = Option<&'a Order<'a>>;
@@ -1103,6 +1159,11 @@ fn private_targets_min_width() -> usize {
     })
 }
 
+fn private_targets_hdr_only() -> bool {
+    static HDR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HDR.get_or_init(|| std::env::var("BAREMETAL_PRIVATE_TARGETS_HDR").as_deref() == Ok("1"))
+}
+
 fn use_private_target(d: &TextureDesc, min_width: usize) -> bool {
     min_width != 0
         && d.render_target
@@ -1111,6 +1172,17 @@ fn use_private_target(d: &TextureDesc, min_width: usize) -> bool {
         && !d.format.is_depth()
         && !is_depth(pixel_format(d.format))
         && d.format.block().0 == 1
+        && (!private_targets_hdr_only()
+            || matches!(
+                pixel_format(d.format),
+                MTLPixelFormat::RG11B10Float
+                    | MTLPixelFormat::RGBA16Float
+                    | MTLPixelFormat::RG16Float
+                    | MTLPixelFormat::R16Float
+                    | MTLPixelFormat::R32Float
+                    | MTLPixelFormat::RG32Float
+                    | MTLPixelFormat::RGBA32Float
+            ))
 }
 
 enum StageDir<'a> {
@@ -7061,7 +7133,7 @@ impl Metal {
             render_encoder_error(rp)
         })?);
         if let Some(o) = order {
-            o.wait_render(&e);
+            o.wait_render(&e, render_allows_rr_frag_wait(rp));
         }
         if let Some(f) = &gate_fence {
             e.waitForFence_beforeStages(f, MTLRenderStages::Vertex | MTLRenderStages::Object | MTLRenderStages::Mesh);

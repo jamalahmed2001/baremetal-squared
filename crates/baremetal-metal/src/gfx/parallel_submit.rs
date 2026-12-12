@@ -77,7 +77,7 @@ impl Metal {
                     .ok_or_else(|| render_encoder_error(rp))?,
             );
             if let Some(o) = order {
-                o.wait_render(&e);
+                o.wait_render(&e, render_allows_rr_frag_wait(rp));
             }
             if let Some(f) = gate_fence {
                 e.waitForFence_beforeStages(
@@ -117,7 +117,7 @@ impl Metal {
                 .renderCommandEncoder()
                 .ok_or_else(|| render_encoder_error(rp))?;
             if let Some(o) = order {
-                o.wait_render(&sub);
+                o.wait_render(&sub, render_allows_rr_frag_wait(rp));
             }
             if let Some(f) = gate_fence {
                 sub.waitForFence_beforeStages(
@@ -1404,7 +1404,7 @@ fn encode_render_worker(
             .ok_or_else(|| render_encoder_error(rp))?,
     );
     if let Some(o) = order {
-        o.wait_render(&e);
+        o.wait_render(&e, render_allows_rr_frag_wait(rp));
     }
     if let Some(f) = &gate_fence {
         e.waitForFence_beforeStages(

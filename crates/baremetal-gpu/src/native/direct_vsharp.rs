@@ -153,7 +153,7 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
             return Some(GuestClaim::Cpu);
         }
         if prev_stamp.is_some_and(|s| {
-            s.direct_pool == Some(tail) && s.record == record && host.stamp_current(s, memory, resources)
+            s.direct_pool_eq(tail) && s.record == record && host.stamp_current(s, memory, resources)
         }) {
             return None;
         }
@@ -167,9 +167,9 @@ impl<'a, B: DescriptorBackend> DirectVsharpBatch<'a, B> {
                 host.backend.clear_guest_active(&heap.heap, index);
             }
             guest_state.claim_non_guest(index, VIEW_TAG, PrepMode::On);
-            if let Some(prev) = prev_stamp && prev.direct_pool.is_none() {
+            if let Some(prev) = prev_stamp && !prev.is_direct_pool() {
                 self.release.push(index);
-                if !prev.quick_buffer { self.cleanup.push(index); }
+                if !prev.quick_buffer() { self.cleanup.push(index); }
             }
             if has_pending_at_index { self.pending_clear.push(index); }
             self.stamps.push((index, stamp));
@@ -208,10 +208,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
     #[inline]
     fn direct_pool_stamp(record: [u8; 12], tail: [u8; 16], memory: u64, epoch: u64, fixed_null: bool) -> MirrorStamp {
-        MirrorStamp {
-            record, memory, fixed_null, memory_independent: false,
-            quick_buffer: true, direct_pool: Some(tail), resources: None, epoch: Cell::new(epoch),
-        }
+        MirrorStamp::new_direct_pool(record, tail, memory, epoch, fixed_null)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -349,7 +346,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut apply = |index: usize, head: [u8; 16], tail: [u8; 16]| {
                 let record = record_of(head);
                 if mirrored.get(&index).is_some_and(|s| {
-                    s.direct_pool == Some(tail) && s.record == record && self.stamp_current(s, memory, epoch)
+                    s.direct_pool_eq(tail) && s.record == record && self.stamp_current(s, memory, epoch)
                 }) { return; }
                 if index < slot_count
                     && let Some(stamp) = self.try_write_direct_vsharp(
@@ -359,9 +356,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 {
                     if guest.deactivate(index) { self.backend.clear_guest_active(&heap.heap, index); }
                     guest.claim_non_guest(index, VIEW_TAG, PrepMode::On);
-                    if let Some(prev) = mirrored.insert(index, stamp) && prev.direct_pool.is_none() {
+                    if let Some(prev) = mirrored.insert(index, stamp) && !prev.is_direct_pool() {
                         release.push(index);
-                        if !prev.quick_buffer { cleanup.push(index); }
+                        if !prev.quick_buffer() { cleanup.push(index); }
                     }
                     if has_pending { pending.remove(&index); }
                     return;
@@ -884,16 +881,15 @@ mod tests {
         host.backend.write_texture(&heap.heap, 3, &0xdead_beef, 0.0);
         heap.mark_mirrored(
             3,
-            MirrorStamp {
-                record: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
-                memory: host.memory.generation(),
-                fixed_null: false,
-                memory_independent: true,
-                quick_buffer: false,
-                direct_pool: None,
-                resources: None,
-                epoch: Cell::new(host.resources_epoch.get()),
-            },
+            MirrorStamp::new(
+                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+                host.memory.generation(),
+                host.resources_epoch.get(),
+                false,
+                true,
+                false,
+                None,
+            ),
         );
         assert!(heap.heap.entries.borrow().contains_key(&3));
 
@@ -949,7 +945,7 @@ mod tests {
         // Slot 2 was written immediately via the direct coherent path; slots 0 and 1 fell back
         // to GuestHeap for standard span / fallback handling.
         assert_eq!(heap.heap.slots[2], [0x4000_0100, 0, 64]);
-        assert!(heap.mirrored.borrow().get(&2).is_some_and(|s| s.direct_pool.is_some()));
+        assert!(heap.mirrored.borrow().get(&2).is_some_and(|s| s.is_direct_pool()));
         assert!(heap.mirrored.borrow().get(&0).is_none());
         assert!(heap.mirrored.borrow().get(&1).is_none());
         assert!(heap.guest.borrow().has_active_or_fallback(), "fallback slots claimed by GuestHeap");
@@ -1020,8 +1016,8 @@ mod tests {
         assert!(!heap.guest.borrow().has_active_or_fallback());
         assert_eq!(heap.heap.slots[4], [0x3000_0500, 0, 256]);
         assert_eq!(heap.heap.slots[5], [0x3000_1200, 0, 512]);
-        assert!(heap.mirrored.borrow().get(&4).is_some_and(|s| s.direct_pool.is_some()));
-        assert!(heap.mirrored.borrow().get(&5).is_some_and(|s| s.direct_pool.is_some()));
+        assert!(heap.mirrored.borrow().get(&4).is_some_and(|s| s.is_direct_pool()));
+        assert!(heap.mirrored.borrow().get(&5).is_some_and(|s| s.is_direct_pool()));
         crate::descriptor::drain_direct_guest_handles(|_| {});
     }
 
@@ -1038,6 +1034,6 @@ mod tests {
         assert_eq!(host.backend.guest_calls.get(), 0);
         assert!(!heap.guest.borrow().has_active_or_fallback());
         assert_eq!(heap.heap.slots[3], [0x3000_0800, 0, 1024]);
-        assert!(heap.mirrored.borrow().get(&3).is_some_and(|s| s.direct_pool.is_some()));
+        assert!(heap.mirrored.borrow().get(&3).is_some_and(|s| s.is_direct_pool()));
     }
 }

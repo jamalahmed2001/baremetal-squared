@@ -370,7 +370,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     self.observe_cached_record(c, record);
                     let mut st = (*c.stamp).clone();
                     st.memory = memory;
-                    let clean = !mirrored.insert(index, st).is_some_and(|s| s.quick_buffer);
+                    let clean = !mirrored.insert(index, st).is_some_and(|s| s.quick_buffer());
                     if clean && take_slot_view_bit(&mut slot_views, index) {
                         aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
                     }
@@ -477,7 +477,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     let clean = !mirrored
                         .insert(index, self.quick_stamp(record, memory, epoch, key))
-                        .is_some_and(|s| s.quick_buffer);
+                        .is_some_and(|s| s.quick_buffer());
                     if clean && take_slot_view_bit(&mut slot_views, index) {
                         aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
                     }
@@ -529,7 +529,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         has_pending = true;
                         pending.insert(index, (record, memory, epoch))
                     };
-                    let removed_views = !previous.as_ref().is_some_and(|s| s.quick_buffer)
+                    let removed_views = !previous.as_ref().is_some_and(|s| s.quick_buffer())
                         && take_slot_view_bit(&mut slot_views, index);
                     if removed_views {
                         aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
@@ -707,16 +707,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         epoch: u64,
         key: Option<usize>,
     ) -> MirrorStamp {
-        MirrorStamp {
+        MirrorStamp::new(
             record,
             memory,
-            fixed_null: false,
-            memory_independent: false,
-            quick_buffer: true,
-            direct_pool: None,
-            resources: key.map(|key| (key, self.resource_version(key))),
-            epoch: Cell::new(epoch),
-        }
+            epoch,
+            false,
+            false,
+            true,
+            key.map(|key| (key, self.resource_version(key))),
+        )
     }
 }
 

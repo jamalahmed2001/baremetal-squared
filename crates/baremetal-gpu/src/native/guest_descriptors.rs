@@ -692,7 +692,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let had_pending = pending.remove(&index).is_some();
                 if let Some(stamp) = prev {
                     released.push(index);
-                    if !stamp.quick_buffer {
+                    if !stamp.quick_buffer() {
                         need_cleanup.push(index);
                     }
                 } else if !had_pending {

@@ -222,12 +222,12 @@ impl MirrorCacheIndex {
     }
 
     fn record_entry<E>(&mut self, record: [u8; 12], c: &CachedMirror<E>) {
-        if !c.stamp.fixed_null {
-            match c.stamp.resources {
+        if !c.stamp.fixed_null() {
+            match c.stamp.resources() {
                 Some((r, _)) => self.by_res.entry(r).or_default().push(record),
                 None => self.multi.push(record),
             }
-            if !c.stamp.memory_independent {
+            if !c.stamp.memory_independent() {
                 self.mem_dep.push(record);
             }
         }
@@ -442,7 +442,7 @@ pub(super) struct CachedMirror<E> {
 
 impl<E> CachedMirror<E> {
     pub(super) fn current_memory(&self, memory: u64) -> bool {
-        self.stamp.fixed_null || self.stamp.memory_independent || self.memory.get() == memory
+        self.stamp.fixed_null() || self.stamp.memory_independent() || self.memory.get() == memory
     }
 
     pub(super) fn revalidate_memory(
@@ -451,7 +451,7 @@ impl<E> CachedMirror<E> {
         own_same: bool,
         pool_touched: impl Fn(&(u64, u64)) -> bool,
     ) -> bool {
-        if self.stamp.fixed_null || self.stamp.memory_independent || self.memory.get() == memory {
+        if self.stamp.fixed_null() || self.stamp.memory_independent() || self.memory.get() == memory {
             return true;
         }
         if !own_same {
@@ -481,7 +481,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     #[inline]
     pub(super) fn skip_quick_buffer_cleanup(&self, heap: &NativeHeap<B>, index: usize) -> bool {
         if self.quick_buffer_cleanup == PrepMode::Off
-            || !heap.mirrored.borrow().get(&index).is_some_and(|s| s.quick_buffer)
+            || !heap.mirrored.borrow().get(&index).is_some_and(|s| s.quick_buffer())
         {
             return false;
         }
@@ -899,16 +899,7 @@ mod mirror_cache_map_tests {
 
     fn dummy_entry(record: [u8; 12], tag: u32) -> Rc<CachedMirror<u32>> {
         Rc::new(CachedMirror {
-            stamp: Rc::new(MirrorStamp {
-                record,
-                memory: 1,
-                fixed_null: false,
-                memory_independent: true,
-                quick_buffer: false,
-                direct_pool: None,
-                resources: None,
-                epoch: Cell::new(1),
-            }),
+            stamp: Rc::new(MirrorStamp::new(record, 1, 1, false, true, false, None)),
             memory: Cell::new(1),
             observed_frame: Cell::new(u64::MAX),
             kind: HeapKind::Resource,
