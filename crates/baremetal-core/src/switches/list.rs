@@ -409,8 +409,8 @@ super::switches! {
         "0: texture probe reads run under the title lock again instead of off the lock";
     TABLE_TEXTURE_INDICES: Bool = "on", Gpu, KillSwitch, Number,
         "Before draws, prepare texture indices proven to come from raw table SRVs at a draw-constant offset", requires BAKE_SOURCES;
-    TABLE_TEXTURE_INDICES_FROM_VIEWS: Bool = "off", Gpu, Experimental, Number,
-        "1 also prepares texture indices at raw table SRV offsets read from another raw table view (#230, expires 2026-12-16)", requires TABLE_TEXTURE_INDICES;
+    TABLE_TEXTURE_INDICES_FROM_VIEWS: Bool = "on", Gpu, KillSwitch, Number,
+        "0: skips texture indices at raw table SRV offsets read from another raw table view (#230, expires 7 days after merge)", requires TABLE_TEXTURE_INDICES;
     TABLE_CLEAN: Bool = "on", Gpu, KillSwitch, UnlessZero,
         "0: disables the check that skips re-reading descriptor tables found clean within one submission";
     TABLE_CLEAN_RANGES: Bool = "on", Gpu, KillSwitch, UnlessZero,

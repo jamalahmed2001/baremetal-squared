@@ -2581,8 +2581,14 @@ fn build_live_tlas<'a>(
     desc.setInstanceDescriptorBuffer(Some(&buf));
     desc.setInstanceCount(records.len());
     desc.setInstancedAccelerationStructures(Some(&NSArray::from_retained_slice(&children)));
-    // Prefer fast rebuilds: TLAS is rebuilt every frame; quality tradeoff is fine for RTGI.
-    desc.setUsage(MTLAccelerationStructureUsage::PreferFastBuild);
+    // Default to PreferFastIntersection on macOS 26+ (srt54558 #153: PreferFastBuild inflates
+    // 1.8k-2.6k-instance TLAS RTGI traversal cost by +15..25 ms/f on Apple Silicon).
+    let tlas_usage = match std::env::var("BAREMETAL_METAL_RT_TLAS_USAGE").as_deref() {
+        Ok("fast") => MTLAccelerationStructureUsage::PreferFastBuild,
+        Ok("none") => MTLAccelerationStructureUsage::None,
+        _ => MTLAccelerationStructureUsage::PreferFastIntersection,
+    };
+    desc.setUsage(tlas_usage);
     let sizes = dev.accelerationStructureSizesWithDescriptor(&desc);
     let need_as = sizes.accelerationStructureSize;
     let structure = if let Some(existing) = reused_as.filter(|s| s.size() >= need_as) {

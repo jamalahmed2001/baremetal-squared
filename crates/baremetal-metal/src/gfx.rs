@@ -7656,6 +7656,20 @@ fn conservative_targetless() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_CONSERVATIVE_TARGETLESS").as_deref() == Ok("1"))
 }
 
+fn conservative_max_dim() -> usize {
+    static MAX_DIM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX_DIM.get_or_init(|| {
+        std::env::var("BAREMETAL_CONSERVATIVE_MAX_DIM")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    })
+}
+
+fn conservative_viewport_ok(width: f64, height: f64, max_dim: usize) -> bool {
+    max_dim == 0 || (width <= max_dim as f64 && height <= max_dim as f64)
+}
+
 fn uses_conservative_emulation(pipeline: &RenderPipeline) -> bool {
     !conservative_offsets().is_empty()
         && (pipeline.conservative || (pipeline.targetless && conservative_targetless()))
@@ -7669,7 +7683,9 @@ fn conservative_repeat(
     pipeline: &RenderPipeline,
     mut emit: impl FnMut(&ProtocolObject<dyn MTLRenderCommandEncoder>, &mut SentRender),
 ) {
-    if !uses_conservative_emulation(pipeline) {
+    if !uses_conservative_emulation(pipeline)
+        || !conservative_viewport_ok(base.width, base.height, conservative_max_dim())
+    {
         return;
     }
     for &(dx, dy) in conservative_offsets() {

@@ -377,8 +377,13 @@ impl Graphics {
             g.depth_clip = false;
         }
         // PA_SC_CONSERVATIVE_RASTERIZATION_CNTL sits 20 dwords after CB_BLEND0_CONTROL (at + 20):
-        // 0x00e0_0441 = OVER_RAST_ENABLE + overestimation masks (vs 0x0010_0000 off).
-        if image.get(at + 20) == Some(&0x00e0_0441) {
+        // 0x00e0_0441 = OVER_RAST_ENABLE + overestimation masks, or any OVER_RAST_ENABLE (bit 0)
+        // when the console register anchor (0x0602_01bc at at - 23) is present.
+        if image.get(at + 20) == Some(&0x00e0_0441)
+            || (at >= 23
+                && image.get(at - 23) == Some(&0x0602_01bc)
+                && image.get(at + 20).is_some_and(|&w| (w & 1) != 0))
+        {
             g.conservative = true;
         }
         g

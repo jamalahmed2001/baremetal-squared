@@ -2457,6 +2457,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if changed.as_ref().is_some_and(|c| c.is_empty()) {
             return;
         }
+        if !self.heaps.borrow().iter().any(|h| !h.title_views.borrow().is_empty()) {
+            return;
+        }
         let heaps: Vec<Rc<NativeHeap<B>>> = self.heaps.borrow().clone();
         // The 1st, 10th, 100th... look: the large views followed and their signatures now.
         static LOOKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2474,6 +2477,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut visited = 0u64;
         for heap in heaps {
             let mut views = heap.title_views.borrow_mut();
+            if views.is_empty() {
+                continue;
+            }
             let mirrored = heap.mirrored.borrow();
             let mut check = |index: usize, &(addr, len, was): &TitleView| {
                 visited += 1;
@@ -4288,7 +4294,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let parallel_hits = {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let parallel_on = *ON.get_or_init(|| std::env::var("BAREMETAL_PARALLEL_REMIRROR").as_deref() != Ok("0"));
-            if TILE_SLOTS == 512 && parallel_on && end.saturating_sub(at) >= 256 {
+            static MIN_SLOTS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let min_slots = *MIN_SLOTS.get_or_init(|| {
+                std::env::var("BAREMETAL_PARALLEL_REMIRROR_MIN")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(128)
+            });
+            if TILE_SLOTS == 512 && parallel_on && end.saturating_sub(at) >= min_slots {
                 const PARTS: usize = 4;
                 let cleared_zero = heap.cleared_zero.borrow();
                 let cz_skip = cleared_zero_skip_enabled();
@@ -7719,8 +7732,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     if b.memory {
                         { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepMemory); self.memory_args(heaps.0.as_ref(), p, bufs)?; }
-                    } else if let Some(h) = p.heap.clone() {
-                        { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepPairs); self.write_pairs(&h)?; }
+                    } else if let Some(h) = p.heap.as_ref() {
+                        { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepPairs); self.write_pairs(h)?; }
                     }
                     if b.view_addresses {
                         { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepViewAddr); self.view_address_args(heaps.0.as_ref(), p, bufs)?; }
@@ -7731,7 +7744,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if b.atomic_locks {
                         { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(p, bufs)?; }
                     }
-                    let bh = p.heap.clone().or_else(|| heaps.0.clone());
+                    let bh = p.heap.as_ref().or(heaps.0.as_ref()).cloned();
                     #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRanges);
                     push_stage_heap_ranges(
                         &b.heap_access,

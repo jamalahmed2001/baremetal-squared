@@ -73,7 +73,8 @@ pub(super) mod switch {
     pub const REMIRROR: u32 = 8;
     /// Switches on unless their variable is `0`.
     const DEFAULT_ON: u32 =
-        BAKE_SOURCES | REMIRROR | TABLE_TEXTURE_INDICES | LOAD_BEFORE_WRITE | PROBE_ONCE_A_FRAME;
+        BAKE_SOURCES | REMIRROR | TABLE_TEXTURE_INDICES | TABLE_TEXTURE_INDICES_FROM_VIEWS
+            | LOAD_BEFORE_WRITE | PROBE_ONCE_A_FRAME;
     /// `BAREMETAL_BARRIER_OWNERSHIP=1`: enhanced texture barriers from `UNDEFINED` or with
     /// `DISCARD` mark the texture GPU-owned so `Watch` and `unloaded` do not upload stale title memory.
     pub const BARRIER_OWNERSHIP: u32 = 16;
@@ -4393,7 +4394,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
                 self.glyph_probe_frame = frame;
             }
         }
-        let budget = self.round_probe_budget(frame, PROBE_BUDGET);
+        let budget = self.round_probe_budget(frame, probe_budget());
         let cap = if budget.is_zero() { MIN_SYNC_HOT } else { PROBE_JOBS };
         let snapshot = |keys: &[usize], cursor: usize| {
             keys.iter()
@@ -4420,6 +4421,66 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             ],
         };
         (initial, jobs)
+    }
+
+    /// Blank-only off-lock probe snapshot for submissions skipped by `BAREMETAL_PROBE_ONCE_A_FRAME`:
+    /// keeps `hot_keys` once per frame while draining newly streamed all-zero DirectStorage
+    /// textures (character faces, movie planes) on every submission (`BAREMETAL_PROBE_BLANK_EVERY_SUBMIT`,
+    /// on unless `"0"`).
+    #[cfg(target_os = "macos")]
+    pub(super) fn blank_probe_jobs(&mut self) -> (Vec<Job>, Option<ProbeJobs>) {
+        static BLANK_EVERY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *BLANK_EVERY
+            .get_or_init(|| std::env::var("BAREMETAL_PROBE_BLANK_EVERY_SUBMIT").as_deref() != Ok("0"));
+        let dirty = self.begin_sync();
+        let unloaded = std::mem::take(&mut self.unloaded);
+        let initial = self.jobs(keys_to_sync(&unloaded, &dirty));
+        if !on || self.blank_keys.is_empty() {
+            return (initial, None);
+        }
+        self.blank_keys
+            .retain(|key| self.textures.get(key).is_some_and(|t| t.blank && !t.kept_from_memory()));
+        if self.blank_keys.is_empty() {
+            return (initial, None);
+        }
+        let frame = crate::frame::current();
+        let serial = self.sync_serial;
+        let cap = PROBE_JOBS;
+        let len = self.blank_keys.len();
+        let blank: Vec<ProbeJob> = self
+            .blank_keys
+            .iter()
+            .cycle()
+            .skip(self.blank_cursor % len)
+            .take(len)
+            .take(cap)
+            .filter_map(|key| {
+                let t = self.textures.get(key)?;
+                Some(ProbeJob {
+                    key: *key,
+                    serial: t.serial,
+                    last: t.last,
+                    uploads: t.uploads,
+                    at: t.info.memory as usize,
+                    size: t.info.size,
+                    layout: self.budget.layout_for(*key, &t.info.layout),
+                    partial: t.partial,
+                    blank: t.blank,
+                })
+            })
+            .collect();
+        if blank.is_empty() {
+            return (initial, None);
+        }
+        let jobs = ProbeJobs {
+            memory: self.host.memory(),
+            serial,
+            frame,
+            budget: std::time::Duration::from_micros(250),
+            glyphs: Vec::new(),
+            rounds: [Vec::new(), blank],
+        };
+        (initial, Some(jobs))
     }
 
     /// Reject results if release/replacement, an upload/copy-back, or GPU ownership intervened.

@@ -1945,6 +1945,12 @@ fn submit_now(queue: This, lists: &Lists) {
                     let (initial, snapshot) = t.probe_jobs();
                     w.hand_over(snapshot);
                     initial
+                } else if hand_over {
+                    let (initial, blank) = t.blank_probe_jobs();
+                    if let Some(snapshot) = blank {
+                        w.hand_over(snapshot);
+                    }
+                    initial
                 } else {
                     t.dirty_jobs()
                 };
@@ -1958,7 +1964,13 @@ fn submit_now(queue: This, lists: &Lists) {
                     earlier
                 }
             } else if !t.take_probe_round(frame) {
-                t.dirty_jobs()
+                if offlock_probes {
+                    let (jobs, blank) = t.blank_probe_jobs();
+                    probes = blank;
+                    jobs
+                } else {
+                    t.dirty_jobs()
+                }
             } else if offlock_probes {
                 let (jobs, snapshot) = t.probe_jobs();
                 probes = Some(snapshot);

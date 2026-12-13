@@ -2263,10 +2263,22 @@ fn scan_dxil_info(
                             // or-ed with a constant below `1 << k` (#230).
                             let mut terms = vec![offset];
                             let (mut base, mut byte_offset, mut stride) = (None, 0u32, 0u32);
-                            let lane = |v: u32| -> Option<u32> {
+                            let shl_lane = |v: u32| -> Option<u32> {
                                 let Node::Shl(x, k) = node_of(v)? else { return None };
                                 let k = constant(k)?;
                                 (constant(x).is_none() && (2..=8).contains(&k)).then_some(1 << k)
+                            };
+                            // A lane term may also be a phi whose arguments are all `slot << k`
+                            // with the same `k` (the slot computed on two paths that merge).
+                            let lane = |v: u32| -> Option<u32> {
+                                match node_of(v)? {
+                                    Node::Phi(start, len) if len > 0 => {
+                                        let mut args = phi_args.iter().skip(start as usize).take(usize::from(len));
+                                        let stride = shl_lane(*args.next()?)?;
+                                        args.all(|&a| shl_lane(a) == Some(stride)).then_some(stride)
+                                    }
+                                    _ => shl_lane(v),
+                                }
                             };
                             for _ in 0..32 {
                                 let Some(t) = terms.pop() else { break };
@@ -2322,11 +2334,21 @@ fn scan_dxil_info(
                         let loaded_textures = |index, out: &mut Vec<StageTextureIndex>| {
                             let Some(Node::LShr(address, shift)) = node_of(index) else { return };
                             let Some((shifted, add)) = strip_adds(address, node_of, constant) else { return };
-                            let Some(Node::Shl(word, up)) = node_of(shifted) else { return };
-                            if add != 0 || constant(shift) != Some(5) || constant(up) != Some(5) {
+                            if add != 0 || constant(shift) != Some(5) {
                                 return;
                             }
-                            let mut words = vec![(word, false)];
+                            // The shifted word, or each shifted word a lane picks between; an arm
+                            // that is not a shifted word (a fallback index) is left out.
+                            let mut words = Vec::new();
+                            let mut shifts = vec![(shifted, false)];
+                            for _ in 0..TEXTURE_INDEX_WORDS {
+                                let Some((v, picked)) = shifts.pop() else { break };
+                                match node_of(v) {
+                                    Some(Node::Select(t, f)) => shifts.extend([(t, true), (f, true)]),
+                                    Some(Node::Shl(word, up)) if constant(up) == Some(5) => words.push((word, picked)),
+                                    _ => {}
+                                }
+                            }
                             for _ in 0..TEXTURE_INDEX_WORDS {
                                 let Some((w, picked)) = words.pop() else { return };
                                 match node_of(w) {
