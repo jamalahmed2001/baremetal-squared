@@ -542,6 +542,7 @@ impl Metal {
                             queue_event.get(),
                             passes_ref.get(),
                             plans_ref.get(),
+                            &[],
                             job,
                             commit_queue,
                         );
@@ -556,6 +557,7 @@ impl Metal {
                     queue_event.0,
                     passes_ref.0,
                     plans_ref.0,
+                    &[],
                     last_job,
                     &commit_queue,
                 );
@@ -624,6 +626,7 @@ pub(super) fn encode_and_commit_chunk(
     queue_event: &ProtocolObject<dyn MTLSharedEvent>,
     passes: &[Pass<'_, Metal>],
     plans: &[Option<compute_hazards::PlannedPass<'_, '_>>],
+    ambient_passes: &[Option<ambient::PreparedAmbient>],
     job: (
         usize,
         u64,
@@ -705,8 +708,12 @@ pub(super) fn encode_and_commit_chunk(
                 encode_render_worker(shared, ctx, cb, rp, fc, &merged_tail, drop_color_store, order_ref)
             }
             Pass::Blit(ops) => {
-                let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);
-                encode_blit_core(shared.dev, cb, ops, order_ref, None, |_, _, _, _| {}, |_| {})
+                if let Some(Some(prep)) = ambient_passes.get(n) {
+                    prep.encode(cb, order_ref)
+                } else {
+                    let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);
+                    encode_blit_core(shared.dev, cb, ops, order_ref, None, |_, _, _, _| {}, |_| {})
+                }
             }
             _ => unreachable!("only Compute/Render/Blit routed to parallel workers"),
         };

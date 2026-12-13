@@ -208,6 +208,7 @@ enum OwnedPass {
     Compute(Vec<OwnedDispatch>),
     Render(OwnedRenderPass),
     Blit(Vec<OwnedBlitOp>),
+    Ambient,
 }
 
 struct OwnedPlan {
@@ -227,6 +228,7 @@ struct OwnedPassBundle {
     vb_slab: Vec<(usize, u32, usize)>,
     passes: Vec<OwnedPass>,
     plans: Vec<Option<OwnedPlan>>,
+    ambient_passes: Vec<Option<ambient::PreparedAmbient>>,
 }
 
 // SAFETY: Every `Buffer`, `Texture`, `Heap`, `Pipeline`, and `RenderPipeline` stored inside
@@ -358,6 +360,7 @@ impl BundleIntern {
             vb_slab: self.vb_slab,
             passes,
             plans,
+            ambient_passes: Vec::new(),
         }
     }
 
@@ -509,6 +512,7 @@ impl OwnedPassBundle {
             vb_slab: Vec::new(),
             passes: Vec::new(),
             plans: Vec::new(),
+            ambient_passes: Vec::new(),
         }
     }
 
@@ -523,6 +527,7 @@ impl OwnedPassBundle {
         self.vb_slab.clear();
         self.passes.clear();
         self.plans.clear();
+        self.ambient_passes.clear();
     }
 
     fn capture(
@@ -725,7 +730,11 @@ impl OwnedPassBundle {
                     owned_passes.push(OwnedPass::Blit(out));
                     owned_plans.push(None);
                 }
-                _ => unreachable!("only Compute/Render/Blit routed to async encode"),
+                Pass::Ambient(_) => {
+                    owned_passes.push(OwnedPass::Ambient);
+                    owned_plans.push(None);
+                }
+                _ => unreachable!("only Compute/Render/Blit/Ambient routed to async encode"),
             }
         }
 
@@ -944,6 +953,7 @@ impl OwnedPassBundle {
                         })
                         .collect(),
                 ),
+                OwnedPass::Ambient => Pass::Blit(Vec::new()),
             })
             .collect()
     }
@@ -1055,6 +1065,7 @@ fn run_async_job(job: AsyncJob, single_ctx: &mut EncodeContext) {
         queue_event,
         &passes,
         &plans,
+        &job.bundle.ambient_passes,
         job.chunk_job,
         &commit_queue,
     );
@@ -1093,7 +1104,7 @@ impl Metal {
             || !work
                 .passes
                 .iter()
-                .all(|p| matches!(p, Pass::Compute(_) | Pass::Render(_) | Pass::Blit(_)))
+                .all(|p| matches!(p, Pass::Compute(_) | Pass::Render(_) | Pass::Blit(_) | Pass::Ambient(_)))
             || work.passes.iter().any(|p| match p {
                 Pass::Render(rp) => rp.draws.iter().any(|x| x.pipeline.uses_hw_rt),
                 _ => false,
@@ -1101,6 +1112,22 @@ impl Metal {
         {
             return None;
         }
+        let has_ambient = work.passes.iter().any(|p| matches!(p, Pass::Ambient(_)));
+        let ambient_passes = if has_ambient {
+            let mut out = Vec::with_capacity(work.passes.len());
+            for p in work.passes {
+                match p {
+                    Pass::Ambient(ap) => match self.prepare_ambient(ap) {
+                        Ok(prep) => out.push(prep),
+                        Err(_) => return None,
+                    },
+                    _ => out.push(None),
+                }
+            }
+            out
+        } else {
+            Vec::new()
+        };
         let has_hw_rt_compute = work.passes.iter().any(|p| match p {
             Pass::Compute(d) => d.iter().any(|x| x.pipeline.3),
             _ => false,
@@ -1116,7 +1143,7 @@ impl Metal {
         }
 
         let guest = std::mem::take(guest);
-        Some(self.submit_passes_async_single(queue, work, guest, rt_bind))
+        Some(self.submit_passes_async_single(queue, work, guest, rt_bind, ambient_passes))
     }
 
     fn submit_passes_async_single(
@@ -1125,6 +1152,7 @@ impl Metal {
         work: &PassSubmission<'_, Self>,
         guest: Vec<guest::Pending>,
         rt_bind: Option<(Retained<ProtocolObject<dyn MTLBuffer>>, usize, [u64; crate::bvh_metal::VRT1_HEADER_COUNT])>,
+        ambient_passes: Vec<Option<ambient::PreparedAmbient>>,
     ) -> Result<(), SubmitFailure> {
         let _submitting = SubmittingGuard::enter();
         let has_passes = !work.passes.is_empty();
@@ -1234,11 +1262,12 @@ impl Metal {
         queue.3.set(base_seq + 1);
 
         // 4. Capture flat-slab owned passes + plans (or empty bundle for 0-pass fence signal CBs).
-        let bundle = if has_passes {
+        let mut bundle = if has_passes {
             OwnedPassBundle::capture(work.passes, &compute_plans)
         } else {
             OwnedPassBundle::empty()
         };
+        bundle.ambient_passes = ambient_passes;
         let gate_pso = if has_passes {
             self.gate_pipeline().ok().map(|p| SendObj(p.retain()))
         } else {

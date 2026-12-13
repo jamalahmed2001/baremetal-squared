@@ -252,20 +252,79 @@ fn pass_image(stage: AmbientStage, image: &Texture) -> Result<RawTexture, String
         .ok_or("no R32Uint view for ambient output".into())
 }
 
-impl Metal {
-    pub(super) fn encode_ambient(
+/// Thread-safe, pre-resolved ambient pass ready to encode on any Metal encode worker.
+pub(super) struct PreparedAmbient {
+    label: &'static str,
+    data: Vec<u32>,
+    buffers: Option<(
+        crate::encode_parallel::SendObj<dyn MTLBuffer>,
+        crate::encode_parallel::SendObj<dyn MTLBuffer>,
+    )>,
+    image: crate::encode_parallel::SendObj<dyn MTLTexture>,
+    depth: crate::encode_parallel::SendObj<dyn MTLTexture>,
+    sky: crate::encode_parallel::SendObj<dyn MTLTexture>,
+    steps: Vec<(
+        crate::encode_parallel::SendObj<dyn MTLComputePipelineState>,
+        [usize; 3],
+        [usize; 3],
+    )>,
+}
+
+impl PreparedAmbient {
+    pub(super) fn encode(
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
-        pass: &AmbientPass<Rc<Texture>>,
         order: Option<&Order<'_>>,
     ) -> Result<(), String> {
+        let encoder = cb
+            .computeCommandEncoder()
+            .ok_or("no ambient compute encoder")?;
+        encoder.setLabel(Some(&NSString::from_str(self.label)));
+        if let Some(order) = order {
+            order.wait_compute(&encoder);
+        }
+        // SAFETY: Metal copies the inline constants; textures and buffers are retained in `self`.
+        unsafe {
+            encoder.setBytes_length_atIndex(
+                NonNull::from(self.data.as_slice()).cast(),
+                size_of_val(self.data.as_slice()),
+                0,
+            );
+            if let Some((cells, points)) = &self.buffers {
+                encoder.setBuffer_offset_atIndex(Some(&*cells.0), 0, 1);
+                encoder.setBuffer_offset_atIndex(Some(&*points.0), 0, 2);
+            }
+            encoder.setTexture_atIndex(Some(&*self.image.0), 0);
+            encoder.setTexture_atIndex(Some(&*self.depth.0), 1);
+            encoder.setTexture_atIndex(Some(&*self.sky.0), 2);
+        }
+        for (i, (pipeline, grid, group)) in self.steps.iter().enumerate() {
+            if i != 0 {
+                encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            }
+            encoder.setComputePipelineState(&*pipeline.0);
+            encoder.dispatchThreads_threadsPerThreadgroup(size(*grid), size(*group));
+        }
+        if let Some(order) = order {
+            order.update_compute(&encoder);
+        }
+        encoder.endEncoding();
+        Ok(())
+    }
+}
+
+impl Metal {
+    pub(super) fn prepare_ambient(
+        &self,
+        pass: &AmbientPass<Rc<Texture>>,
+    ) -> Result<Option<PreparedAmbient>, String> {
         let mut ambient = self.ambient.borrow_mut();
         if matches!(pass.stage, AmbientStage::Sky) {
             ambient.sky = Some(sky_slice(&pass.image)?);
             if ambient.reported.insert((pass.stage.label(), false)) {
                 tracing::info!(stage = pass.stage.label(), "native ambient pass encoded");
             }
-            return Ok(());
+            return Ok(None);
         }
         let image = pass_image(pass.stage, &pass.image)?;
         let grid = [image.width(), image.height(), image.depth()];
@@ -319,8 +378,8 @@ impl Metal {
         let dummy = ambient.dummy(self)?;
         let mut constants = pass.constants;
         let mut sky_missing_gain = 0.0f32;
-        let data: &[u32] = match &mut constants {
-            AmbientConstants::VolumeScale(words) => words,
+        let data: Vec<u32> = match &mut constants {
+            AmbientConstants::VolumeScale(words) => words.to_vec(),
             AmbientConstants::Estimate(words) => {
                 words[7..9].copy_from_slice(&dims);
                 words[9] = u32::from(depth.is_none());
@@ -337,7 +396,7 @@ impl Metal {
                     }
                     words[20] = 0;
                 }
-                words
+                words.to_vec()
             }
             AmbientConstants::Constant(words) => {
                 words[13..15].copy_from_slice(&dims);
@@ -354,7 +413,7 @@ impl Metal {
                     }
                     words[8] = 0;
                 }
-                words
+                words.to_vec()
             }
         };
         if matches!(pass.stage, AmbientStage::Raise)
@@ -370,40 +429,14 @@ impl Metal {
             );
         }
         let buffers = if matches!(pass.constants, AmbientConstants::Estimate(_)) {
-            Some(ambient.buffers(self)?)
+            let (c, p) = ambient.buffers(self)?;
+            Some((
+                crate::encode_parallel::SendObj(c.retain()),
+                crate::encode_parallel::SendObj(p.retain()),
+            ))
         } else {
             None
         };
-
-        let encoder = cb
-            .computeCommandEncoder()
-            .ok_or("no ambient compute encoder")?;
-        encoder.setLabel(Some(&NSString::from_str(pass.stage.label())));
-        if let Some(order) = order {
-            order.wait_compute(&encoder);
-        }
-        // SAFETY: Metal copies the inline constants. Textures and buffers live through encoding.
-        unsafe {
-            encoder.setBytes_length_atIndex(NonNull::from(data).cast(), size_of_val(data), 0);
-            if let Some((cells, points)) = buffers {
-                encoder.setBuffer_offset_atIndex(Some(cells), 0, 1);
-                encoder.setBuffer_offset_atIndex(Some(points), 0, 2);
-            }
-            encoder.setTexture_atIndex(Some(&image), 0);
-            encoder.setTexture_atIndex(Some(depth.unwrap_or(&dummy)), 1);
-            encoder.setTexture_atIndex(Some(sky.as_ref().unwrap_or(&dummy)), 2);
-        }
-        for (i, ((_, grid, group), pipeline)) in steps.iter().zip(pipelines).enumerate() {
-            if i != 0 {
-                encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-            }
-            encoder.setComputePipelineState(&pipeline);
-            encoder.dispatchThreads_threadsPerThreadgroup(size(*grid), size(*group));
-        }
-        if let Some(order) = order {
-            order.update_compute(&encoder);
-        }
-        encoder.endEncoding();
         if ambient
             .reported
             .insert((pass.stage.label(), depth.is_some()))
@@ -415,6 +448,33 @@ impl Metal {
                 input_depth = ?depth_source.map(|t| (t.width(), t.height(), t.textureType(), t.pixelFormat())),
                 "native ambient pass encoded"
             );
+        }
+        let depth_tex = depth.map(|d| d.retain()).unwrap_or_else(|| dummy.clone());
+        let sky_tex = sky.unwrap_or(dummy);
+        let prepared_steps = steps
+            .iter()
+            .zip(pipelines)
+            .map(|(&(_, g, grp), p)| (crate::encode_parallel::SendObj(p), g, grp))
+            .collect();
+        Ok(Some(PreparedAmbient {
+            label: pass.stage.label(),
+            data,
+            buffers,
+            image: crate::encode_parallel::SendObj(image),
+            depth: crate::encode_parallel::SendObj(depth_tex),
+            sky: crate::encode_parallel::SendObj(sky_tex),
+            steps: prepared_steps,
+        }))
+    }
+
+    pub(super) fn encode_ambient(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        pass: &AmbientPass<Rc<Texture>>,
+        order: Option<&Order<'_>>,
+    ) -> Result<(), String> {
+        if let Some(prepared) = self.prepare_ambient(pass)? {
+            prepared.encode(cb, order)?;
         }
         Ok(())
     }
