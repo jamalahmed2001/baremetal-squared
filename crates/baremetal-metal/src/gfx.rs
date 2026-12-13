@@ -7610,14 +7610,16 @@ fn bind_root_render_into(
     }
 }
 
-/// `BAREMETAL_CONSERVATIVE_RASTER`: 0/1/unset off; 2 = 4 corners; 3 = 3×3 without centre; 4+ = 5×5 without centre.
+/// `BAREMETAL_CONSERVATIVE_RASTER`: 0/1/unset off; `diag` = 2 diagonal corners (-0.5,-0.5) & (+0.5,+0.5);
+/// 2 = 4 corners; 3 = 3×3 without centre; 4+ = 5×5 without centre.
 fn conservative_offsets() -> &'static [(f32, f32)] {
     static OFFSETS: std::sync::OnceLock<Vec<(f32, f32)>> = std::sync::OnceLock::new();
     OFFSETS.get_or_init(|| {
-        let n = match std::env::var("BAREMETAL_CONSERVATIVE_RASTER")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-        {
+        let raw = std::env::var("BAREMETAL_CONSERVATIVE_RASTER").unwrap_or_default();
+        if raw.trim().eq_ignore_ascii_case("diag") {
+            return vec![(-0.5, -0.5), (0.5, 0.5)];
+        }
+        let n = match raw.trim().parse::<u32>().ok() {
             Some(2) => 2,
             Some(3) => 3,
             Some(4..) => 5,

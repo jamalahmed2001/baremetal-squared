@@ -7,7 +7,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_foundation::{NSArray, NSString};
 use objc2_metal::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -445,6 +445,35 @@ pub struct LiveInstance {
     pub blas_va: u64,
 }
 
+/// Minimum static BLAS size (bytes) worth querying for two-phase async compaction (srt54558 #153).
+const BLAS_COMPACT_MIN_BYTES: usize = 4096;
+/// Minimum byte savings required to perform a GPU `copyAndCompactAccelerationStructure`.
+const BLAS_COMPACT_MIN_SAVINGS: usize = 2048;
+/// Cap compacted BLAS bytes encoded per frame drain so world-load bursts never spike frame time.
+const BLAS_COMPACT_BUDGET_PER_DRAIN: usize = 64 * 1024 * 1024;
+/// Number of 4-byte `u32` compacted-size query slots per shared buffer batch.
+const BLAS_COMPACT_SLOTS_PER_BUF: usize = 2048;
+
+/// `BAREMETAL_METAL_BLAS_COMPACT`: two-phase async static BLAS compaction (default ON; `0` off).
+pub fn blas_compact_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_METAL_BLAS_COMPACT").as_deref() != Ok("0"))
+}
+
+struct PendingCompactSize {
+    guest_va: u64,
+    content_hash: u64,
+    structure: AccelerationStructure,
+    orig_size: usize,
+    slot: usize,
+}
+
+struct CompactSizeBatch {
+    signal_val: u64,
+    buf: SharedBuffer,
+    entries: Vec<PendingCompactSize>,
+}
+
 /// Cached Metal acceleration structures keyed by guest VA + content hash (#745 E3.1).
 #[derive(Default)]
 pub struct BvhMetalCache {
@@ -531,6 +560,16 @@ pub struct BvhMetalCache {
     deduped: u64,
     /// In-place BLAS refits / rebuilds that reused an existing `MTLAccelerationStructure`.
     refitted: u64,
+    /// Two-phase async static BLAS compaction: size queries encoded into the open `pending_cb`.
+    pending_compact_batches: Vec<(SharedBuffer, Vec<PendingCompactSize>)>,
+    /// Size-query batches committed on `build_queue`, ready once `build_event >= signal_val`.
+    inflight_compact_batches: VecDeque<CompactSizeBatch>,
+    /// Verified ready static BLASes waiting for the 64 MiB/drain compaction budget.
+    ready_compact_entries: VecDeque<(u64, u64, AccelerationStructure, usize, usize)>,
+    /// Static BLASes compacted via `copyAndCompactAccelerationStructure`.
+    compacted: u64,
+    /// Cumulative unified-RAM bytes saved by static BLAS compaction.
+    compacted_saved_bytes: u64,
     fallback_reason: Option<Fallback>,
     fallback_counts: HashMap<Fallback, u64>,
     last_summary: Option<Instant>,
@@ -566,6 +605,14 @@ impl BvhMetalCache {
         self.refitted
     }
 
+    pub fn compacted(&self) -> u64 {
+        self.compacted
+    }
+
+    pub fn compacted_saved_bytes(&self) -> u64 {
+        self.compacted_saved_bytes
+    }
+
     pub fn fallback_reason(&self) -> Option<Fallback> {
         self.fallback_reason
     }
@@ -596,6 +643,17 @@ impl BvhMetalCache {
                 if let Some(event) = self.build_event.as_ref() {
                     let next = self.build_serial.fetch_add(1, Ordering::AcqRel) + 1;
                     cb.encodeSignalEvent_value(ProtocolObject::from_ref(&**event), next);
+                    for (buf, entries) in self.pending_compact_batches.drain(..) {
+                        if !entries.is_empty() {
+                            self.inflight_compact_batches.push_back(CompactSizeBatch {
+                                signal_val: next,
+                                buf,
+                                entries,
+                            });
+                        }
+                    }
+                } else {
+                    self.pending_compact_batches.clear();
                 }
                 cb.commit();
                 static SYNC_BUILD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -842,6 +900,166 @@ impl BvhMetalCache {
         }
         self.pending_hold.push(hold);
         Ok(())
+    }
+
+    /// Encode a zero-stall compacted-size query for a freshly built static BLAS into the open AS
+    /// encoder. The size is read back asynchronously once `build_event` reaches the CB's serial.
+    fn enqueue_compact_size_query(
+        &mut self,
+        queue: &CommandQueue,
+        guest_va: u64,
+        content_hash: u64,
+        structure: &AccelerationStructure,
+    ) {
+        if !blas_compact_enabled() || self.build_event.is_none() {
+            return;
+        }
+        let orig_size = structure.size();
+        if orig_size < BLAS_COMPACT_MIN_BYTES {
+            return;
+        }
+        let need_new = self
+            .pending_compact_batches
+            .last()
+            .is_none_or(|(_, entries)| entries.len() >= BLAS_COMPACT_SLOTS_PER_BUF);
+        if need_new {
+            let dev = queue.device();
+            let Some(buf) = dev.newBufferWithLength_options(
+                BLAS_COMPACT_SLOTS_PER_BUF * std::mem::size_of::<u32>(),
+                MTLResourceOptions::StorageModeShared,
+            ) else {
+                return;
+            };
+            self.pending_compact_batches.push((buf, Vec::new()));
+        }
+        let (buf, slot) = {
+            let (buf, entries) = self
+                .pending_compact_batches
+                .last_mut()
+                .expect("batch ensured");
+            let slot = entries.len();
+            entries.push(PendingCompactSize {
+                guest_va,
+                content_hash,
+                structure: structure.clone(),
+                orig_size,
+                slot,
+            });
+            (buf.clone(), slot)
+        };
+        if let Ok(encoder) = self.pending_encoder_for(queue) {
+            encoder.writeCompactedAccelerationStructureSize_toBuffer_offset(
+                structure,
+                &buf,
+                slot * std::mem::size_of::<u32>(),
+            );
+        }
+    }
+
+    /// Two-phase async static BLAS compaction (srt54558 #153): reads GPU-completed compacted sizes
+    /// without stalling CPU and encodes up to 64 MiB/drain of `copyAndCompactAccelerationStructure`
+    /// onto `build_queue` ahead of the frame's TLAS builds.
+    pub fn drain_ready_compactions(&mut self, queue: &CommandQueue) {
+        if !blas_compact_enabled()
+            || (self.inflight_compact_batches.is_empty() && self.ready_compact_entries.is_empty())
+        {
+            return;
+        }
+        let done = self
+            .build_event
+            .as_ref()
+            .map(|e| e.signaledValue())
+            .unwrap_or(0);
+        while self
+            .inflight_compact_batches
+            .front()
+            .is_some_and(|b| b.signal_val <= done)
+        {
+            let batch = self
+                .inflight_compact_batches
+                .pop_front()
+                .expect("checked front");
+            let base = batch.buf.contents().as_ptr().cast::<u32>();
+            for entry in batch.entries {
+                // SAFETY: `batch.buf` holds `BLAS_COMPACT_SLOTS_PER_BUF` `u32` slots and
+                // `build_event >= signal_val` guarantees GPU writes are complete and visible.
+                let compact_size = unsafe { *base.add(entry.slot) } as usize;
+                if compact_size > 0 && compact_size + BLAS_COMPACT_MIN_SAVINGS <= entry.orig_size {
+                    self.ready_compact_entries.push_back((
+                        entry.guest_va,
+                        entry.content_hash,
+                        entry.structure,
+                        entry.orig_size,
+                        compact_size,
+                    ));
+                }
+            }
+        }
+        if self.ready_compact_entries.is_empty() {
+            return;
+        }
+        let dev = queue.device();
+        let mut budget_used = 0usize;
+        let prev_compacted = self.compacted;
+        while let Some((guest_va, content_hash, src, orig_size, compact_size)) =
+            self.ready_compact_entries.front().cloned()
+        {
+            if budget_used > 0 && budget_used.saturating_add(compact_size) > BLAS_COMPACT_BUDGET_PER_DRAIN {
+                break;
+            }
+            self.ready_compact_entries.pop_front();
+            let Some((bounds, root)) = self.bottom.get(&(guest_va, content_hash)).and_then(|cur| {
+                (!cur.refittable
+                    && std::ptr::eq(Retained::as_ptr(&cur.structure), Retained::as_ptr(&src)))
+                .then_some((cur.bounds, cur.root))
+            }) else {
+                continue;
+            };
+            let Some(dst) = dev.newAccelerationStructureWithSize(compact_size) else {
+                break;
+            };
+            let Ok(encoder) = self.pending_encoder_for(queue) else {
+                break;
+            };
+            encoder.copyAndCompactAccelerationStructure_toAccelerationStructure(&src, &dst);
+            // SAFETY: MTLAccelerationStructure is an NSObject subclass; retain source until CB commit.
+            let hold_src: Retained<AnyObject> = unsafe { Retained::cast_unchecked(src) };
+            self.pending_hold.push(hold_src);
+            let compacted_bvh = Rc::new(MetalBvh {
+                structure: dst,
+                primitive_nodes: Vec::new(),
+                bounds,
+                root,
+                refittable: false,
+            });
+            self.bottom
+                .insert((guest_va, content_hash), compacted_bvh.clone());
+            // Keep compact/copy aliases pointing at the compacted AS too.
+            let alias_targets: Vec<u64> = self
+                .blas_alias
+                .iter()
+                .filter_map(|(&dst_va, &root_va)| (root_va == guest_va).then_some(dst_va))
+                .collect();
+            for alias_va in alias_targets {
+                if self.bottom_generation.get(&alias_va) == Some(&content_hash) {
+                    self.bottom
+                        .insert((alias_va, content_hash), compacted_bvh.clone());
+                }
+            }
+            budget_used = budget_used.saturating_add(compact_size);
+            self.compacted += 1;
+            self.compacted_saved_bytes = self
+                .compacted_saved_bytes
+                .saturating_add((orig_size - compact_size) as u64);
+        }
+        if self.compacted > prev_compacted && (prev_compacted / 512 != self.compacted / 512 || prev_compacted == 0) {
+            tracing::info!(
+                compacted = self.compacted,
+                saved_mb = self.compacted_saved_bytes / (1024 * 1024),
+                queued = self.ready_compact_entries.len(),
+                "hw_rt: static BLAS compaction progress"
+            );
+        }
     }
 
     fn encode_refit(
@@ -1331,6 +1549,9 @@ impl BvhMetalCache {
         self.blas_alias.remove(&guest_va);
         let refittable = allow_update || is_update;
         let bvh = build_live_blas(self, queue, geometries, refittable, None)?;
+        if !refittable {
+            self.enqueue_compact_size_query(queue, guest_va, content_hash, &bvh.structure);
+        }
         self.evict_blas_if_needed();
         self.built += 1;
         self.blas_sig.insert(guest_va, geom_sig);
@@ -1374,6 +1595,7 @@ impl BvhMetalCache {
             self.touch_tlas_blas_refs(instances);
             return Ok(self.top.get(&key).expect("contains"));
         }
+        self.drain_ready_compactions(queue);
         let tlas = {
             let bottoms = &self.bottom;
             let gens = &self.bottom_generation;

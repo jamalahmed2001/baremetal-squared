@@ -170,6 +170,15 @@ pub(crate) fn drain(title: &mut MetalTitle) {
     drain_commands(&title.host, pending);
 }
 
+/// `BAREMETAL_HW_RT_EMPTY_SCENE=1` (opt-in performance mode, default off): keep the warmed VRT1
+/// shader bucket (`d301175c036e30ef`) while skipping Metal BLAS/TLAS builds and binding VRT1
+/// slot 0 (`empty_top`) so RayQuery exits in 1 cycle; pair with `BAREMETAL_AMBIENT=estimate`.
+#[inline]
+fn hw_rt_empty_scene() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_HW_RT_EMPTY_SCENE").as_deref() == Ok("1"))
+}
+
 /// Apply per-list ordered HW-RT batches right at their command-list position: waits for
 /// preceding work on `queue` (skinning & instance-transform compute shaders) before reading
 /// vertices/transforms and building/refitting Metal BLASes & TLASes.
@@ -188,6 +197,10 @@ pub(crate) fn drain_batches_on_host(
     if commands.is_empty() {
         return;
     }
+    if hw_rt_empty_scene() {
+        drain_commands(host, commands);
+        return;
+    }
     if let Some(q) = queue {
         static WAIT_IDLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let cpu_wait = *WAIT_IDLE.get_or_init(|| {
@@ -203,6 +216,27 @@ pub(crate) fn drain_batches_on_host(
 }
 
 fn drain_commands(host: &MetalHost, pending: Vec<HwRtCommand>) {
+    if hw_rt_empty_scene() {
+        if hw_rt::vrt1_mode() {
+            let _ = host.backend.hw_rt_ensure_vrt1_slots();
+        }
+        for cmd in pending {
+            match cmd {
+                HwRtCommand::Blas(b) => {
+                    write_postbuild(host, &b.postbuild, false, b.geometries.len() as u32);
+                }
+                HwRtCommand::Tlas(t) => {
+                    if hw_rt::vrt1_mode() {
+                        publish_vrt1_tlas(host, t.dest_va, 0, &[]);
+                    }
+                    write_postbuild(host, &t.postbuild, true, 0);
+                }
+                HwRtCommand::Copy { .. } => {}
+            }
+        }
+        maybe_log_feed(host, 0);
+        return;
+    }
     let mut drained_instances = 0u64;
     for cmd in pending {
         match cmd {

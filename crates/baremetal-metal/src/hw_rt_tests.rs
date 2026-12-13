@@ -1601,3 +1601,76 @@ kernel void sanitize_probe(instance_acceleration_structure accel [[buffer(0)]],
         "hw_rt vf6 sanitize: clean hit t=1, nan collapsed miss, 100x flat ok"
     );
 }
+
+#[test]
+fn hw_rt_static_blas_two_phase_async_compaction_and_alias() {
+    let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+        return;
+    };
+    if !metal.dev.supportsFamily(MTLGPUFamily::Apple9) || !metal.dev.supportsRaytracing() {
+        return;
+    }
+    let queue = metal.hw_rt_build_queue().expect("build queue");
+    // Build a 256-triangle static grid so Metal's uncompacted BLAS exceeds 4 KiB and shrinks.
+    let mut verts: Vec<[f32; 3]> = Vec::with_capacity(256 * 3);
+    for t in 0..256 {
+        let x = (t % 16) as f32 * 0.25;
+        let y = (t / 16) as f32 * 0.25;
+        verts.push([x, y, 0.0]);
+        verts.push([x + 0.2, y, 0.0]);
+        verts.push([x, y + 0.2, 0.0]);
+    }
+    let vbuf = upload_bytes(&metal.dev, &verts);
+    let geom = LiveTriangleGeom {
+        vertex: &vbuf,
+        vertex_offset: 0,
+        vertex_stride: 12,
+        vertex_count: verts.len() as u32,
+        vertex_format: MTLAttributeFormat::Float3.0 as u32,
+        index: None,
+        index_stride: 0,
+        index_count: 0,
+        opaque: true,
+        transform: None,
+    };
+    let orig_size = {
+        let mut cache = metal.bvh_metal.borrow_mut();
+        let bvh = cache
+            .ensure_blas(&queue, 0xC100, 1, &[geom], 0xC0DE, false, false)
+            .expect("static BLAS build");
+        let sz = bvh.structure.size();
+        cache.copy_guest_as(0xC200, 0xC100);
+        cache.flush_pending_builds();
+        sz
+    };
+    // Wait for phase-1 build + size query CB to finish on GPU.
+    let fence_cb = queue.commandBuffer().unwrap();
+    fence_cb.commit();
+    fence_cb.waitUntilCompleted();
+
+    // Phase-2: building a TLAS drains ready compactions and upgrades root + alias.
+    let (compacted_count, saved, new_root_size, new_alias_size) = {
+        let mut cache = metal.bvh_metal.borrow_mut();
+        let instances = [identity_instance(1, 0xC200, 0.0)];
+        cache
+            .ensure_tlas(&queue, 0xC300, 1, &instances)
+            .expect("TLAS after compaction");
+        cache.flush_pending_builds();
+        let root_sz = cache.bottom.get(&(0xC100, 1)).expect("root").structure.size();
+        let alias_sz = cache.bottom.get(&(0xC200, 1)).expect("alias").structure.size();
+        (cache.compacted(), cache.compacted_saved_bytes(), root_sz, alias_sz)
+    };
+    let fence_cb2 = queue.commandBuffer().unwrap();
+    fence_cb2.commit();
+    fence_cb2.waitUntilCompleted();
+
+    assert!(
+        compacted_count >= 1 && saved > 0,
+        "expected static BLAS compaction: orig_size={orig_size} compacted={compacted_count} saved={saved}"
+    );
+    assert_eq!(new_root_size, new_alias_size, "alias must share compacted BLAS");
+    assert!(
+        new_root_size < orig_size,
+        "compacted size {new_root_size} must be < orig {orig_size}"
+    );
+}

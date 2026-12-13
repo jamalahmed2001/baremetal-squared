@@ -929,11 +929,15 @@ fn plan_with_mode_scratch<'d, 'r>(
     if dropped != 0 {
         frame_time::count(Metric::ComputeHazardBarriersDropped, dropped);
     }
-    // Compute buffer-only synthetic barrier eligibility on the final post-elision waves so any
-    // wave merged by `plan_waves` conservatively propagates texture/typed-buffer cache requirements.
+    // Compute buffer-only barrier eligibility on the final post-elision waves so any wave merged
+    // by `plan_waves` conservatively propagates texture/typed-buffer cache requirements.
+    // Under `BAREMETAL_COMPUTE_WAVE_NARROW=1`, `Title` barriers between waves with zero owed
+    // texture/typed writes and zero incoming typed/texture cache dependencies also narrow cleanly.
+    let wave_narrow = super::compute_barriers::wave_narrow_enabled();
     let mut buffer_only_synthetic = vec![false; active.len()];
     if buffer_barriers && !active.is_empty() {
         let mut prev_wave_tex = false;
+        let mut owed_tex_write = false;
         let mut start = 0usize;
         while start < active.len() {
             let mut end = start + 1;
@@ -941,13 +945,26 @@ fn plan_with_mode_scratch<'d, 'r>(
                 end += 1;
             }
             let wave_tex = dispatch_needs_tex[start..end].iter().any(|&t| t);
-            if start > 0
-                && (is_synthetic[start] || active[start].1 == BarrierBefore::TitleBuffers)
-                && !prev_wave_tex
-                && !wave_tex
-            {
+            let wave_writes_tex = active[start..end].iter().any(|(d, _)| {
+                d.heap_access.writes_textures
+                    || d.heap_access.all_writes
+                    || (wave_tex && d.heap_access.ranges.iter().any(|r| r.writes))
+            });
+            let eligible_kind = is_synthetic[start]
+                || active[start].1 == BarrierBefore::TitleBuffers
+                || (wave_narrow && active[start].1.is_set());
+            let prior_clean = if wave_narrow {
+                !owed_tex_write
+            } else {
+                !prev_wave_tex
+            };
+            if start > 0 && eligible_kind && prior_clean && !wave_tex {
                 buffer_only_synthetic[start] = true;
+            } else if start > 0 {
+                // Full Buffers|Textures barrier clears any owed texture/typed write debt.
+                owed_tex_write = false;
             }
+            owed_tex_write |= wave_writes_tex;
             prev_wave_tex = wave_tex;
             start = end;
         }

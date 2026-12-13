@@ -1394,6 +1394,17 @@ pub(crate) struct HeldDeps<B: PresentBackend + DescriptorBackend> {
     words: Vec<(u64, Option<[u8; 4]>)>,
     hash_mode: HeldHashMode,
     pool_gen: u64,
+    /// Last presented frame (`crate::frame::current()`) at which this held segment was freshly
+    /// scanned or revalidated (`BAREMETAL_HELD_REVAL_ONCE_A_FRAME`, default ON).
+    validated_frame: std::cell::Cell<u64>,
+}
+
+/// `BAREMETAL_HELD_REVAL_ONCE_A_FRAME` (default ON; `0` off): skip re-hashing unchanged held
+/// command-list segments across the ~17 intra-frame submissions once validated in the current
+/// presented frame (`pool_gen` changes and brand-new held segments still scan immediately).
+fn held_reval_once_a_frame() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_HELD_REVAL_ONCE_A_FRAME").as_deref() != Ok("0"))
 }
 
 /// `fp` with a scan's dependencies besides its buffers folded in (`BAREMETAL_BAKE_RESCAN_AGE`).
@@ -1408,7 +1419,7 @@ fn deps_fp<B: PresentBackend + DescriptorBackend>(fp: u64, deps: &HeldDeps<B>) -
 #[test]
 fn the_age_probe_follows_the_texture_index_words_read() {
     let fp = |word| {
-        let deps = HeldDeps::<baremetal_metal::metal::Metal> { records: Vec::new(), words: vec![(0x10, word)], hash_mode: HeldHashMode::Legacy, pool_gen: 0 };
+        let deps = HeldDeps::<baremetal_metal::metal::Metal> { records: Vec::new(), words: vec![(0x10, word)], hash_mode: HeldHashMode::Legacy, pool_gen: 0, validated_frame: std::cell::Cell::new(0) };
         deps_fp(0, &deps)
     };
     assert_ne!(fp(Some([1, 0, 0, 0])), fp(Some([2, 0, 0, 0])));
@@ -3632,6 +3643,8 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         };
         let serial = self.sync_serial;
         let pool_gen = self.host.memory().generation();
+        let cur_frame = crate::frame::current();
+        let skip_same_frame = held_reval_once_a_frame() && !verify && !probe && cur_frame != 0;
         let mut cache = std::mem::take(&mut self.held_scanned);
         // A buffer's hash once per submission, whichever segments list it; table record ranges
         // likewise, since many held segments bind the same ranges.
@@ -3662,6 +3675,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                 hash_mode,
                 serial,
                 age,
+                skip_same_frame.then_some(cur_frame),
                 hashed,
                 records_hashed,
                 reval_tlb,
@@ -3692,7 +3706,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                     && serial.saturating_sub(e.1) <= age
             }) {
                 Some(e) if !probe => {
-                    if self.held_unchanged(
+                    if skip_same_frame && e.6.validated_frame.get() == cur_frame {
+                        Some(&e.2)
+                    } else if self.held_unchanged(
                         &e.4,
                         &e.6,
                         hashed,
@@ -3702,6 +3718,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                         reval_tlb,
                         readable_heaps,
                     ) {
+                        e.6.validated_frame.set(cur_frame);
                         revalidated += 1;
                         Some(&e.2)
                     } else {
@@ -3818,6 +3835,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             words: Vec::new(),
             hash_mode,
             pool_gen: self.host.memory().generation(),
+            validated_frame: std::cell::Cell::new(crate::frame::current()),
         });
         // The caller's scan opens the mirror scope when it absorbs this.
         sub.since = Some(std::time::Instant::now());
@@ -3849,6 +3867,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         hash_mode: HeldHashMode,
         serial: u64,
         age: u64,
+        skip_frame: Option<u64>,
         hashed: &mut HashMap<(u64, usize, bool), HeldHash>,
         records_hashed: &mut HashMap<(u64, usize, usize), HeldHash>,
         map_cache: &mut MapCache,
@@ -3887,6 +3906,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             if e.6.hash_mode != hash_mode
                 || e.6.pool_gen != pool_gen
                 || serial.saturating_sub(e.1) > age
+                || skip_frame.is_some_and(|f| e.6.validated_frame.get() == f)
             {
                 continue;
             }
@@ -4215,6 +4235,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             words: Vec::new(),
             hash_mode: HeldHashMode::Legacy,
             pool_gen: self.host.memory().generation(),
+            validated_frame: std::cell::Cell::new(0),
         });
         sub.visit_native_list(self, list);
         deps_fp(sub.fp.get(), sub.deps.as_ref().expect("set above"))
@@ -5681,6 +5702,7 @@ mod tests {
             words: Vec::new(),
             hash_mode: HeldHashMode::Fast,
             pool_gen: 0,
+            validated_frame: std::cell::Cell::new(0),
         });
         held_scan.visit_draw(
             &title,
@@ -5698,6 +5720,7 @@ mod tests {
             words: Vec::new(),
             hash_mode: HeldHashMode::Fast,
             pool_gen: 0,
+            validated_frame: std::cell::Cell::new(0),
         });
         held_scan.visit_draw(
             &title,

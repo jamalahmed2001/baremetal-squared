@@ -972,15 +972,18 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
             && !pass_buffer_only
             && !matches!(mode, compute_barriers::Mode::Off);
         if wave_narrow && barriers_enabled && barrier_before {
-            let mut end = idx + 1;
-            while end < active.len() && !active[end].1.is_set() {
-                end += 1;
-            }
-            let next_reads = active[idx..end]
-                .iter()
-                .any(|(w, _)| compute_barriers::dispatch_reads_textures_or_typed(w));
-            let scope =
-                compute_barriers::wave_narrow_scope(before, wave_wrote_textures, next_reads);
+            let scope = if buffer_only_synth {
+                MTLBarrierScope::Buffers
+            } else {
+                let mut end = idx + 1;
+                while end < active.len() && !active[end].1.is_set() {
+                    end += 1;
+                }
+                let next_reads = active[idx..end]
+                    .iter()
+                    .any(|(w, _)| compute_barriers::dispatch_reads_textures_or_typed(w));
+                compute_barriers::wave_narrow_scope(before, wave_wrote_textures, next_reads)
+            };
             e.memoryBarrierWithScope(scope);
             if scope.contains(MTLBarrierScope::Textures) {
                 wave_wrote_textures = false;

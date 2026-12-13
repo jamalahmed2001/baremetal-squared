@@ -312,8 +312,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut typed = None;
         let mut images = None;
         let mut slot_views = heap.slot_has_views.borrow_mut();
+        let mut cleared_zero = heap.cleared_zero.borrow_mut();
         let mut aux: Option<AuxViews<'_>> = None;
         let mut has_pending = !pending.is_empty();
+        #[inline(always)]
+        fn clear_bit(bits: &mut [u64], index: usize) {
+            if let Some(word) = bits.get_mut(index >> 6) {
+                *word &= !(1u64 << (index & 63));
+            }
+        }
         #[inline(always)]
         fn take_slot_view_bit(bits: &mut [u64], index: usize) -> bool {
             let word_idx = index >> 6;
@@ -384,7 +391,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         writer.write_descriptor(index, &c.entry);
                         false
                     };
-                    heap.clear_cleared_zero(index);
+                    clear_bit(&mut cleared_zero, index);
                     if let Some(pages) = &*addresses {
                         pages.write_at(8 * index, &c.address);
                     }
@@ -500,7 +507,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     } else {
                         writer.write_buffer(index, &buffer.buf, buffer.ptr, size);
                     }
-                    heap.clear_cleared_zero(index);
+                    clear_bit(&mut cleared_zero, index);
                     if clean {
                         let typed = typed.get_or_insert_with(|| heap.typed_pending.borrow_mut());
                         if typed.has_slot_metadata(index) {
@@ -557,9 +564,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         .get(index >> 6)
                         .is_none_or(|word| word & (1u64 << (index & 63)) == 0);
                     if zero_nothing && no_aux {
-                        heap.set_cleared_zero(index);
+                        set_slot_view_bit(&mut cleared_zero, index);
                     } else {
-                        heap.clear_cleared_zero(index);
+                        clear_bit(&mut cleared_zero, index);
                     }
                     if FAST == 2
                         && let Some(before) = before

@@ -4299,7 +4299,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 std::env::var("BAREMETAL_PARALLEL_REMIRROR_MIN")
                     .ok()
                     .and_then(|v| v.trim().parse::<usize>().ok())
-                    .unwrap_or(128)
+                    .unwrap_or(2048)
             });
             if TILE_SLOTS == 512 && parallel_on && end.saturating_sub(at) >= min_slots {
                 const PARTS: usize = 4;

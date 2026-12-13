@@ -51,17 +51,16 @@ pub(super) fn dispatch_reads_textures_or_typed(d: &Dispatch<'_, Metal>) -> bool 
     !d.heap_access.buffer_only
 }
 
-/// Buffers when TitleBuffers or (!owed tex write && !next wave needs tex/typed inval); else full.
-/// Buffers-only must not clear owed tex-write debt (rmacbox 0b6674c23).
+/// Buffers only when (!owed tex write && !next wave needs tex/typed inval); else full.
+/// On Apple AGX, D3D12 typed buffers use the texture L1 cache (`srt54558 #211`), so even
+/// `TitleBuffers` must include `Textures` whenever the next wave may read textures/typed views.
 pub(super) fn wave_narrow_scope(
-    before: BarrierBefore,
+    _before: BarrierBefore,
     wave_wrote_textures: bool,
     next_wave_reads_textures_or_typed: bool,
 ) -> MTLBarrierScope {
     let full = MTLBarrierScope::Buffers | MTLBarrierScope::Textures;
-    if before == BarrierBefore::TitleBuffers
-        || (!wave_wrote_textures && !next_wave_reads_textures_or_typed)
-    {
+    if !wave_wrote_textures && !next_wave_reads_textures_or_typed {
         MTLBarrierScope::Buffers
     } else {
         full
@@ -219,13 +218,11 @@ mod tests {
         // Owed texture write since the last Textures barrier → keep full scope.
         assert_eq!(wave_narrow_scope(BarrierBefore::Title, true, false), full);
         assert_eq!(wave_narrow_scope(BarrierBefore::Required, true, false), full);
-        // Upcoming wave may read textures/typed buffers → keep full scope.
+        // Upcoming wave may read textures/typed buffers → keep full scope (even for TitleBuffers,
+        // because AGX caches D3D12 typed buffers in texture L1: srt54558 #211).
         assert_eq!(wave_narrow_scope(BarrierBefore::Title, false, true), full);
-        // TitleBuffers still narrows; caller must not clear wave_wrote_textures on Buffers-only.
-        assert_eq!(
-            wave_narrow_scope(BarrierBefore::TitleBuffers, true, true),
-            MTLBarrierScope::Buffers
-        );
+        assert_eq!(wave_narrow_scope(BarrierBefore::TitleBuffers, false, true), full);
+        assert_eq!(wave_narrow_scope(BarrierBefore::TitleBuffers, true, true), full);
     }
 
     #[test]
