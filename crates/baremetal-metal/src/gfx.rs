@@ -1418,6 +1418,7 @@ pub struct RenderPipeline {
     // culling both faces would still run; rasterization-disabled pipelines would keep them.
     cull: Option<MTLCullMode>,
     raster: Raster,
+    conservative: bool,
     /// The pipeline's target has a stencil plane (the pass attaches it too).
     stencil: bool,
     /// Made for no colour and no depth target ([`targetless_samples`]): its draws run in a pass
@@ -1441,6 +1442,7 @@ impl RenderPipeline {
             depth: self.depth.clone(),
             cull: self.cull,
             raster: self.raster,
+            conservative: self.conservative,
             stencil: self.stencil,
             targetless: self.targetless,
             mesh: self.mesh.clone(),
@@ -4364,6 +4366,7 @@ impl RenderPipeline {
             depth: None,
             cull: Some(MTLCullMode::None),
             raster: Raster::default(),
+            conservative: false,
             stencil: false,
             targetless: false,
             mesh: None,
@@ -4711,6 +4714,7 @@ impl Metal {
             depth,
             cull,
             raster: d.raster,
+            conservative: d.raster.conservative,
             stencil: has_stencil,
             // (A mesh pipeline is not given the pass's sample count: it stays a pipeline with targets.)
             targetless: d.mesh.is_none() && d.color.is_empty() && d.depth.is_none(),
@@ -6957,6 +6961,7 @@ impl Metal {
             mode,
             barriers_enabled,
             pass_buffer_only,
+            compute_wave_narrow(),
             batch_gates,
             set_on_queue,
             encode_dedup(),
@@ -7323,6 +7328,10 @@ fn narrow_barriers_mode() -> compute_barriers::Mode {
     })
 }
 
+fn compute_wave_narrow() -> bool {
+    compute_barriers::wave_narrow_enabled()
+}
+
 fn render_encoder_error(rp: &RenderPass<'_, Metal>) -> String {
     let size = |t: &ProtocolObject<dyn MTLTexture>| {
         format!("{}x{} fmt {}", t.width(), t.height(), t.pixelFormat().0)
@@ -7601,6 +7610,80 @@ fn bind_root_render_into(
     }
 }
 
+/// `BAREMETAL_CONSERVATIVE_RASTER`: 0/1/unset off; 2 = 4 corners; 3 = 3×3 without centre; 4+ = 5×5 without centre.
+fn conservative_offsets() -> &'static [(f32, f32)] {
+    static OFFSETS: std::sync::OnceLock<Vec<(f32, f32)>> = std::sync::OnceLock::new();
+    OFFSETS.get_or_init(|| {
+        let n = match std::env::var("BAREMETAL_CONSERVATIVE_RASTER")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+        {
+            Some(2) => 2,
+            Some(3) => 3,
+            Some(4..) => 5,
+            _ => 1,
+        };
+        conservative_grid(n)
+    })
+}
+
+/// `n`×`n` samples over [-0.5, 0.5], excluding the origin (the primary draw).
+fn conservative_grid(n: u32) -> Vec<(f32, f32)> {
+    let steps: Vec<f32> = (0..n)
+        .map(|i| {
+            if n <= 1 {
+                0.0
+            } else {
+                -0.5 + i as f32 / (n - 1) as f32
+            }
+        })
+        .collect();
+    let mut out = Vec::new();
+    for &dy in &steps {
+        for &dx in &steps {
+            if dx != 0.0 || dy != 0.0 {
+                out.push((dx, dy));
+            }
+        }
+    }
+    out
+}
+
+/// `BAREMETAL_CONSERVATIVE_TARGETLESS=1`: also treat targetless pipelines as conservative
+/// (covers guessed pipelines that never saw ConservativeRaster).
+fn conservative_targetless() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_CONSERVATIVE_TARGETLESS").as_deref() == Ok("1"))
+}
+
+fn uses_conservative_emulation(pipeline: &RenderPipeline) -> bool {
+    !conservative_offsets().is_empty()
+        && (pipeline.conservative || (pipeline.targetless && conservative_targetless()))
+}
+
+/// Repeats `emit` at each conservative viewport offset, then restores `base`.
+fn conservative_repeat(
+    e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    sent: &mut SentRender,
+    base: MTLViewport,
+    pipeline: &RenderPipeline,
+    mut emit: impl FnMut(&ProtocolObject<dyn MTLRenderCommandEncoder>, &mut SentRender),
+) {
+    if !uses_conservative_emulation(pipeline) {
+        return;
+    }
+    for &(dx, dy) in conservative_offsets() {
+        let mut shifted = base;
+        shifted.originX = base.originX + dx as f64;
+        shifted.originY = base.originY + dy as f64;
+        e.setViewport(shifted);
+        sent.viewport = Some(shifted);
+        emit(e, sent);
+    }
+    e.setViewport(base);
+    sent.viewport = Some(base);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_render_draws_slice(
     e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
@@ -7797,26 +7880,39 @@ pub(crate) fn encode_render_draws_slice(
                     _ => (&*ab.buf, title as usize - ab.base as usize),
                 }
             });
-            for pass in std::iter::once(None).chain(m.more.iter().map(Some)) {
-                if let Some(state) = pass {
-                    e.setRenderPipelineState(state);
-                    sent.pso = None;
+            let emit_mesh = |e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+                             sent: &mut SentRender,
+                             reset_primary: bool| {
+                if reset_primary {
+                    e.setRenderPipelineState(&d.pipeline.pso);
+                    sent.pso = Some(Retained::as_ptr(&d.pipeline.pso) as *const u8 as usize);
                 }
-                match indirect {
-                    // SAFETY: the caller resolved the complete 12-byte record in this live buffer.
-                    Some((args, at)) => unsafe {
-                        e.drawMeshThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
-                            args, at, m.object_threads, m.threads,
-                        );
-                    },
-                    None => e.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
-                        size3(groups),
-                        m.object_threads,
-                        m.threads,
-                    ),
+                for pass in std::iter::once(None).chain(m.more.iter().map(Some)) {
+                    if let Some(state) = pass {
+                        e.setRenderPipelineState(state);
+                        sent.pso = None;
+                    }
+                    match indirect {
+                        // SAFETY: the caller resolved the complete 12-byte record in this live buffer.
+                        Some((args, at)) => unsafe {
+                            e.drawMeshThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                                args, at, m.object_threads, m.threads,
+                            );
+                        },
+                        None => e.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                            size3(groups),
+                            m.object_threads,
+                            m.threads,
+                        ),
+                    }
+                    frame_time::count(Metric::Draws, 1);
                 }
-                frame_time::count(Metric::Draws, 1);
-            }
+            };
+            emit_mesh(e, &mut sent, false);
+            let reset = !m.more.is_empty();
+            conservative_repeat(e, &mut sent, viewport, d.pipeline, |e, sent| {
+                emit_mesh(e, sent, reset)
+            });
             continue;
         }
         for &(slot, b, title) in &d.vertex_buffers {
@@ -7854,47 +7950,65 @@ pub(crate) fn encode_render_draws_slice(
             };
             // SAFETY: the record is inside the live buffer (the caller resolved it).
             unsafe { e.setVertexBuffer_offset_atIndex(Some(args), at, DRAW_ARGUMENTS) };
-            match (d.call, d.index_buffer) {
-                (DrawCall::Mesh { .. }, _) => unreachable!("mesh handled above"),
-                (DrawCall::Arrays { .. } | DrawCall::Rects | DrawCall::InstancedRect, _) => {
-                    set_index_type(e, &mut sent, 0);
-                    // SAFETY: as above.
-                    unsafe {
-                        e.drawPrimitives_indirectBuffer_indirectBufferOffset(prim, args, at)
-                    };
-                }
-                (DrawCall::Indexed { wide, .. }, Some((b, title))) => {
-                    set_index_type(e, &mut sent, if wide { 2 } else { 1 });
-                    if names(b) {
-                        let r = ProtocolObject::from_ref(&*b.buf);
-                        if sent
-                            .held
-                            .use_changed(r, MTLResourceUsage::Read.0, MTLRenderStages::Vertex.0)
-                        {
-                            e.useResource_usage_stages(
-                                r,
-                                MTLResourceUsage::Read,
-                                MTLRenderStages::Vertex,
-                            );
-                        }
+            let mut emit_indirect = |e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+                                 sent: &mut SentRender|
+             -> Result<(), String> {
+                match (d.call, d.index_buffer) {
+                    (DrawCall::Mesh { .. }, _) => unreachable!("mesh handled above"),
+                    (DrawCall::Arrays { .. } | DrawCall::Rects | DrawCall::InstancedRect, _) => {
+                        set_index_type(e, sent, 0);
+                        // SAFETY: as above.
+                        unsafe {
+                            e.drawPrimitives_indirectBuffer_indirectBufferOffset(prim, args, at)
+                        };
                     }
-                    // SAFETY: both buffers are live; the record's start index counts from `title`.
-                    unsafe {
-                        e.drawIndexedPrimitives_indexType_indexBuffer_indexBufferOffset_indirectBuffer_indirectBufferOffset(
-                            prim,
-                            if wide { MTLIndexType::UInt32 } else { MTLIndexType::UInt16 },
-                            &b.buf,
-                            title as usize - b.base as usize,
-                            args,
-                            at,
-                        )
-                    };
+                    (DrawCall::Indexed { wide, .. }, Some((b, title))) => {
+                        set_index_type(e, sent, if wide { 2 } else { 1 });
+                        if names(b) {
+                            let r = ProtocolObject::from_ref(&*b.buf);
+                            if sent.held.use_changed(
+                                r,
+                                MTLResourceUsage::Read.0,
+                                MTLRenderStages::Vertex.0,
+                            ) {
+                                e.useResource_usage_stages(
+                                    r,
+                                    MTLResourceUsage::Read,
+                                    MTLRenderStages::Vertex,
+                                );
+                            }
+                        }
+                        // SAFETY: both buffers are live; the record's start index counts from `title`.
+                        unsafe {
+                            e.drawIndexedPrimitives_indexType_indexBuffer_indexBufferOffset_indirectBuffer_indirectBufferOffset(
+                                prim,
+                                if wide { MTLIndexType::UInt32 } else { MTLIndexType::UInt16 },
+                                &b.buf,
+                                title as usize - b.base as usize,
+                                args,
+                                at,
+                            )
+                        };
+                    }
+                    (DrawCall::Indexed { .. }, None) => {
+                        return Err("indexed draw without an index buffer".into());
+                    }
                 }
-                (DrawCall::Indexed { .. }, None) => {
-                    return Err("indexed draw without an index buffer".into());
+                frame_time::count(Metric::Draws, 1);
+                Ok(())
+            };
+            emit_indirect(e, &mut sent)?;
+            let mut err = None;
+            conservative_repeat(e, &mut sent, viewport, d.pipeline, |e, sent| {
+                if err.is_none() {
+                    if let Err(e) = emit_indirect(e, sent) {
+                        err = Some(e);
+                    }
                 }
+            });
+            if let Some(e) = err {
+                return Err(e);
             }
-            frame_time::count(Metric::Draws, 1);
             continue;
         }
         let mut dp = [0u32; 5];
@@ -7927,16 +8041,21 @@ pub(crate) fn encode_render_draws_slice(
                 dp[..4].copy_from_slice(&args);
                 ib = 0;
                 set_draw_bytes(e, &mut sent, &dp, ib);
-                // SAFETY: arguments are plain counts.
-                unsafe {
-                    e.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
-                        prim,
-                        first_vertex as usize,
-                        vertex_count as usize,
-                        instance_count as usize,
-                        first_instance as usize,
-                    )
+                let emit_arrays = |e: &ProtocolObject<dyn MTLRenderCommandEncoder>| {
+                    // SAFETY: arguments are plain counts.
+                    unsafe {
+                        e.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                            prim,
+                            first_vertex as usize,
+                            vertex_count as usize,
+                            instance_count as usize,
+                            first_instance as usize,
+                        )
+                    };
+                    frame_time::count(Metric::Draws, 1);
                 };
+                emit_arrays(e);
+                conservative_repeat(e, &mut sent, viewport, d.pipeline, |e, _| emit_arrays(e));
             }
             DrawCall::Rects | DrawCall::InstancedRect => {
                 unreachable!("an indirect-only call, and so empty here")
@@ -7988,22 +8107,26 @@ pub(crate) fn encode_render_draws_slice(
                         );
                     }
                 }
-                // SAFETY: the index buffer is live and holds `index_count` indices at `off`.
-                unsafe {
-                    e.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
-                        prim,
-                        index_count as usize,
-                        if wide { MTLIndexType::UInt32 } else { MTLIndexType::UInt16 },
-                        &b.buf,
-                        off,
-                        instance_count as usize,
-                        base_vertex as isize,
-                        first_instance as usize,
-                    )
+                let emit_indexed = |e: &ProtocolObject<dyn MTLRenderCommandEncoder>| {
+                    // SAFETY: the index buffer is live and holds `index_count` indices at `off`.
+                    unsafe {
+                        e.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
+                            prim,
+                            index_count as usize,
+                            if wide { MTLIndexType::UInt32 } else { MTLIndexType::UInt16 },
+                            &b.buf,
+                            off,
+                            instance_count as usize,
+                            base_vertex as isize,
+                            first_instance as usize,
+                        )
+                    };
+                    frame_time::count(Metric::Draws, 1);
                 };
+                emit_indexed(e);
+                conservative_repeat(e, &mut sent, viewport, d.pipeline, |e, _| emit_indexed(e));
             }
         }
-        frame_time::count(Metric::Draws, 1);
     }
     Ok(())
 }
@@ -8282,6 +8405,35 @@ fn is_depth(f: MTLPixelFormat) -> bool {
         MTLPixelFormat::Depth32Float_Stencil8,
     ]
     .contains(&f)
+}
+
+#[cfg(test)]
+mod conservative_tests {
+    use super::conservative_grid;
+
+    #[test]
+    fn conservative_grid_covers_the_pixel_square() {
+        assert!(conservative_grid(1).is_empty());
+        let two = conservative_grid(2);
+        assert_eq!(two.len(), 4);
+        assert!(
+            two.contains(&(-0.5, -0.5))
+                && two.contains(&(0.5, -0.5))
+                && two.contains(&(-0.5, 0.5))
+                && two.contains(&(0.5, 0.5))
+        );
+        let three = conservative_grid(3);
+        assert_eq!(three.len(), 8);
+        assert!(
+            three.contains(&(-0.5, -0.5))
+                && three.contains(&(0.5, 0.5))
+                && three.contains(&(0.0, 0.5))
+        );
+        assert!(!three.contains(&(0.0, 0.0)));
+        let five = conservative_grid(5);
+        assert_eq!(five.len(), 24);
+        assert!(five.contains(&(-0.25, 0.25)));
+    }
 }
 
 #[cfg(test)]
@@ -8572,6 +8724,7 @@ mod render_target_tests {
             depth,
             cull: Some(MTLCullMode::None),
             raster: Raster::default(),
+            conservative: false,
             stencil: false,
             targetless: false,
             mesh: None,

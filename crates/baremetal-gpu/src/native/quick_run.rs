@@ -384,6 +384,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         writer.write_descriptor(index, &c.entry);
                         false
                     };
+                    heap.clear_cleared_zero(index);
                     if let Some(pages) = &*addresses {
                         pages.write_at(8 * index, &c.address);
                     }
@@ -499,6 +500,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     } else {
                         writer.write_buffer(index, &buffer.buf, buffer.ptr, size);
                     }
+                    heap.clear_cleared_zero(index);
                     if clean {
                         let typed = typed.get_or_insert_with(|| heap.typed_pending.borrow_mut());
                         if typed.has_slot_metadata(index) {
@@ -550,6 +552,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         });
                     if !already_zeroed {
                         tables(index, kind);
+                    }
+                    let no_aux = slot_views
+                        .get(index >> 6)
+                        .is_none_or(|word| word & (1u64 << (index & 63)) == 0);
+                    if zero_nothing && no_aux {
+                        heap.set_cleared_zero(index);
+                    } else {
+                        heap.clear_cleared_zero(index);
                     }
                     if FAST == 2
                         && let Some(before) = before

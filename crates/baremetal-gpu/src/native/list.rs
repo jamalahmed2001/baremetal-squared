@@ -295,6 +295,8 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// maps (`spanned`, `unmapped`, `own_buffers`, `twin_uavs`, `twin_srvs`, `depth_srvs`).
     /// Lets `quick_run_prefix` skip all six BTreeMap removes in a single L1D bit test on 99%+ of slots.
     pub slot_has_views: std::cell::RefCell<Vec<u64>>,
+    /// 1-bit-per-slot: Metal entry known cleared/zero (fresh heaps start all-1).
+    pub cleared_zero: std::cell::RefCell<Vec<u64>>,
     /// With `BAREMETAL_TRACE_HEAP_SET`: the frame (+1; 0: never) each entry was last inside a table a
     /// draw or dispatch bound (diagnostics).
     pub used: std::cell::RefCell<Vec<u32>>,
@@ -661,6 +663,39 @@ impl<B: GraphicsBackend> NativeHeap<B> {
             bits.resize(word + 1, 0);
         }
         bits[word] |= 1u64 << (index & 63);
+    }
+
+    #[inline]
+    pub fn is_cleared_zero(&self, index: usize) -> bool {
+        self.cleared_zero
+            .borrow()
+            .get(index >> 6)
+            .is_some_and(|word| word & (1u64 << (index & 63)) != 0)
+    }
+
+    #[inline]
+    pub fn set_cleared_zero(&self, index: usize) {
+        let mut bits = self.cleared_zero.borrow_mut();
+        let word = index >> 6;
+        if word >= bits.len() {
+            bits.resize(word + 1, 0);
+        }
+        bits[word] |= 1u64 << (index & 63);
+    }
+
+    #[inline]
+    pub fn clear_cleared_zero(&self, index: usize) {
+        if let Some(word) = self.cleared_zero.borrow_mut().get_mut(index >> 6) {
+            *word &= !(1u64 << (index & 63));
+        }
+    }
+
+    #[inline]
+    pub fn slot_has_views(&self, index: usize) -> bool {
+        self.slot_has_views
+            .borrow()
+            .get(index >> 6)
+            .is_some_and(|word| word & (1u64 << (index & 63)) != 0)
     }
 
     /// Entry `index` now shows title texture `resource` (`None`: a buffer or a sampler).

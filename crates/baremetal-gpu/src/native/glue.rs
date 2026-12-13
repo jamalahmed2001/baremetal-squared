@@ -4584,6 +4584,10 @@ fn compile_wait(t: &MetalTitle) -> std::time::Duration {
     const ARCHIVED: std::time::Duration = std::time::Duration::from_millis(20);
     /// The frame last past its budget, and the pipelines put off before that.
     static PAST: Mutex<(u64, u64)> = Mutex::new((0, 0));
+    // BAREMETAL_PIPELINE_WAIT=1: wait like the BVH builder; crash-spent frames still get nothing.
+    if crate::prewarm::pipeline_wait_enabled() && !frame_spent_by_crash() {
+        return crate::prewarm::PIPELINE_WAIT_CAP;
+    }
     let left = frame_left();
     if !left.is_zero() {
         return left;
@@ -5590,6 +5594,10 @@ static RTGI_SOFT_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static RTGI_SOFT_FRAME: AtomicU64 = AtomicU64::new(0);
 static RTGI_SOFT_LAST_PRESENT: AtomicU64 = AtomicU64::new(u64::MAX);
 
+static RTGI_HW_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static RTGI_HW_FRAME: AtomicU64 = AtomicU64::new(0);
+static RTGI_HW_LAST_PRESENT: AtomicU64 = AtomicU64::new(u64::MAX);
+
 /// Default builder-active frames at full rate before cadence can skip (`BAREMETAL_BVH_REFIT_WARMUP`).
 pub(crate) const BVH_REFIT_DEFAULT_WARMUP: u64 = 160;
 /// Full-rate burst when a brand-new `is_builder` pipeline is first seen.
@@ -5789,6 +5797,78 @@ pub(super) fn skip_rtgi_soft_dispatches(pipeline: usize, count: u32) -> bool {
     true
 }
 
+fn note_rtgi_hw_world_frame(present: u64) -> u64 {
+    let last = RTGI_HW_LAST_PRESENT.load(Ordering::Relaxed);
+    if last == present {
+        return RTGI_HW_FRAME.load(Ordering::Relaxed);
+    }
+    match RTGI_HW_LAST_PRESENT.compare_exchange(last, present, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => {
+            if last == u64::MAX {
+                RTGI_HW_FRAME.store(0, Ordering::Relaxed);
+                0
+            } else {
+                RTGI_HW_FRAME.fetch_add(1, Ordering::Relaxed) + 1
+            }
+        }
+        Err(_) => RTGI_HW_FRAME.load(Ordering::Relaxed),
+    }
+}
+
+/// VRT1 translated compute with `uses_hw_rt` (builders/safe-mode shadows never qualify).
+fn pipeline_is_rtgi_hw_diffuse(pipeline: usize) -> bool {
+    if !super::hw_rt::vrt1_mode() {
+        return false;
+    }
+    static CACHE: OnceLock<Mutex<baremetal_core::fast_hash::FxHashMap<usize, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(baremetal_core::fast_hash::FxHashMap::default()));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&hit) = guard.get(&pipeline) {
+            return hit;
+        }
+    }
+    let Some((stages, _)) = crate::pipeline::native_stages(pipeline as This) else {
+        return false;
+    };
+    let hit = stages.iter().any(|(_, sh)| {
+        sh.native_in_memory() && matches!(sh.native(), Ok(h) if h.uses_hw_rt)
+    });
+    // Cache once every stage is translated so cold pipelines can still flip to diffuse later.
+    if stages.iter().all(|(_, sh)| sh.native_in_memory()) {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(pipeline, hit);
+    }
+    hit
+}
+
+/// Opt-in VRT1 diffuse GI half-rate (`BAREMETAL_RTGI_HALF_RATE` / [`super::hw_rt::should_skip_rtgi_frame`]).
+pub(super) fn skip_rtgi_hw_dispatches(pipeline: usize, count: u32) -> bool {
+    if super::hw_rt::rtgi_half_rate() == 0 {
+        return false;
+    }
+    if crate::pipeline::is_builder(pipeline as This) {
+        return false;
+    }
+    if !pipeline_is_rtgi_hw_diffuse(pipeline) {
+        return false;
+    }
+    let frame = note_rtgi_hw_world_frame(PRESENTS.load(Ordering::Relaxed));
+    if !super::hw_rt::should_skip_rtgi_frame(frame, true) {
+        return false;
+    }
+    let prev = RTGI_HW_SKIPPED.fetch_add(u64::from(count), Ordering::Relaxed);
+    let total = prev + u64::from(count);
+    if prev == 0 || total / 1024 > prev / 1024 {
+        tracing::info!(
+            skipped = total,
+            rate = super::hw_rt::rtgi_half_rate(),
+            frame,
+            "VRT1 RTGI half-rate skipped diffuse GI dispatches"
+        );
+    }
+    true
+}
+
 #[inline]
 fn bvh_refit_cadence() -> u32 {
     static CADENCE: OnceLock<u32> = OnceLock::new();
@@ -5856,8 +5936,9 @@ fn skip_bvh_refit_dispatches(pipeline: usize, count: u32) -> bool {
 
 /// Whether a dispatch of `pipeline` is dropped as the builder's: the builder is off
 /// (`BAREMETAL_BVH_BUILDER`), or held back since one of its pipelines was not made ([`builder_made`]);
-/// or by opt-in BVH refit cadence ([`skip_bvh_refit_dispatches`]); or by opt-in soft software-RTGI
-/// half-rate ([`skip_rtgi_soft_dispatches`]).
+/// or by opt-in BVH refit cadence ([`skip_bvh_refit_dispatches`]); or by opt-in VRT1 RTGI
+/// half-rate ([`skip_rtgi_hw_dispatches`]); or by opt-in soft software-RTGI half-rate
+/// ([`skip_rtgi_soft_dispatches`]).
 pub(super) fn skip_builder_dispatches(pipeline: usize, count: u32) -> bool {
     if crate::pipeline::is_builder(pipeline as This) {
         if !super::shaders::builder_runs() || builder_held() {
@@ -5868,6 +5949,9 @@ pub(super) fn skip_builder_dispatches(pipeline: usize, count: u32) -> bool {
             return true;
         }
         return false;
+    }
+    if skip_rtgi_hw_dispatches(pipeline, count) {
+        return true;
     }
     skip_rtgi_soft_dispatches(pipeline, count)
 }
@@ -9401,6 +9485,36 @@ fn non_realize_record_skips_off_heap_deferred_copies_and_prepare_view_locks() {
         ));
     }
     drop(staging);
+}
+
+#[cfg(test)]
+#[test]
+fn rtgi_hw_half_rate_predicate_off_and_non_gi_never_skip() {
+    use super::hw_rt::{parse_rtgi_half_rate, should_skip_rtgi_frame_with};
+    assert_eq!(parse_rtgi_half_rate(None), 0);
+    assert_eq!(parse_rtgi_half_rate(Some("0")), 0);
+    assert_eq!(parse_rtgi_half_rate(Some("1")), 1);
+    assert_eq!(parse_rtgi_half_rate(Some("2")), 2);
+    for frame in 0..8u64 {
+        assert!(
+            !should_skip_rtgi_frame_with(0, frame, true),
+            "rate 0 must never skip frame {frame}"
+        );
+        assert!(
+            !should_skip_rtgi_frame_with(1, frame, false),
+            "non-GI (shadows/reflections) must never skip frame {frame}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rtgi_hw_half_rate_predicate_rate_one_skips_odd_frames() {
+    use super::hw_rt::should_skip_rtgi_frame_with;
+    assert!(!should_skip_rtgi_frame_with(1, 0, true));
+    assert!(should_skip_rtgi_frame_with(1, 1, true));
+    assert!(!should_skip_rtgi_frame_with(1, 2, true));
+    assert!(should_skip_rtgi_frame_with(1, 3, true));
 }
 
 #[cfg(test)]

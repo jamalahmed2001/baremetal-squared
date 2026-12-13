@@ -696,7 +696,9 @@ fn quick_run_matches_ordered_mirrors_on_a_mixed_ring() {
                     assert_eq!(words(a.as_deref().unwrap()), words(b.as_deref().unwrap()));
                 }
             }
-            assert!(want.pending_mirror.borrow().len() >= 100);
+            // Foreign slots on an already-zeroed entry are skipped by `cleared_zero`, leaving the
+            // unmapped `View::Placed` slots (~N/6) in `pending_mirror`.
+            assert!(want.pending_mirror.borrow().len() >= 50);
             assert!(
                 want.mirrored
                     .borrow()
@@ -5253,13 +5255,17 @@ fn foreign_and_empty_records_fast_path_in_classify_changes() {
     let roots = [Some(Root::Table(heap.clone(), 0))];
     let binding = Binding { table_entries: vec![(0, 4)], ..Binding::default() };
     h.remirror_tables(&roots, Some(&binding));
-    assert!(heap.pending_mirror.borrow().contains_key(&1));
+    // Fresh heaps are already cleared: foreign/empty skip without a pending entry.
+    assert!(heap.is_cleared_zero(1));
+    assert!(heap.is_cleared_zero(2));
+    assert!(!heap.pending_mirror.borrow().contains_key(&1));
     assert!(!heap.pending_mirror.borrow().contains_key(&2));
 
     // Overwriting a foreign record with another foreign record leaves zeroed side tables untouched.
     records[1][..3].copy_from_slice(&[0xCAFE_BABE, 1, 2]);
     h.remirror_tables(&roots, Some(&binding));
-    assert_eq!(heap.pending_mirror.borrow().get(&1).map(|p| p.0), Some(record_at(start + 32)));
+    assert!(heap.is_cleared_zero(1));
+    assert!(!heap.pending_mirror.borrow().contains_key(&1));
     let addresses = heap.addresses.borrow();
     // SAFETY: slot 1's 8 dwords were initialized by Pages::new.
     let addr_words = unsafe { std::slice::from_raw_parts(addresses.as_ref().unwrap().ptr().cast::<u32>().add(8), 8) };
@@ -5293,6 +5299,9 @@ fn remirror_fast_reuses_only_cleared_foreign_slots() {
         crate::descriptor::record(start, View::Shader(key, None));
         records[1][0] = 0xaaaa_aaaa;
         records[3][0] = 0xaaaa_aaaa;
+        // Force the foreign path through pending/remirror_fast (not the cleared_zero skip).
+        heap.clear_cleared_zero(1);
+        heap.clear_cleared_zero(3);
 
         let root = [Some(Root::Table(heap.clone(), 0))];
         let binding = Binding { table_entries: vec![(0, 4)], ..Binding::default() };
@@ -5305,6 +5314,8 @@ fn remirror_fast_reuses_only_cleared_foreign_slots() {
 
         records[0].fill(0); // A live view becoming empty still goes through the clear.
         records[1][0] = 0xbbbb_bbbb;
+        // Exercise the legacy pending_mirror reuse path (bypassing cleared_zero).
+        heap.clear_cleared_zero(1);
         // Auxiliary state can outlive a stamp. A foreign slot with such state still needs cleanup.
         records[3][0] = 0xbbbb_bbbb;
         heap.depth_srvs.borrow_mut().insert(3, key);
@@ -5334,6 +5345,63 @@ fn remirror_fast_reuses_only_cleared_foreign_slots() {
         assert!(!heap.pending_mirror.borrow().contains_key(&1));
         crate::descriptor::forget(key);
     }
+}
+
+#[test]
+fn cleared_zero_skips_repeated_foreign_and_empty() {
+    let h = NativeHost::new(Recording::default());
+    let mut records = [[0u32; 8]; 4];
+    let start = records.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+    *heap.addresses.borrow_mut() = Some(Rc::new(Pages::new(&h.backend, 4 * 32).unwrap()));
+    *heap.strides.borrow_mut() = Some(Rc::new(Pages::new(&h.backend, baremetal_shader::emit::HEAP_VIEWS as usize * 8).unwrap()));
+    assert!(heap.is_cleared_zero(1));
+    assert!(heap.is_cleared_zero(2));
+
+    records[1][..3].copy_from_slice(&[0xDEAD_BEEF, 7, 9]);
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    let binding = Binding { table_entries: vec![(0, 4)], ..Binding::default() };
+    let quick_before = h.quick_mirrored.get();
+    h.remirror_tables(&roots, Some(&binding));
+    assert_eq!(h.quick_mirrored.get(), quick_before, "fresh cleared foreign/empty must skip");
+    assert!(heap.is_cleared_zero(1));
+    assert!(heap.is_cleared_zero(2));
+
+    records[1][..3].copy_from_slice(&[0xCAFE_BABE, 1, 2]);
+    let quick_mid = h.quick_mirrored.get();
+    h.remirror_tables(&roots, Some(&binding));
+    assert_eq!(h.quick_mirrored.get(), quick_mid, "repeated foreign must stay skipped");
+    assert!(heap.is_cleared_zero(1));
+}
+
+#[test]
+fn cleared_zero_real_view_clears_bit_and_foreign_overwrite_sets_it() {
+    use crate::descriptor::View;
+
+    let h = NativeHost::new(Recording::default());
+    let mut records = [[0u32; 8]; 4];
+    let start = records.as_mut_ptr() as u64;
+    let heap = h.heap(HeapKind::Resource, start, 4).unwrap();
+    *heap.addresses.borrow_mut() = Some(Rc::new(Pages::new(&h.backend, 4 * 32).unwrap()));
+    *heap.strides.borrow_mut() = Some(Rc::new(Pages::new(&h.backend, baremetal_shader::emit::HEAP_VIEWS as usize * 8).unwrap()));
+    let key = start as usize ^ 0xc1ea;
+    let texture = h.texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
+    h.register_texture(key, &texture);
+    crate::descriptor::record(start + 32, View::Shader(key, None));
+
+    let roots = [Some(Root::Table(heap.clone(), 0))];
+    let binding = Binding { table_entries: vec![(0, 4)], ..Binding::default() };
+    h.remirror_tables(&roots, Some(&binding));
+    assert!(heap.mirrored.borrow().contains_key(&1));
+    assert!(!heap.is_cleared_zero(1), "real view must clear the cleared_zero bit");
+
+    // Overwrite the live view with foreign bytes: must drop the stamp and set the bit again.
+    crate::descriptor::forget(key);
+    records[1].fill(0);
+    records[1][0] = 0xF00D_F00D;
+    h.remirror_tables(&roots, Some(&binding));
+    assert!(!heap.mirrored.borrow().contains_key(&1));
+    assert!(heap.is_cleared_zero(1), "foreign overwrite of a real view must set cleared_zero");
 }
 
 #[test]

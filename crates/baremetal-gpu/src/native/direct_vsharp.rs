@@ -243,6 +243,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if let Some(pages) = addresses { pages.write_at(8 * index, &[0; 8]); }
             if let Some(pages) = strides { Self::write_stride_words(pages, index, 0, 0); }
             heap.title_views.borrow_mut().remove(&index);
+            if !heap.slot_has_views(index) {
+                heap.set_cleared_zero(index);
+            }
             return Some(Self::direct_pool_stamp(record, tail, memory, epoch, true));
         }
         let (addr, size, stride) = vsharp_range(v);
@@ -260,6 +263,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         // SAFETY: caller bounded `index < slot_count <= heap.count` in coherent heap storage.
         unsafe { slots_ptr.add(index).write([gpu_addr, 0, size]) };
+        heap.clear_cleared_zero(index);
         if let Some(pages) = addresses { pages.write_at(8 * index, &[v[0], v[1], v[2], v[3], 0, 0, 0, 0]); }
         if let Some(pages) = strides { Self::write_stride_words(pages, index, stride, 0); }
         // Bindless slots may never appear in a root table. Follow their VA on remaps (#1066).

@@ -37,6 +37,7 @@ static FEED_FLIP_NON_M53: AtomicU64 = AtomicU64::new(0);
 static FEED_REHYD_EMPTY: AtomicU64 = AtomicU64::new(0);
 static FEED_REHYD_GEOMS: AtomicU64 = AtomicU64::new(0);
 static FEED_DIAG_TLAS_COUNT: AtomicU64 = AtomicU64::new(0);
+static FEED_BLAS_REFIT_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 fn diag_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -45,6 +46,60 @@ fn diag_enabled() -> bool {
 static FEED_FLAGS_DIAG: AtomicBool = AtomicBool::new(false);
 
 const MAX_TYPED_IDX_CACHE: usize = 4096;
+
+/// Default feed frames at full rate before `BAREMETAL_METAL_BLAS_REFIT_CADENCE` may skip.
+pub(crate) const METAL_BLAS_REFIT_DEFAULT_WARMUP: u64 = 160;
+
+/// `BAREMETAL_METAL_BLAS_REFIT_CADENCE`: 0/1/unset off; N≥2 → refit existing dynamic BLASes every Nth feed frame after warmup. Brand-new BLASes always build.
+#[inline]
+pub(crate) fn parse_metal_blas_refit_cadence(value: Option<&str>) -> u32 {
+    match value.map(str::trim) {
+        None | Some("") | Some("0") | Some("1") => 0,
+        Some(other) => other.parse::<u32>().ok().filter(|&n| n >= 2).unwrap_or(0),
+    }
+}
+
+#[inline]
+fn metal_blas_refit_cadence() -> u32 {
+    static CADENCE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CADENCE.get_or_init(|| {
+        parse_metal_blas_refit_cadence(
+            std::env::var("BAREMETAL_METAL_BLAS_REFIT_CADENCE")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// Pure Metal BLAS refit-cadence predicate (`cadence` from [`parse_metal_blas_refit_cadence`]).
+#[inline]
+pub(crate) fn should_skip_metal_blas_refit_with(
+    cadence: u32,
+    frame: u64,
+    warmup: u64,
+    is_existing_dynamic: bool,
+) -> bool {
+    if cadence < 2 || !is_existing_dynamic {
+        return false;
+    }
+    if frame < warmup {
+        return false;
+    }
+    (frame - warmup) % u64::from(cadence) != 0
+}
+
+fn note_skipped_metal_blas_refit(cadence: u32, frame: u64) {
+    let prev = FEED_BLAS_REFIT_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    let total = prev + 1;
+    if prev == 0 || total / 1024 > prev / 1024 {
+        tracing::info!(
+            skipped = total,
+            cadence,
+            frame,
+            "metal BLAS refit cadence skipped refits"
+        );
+    }
+}
 
 /// Cached `max_idx + 1` for typed U16/U32 index buffers so `vf6_scan` never culls
 /// valid Xbox triangles whose index reaches past the pool-bucket `VertexCount`.
@@ -197,6 +252,7 @@ fn maybe_log_feed(host: &MetalHost, _drained_instances: u64) {
     let rehyd_empty = FEED_REHYD_EMPTY.load(Ordering::Relaxed);
     let rehyd_geoms = FEED_REHYD_GEOMS.load(Ordering::Relaxed);
     let blas_refitted = host.backend.hw_rt_blas_refitted();
+    let blas_refit_skipped = FEED_BLAS_REFIT_SKIPPED.load(Ordering::Relaxed);
     tracing::info!(
         frame,
         blas_live,
@@ -207,6 +263,7 @@ fn maybe_log_feed(host: &MetalHost, _drained_instances: u64) {
         missed_blas = missed,
         blas_deduped,
         blas_refitted,
+        blas_refit_skipped,
         blas_recorded = blas_rec,
         tlas_recorded = tlas_rec,
         allow_update,
@@ -226,7 +283,7 @@ fn maybe_log_feed(host: &MetalHost, _drained_instances: u64) {
         flip_non_m53,
         rehyd_empty,
         rehyd_geoms,
-        "hw_rt: feed frame={frame} blas_live={blas_live} tlas_live={tlas_live} tlas_instances={tlas_instances} tlas_max_instances={tlas_max_instances} blas_aliases={blas_aliases} missed_blas={missed} blas_deduped={blas_deduped} blas_refitted={blas_refitted} allow_update={allow_update} perform_update={perform_update} vrt1_skipped_bounds={vrt1_skipped_bounds} vrt1_copies={vrt1_copies} decode_q16={decode_q16} decode_m53={decode_m53} decode_err={decode_err} postbuild={postbuild} transform_geoms={transform_geoms} empty_geoms={empty_geoms} q16_typed_idx={q16_typed_idx} past_vtx={past_vtx} tlas_trunc={tlas_trunc} blas_trunc={blas_trunc} flip_non_m53={flip_non_m53} rehyd_empty={rehyd_empty} rehyd_geoms={rehyd_geoms}"
+        "hw_rt: feed frame={frame} blas_live={blas_live} tlas_live={tlas_live} tlas_instances={tlas_instances} tlas_max_instances={tlas_max_instances} blas_aliases={blas_aliases} missed_blas={missed} blas_deduped={blas_deduped} blas_refitted={blas_refitted} blas_refit_skipped={blas_refit_skipped} allow_update={allow_update} perform_update={perform_update} vrt1_skipped_bounds={vrt1_skipped_bounds} vrt1_copies={vrt1_copies} decode_q16={decode_q16} decode_m53={decode_m53} decode_err={decode_err} postbuild={postbuild} transform_geoms={transform_geoms} empty_geoms={empty_geoms} q16_typed_idx={q16_typed_idx} past_vtx={past_vtx} tlas_trunc={tlas_trunc} blas_trunc={blas_trunc} flip_non_m53={flip_non_m53} rehyd_empty={rehyd_empty} rehyd_geoms={rehyd_geoms}"
     );
 }
 
@@ -524,6 +581,31 @@ fn feed_blas(host: &MetalHost, build: &HwRtBlasBuild) -> Result<(), ()> {
         }
         write_postbuild(host, &build.postbuild, false, build.geometries.len() as u32);
         return Ok(());
+    }
+    // Opt-in: skip existing PERFORM_UPDATE refits on cadence; brand-new BLASes always build.
+    let cadence = metal_blas_refit_cadence();
+    if cadence >= 2 {
+        let existing = host.backend.hw_rt_has_blas(build.dest_va);
+        let is_existing_dynamic = existing && is_update;
+        let frame = FEED_FRAMES.load(Ordering::Relaxed);
+        if should_skip_metal_blas_refit_with(
+            cadence,
+            frame,
+            METAL_BLAS_REFIT_DEFAULT_WARMUP,
+            is_existing_dynamic,
+        ) {
+            note_skipped_metal_blas_refit(cadence, frame);
+            if hw_rt::vrt1_mode() {
+                let flags: Vec<u8> = build
+                    .geometries
+                    .iter()
+                    .map(|g| (g.flags & 0xff) as u8)
+                    .collect();
+                publish_vrt1_blas(host, build.dest_va, &flags);
+            }
+            write_postbuild(host, &build.postbuild, false, build.geometries.len() as u32);
+            return Ok(());
+        }
     }
     let mut resolved = Vec::with_capacity(build.geometries.len());
     let mut non_empty = 0usize;
@@ -908,5 +990,62 @@ fn live_instance(i: &HwRtInstance) -> LiveInstance {
         contribution: i.contribution,
         flags: i.flags,
         blas_va: i.blas_va,
+    }
+}
+
+#[cfg(test)]
+mod metal_blas_refit_cadence_tests {
+    use super::{
+        parse_metal_blas_refit_cadence, should_skip_metal_blas_refit_with,
+        METAL_BLAS_REFIT_DEFAULT_WARMUP,
+    };
+
+    #[test]
+    fn cadence_zero_or_one_never_skips() {
+        assert_eq!(parse_metal_blas_refit_cadence(None), 0);
+        assert_eq!(parse_metal_blas_refit_cadence(Some("")), 0);
+        assert_eq!(parse_metal_blas_refit_cadence(Some("0")), 0);
+        assert_eq!(parse_metal_blas_refit_cadence(Some("1")), 0);
+        assert_eq!(parse_metal_blas_refit_cadence(Some("2")), 2);
+        let warmup = METAL_BLAS_REFIT_DEFAULT_WARMUP;
+        for frame in [0, warmup, warmup + 1, 999] {
+            assert!(
+                !should_skip_metal_blas_refit_with(0, frame, warmup, true),
+                "cadence 0 must never skip frame {frame}"
+            );
+            assert!(
+                !should_skip_metal_blas_refit_with(1, frame, warmup, true),
+                "cadence 1 must never skip frame {frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn cadence_two_skips_odd_frames_after_warmup() {
+        let warmup = METAL_BLAS_REFIT_DEFAULT_WARMUP;
+        let cadence = 2u32;
+        for frame in 0..warmup {
+            assert!(
+                !should_skip_metal_blas_refit_with(cadence, frame, warmup, true),
+                "warmup frame {frame} must refit"
+            );
+        }
+        // After warmup: even offsets run, odd offsets skip.
+        assert!(!should_skip_metal_blas_refit_with(cadence, 160, warmup, true));
+        assert!(should_skip_metal_blas_refit_with(cadence, 161, warmup, true));
+        assert!(!should_skip_metal_blas_refit_with(cadence, 162, warmup, true));
+        assert!(should_skip_metal_blas_refit_with(cadence, 163, warmup, true));
+    }
+
+    #[test]
+    fn brand_new_blas_never_skips() {
+        let warmup = METAL_BLAS_REFIT_DEFAULT_WARMUP;
+        let cadence = 2u32;
+        for frame in [0, warmup, warmup + 1, warmup + 7, 999] {
+            assert!(
+                !should_skip_metal_blas_refit_with(cadence, frame, warmup, false),
+                "new BLAS must always build at frame {frame}"
+            );
+        }
     }
 }

@@ -39,6 +39,35 @@ pub fn track_compute_hazards() -> bool {
     frame_time::enabled() || exact_hazard_mode() != DependencyMode::Off
 }
 
+/// `BAREMETAL_COMPUTE_WAVE_NARROW=1`: per-wave barrier narrowing (default off).
+pub(super) fn wave_narrow_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_COMPUTE_WAVE_NARROW").as_deref() == Ok("1"))
+}
+
+/// No typed-buffer flag on `HeapAccess`/`Pipeline`; `!buffer_only` is the sound proxy.
+#[inline]
+pub(super) fn dispatch_reads_textures_or_typed(d: &Dispatch<'_, Metal>) -> bool {
+    !d.heap_access.buffer_only
+}
+
+/// Buffers when TitleBuffers or (!owed tex write && !next wave needs tex/typed inval); else full.
+/// Buffers-only must not clear owed tex-write debt (rmacbox 0b6674c23).
+pub(super) fn wave_narrow_scope(
+    before: BarrierBefore,
+    wave_wrote_textures: bool,
+    next_wave_reads_textures_or_typed: bool,
+) -> MTLBarrierScope {
+    let full = MTLBarrierScope::Buffers | MTLBarrierScope::Textures;
+    if before == BarrierBefore::TitleBuffers
+        || (!wave_wrote_textures && !next_wave_reads_textures_or_typed)
+    {
+        MTLBarrierScope::Buffers
+    } else {
+        full
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Mode {
     Off,
@@ -168,5 +197,49 @@ mod tests {
         assert_eq!(verify.scope, full);
         assert!(verify.verify_diff);
         assert!(!scope(Mode::Verify, false).verify_diff);
+    }
+
+    #[test]
+    fn wave_narrow_buffer_only_wave_emits_buffers() {
+        let scope = wave_narrow_scope(BarrierBefore::Title, false, false);
+        assert_eq!(scope, MTLBarrierScope::Buffers);
+        assert_eq!(
+            wave_narrow_scope(BarrierBefore::Required, false, false),
+            MTLBarrierScope::Buffers
+        );
+        assert_eq!(
+            wave_narrow_scope(BarrierBefore::TitleBuffers, false, false),
+            MTLBarrierScope::Buffers
+        );
+    }
+
+    #[test]
+    fn wave_narrow_texture_writing_wave_emits_buffers_and_textures() {
+        let full = MTLBarrierScope::Buffers | MTLBarrierScope::Textures;
+        // Owed texture write since the last Textures barrier → keep full scope.
+        assert_eq!(wave_narrow_scope(BarrierBefore::Title, true, false), full);
+        assert_eq!(wave_narrow_scope(BarrierBefore::Required, true, false), full);
+        // Upcoming wave may read textures/typed buffers → keep full scope.
+        assert_eq!(wave_narrow_scope(BarrierBefore::Title, false, true), full);
+        // TitleBuffers still narrows; caller must not clear wave_wrote_textures on Buffers-only.
+        assert_eq!(
+            wave_narrow_scope(BarrierBefore::TitleBuffers, true, true),
+            MTLBarrierScope::Buffers
+        );
+    }
+
+    #[test]
+    fn wave_narrow_buffer_only_after_texture_barrier_emits_buffers() {
+        // After a Textures barrier the owed write is cleared; a later buffer-only wave narrows.
+        let mut wave_wrote_textures = true;
+        let full = wave_narrow_scope(BarrierBefore::Title, wave_wrote_textures, false);
+        assert_eq!(full, MTLBarrierScope::Buffers | MTLBarrierScope::Textures);
+        if full.contains(MTLBarrierScope::Textures) {
+            wave_wrote_textures = false;
+        }
+        assert_eq!(
+            wave_narrow_scope(BarrierBefore::Required, wave_wrote_textures, false),
+            MTLBarrierScope::Buffers
+        );
     }
 }

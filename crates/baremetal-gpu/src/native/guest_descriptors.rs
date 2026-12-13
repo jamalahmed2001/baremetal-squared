@@ -708,6 +708,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if let Some(pages) = &*heap.strides.borrow() {
             Self::write_stride_words(pages, index, 0, 0);
         }
+        heap.set_cleared_zero(index);
     }
 
     pub(super) fn forget_guest_stamps(&self, heap: &NativeHeap<B>, indices: &[usize]) {
@@ -1421,11 +1422,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         if let Ok(view) = self.resolve_view(addr, u64::from(size_u32)) {
             self.backend.write_buffer(&heap.heap, index, &view.buf, view.ptr, size_u32);
+            heap.clear_cleared_zero(index);
             heap.mark_mirrored(index, self.quick_stamp(record, memory, epoch, None));
         } else if addr != 0 && size != 0 {
             // A bindless slot may only be rediscovered when the missing VA is mapped (#1066).
             heap.title_views.borrow_mut().insert(index, (addr, size, None));
             self.backend.clear_entry(&heap.heap, index);
+            if !heap.slot_has_views(index) {
+                heap.set_cleared_zero(index);
+            }
         } else {
             self.clear_guest_entry(heap, index);
             return;
@@ -1512,6 +1517,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let mut cache = self.direct_typed_cache.borrow_mut();
                 if let Some((entry, typed)) = cache.get(cache_key, memory) {
                     self.backend.write_descriptor(&heap.heap, index, entry);
+                    heap.clear_cleared_zero(index);
                     heap.shows_own(index, None);
                     self.typed_views.set(self.typed_views.get() + u64::from(*typed));
                     hit = true;
@@ -1536,6 +1542,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     format,
                     writable,
                 );
+                heap.clear_cleared_zero(index);
                 heap.shows_own(index, own_key);
                 self.typed_views.set(self.typed_views.get() + u64::from(typed));
                 if self.cache_mirrors && own_key.is_none() {

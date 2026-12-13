@@ -1825,6 +1825,21 @@ const MIN_ALPHA_ATLAS: usize = 256 << 10;
 /// submission (#229, a guess: up to four 4 MiB atlases or sixteen smaller ones).
 const MAX_GLYPH_PROBES: usize = 16;
 const GLYPH_PROBE_BUDGET: usize = 16 << 20;
+/// `BAREMETAL_PROBE_BUDGET_US`: override `PROBE_BUDGET` in microseconds (default 400 us).
+/// Raising this (e.g. 2000 us) drains newly streamed blank character/world textures ~5x faster
+/// under `BAREMETAL_PROBE_ONCE_A_FRAME=1` without paying per-submission probe overhead.
+fn probe_budget() -> std::time::Duration {
+    static BUDGET: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("BAREMETAL_PROBE_BUDGET_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&us| us > 0)
+            .map(|us| std::time::Duration::from_micros(us.clamp(100, 20_000)))
+            .unwrap_or(PROBE_BUDGET)
+    })
+}
+
 /// Time one submission spends probing hot textures, and again blank ones. Native arm64 probes
 /// `MIN_SYNC_HOT` (32) hot and blank textures plus all glyph caches well within 400 us, while
 /// the background scanner thread continues to watch the rest off the host lock.
@@ -3900,7 +3915,7 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     /// The textures a submission must read: those not uploaded yet, and those the scanner or
     /// the probes of hot and blank textures found changed.
     pub(super) fn sync_jobs(&mut self) -> Vec<Job> {
-        self.sync_jobs_within(Some(PROBE_BUDGET))
+        self.sync_jobs_within(Some(probe_budget()))
     }
 
     /// Per-round probe time left in `frame` (`BAREMETAL_PROBE_PER_FRAME=1`: two rounds share

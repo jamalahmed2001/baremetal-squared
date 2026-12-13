@@ -975,6 +975,13 @@ pub(super) fn is_freelist_slot(record: &[u8; 12], heap_count: usize) -> bool {
     tag == u32::MAX || (tag as usize) < heap_count
 }
 
+/// `BAREMETAL_CLEARED_ZERO_SKIP` (on unless `0`): skip remirroring already-cleared foreign/empty slots.
+#[inline]
+fn cleared_zero_skip_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_CLEARED_ZERO_SKIP").as_deref() != Ok("0"))
+}
+
 /// Packed bitflags for [`MirrorStamp`]; bit 0 is always 1 so `NonZeroU8` gives `Option<MirrorStamp>`
 /// a zero-byte niche (`size_of::<Option<MirrorStamp>>() == 48` vs 88 previously).
 const STAMP_PRESENT: u8 = 1 << 0;
@@ -2975,6 +2982,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             depth_srvs: RefCell::new(super::entries::Entries::new(count, false)),
             twin_index: Default::default(),
             slot_has_views: RefCell::new(vec![0; count.div_ceil(64)]),
+            // Fresh Metal heaps are zeroed, so every slot starts known-cleared.
+            cleared_zero: RefCell::new(vec![u64::MAX; count.div_ceil(64)]),
             used: Default::default(),
             typed_pending: RefCell::new(super::list::PendingTyped::new(
                 self.descriptor_batch != descriptor_batch::Mode::Off,
@@ -4089,6 +4098,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
             #[cfg(not(target_os = "macos"))]
             let direct_guest = false;
             let has_stamp = stamps.get(index);
+            let non_view = record[..4] != view_tag;
+            if has_stamp.is_none()
+                && non_view
+                && !direct_guest
+                && !cleared_guest
+                && cleared_zero_skip_enabled()
+                && heap.is_cleared_zero(index)
+                && !heap.slot_has_views(index)
+            {
+                continue;
+            }
             let current = if direct_guest {
                 false
             } else {
@@ -4105,7 +4125,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             // Empty/foreign non-`VVIE` slots never depend on pool memory or resource epochs once
             // already recorded in `pending_mirror` with no live stamp.
-            let non_view = record[..4] != view_tag;
             let already_pending = if !has_pending || direct_guest || cleared_guest {
                 false
             } else if non_view && has_stamp.is_none() {
@@ -4271,30 +4290,36 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let parallel_on = *ON.get_or_init(|| std::env::var("BAREMETAL_PARALLEL_REMIRROR").as_deref() != Ok("0"));
             if TILE_SLOTS == 512 && parallel_on && end.saturating_sub(at) >= 256 {
                 const PARTS: usize = 4;
+                let cleared_zero = heap.cleared_zero.borrow();
+                let cz_skip = cleared_zero_skip_enabled();
                 struct FilterCtx {
                     mirrored: *const super::entries::Entries<MirrorStamp>,
                     pending: *const super::entries::Entries<([u8; 12], u64, u64)>,
                     slot_views: *const [u64],
+                    cleared_zero: *const [u64],
                     guest: *const guest_descriptors::GuestHeap,
                     heap_start: u64,
                     heap_count: usize,
                     has_pending: bool,
+                    cz_skip: bool,
                     deps: table_clean::Dependencies,
                     view_tag: [u8; 4],
                 }
                 // SAFETY: workers only perform immutable reads on `mirrored`, `pending`, `slot_views`,
-                // `guest`, and volatile reads on live readable heap memory while the caller joins them
-                // inside `textures::helpers::run` before mutating any state.
+                // `cleared_zero`, `guest`, and volatile reads on live readable heap memory while the
+                // caller joins them inside `textures::helpers::run` before mutating any state.
                 unsafe impl Sync for FilterCtx {}
 
                 let ctx = FilterCtx {
                     mirrored: &*mirrored,
                     pending: &*pending,
                     slot_views: &slot_views[..],
+                    cleared_zero: &cleared_zero[..],
                     guest: &*guest_state,
                     heap_start: heap.start,
                     heap_count: heap.count,
                     has_pending,
+                    cz_skip,
                     deps: dependencies,
                     view_tag,
                 };
@@ -4327,11 +4352,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             continue;
                         }
                         // SAFETY: each `p` is claimed at most once; `ctx` targets stay immutable until join.
-                        let (mirrored_ref, pending_ref, sv_ref, guest_ref, dst) = unsafe {
+                        let (mirrored_ref, pending_ref, sv_ref, cz_ref, guest_ref, dst) = unsafe {
                             (
                                 &*ctx.mirrored,
                                 &*ctx.pending,
                                 &*ctx.slot_views,
+                                &*ctx.cleared_zero,
                                 &*ctx.guest,
                                 &mut *(*out_ptr.0)[p].get(),
                             )
@@ -4361,6 +4387,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             continue;
                         }
                         let has_stamp = cur.get(index);
+                        let non_view = record[..4] != ctx.view_tag;
+                        if has_stamp.is_none()
+                            && non_view
+                            && ctx.cz_skip
+                            && cz_ref
+                                .get(index >> 6)
+                                .is_some_and(|w| w & (1u64 << (index & 63)) != 0)
+                            && sv_ref
+                                .get(index >> 6)
+                                .is_none_or(|w| w & (1u64 << (index & 63)) == 0)
+                        {
+                            continue;
+                        }
                         let unchanged = match has_stamp {
                             Some(stamp) => {
                                 same_record(&stamp.record, &record)
@@ -4377,7 +4416,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         if unchanged {
                             continue;
                         }
-                        let non_view = record[..4] != ctx.view_tag;
                         let already_pending = if !ctx.has_pending {
                             false
                         } else if non_view && has_stamp.is_none() {
@@ -4488,6 +4526,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
             #[cfg(not(target_os = "macos"))]
             let direct_guest = false;
             let has_stamp = stamps.get(index);
+            let non_view = record[..4] != view_tag;
+            if has_stamp.is_none()
+                && non_view
+                && !direct_guest
+                && !cleared_guest
+                && cleared_zero_skip_enabled()
+                && heap.is_cleared_zero(index)
+                && slot_views
+                    .get(index >> 6)
+                    .is_none_or(|word| word & (1u64 << (index & 63)) == 0)
+            {
+                return;
+            }
             let current = if direct_guest {
                 false
             } else {
@@ -4506,7 +4557,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if current {
                 return;
             }
-            let non_view = record[..4] != view_tag;
             let mut verify_foreign = false;
             let already_pending = if !has_pending || direct_guest || cleared_guest {
                 false
@@ -4677,6 +4727,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn mirror_quick(&self, heap: &NativeHeap<B>, index: usize, record: [u8; 12], quick: Quick, memory: u64, epoch: u64) -> Option<Result<bool, String>> {
         self.mirror_quick_with(heap, index, quick, (record, memory, epoch), |entry| {
             self.backend.write_buffer(&heap.heap, entry.index, &entry.buffer, entry.address, entry.size);
+            heap.clear_cleared_zero(entry.index);
         })
     }
 
@@ -4715,6 +4766,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 Self::forget_entry(heap, index);
                 tables(words);
+                if matches!(kind, Nothing::Empty | Nothing::Foreign) && !heap.slot_has_views(index) {
+                    heap.set_cleared_zero(index);
+                } else {
+                    heap.clear_cleared_zero(index);
+                }
                 self.count_quick(record, Some(kind), false);
                 Some(Ok(false))
             }
@@ -4734,6 +4790,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     Some(entry) => self.backend.write_buffer_words(&heap.heap, index, &buf, entry, size),
                     None => write(BufferEntry { index, buffer: buf, address: ptr, size }),
                 }
+                heap.clear_cleared_zero(index);
                 if !skip_cleanup {
                     heap.typed_pending.borrow_mut().set(index, false, false);
                     heap.shows(index, None);
@@ -4893,7 +4950,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             mirror_cache::Miss::Uncacheable
         } else {
             match self.cached_mirror(heap, index, record, memory, epoch, promote_typed) {
-                Ok(()) => return Ok(true),
+                Ok(()) => {
+                    heap.clear_cleared_zero(index);
+                    return Ok(true);
+                }
                 Err(reason) => reason,
             }
         };
@@ -4924,9 +4984,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
             sampler_words.write_at(4 * index, &Self::sampler_word_entry(view.as_ref()));
         }
         let Some(view) = view else {
+            if matches!(nothing, Nothing::Empty | Nothing::Foreign) && !heap.slot_has_views(index) {
+                heap.set_cleared_zero(index);
+            } else {
+                heap.clear_cleared_zero(index);
+            }
             let _miss = self.miss_counter(miss, None, None, nothing);
             return Ok(false);
         };
+        heap.clear_cleared_zero(index);
         let mut stamp = self.stamp_of(record, memory, epoch, &view);
         let resources = self.resources.borrow();
         let decoded = decode(&view, &resources);
@@ -4958,6 +5024,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 // No typed view over the null view: one pending from the entry's last record goes.
                 heap.typed_pending.borrow_mut().set(index, false, false);
                 heap.shows(index, None);
+                heap.clear_cleared_zero(index);
             }
             Decoded::Buffer { addr, size } => {
                 // Resolve through pool pointers (including stitched spans) first, as on the
@@ -5038,11 +5105,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             ),
                         );
                         heap.shows(index, None);
+                        heap.clear_cleared_zero(index);
                         return Err(e.into());
                     }
                 };
                 self.backend
                     .write_buffer(&heap.heap, index, &buf, ptr, size);
+                heap.clear_cleared_zero(index);
                 let typed_info = typed_buffer(&view, &resources);
                 if super::descriptors::tracing_formats() {
                     super::descriptors::note_untyped(heap.start, index, &view, typed_info.is_some());
@@ -5080,6 +5149,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         heap.typed_pending.borrow_mut().set(index, false, false);
                         heap.pending_mirror.borrow_mut().remove(&index);
                         heap.mirrored.borrow_mut().insert(index, stamp);
+                        heap.clear_cleared_zero(index);
                         return Ok(true);
                     }
                     // An evicted texture: made again at the next submission, which writes this
@@ -5089,6 +5159,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         self.wanted.borrow_mut().push(resource);
                         self.backend.clear_entry(&heap.heap, index);
                         heap.shows(index, None);
+                        heap.clear_cleared_zero(index);
                     }
                     // A view of no resource (D3D12's null descriptor): reads 0 and sizes 0, as the
                     // zeroed entry does, not as the view shown there before.
@@ -5099,6 +5170,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         heap.typed_pending.borrow_mut().set(index, false, false);
                         heap.pending_mirror.borrow_mut().remove(&index);
                         heap.mirrored.borrow_mut().insert(index, stamp);
+                        heap.clear_cleared_zero(index);
                         return Ok(true);
                     }
                     return Ok(false);
@@ -5148,6 +5220,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     _ => self.backend.write_texture(&heap.heap, index, tex, min_lod),
                 }
+                heap.clear_cleared_zero(index);
                 heap.typed_pending.borrow_mut().set(index, false, false);
                 heap.shows(index, Some(resource));
             }
@@ -5155,6 +5228,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 stamp.set_memory_independent();
                 let s = self.backend.create_sampler(&desc)?;
                 self.backend.write_sampler(&heap.heap, index, &s, lod_bias);
+                heap.clear_cleared_zero(index);
                 heap.typed_pending.borrow_mut().set(index, false, false);
                 heap.shows(index, None);
             }
@@ -5554,7 +5628,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     Ok(false) => {
                         if trace { causes.put_off += 1; }
-                        if record != [0; 12] && is_freelist_slot(&record, h.count) {
+                        if record == [0; 12] || is_freelist_slot(&record, h.count) {
                             h.pending_mirror.borrow_mut().remove(&index);
                         } else {
                             h.pending_mirror
@@ -5654,7 +5728,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         .borrow()
                         .get(&index)
                         .is_some_and(|(prev, _, _)| same_record(prev, &record));
+                let non_view_cleared_zero = record[..4] != view_tag
+                    && !has_stamp
+                    && !guest_descriptors::direct_record(&record)
+                    && cleared_zero_skip_enabled()
+                    && h.is_cleared_zero(index)
+                    && !h.slot_has_views(index);
                 if ((record == [0; 12] || is_freelist_slot(&record, h.count)) && !has_stamp)
+                    || non_view_cleared_zero
                     || self.mirror_current(h, index, record, pool_gen, res_gen)
                     || non_view_pending
                     || !guest_descriptors::direct_record(&record)
@@ -5811,6 +5892,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     format,
                     writable,
                 );
+                h.clear_cleared_zero(index);
                 h.shows_own(index, own_key);
                 self.typed_views.set(self.typed_views.get() + u64::from(typed));
                 if own_key.is_none() {
@@ -6553,6 +6635,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             depth_srvs: RefCell::new(super::entries::Entries::new(0, self.dense_entries)),
             twin_index: Default::default(),
             slot_has_views: RefCell::default(),
+            cleared_zero: RefCell::default(),
             used: Default::default(),
             typed_pending: Default::default(),
             records: Cell::new(super::list::Records::Title(None)),

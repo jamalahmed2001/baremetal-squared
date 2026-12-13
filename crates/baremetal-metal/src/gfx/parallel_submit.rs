@@ -932,6 +932,7 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
     mode: compute_barriers::Mode,
     barriers_enabled: bool,
     pass_buffer_only: bool,
+    wave_narrow: bool,
     batch_gates: bool,
     set_on_queue: bool,
     dedup: bool,
@@ -952,15 +953,33 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
     let mut bound_static: Option<usize> = None;
     let mut held = Held::new(dedup);
     let mut last_heaps = None;
+    let mut wave_wrote_textures = false;
     for (idx, &(d, before)) in active.iter().enumerate() {
         let barrier_before = before.is_set();
         let buffer_only_synth = planned.buffer_only_synthetic[idx];
-        let narrow_override = barrier_before
+        let mut wave_narrow_scope = None;
+        let narrow_override = !wave_narrow
+            && barrier_before
             && barriers_enabled
             && buffer_only_synth
             && !pass_buffer_only
             && !matches!(mode, compute_barriers::Mode::Off);
-        if narrow_override {
+        if wave_narrow && barriers_enabled && barrier_before {
+            let mut end = idx + 1;
+            while end < active.len() && !active[end].1.is_set() {
+                end += 1;
+            }
+            let next_reads = active[idx..end]
+                .iter()
+                .any(|(w, _)| compute_barriers::dispatch_reads_textures_or_typed(w));
+            let scope =
+                compute_barriers::wave_narrow_scope(before, wave_wrote_textures, next_reads);
+            e.memoryBarrierWithScope(scope);
+            if scope.contains(MTLBarrierScope::Textures) {
+                wave_wrote_textures = false;
+            }
+            wave_narrow_scope = Some(scope);
+        } else if narrow_override {
             if let Some((scope, _)) = Metal::compute_barrier_scope(
                 mode,
                 barriers_enabled,
@@ -970,7 +989,7 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
             ) {
                 e.memoryBarrierWithScope(scope);
             }
-        } else {
+        } else if !(wave_narrow && barriers_enabled) {
             barriers.encode(e, barrier_before);
         }
         let pso_key = Retained::as_ptr(&d.pipeline.0) as *const u8 as usize;
@@ -1059,7 +1078,21 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
                 size(d.threads_per_group),
             ),
         }
-        if narrow_override {
+        if wave_narrow {
+            wave_wrote_textures |= d.heap_access.writes_textures;
+        }
+        if let Some(scope) = wave_narrow_scope {
+            if frame_time::enabled() {
+                frame_time::count(Metric::Dispatches, 1);
+                frame_time::count(Metric::ComputeDispatches, 1);
+                let metric = if scope.contains(MTLBarrierScope::Textures) {
+                    Metric::ComputeBarriersFull
+                } else {
+                    Metric::ComputeBarriersBuffers
+                };
+                frame_time::count(metric, 1);
+            }
+        } else if narrow_override {
             if frame_time::enabled()
                 && let Some((scope, verify_diff)) = Metal::compute_barrier_scope(
                     mode,
@@ -1080,6 +1113,11 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
                 if verify_diff {
                     frame_time::count(Metric::ComputeBarriersVerifyDiff, 1);
                 }
+            }
+        } else if wave_narrow && barriers_enabled {
+            if frame_time::enabled() {
+                frame_time::count(Metric::Dispatches, 1);
+                frame_time::count(Metric::ComputeDispatches, 1);
             }
         } else {
             barriers.record_dispatch(barrier_before);
@@ -1134,6 +1172,7 @@ fn encode_compute_planned_worker(
         shared.narrow_mode,
         barriers_enabled,
         pass_buffer_only,
+        compute_barriers::wave_narrow_enabled(),
         shared.batch_gates,
         shared.set_on_queue,
         shared.dedup,

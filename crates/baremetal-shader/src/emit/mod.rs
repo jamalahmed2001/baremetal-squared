@@ -368,6 +368,7 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_BITCODE_OPT",
     "BAREMETAL_F16_PACKED",
     "BAREMETAL_CVT_LEAN",
+    "BAREMETAL_VRT1_FLIP_FACING",
 ];
 
 /// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the

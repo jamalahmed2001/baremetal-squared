@@ -102,6 +102,7 @@ pub struct Graphics {
     front_ccw: bool,
     bias: (i32, f32, f32),
     depth_clip: bool,
+    conservative: bool,
     depth_enable: bool,
     depth_write: bool,
     depth_func: u32,
@@ -144,6 +145,7 @@ impl Default for Graphics {
             front_ccw: false,
             bias: (0, 0.0, 0.0),
             depth_clip: true,
+            conservative: false,
             depth_enable: true,
             depth_write: true,
             depth_func: 2,
@@ -211,6 +213,7 @@ impl Graphics {
                         f32::from_bits(word(data, 20)),
                     );
                     self.depth_clip = word(data, 24) != 0;
+                    self.conservative = word(data, 40) != 0;
                 }
                 // D3D12_DEPTH_STENCIL_DESC, and its DESC1 (the same up to the depth bounds).
                 11 | 21 => {
@@ -367,6 +370,16 @@ impl Graphics {
         let mask = reg(0x4);
         for (t, b) in g.blend.iter_mut().enumerate() {
             b.mask = (mask >> (4 * t) & 0xf) as u8;
+        }
+        // PA_CL_CLIP_CNTL sits one dword before PA_SU_SC_MODE_CNTL (at - 13):
+        // ZCLIP_NEAR_DISABLE (bit 26) and ZCLIP_FAR_DISABLE (bit 27) both set -> depth_clip = false.
+        if (reg(0x34) >> 26) & 3 == 3 {
+            g.depth_clip = false;
+        }
+        // PA_SC_CONSERVATIVE_RASTERIZATION_CNTL sits 20 dwords after CB_BLEND0_CONTROL (at + 20):
+        // 0x00e0_0441 = OVER_RAST_ENABLE + overestimation masks (vs 0x0010_0000 off).
+        if image.get(at + 20) == Some(&0x00e0_0441) {
+            g.conservative = true;
         }
         g
     }
@@ -620,6 +633,7 @@ impl Graphics {
             wireframe: self.fill == 2,
             depth_clip: self.depth_clip,
             depth_bias: (self.bias.0 as f32, self.bias.2, self.bias.1),
+            conservative: self.conservative,
         }
     }
 }
@@ -1044,6 +1058,15 @@ mod tests {
             // Without the marker after the registers, nothing is read.
             image[at + 8] = 0;
             assert_eq!(Graphics::guess_from(&image), Graphics::guess_base());
+            // PA_CL_CLIP_CNTL (at - 13) disables depth clipping; PA_SC_CONSERVATIVE_RASTERIZATION_CNTL
+            // (at + 20) enables conservative rasterization.
+            image.resize(at + 21, 0);
+            image[at + 8] = 0xffff_ffff;
+            image[at - 13] = 3 << 26;
+            image[at + 20] = 0x00e0_0441;
+            let g_cons = Graphics::guess_from(&image);
+            assert!(!g_cons.raster().depth_clip);
+            assert!(g_cons.raster().conservative);
         }
     }
 
@@ -1129,6 +1152,20 @@ mod tests {
         let r = g.raster();
         assert!(r.front_ccw && !r.wireframe && !r.depth_clip);
         assert_eq!(r.depth_bias, (5.0, 2.0, 0.5));
+        assert!(!r.conservative);
+    }
+
+    #[test]
+    fn conservative_raster_at_offset_40_sets_raster_conservative() {
+        let mut g = Graphics::default();
+        // D3D12_RASTERIZER_DESC words through ConservativeRasterMode at byte 40.
+        let mut rast = [0u32; 11];
+        rast[0] = 3;
+        rast[10] = 1;
+        let s = sub(10, &rast);
+        // SAFETY: whole rasterizer subobject without pointers.
+        unsafe { g.read(10, s.as_ptr()) };
+        assert!(g.raster().conservative);
     }
 
     #[test]

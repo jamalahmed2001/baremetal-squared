@@ -37,7 +37,8 @@ use baremetal_backend::resources::{GraphicsBackend, HeapKind, PresentBackend};
 use baremetal_core::fast_hash::{HashMap, HashSet};
 use baremetal_metal::frame_time::{self as ft, Metric};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
+use std::sync::OnceLock;
 
 #[path = "bake_read.rs"]
 mod bake_read;
@@ -1172,11 +1173,61 @@ impl HeldHash {
     }
 }
 
+/// `BAREMETAL_PARALLEL_HELD_REVAL` (default on; `0` off).
+fn parallel_held_reval_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_PARALLEL_HELD_REVAL").as_deref() != Ok("0"))
+}
+
+/// Same fold as `held_unchanged`'s readable record path. Caller: `base`/`step`/`at..end` already validated readable.
+fn hash_readable_record_span(
+    base: *const u8,
+    step: u64,
+    at: usize,
+    end: usize,
+    kind_is_resource: bool,
+    mode: HeldHashMode,
+) -> HeldHash {
+    let load_dep = |index: usize| -> [u8; 12] {
+        let handle = base as u64 + index as u64 * step;
+        // SAFETY: caller validated `base` covers slots `at..end` at stride `step`.
+        let head = unsafe { crate::native::host::read_volatile_16(handle as *const u8) };
+        let mut r: [u8; 12] = head[..12].try_into().expect("12 bytes");
+        if is_direct_guest(&r) && kind_is_resource {
+            r[4..8].copy_from_slice(&head[12..16]);
+        }
+        r
+    };
+    match mode {
+        HeldHashMode::Fast | HeldHashMode::Wide => {
+            let mut h = 0u64;
+            for index in at..end {
+                h = fold_record_wide(h, &load_dep(index));
+            }
+            HeldHash::new(h)
+        }
+        HeldHashMode::Legacy => {
+            let mut h = 0u64;
+            for index in at..end {
+                h = fold_record(h, &load_dep(index));
+            }
+            HeldHash::new(h)
+        }
+        HeldHashMode::Verify => {
+            let mut acc = HeldHash::default();
+            for index in at..end {
+                acc = fold_record_verify(acc, &load_dep(index));
+            }
+            acc
+        }
+    }
+}
+
 fn fold_record_verify(h: HeldHash, r: &[u8; 12]) -> HeldHash {
     HeldHash { used: fold_record(h.used, r), wide_in_verify: fold_record_wide(h.wide_in_verify, r) }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum HeldHashMode {
     #[default]
     Legacy,
@@ -3602,6 +3653,21 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         std::mem::swap(&mut scan.record_buf_cache, &mut sub.record_buf_cache);
         std::mem::swap(&mut scan.record_buf_cache_epoch, &mut sub.record_buf_cache_epoch);
         sub.clear_reuse(self.host.memory(), sub_fast);
+        // Prefill `hashed` / `records_hashed` on the helpers so `held_unchanged` is O(1) per span.
+        if !probe && held.len() >= 8 && sub_fast && parallel_held_reval_enabled() {
+            self.prehash_held_reval(
+                held,
+                &cache,
+                pool_gen,
+                hash_mode,
+                serial,
+                age,
+                hashed,
+                records_hashed,
+                reval_tlb,
+                readable_heaps,
+            );
+        }
         for (n, list) in held.iter().enumerate() {
             if !list.has_heap_work() {
                 continue;
@@ -3760,6 +3826,197 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let fp = deps_fp(sub.fp.get(), &deps);
         let bufs = sub.bufs.take().unwrap_or_default();
         (sub.take_found(), fp, bufs, deps)
+    }
+
+    /// Prefill `records_hashed`/`hashed` from eligible held cache spans (main-thread validate, ≤4 workers hash).
+    #[allow(clippy::too_many_arguments)]
+    fn prehash_held_reval(
+        &self,
+        held: &[Rc<NativeList<B>>],
+        cache: &HashMap<
+            usize,
+            (
+                std::rc::Weak<NativeList<B>>,
+                u64,
+                HeapFound<B>,
+                u64,
+                Vec<BufRec>,
+                u32,
+                HeldDeps<B>,
+            ),
+        >,
+        pool_gen: u64,
+        hash_mode: HeldHashMode,
+        serial: u64,
+        age: u64,
+        hashed: &mut HashMap<(u64, usize, bool), HeldHash>,
+        records_hashed: &mut HashMap<(u64, usize, usize), HeldHash>,
+        map_cache: &mut MapCache,
+        readable_heaps: &mut HashMap<u64, bool>,
+    ) {
+        struct RecJob {
+            key: (u64, usize, usize),
+            base: *const u8,
+            step: u64,
+            at: usize,
+            end: usize,
+            kind_is_resource: bool,
+        }
+        // SAFETY: jobs hold only validated readable pointers; workers volatile-read them and write
+        // disjoint output slots; `helpers::run` joins before this stack frame returns.
+        unsafe impl Sync for RecJob {}
+
+        struct BufJob {
+            key: (u64, usize, bool),
+            ptr: *const u8,
+            len: usize,
+        }
+        // SAFETY: same contract as `RecJob` — main-thread `resolve_linear` validated each span.
+        unsafe impl Sync for BufJob {}
+
+        let mut seen_rec = HashSet::default();
+        let mut seen_buf = HashSet::default();
+        let mut rec_jobs: Vec<RecJob> = Vec::new();
+        let mut buf_jobs: Vec<BufJob> = Vec::new();
+        let mut total_bytes = 0usize;
+        let memory = self.host.memory();
+
+        for list in held {
+            let key = Rc::as_ptr(list) as usize;
+            let Some(e) = cache.get(&key) else { continue };
+            if e.6.hash_mode != hash_mode
+                || e.6.pool_gen != pool_gen
+                || serial.saturating_sub(e.1) > age
+            {
+                continue;
+            }
+            for (heap, at, end, _) in &e.6.records {
+                let span = (heap.start, *at, *end);
+                if !seen_rec.insert(span) {
+                    continue;
+                }
+                if *end > heap.count {
+                    continue;
+                }
+                let readable = *readable_heaps
+                    .entry(heap.start)
+                    .or_insert_with(|| self.host.records_readable_heap(heap));
+                if !readable {
+                    continue;
+                }
+                let step = crate::native::host::NativeHost::<B>::step_bytes(heap.kind);
+                total_bytes = total_bytes.saturating_add((*end - *at).saturating_mul(step as usize));
+                rec_jobs.push(RecJob {
+                    key: span,
+                    base: heap.start as *const u8,
+                    step,
+                    at: *at,
+                    end: *end,
+                    kind_is_resource: heap.kind == HeapKind::Resource,
+                });
+            }
+            // Pointer-path buffer hashes match `held_unchanged` only for Legacy/Fast.
+            if matches!(hash_mode, HeldHashMode::Legacy | HeldHashMode::Fast) {
+                for b in &e.4 {
+                    let span = (b.addr, b.len, b.fallback);
+                    if !seen_buf.insert(span) {
+                        continue;
+                    }
+                    let Some((_, ptr)) = resolve_linear(&memory, map_cache, b.addr, b.len as u64) else {
+                        continue;
+                    };
+                    total_bytes = total_bytes.saturating_add(b.len);
+                    buf_jobs.push(BufJob {
+                        key: span,
+                        ptr,
+                        len: b.len,
+                    });
+                }
+            }
+        }
+
+        let items = rec_jobs.len() + buf_jobs.len();
+        if items == 0 || (total_bytes < 65536 && items < 32) {
+            return;
+        }
+
+        let rec_out: Vec<std::cell::UnsafeCell<HeldHash>> =
+            (0..rec_jobs.len()).map(|_| std::cell::UnsafeCell::new(HeldHash::default())).collect();
+        let buf_out: Vec<std::cell::UnsafeCell<HeldHash>> =
+            (0..buf_jobs.len()).map(|_| std::cell::UnsafeCell::new(HeldHash::default())).collect();
+
+        struct OutRec(*const [std::cell::UnsafeCell<HeldHash>]);
+        // SAFETY: each index is claimed once; workers write only their claimed slots.
+        unsafe impl Sync for OutRec {}
+        struct OutBuf(*const [std::cell::UnsafeCell<HeldHash>]);
+        // SAFETY: same as `OutRec`.
+        unsafe impl Sync for OutBuf {}
+
+        let rec_jobs = &rec_jobs[..];
+        let buf_jobs = &buf_jobs[..];
+        let out_rec = &OutRec(rec_out.as_slice());
+        let out_buf = &OutBuf(buf_out.as_slice());
+        let next = AtomicUsize::new(0);
+        const PARTS: usize = 4;
+        let work = || {
+            let out_rec = out_rec;
+            let out_buf = out_buf;
+            loop {
+                let p = next.fetch_add(1, Ordering::Relaxed);
+                if p >= PARTS {
+                    break;
+                }
+                let rec_n = rec_jobs.len();
+                let buf_n = buf_jobs.len();
+                let total = rec_n + buf_n;
+                let step = total.div_ceil(PARTS);
+                let start = p * step;
+                let end = (start + step).min(total);
+                for i in start..end {
+                    if i < rec_n {
+                        let job = &rec_jobs[i];
+                        let h = hash_readable_record_span(
+                            job.base,
+                            job.step,
+                            job.at,
+                            job.end,
+                            job.kind_is_resource,
+                            hash_mode,
+                        );
+                        // SAFETY: part `p` owns `start..end`; `i` is unique to this claim.
+                        unsafe {
+                            *(&*out_rec.0)[i].get() = h;
+                        }
+                    } else {
+                        let job = &buf_jobs[i - rec_n];
+                        let h = if hash_mode == HeldHashMode::Fast {
+                            hash_ptr_fast(job.ptr, job.len)
+                        } else {
+                            hash_ptr_legacy(job.ptr, job.len)
+                        };
+                        // SAFETY: as above for buffer output slots.
+                        unsafe {
+                            *(&*out_buf.0)[i - rec_n].get() = h;
+                        }
+                    }
+                }
+            }
+        };
+        if !super::helpers::run(&work) {
+            return;
+        }
+        for (i, job) in rec_jobs.iter().enumerate() {
+            // SAFETY: `helpers::run` joined; slot `i` was written by exactly one worker.
+            let h = unsafe { *rec_out[i].get() };
+            ft::count(Metric::HeldRevalRecordCount, job.end.saturating_sub(job.at) as u64);
+            records_hashed.insert(job.key, h);
+        }
+        for (i, job) in buf_jobs.iter().enumerate() {
+            // SAFETY: as above for buffer slots.
+            let h = unsafe { *buf_out[i].get() };
+            ft::count(Metric::HeldRevalBytes, job.len as u64);
+            hashed.insert(job.key, h);
+        }
     }
 
     /// Whether everything a segment's scan read still reads the same: its buffers' bytes (hashed
@@ -5508,5 +5765,230 @@ mod tests {
         assert!(scan.draws.heaps.len() > 8);
         scan.clear_reuse(mem, true);
         assert!(scan.draws.heaps.is_empty());
+    }
+
+    /// Parallel pre-hash of held revalidation spans must match serial `held_unchanged` folds.
+    #[test]
+    fn parallel_held_reval_prehash_matches_serial_held_unchanged() {
+        const STEP: u64 = 32;
+        const SLOTS: usize = 64;
+        let mut records = vec![0u8; SLOTS * STEP as usize];
+        for i in 0..SLOTS {
+            let off = i * STEP as usize;
+            // Distinct 12-byte heads; slot 7 mimics a direct-guest resource record (tag + gen in tail).
+            records[off] = (i as u8).wrapping_mul(17).wrapping_add(3);
+            records[off + 4..off + 8].copy_from_slice(&(i as u32).to_le_bytes());
+            records[off + 8..off + 12].copy_from_slice(&(0xA000_u32.wrapping_add(i as u32)).to_le_bytes());
+            if i == 7 {
+                records[off..off + 4].copy_from_slice(b"vVIE");
+                records[off + 12..off + 16].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+            }
+        }
+        let base = records.as_ptr();
+        let mut buf = vec![0u8; 8192];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(41).wrapping_add(9);
+        }
+
+        for mode in [HeldHashMode::Legacy, HeldHashMode::Fast, HeldHashMode::Wide, HeldHashMode::Verify] {
+            for &(at, end, resource) in &[(0usize, 16usize, true), (3, 40, true), (0, 8, false), (7, 8, true)] {
+                let parallel = hash_readable_record_span(base, STEP, at, end, resource, mode);
+                // Serial fold identical to `held_unchanged`'s readable fast path.
+                let serial = {
+                    let load_dep = |index: usize| -> [u8; 12] {
+                        let handle = base as u64 + index as u64 * STEP;
+                        // SAFETY: `records` owns `0..SLOTS` slots at stride STEP.
+                        let head = unsafe { crate::native::host::read_volatile_16(handle as *const u8) };
+                        let mut r: [u8; 12] = head[..12].try_into().unwrap();
+                        if is_direct_guest(&r) && resource {
+                            r[4..8].copy_from_slice(&head[12..16]);
+                        }
+                        r
+                    };
+                    match mode {
+                        HeldHashMode::Fast | HeldHashMode::Wide => {
+                            let mut h = 0u64;
+                            for index in at..end {
+                                h = fold_record_wide(h, &load_dep(index));
+                            }
+                            HeldHash::new(h)
+                        }
+                        HeldHashMode::Legacy => {
+                            let mut h = 0u64;
+                            for index in at..end {
+                                h = fold_record(h, &load_dep(index));
+                            }
+                            HeldHash::new(h)
+                        }
+                        HeldHashMode::Verify => {
+                            let mut acc = HeldHash::default();
+                            for index in at..end {
+                                acc = fold_record_verify(acc, &load_dep(index));
+                            }
+                            acc
+                        }
+                    }
+                };
+                assert_eq!(parallel, serial, "records mode={mode:?} at={at} end={end} resource={resource}");
+                let loaded: Vec<[u8; 12]> = (at..end)
+                    .map(|index| {
+                        let handle = base as u64 + index as u64 * STEP;
+                        // SAFETY: as above.
+                        let head = unsafe { crate::native::host::read_volatile_16(handle as *const u8) };
+                        let mut r: [u8; 12] = head[..12].try_into().unwrap();
+                        if is_direct_guest(&r) && resource {
+                            r[4..8].copy_from_slice(&head[12..16]);
+                        }
+                        r
+                    })
+                    .collect();
+                assert_eq!(parallel, mode.records(&loaded), "HeldHashMode::records mode={mode:?}");
+            }
+        }
+
+        for len in [0usize, 4, 7, 8, 31, 32, 100, 4096, 8192] {
+            for align in 0..8usize {
+                if align + len > buf.len() {
+                    continue;
+                }
+                let slice = &buf[align..align + len];
+                let ptr = slice.as_ptr();
+                assert_eq!(
+                    hash_ptr_legacy(ptr, len),
+                    HeldHashMode::Legacy.bytes(slice),
+                    "legacy len={len} align={align}"
+                );
+                assert_eq!(
+                    hash_ptr_fast(ptr, len),
+                    HeldHashMode::Fast.bytes(slice),
+                    "fast len={len} align={align}"
+                );
+            }
+        }
+
+        // Workers hashing the same validated jobs must agree with a serial pass over those jobs.
+        struct Job {
+            base: *const u8,
+            step: u64,
+            at: usize,
+            end: usize,
+            kind_is_resource: bool,
+            mode: HeldHashMode,
+            buf: Option<(*const u8, usize, HeldHashMode)>,
+        }
+        // SAFETY: jobs only reference stack `records` / `buf` for the duration of `helpers::run`.
+        unsafe impl Sync for Job {}
+
+        let jobs: Vec<Job> = vec![
+            Job {
+                base,
+                step: STEP,
+                at: 0,
+                end: 32,
+                kind_is_resource: true,
+                mode: HeldHashMode::Fast,
+                buf: None,
+            },
+            Job {
+                base,
+                step: STEP,
+                at: 8,
+                end: 48,
+                kind_is_resource: true,
+                mode: HeldHashMode::Legacy,
+                buf: None,
+            },
+            Job {
+                base: std::ptr::null(),
+                step: 0,
+                at: 0,
+                end: 0,
+                kind_is_resource: false,
+                mode: HeldHashMode::Fast,
+                buf: Some((buf.as_ptr(), 4096, HeldHashMode::Fast)),
+            },
+            Job {
+                base: std::ptr::null(),
+                step: 0,
+                at: 0,
+                end: 0,
+                kind_is_resource: false,
+                mode: HeldHashMode::Legacy,
+                buf: Some((buf.as_ptr().wrapping_add(16), 2048, HeldHashMode::Legacy)),
+            },
+        ];
+        let serial: Vec<HeldHash> = jobs
+            .iter()
+            .map(|j| match j.buf {
+                Some((ptr, len, mode)) => {
+                    if mode == HeldHashMode::Fast {
+                        hash_ptr_fast(ptr, len)
+                    } else {
+                        hash_ptr_legacy(ptr, len)
+                    }
+                }
+                None => hash_readable_record_span(j.base, j.step, j.at, j.end, j.kind_is_resource, j.mode),
+            })
+            .collect();
+        let outs: Vec<std::cell::UnsafeCell<HeldHash>> =
+            (0..jobs.len()).map(|_| std::cell::UnsafeCell::new(HeldHash::default())).collect();
+        struct Outs(*const [std::cell::UnsafeCell<HeldHash>]);
+        // SAFETY: each index claimed once across PARTS.
+        unsafe impl Sync for Outs {}
+        let outs_ptr = Outs(outs.as_slice());
+        let jobs_ref = &jobs[..];
+        let next = AtomicUsize::new(0);
+        const PARTS: usize = 4;
+        let work = || {
+            loop {
+                let p = next.fetch_add(1, Ordering::Relaxed);
+                if p >= PARTS {
+                    break;
+                }
+                let step = jobs_ref.len().div_ceil(PARTS);
+                let start = p * step;
+                let end = (start + step).min(jobs_ref.len());
+                for i in start..end {
+                    let j = &jobs_ref[i];
+                    let h = match j.buf {
+                        Some((ptr, len, mode)) => {
+                            if mode == HeldHashMode::Fast {
+                                hash_ptr_fast(ptr, len)
+                            } else {
+                                hash_ptr_legacy(ptr, len)
+                            }
+                        }
+                        None => hash_readable_record_span(
+                            j.base,
+                            j.step,
+                            j.at,
+                            j.end,
+                            j.kind_is_resource,
+                            j.mode,
+                        ),
+                    };
+                    // SAFETY: part owns `start..end`.
+                    unsafe {
+                        let ptr = &outs_ptr;
+                        *(&*ptr.0)[i].get() = h;
+                    }
+                }
+            }
+        };
+        // Fall back to serial fill when helpers are busy / unavailable (same as production path).
+        if !super::super::helpers::run(&work) {
+            for (i, h) in serial.iter().enumerate() {
+                // SAFETY: single-threaded fallback write.
+                unsafe {
+                    *outs[i].get() = *h;
+                }
+            }
+        }
+        for (i, expected) in serial.iter().enumerate() {
+            // SAFETY: joined (or filled serially) before read.
+            let got = unsafe { *outs[i].get() };
+            assert_eq!(got, *expected, "parallel job {i}");
+        }
+        drop((jobs, outs, records, buf));
     }
 }

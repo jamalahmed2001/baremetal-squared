@@ -25,6 +25,14 @@ pub(crate) use baremetal_platform::thread::pool_size;
 /// are not translated yet are put off ([`FrameBudget`]): well under the title's 30 s watchdog.
 pub(crate) const FIRST_BIND_BUDGET: Duration = Duration::from_secs(10);
 
+/// Wait cap when [`pipeline_wait_enabled`] (`create_*_pipeline_within` uses `recv_timeout`; no forever).
+pub(crate) const PIPELINE_WAIT_CAP: Duration = Duration::from_secs(120);
+
+/// `BAREMETAL_PIPELINE_WAIT=1`: wait up to [`PIPELINE_WAIT_CAP`] instead of putting pipelines off.
+pub fn pipeline_wait_enabled() -> bool {
+    std::env::var("BAREMETAL_PIPELINE_WAIT").is_ok_and(|v| v.trim() == "1")
+}
+
 /// When the current frame made its first new host pipeline. Wall time, not time spent making
 /// pipelines: the frame's thread also translates inline elsewhere (rectangle lists, extra
 /// parameters, thread counts), and the watchdog counts all of it.
@@ -42,13 +50,16 @@ impl FrameBudget {
     }
 
     /// What frame `frame`, making a new pipeline at `now`, has left of `budget` since its first
-    /// (zero: spent).
+    /// (zero: spent). [`pipeline_wait_enabled`] returns [`PIPELINE_WAIT_CAP`] unless crashed.
     pub(crate) fn left(&mut self, frame: u64, now: Instant, budget: Duration) -> Duration {
         if frame != self.frame || self.started.is_none() {
             *self = FrameBudget { frame, started: Some(now), crashed: false };
         }
         if self.crashed {
             return Duration::ZERO;
+        }
+        if pipeline_wait_enabled() {
+            return PIPELINE_WAIT_CAP;
         }
         self.started.map_or(budget, |t| budget.saturating_sub(now.saturating_duration_since(t)))
     }
@@ -76,6 +87,9 @@ impl FrameBudget {
 /// The remaining wall time since the frame first asked for a non-screen graphics pipeline.
 #[cfg(target_os = "macos")]
 pub(crate) fn graphics_compile_wait(screen: bool, ordinary: Duration) -> Duration {
+    if pipeline_wait_enabled() {
+        return PIPELINE_WAIT_CAP;
+    }
     use std::sync::{Mutex, OnceLock};
     static LIMIT: OnceLock<Option<Duration>> = OnceLock::new();
     static FRAME: Mutex<FrameBudget> = Mutex::new(FrameBudget::new());
@@ -312,6 +326,46 @@ mod tests {
         assert_eq!(budget.left(300, now + Duration::from_millis(19), limit), Duration::from_millis(6));
         assert_eq!(budget.left(300, now + limit, limit), Duration::ZERO);
         assert_eq!(budget.left(301, now + limit, limit), limit);
+    }
+
+    /// Serialises tests that set `BAREMETAL_PIPELINE_WAIT`.
+    #[cfg(target_os = "macos")]
+    static PIPELINE_WAIT_TEST: Mutex<()> = Mutex::new(());
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pipeline_wait_default_leaves_ordinary_wait() {
+        let _lock = PIPELINE_WAIT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: held under PIPELINE_WAIT_TEST; no other thread reads this switch here.
+        unsafe { std::env::remove_var("BAREMETAL_PIPELINE_WAIT") };
+        assert!(!pipeline_wait_enabled());
+        let ordinary = Duration::from_millis(7);
+        assert_eq!(graphics_compile_wait(true, ordinary), ordinary);
+        let mut budget = FrameBudget::new();
+        let now = Instant::now();
+        let limit = Duration::from_millis(25);
+        assert_eq!(budget.left(1, now, limit), limit);
+        assert_eq!(budget.left(1, now + Duration::from_millis(20), limit), Duration::from_millis(5));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pipeline_wait_overrides_compile_wait_budget() {
+        let _lock = PIPELINE_WAIT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: held under PIPELINE_WAIT_TEST; restored before unlock.
+        unsafe { std::env::set_var("BAREMETAL_PIPELINE_WAIT", "1") };
+        assert!(pipeline_wait_enabled());
+        assert_eq!(graphics_compile_wait(false, Duration::from_millis(1)), PIPELINE_WAIT_CAP);
+        assert_eq!(graphics_compile_wait(true, Duration::from_millis(1)), PIPELINE_WAIT_CAP);
+        let mut budget = FrameBudget::new();
+        let now = Instant::now();
+        let limit = Duration::from_millis(25);
+        assert_eq!(budget.left(500, now, limit), PIPELINE_WAIT_CAP);
+        assert_eq!(budget.left(500, now + Duration::from_secs(60), limit), PIPELINE_WAIT_CAP);
+        budget.spend(500, now);
+        assert!(budget.left(500, now, limit).is_zero(), "a crash still spends the frame");
+        unsafe { std::env::remove_var("BAREMETAL_PIPELINE_WAIT") };
+        assert!(!pipeline_wait_enabled());
     }
 
     #[test]

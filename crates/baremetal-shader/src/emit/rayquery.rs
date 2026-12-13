@@ -411,7 +411,23 @@ pub fn triangle_denominator(m: &mut Module, b: usize, query_front: V, flags: V) 
     let ccw = m.cmp(b, pred::NE, ccw_bits, zero);
     let raw_front = m.bin(b, Bin::Xor, query_front, ccw);
     let (plus, minus) = (m.f32(1f32.to_bits()), m.f32((-1f32).to_bits()));
-    m.select(b, raw_front, plus, minus)
+    if vrt1_flip_facing_enabled() {
+        // #54: RDNA2 hardware returns negative denominator for CW front-facing hits.
+        m.select(b, raw_front, minus, plus)
+    } else {
+        m.select(b, raw_front, plus, minus)
+    }
+}
+
+fn vrt1_flip_facing_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("BAREMETAL_VRT1_FLIP_FACING")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            == Some("1")
+    })
 }
 
 /// RDNA2 `[t_num,t_den,i_num,j_num]`; back-face negates numerators with den.

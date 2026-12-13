@@ -735,6 +735,8 @@ pub struct Raster {
     pub depth_clip: bool,
     /// Constant bias in depth units, slope scale, clamp; 0 0 0 is none.
     pub depth_bias: (f32, f32, f32),
+    /// `D3D12_RASTERIZER_DESC::ConservativeRaster` (Metal emulates via viewport offsets).
+    pub conservative: bool,
 }
 
 impl Default for Raster {
@@ -744,6 +746,7 @@ impl Default for Raster {
             wireframe: false,
             depth_clip: true,
             depth_bias: (0.0, 0.0, 0.0),
+            conservative: false,
         }
     }
 }
