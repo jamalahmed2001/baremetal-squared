@@ -440,6 +440,10 @@ pub struct NativeHost<B: DescriptorBackend> {
     held_pools: RefCell<std::collections::VecDeque<HeldPools<B::Buffer>>>,
     /// The pool-table generation [`Self::follow_title_pages`] last looked at.
     followed: Cell<u64>,
+    /// Cached once at construction: any draw/dispatch prep trace switch is on.
+    any_trace_on: bool,
+    /// `(memory.generation, spans_made)` when [`Self::refresh_spans`] last ran.
+    last_refresh_spans: Cell<(u64, u64)>,
     resources: RefCell<CacheMap<usize, Res<Rc<B::Texture>>>>,
     /// Buffers in the host's own memory (committed, or placed in a heap), which no pool holds
     /// ([`Self::own_buffer`]).
@@ -747,7 +751,26 @@ fn push_stage_heap_ranges<B: GraphicsBackend>(
     stage: &StageHeapAccess,
     fragment: bool,
     root: &[Option<Root<B>>],
-    bound_heap: Option<&Rc<NativeHeap<B>>>,
+    fallback_heap: Option<&Rc<NativeHeap<B>>>,
+    p: &mut Prep<B>,
+    ranges_from: usize,
+    ranges: &mut Vec<HeapRange>,
+) {
+    let bound_heap_info = p
+        .heap
+        .as_ref()
+        .or(fallback_heap)
+        .map(|bh| (bh.count, bh.pairs.get().1));
+    push_stage_heap_ranges_with(stage, fragment, root, bound_heap_info, p, ranges_from, ranges);
+}
+
+/// Like [`push_stage_heap_ranges`], but takes heap `(count, pairs)` as POD so parallel prep workers
+/// never touch `Rc<NativeHeap<_>>`.
+fn push_stage_heap_ranges_with<B: GraphicsBackend>(
+    stage: &StageHeapAccess,
+    fragment: bool,
+    root: &[Option<Root<B>>],
+    bound_heap_info: Option<(usize, usize)>,
     p: &mut Prep<B>,
     ranges_from: usize,
     ranges: &mut Vec<HeapRange>,
@@ -798,8 +821,8 @@ fn push_stage_heap_ranges<B: GraphicsBackend>(
                 }
             }
             StageHeapElem::Pairs { writes } => {
-                if let Some(bh) = bound_heap {
-                    p.heap_ranges_complete &= bh.pairs.get().1 > 0;
+                if let Some((_, pairs)) = bound_heap_info {
+                    p.heap_ranges_complete &= pairs > 0;
                 } else {
                     p.heap_ranges_complete = false;
                 }
@@ -814,9 +837,8 @@ fn push_stage_heap_ranges<B: GraphicsBackend>(
                     .and_then(|b| b.try_into().ok())
                     .map(|b| u32::from_le_bytes(b) as usize);
                 let mut pushed = false;
-                if let (Some(idx), Some(bh)) = (resolved, bound_heap) {
-                    let pairs = bh.pairs.get().1;
-                    if pairs > 0 && idx >= bh.count && idx < bh.count + 2 * pairs {
+                if let (Some(idx), Some((count, pairs))) = (resolved, bound_heap_info) {
+                    if pairs > 0 && idx >= count && idx < count + 2 * pairs {
                         push(idx, idx + 1, writes, false);
                         pushed = true;
                     }
@@ -833,9 +855,8 @@ fn push_stage_heap_ranges<B: GraphicsBackend>(
             }
         }
     }
-    if let (Some(writes), Some(bh)) = (pairs_fallback, bound_heap) {
-        let pairs = bh.pairs.get().1;
-        push(bh.count, bh.count + 2 * pairs, writes, true);
+    if let (Some(writes), Some((count, pairs))) = (pairs_fallback, bound_heap_info) {
+        push(count, count + 2 * pairs, writes, true);
     }
 }
 
@@ -1004,6 +1025,56 @@ fn parallel_remirror_config() -> (bool, usize) {
             .unwrap_or(256)
     });
     (parallel_on, min_slots)
+}
+
+/// `BAREMETAL_PARALLEL_PREP=1` (opt-in, default OFF): 4-way parallel POD prep for large batches.
+#[cfg(target_os = "macos")]
+fn parallel_prep_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_PARALLEL_PREP").as_deref() == Ok("1"))
+}
+
+#[cfg(target_os = "macos")]
+const PARALLEL_PREP_MIN_CMDS: usize = 64;
+#[cfg(target_os = "macos")]
+const PARALLEL_PREP_PARTS: usize = 4;
+
+/// Worker output for one command's pure-POD prep slice. `fallback` means the main thread must run
+/// serial [`NativeHost::prep_into`]. No `Rc` lives here until the main thread fills `resolved_bufs`.
+#[cfg(target_os = "macos")]
+struct ParallelPrepPod<B: GraphicsBackend> {
+    fallback: bool,
+    root: RootArgs,
+    ps_root: Option<RootArgs>,
+    ranges: Vec<HeapRange>,
+    heap_all_stages: u8,
+    heap_all_writes: bool,
+    heap_ranges_complete: bool,
+    cbv_reads: Vec<(u64, u64)>,
+    memo_buf_keys: Vec<u64>,
+    resolved_bufs: Vec<(Rc<B::Buffer>, u64)>,
+    needs_heap: bool,
+    untracked_resources: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl<B: GraphicsBackend> ParallelPrepPod<B> {
+    fn serial() -> Self {
+        Self {
+            fallback: true,
+            root: RootArgs::default(),
+            ps_root: None,
+            ranges: Vec::new(),
+            heap_all_stages: 0,
+            heap_all_writes: false,
+            heap_ranges_complete: true,
+            cbv_reads: Vec::new(),
+            memo_buf_keys: Vec::new(),
+            resolved_bufs: Vec::new(),
+            needs_heap: false,
+            untracked_resources: false,
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1326,6 +1397,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             released: RefCell::default(),
             held_pools: RefCell::default(),
             followed: Cell::new(0),
+            any_trace_on: super::descriptor_trace::on()
+                || env_set!("BAREMETAL_TRACE_TARGETS")
+                || std::env::var_os("BAREMETAL_TRACE_ROOT_SPAN").is_some()
+                || std::env::var_os("BAREMETAL_TRACE_CONTENT").is_some(),
+            last_refresh_spans: Cell::new((u64::MAX, u64::MAX)),
             maps: RefCell::default(),
             resources: RefCell::default(),
             own: RefCell::default(),
@@ -1855,8 +1931,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// - a span no entry was written for again is dropped, and replaced buffers past
     ///   [`SPAN_GRACE`] are let go.
     fn refresh_spans(&self) {
+        let generation = self.memory.generation();
+        let made = self.spans_made.get();
+        if self.last_refresh_spans.get() == (generation, made)
+            && self.retired_spans.borrow().is_empty()
+            && (!self.span_prune || self.spans.borrow().len() <= IDLE_SPANS)
+        {
+            return;
+        }
         #[cfg(target_os = "macos")]
         let _refresh = Timer::new(Metric::RefreshSpans);
+        self.last_refresh_spans.set((generation, made));
         let now = self.submissions.get();
         {
             let mut retired = self.retired_spans.borrow_mut();
@@ -1880,7 +1965,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
         }
-        let generation = self.memory.generation();
         let since = self.span_generation.replace(generation);
         if since == generation {
             if self.prune_idle_spans(now) > 0 {
@@ -5732,7 +5816,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         &self,
         root: &[Option<Root<B>>],
         binding: Option<&Binding>,
-        batch: Option<&descriptor_batch::Check>,
+        mut batch: Option<&mut descriptor_batch::Check>,
     ) {
         if !root.iter().any(|r| matches!(r, Some(Root::Table(..)))) {
             return;
@@ -5751,6 +5835,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             None => b.typed_buf_masks,
         });
         let mut views: Option<quick_run::Views> = None;
+        let mut mirrored_any = false;
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             let slot_promote = if !promote_typed {
@@ -5794,7 +5879,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 memory: pool_gen, resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             };
             let live = !matches!(h.records.get(), super::list::Records::Released);
-            if live && self.clean_tables.is_clean(table, dependencies) {
+            let mru_hit = batch.as_ref().is_some_and(|b| b.is_mru_clean(table, dependencies));
+            if live && (mru_hit || self.clean_tables.is_clean(table, dependencies)) {
+                if !mru_hit && let Some(b) = batch.as_mut() {
+                    b.note_clean(table, dependencies);
+                }
                 #[cfg(target_os = "macos")]
                 if self.trace_mirrors {
                     frame_time::count(Metric::TableClean, 1);
@@ -5815,6 +5904,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             if gaps.is_empty() {
                 self.clean_tables.recycle(gaps);
+                if let Some(b) = batch.as_mut() {
+                    b.note_clean(table, dependencies);
+                }
                 #[cfg(target_os = "macos")]
                 if self.trace_mirrors {
                     frame_time::count(Metric::TableClean, 1);
@@ -5883,6 +5975,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 };
                 match result {
                     Ok(true) => {
+                        mirrored_any = true;
                         if trace { causes.made += 1; }
                     }
                     Ok(false) => {
@@ -5941,7 +6034,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 } else {
                     None
                 };
-                if let Some(batch) = batch
+                if let Some(batch) = batch.as_ref()
                     && let Some(ordered) = self.clean_tables.ordered_slots(table, dependencies)
                 {
                     let indices = batch.ordered_slots(table.1, ordered);
@@ -6021,6 +6114,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         if let Some(mut v) = views {
             v.clear();
             self.quick_views.replace(v);
+        }
+        if mirrored_any && let Some(b) = batch.as_mut() {
+            b.clear_clean_mru();
         }
     }
 
@@ -6178,16 +6274,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if super::descriptors::tracing_formats() {
                 super::descriptors::note_typed_use(h.start, *at, end, binding.map_or("?", |b| &b.name));
             }
-            if !h.typed_pending.borrow().is_empty() {
-                indices.clear();
-                if let Some(sm) = slot_mask {
-                    h.typed_pending.borrow_mut().drain_mask(*at, end, sm, &mut indices);
+            {
+                let pending = h.typed_pending.borrow();
+                if pending.is_empty() || !pending.has_any_in_range(*at..end) {
+                    // No pending bits in this table span (common: heap-wide pending elsewhere).
                 } else {
-                    h.typed_pending.borrow_mut().drain_range(*at, end, &mut indices);
-                }
-                decode_typed(h, &indices, &mut decoded);
-                for entry in decoded.drain(..) {
-                    promote(h, entry);
+                    drop(pending);
+                    indices.clear();
+                    if let Some(sm) = slot_mask {
+                        h.typed_pending.borrow_mut().drain_mask(*at, end, sm, &mut indices);
+                    } else {
+                        h.typed_pending.borrow_mut().drain_range(*at, end, &mut indices);
+                    }
+                    decode_typed(h, &indices, &mut decoded);
+                    for entry in decoded.drain(..) {
+                        promote(h, entry);
+                    }
                 }
             }
             #[cfg(target_os = "macos")]
@@ -7867,12 +7969,618 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
+    /// Pure-POD fill of one binding's root args from immutable memo/contract views. `Err(())` →
+    /// serial fallback (cache miss, side-effect path, or unsupported shape). Never clones `Rc`.
+    #[cfg(target_os = "macos")]
+    fn parallel_fill_binding(
+        root: &[Option<Root<B>>],
+        b: &Binding,
+        threads: [u32; 3],
+        quad_sample_mask: Option<u8>,
+        heap_count: Option<usize>,
+        views: &CacheMap<(u64, usize), (u32, u32)>,
+        buf_gpus: &CacheMap<u64, (Rc<B::Buffer>, u64)>,
+        pool_chunks_on: bool,
+        out_keys: &mut Vec<u64>,
+        out_cbv: &mut Vec<(u64, u64)>,
+        needs_heap: &mut bool,
+        untracked: &mut bool,
+    ) -> Result<RootArgs, ()> {
+        use baremetal_shader::emit::{
+            DISPATCH_THREADS, HW_RT_TLAS, QUAD_SAMPLE_MASK, ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET,
+            VIEW_STRIDES,
+        };
+        use baremetal_shader::RootType;
+        if b.memory || b.view_addresses || b.sampler_words || b.atomic_locks {
+            return Err(());
+        }
+        if b.views.iter().any(|&(slot, _)| slot == VIEW_STRIDES) {
+            return Err(());
+        }
+        let set = |slot: u8| {
+            root.get(usize::from(slot))
+                .and_then(|r| r.as_ref())
+                .ok_or(())
+        };
+        let mut args = RootArgs::default();
+        args.0.reserve(b.dwords * 4 + b.views.len() * 8 + 8);
+        if b.dwords > 0 {
+            let block = args.zeroed_dwords(b.dwords);
+            let mut last_view: Option<(usize, u64, (u32, u32))> = None;
+            for u in &b.user_data {
+                if u.slot == DISPATCH_THREADS {
+                    args.set_dword(
+                        block,
+                        u.index as usize,
+                        threads.get(u.dword as usize).copied().unwrap_or(u32::MAX),
+                    );
+                    continue;
+                }
+                if u.slot == baremetal_shader::emit::FRAME_SECONDS {
+                    args.set_dword(block, u.index as usize, super::exposure::step_bits());
+                    continue;
+                }
+                if u.slot == QUAD_SAMPLE_MASK {
+                    args.set_dword(
+                        block,
+                        u.index as usize,
+                        u32::from(quad_sample_mask.unwrap_or(0xf)),
+                    );
+                    continue;
+                }
+                if u.slot == HW_RT_TLAS {
+                    args.set_dword(block, u.index as usize, 0);
+                    continue;
+                }
+                let value = match (u.root, set(u.slot)?) {
+                    (RootType::Constants, Root::Constants(c)) => {
+                        c.get(u.dword as usize).copied().unwrap_or(0)
+                    }
+                    (RootType::Table, Root::Table(h, at)) => {
+                        (*at as u64 * Self::step(h.kind)) as u32
+                    }
+                    (RootType::Descriptor, Root::View(a)) if u.dword < 2 => {
+                        if pool_chunks_on && u.dword == 0 {
+                            return Err(());
+                        }
+                        (a >> (32 * u.dword)) as u32
+                    }
+                    (RootType::Descriptor, Root::View(a))
+                        if matches!(u.dword, ROOT_SRV_VIEW | ROOT_UAV_VIEW | ROOT_VIEW_OFFSET) =>
+                    {
+                        let count = heap_count.ok_or(())?;
+                        *needs_heap = true;
+                        let (view, offset) = match last_view {
+                            Some((c, at, found)) if c == count && at == *a => found,
+                            _ => {
+                                let found = *views.get(&(*a, count)).ok_or(())?;
+                                last_view = Some((count, *a, found));
+                                found
+                            }
+                        };
+                        match u.dword {
+                            ROOT_SRV_VIEW => view,
+                            ROOT_UAV_VIEW => view + 1,
+                            _ => offset,
+                        }
+                    }
+                    _ => return Err(()),
+                };
+                args.set_dword(block, u.index as usize, value);
+            }
+        }
+        for &(slot, kind) in &b.views {
+            let Root::View(a) = set(slot)? else {
+                return Err(());
+            };
+            let (_, gpu) = buf_gpus.get(a).ok_or(())?;
+            out_keys.push(*a);
+            if kind == super::list::View::Cbv {
+                out_cbv.push((*gpu, 65536));
+            } else {
+                *untracked = true;
+            }
+            args = args.address(*gpu);
+        }
+        Ok(args)
+    }
+
+    /// 4-way parallel POD prep for `cmds`. `None` when disabled, too small, or helpers busy.
+    #[cfg(target_os = "macos")]
+    fn try_parallel_prep(&self, cmds: &[&Cmd<B>]) -> Option<Vec<ParallelPrepPod<B>>> {
+        if !parallel_prep_enabled() || cmds.len() < PARALLEL_PREP_MIN_CMDS || !self.args_memo_on {
+            return None;
+        }
+        if self.release_generation.get() != self.memory.generation() {
+            self.forget_released();
+        }
+        let mem_gen = self.memory.generation();
+        let pair_epoch = self.contract.borrow().pairs.epoch;
+        {
+            let mut memo = self.args_memo.borrow_mut();
+            memo.revalidate(&self.memory, mem_gen, pair_epoch);
+        }
+        let memo = self.args_memo.borrow();
+        let pool_chunks_on = self.pool_chunks.enabled();
+        let mut pods: Vec<ParallelPrepPod<B>> =
+            (0..cmds.len()).map(|_| ParallelPrepPod::serial()).collect();
+
+        struct Ctx<B: DescriptorBackend> {
+            cmds: *const [*const Cmd<B>],
+            views: *const CacheMap<(u64, usize), (u32, u32)>,
+            bufs: *const (),
+            pods: *mut [ParallelPrepPod<B>],
+            pool_chunks_on: bool,
+        }
+        // SAFETY: TITLE held; memo/cmds immutable until helpers::run joins; workers never Rc::clone.
+        unsafe impl<B: DescriptorBackend> Sync for Ctx<B> {}
+
+        let cmd_ptrs: Vec<*const Cmd<B>> = cmds.iter().map(|c| *c as *const Cmd<B>).collect();
+        let ctx = Ctx {
+            cmds: cmd_ptrs.as_slice() as *const [*const Cmd<B>],
+            views: &memo.views,
+            bufs: &memo.bufs as *const _ as *const (),
+            pods: pods.as_mut_slice() as *mut [ParallelPrepPod<B>],
+            pool_chunks_on,
+        };
+        let next = AtomicUsize::new(0);
+        let n = cmds.len();
+        let step = n.div_ceil(PARALLEL_PREP_PARTS).max(1);
+        let work = || {
+            let ctx = &ctx;
+            loop {
+                let part = next.fetch_add(1, Ordering::Relaxed);
+                if part >= PARALLEL_PREP_PARTS {
+                    break;
+                }
+                let start = part * step;
+                if start >= n {
+                    continue;
+                }
+                let end = (start + step).min(n);
+                // SAFETY: each part claimed once; pointee live until join.
+                let (cmds_slice, views, bufs, pods_slice) = unsafe {
+                    (
+                        &*ctx.cmds,
+                        &*ctx.views,
+                        &*ctx.bufs.cast::<CacheMap<u64, (Rc<B::Buffer>, u64)>>(),
+                        &mut *ctx.pods,
+                    )
+                };
+                for i in start..end {
+                    // SAFETY: cmd pointer from the live `cmds` borrow held across helpers::run.
+                    let cmd = unsafe { &*cmds_slice[i] };
+                    let pod = &mut pods_slice[i];
+                    let filled = (|| {
+                        match cmd {
+                            Cmd::Dispatch {
+                                root,
+                                pso,
+                                heaps,
+                                threads,
+                                indirect,
+                                count,
+                                ..
+                            } => {
+                                if indirect.is_some() || count.is_some() {
+                                    return Err(());
+                                }
+                                let b = pso.binding.as_ref().ok_or(())?;
+                                if b.memory
+                                    || b.view_addresses
+                                    || b.sampler_words
+                                    || b.atomic_locks
+                                {
+                                    return Err(());
+                                }
+                                let heap_count = heaps.0.as_ref().map(|h| h.count);
+                                let heap_info =
+                                    heaps.0.as_ref().map(|h| (h.count, h.pairs.get().1));
+                                let mut keys = Vec::new();
+                                let mut cbv = Vec::new();
+                                let mut needs_heap = false;
+                                let mut untracked = false;
+                                let root_args = Self::parallel_fill_binding(
+                                    root,
+                                    b,
+                                    *threads,
+                                    None,
+                                    heap_count,
+                                    views,
+                                    bufs,
+                                    ctx.pool_chunks_on,
+                                    &mut keys,
+                                    &mut cbv,
+                                    &mut needs_heap,
+                                    &mut untracked,
+                                )?;
+                                let mut stub = Prep {
+                                    root: root_args,
+                                    ps_root: None,
+                                    bufs: (0, 0),
+                                    vertex: (0, 0),
+                                    index: None,
+                                    blit: (0, 0),
+                                    indirect: None,
+                                    count: None,
+                                    heap: None,
+                                    heap_all_stages: 0,
+                                    heap_all_writes: false,
+                                    heap_ranges: (0, 0),
+                                    heap_ranges_complete: true,
+                                    untracked_resources: untracked,
+                                    root_cbv_reads: (0, 0),
+                                };
+                                let mut ranges = Vec::new();
+                                push_stage_heap_ranges_with(
+                                    &b.heap_access,
+                                    false,
+                                    root,
+                                    heap_info,
+                                    &mut stub,
+                                    0,
+                                    &mut ranges,
+                                );
+                                *pod = ParallelPrepPod {
+                                    fallback: false,
+                                    root: std::mem::take(&mut stub.root),
+                                    ps_root: None,
+                                    ranges,
+                                    heap_all_stages: stub.heap_all_stages,
+                                    heap_all_writes: stub.heap_all_writes,
+                                    heap_ranges_complete: stub.heap_ranges_complete,
+                                    cbv_reads: cbv,
+                                    memo_buf_keys: keys,
+                                    resolved_bufs: Vec::new(),
+                                    needs_heap,
+                                    untracked_resources: untracked,
+                                };
+                                Ok(())
+                            }
+                            Cmd::Draw {
+                                root,
+                                binding,
+                                heaps,
+                                indirect,
+                                count,
+                                state,
+                                ..
+                            } => {
+                                if indirect.is_some() || count.is_some() {
+                                    return Err(());
+                                }
+                                let b = binding.as_deref().ok_or(())?;
+                                if b.ps.as_ref().is_some_and(|ps| {
+                                    ps.memory
+                                        || ps.view_addresses
+                                        || ps.sampler_words
+                                        || ps.atomic_locks
+                                }) {
+                                    return Err(());
+                                }
+                                let heap_count = heaps.0.as_ref().map(|h| h.count);
+                                let heap_info =
+                                    heaps.0.as_ref().map(|h| (h.count, h.pairs.get().1));
+                                let mut keys = Vec::new();
+                                let mut cbv = Vec::new();
+                                let mut needs_heap = false;
+                                let mut untracked = false;
+                                let vs_args = Self::parallel_fill_binding(
+                                    root,
+                                    b,
+                                    [u32::MAX; 3],
+                                    None,
+                                    heap_count,
+                                    views,
+                                    bufs,
+                                    ctx.pool_chunks_on,
+                                    &mut keys,
+                                    &mut cbv,
+                                    &mut needs_heap,
+                                    &mut untracked,
+                                )?;
+                                let ps_root = if let Some(ps) = &b.ps {
+                                    let mut ps_keys = Vec::new();
+                                    let mut ps_cbv = Vec::new();
+                                    let mut ps_needs = needs_heap;
+                                    let mut ps_untracked = untracked;
+                                    let ps_args = Self::parallel_fill_binding(
+                                        root,
+                                        ps,
+                                        [u32::MAX; 3],
+                                        state.quad_sample_mask,
+                                        heap_count,
+                                        views,
+                                        bufs,
+                                        ctx.pool_chunks_on,
+                                        &mut ps_keys,
+                                        &mut ps_cbv,
+                                        &mut ps_needs,
+                                        &mut ps_untracked,
+                                    )?;
+                                    keys.extend(ps_keys);
+                                    cbv.extend(ps_cbv);
+                                    needs_heap = ps_needs;
+                                    untracked = ps_untracked;
+                                    Some(ps_args)
+                                } else {
+                                    None
+                                };
+                                let mut stub = Prep {
+                                    root: vs_args,
+                                    ps_root: ps_root.clone(),
+                                    bufs: (0, 0),
+                                    vertex: (0, 0),
+                                    index: None,
+                                    blit: (0, 0),
+                                    indirect: None,
+                                    count: None,
+                                    heap: None,
+                                    heap_all_stages: 0,
+                                    heap_all_writes: false,
+                                    heap_ranges: (0, 0),
+                                    heap_ranges_complete: true,
+                                    untracked_resources: untracked,
+                                    root_cbv_reads: (0, 0),
+                                };
+                                let mut ranges = Vec::new();
+                                push_stage_heap_ranges_with(
+                                    &b.heap_access,
+                                    false,
+                                    root,
+                                    heap_info,
+                                    &mut stub,
+                                    0,
+                                    &mut ranges,
+                                );
+                                if let Some(ps_access) = b
+                                    .ps_heap_access
+                                    .as_ref()
+                                    .or_else(|| b.ps.as_ref().map(|ps| &ps.heap_access))
+                                {
+                                    push_stage_heap_ranges_with(
+                                        ps_access,
+                                        true,
+                                        root,
+                                        heap_info,
+                                        &mut stub,
+                                        0,
+                                        &mut ranges,
+                                    );
+                                }
+                                *pod = ParallelPrepPod {
+                                    fallback: false,
+                                    root: std::mem::take(&mut stub.root),
+                                    ps_root: stub.ps_root.take(),
+                                    ranges,
+                                    heap_all_stages: stub.heap_all_stages,
+                                    heap_all_writes: stub.heap_all_writes,
+                                    heap_ranges_complete: stub.heap_ranges_complete,
+                                    cbv_reads: cbv,
+                                    memo_buf_keys: keys,
+                                    resolved_bufs: Vec::new(),
+                                    needs_heap,
+                                    untracked_resources: untracked,
+                                };
+                                Ok(())
+                            }
+                            _ => Err(()),
+                        }
+                    })();
+                    if filled.is_err() {
+                        *pod = ParallelPrepPod::serial();
+                    }
+                }
+            }
+        };
+        if !super::textures::helpers::run(&work) {
+            return None;
+        }
+        drop(memo);
+        // Main thread: resolve memo buf keys to Rc clones before any serial prep mutates the memo.
+        {
+            let memo = self.args_memo.borrow();
+            for pod in &mut pods {
+                if pod.fallback {
+                    continue;
+                }
+                pod.resolved_bufs.clear();
+                pod.resolved_bufs.reserve(pod.memo_buf_keys.len());
+                let mut ok = true;
+                for &k in &pod.memo_buf_keys {
+                    match memo.bufs.get(&k) {
+                        Some(hit) => pod.resolved_bufs.push(hit.clone()),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    *pod = ParallelPrepPod::serial();
+                }
+            }
+        }
+        Some(pods)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn prep_commit_parallel(
+        &self,
+        cmd: &Cmd<B>,
+        pod: &ParallelPrepPod<B>,
+        p: &mut Prep<B>,
+        prep_arena: &mut arena::PrepArena<B>,
+        pass_slabs: &mut arena::PassSlabs,
+        check: &mut descriptor_batch::Check,
+        range_start: usize,
+    ) -> Result<(), PrepError> {
+        let bufs = &mut prep_arena.prep_bufs;
+        let vertex_slab = &mut prep_arena.prep_vertex;
+        let ranges = &mut prep_arena.heap_ranges;
+        let root_cbv_reads = &mut prep_arena.root_cbv_reads;
+        match cmd {
+            Cmd::Dispatch {
+                root,
+                pso,
+                heaps,
+                groups,
+                ..
+            } => {
+                if self.any_trace_on || super::descriptor_trace::on() {
+                    if env_set!("BAREMETAL_TRACE_TARGETS") {
+                        static G: std::sync::atomic::AtomicU32 =
+                            std::sync::atomic::AtomicU32::new(0);
+                        if G.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+                            tracing::info!(?groups, threads = ?pso.threads, "dispatch");
+                        }
+                    }
+                    {
+                        #[cfg(target_os = "macos")]
+                        let _t = Timer::new(Metric::PrepTrace);
+                        self.trace_draw(root, pso.binding.as_ref(), true);
+                    }
+                    {
+                        #[cfg(target_os = "macos")]
+                        let _t = Timer::new(Metric::PrepTrace);
+                        self.trace_root_span(root, pso.binding.as_ref(), groups);
+                    }
+                    super::descriptor_trace::heap_reads(
+                        heaps.0.as_ref().map(|h| h.start),
+                        pso.binding.as_ref(),
+                    );
+                }
+                {
+                    #[cfg(target_os = "macos")]
+                    let _t = Timer::new(Metric::PrepRemirror);
+                    check.sync_tables(self, root, pso.binding.as_ref());
+                }
+                {
+                    #[cfg(target_os = "macos")]
+                    let _typed = Timer::new(Metric::Typed);
+                    self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
+                }
+                p.root = pod.root.clone();
+                p.ps_root = pod.ps_root.clone();
+                p.untracked_resources = pod.untracked_resources;
+                p.heap_all_stages = pod.heap_all_stages;
+                p.heap_all_writes = pod.heap_all_writes;
+                p.heap_ranges_complete = pod.heap_ranges_complete;
+                for (buf, _) in &pod.resolved_bufs {
+                    bufs.push(buf.clone());
+                }
+                root_cbv_reads.extend_from_slice(&pod.cbv_reads);
+                if pod.needs_heap {
+                    let h = heaps
+                        .0
+                        .clone()
+                        .ok_or_else(|| String::from("parallel prep needs a bound resource heap"))?;
+                    if let Some(b) = pso.binding.as_ref()
+                        && !b.memory
+                    {
+                        self.write_pairs(&h)?;
+                    }
+                    p.heap = Some(h);
+                }
+                ranges.extend_from_slice(&pod.ranges);
+                p.heap_ranges = (range_start, ranges.len());
+                let _ = pass_slabs;
+            }
+            Cmd::Draw {
+                root,
+                binding,
+                heaps,
+                vertex,
+                index,
+                call,
+                targets,
+                ..
+            } => {
+                if self.any_trace_on || super::descriptor_trace::on() {
+                    if !vertex.is_empty() {
+                        {
+                            #[cfg(target_os = "macos")]
+                            let _t = Timer::new(Metric::PrepTrace);
+                            self.trace_draw(root, binding.as_deref(), false);
+                        }
+                    }
+                    super::descriptor_trace::heap_reads(
+                        heaps.0.as_ref().map(|h| h.start),
+                        binding.as_deref(),
+                    );
+                    self.trace_root_span(root, binding.as_deref(), &[0; 3]);
+                    self.trace_content(root, vertex, call, binding.as_deref(), targets);
+                }
+                {
+                    #[cfg(target_os = "macos")]
+                    let _t = Timer::new(Metric::PrepRemirror);
+                    check.sync_tables(self, root, binding.as_deref());
+                }
+                {
+                    #[cfg(target_os = "macos")]
+                    let _typed = Timer::new(Metric::Typed);
+                    self.materialize_typed_buffers(root, binding.as_deref(), heaps.0.as_ref());
+                }
+                p.root = pod.root.clone();
+                p.ps_root = pod.ps_root.clone();
+                p.untracked_resources = pod.untracked_resources;
+                p.heap_all_stages = pod.heap_all_stages;
+                p.heap_all_writes = pod.heap_all_writes;
+                p.heap_ranges_complete = pod.heap_ranges_complete;
+                for (buf, _) in &pod.resolved_bufs {
+                    bufs.push(buf.clone());
+                }
+                root_cbv_reads.extend_from_slice(&pod.cbv_reads);
+                if pod.needs_heap {
+                    let h = heaps
+                        .0
+                        .clone()
+                        .ok_or_else(|| String::from("parallel prep needs a bound resource heap"))?;
+                    let skip_pairs = binding.as_ref().is_some_and(|b| {
+                        b.memory || b.ps.as_ref().is_some_and(|ps| ps.memory)
+                    });
+                    if !skip_pairs {
+                        self.write_pairs(&h)?;
+                    }
+                    p.heap = Some(h);
+                }
+                if !matches!(call, DrawCall::Mesh { .. }) {
+                    for &(slot, address, size) in vertex {
+                        let (buffer, ptr) = self.resolve_span_fast(address, u64::from(size))?;
+                        vertex_slab.push((slot, buffer, ptr));
+                    }
+                    if matches!(call, DrawCall::Indexed { .. })
+                        && let Some((a, size, _)) = index
+                    {
+                        p.index = Some(self.resolve_span_fast(*a, u64::from(*size))?);
+                    }
+                }
+                ranges.extend_from_slice(&pod.ranges);
+                p.heap_ranges = (range_start, ranges.len());
+            }
+            _ => return Err(String::from("parallel prep commit on non draw/dispatch").into()),
+        }
+        Ok(())
+    }
+
     fn prep(
         &self,
         cmd: &Cmd<B>,
         prep_arena: &mut arena::PrepArena<B>,
         pass_slabs: &mut arena::PassSlabs,
         check: &mut descriptor_batch::Check,
+    ) -> Result<Prep<B>, PrepError> {
+        self.prep_with_pod(cmd, prep_arena, pass_slabs, check, None)
+    }
+
+    fn prep_with_pod(
+        &self,
+        cmd: &Cmd<B>,
+        prep_arena: &mut arena::PrepArena<B>,
+        pass_slabs: &mut arena::PassSlabs,
+        check: &mut descriptor_batch::Check,
+        #[cfg(target_os = "macos")] pod: Option<&ParallelPrepPod<B>>,
+        #[cfg(not(target_os = "macos"))] pod: Option<&()>,
     ) -> Result<Prep<B>, PrepError> {
         let bufs_start = prep_arena.prep_bufs.len();
         let vertex_start = prep_arena.prep_vertex.len();
@@ -7897,7 +8605,29 @@ impl<B: DescriptorBackend> NativeHost<B> {
             untracked_resources: false,
             root_cbv_reads: (cbv_start, cbv_start),
         };
-        let res = self.prep_into(cmd, &mut p, prep_arena, pass_slabs, check, range_start);
+        let res = {
+            #[cfg(target_os = "macos")]
+            {
+                if let Some(pod) = pod.filter(|p| !p.fallback) {
+                    self.prep_commit_parallel(
+                        cmd,
+                        pod,
+                        &mut p,
+                        prep_arena,
+                        pass_slabs,
+                        check,
+                        range_start,
+                    )
+                } else {
+                    self.prep_into(cmd, &mut p, prep_arena, pass_slabs, check, range_start)
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = pod;
+                self.prep_into(cmd, &mut p, prep_arena, pass_slabs, check, range_start)
+            }
+        };
         match res {
             Ok(()) => {
                 p.bufs = (bufs_start, prep_arena.prep_bufs.len());
@@ -7956,16 +8686,18 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     p.count = Some((b, at, *index));
                 }
                 tracing::debug!(?groups, "dispatch");
-                if env_set!("BAREMETAL_TRACE_TARGETS") {
-                    static G: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                    if G.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
-                        tracing::info!(?groups, threads = ?pso.threads, "dispatch");
+                if self.any_trace_on || super::descriptor_trace::on() {
+                    if env_set!("BAREMETAL_TRACE_TARGETS") {
+                        static G: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                        if G.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+                            tracing::info!(?groups, threads = ?pso.threads, "dispatch");
+                        }
                     }
+                    { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTrace); self.trace_draw(root, pso.binding.as_ref(), true); }
+                    { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTrace); self.trace_root_span(root, pso.binding.as_ref(), groups); }
+                    super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), pso.binding.as_ref());
                 }
-                { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTrace); self.trace_draw(root, pso.binding.as_ref(), true); }
-                { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTrace); self.trace_root_span(root, pso.binding.as_ref(), groups); }
                 { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRemirror); check.sync_tables(self, root, pso.binding.as_ref()); }
-                super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), pso.binding.as_ref());
                 {
                     #[cfg(target_os = "macos")]
                     let _typed = Timer::new(Metric::Typed);
@@ -7993,13 +8725,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if b.atomic_locks {
                         { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepLocks); self.lock_word_args(p, bufs)?; }
                     }
-                    let bh = p.heap.as_ref().or(heaps.0.as_ref()).cloned();
                     #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRanges);
                     push_stage_heap_ranges(
                         &b.heap_access,
                         false,
                         root,
-                        bh.as_ref(),
+                        heaps.0.as_ref(),
                         p,
                         range_start,
                         ranges,
@@ -8036,18 +8767,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let (b, at) = self.resolve_or_alias(*a, 4)?;
                     p.count = Some((b, at, *index));
                 }
-                if !vertex.is_empty() {
-                    { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTrace); self.trace_draw(root, binding.as_deref(), false); }
+                if self.any_trace_on || super::descriptor_trace::on() {
+                    if !vertex.is_empty() {
+                        { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepTrace); self.trace_draw(root, binding.as_deref(), false); }
+                    }
+                    super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), binding.as_deref());
+                    self.trace_root_span(root, binding.as_deref(), &[0; 3]);
+                    self.trace_content(root, vertex, call, binding.as_deref(), targets);
                 }
                 { #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRemirror); check.sync_tables(self, root, binding.as_deref()); }
-                super::descriptor_trace::heap_reads(heaps.0.as_ref().map(|h| h.start), binding.as_deref());
                 {
                     #[cfg(target_os = "macos")]
                     let _typed = Timer::new(Metric::Typed);
                     self.materialize_typed_buffers(root, binding.as_deref(), heaps.0.as_ref());
                 }
-                self.trace_root_span(root, binding.as_deref(), &[0; 3]);
-                self.trace_content(root, vertex, call, binding.as_deref(), targets);
                 #[cfg(target_os = "macos")]
                 let args_timer = Timer::new(Metric::Args);
                 match binding {
@@ -8112,13 +8845,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 match binding {
                     Some(b) => {
-                        let bh = p.heap.clone().or_else(|| heaps.0.clone());
                         #[cfg(target_os = "macos")] let _t = Timer::new(Metric::PrepRanges);
                         push_stage_heap_ranges(
                             &b.heap_access,
                             false,
                             root,
-                            bh.as_ref(),
+                            heaps.0.as_ref(),
                             p,
                             range_start,
                             ranges,
@@ -8133,7 +8865,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 ps_access,
                                 true,
                                 root,
-                                bh.as_ref(),
+                                heaps.0.as_ref(),
                                 p,
                                 range_start,
                                 ranges,
@@ -8211,11 +8943,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
         // encode+commit (#461).
         let timing = env_set!("BAREMETAL_SUBMIT_TIMING");
         let t0 = timing.then(std::time::Instant::now);
-        #[cfg(target_os = "macos")]
-        let follow = Timer::new(Metric::Follow);
-        self.follow_title_pages();
-        #[cfg(target_os = "macos")]
-        drop(follow);
+        if self.followed.get() != self.memory.generation() {
+            #[cfg(target_os = "macos")]
+            let _follow = Timer::new(Metric::Follow);
+            self.follow_title_pages();
+        }
         #[cfg(target_os = "macos")]
         let released = Timer::new(Metric::Released);
         self.let_go_of_pools();
@@ -8298,6 +9030,40 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         let (per_list_value_fills, trailing_value_fills) =
             super::value_writes::partition_value_writes(lists);
+        #[cfg(target_os = "macos")]
+        let parallel_pods = {
+            let mut candidates: Vec<&Cmd<B>> = Vec::new();
+            for (li, l) in lists.iter().enumerate() {
+                for c in l
+                    .cmds
+                    .iter()
+                    .chain(per_list_value_fills.get(li).into_iter().flatten())
+                {
+                    if c.submit_barrier_kind().is_some() {
+                        continue;
+                    }
+                    let no_target = match c {
+                        Cmd::Draw { targets, pso, .. } => {
+                            targets.color.is_empty()
+                                && targets.depth.is_none()
+                                && !self.backend.render_pipeline_targetless(pso)
+                        }
+                        Cmd::Clear { color, depth, .. } => color.is_none() && depth.is_none(),
+                        _ => false,
+                    };
+                    if no_target {
+                        continue;
+                    }
+                    candidates.push(c);
+                }
+            }
+            for c in &trailing_value_fills {
+                candidates.push(c);
+            }
+            self.try_parallel_prep(&candidates)
+        };
+        #[cfg(target_os = "macos")]
+        let mut prep_pod_i = 0usize;
         // Per kept command: (discard_color_mask, discard_depth) from whole-resource DiscardResource.
         let mut cmd_discards: Vec<(u8, bool)> = Vec::new();
         for (li, l) in lists.iter().enumerate() {
@@ -8364,7 +9130,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         _ => Metric::PrepOthers,
                     },
                 );
-                self.prep(c, &mut arena.prep, &mut arena.pass, &mut batch_check)
+                #[cfg(target_os = "macos")]
+                let pod = {
+                    let p = parallel_pods.as_ref().and_then(|v| v.get(prep_pod_i));
+                    prep_pod_i += 1;
+                    p
+                };
+                #[cfg(not(target_os = "macos"))]
+                let pod = None;
+                self.prep_with_pod(c, &mut arena.prep, &mut arena.pass, &mut batch_check, pod)
             };
             #[cfg(target_os = "macos")]
             if noted {

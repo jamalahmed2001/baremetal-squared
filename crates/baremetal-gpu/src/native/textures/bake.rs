@@ -1402,9 +1402,16 @@ pub(crate) struct HeldDeps<B: PresentBackend + DescriptorBackend> {
 /// `BAREMETAL_HELD_REVAL_ONCE_A_FRAME` (default ON; `0` off): skip re-hashing unchanged held
 /// command-list segments across the ~17 intra-frame submissions once validated in the current
 /// presented frame (`pool_gen` changes and brand-new held segments still scan immediately).
-fn held_reval_once_a_frame() -> bool {
+pub(in crate::native) fn held_reval_once_a_frame() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_HELD_REVAL_ONCE_A_FRAME").as_deref() != Ok("0"))
+}
+
+/// `BAREMETAL_PARALLEL_SYNC_NAMED` (default ON; `0` off): scan submission lists for heap-draw
+/// sources across up to 4 helper threads inside `HoldSync`.
+pub(in crate::native) fn parallel_sync_named_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_PARALLEL_SYNC_NAMED").as_deref() != Ok("0"))
 }
 
 /// `fp` with a scan's dependencies besides its buffers folded in (`BAREMETAL_BAKE_RESCAN_AGE`).
@@ -1989,8 +1996,12 @@ impl ScannedTableSlots {
 struct HeapScanSlot<B: PresentBackend + DescriptorBackend> {
     heap_start: u64,
     heap: Option<Rc<NativeHeap<B>>>,
+    /// Worker-only: `Rc::as_ptr` until main-thread [`HeapDrawScan::merge_from`] upgrades it.
+    heap_raw: Option<*const NativeHeap<B>>,
     indices: Vec<usize>,
     pipeline: Rc<str>,
+    /// Worker-only: `Rc::as_ptr` of the pipeline name until main-thread upgrade.
+    pipeline_raw: Option<*const str>,
     draws: u64,
     seen_bits: Vec<u64>,
 }
@@ -1998,15 +2009,18 @@ struct HeapScanSlot<B: PresentBackend + DescriptorBackend> {
 impl<B: PresentBackend + DescriptorBackend> HeapScanSlot<B> {
     #[inline]
     fn clear_bits(&mut self) {
-        if !self.seen_bits.is_empty() {
-            if self.indices.len() * 4 < self.seen_bits.len() {
-                for &idx in &self.indices {
-                    if let Some(w) = self.seen_bits.get_mut(idx >> 6) {
-                        *w = 0;
-                    }
+        if self.seen_bits.is_empty() {
+            return;
+        }
+        // Empty `indices` (e.g. after `merge_from` drain) must still wipe bits — otherwise the next
+        // submit's `push_bit_index` treats stale bits as already-seen and drops real finds.
+        if self.indices.is_empty() || self.indices.len() * 4 >= self.seen_bits.len() {
+            self.seen_bits.fill(0);
+        } else {
+            for &idx in &self.indices {
+                if let Some(w) = self.seen_bits.get_mut(idx >> 6) {
+                    *w = 0;
                 }
-            } else {
-                self.seen_bits.fill(0);
             }
         }
     }
@@ -2046,6 +2060,17 @@ impl<B: PresentBackend + DescriptorBackend> Default for ScanPart<B> {
 impl<B: PresentBackend + DescriptorBackend> ScanPart<B> {
     #[inline]
     fn slot_index(&mut self, heap: &Rc<NativeHeap<B>>, pipeline: &Rc<str>, fast: bool) -> usize {
+        self.slot_index_in(heap, pipeline, fast, false)
+    }
+
+    #[inline]
+    fn slot_index_in(
+        &mut self,
+        heap: &Rc<NativeHeap<B>>,
+        pipeline: &Rc<str>,
+        fast: bool,
+        worker: bool,
+    ) -> usize {
         let heap_start = heap.start;
         let idx = if let Some(pos) = self.heaps.iter().position(|s| s.heap_start == heap_start) {
             pos
@@ -2053,17 +2078,29 @@ impl<B: PresentBackend + DescriptorBackend> ScanPart<B> {
             self.heaps.push(HeapScanSlot {
                 heap_start,
                 heap: None,
+                heap_raw: None,
                 indices: Vec::new(),
-                pipeline: pipeline.clone(),
+                pipeline: if worker {
+                    Rc::from("")
+                } else {
+                    pipeline.clone()
+                },
+                pipeline_raw: None,
                 draws: 0,
                 seen_bits: Vec::new(),
             });
             self.heaps.len() - 1
         };
         let slot = &mut self.heaps[idx];
-        if slot.heap.is_none() {
-            slot.heap = Some(heap.clone());
-            slot.pipeline = pipeline.clone();
+        if slot.heap.is_none() && slot.heap_raw.is_none() {
+            if worker {
+                // Defer `Rc::clone` to the main thread (`merge_from` / `upgrade_worker_heaps`).
+                slot.heap_raw = Some(Rc::as_ptr(heap));
+                slot.pipeline_raw = Some(Rc::as_ptr(pipeline));
+            } else {
+                slot.heap = Some(heap.clone());
+                slot.pipeline = pipeline.clone();
+            }
             slot.draws = 0;
         }
         if fast {
@@ -2097,6 +2134,8 @@ impl<B: PresentBackend + DescriptorBackend> ScanPart<B> {
                 slot.clear_bits();
                 slot.indices.clear();
                 slot.heap = None;
+                slot.heap_raw = None;
+                slot.pipeline_raw = None;
                 slot.draws = 0;
             }
         }
@@ -2128,7 +2167,15 @@ pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     /// words are hashed instead of searched for indices (`BAREMETAL_BAKE_RESCAN_AGE`).
     fp: std::cell::Cell<u64>,
     probe_only: bool,
-    fast: bool,
+    pub(in crate::native) fast: bool,
+    /// Parallel list-scan worker: no `Rc::clone`, no `Title`/`NativeHeap` `Cell` writes.
+    worker: bool,
+    /// Owned readable cache (serial / leftover); workers prefer [`Self::readable_cache_ptr`].
+    readable_cache: HashMap<u64, bool>,
+    /// Worker borrow of the main-thread warm `readable` map (no per-submit `HashMap` clone).
+    readable_cache_ptr: Option<*const HashMap<u64, bool>>,
+    /// Serializes `host.resources_borrow()` among parallel workers (RefCell is !Sync).
+    resources_lock: Option<*const std::sync::Mutex<()>>,
     prepare_tex_idx: bool,
     has_trace_spec: bool,
     /// With `BAREMETAL_BAKE_HELD_ONCE=verify`: every buffer read, for the miss details.
@@ -2156,6 +2203,21 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     }
 
     pub(crate) fn new_fast(memory: std::sync::Arc<PoolTable>, fast: bool) -> Self {
+        Self::new_fast_in(memory, fast, false, HashMap::default(), None)
+    }
+
+    /// Parallel `sync_named` worker scan shell: pointers set later via [`Self::prepare_worker_reuse`].
+    pub(in crate::native) fn new_worker(memory: std::sync::Arc<PoolTable>, fast: bool) -> Self {
+        Self::new_fast_in(memory, fast, true, HashMap::default(), None)
+    }
+
+    fn new_fast_in(
+        memory: std::sync::Arc<PoolTable>,
+        fast: bool,
+        worker: bool,
+        readable_cache: HashMap<u64, bool>,
+        resources_lock: Option<*const std::sync::Mutex<()>>,
+    ) -> Self {
         Self {
             memory,
             map_cache: MapCache::default(),
@@ -2176,12 +2238,31 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             fp: std::cell::Cell::new(0),
             probe_only: false,
             fast,
+            worker,
+            readable_cache,
+            readable_cache_ptr: None,
+            resources_lock,
             prepare_tex_idx: super::switch::on(super::switch::TABLE_TEXTURE_INDICES),
             has_trace_spec: heap_draw_trace_spec().is_some(),
             bufs: None,
             deps: None,
             since: None,
         }
+    }
+
+    /// Clears worker scratch in place (retains HashMap/Vec capacity) and borrows the main-thread
+    /// readable cache via raw pointer — no per-submit `HashMap` clone.
+    pub(in crate::native) fn prepare_worker_reuse(
+        &mut self,
+        memory: std::sync::Arc<PoolTable>,
+        fast: bool,
+        readable_cache_ptr: *const HashMap<u64, bool>,
+        resources_lock: *const std::sync::Mutex<()>,
+    ) {
+        self.clear_reuse(memory, fast);
+        self.worker = true;
+        self.readable_cache_ptr = Some(readable_cache_ptr);
+        self.resources_lock = Some(resources_lock);
     }
 
     pub(crate) fn clear_reuse(&mut self, memory: std::sync::Arc<PoolTable>, fast: bool) {
@@ -2212,6 +2293,10 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.fp.set(0);
         self.probe_only = false;
         self.fast = fast;
+        self.worker = false;
+        self.readable_cache.clear();
+        self.readable_cache_ptr = None;
+        self.resources_lock = None;
         self.prepare_tex_idx = super::switch::on(super::switch::TABLE_TEXTURE_INDICES);
         self.has_trace_spec = heap_draw_trace_spec().is_some();
         self.bufs = None;
@@ -2305,8 +2390,12 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         }
         if self.since.is_none() {
             self.since = Some(std::time::Instant::now());
-            title.host.begin_mirror_scope();
+            // Workers must not touch `Title` Cells; main thread begins the scope before join.
+            if !self.worker {
+                title.host.begin_mirror_scope();
+            }
         }
+        let worker = self.worker;
         let Self {
             memory,
             map_cache,
@@ -2326,6 +2415,9 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             fp,
             probe_only,
             fast,
+            readable_cache,
+            readable_cache_ptr,
+            resources_lock,
             prepare_tex_idx,
             has_trace_spec,
             bufs,
@@ -2338,8 +2430,25 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         let prepare = *prepare_tex_idx;
         let count = heap.count;
         let heap_start = heap.start;
-        let slot_idx = part.slot_index(heap, &b.name, fast);
+        let slot_idx = part.slot_index_in(heap, &b.name, fast, worker);
         part.heaps[slot_idx].draws += 1;
+        let records_readable = |host: &crate::native::host::NativeHost<B>, th: &NativeHeap<B>| -> bool {
+            if worker {
+                let cached = readable_cache_ptr
+                    .and_then(|p| {
+                        // SAFETY: main thread keeps `readable` live until helpers::run joins.
+                        unsafe { (*p).get(&th.start).copied() }
+                    })
+                    .or_else(|| readable_cache.get(&th.start).copied());
+                if let Some(r) = cached {
+                    return r;
+                }
+                let step = crate::native::host::NativeHost::<B>::step_bytes(th.kind);
+                crate::native::readable(th.start, th.count as u64 * step)
+            } else {
+                host.records_readable_heap(th)
+            }
+        };
         let ScanPart {
             last_buffer,
             seen_buffers_inline,
@@ -2655,7 +2764,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                         vvie_records.clear();
                         found.clear();
                         if fast && !probe_only {
-                            let readable = host.records_readable_heap(th);
+                            let readable = records_readable(host, th);
                             let guest_on = host.guest_descriptors_on();
                             let step = crate::native::host::NativeHost::<B>::step_bytes(th.kind);
                             let mut cached_push = |offset: usize, cached: CachedViewBuf| match cached {
@@ -2937,6 +3046,10 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                             }
                             if !vvie_records.is_empty() {
                                 let views = crate::descriptor::view_records();
+                                let _resources_guard = resources_lock.and_then(|p| {
+                                    // SAFETY: lock lives until parallel `helpers::run` joins.
+                                    Some(unsafe { (*p).lock().unwrap_or_else(|e| e.into_inner()) })
+                                });
                                 let resources = host.resources_borrow();
                                 for &(k, rec) in vvie_records.iter() {
                                     let Some(ticket) = vvie_ticket(&rec) else { continue };
@@ -2973,7 +3086,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                             let mut any_vvie = !fast;
                             let mut any_direct = false;
                             if fast {
-                                let readable = host.records_readable_heap(th);
+                                let readable = records_readable(host, th);
                                 let step = crate::native::host::NativeHost::<B>::step_bytes(th.kind);
                                 if readable {
                                     for e in at..end {
@@ -3093,7 +3206,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             let mut out: Vec<(u64, Vec<usize>)> = part
                 .heaps
                 .iter()
-                .filter(|s| s.heap.is_some() && !s.indices.is_empty())
+                .filter(|s| (s.heap.is_some() || s.heap_raw.is_some()) && !s.indices.is_empty())
                 .map(|s| {
                     let mut v = s.indices.clone();
                     v.sort_unstable();
@@ -3105,6 +3218,70 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             out
         };
         [collect(&self.draws), collect(&self.dispatches)]
+    }
+
+    /// Upgrades worker `heap_raw` / `pipeline_raw` pointers to `Rc` on the main thread only.
+    fn upgrade_worker_heaps(&mut self) {
+        for part in [&mut self.draws, &mut self.dispatches] {
+            for slot in &mut part.heaps {
+                if slot.heap.is_none()
+                    && let Some(ptr) = slot.heap_raw.take()
+                {
+                    // SAFETY: `ptr` came from `Rc::as_ptr` during visit; the source `Rc` outlives
+                    // parallel `helpers::run` (lists stay locked/owned until after merge).
+                    unsafe {
+                        Rc::increment_strong_count(ptr);
+                        slot.heap = Some(Rc::from_raw(ptr));
+                    }
+                }
+                if let Some(ptr) = slot.pipeline_raw.take() {
+                    // SAFETY: same lifetime contract as `heap_raw` for `Binding::name`.
+                    unsafe {
+                        Rc::increment_strong_count(ptr);
+                        slot.pipeline = Rc::from_raw(ptr);
+                    }
+                }
+            }
+        }
+        self.worker = false;
+        self.resources_lock = None;
+    }
+
+    /// Merges another scan's found draw/dispatch sources (deduplicated sorted union).
+    /// Call on the main thread after worker joins; upgrades any deferred raw heap pointers first.
+    /// Drains `other` in place so the worker pool can be returned without reallocating maps.
+    pub(in crate::native) fn merge_from(&mut self, other: &mut Self) {
+        other.upgrade_worker_heaps();
+        if self.since.is_none() {
+            self.since = other.since.take();
+        }
+        self.fast_bufs += std::mem::take(&mut other.fast_bufs);
+        let fast = self.fast;
+        for (dst_part, src_part) in [
+            (&mut self.draws, &mut other.draws),
+            (&mut self.dispatches, &mut other.dispatches),
+        ] {
+            for src_slot in &mut src_part.heaps {
+                let Some(heap) = src_slot.heap.take() else { continue };
+                let heap_start = src_slot.heap_start;
+                let slot_idx = dst_part.slot_index(&heap, &src_slot.pipeline, fast);
+                let dst_slot = &mut dst_part.heaps[slot_idx];
+                dst_slot.draws += std::mem::take(&mut src_slot.draws);
+                if fast {
+                    for i in src_slot.indices.drain(..) {
+                        push_bit_index(i, &mut dst_slot.indices, &mut dst_slot.seen_bits, heap.count);
+                    }
+                } else {
+                    for i in src_slot.indices.drain(..) {
+                        if dst_part.seen_indices.insert((heap_start, i)) {
+                            dst_slot.indices.push(i);
+                        }
+                    }
+                }
+                src_slot.heap_raw = None;
+                src_slot.pipeline_raw = None;
+            }
+        }
     }
 
     /// The candidate indices found so far, sorted, and the buffers read for them (address and
@@ -3515,6 +3692,26 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     pub(crate) fn restore_bake_scan_scratch(&mut self, mut scan: HeapDrawScan<B>) {
         scan.clear_reuse(self.host.memory(), scan.fast);
         self.bake_scan_scratch = Some(scan);
+    }
+
+    /// Takes the 4-slot parallel list-scan worker pool (creates on first use).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn take_bake_scan_workers(&mut self, fast: bool) -> Box<[HeapDrawScan<B>; 4]> {
+        let memory = self.host.memory();
+        match self.bake_scan_workers.take() {
+            Some(ws) => ws,
+            None => Box::new(std::array::from_fn(|_| HeapDrawScan::new_worker(memory.clone(), fast))),
+        }
+    }
+
+    /// Returns workers after merge; clears in place so the next submit reuses capacity.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn put_bake_scan_workers(&mut self, mut workers: Box<[HeapDrawScan<B>; 4]>) {
+        let memory = self.host.memory();
+        for w in workers.iter_mut() {
+            w.clear_reuse(memory.clone(), w.fast);
+        }
+        self.bake_scan_workers = Some(workers);
     }
 
     pub(crate) fn finish_heap_draw_scan(&mut self, mut scan: HeapDrawScan<B>) {
@@ -5762,8 +5959,10 @@ mod tests {
         scan.draws.heaps.push(HeapScanSlot {
             heap_start: 0x1000,
             heap: None,
+            heap_raw: None,
             indices: vec![3, 129],
             pipeline: Rc::from("p"),
+            pipeline_raw: None,
             draws: 5,
             seen_bits: vec![1u64 << 3, 0, 1u64 << 1],
         });
@@ -5779,8 +5978,10 @@ mod tests {
             scan.draws.heaps.push(HeapScanSlot {
                 heap_start: 0x1000 + i * 0x1000,
                 heap: None,
+                heap_raw: None,
                 indices: vec![i as usize],
                 pipeline: Rc::from("p"),
+                pipeline_raw: None,
                 draws: 1,
                 seen_bits: vec![1u64],
             });

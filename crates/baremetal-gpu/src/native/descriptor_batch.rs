@@ -37,9 +37,63 @@ pub(super) struct Check {
     differences: usize,
     invalidated: usize,
     ordered_slots: usize,
+    /// Mode::On only: deps under which `last_clean` entries were verified `is_clean`.
+    last_clean_deps: Option<table_clean::Dependencies>,
+    /// Tiny MRU of exact tables already known clean this submit (avoids RefCell+HashMap).
+    last_clean: [table_clean::Table; 4],
+    last_clean_n: u8,
+    last_clean_i: u8,
 }
 
 impl Check {
+    #[inline]
+    pub(super) fn clear_clean_mru(&mut self) {
+        self.last_clean_deps = None;
+        self.last_clean_n = 0;
+        self.last_clean_i = 0;
+    }
+
+    #[inline]
+    pub(super) fn is_mru_clean(
+        &self,
+        table: table_clean::Table,
+        deps: table_clean::Dependencies,
+    ) -> bool {
+        // Mode::Check keeps `dependencies: Some`; MRU is only for normal Mode::On.
+        if self.dependencies.is_some() || self.last_clean_n == 0 || self.last_clean_deps != Some(deps)
+        {
+            return false;
+        }
+        self.last_clean[..self.last_clean_n as usize].contains(&table)
+    }
+
+    #[inline]
+    pub(super) fn note_clean(
+        &mut self,
+        table: table_clean::Table,
+        deps: table_clean::Dependencies,
+    ) {
+        if self.dependencies.is_some() {
+            return;
+        }
+        if self.last_clean_deps != Some(deps) {
+            self.last_clean_deps = Some(deps);
+            self.last_clean[0] = table;
+            self.last_clean_n = 1;
+            self.last_clean_i = 1;
+            return;
+        }
+        if self.last_clean[..self.last_clean_n as usize].contains(&table) {
+            return;
+        }
+        let i = (self.last_clean_i as usize) & 3;
+        self.last_clean[i] = table;
+        self.last_clean_i = self.last_clean_i.wrapping_add(1);
+        if self.last_clean_n < 4 {
+            self.last_clean_n += 1;
+        }
+    }
+
     fn covered_slots(&self, table: table_clean::Table) -> Option<&[usize]> {
         let range = self.covered.get(&table)?;
         if range.is_empty() {
@@ -59,11 +113,8 @@ impl Check {
         binding: Option<&Binding>,
     ) {
         if self.dependencies.is_none() {
-            host.remirror_tables_with_batch(
-                root,
-                binding,
-                (!self.ordered.is_empty()).then_some(self),
-            );
+            // Always pass `self` so Mode::On can use the clean-table MRU.
+            host.remirror_tables_with_batch(root, binding, Some(self));
             return;
         }
         if self.dependencies != Some(host.batch_dependencies()) {
@@ -881,6 +932,112 @@ mod tests {
             );
         }
         let _ = slots;
+    }
+
+    #[test]
+    fn pending_typed_has_any_in_range_across_word_boundaries() {
+        let mut pt = crate::native::list::PendingTyped::new(false);
+        assert!(!pt.has_any_in_range(0..0));
+        assert!(!pt.has_any_in_range(0..64));
+        pt.set(0, true, false);
+        pt.set(63, true, false);
+        pt.set(64, true, false);
+        pt.set(127, true, false);
+        assert!(pt.has_any_in_range(0..1));
+        assert!(pt.has_any_in_range(63..64));
+        assert!(pt.has_any_in_range(64..65));
+        assert!(pt.has_any_in_range(60..70));
+        assert!(pt.has_any_in_range(0..128));
+        assert!(!pt.has_any_in_range(1..63));
+        assert!(!pt.has_any_in_range(65..127));
+        assert!(!pt.has_any_in_range(128..256));
+        pt.set(0, false, false);
+        pt.set(63, false, false);
+        pt.set(64, false, false);
+        pt.set(127, false, false);
+        assert!(pt.is_empty());
+        assert!(!pt.has_any_in_range(0..128));
+    }
+
+    #[test]
+    fn clean_mru_hits_then_clears_on_deps_bump_or_clear() {
+        let deps = table_clean::Dependencies {
+            memory: 1,
+            resources: 2,
+            spans: 3,
+        };
+        let mut check = Check::default();
+        let table = (0x1000, std::ptr::null(), 0usize, 16usize);
+        let other = (0x1000, std::ptr::null(), 16usize, 32usize);
+        assert!(!check.is_mru_clean(table, deps));
+        check.note_clean(table, deps);
+        check.note_clean(other, deps);
+        assert!(check.is_mru_clean(table, deps));
+        assert!(check.is_mru_clean(other, deps));
+        let bumped = table_clean::Dependencies {
+            memory: 2,
+            ..deps
+        };
+        assert!(!check.is_mru_clean(table, bumped));
+        check.note_clean(table, bumped);
+        assert!(check.is_mru_clean(table, bumped));
+        assert!(!check.is_mru_clean(other, bumped));
+        check.clear_clean_mru();
+        assert!(!check.is_mru_clean(table, bumped));
+        // Mode::Check disables the MRU.
+        check.dependencies = Some(deps);
+        check.note_clean(table, deps);
+        assert!(!check.is_mru_clean(table, deps));
+    }
+
+    #[test]
+    fn refresh_spans_and_follow_skip_when_generation_unchanged() {
+        use super::mirror_tests::Recording;
+        use crate::native::memory::{PoolInfo, PoolObserver};
+
+        let host = NativeHost::new(Recording::default());
+        host.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        let mem_gen = host.memory.generation();
+        host.refresh_spans();
+        assert_eq!(host.last_refresh_spans.get(), (mem_gen, host.spans_made.get()));
+        let last = host.last_refresh_spans.get();
+        host.refresh_spans();
+        assert_eq!(host.last_refresh_spans.get(), last, "unchanged gen/made must skip");
+
+        host.follow_title_pages();
+        let followed = host.followed.get();
+        assert_eq!(followed, mem_gen);
+        host.follow_title_pages();
+        assert_eq!(host.followed.get(), followed);
+
+        // Generation bump must run immediately.
+        host.memory.mapped(
+            0x7001_0000,
+            65536,
+            &PoolInfo {
+                id: 2,
+                base: 0x3001_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        let gen2 = host.memory.generation();
+        assert_ne!(gen2, mem_gen);
+        host.refresh_spans();
+        assert_eq!(host.last_refresh_spans.get().0, gen2);
+        host.follow_title_pages();
+        assert_eq!(host.followed.get(), gen2);
     }
 
 }

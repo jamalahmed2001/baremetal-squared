@@ -1473,6 +1473,29 @@ fn clear_fold_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_CLEAR_FOLD").as_deref() == Ok("1"))
 }
 
+/// `BAREMETAL_ELIDE_NOOP_RENDER_PASS=1` (default off): skip empty 0-draw passes with no clears/resolve.
+#[inline]
+fn elide_noop_render_pass_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_ELIDE_NOOP_RENDER_PASS").as_deref() == Ok("1"))
+}
+
+/// True when a render pass has zero draws, no color/depth/stencil clears, and no MSAA resolve.
+#[inline]
+pub(crate) fn is_noop_empty_render_pass(
+    draw_count: usize,
+    any_color_clear: bool,
+    any_depth_clear: bool,
+    any_stencil_clear: bool,
+    has_resolve: bool,
+) -> bool {
+    draw_count == 0
+        && !any_color_clear
+        && !any_depth_clear
+        && !any_stencil_clear
+        && !has_resolve
+}
+
 fn merge_render_passes_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_MERGE_RENDER_PASSES").as_deref() == Ok("1"))
@@ -1624,6 +1647,21 @@ fn encode_render_worker(
     drop_color_store: bool,
     order: Ordering<'_>,
 ) -> Result<(), String> {
+    if elide_noop_render_pass_enabled()
+        && folded_clear.is_none()
+        && merged_tail.is_empty()
+        && is_noop_empty_render_pass(
+            rp.draws.len(),
+            rp.color.iter().any(|c| c.clear.is_some()),
+            rp.depth.as_ref().is_some_and(|d| d.clear.is_some()),
+            rp.depth
+                .as_ref()
+                .is_some_and(|d| d.clear_stencil.is_some()),
+            false, // ColorTarget has no resolve attachment today
+        )
+    {
+        return Ok(());
+    }
     let Some((desc, rt_size, targetless)) = prepare_render_pass_desc(shared.dev, rp, false)? else {
         return Ok(());
     };
@@ -1824,6 +1862,41 @@ mod tests {
         e.endEncoding();
         cb.commit();
         cb.waitUntilCompleted();
+    }
+}
+
+#[cfg(test)]
+mod noop_render_pass_tests {
+    use super::is_noop_empty_render_pass;
+
+    #[test]
+    fn zero_draws_no_clears_no_resolve_is_noop() {
+        assert!(is_noop_empty_render_pass(0, false, false, false, false));
+    }
+
+    #[test]
+    fn zero_draws_with_color_clear_is_not_noop() {
+        assert!(!is_noop_empty_render_pass(0, true, false, false, false));
+    }
+
+    #[test]
+    fn zero_draws_with_depth_clear_is_not_noop() {
+        assert!(!is_noop_empty_render_pass(0, false, true, false, false));
+    }
+
+    #[test]
+    fn zero_draws_with_stencil_clear_is_not_noop() {
+        assert!(!is_noop_empty_render_pass(0, false, false, true, false));
+    }
+
+    #[test]
+    fn zero_draws_with_resolve_is_not_noop() {
+        assert!(!is_noop_empty_render_pass(0, false, false, false, true));
+    }
+
+    #[test]
+    fn one_draw_is_not_noop() {
+        assert!(!is_noop_empty_render_pass(1, false, false, false, false));
     }
 }
 

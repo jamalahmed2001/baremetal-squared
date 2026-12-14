@@ -461,6 +461,51 @@ pub fn blas_compact_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_METAL_BLAS_COMPACT").as_deref() != Ok("0"))
 }
 
+/// `BAREMETAL_HW_RT_FORCE_OPAQUE=1`: mark TLAS instances Opaque when the guest left both
+/// Opaque and NonOpaque unset, so Apple9 HW RT skips non-opaque triangle callbacks (default OFF).
+fn hw_rt_force_opaque() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_HW_RT_FORCE_OPAQUE").as_deref() == Ok("1"))
+}
+
+/// `BAREMETAL_METAL_BLAS_REFIT_FAST_INTERSECT=1`: dynamic refit BLASes use
+/// `Refit | PreferFastIntersection` instead of `Refit | PreferFastBuild` (default OFF).
+fn blas_refit_fast_intersect() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("BAREMETAL_METAL_BLAS_REFIT_FAST_INTERSECT").as_deref() == Ok("1")
+    })
+}
+
+fn blas_refit_usage() -> MTLAccelerationStructureUsage {
+    if blas_refit_fast_intersect() {
+        MTLAccelerationStructureUsage::Refit | MTLAccelerationStructureUsage::PreferFastIntersection
+    } else {
+        MTLAccelerationStructureUsage::Refit | MTLAccelerationStructureUsage::PreferFastBuild
+    }
+}
+
+fn map_live_instance_options(
+    flags: u8,
+    force_opaque: bool,
+) -> MTLAccelerationStructureInstanceOptions {
+    let options =
+        MTLAccelerationStructureInstanceOptions::from_bits_truncate(u32::from(flags) & 0x0f);
+    let options = if options.contains(
+        MTLAccelerationStructureInstanceOptions::Opaque
+            | MTLAccelerationStructureInstanceOptions::NonOpaque,
+    ) {
+        options.difference(MTLAccelerationStructureInstanceOptions::Opaque)
+    } else {
+        options
+    };
+    if force_opaque && !options.contains(MTLAccelerationStructureInstanceOptions::NonOpaque) {
+        options | MTLAccelerationStructureInstanceOptions::Opaque
+    } else {
+        options
+    }
+}
+
 struct PendingCompactSize {
     guest_va: u64,
     content_hash: u64,
@@ -2645,9 +2690,7 @@ fn build_live_blas(
     let sanitized = live_geoms_with_overrides(geometries, &overrides);
     let (desc, _geom_hold) = live_blas_descriptor(&sanitized)?;
     if refittable {
-        desc.setUsage(
-            MTLAccelerationStructureUsage::Refit | MTLAccelerationStructureUsage::PreferFastBuild,
-        );
+        desc.setUsage(blas_refit_usage());
     } else {
         // Static world BLAS: optimize BVH layout for fast Apple9 ray traversal (metalx FAST_AS).
         desc.setUsage(MTLAccelerationStructureUsage::PreferFastIntersection);
@@ -2695,9 +2738,7 @@ fn update_live_blas(
     hold_sanitized(cache, &overrides);
     let sanitized = live_geoms_with_overrides(geometries, &overrides);
     let (desc, _geom_hold) = live_blas_descriptor(&sanitized)?;
-    desc.setUsage(
-        MTLAccelerationStructureUsage::Refit | MTLAccelerationStructureUsage::PreferFastBuild,
-    );
+    desc.setUsage(blas_refit_usage());
     let sizes = dev.accelerationStructureSizesWithDescriptor(&desc);
     let need = sizes.accelerationStructureSize;
     let (slot, reused) = {
@@ -2888,16 +2929,7 @@ fn live_instance_record(
     inst: &LiveInstance,
     acceleration_index: u32,
 ) -> Result<MTLAccelerationStructureUserIDInstanceDescriptor, Fallback> {
-    let options =
-        MTLAccelerationStructureInstanceOptions::from_bits_truncate(u32::from(inst.flags) & 0x0f);
-    let options = if options.contains(
-        MTLAccelerationStructureInstanceOptions::Opaque
-            | MTLAccelerationStructureInstanceOptions::NonOpaque,
-    ) {
-        options.difference(MTLAccelerationStructureInstanceOptions::Opaque)
-    } else {
-        options
-    };
+    let options = map_live_instance_options(inst.flags, hw_rt_force_opaque());
     let finite = inst.transform.iter().flatten().all(|v| v.is_finite());
     let (transform, mask) = if finite {
         (&inst.transform, u32::from(inst.mask))
@@ -2987,6 +3019,62 @@ fn resource_id_public(id: MTLResourceID) -> u64 {
 #[cfg(test)]
 fn resource_id(id: MTLResourceID) -> u64 {
     resource_id_public(id)
+}
+
+#[cfg(test)]
+mod hw_rt_force_opaque {
+    use super::*;
+
+    #[test]
+    fn mapping_sets_opaque_when_neither_flag_and_preserves_non_opaque() {
+        let forced = map_live_instance_options(0, true);
+        assert!(forced.contains(MTLAccelerationStructureInstanceOptions::Opaque));
+        assert!(!forced.contains(MTLAccelerationStructureInstanceOptions::NonOpaque));
+
+        let off = map_live_instance_options(0, false);
+        assert!(!off.contains(MTLAccelerationStructureInstanceOptions::Opaque));
+        assert!(!off.contains(MTLAccelerationStructureInstanceOptions::NonOpaque));
+
+        let non_opaque_bits = MTLAccelerationStructureInstanceOptions::NonOpaque.bits() as u8;
+        let preserved = map_live_instance_options(non_opaque_bits, true);
+        assert!(preserved.contains(MTLAccelerationStructureInstanceOptions::NonOpaque));
+        assert!(!preserved.contains(MTLAccelerationStructureInstanceOptions::Opaque));
+
+        let opaque_bits = MTLAccelerationStructureInstanceOptions::Opaque.bits() as u8;
+        let already = map_live_instance_options(opaque_bits, true);
+        assert!(already.contains(MTLAccelerationStructureInstanceOptions::Opaque));
+    }
+
+    /// Prove Apple9 accepts `Refit | PreferFastIntersection` on a live BLAS build.
+    #[test]
+    fn apple9_accepts_refit_prefer_fast_intersection() {
+        let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+            return;
+        };
+        let queue = metal.dev.newCommandQueue().unwrap();
+        let dev = queue.device();
+        if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
+            eprintln!("hardware ray tracing requires Apple9 or later");
+            return;
+        }
+        let verts: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let buf = upload(&dev, &verts).expect("vertex buffer");
+        let triangles = MTLAccelerationStructureTriangleGeometryDescriptor::new();
+        triangles.setVertexBuffer(Some(&buf));
+        triangles.setVertexStride(12);
+        triangles.setVertexFormat(MTLAttributeFormat::Float3);
+        triangles.setTriangleCount(1);
+        triangles.setOpaque(true);
+        let desc = MTLPrimitiveAccelerationStructureDescriptor::new();
+        let geom: &MTLAccelerationStructureGeometryDescriptor = &triangles;
+        desc.setGeometryDescriptors(Some(&NSArray::from_slice(&[geom])));
+        desc.setUsage(
+            MTLAccelerationStructureUsage::Refit
+                | MTLAccelerationStructureUsage::PreferFastIntersection,
+        );
+        let structure = finish(&queue, &dev, &desc).expect("Apple9 Refit|PreferFastIntersection");
+        assert!(structure.size() > 0);
+    }
 }
 
 #[cfg(test)]

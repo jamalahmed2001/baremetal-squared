@@ -696,6 +696,9 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) ensure_tex_scratch: Vec<(usize, [u8; 12], usize, Option<(u64, [u32; 14])>)>,
     #[cfg(target_os = "macos")]
     pub(super) bake_scan_scratch: Option<super::textures::bake::HeapDrawScan<B>>,
+    /// Persistent 4-slot parallel `sync_named` list-scan workers (capacity retained across submits).
+    #[cfg(target_os = "macos")]
+    pub(super) bake_scan_workers: Option<Box<[super::textures::bake::HeapDrawScan<B>; 4]>>,
     #[cfg(target_os = "macos")]
     pub(super) held_scan_scratch: Option<super::textures::bake::HeapDrawScan<B>>,
     pub(super) held_reval_scratch: super::textures::bake::HeldRevalScratch<B>,
@@ -903,6 +906,8 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
             ensure_tex_scratch: Vec::new(),
             #[cfg(target_os = "macos")]
             bake_scan_scratch: None,
+            #[cfg(target_os = "macos")]
+            bake_scan_workers: None,
             #[cfg(target_os = "macos")]
             held_scan_scratch: None,
             held_reval_scratch: Default::default(),

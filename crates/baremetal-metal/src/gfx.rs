@@ -1164,9 +1164,32 @@ fn private_targets_hdr_only() -> bool {
     *HDR.get_or_init(|| std::env::var("BAREMETAL_PRIVATE_TARGETS_HDR").as_deref() == Ok("1"))
 }
 
+/// `BAREMETAL_PRIVATE_DEPTH=1`: also allocate `D32Float` / `D16Unorm` depth RTs as Private so
+/// Apple9 can enable hardware lossless Hi-Z depth compression (default OFF).
+fn private_depth_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_PRIVATE_DEPTH").as_deref() == Ok("1"))
+}
+
 fn use_private_target(d: &TextureDesc, min_width: usize) -> bool {
-    min_width != 0
+    use_private_target_inner(d, min_width, private_depth_enabled())
+}
+
+fn use_private_target_inner(d: &TextureDesc, min_width: usize, private_depth: bool) -> bool {
+    if min_width == 0 {
+        return false;
+    }
+    // Private D32/D16 → Apple9 Hi-Z; D32FloatS8 stays Shared (stencil plane / blit options).
+    if private_depth
         && d.render_target
+        && !d.unordered_access
+        && d.width >= min_width
+        && matches!(d.dim, TexDim::D2 | TexDim::D2Array)
+        && matches!(d.format, Format::D32Float | Format::D16Unorm)
+    {
+        return true;
+    }
+    d.render_target
         && d.width >= min_width
         && matches!(d.dim, TexDim::D2 | TexDim::D2Array)
         && !d.format.is_depth()
@@ -1183,6 +1206,34 @@ fn use_private_target(d: &TextureDesc, min_width: usize) -> bool {
                     | MTLPixelFormat::RG32Float
                     | MTLPixelFormat::RGBA32Float
             ))
+}
+
+#[cfg(test)]
+mod private_target {
+    use super::*;
+
+    fn depth_rt(format: Format, width: usize) -> TextureDesc {
+        TextureDesc {
+            render_target: true,
+            ..TextureDesc::d2(format, width, width)
+        }
+    }
+
+    #[test]
+    fn use_private_target_depth_opt_in() {
+        let d32 = depth_rt(Format::D32Float, 256);
+        let d16 = depth_rt(Format::D16Unorm, 256);
+        assert!(!use_private_target_inner(&d32, 256, false));
+        assert!(!use_private_target_inner(&d16, 256, false));
+        assert!(use_private_target_inner(&d32, 256, true));
+        assert!(use_private_target_inner(&d16, 256, true));
+        assert!(!use_private_target_inner(&depth_rt(Format::D32FloatS8, 256), 256, true));
+        let mut uav = depth_rt(Format::D32Float, 256);
+        uav.unordered_access = true;
+        assert!(!use_private_target_inner(&uav, 256, true));
+        assert!(!use_private_target_inner(&d32, 0, true));
+        assert!(!use_private_target_inner(&depth_rt(Format::D32Float, 128), 256, true));
+    }
 }
 
 enum StageDir<'a> {

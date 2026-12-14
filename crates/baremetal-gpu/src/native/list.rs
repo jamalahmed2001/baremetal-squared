@@ -140,6 +140,29 @@ impl PendingTyped {
         self.typed_count == 0
     }
 
+    /// O(words) bitset probe: any pending typed bit in `range`?
+    #[inline]
+    pub(super) fn has_any_in_range(&self, range: std::ops::Range<usize>) -> bool {
+        if self.typed_count == 0 {
+            return false;
+        }
+        let end = range.end.min(self.typed.len() * 64);
+        if range.start >= end {
+            return false;
+        }
+        let (first_w, last_w) = (range.start >> 6, (end - 1) >> 6);
+        for w in first_w..=last_w {
+            let lo = if w == first_w { range.start & 63 } else { 0 };
+            let hi = if w == last_w { ((end - 1) & 63) + 1 } else { 64 };
+            let hi_mask = if hi == 64 { u64::MAX } else { (1u64 << hi) - 1 };
+            let mask = hi_mask & !((1u64 << lo) - 1);
+            if self.typed[w] & mask != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn contains(&self, index: usize) -> bool {
         self.typed
             .get(index >> 6)
@@ -522,6 +545,19 @@ impl TitleViews {
             let idx = changes.partition_point(|&(_, end)| end <= a);
             changes.get(idx).is_some_and(|&(start, _)| start < b)
         };
+        // No indexed wrap overlaps `changes`: skip the retain walk (follow_visited stayed 0).
+        if filter_large {
+            let large_hit = self.large.keys().any(|&(lo, hi)| overlaps_changes(lo, hi));
+            let small_hit = !large_hit
+                && changes.iter().any(|&(a, b)| {
+                    let lo = (a as u64).saturating_sub(Self::SMALL + Self::PAGE);
+                    let hi = (b as u64).saturating_add(Self::PAGE);
+                    self.small.range(lo >> 20..=hi >> 20).any(|(_, list)| !list.is_empty())
+                });
+            if !large_hit && !small_hit {
+                return Vec::new();
+            }
+        }
         let mut found = Vec::new();
         let mut dropped = 0usize;
         self.large.retain(|&(lo, hi), bucket| {
