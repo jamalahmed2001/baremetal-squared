@@ -4395,7 +4395,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         if head[12..16] == [0; 4] && crate::descriptor::is_direct_guest_record(&record) {
                             continue;
                         }
-                        if chunk_has_guest {
+                        if chunk_has_guest && guest_ref.has_any_at(index) {
                             dst.push((index, head, false, true));
                             continue;
                         }
@@ -4511,7 +4511,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     guest_tail = Some(tail);
                     guest_state.claim_slot_parts(index, head, tail, self.guest_mode)
                 }
-            } else if tile_has_guest {
+            } else if tile_has_guest && guest_state.has_any_at(index) {
                 let tag = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
                 guest_state.claim_non_guest(index, tag, self.guest_mode)
             } else {

@@ -5,7 +5,7 @@
 //! Title addresses are kept as addresses: they resolve to GPU buffers when the list is submitted, by
 //! which time the pool observer has told us about every mapping the title made.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use baremetal_backend::backend::{RootArgs, RootLayout, RootParam};
 use baremetal_backend::resources::{
@@ -35,30 +35,63 @@ pub struct PendingTyped {
     /// `view_records()` lock churn during `materialize_typed_buffers`.
     meta: baremetal_core::fast_hash::HashMap<usize, ([u8; 12], TypedSpec)>,
     /// The batch leaves typed candidates ordered even after their pending bits are drained.
-    batch_ordered: Option<BTreeSet<usize>>,
+    /// Stored as a 1-bit-per-slot bitset (mirroring `typed`/`explicit`) so `has_slot_metadata`
+    /// is a single L1D bit test instead of a `BTreeSet` lookup on every `Quick::Cached` entry.
+    batch_ordered: Option<Vec<u64>>,
+    batch_ordered_count: usize,
 }
 
 impl PendingTyped {
     pub(super) fn new(track_batch: bool) -> Self {
-        Self { batch_ordered: track_batch.then(BTreeSet::new), ..Self::default() }
+        Self { batch_ordered: track_batch.then(Vec::new), ..Self::default() }
     }
 
-    pub(super) fn batch_ordered(&self, range: std::ops::Range<usize>) -> impl Iterator<Item = usize> + '_ {
-        self.batch_ordered.iter().flat_map(move |slots| slots.range(range.clone()).copied())
+    pub(super) fn batch_ordered_into(&self, range: std::ops::Range<usize>, out: &mut Vec<usize>) {
+        if self.batch_ordered_count == 0 {
+            return;
+        }
+        let Some(bits) = &self.batch_ordered else {
+            return;
+        };
+        let end = range.end.min(bits.len() * 64);
+        if range.start >= end {
+            return;
+        }
+        let (first_w, last_w) = (range.start >> 6, (end - 1) >> 6);
+        for w in first_w..=last_w {
+            let lo = if w == first_w { range.start & 63 } else { 0 };
+            let hi = if w == last_w { ((end - 1) & 63) + 1 } else { 64 };
+            let hi_mask = if hi == 64 { u64::MAX } else { (1u64 << hi) - 1 };
+            let mask = hi_mask & !((1u64 << lo) - 1);
+            let mut word = bits[w] & mask;
+            while word != 0 {
+                let b = word.trailing_zeros() as usize;
+                word &= word - 1;
+                out.push(w * 64 + b);
+            }
+        }
     }
 
     pub fn set(&mut self, index: usize, is_typed: bool, is_explicit: bool) {
+        let word = index >> 6;
+        let bit = 1u64 << (index & 63);
         if let Some(slots) = &mut self.batch_ordered {
             if is_typed {
-                slots.insert(index);
-            } else {
-                slots.remove(&index);
+                if word >= slots.len() {
+                    slots.resize(word + 1, 0);
+                }
+                if (slots[word] & bit) == 0 {
+                    slots[word] |= bit;
+                    self.batch_ordered_count += 1;
+                }
+            } else if word < slots.len() && (slots[word] & bit) != 0 {
+                slots[word] &= !bit;
+                self.batch_ordered_count -= 1;
             }
         }
         if !self.meta.is_empty() {
             self.meta.remove(&index);
         }
-        let word = index >> 6;
         if !is_typed && word >= self.typed.len() {
             return;
         }
@@ -66,7 +99,6 @@ impl PendingTyped {
             self.typed.resize(word + 1, 0);
             self.explicit.resize(word + 1, 0);
         }
-        let bit = 1u64 << (index & 63);
         let was_typed = (self.typed[word] & bit) != 0;
         if is_typed && !was_typed {
             self.typed[word] |= bit;
@@ -126,10 +158,16 @@ impl PendingTyped {
         self.explicit_count > 0
     }
 
+    #[inline]
     pub(super) fn has_slot_metadata(&self, index: usize) -> bool {
         self.contains(index)
             || self.is_explicit(index)
-            || self.batch_ordered.as_ref().is_some_and(|slots| slots.contains(&index))
+            || (self.batch_ordered_count != 0
+                && self
+                    .batch_ordered
+                    .as_ref()
+                    .and_then(|slots| slots.get(index >> 6))
+                    .is_some_and(|w| (w >> (index & 63)) & 1 != 0))
     }
 
     fn drain_word_mask(&mut self, w: usize, mask: u64, out: &mut Vec<usize>) {

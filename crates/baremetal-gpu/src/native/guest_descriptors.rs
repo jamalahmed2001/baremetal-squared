@@ -295,6 +295,13 @@ impl GuestHeap {
     }
 
     #[inline]
+    pub(super) fn has_any_at(&self, index: usize) -> bool {
+        (self.active_count != 0 && self.active.contains(index))
+            || (self.fallback_count != 0 && self.fallback_bits.contains(index))
+            || (self.promoted_count != 0 && self.promoted_bits.contains(index))
+    }
+
+    #[inline]
     pub(super) fn claim_non_guest(&mut self, index: usize, tag: u32, mode: PrepMode) -> GuestClaim {
         self.clear_fallback(index);
         if self.promoted_count != 0 && self.promoted_bits.take(index) {

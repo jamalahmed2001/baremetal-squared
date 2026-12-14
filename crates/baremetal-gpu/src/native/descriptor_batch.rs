@@ -252,7 +252,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut quick = self.quick.take();
             for span in union(&mut spans) {
                 let first = ordered.len();
-                ordered.extend(heap.typed_pending.borrow().batch_ordered(span.clone()));
+                heap.typed_pending.borrow().batch_ordered_into(span.clone(), &mut ordered);
                 let typed = &ordered[first..];
                 #[cfg(target_os = "macos")]
                 if self.trace_mirrors {
@@ -419,7 +419,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     continue;
                 }
                 let first = ordered.len();
-                ordered.extend(heap.typed_pending.borrow().batch_ordered(span.start..end));
+                heap.typed_pending.borrow().batch_ordered_into(span.start..end, &mut ordered);
                 let typed = &ordered[first..];
                 #[cfg(target_os = "macos")]
                 if self.trace_mirrors {
@@ -697,5 +697,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pending_typed_batch_ordered_bitset_matches_range_and_metadata() {
+        let mut pt = crate::native::list::PendingTyped::new(true);
+        for &idx in &[0usize, 1, 63, 64, 65, 127, 128, 255] {
+            pt.set(idx, true, idx % 2 == 0);
+            assert!(pt.has_slot_metadata(idx));
+        }
+        let mut drained = Vec::new();
+        pt.drain_range(0, 256, &mut drained);
+        assert_eq!(drained, vec![0, 1, 63, 64, 65, 127, 128, 255]);
+        assert!(pt.is_empty());
+        assert!(pt.has_slot_metadata(64));
+
+        let mut ordered = Vec::new();
+        pt.batch_ordered_into(63..129, &mut ordered);
+        assert_eq!(ordered, vec![63, 64, 65, 127, 128]);
+
+        pt.set(64, false, false);
+        assert!(!pt.has_slot_metadata(64));
+        ordered.clear();
+        pt.batch_ordered_into(63..129, &mut ordered);
+        assert_eq!(ordered, vec![63, 65, 127, 128]);
     }
 }
