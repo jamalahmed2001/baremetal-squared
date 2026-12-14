@@ -3,6 +3,13 @@
 use super::*;
 
 impl Heap {
+    /// Only a complete match is reusable. This includes the view, byte count
+    /// and any element offset applied to the aligned texture buffer.
+    #[inline]
+    pub fn contains_descriptor(&self, index: usize, live: &Descriptor) -> bool {
+        self.effective_argument_words(index) == Some(live.words)
+    }
+
     #[inline]
     pub fn argument_words(&self, index: usize) -> [u64; 3] {
         assert!(index < self.count);
@@ -23,6 +30,31 @@ impl Heap {
 }
 
 impl Metal {
+    /// Check the actual view retained for the slot. The same byte range can
+    /// legitimately be rebound as a different format or with different access.
+    pub fn heap_matches_typed_view(
+        &self, heap: &Heap, index: usize, buf: &Buffer, ptr: *const u8,
+        size: u32, (format, writable): (Format, bool),
+    ) -> bool {
+        let Some([gpu, id, metadata]) = heap.effective_argument_words(index) else { return false };
+        if id == 0 || gpu == 0 || metadata as u32 != size || gpu != self.gpu_address(buf, ptr) {
+            return false;
+        }
+        let (block, bytes) = format.block();
+        if block != 1 || format.is_depth() || size == 0 || bytes == 0 { return false; }
+        let Some(owner) = heap.capture_descriptor(index).keep else { return false };
+        let Some(view) = &owner.1 else { return false };
+        let resource: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(&*buf.buf);
+        let skip = (metadata >> 32) as usize;
+        skip <= 255 && std::ptr::addr_eq(&*owner.0, resource)
+            && resource_id(view.gpuResourceID()) == id
+            && view.pixelFormat() == pixel_format(format)
+            && view.usage().contains(MTLTextureUsage::ShaderWrite) == writable
+            && view.bufferOffset().checked_add(skip * bytes)
+                == (ptr as usize).checked_sub(buf.base as usize)
+            && view.width() >= skip + (size as usize / bytes)
+    }
+
     pub(super) fn bind_dense_buffer(
         &self,
         heap: &Heap,

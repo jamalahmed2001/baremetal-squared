@@ -76,17 +76,16 @@ pub fn parse_output(spec: &str) -> Option<(u32, u32)> {
     MODES.contains(&size).then_some(size)
 }
 
-/// `BAREMETAL_RENDER_SCALE=<s>`, 0.35 to 1.0 (0.5: half the output's width and
+/// `BAREMETAL_RENDER_SCALE=<s>`, 0.5 to 1.0 (0.5: half the output's width and
 /// height): the title's own upscaler's scale (Series X; 2/3 without it).
-/// Scales below 0.5 are intended for the title's own TAAU upscaler
-/// (`BAREMETAL_UPSCALER=6`), not FidelityFX. Tested at 1.0 (run res-4); below
-/// 2/3 the title's largest render size (+0x94, max(2/3, scale)) stays at 2/3.
-/// `None` if unset or out of range (said why).
+/// Tested at 1.0 (run res-4); below 2/3 the title's largest render size
+/// (+0x94, max(2/3, scale)) stays at 2/3. `None` if unset or out of range
+/// (said why).
 pub fn asked_render_scale() -> Option<f32> {
     let spec = baremetal_core::switches::RENDER_SCALE.var().ok()?;
     let scale = parse_render_scale(&spec);
     if scale.is_none() {
-        eprintln!("baremetal: BAREMETAL_RENDER_SCALE={spec}: expected 0.35 to 1.0");
+        eprintln!("baremetal: BAREMETAL_RENDER_SCALE={spec}: expected 0.5 to 1.0");
     }
     scale
 }
@@ -95,7 +94,7 @@ pub fn parse_render_scale(spec: &str) -> Option<f32> {
     spec.trim()
         .parse::<f32>()
         .ok()
-        .filter(|s| s.is_finite() && (0.35..=1.0).contains(s))
+        .filter(|s| (0.5..=1.0).contains(s))
 }
 
 /// `BAREMETAL_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX); `9` and `9-check` are 7.
@@ -451,15 +450,17 @@ mod tests {
         assert_eq!(parse_output("1600x900"), None);
         assert_eq!(parse_output("1080p"), None);
         assert_eq!(parse_render_scale("0.67"), Some(0.67));
+        assert_eq!(parse_render_scale("0.5"), Some(0.5));
         assert_eq!(parse_render_scale("1"), Some(1.0));
+        assert_eq!(parse_render_scale("0.4"), None);
         assert_eq!(parse_render_scale("1.5"), None);
     }
 
     #[test]
-    fn parse_render_scale_accepts_w30_range() {
-        assert_eq!(parse_render_scale("0.35"), Some(0.35));
-        assert_eq!(parse_render_scale("0.42"), Some(0.42));
-        assert_eq!(parse_render_scale("0.45"), Some(0.45));
+    fn parse_render_scale_rejects_below_safe_floor() {
+        assert_eq!(parse_render_scale("0.35"), None);
+        assert_eq!(parse_render_scale("0.42"), None);
+        assert_eq!(parse_render_scale("0.45"), None);
         assert_eq!(parse_render_scale("0.5"), Some(0.5));
         assert_eq!(parse_render_scale("1.0"), Some(1.0));
         assert_eq!(parse_render_scale("0.34"), None);

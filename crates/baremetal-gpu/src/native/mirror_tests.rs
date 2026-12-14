@@ -5,6 +5,13 @@ use super::*;
 use baremetal_backend::backend::{ComputeBackend, RootLayout, Submission};
 use baremetal_backend::guest_descriptor::GuestEntry;
 
+impl<B: DescriptorBackend> NativeHost<B> {
+    pub(in crate::native) fn evict_test_mirrors(&self) {
+        self.mirror_cache.take();
+        self.mirror_cache_index.take();
+    }
+}
+
 #[derive(Default)]
 pub(in crate::native) struct Recording {
     /// The value of every fence signal submitted (and not refused), in order (#486).
@@ -195,6 +202,14 @@ impl DescriptorBackend for Recording {
         }
     }
 
+    fn contains_typed_view(
+        &self, heap: &Heap, index: usize, _buf: &RecordedBuffer,
+        ptr: *const u8, size: u32, ty: (Format, bool),
+    ) -> bool {
+        heap.borrow().get(&index) == Some(&(ptr as usize, size))
+            && self.details.borrow().get(&(std::ptr::from_ref(heap) as usize, index))
+                == Some(&EntryDetail::Buffer(Some(ty)))
+    }
     fn argument_words(&self, heap: &Heap, index: usize) -> Option<[u64; 3]> {
         let (address, size) = heap.borrow().get(&index).copied().unwrap_or_default();
         if let Some(EntryDetail::Buffer(Some(_))) =
@@ -203,6 +218,11 @@ impl DescriptorBackend for Recording {
             return Some([address as u64, 1, u64::from(size) | (1 << 32)]);
         }
         Some([address as u64, 0, u64::from(size)])
+    }
+
+    fn contains_descriptor(&self, heap: &Heap, index: usize, live: &Self::Descriptor) -> bool {
+        self.capture_details.get() && heap.borrow().contains_key(&index)
+            && self.capture_descriptor(heap, index) == *live
     }
 
     fn capture_descriptor(&self, heap: &Heap, index: usize) -> Self::Descriptor {
@@ -5282,6 +5302,69 @@ fn check_cached_typed_mirror(mode: mirror_cache::PrepMode) {
     );
     h.materialize_typed_buffers(&[Some(Root::Table(heap.clone(), 2))], Some(&binding_typed), None);
     assert_eq!(h.backend.writes.get(), writes_before + 1, "no second write needed");
+
+    // An earlier encoded dispatch may still read slot 2. Refresh the same
+    // descriptor for a pass that does not itself read typed buffers.
+    heap.mirrored.borrow_mut().remove(&2);
+    h.remirror_tables(&[Some(Root::Table(heap.clone(), 2))], Some(&binding_raw));
+    assert_eq!(
+        h.backend.details.borrow()[&(std::ptr::from_ref(&heap.heap) as usize, 2)],
+        EntryDetail::Buffer(Some((Format::Rgba32Float, false))),
+        "same explicit buffer lost its typed view during an unrelated table refresh"
+    );
+    assert!(!heap.typed_pending.borrow().contains(2));
+
+    // Repeating the same operation without the mirror cache must preserve
+    // the bound view too. Replacing it with a different view must not.
+    h.cache_mirrors = false;
+    heap.mirrored.borrow_mut().remove(&2);
+    assert!(h.mirror(start + 64).unwrap());
+    let slot = (std::ptr::from_ref(&heap.heap) as usize, 2);
+    assert_eq!(h.backend.details.borrow()[&slot], EntryDetail::Buffer(Some((Format::Rgba32Float, false))),
+        "uncached refresh demoted the same explicit view");
+    assert!(!heap.typed_pending.borrow().contains(2));
+
+    // Evict the CPU cache, then let a *different* slot populate it without
+    // requesting a texture. That lazy entry must not undo a live promotion.
+    h.evict_test_mirrors();
+    h.cache_mirrors = true;
+    heap.mirrored.borrow_mut().remove(&1);
+    assert!(h.mirror(start + 32).unwrap());
+    assert!(heap.typed_pending.borrow().contains(1));
+    heap.mirrored.borrow_mut().remove(&2);
+    h.remirror_tables(&[Some(Root::Table(heap.clone(), 2))], Some(&binding_raw));
+    assert_eq!(
+        h.backend.details.borrow()[&slot],
+        EntryDetail::Buffer(Some((Format::Rgba32Float, false))),
+        "a raw cache entry from another slot replaced a typed view"
+    );
+    assert!(!heap.typed_pending.borrow().contains(2));
+    assert!(heap.typed_pending.borrow().contains(1));
+    h.cache_mirrors = false;
+
+    // Reusing the same bytes with different access or format must drop the
+    // old view. Exercise each change separately and then restore the SRV.
+    for (write, dxgi, format) in [
+        (true, 2, Format::Rgba32Float),
+        (true, 3, Format::Rgba32Uint),
+        (false, 3, Format::Rgba32Uint),
+        (false, 2, Format::Rgba32Float),
+    ] {
+        desc[0] = dxgi;
+        (desc[4], desc[6]) = if write { (8, 0) } else { (0, 8) };
+        crate::descriptor::record(start + 64, View::Placed(write, res, desc));
+        assert!(h.mirror(start + 64).unwrap());
+        assert_eq!(h.backend.argument_words(&heap.heap, 2), Some([0x3000_0000, 0, 128]));
+        assert!(heap.typed_pending.borrow().contains(2));
+        h.materialize_typed_buffers(&[Some(Root::Table(heap.clone(), 2))], Some(&binding_typed), None);
+        assert_eq!(h.backend.details.borrow()[&slot], EntryDetail::Buffer(Some((format, write))));
+    }
+    desc[10] = 0x7000_0200;
+    crate::descriptor::record(start + 64, View::Placed(false, res, desc));
+    assert!(h.mirror(start + 64).unwrap());
+    assert_eq!(h.backend.details.borrow()[&slot], EntryDetail::Buffer(None));
+    assert!(heap.typed_pending.borrow().contains(2));
+    assert_eq!(h.backend.argument_words(&heap.heap, 2), Some([0x3000_0200, 0, 128]));
 }
 
 #[test]

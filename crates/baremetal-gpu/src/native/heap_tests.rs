@@ -1466,6 +1466,7 @@ fn formatted_buffer_stores_and_loads_through_structured_and_typed_uavs() {
         assert!(t.host.mirror(start).unwrap());
         let views_before = t.host.typed_views();
         assert!(heap.typed_pending.borrow().contains(0));
+        assert_eq!(heap.heap.argument_words(0)[1], 0, "{label}: rebind retained a different view");
 
         // Running `pso_raw` first must not materialize `texture_buffer` views.
         let mut l_raw = NativeList::default();
@@ -1510,6 +1511,27 @@ fn formatted_buffer_stores_and_loads_through_structured_and_typed_uavs() {
             [bits[0], bits[1], bits[2], bits[3], 8],
             "{label}: buffer_load_format_xyzw + getDimensions"
         );
+        if stride == 0 {
+            // Exercise a refresh after a typed dispatch. The next shader uses
+            // only the GPU address. Replacing the view would invalidate the
+            // descriptor the first dispatch may still read on a busy queue.
+            let promoted = heap.heap.argument_words(0);
+            assert_ne!(promoted[1], 0);
+            t.host.evict_test_mirrors();
+            heap.mirrored.borrow_mut().remove(&0);
+            assert!(t.host.mirror(start).unwrap());
+            assert_eq!(heap.heap.argument_words(0), promoted, "{label}: lost view on refresh");
+            let next = [13u32, 41, 73, 109];
+            f.put(0x2_1800, &next);
+            super::run(&t.host, &[&l_raw]);
+            assert_eq!(f.get(0x2_0020, 4), next, "{label}: raw write after promotion");
+            assert_eq!(heap.heap.argument_words(0), promoted);
+            f.put(0x2_1800, &bits);
+            f.put(0x2_1000, &[0u32; 8]);
+            super::run(&t.host, &[&l]);
+            assert_eq!(f.get(0x2_1000, 4), bits, "{label}: typed read after refresh");
+            assert_eq!(heap.heap.argument_words(0), promoted);
+        }
     }
 
     // A placed buffer with an R32_UINT UAV was bound to a formatted xyzw store in a world trace

@@ -135,11 +135,12 @@ impl Check {
             || self.batch_inv != host.clean_tables.invalidations()
             || super::super::descriptor_trace::on()
             || super::heap_set_trace().is_some()
-            || host.trace_mirrors
             || self.clean_heaps.is_empty()
         {
             return false;
         }
+        let mut skipped_tables = 0u64;
+        let mut skipped_entries = 0u64;
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else {
                 continue;
@@ -173,6 +174,13 @@ impl Check {
             if ch.ordered.get(oi).is_some_and(|&i| i < span.end) {
                 return false;
             }
+            skipped_tables += 1;
+            skipped_entries += (span.end - span.start) as u64;
+        }
+        #[cfg(target_os = "macos")]
+        if host.trace_mirrors {
+            frame_time::count(Metric::TableClean, skipped_tables);
+            frame_time::count(Metric::TableEntriesSkipped, skipped_entries);
         }
         true
     }
