@@ -4509,7 +4509,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
     }
 
-    /// One classify over many sorted non-overlapping spans; parallel when total ≥ min and len > 1.
+    /// One classify over many sorted non-overlapping spans; parallel when total ≥ min (any span count).
     #[allow(clippy::too_many_arguments)]
     fn classify_spans_guest(
         &self,
@@ -4521,6 +4521,51 @@ impl<B: DescriptorBackend> NativeHost<B> {
         mut saved: Option<&mut quick_run::Views>,
         fast: mirror_cache::PrepMode,
     ) {
+        // After `union`: one span — clamp on the stack (no `Vec`).
+        if spans.len() == 1 {
+            let end = spans[0].end.min(heap.count);
+            if spans[0].start >= end {
+                return;
+            }
+            let one = [spans[0].start..end];
+            let total_slots = end - spans[0].start;
+            #[cfg(target_os = "macos")]
+            {
+                let (parallel_on, min_slots) = parallel_remirror_config();
+                if parallel_on && total_slots >= min_slots {
+                    match fast {
+                        mirror_cache::PrepMode::Off => {
+                            self.classify_changes_tiled_guest_with::<512, 8, 0>(
+                                heap, &one, dependencies, quick, cached_hits, saved,
+                            );
+                        }
+                        mirror_cache::PrepMode::On => {
+                            self.classify_changes_tiled_guest_with::<512, 8, 1>(
+                                heap, &one, dependencies, quick, cached_hits, saved,
+                            );
+                        }
+                        mirror_cache::PrepMode::Verify => {
+                            self.classify_changes_tiled_guest_with::<512, 8, 2>(
+                                heap, &one, dependencies, quick, cached_hits, saved,
+                            );
+                        }
+                    }
+                    return;
+                }
+            }
+            self.classify_changes_tiled_guest(
+                heap,
+                one[0].start,
+                one[0].end,
+                dependencies,
+                quick,
+                cached_hits,
+                saved,
+                fast,
+            );
+            return;
+        }
+
         let mut clamped: Vec<std::ops::Range<usize>> = Vec::with_capacity(spans.len());
         let mut total_slots = 0usize;
         for span in spans {
@@ -4536,7 +4581,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(target_os = "macos")]
         {
             let (parallel_on, min_slots) = parallel_remirror_config();
-            if parallel_on && total_slots >= min_slots && clamped.len() > 1 {
+            if parallel_on && total_slots >= min_slots {
                 match fast {
                     mirror_cache::PrepMode::Off => {
                         self.classify_changes_tiled_guest_with::<512, 8, 0>(
@@ -11259,6 +11304,176 @@ mod tests {
         assert!(
             quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Cached(_))),
             "multi-span path must emit Quick::Cached hits"
+        );
+        assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Nothing { .. })));
+        assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Buffer { .. })));
+        assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::General)));
+        for ((i_a, r_a, k_a), (i_b, r_b, k_b)) in quick_par.iter().zip(quick_ser.iter()) {
+            assert_eq!(i_a, i_b);
+            assert_eq!(r_a, r_b);
+            assert_eq!(tag(k_a), tag(k_b), "slot {i_a} kind mismatch");
+            if let (Quick::Cached(a), Quick::Cached(b)) = (k_a, k_b) {
+                assert!(Rc::ptr_eq(&hits_par[*a as usize], &hits_ser[*b as usize]));
+            }
+        }
+        let _ = slots;
+    }
+
+    /// A single merged 2048-slot span must match serial `classify_changes_tiled_guest` bit-for-bit
+    /// (parallel tile path when `total_slots >= min`, not gated on `spans.len() > 1`).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn classify_spans_guest_single_large_span_matches_serial() {
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use mirror_cache::PrepMode;
+
+        let mut h = NativeHost::new(super::mirror_tests::Recording::default());
+        h.guest_mode = PrepMode::On;
+        h.dense_entries = true;
+        h.fast_buffers = true;
+        h.record_loads = true;
+        h.cache_mirrors = true;
+        h.quick_run = quick_run::Switch::new(PrepMode::Off);
+        h.remirror_fast = quick_run::Switch::new(PrepMode::Off);
+        h.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+
+        const N: usize = 2048;
+        let mut slots = vec![0u32; 8 * N];
+        let start = slots.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, N).unwrap();
+        heap.records.set(super::super::list::Records::Owned);
+
+        let tex = h
+            .backend
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4))
+            .unwrap();
+        let tex_key = 0xCACE_0002usize;
+        h.register_texture(tex_key, &Rc::new(tex));
+        let mut srv = [0u32; 10];
+        (srv[0], srv[1], srv[5]) = (28, 4, 1);
+        crate::descriptor::create_srv(
+            std::ptr::null(),
+            tex_key as crate::object::This,
+            &srv,
+            start,
+        );
+        let root = [Some(Root::Table(heap.clone(), 0))];
+        let binding = Binding {
+            table_entries: vec![(0, 1)],
+            ..Binding::default()
+        };
+        h.remirror_tables(&root, Some(&binding));
+        let cached_rec = record_at(start);
+        assert!(h.mirror_cache.borrow().contains_key(&cached_rec));
+
+        for i in 0..N {
+            let at = start + (i as u64) * 32;
+            match i % 5 {
+                0 => {
+                    // SAFETY: `slots` owns this heap for the test.
+                    unsafe {
+                        (at as *mut [u8; 12]).write_unaligned(cached_rec);
+                    }
+                    heap.mirrored.borrow_mut().remove(&i);
+                }
+                1 => {
+                    slots[i * 8] = 0xDEAD_BEEF;
+                    slots[i * 8 + 1] = 7;
+                    heap.clear_cleared_zero(i);
+                }
+                2 => {
+                    record(
+                        at,
+                        View::Constant(0x7000_0000 + ((i % 200) as u64) * 256, 256),
+                    );
+                    heap.mirrored.borrow_mut().remove(&i);
+                }
+                3 => {
+                    let other = 0xCACE_0200 + i;
+                    let t = h
+                        .backend
+                        .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 2, 2))
+                        .unwrap();
+                    h.register_texture(other, &Rc::new(t));
+                    let mut d = [0u32; 10];
+                    (d[0], d[1], d[5]) = (28, 4, 1);
+                    crate::descriptor::create_srv(
+                        std::ptr::null(),
+                        other as crate::object::This,
+                        &d,
+                        at,
+                    );
+                    heap.mirrored.borrow_mut().remove(&i);
+                }
+                _ => {}
+            }
+        }
+
+        let deps = table_clean::Dependencies {
+            memory: h.memory.generation(),
+            resources: h.resources_epoch.get(),
+            spans: h.spans_made.get(),
+        };
+
+        let mut quick_ser = Vec::new();
+        let mut hits_ser = Vec::new();
+        h.classify_changes_tiled_guest(
+            &heap,
+            0,
+            N,
+            deps,
+            &mut quick_ser,
+            &mut hits_ser,
+            None,
+            PrepMode::Off,
+        );
+
+        for i in 0..N {
+            match i % 5 {
+                0 | 2 | 3 => {
+                    heap.mirrored.borrow_mut().remove(&i);
+                }
+                1 => heap.clear_cleared_zero(i),
+                _ => {}
+            }
+        }
+
+        let mut quick_par = Vec::new();
+        let mut hits_par = Vec::new();
+        h.classify_spans_guest(
+            &heap,
+            &[0..N],
+            deps,
+            &mut quick_par,
+            &mut hits_par,
+            None,
+            PrepMode::Off,
+        );
+
+        fn tag(q: &Quick) -> u8 {
+            match q {
+                Quick::Cached(_) => 0,
+                Quick::Buffer { .. } => 1,
+                Quick::Nothing { .. } => 2,
+                Quick::General => 3,
+                Quick::VerifyForeign => 4,
+            }
+        }
+        assert_eq!(quick_par.len(), quick_ser.len());
+        assert!(
+            quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Cached(_))),
+            "single-span parallel path must emit Quick::Cached hits"
         );
         assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Nothing { .. })));
         assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Buffer { .. })));

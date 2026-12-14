@@ -2986,8 +2986,11 @@ pub struct NativeList<B: GraphicsBackend> {
     /// would visit (resource heap bound). Maintained on the title thread; HoldSync walks only these
     /// when [`Self::heap_draw_cmds_synced`] equals `cmds.len()`.
     pub(super) heap_draw_cmds: Vec<u32>,
-    /// `cmds.len()` after the last update of [`Self::heap_draw_cmds`] through [`Self::push_cmd`] /
-    /// rebuild. Direct `cmds.push` from tests/callers leaves this stale → scan falls back to all cmds.
+    /// Indices into [`Self::cmds`] of `Draw`/`Dispatch` whose root binds at least one `Root::Table`.
+    /// `batch_tables_guest` walks only these when [`Self::heap_draw_cmds_synced`] equals `cmds.len()`.
+    pub(super) table_cmds: Vec<u32>,
+    /// `cmds.len()` after the last update of [`Self::heap_draw_cmds`] / [`Self::table_cmds`] through
+    /// [`Self::push_cmd`] / rebuild. Direct `cmds.push` leaves this stale → scans fall back to all cmds.
     pub(super) heap_draw_cmds_synced: usize,
     #[cfg(target_os = "macos")]
     pub(super) may_bake: bool,
@@ -3021,6 +3024,7 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
         NativeList {
             cmds: Vec::new(),
             heap_draw_cmds: Vec::new(),
+            table_cmds: Vec::new(),
             heap_draw_cmds_synced: 0,
             #[cfg(target_os = "macos")]
             may_bake: false,
@@ -3072,25 +3076,45 @@ impl<B: GraphicsBackend> NativeList<B> {
         }
     }
 
-    /// Append `cmd` and keep [`Self::heap_draw_cmds`] in sync with `cmds`.
+    /// Whether `cmd` is a draw/dispatch that binds at least one descriptor table.
+    #[inline]
+    fn cmd_has_table_root(cmd: &Cmd<B>) -> bool {
+        match cmd {
+            Cmd::Draw { root, .. } | Cmd::Dispatch { root, .. } => {
+                root.iter().any(|r| matches!(r, Some(Root::Table(..))))
+            }
+            _ => false,
+        }
+    }
+
+    /// Append `cmd` and keep [`Self::heap_draw_cmds`] / [`Self::table_cmds`] in sync with `cmds`.
     #[inline]
     fn push_cmd(&mut self, cmd: Cmd<B>) {
-        let track = Self::cmd_is_heap_draw_indexed(&cmd);
+        let track_heap = Self::cmd_is_heap_draw_indexed(&cmd);
+        let track_table = Self::cmd_has_table_root(&cmd);
         let ci = self.cmds.len();
         self.cmds.push(cmd);
-        if track {
+        if track_heap {
             self.heap_draw_cmds.push(ci as u32);
+        }
+        if track_table {
+            self.table_cmds.push(ci as u32);
         }
         self.heap_draw_cmds_synced = self.cmds.len();
     }
 
-    /// Rebuild [`Self::heap_draw_cmds`] from `cmds` (after mid-list inserts / materialize).
+    /// Rebuild [`Self::heap_draw_cmds`] and [`Self::table_cmds`] from `cmds` (after mid-list inserts).
     fn rebuild_heap_draw_cmds(&mut self) {
         self.heap_draw_cmds.clear();
+        self.table_cmds.clear();
         self.heap_draw_cmds.reserve(self.cmds.len().min(64));
+        self.table_cmds.reserve(self.cmds.len().min(64));
         for (ci, cmd) in self.cmds.iter().enumerate() {
             if Self::cmd_is_heap_draw_indexed(cmd) {
                 self.heap_draw_cmds.push(ci as u32);
+            }
+            if Self::cmd_has_table_root(cmd) {
+                self.table_cmds.push(ci as u32);
             }
         }
         self.heap_draw_cmds_synced = self.cmds.len();
@@ -3323,6 +3347,7 @@ impl<B: GraphicsBackend> NativeList<B> {
     pub fn reset(&mut self) {
         self.cmds.clear();
         self.heap_draw_cmds.clear();
+        self.table_cmds.clear();
         self.heap_draw_cmds_synced = 0;
         self.notes.clear();
         self.value_writes.clear();
@@ -3387,6 +3412,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         NativeList {
             cmds: std::mem::take(&mut self.cmds),
             heap_draw_cmds: std::mem::take(&mut self.heap_draw_cmds),
+            table_cmds: std::mem::take(&mut self.table_cmds),
             heap_draw_cmds_synced,
             #[cfg(target_os = "macos")]
             may_bake: std::mem::take(&mut self.may_bake),
@@ -3405,6 +3431,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         NativeList {
             cmds: self.cmds.clone(),
             heap_draw_cmds: self.heap_draw_cmds.clone(),
+            table_cmds: self.table_cmds.clone(),
             heap_draw_cmds_synced: self.heap_draw_cmds_synced,
             #[cfg(target_os = "macos")]
             may_bake: self.may_bake,
@@ -4118,21 +4145,26 @@ mod heap_draw_cmds_tests {
         l.barrier();
         assert_eq!(l.heap_draw_cmds_synced, l.cmds.len());
         assert!(l.heap_draw_cmds.is_empty());
+        assert!(l.table_cmds.is_empty());
 
         l.dispatch(1, 1, 1).unwrap();
         assert_eq!(l.heap_draw_cmds, vec![1]);
+        assert!(l.table_cmds.is_empty(), "no Root::Table bound yet");
         assert_eq!(l.heap_draw_cmds_synced, 2);
 
         l.copy_buffer_region(0x1000, 0x2000, 16);
         l.draw_instanced(3, 1, 0, 0).unwrap();
         assert_eq!(l.heap_draw_cmds, vec![1, 3]);
+        assert!(l.table_cmds.is_empty());
         assert_eq!(l.heap_draw_cmds_synced, l.cmds.len());
 
         let cut = l.cut();
         assert!(l.cmds.is_empty());
         assert!(l.heap_draw_cmds.is_empty());
+        assert!(l.table_cmds.is_empty());
         assert_eq!(l.heap_draw_cmds_synced, 0);
         assert_eq!(cut.heap_draw_cmds, vec![1, 3]);
+        assert!(cut.table_cmds.is_empty());
         assert_eq!(cut.heap_draw_cmds_synced, cut.cmds.len());
 
         l.set_heaps(Some(&heap), None);
@@ -4145,8 +4177,105 @@ mod heap_draw_cmds_tests {
         assert_eq!(l.heap_draw_cmds, vec![0]);
         l.reset();
         assert!(l.heap_draw_cmds.is_empty());
+        assert!(l.table_cmds.is_empty());
         assert_eq!(l.heap_draw_cmds_synced, 0);
         assert!(l.cmds.is_empty());
+        drop(slots);
+    }
+
+    #[test]
+    fn table_cmds_tracks_table_draws_across_push_reset_cut_snapshot_merge() {
+        let title = Title::new(Recording::default(), Default::default());
+        let slots = vec![0u32; 32 * 8];
+        let heap = title.host.heap(HeapKind::Resource, slots.as_ptr() as u64, 32).unwrap();
+        let mut l = NativeList::<Recording>::default();
+        l.set_heaps(Some(&heap), None);
+        l.set_compute_pipeline(&Rc::new(ComputePso {
+            pso: (),
+            threads: [64, 1, 1],
+            binding: Some(Binding {
+                table_entries: vec![(0, 4)],
+                ..heap_binding()
+            }),
+        }));
+        l.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+        l.set_graphics_binding(Some(Rc::new(Binding {
+            table_entries: vec![(0, 4)],
+            ..heap_binding()
+        })));
+
+        l.barrier();
+        l.copy_buffer_region(0x1000, 0x2000, 16);
+        l.fill(0x3000, 64, 0);
+        assert!(l.table_cmds.is_empty());
+        assert_eq!(l.heap_draw_cmds_synced, l.cmds.len());
+
+        // Constants-only dispatch: not indexed in table_cmds.
+        l.set_compute_root_constants(0, &[1, 2, 3, 4]);
+        l.dispatch(1, 1, 1).unwrap();
+        assert!(l.table_cmds.is_empty());
+        assert_eq!(l.heap_draw_cmds, vec![3]);
+
+        l.set_compute_root_table(0, &heap, 0);
+        l.dispatch(1, 1, 1).unwrap();
+        assert_eq!(l.table_cmds, vec![4]);
+        assert_eq!(l.heap_draw_cmds_synced, l.cmds.len());
+
+        l.set_graphics_root_table(0, &heap, 8);
+        l.draw_instanced(3, 1, 0, 0).unwrap();
+        assert_eq!(l.table_cmds, vec![4, 5]);
+
+        let snap = l.snapshot();
+        assert_eq!(snap.table_cmds, l.table_cmds);
+        assert_eq!(snap.heap_draw_cmds_synced, snap.cmds.len());
+
+        let cut = l.cut();
+        assert!(l.table_cmds.is_empty());
+        assert_eq!(l.heap_draw_cmds_synced, 0);
+        assert_eq!(cut.table_cmds, vec![4, 5]);
+        assert_eq!(cut.heap_draw_cmds_synced, cut.cmds.len());
+
+        // Mid-list merge rebuilds both indexes (insert shifts indices after pos 1).
+        let mut m = cut;
+        m.merge_cmds(vec![(1, Cmd::Barrier)]);
+        assert_eq!(m.table_cmds, vec![5, 6]);
+        assert_eq!(m.heap_draw_cmds_synced, m.cmds.len());
+
+        m.reset();
+        assert!(m.table_cmds.is_empty());
+        assert_eq!(m.heap_draw_cmds_synced, 0);
+
+        // Direct cmds.push leaves watermark stale → fail-closed.
+        let mut stale = NativeList::<Recording>::default();
+        stale.set_heaps(Some(&heap), None);
+        stale.set_compute_pipeline(&Rc::new(ComputePso {
+            pso: (),
+            threads: [64, 1, 1],
+            binding: Some(Binding {
+                table_entries: vec![(0, 4)],
+                ..heap_binding()
+            }),
+        }));
+        stale.set_compute_root_table(0, &heap, 0);
+        stale.cmds.push(Cmd::Dispatch {
+            pso: Rc::new(ComputePso {
+                pso: (),
+                threads: [64, 1, 1],
+                binding: Some(Binding {
+                    table_entries: vec![(0, 4)],
+                    ..heap_binding()
+                }),
+            }),
+            root: vec![Some(Root::Table(heap.clone(), 0))],
+            heaps: (Some(heap.clone()), None),
+            groups: [1, 1, 1],
+            threads: [64, 1, 1],
+            indirect: None,
+            count: None,
+            records: (0, 1),
+        });
+        assert!(stale.table_cmds.is_empty());
+        assert_ne!(stale.heap_draw_cmds_synced, stale.cmds.len());
         drop(slots);
     }
 
@@ -4167,6 +4296,7 @@ mod heap_draw_cmds_tests {
         l.dispatch(1, 1, 1).unwrap();
         l.draw_instanced(3, 1, 0, 0).unwrap();
         assert!(l.heap_draw_cmds.is_empty());
+        assert!(l.table_cmds.is_empty());
         assert_eq!(l.heap_draw_cmds_synced, l.cmds.len());
     }
 }

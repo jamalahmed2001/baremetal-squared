@@ -411,70 +411,105 @@ impl<B: DescriptorBackend> NativeHost<B> {
             promote_all: bool,
             promote_slots: Vec<usize>,
         }
-        let mut heaps: Vec<HeapBatch<'_, B>> = Vec::new();
-        for cmd in lists.iter().flat_map(|list| &list.cmds) {
-            let (root, binding) = match cmd {
-                Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
-                Cmd::Draw {
-                    root,
-                    binding,
-                    targets,
-                    pso,
-                    ..
-                } if !targets.color.is_empty()
-                    || targets.depth.is_some()
-                    || self.backend.render_pipeline_targetless(pso) =>
-                {
-                    (root, binding.as_deref())
-                }
-                _ => continue,
-            };
-            let promote_typed = binding.is_some_and(|b| {
-                b.typed_buffers || b.ps.as_ref().is_some_and(|p| p.typed_buffers)
-            });
-            let typed_masks = if promote_typed {
-                binding.and_then(|b| match &b.ps {
-                    Some(ps) => super::super::list::combine_typed_buf_masks(b.typed_buf_masks, ps.typed_buf_masks),
-                    None => b.typed_buf_masks,
-                })
-            } else {
-                None
-            };
-            for (slot, r) in root.iter().enumerate() {
-                let Some(Root::Table(heap, first)) = r else {
-                    continue;
-                };
-                let span = Self::table_span(heap, slot, *first, binding);
-                if span.is_empty()
-                    || !self.quick_mirrors(heap)
-                    || matches!(heap.records.get(), super::super::list::Records::Released)
-                {
-                    continue;
-                }
-                let ptr = Rc::as_ptr(heap).cast::<()>();
-                let hb = if let Some(hb) = heaps.iter_mut().find(|h| h.identity == ptr) {
-                    hb
+        let mut heaps: Vec<HeapBatch<'_, B>> = Vec::with_capacity(4);
+        let mut last_heap_ptr: *const () = std::ptr::null();
+        let mut last_quick_ok = false;
+        for list in lists {
+            let synced = list.heap_draw_cmds_synced == list.cmds.len();
+            let mut i = 0usize;
+            loop {
+                let cmd = if synced {
+                    match list.table_cmds.get(i) {
+                        Some(&ci) => match list.cmds.get(ci as usize) {
+                            Some(c) => c,
+                            None => {
+                                i += 1;
+                                continue;
+                            }
+                        },
+                        None => break,
+                    }
                 } else {
-                    heaps.push(HeapBatch {
-                        identity: ptr,
-                        heap,
-                        spans: Vec::new(),
-                        promote_all: false,
-                        promote_slots: Vec::new(),
-                    });
-                    heaps.last_mut().unwrap()
+                    match list.cmds.get(i) {
+                        Some(c) => c,
+                        None => break,
+                    }
                 };
-                hb.spans.push(span);
-                if promote_typed {
-                    if let Some(m) = typed_masks {
-                        let mut bits = m.get(slot).copied().unwrap_or(0);
-                        while bits != 0 {
-                            let b = bits.trailing_zeros() as usize;
-                            hb.promote_slots.push(first.saturating_add(b));
-                            bits &= bits - 1;
+                i += 1;
+                let (root, binding) = match cmd {
+                    Cmd::Dispatch { root, pso, .. } => (root, pso.binding.as_ref()),
+                    Cmd::Draw {
+                        root,
+                        binding,
+                        targets,
+                        pso,
+                        ..
+                    } if !targets.color.is_empty()
+                        || targets.depth.is_some()
+                        || self.backend.render_pipeline_targetless(pso) =>
+                    {
+                        (root, binding.as_deref())
+                    }
+                    _ => continue,
+                };
+                let promote_typed = binding.is_some_and(|b| {
+                    b.typed_buffers || b.ps.as_ref().is_some_and(|p| p.typed_buffers)
+                });
+                let typed_masks = if promote_typed {
+                    binding.and_then(|b| match &b.ps {
+                        Some(ps) => {
+                            super::super::list::combine_typed_buf_masks(b.typed_buf_masks, ps.typed_buf_masks)
                         }
+                        None => b.typed_buf_masks,
+                    })
+                } else {
+                    None
+                };
+                for (slot, r) in root.iter().enumerate() {
+                    let Some(Root::Table(heap, first)) = r else {
+                        continue;
+                    };
+                    let span = Self::table_span(heap, slot, *first, binding);
+                    if span.is_empty() {
+                        continue;
+                    }
+                    let ptr = Rc::as_ptr(heap).cast::<()>();
+                    let quick_ok = if ptr == last_heap_ptr {
+                        last_quick_ok
                     } else {
-                        hb.promote_all = true;
+                        let ok = self.quick_mirrors(heap)
+                            && !matches!(heap.records.get(), super::super::list::Records::Released);
+                        last_heap_ptr = ptr;
+                        last_quick_ok = ok;
+                        ok
+                    };
+                    if !quick_ok {
+                        continue;
+                    }
+                    let hb = if let Some(hb) = heaps.iter_mut().find(|h| h.identity == ptr) {
+                        hb
+                    } else {
+                        heaps.push(HeapBatch {
+                            identity: ptr,
+                            heap,
+                            spans: Vec::new(),
+                            promote_all: false,
+                            promote_slots: Vec::new(),
+                        });
+                        heaps.last_mut().unwrap()
+                    };
+                    hb.spans.push(span);
+                    if promote_typed {
+                        if let Some(m) = typed_masks {
+                            let mut bits = m.get(slot).copied().unwrap_or(0);
+                            while bits != 0 {
+                                let b = bits.trailing_zeros() as usize;
+                                hb.promote_slots.push(first.saturating_add(b));
+                                bits &= bits - 1;
+                            }
+                        } else {
+                            hb.promote_all = true;
+                        }
                     }
                 }
             }
@@ -1242,6 +1277,115 @@ mod tests {
             "drain_srv path must certify the table clean when deps are unchanged"
         );
         crate::descriptor::forget(key);
+        let _ = slots;
+    }
+
+    #[test]
+    fn batch_tables_guest_table_cmds_matches_unsynced_fallback() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use mirror_cache::PrepMode;
+
+        let mut host = NativeHost::new(Recording::default());
+        host.guest_mode = PrepMode::On;
+        host.descriptor_batch = Mode::On;
+        host.quick_run = quick_run::Switch::new(PrepMode::On);
+        host.remirror_fast = quick_run::Switch::new(PrepMode::Off);
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.record_loads = true;
+        host.table_clean = true;
+        host.cache_mirrors = true;
+        host.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+
+        const N: usize = 8;
+        let mut slots = [0u32; 8 * N];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, N)
+            .unwrap();
+        for i in 0..N as u64 {
+            record(heap.start + i * 32, View::Constant(0x7000_0000 + i * 256, 256));
+        }
+
+        let binding = Binding {
+            table_entries: vec![(0, N)],
+            ..Binding::default()
+        };
+        let compute_pso = Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(binding.clone()),
+        });
+
+        let mut list = NativeList::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_compute_pipeline(&compute_pso);
+        // Noise cmds that table_cmds must skip.
+        list.barrier();
+        list.copy_buffer_region(0x1000, 0x2000, 16);
+        list.fill(0x3000, 32, 0xAB);
+        // Constants-only dispatch: not in table_cmds.
+        list.set_compute_root_constants(0, &[9, 8, 7, 6]);
+        list.dispatch(1, 1, 1).unwrap();
+        // Table-bearing dispatch: the only span source.
+        list.set_compute_root_table(0, &heap, 0);
+        list.dispatch(1, 1, 1).unwrap();
+        assert_eq!(list.table_cmds, vec![4]);
+        assert_eq!(list.heap_draw_cmds_synced, list.cmds.len());
+        assert!(list.cmds.len() > list.table_cmds.len());
+
+        let snapshot_words = |host: &NativeHost<Recording>, heap: &NativeHeap<Recording>| {
+            (0..N)
+                .map(|i| host.backend.argument_words(&heap.heap, i))
+                .collect::<Vec<_>>()
+        };
+
+        // Synced table_cmds path.
+        heap.heap.borrow_mut().clear();
+        heap.mirrored.borrow_mut().clear();
+        heap.pending_mirror.borrow_mut().clear();
+        for i in 0..N as u64 {
+            record(heap.start + i * 32, View::Constant(0x7000_0000 + i * 256, 256));
+        }
+        let synced = {
+            let _scope = host.clean_tables.begin(true);
+            let _ = host.batch_tables(&[&list]);
+            snapshot_words(&host, &heap)
+        };
+        assert!(
+            synced.iter().any(|w| w.is_some()),
+            "synced path must mirror at least one slot"
+        );
+
+        // Fail-closed full cmds walk (desync watermark).
+        let mut fallback = list.snapshot();
+        fallback.table_cmds.clear();
+        fallback.heap_draw_cmds_synced = 0;
+        assert_ne!(fallback.heap_draw_cmds_synced, fallback.cmds.len());
+
+        heap.heap.borrow_mut().clear();
+        heap.mirrored.borrow_mut().clear();
+        heap.pending_mirror.borrow_mut().clear();
+        for i in 0..N as u64 {
+            record(heap.start + i * 32, View::Constant(0x7000_0000 + i * 256, 256));
+        }
+        let unsynced = {
+            let _scope = host.clean_tables.begin(true);
+            let _ = host.batch_tables(&[&fallback]);
+            snapshot_words(&host, &heap)
+        };
+        assert_eq!(synced, unsynced, "table_cmds walk must match full cmds fallback bit-exact");
         let _ = slots;
     }
 
