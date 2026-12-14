@@ -25,6 +25,11 @@ const MAX_DECODED_INDEX_UPLOADS: usize = 1024;
 /// Upper bound for the reusable private AS build scratch buffer (grows on demand up to this).
 const MAX_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
 
+/// Metal AS scratch offset alignment (device requirement for build/refit scratch ranges).
+const SCRATCH_ALIGN: usize = 256;
+/// Cap on summed per-job scratch ranges within one pending CB (`BAREMETAL_METAL_RT_SCRATCH_PER_JOB`).
+const SCRATCH_PER_JOB_CAP: usize = 64 * 1024 * 1024;
+
 /// In-flight frames that may still read a prior TLAS / instance buffer (4-deep ring).
 const TLAS_RING: usize = 4;
 /// Dedicated RT `MTLResidencySet` ring depth (matches `TLAS_RING` so in-flight CBs keep residency).
@@ -461,6 +466,22 @@ pub fn blas_compact_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_METAL_BLAS_COMPACT").as_deref() != Ok("0"))
 }
 
+/// `BAREMETAL_METAL_RT_SCRATCH_PER_JOB=1`: disjoint per-job scratch ranges (default OFF).
+fn rt_scratch_per_job_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_METAL_RT_SCRATCH_PER_JOB").as_deref() == Ok("1"))
+}
+
+/// Next per-job scratch `(offset, next_cursor)`; 256 B aligned, wraps to 0 above `cap`.
+pub(crate) fn plan_scratch_offset(cursor: usize, needed: usize, cap: usize) -> (usize, usize) {
+    let aligned = needed.max(1).div_ceil(SCRATCH_ALIGN) * SCRATCH_ALIGN;
+    if cursor.saturating_add(aligned) <= cap {
+        (cursor, cursor + aligned)
+    } else {
+        (0, aligned.min(cap))
+    }
+}
+
 /// `BAREMETAL_HW_RT_FORCE_OPAQUE=1`: mark TLAS instances Opaque when the guest left both
 /// Opaque and NonOpaque unset, so Apple9 HW RT skips non-opaque triangle callbacks (default OFF).
 fn hw_rt_force_opaque() -> bool {
@@ -563,6 +584,12 @@ pub struct BvhMetalCache {
     vrt1_steal: u32,
     /// Reusable private scratch for batched live AS builds (grown on demand, capped).
     scratch: Option<SharedBuffer>,
+    /// Byte cursor into [`Self::scratch`] for the next per-job range (`RT_SCRATCH_PER_JOB`).
+    pending_scratch_cursor: usize,
+    /// Bumped whenever [`Self::scratch`] is replaced with a new `MTLBuffer`.
+    scratch_generation: u64,
+    /// Generation of `scratch` referenced by commands in the open `pending_cb` (if any).
+    pending_scratch_gen: Option<u64>,
     /// Cached Xbox-decoded vertex/index uploads (bounded so static uploads do not pin ~1 GiB).
     decoded_uploads: HashMap<u64, (SharedBuffer, Option<SharedBuffer>)>,
     /// O(1) set of live `decoded_uploads` vertex MTLBuffer pointers for `is_decoded_vertex_buf`.
@@ -718,6 +745,8 @@ impl BvhMetalCache {
             };
             self.pending_queue = 0;
             self.pending_hold.clear();
+            self.pending_scratch_cursor = 0;
+            self.pending_scratch_gen = None;
             if committed
                 && let Some(pass) = self.sanitize.as_mut()
             {
@@ -746,8 +775,62 @@ impl BvhMetalCache {
                 .newBufferWithLength_options(need, MTLResourceOptions::StorageModePrivate)
                 .ok_or(Fallback::MetalBuildFailed)?;
             self.scratch = Some(buf);
+            self.scratch_generation = self.scratch_generation.wrapping_add(1);
         }
         Ok(self.scratch.as_ref().expect("scratch just ensured"))
+    }
+
+    /// Per-job scratch slice for an open/new pending AS batch (`RT_SCRATCH_PER_JOB`).
+    fn allocate_scratch_slice(
+        &mut self,
+        queue: &CommandQueue,
+        needed: usize,
+    ) -> Result<(SharedBuffer, usize), Fallback> {
+        let needed = needed.max(1);
+        let aligned = needed.div_ceil(SCRATCH_ALIGN) * SCRATCH_ALIGN;
+        let (mut offset, mut next_cursor) =
+            plan_scratch_offset(self.pending_scratch_cursor, needed, SCRATCH_PER_JOB_CAP);
+        let have = self.scratch.as_ref().map(|b| b.length()).unwrap_or(0);
+        let need_len = offset.saturating_add(needed);
+        if have < need_len {
+            let target_len = (offset + needed)
+                .max(16 * 1024 * 1024)
+                .min(SCRATCH_PER_JOB_CAP)
+                .max(needed)
+                .min(MAX_SCRATCH_BYTES);
+            if let Some(old) = self.scratch.take() {
+                // SAFETY: MTLBuffer is an NSObject subclass; keep old scratch alive for in-CB encodes.
+                let hold: Retained<AnyObject> = unsafe { Retained::cast_unchecked(old) };
+                self.pending_hold.push(hold);
+            }
+            let serial = self.build_serial.load(Ordering::Acquire);
+            let dev = queue.device();
+            let buf = dev
+                .newBufferWithLength_options(target_len, MTLResourceOptions::StorageModePrivate)
+                .ok_or(Fallback::MetalBuildFailed)?;
+            self.scratch = Some(buf);
+            self.scratch_generation = self.scratch_generation.wrapping_add(1);
+            // New scratch vs prior CB: wait on last build_event before opening the AS encoder.
+            if self.pending_encoder.is_none()
+                && serial > 0
+                && self.pending_scratch_gen != Some(self.scratch_generation)
+            {
+                if let Some(ev) = self.build_event.clone() {
+                    let cb = self.pending_cb_for(queue)?;
+                    cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), serial);
+                }
+            }
+            offset = 0;
+            next_cursor = aligned.min(SCRATCH_PER_JOB_CAP);
+        }
+        let scratch = self
+            .scratch
+            .as_ref()
+            .ok_or(Fallback::MetalBuildFailed)?
+            .clone();
+        self.pending_scratch_cursor = next_cursor;
+        self.pending_scratch_gen = Some(self.scratch_generation);
+        Ok((scratch, offset))
     }
 
     /// Drop TLAS cache / ring entries for guest VAs that no longer own a VRT1 slot (or latest).
@@ -940,12 +1023,16 @@ impl BvhMetalCache {
         let dev = queue.device();
         let sizes = dev.accelerationStructureSizesWithDescriptor(desc);
         let scratch_len = sizes.buildScratchBufferSize.max(1);
-        self.ensure_scratch(&dev, scratch_len)?;
-        let scratch = self.scratch.as_ref().expect("scratch ensured").clone();
+        let (scratch, offset) = if rt_scratch_per_job_enabled() {
+            self.allocate_scratch_slice(queue, scratch_len)?
+        } else {
+            self.ensure_scratch(&dev, scratch_len)?;
+            (self.scratch.as_ref().expect("scratch ensured").clone(), 0)
+        };
         {
             let encoder = self.pending_encoder_for(queue)?;
             encoder.buildAccelerationStructure_descriptor_scratchBuffer_scratchBufferOffset(
-                structure, desc, &scratch, 0,
+                structure, desc, &scratch, offset,
             );
         }
         self.pending_hold.push(hold);
@@ -1123,8 +1210,12 @@ impl BvhMetalCache {
         let dev = queue.device();
         let sizes = dev.accelerationStructureSizesWithDescriptor(desc);
         let scratch_len = sizes.refitScratchBufferSize.max(1);
-        self.ensure_scratch(&dev, scratch_len)?;
-        let scratch = self.scratch.as_ref().expect("scratch ensured").clone();
+        let (scratch, offset) = if rt_scratch_per_job_enabled() {
+            self.allocate_scratch_slice(queue, scratch_len)?
+        } else {
+            self.ensure_scratch(&dev, scratch_len)?;
+            (self.scratch.as_ref().expect("scratch ensured").clone(), 0)
+        };
         {
             let encoder = self.pending_encoder_for(queue)?;
             // SAFETY: source previously built with Refit; dest sized >= accelerationStructureSize;
@@ -1135,7 +1226,7 @@ impl BvhMetalCache {
                     desc,
                     Some(dest),
                     Some(&scratch),
-                    0,
+                    offset,
                 );
             }
         }
@@ -3074,6 +3165,131 @@ mod hw_rt_force_opaque {
         );
         let structure = finish(&queue, &dev, &desc).expect("Apple9 Refit|PreferFastIntersection");
         assert!(structure.size() > 0);
+    }
+}
+
+// Module name sorts before `hw_rt_*` so this GPU test locks the OnceLock ON first.
+#[cfg(test)]
+mod a_rt_scratch_per_job {
+    use super::*;
+
+    #[test]
+    fn plan_scratch_offset_aligns_and_caps() {
+        assert_eq!(plan_scratch_offset(0, 1, SCRATCH_PER_JOB_CAP), (0, 256));
+        assert_eq!(plan_scratch_offset(0, 256, SCRATCH_PER_JOB_CAP), (0, 256));
+        assert_eq!(plan_scratch_offset(0, 257, SCRATCH_PER_JOB_CAP), (0, 512));
+
+        let mut cursor = 0usize;
+        let mut prev_end = 0usize;
+        for needed in [100usize, 400, 1024, 4096, 1] {
+            let (off, next) = plan_scratch_offset(cursor, needed, SCRATCH_PER_JOB_CAP);
+            assert_eq!(off % SCRATCH_ALIGN, 0);
+            assert!(off >= prev_end || off == 0);
+            assert!(next > off || (off == 0 && next >= SCRATCH_ALIGN));
+            let aligned = needed.max(1).div_ceil(SCRATCH_ALIGN) * SCRATCH_ALIGN;
+            assert_eq!(next - off, aligned);
+            prev_end = next;
+            cursor = next;
+        }
+
+        let near_cap = SCRATCH_PER_JOB_CAP - 128;
+        let (off, next) = plan_scratch_offset(near_cap, 256, SCRATCH_PER_JOB_CAP);
+        assert_eq!((off, next), (0, 256));
+
+        let (off, next) = plan_scratch_offset(SCRATCH_PER_JOB_CAP, 1024, SCRATCH_PER_JOB_CAP);
+        assert_eq!((off, next), (0, 1024));
+    }
+
+    #[test]
+    fn batched_builds_with_per_job_scratch_are_valid() {
+        // Lock the opt-in before any other encode_build in this process reads the OnceLock.
+        // SAFETY: test-only; process-global env for A/B of the scratch-per-job path.
+        unsafe {
+            std::env::set_var("BAREMETAL_METAL_RT_SCRATCH_PER_JOB", "1");
+            std::env::set_var("BAREMETAL_HW_RT_SYNC_BUILD", "1");
+        }
+        assert!(
+            rt_scratch_per_job_enabled(),
+            "RT_SCRATCH_PER_JOB must be ON for this GPU test"
+        );
+
+        let Some(metal) = crate::msc::test_resource(crate::metal::Metal::new()) else {
+            return;
+        };
+        let queue = metal.hw_rt_build_queue().expect("build queue");
+        let dev = queue.device();
+        if !dev.supportsFamily(MTLGPUFamily::Apple9) || !dev.supportsRaytracing() {
+            eprintln!("hardware ray tracing requires Apple9 or later");
+            return;
+        }
+
+        const N: usize = 8;
+        let mut vbufs = Vec::with_capacity(N);
+        for i in 0..N {
+            let x = i as f32;
+            let verts: [[f32; 3]; 3] = [
+                [x, 0.0, 0.0],
+                [x + 1.0, 0.0, 0.0],
+                [x, 1.0, 0.0],
+            ];
+            vbufs.push(upload(&dev, &verts).expect("verts"));
+        }
+
+        let sizes = {
+            let mut cache = metal.bvh_metal.borrow_mut();
+            let mut sizes = Vec::with_capacity(N);
+            for (i, vbuf) in vbufs.iter().enumerate() {
+                let geom = LiveTriangleGeom {
+                    vertex: vbuf,
+                    vertex_offset: 0,
+                    vertex_stride: 12,
+                    vertex_count: 3,
+                    vertex_format: MTL_FLOAT3,
+                    index: None,
+                    index_stride: 0,
+                    index_count: 0,
+                    transform: None,
+                    opaque: true,
+                };
+                let bvh = cache
+                    .ensure_blas(
+                        &queue,
+                        0xD100 + i as u64,
+                        1 + i as u64,
+                        &[geom],
+                        0xE100 + i as u64,
+                        false,
+                        false,
+                    )
+                    .expect("batched BLAS");
+                sizes.push(bvh.structure.size());
+            }
+            assert!(
+                cache.has_pending_builds(),
+                "8 BLASes must share one pending CB"
+            );
+            assert!(
+                cache.pending_scratch_cursor > 0,
+                "per-job scratch cursor must advance past offset 0"
+            );
+            cache.flush_pending_builds();
+            assert!(!cache.has_pending_builds());
+            sizes
+        };
+
+        let fence = queue.commandBuffer().expect("fence CB");
+        fence.commit();
+        fence.waitUntilCompleted();
+        assert_eq!(
+            fence.status(),
+            MTLCommandBufferStatus::Completed,
+            "fence CB error: {:?}",
+            fence.error()
+        );
+        assert!(
+            sizes.iter().all(|&s| s > 0),
+            "all 8 acceleration structures must have non-zero size: {sizes:?}"
+        );
     }
 }
 

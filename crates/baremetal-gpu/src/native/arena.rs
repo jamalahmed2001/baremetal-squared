@@ -425,10 +425,105 @@ impl<B: GraphicsBackend> PrepArena<B> {
     }
 }
 
+/// Number of persistent worker slabs for parallel prep (`BAREMETAL_PARALLEL_PREP`).
+pub(super) const PARALLEL_PREP_WORKERS: usize = 4;
+
+/// Flat buffers for one parallel-prep worker part. Cleared with `.clear()` retaining capacity.
+#[derive(Default)]
+pub(super) struct ParallelPrepWorkerSlab {
+    pub(super) root_bytes: Vec<u8>,
+    pub(super) ranges: Vec<HeapRange>,
+    pub(super) cbv_reads: Vec<(u64, u64)>,
+    pub(super) buf_keys: Vec<u64>,
+}
+
+impl ParallelPrepWorkerSlab {
+    pub(super) fn clear(&mut self) {
+        self.root_bytes.clear();
+        self.ranges.clear();
+        self.cbv_reads.clear();
+        self.buf_keys.clear();
+    }
+}
+
+/// Pure `Copy` POD describing one command's prep spans inside [`ParallelPrepScratch`].
+/// `worker == u8::MAX` means fallback to serial [`super::host::NativeHost::prep_into`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ParallelPrepPod {
+    pub(super) worker: u8,
+    pub(super) root_span: (u32, u32),
+    pub(super) ps_root_span: (u32, u32),
+    pub(super) ranges_span: (u32, u32),
+    pub(super) cbv_span: (u32, u32),
+    pub(super) keys_span: (u32, u32),
+    pub(super) resolved_span: (u32, u32),
+    pub(super) heap_all_stages: u8,
+    pub(super) heap_all_writes: bool,
+    pub(super) heap_ranges_complete: bool,
+    pub(super) needs_heap: bool,
+    pub(super) untracked_resources: bool,
+}
+
+impl ParallelPrepPod {
+    pub(super) fn serial() -> Self {
+        Self {
+            worker: u8::MAX,
+            root_span: (0, 0),
+            ps_root_span: (0, 0),
+            ranges_span: (0, 0),
+            cbv_span: (0, 0),
+            keys_span: (0, 0),
+            resolved_span: (0, 0),
+            heap_all_stages: 0,
+            heap_all_writes: false,
+            heap_ranges_complete: true,
+            needs_heap: false,
+            untracked_resources: false,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_parallel(self) -> bool {
+        self.worker != u8::MAX
+    }
+}
+
+/// Reusable flat-slab scratch for `BAREMETAL_PARALLEL_PREP` (stored on [`SubmitArena`]).
+pub(super) struct ParallelPrepScratch<B: GraphicsBackend> {
+    pub(super) candidates: Vec<*const ()>,
+    pub(super) pods: Vec<ParallelPrepPod>,
+    pub(super) workers: [ParallelPrepWorkerSlab; PARALLEL_PREP_WORKERS],
+    pub(super) resolved_bufs: Vec<(Rc<B::Buffer>, u64)>,
+}
+
+impl<B: GraphicsBackend> Default for ParallelPrepScratch<B> {
+    fn default() -> Self {
+        Self {
+            candidates: Vec::new(),
+            pods: Vec::new(),
+            workers: std::array::from_fn(|_| ParallelPrepWorkerSlab::default()),
+            resolved_bufs: Vec::new(),
+        }
+    }
+}
+
+impl<B: GraphicsBackend> ParallelPrepScratch<B> {
+    /// Clears lengths while retaining capacities. Drops resolved `Rc`s promptly.
+    pub(super) fn clear(&mut self) {
+        self.candidates.clear();
+        self.pods.clear();
+        for w in &mut self.workers {
+            w.clear();
+        }
+        self.resolved_bufs.clear();
+    }
+}
+
 /// Per-`NativeHost` flat submission bump arena.
 pub(super) struct SubmitArena<B: GraphicsBackend> {
     pub(super) prep: PrepArena<B>,
     pub(super) pass: PassSlabs,
+    pub(super) parallel_prep: ParallelPrepScratch<B>,
     /// Cumulative slab capacity growth + pool miss count (for steady-state zero-alloc tests).
     slab_allocs: u64,
 }
@@ -438,6 +533,7 @@ impl<B: GraphicsBackend> Default for SubmitArena<B> {
         Self {
             prep: PrepArena::default(),
             pass: PassSlabs::default(),
+            parallel_prep: ParallelPrepScratch::default(),
             slab_allocs: 0,
         }
     }
@@ -446,6 +542,7 @@ impl<B: GraphicsBackend> Default for SubmitArena<B> {
 impl<B: GraphicsBackend> SubmitArena<B> {
     pub(super) fn clear(&mut self) {
         self.prep.clear(&mut self.pass);
+        self.parallel_prep.clear();
     }
 
     pub(super) fn slab_allocs(&self) -> u64 {

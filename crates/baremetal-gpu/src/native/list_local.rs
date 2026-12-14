@@ -23,7 +23,8 @@ use baremetal_metal::metal::Metal;
 use super::pipeline_trace::{self, Skip, Work};
 use super::glue::{self, MetalList, MetalTitle};
 use super::list::{
-    Binding, Cmd, ComputePso, NativeHeap, Root, Targets, skip_direct_dispatch, skip_direct_draw,
+    Binding, Cmd, ComputePso, NativeHeap, NativeList, Root, Targets, skip_direct_dispatch,
+    skip_direct_draw,
 };
 use super::title::{why, MeshRefusal, Pipe, TargetFormats, Title};
 use crate::object::This;
@@ -1939,10 +1940,19 @@ fn warm_list_readable(t: &MetalTitle, l: &MetalList, cache: &mut baremetal_core:
     }
 }
 
+fn native_list_scan_cmd_count(list: &NativeList<Metal>) -> usize {
+    if list.heap_draw_cmds_synced == list.cmds.len() {
+        list.heap_draw_cmds.len()
+    } else {
+        list.cmds.len()
+    }
+}
+
 fn metal_list_cmd_count(l: &MetalList) -> usize {
-    let mut n = l.list.cmds.len() + l.fast.cmds.len();
+    // Prefer heap-draw indices when synced so tiny bindless submits skip worker wakeup.
+    let mut n = native_list_scan_cmd_count(&l.list) + l.fast.cmds.len();
     for (seg, _) in &l.done {
-        n += seg.cmds.len();
+        n += native_list_scan_cmd_count(seg);
     }
     n
 }

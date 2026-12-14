@@ -3373,12 +3373,15 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     }
 
     pub(crate) fn visit_native_list(&mut self, title: &Title<B>, list: &NativeList<B>) {
-        for cmd in &list.cmds {
+        // `seen_tables` / `seen_table_slots` / buffer keys already skip re-scanning identical
+        // (heap, span) work; skipping whole consecutive draws would under-count `draws` and
+        // change `probe_only` fp folding — keep visiting every indexed heap draw.
+        let visit_cmd = |this: &mut Self, cmd: &Cmd<B>| {
             match cmd {
                 Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), indirect, .. }
                     if !record_sources() || list.may_bake =>
                 {
-                    self.visit_draw(
+                    this.visit_draw(
                         title,
                         b,
                         heap,
@@ -3387,8 +3390,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                     );
                 }
                 Cmd::Dispatch { pso, root, heaps: (Some(heap), _), indirect, .. } => {
-                    let Some(b) = &pso.binding else { continue };
-                    self.visit_dispatch(
+                    let Some(b) = &pso.binding else { return };
+                    this.visit_dispatch(
                         title,
                         b,
                         heap,
@@ -3397,6 +3400,17 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                     );
                 }
                 _ => {}
+            }
+        };
+        if list.heap_draw_cmds_synced == list.cmds.len() {
+            for &ci in &list.heap_draw_cmds {
+                if let Some(cmd) = list.cmds.get(ci as usize) {
+                    visit_cmd(self, cmd);
+                }
+            }
+        } else {
+            for cmd in &list.cmds {
+                visit_cmd(self, cmd);
             }
         }
     }
@@ -6214,5 +6228,125 @@ mod tests {
             assert_eq!(got, *expected, "parallel job {i}");
         }
         drop((jobs, outs, records, buf));
+    }
+
+    /// Indexed `heap_draw_cmds` walk must match a full `cmds` walk, and a direct `cmds.push`
+    /// desync falls back without dropping heap-draw finds.
+    #[test]
+    fn visit_native_list_heap_draw_cmds_matches_full_scan_and_falls_back() {
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::list::{Cmd, ComputePso, NativeList};
+        use crate::native::memory::PoolObserver as _;
+        use baremetal_backend::resources::{HeapKind, Topology};
+
+        let mem = std::sync::Arc::new(PoolTable::default());
+        let title = Title::new(Recording::default(), mem.clone());
+        let mut pool_mem = vec![0u32; 65536 / 4];
+        pool_mem[0] = 7;
+        pool_mem[1] = 19;
+        let pool = crate::native::memory::PoolInfo {
+            id: 1,
+            base: pool_mem.as_mut_ptr() as usize,
+            len: 65536,
+            memory_entry: None,
+        };
+        mem.mapped(0x7100_0000, 65536, &pool, 0);
+
+        let mut records = vec![0u32; 64 * 8];
+        let start = records.as_mut_ptr() as u64;
+        let heap = title.host.heap(HeapKind::Resource, start, 64).unwrap();
+        crate::descriptor::record(start, crate::descriptor::View::Constant(0x7100_0000, 256));
+
+        let heap_b = Binding {
+            heap: true,
+            name: "indexed_heap".into(),
+            table_entries: vec![(0, 1)],
+            bake_buf_masks: Some({
+                let mut m = [0u64; 16];
+                m[0] = 1;
+                m
+            }),
+            ..Binding::default()
+        };
+        let plain_b = Binding {
+            heap: false,
+            name: "plain".into(),
+            ..Binding::default()
+        };
+
+        let mut list = NativeList::<Recording>::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_compute_pipeline(&Rc::new(ComputePso {
+            pso: (),
+            threads: [64, 1, 1],
+            binding: Some(heap_b.clone()),
+        }));
+        list.set_compute_root_table(0, &heap, 0);
+        list.barrier();
+        list.copy_buffer_region(0x1000, 0x2000, 4);
+        list.dispatch(1, 1, 1).unwrap();
+        list.set_compute_pipeline(&Rc::new(ComputePso {
+            pso: (),
+            threads: [64, 1, 1],
+            binding: Some(plain_b),
+        }));
+        list.dispatch(1, 1, 1).unwrap();
+        list.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+        list.set_graphics_binding(Some(Rc::new(heap_b)));
+        list.set_graphics_root_table(0, &heap, 0);
+        list.draw_instanced(3, 1, 0, 0).unwrap();
+        list.barrier();
+
+        assert_eq!(list.heap_draw_cmds_synced, list.cmds.len());
+        assert!(!list.heap_draw_cmds.is_empty());
+
+        let mut indexed = HeapDrawScan::<Recording>::new_fast(mem.clone(), true);
+        indexed.visit_native_list(&title, &list);
+        let indexed_found = indexed.found_sorted_by_work();
+
+        // Force the full-cmds path by clearing the watermark without clearing cmds.
+        let mut full_list = list.snapshot();
+        full_list.heap_draw_cmds.clear();
+        full_list.heap_draw_cmds_synced = 0;
+        assert_ne!(full_list.heap_draw_cmds_synced, full_list.cmds.len());
+        let mut full = HeapDrawScan::<Recording>::new_fast(mem.clone(), true);
+        full.visit_native_list(&title, &full_list);
+        assert_eq!(
+            indexed_found,
+            full.found_sorted_by_work(),
+            "synced heap_draw_cmds walk must match full cmds walk"
+        );
+        assert!(
+            !indexed_found[0].is_empty() || !indexed_found[1].is_empty(),
+            "fixture must discover at least one heap index"
+        );
+
+        // Direct cmds.push desyncs the watermark; fallback must still find the extra heap draw.
+        list.cmds.push(Cmd::Dispatch {
+            pso: Rc::new(ComputePso {
+                pso: (),
+                threads: [64, 1, 1],
+                binding: Some(Binding {
+                    heap: true,
+                    name: "direct_push".into(),
+                    ..Binding::default()
+                }),
+            }),
+            root: vec![Some(crate::native::list::Root::Constants(vec![23]))],
+            heaps: (Some(heap.clone()), None),
+            groups: [1, 1, 1],
+            threads: [u32::MAX; 3],
+            indirect: None,
+            count: None,
+            records: (0, 1),
+        });
+        assert_ne!(list.heap_draw_cmds_synced, list.cmds.len());
+        let mut fallback = HeapDrawScan::<Recording>::new_fast(mem.clone(), true);
+        fallback.visit_native_list(&title, &list);
+        let got = fallback.found_sorted_by_work();
+        let has_23 = got[1].iter().any(|(_, ix)| ix.contains(&23));
+        assert!(has_23, "desynced direct push must fall back and scan the new dispatch: {got:?}");
+
+        drop((pool_mem, records));
     }
 }

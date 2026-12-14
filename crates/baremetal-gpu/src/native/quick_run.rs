@@ -7,6 +7,7 @@ pub(super) type Views = Vec<(usize, crate::descriptor::View)>;
 type TableWords = ([u32; 8], u32);
 
 #[inline]
+#[allow(dead_code)] // remirror-fast foreign helper; call sites inline today
 pub(super) fn reusable_foreign<B: GraphicsBackend>(
     heap: &NativeHeap<B>,
     index: usize,
@@ -63,19 +64,22 @@ struct Buffer<Buf> {
 
 /// Per-table filter telling `run_quick` which heap indices may promote cached `TypedBuffer` views.
 #[derive(Clone, Copy)]
-pub(super) enum TypedPromote {
+pub(super) enum TypedPromote<'a> {
     None,
     All,
     Mask(usize, u64),
+    /// Sorted unique heap indices (from `HeapBatch::promote_slots`).
+    Slots(&'a [usize]),
 }
 
-impl TypedPromote {
+impl TypedPromote<'_> {
     #[inline]
     pub(super) fn wants(self, index: usize) -> bool {
         match self {
             Self::None => false,
             Self::All => true,
             Self::Mask(base, bits) => index.checked_sub(base).is_some_and(|o| o < 64 && (bits >> o) & 1 != 0),
+            Self::Slots(slots) => slots.binary_search(&index).is_ok(),
         }
     }
 }
@@ -120,7 +124,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         views: &Views,
         deps: (u64, u64),
         (mode, fast): (PrepMode, PrepMode),
-        promote_typed: TypedPromote,
+        promote_typed: TypedPromote<'_>,
         mut ordered: impl FnMut(Classified),
     ) -> Option<usize> {
         while let Some(&(_, _, kind)) = entries.first() {
@@ -192,6 +196,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
         deps: (u64, u64),
         fast: PrepMode,
     ) -> usize {
+        self.run_quick_batch_promoted(heap, entries, cached_hits, views, deps, fast, TypedPromote::None)
+    }
+
+    /// Like `run_quick_batch`, but may promote cached typed-buffer descriptors for selected slots.
+    pub(super) fn run_quick_batch_promoted(
+        &self,
+        heap: &NativeHeap<B>,
+        entries: &[Classified],
+        cached_hits: &[Rc<mirror_cache::CachedMirror<B::Descriptor>>],
+        views: &Views,
+        deps: (u64, u64),
+        fast: PrepMode,
+        promote_typed: TypedPromote<'_>,
+    ) -> usize {
         if entries.is_empty() {
             return 0;
         }
@@ -202,7 +220,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 cached_hits,
                 views,
                 deps,
-                TypedPromote::None,
+                promote_typed,
                 self.backend.begin_heap_writes(&heap.heap),
             ),
             PrepMode::On => self.quick_run_prefix::<1, _>(
@@ -211,7 +229,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 cached_hits,
                 views,
                 deps,
-                TypedPromote::None,
+                promote_typed,
                 LazyWriter {
                     backend: &self.backend,
                     heap: &heap.heap,
@@ -224,7 +242,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 cached_hits,
                 views,
                 deps,
-                TypedPromote::None,
+                promote_typed,
                 self.backend.begin_heap_writes(&heap.heap),
             ),
         }
@@ -237,7 +255,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         cached_hits: &[Rc<mirror_cache::CachedMirror<B::Descriptor>>],
         views: &Views,
         (memory, epoch): (u64, u64),
-        promote_typed: TypedPromote,
+        promote_typed: TypedPromote<'_>,
         mut writer: W,
     ) -> usize {
         struct AuxViews<'a> {

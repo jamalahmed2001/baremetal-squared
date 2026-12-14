@@ -33,6 +33,7 @@ pub(in crate::native) struct Recording {
     work: Cell<Option<(u64, u64)>>,
     reclaims: Cell<u64>,
     flush_calls: Cell<u64>,
+    flushed_heaps: RefCell<Option<Vec<(usize, usize)>>>,
     /// Per-heap tracked buffer ownership mirroring Metal's `dense` / `retired` / `kept_until_done`.
     heap_bufs: RefCell<HashMap<(usize, usize), Rc<ReleaseToken>>>,
     retired_bufs: RefCell<HashMap<usize, Vec<Rc<ReleaseToken>>>>,
@@ -355,6 +356,10 @@ impl ResourceBackend for Recording {
     fn flush_heap(&self, h: &Heap) {
         self.flush_calls.set(self.flush_calls.get() + 1);
         let hid = h as *const Heap as usize;
+        if let Some(flushed) = self.flushed_heaps.borrow_mut().as_mut() {
+            let images = h.borrow().values().filter(|&&(_, kind)| kind == u32::MAX).count();
+            flushed.push((hid, images));
+        }
         if let Some(gone) = self.retired_bufs.borrow_mut().remove(&hid)
             && !gone.is_empty()
         {
@@ -4190,6 +4195,44 @@ fn importing_heap_views_realizes_only_small_uav_only_textures() {
         assert_eq!(heap.shown(0), expected.then_some(key));
         assert_eq!(heap.shown(1), expected.then_some(key));
     }
+}
+
+#[test]
+fn texture_eviction_retires_each_cleared_heap_before_returning() {
+    use crate::descriptor::{View, record};
+
+    let host = NativeHost::new(Recording::default());
+    let records = [0u32; 32];
+    let start = records.as_ptr() as u64;
+    let key = start as usize;
+    let first = host.heap(HeapKind::Resource, start, 2).unwrap();
+    let second = host.heap(HeapKind::Resource, start + 64, 1).unwrap();
+    let unused = host.heap(HeapKind::Resource, start + 96, 1).unwrap();
+    host.register_texture(key, &Rc::new(11));
+    for address in [start, start + 32, start + 64] {
+        record(address, View::Shader(key, None));
+        assert!(host.mirror(address).unwrap());
+    }
+    assert!(host.texture_in_use(key));
+    assert_eq!(first.heap.borrow()[&0], (11, u32::MAX));
+    assert_eq!(first.heap.borrow()[&1], (11, u32::MAX));
+    assert_eq!(second.heap.borrow()[&0], (11, u32::MAX));
+
+    *host.backend.flushed_heaps.borrow_mut() = Some(Vec::new());
+    host.evict_texture(key);
+
+    assert!(host.is_evicted(key));
+    assert!(!host.texture_in_use(key));
+    let mut flushed = host.backend.flushed_heaps.take().unwrap();
+    flushed.sort_unstable();
+    let mut expected = [
+        (&first.heap as *const Heap as usize, 0),
+        (&second.heap as *const Heap as usize, 0),
+    ];
+    expected.sort_unstable();
+    assert_eq!(flushed, expected);
+    assert!(unused.heap.borrow().is_empty());
+    crate::descriptor::forget(key);
 }
 
 #[test]

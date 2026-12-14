@@ -2982,6 +2982,13 @@ pub(crate) fn capped() -> [u64; 3] {
 
 pub struct NativeList<B: GraphicsBackend> {
     pub(super) cmds: Vec<Cmd<B>>,
+    /// Indices into [`Self::cmds`] of `Draw`/`Dispatch` that [`super::textures::bake::is_heap_draw`]
+    /// would visit (resource heap bound). Maintained on the title thread; HoldSync walks only these
+    /// when [`Self::heap_draw_cmds_synced`] equals `cmds.len()`.
+    pub(super) heap_draw_cmds: Vec<u32>,
+    /// `cmds.len()` after the last update of [`Self::heap_draw_cmds`] through [`Self::push_cmd`] /
+    /// rebuild. Direct `cmds.push` from tests/callers leaves this stale → scan falls back to all cmds.
+    pub(super) heap_draw_cmds_synced: usize,
     #[cfg(target_os = "macos")]
     pub(super) may_bake: bool,
     #[cfg(target_os = "macos")]
@@ -3013,6 +3020,8 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
     fn default() -> Self {
         NativeList {
             cmds: Vec::new(),
+            heap_draw_cmds: Vec::new(),
+            heap_draw_cmds_synced: 0,
             #[cfg(target_os = "macos")]
             may_bake: false,
             #[cfg(target_os = "macos")]
@@ -3049,6 +3058,44 @@ impl<B: GraphicsBackend> Default for NativeList<B> {
 }
 
 impl<B: GraphicsBackend> NativeList<B> {
+    /// Whether `cmd` is a heap-reading draw/dispatch [`HeapDrawScan::visit_native_list`] would visit.
+    #[inline]
+    fn cmd_is_heap_draw_indexed(cmd: &Cmd<B>) -> bool {
+        match cmd {
+            Cmd::Draw { binding: Some(b), heaps: (Some(_), _), .. } => {
+                super::textures::bake::is_heap_draw(b)
+            }
+            Cmd::Dispatch { pso, heaps: (Some(_), _), .. } => {
+                pso.binding.as_ref().is_some_and(super::textures::bake::is_heap_draw)
+            }
+            _ => false,
+        }
+    }
+
+    /// Append `cmd` and keep [`Self::heap_draw_cmds`] in sync with `cmds`.
+    #[inline]
+    fn push_cmd(&mut self, cmd: Cmd<B>) {
+        let track = Self::cmd_is_heap_draw_indexed(&cmd);
+        let ci = self.cmds.len();
+        self.cmds.push(cmd);
+        if track {
+            self.heap_draw_cmds.push(ci as u32);
+        }
+        self.heap_draw_cmds_synced = self.cmds.len();
+    }
+
+    /// Rebuild [`Self::heap_draw_cmds`] from `cmds` (after mid-list inserts / materialize).
+    fn rebuild_heap_draw_cmds(&mut self) {
+        self.heap_draw_cmds.clear();
+        self.heap_draw_cmds.reserve(self.cmds.len().min(64));
+        for (ci, cmd) in self.cmds.iter().enumerate() {
+            if Self::cmd_is_heap_draw_indexed(cmd) {
+                self.heap_draw_cmds.push(ci as u32);
+            }
+        }
+        self.heap_draw_cmds_synced = self.cmds.len();
+    }
+
     /// Append an ambient pass only when the corresponding draw or dispatch was recorded.
     #[cfg(target_os = "macos")]
     pub(super) fn ambient_after(
@@ -3067,7 +3114,7 @@ impl<B: GraphicsBackend> NativeList<B> {
             let Some(root) = root else { return };
             Cmd::Ambient { request, root: root.clone(), sky: None }
         };
-        self.cmds.push(command);
+        self.push_cmd(command);
     }
 
     /// The graphics root parameters and binding the next draw takes (for traces).
@@ -3193,7 +3240,7 @@ impl<B: GraphicsBackend> NativeList<B> {
 
     #[cfg(target_os = "macos")]
     pub(super) fn push_materialized(&mut self, cmd: Cmd<B>) {
-        self.cmds.push(cmd);
+        self.push_cmd(cmd);
         self.heap_work.set(None);
     }
 
@@ -3223,7 +3270,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         if self.cmds.is_empty() {
             self.cmds.reserve(insertions.len());
             for (_, cmd) in insertions.drain(..) {
-                self.cmds.push(cmd);
+                self.push_cmd(cmd);
             }
             self.heap_work.set(None);
             return;
@@ -3233,7 +3280,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         if insertions.iter().all(|(pos, _)| *pos >= tail) {
             self.cmds.reserve(insertions.len());
             for (_, cmd) in insertions.drain(..) {
-                self.cmds.push(cmd);
+                self.push_cmd(cmd);
             }
             self.heap_work.set(None);
             return;
@@ -3252,6 +3299,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         }
         std::mem::swap(&mut self.cmds, scratch);
         scratch.clear();
+        self.rebuild_heap_draw_cmds();
         self.heap_work.set(None);
     }
 
@@ -3274,6 +3322,8 @@ impl<B: GraphicsBackend> NativeList<B> {
     /// `Reset`: forget everything recorded and set, retaining command buffer capacity.
     pub fn reset(&mut self) {
         self.cmds.clear();
+        self.heap_draw_cmds.clear();
+        self.heap_draw_cmds_synced = 0;
         self.notes.clear();
         self.value_writes.clear();
         self.discard_marks.clear();
@@ -3303,14 +3353,14 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     pub fn barrier(&mut self) {
-        self.cmds.push(Cmd::Barrier);
+        self.push_cmd(Cmd::Barrier);
         #[cfg(target_os = "macos")]
         baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::BarrierMarkersRecorded, 1);
     }
 
     #[cfg(target_os = "macos")]
     pub fn barrier_buffers(&mut self) {
-        self.cmds.push(Cmd::BufferBarrier);
+        self.push_cmd(Cmd::BufferBarrier);
         baremetal_metal::frame_time::count(baremetal_metal::frame_time::Metric::BarrierMarkersRecorded, 1);
     }
 
@@ -3332,8 +3382,12 @@ impl<B: GraphicsBackend> NativeList<B> {
     /// What was recorded so far as a list of its own, leaving this one empty with its state kept
     /// (the title goes on recording after a wait with the pipeline and root arguments it had set).
     pub fn cut(&mut self) -> NativeList<B> {
+        let heap_draw_cmds_synced = self.heap_draw_cmds_synced;
+        self.heap_draw_cmds_synced = 0;
         NativeList {
             cmds: std::mem::take(&mut self.cmds),
+            heap_draw_cmds: std::mem::take(&mut self.heap_draw_cmds),
+            heap_draw_cmds_synced,
             #[cfg(target_os = "macos")]
             may_bake: std::mem::take(&mut self.may_bake),
             #[cfg(target_os = "macos")]
@@ -3350,6 +3404,8 @@ impl<B: GraphicsBackend> NativeList<B> {
     pub fn snapshot(&self) -> NativeList<B> {
         NativeList {
             cmds: self.cmds.clone(),
+            heap_draw_cmds: self.heap_draw_cmds.clone(),
+            heap_draw_cmds_synced: self.heap_draw_cmds_synced,
             #[cfg(target_os = "macos")]
             may_bake: self.may_bake,
             #[cfg(target_os = "macos")]
@@ -3557,7 +3613,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         if indirect.is_none() && skip_direct_dispatch(groups) {
             return Ok(());
         }
-        self.cmds.push(Cmd::Dispatch {
+        self.push_cmd(Cmd::Dispatch {
             pso,
             root: self.state.compute_root.clone(),
             heaps: self.state.heaps.clone(),
@@ -3586,6 +3642,8 @@ impl<B: GraphicsBackend> NativeList<B> {
         }
         let flushed = std::mem::take(&mut self.value_writes);
         self.cmds.extend(super::value_writes::materialize_value_write_entries(flushed));
+        // Value-write fills are never heap draws; keep the watermark honest for fail-closed scans.
+        self.heap_draw_cmds_synced = self.cmds.len();
     }
 
     /// `CopyBufferRegion` between title addresses. Runs on the GPU, in order with the rest.
@@ -3593,7 +3651,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         if len > 0 {
             self.flush_overlapping_value_writes(dst, len);
             self.flush_overlapping_value_writes(src, len);
-            self.cmds.push(Cmd::Copy { dst, src, len });
+            self.push_cmd(Cmd::Copy { dst, src, len });
         }
     }
 
@@ -3601,7 +3659,7 @@ impl<B: GraphicsBackend> NativeList<B> {
     pub fn fill(&mut self, dst: u64, len: usize, value: u8) {
         if len > 0 {
             self.flush_overlapping_value_writes(dst, len);
-            self.cmds.push(Cmd::Fill { dst, len, value });
+            self.push_cmd(Cmd::Fill { dst, len, value });
         }
     }
 
@@ -3622,7 +3680,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         if size.contains(&0) {
             return;
         }
-        self.cmds.push(Cmd::CopyTexture {
+        self.push_cmd(Cmd::CopyTexture {
             src: src.clone(),
             src_mip,
             src_slice,
@@ -3653,7 +3711,7 @@ impl<B: GraphicsBackend> NativeList<B> {
             return;
         }
         self.flush_overlapping_value_writes(src, len);
-        self.cmds.push(Cmd::CopyBufferToTexture {
+        self.push_cmd(Cmd::CopyBufferToTexture {
             src,
             len,
             row_pitch,
@@ -3684,7 +3742,7 @@ impl<B: GraphicsBackend> NativeList<B> {
             return;
         }
         self.flush_overlapping_value_writes(dst, len);
-        self.cmds.push(Cmd::CopyTextureToBuffer {
+        self.push_cmd(Cmd::CopyTextureToBuffer {
             src: src.clone(),
             src_mip,
             src_slice,
@@ -3723,7 +3781,7 @@ impl<B: GraphicsBackend> NativeList<B> {
 
     /// The same, to a clear colour in doubles: an integer target's 32-bit values exactly.
     pub fn clear_render_target_exact(&mut self, target: &Rc<B::Texture>, color: [f64; 4]) {
-        self.cmds.push(Cmd::Clear {
+        self.push_cmd(Cmd::Clear {
             color: Some((target.clone(), color)),
             depth: None,
             rects: None,
@@ -3745,7 +3803,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         color: [f64; 4],
         rects: &[ClearRect],
     ) {
-        self.cmds.push(Cmd::Clear {
+        self.push_cmd(Cmd::Clear {
             color: Some((target.clone(), color)),
             depth: None,
             rects: Some(std::sync::Arc::from(rects)),
@@ -3764,7 +3822,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         stencil: Option<u8>,
     ) {
         if depth.is_some() || stencil.is_some() {
-            self.cmds.push(Cmd::Clear {
+            self.push_cmd(Cmd::Clear {
                 color: None,
                 depth: Some((target.clone(), depth, stencil)),
                 rects: None,
@@ -3928,7 +3986,7 @@ impl<B: GraphicsBackend> NativeList<B> {
         if super::textures::bake::record_sources() && self.state.heaps.0.is_some() {
             self.may_bake |= self.state.graphics_binding.as_deref().is_some_and(super::textures::bake::is_heap_draw);
         }
-        self.cmds.push(Cmd::Draw {
+        self.push_cmd(Cmd::Draw {
             pso: pso.clone(),
             binding: self.state.graphics_binding.clone(),
             topology: *topology,
@@ -4024,6 +4082,92 @@ impl<B: GraphicsBackend> NativeList<B> {
             first_instance,
             wide,
         })
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod heap_draw_cmds_tests {
+    use super::*;
+    use crate::native::host::mirror_tests::Recording;
+    use crate::native::title::Title;
+    use baremetal_backend::resources::HeapKind;
+
+    fn heap_binding() -> Binding {
+        Binding {
+            heap: true,
+            name: "heap_draw_cmds_test".into(),
+            ..Binding::default()
+        }
+    }
+
+    #[test]
+    fn heap_draw_cmds_tracks_draw_dispatch_reset_and_cut() {
+        let title = Title::new(Recording::default(), Default::default());
+        let slots = vec![0u32; 32 * 8];
+        let heap = title.host.heap(HeapKind::Resource, slots.as_ptr() as u64, 32).unwrap();
+        let mut l = NativeList::<Recording>::default();
+        l.set_heaps(Some(&heap), None);
+        l.set_compute_pipeline(&Rc::new(ComputePso {
+            pso: (),
+            threads: [64, 1, 1],
+            binding: Some(heap_binding()),
+        }));
+        l.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+        l.set_graphics_binding(Some(Rc::new(heap_binding())));
+
+        l.barrier();
+        assert_eq!(l.heap_draw_cmds_synced, l.cmds.len());
+        assert!(l.heap_draw_cmds.is_empty());
+
+        l.dispatch(1, 1, 1).unwrap();
+        assert_eq!(l.heap_draw_cmds, vec![1]);
+        assert_eq!(l.heap_draw_cmds_synced, 2);
+
+        l.copy_buffer_region(0x1000, 0x2000, 16);
+        l.draw_instanced(3, 1, 0, 0).unwrap();
+        assert_eq!(l.heap_draw_cmds, vec![1, 3]);
+        assert_eq!(l.heap_draw_cmds_synced, l.cmds.len());
+
+        let cut = l.cut();
+        assert!(l.cmds.is_empty());
+        assert!(l.heap_draw_cmds.is_empty());
+        assert_eq!(l.heap_draw_cmds_synced, 0);
+        assert_eq!(cut.heap_draw_cmds, vec![1, 3]);
+        assert_eq!(cut.heap_draw_cmds_synced, cut.cmds.len());
+
+        l.set_heaps(Some(&heap), None);
+        l.set_compute_pipeline(&Rc::new(ComputePso {
+            pso: (),
+            threads: [64, 1, 1],
+            binding: Some(heap_binding()),
+        }));
+        l.dispatch(1, 1, 1).unwrap();
+        assert_eq!(l.heap_draw_cmds, vec![0]);
+        l.reset();
+        assert!(l.heap_draw_cmds.is_empty());
+        assert_eq!(l.heap_draw_cmds_synced, 0);
+        assert!(l.cmds.is_empty());
+        drop(slots);
+    }
+
+    #[test]
+    fn non_heap_draw_and_dispatch_without_heap_are_not_indexed() {
+        let mut l = NativeList::<Recording>::default();
+        l.set_compute_pipeline(&Rc::new(ComputePso {
+            pso: (),
+            threads: [64, 1, 1],
+            binding: Some(Binding {
+                heap: false,
+                name: "plain".into(),
+                ..Binding::default()
+            }),
+        }));
+        l.set_graphics_pipeline(&Rc::new(()), Topology::Triangles);
+        l.set_graphics_binding(Some(Rc::new(Binding::default())));
+        l.dispatch(1, 1, 1).unwrap();
+        l.draw_instanced(3, 1, 0, 0).unwrap();
+        assert!(l.heap_draw_cmds.is_empty());
+        assert_eq!(l.heap_draw_cmds_synced, l.cmds.len());
     }
 }
 
