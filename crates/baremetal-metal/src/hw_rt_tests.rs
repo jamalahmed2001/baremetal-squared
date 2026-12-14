@@ -12,7 +12,9 @@ use baremetal_backend::resources::{HeapKind, ResourceBackend};
 use baremetal_shader::emit::{USER_DATA_SPACE, USER_HW_RT_TLAS};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
-use objc2_metal::*;
+use objc2_metal::{
+    MTLAttributeFormat, MTLGPUFamily, MTLResourceID, MTLResourceOptions, MTLResourceUsage,
+};
 
 const INVALID: u32 = u32::MAX;
 const ENTRY: usize = 24;
@@ -364,6 +366,8 @@ fn hw_rt_live_blas_tlas_feed_rayquery_hits_on_apple9() {
             .expect("live TLAS");
         assert!(cache.has_blas(0xB100));
         assert!(!cache.has_blas(0xDEAD));
+        assert_eq!(cache.blas_is_dynamic(0xB100), Some(false), "static BLAS");
+        assert_eq!(cache.blas_is_dynamic(0xDEAD), None);
         let (blas_live, tlas_live, tlas_instances, tlas_max, aliases) = cache.feed_stats();
         assert_eq!(blas_live, 1);
         assert_eq!(tlas_live, 1);
@@ -374,6 +378,7 @@ fn hw_rt_live_blas_tlas_feed_rayquery_hits_on_apple9() {
 
     assert_eq!(metal.hw_rt_feed_stats(), (1, 1, 2, 2, 0));
     assert!(metal.hw_rt_has_blas(0xB100));
+    assert_eq!(metal.hw_rt_blas_is_dynamic(0xB100), Some(false));
     let (bound, children, _header, _header_va) = metal.hw_rt_tlas_bind().expect("TLAS for bind");
     assert_ne!(resource_id(bound.gpuResourceID()), 0);
     assert_eq!(children.len(), 1);
@@ -954,6 +959,12 @@ fn hw_rt_allow_update_and_repeated_perform_update_same_hash_refit_on_apple9() {
     assert_eq!(cache.built(), 2, "PERFORM_UPDATE must not trigger full builds");
     assert_eq!(cache.refitted(), 4, "every PERFORM_UPDATE frame must refit");
     assert_eq!(cache.deduped(), 0);
+    assert_eq!(
+        cache.blas_is_dynamic(0xE100),
+        Some(true),
+        "ALLOW_UPDATE/PERFORM_UPDATE BLAS must report dynamic"
+    );
+    assert_eq!(cache.blas_is_dynamic(0xDEAD), None);
 }
 
 #[test]

@@ -116,6 +116,56 @@ impl<T> Entries<T> {
         old
     }
 
+    /// In-place replace: run `pred` on the old value (if any) before overwriting. Same bookkeeping as [`Self::insert`].
+    #[inline]
+    pub fn replace_with_prev_pred(
+        &mut self,
+        index: usize,
+        value: T,
+        pred: impl FnOnce(&T) -> bool,
+    ) -> bool {
+        match self.dense.as_mut().and_then(|d| d.slot(index, true)) {
+            Some(slot) => {
+                let pred_result = if let Some(old) = slot.as_mut() {
+                    let r = pred(old);
+                    *old = value;
+                    r
+                } else {
+                    *slot = Some(value);
+                    if !self.page_live.is_empty() {
+                        let p = index / PAGE;
+                        let live = &mut self.page_live[p];
+                        if *live == 0 {
+                            self.page_bits[p >> 6] |= 1u64 << (p & 63);
+                        }
+                        *live += 1;
+                    }
+                    // SAFETY: `d.slot(index, true)` only returns `Some` for `index < self.slots`.
+                    unsafe {
+                        *self.slot_bits.get_unchecked_mut(index >> 6) |= 1u64 << (index & 63);
+                    }
+                    self.occupied += 1;
+                    false
+                };
+                self.version = self.version.wrapping_add(1);
+                pred_result
+            }
+            None => {
+                if let Some(old) = self.sparse.get(&index) {
+                    let pred_result = pred(old);
+                    self.sparse.insert(index, value);
+                    self.version = self.version.wrapping_add(1);
+                    pred_result
+                } else {
+                    self.sparse.insert(index, value);
+                    self.occupied += 1;
+                    self.version = self.version.wrapping_add(1);
+                    false
+                }
+            }
+        }
+    }
+
     #[inline]
     pub fn remove(&mut self, index: &usize) -> Option<T> {
         if self.occupied == 0 { return None; }
@@ -490,6 +540,25 @@ mod tests {
         assert!(!dirty.is_last(63, 0));
         dirty.clear_dirty();
         assert!(!dirty.is_last(64, 0));
+    }
+
+    #[test]
+    fn replace_with_prev_pred_matches_insert_bookkeeping() {
+        let mut dense = Entries::with_mode(PAGE + 8, true, PrepMode::On);
+        let mut sparse = Entries::new(PAGE + 8, false);
+        assert!(!dense.replace_with_prev_pred(3, 10, |_| true));
+        assert_eq!(sparse.insert(3, 10), None);
+        assert_eq!((dense.get(&3), dense.len(), dense.version()), (sparse.get(&3), sparse.len(), sparse.version()));
+        assert!(dense.replace_with_prev_pred(3, 20, |&v| v == 10));
+        assert_eq!(sparse.insert(3, 20), Some(10));
+        assert_eq!((dense.get(&3), dense.len(), dense.version()), (Some(&20), sparse.len(), sparse.version()));
+        // Sparse past-end path.
+        assert!(!dense.replace_with_prev_pred(PAGE + 8 + 2, 7, |_| true));
+        assert_eq!(sparse.insert(PAGE + 8 + 2, 7), None);
+        assert!(dense.replace_with_prev_pred(PAGE + 8 + 2, 9, |&v| v == 7));
+        assert_eq!(sparse.insert(PAGE + 8 + 2, 9), Some(7));
+        assert_eq!(dense.get(&(PAGE + 8 + 2)), sparse.get(&(PAGE + 8 + 2)));
+        assert_eq!((dense.len(), dense.version()), (sparse.len(), sparse.version()));
     }
 
     #[test]

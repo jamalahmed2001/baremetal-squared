@@ -984,7 +984,15 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
                     .any(|(w, _)| compute_barriers::dispatch_reads_textures_or_typed(w));
                 compute_barriers::wave_narrow_scope(before, wave_wrote_textures, next_reads)
             };
-            e.memoryBarrierWithScope(scope);
+            let used_resources = buffer_only_synth
+                && planned
+                    .resource_barriers
+                    .get(idx)
+                    .and_then(|o| o.as_deref())
+                    .is_some_and(|bufs| compute_hazards::encode_resource_barrier(e, bufs));
+            if !used_resources {
+                e.memoryBarrierWithScope(scope);
+            }
             if scope.contains(MTLBarrierScope::Textures) {
                 wave_wrote_textures = false;
             }
@@ -997,7 +1005,15 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
                 barrier_before,
                 buffer_only_synth,
             ) {
-                e.memoryBarrierWithScope(scope);
+                let used_resources = buffer_only_synth
+                    && planned
+                        .resource_barriers
+                        .get(idx)
+                        .and_then(|o| o.as_deref())
+                        .is_some_and(|bufs| compute_hazards::encode_resource_barrier(e, bufs));
+                if !used_resources {
+                    e.memoryBarrierWithScope(scope);
+                }
             }
         } else if !(wave_narrow && barriers_enabled) {
             barriers.encode(e, barrier_before);
@@ -1696,6 +1712,13 @@ fn encode_render_worker(
 #[cfg(test)]
 mod tests {
     use super::parallel_max_workers;
+    use super::*;
+    use crate::backend::{BarrierBefore, Dispatch, HeapAccess, HeapRange, Heaps, RootArgs};
+    use baremetal_backend::resources::{HeapKind, ResourceBackend};
+    use objc2_metal::{
+        MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLDispatchType,
+        MTLLibrary,
+    };
 
     #[test]
     fn frame_overlap_allows_two_parallel_chunks_while_explicit_per_stays_serial() {
@@ -1713,6 +1736,94 @@ mod tests {
             parallel_max_workers(12, 0, false),
             crate::encode_parallel::worker_count(6)
         );
+    }
+
+    #[test]
+    fn encode_compute_resource_barrier_on_device() {
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let library = metal
+            .dev
+            .newLibraryWithSource_options_error(
+                &objc2_foundation::NSString::from_str("kernel void no_work() {}"),
+                None,
+            )
+            .unwrap();
+        let function = library
+            .newFunctionWithName(&objc2_foundation::NSString::from_str("no_work"))
+            .unwrap();
+        let p1 = crate::metal::Pipeline(
+            metal
+                .dev
+                .newComputePipelineStateWithFunction_error(&function)
+                .unwrap(),
+            None,
+            true,
+            false,
+            None,
+        );
+        let p2 = crate::metal::Pipeline(
+            metal
+                .dev
+                .newComputePipelineStateWithFunction_error(&function)
+                .unwrap(),
+            None,
+            true,
+            false,
+            None,
+        );
+        let heap = metal.create_heap(HeapKind::Resource, 4).unwrap();
+        let (pool, base) = metal.host_buffer(1024).unwrap();
+        metal.write_buffer(&heap, 0, &pool, base, 64);
+        let r_write = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let mk = |pipe| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: None,
+            },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                ranges: &r_write,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only: true,
+                writes_textures: false,
+                untracked_resources: false,
+                ..HeapAccess::default()
+            },
+            root_heap_views: None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: None,
+            count: None,
+            barrier_before: BarrierBefore::None,
+        };
+        let dispatches = [mk(&p1), mk(&p2)];
+        let planned = compute_hazards::plan_pass(&metal, &dispatches, true, true);
+        assert!(planned.buffer_only_synthetic[1]);
+        let bufs = planned.resource_barriers[1]
+            .as_ref()
+            .expect("resource barrier list");
+        let queue = metal.dev.newCommandQueue().unwrap();
+        let cb = queue.commandBuffer().unwrap();
+        let e = cb
+            .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+            .unwrap();
+        assert!(compute_hazards::encode_resource_barrier(&e, bufs));
+        e.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
     }
 }
 

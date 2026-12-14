@@ -2546,6 +2546,13 @@ impl<B: PresentBackend + super::host::DescriptorBackend> Title<B> {
     pub(super) fn has_pending_texture(&self, key: usize) -> bool {
         !self.pending.is_empty() && self.pending.contains_key(&key)
     }
+
+    /// Unloaded or pending textures (smart bake-once fail-closed).
+    #[cfg(target_os = "macos")]
+    #[inline]
+    pub(super) fn has_unbaked_textures(&self) -> bool {
+        !self.unloaded.is_empty() || !self.pending.is_empty()
+    }
 }
 
 /// The value a wait tests: from the pool via an aligned atomic load when the address lies in a

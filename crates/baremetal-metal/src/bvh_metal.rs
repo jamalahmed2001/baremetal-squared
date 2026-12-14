@@ -437,6 +437,7 @@ pub struct LiveTriangleGeom<'a> {
 /// One D3D12 instance desc for a live TLAS build.
 #[derive(Clone, Copy, Debug)]
 pub struct LiveInstance {
+    /// Row-major 3×4 affine matrix. Translation is `(transform[0][3], transform[1][3], transform[2][3])`.
     pub transform: [[f32; 4]; 3],
     pub instance_id: u32,
     pub mask: u8,
@@ -554,6 +555,10 @@ pub struct BvhMetalCache {
     pending_hold: Vec<Retained<AnyObject>>,
     /// Per-guest-VA 3-deep ring of reusable TLAS AS + instance descriptor buffers.
     tlas_pool: HashMap<u64, TlasRing>,
+    /// Reused BLAS resolve scratch for TLAS builds (avoids per-frame `Vec` alloc).
+    tlas_resolve_scratch: Vec<Option<Rc<MetalBvh>>>,
+    /// Reused Metal instance-descriptor records for TLAS builds (grow-only).
+    tlas_records_scratch: Vec<MTLAccelerationStructureUserIDInstanceDescriptor>,
     built: u64,
     cached: u64,
     /// Static BLAS rebuilds skipped (`geom_sig` match, `!is_update`).
@@ -1597,30 +1602,33 @@ impl BvhMetalCache {
         }
         self.drain_ready_compactions(queue);
         let tlas = {
-            let bottoms = &self.bottom;
-            let gens = &self.bottom_generation;
-            let aliases = &self.blas_alias;
-            let resolved: Vec<Option<Rc<MetalBvh>>> = instances
-                .iter()
-                .map(|inst| {
-                    let root = resolve_alias(aliases, inst.blas_va);
-                    let hash = gens
-                        .get(&inst.blas_va)
-                        .copied()
-                        .or_else(|| gens.get(&root).copied())?;
-                    bottoms
-                        .get(&(inst.blas_va, hash))
-                        .or_else(|| bottoms.get(&(root, hash)))
+            let mut resolved = std::mem::take(&mut self.tlas_resolve_scratch);
+            resolved.clear();
+            resolved.reserve(instances.len());
+            for inst in instances {
+                let root = resolve_alias(&self.blas_alias, inst.blas_va);
+                let hash = self
+                    .bottom_generation
+                    .get(&inst.blas_va)
+                    .copied()
+                    .or_else(|| self.bottom_generation.get(&root).copied());
+                let child = hash.and_then(|h| {
+                    self.bottom
+                        .get(&(inst.blas_va, h))
+                        .or_else(|| self.bottom.get(&(root, h)))
                         .cloned()
-                })
-                .collect();
-            build_live_tlas(
+                });
+                resolved.push(child);
+            }
+            let built = build_live_tlas(
                 self,
                 queue,
                 guest_va,
                 instances,
                 |i| resolved.get(i).and_then(|o| o.as_deref()),
-            )?
+            );
+            self.tlas_resolve_scratch = resolved;
+            built?
         };
         // Pooled rebuilds reuse AS memory; only count a fresh guest VA as "built".
         if !self.top_generation.contains_key(&guest_va) {
@@ -1688,6 +1696,25 @@ impl BvhMetalCache {
         }
         let root = resolve_alias(&self.blas_alias, guest_va);
         root != guest_va && self.bottom_generation.contains_key(&root)
+    }
+
+    /// `Some(true)` if the live BLAS was built refittable (dynamic/skinned); `Some(false)` if
+    /// static; `None` if no live BLAS exists for `guest_va` (follows compact aliases).
+    pub fn blas_is_dynamic(&self, guest_va: u64) -> Option<bool> {
+        let root = if self.bottom_generation.contains_key(&guest_va) {
+            guest_va
+        } else {
+            let root = resolve_alias(&self.blas_alias, guest_va);
+            if root == guest_va || !self.bottom_generation.contains_key(&root) {
+                return None;
+            }
+            root
+        };
+        let hash = *self.bottom_generation.get(&root)?;
+        self.bottom
+            .get(&(guest_va, hash))
+            .or_else(|| self.bottom.get(&(root, hash)))
+            .map(|b| b.refittable)
     }
 
     /// `(blas_live, tlas_live, latest_tlas_instances, tlas_max_instances, blas_aliases)`.
@@ -2114,6 +2141,11 @@ impl crate::metal::Metal {
     /// Whether a BLAS for `guest_va` is already in the live cache.
     pub fn hw_rt_has_blas(&self, guest_va: u64) -> bool {
         self.bvh_metal.borrow().has_blas(guest_va)
+    }
+
+    /// `Some(true)` = dynamic/refittable BLAS; `Some(false)` = static; `None` = missing.
+    pub fn hw_rt_blas_is_dynamic(&self, guest_va: u64) -> Option<bool> {
+        self.bvh_metal.borrow().blas_is_dynamic(guest_va)
     }
 
     /// `(blas_live, tlas_live, latest_instances, tlas_max_instances, blas_aliases)`.
@@ -2741,7 +2773,9 @@ fn build_live_tlas<'a>(
     }
     let mut indices = HashMap::new();
     let mut children = Vec::new();
-    let mut records = Vec::with_capacity(instances.len());
+    let mut records = std::mem::take(&mut cache.tlas_records_scratch);
+    records.clear();
+    records.reserve(instances.len());
     let mut first_valid: Option<u32> = None;
     for (i, inst) in instances.iter().enumerate() {
         let child = resolve(i).filter(|c| std::ptr::eq(&*c.structure.device(), &*dev));
@@ -2770,6 +2804,7 @@ fn build_live_tlas<'a>(
         });
     }
     if children.is_empty() {
+        cache.tlas_records_scratch = records;
         return Err(Fallback::Empty);
     }
     let need_buf = std::mem::size_of_val(records.as_slice()).max(1);
@@ -2783,25 +2818,33 @@ fn build_live_tlas<'a>(
         let structure = ring.structures[slot].clone();
         (slot, buf, structure)
     };
+    let record_count = records.len();
     let buf = if let Some(existing) = reused_buf {
         write_instance_records(&existing, &records);
         existing
     } else {
         // Quantized length so instance-count jitter never reallocates the ring slot.
         let cap = quantize_cap(need_buf, TLAS_BUF_QUANTUM);
-        let buf = dev
+        let buf = match dev
             .newBufferWithLength_options(cap, MTLResourceOptions::StorageModeShared)
-            .ok_or(Fallback::MetalBuildFailed)?;
+        {
+            Some(b) => b,
+            None => {
+                cache.tlas_records_scratch = records;
+                return Err(Fallback::MetalBuildFailed);
+            }
+        };
         write_instance_records(&buf, &records);
         let ring = cache.tlas_pool.entry(guest_va).or_default();
         ring.buf_sizes[slot] = buf.length();
         ring.instance_bufs[slot] = Some(buf.clone());
         buf
     };
+    cache.tlas_records_scratch = records;
     let desc = MTLInstanceAccelerationStructureDescriptor::new();
     desc.setInstanceDescriptorType(MTLAccelerationStructureInstanceDescriptorType::UserID);
     desc.setInstanceDescriptorBuffer(Some(&buf));
-    desc.setInstanceCount(records.len());
+    desc.setInstanceCount(record_count);
     desc.setInstancedAccelerationStructures(Some(&NSArray::from_retained_slice(&children)));
     // Default to PreferFastIntersection on macOS 26+ (srt54558 #153: PreferFastBuild inflates
     // 1.8k-2.6k-instance TLAS RTGI traversal cost by +15..25 ms/f on Apple Silicon).
@@ -2836,7 +2879,7 @@ fn build_live_tlas<'a>(
     Ok(MetalTlas {
         structure,
         // Length is the live instance count for feed diagnostics.
-        instance_nodes: vec![0; records.len()],
+        instance_nodes: vec![0; record_count],
         children,
     })
 }

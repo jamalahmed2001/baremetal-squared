@@ -58,10 +58,15 @@ impl Check {
         root: &[Option<Root<B>>],
         binding: Option<&Binding>,
     ) {
-        if self
-            .dependencies
-            .is_none_or(|deps| deps != host.batch_dependencies())
-        {
+        if self.dependencies.is_none() {
+            host.remirror_tables_with_batch(
+                root,
+                binding,
+                (!self.ordered.is_empty()).then_some(self),
+            );
+            return;
+        }
+        if self.dependencies != Some(host.batch_dependencies()) {
             host.remirror_tables_with_batch(
                 root,
                 binding,
@@ -319,6 +324,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn batch_tables_guest(&self, lists: &[&NativeList<B>], check: &mut Check) {
         #[cfg(target_os = "macos")]
         let _remirror = Timer::new(Metric::Remirror);
+        if self.release_generation.get() != self.memory.generation() {
+            self.forget_released();
+        }
+        if self.entry_mode.get() == EntryMode::On {
+            let generation = self.memory.generation();
+            let freed_views = crate::descriptor::freed_views();
+            let mut cache = self.entry_cache.borrow_mut();
+            if cache.generation != generation
+                || cache.freed_views != freed_views
+                || cache.map.len() >= ENTRY_CACHE_LIMIT
+            {
+                cache.map.clear();
+                cache.generation = generation;
+                cache.freed_views = freed_views;
+            }
+        }
         let dependencies = self.batch_dependencies();
         let fast = if self.remirror_fast.is_off() {
             mirror_cache::PrepMode::Off
@@ -413,78 +434,83 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut quick = self.quick.take();
             let mut cached_hits = self.quick_cached.take();
             let mut runnable = Vec::new();
-            for span in union(&mut hb.spans) {
-                let end = span.end.min(heap.count);
-                if span.start >= end {
-                    continue;
-                }
-                let first = ordered.len();
-                heap.typed_pending.borrow().batch_ordered_into(span.start..end, &mut ordered);
-                let typed = &ordered[first..];
-                #[cfg(target_os = "macos")]
-                if self.trace_mirrors {
-                    frame_time::count(Metric::TableScan, 1);
-                    frame_time::count(Metric::RecordLoads, 1);
-                    frame_time::count(Metric::TableEntriesScanned, (end - span.start) as u64);
-                }
+            let merged: Vec<Range<usize>> = union(&mut hb.spans)
+                .into_iter()
+                .filter_map(|s| {
+                    let e = s.end.min(heap.count);
+                    (s.start < e).then_some(s.start..e)
+                })
+                .collect();
+            let mut total_scanned = 0u64;
+            for span in &merged {
+                heap.typed_pending
+                    .borrow()
+                    .batch_ordered_into(span.start..span.end, &mut ordered);
+                total_scanned += (span.end - span.start) as u64;
+            }
+            let typed = ordered.as_slice();
+            #[cfg(target_os = "macos")]
+            if self.trace_mirrors && !merged.is_empty() {
+                frame_time::count(Metric::TableScan, 1);
+                frame_time::count(Metric::RecordLoads, 1);
+                frame_time::count(Metric::TableEntriesScanned, total_scanned);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = total_scanned;
+            if !merged.is_empty() {
                 quick.clear();
                 cached_hits.clear();
                 views.clear();
                 let saved = (heap.addresses.borrow().is_some() || heap.strides.borrow().is_some())
                     .then_some(&mut views);
-                self.classify_changes_tiled_guest(
+                self.classify_spans_guest(
                     heap,
-                    span.start,
-                    end,
+                    &merged,
                     dependencies,
                     &mut quick,
                     &mut cached_hits,
                     saved,
                     fast,
                 );
-                if quick.is_empty() {
-                    continue;
-                }
-                runnable.clear();
-                for &(index, record, kind) in &quick {
-                    if typed.binary_search(&index).is_ok() {
-                        continue;
-                    }
-                    let ok = match kind {
-                        Quick::Cached(hit_idx) => {
-                            let c = &cached_hits[hit_idx as usize];
-                            !(c.typed.get().is_some()
-                                && (hb.promote_all
-                                    || hb.promote_slots.binary_search(&index).is_ok()))
+                if !quick.is_empty() {
+                    runnable.clear();
+                    for &(index, record, kind) in &quick {
+                        if typed.binary_search(&index).is_ok() {
+                            continue;
                         }
-                        Quick::Buffer { .. }
-                        | Quick::Nothing { words: Some(_), .. }
-                        | Quick::VerifyForeign => true,
-                        Quick::Nothing { words: None, .. } | Quick::General => false,
-                    };
-                    if ok {
-                        runnable.push((index, record, kind));
-                    } else {
-                        blocked.push(index..index + 1);
-                    }
-                }
-                if !runnable.is_empty() {
-                    let done = self.run_quick_batch(
-                        heap,
-                        &runnable,
-                        &cached_hits,
-                        &views,
-                        (dependencies.memory, dependencies.resources),
-                        fast,
-                    );
-                    if done < runnable.len() {
-                        for &(index, ..) in &runnable[done..] {
+                        let needs_ordered = matches!(kind, Quick::General | Quick::VerifyForeign)
+                            || matches!(
+                                kind,
+                                Quick::Cached(hit_idx)
+                                    if cached_hits[hit_idx as usize].typed.get().is_some()
+                                        && (hb.promote_all
+                                            || hb.promote_slots.binary_search(&index).is_ok())
+                            );
+                        if needs_ordered {
                             blocked.push(index..index + 1);
+                        } else {
+                            runnable.push((index, record, kind));
                         }
                     }
-                }
-                if self.batch_dependencies() != dependencies {
-                    break;
+                    if !runnable.is_empty() {
+                        let mut cursor = 0;
+                        while cursor < runnable.len() {
+                            let done = self.run_quick_batch(
+                                heap,
+                                &runnable[cursor..],
+                                &cached_hits,
+                                &views,
+                                (dependencies.memory, dependencies.resources),
+                                fast,
+                            );
+                            cursor += done;
+                            if cursor < runnable.len() {
+                                let index = runnable[cursor].0;
+                                blocked.push(index..index + 1);
+                                cursor += 1;
+                            }
+                        }
+                    }
                 }
             }
             cached_hits.clear();
@@ -495,6 +521,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 continue;
             }
             blocked.sort_unstable_by_key(|r| r.start);
+            blocked.dedup();
             for span in hb.spans {
                 let first = blocked.partition_point(|bad| bad.end <= span.start);
                 if blocked.get(first).is_some_and(|bad| bad.start < span.end) {
@@ -605,7 +632,7 @@ mod tests {
 
     #[test]
     fn indirect_dispatch_and_draw_participate_in_batch_tables() {
-        use super::super::mirror_tests::Recording;
+        use super::mirror_tests::Recording;
         use crate::descriptor::{View, record};
         use crate::native::memory::{PoolInfo, PoolObserver};
 
@@ -722,4 +749,138 @@ mod tests {
         pt.batch_ordered_into(63..129, &mut ordered);
         assert_eq!(ordered, vec![63, 65, 127, 128]);
     }
+
+    #[test]
+    fn batch_tables_guest_continues_after_stalled_buffer() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use mirror_cache::PrepMode;
+
+        let mut host = NativeHost::new(Recording::default());
+        host.guest_mode = PrepMode::On;
+        host.descriptor_batch = Mode::On;
+        host.quick_run = quick_run::Switch::new(PrepMode::On);
+        host.remirror_fast = quick_run::Switch::new(PrepMode::Off);
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.record_loads = true;
+        host.table_clean = true;
+        host.cache_mirrors = true;
+        host.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        // Stale release generation: forget_released must run before the first Buffer.
+        host.release_generation.set(u64::MAX);
+
+        let mut slots = [0u32; 8 * 16];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, 16)
+            .unwrap();
+        // Slot 0: unmapped buffer → stalls `quick_buffer`. Slots 1..15: mapped Constants.
+        record(heap.start, View::Constant(0x8000_0000, 256));
+        for i in 1..16u64 {
+            record(heap.start + i * 32, View::Constant(0x7000_0000 + i * 256, 256));
+        }
+
+        let mut list = NativeList::default();
+        let compute_pso = Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(Binding {
+                table_entries: vec![(0, 16)],
+                ..Binding::default()
+            }),
+        });
+        list.set_compute_pipeline(&compute_pso);
+        list.set_compute_root_table(0, &heap, 0);
+        list.dispatch(1, 1, 1).unwrap();
+
+        let _scope = host.clean_tables.begin(true);
+        assert!(matches!(host.guest_mode, PrepMode::On));
+        assert!(matches!(host.descriptor_batch, Mode::On));
+        assert!(matches!(host.quick_run.mode(false), PrepMode::On));
+        assert!(host.records_readable(&heap));
+        assert!(host.guest_heap(&heap));
+        assert!(host.quick_mirrors(&heap));
+
+        let deps = host.batch_dependencies();
+        let mut quick = Vec::new();
+        let mut cached_hits = Vec::new();
+        host.classify_changes_tiled_guest(
+            &heap,
+            0,
+            16,
+            deps,
+            &mut quick,
+            &mut cached_hits,
+            None,
+            PrepMode::Off,
+        );
+        assert!(
+            quick.iter().any(|(_, _, k)| matches!(k, Quick::Buffer { .. })),
+            "expected Buffer classifications, got {} entries",
+            quick.len()
+        );
+
+        // One stalled Buffer mid-runnable must not poison the rest.
+        let runnable: Vec<_> = quick
+            .iter()
+            .copied()
+            .filter(|(_, _, k)| matches!(k, Quick::Buffer { .. }))
+            .collect();
+        assert!(runnable.len() >= 2);
+        // Warm `last_pool` and sync `entry_cache` so mapped Constants hit `quick_buffer`
+        // while slot 0 (unmapped) stalls.
+        assert!(host.resolve_pool_cached(0x7000_0000, 256).unwrap().is_some());
+        let mem_gen = host.memory.generation();
+        host.release_generation.set(mem_gen);
+        {
+            let mut ec = host.entry_cache.borrow_mut();
+            ec.generation = mem_gen;
+            ec.freed_views = crate::descriptor::freed_views();
+        }
+        let views = quick_run::Views::new();
+        let mut cursor = 0usize;
+        let mut blocked = 0usize;
+        let mut mirrored = 0usize;
+        while cursor < runnable.len() {
+            let done = host.run_quick_batch(
+                &heap,
+                &runnable[cursor..],
+                &cached_hits,
+                &views,
+                (deps.memory, deps.resources),
+                PrepMode::Off,
+            );
+            mirrored += done;
+            cursor += done;
+            if cursor < runnable.len() {
+                blocked += 1;
+                cursor += 1;
+            }
+        }
+        assert_eq!(blocked, 1, "exactly one Buffer should stall");
+        assert_eq!(mirrored, runnable.len() - 1);
+
+        let backend = heap.heap.borrow();
+        assert!(!backend.contains_key(&0));
+        for i in 1..16 {
+            assert_eq!(
+                backend.get(&i),
+                Some(&(0x3000_0000 + i * 256, 256)),
+                "slot {i} must still mirror after a single stalled Buffer"
+            );
+        }
+        let _ = slots;
+    }
+
 }

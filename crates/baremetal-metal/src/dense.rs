@@ -290,7 +290,10 @@ impl<R, V> Dense<R, V> {
         let slot = direct_slot(key);
         // SAFETY: `slot < DIRECT_SLOTS` (2048, top 11 bits of u64).
         let (k, id) = unsafe { *self.direct.get_unchecked(slot) };
-        if id != 0 && k == key as u64 {
+        if id != 0
+            && k == key as u64
+            && self.allocations.get(id as usize).is_some_and(|a| a.as_ref().is_some_and(|a| a.key == key))
+        {
             return id;
         }
         self.id_slow(key, slot, make)
@@ -336,7 +339,10 @@ impl<R, V> Dense<R, V> {
         let slot = direct_slot(key);
         // SAFETY: `slot < DIRECT_SLOTS` (2048, top 11 bits of u64).
         let (k, id) = unsafe { *self.view_direct.get_unchecked(slot) };
-        if id != 0 && k == key as u64 {
+        if id != 0
+            && k == key as u64
+            && self.view_entries.get(id as usize).is_some_and(|v| v.as_ref().is_some_and(|v| v.key == key))
+        {
             return id;
         }
         self.view_id_slow(key, slot, make)
@@ -1064,6 +1070,45 @@ mod tests {
         assert!(!r5.2);
         assert_eq!(dense.retired_views(), 0);
         assert!(dense.take_retired_views().is_empty());
+    }
+
+    #[test]
+    fn direct_cache_hit_invalidates_on_release_and_reuses() {
+        let mut dense = Dense::<Rc<usize>, Rc<usize>>::new(8, false);
+        let r1 = Rc::new(100);
+        let c = dense.set(0, Some(0x1000), || r1.clone(), None);
+        assert!(c.added);
+        // Second slot naming the same key must hit the direct cache / slab (no re-make).
+        dense.set(1, Some(0x1000), || panic!("direct/slab must hit"), None);
+        let slot = direct_slot(0x1000);
+        assert_eq!(dense.direct[slot].0, 0x1000);
+        assert_ne!(dense.direct[slot].1, 0);
+
+        // Drop both entries: keep_retired=false releases immediately and must clear the cache slot.
+        dense.set(0, None, || unreachable!(), None);
+        dense.set(1, None, || unreachable!(), None);
+        assert_eq!(dense.direct[slot], (0, 0));
+        assert!(dense.get(0).is_none());
+
+        // Reuse the same key with a new object: must allocate fresh, not return a stale id.
+        let r2 = Rc::new(200);
+        dense.set(0, Some(0x1000), || r2.clone(), None);
+        assert_eq!(dense.get(0).map(|(_, r, _)| **r), Some(200));
+        assert_eq!(dense.direct[slot].0, 0x1000);
+        assert_ne!(dense.direct[slot].1, 0);
+        dense.set(1, Some(0x1000), || panic!("reused key must hit refreshed cache"), None);
+        assert_eq!(dense.get(1).map(|(_, r, _)| **r), Some(200));
+
+        // Same for views: intern, release, reuse must not hand back a freed view id.
+        let v1 = Rc::new(1);
+        dense.set(2, Some(0x2000), || Rc::new(1), Some(v1.clone()));
+        let vslot = direct_slot(v1.view_key());
+        assert_ne!(dense.view_direct[vslot].1, 0);
+        dense.set(2, None, || unreachable!(), None);
+        assert_eq!(dense.view_direct[vslot], (0, 0));
+        let v2 = Rc::new(2);
+        dense.set(2, Some(0x2000), || Rc::new(2), Some(v2.clone()));
+        assert_eq!(dense.get(2).map(|(_, _, v)| v.map(|v| **v)), Some(Some(2)));
     }
 
     #[test]

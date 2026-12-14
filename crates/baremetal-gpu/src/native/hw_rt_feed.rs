@@ -38,6 +38,7 @@ static FEED_REHYD_EMPTY: AtomicU64 = AtomicU64::new(0);
 static FEED_REHYD_GEOMS: AtomicU64 = AtomicU64::new(0);
 static FEED_DIAG_TLAS_COUNT: AtomicU64 = AtomicU64::new(0);
 static FEED_BLAS_REFIT_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static FEED_FILTER_LOGS: AtomicU64 = AtomicU64::new(0);
 
 fn diag_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -45,10 +46,378 @@ fn diag_enabled() -> bool {
 }
 static FEED_FLAGS_DIAG: AtomicBool = AtomicBool::new(false);
 
+/// `BAREMETAL_HW_RT_MAX_INSTANCES`: 0/unset = unlimited; N>0 caps TLAS after dynamic priority.
+#[inline]
+pub(crate) fn parse_hw_rt_max_instances(value: Option<&str>) -> usize {
+    match value.map(str::trim) {
+        None | Some("") | Some("0") => 0,
+        Some(other) => other.parse::<usize>().ok().unwrap_or(0),
+    }
+}
+
+/// `BAREMETAL_HW_RT_NEAR_RADIUS`: 0/unset = unlimited; R>0 keeps instances within R meters of center.
+#[inline]
+pub(crate) fn parse_hw_rt_near_radius(value: Option<&str>) -> f32 {
+    match value.map(str::trim) {
+        None | Some("") | Some("0") | Some("0.0") => 0.0,
+        Some(other) => other
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0),
+    }
+}
+
+/// `BAREMETAL_HW_RT_CULL_FAR_REFITS`: 0/unset = off; `1` skips far dynamic BLAS refits.
+#[inline]
+pub(crate) fn parse_hw_rt_cull_far_refits(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1"))
+}
+
+/// `BAREMETAL_HW_RT_STATIC_CAP`: unset/empty = off; `N` (incl. `0`) caps static TLAS only.
+#[inline]
+pub(crate) fn parse_hw_rt_static_cap(value: Option<&str>) -> Option<usize> {
+    match value.map(str::trim) {
+        None | Some("") => None,
+        Some(other) => other.parse::<usize>().ok(),
+    }
+}
+
+#[inline]
+fn hw_rt_max_instances() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        parse_hw_rt_max_instances(std::env::var("BAREMETAL_HW_RT_MAX_INSTANCES").ok().as_deref())
+    })
+}
+
+#[inline]
+fn hw_rt_near_radius() -> f32 {
+    static R: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *R.get_or_init(|| {
+        parse_hw_rt_near_radius(std::env::var("BAREMETAL_HW_RT_NEAR_RADIUS").ok().as_deref())
+    })
+}
+
+#[inline]
+fn hw_rt_cull_far_refits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_hw_rt_cull_far_refits(std::env::var("BAREMETAL_HW_RT_CULL_FAR_REFITS").ok().as_deref())
+    })
+}
+
+#[inline]
+fn hw_rt_static_cap() -> Option<usize> {
+    static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        parse_hw_rt_static_cap(std::env::var("BAREMETAL_HW_RT_STATIC_CAP").ok().as_deref())
+    })
+}
+
+/// Translation of a row-major 3×4 instance matrix (`(tx,ty,tz)` at column 3).
+#[inline]
+pub(crate) fn instance_translation(transform: &[[f32; 4]; 3]) -> Option<[f32; 3]> {
+    let t = [transform[0][3], transform[1][3], transform[2][3]];
+    t.iter().all(|v| v.is_finite()).then_some(t)
+}
+
+#[inline]
+fn dist_sq_to(t: [f32; 3], center: [f32; 3]) -> f32 {
+    let dx = t[0] - center[0];
+    let dy = t[1] - center[1];
+    let dz = t[2] - center[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Median of a non-empty sorted slice (average of two middle values when even).
+#[inline]
+pub(crate) fn median_of_sorted(sorted: &[f32]) -> f32 {
+    let n = sorted.len();
+    debug_assert!(n > 0);
+    if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        let a = sorted[n / 2 - 1];
+        let b = sorted[n / 2];
+        (a + b) * 0.5
+    }
+}
+
+/// Coordinate-wise median of finite points (resists distant outliers vs arithmetic mean).
+#[inline]
+pub(crate) fn coordinate_wise_median(points: &[[f32; 3]]) -> Option<[f32; 3]> {
+    if points.is_empty() {
+        return None;
+    }
+    let mut xs: Vec<f32> = points.iter().map(|p| p[0]).collect();
+    let mut ys: Vec<f32> = points.iter().map(|p| p[1]).collect();
+    let mut zs: Vec<f32> = points.iter().map(|p| p[2]).collect();
+    let cmp = |a: &f32, b: &f32| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
+    xs.sort_by(cmp);
+    ys.sort_by(cmp);
+    zs.sort_by(cmp);
+    Some([median_of_sorted(&xs), median_of_sorted(&ys), median_of_sorted(&zs)])
+}
+
+/// Median focus of dynamic finite translations; else median of all finite translations.
+#[inline]
+pub(crate) fn near_field_reference_center(
+    instances: &[LiveInstance],
+    is_dynamic: &[bool],
+) -> Option<[f32; 3]> {
+    let n = instances.len().min(is_dynamic.len());
+    let mut dyn_pts: Vec<[f32; 3]> = Vec::new();
+    for i in 0..n {
+        if !is_dynamic[i] {
+            continue;
+        }
+        if let Some(t) = instance_translation(&instances[i].transform) {
+            dyn_pts.push(t);
+        }
+    }
+    if let Some(c) = coordinate_wise_median(&dyn_pts) {
+        return Some(c);
+    }
+    let mut all_pts: Vec<[f32; 3]> = Vec::new();
+    for inst in &instances[..n] {
+        if let Some(t) = instance_translation(&inst.transform) {
+            all_pts.push(t);
+        }
+    }
+    coordinate_wise_median(&all_pts)
+}
+
+fn sort_by_dist_then_idx(items: &mut [(f32, usize)]) {
+    items.sort_by(|a, b| {
+        a.0.partial_cmp(&b.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.1.cmp(&b.1))
+    });
+}
+
+/// Keep every dynamic; cap statics to `static_cap` closest to dynamic median (`0` = drop all static).
+fn filter_static_cap_indices(
+    instances: &[LiveInstance],
+    is_dynamic: &[bool],
+    static_cap: usize,
+) -> Vec<usize> {
+    let n = instances.len().min(is_dynamic.len());
+    let mut out: Vec<usize> = Vec::with_capacity(n);
+    let mut static_idxs: Vec<usize> = Vec::new();
+    for i in 0..n {
+        if is_dynamic[i] {
+            out.push(i);
+        } else if static_cap > 0 {
+            static_idxs.push(i);
+        }
+    }
+    if static_cap == 0 || static_idxs.len() <= static_cap {
+        out.extend(static_idxs);
+        return out;
+    }
+
+    let center = near_field_reference_center(&instances[..n], &is_dynamic[..n]).unwrap_or([0.0; 3]);
+    let mut static_cands: Vec<(f32, usize)> = static_idxs
+        .into_iter()
+        .map(|i| {
+            let dist_sq = match instance_translation(&instances[i].transform) {
+                Some(t) => dist_sq_to(t, center),
+                None => f32::INFINITY,
+            };
+            (dist_sq, i)
+        })
+        .collect();
+    let cmp = |a: &(f32, usize), b: &(f32, usize)| {
+        a.0.partial_cmp(&b.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.1.cmp(&b.1))
+    };
+    static_cands.select_nth_unstable_by(static_cap, cmp);
+    out.extend(static_cands[..static_cap].iter().map(|&(_, i)| i));
+    out
+}
+
+/// Near-field TLAS budget: median focus, optional radius cull, strict max (~3/4 dyn + ~1/4 static).
+/// When `static_cap` is `Some`, keep 100% of dynamics and cap statics only (takes priority).
+pub(crate) fn filter_near_field_indices(
+    instances: &[LiveInstance],
+    is_dynamic: &[bool],
+    max_instances: usize,
+    near_radius: f32,
+    static_cap: Option<usize>,
+) -> Vec<usize> {
+    let n = instances.len().min(is_dynamic.len());
+    if n == 0 {
+        return Vec::new();
+    }
+    if let Some(cap) = static_cap {
+        return filter_static_cap_indices(instances, is_dynamic, cap);
+    }
+    let unlimited_max = max_instances == 0;
+    let unlimited_radius = !(near_radius > 0.0 && near_radius.is_finite());
+    if unlimited_max && unlimited_radius {
+        return (0..n).collect();
+    }
+
+    let center = near_field_reference_center(&instances[..n], &is_dynamic[..n]).unwrap_or([0.0; 3]);
+    let radius_sq = if unlimited_radius {
+        f32::INFINITY
+    } else {
+        near_radius * near_radius
+    };
+
+    let mut dynamic_all: Vec<(f32, usize)> = Vec::with_capacity(n);
+    let mut static_all: Vec<(f32, usize)> = Vec::with_capacity(n);
+    for i in 0..n {
+        let dist_sq = match instance_translation(&instances[i].transform) {
+            Some(t) => dist_sq_to(t, center),
+            None => f32::INFINITY,
+        };
+        if is_dynamic[i] {
+            dynamic_all.push((dist_sq, i));
+        } else {
+            static_all.push((dist_sq, i));
+        }
+    }
+    sort_by_dist_then_idx(&mut dynamic_all);
+    sort_by_dist_then_idx(&mut static_all);
+
+    let mut dynamic_cands: Vec<(f32, usize)> = if unlimited_radius {
+        dynamic_all
+    } else {
+        let within: Vec<(f32, usize)> = dynamic_all
+            .iter()
+            .copied()
+            .filter(|(d, _)| *d <= radius_sq)
+            .collect();
+        if within.is_empty() {
+            // No dynamics inside radius: fall back to closest dynamics so we never drop all.
+            dynamic_all
+        } else {
+            within
+        }
+    };
+    let mut static_cands: Vec<(f32, usize)> = static_all
+        .into_iter()
+        .filter(|(d, _)| *d <= radius_sq)
+        .collect();
+
+    let mut kept = if unlimited_max {
+        let mut out: Vec<usize> = dynamic_cands.into_iter().map(|(_, i)| i).collect();
+        out.extend(static_cands.into_iter().map(|(_, i)| i));
+        out
+    } else {
+        // Strict budget: ~3/4 closest dynamic, remaining (~1/4) closest static; leftover → dynamic.
+        let dynamic_cap = ((max_instances * 3) / 4).max(1);
+        let take_dyn = dynamic_cands.len().min(dynamic_cap);
+        let mut out: Vec<usize> = Vec::with_capacity(max_instances);
+        out.extend(dynamic_cands.drain(..take_dyn).map(|(_, i)| i));
+        let static_slots = max_instances.saturating_sub(out.len());
+        let take_static = static_cands.len().min(static_slots);
+        out.extend(static_cands.drain(..take_static).map(|(_, i)| i));
+        let leftover = max_instances.saturating_sub(out.len());
+        if leftover > 0 {
+            out.extend(dynamic_cands.into_iter().take(leftover).map(|(_, i)| i));
+        }
+        debug_assert!(out.len() <= max_instances);
+        out
+    };
+
+    if kept.is_empty() {
+        // Radius / non-finite cull emptied the set: keep the closest finite instance, else index 0.
+        let mut best: Option<(f32, usize)> = None;
+        for i in 0..n {
+            let dist_sq = match instance_translation(&instances[i].transform) {
+                Some(t) => dist_sq_to(t, center),
+                None => continue,
+            };
+            if best.map(|(d, _)| dist_sq < d).unwrap_or(true) {
+                best = Some((dist_sq, i));
+            }
+        }
+        kept.push(best.map(|(_, i)| i).unwrap_or(0));
+        if !unlimited_max && kept.len() > max_instances {
+            kept.truncate(max_instances);
+        }
+    }
+    if !unlimited_max && kept.len() > max_instances {
+        kept.truncate(max_instances);
+    }
+    kept
+}
+
+fn note_near_field_filter(kept: usize, total: usize, dynamic_kept: usize, static_kept: usize) {
+    let prev = FEED_FILTER_LOGS.fetch_add(1, Ordering::Relaxed);
+    if prev == 0 || prev % 256 == 0 {
+        tracing::info!(
+            kept,
+            total,
+            dynamic_kept,
+            static_kept,
+            max_instances = hw_rt_max_instances(),
+            near_radius = hw_rt_near_radius(),
+            static_cap = ?hw_rt_static_cap(),
+            "hw_rt: near-field TLAS filter kept={kept} total={total} dynamic_kept={dynamic_kept} static_kept={static_kept}"
+        );
+    }
+}
+
 const MAX_TYPED_IDX_CACHE: usize = 4096;
 
-/// Default feed frames at full rate before `BAREMETAL_METAL_BLAS_REFIT_CADENCE` may skip.
+/// Default feed frames at full rate before cadence / cull-far may skip dynamic BLAS refits.
 pub(crate) const METAL_BLAS_REFIT_DEFAULT_WARMUP: u64 = 160;
+
+fn kept_near_field_blas_keys() -> &'static std::sync::Mutex<std::collections::HashSet<u64>> {
+    static KEYS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
+        std::sync::OnceLock::new();
+    KEYS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn update_kept_near_field_blas_keys(keys: impl IntoIterator<Item = u64>) {
+    let mut guard = kept_near_field_blas_keys()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.clear();
+    guard.extend(keys);
+}
+
+/// Pure cull-far predicate: skip existing dynamic BLAS refits not in the last kept near-field TLAS.
+#[inline]
+pub(crate) fn should_skip_far_blas_refit_with(
+    cull_far: bool,
+    filtering_active: bool,
+    frame: u64,
+    warmup: u64,
+    is_existing_dynamic: bool,
+    kept_set_populated: bool,
+    in_kept_tlas: bool,
+) -> bool {
+    if !cull_far || !filtering_active || !is_existing_dynamic {
+        return false;
+    }
+    if frame < warmup || !kept_set_populated {
+        return false;
+    }
+    !in_kept_tlas
+}
+
+fn should_skip_far_blas_refit(blas_va: u64, is_existing_dynamic: bool, frame: u64) -> bool {
+    let filtering_active =
+        hw_rt_max_instances() > 0 || hw_rt_near_radius() > 0.0 || hw_rt_static_cap().is_some();
+    let guard = kept_near_field_blas_keys()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    should_skip_far_blas_refit_with(
+        hw_rt_cull_far_refits(),
+        filtering_active,
+        frame,
+        METAL_BLAS_REFIT_DEFAULT_WARMUP,
+        is_existing_dynamic,
+        !guard.is_empty(),
+        guard.contains(&blas_va),
+    )
+}
 
 /// `BAREMETAL_METAL_BLAS_REFIT_CADENCE`: 0/1/unset off; N≥2 → refit existing dynamic BLASes every Nth feed frame after warmup. Brand-new BLASes always build.
 #[inline]
@@ -190,9 +559,14 @@ pub(crate) fn drain_batches_on_host(
     if !hw_rt::enabled() || batch_ids.is_empty() {
         return;
     }
+    // Single Vec for all batches (avoid per-batch intermediate allocs).
     let mut commands = Vec::new();
     for &id in batch_ids {
-        commands.extend(hw_rt::take_batch(id));
+        let batch = hw_rt::take_batch(id);
+        if commands.capacity() < commands.len() + batch.len() {
+            commands.reserve(batch.len());
+        }
+        commands.extend(batch);
     }
     if commands.is_empty() {
         return;
@@ -616,30 +990,35 @@ fn feed_blas(host: &MetalHost, build: &HwRtBlasBuild) -> Result<(), ()> {
         write_postbuild(host, &build.postbuild, false, build.geometries.len() as u32);
         return Ok(());
     }
-    // Opt-in: skip existing PERFORM_UPDATE refits on cadence; brand-new BLASes always build.
+    // Opt-in: skip existing PERFORM_UPDATE refits on cadence / cull-far; brand-new BLASes always build.
     let cadence = metal_blas_refit_cadence();
-    if cadence >= 2 {
-        let existing = host.backend.hw_rt_has_blas(build.dest_va);
-        let is_existing_dynamic = existing && is_update;
-        let frame = FEED_FRAMES.load(Ordering::Relaxed);
-        if should_skip_metal_blas_refit_with(
+    let existing = host.backend.hw_rt_has_blas(build.dest_va);
+    let is_existing_dynamic = existing && is_update;
+    let frame = FEED_FRAMES.load(Ordering::Relaxed);
+    let skip_cadence = cadence >= 2
+        && should_skip_metal_blas_refit_with(
             cadence,
             frame,
             METAL_BLAS_REFIT_DEFAULT_WARMUP,
             is_existing_dynamic,
-        ) {
+        );
+    let skip_far = should_skip_far_blas_refit(build.dest_va, is_existing_dynamic, frame);
+    if skip_cadence || skip_far {
+        if skip_cadence {
             note_skipped_metal_blas_refit(cadence, frame);
-            if hw_rt::vrt1_mode() {
-                let flags: Vec<u8> = build
-                    .geometries
-                    .iter()
-                    .map(|g| (g.flags & 0xff) as u8)
-                    .collect();
-                publish_vrt1_blas(host, build.dest_va, &flags);
-            }
-            write_postbuild(host, &build.postbuild, false, build.geometries.len() as u32);
-            return Ok(());
+        } else {
+            note_skipped_metal_blas_refit(0, frame);
         }
+        if hw_rt::vrt1_mode() {
+            let flags: Vec<u8> = build
+                .geometries
+                .iter()
+                .map(|g| (g.flags & 0xff) as u8)
+                .collect();
+            publish_vrt1_blas(host, build.dest_va, &flags);
+        }
+        write_postbuild(host, &build.postbuild, false, build.geometries.len() as u32);
+        return Ok(());
     }
     let mut resolved = Vec::with_capacity(build.geometries.len());
     let mut non_empty = 0usize;
@@ -981,13 +1360,34 @@ fn feed_tlas(host: &MetalHost, build: &HwRtTlasBuild) -> Result<u64, ()> {
     if resolved.is_empty() {
         return Err(());
     }
+    let max_instances = hw_rt_max_instances();
+    let near_radius = hw_rt_near_radius();
+    let static_cap = hw_rt_static_cap();
+    let filtering = max_instances > 0 || near_radius > 0.0 || static_cap.is_some();
+
     let mut missed = 0u64;
     let mut present = 0u64;
-    // Keep 1:1 ordinal alignment with `publish_vrt1_tlas(&resolved)`; `build_live_tlas`
+    // Keep 1:1 ordinal alignment with `publish_vrt1_tlas`; `build_live_tlas`
     // emits masked-out dummy descriptors for any unresolved BLAS.
     let mut live = Vec::with_capacity(resolved.len());
+    let mut is_dynamic = if filtering {
+        Vec::with_capacity(resolved.len())
+    } else {
+        Vec::new()
+    };
     for i in &resolved {
-        if host.backend.hw_rt_has_blas(i.blas_va) {
+        if filtering {
+            match host.backend.hw_rt_blas_is_dynamic(i.blas_va) {
+                Some(d) => {
+                    present += 1;
+                    is_dynamic.push(d);
+                }
+                None => {
+                    missed += 1;
+                    is_dynamic.push(false);
+                }
+            }
+        } else if host.backend.hw_rt_has_blas(i.blas_va) {
             present += 1;
         } else {
             missed += 1;
@@ -1000,6 +1400,23 @@ fn feed_tlas(host: &MetalHost, build: &HwRtTlasBuild) -> Result<u64, ()> {
     if present == 0 {
         return Err(());
     }
+
+    let (live, resolved) = if filtering {
+        let kept =
+            filter_near_field_indices(&live, &is_dynamic, max_instances, near_radius, static_cap);
+        let dynamic_kept = kept.iter().filter(|&&i| is_dynamic[i]).count();
+        let static_kept = kept.len().saturating_sub(dynamic_kept);
+        note_near_field_filter(kept.len(), live.len(), dynamic_kept, static_kept);
+        let live_f: Vec<LiveInstance> = kept.iter().map(|&i| live[i]).collect();
+        let resolved_f: Vec<HwRtInstance> = kept.iter().map(|&i| resolved[i]).collect();
+        if hw_rt_cull_far_refits() {
+            update_kept_near_field_blas_keys(live_f.iter().map(|i| i.blas_va));
+        }
+        (live_f, resolved_f)
+    } else {
+        (live, resolved)
+    };
+
     if hw_rt::vrt1_mode() {
         let _ = host.backend.hw_rt_ensure_vrt1_slots();
     }
@@ -1013,7 +1430,7 @@ fn feed_tlas(host: &MetalHost, build: &HwRtTlasBuild) -> Result<u64, ()> {
         }
     }
     write_postbuild(host, &build.postbuild, true, resolved.len() as u32);
-    Ok(present)
+    Ok(live.len() as u64)
 }
 
 fn live_instance(i: &HwRtInstance) -> LiveInstance {
@@ -1081,5 +1498,381 @@ mod metal_blas_refit_cadence_tests {
                 "new BLAS must always build at frame {frame}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod cull_far_refit_tests {
+    use super::{
+        parse_hw_rt_cull_far_refits, should_skip_far_blas_refit_with, METAL_BLAS_REFIT_DEFAULT_WARMUP,
+    };
+
+    #[test]
+    fn cull_far_parse_default_off() {
+        assert!(!parse_hw_rt_cull_far_refits(None));
+        assert!(!parse_hw_rt_cull_far_refits(Some("")));
+        assert!(!parse_hw_rt_cull_far_refits(Some("0")));
+        assert!(!parse_hw_rt_cull_far_refits(Some("2")));
+        assert!(parse_hw_rt_cull_far_refits(Some("1")));
+    }
+
+    #[test]
+    fn cull_far_skips_only_after_warmup_when_not_in_kept_tlas() {
+        let warmup = METAL_BLAS_REFIT_DEFAULT_WARMUP;
+        assert!(!should_skip_far_blas_refit_with(
+            true, true, warmup - 1, warmup, true, true, false
+        ));
+        assert!(should_skip_far_blas_refit_with(
+            true, true, warmup, warmup, true, true, false
+        ));
+        assert!(!should_skip_far_blas_refit_with(
+            true, true, warmup, warmup, true, true, true
+        ));
+        assert!(!should_skip_far_blas_refit_with(
+            true, true, warmup, warmup, false, true, false
+        ));
+        assert!(!should_skip_far_blas_refit_with(
+            false, true, warmup, warmup, true, true, false
+        ));
+        assert!(!should_skip_far_blas_refit_with(
+            true, false, warmup, warmup, true, true, false
+        ));
+        assert!(!should_skip_far_blas_refit_with(
+            true, true, warmup, warmup, true, false, false
+        ));
+    }
+}
+
+#[cfg(test)]
+mod near_field_filter_tests {
+    use super::{
+        coordinate_wise_median, filter_near_field_indices, instance_translation,
+        near_field_reference_center, parse_hw_rt_cull_far_refits, parse_hw_rt_max_instances,
+        parse_hw_rt_near_radius, parse_hw_rt_static_cap,
+    };
+    use baremetal_metal::bvh_metal::LiveInstance;
+
+    fn live(blas_va: u64, tx: f32, ty: f32, tz: f32) -> LiveInstance {
+        LiveInstance {
+            transform: [
+                [1.0, 0.0, 0.0, tx],
+                [0.0, 1.0, 0.0, ty],
+                [0.0, 0.0, 1.0, tz],
+            ],
+            instance_id: blas_va as u32,
+            mask: 0xff,
+            contribution: 0,
+            flags: 0,
+            blas_va,
+        }
+    }
+
+    fn live_nan(blas_va: u64) -> LiveInstance {
+        LiveInstance {
+            transform: [
+                [1.0, 0.0, 0.0, f32::NAN],
+                [0.0, 1.0, 0.0, f32::INFINITY],
+                [0.0, 0.0, 1.0, f32::NEG_INFINITY],
+            ],
+            instance_id: blas_va as u32,
+            mask: 0xff,
+            contribution: 0,
+            flags: 0,
+            blas_va,
+        }
+    }
+
+    #[test]
+    fn translation_is_column_three_of_row_major_3x4() {
+        let m = [[1.0, 0.0, 0.0, 3.0], [0.0, 1.0, 0.0, 4.0], [0.0, 0.0, 1.0, 5.0]];
+        assert_eq!(instance_translation(&m), Some([3.0, 4.0, 5.0]));
+        assert!(instance_translation(&live_nan(1).transform).is_none());
+    }
+
+    #[test]
+    fn parse_defaults_are_unlimited() {
+        assert_eq!(parse_hw_rt_max_instances(None), 0);
+        assert_eq!(parse_hw_rt_max_instances(Some("")), 0);
+        assert_eq!(parse_hw_rt_max_instances(Some("0")), 0);
+        assert_eq!(parse_hw_rt_max_instances(Some("256")), 256);
+        assert_eq!(parse_hw_rt_near_radius(None), 0.0);
+        assert_eq!(parse_hw_rt_near_radius(Some("0")), 0.0);
+        assert_eq!(parse_hw_rt_near_radius(Some("32.5")), 32.5);
+        assert_eq!(parse_hw_rt_near_radius(Some("-1")), 0.0);
+        assert_eq!(parse_hw_rt_near_radius(Some("nan")), 0.0);
+        assert!(!parse_hw_rt_cull_far_refits(None));
+        assert!(parse_hw_rt_cull_far_refits(Some("1")));
+        assert_eq!(parse_hw_rt_static_cap(None), None);
+        assert_eq!(parse_hw_rt_static_cap(Some("")), None);
+        assert_eq!(parse_hw_rt_static_cap(Some("0")), Some(0));
+        assert_eq!(parse_hw_rt_static_cap(Some("32")), Some(32));
+        assert_eq!(parse_hw_rt_static_cap(Some("64")), Some(64));
+        assert_eq!(parse_hw_rt_static_cap(Some("128")), Some(128));
+        assert_eq!(parse_hw_rt_static_cap(Some("nope")), None);
+    }
+
+    #[test]
+    fn max_zero_and_radius_zero_leave_all_untouched() {
+        let instances = [live(1, 0.0, 0.0, 0.0), live(2, 100.0, 0.0, 0.0), live(3, 200.0, 0.0, 0.0)];
+        let is_dynamic = [true, false, false];
+        let kept = filter_near_field_indices(&instances, &is_dynamic, 0, 0.0, None);
+        assert_eq!(kept, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn median_focus_resists_distant_outlier_vehicles() {
+        // Dense cluster near origin + one far vehicle at x=10000. Mean ≈ 1111; median stays ~0.
+        let mut instances = Vec::new();
+        let mut is_dynamic = Vec::new();
+        for i in 0..8 {
+            instances.push(live(i + 1, i as f32 * 0.1, 0.0, 0.0));
+            is_dynamic.push(true);
+        }
+        instances.push(live(99, 10_000.0, 0.0, 0.0));
+        is_dynamic.push(true);
+        let center = near_field_reference_center(&instances, &is_dynamic).unwrap();
+        assert!(
+            center[0].abs() < 1.0,
+            "median x should stay near cluster, got {}",
+            center[0]
+        );
+        let mean_x: f32 = instances
+            .iter()
+            .filter_map(|i| instance_translation(&i.transform).map(|t| t[0]))
+            .sum::<f32>()
+            / instances.len() as f32;
+        assert!(mean_x > 1000.0, "sanity: arithmetic mean is outlier-pulled");
+        let pts: Vec<[f32; 3]> = instances
+            .iter()
+            .filter_map(|i| instance_translation(&i.transform))
+            .collect();
+        let med = coordinate_wise_median(&pts).unwrap();
+        assert!((med[0] - center[0]).abs() < 1e-5);
+    }
+
+    #[test]
+    fn max_budget_keeps_closest_dynamic_and_static_to_median() {
+        // Two dynamics at x=0 and x=10 → median x=5. Statics at 6, 8, 100.
+        let instances = [
+            live(10, 100.0, 0.0, 0.0), // static far
+            live(1, 0.0, 0.0, 0.0),    // dynamic
+            live(11, 6.0, 0.0, 0.0),   // static closest to median 5
+            live(2, 10.0, 0.0, 0.0),   // dynamic
+            live(12, 8.0, 0.0, 0.0),   // static next
+        ];
+        let is_dynamic = [false, true, false, true, false];
+        let center = near_field_reference_center(&instances, &is_dynamic).unwrap();
+        assert!((center[0] - 5.0).abs() < 1e-5);
+
+        let kept = filter_near_field_indices(&instances, &is_dynamic, 4, 0.0, None);
+        assert!(kept.len() <= 4);
+        assert!(kept.contains(&1) && kept.contains(&3), "both nearby dynamics kept");
+        assert!(kept.contains(&2), "closest static kept");
+        assert!(!kept.contains(&0), "far static dropped by max budget");
+    }
+
+    #[test]
+    fn max_ten_splits_fifty_dynamic_fifty_static_nearest_to_median() {
+        let mut instances = Vec::with_capacity(100);
+        let mut is_dynamic = Vec::with_capacity(100);
+        // Dynamics: 0..49 at x = i (cluster + far tail). Statics: 50..99 at x = i.
+        for i in 0..50u64 {
+            instances.push(live(i + 1, i as f32, 0.0, 0.0));
+            is_dynamic.push(true);
+        }
+        for i in 0..50u64 {
+            instances.push(live(1000 + i, i as f32, 0.0, 0.0));
+            is_dynamic.push(false);
+        }
+        let center = near_field_reference_center(&instances, &is_dynamic).unwrap();
+        // Odd count 50 → median of sorted x is average of idx 24 and 25 → 24.5
+        assert!((center[0] - 24.5).abs() < 1e-3);
+
+        let kept = filter_near_field_indices(&instances, &is_dynamic, 10, 0.0, None);
+        assert!(kept.len() <= 10);
+        assert_eq!(kept.len(), 10);
+        let dyn_kept: Vec<usize> = kept.iter().copied().filter(|&i| is_dynamic[i]).collect();
+        let static_kept: Vec<usize> = kept.iter().copied().filter(|&i| !is_dynamic[i]).collect();
+        assert_eq!(dyn_kept.len(), 7, "dynamic_cap = (10*3)/4 = 7");
+        assert_eq!(static_kept.len(), 3, "remaining quarter for closest static");
+
+        // Closest dynamics to 24.5 among 0..49: indices 24,25,23,26,22,27,21
+        let mut expected_dyn = [24usize, 25, 23, 26, 22, 27, 21];
+        expected_dyn.sort_unstable();
+        let mut got_dyn = dyn_kept;
+        got_dyn.sort_unstable();
+        assert_eq!(got_dyn, expected_dyn.to_vec());
+
+        // Closest statics: instance indices 50+24, 50+25, 50+23 = 74, 75, 73
+        let mut expected_static = [74usize, 75, 73];
+        expected_static.sort_unstable();
+        let mut got_static = static_kept;
+        got_static.sort_unstable();
+        assert_eq!(got_static, expected_static.to_vec());
+    }
+
+    #[test]
+    fn leftover_static_budget_flows_back_to_dynamic() {
+        // max=10 → dynamic_cap=7; only 1 static → leftover 2 go to next-closest dynamics.
+        let mut instances = Vec::new();
+        let mut is_dynamic = Vec::new();
+        for i in 0..20u64 {
+            instances.push(live(i + 1, i as f32, 0.0, 0.0));
+            is_dynamic.push(true);
+        }
+        instances.push(live(999, 0.0, 0.0, 0.0)); // static at origin
+        is_dynamic.push(false);
+
+        let kept = filter_near_field_indices(&instances, &is_dynamic, 10, 0.0, None);
+        assert_eq!(kept.len(), 10);
+        let dyn_kept = kept.iter().filter(|&&i| is_dynamic[i]).count();
+        let static_kept = kept.iter().filter(|&&i| !is_dynamic[i]).count();
+        assert_eq!(static_kept, 1);
+        assert_eq!(dyn_kept, 9, "7 reserved + 2 leftover from unused static slots");
+        assert!(kept.contains(&20), "the lone static must be kept");
+    }
+
+    #[test]
+    fn near_radius_filters_distant_dynamic_and_static_with_fallback() {
+        // Three near dynamics pin the median at the origin so radius culls the far vehicle.
+        let instances = [
+            live(1, 0.0, 0.0, 0.0),     // dynamic near
+            live(2, 1.0, 0.0, 0.0),     // dynamic near
+            live(3, 2.0, 0.0, 0.0),     // dynamic near → median x=1
+            live(4, 100.0, 0.0, 0.0),   // dynamic far
+            live(10, 5.0, 0.0, 0.0),    // static within 10m of median
+            live(11, 50.0, 0.0, 0.0),   // static far
+            live(12, 9.0, 0.0, 0.0),    // static within 10m
+        ];
+        let is_dynamic = [true, true, true, true, false, false, false];
+        let center = near_field_reference_center(&instances, &is_dynamic).unwrap();
+        assert!(center[0].abs() < 2.0, "median stays near the cluster");
+        let kept = filter_near_field_indices(&instances, &is_dynamic, 0, 10.0, None);
+        assert!(kept.contains(&0) && kept.contains(&1) && kept.contains(&2));
+        assert!(!kept.contains(&3), "far dynamic culled by radius");
+        assert!(kept.contains(&4) && kept.contains(&6));
+        assert!(!kept.contains(&5));
+
+        // All dynamics outside radius → fall back to closest dynamics (never drop all).
+        // Median of dynamics at 100/200 is 150; place static far from that median.
+        let far_only = [
+            live(1, 100.0, 0.0, 0.0),
+            live(2, 200.0, 0.0, 0.0),
+            live(10, 500.0, 0.0, 0.0),
+        ];
+        let is_dynamic = [true, true, false];
+        let kept = filter_near_field_indices(&far_only, &is_dynamic, 0, 10.0, None);
+        assert!(kept.contains(&0) && kept.contains(&1), "dynamic fallback keeps closest dynamics");
+        assert!(!kept.contains(&2), "far static stays culled");
+    }
+
+    #[test]
+    fn non_finite_and_zero_dynamic_fallback_never_empty() {
+        let instances = [live_nan(1), live_nan(2), live(3, 20.0, 0.0, 0.0)];
+        let is_dynamic = [false, false, false];
+        let kept = filter_near_field_indices(&instances, &is_dynamic, 1, 1.0, None);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0], 2, "only finite static survives radius+fallback");
+
+        let all_nan = [live_nan(1), live_nan(2)];
+        let is_dynamic = [false, false];
+        let kept = filter_near_field_indices(&all_nan, &is_dynamic, 1, 5.0, None);
+        assert_eq!(kept.len(), 1, "must not return empty on all-NaN input");
+        assert!(kept[0] < all_nan.len());
+
+        let kept = filter_near_field_indices(&all_nan, &is_dynamic, 0, 0.0, None);
+        assert_eq!(kept, vec![0, 1]);
+    }
+
+    #[test]
+    fn max_strictly_caps_even_when_dynamics_exceed_budget() {
+        let instances = [
+            live(1, 0.0, 0.0, 0.0),
+            live(2, 1.0, 0.0, 0.0),
+            live(3, 2.0, 0.0, 0.0),
+            live(10, 0.5, 0.0, 0.0),
+        ];
+        let is_dynamic = [true, true, true, false];
+        // Median of dynamics at 0/1/2 → 1.0
+        let center = near_field_reference_center(&instances, &is_dynamic).unwrap();
+        assert!((center[0] - 1.0).abs() < 1e-5);
+        let kept = filter_near_field_indices(&instances, &is_dynamic, 2, 0.0, None);
+        assert!(kept.len() <= 2);
+        assert_eq!(kept.len(), 2);
+        // dynamic_cap = max(1, (2*3)/4) = 1 → 1 closest dyn + 1 closest static
+        let dyn_kept = kept.iter().filter(|&&i| is_dynamic[i]).count();
+        let static_kept = kept.iter().filter(|&&i| !is_dynamic[i]).count();
+        assert_eq!(dyn_kept, 1);
+        assert_eq!(static_kept, 1);
+        assert!(kept.contains(&3), "closest static at 0.5 kept");
+        assert!(kept.contains(&1), "closest dynamic at x=1 (median) kept");
+    }
+
+    #[test]
+    fn static_cap_zero_keeps_all_dynamic_drops_all_static() {
+        let mut instances = Vec::with_capacity(150);
+        let mut is_dynamic = Vec::with_capacity(150);
+        for i in 0..50u64 {
+            instances.push(live(i + 1, i as f32, 0.0, 0.0));
+            is_dynamic.push(true);
+        }
+        for i in 0..100u64 {
+            instances.push(live(1000 + i, i as f32, 0.0, 0.0));
+            is_dynamic.push(false);
+        }
+        let kept = filter_near_field_indices(&instances, &is_dynamic, 0, 0.0, Some(0));
+        assert_eq!(kept.len(), 50);
+        assert!(kept.iter().all(|&i| is_dynamic[i]));
+        let dyn_kept = kept.iter().filter(|&&i| is_dynamic[i]).count();
+        let static_kept = kept.iter().filter(|&&i| !is_dynamic[i]).count();
+        assert_eq!(dyn_kept, 50);
+        assert_eq!(static_kept, 0);
+    }
+
+    #[test]
+    fn static_cap_five_keeps_all_dynamic_and_closest_static_to_median() {
+        let mut instances = Vec::with_capacity(150);
+        let mut is_dynamic = Vec::with_capacity(150);
+        for i in 0..50u64 {
+            instances.push(live(i + 1, i as f32, 0.0, 0.0));
+            is_dynamic.push(true);
+        }
+        for i in 0..100u64 {
+            // Statics at x = i so closest to dynamic median 24.5 are indices 50+24.. 
+            instances.push(live(1000 + i, i as f32, 0.0, 0.0));
+            is_dynamic.push(false);
+        }
+        let center = near_field_reference_center(&instances, &is_dynamic).unwrap();
+        assert!((center[0] - 24.5).abs() < 1e-3);
+
+        let kept = filter_near_field_indices(&instances, &is_dynamic, 0, 0.0, Some(5));
+        let dyn_kept: Vec<usize> = kept.iter().copied().filter(|&i| is_dynamic[i]).collect();
+        let static_kept: Vec<usize> = kept.iter().copied().filter(|&i| !is_dynamic[i]).collect();
+        assert_eq!(dyn_kept.len(), 50, "all dynamics kept");
+        assert_eq!(static_kept.len(), 5);
+
+        // Closest statics to median 24.5 among x=0..99: 24,25,23,26,22 → indices 74,75,73,76,72
+        let mut expected_static = [74usize, 75, 73, 76, 72];
+        expected_static.sort_unstable();
+        let mut got_static = static_kept;
+        got_static.sort_unstable();
+        assert_eq!(got_static, expected_static.to_vec());
+    }
+
+    #[test]
+    fn static_cap_none_with_unlimited_max_radius_keeps_all() {
+        let mut instances = Vec::with_capacity(150);
+        let mut is_dynamic = Vec::with_capacity(150);
+        for i in 0..50u64 {
+            instances.push(live(i + 1, i as f32, 0.0, 0.0));
+            is_dynamic.push(true);
+        }
+        for i in 0..100u64 {
+            instances.push(live(1000 + i, i as f32, 0.0, 0.0));
+            is_dynamic.push(false);
+        }
+        let kept = filter_near_field_indices(&instances, &is_dynamic, 0, 0.0, None);
+        assert_eq!(kept.len(), 150);
+        assert_eq!(kept, (0..150).collect::<Vec<_>>());
     }
 }

@@ -176,7 +176,8 @@ type PoolHit<Buf> = RefCell<PoolHits<Buf>>;
 /// `BAREMETAL_ARGS_MEMO`: what root views resolved to, kept across unrelated pool-table updates
 /// via range-scoped invalidation (#179) and cleared when pair slots change or pools are released.
 struct ArgsMemo<B: DescriptorBackend> {
-    at: (u64, u64),
+    memory: u64,
+    pairs: u64,
     /// Root view address: its pool buffer and GPU address.
     bufs: CacheMap<u64, (Rc<B::Buffer>, u64)>,
     /// Root view address and heap size: the pair and offset the shader is given.
@@ -186,22 +187,30 @@ impl<B: DescriptorBackend> ArgsMemo<B> {
     const MAX_ENTRIES: usize = 4096;
 
     fn clear(&mut self) {
-        self.at = (u64::MAX, 0);
+        self.memory = u64::MAX;
+        self.pairs = 0;
         self.bufs.clear();
         self.views.clear();
     }
 
-    fn revalidate(&mut self, memory: &PoolTable, generation: u64, epoch: u64) {
-        if self.at == (generation, epoch) {
+    #[inline(always)]
+    fn revalidate(&mut self, memory: &PoolTable, mem_gen: u64, pair_epoch: u64) {
+        if self.memory == mem_gen && self.pairs == pair_epoch {
             return;
         }
-        if self.at.1 != epoch || self.at.0 == u64::MAX || generation == u64::MAX {
-            self.at = (generation, epoch);
+        self.revalidate_slow(memory, mem_gen, pair_epoch);
+    }
+
+    #[cold]
+    fn revalidate_slow(&mut self, memory: &PoolTable, mem_gen: u64, pair_epoch: u64) {
+        if self.pairs != pair_epoch || self.memory == u64::MAX || mem_gen == u64::MAX {
+            self.memory = mem_gen;
+            self.pairs = pair_epoch;
             self.bufs.clear();
             self.views.clear();
             return;
         }
-        match memory.changed_since(self.at.0) {
+        match memory.changed_since(self.memory) {
             Some(ranges) => {
                 if !ranges.is_empty() {
                     let touched = |a: u64| {
@@ -216,7 +225,8 @@ impl<B: DescriptorBackend> ArgsMemo<B> {
                 self.views.clear();
             }
         }
-        self.at = (generation, epoch);
+        self.memory = mem_gen;
+        self.pairs = pair_epoch;
     }
 }
 
@@ -982,6 +992,61 @@ fn cleared_zero_skip_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_CLEARED_ZERO_SKIP").as_deref() != Ok("0"))
 }
 
+#[cfg(target_os = "macos")]
+fn parallel_remirror_config() -> (bool, usize) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static MIN_SLOTS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let parallel_on = *ON.get_or_init(|| std::env::var("BAREMETAL_PARALLEL_REMIRROR").as_deref() != Ok("0"));
+    let min_slots = *MIN_SLOTS.get_or_init(|| {
+        std::env::var("BAREMETAL_PARALLEL_REMIRROR_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(256)
+    });
+    (parallel_on, min_slots)
+}
+
+#[cfg(target_os = "macos")]
+fn partition_remirror_spans<const PARTS: usize>(
+    spans: &[std::ops::Range<usize>],
+    total_slots: usize,
+) -> [Vec<std::ops::Range<usize>>; PARTS] {
+    let mut out: [Vec<std::ops::Range<usize>>; PARTS] = std::array::from_fn(|_| Vec::new());
+    if total_slots == 0 || spans.is_empty() {
+        return out;
+    }
+    let step = total_slots.div_ceil(PARTS).max(1);
+    let mut span_i = 0usize;
+    let mut off = 0usize;
+    let mut virt = 0usize;
+    for p in 0..PARTS {
+        let target = ((p + 1) * step).min(total_slots);
+        while virt < target && span_i < spans.len() {
+            let sp = &spans[span_i];
+            let len = sp.end - sp.start;
+            if off >= len {
+                span_i += 1;
+                off = 0;
+                continue;
+            }
+            let take = (len - off).min(target - virt);
+            let a = sp.start + off;
+            let b = a + take;
+            match out[p].last_mut() {
+                Some(last) if last.end == a => last.end = b,
+                _ => out[p].push(a..b),
+            }
+            off += take;
+            virt += take;
+            if off >= len {
+                span_i += 1;
+                off = 0;
+            }
+        }
+    }
+    out
+}
+
 /// Packed bitflags for [`MirrorStamp`]; bit 0 is always 1 so `NonZeroU8` gives `Option<MirrorStamp>`
 /// a zero-byte niche (`size_of::<Option<MirrorStamp>>() == 48` vs 88 previously).
 const STAMP_PRESENT: u8 = 1 << 0;
@@ -1249,7 +1314,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             last_pool: RefCell::default(),
             span_mru: RefCell::default(),
             release_generation: Cell::new(u64::MAX),
-            args_memo: RefCell::new(ArgsMemo { at: (u64::MAX, 0), bufs: Default::default(), views: Default::default() }),
+            args_memo: RefCell::new(ArgsMemo { memory: u64::MAX, pairs: 0, bufs: Default::default(), views: Default::default() }),
             args_memo_on: baremetal_core::switches::ARGS_MEMO.on(),
             #[cfg(target_os = "macos")]
             trace_mirrors: frame_time::enabled(),
@@ -4233,25 +4298,91 @@ impl<B: DescriptorBackend> NativeHost<B> {
         fast: mirror_cache::PrepMode,
     ) {
         let end = end.min(heap.count);
-        match (end.saturating_sub(at) <= 64, fast) {
+        if at >= end {
+            return;
+        }
+        let one = [at..end];
+        match (end - at <= 64, fast) {
             (true, mirror_cache::PrepMode::Off) => {
-                self.classify_changes_tiled_guest_with::<64, 1, 0>(heap, at, end, dependencies, quick, cached_hits, saved);
+                self.classify_changes_tiled_guest_with::<64, 1, 0>(heap, &one, dependencies, quick, cached_hits, saved);
             }
             (true, mirror_cache::PrepMode::On) => {
-                self.classify_changes_tiled_guest_with::<64, 1, 1>(heap, at, end, dependencies, quick, cached_hits, saved);
+                self.classify_changes_tiled_guest_with::<64, 1, 1>(heap, &one, dependencies, quick, cached_hits, saved);
             }
             (true, mirror_cache::PrepMode::Verify) => {
-                self.classify_changes_tiled_guest_with::<64, 1, 2>(heap, at, end, dependencies, quick, cached_hits, saved);
+                self.classify_changes_tiled_guest_with::<64, 1, 2>(heap, &one, dependencies, quick, cached_hits, saved);
             }
             (false, mirror_cache::PrepMode::Off) => {
-                self.classify_changes_tiled_guest_with::<512, 8, 0>(heap, at, end, dependencies, quick, cached_hits, saved);
+                self.classify_changes_tiled_guest_with::<512, 8, 0>(heap, &one, dependencies, quick, cached_hits, saved);
             }
             (false, mirror_cache::PrepMode::On) => {
-                self.classify_changes_tiled_guest_with::<512, 8, 1>(heap, at, end, dependencies, quick, cached_hits, saved);
+                self.classify_changes_tiled_guest_with::<512, 8, 1>(heap, &one, dependencies, quick, cached_hits, saved);
             }
             (false, mirror_cache::PrepMode::Verify) => {
-                self.classify_changes_tiled_guest_with::<512, 8, 2>(heap, at, end, dependencies, quick, cached_hits, saved);
+                self.classify_changes_tiled_guest_with::<512, 8, 2>(heap, &one, dependencies, quick, cached_hits, saved);
             }
+        }
+    }
+
+    /// One classify over many sorted non-overlapping spans; parallel when total ≥ min and len > 1.
+    #[allow(clippy::too_many_arguments)]
+    fn classify_spans_guest(
+        &self,
+        heap: &NativeHeap<B>,
+        spans: &[std::ops::Range<usize>],
+        dependencies: table_clean::Dependencies,
+        quick: &mut Vec<(usize, [u8; 12], Quick)>,
+        cached_hits: &mut Vec<Rc<mirror_cache::CachedMirror<B::Descriptor>>>,
+        mut saved: Option<&mut quick_run::Views>,
+        fast: mirror_cache::PrepMode,
+    ) {
+        let mut clamped: Vec<std::ops::Range<usize>> = Vec::with_capacity(spans.len());
+        let mut total_slots = 0usize;
+        for span in spans {
+            let end = span.end.min(heap.count);
+            if span.start < end {
+                total_slots += end - span.start;
+                clamped.push(span.start..end);
+            }
+        }
+        if clamped.is_empty() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let (parallel_on, min_slots) = parallel_remirror_config();
+            if parallel_on && total_slots >= min_slots && clamped.len() > 1 {
+                match fast {
+                    mirror_cache::PrepMode::Off => {
+                        self.classify_changes_tiled_guest_with::<512, 8, 0>(
+                            heap, &clamped, dependencies, quick, cached_hits, saved,
+                        );
+                    }
+                    mirror_cache::PrepMode::On => {
+                        self.classify_changes_tiled_guest_with::<512, 8, 1>(
+                            heap, &clamped, dependencies, quick, cached_hits, saved,
+                        );
+                    }
+                    mirror_cache::PrepMode::Verify => {
+                        self.classify_changes_tiled_guest_with::<512, 8, 2>(
+                            heap, &clamped, dependencies, quick, cached_hits, saved,
+                        );
+                    }
+                }
+                return;
+            }
+        }
+        for span in &clamped {
+            self.classify_changes_tiled_guest(
+                heap,
+                span.start,
+                span.end,
+                dependencies,
+                quick,
+                cached_hits,
+                saved.as_deref_mut(),
+                fast,
+            );
         }
     }
 
@@ -4259,19 +4390,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
     fn classify_changes_tiled_guest_with<const TILE_SLOTS: usize, const BIT_WORDS: usize, const FAST: u8>(
         &self,
         heap: &NativeHeap<B>,
-        at: usize,
-        end: usize,
+        slot_spans: &[std::ops::Range<usize>],
         dependencies: table_clean::Dependencies,
         quick: &mut Vec<(usize, [u8; 12], Quick)>,
         cached_hits: &mut Vec<Rc<mirror_cache::CachedMirror<B::Descriptor>>>,
         mut saved: Option<&mut quick_run::Views>,
     ) {
+        if slot_spans.is_empty() {
+            return;
+        }
         let mirrored = heap.mirrored.borrow();
         let pending = heap.pending_mirror.borrow();
         let mut resources = None;
         let mut mirror_cache = None;
         let mut entry_cache = None;
         let mut spans = None;
+        let mut resource_versions = None;
         let images = self.keep_placed_srv.then(|| heap.images.borrow());
         let mut images_cur = images.as_deref().map(|im| im.of.cursor());
         let freed_views = crate::descriptor::freed_views();
@@ -4290,37 +4424,45 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes();
         let has_pending = !pending.is_empty();
         let slot_views = heap.slot_has_views.borrow();
+        type PreCached<E> = Option<*const Rc<mirror_cache::CachedMirror<E>>>;
+        type ParallelHit<E> = (usize, [u8; 16], bool, bool, PreCached<E>);
         #[cfg(target_os = "macos")]
         let parallel_hits = {
-            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let parallel_on = *ON.get_or_init(|| std::env::var("BAREMETAL_PARALLEL_REMIRROR").as_deref() != Ok("0"));
-            static MIN_SLOTS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            let min_slots = *MIN_SLOTS.get_or_init(|| {
-                std::env::var("BAREMETAL_PARALLEL_REMIRROR_MIN")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-                    .unwrap_or(2048)
-            });
-            if TILE_SLOTS == 512 && parallel_on && end.saturating_sub(at) >= min_slots {
+            let total_slots: usize = slot_spans.iter().map(|r| r.end.saturating_sub(r.start)).sum();
+            let (parallel_on, min_slots) = parallel_remirror_config();
+            if TILE_SLOTS == 512 && parallel_on && total_slots >= min_slots {
                 const PARTS: usize = 4;
                 let cleared_zero = heap.cleared_zero.borrow();
                 let cz_skip = cleared_zero_skip_enabled();
+                // Keep these borrows alive through process_slot so workers can return Rc pointers.
+                if self.cache_mirrors {
+                    mirror_cache = Some(self.mirror_cache.borrow());
+                    spans = Some(self.spans.borrow());
+                    resource_versions = Some(self.resource_versions.borrow());
+                }
+                // Erase `B` so this nested struct does not capture the outer generic (E0401).
                 struct FilterCtx {
                     mirrored: *const super::entries::Entries<MirrorStamp>,
                     pending: *const super::entries::Entries<([u8; 12], u64, u64)>,
                     slot_views: *const [u64],
                     cleared_zero: *const [u64],
                     guest: *const guest_descriptors::GuestHeap,
+                    mirror_cache: *const (),
+                    spans: *const (),
+                    resource_versions: *const CacheMap<usize, u64>,
+                    images_of: *const super::entries::Entries<usize>,
                     heap_start: u64,
                     heap_count: usize,
                     has_pending: bool,
                     cz_skip: bool,
+                    cache_mirrors: bool,
+                    keep_placed_srv: bool,
+                    heap_kind: HeapKind,
                     deps: table_clean::Dependencies,
                     view_tag: [u8; 4],
                 }
-                // SAFETY: workers only perform immutable reads on `mirrored`, `pending`, `slot_views`,
-                // `cleared_zero`, `guest`, and volatile reads on live readable heap memory while the
-                // caller joins them inside `textures::helpers::run` before mutating any state.
+                // SAFETY: workers only perform immutable reads on the ctx targets and volatile heap
+                // reads while joined inside `textures::helpers::run`. No `Rc::clone` on workers.
                 unsafe impl Sync for FilterCtx {}
 
                 let ctx = FilterCtx {
@@ -4329,39 +4471,58 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     slot_views: &slot_views[..],
                     cleared_zero: &cleared_zero[..],
                     guest: &*guest_state,
+                    mirror_cache: mirror_cache
+                        .as_deref()
+                        .map(|m| m as *const _ as *const ())
+                        .unwrap_or(std::ptr::null()),
+                    spans: spans
+                        .as_deref()
+                        .map(|s| s as *const _ as *const ())
+                        .unwrap_or(std::ptr::null()),
+                    resource_versions: resource_versions
+                        .as_deref()
+                        .map(|v| v as *const _)
+                        .unwrap_or(std::ptr::null()),
+                    images_of: images
+                        .as_ref()
+                        .map(|im| &im.of as *const _)
+                        .unwrap_or(std::ptr::null()),
                     heap_start: heap.start,
                     heap_count: heap.count,
                     has_pending,
                     cz_skip,
+                    cache_mirrors: self.cache_mirrors,
+                    keep_placed_srv: self.keep_placed_srv,
+                    heap_kind: heap.kind,
                     deps: dependencies,
                     view_tag,
                 };
-                let len = end - at;
-                let step = len.div_ceil(PARTS);
-                let out: [std::cell::UnsafeCell<Vec<(usize, [u8; 16], bool, bool)>>; PARTS] = [
+                let part_ranges = partition_remirror_spans::<PARTS>(slot_spans, total_slots);
+                let out: [std::cell::UnsafeCell<Vec<ParallelHit<B::Descriptor>>>; PARTS] = [
                     std::cell::UnsafeCell::new(Vec::new()),
                     std::cell::UnsafeCell::new(Vec::new()),
                     std::cell::UnsafeCell::new(Vec::new()),
                     std::cell::UnsafeCell::new(Vec::new()),
                 ];
-                struct OutPtr(*const [std::cell::UnsafeCell<Vec<(usize, [u8; 16], bool, bool)>>; PARTS]);
-                unsafe impl Sync for OutPtr {}
+                struct OutPtr<E>(*const [std::cell::UnsafeCell<Vec<ParallelHit<E>>>; PARTS]);
+                // SAFETY: each part index is claimed once; pointee lives until join.
+                unsafe impl<E> Sync for OutPtr<E> {}
                 let out_ptr = OutPtr(&out);
                 let any_guest_flag = std::sync::atomic::AtomicBool::new(false);
                 let next_part = std::sync::atomic::AtomicUsize::new(0);
                 let ctx_ref = &ctx;
                 let out_ref = &out_ptr;
+                let parts_ref = &part_ranges;
                 let work = || {
                     let ctx = ctx_ref;
                     let out_ptr = out_ref;
+                    let part_ranges = parts_ref;
                     loop {
                         let p = next_part.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if p >= PARTS {
                             break;
                         }
-                        let s = at + p * step;
-                        let e = (s + step).min(end);
-                        if s >= e {
+                        if part_ranges[p].is_empty() {
                             continue;
                         }
                         // SAFETY: each `p` is claimed at most once; `ctx` targets stay immutable until join.
@@ -4376,16 +4537,22 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             )
                         };
                     let mut cur = mirrored_ref.cursor();
-                    let chunk_has_guest = guest_ref.has_any_in_range(s, e);
                     let mut local_any_guest = false;
-                    for index in s..e {
+                    for range in &part_ranges[p] {
+                        let s = range.start;
+                        let e = range.end;
+                        if s >= e {
+                            continue;
+                        }
+                        let chunk_has_guest = guest_ref.has_any_in_range(s, e);
+                        for index in s..e {
                         let ptr = (ctx.heap_start + index as u64 * 32) as *const u8;
                         // SAFETY: caller verified `records_readable(heap)` and `e <= heap.count`.
                         let head = unsafe { read_volatile_16(ptr) };
                         let is_guest = head[..4] == ctx.view_tag && head[12..16] != [0; 4];
                         if is_guest {
                             local_any_guest = true;
-                            dst.push((index, head, true, chunk_has_guest));
+                            dst.push((index, head, true, chunk_has_guest, None));
                             continue;
                         }
                         let record: [u8; 12] = [
@@ -4396,7 +4563,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             continue;
                         }
                         if chunk_has_guest && guest_ref.has_any_at(index) {
-                            dst.push((index, head, false, true));
+                            dst.push((index, head, false, true, None));
                             continue;
                         }
                         let has_stamp = cur.get(index);
@@ -4452,7 +4619,54 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                 == Some(&(record, ctx.deps.memory, ctx.deps.resources))
                         };
                         if !already_pending {
-                            dst.push((index, head, false, false));
+                            let pre_cached = if ctx.cache_mirrors
+                                && !non_view
+                                && !ctx.mirror_cache.is_null()
+                            {
+                                // SAFETY: borrows stay live until after join + process_slot.
+                                let cache = unsafe {
+                                    &*ctx.mirror_cache.cast::<mirror_cache::MirrorCacheMap<B::Descriptor>>()
+                                };
+                                let versions = unsafe { &*ctx.resource_versions };
+                                let span_map = unsafe {
+                                    &*ctx.spans.cast::<HashMap<(usize, usize), Span<B>>>()
+                                };
+                                match cache.get(&record) {
+                                    Some(c)
+                                        if c.kind == ctx.heap_kind
+                                            && (c.stamp.fixed_null()
+                                                || ((c.stamp.memory_independent()
+                                                    || c.memory.get() == ctx.deps.memory)
+                                                    && (c.stamp.epoch.get() == ctx.deps.resources
+                                                        || c.stamp.resources().is_some_and(
+                                                            |(key, version)| {
+                                                                versions
+                                                                    .get(&key)
+                                                                    .copied()
+                                                                    .unwrap_or(0)
+                                                                    == version
+                                                            },
+                                                        ))))
+                                            && c.span.is_none_or(|(key, ver)| {
+                                                span_map
+                                                    .get(&key)
+                                                    .is_some_and(|sp| sp.version == ver)
+                                            })
+                                            && (!ctx.keep_placed_srv
+                                                || has_stamp
+                                                    .is_some_and(|s| same_record(&s.record, &record))
+                                                || ctx.images_of.is_null()
+                                                || unsafe { &*ctx.images_of }.get(&index).is_none()) =>
+                                    {
+                                        Some(c as *const _)
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
+                            dst.push((index, head, false, false, pre_cached));
+                        }
                         }
                     }
                     if local_any_guest {
@@ -4473,10 +4687,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         };
         #[cfg(not(target_os = "macos"))]
-        let parallel_hits: Option<[Vec<(usize, [u8; 16], bool, bool)>; 4]> = None;
+        let parallel_hits: Option<[Vec<ParallelHit<B::Descriptor>>; 4]> = None;
 
-        let span_has_guest = guest_state.has_any_in_range(at, end);
-        let mut process_slot = |index: usize, head: [u8; 16], is_guest: bool, tile_has_guest: bool| {
+        let span_guest_flags: Vec<bool> = slot_spans
+            .iter()
+            .map(|s| guest_state.has_any_in_range(s.start, s.end))
+            .collect();
+        let mut process_slot =
+            |index: usize, head: [u8; 16], is_guest: bool, tile_has_guest: bool, pre_cached: PreCached<B::Descriptor>| {
             let record: [u8; 12] = [
                 head[0], head[1], head[2], head[3], head[4], head[5],
                 head[6], head[7], head[8], head[9], head[10], head[11],
@@ -4629,6 +4847,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     #[cfg(not(target_os = "macos"))]
                     unreachable!()
+                } else if let Some(rc_ptr) = pre_cached {
+                    // SAFETY: `rc_ptr` addresses an `Rc` inside `mirror_cache`, still borrowed.
+                    let c = unsafe { &*rc_ptr };
+                    if !c.stamp.fixed_null() && c.stamp.epoch.get() != dependencies.resources {
+                        c.stamp.epoch.set(dependencies.resources);
+                    }
+                    let hit_idx = cached_hits.len() as u32;
+                    cached_hits.push(Rc::clone(c));
+                    Quick::Cached(hit_idx)
                 } else if self.cache_mirrors
                     && let Some(c) = mirror_cache.get_or_insert_with(|| self.mirror_cache.borrow()).get(&record)
                     && c.kind == heap.kind
@@ -4672,53 +4899,60 @@ impl<B: DescriptorBackend> NativeHost<B> {
 
         if let Some(chunks) = parallel_hits {
             for chunk in chunks {
-                for (index, head, is_guest, chunk_has_guest) in chunk {
-                    process_slot(index, head, is_guest, chunk_has_guest);
+                for (index, head, is_guest, chunk_has_guest, pre_cached) in chunk {
+                    process_slot(index, head, is_guest, chunk_has_guest, pre_cached);
                 }
             }
         } else {
             let mut heads = [const { std::mem::MaybeUninit::<[u8; 16]>::uninit() }; TILE_SLOTS];
             let mut guest_bits = [0u64; BIT_WORDS];
-            let mut cursor = at;
-            while cursor < end {
-                let tile_len = (end - cursor).min(TILE_SLOTS);
-                let tile_base = heap.start + cursor as u64 * 32;
-                let bit_words = (tile_len + 63) >> 6;
-                guest_bits[..bit_words].fill(0);
-                // Pass 1: read 16-byte headers across the tile into L1D without per-slot fences.
-                let mut any_guest = false;
-                for i in 0..tile_len {
-                    let ptr = (tile_base + i as u64 * 32) as *const u8;
-                    // SAFETY: caller verified `records_readable(heap)` and `cursor + tile_len <= heap.count`.
-                    let head = unsafe { read_volatile_16(ptr) };
-                    // SAFETY: `i < tile_len <= TILE_SLOTS`.
-                    unsafe { heads.get_unchecked_mut(i).write(head); }
-                    if head[..4] == view_tag && head[12..16] != [0; 4] {
-                        // SAFETY: `(i >> 6) < bit_words <= TILE_SLOTS / 64`.
-                        unsafe { *guest_bits.get_unchecked_mut(i >> 6) |= 1u64 << (i & 63); }
-                        any_guest = true;
+            for (si, span) in slot_spans.iter().enumerate() {
+                let (at, end) = (span.start, span.end);
+                if at >= end {
+                    continue;
+                }
+                let span_has_guest = span_guest_flags[si];
+                let mut cursor = at;
+                while cursor < end {
+                    let tile_len = (end - cursor).min(TILE_SLOTS);
+                    let tile_base = heap.start + cursor as u64 * 32;
+                    let bit_words = (tile_len + 63) >> 6;
+                    guest_bits[..bit_words].fill(0);
+                    // Pass 1: read 16-byte headers across the tile into L1D without per-slot fences.
+                    let mut any_guest = false;
+                    for i in 0..tile_len {
+                        let ptr = (tile_base + i as u64 * 32) as *const u8;
+                        // SAFETY: caller verified `records_readable(heap)` and `cursor + tile_len <= heap.count`.
+                        let head = unsafe { read_volatile_16(ptr) };
+                        // SAFETY: `i < tile_len <= TILE_SLOTS`.
+                        unsafe { heads.get_unchecked_mut(i).write(head); }
+                        if head[..4] == view_tag && head[12..16] != [0; 4] {
+                            // SAFETY: `(i >> 6) < bit_words <= TILE_SLOTS / 64`.
+                            unsafe { *guest_bits.get_unchecked_mut(i >> 6) |= 1u64 << (i & 63); }
+                            any_guest = true;
+                        }
                     }
+                    // ONE Acquire barrier for the entire 512-slot tile when any slot is a direct-guest slot!
+                    if any_guest {
+                        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                    }
+                    // Pass 2: process each slot from L1D headers (and L1D payload tail only for guest slots).
+                    let tile_has_guest = span_has_guest;
+                    for i in 0..tile_len {
+                        let index = cursor + i;
+                        // SAFETY: Pass 1 initialized `heads[0..tile_len]`.
+                        let head = unsafe { heads.get_unchecked(i).assume_init() };
+                        let is_guest = any_guest
+                            // SAFETY: `(i >> 6) < bit_words <= TILE_SLOTS / 64`.
+                            && unsafe { (*guest_bits.get_unchecked(i >> 6) & (1u64 << (i & 63))) != 0 };
+                        process_slot(index, head, is_guest, tile_has_guest, None);
+                    }
+                    cursor += tile_len;
                 }
-                // ONE Acquire barrier for the entire 512-slot tile when any slot is a direct-guest slot!
-                if any_guest {
-                    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-                }
-                // Pass 2: process each slot from L1D headers (and L1D payload tail only for guest slots).
-                let tile_has_guest = span_has_guest;
-                for i in 0..tile_len {
-                    let index = cursor + i;
-                    // SAFETY: Pass 1 initialized `heads[0..tile_len]`.
-                    let head = unsafe { heads.get_unchecked(i).assume_init() };
-                    let is_guest = any_guest
-                        // SAFETY: `(i >> 6) < bit_words <= TILE_SLOTS / 64`.
-                        && unsafe { (*guest_bits.get_unchecked(i >> 6) & (1u64 << (i & 63))) != 0 };
-                    process_slot(index, head, is_guest, tile_has_guest);
-                }
-                cursor += tile_len;
             }
         }
         drop(process_slot);
-        drop((slot_views, mirrored, pending, views, guest_state));
+        drop((slot_views, mirrored, pending, views, guest_state, resource_versions));
         if let Some(batch) = direct_batch { batch.finish(self, heap); }
         if let Some(mut to_clear) = to_clear {
             for &index in &to_clear { self.clear_guest_entry(heap, index); }
@@ -5500,6 +5734,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         binding: Option<&Binding>,
         batch: Option<&descriptor_batch::Check>,
     ) {
+        if !root.iter().any(|r| matches!(r, Some(Root::Table(..)))) {
+            return;
+        }
         // Inclusive of mirror() calls; report separately so they are not added twice to mirror.
         #[cfg(target_os = "macos")]
         let _remirror = Timer::counted(Metric::Remirror, Metric::Remirrors);
@@ -5557,6 +5794,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 memory: pool_gen, resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             };
             let live = !matches!(h.records.get(), super::list::Records::Released);
+            if live && self.clean_tables.is_clean(table, dependencies) {
+                #[cfg(target_os = "macos")]
+                if self.trace_mirrors {
+                    frame_time::count(Metric::TableClean, 1);
+                    frame_time::count(Metric::TableEntriesSkipped, end.saturating_sub(*at) as u64);
+                }
+                super::descriptor_trace::clean(h.start, slot, (*at, end));
+                continue;
+            }
             let mut gaps = self.clean_tables.gaps(table, dependencies);
             if !live {
                 gaps.clear();
@@ -5998,6 +6244,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             // A root view's SRV, UAV and offset dwords name one address: one pair lookup for them.
             // Keyed on the heap too, since the pair index depends on it (`heap.count`).
             let mut last_view: Option<(*const NativeHeap<B>, u64, (u32, u32))> = None;
+            let has_silent = super::silent::on();
+            let pool_chunks_on = self.pool_chunks.enabled();
             for u in &b.user_data {
                 if u.slot == DISPATCH_THREADS {
                     args.set_dword(block, u.index as usize, threads.get(u.dword as usize).copied().unwrap_or(u32::MAX));
@@ -6023,12 +6271,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     // The byte offset of the table's first entry in its heap.
                     (RootType::Table, Root::Table(h, at)) => (*at as u64 * Self::step(h.kind)) as u32,
                     (RootType::Descriptor, Root::View(a)) if u.dword < 2 => {
-                        if self.pool_chunks.enabled() && u.dword == 0 && let Some(m) = self.memory.mapping_at(*a) {
+                        if pool_chunks_on && u.dword == 0 && let Some(m) = self.memory.mapping_at(*a) {
                             self.pool_chunks.note_mapping_addr(&m, *a);
                         }
                         // The shader computes addresses from these dwords through the page table:
                         // outside every pool they read zeros (`BAREMETAL_TRACE_SILENT`).
-                        if u.dword == 0 && super::silent::on() {
+                        if u.dword == 0 && has_silent {
                             super::silent::used("root-address", &b.name, u32::from(u.slot));
                             if self.memory.mapping_at(*a).is_none() {
                                 let class = super::silent::class(*a, self.has_own_buffer(*a));
@@ -6041,24 +6289,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     (RootType::Descriptor, Root::View(a))
                         if matches!(u.dword, ROOT_SRV_VIEW | ROOT_UAV_VIEW | ROOT_VIEW_OFFSET) =>
                     {
-                        let heap = match &p.heap {
-                            Some(h) => h.clone(),
-                            None => match heap {
+                        if p.heap.is_none() {
+                            p.heap = Some(match heap {
                                 Some(h) => h.clone(),
                                 None => self.host_heap()?,
-                            },
-                        };
-                        p.heap = Some(heap.clone());
+                            });
+                        }
+                        let heap = p.heap.as_deref().expect("heap populated");
                         let (view, offset) = match last_view {
-                            Some((h, at, found)) if std::ptr::eq(h, Rc::as_ptr(&heap)) && at == *a => found,
+                            Some((h, at, found)) if std::ptr::eq(h, heap as *const _) && at == *a => found,
                             _ => {
-                                let found = self.root_view_memo(&heap, *a);
-                                last_view = Some((Rc::as_ptr(&heap), *a, found));
+                                let found = self.root_view_memo(heap, *a);
+                                last_view = Some((heap as *const _, *a, found));
                                 found
                             }
                         };
                         // The null view pair: the shader reads zeros there (`BAREMETAL_TRACE_SILENT`).
-                        if u.dword != ROOT_VIEW_OFFSET && super::silent::on() {
+                        if u.dword != ROOT_VIEW_OFFSET && has_silent {
                             super::silent::used("root-view", &b.name, u32::from(u.slot));
                             if view == addr::pair_index(heap.count as u32, 0) {
                                 let class = super::silent::class(*a, self.has_own_buffer(*a));
@@ -6218,9 +6465,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return self.root_view(heap, a);
         }
         let key = (a, heap.count);
+        let mem_gen = self.memory.generation();
+        let pair_epoch = self.contract.borrow().pairs.epoch;
         {
             let mut memo = self.args_memo.borrow_mut();
-            memo.revalidate(&self.memory, self.memory.generation(), self.contract.borrow().pairs.epoch);
+            memo.revalidate(&self.memory, mem_gen, pair_epoch);
             if let Some(&hit) = memo.views.get(&key) {
                 return hit;
             }
@@ -9523,6 +9772,353 @@ mod tests {
         assert_eq!(twin.newer.get(), newer_legacy);
         assert_eq!(h.twin_copies(), copies_legacy);
         assert_eq!(pre_verify.len(), pre_legacy.len());
+    }
+
+    /// Parallel `mirror_cache` pre-lookup (≥512 slots) must match the serial classify path bit-for-bit.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mirror_tests_parallel_cache_prelookup_matches_serial() {
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use mirror_cache::PrepMode;
+
+        let mut h = NativeHost::new(super::mirror_tests::Recording::default());
+        h.guest_mode = PrepMode::On;
+        h.dense_entries = true;
+        h.fast_buffers = true;
+        h.record_loads = true;
+        h.cache_mirrors = true;
+        h.quick_run = quick_run::Switch::new(PrepMode::Off);
+        h.remirror_fast = quick_run::Switch::new(PrepMode::Off);
+        h.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+
+        const N: usize = 512;
+        let mut slots = vec![0u32; 8 * N];
+        let start = slots.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, N).unwrap();
+        heap.records.set(super::super::list::Records::Owned);
+
+        let tex = h
+            .backend
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4))
+            .unwrap();
+        let tex_key = 0xCACE_0001usize;
+        h.register_texture(tex_key, &Rc::new(tex));
+        let mut srv = [0u32; 10];
+        (srv[0], srv[1], srv[5]) = (28, 4, 1);
+        crate::descriptor::create_srv(
+            std::ptr::null(),
+            tex_key as crate::object::This,
+            &srv,
+            start,
+        );
+        // Seed mirror_cache via a normal remirror of the texture slot.
+        let root = [Some(Root::Table(heap.clone(), 0))];
+        let binding = Binding {
+            table_entries: vec![(0, 1)],
+            ..Binding::default()
+        };
+        h.remirror_tables(&root, Some(&binding));
+        let cached_rec = record_at(start);
+        assert!(h.mirror_cache.borrow().contains_key(&cached_rec));
+
+        // Mixed changed span: Cached copies, Nothing (foreign), Buffer, General (texture not cached).
+        for i in 0..N {
+            let at = start + (i as u64) * 32;
+            match i {
+                0..=3 => {
+                    // SAFETY: `slots` owns this heap for the test.
+                    unsafe {
+                        (at as *mut [u8; 12]).write_unaligned(cached_rec);
+                    }
+                    heap.mirrored.borrow_mut().remove(&i);
+                }
+                4..=7 => {
+                    slots[i * 8] = 0xDEAD_BEEF;
+                    slots[i * 8 + 1] = 7;
+                    heap.clear_cleared_zero(i);
+                }
+                8..=11 => {
+                    record(at, View::Constant(0x7000_0000 + (i as u64) * 256, 256));
+                    heap.mirrored.borrow_mut().remove(&i);
+                }
+                12..=15 => {
+                    let other = 0xCACE_00F0 + i;
+                    let t = h
+                        .backend
+                        .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 2, 2))
+                        .unwrap();
+                    h.register_texture(other, &Rc::new(t));
+                    let mut d = [0u32; 10];
+                    (d[0], d[1], d[5]) = (28, 4, 1);
+                    crate::descriptor::create_srv(
+                        std::ptr::null(),
+                        other as crate::object::This,
+                        &d,
+                        at,
+                    );
+                    heap.mirrored.borrow_mut().remove(&i);
+                }
+                _ => {}
+            }
+        }
+
+        let deps = table_clean::Dependencies {
+            memory: h.memory.generation(),
+            resources: h.resources_epoch.get(),
+            spans: h.spans_made.get(),
+        };
+        let mut quick_par = Vec::new();
+        let mut hits_par = Vec::new();
+        h.classify_changes_tiled_guest(
+            &heap,
+            0,
+            N,
+            deps,
+            &mut quick_par,
+            &mut hits_par,
+            None,
+            PrepMode::Off,
+        );
+
+        let mut quick_ser = Vec::new();
+        let mut hits_ser = Vec::new();
+        let step = NativeHost::<super::mirror_tests::Recording>::step(HeapKind::Resource) as usize;
+        h.classify_changes(
+            &heap,
+            0..N,
+            deps,
+            &mut quick_ser,
+            Some(&mut hits_ser),
+            None,
+            |index| {
+                let rec = record_at(start + (index * step) as u64);
+                (rec, true, None)
+            },
+        );
+
+        fn tag(q: &Quick) -> u8 {
+            match q {
+                Quick::Cached(_) => 0,
+                Quick::Buffer { .. } => 1,
+                Quick::Nothing { .. } => 2,
+                Quick::General => 3,
+                Quick::VerifyForeign => 4,
+            }
+        }
+        assert_eq!(quick_par.len(), quick_ser.len());
+        assert!(
+            quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Cached(_))),
+            "parallel path must emit Quick::Cached hits"
+        );
+        assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Nothing { .. })));
+        assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Buffer { .. })));
+        assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::General)));
+        for ((i_a, r_a, k_a), (i_b, r_b, k_b)) in quick_par.iter().zip(quick_ser.iter()) {
+            assert_eq!(i_a, i_b);
+            assert_eq!(r_a, r_b);
+            assert_eq!(tag(k_a), tag(k_b), "slot {i_a} kind mismatch");
+            if let (Quick::Cached(a), Quick::Cached(b)) = (k_a, k_b) {
+                assert!(Rc::ptr_eq(&hits_par[*a as usize], &hits_ser[*b as usize]));
+            }
+        }
+        let _ = slots;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn classify_spans_guest_matches_serial_per_span() {
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use mirror_cache::PrepMode;
+
+        let mut h = NativeHost::new(super::mirror_tests::Recording::default());
+        h.guest_mode = PrepMode::On;
+        h.dense_entries = true;
+        h.fast_buffers = true;
+        h.record_loads = true;
+        h.cache_mirrors = true;
+        h.quick_run = quick_run::Switch::new(PrepMode::Off);
+        h.remirror_fast = quick_run::Switch::new(PrepMode::Off);
+        h.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+
+        const N: usize = 2048;
+        const SPAN_LEN: usize = 27;
+        const SPAN_COUNT: usize = 20;
+        const STRIDE: usize = 100; // 27 used + 73 gap → disjoint
+        let mut slots = vec![0u32; 8 * N];
+        let start = slots.as_mut_ptr() as u64;
+        let heap = h.heap(HeapKind::Resource, start, N).unwrap();
+        heap.records.set(super::super::list::Records::Owned);
+
+        let tex = h
+            .backend
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4))
+            .unwrap();
+        let tex_key = 0xCACE_0001usize;
+        h.register_texture(tex_key, &Rc::new(tex));
+        let mut srv = [0u32; 10];
+        (srv[0], srv[1], srv[5]) = (28, 4, 1);
+        crate::descriptor::create_srv(
+            std::ptr::null(),
+            tex_key as crate::object::This,
+            &srv,
+            start,
+        );
+        let root = [Some(Root::Table(heap.clone(), 0))];
+        let binding = Binding {
+            table_entries: vec![(0, 1)],
+            ..Binding::default()
+        };
+        h.remirror_tables(&root, Some(&binding));
+        let cached_rec = record_at(start);
+        assert!(h.mirror_cache.borrow().contains_key(&cached_rec));
+
+        let mut spans = Vec::with_capacity(SPAN_COUNT);
+        for s in 0..SPAN_COUNT {
+            let base = s * STRIDE;
+            assert!(base + SPAN_LEN <= N);
+            spans.push(base..base + SPAN_LEN);
+            for j in 0..SPAN_LEN {
+                let i = base + j;
+                let at = start + (i as u64) * 32;
+                match j % 5 {
+                    0 => {
+                        // SAFETY: `slots` owns this heap for the test.
+                        unsafe {
+                            (at as *mut [u8; 12]).write_unaligned(cached_rec);
+                        }
+                        heap.mirrored.borrow_mut().remove(&i);
+                    }
+                    1 => {
+                        slots[i * 8] = 0xDEAD_BEEF;
+                        slots[i * 8 + 1] = 7;
+                        heap.clear_cleared_zero(i);
+                    }
+                    2 => {
+                        record(
+                            at,
+                            View::Constant(0x7000_0000 + ((i % 200) as u64) * 256, 256),
+                        );
+                        heap.mirrored.borrow_mut().remove(&i);
+                    }
+                    3 => {
+                        let other = 0xCACE_0100 + i;
+                        let t = h
+                            .backend
+                            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 2, 2))
+                            .unwrap();
+                        h.register_texture(other, &Rc::new(t));
+                        let mut d = [0u32; 10];
+                        (d[0], d[1], d[5]) = (28, 4, 1);
+                        crate::descriptor::create_srv(
+                            std::ptr::null(),
+                            other as crate::object::This,
+                            &d,
+                            at,
+                        );
+                        heap.mirrored.borrow_mut().remove(&i);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let total: usize = spans.iter().map(|r| r.end - r.start).sum();
+        assert!(total >= 256, "need ≥256 slots to exercise multi-span parallel");
+        assert_eq!(total, SPAN_COUNT * SPAN_LEN);
+
+        let deps = table_clean::Dependencies {
+            memory: h.memory.generation(),
+            resources: h.resources_epoch.get(),
+            spans: h.spans_made.get(),
+        };
+
+        let mut quick_ser = Vec::new();
+        let mut hits_ser = Vec::new();
+        for span in &spans {
+            h.classify_changes_tiled_guest(
+                &heap,
+                span.start,
+                span.end,
+                deps,
+                &mut quick_ser,
+                &mut hits_ser,
+                None,
+                PrepMode::Off,
+            );
+        }
+
+        // Re-seed stamp removals for a second classify from the same record bytes.
+        for span in &spans {
+            for i in span.clone() {
+                match (i - span.start) % 5 {
+                    0 | 2 | 3 => {
+                        heap.mirrored.borrow_mut().remove(&i);
+                    }
+                    1 => heap.clear_cleared_zero(i),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut quick_par = Vec::new();
+        let mut hits_par = Vec::new();
+        h.classify_spans_guest(
+            &heap,
+            &spans,
+            deps,
+            &mut quick_par,
+            &mut hits_par,
+            None,
+            PrepMode::Off,
+        );
+
+        fn tag(q: &Quick) -> u8 {
+            match q {
+                Quick::Cached(_) => 0,
+                Quick::Buffer { .. } => 1,
+                Quick::Nothing { .. } => 2,
+                Quick::General => 3,
+                Quick::VerifyForeign => 4,
+            }
+        }
+        assert_eq!(quick_par.len(), quick_ser.len());
+        assert!(
+            quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Cached(_))),
+            "multi-span path must emit Quick::Cached hits"
+        );
+        assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Nothing { .. })));
+        assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::Buffer { .. })));
+        assert!(quick_par.iter().any(|(_, _, k)| matches!(k, Quick::General)));
+        for ((i_a, r_a, k_a), (i_b, r_b, k_b)) in quick_par.iter().zip(quick_ser.iter()) {
+            assert_eq!(i_a, i_b);
+            assert_eq!(r_a, r_b);
+            assert_eq!(tag(k_a), tag(k_b), "slot {i_a} kind mismatch");
+            if let (Quick::Cached(a), Quick::Cached(b)) = (k_a, k_b) {
+                assert!(Rc::ptr_eq(&hits_par[*a as usize], &hits_ser[*b as usize]));
+            }
+        }
+        let _ = slots;
     }
 }
 

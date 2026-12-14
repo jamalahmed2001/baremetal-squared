@@ -167,6 +167,7 @@ pub mod postbuild_info {
 /// One `D3D12_RAYTRACING_INSTANCE_DESC` (64 bytes).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HwRtInstance {
+    /// Row-major 3×4 affine matrix. Translation is `(transform[0][3], transform[1][3], transform[2][3])`.
     pub transform: [[f32; 4]; 3],
     pub instance_id: u32,
     pub mask: u8,

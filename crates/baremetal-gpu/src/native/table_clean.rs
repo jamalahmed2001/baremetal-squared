@@ -71,6 +71,45 @@ impl CleanTables {
         self.gaps(table, dependencies).is_empty()
     }
 
+    /// Zero-allocation read-only check: `table` is wholly covered under matching `dependencies`.
+    /// Same answer as `gaps(...).is_empty()` without popping, allocating, or recycling a `Vec`.
+    pub(super) fn is_clean(&self, (addr, id, first, end): Table, dependencies: Dependencies) -> bool {
+        if first >= end {
+            return true;
+        }
+        if self.active.get()
+            && self.seen_deps.get() == Some(dependencies)
+            && self.seen.borrow().contains(&(addr, id as usize, first, end))
+        {
+            return true;
+        }
+        let entries = self.entries.borrow();
+        let Some(clean) = entries
+            .get(&(addr, id))
+            .filter(|c| self.active.get() && c.dependencies == Some(dependencies))
+        else {
+            return false;
+        };
+        let before = clean.ranges.range(..=first).next_back().map(|(&a, &b)| (a, b));
+        if before.is_some_and(|(_, b)| b >= end) {
+            return true;
+        }
+        let mut from = first;
+        for (a, b) in before
+            .into_iter()
+            .chain(clean.ranges.range(first + 1..end).map(|(&a, &b)| (a, b)))
+        {
+            if from >= end {
+                break;
+            }
+            if a > from {
+                return false;
+            }
+            from = from.max(b);
+        }
+        from >= end
+    }
+
     /// The parts of `table` not known clean under `dependencies`, in order. Give the vector back
     /// to [`Self::recycle`] when done.
     pub fn gaps(&self, (addr, id, first, end): Table, dependencies: Dependencies) -> Vec<(usize, usize)> {
@@ -309,5 +348,36 @@ mod tests {
         let h = std::ptr::dangling::<()>();
         clean.mark((1, h, 0, 16), deps);
         assert!(!clean.contains((1, h, 0, 16), deps));
+    }
+
+    #[test]
+    fn is_clean_matches_gaps_empty() {
+        let clean = CleanTables::default();
+        let deps = Dependencies { memory: 1, resources: 2, spans: 3 };
+        let h = std::ptr::dangling::<()>();
+        let table = (7, h, 10, 26);
+        assert_eq!(clean.is_clean(table, deps), clean.gaps(table, deps).is_empty());
+        let _scope = clean.begin(true);
+        assert_eq!(clean.is_clean(table, deps), clean.gaps(table, deps).is_empty());
+        clean.mark(table, deps);
+        assert!(clean.is_clean(table, deps));
+        assert!(clean.gaps(table, deps).is_empty());
+        assert!(!clean.is_clean((7, h, 10, 30), deps));
+        assert!(!clean.gaps((7, h, 10, 30), deps).is_empty());
+        assert!(!clean.is_clean((7, h, 4, 12), deps));
+        assert!(!clean.gaps((7, h, 4, 12), deps).is_empty());
+        assert!(clean.is_clean((7, h, 12, 20), deps));
+        assert!(clean.gaps((7, h, 12, 20), deps).is_empty());
+        let stale = Dependencies { memory: 9, ..deps };
+        assert!(!clean.is_clean(table, stale));
+        assert!(!clean.gaps(table, stale).is_empty());
+        clean.mark((7, h, 26, 40), deps);
+        assert!(clean.is_clean((7, h, 10, 40), deps));
+        assert!(clean.gaps((7, h, 10, 40), deps).is_empty());
+        clean.invalidate(7, 20, 22);
+        assert!(!clean.is_clean((7, h, 10, 40), deps));
+        assert_eq!(clean.gaps((7, h, 10, 40), deps), [(20, 22)]);
+        assert!(clean.is_clean((7, h, 0, 0), deps));
+        assert!(clean.gaps((7, h, 0, 0), deps).is_empty());
     }
 }

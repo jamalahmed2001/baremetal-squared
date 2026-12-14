@@ -1668,6 +1668,33 @@ pub(super) fn scan_names_for_lists(t: &MetalTitle, lists: &glue::Lists) -> barem
     t.host.resources_named_from_tables(tables)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BakeOnceFinger {
+    frame: u64,
+    give_ups: u64,
+    resources_epoch: u64,
+    mem_gen: u64,
+    object_epoch: u64,
+    held_len: u64,
+}
+
+fn parse_bake_once_a_frame(raw: Option<&str>) -> u8 {
+    match raw.map(str::trim) {
+        Some("1") => 1,
+        Some("2") | Some("frame") => 2,
+        Some("3") | Some("smart") => 3,
+        _ => 0,
+    }
+}
+
+fn bake_once_smart_should_skip(
+    last: &BakeOnceFinger,
+    current: &BakeOnceFinger,
+    has_unbaked: bool,
+) -> bool {
+    current.frame != 0 && !has_unbaked && last == current
+}
+
 /// Scans `lists` and any held segments for heap-reading draws and dispatches without materialising or cloning
 /// `NativeList` segments when `names_wanted()` is false (#230, #268).
 pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue::Lists) {
@@ -1676,14 +1703,35 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
     }
     let bake_once = {
         static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-        *MODE.get_or_init(|| match std::env::var("BAREMETAL_BAKE_ONCE_A_FRAME").as_deref() {
-            Ok("1") => 1,
-            Ok("2" | "frame") => 2,
-            _ => 0,
+        *MODE.get_or_init(|| {
+            parse_bake_once_a_frame(std::env::var("BAREMETAL_BAKE_ONCE_A_FRAME").ok().as_deref())
         })
     };
     let mut skip_held = false;
-    if bake_once != 0 {
+    if bake_once == 3 {
+        static LAST: std::sync::Mutex<BakeOnceFinger> = std::sync::Mutex::new(BakeOnceFinger {
+            frame: u64::MAX,
+            give_ups: u64::MAX,
+            resources_epoch: u64::MAX,
+            mem_gen: u64::MAX,
+            object_epoch: u64::MAX,
+            held_len: u64::MAX,
+        });
+        let current = BakeOnceFinger {
+            frame: crate::frame::current(),
+            give_ups: t.host.texture_give_ups(),
+            resources_epoch: t.host.resources_epoch(),
+            mem_gen: t.host.memory().generation(),
+            object_epoch: crate::resource::object_epoch(),
+            held_len: t.held.segments().count() as u64,
+        };
+        let has_unbaked = t.has_unbaked_textures();
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if bake_once_smart_should_skip(&last, &current, has_unbaked) {
+            return;
+        }
+        *last = current;
+    } else if bake_once != 0 {
         static LAST: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((u64::MAX, u64::MAX));
         let frame = crate::frame::current();
         let give_ups = t.host.texture_give_ups();
@@ -1731,9 +1779,18 @@ pub(super) fn keep_heap_draw_sources_for_lists(t: &mut MetalTitle, lists: &glue:
             }
         }
     }
+    t.finish_heap_draw_scan(scan);
     if !skip_held {
-        t.scan_held(&mut scan);
+        keep_held_draw_sources(t);
     }
+}
+
+/// Held-segment bake scan + finish (lists are handled separately by the caller).
+pub(in crate::native) fn keep_held_draw_sources(t: &mut MetalTitle) {
+    use super::textures::bake::{FastMode, scan_fast_mode};
+    let fast_mode = scan_fast_mode();
+    let mut scan = t.take_bake_scan_scratch(fast_mode == FastMode::On);
+    t.scan_held(&mut scan);
     t.finish_heap_draw_scan(scan);
 }
 
@@ -3674,5 +3731,86 @@ mod tests {
         crate::list::free_for_native_test(list);
         slot::<extern "system" fn(This) -> u32>(color_res, 0x10)(color_res);
         slot::<extern "system" fn(This) -> u32>(rtv_heap, 0x10)(rtv_heap);
+    }
+
+    fn finger(
+        frame: u64,
+        give_ups: u64,
+        resources_epoch: u64,
+        mem_gen: u64,
+        object_epoch: u64,
+        held_len: u64,
+    ) -> BakeOnceFinger {
+        BakeOnceFinger {
+            frame,
+            give_ups,
+            resources_epoch,
+            mem_gen,
+            object_epoch,
+            held_len,
+        }
+    }
+
+    #[test]
+    fn bake_once_a_frame_parses_modes() {
+        assert_eq!(parse_bake_once_a_frame(None), 0);
+        assert_eq!(parse_bake_once_a_frame(Some("")), 0);
+        assert_eq!(parse_bake_once_a_frame(Some("0")), 0);
+        assert_eq!(parse_bake_once_a_frame(Some("1")), 1);
+        assert_eq!(parse_bake_once_a_frame(Some("2")), 2);
+        assert_eq!(parse_bake_once_a_frame(Some("frame")), 2);
+        assert_eq!(parse_bake_once_a_frame(Some("3")), 3);
+        assert_eq!(parse_bake_once_a_frame(Some("smart")), 3);
+        assert_eq!(parse_bake_once_a_frame(Some(" smart ")), 3);
+    }
+
+    #[test]
+    fn bake_once_smart_skips_when_fingerprint_unchanged_and_no_unbaked() {
+        let last = finger(10, 1, 2, 3, 4, 5);
+        let current = last;
+        assert!(bake_once_smart_should_skip(&last, &current, false));
+    }
+
+    #[test]
+    fn bake_once_smart_must_not_skip_when_any_fingerprint_or_unbaked_changes() {
+        let base = finger(10, 1, 2, 3, 4, 5);
+        assert!(
+            !bake_once_smart_should_skip(&base, &base, true),
+            "has_unbaked must fail closed"
+        );
+        assert!(
+            !bake_once_smart_should_skip(&base, &finger(0, 1, 2, 3, 4, 5), false),
+            "frame 0 never skips"
+        );
+        assert!(!bake_once_smart_should_skip(
+            &base,
+            &finger(11, 1, 2, 3, 4, 5),
+            false
+        ));
+        assert!(!bake_once_smart_should_skip(
+            &base,
+            &finger(10, 9, 2, 3, 4, 5),
+            false
+        ));
+        assert!(!bake_once_smart_should_skip(
+            &base,
+            &finger(10, 1, 9, 3, 4, 5),
+            false
+        ));
+        assert!(!bake_once_smart_should_skip(
+            &base,
+            &finger(10, 1, 2, 9, 4, 5),
+            false
+        ));
+        assert!(!bake_once_smart_should_skip(
+            &base,
+            &finger(10, 1, 2, 3, 9, 5),
+            false
+        ));
+        assert!(!bake_once_smart_should_skip(
+            &base,
+            &finger(10, 1, 2, 3, 4, 9),
+            false
+        ));
     }
 }

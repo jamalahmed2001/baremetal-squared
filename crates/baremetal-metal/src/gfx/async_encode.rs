@@ -966,13 +966,14 @@ impl OwnedPassBundle {
             .iter()
             .enumerate()
             .map(|(idx, opt)| {
-                opt.as_ref().map(|p| compute_hazards::PlannedPass {
-                    active: p
-                        .active
-                        .iter()
-                        .map(|&(d_idx, b)| (&compute_storage[idx][d_idx], b))
-                        .collect(),
-                    buffer_only_synthetic: p.buffer_only_synthetic.clone(),
+                opt.as_ref().map(|p| {
+                    compute_hazards::PlannedPass::from_owned(
+                        p.active
+                            .iter()
+                            .map(|&(d_idx, b)| (&compute_storage[idx][d_idx], b))
+                            .collect(),
+                        p.buffer_only_synthetic.clone(),
+                    )
                 })
             })
             .collect()

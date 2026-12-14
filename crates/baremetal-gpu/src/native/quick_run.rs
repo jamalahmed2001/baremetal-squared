@@ -341,15 +341,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             bits[word_idx] |= 1u64 << (index & 63);
         }
+        let has_tables = addresses.is_some() || strides.is_some();
         let tables = |index, kind| {
-            if addresses.is_some() || strides.is_some() {
-                let (address, stride) = self.quick_table_words(index, kind, views);
-                if let Some(pages) = &*addresses {
-                    pages.write_at(8 * index, &address);
-                }
-                if let Some(pages) = &*strides {
-                    Self::write_stride_words(pages, index, stride, 0);
-                }
+            let (address, stride) = self.quick_table_words(index, kind, views);
+            if let Some(pages) = &*addresses {
+                pages.write_at(8 * index, &address);
+            }
+            if let Some(pages) = &*strides {
+                Self::write_stride_words(pages, index, stride, 0);
             }
         };
         let mut pool = None;
@@ -357,6 +356,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut pool_chunks = None;
         let entry_on = self.entry_mode.get() == EntryMode::On;
         let freed_views = crate::descriptor::freed_views();
+        let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes();
         let mut processed = 0;
         let mut local_entry_hits = 0u64;
         #[cfg(target_os = "macos")]
@@ -375,10 +375,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     // Already validated and captured in `classify_changes` under the exact same
                     // `(memory, epoch)` and `spans` versions — zero second hash lookup!
                     let c = &cached_hits[hit_idx as usize];
-                    self.observe_cached_record(c, record);
+                    if self.trace_mirrors {
+                        self.observe_cached_record(c, record);
+                    }
                     let mut st = (*c.stamp).clone();
                     st.memory = memory;
-                    let clean = !mirrored.insert(index, st).is_some_and(|s| s.quick_buffer());
+                    let clean = !mirrored.replace_with_prev_pred(index, st, |s| s.quick_buffer());
                     if clean && take_slot_view_bit(&mut slot_views, index) {
                         aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
                     }
@@ -488,13 +490,17 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             local_pool_last += 1;
                         }
                     }
-                    let clean = !mirrored
-                        .insert(index, self.quick_stamp(record, memory, epoch, key))
-                        .is_some_and(|s| s.quick_buffer());
+                    let clean = !mirrored.replace_with_prev_pred(
+                        index,
+                        self.quick_stamp(record, memory, epoch, key),
+                        |s| s.quick_buffer(),
+                    );
                     if clean && take_slot_view_bit(&mut slot_views, index) {
                         aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
                     }
-                    tables(index, kind);
+                    if has_tables {
+                        tables(index, kind);
+                    }
                     let title = title.get_or_insert_with(|| heap.title_views.borrow_mut());
                     if let Some(sig) = buffer.sig {
                         title.insert(index, (addr, u64::from(size), Some(sig)));
@@ -525,16 +531,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     self.count_quick(record, None, constant);
                 }
                 Quick::Nothing { kind: reason, .. }
-                    if record[..4] != baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes()
+                    if record[..4] != view_tag
                         || !(self.cache_mirrors && self.mirror_cache.borrow().contains_key(&record)) =>
                 {
-                    let snapshot = || Self::quick_slot_words(
-                        index,
-                        self.backend.argument_words(&heap.heap, index),
-                        addresses.as_deref(),
-                        strides.as_deref(),
-                    );
-                    let before = (FAST == 2 && verify_foreign).then(snapshot);
+                    let before = if FAST == 2 && verify_foreign {
+                        Some(Self::quick_slot_words(
+                            index,
+                            self.backend.argument_words(&heap.heap, index),
+                            addresses.as_deref(),
+                            strides.as_deref(),
+                        ))
+                    } else {
+                        None
+                    };
                     let previous = mirrored.remove(&index);
                     let prev_pending = if record == [0; 12]
                         || super::is_freelist_slot(&record, heap.count)
@@ -554,10 +563,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     let zero_nothing = matches!(reason, Nothing::Empty | Nothing::Foreign);
                     let already_zeroed = previous.is_none()
                         && zero_nothing
-                        && prev_pending.is_some_and(|(old_record, ..)| {
-                            old_record[..4] != baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes()
-                        });
-                    if !already_zeroed {
+                        && prev_pending.is_some_and(|(old_record, ..)| old_record[..4] != view_tag);
+                    if !already_zeroed && has_tables {
                         tables(index, kind);
                     }
                     let no_aux = slot_views
@@ -570,7 +577,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     if FAST == 2
                         && let Some(before) = before
-                        && (!already_zeroed || removed_views || before != snapshot()
+                        && (!already_zeroed
+                            || removed_views
+                            || before
+                                != Self::quick_slot_words(
+                                    index,
+                                    self.backend.argument_words(&heap.heap, index),
+                                    addresses.as_deref(),
+                                    strides.as_deref(),
+                                )
                             || mirrored.contains_key(&index)
                             || pending.get(&index) != Some(&(record, memory, epoch)))
                     {

@@ -45,6 +45,13 @@ pub(super) fn wave_narrow_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_COMPUTE_WAVE_NARROW").as_deref() == Ok("1"))
 }
 
+/// `BAREMETAL_COMPUTE_RESOURCE_BARRIERS` (default ON unless `"0"`): per-buffer
+/// `memoryBarrierWithResources` for narrowed synthetic buffer-only barriers (`srt54558 #252`).
+pub(super) fn resource_barriers_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_COMPUTE_RESOURCE_BARRIERS").as_deref() != Ok("0"))
+}
+
 /// No typed-buffer flag on `HeapAccess`/`Pipeline`; `!buffer_only` is the sound proxy.
 #[inline]
 pub(super) fn dispatch_reads_textures_or_typed(d: &Dispatch<'_, Metal>) -> bool {
@@ -238,5 +245,12 @@ mod tests {
             wave_narrow_scope(BarrierBefore::Required, wave_wrote_textures, false),
             MTLBarrierScope::Buffers
         );
+    }
+
+    #[test]
+    fn resource_barriers_gate_defaults_on() {
+        // Default ON unless env is exactly "0" (OnceLock; value stable for the process).
+        let off = std::env::var("BAREMETAL_COMPUTE_RESOURCE_BARRIERS").as_deref() == Ok("0");
+        assert_eq!(resource_barriers_enabled(), !off);
     }
 }
