@@ -524,6 +524,8 @@ pub(super) struct SubmitArena<B: GraphicsBackend> {
     pub(super) prep: PrepArena<B>,
     pub(super) pass: PassSlabs,
     pub(super) parallel_prep: ParallelPrepScratch<B>,
+    pub(super) cmd_discards: Vec<(u8, bool)>,
+    pub(super) discarded: Vec<Rc<B::Texture>>,
     /// Cumulative slab capacity growth + pool miss count (for steady-state zero-alloc tests).
     slab_allocs: u64,
 }
@@ -534,6 +536,8 @@ impl<B: GraphicsBackend> Default for SubmitArena<B> {
             prep: PrepArena::default(),
             pass: PassSlabs::default(),
             parallel_prep: ParallelPrepScratch::default(),
+            cmd_discards: Vec::new(),
+            discarded: Vec::new(),
             slab_allocs: 0,
         }
     }
@@ -543,6 +547,8 @@ impl<B: GraphicsBackend> SubmitArena<B> {
     pub(super) fn clear(&mut self) {
         self.prep.clear(&mut self.pass);
         self.parallel_prep.clear();
+        self.cmd_discards.clear();
+        self.discarded.clear();
     }
 
     pub(super) fn slab_allocs(&self) -> u64 {
@@ -655,6 +661,22 @@ mod tests {
         // Layout-mismatched checkout returns a fresh empty Vec without corrupting memory.
         let mismatched: Vec<[u64; 3]> = slot.take_as();
         assert_eq!(mismatched.capacity(), 0);
+    }
+
+    #[test]
+    fn cmd_discards_and_discarded_retain_capacity_across_clear() {
+        let mut arena = SubmitArena::<Recording>::default();
+        arena.cmd_discards.extend([(1, true), (2, false), (3, true)]);
+        arena.discarded.push(Rc::new(1usize));
+        arena.discarded.push(Rc::new(2usize));
+        let disc_cap = arena.cmd_discards.capacity();
+        let discarded_cap = arena.discarded.capacity();
+        assert!(disc_cap >= 3 && discarded_cap >= 2);
+        arena.clear();
+        assert!(arena.cmd_discards.is_empty());
+        assert!(arena.discarded.is_empty());
+        assert_eq!(arena.cmd_discards.capacity(), disc_cap);
+        assert_eq!(arena.discarded.capacity(), discarded_cap);
     }
 
     #[test]

@@ -42,6 +42,7 @@ pub(super) struct CleanTables {
     partial: RefCell<HashMap<Table, (Dependencies, Range<usize>)>>,
     scratch: RefCell<Vec<(usize, usize)>>,
     touching: RefCell<Vec<usize>>,
+    invalidations: Cell<u64>,
 }
 
 pub(super) struct Preparation<'a>(&'a CleanTables);
@@ -239,6 +240,8 @@ impl CleanTables {
         if !self.active.get() {
             return;
         }
+        self.invalidations
+            .set(self.invalidations.get().wrapping_add(1));
         self.seen.borrow_mut().clear();
         for (&(addr, _), clean) in self.entries.borrow_mut().iter_mut() {
             if addr == heap {
@@ -246,6 +249,11 @@ impl CleanTables {
             }
         }
         self.partial.borrow_mut().retain(|&(h, _, a, b), _| h != heap || end <= a || b <= first);
+    }
+
+    #[inline]
+    pub(super) fn invalidations(&self) -> u64 {
+        self.invalidations.get()
     }
 
     fn cut(clean: &mut Clean, first: usize, end: usize) {

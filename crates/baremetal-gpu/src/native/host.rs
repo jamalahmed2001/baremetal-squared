@@ -9685,45 +9685,48 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let parallel_ok = {
             let scratch = &mut arena.parallel_prep;
             scratch.clear();
-            for (li, l) in lists.iter().enumerate() {
-                for c in l
-                    .cmds
-                    .iter()
-                    .chain(per_list_value_fills.get(li).into_iter().flatten())
-                {
-                    if c.submit_barrier_kind().is_some() {
-                        continue;
-                    }
-                    let no_target = match c {
-                        Cmd::Draw { targets, pso, .. } => {
-                            targets.color.is_empty()
-                                && targets.depth.is_none()
-                                && !self.backend.render_pipeline_targetless(pso)
+            if parallel_prep_enabled() {
+                for (li, l) in lists.iter().enumerate() {
+                    for c in l
+                        .cmds
+                        .iter()
+                        .chain(per_list_value_fills.get(li).into_iter().flatten())
+                    {
+                        if c.submit_barrier_kind().is_some() {
+                            continue;
                         }
-                        Cmd::Clear { color, depth, .. } => color.is_none() && depth.is_none(),
-                        _ => false,
-                    };
-                    if no_target {
-                        continue;
+                        let no_target = match c {
+                            Cmd::Draw { targets, pso, .. } => {
+                                targets.color.is_empty()
+                                    && targets.depth.is_none()
+                                    && !self.backend.render_pipeline_targetless(pso)
+                            }
+                            Cmd::Clear { color, depth, .. } => color.is_none() && depth.is_none(),
+                            _ => false,
+                        };
+                        if no_target {
+                            continue;
+                        }
+                        scratch.candidates.push(c as *const Cmd<B> as *const ());
                     }
+                }
+                for c in &trailing_value_fills {
                     scratch.candidates.push(c as *const Cmd<B> as *const ());
                 }
+                self.try_parallel_prep(scratch)
+            } else {
+                false
             }
-            for c in &trailing_value_fills {
-                scratch.candidates.push(c as *const Cmd<B> as *const ());
-            }
-            self.try_parallel_prep(scratch)
         };
         #[cfg(target_os = "macos")]
         let mut prep_pod_i = 0usize;
-        // Per kept command: (discard_color_mask, discard_depth) from whole-resource DiscardResource.
-        let mut cmd_discards: Vec<(u8, bool)> = Vec::new();
+        arena.cmd_discards.clear();
         for (li, l) in lists.iter().enumerate() {
             static BOUNDARY_FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if li > 0 && !*BOUNDARY_FREE.get_or_init(|| baremetal_core::switches::LIST_BOUNDARY_FREE.on()) {
                 pending_barrier = BarrierBefore::Required;
             }
-            let mut discarded: Vec<Rc<B::Texture>> = Vec::new();
+            arena.discarded.clear();
             let mut discard_i = 0usize;
             for (ci, c) in l
                 .cmds
@@ -9733,8 +9736,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             {
             while discard_i < l.discard_marks.len() && l.discard_marks[discard_i].0 <= ci {
                 let tex = l.discard_marks[discard_i].1.clone();
-                discarded.retain(|d| !Rc::ptr_eq(d, &tex));
-                discarded.push(tex);
+                arena.discarded.retain(|d| !Rc::ptr_eq(d, &tex));
+                arena.discarded.push(tex);
                 discard_i += 1;
             }
             if let Some(kind) = c.submit_barrier_kind() {
@@ -9809,23 +9812,23 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         let _note = Timer::new(Metric::NoteWritten);
                         self.note_written(root, pso.binding.as_ref());
                     }
-                    let disc = if discarded.is_empty() {
+                    let disc = if arena.discarded.is_empty() {
                         (0u8, false)
                     } else {
                         match c {
                             Cmd::Draw { targets, .. } => {
                                 let mut color_mask = 0u8;
                                 for (i, t) in targets.color.iter().enumerate() {
-                                    if let Some(pos) = discarded.iter().position(|d| Rc::ptr_eq(d, t)) {
-                                        discarded.swap_remove(pos);
+                                    if let Some(pos) = arena.discarded.iter().position(|d| Rc::ptr_eq(d, t)) {
+                                        arena.discarded.swap_remove(pos);
                                         if i < 8 {
                                             color_mask |= 1u8 << i;
                                         }
                                     }
                                 }
                                 let depth = targets.depth.as_ref().is_some_and(|t| {
-                                    if let Some(pos) = discarded.iter().position(|d| Rc::ptr_eq(d, t)) {
-                                        discarded.swap_remove(pos);
+                                    if let Some(pos) = arena.discarded.iter().position(|d| Rc::ptr_eq(d, t)) {
+                                        arena.discarded.swap_remove(pos);
                                         true
                                     } else {
                                         false
@@ -9835,15 +9838,15 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             }
                             Cmd::Clear { color, depth, .. } => {
                                 if let Some((t, _)) = color {
-                                    discarded.retain(|d| !Rc::ptr_eq(d, t));
+                                    arena.discarded.retain(|d| !Rc::ptr_eq(d, t));
                                 }
                                 if let Some((t, _, _)) = depth {
-                                    discarded.retain(|d| !Rc::ptr_eq(d, t));
+                                    arena.discarded.retain(|d| !Rc::ptr_eq(d, t));
                                 }
                                 (0u8, false)
                             }
                             Cmd::CopyTexture { dst, .. } | Cmd::CopyBufferToTexture { dst, .. } => {
-                                discarded.retain(|d| !Rc::ptr_eq(d, dst));
+                                arena.discarded.retain(|d| !Rc::ptr_eq(d, dst));
                                 (0u8, false)
                             }
                             _ => (0u8, false),
@@ -9851,7 +9854,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     };
                     arena.prep.cut.push(dropped.drain(..).any(|d| !same(d, c)));
                     arena.prep.cmd_barriers.push(std::mem::take(&mut pending_barrier));
-                    cmd_discards.push(disc);
+                    arena.cmd_discards.push(disc);
                     let prep_idx = arena.prep.preps.len();
                     let has_count = p.count.is_some();
                     cmds.push(c);
@@ -9870,7 +9873,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         Ok(record) => {
                             arena.prep.cut.push(false);
                             arena.prep.cmd_barriers.push(BarrierBefore::None);
-                            cmd_discards.push((0u8, false));
+                            arena.cmd_discards.push((0u8, false));
                             cmds.push(c);
                             arena.prep.slots.push(PrepSlot::record(prep_idx, record));
                             arena.prep.prep_uses[prep_idx] += 1;
@@ -9960,7 +9963,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 Ok(mut p) => {
                     arena.prep.cut.push(dropped.drain(..).any(|d| !same(d, c)));
                     arena.prep.cmd_barriers.push(std::mem::take(&mut pending_barrier));
-                    cmd_discards.push((0u8, false));
+                    arena.cmd_discards.push((0u8, false));
                     let prep_idx = arena.prep.preps.len();
                     cmds.push(c);
                     arena.prep.slots.push(PrepSlot::base(prep_idx));
@@ -10017,7 +10020,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
 
-        let arena::SubmitArena { prep: prep_arena, pass: pass_slabs, .. } = arena;
+        let arena::SubmitArena {
+            prep: prep_arena,
+            pass: pass_slabs,
+            cmd_discards,
+            ..
+        } = arena;
         let arena::PrepArena {
             prep_bufs,
             prep_vertex,
@@ -10873,7 +10881,7 @@ fn placed_info_of(_: u64, _: &[u32; 14]) -> Option<super::textures::TextureInfo>
 /// shader(s).
 /// `BAREMETAL_TRACE_HEAP_SET=<frames>`: report what the heaps keep resident that no bound table has
 /// named for that many frames (diagnostics; [`NativeHost::heap_set_report`]).
-pub(crate) fn heap_set_trace() -> Option<u32> {
+pub(super) fn heap_set_trace() -> Option<u32> {
     static N: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("BAREMETAL_TRACE_HEAP_SET").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0))
 }

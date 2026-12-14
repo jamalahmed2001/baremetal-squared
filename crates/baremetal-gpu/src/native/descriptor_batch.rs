@@ -33,6 +33,13 @@ impl Mode {
 type Slot = (*const (), usize);
 type Words = [u64; 3];
 
+struct CleanHeap {
+    identity: *const (),
+    merged: Vec<Range<usize>>,
+    blocked: Vec<Range<usize>>,
+    ordered: Vec<usize>,
+}
+
 #[derive(Default)]
 pub(super) struct Check {
     dependencies: Option<table_clean::Dependencies>,
@@ -50,6 +57,9 @@ pub(super) struct Check {
     last_clean: [table_clean::Table; 4],
     last_clean_n: u8,
     last_clean_i: u8,
+    batch_deps: Option<table_clean::Dependencies>,
+    batch_inv: u64,
+    clean_heaps: Vec<CleanHeap>,
 }
 
 impl Check {
@@ -113,6 +123,60 @@ impl Check {
         &self.ordered[&heap][range]
     }
 
+    #[inline]
+    fn try_fast_skip_sync_tables<B: DescriptorBackend>(
+        &self,
+        host: &NativeHost<B>,
+        root: &[Option<Root<B>>],
+        binding: Option<&Binding>,
+    ) -> bool {
+        if self.dependencies.is_some()
+            || self.batch_deps != Some(host.batch_dependencies())
+            || self.batch_inv != host.clean_tables.invalidations()
+            || super::super::descriptor_trace::on()
+            || super::heap_set_trace().is_some()
+            || host.trace_mirrors
+            || self.clean_heaps.is_empty()
+        {
+            return false;
+        }
+        for (slot, r) in root.iter().enumerate() {
+            let Some(Root::Table(h, at)) = r else {
+                continue;
+            };
+            if matches!(h.records.get(), super::super::list::Records::Released) {
+                return false;
+            }
+            let identity = Rc::as_ptr(h).cast::<()>();
+            let Some(ch) = self.clean_heaps.iter().find(|ch| ch.identity == identity) else {
+                return false;
+            };
+            let span = NativeHost::table_span(h, slot, *at, binding);
+            if span.is_empty() {
+                continue;
+            }
+            // Contained in one sorted non-overlapping merged range.
+            let mi = ch.merged.partition_point(|r| r.end <= span.start);
+            let Some(cov) = ch.merged.get(mi) else {
+                return false;
+            };
+            if cov.start > span.start || cov.end < span.end {
+                return false;
+            }
+            // No overlap with any blocked range.
+            let bi = ch.blocked.partition_point(|bad| bad.end <= span.start);
+            if ch.blocked.get(bi).is_some_and(|bad| bad.start < span.end) {
+                return false;
+            }
+            // No ordered (typed) slot inside the span.
+            let oi = ch.ordered.partition_point(|&i| i < span.start);
+            if ch.ordered.get(oi).is_some_and(|&i| i < span.end) {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(super) fn sync_tables<B: DescriptorBackend>(
         &mut self,
         host: &NativeHost<B>,
@@ -120,6 +184,9 @@ impl Check {
         binding: Option<&Binding>,
     ) {
         if self.dependencies.is_none() {
+            if self.try_fast_skip_sync_tables(host, root, binding) {
+                return;
+            }
             // Always pass `self` so Mode::On can use the clean-table MRU.
             host.remirror_tables_with_batch(root, binding, Some(self));
             return;
@@ -520,6 +587,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut runnable = Vec::new();
         let mut merged: Vec<Range<usize>> = Vec::new();
         let mut drain = Vec::new();
+        let record_clean = check.dependencies.is_none()
+            && !super::super::descriptor_trace::on()
+            && super::heap_set_trace().is_none();
         for mut hb in heaps {
             let (identity, heap) = (hb.identity, hb.heap);
             if !self.records_readable(heap) || !self.guest_heap(heap) {
@@ -679,6 +749,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             blocked.sort_unstable_by_key(|r| r.start);
             blocked.dedup();
+            if record_clean {
+                check.clean_heaps.push(CleanHeap {
+                    identity,
+                    merged: merged.clone(),
+                    blocked: blocked.clone(),
+                    ordered: ordered.clone(),
+                });
+            }
             for span in hb.spans {
                 let first = blocked.partition_point(|bad| bad.end <= span.start);
                 if blocked.get(first).is_some_and(|bad| bad.start < span.end) {
@@ -696,6 +774,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if !ordered.is_empty() {
                 check.ordered.insert(identity, std::mem::take(&mut ordered));
             }
+        }
+        if record_clean
+            && !check.clean_heaps.is_empty()
+            && self.batch_dependencies() == dependencies
+        {
+            check.batch_deps = Some(dependencies);
+            check.batch_inv = self.clean_tables.invalidations();
         }
         views.clear();
         self.quick_views.replace(views);
@@ -1493,6 +1578,132 @@ mod tests {
                 .contains((heap.start, id, 0, 4), deps),
             "promoted Cached typed must certify the table clean (not blocked)"
         );
+        let _ = slots;
+    }
+
+    fn seed_clean_heap_check(
+        heap: &Rc<NativeHeap<super::mirror_tests::Recording>>,
+        deps: table_clean::Dependencies,
+        inv: u64,
+        merged: Vec<Range<usize>>,
+        blocked: Vec<Range<usize>>,
+        ordered: Vec<usize>,
+    ) -> Check {
+        let mut check = Check::default();
+        check.batch_deps = Some(deps);
+        check.batch_inv = inv;
+        check.clean_heaps.push(CleanHeap {
+            identity: Rc::as_ptr(heap).cast(),
+            merged,
+            blocked,
+            ordered,
+        });
+        check
+    }
+
+    #[test]
+    fn clean_heap_fast_skip_ignores_disjoint_blocked_span() {
+        use super::mirror_tests::Recording;
+        use crate::native::memory::{PoolInfo, PoolObserver};
+
+        let host = NativeHost::new(Recording::default());
+        host.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        let mut slots = [0u32; 8 * 64];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, 64)
+            .unwrap();
+        let _scope = host.clean_tables.begin(true);
+        let deps = host.batch_dependencies();
+        // Same heap: span 0..16 clean, span 32..48 has a blocked slot — classic GTA VI case.
+        let check = seed_clean_heap_check(
+            &heap,
+            deps,
+            host.clean_tables.invalidations(),
+            vec![0..16, 32..48],
+            vec![40..41],
+            vec![],
+        );
+        let clean_root = [Some(Root::Table(heap.clone(), 0))];
+        let blocked_root = [Some(Root::Table(heap.clone(), 32))];
+        assert!(
+            check.try_fast_skip_sync_tables(&host, &clean_root, None),
+            "clean span must fast-skip even when a disjoint blocked span shares the heap"
+        );
+        assert!(
+            !check.try_fast_skip_sync_tables(&host, &blocked_root, None),
+            "span overlapping blocked must fall through"
+        );
+        let _ = slots;
+    }
+
+    #[test]
+    fn clean_heap_fast_skip_falls_back_on_invalidate_or_deps_change() {
+        use super::mirror_tests::Recording;
+        use crate::native::memory::{PoolInfo, PoolObserver};
+
+        let host = NativeHost::new(Recording::default());
+        host.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        let mut slots = [0u32; 8 * 32];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, 32)
+            .unwrap();
+        let _scope = host.clean_tables.begin(true);
+        let deps = host.batch_dependencies();
+        let inv = host.clean_tables.invalidations();
+        let mut check = seed_clean_heap_check(&heap, deps, inv, vec![0..16], vec![], vec![]);
+        let root = [Some(Root::Table(heap.clone(), 0))];
+        assert!(check.try_fast_skip_sync_tables(&host, &root, None));
+
+        // (a) span overlaps a blocked slot
+        check.clean_heaps[0].blocked = vec![4..5];
+        assert!(!check.try_fast_skip_sync_tables(&host, &root, None));
+        check.clean_heaps[0].blocked.clear();
+        assert!(check.try_fast_skip_sync_tables(&host, &root, None));
+
+        // (b) invalidate mid-submission bumps the stamp
+        host.clean_tables.invalidate(heap.start, 0, 1);
+        assert_ne!(host.clean_tables.invalidations(), inv);
+        assert!(!check.try_fast_skip_sync_tables(&host, &root, None));
+        check.batch_inv = host.clean_tables.invalidations();
+        assert!(check.try_fast_skip_sync_tables(&host, &root, None));
+
+        // (c) resources_epoch or memory.generation change
+        host.resources_epoch.set(host.resources_epoch.get().wrapping_add(1));
+        assert!(!check.try_fast_skip_sync_tables(&host, &root, None));
+        check.batch_deps = Some(host.batch_dependencies());
+        assert!(check.try_fast_skip_sync_tables(&host, &root, None));
+        host.memory.mapped(
+            0x7001_0000,
+            65536,
+            &PoolInfo {
+                id: 2,
+                base: 0x3001_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        assert!(!check.try_fast_skip_sync_tables(&host, &root, None));
         let _ = slots;
     }
 
