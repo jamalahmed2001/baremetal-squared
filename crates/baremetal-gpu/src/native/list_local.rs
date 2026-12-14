@@ -1827,27 +1827,17 @@ pub(in crate::native) fn keep_held_draw_sources(t: &mut MetalTitle) {
     t.finish_heap_draw_scan(scan);
 }
 
-fn scan_one_metal_list(
+fn scan_one_fast_list(
     t: &MetalTitle,
-    l: &MetalList,
+    fast: &FastState<Metal>,
     scan: &mut super::textures::bake::HeapDrawScan<Metal>,
     mut fast_verify: Option<&mut super::textures::bake::HeapDrawScan<Metal>>,
 ) {
     use super::textures::bake::{RootRef, is_heap_draw};
     let mut root_refs: Vec<(usize, RootRef<'_, Metal>)> = Vec::new();
-    for (seg_list, _) in &l.done {
-        scan.visit_native_list(t, seg_list);
-        if let Some(fs) = fast_verify.as_mut() {
-            fs.visit_native_list(t, seg_list);
-        }
-    }
-    scan.visit_native_list(t, &l.list);
-    if let Some(fs) = fast_verify.as_mut() {
-        fs.visit_native_list(t, &l.list);
-    }
-    let mut recorded_draws = l.fast.bake_draws.iter().copied().peekable();
+    let mut recorded_draws = fast.bake_draws.iter().copied().peekable();
     let recorded = super::textures::bake::record_sources();
-    for (index, (_, _, fcmd)) in l.fast.cmds.iter().enumerate() {
+    for (index, (_, _, fcmd)) in fast.cmds.iter().enumerate() {
         let (b, roots, h_slot, indirect, dispatch) = match fcmd {
             FastCmd::Draw {
                 pipe,
@@ -1859,11 +1849,11 @@ fn scan_one_metal_list(
                 if recorded && recorded_draws.next_if_eq(&index).is_none() {
                     continue;
                 }
-                let Some(b_arc) = &l.fast.render_pipes[*pipe as usize].1 else { continue };
+                let Some(b_arc) = &fast.render_pipes[*pipe as usize].1 else { continue };
                 (&**b_arc.get(t), *roots, h_slot, indirect, false)
             }
             FastCmd::Dispatch { pso, roots, heaps: (Some(h_slot), _), indirect, .. } => {
-                let Some(b) = &l.fast.compute_pipes[*pso as usize].get(t).binding else { continue };
+                let Some(b) = &fast.compute_pipes[*pso as usize].get(t).binding else { continue };
                 (b, *roots, h_slot, indirect, true)
             }
             _ => continue,
@@ -1871,18 +1861,18 @@ fn scan_one_metal_list(
         if (!recorded || dispatch) && !is_heap_draw(b) {
             continue;
         }
-        let heap = l.fast.heaps[*h_slot as usize].get(t);
+        let heap = fast.heaps[*h_slot as usize].get(t);
         root_refs.clear();
-        for (slot, &entry) in l.fast.root_entries[roots.range()].iter().enumerate() {
+        for (slot, &entry) in fast.root_entries[roots.range()].iter().enumerate() {
             match entry {
                 FastRootEntry::None => {}
                 FastRootEntry::View(a) => root_refs.push((slot, RootRef::View(a))),
                 FastRootEntry::Table(th_slot, idx) => {
-                    let th = l.fast.heaps[th_slot as usize].get(t);
+                    let th = fast.heaps[th_slot as usize].get(t);
                     root_refs.push((slot, RootRef::Table(th, idx)));
                 }
                 FastRootEntry::Constants(w) => {
-                    root_refs.push((slot, RootRef::Constants(&l.fast.root_words[w.range()])));
+                    root_refs.push((slot, RootRef::Constants(&fast.root_words[w.range()])));
                 }
             }
         }
@@ -1899,6 +1889,25 @@ fn scan_one_metal_list(
             }
         }
     }
+}
+
+fn scan_one_metal_list(
+    t: &MetalTitle,
+    l: &MetalList,
+    scan: &mut super::textures::bake::HeapDrawScan<Metal>,
+    mut fast_verify: Option<&mut super::textures::bake::HeapDrawScan<Metal>>,
+) {
+    for (seg_list, _) in &l.done {
+        scan.visit_native_list(t, seg_list);
+        if let Some(fs) = fast_verify.as_mut() {
+            fs.visit_native_list(t, seg_list);
+        }
+    }
+    scan.visit_native_list(t, &l.list);
+    if let Some(fs) = fast_verify.as_mut() {
+        fs.visit_native_list(t, &l.list);
+    }
+    scan_one_fast_list(t, &l.fast, scan, fast_verify);
 }
 
 fn warm_list_readable(t: &MetalTitle, l: &MetalList, cache: &mut baremetal_core::fast_hash::HashMap<u64, bool>) {
@@ -1957,6 +1966,56 @@ fn metal_list_cmd_count(l: &MetalList) -> usize {
     n
 }
 
+fn push_native_scan_chunks(
+    list: &NativeList<Metal>,
+    chunk_size: usize,
+    work_items: &mut Vec<ScanChunk>,
+) {
+    if list.heap_draw_cmds_synced == list.cmds.len() {
+        let n = list.heap_draw_cmds.len();
+        if n == 0 {
+            return;
+        }
+        let mut start = 0;
+        while start < n {
+            let end = (start + chunk_size).min(n);
+            work_items.push(ScanChunk::NativeSlice {
+                list: list as *const NativeList<Metal>,
+                start,
+                end,
+            });
+            start = end;
+        }
+    } else if !list.cmds.is_empty() {
+        work_items.push(ScanChunk::NativeWhole(list as *const NativeList<Metal>));
+    }
+}
+
+fn push_metal_list_scan_chunks(l: &MetalList, chunk_size: usize, work_items: &mut Vec<ScanChunk>) {
+    for (seg, _) in &l.done {
+        push_native_scan_chunks(seg, chunk_size, work_items);
+    }
+    push_native_scan_chunks(&l.list, chunk_size, work_items);
+    if !l.fast.cmds.is_empty() {
+        work_items.push(ScanChunk::FastWhole(&l.fast as *const FastState<Metal>));
+    }
+}
+
+/// Parallel `scan_heap_draw_sources` work unit: a synced `heap_draw_cmds` slice, a whole unsynced
+/// native list, or a list-local fast recording.
+enum ScanChunk {
+    NativeSlice {
+        list: *const NativeList<Metal>,
+        start: usize,
+        end: usize,
+    },
+    NativeWhole(*const NativeList<Metal>),
+    FastWhole(*const FastState<Metal>),
+}
+// SAFETY: chunks are claimed once; pointees stay live until helpers::run joins (Owned refs /
+// Live MutexGuards held across the parallel section).
+unsafe impl Sync for ScanChunk {}
+
 pub(super) fn scan_heap_draw_sources(
     t: &mut MetalTitle,
     lists: &glue::Lists,
@@ -1967,129 +2026,146 @@ pub(super) fn scan_heap_draw_sources(
     {
         use super::textures::bake::parallel_sync_named_enabled;
         use std::sync::atomic::AtomicUsize;
-        use std::sync::Mutex as StdMutex;
+        use std::sync::{Mutex as StdMutex, MutexGuard};
 
         let parallel = fast_verify.is_none() && parallel_sync_named_enabled();
         if parallel {
-            enum Job {
-                Owned(*const MetalList),
-                Live(This),
+            // Lock Live lists once up-front (list order, under TITLE) so workers only read
+            // `*const` with zero lock contention during the scan.
+            let mut live_guards: Vec<MutexGuard<'_, MetalList>> = Vec::new();
+            match lists {
+                glue::Lists::Owned(_) => {}
+                glue::Lists::Live(live) => {
+                    live_guards.reserve(live.iter().filter(|l| !l.is_null()).count());
+                    for &raw in live.iter().filter(|l| !l.is_null()) {
+                        live_guards.push(
+                            crate::list::native(raw)
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()),
+                        );
+                    }
+                }
             }
-            // SAFETY: each job is claimed once; Owned pointees / Live locks stay live until join.
-            unsafe impl Sync for Job {}
 
-            let mut jobs: Vec<Job> = Vec::new();
+            t.host.begin_mirror_scope();
+            let mut readable = baremetal_core::fast_hash::HashMap::default();
+            let mut total_cmds = 0usize;
             match lists {
                 glue::Lists::Owned(owned) => {
                     for &l in *owned {
-                        jobs.push(Job::Owned(l as *const MetalList));
+                        total_cmds += metal_list_cmd_count(l);
+                        warm_list_readable(t, l, &mut readable);
                     }
                 }
-                glue::Lists::Live(live) => {
-                    for &l in live.iter().filter(|l| !l.is_null()) {
-                        jobs.push(Job::Live(l));
+                glue::Lists::Live(_) => {
+                    for l in &live_guards {
+                        total_cmds += metal_list_cmd_count(l);
+                        warm_list_readable(t, l, &mut readable);
                     }
                 }
             }
-            if jobs.len() >= 2 {
-                t.host.begin_mirror_scope();
-                let mut readable = baremetal_core::fast_hash::HashMap::default();
-                let mut total_cmds = 0usize;
+            // Tiny submits: serial path avoids waking 4 workers for a handful of commands.
+            if total_cmds >= 96 {
+                use std::cell::UnsafeCell;
+
+                let chunk_size = (total_cmds / 8).clamp(32, 128);
+                let mut work_items: Vec<ScanChunk> = Vec::new();
                 match lists {
                     glue::Lists::Owned(owned) => {
                         for &l in *owned {
-                            total_cmds += metal_list_cmd_count(l);
-                            warm_list_readable(t, l, &mut readable);
+                            push_metal_list_scan_chunks(l, chunk_size, &mut work_items);
                         }
                     }
-                    glue::Lists::Live(live) => {
-                        for &raw in live.iter().filter(|l| !l.is_null()) {
-                            let l = crate::list::native(raw).lock().unwrap_or_else(|e| e.into_inner());
-                            total_cmds += metal_list_cmd_count(&l);
-                            warm_list_readable(t, &l, &mut readable);
+                    glue::Lists::Live(_) => {
+                        for l in &live_guards {
+                            push_metal_list_scan_chunks(l, chunk_size, &mut work_items);
                         }
                     }
                 }
-                // Tiny submits: serial path avoids waking 4 workers for a handful of commands.
-                if total_cmds >= 64 {
-                    use std::cell::UnsafeCell;
 
-                    let resources_lock = StdMutex::new(());
-                    const SLOTS: usize = 4;
-                    let fast = scan.fast;
-                    let memory = t.host.memory();
-                    let mut workers = t.take_bake_scan_workers(fast);
-                    let readable_ptr = &readable as *const _;
-                    let lock_ptr = &resources_lock as *const StdMutex<()>;
-                    for w in workers.iter_mut() {
-                        w.prepare_worker_reuse(memory.clone(), fast, readable_ptr, lock_ptr);
+                let resources_lock = StdMutex::new(());
+                const SLOTS: usize = 4;
+                let fast = scan.fast;
+                let memory = t.host.memory();
+                let mut workers = t.take_bake_scan_workers(fast);
+                let readable_ptr = &readable as *const _;
+                let lock_ptr = &resources_lock as *const StdMutex<()>;
+                for w in workers.iter_mut() {
+                    w.prepare_worker_reuse(memory.clone(), fast, readable_ptr, lock_ptr);
+                }
+                let outs: [UnsafeCell<super::textures::bake::HeapDrawScan<Metal>>; SLOTS] =
+                    (*workers).map(UnsafeCell::new);
+                struct Outs(*const [UnsafeCell<super::textures::bake::HeapDrawScan<Metal>>; SLOTS]);
+                // SAFETY: each slot claimed once; pointee lives until after join + merge.
+                unsafe impl Sync for Outs {}
+                struct Ctx {
+                    title: *const MetalTitle,
+                    work: *const [ScanChunk],
+                }
+                // SAFETY: TITLE is held; work/lists immutable for the duration of helpers::run.
+                unsafe impl Sync for Ctx {}
+                let outs_ptr = Outs(&outs);
+                let ctx = Ctx {
+                    title: t as *const MetalTitle,
+                    work: work_items.as_slice() as *const [ScanChunk],
+                };
+                let next_item = AtomicUsize::new(0);
+                let next_slot = AtomicUsize::new(0);
+                let work = || {
+                    let slot = next_slot.fetch_add(1, Ordering::Relaxed);
+                    if slot >= SLOTS {
+                        return;
                     }
-                    // `UnsafeCell` (not raw `*mut` into the Box) so parallel slots follow the same
-                    // interior-mutability model as the prior per-submit array.
-                    let outs: [UnsafeCell<super::textures::bake::HeapDrawScan<Metal>>; SLOTS] =
-                        (*workers).map(UnsafeCell::new);
-                    struct Outs(*const [UnsafeCell<super::textures::bake::HeapDrawScan<Metal>>; SLOTS]);
-                    // SAFETY: each slot claimed once; pointee lives until after join + merge.
-                    unsafe impl Sync for Outs {}
-                    struct Ctx {
-                        title: *const MetalTitle,
-                        jobs: *const [Job],
-                    }
-                    // SAFETY: TITLE is held; jobs/lists immutable for the duration of helpers::run.
-                    unsafe impl Sync for Ctx {}
-                    let outs_ptr = Outs(&outs);
-                    let ctx = Ctx {
-                        title: t as *const MetalTitle,
-                        jobs: jobs.as_slice() as *const [Job],
+                    let (outs_ref, ctx_ref) = (&outs_ptr, &ctx);
+                    // SAFETY: slot claimed once; outs/ctx live until join.
+                    let (local, title, items) = unsafe {
+                        (
+                            &mut *(*outs_ref.0)[slot].get(),
+                            &*ctx_ref.title,
+                            &*ctx_ref.work,
+                        )
                     };
-                    let next_list = AtomicUsize::new(0);
-                    let next_slot = AtomicUsize::new(0);
-                    let work = || {
-                        let slot = next_slot.fetch_add(1, Ordering::Relaxed);
-                        if slot >= SLOTS {
-                            return;
-                        }
-                        let (outs_ref, ctx_ref) = (&outs_ptr, &ctx);
-                        // SAFETY: slot claimed once; outs/ctx live until join.
-                        let (local, title, jobs) = unsafe {
-                            (
-                                &mut *(*outs_ref.0)[slot].get(),
-                                &*ctx_ref.title,
-                                &*ctx_ref.jobs,
-                            )
-                        };
-                        loop {
-                            let i = next_list.fetch_add(1, Ordering::Relaxed);
-                            let Some(job) = jobs.get(i) else { break };
-                            match *job {
-                                Job::Owned(ptr) => {
-                                    // SAFETY: Owned list reference outlives helpers::run.
-                                    let list = unsafe { &*ptr };
-                                    scan_one_metal_list(title, list, local, None);
-                                }
-                                Job::Live(raw) => {
-                                    let list = crate::list::native(raw)
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    scan_one_metal_list(title, &list, local, None);
-                                }
+                    loop {
+                        let i = next_item.fetch_add(1, Ordering::Relaxed);
+                        let Some(chunk) = items.get(i) else { break };
+                        match *chunk {
+                            ScanChunk::NativeSlice { list, start, end } => {
+                                // SAFETY: list outlives helpers::run (Owned / Live guards).
+                                let list = unsafe { &*list };
+                                local.visit_native_list_cmd_indices(
+                                    title,
+                                    list,
+                                    &list.heap_draw_cmds[start..end],
+                                );
+                            }
+                            ScanChunk::NativeWhole(list) => {
+                                // SAFETY: list outlives helpers::run (Owned / Live guards).
+                                local.visit_native_list(title, unsafe { &*list });
+                            }
+                            ScanChunk::FastWhole(fast) => {
+                                // SAFETY: fast outlives helpers::run (Owned / Live guards).
+                                scan_one_fast_list(title, unsafe { &*fast }, local, None);
                             }
                         }
-                    };
-                    // Prefer kept helpers; if busy, drain the 4 slots on this thread.
-                    if !super::textures::helpers::run(&work) {
-                        for _ in 0..SLOTS {
-                            work();
-                        }
                     }
-                    let mut reused = outs.map(|cell| cell.into_inner());
-                    for w in reused.iter_mut() {
-                        scan.merge_from(w);
+                };
+                // Prefer kept helpers; if busy, drain the 4 slots on this thread.
+                if !super::textures::helpers::run(&work) {
+                    for _ in 0..SLOTS {
+                        work();
                     }
-                    t.put_bake_scan_workers(Box::new(reused));
-                    return;
                 }
+                let mut reused = outs.map(|cell| cell.into_inner());
+                for w in reused.iter_mut() {
+                    scan.merge_from(w);
+                }
+                t.put_bake_scan_workers(Box::new(reused));
+                // Drop chunk table before Live guards; both outlive helpers::run + merge.
+                drop(work_items);
+                drop(live_guards);
+                return;
             }
+            drop(live_guards);
         }
     }
 
@@ -4040,7 +4116,7 @@ mod tests {
         ));
     }
 
-    /// Parallel `scan_heap_draw_sources` (4 lists, ≥64 cmds) must match serial and leave no stale
+    /// Parallel `scan_heap_draw_sources` (4 lists, ≥96 cmds) must match serial and leave no stale
     /// worker entries across consecutive submits that reuse the Title worker pool.
     #[cfg(target_os = "macos")]
     #[test]
@@ -4082,14 +4158,15 @@ mod tests {
                 ml.list.set_compute_pipeline(&pso);
                 ml.list.set_compute_root_constants(0, &[index, 0x7fff_ffff]);
                 ml.list.dispatch(1, 1, 1).expect("dispatch");
-                for _ in 0..20 {
+                // Direct push desyncs the watermark so cmd count includes barriers (≥96 across 4 lists).
+                for _ in 0..24 {
                     ml.list.cmds.push(Cmd::Barrier);
                 }
                 ml
             };
             let make_cold = || {
                 let mut ml = MetalList::default();
-                for _ in 0..20 {
+                for _ in 0..24 {
                     ml.list.cmds.push(Cmd::Barrier);
                 }
                 ml
@@ -4192,6 +4269,108 @@ mod tests {
             let mut again = HeapDrawScan::new_fast(t.host.memory(), true);
             scan_heap_draw_sources(t, &hot_lists, &mut again, None);
             assert_eq!(again.found_sorted_by_work(), expected);
+
+            drop(views);
+        })
+        .expect("title");
+    }
+
+    /// One large synced list (≥96 heap draws) must chunk across bake_scan_workers and match serial.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parallel_scan_single_large_list_matches_serial() {
+        use crate::native::textures::bake::{HeapDrawScan, parallel_sync_named_enabled};
+        use baremetal_backend::resources::HeapKind;
+
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+        if !parallel_sync_named_enabled() {
+            return;
+        }
+
+        let dxil_path =
+            format!("{}/../baremetal-metal/tests/affine.dxil", env!("CARGO_MANIFEST_DIR"));
+        let dxil = std::fs::read(&dxil_path).expect("read affine.dxil");
+
+        glue::with_title(|t| {
+            let views = vec![0u32; 64 * 8];
+            let at = views.as_ptr() as u64;
+            let heap = t.host.heap(HeapKind::Resource, at, 64).expect("test heap");
+            let bindless = Rc::new(ComputePso {
+                binding: Some(Binding {
+                    name: "single_large_bindless".into(),
+                    heap: true,
+                    ..Default::default()
+                }),
+                ..Rc::into_inner(
+                    t.host
+                        .compute_pipeline(&dxil, [64, 1, 1])
+                        .expect("compute pipeline"),
+                )
+                .expect("unique compute pso")
+            });
+            let plain = Rc::new(ComputePso {
+                binding: Some(Binding {
+                    name: "single_large_plain".into(),
+                    heap: false,
+                    ..Default::default()
+                }),
+                ..Rc::into_inner(
+                    t.host
+                        .compute_pipeline(&dxil, [64, 1, 1])
+                        .expect("compute pipeline"),
+                )
+                .expect("unique compute pso")
+            });
+
+            let mut ml = MetalList::default();
+            ml.list.set_heaps(Some(&heap), None);
+            for i in 0u32..256 {
+                if i % 2 == 0 {
+                    ml.list.set_compute_pipeline(&bindless);
+                    ml.list.set_compute_root_constants(0, &[i % 64, 0x7fff_ffff]);
+                } else {
+                    ml.list.set_compute_pipeline(&plain);
+                    ml.list.set_compute_root_constants(0, &[0, 0]);
+                }
+                ml.list.dispatch(1, 1, 1).expect("dispatch");
+            }
+            assert_eq!(ml.list.heap_draw_cmds_synced, ml.list.cmds.len());
+            assert!(
+                ml.list.heap_draw_cmds.len() >= 96,
+                "fixture needs ≥96 synced heap draws, got {}",
+                ml.list.heap_draw_cmds.len()
+            );
+            assert_eq!(metal_list_cmd_count(&ml), ml.list.heap_draw_cmds.len());
+
+            let refs: [&MetalList; 1] = [&ml];
+            let lists = glue::Lists::Owned(&refs);
+
+            let mut serial = HeapDrawScan::new_fast(t.host.memory(), true);
+            // Force the serial path: parallel_sync_named is on, so call scan_one directly.
+            scan_one_metal_list(t, &ml, &mut serial, None);
+            let expected = serial.found_sorted_by_work();
+            let expected_counts = serial.visit_draw_counts();
+            assert!(
+                !expected[1].is_empty(),
+                "fixture must find dispatch heap indices"
+            );
+
+            for _ in 0..3 {
+                let mut parallel = HeapDrawScan::new_fast(t.host.memory(), true);
+                scan_heap_draw_sources(t, &lists, &mut parallel, None);
+                assert_eq!(
+                    parallel.found_sorted_by_work(),
+                    expected,
+                    "single-list chunked parallel must match serial finds"
+                );
+                assert_eq!(
+                    parallel.visit_draw_counts(),
+                    expected_counts,
+                    "single-list chunked parallel must match serial draw visit counts"
+                );
+            }
 
             drop(views);
         })

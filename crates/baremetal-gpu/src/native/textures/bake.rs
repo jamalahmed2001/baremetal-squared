@@ -3200,6 +3200,15 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         }
     }
 
+    /// Sum of per-slot visit counters (`[draws, dispatches]`), for parallel/serial equivalence tests.
+    #[cfg(test)]
+    pub(crate) fn visit_draw_counts(&self) -> (u64, u64) {
+        (
+            self.draws.heaps.iter().map(|s| s.draws).sum(),
+            self.dispatches.heaps.iter().map(|s| s.draws).sum(),
+        )
+    }
+
     /// Sorted `(heap_start, sorted_indices)` per `Work` (`[Draws, Dispatches]`), for `=verify`.
     pub(crate) fn found_sorted_by_work(&self) -> [Vec<(u64, Vec<usize>)>; 2] {
         let collect = |part: &ScanPart<B>| {
@@ -3372,45 +3381,58 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         out
     }
 
+    /// One `Draw`/`Dispatch` from a native list walk (shared by indexed + full scans).
+    #[inline]
+    fn visit_native_cmd(&mut self, title: &Title<B>, list: &NativeList<B>, cmd: &Cmd<B>) {
+        // Keep visiting every indexed heap draw: `seen_*` keys skip duplicate (heap, span) work,
+        // but skipping consecutive draws would under-count `draws` / change `probe_only` fps.
+        match cmd {
+            Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), indirect, .. }
+                if !record_sources() || list.may_bake =>
+            {
+                self.visit_draw(
+                    title,
+                    b,
+                    heap,
+                    root.iter().enumerate().filter_map(|(i, r)| Some((i, RootRef::from_root(r.as_ref()?)))),
+                    *indirect,
+                );
+            }
+            Cmd::Dispatch { pso, root, heaps: (Some(heap), _), indirect, .. } => {
+                let Some(b) = &pso.binding else { return };
+                self.visit_dispatch(
+                    title,
+                    b,
+                    heap,
+                    root.iter().enumerate().filter_map(|(i, r)| Some((i, RootRef::from_root(r.as_ref()?)))),
+                    *indirect,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// Visits heap draws/dispatches at `indices` into `list.cmds`. Parallel
+    /// `scan_heap_draw_sources` partitions synced `heap_draw_cmds` into slices and calls this.
+    pub(crate) fn visit_native_list_cmd_indices(
+        &mut self,
+        title: &Title<B>,
+        list: &NativeList<B>,
+        indices: &[u32],
+    ) {
+        for &ci in indices {
+            if let Some(cmd) = list.cmds.get(ci as usize) {
+                self.visit_native_cmd(title, list, cmd);
+            }
+        }
+    }
+
     pub(crate) fn visit_native_list(&mut self, title: &Title<B>, list: &NativeList<B>) {
-        // `seen_tables` / `seen_table_slots` / buffer keys already skip re-scanning identical
-        // (heap, span) work; skipping whole consecutive draws would under-count `draws` and
-        // change `probe_only` fp folding — keep visiting every indexed heap draw.
-        let visit_cmd = |this: &mut Self, cmd: &Cmd<B>| {
-            match cmd {
-                Cmd::Draw { binding: Some(b), root, heaps: (Some(heap), _), indirect, .. }
-                    if !record_sources() || list.may_bake =>
-                {
-                    this.visit_draw(
-                        title,
-                        b,
-                        heap,
-                        root.iter().enumerate().filter_map(|(i, r)| Some((i, RootRef::from_root(r.as_ref()?)))),
-                        *indirect,
-                    );
-                }
-                Cmd::Dispatch { pso, root, heaps: (Some(heap), _), indirect, .. } => {
-                    let Some(b) = &pso.binding else { return };
-                    this.visit_dispatch(
-                        title,
-                        b,
-                        heap,
-                        root.iter().enumerate().filter_map(|(i, r)| Some((i, RootRef::from_root(r.as_ref()?)))),
-                        *indirect,
-                    );
-                }
-                _ => {}
-            }
-        };
         if list.heap_draw_cmds_synced == list.cmds.len() {
-            for &ci in &list.heap_draw_cmds {
-                if let Some(cmd) = list.cmds.get(ci as usize) {
-                    visit_cmd(self, cmd);
-                }
-            }
+            self.visit_native_list_cmd_indices(title, list, &list.heap_draw_cmds);
         } else {
             for cmd in &list.cmds {
-                visit_cmd(self, cmd);
+                self.visit_native_cmd(title, list, cmd);
             }
         }
     }

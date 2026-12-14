@@ -1612,6 +1612,20 @@ thread_local! {
     static ON_SUBMIT_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+pub(super) fn submit_thread_offlock_arena() -> bool {
+    ON_SUBMIT_THREAD.with(|on| on.get())
+}
+
+#[cfg(test)]
+pub(super) fn set_submit_thread_for_test(on: bool) {
+    ON_SUBMIT_THREAD.with(|c| c.set(on));
+}
+
+/// Clear retired submit arenas off `TITLE` (submit-thread TLS owned by `host`).
+pub(super) fn drain_offlock_arenas() {
+    super::host::drain_offlock_arenas();
+}
+
 /// A bounded queue with one consumer thread, which runs the jobs in the order they were pushed.
 struct Fifo<J: Send + 'static> {
     tx: std::sync::mpsc::SyncSender<J>,
@@ -2091,6 +2105,7 @@ fn submit_now(queue: This, lists: &Lists) {
             baremetal_platform::watch::watch(&t.host.heap_ranges());
         }
     });
+    drain_offlock_arenas();
     recycle_prepared(prepared_submit);
 }
 
@@ -2864,6 +2879,7 @@ fn creations_and_copies_while_the_title_is_held_queue_without_waiting_and_surviv
             assert!(t.host.knows(placed_key), "placed texture from reused staging slot was realized");
             assert_eq!(t.host.mirrored_record(d1), Some(tex_rec), "d1 shows the placed texture SRV");
         });
+        drain_offlock_arenas();
         recycle_prepared(prepared);
     }
     assert!(DEFERRED.lock().unwrap().is_empty(), "the queue was drained");
@@ -3032,6 +3048,7 @@ fn overwriting_a_deferred_copy_with_a_placed_creation_skips_the_stale_copy_at_dr
             "overwritten deferred copy must not run placed_view(.., false) -> revived on the new view"
         );
     });
+    drain_offlock_arenas();
     recycle_prepared(prepared);
     drop(cleanup);
     drop(slots);
@@ -3160,6 +3177,7 @@ fn placed_cover_survives_concurrent_sync_dirty_until_sweep_and_skips_overwritten
         assert_eq!(t.host.mirrored_record(d), Some(old_record));
         assert_eq!(t.covered_history.copied, copied_before);
     });
+    drain_offlock_arenas();
     recycle_prepared(prepared);
     drop(_sync_hammer);
     drop(cleanup);
@@ -3454,6 +3472,7 @@ fn concurrent_deferred_drains_preserve_strict_fifo_across_offlock_prepare_and_he
             // also drained or queued behind A — never applied before B1.
             assert!(t.host.mirrored_record(s1).is_some(), "B1 copy must have been mirrored");
         });
+        drain_offlock_arenas();
         recycle_prepared(prepared);
     });
     b1_prepared_rx.recv().unwrap();
@@ -3511,6 +3530,7 @@ fn concurrent_deferred_drains_preserve_strict_fifo_across_offlock_prepare_and_he
             // The heap must NOT have been dropped by `heap_released` before `prepared` applied!
             assert_eq!(t.host.mirrored_record(s0), Some(rec_c), "heap must stay live until B1 applies");
         });
+        drain_offlock_arenas();
         recycle_prepared(prepared);
     });
     p2_rx.recv().unwrap();
