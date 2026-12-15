@@ -59,6 +59,12 @@ unsafe extern "C" {
     fn bm_mtl4_cb_use_residency_set(command_buffer: *mut c_void, residency_set: *mut c_void);
     fn bm_mtl4_cb_compute_encoder(command_buffer: *mut c_void) -> *mut c_void;
     fn bm_mtl4_commit(mtl4_queue: *mut c_void, command_buffer: *mut c_void);
+    fn bm_mtl4_commit_with_completion(
+        mtl4_queue: *mut c_void,
+        command_buffer: *mut c_void,
+        shared_event: *mut c_void,
+        value: u64,
+    );
     fn bm_mtl4_enc_end(encoder: *mut c_void);
     fn bm_mtl4_enc_set_pipeline(encoder: *mut c_void, pso: *mut c_void);
     fn bm_mtl4_enc_set_argument_table(encoder: *mut c_void, table: *mut c_void);
@@ -141,6 +147,7 @@ pub(crate) struct Mtl4State {
 struct AllocSlot {
     alloc: Retained<ProtocolObject<dyn MTL4CommandAllocator>>,
     /// 0 = free; else completion value that must land before reuse.
+    /// Set only when the CB is actually committed (not while merely recording).
     busy_until: u64,
     /// Bytes allocated inside this slot's `SLOT_TLAB_BYTES` partition (reset on acquire).
     slot_tlab_off: usize,
@@ -164,6 +171,12 @@ pub(crate) struct Mtl4Queue {
     alloc_cursor: usize,
     /// Active allocator ring index while encoding (`begin_unified` .. end/abort); drives TLAB partition.
     active_slot: Option<usize>,
+    /// Slot reserved by `begin_unified` until `commit` / `abort_encode` (survives `end_encode`).
+    pending_slot: Option<usize>,
+    /// Completion mark for the open recording; applied as `busy_until` only at `commit`.
+    pending_completion: Option<u64>,
+    /// Encoder from the open begin (for orphan abort when the submitter skips `abort_encode`).
+    pending_enc: *mut c_void,
     tlab: Retained<ProtocolObject<dyn MTLBuffer>>,
     /// Dedicated residency set containing `tlab`, attached to the MTL4 command queue.
     #[allow(dead_code)]
@@ -265,6 +278,9 @@ impl Mtl4Queue {
             allocators,
             alloc_cursor: 0,
             active_slot: None,
+            pending_slot: None,
+            pending_completion: None,
+            pending_enc: std::ptr::null_mut(),
             tlab,
             tlab_set,
             completion_event,
@@ -300,6 +316,36 @@ impl Mtl4Queue {
         }
     }
 
+    /// Drop an uncommitted recording left by an early-return path that skipped `abort_encode`.
+    fn abort_orphan_recording(&mut self) {
+        let Some(idx) = self.pending_slot.take() else {
+            self.pending_completion = None;
+            self.active_slot = None;
+            self.pending_enc = std::ptr::null_mut();
+            return;
+        };
+        let _mark = self.pending_completion.take();
+        let enc = std::mem::replace(&mut self.pending_enc, std::ptr::null_mut());
+        self.active_slot = None;
+        if !enc.is_null() {
+            // SAFETY: encoder retained from begin_unified; end without commit.
+            unsafe {
+                bm_mtl4_enc_end(enc);
+                bm_mtl4_release(enc);
+                bm_mtl4_cb_end(self.cb_raw);
+            }
+        } else {
+            // end_encode already closed the CB; only the allocator reservation remains.
+        }
+        let slot = &mut self.allocators[idx];
+        debug_assert_eq!(slot.busy_until, 0);
+        unsafe {
+            bm_mtl4_allocator_reset(Retained::as_ptr(&slot.alloc) as *mut c_void);
+        }
+        slot.slot_tlab_off = 0;
+        slot.transient_set.removeAllAllocations();
+    }
+
     /// Returns the ring index of a free allocator (reset only after prior GPU use landed).
     fn acquire_allocator_index(&mut self) -> Option<usize> {
         self.reclaim_allocators();
@@ -316,7 +362,14 @@ impl Mtl4Queue {
             .filter(|s| s.busy_until != 0)
             .map(|s| s.busy_until)
             .min()?;
+        // Bounded wait: commit-feedback CPU-signals completion even on GPU Timeout; a hard
+        // spin here previously hung the title thread when a mark never landed.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
         while self.completion_event.signaledValue() < target {
+            if std::time::Instant::now() >= deadline {
+                // Fail closed so the caller falls back to Metal 3 instead of wedging forever.
+                return None;
+            }
             std::thread::yield_now();
         }
         self.reclaim_allocators();
@@ -397,11 +450,16 @@ impl Mtl4Queue {
 
     /// Begin a recording session; returns `(completion_value, encoder_raw, args_raw)`.
     pub(crate) fn begin_unified(&mut self) -> Option<(u64, *mut c_void, *mut c_void)> {
+        // Early-return paths in the submitter may skip `abort_encode`; reclaim before reuse.
+        if self.pending_slot.is_some() || self.active_slot.is_some() {
+            self.abort_orphan_recording();
+        }
         let idx = self.acquire_allocator_index()?;
         // Slot is idle (`completion_event >= busy_until`); exclusive TLAB partition is free.
         self.allocators[idx].slot_tlab_off = 0;
         self.allocators[idx].transient_set.removeAllAllocations();
         self.active_slot = Some(idx);
+        self.pending_slot = Some(idx);
         let alloc_ptr = Retained::as_ptr(&self.allocators[idx].alloc) as *mut c_void;
         // SAFETY: cb/alloc live for this queue.
         unsafe {
@@ -413,11 +471,16 @@ impl Mtl4Queue {
                 bm_mtl4_cb_end(self.cb_raw);
             }
             self.active_slot = None;
+            self.pending_slot = None;
+            self.pending_completion = None;
+            self.pending_enc = std::ptr::null_mut();
             return None;
         }
         self.completion_value = self.completion_value.saturating_add(1);
         let mark = self.completion_value;
-        self.allocators[idx].busy_until = mark;
+        // Defer busy_until until `commit` so an uncommitted/error path cannot exhaust the ring.
+        self.pending_completion = Some(mark);
+        self.pending_enc = enc;
         Some((mark, enc, self.args_raw))
     }
 
@@ -429,6 +492,9 @@ impl Mtl4Queue {
     }
 
     pub(crate) fn end_encode(&mut self, enc: *mut c_void) {
+        if !self.pending_enc.is_null() && self.pending_enc == enc {
+            self.pending_enc = std::ptr::null_mut();
+        }
         // SAFETY: encoder from begin_unified; selectors from MTL4 headers.
         unsafe {
             bm_mtl4_enc_end(enc);
@@ -436,37 +502,57 @@ impl Mtl4Queue {
             bm_mtl4_cb_end(self.cb_raw);
         }
         self.active_slot = None;
+        // pending_slot / pending_completion survive until commit or abort.
     }
 
     /// Drop an in-flight encode without committing (Metal 3 fallback). Frees the allocator slot.
     pub(crate) fn abort_encode(&mut self, enc: *mut c_void, completion_mark: u64) {
         self.end_encode(enc);
-        if let Some(slot) = self
-            .allocators
-            .iter_mut()
-            .find(|s| s.busy_until == completion_mark)
-        {
-            // SAFETY: CB ended without commit; GPU never read this allocator.
-            unsafe {
-                bm_mtl4_allocator_reset(Retained::as_ptr(&slot.alloc) as *mut c_void);
-            }
-            slot.busy_until = 0;
-            slot.slot_tlab_off = 0;
-            slot.transient_set.removeAllAllocations();
+        let slot_idx = self.pending_slot.take();
+        let pending = self.pending_completion.take();
+        debug_assert_eq!(pending, Some(completion_mark));
+        let Some(idx) = slot_idx else {
+            return;
+        };
+        let slot = &mut self.allocators[idx];
+        // SAFETY: CB ended without commit; GPU never read this allocator.
+        unsafe {
+            bm_mtl4_allocator_reset(Retained::as_ptr(&slot.alloc) as *mut c_void);
         }
+        slot.busy_until = 0;
+        slot.slot_tlab_off = 0;
+        slot.transient_set.removeAllAllocations();
+        let _ = completion_mark;
     }
 
     pub(crate) fn commit(&mut self) {
-        // SAFETY: CB ended; selector from MTL4CommandQueue.h.
-        unsafe {
-            bm_mtl4_commit(self.queue_raw, self.cb_raw);
+        let mark = self.pending_completion.take();
+        let slot_idx = self.pending_slot.take();
+        if let (Some(idx), Some(m)) = (slot_idx, mark) {
+            self.allocators[idx].busy_until = m;
+            // SAFETY: CB ended; feedback CPU-signals completion even on GPU Timeout so the
+            // allocator ring cannot wedge when queue-level signalEvent is skipped.
+            unsafe {
+                bm_mtl4_commit_with_completion(
+                    self.queue_raw,
+                    self.cb_raw,
+                    as_void(&*self.completion_event),
+                    m,
+                );
+            }
+        } else {
+            // SAFETY: CB ended; selector from MTL4CommandQueue.h.
+            unsafe {
+                bm_mtl4_commit(self.queue_raw, self.cb_raw);
+            }
         }
     }
 
-    /// Commit then signal the completion event (after prior GPU work on this queue).
+    /// Commit then GPU-signal the completion event (feedback also CPU-signals on finish/error).
     pub(crate) fn end_and_commit(&mut self, enc: *mut c_void, completion_mark: u64) {
         self.end_encode(enc);
         self.commit();
+        // Belt-and-suspenders with Metal 3 interop: GPU signal after prior work on this queue.
         self.signal_event(&self.completion_event, completion_mark);
     }
 
@@ -1030,5 +1116,57 @@ mod tests {
         }
         let bytes = unsafe { std::slice::from_raw_parts(out.contents().as_ptr().cast::<u8>(), N) };
         assert!(bytes.iter().all(|&b| b == 0x21), "got {:?}", &bytes[..8]);
+    }
+
+    #[test]
+    fn mtl4_orphan_begin_without_commit_does_not_exhaust_allocator_ring() {
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        // Simulate submitter early-return: begin + end_encode, never commit/abort.
+        // Previously busy_until was set at begin and never signaled → ring wedge / Timeout cascade.
+        for _ in 0..(ALLOCATOR_RING * 2 + 4) {
+            let (mark, enc, _args) = m4.begin_unified().expect("begin must not hang on orphans");
+            assert!(mark > 0);
+            m4.end_encode(enc);
+            // Deliberately skip commit + abort — next begin must reclaim the orphan.
+            assert!(
+                m4.allocators.iter().all(|s| s.busy_until == 0),
+                "uncommitted recording must not mark allocators busy"
+            );
+        }
+        // A real commit after orphan storms must still complete.
+        let (mark, enc, _args) = m4.begin_unified().expect("begin after orphans");
+        m4.end_and_commit(enc, mark);
+        wait_mark(&m4, mark);
+        assert!(m4.completion_event.signaledValue() >= mark);
+    }
+
+    #[test]
+    fn mtl4_commit_feedback_advances_completion_without_gpu_signal() {
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        let (mark, enc, _args) = m4.begin_unified().expect("begin");
+        m4.end_encode(enc);
+        // commit() alone (no queue signalEvent) must still land the mark via feedback.
+        m4.commit();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while m4.completion_event.signaledValue() < mark {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "commit feedback must CPU-signal completion_event mark={mark}"
+            );
+            std::thread::yield_now();
+        }
+        m4.reclaim_allocators();
+        assert!(
+            m4.allocators.iter().all(|s| s.busy_until == 0),
+            "allocator slot must reclaim after feedback"
+        );
     }
 }

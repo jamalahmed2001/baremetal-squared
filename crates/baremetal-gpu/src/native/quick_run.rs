@@ -360,13 +360,39 @@ impl<B: DescriptorBackend> NativeHost<B> {
             bits[word_idx] |= 1u64 << (index & 63);
         }
         let has_tables = addresses.is_some() || strides.is_some();
+        // Skip volatile table stores when the destination dwords already match (common on
+        // repeated Cached remirrors and already-zeroed Nothing slots).
+        let write_addresses = |pages: &Pages<B>, index: usize, address: &[u32; 8]| {
+            let at = 8 * index;
+            // SAFETY: address tables allocate 8 dwords per heap slot.
+            let same = unsafe {
+                std::slice::from_raw_parts(pages.ptr().cast::<u32>().add(at), 8) == address.as_slice()
+            };
+            if !same {
+                pages.write_at(at, address);
+            }
+        };
+        let write_strides = |pages: &Pages<B>, index: usize, stride: u32, image: u32| {
+            let nviews = baremetal_shader::emit::HEAP_VIEWS as usize;
+            if index >= nviews {
+                return;
+            }
+            // SAFETY: stride table is `HEAP_VIEWS` stride dwords then `HEAP_VIEWS` image dwords.
+            let same = unsafe {
+                let base = pages.ptr().cast::<u32>();
+                base.add(index).read() == stride && base.add(nviews + index).read() == image
+            };
+            if !same {
+                Self::write_stride_words(pages, index, stride, image);
+            }
+        };
         let tables = |index, kind| {
             let (address, stride) = self.quick_table_words(index, kind, views);
             if let Some(pages) = &*addresses {
-                pages.write_at(8 * index, &address);
+                write_addresses(pages, index, &address);
             }
             if let Some(pages) = &*strides {
-                Self::write_stride_words(pages, index, stride, 0);
+                write_strides(pages, index, stride, 0);
             }
         };
         let mut pool = None;
@@ -396,8 +422,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if self.trace_mirrors {
                         self.observe_cached_record(c, record);
                     }
-                    let mut st = (*c.stamp).clone();
-                    st.memory = memory;
+                    // Field-wise copy with the current memory generation (avoids clone-then-mutate).
+                    let st = MirrorStamp {
+                        memory,
+                        epoch: c.stamp.epoch.clone(),
+                        payload: c.stamp.payload,
+                        record: c.stamp.record,
+                        flags: c.stamp.flags,
+                    };
                     let clean = !mirrored.replace_with_prev_pred(index, st, |s| s.quick_buffer());
                     if clean && take_slot_view_bit(&mut slot_views, index) {
                         aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
@@ -413,10 +445,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     };
                     clear_bit(&mut cleared_zero, index);
                     if let Some(pages) = &*addresses {
-                        pages.write_at(8 * index, &c.address);
+                        write_addresses(pages, index, &c.address);
                     }
                     if let Some(pages) = &*strides {
-                        Self::write_stride_words(pages, index, c.stride, c.image_word);
+                        write_strides(pages, index, c.stride, c.image_word);
                     }
                     if c.has_aux {
                         let a = aux.get_or_insert_with(|| AuxViews::borrow(heap));
@@ -552,6 +584,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if record[..4] != view_tag
                         || !(self.cache_mirrors && self.mirror_cache.borrow().contains_key(&record)) =>
                 {
+                    // No Metal clear_entry here (matches mirror_quick_with); skip table stores when already_zeroed.
                     let before = if FAST == 2 && verify_foreign {
                         Some(Self::quick_slot_words(
                             index,
@@ -579,19 +612,29 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
                     }
                     let zero_nothing = matches!(reason, Nothing::Empty | Nothing::Foreign);
+                    // Prior non-view pending, or the cleared_zero bit, proves address/stride
+                    // tables (and Metal arg words) are already zero — skip redundant stores.
                     let already_zeroed = previous.is_none()
                         && zero_nothing
-                        && prev_pending.is_some_and(|(old_record, ..)| old_record[..4] != view_tag);
-                    if !already_zeroed && has_tables {
-                        tables(index, kind);
-                    }
-                    let no_aux = slot_views
-                        .get(index >> 6)
-                        .is_none_or(|word| word & (1u64 << (index & 63)) == 0);
-                    if zero_nothing && no_aux {
+                        && (prev_pending.is_some_and(|(old_record, ..)| old_record[..4] != view_tag)
+                            || cleared_zero
+                                .get(index >> 6)
+                                .is_some_and(|word| word & (1u64 << (index & 63)) != 0));
+                    if already_zeroed {
+                        // Aux may have been dropped above; keep the cleared_zero bit set.
                         set_slot_view_bit(&mut cleared_zero, index);
                     } else {
-                        clear_bit(&mut cleared_zero, index);
+                        if has_tables {
+                            tables(index, kind);
+                        }
+                        let no_aux = slot_views
+                            .get(index >> 6)
+                            .is_none_or(|word| word & (1u64 << (index & 63)) == 0);
+                        if zero_nothing && no_aux {
+                            set_slot_view_bit(&mut cleared_zero, index);
+                        } else {
+                            clear_bit(&mut cleared_zero, index);
+                        }
                     }
                     if FAST == 2
                         && let Some(before) = before

@@ -618,51 +618,24 @@ pub(super) struct PendingChunkCommit {
     pub(super) committed: Option<std::sync::Arc<std::sync::OnceLock<frame_time::GpuSubmission>>>,
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-pub(super) fn encode_and_commit_chunk(
+/// Encodes `passes[range]` onto `cb` (compute / render / blit), including consecutive blit merging.
+#[allow(clippy::too_many_arguments)]
+fn encode_piece_passes<'p>(
     shared: &WorkerShared<'_>,
     ctx: &mut crate::encode_parallel::EncodeContext,
-    queue_id: usize,
-    queue_event: &ProtocolObject<dyn MTLSharedEvent>,
-    passes: &[Pass<'_, Metal>],
+    cb: &ProtocolObject<dyn MTLCommandBuffer>,
+    passes: &[Pass<'p, Metal>],
     plans: &[Option<compute_hazards::PlannedPass<'_, '_>>],
     ambient_passes: &[Option<ambient::PreparedAmbient>],
-    job: (
-        usize,
-        u64,
-        crate::encode_parallel::SendObj<dyn MTLCommandBuffer>,
-        std::ops::Range<usize>,
-        u64,
-        u64,
-        Vec<(crate::encode_parallel::SendObj<dyn MTLSharedEvent>, u64)>,
-        Vec<(crate::encode_parallel::SendObj<dyn MTLSharedEvent>, u64)>,
-        usize,
-        Option<crate::encode_parallel::SendObj<dyn MTLFence>>,
-    ),
-    commit_queue: &crate::encode_parallel::ReorderCommitQueue<PendingChunkCommit>,
-) -> (Vec<usize>, Option<String>) {
-    let (chunk_idx, serial, cb_obj, range, wait_seq, signal_seq, waits, signals, signal_count, pre_fence) = job;
-    let cb = &*cb_obj.0;
-    for (ev, raw) in &waits {
-        cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev.0), *raw);
-    }
-    if wait_seq > 0 {
-        cb.encodeWaitForEvent_value(ProtocolObject::from_ref(queue_event), wait_seq);
-    }
-    let local_fence_pool = RefCell::new(std::mem::take(&mut ctx.fence_pool));
-    let pre_fence = pre_fence.map(crate::encode_parallel::SendObj::into_inner);
-    let order = shared.set_on_queue.then(|| {
-        Order::new(shared.dev, shared.fence_on_barrier)
-            .with_fence_pool(&local_fence_pool)
-            .with_pre_fence(pre_fence)
-    });
-    let order_ref = order.as_ref();
-
+    range: &std::ops::Range<usize>,
+    order_ref: Ordering<'_>,
+) -> (Vec<usize>, Option<String>, Vec<BlitOp<'p, Metal>>) {
     let mut refused = Vec::new();
     let mut first_error: Option<String> = None;
     let mut refused_fills: Vec<BlitOp<'_, Metal>> = Vec::new();
     let mut wave = compute_barriers::WaveState::default();
     let mut folded_clears: Vec<&RenderPass<'_, Metal>> = Vec::new();
+    let merge_blits = merge_blits_enabled();
     let mut n = range.start;
     while n < range.end {
         if folded_clears.is_empty()
@@ -706,15 +679,54 @@ pub(super) fn encode_and_commit_chunk(
                     }
                 }
                 let drop_color_store = opt_cb_stores_enabled()
-                    && adjacent_clear_kills_color_store(rp, passes.get(n + consumed).filter(|_| n + consumed < range.end));
-                encode_render_worker(shared, ctx, cb, rp, &fc, &merged_tail, drop_color_store, order_ref)
+                    && adjacent_clear_kills_color_store(
+                        rp,
+                        passes.get(n + consumed).filter(|_| n + consumed < range.end),
+                    );
+                encode_render_worker(
+                    shared,
+                    ctx,
+                    cb,
+                    rp,
+                    &fc,
+                    &merged_tail,
+                    drop_color_store,
+                    order_ref,
+                )
             }
             Pass::Blit(ops) => {
                 if let Some(Some(prep)) = ambient_passes.get(n) {
                     prep.encode(cb, order_ref)
                 } else {
+                    let merge_end =
+                        blit_merge_run_end_ambient(passes, ambient_passes, n, range.end, merge_blits);
+                    consumed = merge_end - n;
+                    for i in n + 1..merge_end {
+                        compute_barriers::order_before_pass(order_ref, &passes[i], &mut wave);
+                    }
                     let _encode = Timer::counted(Metric::EncBlit, Metric::PassesBlit);
-                    encode_blit_core(shared.dev, cb, ops, order_ref, None, |_, _, _, _| {}, |_| {})
+                    if consumed == 1 {
+                        encode_blit_core(
+                            shared.dev,
+                            cb,
+                            ops,
+                            order_ref,
+                            None,
+                            |_, _, _, _| {},
+                            |_| {},
+                        )
+                    } else {
+                        let merged = collect_blit_ops(passes, n, merge_end);
+                        encode_blit_core(
+                            shared.dev,
+                            cb,
+                            &merged,
+                            order_ref,
+                            None,
+                            |_, _, _, _| {},
+                            |_| {},
+                        )
+                    }
                 }
             }
             _ => unreachable!("only Compute/Render/Blit routed to parallel workers"),
@@ -726,24 +738,71 @@ pub(super) fn encode_and_commit_chunk(
             wave.has_render = false;
         }
         if let Err(e) = encoded {
-            if let Pass::Blit(ops) = pass {
-                for op in ops {
-                    if let BlitOp::Fill { dst, len, value } = op {
-                        refused_fills.push(BlitOp::Fill {
-                            dst: *dst,
-                            len: *len,
-                            value: *value,
-                        });
+            for i in n..n + consumed {
+                if let Pass::Blit(ops) = &passes[i] {
+                    for op in ops {
+                        if let BlitOp::Fill { dst, len, value } = op {
+                            refused_fills.push(BlitOp::Fill {
+                                dst: *dst,
+                                len: *len,
+                                value: *value,
+                            });
+                        }
                     }
                 }
+                refused.push(i);
             }
-            refused.push(n);
             if first_error.is_none() {
                 first_error = Some(e);
             }
         }
         n += consumed;
     }
+    (refused, first_error, refused_fills)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(super) fn encode_and_commit_chunk(
+    shared: &WorkerShared<'_>,
+    ctx: &mut crate::encode_parallel::EncodeContext,
+    queue_id: usize,
+    queue_event: &ProtocolObject<dyn MTLSharedEvent>,
+    passes: &[Pass<'_, Metal>],
+    plans: &[Option<compute_hazards::PlannedPass<'_, '_>>],
+    ambient_passes: &[Option<ambient::PreparedAmbient>],
+    job: (
+        usize,
+        u64,
+        crate::encode_parallel::SendObj<dyn MTLCommandBuffer>,
+        std::ops::Range<usize>,
+        u64,
+        u64,
+        Vec<(crate::encode_parallel::SendObj<dyn MTLSharedEvent>, u64)>,
+        Vec<(crate::encode_parallel::SendObj<dyn MTLSharedEvent>, u64)>,
+        usize,
+        Option<crate::encode_parallel::SendObj<dyn MTLFence>>,
+    ),
+    commit_queue: &crate::encode_parallel::ReorderCommitQueue<PendingChunkCommit>,
+) -> (Vec<usize>, Option<String>) {
+    let (chunk_idx, serial, cb_obj, range, wait_seq, signal_seq, waits, signals, signal_count, pre_fence) = job;
+    let cb = &*cb_obj.0;
+    for (ev, raw) in &waits {
+        cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev.0), *raw);
+    }
+    if wait_seq > 0 {
+        cb.encodeWaitForEvent_value(ProtocolObject::from_ref(queue_event), wait_seq);
+    }
+    let local_fence_pool = RefCell::new(std::mem::take(&mut ctx.fence_pool));
+    let pre_fence = pre_fence.map(crate::encode_parallel::SendObj::into_inner);
+    let order = shared.set_on_queue.then(|| {
+        Order::new(shared.dev, shared.fence_on_barrier)
+            .with_fence_pool(&local_fence_pool)
+            .with_pre_fence(pre_fence)
+    });
+    let order_ref = order.as_ref();
+
+    let (refused, first_error, mut refused_fills) =
+        encode_piece_passes(shared, ctx, cb, passes, plans, ambient_passes, &range, order_ref);
 
     let held = !refused_fills.is_empty()
         && encode_blit_core(shared.dev, cb, &refused_fills, order_ref, None, |_, _, _, _| {}, |_| {}).is_err();
@@ -1503,6 +1562,180 @@ fn merge_render_passes_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_MERGE_RENDER_PASSES").as_deref() == Ok("1"))
 }
 
+/// `BAREMETAL_MERGE_BLITS` (default ON unless `"0"`): consecutive non-ambient `Pass::Blit`s share
+/// one `MTLBlitCommandEncoder` instead of opening/closing an encoder per pass.
+fn merge_blits_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_MERGE_BLITS").as_deref() != Ok("0"))
+}
+
+#[inline]
+fn is_prepared_ambient(ambient_passes: &[Option<ambient::PreparedAmbient>], n: usize) -> bool {
+    matches!(ambient_passes.get(n), Some(Some(_)))
+}
+
+/// Exclusive end of a consecutive non-ambient `Pass::Blit` run starting at `start`.
+/// `ambient[i] == true` marks a prepared ambient slot that breaks the run (must not be merged).
+fn blit_merge_run_end(
+    passes: &[Pass<'_, Metal>],
+    ambient: &[bool],
+    start: usize,
+    range_end: usize,
+    merge_enabled: bool,
+) -> usize {
+    if !merge_enabled || start >= range_end {
+        return (start + 1).min(range_end);
+    }
+    let mut end = start + 1;
+    while end < range_end {
+        if ambient.get(end).copied().unwrap_or(false) {
+            break;
+        }
+        if matches!(&passes[end], Pass::Blit(_)) {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+fn blit_merge_run_end_ambient(
+    passes: &[Pass<'_, Metal>],
+    ambient_passes: &[Option<ambient::PreparedAmbient>],
+    start: usize,
+    range_end: usize,
+    merge_enabled: bool,
+) -> usize {
+    if !merge_enabled || start >= range_end {
+        return (start + 1).min(range_end);
+    }
+    let mut end = start + 1;
+    while end < range_end {
+        if is_prepared_ambient(ambient_passes, end) {
+            break;
+        }
+        if matches!(&passes[end], Pass::Blit(_)) {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+fn copy_blit_op<'a>(op: &BlitOp<'a, Metal>) -> BlitOp<'a, Metal> {
+    match op {
+        BlitOp::Copy { src, dst, len } => BlitOp::Copy {
+            src: *src,
+            dst: *dst,
+            len: *len,
+        },
+        BlitOp::Fill { dst, len, value } => BlitOp::Fill {
+            dst: *dst,
+            len: *len,
+            value: *value,
+        },
+        BlitOp::CopyTexture {
+            src,
+            src_mip,
+            src_slice,
+            src_origin,
+            size,
+            dst,
+            dst_mip,
+            dst_slice,
+            dst_origin,
+        } => BlitOp::CopyTexture {
+            src,
+            src_mip: *src_mip,
+            src_slice: *src_slice,
+            src_origin: *src_origin,
+            size: *size,
+            dst,
+            dst_mip: *dst_mip,
+            dst_slice: *dst_slice,
+            dst_origin: *dst_origin,
+        },
+        BlitOp::CopyBufferToTexture {
+            src,
+            len,
+            row_pitch,
+            slice_pitch,
+            size,
+            dst,
+            dst_mip,
+            dst_slice,
+            dst_origin,
+        } => BlitOp::CopyBufferToTexture {
+            src: *src,
+            len: *len,
+            row_pitch: *row_pitch,
+            slice_pitch: *slice_pitch,
+            size: *size,
+            dst,
+            dst_mip: *dst_mip,
+            dst_slice: *dst_slice,
+            dst_origin: *dst_origin,
+        },
+        BlitOp::CopyTextureToBuffer {
+            src,
+            src_mip,
+            src_slice,
+            src_origin,
+            size,
+            dst,
+            len,
+            row_pitch,
+            slice_pitch,
+        } => BlitOp::CopyTextureToBuffer {
+            src,
+            src_mip: *src_mip,
+            src_slice: *src_slice,
+            src_origin: *src_origin,
+            size: *size,
+            dst: *dst,
+            len: *len,
+            row_pitch: *row_pitch,
+            slice_pitch: *slice_pitch,
+        },
+        BlitOp::CopyDepthPlane {
+            texture,
+            color,
+            mip,
+            stencil,
+            to_texture,
+            size,
+            row_pitch,
+        } => BlitOp::CopyDepthPlane {
+            texture,
+            color,
+            mip: *mip,
+            stencil: *stencil,
+            to_texture: *to_texture,
+            size: *size,
+            row_pitch: *row_pitch,
+        },
+    }
+}
+
+fn collect_blit_ops<'a>(
+    passes: &[Pass<'a, Metal>],
+    start: usize,
+    end: usize,
+) -> Vec<BlitOp<'a, Metal>> {
+    let mut out = Vec::new();
+    for pass in &passes[start..end] {
+        if let Pass::Blit(ops) = pass {
+            out.reserve(ops.len());
+            for op in ops {
+                out.push(copy_blit_op(op));
+            }
+        }
+    }
+    out
+}
+
 fn opt_cb_stores_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("BAREMETAL_OPT_CB_STORES").as_deref() == Ok("1"))
@@ -1853,6 +2086,92 @@ fn encode_render_worker(
     }
     e.end();
     Ok(())
+}
+
+#[cfg(test)]
+mod blit_merge_tests {
+    use super::{blit_merge_run_end, collect_blit_ops, copy_blit_op, Buffer, Metal};
+    use baremetal_backend::backend::ComputeBackend as _;
+    use baremetal_backend::resources::{BlitOp, Pass};
+
+    fn empty_blit<'a>() -> Pass<'a, Metal> {
+        Pass::Blit(Vec::new())
+    }
+
+    fn fill_blit<'a>(dst: (&'a Buffer, *const u8), len: usize, value: u8) -> Pass<'a, Metal> {
+        Pass::Blit(vec![BlitOp::Fill { dst, len, value }])
+    }
+
+    #[test]
+    fn consecutive_blits_merge_when_enabled_and_split_when_disabled() {
+        // Three consecutive Blit passes: merged run covers all three; unmerged covers one.
+        let passes = [empty_blit(), empty_blit(), empty_blit()];
+        let ambient = [false, false, false];
+        assert_eq!(
+            blit_merge_run_end(&passes, &ambient, 0, passes.len(), true),
+            3,
+            "merge ON collapses consecutive Blits into one encoder run"
+        );
+        assert_eq!(
+            blit_merge_run_end(&passes, &ambient, 0, passes.len(), false),
+            1,
+            "merge OFF encodes one Blit pass per encoder"
+        );
+        assert_eq!(blit_merge_run_end(&passes, &ambient, 1, passes.len(), true), 3);
+        assert_eq!(blit_merge_run_end(&passes, &ambient, 2, passes.len(), true), 3);
+    }
+
+    #[test]
+    fn ambient_blit_slot_breaks_merge_run() {
+        let passes = [empty_blit(), empty_blit(), empty_blit(), empty_blit()];
+        // Index 2 is a prepared ambient slot (breaks merge); indices 0..2 merge, then stop.
+        let ambient = [false, false, true, false];
+        assert_eq!(
+            blit_merge_run_end(&passes, &ambient, 0, passes.len(), true),
+            2,
+            "prepared ambient at index 2 must break the merge run"
+        );
+        // Starting after the ambient slot, remaining Blits merge again.
+        assert_eq!(blit_merge_run_end(&passes, &ambient, 3, passes.len(), true), 4);
+    }
+
+    #[test]
+    fn non_blit_pass_breaks_merge_and_collect_preserves_ops() {
+        let Ok(m) = Metal::new() else { return };
+        let (buf, ptr) = m.host_buffer(64).unwrap();
+        let blit0 = fill_blit((&buf, ptr), 16, 0xAB);
+        let blit1 = fill_blit((&buf, ptr), 8, 0xCD);
+        let render = Pass::Render(baremetal_backend::resources::RenderPass {
+            color: Vec::new(),
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        });
+        let blit2 = fill_blit((&buf, ptr), 4, 0xEF);
+        let passes = [blit0, blit1, render, blit2];
+        let ambient = [false; 4];
+        assert_eq!(
+            blit_merge_run_end(&passes, &ambient, 0, passes.len(), true),
+            2,
+            "Render pass must break consecutive Blit merging"
+        );
+        let merged = collect_blit_ops(&passes, 0, 2);
+        assert_eq!(merged.len(), 2);
+        match (&merged[0], &merged[1]) {
+            (
+                BlitOp::Fill {
+                    len: 16, value: 0xAB, ..
+                },
+                BlitOp::Fill {
+                    len: 8, value: 0xCD, ..
+                },
+            ) => {}
+            _ => panic!("collect_blit_ops must preserve Fill ops across the merged run"),
+        }
+        let _ = copy_blit_op(&merged[0]);
+    }
 }
 
 #[cfg(test)]

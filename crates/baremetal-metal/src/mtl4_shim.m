@@ -192,6 +192,39 @@ void bm_mtl4_commit(void *mtl4_queue, void *command_buffer) {
     }
 }
 
+// Commit with a feedback handler that CPU-advances `shared_event` to `value` when the
+// workload finishes — success *or* GPU error/timeout. Queue-level `signalEvent` alone is
+// skipped when a CB hits kIOGPUCommandBufferCallbackErrorTimeout, which wedged the
+// allocator ring (busy_until never landed) and cascaded into further Timeouts.
+void bm_mtl4_commit_with_completion(
+    void *mtl4_queue,
+    void *command_buffer,
+    void *shared_event,
+    uint64_t value
+) {
+    if (mtl4_queue == NULL || command_buffer == NULL) {
+        return;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4CommandQueue> q = (__bridge id<MTL4CommandQueue>)mtl4_queue;
+        id<MTL4CommandBuffer> cb = (__bridge id<MTL4CommandBuffer>)command_buffer;
+        id<MTL4CommandBuffer> bufs[1] = { cb };
+        if (shared_event == NULL || value == 0) {
+            [q commit:bufs count:1];
+            return;
+        }
+        id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)shared_event;
+        MTL4CommitOptions *opts = [MTL4CommitOptions new];
+        [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+            (void)feedback;
+            if (ev.signaledValue < value) {
+                ev.signaledValue = value;
+            }
+        }];
+        [q commit:bufs count:1 options:opts];
+    }
+}
+
 void bm_mtl4_enc_end(void *encoder) {
     if (encoder == NULL) {
         return;
@@ -343,6 +376,9 @@ void bm_mtl4_cb_end(void *cb) { (void)cb; }
 void bm_mtl4_cb_use_residency_set(void *cb, void *s) { (void)cb; (void)s; }
 void *bm_mtl4_cb_compute_encoder(void *cb) { (void)cb; return NULL; }
 void bm_mtl4_commit(void *q, void *cb) { (void)q; (void)cb; }
+void bm_mtl4_commit_with_completion(void *q, void *cb, void *ev, uint64_t v) {
+    (void)q; (void)cb; (void)ev; (void)v;
+}
 void bm_mtl4_enc_end(void *e) { (void)e; }
 void bm_mtl4_enc_set_pipeline(void *e, void *p) { (void)e; (void)p; }
 void bm_mtl4_enc_set_argument_table(void *e, void *t) { (void)e; (void)t; }
