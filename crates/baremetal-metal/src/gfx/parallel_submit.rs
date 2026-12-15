@@ -662,21 +662,23 @@ pub(super) fn encode_and_commit_chunk(
     let mut first_error: Option<String> = None;
     let mut refused_fills: Vec<BlitOp<'_, Metal>> = Vec::new();
     let mut wave_has_render = false;
-    let mut folded_clear: Option<&RenderPass<'_, Metal>> = None;
+    let mut folded_clears: Vec<&RenderPass<'_, Metal>> = Vec::new();
     let mut n = range.start;
     while n < range.end {
-        let pass = &passes[n];
-        if let Pass::Render(clear) = pass
+        if folded_clears.is_empty()
             && clear_fold_enabled()
-            && n + 1 < range.end
-            && let Pass::Render(next) = &passes[n + 1]
-            && render_clear_folds_into(clear, next)
+            && let Some((fold_start, target_idx)) = plan_multi_clear_fold(passes, n, range.end)
+            && fold_start == n
         {
-            compute_barriers::order_before_pass(order_ref, pass, &mut wave_has_render);
-            folded_clear = Some(clear);
-            n += 1;
-            continue;
+            for i in n..target_idx {
+                compute_barriers::order_before_pass(order_ref, &passes[i], &mut wave_has_render);
+                if let Pass::Render(c) = &passes[i] {
+                    folded_clears.push(c);
+                }
+            }
+            n = target_idx;
         }
+        let pass = &passes[n];
         compute_barriers::order_before_pass(order_ref, pass, &mut wave_has_render);
         let mut consumed = 1usize;
         let encoded = match pass {
@@ -689,7 +691,7 @@ pub(super) fn encode_and_commit_chunk(
             }
             Pass::Render(rp) => {
                 let _encode = Timer::counted(Metric::EncRender, Metric::PassesRender);
-                let fc = folded_clear.take();
+                let fc = std::mem::take(&mut folded_clears);
                 let mut merged_tail: Vec<&RenderPass<'_, Metal>> = Vec::new();
                 if merge_render_passes_enabled() && !rp.draws.is_empty() {
                     while n + consumed < range.end {
@@ -705,7 +707,7 @@ pub(super) fn encode_and_commit_chunk(
                 }
                 let drop_color_store = opt_cb_stores_enabled()
                     && adjacent_clear_kills_color_store(rp, passes.get(n + consumed).filter(|_| n + consumed < range.end));
-                encode_render_worker(shared, ctx, cb, rp, fc, &merged_tail, drop_color_store, order_ref)
+                encode_render_worker(shared, ctx, cb, rp, &fc, &merged_tail, drop_color_store, order_ref)
             }
             Pass::Blit(ops) => {
                 if let Some(Some(prep)) = ambient_passes.get(n) {
@@ -1536,9 +1538,21 @@ fn tex_ptr(t: &Texture) -> *const ProtocolObject<dyn MTLTexture> {
     Retained::as_ptr(&t.tex)
 }
 
-fn render_clear_folds_into(clear: &RenderPass<'_, Metal>, next: &RenderPass<'_, Metal>) -> bool {
+#[inline]
+fn is_clear_only_render(rp: &RenderPass<'_, Metal>) -> bool {
+    if !rp.draws.is_empty() {
+        return false;
+    }
+    let any_color = rp.color.iter().any(|c| c.clear.is_some());
+    let any_depth = rp
+        .depth
+        .as_ref()
+        .is_some_and(|d| d.clear.is_some() || d.clear_stencil.is_some());
+    any_color || any_depth
+}
+
+fn clear_fold_compatible(clear: &RenderPass<'_, Metal>, next: &RenderPass<'_, Metal>) -> bool {
     if !clear.draws.is_empty()
-        || next.draws.is_empty()
         || next.barrier_before
         || (clear.color.is_empty() && clear.depth.is_none())
     {
@@ -1573,6 +1587,61 @@ fn render_clear_folds_into(clear: &RenderPass<'_, Metal>, next: &RenderPass<'_, 
         (Some(_), None) => false,
     };
     colors_ok && depth_ok
+}
+
+fn plan_multi_clear_fold(
+    passes: &[Pass<'_, Metal>],
+    n: usize,
+    end: usize,
+) -> Option<(usize, usize)> {
+    plan_multi_clear_fold_inner(passes, n, end, true)
+}
+
+fn plan_multi_clear_fold_inner(
+    passes: &[Pass<'_, Metal>],
+    n: usize,
+    end: usize,
+    require_target_draws: bool,
+) -> Option<(usize, usize)> {
+    if n >= end {
+        return None;
+    }
+    let Pass::Render(c0) = &passes[n] else {
+        return None;
+    };
+    if !is_clear_only_render(c0) {
+        return None;
+    }
+    let mut m = n + 1;
+    while m < end {
+        match &passes[m] {
+            Pass::Render(ck) if is_clear_only_render(ck) && !ck.barrier_before => m += 1,
+            _ => break,
+        }
+    }
+    let Pass::Render(target) = passes.get(m)? else {
+        return None;
+    };
+    if m >= end || target.barrier_before {
+        return None;
+    }
+    if require_target_draws {
+        if target.draws.is_empty() {
+            return None;
+        }
+    } else if is_clear_only_render(target) {
+        return None;
+    }
+    for start in n..m {
+        let ok = (start..m).all(|i| match &passes[i] {
+            Pass::Render(c) => clear_fold_compatible(c, target),
+            _ => false,
+        });
+        if ok {
+            return Some((start, m));
+        }
+    }
+    None
 }
 
 fn can_merge_render_passes(first: &RenderPass<'_, Metal>, next: &RenderPass<'_, Metal>) -> bool {
@@ -1637,18 +1706,57 @@ fn apply_folded_clear(
     }
 }
 
+fn folded_depth_stencil_values(
+    clears: &[&RenderPass<'_, Metal>],
+    next: &RenderPass<'_, Metal>,
+) -> (Option<f32>, Option<u8>) {
+    let mut depth = None;
+    let mut stencil = None;
+    for clear in clears {
+        if let (Some(cd), Some(nd)) = (&clear.depth, &next.depth)
+            && tex_ptr(cd.texture) == tex_ptr(nd.texture)
+        {
+            if let Some(v) = cd.clear {
+                depth = Some(v);
+            }
+            if let Some(v) = cd.clear_stencil {
+                stencil = Some(v);
+            }
+        }
+    }
+    (depth, stencil)
+}
+
+fn folded_color_clear_values(
+    clears: &[&RenderPass<'_, Metal>],
+    next: &RenderPass<'_, Metal>,
+) -> Vec<Option<[f64; 4]>> {
+    let mut out = vec![None; next.color.len()];
+    for clear in clears {
+        for c in &clear.color {
+            let Some(v) = c.clear else { continue };
+            for (i, n) in next.color.iter().enumerate() {
+                if tex_ptr(n.texture) == tex_ptr(c.texture) {
+                    out[i] = Some(v);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn encode_render_worker(
     shared: &WorkerShared<'_>,
     ctx: &mut crate::encode_parallel::EncodeContext,
     cb: &ProtocolObject<dyn MTLCommandBuffer>,
     rp: &RenderPass<'_, Metal>,
-    folded_clear: Option<&RenderPass<'_, Metal>>,
+    folded_clears: &[&RenderPass<'_, Metal>],
     merged_tail: &[&RenderPass<'_, Metal>],
     drop_color_store: bool,
     order: Ordering<'_>,
 ) -> Result<(), String> {
     if elide_noop_render_pass_enabled()
-        && folded_clear.is_none()
+        && folded_clears.is_empty()
         && merged_tail.is_empty()
         && is_noop_empty_render_pass(
             rp.draws.len(),
@@ -1665,7 +1773,7 @@ fn encode_render_worker(
     let Some((desc, rt_size, targetless)) = prepare_render_pass_desc(shared.dev, rp, false)? else {
         return Ok(());
     };
-    if let Some(clear) = folded_clear {
+    for clear in folded_clears {
         apply_folded_clear(&desc, clear, rp);
     }
     if drop_color_store && !rp.color.is_empty() {
@@ -1978,6 +2086,248 @@ mod clear_color_tests {
         // SAFETY: `buf` is 64 bytes of shared memory read after GPU fence completion.
         let pixels = unsafe { std::slice::from_raw_parts(ptr.cast::<u32>(), 16) };
         assert_eq!(pixels, &[u32::MAX; 16], "R32_UINT +inf clear must saturate to u32::MAX on AGX");
+    }
+}
+
+#[cfg(test)]
+mod multi_clear_fold_tests {
+    use super::*;
+    use baremetal_backend::resources::{
+        ColorTarget, DepthTarget, Format, Pass, RenderPass, TextureDesc,
+    };
+
+    fn rt_tex(m: &Metal) -> Texture {
+        let mut d = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        d.render_target = true;
+        m.create_texture(&d).unwrap()
+    }
+
+    fn depth_tex(m: &Metal) -> Texture {
+        let mut d = TextureDesc::d2(Format::D32Float, 4, 4);
+        d.render_target = true;
+        m.create_texture(&d).unwrap()
+    }
+
+    fn depth_stencil_tex(m: &Metal) -> Texture {
+        let mut d = TextureDesc::d2(Format::D32FloatS8, 4, 4);
+        d.render_target = true;
+        m.create_texture(&d).unwrap()
+    }
+
+    fn clear_color<'a>(tex: &'a Texture, v: [f64; 4]) -> RenderPass<'a, Metal> {
+        RenderPass {
+            color: vec![ColorTarget {
+                texture: tex,
+                clear: Some(v),
+            }],
+            depth: None,
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    fn clear_depth<'a>(tex: &'a Texture, v: f32) -> RenderPass<'a, Metal> {
+        RenderPass {
+            color: Vec::new(),
+            depth: Some(DepthTarget {
+                texture: tex,
+                clear: Some(v),
+                clear_stencil: None,
+            }),
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    fn clear_stencil<'a>(tex: &'a Texture, v: u8) -> RenderPass<'a, Metal> {
+        RenderPass {
+            color: Vec::new(),
+            depth: Some(DepthTarget {
+                texture: tex,
+                clear: None,
+                clear_stencil: Some(v),
+            }),
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    fn draw_gbuffer<'a>(
+        rt0: &'a Texture,
+        rt1: &'a Texture,
+        depth: &'a Texture,
+    ) -> RenderPass<'a, Metal> {
+        RenderPass {
+            color: vec![
+                ColorTarget {
+                    texture: rt0,
+                    clear: None,
+                },
+                ColorTarget {
+                    texture: rt1,
+                    clear: None,
+                },
+            ],
+            depth: Some(DepthTarget {
+                texture: depth,
+                clear: None,
+                clear_stencil: None,
+            }),
+            draws: Vec::new(),
+            barrier_before: false,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    #[test]
+    fn three_clears_fold_into_gbuffer_draw() {
+        let Ok(m) = Metal::new() else { return };
+        let rt0 = rt_tex(&m);
+        let rt1 = rt_tex(&m);
+        let depth = depth_tex(&m);
+        let c0 = clear_color(&rt0, [0.0, 0.0, 0.0, 0.0]);
+        let c1 = clear_color(&rt1, [1.0, 0.0, 0.0, 1.0]);
+        let cd = clear_depth(&depth, 1.0);
+        let draw = draw_gbuffer(&rt0, &rt1, &depth);
+        let passes = [
+            Pass::Render(c0),
+            Pass::Render(c1),
+            Pass::Render(cd),
+            Pass::Render(draw),
+        ];
+        assert_eq!(
+            plan_multi_clear_fold_inner(&passes, 0, passes.len(), false),
+            Some((0, 3)),
+            "Clear(RT0)+Clear(RT1)+Clear(Depth) must fold into Render(RT0,RT1,Depth)"
+        );
+        let clears: Vec<&RenderPass<'_, Metal>> = passes[..3]
+            .iter()
+            .map(|p| match p {
+                Pass::Render(rp) => rp,
+                _ => unreachable!(),
+            })
+            .collect();
+        let Pass::Render(target) = &passes[3] else {
+            unreachable!()
+        };
+        assert!(clears.iter().all(|c| clear_fold_compatible(c, target)));
+        let colors = folded_color_clear_values(&clears, target);
+        assert_eq!(colors[0], Some([0.0, 0.0, 0.0, 0.0]));
+        assert_eq!(colors[1], Some([1.0, 0.0, 0.0, 1.0]));
+        assert_eq!(folded_depth_stencil_values(&clears, target), (Some(1.0), None));
+    }
+
+    #[test]
+    fn maximal_suffix_keeps_unrelated_clear_standalone() {
+        let Ok(m) = Metal::new() else { return };
+        let other = rt_tex(&m);
+        let rt0 = rt_tex(&m);
+        let rt1 = rt_tex(&m);
+        let depth = depth_tex(&m);
+        let c_other = clear_color(&other, [0.5, 0.5, 0.5, 1.0]);
+        let c0 = clear_color(&rt0, [0.0, 0.0, 0.0, 0.0]);
+        let cd = clear_depth(&depth, 0.0);
+        let draw = draw_gbuffer(&rt0, &rt1, &depth);
+        let passes = [
+            Pass::Render(c_other),
+            Pass::Render(c0),
+            Pass::Render(cd),
+            Pass::Render(draw),
+        ];
+        assert_eq!(
+            plan_multi_clear_fold_inner(&passes, 0, passes.len(), false),
+            Some((1, 3))
+        );
+        assert_eq!(
+            plan_multi_clear_fold_inner(&passes, 1, passes.len(), false),
+            Some((1, 3))
+        );
+        let Pass::Render(target) = &passes[3] else {
+            unreachable!()
+        };
+        let Pass::Render(other_rp) = &passes[0] else {
+            unreachable!()
+        };
+        assert!(!clear_fold_compatible(other_rp, target));
+    }
+
+    #[test]
+    fn separate_depth_and_stencil_clears_combine() {
+        let Ok(m) = Metal::new() else { return };
+        let rt0 = rt_tex(&m);
+        let rt1 = rt_tex(&m);
+        let ds = depth_stencil_tex(&m);
+        let cd = clear_depth(&ds, 1.0);
+        let cs = clear_stencil(&ds, 0);
+        let draw = draw_gbuffer(&rt0, &rt1, &ds);
+        let passes = [Pass::Render(cd), Pass::Render(cs), Pass::Render(draw)];
+        assert_eq!(
+            plan_multi_clear_fold_inner(&passes, 0, passes.len(), false),
+            Some((0, 2))
+        );
+        let clears: Vec<&RenderPass<'_, Metal>> = passes[..2]
+            .iter()
+            .map(|p| match p {
+                Pass::Render(rp) => rp,
+                _ => unreachable!(),
+            })
+            .collect();
+        let Pass::Render(target) = &passes[2] else {
+            unreachable!()
+        };
+        assert_eq!(
+            folded_depth_stencil_values(&clears, target),
+            (Some(1.0), Some(0))
+        );
+        let cd_a = clear_depth(&ds, 1.0);
+        let cd_b = clear_depth(&ds, 0.25);
+        assert_eq!(
+            folded_depth_stencil_values(&[&cd_a, &cd_b], target),
+            (Some(0.25), None)
+        );
+    }
+
+    #[test]
+    fn barrier_before_blocks_folding() {
+        let Ok(m) = Metal::new() else { return };
+        let rt0 = rt_tex(&m);
+        let rt1 = rt_tex(&m);
+        let depth = depth_tex(&m);
+        let c0 = clear_color(&rt0, [0.0, 0.0, 0.0, 0.0]);
+        let mut c1 = clear_color(&rt1, [1.0, 0.0, 0.0, 1.0]);
+        c1.barrier_before = true;
+        let cd = clear_depth(&depth, 1.0);
+        let draw = draw_gbuffer(&rt0, &rt1, &depth);
+        let passes_mid = [
+            Pass::Render(c0),
+            Pass::Render(c1),
+            Pass::Render(cd),
+            Pass::Render(draw),
+        ];
+        assert_eq!(
+            plan_multi_clear_fold_inner(&passes_mid, 0, passes_mid.len(), false),
+            None
+        );
+        let c0b = clear_color(&rt0, [0.0, 0.0, 0.0, 0.0]);
+        let cdb = clear_depth(&depth, 1.0);
+        let mut draw_barred = draw_gbuffer(&rt0, &rt1, &depth);
+        draw_barred.barrier_before = true;
+        let passes_draw = [
+            Pass::Render(c0b),
+            Pass::Render(cdb),
+            Pass::Render(draw_barred),
+        ];
+        assert_eq!(
+            plan_multi_clear_fold_inner(&passes_draw, 0, passes_draw.len(), false),
+            None
+        );
     }
 }
 

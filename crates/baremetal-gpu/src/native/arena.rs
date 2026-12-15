@@ -426,7 +426,8 @@ impl<B: GraphicsBackend> PrepArena<B> {
 }
 
 /// Number of persistent worker slabs for parallel prep (`BAREMETAL_PARALLEL_PREP`).
-pub(super) const PARALLEL_PREP_WORKERS: usize = 4;
+/// Matches `textures::SYNC_THREADS` (6-way helper partitioning).
+pub(super) const PARALLEL_PREP_WORKERS: usize = 6;
 
 /// Flat buffers for one parallel-prep worker part. Cleared with `.clear()` retaining capacity.
 #[derive(Default)]
