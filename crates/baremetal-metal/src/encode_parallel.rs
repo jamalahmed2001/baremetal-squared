@@ -1066,6 +1066,7 @@ mod tests {
                     buffer_only: true,
                     unbounded_buffers: false,
                     va_aliases: false,
+                    reads_typed_buffers: false,
                     ..HeapAccess::default()
                 },
                 root_heap_views: None,
@@ -1683,6 +1684,7 @@ mod tests {
                 buffer_only: true,
                 unbounded_buffers: false,
                 va_aliases: false,
+                reads_typed_buffers: false,
                 ..HeapAccess::default()
             },
             root_heap_views: None,

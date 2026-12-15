@@ -2159,13 +2159,13 @@ mod near_field_filter_tests {
     }
 
     #[test]
-    fn player_anchor_static_cap_picks_walls_near_lucia() {
+    fn player_anchor_static_cap_picks_walls_near_player() {
         let mut instances = Vec::with_capacity(70);
         let mut is_dynamic = Vec::with_capacity(70);
-        // One hero dynamic at Lucia.
+        // One hero dynamic at player anchor.
         instances.push(live(1, 1000.0, 0.0, 0.0));
         is_dynamic.push(true);
-        // 50 city statics at origin + 19 room walls near Lucia.
+        // 50 distant statics at origin + 19 room walls near player anchor.
         for i in 0..50u64 {
             instances.push(live(100 + i, 0.0, 0.0, 0.0));
             is_dynamic.push(false);
@@ -2187,7 +2187,7 @@ mod near_field_filter_tests {
         assert_eq!(static_kept.len(), 8);
         assert!(
             static_kept.iter().all(|&i| i >= 51),
-            "static_cap with player anchor must pick room walls near Lucia, got {static_kept:?}"
+            "static_cap with player anchor must pick room walls near player, got {static_kept:?}"
         );
     }
 
@@ -2205,7 +2205,7 @@ mod near_field_filter_tests {
     fn static_cap_zero_with_dynamic_cap_keeps_closest_dynamics_to_player_anchor() {
         let mut instances = Vec::with_capacity(15);
         let mut is_dynamic = Vec::with_capacity(15);
-        // 3 dynamics near Lucia + 7 far city dynamics.
+        // 3 dynamics near player anchor + 7 distant dynamics.
         for i in 0..3u64 {
             instances.push(live(i + 1, 1000.0 + i as f32, 0.0, 0.0));
             is_dynamic.push(true);

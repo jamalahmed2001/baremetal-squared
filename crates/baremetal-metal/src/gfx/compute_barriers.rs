@@ -52,10 +52,10 @@ pub(super) fn resource_barriers_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_COMPUTE_RESOURCE_BARRIERS").as_deref() != Ok("0"))
 }
 
-/// No typed-buffer flag on `HeapAccess`/`Pipeline`; `!buffer_only` is the sound proxy.
+/// Exact typed-buffer flag (`srt54558 #211`); image-only sampling does not need texture L1 flush.
 #[inline]
 pub(super) fn dispatch_reads_textures_or_typed(d: &Dispatch<'_, Metal>) -> bool {
-    !d.heap_access.buffer_only
+    d.heap_access.reads_typed_buffers
 }
 
 /// Buffers only when (!owed tex write && !next wave needs tex/typed inval); else full.
@@ -276,12 +276,34 @@ mod tests {
     }
 
     #[test]
+    fn wave_narrow_image_only_next_reads_narrows_to_buffers() {
+        // Buffer-only write wave → next image-only (`!reads_typed_buffers`) → Buffers.
+        assert_eq!(
+            wave_narrow_scope(BarrierBefore::Title, false, false),
+            MTLBarrierScope::Buffers
+        );
+        assert_eq!(
+            wave_narrow_scope(BarrierBefore::Required, false, false),
+            MTLBarrierScope::Buffers
+        );
+    }
+
+    #[test]
+    fn wave_narrow_typed_buffer_next_reads_keeps_full() {
+        let full = MTLBarrierScope::Buffers | MTLBarrierScope::Textures;
+        // Buffer-only write wave → next reads typed buffers → full.
+        assert_eq!(wave_narrow_scope(BarrierBefore::Title, false, true), full);
+        assert_eq!(wave_narrow_scope(BarrierBefore::TitleBuffers, false, true), full);
+    }
+
+    #[test]
     fn wave_narrow_texture_writing_wave_emits_buffers_and_textures() {
         let full = MTLBarrierScope::Buffers | MTLBarrierScope::Textures;
-        // Owed texture write since the last Textures barrier → keep full scope.
+        // Owed texture write since the last Textures barrier → keep full scope for ANY next.
         assert_eq!(wave_narrow_scope(BarrierBefore::Title, true, false), full);
         assert_eq!(wave_narrow_scope(BarrierBefore::Required, true, false), full);
-        // Upcoming wave may read textures/typed buffers → keep full scope (even for TitleBuffers,
+        assert_eq!(wave_narrow_scope(BarrierBefore::Required, true, true), full);
+        // Upcoming wave may read typed buffers → keep full scope (even for TitleBuffers,
         // because AGX caches D3D12 typed buffers in texture L1: srt54558 #211).
         assert_eq!(wave_narrow_scope(BarrierBefore::Title, false, true), full);
         assert_eq!(wave_narrow_scope(BarrierBefore::TitleBuffers, false, true), full);

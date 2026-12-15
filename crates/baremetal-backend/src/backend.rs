@@ -109,6 +109,8 @@ pub struct HeapAccess<'a> {
     pub buffer_only: bool,
     /// This compute stage may write to a texture (texture/typed UAV or unproved handle).
     pub writes_textures: bool,
+    /// Typed-buffer reads need AGX texture-L1 invalidation (`srt54558 #211`); fail-closed `true`.
+    pub reads_typed_buffers: bool,
     /// Whether any unbounded stage in `all_stages` may access buffer descriptors (false for
     /// texture-only bindless reads, allowing sound buffer RAW hazard elision).
     pub unbounded_buffers: bool,
@@ -133,6 +135,7 @@ impl Default for HeapAccess<'_> {
             guest_descriptors: false,
             buffer_only: false,
             writes_textures: true,
+            reads_typed_buffers: true,
             unbounded_buffers: true,
             va_aliases: true,
             untracked_resources: false,

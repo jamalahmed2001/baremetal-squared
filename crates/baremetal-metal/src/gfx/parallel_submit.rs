@@ -1946,6 +1946,7 @@ mod tests {
                 buffer_only: true,
                 writes_textures: false,
                 untracked_resources: false,
+                reads_typed_buffers: false,
                 ..HeapAccess::default()
             },
             root_heap_views: None,

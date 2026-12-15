@@ -1588,6 +1588,7 @@ mod tests {
                 ranges_complete: true,
                 guest_descriptors: false,
                 buffer_only: true,
+                reads_typed_buffers: false,
                 ..HeapAccess::default()
             },
             root_heap_views: Some(Vec::new()),
@@ -1909,6 +1910,7 @@ mod tests {
                 writes_textures: false,
                 unbounded_buffers: false,
                 va_aliases: false,
+                reads_typed_buffers: false,
                 ..HeapAccess::default()
             },
             root_heap_views: Some(Vec::new()),
@@ -2015,6 +2017,7 @@ mod tests {
                 writes_textures: false,
                 unbounded_buffers: false,
                 va_aliases: true,
+                reads_typed_buffers: false,
                 ..HeapAccess::default()
             },
             root_heap_views: Option::None,
@@ -2469,6 +2472,7 @@ mod tests {
                 ranges_complete: true,
                 guest_descriptors: false,
                 buffer_only: true,
+                reads_typed_buffers: false,
                 ..HeapAccess::default()
             },
             root_heap_views: Option::None,
@@ -2562,6 +2566,7 @@ mod tests {
                 guest_descriptors: false,
                 buffer_only: false,
                 writes_textures: false,
+                reads_typed_buffers: false, // image SRV only; no typed-buffer ops
                 unbounded_buffers: false,
                 va_aliases: false,
                 untracked_resources: false,
@@ -2778,6 +2783,7 @@ mod tests {
                 guest_descriptors: false,
                 buffer_only: true,
                 writes_textures: false,
+                reads_typed_buffers: false,
                 unbounded_buffers: false,
                 va_aliases: false,
                 untracked_resources: false,
@@ -2803,6 +2809,7 @@ mod tests {
                 guest_descriptors: false,
                 buffer_only: true,
                 writes_textures: false,
+                reads_typed_buffers: false,
                 unbounded_buffers: false,
                 va_aliases: false,
                 untracked_resources: false,
@@ -2845,6 +2852,7 @@ mod tests {
                 guest_descriptors: false,
                 buffer_only: true,
                 writes_textures: false,
+                reads_typed_buffers: false,
                 unbounded_buffers: false,
                 va_aliases: false,
                 untracked_resources: false,
@@ -2870,6 +2878,7 @@ mod tests {
                 guest_descriptors: false,
                 buffer_only: true,
                 writes_textures: false,
+                reads_typed_buffers: false,
                 unbounded_buffers: false,
                 va_aliases: false,
                 untracked_resources: false,
@@ -2911,6 +2920,7 @@ mod tests {
                 guest_descriptors: false,
                 buffer_only: true,
                 writes_textures: false,
+                reads_typed_buffers: false,
                 unbounded_buffers: false,
                 va_aliases: false,
                 untracked_resources: true,
@@ -2936,6 +2946,7 @@ mod tests {
                 guest_descriptors: false,
                 buffer_only: true,
                 writes_textures: false,
+                reads_typed_buffers: false,
                 unbounded_buffers: false,
                 va_aliases: false,
                 untracked_resources: false,
@@ -2996,6 +3007,7 @@ mod tests {
                 guest_descriptors: false,
                 buffer_only: false,
                 writes_textures: false,
+                reads_typed_buffers: true,
                 unbounded_buffers: false,
                 va_aliases: false,
                 untracked_resources: false,
@@ -3088,6 +3100,7 @@ mod tests {
                 guest_descriptors: false,
                 buffer_only,
                 writes_textures: false,
+                reads_typed_buffers: !buffer_only,
                 ..HeapAccess::default()
             },
             root_heap_views: Option::None,
@@ -3204,6 +3217,7 @@ mod tests {
                 guest_descriptors: false,
                 buffer_only: false,
                 writes_textures: false,
+                reads_typed_buffers: true,
                 unbounded_buffers: false,
                 va_aliases: false,
                 untracked_resources: false,
@@ -3343,6 +3357,7 @@ mod tests {
                 guest_descriptors: false,
                 buffer_only: true,
                 writes_textures: false,
+                reads_typed_buffers: false,
                 untracked_resources: false,
                 unbounded_buffers: false,
                 va_aliases: false,
@@ -3434,6 +3449,7 @@ mod tests {
                 buffer_only: true,
                 writes_textures: false,
                 untracked_resources: false,
+                reads_typed_buffers: false,
                 ..HeapAccess::default()
             },
             root_heap_views: Option::None,
@@ -3459,6 +3475,93 @@ mod tests {
         assert!(
             planned_wide.resource_barriers[1].is_none(),
             ">16 unique buffers must fall back to memoryBarrierWithScope"
+        );
+    }
+
+    #[test]
+    fn wave_narrow_uses_reads_typed_buffers_not_buffer_only() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use crate::gfx::compute_barriers::{dispatch_reads_textures_or_typed, wave_narrow_scope};
+        use baremetal_backend::resources::{HeapKind, ResourceBackend};
+        use objc2_metal::MTLBarrierScope;
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 8).unwrap();
+        let (pool, base) = metal.host_buffer(4096).unwrap();
+        metal.write_buffer(&heap, 0, &pool, base, 64);
+        let r_write = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let r_read = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: false,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let mk = |pipe, ranges, buffer_only, reads_typed| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: false,
+                buffer_only,
+                writes_textures: false,
+                reads_typed_buffers: reads_typed,
+                unbounded_buffers: false,
+                va_aliases: false,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before: None,
+        };
+        let full = MTLBarrierScope::Buffers | MTLBarrierScope::Textures;
+
+        // Image-only next (`buffer_only: false, reads_typed_buffers: false`) → Buffers.
+        let image_only = mk(&p2, &r_read, false, false);
+        assert!(!dispatch_reads_textures_or_typed(&image_only));
+        assert_eq!(
+            wave_narrow_scope(BarrierBefore::Title, false, dispatch_reads_textures_or_typed(&image_only)),
+            MTLBarrierScope::Buffers
+        );
+
+        // Typed-buffer next → full.
+        let typed = mk(&p2, &r_read, false, true);
+        assert!(dispatch_reads_textures_or_typed(&typed));
+        assert_eq!(
+            wave_narrow_scope(BarrierBefore::Title, false, dispatch_reads_textures_or_typed(&typed)),
+            full
+        );
+
+        // Texture-writing previous wave → full regardless of next.
+        let _prev = mk(&p1, &r_write, true, false);
+        assert_eq!(
+            wave_narrow_scope(BarrierBefore::Title, true, dispatch_reads_textures_or_typed(&image_only)),
+            full
+        );
+        assert_eq!(
+            wave_narrow_scope(BarrierBefore::Title, true, dispatch_reads_textures_or_typed(&typed)),
+            full
         );
     }
 
