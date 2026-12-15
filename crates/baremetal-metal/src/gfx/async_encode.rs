@@ -142,9 +142,9 @@ struct OwnedDraw {
 }
 
 struct OwnedRenderPass {
-    color: Vec<OwnedColorTarget>,
+    color: SliceRange,
     depth: Option<OwnedDepthTarget>,
-    draws: Vec<OwnedDraw>,
+    draws: SliceRange,
     barrier_before: bool,
     discard_color_mask: u8,
     discard_depth: bool,
@@ -206,9 +206,9 @@ enum OwnedBlitOp {
 }
 
 enum OwnedPass {
-    Compute(Vec<OwnedDispatch>),
+    Compute(SliceRange),
     Render(OwnedRenderPass),
-    Blit(Vec<OwnedBlitOp>),
+    Blit(SliceRange),
     Ambient,
 }
 
@@ -227,9 +227,260 @@ struct OwnedPassBundle {
     root_bytes: Vec<u8>,
     buf_indices: Vec<u32>,
     vb_slab: Vec<(usize, u32, usize)>,
+    dispatches: Vec<OwnedDispatch>,
+    colors: Vec<OwnedColorTarget>,
+    draws: Vec<OwnedDraw>,
+    blit_ops: Vec<OwnedBlitOp>,
     passes: Vec<OwnedPass>,
     plans: Vec<Option<OwnedPlan>>,
     ambient_passes: Vec<Option<ambient::PreparedAmbient>>,
+}
+
+/// Worker-thread scratch: reuses `RootArgs` / `resources` / `vbs` / pass Vec allocations across jobs.
+struct RebuildScratch {
+    roots: Vec<Vec<u8>>,
+    resources: Vec<Vec<*const Buffer>>,
+    vbs: Vec<Vec<(usize, *const Buffer, *const u8)>>,
+    /// `(capacity, ptr)` of forgotten empty `Vec<T>` allocations (T size stable across lifetimes).
+    color_raw: Vec<(usize, *mut u8)>,
+    draw_raw: Vec<(usize, *mut u8)>,
+    blit_raw: Vec<(usize, *mut u8)>,
+    dispatch_raw: Vec<(usize, *mut u8)>,
+}
+
+impl RebuildScratch {
+    fn new() -> Self {
+        Self {
+            roots: Vec::new(),
+            resources: Vec::new(),
+            vbs: Vec::new(),
+            color_raw: Vec::new(),
+            draw_raw: Vec::new(),
+            blit_raw: Vec::new(),
+            dispatch_raw: Vec::new(),
+        }
+    }
+
+    fn take_root(&mut self, bytes: &[u8]) -> RootArgs {
+        let mut v = self.roots.pop().unwrap_or_default();
+        v.clear();
+        v.extend_from_slice(bytes);
+        RootArgs(v)
+    }
+
+    fn give_root(&mut self, root: RootArgs) {
+        let mut v = root.0;
+        v.clear();
+        self.roots.push(v);
+    }
+
+    fn fill_resources<'a>(
+        &mut self,
+        buffers: &'a [Buffer],
+        indices: &[u32],
+    ) -> Vec<&'a Buffer> {
+        let mut raw = self.resources.pop().unwrap_or_default();
+        raw.clear();
+        raw.reserve(indices.len());
+        for &i in indices {
+            raw.push(&buffers[i as usize] as *const Buffer);
+        }
+        // SAFETY: each pointer is `&buffers[i]` valid for `'a`; Vec layout matches.
+        unsafe { std::mem::transmute::<Vec<*const Buffer>, Vec<&'a Buffer>>(raw) }
+    }
+
+    fn give_resources<'a>(&mut self, mut v: Vec<&'a Buffer>) {
+        v.clear();
+        // SAFETY: empty Vec; erase lifetime so the allocation can be reused next job.
+        self.resources
+            .push(unsafe { std::mem::transmute::<Vec<&'a Buffer>, Vec<*const Buffer>>(v) });
+    }
+
+    fn fill_vbs<'a>(
+        &mut self,
+        buffers: &'a [Buffer],
+        entries: &[(usize, u32, usize)],
+    ) -> Vec<(usize, &'a Buffer, *const u8)> {
+        let mut raw = self.vbs.pop().unwrap_or_default();
+        raw.clear();
+        raw.reserve(entries.len());
+        for &(slot, i, ptr) in entries {
+            raw.push((slot, &buffers[i as usize] as *const Buffer, ptr as *const u8));
+        }
+        // SAFETY: buffer pointers are `&buffers[i]` valid for `'a`.
+        unsafe {
+            std::mem::transmute::<
+                Vec<(usize, *const Buffer, *const u8)>,
+                Vec<(usize, &'a Buffer, *const u8)>,
+            >(raw)
+        }
+    }
+
+    fn give_vbs<'a>(&mut self, mut v: Vec<(usize, &'a Buffer, *const u8)>) {
+        v.clear();
+        self.vbs.push(unsafe {
+            std::mem::transmute::<
+                Vec<(usize, &'a Buffer, *const u8)>,
+                Vec<(usize, *const Buffer, *const u8)>,
+            >(v)
+        });
+    }
+
+    fn take_color_vec<'a>(&mut self) -> Vec<ColorTarget<'a, Metal>> {
+        match self.color_raw.pop() {
+            Some((0, _)) | None => Vec::new(),
+            // SAFETY: ptr/cap from give_color_vec; ColorTarget layout is lifetime-invariant.
+            Some((cap, ptr)) => unsafe {
+                Vec::from_raw_parts(ptr as *mut ColorTarget<'a, Metal>, 0, cap)
+            },
+        }
+    }
+
+    fn give_color_vec<'a>(&mut self, mut v: Vec<ColorTarget<'a, Metal>>) {
+        v.clear();
+        let cap = v.capacity();
+        let ptr = v.as_mut_ptr() as *mut u8;
+        std::mem::forget(v);
+        self.color_raw.push((cap, ptr));
+    }
+
+    fn take_draw_vec<'a>(&mut self) -> Vec<Draw<'a, Metal>> {
+        match self.draw_raw.pop() {
+            Some((0, _)) | None => Vec::new(),
+            Some((cap, ptr)) => unsafe { Vec::from_raw_parts(ptr as *mut Draw<'a, Metal>, 0, cap) },
+        }
+    }
+
+    fn give_draw_vec<'a>(&mut self, mut v: Vec<Draw<'a, Metal>>) {
+        for d in v.drain(..) {
+            self.give_root(d.root);
+            if let Some(r) = d.fragment_root {
+                self.give_root(r);
+            }
+            if let Some(r) = d.object_root {
+                self.give_root(r);
+            }
+            self.give_resources(d.resources);
+            self.give_vbs(d.vertex_buffers);
+        }
+        let cap = v.capacity();
+        let ptr = v.as_mut_ptr() as *mut u8;
+        std::mem::forget(v);
+        self.draw_raw.push((cap, ptr));
+    }
+
+    fn take_blit_vec<'a>(&mut self) -> Vec<BlitOp<'a, Metal>> {
+        match self.blit_raw.pop() {
+            Some((0, _)) | None => Vec::new(),
+            Some((cap, ptr)) => unsafe {
+                Vec::from_raw_parts(ptr as *mut BlitOp<'a, Metal>, 0, cap)
+            },
+        }
+    }
+
+    fn give_blit_vec<'a>(&mut self, mut v: Vec<BlitOp<'a, Metal>>) {
+        v.clear();
+        let cap = v.capacity();
+        let ptr = v.as_mut_ptr() as *mut u8;
+        std::mem::forget(v);
+        self.blit_raw.push((cap, ptr));
+    }
+
+    fn take_dispatch_list<'a>(&mut self) -> Vec<Dispatch<'a, Metal>> {
+        match self.dispatch_raw.pop() {
+            Some((0, _)) | None => Vec::new(),
+            Some((cap, ptr)) => unsafe {
+                Vec::from_raw_parts(ptr as *mut Dispatch<'a, Metal>, 0, cap)
+            },
+        }
+    }
+
+    fn give_dispatch_list<'a>(&mut self, mut v: Vec<Dispatch<'a, Metal>>) {
+        for d in v.drain(..) {
+            self.give_root(d.root);
+            self.give_resources(d.resources);
+        }
+        let cap = v.capacity();
+        let ptr = v.as_mut_ptr() as *mut u8;
+        std::mem::forget(v);
+        self.dispatch_raw.push((cap, ptr));
+    }
+
+    fn reclaim_compute<'a>(&mut self, storage: &mut Vec<Vec<Dispatch<'a, Metal>>>) {
+        for list in storage.drain(..) {
+            self.give_dispatch_list(list);
+        }
+    }
+
+    fn reclaim_passes<'a>(&mut self, passes: &mut Vec<Pass<'a, Metal>>) {
+        for pass in passes.drain(..) {
+            match pass {
+                Pass::Compute(_) => {}
+                Pass::Render(rp) => {
+                    self.give_color_vec(rp.color);
+                    self.give_draw_vec(rp.draws);
+                }
+                Pass::Blit(ops) => self.give_blit_vec(ops),
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Drop for RebuildScratch {
+    fn drop(&mut self) {
+        // Reconstruct forgotten empty Vecs so their heap allocations are freed.
+        for (cap, ptr) in self.color_raw.drain(..) {
+            if cap > 0 {
+                // SAFETY: ptr/cap from give_color_vec; empty so element lifetime is irrelevant.
+                unsafe {
+                    drop(Vec::from_raw_parts(
+                        ptr as *mut ColorTarget<'static, Metal>,
+                        0,
+                        cap,
+                    ));
+                }
+            }
+        }
+        for (cap, ptr) in self.draw_raw.drain(..) {
+            if cap > 0 {
+                unsafe {
+                    drop(Vec::from_raw_parts(
+                        ptr as *mut Draw<'static, Metal>,
+                        0,
+                        cap,
+                    ));
+                }
+            }
+        }
+        for (cap, ptr) in self.blit_raw.drain(..) {
+            if cap > 0 {
+                unsafe {
+                    drop(Vec::from_raw_parts(
+                        ptr as *mut BlitOp<'static, Metal>,
+                        0,
+                        cap,
+                    ));
+                }
+            }
+        }
+        for (cap, ptr) in self.dispatch_raw.drain(..) {
+            if cap > 0 {
+                unsafe {
+                    drop(Vec::from_raw_parts(
+                        ptr as *mut Dispatch<'static, Metal>,
+                        0,
+                        cap,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+thread_local! {
+    static WORKER_REBUILD: std::cell::RefCell<RebuildScratch> =
+        std::cell::RefCell::new(RebuildScratch::new());
 }
 
 // SAFETY: Every `Buffer`, `Texture`, `Heap`, `Pipeline`, and `RenderPipeline` stored inside
@@ -290,6 +541,10 @@ struct BundleIntern {
     root_bytes: Vec<u8>,
     buf_indices: Vec<u32>,
     vb_slab: Vec<(usize, u32, usize)>,
+    dispatches: Vec<OwnedDispatch>,
+    colors: Vec<OwnedColorTarget>,
+    draws: Vec<OwnedDraw>,
+    blit_ops: Vec<OwnedBlitOp>,
 }
 
 impl BundleIntern {
@@ -308,6 +563,10 @@ impl BundleIntern {
         let mut root_bytes = bundle.root_bytes;
         let mut buf_indices = bundle.buf_indices;
         let mut vb_slab = bundle.vb_slab;
+        let mut dispatches = bundle.dispatches;
+        let mut colors = bundle.colors;
+        let mut draws = bundle.draws;
+        let mut blit_ops = bundle.blit_ops;
         if buffers.capacity() < 64 { buffers.reserve(64 - buffers.len()); }
         if textures.capacity() < 64 { textures.reserve(64 - textures.len()); }
         if heaps.capacity() < 4 { heaps.reserve(4 - heaps.len()); }
@@ -318,6 +577,10 @@ impl BundleIntern {
         let want_bufs = est_cmds.saturating_mul(3);
         if buf_indices.capacity() < want_bufs { buf_indices.reserve(want_bufs - buf_indices.len()); }
         if vb_slab.capacity() < est_cmds { vb_slab.reserve(est_cmds - vb_slab.len()); }
+        if dispatches.capacity() < est_cmds { dispatches.reserve(est_cmds - dispatches.len()); }
+        if draws.capacity() < est_cmds { draws.reserve(est_cmds - draws.len()); }
+        if colors.capacity() < 16 { colors.reserve(16 - colors.len()); }
+        if blit_ops.capacity() < est_cmds { blit_ops.reserve(est_cmds - blit_ops.len()); }
         let intern = Self {
             buf_map: maps.buf_map,
             tex_map: maps.tex_map,
@@ -337,6 +600,10 @@ impl BundleIntern {
             root_bytes,
             buf_indices,
             vb_slab,
+            dispatches,
+            colors,
+            draws,
+            blit_ops,
         };
         (intern, bundle.passes, bundle.plans)
     }
@@ -359,6 +626,10 @@ impl BundleIntern {
             root_bytes: self.root_bytes,
             buf_indices: self.buf_indices,
             vb_slab: self.vb_slab,
+            dispatches: self.dispatches,
+            colors: self.colors,
+            draws: self.draws,
+            blit_ops: self.blit_ops,
             passes,
             plans,
             ambient_passes: Vec::new(),
@@ -511,6 +782,10 @@ impl OwnedPassBundle {
             root_bytes: Vec::new(),
             buf_indices: Vec::new(),
             vb_slab: Vec::new(),
+            dispatches: Vec::new(),
+            colors: Vec::new(),
+            draws: Vec::new(),
+            blit_ops: Vec::new(),
             passes: Vec::new(),
             plans: Vec::new(),
             ambient_passes: Vec::new(),
@@ -526,6 +801,10 @@ impl OwnedPassBundle {
         self.root_bytes.clear();
         self.buf_indices.clear();
         self.vb_slab.clear();
+        self.dispatches.clear();
+        self.colors.clear();
+        self.draws.clear();
+        self.blit_ops.clear();
         self.passes.clear();
         self.plans.clear();
         self.ambient_passes.clear();
@@ -554,9 +833,9 @@ impl OwnedPassBundle {
                 Pass::Compute(dispatches) => {
                     let base_ptr = dispatches.as_ptr() as usize;
                     let stride = std::mem::size_of::<Dispatch<'_, Metal>>();
-                    let mut out = Vec::with_capacity(dispatches.len());
+                    let start = intern.dispatches.len() as u32;
                     for d in *dispatches {
-                        out.push(OwnedDispatch {
+                        let item = OwnedDispatch {
                             pipeline: intern.compute_pipe(d.pipeline),
                             root: intern.push_root(&d.root),
                             resources: intern.push_resources(&d.resources),
@@ -570,7 +849,8 @@ impl OwnedPassBundle {
                             indirect: d.indirect.map(|(b, ptr)| (intern.buf(b), ptr as usize)),
                             count: d.count.map(|(b, ptr, idx)| (intern.buf(b), ptr as usize, idx)),
                             barrier_before: d.barrier_before,
-                        });
+                        };
+                        intern.dispatches.push(item);
                     }
                     let plan = plans[pass_idx].as_ref().map(|p| {
                         let active = p
@@ -586,26 +866,29 @@ impl OwnedPassBundle {
                             buffer_only_synthetic: p.buffer_only_synthetic.clone(),
                         }
                     });
-                    owned_passes.push(OwnedPass::Compute(out));
+                    owned_passes.push(OwnedPass::Compute(SliceRange {
+                        start,
+                        len: dispatches.len() as u32,
+                    }));
                     owned_plans.push(plan);
                 }
                 Pass::Render(rp) => {
-                    let color = rp
-                        .color
-                        .iter()
-                        .map(|c| OwnedColorTarget {
+                    let color_start = intern.colors.len() as u32;
+                    for c in &rp.color {
+                        let item = OwnedColorTarget {
                             texture: intern.tex(c.texture),
                             clear: c.clear,
-                        })
-                        .collect();
+                        };
+                        intern.colors.push(item);
+                    }
                     let depth = rp.depth.as_ref().map(|d| OwnedDepthTarget {
                         texture: intern.tex(d.texture),
                         clear: d.clear,
                         clear_stencil: d.clear_stencil,
                     });
-                    let mut draws = Vec::with_capacity(rp.draws.len());
+                    let draws_start = intern.draws.len() as u32;
                     for d in &rp.draws {
-                        draws.push(OwnedDraw {
+                        let item = OwnedDraw {
                             pipeline: intern.render_pipe(d.pipeline),
                             topology: d.topology,
                             state: d.state.clone(),
@@ -621,12 +904,19 @@ impl OwnedPassBundle {
                             count: d.count.map(|(b, ptr, idx)| (intern.buf(b), ptr as usize, idx)),
                             pre_frag_heap_read: (d.heap_access.all_stages & STAGE_FIRST != 0)
                                 || d.heap_access.ranges.iter().any(|r| !r.fragment && r.start < r.end),
-                        });
+                        };
+                        intern.draws.push(item);
                     }
                     owned_passes.push(OwnedPass::Render(OwnedRenderPass {
-                        color,
+                        color: SliceRange {
+                            start: color_start,
+                            len: rp.color.len() as u32,
+                        },
                         depth,
-                        draws,
+                        draws: SliceRange {
+                            start: draws_start,
+                            len: rp.draws.len() as u32,
+                        },
                         barrier_before: rp.barrier_before,
                         discard_color_mask: rp.discard_color_mask,
                         discard_depth: rp.discard_depth,
@@ -634,9 +924,9 @@ impl OwnedPassBundle {
                     owned_plans.push(None);
                 }
                 Pass::Blit(ops) => {
-                    let mut out = Vec::with_capacity(ops.len());
+                    let start = intern.blit_ops.len() as u32;
                     for op in ops {
-                        out.push(match op {
+                        let item = match op {
                             BlitOp::Copy { src, dst, len } => OwnedBlitOp::Copy {
                                 src: (intern.buf(src.0), src.1 as usize),
                                 dst: (intern.buf(dst.0), dst.1 as usize),
@@ -727,9 +1017,13 @@ impl OwnedPassBundle {
                                 size: *size,
                                 row_pitch: *row_pitch,
                             },
-                        });
+                        };
+                        intern.blit_ops.push(item);
                     }
-                    owned_passes.push(OwnedPass::Blit(out));
+                    owned_passes.push(OwnedPass::Blit(SliceRange {
+                        start,
+                        len: ops.len() as u32,
+                    }));
                     owned_plans.push(None);
                 }
                 Pass::Ambient(_) => {
@@ -744,98 +1038,105 @@ impl OwnedPassBundle {
     }
 
     #[inline]
-    fn root_args(&self, r: ByteRange) -> RootArgs {
+    fn root_slice(&self, r: ByteRange) -> &[u8] {
         let s = r.start as usize;
-        RootArgs(self.root_bytes[s..s + r.len as usize].to_vec())
+        &self.root_bytes[s..s + r.len as usize]
     }
 
     #[inline]
-    fn resources(&self, r: SliceRange) -> Vec<&Buffer> {
+    fn resource_indices(&self, r: SliceRange) -> &[u32] {
         let s = r.start as usize;
-        self.buf_indices[s..s + r.len as usize]
-            .iter()
-            .map(|&i| &self.buffers[i as usize])
-            .collect()
+        &self.buf_indices[s..s + r.len as usize]
     }
 
     #[inline]
-    fn vbs(&self, r: SliceRange) -> Vec<(usize, &Buffer, *const u8)> {
+    fn vb_entries(&self, r: SliceRange) -> &[(usize, u32, usize)] {
         let s = r.start as usize;
-        self.vb_slab[s..s + r.len as usize]
-            .iter()
-            .map(|&(slot, i, ptr)| (slot, &self.buffers[i as usize], ptr as *const u8))
-            .collect()
+        &self.vb_slab[s..s + r.len as usize]
     }
 
-    fn build_compute_storage(&self) -> Vec<Vec<Dispatch<'_, Metal>>> {
-        self.passes
-            .iter()
-            .map(|p| match p {
-                OwnedPass::Compute(ds) => ds
-                    .iter()
-                    .map(|d| Dispatch {
-                        pipeline: &self.compute_pipelines[d.pipeline as usize],
-                        root: self.root_args(d.root),
-                        resources: self.resources(d.resources),
-                        heaps: Heaps {
-                            resource: d.heaps.resource.map(|i| &self.heaps[i as usize]),
-                            sampler: d.heaps.sampler.map(|i| &self.heaps[i as usize]),
-                        },
-                        heap_access: HeapAccess {
-                            buffer_only: d.buffer_only,
-                            writes_textures: d.writes_textures,
-                            reads_typed_buffers: d.reads_typed_buffers,
-                            guest_descriptors: d.guest_descriptors,
-                            ..HeapAccess::default()
-                        },
-                        root_heap_views: None,
-                        groups: d.groups,
-                        threads_per_group: d.threads_per_group,
-                        indirect: d.indirect.map(|(i, p)| (&self.buffers[i as usize], p as *const u8)),
-                        count: d
-                            .count
-                            .map(|(i, p, idx)| (&self.buffers[i as usize], p as *const u8, idx)),
-                        barrier_before: d.barrier_before,
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            })
-            .collect()
+    fn build_compute_storage<'a>(
+        &'a self,
+        scratch: &mut RebuildScratch,
+    ) -> Vec<Vec<Dispatch<'a, Metal>>> {
+        let mut out = Vec::with_capacity(self.passes.len());
+        for p in &self.passes {
+            match p {
+                OwnedPass::Compute(range) => {
+                    let mut list = scratch.take_dispatch_list();
+                    list.reserve(range.len as usize);
+                    let start = range.start as usize;
+                    for d in &self.dispatches[start..start + range.len as usize] {
+                        list.push(Dispatch {
+                            pipeline: &self.compute_pipelines[d.pipeline as usize],
+                            root: scratch.take_root(self.root_slice(d.root)),
+                            resources: scratch
+                                .fill_resources(&self.buffers, self.resource_indices(d.resources)),
+                            heaps: Heaps {
+                                resource: d.heaps.resource.map(|i| &self.heaps[i as usize]),
+                                sampler: d.heaps.sampler.map(|i| &self.heaps[i as usize]),
+                            },
+                            heap_access: HeapAccess {
+                                buffer_only: d.buffer_only,
+                                writes_textures: d.writes_textures,
+                                reads_typed_buffers: d.reads_typed_buffers,
+                                guest_descriptors: d.guest_descriptors,
+                                ..HeapAccess::default()
+                            },
+                            root_heap_views: None,
+                            groups: d.groups,
+                            threads_per_group: d.threads_per_group,
+                            indirect: d
+                                .indirect
+                                .map(|(i, p)| (&self.buffers[i as usize], p as *const u8)),
+                            count: d
+                                .count
+                                .map(|(i, p, idx)| (&self.buffers[i as usize], p as *const u8, idx)),
+                            barrier_before: d.barrier_before,
+                        });
+                    }
+                    out.push(list);
+                }
+                _ => out.push(scratch.take_dispatch_list()),
+            }
+        }
+        out
     }
 
     fn build_passes<'a>(
         &'a self,
         compute_storage: &'a [Vec<Dispatch<'a, Metal>>],
+        scratch: &mut RebuildScratch,
     ) -> Vec<Pass<'a, Metal>> {
-        self.passes
-            .iter()
-            .enumerate()
-            .map(|(idx, p)| match p {
+        let mut out = Vec::with_capacity(self.passes.len());
+        for (idx, p) in self.passes.iter().enumerate() {
+            out.push(match p {
                 OwnedPass::Compute(_) => Pass::Compute(compute_storage[idx].as_slice()),
-                OwnedPass::Render(rp) => Pass::Render(RenderPass {
-                    color: rp
-                        .color
-                        .iter()
-                        .map(|c| ColorTarget {
+                OwnedPass::Render(rp) => {
+                    let mut color = scratch.take_color_vec();
+                    color.reserve(rp.color.len as usize);
+                    let cs = rp.color.start as usize;
+                    for c in &self.colors[cs..cs + rp.color.len as usize] {
+                        color.push(ColorTarget {
                             texture: &self.textures[c.texture as usize],
                             clear: c.clear,
-                        })
-                        .collect(),
-                    depth: rp.depth.as_ref().map(|d| DepthTarget {
-                        texture: &self.textures[d.texture as usize],
-                        clear: d.clear,
-                        clear_stencil: d.clear_stencil,
-                    }),
-                    draws: rp
-                        .draws
-                        .iter()
-                        .map(|d| Draw {
+                        });
+                    }
+                    let mut draws = scratch.take_draw_vec();
+                    draws.reserve(rp.draws.len as usize);
+                    let ds = rp.draws.start as usize;
+                    for d in &self.draws[ds..ds + rp.draws.len as usize] {
+                        draws.push(Draw {
                             pipeline: &self.render_pipelines[d.pipeline as usize],
                             topology: d.topology,
                             state: d.state.clone(),
-                            root: self.root_args(d.root),
-                            fragment_root: d.fragment_root.map(|r| self.root_args(r)),
-                            object_root: d.object_root.map(|r| self.root_args(r)),
+                            root: scratch.take_root(self.root_slice(d.root)),
+                            fragment_root: d
+                                .fragment_root
+                                .map(|r| scratch.take_root(self.root_slice(r))),
+                            object_root: d
+                                .object_root
+                                .map(|r| scratch.take_root(self.root_slice(r))),
                             heaps: Heaps {
                                 resource: d.heaps.resource.map(|i| &self.heaps[i as usize]),
                                 sampler: d.heaps.sampler.map(|i| &self.heaps[i as usize]),
@@ -844,25 +1145,41 @@ impl OwnedPassBundle {
                                 all_stages: if d.pre_frag_heap_read { STAGE_FIRST } else { 0 },
                                 ..HeapAccess::default()
                             },
-                            resources: self.resources(d.resources),
-                            vertex_buffers: self.vbs(d.vertex_buffers),
+                            resources: scratch
+                                .fill_resources(&self.buffers, self.resource_indices(d.resources)),
+                            vertex_buffers: scratch
+                                .fill_vbs(&self.buffers, self.vb_entries(d.vertex_buffers)),
                             index_buffer: d
                                 .index_buffer
                                 .map(|(i, ptr)| (&self.buffers[i as usize], ptr as *const u8)),
                             call: d.call,
-                            indirect: d.indirect.map(|(i, p)| (&self.buffers[i as usize], p as *const u8)),
+                            indirect: d
+                                .indirect
+                                .map(|(i, p)| (&self.buffers[i as usize], p as *const u8)),
                             count: d
                                 .count
                                 .map(|(i, p, idx)| (&self.buffers[i as usize], p as *const u8, idx)),
-                        })
-                        .collect(),
-                    barrier_before: rp.barrier_before,
-                    discard_color_mask: rp.discard_color_mask,
-                    discard_depth: rp.discard_depth,
-                }),
-                OwnedPass::Blit(ops) => Pass::Blit(
-                    ops.iter()
-                        .map(|op| match op {
+                        });
+                    }
+                    Pass::Render(RenderPass {
+                        color,
+                        depth: rp.depth.as_ref().map(|d| DepthTarget {
+                            texture: &self.textures[d.texture as usize],
+                            clear: d.clear,
+                            clear_stencil: d.clear_stencil,
+                        }),
+                        draws,
+                        barrier_before: rp.barrier_before,
+                        discard_color_mask: rp.discard_color_mask,
+                        discard_depth: rp.discard_depth,
+                    })
+                }
+                OwnedPass::Blit(range) => {
+                    let mut ops = scratch.take_blit_vec();
+                    ops.reserve(range.len as usize);
+                    let start = range.start as usize;
+                    for op in &self.blit_ops[start..start + range.len as usize] {
+                        ops.push(match op {
                             OwnedBlitOp::Copy { src, dst, len } => BlitOp::Copy {
                                 src: (&self.buffers[src.0 as usize], src.1 as *const u8),
                                 dst: (&self.buffers[dst.0 as usize], dst.1 as *const u8),
@@ -953,12 +1270,14 @@ impl OwnedPassBundle {
                                 size: *size,
                                 row_pitch: *row_pitch,
                             },
-                        })
-                        .collect(),
-                ),
-                OwnedPass::Ambient => Pass::Blit(Vec::new()),
-            })
-            .collect()
+                        });
+                    }
+                    Pass::Blit(ops)
+                }
+                OwnedPass::Ambient => Pass::Blit(scratch.take_blit_vec()),
+            });
+        }
+        out
     }
 
     fn build_plans<'a>(
@@ -1041,49 +1360,60 @@ fn worker_tx() -> &'static mpsc::SyncSender<AsyncJob> {
 
 fn run_async_job(job: AsyncJob, single_ctx: &mut EncodeContext) {
     let _pool = SubmitPool::push();
-    let compute_storage = job.bundle.build_compute_storage();
-    let passes = job.bundle.build_passes(&compute_storage);
-    let plans = job.bundle.build_plans(&compute_storage);
-
-    let shared = WorkerShared {
-        dev: &job.shared.dev.0,
-        gate_pso: job.shared.gate_pso.as_ref().map(|p| &*p.0),
-        gates_pso: job.shared.gates_pso.as_ref().map(|p| &*p.0),
-        default_depth: &job.shared.default_depth.0,
-        set_on_queue: job.shared.set_on_queue,
-        fence_on_barrier: job.shared.fence_on_barrier,
-        narrow_mode: job.shared.narrow_mode,
-        batch_gates: job.shared.batch_gates,
-        concurrent: job.shared.concurrent,
-        dedup: job.shared.dedup,
-        rt_vrt1: job.shared.rt_vrt1.as_ref().map(|(h, idx)| (&*h.0, *idx)),
-    };
-    let queue_event = &*job.queue_event.0;
-    let commit_queue = ReorderCommitQueue::<PendingChunkCommit>::new();
-
-    single_ctx.reset_counters();
-    let _ = encode_and_commit_chunk(
-        &shared,
-        single_ctx,
-        job.queue_id,
+    let AsyncJob {
+        shared: owned_shared,
+        queue_id,
         queue_event,
-        &passes,
-        &plans,
-        &job.bundle.ambient_passes,
-        job.chunk_job,
-        &commit_queue,
-    );
-    drop(plans);
-    drop(passes);
-    drop(compute_storage);
-    return_recycled_bundle(job.bundle);
-    single_ctx.retire_rings(job.end_serial);
+        bundle,
+        chunk_job,
+        end_serial,
+    } = job;
+    WORKER_REBUILD.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let mut compute_storage = bundle.build_compute_storage(&mut scratch);
+        let mut passes = bundle.build_passes(&compute_storage, &mut scratch);
+        let plans = bundle.build_plans(&compute_storage);
 
-    {
-        let flying = flights();
-        update_min_in_flight(&flying, true);
-    }
-    ASYNC_COMMITTED_SERIAL.fetch_max(job.end_serial, AtomicOrdering::Release);
+        let shared = WorkerShared {
+            dev: &owned_shared.dev.0,
+            gate_pso: owned_shared.gate_pso.as_ref().map(|p| &*p.0),
+            gates_pso: owned_shared.gates_pso.as_ref().map(|p| &*p.0),
+            default_depth: &owned_shared.default_depth.0,
+            set_on_queue: owned_shared.set_on_queue,
+            fence_on_barrier: owned_shared.fence_on_barrier,
+            narrow_mode: owned_shared.narrow_mode,
+            batch_gates: owned_shared.batch_gates,
+            concurrent: owned_shared.concurrent,
+            dedup: owned_shared.dedup,
+            rt_vrt1: owned_shared.rt_vrt1.as_ref().map(|(h, idx)| (&*h.0, *idx)),
+        };
+        let queue_event = &*queue_event.0;
+        let commit_queue = ReorderCommitQueue::<PendingChunkCommit>::new();
+
+        single_ctx.reset_counters();
+        let _ = encode_and_commit_chunk(
+            &shared,
+            single_ctx,
+            queue_id,
+            queue_event,
+            &passes,
+            &plans,
+            &bundle.ambient_passes,
+            chunk_job,
+            &commit_queue,
+        );
+        drop(plans);
+        scratch.reclaim_passes(&mut passes);
+        scratch.reclaim_compute(&mut compute_storage);
+        return_recycled_bundle(bundle);
+        single_ctx.retire_rings(end_serial);
+
+        {
+            let flying = flights();
+            update_min_in_flight(&flying, true);
+        }
+        ASYNC_COMMITTED_SERIAL.fetch_max(end_serial, AtomicOrdering::Release);
+    });
 }
 
 impl Metal {

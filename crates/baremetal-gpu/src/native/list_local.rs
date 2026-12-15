@@ -2064,12 +2064,17 @@ pub(super) fn scan_heap_draw_sources(
                     }
                 }
             }
-            // Tiny submits: serial path avoids waking 4 workers for a handful of commands.
-            if total_cmds >= 96 {
+            // Tiny submits: serial path avoids waking helpers for a handful of commands.
+            // Medium lists (≥48) join the 6-way batch; chunk size aims for ~SLOTS slices.
+            const PARALLEL_MIN_CMDS: usize = 48;
+            if total_cmds >= PARALLEL_MIN_CMDS {
                 use std::cell::UnsafeCell;
+                use super::textures::bake::SharedTableScanDedup;
 
-                let chunk_size = (total_cmds / 8).clamp(32, 128);
-                let mut work_items: Vec<ScanChunk> = Vec::new();
+                const SLOTS: usize = 6;
+                let chunk_size = total_cmds.div_ceil(SLOTS).clamp(8, 128);
+                let mut work_items: Vec<ScanChunk> =
+                    Vec::with_capacity(total_cmds.div_ceil(chunk_size).saturating_add(4));
                 match lists {
                     glue::Lists::Owned(owned) => {
                         for &l in *owned {
@@ -2084,14 +2089,16 @@ pub(super) fn scan_heap_draw_sources(
                 }
 
                 let resources_lock = StdMutex::new(());
-                const SLOTS: usize = 6;
+                // One claim map for all workers: duplicate table spans scanned once per submit.
+                let shared_tables = SharedTableScanDedup::default();
                 let fast = scan.fast;
                 let memory = t.host.memory();
                 let mut workers = t.take_bake_scan_workers(fast);
                 let readable_ptr = &readable as *const _;
                 let lock_ptr = &resources_lock as *const StdMutex<()>;
+                let tables_ptr = &shared_tables as *const SharedTableScanDedup;
                 for w in workers.iter_mut() {
-                    w.prepare_worker_reuse(memory.clone(), fast, readable_ptr, lock_ptr);
+                    w.prepare_worker_reuse(memory.clone(), fast, readable_ptr, lock_ptr, tables_ptr);
                 }
                 let outs: [UnsafeCell<super::textures::bake::HeapDrawScan<Metal>>; SLOTS] =
                     (*workers).map(UnsafeCell::new);
@@ -2149,7 +2156,7 @@ pub(super) fn scan_heap_draw_sources(
                         }
                     }
                 };
-                // Prefer kept helpers; if busy, drain the 4 slots on this thread.
+                // Prefer kept helpers; if busy, drain the 6 slots on this thread.
                 if !super::textures::helpers::run(&work) {
                     for _ in 0..SLOTS {
                         work();
@@ -2160,6 +2167,9 @@ pub(super) fn scan_heap_draw_sources(
                     scan.merge_from(w);
                 }
                 t.put_bake_scan_workers(Box::new(reused));
+                // Drop after put_bake_scan_workers cleared worker raw pointers into these.
+                drop(shared_tables);
+                drop(resources_lock);
                 // Drop chunk table before Live guards; both outlive helpers::run + merge.
                 drop(work_items);
                 drop(live_guards);
@@ -4116,7 +4126,7 @@ mod tests {
         ));
     }
 
-    /// Parallel `scan_heap_draw_sources` (4 lists, ≥96 cmds) must match serial and leave no stale
+    /// Parallel `scan_heap_draw_sources` (4 lists, ≥48 cmds) must match serial and leave no stale
     /// worker entries across consecutive submits that reuse the Title worker pool.
     #[cfg(target_os = "macos")]
     #[test]
@@ -4158,15 +4168,15 @@ mod tests {
                 ml.list.set_compute_pipeline(&pso);
                 ml.list.set_compute_root_constants(0, &[index, 0x7fff_ffff]);
                 ml.list.dispatch(1, 1, 1).expect("dispatch");
-                // Direct push desyncs the watermark so cmd count includes barriers (≥96 across 4 lists).
-                for _ in 0..24 {
+                // Direct push desyncs the watermark so cmd count includes barriers (≥48 across 4 lists).
+                for _ in 0..12 {
                     ml.list.cmds.push(Cmd::Barrier);
                 }
                 ml
             };
             let make_cold = || {
                 let mut ml = MetalList::default();
-                for _ in 0..24 {
+                for _ in 0..12 {
                     ml.list.cmds.push(Cmd::Barrier);
                 }
                 ml
@@ -4193,12 +4203,14 @@ mod tests {
 
             // Main-thread worker-pool merge (no helpers): proves prepare/merge leave no stale state.
             {
+                use crate::native::textures::bake::SharedTableScanDedup;
                 let memory = t.host.memory();
                 let mut readable = baremetal_core::fast_hash::HashMap::default();
                 for l in &hot_refs {
                     warm_list_readable(t, l, &mut readable);
                 }
                 let lock = std::sync::Mutex::new(());
+                let shared_tables = SharedTableScanDedup::default();
                 let mut workers = t.take_bake_scan_workers(true);
                 for (i, w) in workers[..hot_refs.len()].iter_mut().enumerate() {
                     w.prepare_worker_reuse(
@@ -4206,6 +4218,7 @@ mod tests {
                         true,
                         &readable as *const _,
                         &lock as *const _,
+                        &shared_tables as *const _,
                     );
                     scan_one_metal_list(t, hot_refs[i], w, None);
                 }
@@ -4220,12 +4233,14 @@ mod tests {
                 );
                 // Second reuse pass with cold lists must clear prior finds.
                 let cold_local: [MetalList; 4] = std::array::from_fn(|_| make_cold());
+                let shared_cold = SharedTableScanDedup::default();
                 for (i, w) in workers[..cold_local.len()].iter_mut().enumerate() {
                     w.prepare_worker_reuse(
                         memory.clone(),
                         true,
                         &readable as *const _,
                         &lock as *const _,
+                        &shared_cold as *const _,
                     );
                     scan_one_metal_list(t, &cold_local[i], w, None);
                 }
@@ -4269,6 +4284,89 @@ mod tests {
             let mut again = HeapDrawScan::new_fast(t.host.memory(), true);
             scan_heap_draw_sources(t, &hot_lists, &mut again, None);
             assert_eq!(again.found_sorted_by_work(), expected);
+
+            drop(views);
+        })
+        .expect("title");
+    }
+
+    /// Medium synced list (48..96 heap draws) must join the 6-way batch and match serial.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parallel_scan_medium_list_matches_serial() {
+        use crate::native::textures::bake::{HeapDrawScan, parallel_sync_named_enabled};
+        use baremetal_backend::resources::HeapKind;
+
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+        if !parallel_sync_named_enabled() {
+            return;
+        }
+
+        let dxil_path =
+            format!("{}/../baremetal-metal/tests/affine.dxil", env!("CARGO_MANIFEST_DIR"));
+        let dxil = std::fs::read(&dxil_path).expect("read affine.dxil");
+
+        glue::with_title(|t| {
+            let views = vec![0u32; 64 * 8];
+            let at = views.as_ptr() as u64;
+            let heap = t.host.heap(HeapKind::Resource, at, 64).expect("test heap");
+            let bindless = Rc::new(ComputePso {
+                binding: Some(Binding {
+                    name: "medium_bindless".into(),
+                    heap: true,
+                    ..Default::default()
+                }),
+                ..Rc::into_inner(
+                    t.host
+                        .compute_pipeline(&dxil, [64, 1, 1])
+                        .expect("compute pipeline"),
+                )
+                .expect("unique compute pso")
+            });
+
+            let mut ml = MetalList::default();
+            ml.list.set_heaps(Some(&heap), None);
+            for i in 0u32..64 {
+                ml.list.set_compute_pipeline(&bindless);
+                ml.list.set_compute_root_constants(0, &[i % 64, 0x7fff_ffff]);
+                ml.list.dispatch(1, 1, 1).expect("dispatch");
+            }
+            assert_eq!(ml.list.heap_draw_cmds_synced, ml.list.cmds.len());
+            let n = ml.list.heap_draw_cmds.len();
+            assert!(
+                (48..96).contains(&n),
+                "fixture needs medium synced heap draws in 48..96, got {n}"
+            );
+            assert_eq!(metal_list_cmd_count(&ml), n);
+
+            let refs: [&MetalList; 1] = [&ml];
+            let lists = glue::Lists::Owned(&refs);
+
+            let mut serial = HeapDrawScan::new_fast(t.host.memory(), true);
+            scan_one_metal_list(t, &ml, &mut serial, None);
+            let expected = serial.found_sorted_by_work();
+            let expected_counts = serial.visit_draw_counts();
+            assert!(
+                !expected[1].is_empty(),
+                "fixture must find dispatch heap indices"
+            );
+
+            for _ in 0..3 {
+                let mut parallel = HeapDrawScan::new_fast(t.host.memory(), true);
+                scan_heap_draw_sources(t, &lists, &mut parallel, None);
+                assert_eq!(
+                    parallel.found_sorted_by_work(),
+                    expected,
+                    "medium-list chunked parallel must match serial finds"
+                );
+                assert_eq!(
+                    parallel.visit_draw_counts(),
+                    expected_counts,
+                    "medium-list chunked parallel must match serial draw visit counts"
+                );
+            }
 
             drop(views);
         })

@@ -516,6 +516,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut heaps: Vec<HeapBatch<'_, B>> = Vec::with_capacity(4);
         let mut last_heap_ptr: *const () = std::ptr::null();
         let mut last_quick_ok = false;
+        let mut last_hb: Option<usize> = None;
         for list in lists {
             let synced = list.heap_draw_cmds_synced == list.cmds.len();
             let mut i = 0usize;
@@ -588,8 +589,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if !quick_ok {
                         continue;
                     }
-                    let hb = if let Some(hb) = heaps.iter_mut().find(|h| h.identity == ptr) {
-                        hb
+                    let hb_i = if last_hb.is_some_and(|i| heaps[i].identity == ptr) {
+                        last_hb.unwrap()
+                    } else if let Some(i) = heaps.iter().position(|h| h.identity == ptr) {
+                        last_hb = Some(i);
+                        i
                     } else {
                         let mut spans = scratch.span_pools.pop().unwrap_or_default();
                         spans.clear();
@@ -602,8 +606,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             promote_all: false,
                             promote_slots,
                         });
-                        heaps.last_mut().unwrap()
+                        let i = heaps.len() - 1;
+                        last_hb = Some(i);
+                        i
                     };
+                    let hb = &mut heaps[hb_i];
                     hb.spans.push(span);
                     if promote_typed && !hb.promote_all {
                         if let Some(m) = typed_masks {
@@ -694,102 +701,72 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     fast,
                 );
                 if !quick.is_empty() {
-                    if !batch_drain_srv_enabled() || check.dependencies.is_some() {
-                        for &(index, record, kind) in &quick {
-                            if typed.binary_search(&index).is_ok() {
-                                continue;
+                    let drain_srv = batch_drain_srv_enabled() && check.dependencies.is_none();
+                    // Sorted merge over typed slots (avoids per-entry binary_search).
+                    let mut typed_i = 0usize;
+                    for &(index, record, kind) in &quick {
+                        while typed_i < typed.len() && typed[typed_i] < index {
+                            typed_i += 1;
+                        }
+                        if typed_i < typed.len() && typed[typed_i] == index {
+                            typed_i += 1;
+                            continue;
+                        }
+                        match kind {
+                            Quick::General if drain_srv => {
+                                let promote = hb.promote_all
+                                    || hb.promote_slots.binary_search(&index).is_ok();
+                                scratch.drain.push((index, record, promote));
                             }
-                            let needs_ordered =
-                                matches!(kind, Quick::General | Quick::VerifyForeign);
-                            if needs_ordered {
+                            Quick::General | Quick::VerifyForeign => {
                                 scratch.blocked.push(index..index + 1);
-                            } else {
-                                scratch.runnable.push((index, record, kind));
+                            }
+                            _ => scratch.runnable.push((index, record, kind)),
+                        }
+                    }
+                    if !scratch.runnable.is_empty() {
+                        let mut cursor = 0;
+                        while cursor < scratch.runnable.len() {
+                            let done = self.run_quick_batch_promoted(
+                                heap,
+                                &scratch.runnable[cursor..],
+                                &cached_hits,
+                                &views,
+                                (dependencies.memory, dependencies.resources),
+                                fast,
+                                promote_typed,
+                            );
+                            cursor += done;
+                            if cursor < scratch.runnable.len() {
+                                let index = scratch.runnable[cursor].0;
+                                scratch.blocked.push(index..index + 1);
+                                cursor += 1;
                             }
                         }
-                        if !scratch.runnable.is_empty() {
-                            let mut cursor = 0;
-                            while cursor < scratch.runnable.len() {
-                                let done = self.run_quick_batch_promoted(
-                                    heap,
-                                    &scratch.runnable[cursor..],
-                                    &cached_hits,
-                                    &views,
-                                    (dependencies.memory, dependencies.resources),
-                                    fast,
-                                    promote_typed,
-                                );
-                                cursor += done;
-                                if cursor < scratch.runnable.len() {
-                                    let index = scratch.runnable[cursor].0;
-                                    scratch.blocked.push(index..index + 1);
-                                    cursor += 1;
-                                }
-                            }
+                    }
+                    if drain_srv && !scratch.drain.is_empty() {
+                        if self
+                            .drain_batch_srv(heap, &scratch.drain, dependencies)
+                            .is_err()
+                        {
+                            cached_hits.clear();
+                            self.quick_cached.replace(cached_hits);
+                            quick.clear();
+                            self.quick.replace(quick);
+                            return_heap_pools(
+                                &mut hb.spans,
+                                &mut hb.promote_slots,
+                                &mut scratch.span_pools,
+                                &mut scratch.slot_pools,
+                            );
+                            continue;
                         }
-                    } else {
-                        for &(index, record, kind) in &quick {
-                            if typed.binary_search(&index).is_ok() {
-                                continue;
-                            }
-                            let needs_ordered =
-                                matches!(kind, Quick::General | Quick::VerifyForeign);
-                            if needs_ordered {
-                                if matches!(kind, Quick::General) {
-                                    let promote = hb.promote_all
-                                        || hb.promote_slots.binary_search(&index).is_ok();
-                                    scratch.drain.push((index, record, promote));
-                                } else {
-                                    scratch.blocked.push(index..index + 1);
-                                }
-                            } else {
-                                scratch.runnable.push((index, record, kind));
-                            }
-                        }
-                        if !scratch.runnable.is_empty() {
-                            let mut cursor = 0;
-                            while cursor < scratch.runnable.len() {
-                                let done = self.run_quick_batch_promoted(
-                                    heap,
-                                    &scratch.runnable[cursor..],
-                                    &cached_hits,
-                                    &views,
-                                    (dependencies.memory, dependencies.resources),
-                                    fast,
-                                    promote_typed,
-                                );
-                                cursor += done;
-                                if cursor < scratch.runnable.len() {
-                                    let index = scratch.runnable[cursor].0;
-                                    scratch.blocked.push(index..index + 1);
-                                    cursor += 1;
-                                }
-                            }
-                        }
-                        if !scratch.drain.is_empty() {
-                            if self
-                                .drain_batch_srv(heap, &scratch.drain, dependencies)
-                                .is_err()
-                            {
-                                cached_hits.clear();
-                                self.quick_cached.replace(cached_hits);
-                                quick.clear();
-                                self.quick.replace(quick);
-                                return_heap_pools(
-                                    &mut hb.spans,
-                                    &mut hb.promote_slots,
-                                    &mut scratch.span_pools,
-                                    &mut scratch.slot_pools,
-                                );
-                                continue;
-                            }
-                            scratch.ordered.clear();
-                            for span in scratch.merged.iter() {
-                                heap.typed_pending.borrow().batch_ordered_into(
-                                    span.start..span.end,
-                                    &mut scratch.ordered,
-                                );
-                            }
+                        scratch.ordered.clear();
+                        for span in scratch.merged.iter() {
+                            heap.typed_pending.borrow().batch_ordered_into(
+                                span.start..span.end,
+                                &mut scratch.ordered,
+                            );
                         }
                     }
                 }
@@ -1947,6 +1924,180 @@ mod tests {
                 && caps_after_second.4 >= caps_after_first.4,
             "scratch capacities must not shrink across submissions: {caps_after_first:?} → {caps_after_second:?}"
         );
+        let _ = slots;
+    }
+
+    #[test]
+    fn quick_run_nothing_and_cached_transitions_are_bit_exact() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use mirror_cache::PrepMode;
+
+        #[derive(Clone, PartialEq, Eq, Debug)]
+        struct SlotSnap {
+            words: Option<[u64; 3]>,
+            address: [u32; 8],
+            stride: [u32; 2],
+            mirrored: Option<[u8; 12]>,
+            pending: Option<[u8; 12]>,
+            cleared_zero: bool,
+        }
+
+        let snapshot = |host: &NativeHost<Recording>, heap: &NativeHeap<Recording>, n: usize| {
+            let addresses = heap.addresses.borrow();
+            let strides = heap.strides.borrow();
+            let mirrored = heap.mirrored.borrow();
+            let pending = heap.pending_mirror.borrow();
+            let views = baremetal_shader::emit::HEAP_VIEWS as usize;
+            (0..n)
+                .map(|i| {
+                    let address = addresses.as_ref().map_or([0; 8], |p| {
+                        // SAFETY: Pages::new sized the table for `n` slots.
+                        unsafe { p.ptr().cast::<[u32; 8]>().add(i).read() }
+                    });
+                    let stride = strides.as_ref().map_or([0; 2], |p| {
+                        // SAFETY: stride table covers HEAP_VIEWS slots.
+                        unsafe {
+                            let base = p.ptr().cast::<u32>();
+                            [base.add(i).read(), base.add(views + i).read()]
+                        }
+                    });
+                    SlotSnap {
+                        words: host.backend.argument_words(&heap.heap, i),
+                        address,
+                        stride,
+                        mirrored: mirrored.get(&i).map(|s| s.record),
+                        pending: pending.get(&i).map(|p| p.0),
+                        cleared_zero: heap.is_cleared_zero(i),
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let mut host = NativeHost::new(Recording::default());
+        host.guest_mode = PrepMode::On;
+        host.descriptor_batch = Mode::On;
+        host.quick_run = quick_run::Switch::new(PrepMode::On);
+        host.remirror_fast = quick_run::Switch::new(PrepMode::Off);
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.record_loads = true;
+        host.table_clean = true;
+        host.cache_mirrors = true;
+        host.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        host.release_generation.set(host.memory.generation());
+
+        const N: usize = 8;
+        let mut slots = [0u32; 8 * N];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, N)
+            .unwrap();
+        *heap.addresses.borrow_mut() =
+            Some(Rc::new(Pages::new(&host.backend, N * 32).unwrap()));
+        *heap.strides.borrow_mut() = Some(Rc::new(Pages::new(
+            &host.backend,
+            baremetal_shader::emit::HEAP_VIEWS as usize * 8,
+        )
+        .unwrap()));
+
+        // Seed: slots 0..3 Constants (become Cached), 4..5 foreign, 6 empty, 7 Constant.
+        for i in 0..4u64 {
+            record(heap.start + i * 32, View::Constant(0x7000_0000 + i * 256, 256));
+        }
+        slots[4 * 8] = 0xDEAD_0001;
+        slots[5 * 8] = 0xDEAD_0002;
+        // slot 6 stays zero / empty
+        record(heap.start + 7 * 32, View::Constant(0x7000_0000 + 7 * 256, 256));
+        assert!(host.resolve_pool_cached(0x7000_0000, 256).unwrap().is_some());
+
+        let binding = Binding {
+            table_entries: vec![(0, N)],
+            ..Binding::default()
+        };
+        let pso = Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(binding),
+        });
+        let mut list = NativeList::default();
+        list.set_heaps(Some(&heap), None);
+        list.set_compute_pipeline(&pso);
+        list.set_compute_root_table(0, &heap, 0);
+        list.dispatch(1, 1, 1).unwrap();
+
+        // Pass 1: establish mirrored + pending + cleared_zero.
+        {
+            let _scope = host.clean_tables.begin(true);
+            let _ = host.batch_tables(&[&list]);
+        }
+        let after_first = snapshot(&host, &heap, N);
+        assert!(after_first[0].mirrored.is_some(), "cached constant must stamp");
+        assert!(after_first[4].pending.is_some() || after_first[4].cleared_zero);
+        assert!(after_first[6].cleared_zero, "empty must set cleared_zero");
+        assert_eq!(after_first[4].address, [0; 8]);
+        assert_eq!(after_first[4].stride, [0; 2]);
+
+        // Pass 2: foreign record change + empty stays empty — already_zeroed must skip table stores
+        // with bit-exact parity on words/addresses/strides/cleared_zero.
+        slots[4 * 8] = 0xCAFE_0001;
+        slots[5 * 8] = 0xCAFE_0002;
+        {
+            let _scope = host.clean_tables.begin(true);
+            let _ = host.batch_tables(&[&list]);
+        }
+        let after_second = snapshot(&host, &heap, N);
+        for i in [4usize, 5, 6] {
+            assert_eq!(after_second[i].words, after_first[i].words, "slot {i} argument words");
+            assert_eq!(after_second[i].address, [0; 8], "slot {i} addresses stay zero");
+            assert_eq!(after_second[i].stride, [0; 2], "slot {i} strides stay zero");
+            assert!(after_second[i].cleared_zero, "slot {i} cleared_zero");
+            assert!(after_second[i].mirrored.is_none(), "slot {i} no stamp");
+        }
+        // Cached constants stay stamped with identical argument words.
+        for i in [0usize, 1, 2, 3, 7] {
+            assert_eq!(after_second[i].words, after_first[i].words, "cached slot {i} words");
+            assert_eq!(after_second[i].address, after_first[i].address, "cached slot {i} addr");
+            assert_eq!(after_second[i].stride, after_first[i].stride, "cached slot {i} stride");
+            assert!(after_second[i].mirrored.is_some(), "cached slot {i} stamp");
+            assert!(!after_second[i].cleared_zero, "cached slot {i} cleared_zero clear");
+        }
+
+        // Pass 3: Cached → Nothing (overwrite constant with foreign) then Nothing → Cached.
+        slots[0 * 8..0 * 8 + 8].fill(0);
+        slots[0 * 8] = 0xF00D_0001;
+        {
+            let _scope = host.clean_tables.begin(true);
+            let _ = host.batch_tables(&[&list]);
+        }
+        let after_foreign = snapshot(&host, &heap, N);
+        assert!(after_foreign[0].mirrored.is_none());
+        assert!(after_foreign[0].cleared_zero);
+        assert_eq!(after_foreign[0].address, [0; 8]);
+        assert_eq!(after_foreign[0].stride, [0; 2]);
+
+        record(heap.start, View::Constant(0x7000_0000, 256));
+        {
+            let _scope = host.clean_tables.begin(true);
+            let _ = host.batch_tables(&[&list]);
+        }
+        let after_restore = snapshot(&host, &heap, N);
+        assert!(after_restore[0].mirrored.is_some());
+        assert!(!after_restore[0].cleared_zero);
+        assert_eq!(after_restore[0].words, after_first[0].words);
+        assert_eq!(after_restore[0].address, after_first[0].address);
+        assert_eq!(after_restore[0].stride, after_first[0].stride);
+        assert!(after_restore[0].pending.is_none());
         let _ = slots;
     }
 

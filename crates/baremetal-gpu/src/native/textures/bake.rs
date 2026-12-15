@@ -1898,6 +1898,71 @@ struct ScannedTableSlots {
     touched_sbuf: Vec<u32>,
 }
 
+#[derive(Default)]
+struct TableScanDedup {
+    seen_tables: HashSet<(u64, u64, usize, usize, u64)>,
+    seen_table_slots: HashMap<(u64, u64), ScannedTableSlots>,
+}
+
+/// Submit-scoped table-span claims shared by the 6 parallel list-scan workers (draws ≠ dispatches).
+#[derive(Default)]
+pub(in crate::native) struct SharedTableScanDedup {
+    draws: std::sync::Mutex<TableScanDedup>,
+    dispatches: std::sync::Mutex<TableScanDedup>,
+}
+
+impl SharedTableScanDedup {
+    fn part(&self, work: Work) -> &std::sync::Mutex<TableScanDedup> {
+        match work {
+            Work::Draws => &self.draws,
+            Work::Dispatches => &self.dispatches,
+        }
+    }
+}
+
+#[inline]
+fn claim_table_span(
+    shared: Option<*const SharedTableScanDedup>,
+    work: Work,
+    local: &mut HashMap<(u64, u64), ScannedTableSlots>,
+    heap_start: u64,
+    table_start: u64,
+    at: usize,
+    end: usize,
+    cbv_mask: u64,
+    sbuf_mask: u64,
+) -> u64 {
+    let key = (heap_start, table_start);
+    if let Some(ptr) = shared {
+        // SAFETY: submit-scoped SharedTableScanDedup lives until helpers::run joins.
+        let mut guard = unsafe { (*ptr).part(work).lock().unwrap_or_else(|e| e.into_inner()) };
+        return guard
+            .seen_table_slots
+            .entry(key)
+            .or_default()
+            .claim_span(at, end, cbv_mask, sbuf_mask);
+    }
+    local
+        .entry(key)
+        .or_default()
+        .claim_span(at, end, cbv_mask, sbuf_mask)
+}
+
+#[inline]
+fn insert_seen_table(
+    shared: Option<*const SharedTableScanDedup>,
+    work: Work,
+    local: &mut HashSet<(u64, u64, usize, usize, u64)>,
+    key: (u64, u64, usize, usize, u64),
+) -> bool {
+    if let Some(ptr) = shared {
+        // SAFETY: submit-scoped SharedTableScanDedup lives until helpers::run joins.
+        let mut guard = unsafe { (*ptr).part(work).lock().unwrap_or_else(|e| e.into_inner()) };
+        return guard.seen_tables.insert(key);
+    }
+    local.insert(key)
+}
+
 impl ScannedTableSlots {
     fn clear_reuse(&mut self) {
         for &w in &self.touched_cbv {
@@ -2176,6 +2241,8 @@ pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     readable_cache_ptr: Option<*const HashMap<u64, bool>>,
     /// Serializes `host.resources_borrow()` among parallel workers (RefCell is !Sync).
     resources_lock: Option<*const std::sync::Mutex<()>>,
+    /// Worker borrow of submit-scoped [`SharedTableScanDedup`] (no per-worker table rescans).
+    shared_table_dedup: Option<*const SharedTableScanDedup>,
     prepare_tex_idx: bool,
     has_trace_spec: bool,
     /// With `BAREMETAL_BAKE_HELD_ONCE=verify`: every buffer read, for the miss details.
@@ -2242,6 +2309,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             readable_cache,
             readable_cache_ptr: None,
             resources_lock,
+            shared_table_dedup: None,
             prepare_tex_idx: super::switch::on(super::switch::TABLE_TEXTURE_INDICES),
             has_trace_spec: heap_draw_trace_spec().is_some(),
             bufs: None,
@@ -2251,18 +2319,20 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
     }
 
     /// Clears worker scratch in place (retains HashMap/Vec capacity) and borrows the main-thread
-    /// readable cache via raw pointer — no per-submit `HashMap` clone.
+    /// readable cache + shared table-span dedup via raw pointers — no per-submit map clones.
     pub(in crate::native) fn prepare_worker_reuse(
         &mut self,
         memory: std::sync::Arc<PoolTable>,
         fast: bool,
         readable_cache_ptr: *const HashMap<u64, bool>,
         resources_lock: *const std::sync::Mutex<()>,
+        shared_table_dedup: *const SharedTableScanDedup,
     ) {
         self.clear_reuse(memory, fast);
         self.worker = true;
         self.readable_cache_ptr = Some(readable_cache_ptr);
         self.resources_lock = Some(resources_lock);
+        self.shared_table_dedup = Some(shared_table_dedup);
     }
 
     pub(crate) fn clear_reuse(&mut self, memory: std::sync::Arc<PoolTable>, fast: bool) {
@@ -2297,6 +2367,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.readable_cache.clear();
         self.readable_cache_ptr = None;
         self.resources_lock = None;
+        self.shared_table_dedup = None;
         self.prepare_tex_idx = super::switch::on(super::switch::TABLE_TEXTURE_INDICES);
         self.has_trace_spec = heap_draw_trace_spec().is_some();
         self.bufs = None;
@@ -2396,6 +2467,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             }
         }
         let worker = self.worker;
+        let shared_table_dedup = self.shared_table_dedup;
         let Self {
             memory,
             map_cache,
@@ -2735,10 +2807,17 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                             continue;
                         }
                         if deps.is_none() {
-                            let need = seen_table_slots
-                                .entry((heap_start, th.start))
-                                .or_default()
-                                .claim_span(at, end, want_cbv, sbuf_mask & want_cbv);
+                            let need = claim_table_span(
+                                shared_table_dedup,
+                                work,
+                                seen_table_slots,
+                                heap_start,
+                                th.start,
+                                at,
+                                end,
+                                want_cbv,
+                                sbuf_mask & want_cbv,
+                            );
                             if need == 0 {
                                 continue;
                             }
@@ -2750,11 +2829,21 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                             end = at + hi;
                             span_len = hi;
                             let _ = span_len;
-                            if !seen_tables.insert((heap_start, th.start, at, end, sbuf_mask & want_cbv)) {
+                            if !insert_seen_table(
+                                shared_table_dedup,
+                                work,
+                                seen_tables,
+                                (heap_start, th.start, at, end, sbuf_mask & want_cbv),
+                            ) {
                                 continue;
                             }
                         }
-                    } else if !seen_tables.insert((heap_start, th.start, at, end, sbuf_mask)) {
+                    } else if !insert_seen_table(
+                        shared_table_dedup,
+                        work,
+                        seen_tables,
+                        (heap_start, th.start, at, end, sbuf_mask),
+                    ) {
                         continue;
                     }
                     let skip = |e: usize| only.is_some_and(|m: u64| m >> (e - at) & 1 == 0);
@@ -3277,8 +3366,29 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                 let dst_slot = &mut dst_part.heaps[slot_idx];
                 dst_slot.draws += std::mem::take(&mut src_slot.draws);
                 if fast {
-                    for i in src_slot.indices.drain(..) {
-                        push_bit_index(i, &mut dst_slot.indices, &mut dst_slot.seen_bits, heap.count);
+                    // First contributor for this heap: take indices/bits (no per-index HashMap work).
+                    if dst_slot.indices.is_empty() {
+                        dst_slot.indices = std::mem::take(&mut src_slot.indices);
+                        let need = heap.count.div_ceil(64);
+                        if dst_slot.seen_bits.len() < need {
+                            dst_slot.seen_bits.resize(need, 0);
+                        }
+                        if src_slot.seen_bits.len() == dst_slot.seen_bits.len() {
+                            std::mem::swap(&mut dst_slot.seen_bits, &mut src_slot.seen_bits);
+                        } else {
+                            for (d, s) in dst_slot
+                                .seen_bits
+                                .iter_mut()
+                                .zip(src_slot.seen_bits.iter().copied())
+                            {
+                                *d |= s;
+                            }
+                            src_slot.seen_bits.fill(0);
+                        }
+                    } else {
+                        for i in src_slot.indices.drain(..) {
+                            push_bit_index(i, &mut dst_slot.indices, &mut dst_slot.seen_bits, heap.count);
+                        }
                     }
                 } else {
                     for i in src_slot.indices.drain(..) {
@@ -3762,7 +3872,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
             for slot in &mut part.heaps {
                 let Some(heap) = slot.heap.take() else { continue };
                 slot.clear_bits();
-                slot.indices.sort_unstable();
+                if slot.indices.len() > 1 {
+                    slot.indices.sort_unstable();
+                }
                 self.ensure_heap_draw_sources(&heap, &slot.indices, &slot.pipeline, slot.draws, work);
                 slot.indices.clear();
                 slot.draws = 0;
@@ -5983,6 +6095,113 @@ mod tests {
         // `clear_reuse` zeroes all touched words so the next submission scans fresh.
         s.clear_reuse();
         assert_eq!(s.claim_span(56, 72, u64::MAX, 0), (1u64 << 16) - 1);
+    }
+
+    /// Shared cross-worker table claims must match a serial local `claim_span` sequence bit-for-bit.
+    #[test]
+    fn shared_table_scan_dedup_matches_serial_local_claims() {
+        let shared = SharedTableScanDedup::default();
+        let mut local: HashMap<(u64, u64), ScannedTableSlots> = HashMap::default();
+        let mut scratch = HashMap::default();
+        let seq = [
+            (56usize, 72usize, u64::MAX, (1u64 << 2) | (1 << 10)),
+            (58, 68, u64::MAX, 1 << 0),
+            (60, 80, u64::MAX, 0),
+            (56, 72, u64::MAX, (1 << 2) | (1 << 5) | (1 << 10) | (1 << 11)),
+            (56, 72, u64::MAX, (1 << 5) | (1 << 11)),
+        ];
+        for &(at, end, cbv, sbuf) in &seq {
+            let shared_need = claim_table_span(
+                Some(&shared as *const _),
+                Work::Draws,
+                &mut scratch,
+                0x100,
+                0x200,
+                at,
+                end,
+                cbv,
+                sbuf,
+            );
+            let local_need = claim_table_span(None, Work::Draws, &mut local, 0x100, 0x200, at, end, cbv, sbuf);
+            assert_eq!(shared_need, local_need, "at={at} end={end}");
+        }
+        // Draws and dispatches stay independent (same as per-ScanPart maps).
+        let dispatch_need = claim_table_span(
+            Some(&shared as *const _),
+            Work::Dispatches,
+            &mut scratch,
+            0x100,
+            0x200,
+            56,
+            72,
+            u64::MAX,
+            0,
+        );
+        assert_eq!(dispatch_need, (1u64 << 16) - 1);
+        assert!(insert_seen_table(
+            Some(&shared as *const _),
+            Work::Draws,
+            &mut HashSet::default(),
+            (0x100, 0x200, 0, 80, 0)
+        ));
+        assert!(!insert_seen_table(
+            Some(&shared as *const _),
+            Work::Draws,
+            &mut HashSet::default(),
+            (0x100, 0x200, 0, 80, 0)
+        ));
+    }
+
+    /// `merge_from` first-contributor take must match a push_bit_index merge (sorted finds equal).
+    #[test]
+    fn merge_from_first_contributor_matches_index_union() {
+        use crate::native::host::mirror_tests::Recording;
+        use baremetal_backend::resources::HeapKind;
+
+        let mem = std::sync::Arc::new(PoolTable::default());
+        let title = Title::new(Recording::default(), mem.clone());
+        let slots = vec![0u32; 64 * 8];
+        let heap = title
+            .host
+            .heap(HeapKind::Resource, slots.as_ptr() as u64, 64)
+            .expect("heap");
+        let pipe: Rc<str> = Rc::from("merge_take");
+
+        let mut serial = HeapDrawScan::<Recording>::new_fast(mem.clone(), true);
+        {
+            let idx = serial.draws.slot_index(&heap, &pipe, true);
+            let slot = &mut serial.draws.heaps[idx];
+            slot.draws = 3;
+            for i in [3usize, 7, 11, 3, 7] {
+                push_bit_index(i, &mut slot.indices, &mut slot.seen_bits, heap.count);
+            }
+        }
+        let expected = serial.found_sorted_by_work();
+
+        let mut merged = HeapDrawScan::<Recording>::new_fast(mem.clone(), true);
+        let mut w0 = HeapDrawScan::<Recording>::new_worker(mem.clone(), true);
+        let mut w1 = HeapDrawScan::<Recording>::new_worker(mem, true);
+        {
+            let idx = w0.draws.slot_index_in(&heap, &pipe, true, true);
+            let slot = &mut w0.draws.heaps[idx];
+            slot.draws = 2;
+            for i in [3usize, 7] {
+                push_bit_index(i, &mut slot.indices, &mut slot.seen_bits, heap.count);
+            }
+        }
+        {
+            let idx = w1.draws.slot_index_in(&heap, &pipe, true, true);
+            let slot = &mut w1.draws.heaps[idx];
+            slot.draws = 1;
+            for i in [11usize, 3] {
+                push_bit_index(i, &mut slot.indices, &mut slot.seen_bits, heap.count);
+            }
+        }
+        merged.merge_from(&mut w0);
+        merged.merge_from(&mut w1);
+        assert_eq!(merged.found_sorted_by_work(), expected);
+        assert_eq!(merged.visit_draw_counts(), (3, 0));
+        drop(slots);
     }
 
     #[test]

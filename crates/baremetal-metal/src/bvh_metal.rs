@@ -699,6 +699,11 @@ impl BvhMetalCache {
         self.pending_cb.is_some()
     }
 
+    /// Whether an AS command encoder is open on the pending CB (BLAS+TLAS share one encoder).
+    pub fn has_pending_as_encoder(&self) -> bool {
+        self.pending_encoder.is_some()
+    }
+
     /// Last value signaled on the AS-build shared event (0 if none yet).
     pub fn build_serial(&self) -> u64 {
         self.build_serial.load(Ordering::Acquire)
@@ -811,13 +816,16 @@ impl BvhMetalCache {
             self.scratch = Some(buf);
             self.scratch_generation = self.scratch_generation.wrapping_add(1);
             // New scratch vs prior CB: wait on last build_event before opening the AS encoder.
+            // Skip when the event already reached `serial` (redundant GPU wait / sync bubble).
             if self.pending_encoder.is_none()
                 && serial > 0
                 && self.pending_scratch_gen != Some(self.scratch_generation)
             {
                 if let Some(ev) = self.build_event.clone() {
-                    let cb = self.pending_cb_for(queue)?;
-                    cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), serial);
+                    if ev.signaledValue() < serial {
+                        let cb = self.pending_cb_for(queue)?;
+                        cb.encodeWaitForEvent_value(ProtocolObject::from_ref(&*ev), serial);
+                    }
                 }
             }
             offset = 0;
@@ -3000,9 +3008,8 @@ fn build_live_tlas<'a>(
         ring.structures[slot] = Some(structure.clone());
         structure
     };
-    // Op::Split (matches metalx): end BLAS encoder so Metal finishes BLAS builds/refits
-    // before the TLAS encoder reads them.
-    cache.end_pending_as_encoder();
+    // Keep BLAS refits/builds and this TLAS on the same AS encoder: Metal executes AS
+    // commands in encode order, so an encoder split only added create/end overhead.
     // SAFETY: buffer + descriptor are NSObject subclasses; retained until flush.
     let hold_buf: Retained<AnyObject> = unsafe { Retained::cast_unchecked(buf) };
     let hold_desc: Retained<AnyObject> = unsafe { Retained::cast_unchecked(desc.clone()) };
@@ -3269,11 +3276,38 @@ mod a_rt_scratch_per_job {
                 "8 BLASes must share one pending CB"
             );
             assert!(
+                cache.has_pending_as_encoder(),
+                "BLAS batch must leave the AS encoder open for TLAS"
+            );
+            assert!(
                 cache.pending_scratch_cursor > 0,
                 "per-job scratch cursor must advance past offset 0"
             );
+            // TLAS must join the same AS encoder (no mid-batch encoder split).
+            let instances: Vec<LiveInstance> = (0..N)
+                .map(|i| LiveInstance {
+                    blas_va: 0xD100 + i as u64,
+                    transform: [
+                        [1.0, 0.0, 0.0, i as f32 * 2.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                    ],
+                    instance_id: i as u32,
+                    mask: 0xFF,
+                    contribution: 0,
+                    flags: 0,
+                })
+                .collect();
+            let _tlas = cache
+                .ensure_tlas(&queue, 0xF100, 1, &instances)
+                .expect("batched TLAS");
+            assert!(
+                cache.has_pending_builds() && cache.has_pending_as_encoder(),
+                "TLAS must stay on the open BLAS AS encoder (one commit)"
+            );
             cache.flush_pending_builds();
             assert!(!cache.has_pending_builds());
+            assert!(!cache.has_pending_as_encoder());
             sizes
         };
 
