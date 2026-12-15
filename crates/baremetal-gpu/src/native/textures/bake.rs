@@ -3730,9 +3730,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         self.bake_scan_scratch = Some(scan);
     }
 
-    /// Takes the 4-slot parallel list-scan worker pool (creates on first use).
+    /// Takes the 6-slot parallel list-scan worker pool (matches SYNC_THREADS; creates on first use).
     #[cfg(target_os = "macos")]
-    pub(crate) fn take_bake_scan_workers(&mut self, fast: bool) -> Box<[HeapDrawScan<B>; 4]> {
+    pub(crate) fn take_bake_scan_workers(&mut self, fast: bool) -> Box<[HeapDrawScan<B>; 6]> {
         let memory = self.host.memory();
         match self.bake_scan_workers.take() {
             Some(ws) => ws,
@@ -3742,7 +3742,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
 
     /// Returns workers after merge; clears in place so the next submit reuses capacity.
     #[cfg(target_os = "macos")]
-    pub(crate) fn put_bake_scan_workers(&mut self, mut workers: Box<[HeapDrawScan<B>; 4]>) {
+    pub(crate) fn put_bake_scan_workers(&mut self, mut workers: Box<[HeapDrawScan<B>; 6]>) {
         let memory = self.host.memory();
         for w in workers.iter_mut() {
             w.clear_reuse(memory.clone(), w.fast);

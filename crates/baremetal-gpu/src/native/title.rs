@@ -698,7 +698,7 @@ pub struct Title<B: PresentBackend + super::host::DescriptorBackend> {
     pub(super) bake_scan_scratch: Option<super::textures::bake::HeapDrawScan<B>>,
     /// Persistent 4-slot parallel `sync_named` list-scan workers (capacity retained across submits).
     #[cfg(target_os = "macos")]
-    pub(super) bake_scan_workers: Option<Box<[super::textures::bake::HeapDrawScan<B>; 4]>>,
+    pub(super) bake_scan_workers: Option<Box<[super::textures::bake::HeapDrawScan<B>; 6]>>,
     #[cfg(target_os = "macos")]
     pub(super) held_scan_scratch: Option<super::textures::bake::HeapDrawScan<B>>,
     pub(super) held_reval_scratch: super::textures::bake::HeldRevalScratch<B>,

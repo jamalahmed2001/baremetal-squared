@@ -2084,7 +2084,7 @@ pub(super) fn scan_heap_draw_sources(
                 }
 
                 let resources_lock = StdMutex::new(());
-                const SLOTS: usize = 4;
+                const SLOTS: usize = 6;
                 let fast = scan.fast;
                 let memory = t.host.memory();
                 let mut workers = t.take_bake_scan_workers(fast);
@@ -4200,7 +4200,7 @@ mod tests {
                 }
                 let lock = std::sync::Mutex::new(());
                 let mut workers = t.take_bake_scan_workers(true);
-                for (i, w) in workers.iter_mut().enumerate() {
+                for (i, w) in workers[..hot_refs.len()].iter_mut().enumerate() {
                     w.prepare_worker_reuse(
                         memory.clone(),
                         true,
@@ -4210,7 +4210,7 @@ mod tests {
                     scan_one_metal_list(t, hot_refs[i], w, None);
                 }
                 let mut merged = HeapDrawScan::new_fast(memory.clone(), true);
-                for w in workers.iter_mut() {
+                for w in workers[..hot_refs.len()].iter_mut() {
                     merged.merge_from(w);
                 }
                 assert_eq!(
@@ -4220,7 +4220,7 @@ mod tests {
                 );
                 // Second reuse pass with cold lists must clear prior finds.
                 let cold_local: [MetalList; 4] = std::array::from_fn(|_| make_cold());
-                for (i, w) in workers.iter_mut().enumerate() {
+                for (i, w) in workers[..cold_local.len()].iter_mut().enumerate() {
                     w.prepare_worker_reuse(
                         memory.clone(),
                         true,
@@ -4230,7 +4230,7 @@ mod tests {
                     scan_one_metal_list(t, &cold_local[i], w, None);
                 }
                 let mut cold_merged = HeapDrawScan::new_fast(memory, true);
-                for w in workers.iter_mut() {
+                for w in workers[..cold_local.len()].iter_mut() {
                     cold_merged.merge_from(w);
                 }
                 assert_eq!(
