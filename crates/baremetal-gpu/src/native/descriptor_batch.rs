@@ -80,7 +80,7 @@ pub(super) struct Check {
     /// Mode::On only: deps under which `last_clean` entries were verified `is_clean`.
     last_clean_deps: Option<table_clean::Dependencies>,
     /// Tiny MRU of exact tables already known clean this submit (avoids RefCell+HashMap).
-    last_clean: [table_clean::Table; 4],
+    last_clean: [table_clean::Table; 8],
     last_clean_n: u8,
     last_clean_i: u8,
     batch_deps: Option<table_clean::Dependencies>,
@@ -129,10 +129,10 @@ impl Check {
         if self.last_clean[..self.last_clean_n as usize].contains(&table) {
             return;
         }
-        let i = (self.last_clean_i as usize) & 3;
+        let i = (self.last_clean_i as usize) & 7;
         self.last_clean[i] = table;
         self.last_clean_i = self.last_clean_i.wrapping_add(1);
-        if self.last_clean_n < 4 {
+        if self.last_clean_n < 8 {
             self.last_clean_n += 1;
         }
     }
@@ -316,6 +316,24 @@ impl Check {
             );
         }
     }
+}
+
+/// Certify under `now` when only `spans` advanced; refuse if memory/resources changed.
+#[inline]
+fn clean_mark_deps(
+    started: table_clean::Dependencies,
+    now: table_clean::Dependencies,
+) -> Option<table_clean::Dependencies> {
+    if now.memory != started.memory || now.resources != started.resources {
+        return None;
+    }
+    Some(now)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_BUMP_SPANS_BEFORE_MARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_BUMP_RESOURCES_BEFORE_MARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Sort by start so each slot in a heap is visited once, including adjacent spans.
@@ -517,6 +535,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let mut last_heap_ptr: *const () = std::ptr::null();
         let mut last_quick_ok = false;
         let mut last_hb: Option<usize> = None;
+        let mut heap_mru: [(*const (), usize); 4] = [(std::ptr::null(), 0); 4];
+        let mut heap_mru_n: u8 = 0;
+        let mut heap_mru_i: u8 = 0;
         for list in lists {
             let synced = list.heap_draw_cmds_synced == list.cmds.len();
             let mut i = 0usize;
@@ -589,9 +610,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if !quick_ok {
                         continue;
                     }
-                    let hb_i = if last_hb.is_some_and(|i| heaps[i].identity == ptr) {
-                        last_hb.unwrap()
+                    let hb_i = if let Some(i) = last_hb.filter(|&i| heaps[i].identity == ptr) {
+                        i
+                    } else if let Some(&(_, i)) = heap_mru[..heap_mru_n as usize]
+                        .iter()
+                        .find(|(p, _)| *p == ptr)
+                    {
+                        last_hb = Some(i);
+                        i
                     } else if let Some(i) = heaps.iter().position(|h| h.identity == ptr) {
+                        let mru_i = (heap_mru_i as usize) & 3;
+                        heap_mru[mru_i] = (ptr, i);
+                        heap_mru_i = heap_mru_i.wrapping_add(1);
+                        if heap_mru_n < 4 {
+                            heap_mru_n += 1;
+                        }
                         last_hb = Some(i);
                         i
                     } else {
@@ -607,6 +640,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             promote_slots,
                         });
                         let i = heaps.len() - 1;
+                        let mru_i = (heap_mru_i as usize) & 3;
+                        heap_mru[mru_i] = (ptr, i);
+                        heap_mru_i = heap_mru_i.wrapping_add(1);
+                        if heap_mru_n < 4 {
+                            heap_mru_n += 1;
+                        }
                         last_hb = Some(i);
                         i
                     };
@@ -775,7 +814,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.quick_cached.replace(cached_hits);
             quick.clear();
             self.quick.replace(quick);
-            if self.batch_dependencies() != dependencies {
+            #[cfg(test)]
+            {
+                if TEST_BUMP_SPANS_BEFORE_MARK.get() {
+                    TEST_BUMP_SPANS_BEFORE_MARK.set(false);
+                    self.spans_made.set(self.spans_made.get() + 1);
+                }
+                if TEST_BUMP_RESOURCES_BEFORE_MARK.get() {
+                    TEST_BUMP_RESOURCES_BEFORE_MARK.set(false);
+                    self.resources_epoch
+                        .set(self.resources_epoch.get().wrapping_add(1));
+                }
+            }
+            let Some(mark_deps) = clean_mark_deps(dependencies, self.batch_dependencies()) else {
                 return_heap_pools(
                     &mut hb.spans,
                     &mut hb.promote_slots,
@@ -783,7 +834,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     &mut scratch.slot_pools,
                 );
                 continue;
-            }
+            };
             scratch.blocked.sort_unstable_by_key(|r| r.start);
             scratch.blocked.dedup();
             if record_clean {
@@ -822,9 +873,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let typed = scratch.ordered.partition_point(|&i| i < span.start)
                     ..scratch.ordered.partition_point(|&i| i < span.end);
                 if typed.is_empty() {
-                    self.clean_tables.mark(table, dependencies);
+                    self.clean_tables.mark(table, mark_deps);
                 } else {
-                    self.clean_tables.mark_partial(table, dependencies, typed);
+                    self.clean_tables.mark_partial(table, mark_deps, typed);
                 }
             }
             if !scratch.ordered.is_empty() {
@@ -841,12 +892,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 &mut scratch.slot_pools,
             );
         }
-        if record_clean
-            && !check.clean_heaps.is_empty()
-            && self.batch_dependencies() == dependencies
-        {
-            check.batch_deps = Some(dependencies);
-            check.batch_inv = self.clean_tables.invalidations();
+        if record_clean && !check.clean_heaps.is_empty() {
+            if let Some(deps) = clean_mark_deps(dependencies, self.batch_dependencies()) {
+                check.batch_deps = Some(deps);
+                check.batch_inv = self.clean_tables.invalidations();
+            }
         }
         views.clear();
         self.quick_views.replace(views);
@@ -1287,6 +1337,185 @@ mod tests {
         check.dependencies = Some(deps);
         check.note_clean(table, deps);
         assert!(!check.is_mru_clean(table, deps));
+    }
+
+    #[test]
+    fn clean_mru_hits_across_four_alternating_tables() {
+        let deps = table_clean::Dependencies {
+            memory: 1,
+            resources: 2,
+            spans: 3,
+        };
+        let mut check = Check::default();
+        let tables = [
+            (0x1000u64, std::ptr::null(), 0usize, 16usize),
+            (0x1000, std::ptr::null(), 16, 32),
+            (0x2000, std::ptr::null(), 0, 16),
+            (0x2000, std::ptr::null(), 16, 32),
+        ];
+        for &t in &tables {
+            check.note_clean(t, deps);
+        }
+        // Alternating draw/dispatch roots must stay in the 8-entry MRU.
+        for _ in 0..3 {
+            for &t in &tables {
+                assert!(
+                    check.is_mru_clean(t, deps),
+                    "alternating table must hit MRU without HashMap"
+                );
+            }
+        }
+        check.clear_clean_mru();
+        for &t in &tables {
+            assert!(!check.is_mru_clean(t, deps));
+        }
+    }
+
+    #[test]
+    fn batch_tables_guest_marks_clean_when_only_spans_made_advances() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use mirror_cache::PrepMode;
+
+        let started = table_clean::Dependencies {
+            memory: 1,
+            resources: 2,
+            spans: 3,
+        };
+        assert_eq!(clean_mark_deps(started, started), Some(started));
+        assert_eq!(
+            clean_mark_deps(
+                started,
+                table_clean::Dependencies {
+                    spans: 9,
+                    ..started
+                }
+            ),
+            Some(table_clean::Dependencies {
+                spans: 9,
+                ..started
+            })
+        );
+        assert_eq!(
+            clean_mark_deps(
+                started,
+                table_clean::Dependencies {
+                    memory: 4,
+                    ..started
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            clean_mark_deps(
+                started,
+                table_clean::Dependencies {
+                    resources: 5,
+                    ..started
+                }
+            ),
+            None
+        );
+
+        let mut host = NativeHost::new(Recording::default());
+        host.guest_mode = PrepMode::On;
+        host.descriptor_batch = Mode::On;
+        host.quick_run = quick_run::Switch::new(PrepMode::On);
+        host.remirror_fast = quick_run::Switch::new(PrepMode::Off);
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.record_loads = true;
+        host.table_clean = true;
+        host.cache_mirrors = true;
+        host.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        host.release_generation.set(host.memory.generation());
+
+        const N: usize = 4;
+        let mut slots = [0u32; 8 * N];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, N)
+            .unwrap();
+        for i in 0..N as u64 {
+            record(
+                heap.start + i * 32,
+                View::Constant(0x7000_0000 + i * 256, 256),
+            );
+        }
+
+        let mut list = NativeList::default();
+        let pso = Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(Binding {
+                table_entries: vec![(0, N)],
+                ..Binding::default()
+            }),
+        });
+        list.set_heaps(Some(&heap), None);
+        list.set_compute_pipeline(&pso);
+        list.set_compute_root_table(0, &heap, 0);
+        list.dispatch(1, 1, 1).unwrap();
+
+        let table = (heap.start, Rc::as_ptr(&heap).cast(), 0usize, N);
+
+        // spans_made-only bump mid-batch: still mark clean under final deps.
+        let deps_at_start = host.batch_dependencies();
+        TEST_BUMP_SPANS_BEFORE_MARK.set(true);
+        {
+            let _scope = host.clean_tables.begin(true);
+            let _ = host.batch_tables(&[&list]);
+            let final_deps = host.batch_dependencies();
+            assert!(final_deps.spans > deps_at_start.spans);
+            assert_eq!(final_deps.memory, deps_at_start.memory);
+            assert_eq!(final_deps.resources, deps_at_start.resources);
+            assert!(
+                host.clean_tables.contains(table, final_deps),
+                "spans-only bump must mark clean under updated deps"
+            );
+            assert!(
+                !host.clean_tables.contains(table, deps_at_start),
+                "must not certify under the pre-bump deps"
+            );
+        }
+        TEST_BUMP_SPANS_BEFORE_MARK.set(false);
+
+        heap.heap.borrow_mut().clear();
+        heap.mirrored.borrow_mut().clear();
+        heap.pending_mirror.borrow_mut().clear();
+        for i in 0..N as u64 {
+            record(
+                heap.start + i * 32,
+                View::Constant(0x7000_0000 + i * 256, 256),
+            );
+        }
+
+        // resources_epoch bump mid-batch: must NOT mark clean.
+        let before_res = host.batch_dependencies();
+        TEST_BUMP_RESOURCES_BEFORE_MARK.set(true);
+        {
+            let _scope = host.clean_tables.begin(true);
+            let _ = host.batch_tables(&[&list]);
+            let after = host.batch_dependencies();
+            assert!(after.resources != before_res.resources);
+            assert!(
+                !host.clean_tables.contains(table, after),
+                "resources change must skip clean marks"
+            );
+            assert!(!host.clean_tables.contains(table, before_res));
+        }
+        TEST_BUMP_RESOURCES_BEFORE_MARK.set(false);
+        let _ = slots;
     }
 
     #[test]

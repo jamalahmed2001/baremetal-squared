@@ -182,10 +182,11 @@ impl Settings {
             None => "1".to_owned(),
         };
         let mode = mode.trim();
-        if !matches!(mode, "1" | "estimate" | "warm") {
+        if !matches!(mode, "1" | "estimate" | "estimate-warm" | "warm") {
             return None;
         }
-        let warm = mode == "warm";
+        let warm = matches!(mode, "warm" | "estimate-warm");
+        let is_estimate = matches!(mode, "estimate" | "estimate-warm");
         // Pass selectors for each console pipeline profile, measured in game
         // (docs/switches/BAREMETAL_AMBIENT.md). With `BAREMETAL_CONSOLE_PIPELINES=0` the
         // title uses its stream pipelines, whose passes are other containers. An explicit
@@ -209,19 +210,19 @@ impl Settings {
             Some(if stream_gfx { streamed } else { console }.to_owned())
         };
         let default_selector = |key: &str| match (mode, key) {
-            ("1" | "estimate" | "warm", "BAREMETAL_AMBIENT_PASS") => {
+            ("1" | "estimate" | "estimate-warm" | "warm", "BAREMETAL_AMBIENT_PASS") => {
                 pick_compute("546300fd7f197dfe:5.22", "34fb51b8a0312e82:5.22")
             }
-            ("1" | "estimate" | "warm", "BAREMETAL_AMBIENT_REFLECT_PASS") => {
+            ("1" | "estimate" | "estimate-warm" | "warm", "BAREMETAL_AMBIENT_REFLECT_PASS") => {
                 pick_compute("2843d1ad7bad2a96:5.5", "6fad2980c2774c90:5.5")
             }
-            ("estimate", "BAREMETAL_AMBIENT_RADIANCE_PASS") if !stream_compute => {
+            ("estimate" | "estimate-warm", "BAREMETAL_AMBIENT_RADIANCE_PASS") if !stream_compute => {
                 Some("bbdaa9795ee289a6:5.2".to_owned())
             }
-            ("estimate", "BAREMETAL_AMBIENT_AIR_PASS") if !stream_compute => {
+            ("estimate" | "estimate-warm", "BAREMETAL_AMBIENT_AIR_PASS") if !stream_compute => {
                 Some("7642806bb14db28e:5.4".to_owned())
             }
-            ("1" | "estimate" | "warm", "BAREMETAL_AMBIENT_SKY_PASS") => {
+            ("1" | "estimate" | "estimate-warm" | "warm", "BAREMETAL_AMBIENT_SKY_PASS") => {
                 pick_gfx("816c71f1835ba589", "a7cfe758751c20aa")
             }
             _ => None,
@@ -283,7 +284,7 @@ impl Settings {
             reflect_floor: scalar("BAREMETAL_AMBIENT_REFLECT_FLOOR", 0.15).min(hold),
             keep: get("BAREMETAL_AMBIENT_KEEP").as_deref() == Some("1"),
             keep_cap: scalar("BAREMETAL_AMBIENT_KEEP_CAP", 0.0),
-            estimate: mode == "estimate",
+            estimate: is_estimate,
             floor: scalar("BAREMETAL_AMBIENT_FLOOR", 0.1),
             air: scalar("BAREMETAL_AMBIENT_AIR", 1.5),
             resolve: selector("BAREMETAL_AMBIENT_PASS"),
@@ -344,9 +345,19 @@ impl Settings {
         let [gain, least, power] = self.sky;
         let [fr, fg, fb] = self.ground.map(|value| value * self.level * self.floor);
         if self.estimate {
+            // Wire `BAREMETAL_AMBIENT_KEEP=1` + `BAREMETAL_AMBIENT_KEEP_CAP` into `Estimate::most`
+            // (`words[6]`) so `raise_light` preserves real VRT1 HW-RTGI diffuse bounce up to the
+            // cap instead of overwriting it with the flat estimate. In `estimate-warm` (`ground !=
+            // tint`), also apply `self.level` (`words[0]`) so warm interior bounce tunes cleanly.
+            let est_level = if self.ground != self.tint { self.level } else { 1.0 };
+            let keep_most = if self.keep {
+                if self.keep_cap > 0.0 { self.keep_cap } else { 3.0 }
+            } else {
+                0.0
+            };
             let mut words = [0; 29];
             words[..7].copy_from_slice(
-                &[1.0, strength, radius, near, tan_y, 0.04, 0.0].map(f32::to_bits),
+                &[est_level, strength, radius, near, tan_y, 0.04, keep_most].map(f32::to_bits),
             );
             words[10] = self.air.to_bits();
             words[15..26].copy_from_slice(

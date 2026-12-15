@@ -1562,11 +1562,13 @@ fn merge_render_passes_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_MERGE_RENDER_PASSES").as_deref() == Ok("1"))
 }
 
-/// `BAREMETAL_MERGE_BLITS` (default ON unless `"0"`): consecutive non-ambient `Pass::Blit`s share
+/// `BAREMETAL_MERGE_BLITS` (default OFF; opt-in `"1"`): consecutive non-ambient `Pass::Blit`s share
 /// one `MTLBlitCommandEncoder` instead of opening/closing an encoder per pass.
+/// Kept opt-in because merging blits across consecutive passes caused GPU command-buffer timeouts
+/// (`kIOGPUCommandBufferCallbackErrorTimeout` code 2) in world runs.
 fn merge_blits_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BAREMETAL_MERGE_BLITS").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("BAREMETAL_MERGE_BLITS").as_deref() == Ok("1"))
 }
 
 #[inline]
