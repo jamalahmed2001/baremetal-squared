@@ -1105,6 +1105,8 @@ struct ParallelPrepVerifySnap {
     buf_ptrs: Vec<usize>,
     vertex: Vec<(usize, usize, usize)>,
     index: Option<(usize, usize)>,
+    indirect: Option<(usize, usize)>,
+    count: Option<(usize, usize, u32)>,
     heap_ptr: Option<usize>,
     heap_ranges: Vec<HeapRange>,
     heap_all_stages: u8,
@@ -1114,7 +1116,7 @@ struct ParallelPrepVerifySnap {
 }
 
 #[cfg(target_os = "macos")]
-const PARALLEL_PREP_MIN_ELIGIBLE: usize = 128;
+const PARALLEL_PREP_MIN_ELIGIBLE: usize = 48;
 #[cfg(target_os = "macos")]
 const PARALLEL_PREP_PARTS: usize = arena::PARALLEL_PREP_WORKERS;
 /// Sentinel `buf_keys` entry for `VIEW_STRIDES` (resolved on the main thread).
@@ -2292,11 +2294,33 @@ impl<B: DescriptorBackend> NativeHost<B> {
     /// As [`Self::resolve`], falling back to [`Self::title_alias`] when `[addr, addr + len)` is
     /// mapped without gaps across non-adjacent pool pages or multiple pools.
     pub fn resolve_or_alias(&self, addr: u64, len: u64) -> Result<(Rc<B::Buffer>, *const u8), PrepError> {
-        self.resolve(addr, len).or_else(|e| {
+        let len_eff = len.max(1);
+        crate::native::freed::check(addr, len_eff, "resolve");
+        let generation = self.memory.generation();
+        if self.release_generation.get() == generation
+            && let Some(hit) = self.span_mru.borrow().lookup(addr, len_eff, generation)
+        {
+            return Ok(hit);
+        }
+        let (buf, ptr) = self.resolve(addr, len).or_else(|e| {
             self.title_alias(addr, len)
                 .map(|(b, p, _)| (b, p))
                 .ok_or(e)
-        })
+        })?;
+        if let Some(m) = self.memory.mapping_at(addr)
+            && addr.checked_add(len_eff).is_some_and(|end| end <= m.at.saturating_add(m.len))
+        {
+            let offset_in_run = (addr - m.at) as usize;
+            let ptr_base = (ptr as usize).wrapping_sub(offset_in_run);
+            self.span_mru.borrow_mut().insert(
+                m.at,
+                m.at.saturating_add(m.len),
+                ptr_base,
+                buf.clone(),
+                self.memory.generation(),
+            );
+        }
+        Ok((buf, ptr))
     }
 
     /// Pays on the CPU the value writes of lists that will never reach the GPU (their queue has
@@ -8517,32 +8541,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         self.parallel_prep_fill(scratch, false, false)
     }
 
-    /// Whether a candidate can run through parallel POD fill (memory / locks / VIEW_STRIDES included).
+    /// Whether a candidate can run through parallel POD fill (memory / locks / VIEW_STRIDES / indirect included).
     #[cfg(target_os = "macos")]
     fn parallel_prep_cmd_eligible(cmd: &Cmd<B>) -> bool {
         match cmd {
-            Cmd::Dispatch {
-                pso,
-                indirect,
-                count,
-                ..
-            } => {
-                if indirect.is_some() || count.is_some() {
-                    return false;
-                }
-                pso.binding.is_some()
-            }
-            Cmd::Draw {
-                binding,
-                indirect,
-                count,
-                ..
-            } => {
-                if indirect.is_some() || count.is_some() {
-                    return false;
-                }
-                binding.is_some()
-            }
+            Cmd::Dispatch { pso, .. } => pso.binding.is_some(),
+            Cmd::Draw { binding, .. } => binding.is_some(),
             _ => false,
         }
     }
@@ -9300,8 +9304,21 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 pso,
                 heaps,
                 groups,
+                indirect,
+                count,
                 ..
             } => {
+                if let Some(a) = indirect {
+                    #[cfg(target_os = "macos")]
+                    let _t = Timer::new(Metric::PrepResolve);
+                    p.indirect = Some(self.resolve_or_alias(*a, 12)?);
+                }
+                if let Some((a, index)) = count {
+                    #[cfg(target_os = "macos")]
+                    let _t = Timer::new(Metric::PrepResolve);
+                    let (b, at) = self.resolve_or_alias(*a, 4)?;
+                    p.count = Some((b, at, *index));
+                }
                 if self.any_trace_on || super::descriptor_trace::on() {
                     if env_set!("BAREMETAL_TRACE_TARGETS") {
                         static G: std::sync::atomic::AtomicU32 =
@@ -9392,8 +9409,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 index,
                 call,
                 targets,
+                indirect,
+                count,
                 ..
             } => {
+                if let Some(a) = indirect {
+                    p.indirect = Some(self.resolve_or_alias(*a, indirect_size(cmd))?);
+                }
+                if let Some((a, index)) = count {
+                    #[cfg(target_os = "macos")]
+                    let _t = Timer::new(Metric::PrepResolve);
+                    let (b, at) = self.resolve_or_alias(*a, 4)?;
+                    p.count = Some((b, at, *index));
+                }
                 if self.any_trace_on || super::descriptor_trace::on() {
                     if !vertex.is_empty() {
                         {
@@ -9537,6 +9565,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 .index
                 .as_ref()
                 .map(|(b, ptr)| (Rc::as_ptr(b) as usize, *ptr as usize)),
+            indirect: p
+                .indirect
+                .as_ref()
+                .map(|(b, ptr)| (Rc::as_ptr(b) as usize, *ptr as usize)),
+            count: p
+                .count
+                .as_ref()
+                .map(|(b, ptr, idx)| (Rc::as_ptr(b) as usize, *ptr as usize, *idx)),
             heap_ptr: p.heap.as_ref().map(|h| Rc::as_ptr(h) as usize),
             heap_ranges: prep_arena.heap_ranges[p.heap_ranges.0..p.heap_ranges.1].to_vec(),
             heap_all_stages: p.heap_all_stages,
@@ -9564,6 +9600,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         }
         if parallel.index != serial.index {
             fields.push("index");
+        }
+        if parallel.indirect != serial.indirect {
+            fields.push("indirect");
+        }
+        if parallel.count != serial.count {
+            fields.push("count");
         }
         if parallel.heap_ptr != serial.heap_ptr {
             fields.push("heap");
@@ -9738,15 +9780,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             cache.as_deref_mut(),
                         ) {
                             Ok(true) => Ok(()),
-                            Ok(false) => self.prep_into(
-                                cmd,
-                                &mut p,
-                                prep_arena,
-                                pass_slabs,
-                                check,
-                                range_start,
-                                cache.as_deref_mut(),
-                            ),
+                            Ok(false) => {
+                                p.indirect = None;
+                                p.count = None;
+                                self.prep_into(
+                                    cmd,
+                                    &mut p,
+                                    prep_arena,
+                                    pass_slabs,
+                                    check,
+                                    range_start,
+                                    cache.as_deref_mut(),
+                                )
+                            }
                             Err(e) => Err(e),
                         }
                     }
@@ -12945,14 +12991,14 @@ mod tests {
         let parallel = run_parallel(&h, &cmds);
         assert_eq!(parallel, serial, "view_addresses parallel must match serial bit-for-bit");
 
-        // Gate: fewer than 128 eligible → no worker wakeup (pods cleared, false).
+        // Gate: fewer than PARALLEL_PREP_MIN_ELIGIBLE eligible → no worker wakeup (pods cleared, false).
         let mut small = arena::ParallelPrepScratch::default();
-        for c in cmds.iter().take(64) {
+        for c in cmds.iter().take(PARALLEL_PREP_MIN_ELIGIBLE - 1) {
             small.candidates.push(c as *const Cmd<_> as *const ());
         }
         assert!(
             !h.parallel_prep_fill(&mut small, true, false),
-            "<128 eligible must skip parallel prep without waking workers"
+            "<PARALLEL_PREP_MIN_ELIGIBLE eligible must skip parallel prep without waking workers"
         );
         assert!(small.pods.is_empty());
 
