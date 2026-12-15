@@ -18,7 +18,10 @@ const HEAP_SLOT: [usize; 2] = [0, 1];
 const ARGUMENT_BUFFER: usize = 2;
 
 const ALLOCATOR_RING: usize = 32;
-const TLAB_BYTES: usize = 8 * 1024 * 1024;
+/// Per-allocator-slot TLAB partition. Each slot exclusively owns this many bytes of `tlab`.
+const SLOT_TLAB_BYTES: usize = 512 * 1024;
+/// `ALLOCATOR_RING` × `SLOT_TLAB_BYTES` — one partition per allocator slot (no wrap-around).
+const TLAB_BYTES: usize = ALLOCATOR_RING * SLOT_TLAB_BYTES;
 const TLAB_ALIGN: usize = 256;
 
 /// `MTLStageDispatch | MTLStageBlit` — stages an MTL4 compute encoder can encode.
@@ -68,6 +71,7 @@ unsafe extern "C" {
         ty: u64,
         tz: u64,
     );
+    #[allow(dead_code)] // kept for a future gated-indirect Metal 4 path
     fn bm_mtl4_enc_dispatch_threadgroups_indirect(
         encoder: *mut c_void,
         indirect_gpu_address: u64,
@@ -138,6 +142,10 @@ struct AllocSlot {
     alloc: Retained<ProtocolObject<dyn MTL4CommandAllocator>>,
     /// 0 = free; else completion value that must land before reuse.
     busy_until: u64,
+    /// Bytes allocated inside this slot's `SLOT_TLAB_BYTES` partition (reset on acquire).
+    slot_tlab_off: usize,
+    /// Per-slot transient residency set for non-pool buffers/textures touched by one submission.
+    transient_set: Retained<ProtocolObject<dyn MTLResidencySet>>,
 }
 
 /// Per-queue Metal 4 infrastructure.
@@ -154,8 +162,12 @@ pub(crate) struct Mtl4Queue {
     args_raw: *mut c_void,
     allocators: Vec<AllocSlot>,
     alloc_cursor: usize,
+    /// Active allocator ring index while encoding (`begin_unified` .. end/abort); drives TLAB partition.
+    active_slot: Option<usize>,
     tlab: Retained<ProtocolObject<dyn MTLBuffer>>,
-    tlab_off: usize,
+    /// Dedicated residency set containing `tlab`, attached to the MTL4 command queue.
+    #[allow(dead_code)]
+    tlab_set: Retained<ProtocolObject<dyn MTLResidencySet>>,
     pub(crate) completion_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     completion_value: u64,
 }
@@ -173,6 +185,19 @@ impl Drop for Mtl4Queue {
 }
 
 impl Mtl4Queue {
+    fn new_residency_set(
+        dev: &ProtocolObject<dyn MTLDevice>,
+        why: &str,
+    ) -> Option<Retained<ProtocolObject<dyn MTLResidencySet>>> {
+        match dev.newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new()) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                log_unavailable_once(&format!("{why}: {e}"));
+                None
+            }
+        }
+    }
+
     pub(crate) fn try_create(dev: &ProtocolObject<dyn MTLDevice>) -> Option<Self> {
         if !shim_available(dev) {
             log_unavailable_once("macOS 26 / newMTL4CommandQueue missing");
@@ -202,9 +227,12 @@ impl Mtl4Queue {
                 log_unavailable_once("newCommandAllocator returned nil");
                 return None;
             };
+            let transient_set = Self::new_residency_set(dev, "transient residency set failed")?;
             allocators.push(AllocSlot {
                 alloc: a,
                 busy_until: 0,
+                slot_tlab_off: 0,
+                transient_set,
             });
         }
         let tlab = dev
@@ -213,6 +241,9 @@ impl Mtl4Queue {
                 log_unavailable_once("TLAB buffer allocation failed");
                 None
             })?;
+        let tlab_set = Self::new_residency_set(dev, "TLAB residency set failed")?;
+        tlab_set.addAllocation(ProtocolObject::from_ref(&*tlab));
+        tlab_set.commit();
         let completion_event = dev.newSharedEvent().or_else(|| {
             log_unavailable_once("completion shared event failed");
             None
@@ -220,6 +251,10 @@ impl Mtl4Queue {
         let queue_raw = Retained::as_ptr(&queue) as *mut c_void;
         let cb_raw = Retained::as_ptr(&cb) as *mut c_void;
         let args_raw = Retained::as_ptr(&args) as *mut c_void;
+        // TLAB is bound by GPU address; Metal 4 requires it in a queue-attached residency set.
+        unsafe {
+            bm_mtl4_queue_add_residency_set(queue_raw, as_void(&*tlab_set));
+        }
         Some(Self {
             queue,
             queue_raw,
@@ -229,8 +264,9 @@ impl Mtl4Queue {
             args_raw,
             allocators,
             alloc_cursor: 0,
+            active_slot: None,
             tlab,
-            tlab_off: 0,
+            tlab_set,
             completion_event,
             completion_value: 0,
         })
@@ -288,18 +324,59 @@ impl Mtl4Queue {
     }
 
     fn tlab_alloc(&mut self, len: usize) -> Option<(u64, *mut u8)> {
+        let idx = self.active_slot?;
         let need = len.next_multiple_of(TLAB_ALIGN).max(TLAB_ALIGN);
-        if self.tlab_off + need > TLAB_BYTES {
-            self.tlab_off = 0;
-        }
-        if need > TLAB_BYTES {
+        if need > SLOT_TLAB_BYTES {
             return None;
         }
-        let off = self.tlab_off;
-        self.tlab_off = off + need;
+        let slot = &mut self.allocators[idx];
+        if slot.slot_tlab_off.saturating_add(need) > SLOT_TLAB_BYTES {
+            // Slot partition exhausted — caller falls back to Metal 3 (no wrap-around).
+            return None;
+        }
+        let off = idx * SLOT_TLAB_BYTES + slot.slot_tlab_off;
+        slot.slot_tlab_off += need;
         let base = self.tlab.gpuAddress() + off as u64;
         let ptr = unsafe { self.tlab.contents().as_ptr().cast::<u8>().add(off) };
         Some((base, ptr))
+    }
+
+    /// Reset + populate the active slot's transient residency set and attach it to the CB.
+    pub(crate) fn prepare_transient_residency(
+        &mut self,
+        allocations: &[std::ptr::NonNull<ProtocolObject<dyn MTLAllocation>>],
+    ) -> bool {
+        let Some(idx) = self.active_slot else {
+            return allocations.is_empty();
+        };
+        let set = self.allocators[idx].transient_set.clone();
+        set.removeAllAllocations();
+        if allocations.is_empty() {
+            return true;
+        }
+        let mut ptrs: Vec<std::ptr::NonNull<ProtocolObject<dyn MTLAllocation>>> =
+            allocations.to_vec();
+        if let Some(ptr) = std::ptr::NonNull::new(ptrs.as_mut_ptr()) {
+            // SAFETY: ptrs hold live MTLAllocation pointers retained by the submission.
+            unsafe {
+                set.addAllocations_count(ptr, ptrs.len());
+            }
+        } else {
+            return false;
+        }
+        set.commit();
+        self.use_residency_set_on_cb(&set);
+        true
+    }
+
+    #[cfg(test)]
+    fn tlab_slot_base(&self, idx: usize) -> u64 {
+        self.tlab.gpuAddress() + (idx * SLOT_TLAB_BYTES) as u64
+    }
+
+    #[cfg(test)]
+    fn tlab_set_allocated_size(&self) -> u64 {
+        self.tlab_set.allocatedSize()
     }
 
     pub(crate) fn wait_event(&self, event: &ProtocolObject<dyn MTLSharedEvent>, value: u64) {
@@ -321,6 +398,10 @@ impl Mtl4Queue {
     /// Begin a recording session; returns `(completion_value, encoder_raw, args_raw)`.
     pub(crate) fn begin_unified(&mut self) -> Option<(u64, *mut c_void, *mut c_void)> {
         let idx = self.acquire_allocator_index()?;
+        // Slot is idle (`completion_event >= busy_until`); exclusive TLAB partition is free.
+        self.allocators[idx].slot_tlab_off = 0;
+        self.allocators[idx].transient_set.removeAllAllocations();
+        self.active_slot = Some(idx);
         let alloc_ptr = Retained::as_ptr(&self.allocators[idx].alloc) as *mut c_void;
         // SAFETY: cb/alloc live for this queue.
         unsafe {
@@ -331,6 +412,7 @@ impl Mtl4Queue {
             unsafe {
                 bm_mtl4_cb_end(self.cb_raw);
             }
+            self.active_slot = None;
             return None;
         }
         self.completion_value = self.completion_value.saturating_add(1);
@@ -353,6 +435,7 @@ impl Mtl4Queue {
             bm_mtl4_release(enc);
             bm_mtl4_cb_end(self.cb_raw);
         }
+        self.active_slot = None;
     }
 
     /// Drop an in-flight encode without committing (Metal 3 fallback). Frees the allocator slot.
@@ -368,6 +451,8 @@ impl Mtl4Queue {
                 bm_mtl4_allocator_reset(Retained::as_ptr(&slot.alloc) as *mut c_void);
             }
             slot.busy_until = 0;
+            slot.slot_tlab_off = 0;
+            slot.transient_set.removeAllAllocations();
         }
     }
 
@@ -421,6 +506,7 @@ impl Mtl4Queue {
         }
     }
 
+    #[allow(dead_code)] // kept for a future gated-indirect Metal 4 path
     pub(crate) fn dispatch_indirect(enc: *mut c_void, gpu_address: u64, threads: [usize; 3]) {
         unsafe {
             bm_mtl4_enc_dispatch_threadgroups_indirect(
@@ -513,7 +599,7 @@ impl Queue {
         let mut slot = self.5.borrow_mut();
         if slot.is_none() {
             match Mtl4Queue::try_create(&metal.dev) {
-                Some(mut q) => {
+                Some(q) => {
                     // Pool set may already sit on the Metal 3 queue from an earlier make_resident.
                     if let Some(set) = metal.pool_set.borrow().as_ref() {
                         q.add_residency_set(set);
@@ -587,6 +673,10 @@ mod tests {
         assert_eq!(q.completion_event.signaledValue(), 0);
         assert_eq!(q.allocators.len(), ALLOCATOR_RING);
         assert!(q.tlab.length() >= TLAB_BYTES);
+        assert!(
+            q.tlab_set_allocated_size() >= TLAB_BYTES as u64,
+            "TLAB must sit in a dedicated residency set attached to the queue"
+        );
         // Round-trip via shim factories too.
         let raw_q = unsafe { bm_mtl4_new_command_queue(as_void(&*dev)) };
         assert!(!raw_q.is_null());
@@ -598,6 +688,106 @@ mod tests {
             bm_mtl4_release(raw_t);
             bm_mtl4_release(raw_a);
             bm_mtl4_release(raw_q);
+        }
+    }
+
+    fn wait_mark(m4: &Mtl4Queue, mark: u64) {
+        while m4.completion_event.signaledValue() < mark {
+            std::thread::yield_now();
+        }
+    }
+
+    fn add1_pso(
+        dev: &ProtocolObject<dyn MTLDevice>,
+    ) -> Retained<ProtocolObject<dyn MTLComputePipelineState>> {
+        let lib = dev
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(
+                    r#"
+                    #include <metal_stdlib>
+                    using namespace metal;
+                    kernel void add1(device uchar* buf [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+                        if (i < 64) buf[i] = buf[i] + 1;
+                    }
+                    "#,
+                ),
+                None,
+            )
+            .expect("msl");
+        let f = lib
+            .newFunctionWithName(&NSString::from_str("add1"))
+            .expect("fn");
+        dev.newComputePipelineStateWithFunction_error(&f)
+            .expect("pso")
+    }
+
+    #[test]
+    fn mtl4_tlab_residency_and_per_slot_isolation_across_ring() {
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        assert!(m4.tlab_set_allocated_size() >= TLAB_BYTES as u64);
+
+        // Exceeding one slot's partition must fail closed (no wrap into another slot).
+        let (mark, enc, _args) = m4.begin_unified().expect("begin");
+        let slot = m4.active_slot.expect("active");
+        let huge = SLOT_TLAB_BYTES + TLAB_ALIGN;
+        assert!(m4.tlab_alloc(huge).is_none(), "oversize alloc must fail");
+        // Fill the slot partition, then one more byte must fail.
+        let chunk = 4 * 1024;
+        let mut allocated = 0usize;
+        while allocated + chunk <= SLOT_TLAB_BYTES {
+            let (gpu, _) = m4.tlab_alloc(chunk).expect("in-slot alloc");
+            let base = m4.tlab_slot_base(slot);
+            assert!(
+                gpu >= base && gpu < base + SLOT_TLAB_BYTES as u64,
+                "alloc must stay inside slot {slot} partition"
+            );
+            allocated += chunk.next_multiple_of(TLAB_ALIGN).max(TLAB_ALIGN);
+        }
+        assert!(m4.tlab_alloc(chunk).is_none(), "exhausted slot must not wrap");
+        m4.abort_encode(enc, mark);
+
+        // > ALLOCATOR_RING submissions: each slot's TLAB partition is exclusive while busy.
+        let pso = add1_pso(&dev);
+        const N: usize = 64;
+        let mut bufs = Vec::new();
+        for _ in 0..(ALLOCATOR_RING + 8) {
+            let b = dev
+                .newBufferWithLength_options(N, MTLResourceOptions::StorageModeShared)
+                .expect("buf");
+            unsafe {
+                std::ptr::write_bytes(b.contents().as_ptr().cast::<u8>(), 0x10, N);
+            }
+            bufs.push(b);
+        }
+        let mut marks = Vec::new();
+        for (i, buf) in bufs.iter().enumerate() {
+            let (mark, enc, args) = m4.begin_unified().expect("begin");
+            let slot = m4.active_slot.expect("slot");
+            let allocs = [std::ptr::NonNull::from(ProtocolObject::from_ref(&**buf))];
+            assert!(m4.prepare_transient_residency(&allocs));
+            // Stamp a unique root byte into this slot's TLAB; GPU add1 proves the slice stayed live.
+            let root = [(i as u8).wrapping_add(1)];
+            assert!(m4.bind_root(args, &root, Some(buf), None));
+            let (gpu, _) = m4.tlab_alloc(16).expect("small tlab");
+            let base = m4.tlab_slot_base(slot);
+            assert!(gpu >= base && gpu < base + SLOT_TLAB_BYTES as u64);
+            Mtl4Queue::set_pipeline(enc, &pso);
+            Mtl4Queue::arg_set_address(args, buf.gpuAddress(), 0);
+            Mtl4Queue::set_argument_table(enc, args);
+            Mtl4Queue::dispatch_direct(enc, [1, 1, 1], [64, 1, 1]);
+            m4.end_and_commit(enc, mark);
+            marks.push(mark);
+        }
+        for mark in marks {
+            wait_mark(&m4, mark);
+        }
+        for buf in &bufs {
+            let out = unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>(), N) };
+            assert!(out.iter().all(|&b| b == 0x11), "got {:?}", &out[..8]);
         }
     }
 
@@ -620,29 +810,14 @@ mod tests {
             std::ptr::write_bytes(src.contents().as_ptr().cast::<u8>(), 0, N);
             std::ptr::write_bytes(dst.contents().as_ptr().cast::<u8>(), 0, N);
         }
-
-        let lib = dev
-            .newLibraryWithSource_options_error(
-                &NSString::from_str(
-                    r#"
-                    #include <metal_stdlib>
-                    using namespace metal;
-                    kernel void add1(device uchar* buf [[buffer(0)]], uint i [[thread_position_in_grid]]) {
-                        if (i < 64) buf[i] = buf[i] + 1;
-                    }
-                    "#,
-                ),
-                None,
-            )
-            .expect("msl");
-        let f = lib
-            .newFunctionWithName(&NSString::from_str("add1"))
-            .expect("fn");
-        let pso = dev
-            .newComputePipelineStateWithFunction_error(&f)
-            .expect("pso");
+        let pso = add1_pso(&dev);
 
         let (mark, enc, args) = m4.begin_unified().expect("begin");
+        let allocs = [
+            std::ptr::NonNull::from(ProtocolObject::from_ref(&*src)),
+            std::ptr::NonNull::from(ProtocolObject::from_ref(&*dst)),
+        ];
+        assert!(m4.prepare_transient_residency(&allocs));
         Mtl4Queue::fill_buffer(enc, &src, 0, N, 0x10);
         Mtl4Queue::barrier_full(enc, false);
         Mtl4Queue::set_pipeline(enc, &pso);
@@ -653,13 +828,128 @@ mod tests {
         Mtl4Queue::copy_buffer(enc, &src, 0, &dst, 0, N);
         m4.end_and_commit(enc, mark);
 
-        // Wait for completion event.
-        while m4.completion_event.signaledValue() < mark {
-            std::thread::yield_now();
-        }
+        wait_mark(&m4, mark);
         // SAFETY: GPU finished; shared buffer contents are stable.
         let out = unsafe { std::slice::from_raw_parts(dst.contents().as_ptr().cast::<u8>(), N) };
         assert!(out.iter().all(|&b| b == 0x11), "got {:?}", &out[..8]);
+    }
+
+    #[test]
+    fn mtl4_intra_blit_barriers_fill_copy_fill_copy_deterministic() {
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        const N: usize = 64;
+        let a = dev
+            .newBufferWithLength_options(N, MTLResourceOptions::StorageModeShared)
+            .expect("a");
+        let b = dev
+            .newBufferWithLength_options(N, MTLResourceOptions::StorageModeShared)
+            .expect("b");
+        unsafe {
+            std::ptr::write_bytes(a.contents().as_ptr().cast::<u8>(), 0, N);
+            std::ptr::write_bytes(b.contents().as_ptr().cast::<u8>(), 0, N);
+        }
+
+        let (mark, enc, _args) = m4.begin_unified().expect("begin");
+        let allocs = [
+            std::ptr::NonNull::from(ProtocolObject::from_ref(&*a)),
+            std::ptr::NonNull::from(ProtocolObject::from_ref(&*b)),
+        ];
+        assert!(m4.prepare_transient_residency(&allocs));
+        // Concurrent blit ops without barriers would race on overlapping ranges.
+        Mtl4Queue::fill_buffer(enc, &a, 0, N, 0xAA);
+        Mtl4Queue::barrier_full(enc, false);
+        Mtl4Queue::copy_buffer(enc, &a, 0, &b, 0, N);
+        Mtl4Queue::barrier_full(enc, false);
+        Mtl4Queue::fill_buffer(enc, &a, 0, N / 2, 0x55);
+        Mtl4Queue::barrier_full(enc, false);
+        Mtl4Queue::copy_buffer(enc, &a, 0, &b, 0, N / 2);
+        m4.end_and_commit(enc, mark);
+        wait_mark(&m4, mark);
+
+        let out_a = unsafe { std::slice::from_raw_parts(a.contents().as_ptr().cast::<u8>(), N) };
+        let out_b = unsafe { std::slice::from_raw_parts(b.contents().as_ptr().cast::<u8>(), N) };
+        assert!(out_a[..N / 2].iter().all(|&x| x == 0x55), "a lo {:?}", &out_a[..8]);
+        assert!(out_a[N / 2..].iter().all(|&x| x == 0xAA), "a hi {:?}", &out_a[N / 2..N / 2 + 8]);
+        assert!(out_b[..N / 2].iter().all(|&x| x == 0x55), "b lo {:?}", &out_b[..8]);
+        assert!(out_b[N / 2..].iter().all(|&x| x == 0xAA), "b hi {:?}", &out_b[N / 2..N / 2 + 8]);
+    }
+
+    #[test]
+    fn mtl4_compute_write_barrier_compute_read_exact() {
+        let dev = device();
+        if skip_if_unavailable(&dev) {
+            return;
+        }
+        let mut m4 = Mtl4Queue::try_create(&dev).expect("Mtl4Queue");
+        const N: usize = 64;
+        let buf = dev
+            .newBufferWithLength_options(N, MTLResourceOptions::StorageModeShared)
+            .expect("buf");
+        let out = dev
+            .newBufferWithLength_options(N, MTLResourceOptions::StorageModeShared)
+            .expect("out");
+        unsafe {
+            std::ptr::write_bytes(buf.contents().as_ptr().cast::<u8>(), 0, N);
+            std::ptr::write_bytes(out.contents().as_ptr().cast::<u8>(), 0, N);
+        }
+
+        let lib = dev
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(
+                    r#"
+                    #include <metal_stdlib>
+                    using namespace metal;
+                    kernel void set7(device uchar* buf [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+                        if (i < 64) buf[i] = 7;
+                    }
+                    kernel void dbl(device uchar* buf [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+                        if (i < 64) buf[i] = buf[i] * 2;
+                    }
+                    "#,
+                ),
+                None,
+            )
+            .expect("msl");
+        let set7 = lib
+            .newFunctionWithName(&NSString::from_str("set7"))
+            .expect("set7");
+        let dbl = lib
+            .newFunctionWithName(&NSString::from_str("dbl"))
+            .expect("dbl");
+        let pso_set = dev
+            .newComputePipelineStateWithFunction_error(&set7)
+            .expect("pso_set");
+        let pso_dbl = dev
+            .newComputePipelineStateWithFunction_error(&dbl)
+            .expect("pso_dbl");
+
+        let (mark, enc, args) = m4.begin_unified().expect("begin");
+        let allocs = [
+            std::ptr::NonNull::from(ProtocolObject::from_ref(&*buf)),
+            std::ptr::NonNull::from(ProtocolObject::from_ref(&*out)),
+        ];
+        assert!(m4.prepare_transient_residency(&allocs));
+        Mtl4Queue::set_pipeline(enc, &pso_set);
+        Mtl4Queue::arg_set_address(args, buf.gpuAddress(), 0);
+        Mtl4Queue::set_argument_table(enc, args);
+        Mtl4Queue::dispatch_direct(enc, [1, 1, 1], [64, 1, 1]);
+        // Without this barrier the second dispatch can race the first write.
+        Mtl4Queue::barrier_full(enc, false);
+        Mtl4Queue::set_pipeline(enc, &pso_dbl);
+        Mtl4Queue::arg_set_address(args, buf.gpuAddress(), 0);
+        Mtl4Queue::set_argument_table(enc, args);
+        Mtl4Queue::dispatch_direct(enc, [1, 1, 1], [64, 1, 1]);
+        Mtl4Queue::barrier_full(enc, false);
+        Mtl4Queue::copy_buffer(enc, &buf, 0, &out, 0, N);
+        m4.end_and_commit(enc, mark);
+        wait_mark(&m4, mark);
+
+        let bytes = unsafe { std::slice::from_raw_parts(out.contents().as_ptr().cast::<u8>(), N) };
+        assert!(bytes.iter().all(|&b| b == 14), "got {:?}", &bytes[..8]);
     }
 
     #[test]
@@ -713,6 +1003,8 @@ mod tests {
 
         m4.wait_event(&handshake, 1);
         let (mark, enc, args) = m4.begin_unified().expect("begin");
+        let allocs = [std::ptr::NonNull::from(ProtocolObject::from_ref(&*buf))];
+        assert!(m4.prepare_transient_residency(&allocs));
         Mtl4Queue::set_pipeline(enc, &pso);
         Mtl4Queue::arg_set_address(args, buf.gpuAddress(), 0);
         Mtl4Queue::set_argument_table(enc, args);
