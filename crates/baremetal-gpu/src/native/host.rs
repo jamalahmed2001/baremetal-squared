@@ -394,6 +394,8 @@ pub struct NativeHost<B: DescriptorBackend> {
     quick_cached: RefCell<Vec<Rc<mirror_cache::CachedMirror<B::Descriptor>>>>,
     /// Reusable `quick_run::Views` scratch across `remirror_tables` calls.
     quick_views: RefCell<quick_run::Views>,
+    /// Reused scratch for [`Self::batch_tables_guest`] (take/replace across submissions).
+    batch_guest_scratch: RefCell<descriptor_batch::BatchGuestScratch>,
     /// `BAREMETAL_ENTRY_CACHE`: what [`Self::mirror_quick`] keeps of a buffer view's resolution.
     entry_cache: RefCell<EntryCache<B::Buffer>>,
     entry_mode: Cell<EntryMode>,
@@ -1408,6 +1410,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             quick: RefCell::default(),
             quick_cached: RefCell::default(),
             quick_views: RefCell::new(quick_run::Views::new()),
+            batch_guest_scratch: RefCell::default(),
             entry_cache: RefCell::default(),
             entry_mode: Cell::new(match baremetal_core::switches::ENTRY_CACHE.value().as_str() {
                 "1" => EntryMode::On,

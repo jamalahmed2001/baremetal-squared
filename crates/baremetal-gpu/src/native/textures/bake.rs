@@ -4210,7 +4210,7 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         let out_rec = &OutRec(rec_out.as_slice());
         let out_buf = &OutBuf(buf_out.as_slice());
         let next = AtomicUsize::new(0);
-        const PARTS: usize = 4;
+        const PARTS: usize = super::SYNC_THREADS;
         let work = || {
             let out_rec = out_rec;
             let out_buf = out_buf;
@@ -6198,7 +6198,7 @@ mod tests {
         let outs_ptr = Outs(outs.as_slice());
         let jobs_ref = &jobs[..];
         let next = AtomicUsize::new(0);
-        const PARTS: usize = 4;
+        const PARTS: usize = super::super::SYNC_THREADS;
         let work = || {
             loop {
                 let p = next.fetch_add(1, Ordering::Relaxed);

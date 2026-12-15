@@ -5736,7 +5736,7 @@ impl Prepared {
 }
 
 /// Threads a submission's textures are read on (the submitting thread is one of them).
-const SYNC_THREADS: usize = 6;
+pub(super) const SYNC_THREADS: usize = 6;
 /// Texture memory read at a time: its detiled copy is held until it is uploaded.
 const SYNC_BATCH: usize = 256 << 20;
 
