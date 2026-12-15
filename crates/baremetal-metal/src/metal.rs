@@ -51,7 +51,7 @@ pub struct Metal {
     /// off = named by the encoders that use them.
     pub(crate) pool_sets: bool,
     /// The set of the title's pool buffers, made when the first one is.
-    pool_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
+    pub(crate) pool_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
     /// What the encoders did to make buffers resident, for the tests and the frame line.
     pub(crate) counts: std::cell::Cell<ResidencyCounts>,
     /// Compiled pipelines kept across runs, opened at the first pipeline (when the cache folder is set).
@@ -138,6 +138,8 @@ pub struct Metal {
     pub(crate) texbuf_window: bool,
     /// Cached `minimumTextureBufferAlignmentForPixelFormat` per `MTLPixelFormat` id (`< 256`).
     pub(crate) texbuf_alignments: Box<[std::cell::Cell<u16>; 256]>,
+    /// Opt-in Metal 4 path (`BAREMETAL_METAL4=1`); fail-closed after one create warning.
+    pub(crate) mtl4: crate::mtl4::Mtl4State,
     /// Reusable staging byte buffer for [`Metal::encode_gates_into`].
     pub(crate) gate_table_scratch: std::cell::RefCell<Vec<u8>>,
     /// Reusable per-call buffer-pointer dedup set for [`Metal::encode_gates_into`].
@@ -320,6 +322,8 @@ pub struct Queue(
     pub(crate) std::cell::Cell<u64>,
     /// Persistent pool of `MTLFence`s reused across command buffers on this ordered queue.
     pub(crate) std::cell::RefCell<Vec<Retained<ProtocolObject<dyn MTLFence>>>>,
+    /// Opt-in Metal 4 queue (`BAREMETAL_METAL4=1`); created lazily on first use.
+    pub(crate) std::cell::RefCell<Option<crate::mtl4::Mtl4Queue>>,
 );
 
 impl Queue {
@@ -874,6 +878,7 @@ impl Metal {
             default_depth,
             texbuf_window,
             texbuf_alignments: Box::new([const { std::cell::Cell::new(0) }; 256]),
+            mtl4: Default::default(),
             gate_table_scratch: Default::default(),
             gate_used_scratch: Default::default(),
             gate_ring: std::cell::RefCell::new(crate::gfx::BufferRing::new(gate_ring_opts, 256 * 1024)),
@@ -1310,7 +1315,21 @@ impl<D: std::borrow::Borrow<Dev>> SyncDevice<D> {
         // With the heaps' sets alone the host orders the queue's work from the start; with the
         // pool's set too, from when that set joins the queue (`make_resident`).
         let ordered = self.ordered;
-        Ok(Queue(q, std::cell::Cell::new(ordered), order, std::cell::Cell::new(0), Default::default()))
+        let queue = Queue(
+            q,
+            std::cell::Cell::new(ordered),
+            order,
+            std::cell::Cell::new(0),
+            Default::default(),
+            Default::default(),
+        );
+        if crate::mtl4::mtl4_enabled() {
+            // Eager create so residency mirroring and first submit share one fail-closed path.
+            if let Some(mtl4) = crate::mtl4::Mtl4Queue::try_create(self.dev.borrow()) {
+                *queue.5.borrow_mut() = Some(mtl4);
+            }
+        }
+        Ok(queue)
     }
 
     pub fn create_fence(&self, initial: u64) -> Result<Fence, String> {
@@ -1578,6 +1597,7 @@ impl ComputeBackend for Metal {
         }
         if !queue.1.replace(true) {
             queue.0.addResidencySet(&set);
+            crate::mtl4::mirror_add_residency(queue, &set);
             self.count(|c| c.queues += 1);
         }
         Ok(())

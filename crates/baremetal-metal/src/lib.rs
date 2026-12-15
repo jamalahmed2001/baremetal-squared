@@ -35,6 +35,8 @@ pub mod mem;
 #[cfg(target_os = "macos")]
 pub mod metal;
 #[cfg(target_os = "macos")]
+pub(crate) mod mtl4;
+#[cfg(target_os = "macos")]
 pub mod metalfx_temporal;
 #[cfg(target_os = "macos")]
 pub mod metalfx_interpolate;

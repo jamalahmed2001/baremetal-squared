@@ -3886,6 +3886,379 @@ fn mesh_crash_key(d: &RenderPipelineDesc<'_>, m: &MeshPipelineDesc<'_>, target: 
     }
 }
 
+
+impl Metal {
+    /// Opt-in Metal 4 unified compute+blit path (`BAREMETAL_METAL4=1`). Returns `None` to keep
+    /// the Metal 3 path (fail-closed on any unsupported pass/op).
+    fn try_submit_passes_mtl4(
+        &self,
+        queue: &Queue,
+        work: &PassSubmission<'_, Self>,
+        guest: &[guest::Pending],
+    ) -> Option<Result<(), SubmitFailure>> {
+        if !crate::mtl4::mtl4_enabled()
+            || !guest.is_empty()
+            || self.trace_fails
+            || self.pass_timing.is_some()
+            || crate::pass_timing::asked()
+            || work.passes.is_empty()
+            || !work
+                .passes
+                .iter()
+                .all(|p| matches!(p, Pass::Compute(_) | Pass::Blit(_)))
+        {
+            return None;
+        }
+        for pass in work.passes {
+            match pass {
+                Pass::Compute(dispatches) => {
+                    for d in *dispatches {
+                        if d.count.is_some() || d.pipeline.3 {
+                            return None;
+                        }
+                    }
+                }
+                Pass::Blit(ops) => {
+                    for op in ops {
+                        if matches!(op, BlitOp::CopyDepthPlane { .. }) {
+                            return None;
+                        }
+                    }
+                }
+                _ => return None,
+            }
+        }
+        let mut mtl4_slot = queue.ensure_mtl4(self)?;
+        let mtl4 = mtl4_slot.as_mut()?;
+
+        if async_encode::enabled() {
+            async_encode::drain();
+        }
+
+        for (f, v) in work.waits {
+            if let Some((ev, raw)) = f.encode_wait(*v) {
+                mtl4.wait_event(&ev, raw);
+            }
+        }
+        if queue.3.get() > 0 {
+            mtl4.wait_event(&queue.2, queue.3.get());
+        }
+
+        let (mark, enc, args) = mtl4.begin_unified()?;
+        let mut attached_heaps: Vec<*const Heap> = Vec::new();
+        let mut prev_textures = false;
+        let mut first_pass = true;
+
+        let encode_ok = (|| -> Result<(), ()> {
+            for pass in work.passes {
+                let textures = match pass {
+                    Pass::Compute(ds) => ds.iter().any(|d| d.heap_access.writes_textures),
+                    Pass::Blit(ops) => ops.iter().any(|op| {
+                        matches!(
+                            op,
+                            BlitOp::CopyTexture { .. }
+                                | BlitOp::CopyBufferToTexture { .. }
+                                | BlitOp::CopyTextureToBuffer { .. }
+                        )
+                    }),
+                    _ => false,
+                };
+                if !first_pass {
+                    crate::mtl4::Mtl4Queue::barrier_full(enc, prev_textures || textures);
+                }
+                first_pass = false;
+                prev_textures = textures;
+
+                match pass {
+                    Pass::Compute(dispatches) => {
+                        for d in *dispatches {
+                            if d.groups.contains(&0) && d.indirect.is_none() {
+                                continue;
+                            }
+                            if d.barrier_before.is_set() {
+                                crate::mtl4::Mtl4Queue::barrier_full(
+                                    enc,
+                                    d.heap_access.writes_textures,
+                                );
+                            }
+                            for h in [d.heaps.resource, d.heaps.sampler].into_iter().flatten() {
+                                self.use_heap_cb(h, &mut attached_heaps, |set| {
+                                    mtl4.use_residency_set_on_cb(set);
+                                });
+                            }
+                            crate::mtl4::Mtl4Queue::set_pipeline(enc, &d.pipeline.0);
+                            let bound = StaticSamplers::with_args(
+                                d.pipeline.1.as_ref(),
+                                &d.root.0,
+                                |root| {
+                                    mtl4.bind_root(
+                                        args,
+                                        root,
+                                        d.heaps.resource.map(|h| &**h.buf()),
+                                        d.heaps.sampler.map(|h| &**h.buf()),
+                                    )
+                                },
+                            );
+                            if !bound {
+                                return Err(());
+                            }
+                            crate::mtl4::Mtl4Queue::set_argument_table(enc, args);
+                            match d.indirect {
+                                Some((buf, at)) => {
+                                    let gpu = buf.gpu_address_at(at);
+                                    crate::mtl4::Mtl4Queue::dispatch_indirect(
+                                        enc,
+                                        gpu,
+                                        d.threads_per_group,
+                                    );
+                                }
+                                None => {
+                                    crate::mtl4::Mtl4Queue::dispatch_direct(
+                                        enc,
+                                        d.groups,
+                                        d.threads_per_group,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Pass::Blit(ops) => {
+                        if !self.encode_blit_mtl4(mtl4, enc, ops) {
+                            return Err(());
+                        }
+                    }
+                    _ => return Err(()),
+                }
+            }
+            Ok(())
+        })();
+
+        if encode_ok.is_err() {
+            // Bail before commit: fall back to Metal 3 without touching queue order / fences.
+            mtl4.abort_encode(enc, mark);
+            return None;
+        }
+
+        let ordered = queue.1.get();
+        if ordered {
+            queue.3.set(queue.3.get() + 1);
+        }
+
+        let mut events = Vec::with_capacity(work.signals.len() + 1);
+        if ordered {
+            events.push((queue.2.clone(), queue.3.get()));
+        }
+        let mut signal_pairs = Vec::new();
+        let mut first_error: Option<String> = None;
+        for (f, v) in work.signals {
+            match f.encode_signal(&self.dev, *v) {
+                Ok(pairs) => {
+                    for (ev, raw) in &pairs {
+                        signal_pairs.push((ev.clone(), *raw));
+                    }
+                    events.extend(pairs);
+                }
+                Err(e) => {
+                    first_error.get_or_insert_with(|| e.to_string());
+                }
+            }
+        }
+
+        let owed = std::sync::Arc::new(Owed::of(events, work.passes, work.signals.len()));
+        let Some(_commit_gate) = RESIDENCY.changes() else {
+            owed.recover();
+            owed.completed.store(true, std::sync::atomic::Ordering::SeqCst);
+            if owed.has_refund.load(std::sync::atomic::Ordering::SeqCst) {
+                owed.pay_refund();
+            }
+            return Some(Ok(()));
+        };
+
+        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let queue_id = Retained::as_ptr(&queue.0) as *const u8 as usize;
+        {
+            let mut flying = flights();
+            flying.push_back(Flight {
+                serial,
+                queue: queue_id,
+                since: std::time::Instant::now(),
+                owed: owed.clone(),
+            });
+            update_min_in_flight(&flying, true);
+        }
+
+        let _submitting = SubmittingGuard::enter();
+        let commit = Timer::counted(Metric::Commit, Metric::Cbs);
+        mtl4.end_encode(enc);
+        mtl4.commit();
+        mtl4.signal_event(&mtl4.completion_event, mark);
+        if ordered {
+            mtl4.signal_event(&queue.2, queue.3.get());
+        }
+        for (ev, raw) in &signal_pairs {
+            mtl4.signal_event(ev, *raw);
+        }
+        drop(commit);
+
+        let listener = MTLSharedEventListener::sharedListener();
+        let owed_done = owed.clone();
+        let block = block2::RcBlock::new(
+            move |_ev: NonNull<ProtocolObject<dyn MTLSharedEvent>>, _val: u64| {
+                landed(serial, queue_id, false);
+                owed_done
+                    .completed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                if owed_done.has_refund.load(std::sync::atomic::Ordering::SeqCst) {
+                    owed_done.pay_refund();
+                }
+                notify_completion();
+            },
+        );
+        // SAFETY: block retained by Metal until the completion value lands.
+        unsafe {
+            mtl4.completion_event.notifyListener_atValue_block(
+                &listener,
+                mark,
+                &*block as *const _ as *mut _,
+            );
+        }
+
+        self.note_mtl4_submission();
+        self.retire_gate_rings(work_mark());
+        match first_error {
+            Some(e) => Some(Err(SubmitFailure {
+                committed: true,
+                refused: Vec::new(),
+                error: e,
+            })),
+            None => Some(Ok(())),
+        }
+    }
+
+    /// Encode supported blit ops on an open MTL4 compute encoder. `false` = unsupported (caller
+    /// must not commit; fall back to Metal 3).
+    fn encode_blit_mtl4(
+        &self,
+        _mtl4: &mut crate::mtl4::Mtl4Queue,
+        enc: *mut std::ffi::c_void,
+        ops: &[BlitOp<'_, Metal>],
+    ) -> bool {
+        let off = |b: &Buffer, p: *const u8| p as usize - b.base as usize;
+        // SAFETY: `enc` is a live MTL4ComputeCommandEncoder from begin_unified.
+        let e = unsafe { &*(enc as *const ProtocolObject<dyn MTL4ComputeCommandEncoder>) };
+        for op in ops {
+            match op {
+                BlitOp::Fill { dst, len, value } if *len > 0 => {
+                    let o = off(dst.0, dst.1);
+                    crate::mtl4::Mtl4Queue::fill_buffer(enc, &dst.0.buf, o, *len, *value);
+                }
+                BlitOp::Fill { .. } => {}
+                BlitOp::Copy { src, dst, len } if *len > 0 => {
+                    crate::mtl4::Mtl4Queue::copy_buffer(
+                        enc,
+                        &src.0.buf,
+                        off(src.0, src.1),
+                        &dst.0.buf,
+                        off(dst.0, dst.1),
+                        *len,
+                    );
+                }
+                BlitOp::Copy { .. } => {}
+                BlitOp::CopyTexture {
+                    src,
+                    src_mip,
+                    src_slice,
+                    src_origin,
+                    size: sz,
+                    dst,
+                    dst_mip,
+                    dst_slice,
+                    dst_origin,
+                } => {
+                    if sz.contains(&0) || src.tex.pixelFormat() != dst.tex.pixelFormat() {
+                        return false;
+                    }
+                    // SAFETY: regions are guest-validated upstream; same pixel format.
+                    unsafe {
+                        e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                            &src.tex,
+                            *src_slice,
+                            *src_mip,
+                            MTLOrigin { x: src_origin[0], y: src_origin[1], z: src_origin[2] },
+                            MTLSize { width: sz[0], height: sz[1], depth: sz[2] },
+                            &dst.tex,
+                            *dst_slice,
+                            *dst_mip,
+                            MTLOrigin { x: dst_origin[0], y: dst_origin[1], z: dst_origin[2] },
+                        );
+                    }
+                }
+                BlitOp::CopyBufferToTexture {
+                    src,
+                    len,
+                    row_pitch,
+                    slice_pitch,
+                    size: sz,
+                    dst,
+                    dst_mip,
+                    dst_slice,
+                    dst_origin,
+                } => {
+                    if *len == 0 || sz.contains(&0) {
+                        continue;
+                    }
+                    let src_off = off(src.0, src.1);
+                    unsafe {
+                        e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                            &src.0.buf,
+                            src_off,
+                            *row_pitch,
+                            if sz[2] > 1 { *slice_pitch } else { 0 },
+                            MTLSize { width: sz[0], height: sz[1], depth: sz[2] },
+                            &dst.tex,
+                            *dst_slice,
+                            *dst_mip,
+                            MTLOrigin { x: dst_origin[0], y: dst_origin[1], z: dst_origin[2] },
+                        );
+                    }
+                }
+                BlitOp::CopyTextureToBuffer {
+                    src,
+                    src_mip,
+                    src_slice,
+                    src_origin,
+                    size: sz,
+                    dst,
+                    len,
+                    row_pitch,
+                    slice_pitch,
+                } => {
+                    if *len == 0 || sz.contains(&0) {
+                        continue;
+                    }
+                    let dst_off = off(dst.0, dst.1);
+                    unsafe {
+                        e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                            &src.tex,
+                            *src_slice,
+                            *src_mip,
+                            MTLOrigin { x: src_origin[0], y: src_origin[1], z: src_origin[2] },
+                            MTLSize { width: sz[0], height: sz[1], depth: sz[2] },
+                            &dst.0.buf,
+                            dst_off,
+                            *row_pitch,
+                            if sz[2] > 1 { *slice_pitch } else { 0 },
+                        );
+                    }
+                }
+                BlitOp::CopyDepthPlane { .. } => return false,
+            }
+        }
+        true
+    }
+
+}
+
 impl GraphicsBackend for Metal {
     type RenderPipeline = RenderPipeline;
 
@@ -3939,6 +4312,9 @@ impl GraphicsBackend for Metal {
         let per = self.passes_per_buffer(work.passes.len());
         let allow_guest = !guest.is_empty()
             && baremetal_core::switch_on!(baremetal_core::switches::PARALLEL_ENCODE_GUEST);
+        if let Some(res) = self.try_submit_passes_mtl4(queue, work, &guest) {
+            return res;
+        }
         if let Some(res) = self.try_submit_passes_async(queue, work, &mut guest, per, allow_guest) {
             return res;
         }

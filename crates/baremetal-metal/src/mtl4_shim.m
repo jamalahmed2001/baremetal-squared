@@ -1,0 +1,373 @@
+// Metal 4 (MTL4) Objective-C shim for BareMetalVI.
+// Selectors verified against macOS 26.5 SDK Metal.framework headers:
+//   MTL4CommandQueue.h, MTL4CommandBuffer.h, MTL4CommandAllocator.h,
+//   MTL4ComputeCommandEncoder.h, MTL4ArgumentTable.h, MTL4CommandEncoder.h,
+//   MTL4CommitFeedback.h, MTLDevice.h (newMTL4CommandQueue / newCommandBuffer / …).
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <objc/runtime.h>
+#include <stdint.h>
+#include <stdbool.h>
+
+#if defined(__MAC_26_0)
+
+bool bm_mtl4_available(void *device) {
+    if (device == NULL) {
+        return false;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)device;
+        return [dev respondsToSelector:@selector(newMTL4CommandQueue)];
+    }
+    return false;
+}
+
+void *bm_mtl4_new_command_queue(void *device) {
+    if (!bm_mtl4_available(device)) {
+        return NULL;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)device;
+        id<MTL4CommandQueue> q = [dev newMTL4CommandQueue];
+        return (__bridge_retained void *)q;
+    }
+    return NULL;
+}
+
+void *bm_mtl4_new_command_allocator(void *device) {
+    if (!bm_mtl4_available(device)) {
+        return NULL;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)device;
+        id<MTL4CommandAllocator> a = [dev newCommandAllocator];
+        return (__bridge_retained void *)a;
+    }
+    return NULL;
+}
+
+void *bm_mtl4_new_command_buffer(void *device) {
+    if (!bm_mtl4_available(device)) {
+        return NULL;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)device;
+        id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
+        return (__bridge_retained void *)cb;
+    }
+    return NULL;
+}
+
+void *bm_mtl4_new_argument_table(void *device, uint64_t max_buffers, uint64_t max_textures) {
+    if (!bm_mtl4_available(device)) {
+        return NULL;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)device;
+        MTL4ArgumentTableDescriptor *desc = [MTL4ArgumentTableDescriptor new];
+        desc.maxBufferBindCount = (NSUInteger)max_buffers;
+        desc.maxTextureBindCount = (NSUInteger)max_textures;
+        NSError *err = nil;
+        id<MTL4ArgumentTable> table = [dev newArgumentTableWithDescriptor:desc error:&err];
+        (void)err;
+        return (__bridge_retained void *)table;
+    }
+    return NULL;
+}
+
+void bm_mtl4_release(void *obj) {
+    if (obj != NULL) {
+        (void)(__bridge_transfer id)obj;
+    }
+}
+
+void bm_mtl4_allocator_reset(void *allocator) {
+    if (allocator == NULL) {
+        return;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4CommandAllocator> a = (__bridge id<MTL4CommandAllocator>)allocator;
+        [a reset];
+    }
+}
+
+void bm_mtl4_queue_add_residency_set(void *mtl4_queue, void *residency_set) {
+    if (mtl4_queue == NULL || residency_set == NULL) {
+        return;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4CommandQueue> q = (__bridge id<MTL4CommandQueue>)mtl4_queue;
+        id<MTLResidencySet> set = (__bridge id<MTLResidencySet>)residency_set;
+        [q addResidencySet:set];
+    }
+}
+
+void bm_mtl4_queue_remove_residency_set(void *mtl4_queue, void *residency_set) {
+    if (mtl4_queue == NULL || residency_set == NULL) {
+        return;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4CommandQueue> q = (__bridge id<MTL4CommandQueue>)mtl4_queue;
+        id<MTLResidencySet> set = (__bridge id<MTLResidencySet>)residency_set;
+        [q removeResidencySet:set];
+    }
+}
+
+void bm_mtl4_queue_wait_event(void *mtl4_queue, void *event, uint64_t value) {
+    if (mtl4_queue == NULL || event == NULL) {
+        return;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4CommandQueue> q = (__bridge id<MTL4CommandQueue>)mtl4_queue;
+        id<MTLEvent> ev = (__bridge id<MTLEvent>)event;
+        [q waitForEvent:ev value:value];
+    }
+}
+
+void bm_mtl4_queue_signal_event(void *mtl4_queue, void *event, uint64_t value) {
+    if (mtl4_queue == NULL || event == NULL) {
+        return;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4CommandQueue> q = (__bridge id<MTL4CommandQueue>)mtl4_queue;
+        id<MTLEvent> ev = (__bridge id<MTLEvent>)event;
+        [q signalEvent:ev value:value];
+    }
+}
+
+void bm_mtl4_cb_begin(void *command_buffer, void *allocator) {
+    if (command_buffer == NULL || allocator == NULL) {
+        return;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4CommandBuffer> cb = (__bridge id<MTL4CommandBuffer>)command_buffer;
+        id<MTL4CommandAllocator> a = (__bridge id<MTL4CommandAllocator>)allocator;
+        [cb beginCommandBufferWithAllocator:a];
+    }
+}
+
+void bm_mtl4_cb_end(void *command_buffer) {
+    if (command_buffer == NULL) {
+        return;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4CommandBuffer> cb = (__bridge id<MTL4CommandBuffer>)command_buffer;
+        [cb endCommandBuffer];
+    }
+}
+
+void bm_mtl4_cb_use_residency_set(void *command_buffer, void *residency_set) {
+    if (command_buffer == NULL || residency_set == NULL) {
+        return;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4CommandBuffer> cb = (__bridge id<MTL4CommandBuffer>)command_buffer;
+        id<MTLResidencySet> set = (__bridge id<MTLResidencySet>)residency_set;
+        [cb useResidencySet:set];
+    }
+}
+
+void *bm_mtl4_cb_compute_encoder(void *command_buffer) {
+    if (command_buffer == NULL) {
+        return NULL;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4CommandBuffer> cb = (__bridge id<MTL4CommandBuffer>)command_buffer;
+        id<MTL4ComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        return (__bridge_retained void *)enc;
+    }
+    return NULL;
+}
+
+void bm_mtl4_commit(void *mtl4_queue, void *command_buffer) {
+    if (mtl4_queue == NULL || command_buffer == NULL) {
+        return;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4CommandQueue> q = (__bridge id<MTL4CommandQueue>)mtl4_queue;
+        id<MTL4CommandBuffer> cb = (__bridge id<MTL4CommandBuffer>)command_buffer;
+        id<MTL4CommandBuffer> bufs[1] = { cb };
+        [q commit:bufs count:1];
+    }
+}
+
+void bm_mtl4_enc_end(void *encoder) {
+    if (encoder == NULL) {
+        return;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4ComputeCommandEncoder> e = (__bridge id<MTL4ComputeCommandEncoder>)encoder;
+        [e endEncoding];
+    }
+}
+
+void bm_mtl4_enc_set_pipeline(void *encoder, void *pso) {
+    if (encoder == NULL || pso == NULL) {
+        return;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4ComputeCommandEncoder> e = (__bridge id<MTL4ComputeCommandEncoder>)encoder;
+        id<MTLComputePipelineState> p = (__bridge id<MTLComputePipelineState>)pso;
+        [e setComputePipelineState:p];
+    }
+}
+
+void bm_mtl4_enc_set_argument_table(void *encoder, void *table) {
+    if (encoder == NULL) {
+        return;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4ComputeCommandEncoder> e = (__bridge id<MTL4ComputeCommandEncoder>)encoder;
+        id<MTL4ArgumentTable> t = table ? (__bridge id<MTL4ArgumentTable>)table : nil;
+        [e setArgumentTable:t];
+    }
+}
+
+void bm_mtl4_enc_dispatch_threadgroups(
+    void *encoder,
+    uint64_t gx, uint64_t gy, uint64_t gz,
+    uint64_t tx, uint64_t ty, uint64_t tz
+) {
+    if (encoder == NULL) {
+        return;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4ComputeCommandEncoder> e = (__bridge id<MTL4ComputeCommandEncoder>)encoder;
+        MTLSize groups = MTLSizeMake((NSUInteger)gx, (NSUInteger)gy, (NSUInteger)gz);
+        MTLSize threads = MTLSizeMake((NSUInteger)tx, (NSUInteger)ty, (NSUInteger)tz);
+        [e dispatchThreadgroups:groups threadsPerThreadgroup:threads];
+    }
+}
+
+void bm_mtl4_enc_dispatch_threadgroups_indirect(
+    void *encoder,
+    uint64_t indirect_gpu_address,
+    uint64_t tx, uint64_t ty, uint64_t tz
+) {
+    if (encoder == NULL) {
+        return;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4ComputeCommandEncoder> e = (__bridge id<MTL4ComputeCommandEncoder>)encoder;
+        MTLSize threads = MTLSizeMake((NSUInteger)tx, (NSUInteger)ty, (NSUInteger)tz);
+        [e dispatchThreadgroupsWithIndirectBuffer:(MTLGPUAddress)indirect_gpu_address
+                            threadsPerThreadgroup:threads];
+    }
+}
+
+void bm_mtl4_enc_barrier(
+    void *encoder,
+    uint64_t after_stages,
+    uint64_t before_stages,
+    uint64_t visibility
+) {
+    if (encoder == NULL) {
+        return;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4ComputeCommandEncoder> e = (__bridge id<MTL4ComputeCommandEncoder>)encoder;
+        [e barrierAfterEncoderStages:(MTLStages)after_stages
+                 beforeEncoderStages:(MTLStages)before_stages
+                   visibilityOptions:(MTL4VisibilityOptions)visibility];
+    }
+}
+
+void bm_mtl4_enc_fill_buffer(void *encoder, void *buffer, uint64_t offset, uint64_t length, uint8_t value) {
+    if (encoder == NULL || buffer == NULL || length == 0) {
+        return;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4ComputeCommandEncoder> e = (__bridge id<MTL4ComputeCommandEncoder>)encoder;
+        id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buffer;
+        [e fillBuffer:buf range:NSMakeRange((NSUInteger)offset, (NSUInteger)length) value:value];
+    }
+}
+
+void bm_mtl4_enc_copy_buffer(
+    void *encoder,
+    void *src, uint64_t src_off,
+    void *dst, uint64_t dst_off,
+    uint64_t size
+) {
+    if (encoder == NULL || src == NULL || dst == NULL || size == 0) {
+        return;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4ComputeCommandEncoder> e = (__bridge id<MTL4ComputeCommandEncoder>)encoder;
+        id<MTLBuffer> s = (__bridge id<MTLBuffer>)src;
+        id<MTLBuffer> d = (__bridge id<MTLBuffer>)dst;
+        [e copyFromBuffer:s
+             sourceOffset:(NSUInteger)src_off
+                 toBuffer:d
+        destinationOffset:(NSUInteger)dst_off
+                     size:(NSUInteger)size];
+    }
+}
+
+void bm_mtl4_arg_set_address(void *table, uint64_t gpu_address, uint64_t index) {
+    if (table == NULL) {
+        return;
+    }
+    if (@available(macOS 26.0, *)) {
+        id<MTL4ArgumentTable> t = (__bridge id<MTL4ArgumentTable>)table;
+        [t setAddress:(MTLGPUAddress)gpu_address atIndex:(NSUInteger)index];
+    }
+}
+
+uint64_t bm_mtl_buffer_gpu_address(void *buffer) {
+    if (buffer == NULL) {
+        return 0;
+    }
+    id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buffer;
+    return (uint64_t)buf.gpuAddress;
+}
+
+#else // !__MAC_26_0
+
+bool bm_mtl4_available(void *device) { (void)device; return false; }
+void *bm_mtl4_new_command_queue(void *device) { (void)device; return NULL; }
+void *bm_mtl4_new_command_allocator(void *device) { (void)device; return NULL; }
+void *bm_mtl4_new_command_buffer(void *device) { (void)device; return NULL; }
+void *bm_mtl4_new_argument_table(void *device, uint64_t max_buffers, uint64_t max_textures) {
+    (void)device; (void)max_buffers; (void)max_textures; return NULL;
+}
+void bm_mtl4_release(void *obj) { (void)obj; }
+void bm_mtl4_allocator_reset(void *allocator) { (void)allocator; }
+void bm_mtl4_queue_add_residency_set(void *q, void *s) { (void)q; (void)s; }
+void bm_mtl4_queue_remove_residency_set(void *q, void *s) { (void)q; (void)s; }
+void bm_mtl4_queue_wait_event(void *q, void *e, uint64_t v) { (void)q; (void)e; (void)v; }
+void bm_mtl4_queue_signal_event(void *q, void *e, uint64_t v) { (void)q; (void)e; (void)v; }
+void bm_mtl4_cb_begin(void *cb, void *a) { (void)cb; (void)a; }
+void bm_mtl4_cb_end(void *cb) { (void)cb; }
+void bm_mtl4_cb_use_residency_set(void *cb, void *s) { (void)cb; (void)s; }
+void *bm_mtl4_cb_compute_encoder(void *cb) { (void)cb; return NULL; }
+void bm_mtl4_commit(void *q, void *cb) { (void)q; (void)cb; }
+void bm_mtl4_enc_end(void *e) { (void)e; }
+void bm_mtl4_enc_set_pipeline(void *e, void *p) { (void)e; (void)p; }
+void bm_mtl4_enc_set_argument_table(void *e, void *t) { (void)e; (void)t; }
+void bm_mtl4_enc_dispatch_threadgroups(
+    void *e, uint64_t gx, uint64_t gy, uint64_t gz, uint64_t tx, uint64_t ty, uint64_t tz
+) {
+    (void)e; (void)gx; (void)gy; (void)gz; (void)tx; (void)ty; (void)tz;
+}
+void bm_mtl4_enc_dispatch_threadgroups_indirect(
+    void *e, uint64_t addr, uint64_t tx, uint64_t ty, uint64_t tz
+) {
+    (void)e; (void)addr; (void)tx; (void)ty; (void)tz;
+}
+void bm_mtl4_enc_barrier(void *e, uint64_t a, uint64_t b, uint64_t v) {
+    (void)e; (void)a; (void)b; (void)v;
+}
+void bm_mtl4_enc_fill_buffer(void *e, void *buf, uint64_t o, uint64_t l, uint8_t v) {
+    (void)e; (void)buf; (void)o; (void)l; (void)v;
+}
+void bm_mtl4_enc_copy_buffer(
+    void *e, void *s, uint64_t so, void *d, uint64_t dout, uint64_t sz
+) {
+    (void)e; (void)s; (void)so; (void)d; (void)dout; (void)sz;
+}
+void bm_mtl4_arg_set_address(void *t, uint64_t a, uint64_t i) { (void)t; (void)a; (void)i; }
+uint64_t bm_mtl_buffer_gpu_address(void *b) { (void)b; return 0; }
+
+#endif // __MAC_26_0

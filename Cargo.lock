@@ -196,6 +196,7 @@ dependencies = [
  "baremetal-shader",
  "blake3",
  "block2",
+ "cc",
  "dispatch2",
  "libc",
  "objc2",
