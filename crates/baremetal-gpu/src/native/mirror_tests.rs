@@ -1958,7 +1958,7 @@ fn view_addresses_bind_and_refresh_nonzero_buffer_high_words() {
         heap_ranges_complete: true, untracked_resources: false, root_cbv_reads: (0, 0),
     };
     let mut bufs = Vec::new();
-    h.view_address_args(Some(&heap), &mut p, &mut bufs).unwrap();
+    h.view_address_args(Some(&heap), &mut p, &mut bufs, None).unwrap();
     let table = heap.addresses.borrow().as_ref().unwrap().clone();
     assert_eq!(p.root.0, (table.ptr() as u64).to_le_bytes());
     assert!(Rc::ptr_eq(&bufs[0], &table.buf), "the submission retains the address table");
@@ -1999,7 +1999,7 @@ fn an_acceleration_structure_view_has_its_location_in_the_view_addresses() {
         heap_ranges_complete: true, untracked_resources: false, root_cbv_reads: (0, 0),
     };
     let mut bufs = Vec::new();
-    h.view_address_args(Some(&heap), &mut p, &mut bufs).unwrap();
+    h.view_address_args(Some(&heap), &mut p, &mut bufs, None).unwrap();
     let table = heap.addresses.borrow().as_ref().unwrap().clone();
     // SAFETY: the table owns one 32-byte entry and no backend work reads or writes it.
     let words = || unsafe { std::slice::from_raw_parts(table.ptr().cast::<u32>(), 8).to_vec() };

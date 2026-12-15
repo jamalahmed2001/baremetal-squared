@@ -39,6 +39,8 @@ super::switches! {
         "Tool input: translate --list also prints a hash of each translation's DXIL, to compare two builds";
     MESH_PAIRS_OUT: String = "unset", App, Diagnostic, Value,
         "Tool input: directory where translate --mesh-pairs also writes the DXIL of every pass and the pixel program";
+    MIMALLOC: Bool = "off", App, Experimental, OnlyOne,
+        "1: the host's Rust allocations use mimalloc instead of the system allocator (#1083; expires 2026-12-25)";
     NATIVE_NO_APPNAP: Bool = "off", App, Experimental, Number,
         "Holds a latency-critical activity for the windowed process, including while macOS would apply App Nap (#627)";
     NO_HANG_WATCHDOG: Bool = "on", App, KillSwitch, UnlessZero,

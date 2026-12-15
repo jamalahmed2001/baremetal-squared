@@ -9,6 +9,8 @@
 mod build_git;
 mod census;
 mod console;
+#[cfg(target_os = "macos")]
+mod host_alloc;
 mod inspect;
 #[cfg(target_os = "macos")]
 mod native_arch;
@@ -338,9 +340,20 @@ fn old_switch_names() {
     }
 }
 
+/// Host Rust allocations: system allocator, or mimalloc with `BAREMETAL_MIMALLOC=1` (#1083).
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static ALLOC: host_alloc::HostAlloc = host_alloc::HostAlloc;
+
 fn main() -> Result<()> {
     old_switch_names();
     baremetal_core::logging::init("info");
+    #[cfg(target_os = "macos")]
+    tracing::info!(
+        mimalloc = host_alloc::uses_mimalloc(),
+        switch = baremetal_core::switches::MIMALLOC.on(),
+        "host allocator"
+    );
     #[cfg(target_os = "macos")]
     stop_gpu_on_signals();
     #[cfg(target_os = "macos")]
