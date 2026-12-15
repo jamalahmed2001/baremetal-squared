@@ -239,9 +239,9 @@ struct OwnedPassBundle {
 /// Worker-thread scratch: reuses `RootArgs` / `resources` / `vbs` / pass Vec allocations across jobs.
 struct RebuildScratch {
     roots: Vec<Vec<u8>>,
-    resources: Vec<Vec<*const Buffer>>,
-    vbs: Vec<Vec<(usize, *const Buffer, *const u8)>>,
-    /// `(capacity, ptr)` of forgotten empty `Vec<T>` allocations (T size stable across lifetimes).
+    /// `(capacity, ptr)` of forgotten empty `Vec<T>` allocations (T layout is lifetime-invariant).
+    resources_raw: Vec<(usize, *mut u8)>,
+    vbs_raw: Vec<(usize, *mut u8)>,
     color_raw: Vec<(usize, *mut u8)>,
     draw_raw: Vec<(usize, *mut u8)>,
     blit_raw: Vec<(usize, *mut u8)>,
@@ -252,8 +252,8 @@ impl RebuildScratch {
     fn new() -> Self {
         Self {
             roots: Vec::new(),
-            resources: Vec::new(),
-            vbs: Vec::new(),
+            resources_raw: Vec::new(),
+            vbs_raw: Vec::new(),
             color_raw: Vec::new(),
             draw_raw: Vec::new(),
             blit_raw: Vec::new(),
@@ -279,21 +279,26 @@ impl RebuildScratch {
         buffers: &'a [Buffer],
         indices: &[u32],
     ) -> Vec<&'a Buffer> {
-        let mut raw = self.resources.pop().unwrap_or_default();
-        raw.clear();
-        raw.reserve(indices.len());
+        let mut v: Vec<&'a Buffer> = match self.resources_raw.pop() {
+            Some((0, _)) | None => Vec::new(),
+            // SAFETY: ptr/cap from give_resources; empty `Vec<&Buffer>` layout is lifetime-invariant.
+            Some((cap, ptr)) => unsafe { Vec::from_raw_parts(ptr as *mut &'a Buffer, 0, cap) },
+        };
+        v.reserve(indices.len());
         for &i in indices {
-            raw.push(&buffers[i as usize] as *const Buffer);
+            v.push(&buffers[i as usize]);
         }
-        // SAFETY: each pointer is `&buffers[i]` valid for `'a`; Vec layout matches.
-        unsafe { std::mem::transmute::<Vec<*const Buffer>, Vec<&'a Buffer>>(raw) }
+        v
     }
 
     fn give_resources<'a>(&mut self, mut v: Vec<&'a Buffer>) {
         v.clear();
-        // SAFETY: empty Vec; erase lifetime so the allocation can be reused next job.
-        self.resources
-            .push(unsafe { std::mem::transmute::<Vec<&'a Buffer>, Vec<*const Buffer>>(v) });
+        let cap = v.capacity();
+        let ptr = v.as_mut_ptr() as *mut u8;
+        std::mem::forget(v);
+        if cap > 0 {
+            self.resources_raw.push((cap, ptr));
+        }
     }
 
     fn fill_vbs<'a>(
@@ -301,29 +306,28 @@ impl RebuildScratch {
         buffers: &'a [Buffer],
         entries: &[(usize, u32, usize)],
     ) -> Vec<(usize, &'a Buffer, *const u8)> {
-        let mut raw = self.vbs.pop().unwrap_or_default();
-        raw.clear();
-        raw.reserve(entries.len());
+        let mut v: Vec<(usize, &'a Buffer, *const u8)> = match self.vbs_raw.pop() {
+            Some((0, _)) | None => Vec::new(),
+            // SAFETY: ptr/cap from give_vbs; empty `Vec<(usize, &Buffer, *const u8)>` layout is lifetime-invariant.
+            Some((cap, ptr)) => unsafe {
+                Vec::from_raw_parts(ptr as *mut (usize, &'a Buffer, *const u8), 0, cap)
+            },
+        };
+        v.reserve(entries.len());
         for &(slot, i, ptr) in entries {
-            raw.push((slot, &buffers[i as usize] as *const Buffer, ptr as *const u8));
+            v.push((slot, &buffers[i as usize], ptr as *const u8));
         }
-        // SAFETY: buffer pointers are `&buffers[i]` valid for `'a`.
-        unsafe {
-            std::mem::transmute::<
-                Vec<(usize, *const Buffer, *const u8)>,
-                Vec<(usize, &'a Buffer, *const u8)>,
-            >(raw)
-        }
+        v
     }
 
     fn give_vbs<'a>(&mut self, mut v: Vec<(usize, &'a Buffer, *const u8)>) {
         v.clear();
-        self.vbs.push(unsafe {
-            std::mem::transmute::<
-                Vec<(usize, &'a Buffer, *const u8)>,
-                Vec<(usize, *const Buffer, *const u8)>,
-            >(v)
-        });
+        let cap = v.capacity();
+        let ptr = v.as_mut_ptr() as *mut u8;
+        std::mem::forget(v);
+        if cap > 0 {
+            self.vbs_raw.push((cap, ptr));
+        }
     }
 
     fn take_color_vec<'a>(&mut self) -> Vec<ColorTarget<'a, Metal>> {
@@ -430,6 +434,26 @@ impl RebuildScratch {
 impl Drop for RebuildScratch {
     fn drop(&mut self) {
         // Reconstruct forgotten empty Vecs so their heap allocations are freed.
+        for (cap, ptr) in self.resources_raw.drain(..) {
+            if cap > 0 {
+                // SAFETY: ptr/cap from give_resources; empty so element lifetime is irrelevant.
+                unsafe {
+                    drop(Vec::from_raw_parts(ptr as *mut &'static Buffer, 0, cap));
+                }
+            }
+        }
+        for (cap, ptr) in self.vbs_raw.drain(..) {
+            if cap > 0 {
+                // SAFETY: ptr/cap from give_vbs; empty so element lifetime is irrelevant.
+                unsafe {
+                    drop(Vec::from_raw_parts(
+                        ptr as *mut (usize, &'static Buffer, *const u8),
+                        0,
+                        cap,
+                    ));
+                }
+            }
+        }
         for (cap, ptr) in self.color_raw.drain(..) {
             if cap > 0 {
                 // SAFETY: ptr/cap from give_color_vec; empty so element lifetime is irrelevant.
