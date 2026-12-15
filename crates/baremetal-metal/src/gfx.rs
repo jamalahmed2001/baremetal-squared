@@ -4482,10 +4482,10 @@ impl GraphicsBackend for Metal {
             (None, _) => None,
         };
         let mut first = 0;
-        let mut wave_has_render = false;
+        let mut wave = compute_barriers::WaveState::default();
         let mut inline_encoded_until = 0;
         for (n, pass) in work.passes.iter().enumerate() {
-            compute_barriers::order_before_pass(order, pass, &mut wave_has_render);
+            compute_barriers::order_before_pass(order, pass, &mut wave);
             let already_inlined = n < inline_encoded_until;
             let encoded = if already_inlined {
                 Ok(())
@@ -4545,10 +4545,10 @@ impl GraphicsBackend for Metal {
                 }
             };
             if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
-                wave_has_render = true;
+                wave.has_render = true;
             }
             if matches!(pass, Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_)) {
-                wave_has_render = false;
+                wave.has_render = false;
             }
             if let Err(e) = encoded {
                 // A pass that cannot be encoded (a render target with no attachments, a piece
@@ -4596,7 +4596,7 @@ impl GraphicsBackend for Metal {
                         if let Some(o) = order {
                             o.reset_piece();
                         }
-                        wave_has_render = false;
+                        wave = compute_barriers::WaveState::default();
                         cb
                     }
                     Err(e) => {

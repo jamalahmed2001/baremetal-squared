@@ -661,7 +661,7 @@ pub(super) fn encode_and_commit_chunk(
     let mut refused = Vec::new();
     let mut first_error: Option<String> = None;
     let mut refused_fills: Vec<BlitOp<'_, Metal>> = Vec::new();
-    let mut wave_has_render = false;
+    let mut wave = compute_barriers::WaveState::default();
     let mut folded_clears: Vec<&RenderPass<'_, Metal>> = Vec::new();
     let mut n = range.start;
     while n < range.end {
@@ -671,7 +671,7 @@ pub(super) fn encode_and_commit_chunk(
             && fold_start == n
         {
             for i in n..target_idx {
-                compute_barriers::order_before_pass(order_ref, &passes[i], &mut wave_has_render);
+                compute_barriers::order_before_pass(order_ref, &passes[i], &mut wave);
                 if let Pass::Render(c) = &passes[i] {
                     folded_clears.push(c);
                 }
@@ -679,7 +679,7 @@ pub(super) fn encode_and_commit_chunk(
             n = target_idx;
         }
         let pass = &passes[n];
-        compute_barriers::order_before_pass(order_ref, pass, &mut wave_has_render);
+        compute_barriers::order_before_pass(order_ref, pass, &mut wave);
         let mut consumed = 1usize;
         let encoded = match pass {
             Pass::Compute(_) => {
@@ -720,10 +720,10 @@ pub(super) fn encode_and_commit_chunk(
             _ => unreachable!("only Compute/Render/Blit routed to parallel workers"),
         };
         if encoded.is_ok() && matches!(pass, Pass::Render(_)) {
-            wave_has_render = true;
+            wave.has_render = true;
         }
         if matches!(pass, Pass::Blit(_)) {
-            wave_has_render = false;
+            wave.has_render = false;
         }
         if let Err(e) = encoded {
             if let Pass::Blit(ops) = pass {

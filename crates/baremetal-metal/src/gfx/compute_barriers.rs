@@ -162,30 +162,86 @@ impl ComputeBarriers {
     }
 }
 
+/// Open fence wave: render and/or texture-writing compute (cut before a later render reads those textures).
+#[derive(Default, Clone, Copy)]
+pub(super) struct WaveState {
+    pub(super) has_render: bool,
+    pub(super) has_tex_compute_write: bool,
+}
+
+/// Pass facts for fence-wave cuts (Metal-free for unit tests).
+#[derive(Clone, Copy)]
+pub(super) enum WavePassInfo {
+    Compute {
+        barrier_before: bool,
+        writes_textures: bool,
+    },
+    Render {
+        barrier_before: bool,
+    },
+    AlwaysBarrier,
+}
+
+impl WavePassInfo {
+    fn from_pass(pass: &Pass<'_, Metal>) -> Self {
+        match pass {
+            Pass::Compute(ds) => Self::Compute {
+                barrier_before: ds.first().is_some_and(|x| x.barrier_before.is_set()),
+                writes_textures: ds.iter().any(|d| d.heap_access.writes_textures),
+            },
+            Pass::Render(rp) => Self::Render {
+                barrier_before: rp.barrier_before,
+            },
+            Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => {
+                Self::AlwaysBarrier
+            }
+        }
+    }
+}
+
+pub(super) fn wave_barrier_for(info: WavePassInfo, wave: &WaveState) -> (bool, Option<Metric>) {
+    match info {
+        WavePassInfo::Compute { barrier_before, .. } => (
+            barrier_before,
+            Some(Metric::ComputeBarrierPassBoundaries),
+        ),
+        // Consecutive renders, or render after texture-writing compute, must not overlap.
+        WavePassInfo::Render { .. } if wave.has_render || wave.has_tex_compute_write => (true, None),
+        WavePassInfo::Render { barrier_before } => {
+            (barrier_before, Some(Metric::RenderBarrierPassBoundaries))
+        }
+        WavePassInfo::AlwaysBarrier => (true, None),
+    }
+}
+
+pub(super) fn note_pass_in_wave(info: WavePassInfo, wave: &mut WaveState) {
+    if let WavePassInfo::Compute {
+        writes_textures: true,
+        ..
+    } = info
+    {
+        wave.has_tex_compute_write = true;
+    }
+}
+
 pub(super) fn order_before_pass(
     order: Option<&Order<'_>>,
     pass: &Pass<'_, Metal>,
-    wave_has_render: &mut bool,
+    wave: &mut WaveState,
 ) {
-    let (barrier, metric) = match pass {
-        Pass::Compute(d) => (
-            d.first().is_some_and(|x| x.barrier_before.is_set()),
-            Some(Metric::ComputeBarrierPassBoundaries),
-        ),
-        // Consecutive render passes already order draws to the same target.
-        Pass::Render(_) if *wave_has_render => (true, None),
-        Pass::Render(rp) => (rp.barrier_before, Some(Metric::RenderBarrierPassBoundaries)),
-        Pass::Blit(_) | Pass::ClearColorRects { .. } | Pass::Ambient(_) | Pass::Upscale(_) => (true, None),
-    };
+    let info = WavePassInfo::from_pass(pass);
+    let (barrier, metric) = wave_barrier_for(info, wave);
     if let Some(order) = order
         && barrier
     {
         let cuts_wave = order.barrier();
-        *wave_has_render = false;
+        wave.has_render = false;
+        wave.has_tex_compute_write = false;
         if cuts_wave && let Some(metric) = metric {
             frame_time::count(metric, 1);
         }
     }
+    note_pass_in_wave(info, wave);
 }
 
 #[cfg(test)]
@@ -252,5 +308,66 @@ mod tests {
         // Default ON unless env is exactly "0" (OnceLock; value stable for the process).
         let off = std::env::var("BAREMETAL_COMPUTE_RESOURCE_BARRIERS").as_deref() == Ok("0");
         assert_eq!(resource_barriers_enabled(), !off);
+    }
+
+    #[test]
+    fn texture_writing_compute_then_render_cuts_wave() {
+        let mut wave = WaveState::default();
+        let compute = WavePassInfo::Compute {
+            barrier_before: false,
+            writes_textures: true,
+        };
+        let (barrier, _) = wave_barrier_for(compute, &wave);
+        assert!(!barrier, "buffer/texture compute without barrier_before stays in the wave");
+        note_pass_in_wave(compute, &mut wave);
+        assert!(wave.has_tex_compute_write);
+
+        let render = WavePassInfo::Render {
+            barrier_before: false,
+        };
+        let (barrier, _) = wave_barrier_for(render, &wave);
+        assert!(
+            barrier,
+            "render after texture-writing compute must cut so GI/shadow reads wait"
+        );
+    }
+
+    #[test]
+    fn buffer_only_compute_then_render_keeps_overlap() {
+        let mut wave = WaveState::default();
+        let compute = WavePassInfo::Compute {
+            barrier_before: false,
+            writes_textures: false,
+        };
+        let (barrier, _) = wave_barrier_for(compute, &wave);
+        assert!(!barrier);
+        note_pass_in_wave(compute, &mut wave);
+        assert!(!wave.has_tex_compute_write);
+
+        let render = WavePassInfo::Render {
+            barrier_before: false,
+        };
+        let (barrier, _) = wave_barrier_for(render, &wave);
+        assert!(
+            !barrier,
+            "buffer-only compute may overlap the following render"
+        );
+    }
+
+    #[test]
+    fn render_then_compute_keeps_overlap() {
+        let wave = WaveState {
+            has_render: true,
+            has_tex_compute_write: false,
+        };
+        let compute = WavePassInfo::Compute {
+            barrier_before: false,
+            writes_textures: true,
+        };
+        let (barrier, _) = wave_barrier_for(compute, &wave);
+        assert!(
+            !barrier,
+            "render then compute without barrier_before keeps GPU overlap"
+        );
     }
 }
