@@ -230,6 +230,12 @@ fn a_texture_index_loaded_from_a_table_srv_keeps_its_source() {
 /// entry 20 (in `s[16:19]`) are loaded before `offset` computes `s21`, the byte offset of a heap
 /// index in entry 20 that it then samples through.
 fn texture_indices_at(offset: &[u32]) -> Vec<crate::native::list::StageTextureIndex> {
+    texture_indices_with(offset, &[])
+}
+
+/// As [`texture_indices_at`], with `after_shift` between the index's shift to a descriptor offset
+/// and the descriptor load.
+fn texture_indices_with(offset: &[u32], after_shift: &[u32]) -> Vec<crate::native::list::StageTextureIndex> {
     let mut code = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0xBE87_0380, // s_mov_b32 s7, 0
@@ -242,6 +248,9 @@ fn texture_indices_at(offset: &[u32]) -> Vec<crate::native::list::StageTextureIn
         0xF420_0548, 0x2A00_0000, // s_buffer_load_dword s21, s[16:19], s21
         0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
         0x8F15_8515, // s_lshl_b32 s21, s21, 5
+    ]);
+    code.extend_from_slice(after_shift);
+    code.extend_from_slice(&[
         0xBE83_0380, // s_mov_b32 s3, 0
         0xF40C_0101, 0x2A00_0000, // s_load_dwordx8 s[4:11], s[2:3], s21
     ]);
@@ -317,6 +326,56 @@ fn a_texture_index_past_a_material_slot_keeps_the_slot_stride() {
         found,
         [StageTextureIndex {
             base_view: Some((1, 7)), stride: 16, wide: true, table: 2, entry: 20, constants: 0, dword: 7, mask: !3, byte_offset: 8,
+        }],
+    );
+}
+
+/// A material slot computed on two paths that merge (a phi of `slot << 4` on both) still gives
+/// the slot stride, here or-ed with the index's place in the slot (#230).
+#[test]
+fn a_material_slot_from_two_paths_keeps_the_slot_stride() {
+    use crate::native::list::StageTextureIndex;
+    let found = texture_indices_at(&[
+        0xF420_0506, 0xFA00_001C, // s_buffer_load_dword s20, s[12:15], 28
+        0xF420_0586, 0xFA00_0020, // s_buffer_load_dword s22, s[12:15], 32 (one slot)
+        0xF420_05C6, 0xFA00_0024, // s_buffer_load_dword s23, s[12:15], 36 (another slot)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x8F16_8416, // s_lshl_b32 s22, s22, 4
+        0xBF07_8017, // s_cmp_lg_u32 s23, 0
+        0xBF84_0001, // s_cbranch_scc0 1
+        0x8F16_8417, // s_lshl_b32 s22, s23, 4
+        0x8816_8416, // s_or_b32 s22, s22, 4
+        0x8015_FF14, 0x0000_0790, // s_add_u32 s21, s20, 0x790
+        0x8015_1615, // s_add_u32 s21, s21, s22
+    ]);
+    assert_eq!(
+        found,
+        [StageTextureIndex {
+            base_view: Some((1, 7)), stride: 16, wide: true, table: 2, entry: 20, constants: 0, dword: 7, mask: u32::MAX, byte_offset: 0x794,
+        }],
+    );
+}
+
+/// A descriptor offset a lane picks between (the index's, or a fallback that is not a loaded
+/// word) still gives the loaded index its source (#230).
+#[test]
+fn a_texture_index_picked_after_its_shift_keeps_its_source() {
+    use crate::native::list::StageTextureIndex;
+    let found = texture_indices_with(
+        &[
+            0xF420_0506, 0xFA00_001C, // s_buffer_load_dword s20, s[12:15], 28
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x8015_8814, // s_add_u32 s21, s20, 8
+        ],
+        &[
+            0xBF07_8014, // s_cmp_lg_u32 s20, 0
+            0x8515_8015, // s_cselect_b32 s21, s21, 0
+        ],
+    );
+    assert_eq!(
+        found,
+        [StageTextureIndex {
+            base_view: Some((1, 7)), stride: 0, wide: true, table: 2, entry: 20, constants: 0, dword: 7, mask: u32::MAX, byte_offset: 8,
         }],
     );
 }

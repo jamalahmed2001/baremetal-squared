@@ -103,7 +103,7 @@ pub(super) mod switch {
     /// ([`super::Title::take_probe_round`]). From the Halfwave Metal fork (0xjohnnydev), whose
     /// title textures are looked at once a frame.
     pub const PROBE_ONCE_A_FRAME: u32 = 1024;
-    /// `BAREMETAL_TABLE_TEXTURE_INDICES_FROM_VIEWS=1` (experiment, #230): also follow texture
+    /// `BAREMETAL_TABLE_TEXTURE_INDICES_FROM_VIEWS` (on unless `0`, #230): also follow texture
     /// indices whose raw buffer offset is a dword of another raw table view (a character's
     /// per-figure block offset), so their textures (metalness among them) are made before the draw.
     pub const TABLE_TEXTURE_INDICES_FROM_VIEWS: u32 = 2048;
@@ -177,6 +177,15 @@ pub(super) mod switch {
     #[cfg(all(test, target_os = "macos"))]
     pub fn force_off(bits: u32) -> Guard {
         guard(&FORCED_OFF, bits)
+    }
+    /// Each switch here is on by default exactly when its registry row says so (#230).
+    #[test]
+    fn defaults_match_the_switch_registry() {
+        for (name, bit) in NAMES {
+            let row = baremetal_core::switches::find(name)
+                .unwrap_or_else(|| panic!("{name} has no row in the switch registry"));
+            assert_eq!(DEFAULT_ON & bit != 0, row.default == "on", "{name}: default is not the registry's");
+        }
     }
 }
 
