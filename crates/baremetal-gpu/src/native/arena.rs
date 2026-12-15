@@ -495,6 +495,7 @@ pub(super) struct ParallelPrepScratch<B: GraphicsBackend> {
     pub(super) pods: Vec<ParallelPrepPod>,
     pub(super) workers: [ParallelPrepWorkerSlab; PARALLEL_PREP_WORKERS],
     pub(super) resolved_bufs: Vec<(Rc<B::Buffer>, u64)>,
+    pub(super) fill_deps: super::table_clean::Dependencies,
 }
 
 impl<B: GraphicsBackend> Default for ParallelPrepScratch<B> {
@@ -504,6 +505,11 @@ impl<B: GraphicsBackend> Default for ParallelPrepScratch<B> {
             pods: Vec::new(),
             workers: std::array::from_fn(|_| ParallelPrepWorkerSlab::default()),
             resolved_bufs: Vec::new(),
+            fill_deps: super::table_clean::Dependencies {
+                memory: 0,
+                resources: 0,
+                spans: 0,
+            },
         }
     }
 }

@@ -6358,8 +6358,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if let Some(batch) = batch.as_ref()
                     && let Some(ordered) = self.clean_tables.ordered_slots(table, dependencies)
                 {
-                    let indices = batch.ordered_slots(table.1, ordered);
-                    self.classify_changes(h, indices.iter().copied(), dependencies, &mut quick, Some(&mut cached_hits), saved, record_of);
+                    let all = batch.ordered_slots(table.1, ordered);
+                    let lo = all.partition_point(|&i| i < *at);
+                    let hi = all.partition_point(|&i| i < end);
+                    self.classify_changes(h, all[lo..hi].iter().copied(), dependencies, &mut quick, Some(&mut cached_hits), saved, record_of);
                 } else if loads && guest_heap && end <= h.count {
                     self.classify_changes_tiled_guest(h, *at, end, dependencies, &mut quick, &mut cached_hits, saved, fast);
                 } else {
@@ -8563,6 +8565,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             scratch.pods.clear();
             return false;
         }
+        scratch.fill_deps = self.batch_dependencies();
         self.parallel_prep_fill_inner(scratch, inline_if_busy, force)
     }
 
@@ -9277,7 +9280,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
         check: &mut descriptor_batch::Check,
         range_start: usize,
         mut cache: Option<&mut SubArgCache<B>>,
-    ) -> Result<(), PrepError> {
+    ) -> Result<bool, PrepError> {
+        if self.batch_dependencies() != scratch.fill_deps {
+            return Ok(false);
+        }
         let bufs = &mut prep_arena.prep_bufs;
         let vertex_slab = &mut prep_arena.prep_vertex;
         let ranges = &mut prep_arena.heap_ranges;
@@ -9328,6 +9334,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     #[cfg(target_os = "macos")]
                     let _typed = Timer::new(Metric::Typed);
                     self.materialize_typed_buffers(root, pso.binding.as_ref(), heaps.0.as_ref());
+                }
+                if self.batch_dependencies() != scratch.fill_deps {
+                    return Ok(false);
                 }
                 copy_root(&mut p.root, pod.root_span);
                 p.ps_root = None;
@@ -9409,6 +9418,9 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     #[cfg(target_os = "macos")]
                     let _typed = Timer::new(Metric::Typed);
                     self.materialize_typed_buffers(root, binding.as_deref(), heaps.0.as_ref());
+                }
+                if self.batch_dependencies() != scratch.fill_deps {
+                    return Ok(false);
                 }
                 copy_root(&mut p.root, pod.root_span);
                 p.untracked_resources = pod.untracked_resources;
@@ -9499,7 +9511,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
             _ => return Err(String::from("parallel prep commit on non draw/dispatch").into()),
         }
-        Ok(())
+        Ok(true)
     }
 
     #[cfg(target_os = "macos")]
@@ -9645,7 +9657,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             range_start,
                             cache.as_deref_mut(),
                         );
-                        let parallel_snap = if parallel_res.is_ok() {
+                        let parallel_snap = if matches!(parallel_res, Ok(true)) {
                             Some(Self::parallel_prep_verify_snap(
                                 &p,
                                 prep_arena,
@@ -9714,7 +9726,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                         serial_res
                     } else {
-                        self.prep_commit_parallel(
+                        match self.prep_commit_parallel(
                             cmd,
                             &pod,
                             scratch,
@@ -9724,7 +9736,19 @@ impl<B: DescriptorBackend> NativeHost<B> {
                             check,
                             range_start,
                             cache.as_deref_mut(),
-                        )
+                        ) {
+                            Ok(true) => Ok(()),
+                            Ok(false) => self.prep_into(
+                                cmd,
+                                &mut p,
+                                prep_arena,
+                                pass_slabs,
+                                check,
+                                range_start,
+                                cache.as_deref_mut(),
+                            ),
+                            Err(e) => Err(e),
+                        }
                     }
                 } else {
                     self.prep_into(cmd, &mut p, prep_arena, pass_slabs, check, range_start, cache.as_deref_mut())
@@ -13146,6 +13170,41 @@ mod tests {
             parallel, serial,
             "memory/locks/VIEW_STRIDES parallel must match serial bit-for-bit"
         );
+
+        // If dependencies change after parallel_prep_fill (e.g. a mid-submission remap/twin),
+        // prep_commit_parallel must bail out with Ok(false) so prepare_one falls back to serial.
+        {
+            let mut arena = arena::SubmitArena::default();
+            for c in &cmds {
+                arena
+                    .parallel_prep
+                    .candidates
+                    .push(c as *const Cmd<_> as *const ());
+            }
+            assert!(h.parallel_prep_fill(&mut arena.parallel_prep, true, true));
+            h.spans_made.set(h.spans_made.get() + 1);
+            let mut check = descriptor_batch::Check::default();
+            let pod = arena.parallel_prep.pods[0];
+            assert!(pod.is_parallel());
+            let mut p = NativeHost::parallel_prep_tmp_prep();
+            let committed = h
+                .prep_commit_parallel(
+                    &cmds[0],
+                    &pod,
+                    &arena.parallel_prep,
+                    &mut p,
+                    &mut arena.prep,
+                    &mut arena.pass,
+                    &mut check,
+                    0,
+                    None,
+                )
+                .unwrap();
+            assert!(
+                !committed,
+                "stale fill_deps must bail out to serial prepare_one"
+            );
+        }
         let _ = mem;
     }
 
