@@ -402,9 +402,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if clean && take_slot_view_bit(&mut slot_views, index) {
                         aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
                     }
-                    let direct_typed = if let Some((entry, is_typed)) = c.typed_replay(
-                        &self.backend, &heap.heap, index, promote_typed.wants(index),
-                    ) {
+                    let direct_typed = if promote_typed.wants(index) && let Some((entry, is_typed)) = c.typed.get() {
                         writer.write_descriptor(index, entry);
                         self.typed_views
                             .set(self.typed_views.get() + u64::from(*is_typed));

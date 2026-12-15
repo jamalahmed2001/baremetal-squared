@@ -4491,7 +4491,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         && let Some(c) = cache.get(&record)
                         && c.kind == heap.kind
                         && self.cached_entry_current(c, dependencies.memory, dependencies.resources)
-                        && !c.needs_live_view_check(&self.backend, &heap.heap, index)
                         && c.span.is_none_or(|(key, ver)| {
                             spans
                                 .as_deref()
@@ -5147,11 +5146,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     #[cfg(not(target_os = "macos"))]
                     unreachable!()
-                } else if let Some(rc_ptr) = pre_cached.filter(|&p| {
-                    // SAFETY: `p` addresses an `Rc` inside `mirror_cache`, still borrowed.
-                    let c = unsafe { &*p };
-                    !c.needs_live_view_check(&self.backend, &heap.heap, index)
-                }) {
+                } else if let Some(rc_ptr) = pre_cached {
                     // SAFETY: `rc_ptr` addresses an `Rc` inside `mirror_cache`, still borrowed.
                     let c = unsafe { &*rc_ptr };
                     if !c.stamp.fixed_null() && c.stamp.epoch.get() != dependencies.resources {
@@ -5164,7 +5159,6 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     && let Some(c) = mirror_cache.get_or_insert_with(|| self.mirror_cache.borrow()).get(&record)
                     && c.kind == heap.kind
                     && self.cached_entry_current(c, dependencies.memory, dependencies.resources)
-                    && !c.needs_live_view_check(&self.backend, &heap.heap, index)
                     && c.span.is_none_or(|(key, ver)| {
                         spans
                             .get_or_insert_with(|| self.spans.borrow())
@@ -5661,26 +5655,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         return Err(e.into());
                     }
                 };
-                let typed_info = typed_buffer(&view, &resources);
-                // A cache miss can still be a refresh of an explicit typed view
-                // that is in use on the GPU. A raw entry would clear its texture.
-                let retained = typed_info.is_some_and(|(format, writable, explicit)| {
-                    explicit && self.backend.contains_typed_view(
-                        &heap.heap, index, &buf, ptr, size, (format, writable),
-                    )
-                });
-                if retained {
-                    // Don't publish a promoted entry as the lazy raw snapshot for
-                    // this record. Another slot may not need a texture at all.
-                    cacheable = false;
-                } else {
-                    self.backend.write_buffer(&heap.heap, index, &buf, ptr, size);
-                }
+                self.backend
+                    .write_buffer(&heap.heap, index, &buf, ptr, size);
                 heap.clear_cleared_zero(index);
+                let typed_info = typed_buffer(&view, &resources);
                 if super::descriptors::tracing_formats() {
                     super::descriptors::note_untyped(heap.start, index, &view, typed_info.is_some());
                 }
-                match typed_info.filter(|_| !retained) {
+                match typed_info {
                     Some((fmt, writable, is_explicit)) => {
                         heap.typed_pending.borrow_mut().set_with_meta(
                             index,

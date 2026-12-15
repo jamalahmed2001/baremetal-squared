@@ -91,13 +91,6 @@ pub trait DescriptorBackend: GraphicsBackend {
     fn argument_words(&self, _heap: &Self::Heap, _index: usize) -> Option<[u64; 3]> {
         None
     }
-    fn contains_descriptor(&self, _heap: &Self::Heap, _index: usize, _live: &Self::Descriptor) -> bool {
-        false
-    }
-    fn contains_typed_view(
-        &self, _heap: &Self::Heap, _index: usize, _buf: &Self::Buffer,
-        _ptr: *const u8, _size: u32, _ty: (Format, bool),
-    ) -> bool { false }
     fn capture_descriptor(&self, heap: &Self::Heap, index: usize) -> Self::Descriptor;
     fn write_descriptor(&self, heap: &Self::Heap, index: usize, entry: &Self::Descriptor);
 }
@@ -143,16 +136,6 @@ impl DescriptorBackend for baremetal_metal::metal::Metal {
     }
     fn argument_words(&self, heap: &Self::Heap, index: usize) -> Option<[u64; 3]> {
         Some(heap.argument_words(index))
-    }
-    #[inline]
-    fn contains_descriptor(&self, heap: &Self::Heap, index: usize, live: &Self::Descriptor) -> bool {
-        heap.contains_descriptor(index, live)
-    }
-    fn contains_typed_view(
-        &self, heap: &Self::Heap, index: usize, buf: &Self::Buffer,
-        ptr: *const u8, size: u32, ty: (Format, bool),
-    ) -> bool {
-        self.heap_matches_typed_view(heap, index, buf, ptr, size, ty)
     }
     fn take_guest_feedback(&self, heap: &Self::Heap) -> GuestFeedback {
         baremetal_metal::metal::Metal::take_guest_feedback(self, heap)
@@ -489,32 +472,6 @@ impl<E> CachedMirror<E> {
         }
         false
     }
-
-    /// A different slot can repopulate the cache with a lazy raw descriptor
-    /// after eviction. If this slot has a view that the cache can't prove
-    /// identical, let normal resolution check its owner, format and access.
-    #[inline]
-    pub(super) fn needs_live_view_check<B: DescriptorBackend<Descriptor = E>>(
-        &self, backend: &B, heap: &B::Heap, index: usize,
-    ) -> bool {
-        self.pending.1
-            && backend.argument_words(heap, index).is_some_and(|[gpu, id, _]| gpu != 0 && id != 0)
-            && !self.typed.get().is_some_and(|(entry, ok)| {
-                *ok && backend.contains_descriptor(heap, index, entry)
-            })
-    }
-
-    /// A previously encoded typed load can still read this shared slot when
-    /// another pass refreshes the same table without using the typed field.
-    /// Preserve its exact promoted descriptor. New slots remain lazy.
-    #[inline]
-    pub(super) fn typed_replay<B: DescriptorBackend<Descriptor=E>>(
-        &self, backend: &B, heap: &B::Heap, index: usize, wanted: bool,
-    ) -> Option<&(E, bool)> {
-        let live = self.typed.get()?;
-        (wanted || (self.pending.1 && live.1 && backend.contains_descriptor(heap, index, &live.0)))
-            .then_some(live)
-    }
 }
 
 impl<B: DescriptorBackend> NativeHost<B> {
@@ -687,11 +644,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             cache.remove(&record);
             return Err(Miss::Stale);
         }
-        if c.needs_live_view_check(&self.backend, &heap.heap, index) {
-            return Err(Miss::Uncacheable);
-        }
         self.observe_cached_record(c, record);
-        let direct_typed = if let Some((entry, typed)) = c.typed_replay(&self.backend, &heap.heap, index, promote_typed) {
+        let direct_typed = if promote_typed && let Some((entry, typed)) = c.typed.get() {
             self.backend.write_descriptor(&heap.heap, index, entry);
             self.typed_views.set(self.typed_views.get() + u64::from(*typed));
             true
