@@ -519,6 +519,10 @@ pub struct NativeHost<B: DescriptorBackend> {
     /// [`Self::spans_made`] when [`Self::refresh_spans`] last looked through the entries that show
     /// a span.
     spans_looked: std::cell::Cell<u64>,
+    /// Reused by [`Self::refresh_spans`] for stale span keys (avoids per-submit `Vec` alloc).
+    stale_spans_scratch: RefCell<Vec<(usize, usize)>>,
+    /// Reused by [`Self::refresh_spans`] for the heap list clone.
+    refresh_heaps_scratch: RefCell<Vec<Rc<NativeHeap<B>>>>,
     /// Calls of [`Self::execute`] so far.
     pub(super) submissions: std::cell::Cell<u64>,
     /// Draws and dispatches dropped because they read a root parameter the title never set.
@@ -1050,6 +1054,27 @@ fn cleared_zero_skip_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_CLEARED_ZERO_SKIP").as_deref() != Ok("0"))
 }
 
+/// Foreign/empty non-`VIEW_TAG` already in `pending_mirror` with the same bytes and no stamp:
+/// remirror cannot produce a descriptor. Direct guest records must never take this skip.
+#[inline]
+fn skip_pending_non_view(
+    record: &[u8; 12],
+    has_stamp: bool,
+    pending: &super::entries::Entries<([u8; 12], u64, u64)>,
+    index: usize,
+) -> bool {
+    if has_stamp || guest_descriptors::direct_record(record) {
+        return false;
+    }
+    let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes();
+    if record[..4] == view_tag {
+        return false;
+    }
+    pending
+        .get(&index)
+        .is_some_and(|(prev, _, _)| same_record(prev, record))
+}
+
 #[cfg(target_os = "macos")]
 fn parallel_remirror_config() -> (bool, usize) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1540,6 +1565,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             spans_made: std::cell::Cell::new(0),
             // Not a count the host has had: the first look goes through them.
             spans_looked: std::cell::Cell::new(u64::MAX),
+            stale_spans_scratch: RefCell::default(),
+            refresh_heaps_scratch: RefCell::default(),
             submissions: std::cell::Cell::new(0),
             unset_roots: std::cell::Cell::new(0),
             no_targets: std::cell::Cell::new(0),
@@ -2084,6 +2111,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         let since = self.span_generation.replace(generation);
+        // Only `spans_made` (or prune) moved: no pool remap to re-cover.
         if since == generation {
             if self.prune_idle_spans(now) > 0 {
                 self.forget_stale_spans();
@@ -2093,47 +2121,49 @@ impl<B: DescriptorBackend> NativeHost<B> {
         let pool_changed = (since < generation)
             .then(|| self.memory.changed_since(since))
             .flatten();
-        let pool_touched = |&(addr, len): &(u64, u64)| match &pool_changed {
-            None => true,
-            Some(c) => {
-                const PAGE: u64 = 1 << 16;
-                let a = (addr & !(PAGE - 1)) as usize;
-                let b = addr.saturating_add(len).saturating_add(PAGE - 1) & !(PAGE - 1);
-                let i = c.partition_point(|&(_, end)| end <= a);
-                c.get(i).is_some_and(|&(start, _)| start < b as usize)
-            }
-        };
         let own = self.own_made.get();
         let own_same = self.own_seen.replace(own) == own;
+        // Empty change log: nothing remapped — skip covering() scans and unmapped retries.
+        let no_remap = own_same && matches!(&pool_changed, Some(c) if c.is_empty());
+        let pool_touched = |&(addr, len): &(u64, u64)| {
+            if no_remap {
+                return false;
+            }
+            match &pool_changed {
+                None => true,
+                Some(c) => {
+                    const PAGE: u64 = 1 << 16;
+                    let a = (addr & !(PAGE - 1)) as usize;
+                    let b = addr.saturating_add(len).saturating_add(PAGE - 1) & !(PAGE - 1);
+                    let i = c.partition_point(|&(_, end)| end <= a);
+                    c.get(i).is_some_and(|&(start, _)| start < b as usize)
+                }
+            }
+        };
+        // `revalidate_memory_cache` skips untouched mem_dep entries in O(1) via `pool_touched`.
         self.revalidate_memory_cache(generation, own_same, pool_touched);
-        // The spans whose range is mapped differently now (their buffers show the old pages).
-        let mut stale: Vec<(usize, usize)> = Vec::new();
-        for (&k, s) in self.spans.borrow_mut().iter_mut() {
-            if s.generation != generation {
-                if !pool_touched(&(k.0 as u64, k.1 as u64))
-                    || self.memory.covering(k.0, k.0 + k.1) == s.layout
-                {
-                    s.generation = generation;
-                } else {
-                    stale.push(k);
+        let mut stale = std::mem::take(&mut *self.stale_spans_scratch.borrow_mut());
+        stale.clear();
+        if no_remap {
+            // Generation-only bump: layouts cannot have changed when the change log is empty.
+            for s in self.spans.borrow_mut().values_mut() {
+                s.generation = generation;
+            }
+        } else {
+            for (&k, s) in self.spans.borrow_mut().iter_mut() {
+                if s.generation != generation {
+                    if !pool_touched(&(k.0 as u64, k.1 as u64))
+                        || self.memory.covering(k.0, k.0 + k.1) == s.layout
+                    {
+                        s.generation = generation;
+                    } else {
+                        stale.push(k);
+                    }
                 }
             }
         }
-        // The entries left with the null view are tried again only where the mappings over their
-        // range changed since the last look (the pool table's change log,
-        // `PoolTable::changed_since`), rounded out to the title's 64 KiB pages (what `span` and
-        // `title_alias` look at); all of them when the log does not reach back that far, or when
-        // the host registered buffers of its own since (`own_buffer` may reach the range now).
-        // Such an entry resolves through the mappings over its range alone, so the others fail
-        // again as they did. The world remaps some range before nearly every submission, and
-        // trying up to 4,096 such entries each time took ~10 ms a world frame under the lock.
+        // Null-view retries only where mappings over the range changed (or own buffers appeared).
         let touched = |range: &(u64, u64)| !own_same || pool_touched(range);
-        // An entry that shows a span names the buffer it was given, and is written again when that
-        // is no longer the span's buffer. That takes a span made again (`span`, which counts it in
-        // `spans_made`) or one whose layout went stale here; the last look wrote again every entry
-        // that named an older one. With neither since, no entry can name an old buffer, and the
-        // entries are not gone through: thousands of them in a world heap's pages, ~3 ms a world
-        // frame. The count is taken before the mirrors below, which may make spans again.
         let made = self.spans_made.get();
         let look = !stale.is_empty() || self.spans_looked.replace(made) != made;
         let versions: CacheMap<(usize, usize), u64> = if look {
@@ -2148,28 +2178,36 @@ impl<B: DescriptorBackend> NativeHost<B> {
         };
         #[cfg(test)]
         if look { SPANNED_LOOKS.with(|n| n.set(n.get() + 1)); }
-        let heaps: Vec<Rc<NativeHeap<B>>> = self.heaps.borrow().clone();
+        // Skip heap clone when neither spanned looks nor unmapped retries can fire.
+        let need_heaps = look || !no_remap;
         let mut again = 0usize;
-        for heap in heaps.iter().filter(|h| h.kind == HeapKind::Resource) {
-            let mut entries: Vec<usize> = Vec::new();
-            if look {
-                heap.spanned.borrow_mut().collect_stale(&versions, &mut entries);
-            }
-            entries.extend(heap.unmapped.borrow().iter().filter(|(_, r)| touched(r)).map(|(&i, _)| i));
-            #[cfg(test)]
-            SPAN_REFRESH_TRIED.with(|n| n.set(n.get() + entries.len() as u64));
-            entries.sort_unstable();
-            entries.dedup();
-            let step = Self::step(heap.kind);
-            for index in entries {
-                again += 1;
-                if let Err(e) = self.mirror(heap.start + index as u64 * step) {
-                    tracing::debug!(error = %e, index, "a heap entry was not mirrored when title memory changed");
+        if need_heaps {
+            let mut heaps = std::mem::take(&mut *self.refresh_heaps_scratch.borrow_mut());
+            heaps.clear();
+            heaps.extend(self.heaps.borrow().iter().cloned());
+            for heap in heaps.iter().filter(|h| h.kind == HeapKind::Resource) {
+                let mut entries: Vec<usize> = Vec::new();
+                if look {
+                    heap.spanned.borrow_mut().collect_stale(&versions, &mut entries);
+                }
+                if !no_remap {
+                    entries.extend(heap.unmapped.borrow().iter().filter(|(_, r)| touched(r)).map(|(&i, _)| i));
+                }
+                #[cfg(test)]
+                SPAN_REFRESH_TRIED.with(|n| n.set(n.get() + entries.len() as u64));
+                entries.sort_unstable();
+                entries.dedup();
+                let step = Self::step(heap.kind);
+                for index in entries {
+                    again += 1;
+                    if let Err(e) = self.mirror(heap.start + index as u64 * step) {
+                        tracing::debug!(error = %e, index, "a heap entry was not mirrored when title memory changed");
+                    }
                 }
             }
+            heaps.clear();
+            *self.refresh_heaps_scratch.borrow_mut() = heaps;
         }
-        // What no entry asked for again shows nothing any more (its range starts unmapped now, or
-        // the title's records moved on).
         let mut spans = self.spans.borrow_mut();
         let mut dropped = 0usize;
         for k in &stale {
@@ -2196,6 +2234,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             }
         }
         drop(spans);
+        stale.clear();
+        *self.stale_spans_scratch.borrow_mut() = stale;
         let pruned = self.prune_idle_spans(now);
         if dropped > 0 || pruned > 0 {
             self.forget_stale_spans();
@@ -4557,14 +4597,11 @@ impl<B: DescriptorBackend> NativeHost<B> {
             if current {
                 continue;
             }
-            // Empty/foreign non-`VVIE` slots never depend on pool memory or resource epochs once
-            // already recorded in `pending_mirror` with no live stamp.
+            // Foreign/empty non-view pending: skip without Quick::General. Direct guest: never.
             let already_pending = if !has_pending || direct_guest || cleared_guest {
                 false
-            } else if non_view && has_stamp.is_none() {
-                pending
-                    .get(&index)
-                    .is_some_and(|(prev, _, _)| same_record(prev, &record))
+            } else if skip_pending_non_view(&record, has_stamp.is_some(), &pending, index) {
+                true
             } else {
                 pending.get(&index)
                     == Some(&(record, dependencies.memory, dependencies.resources))
@@ -5209,11 +5246,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
             let mut verify_foreign = false;
             let already_pending = if !has_pending || direct_guest || cleared_guest {
                 false
+            } else if FAST == 0
+                && skip_pending_non_view(&record, has_stamp.is_some(), &pending, index)
+            {
+                true
             } else if non_view && has_stamp.is_none() {
                 if FAST == 0 {
-                    pending
-                        .get(&index)
-                        .is_some_and(|(prev, _, _)| same_record(prev, &record))
+                    false
                 } else {
                     pending.get(&index).is_some_and(|(prev, _, _)| {
                         if same_record(prev, &record) {
@@ -6421,25 +6460,26 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let res_gen = self.resources_epoch.get();
                 let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes();
                 let has_stamp = h.mirrored.borrow().contains_key(&index);
-                let non_view_pending = record[..4] != view_tag
-                    && !has_stamp
-                    && h.pending_mirror
-                        .borrow()
-                        .get(&index)
-                        .is_some_and(|(prev, _, _)| same_record(prev, &record));
+                let pending = h.pending_mirror.borrow();
+                // Pending foreign/empty: skip before Quick::General / mirror_record_typed.
+                // Direct guest records never take this skip when pool_gen/res_gen moved.
+                let non_view_pending =
+                    skip_pending_non_view(&record, has_stamp, &pending, index);
                 let non_view_cleared_zero = record[..4] != view_tag
                     && !has_stamp
                     && !guest_descriptors::direct_record(&record)
                     && cleared_zero_skip_enabled()
                     && h.is_cleared_zero(index)
                     && !h.slot_has_views(index);
-                if ((record == [0; 12] || is_freelist_slot(&record, h.count)) && !has_stamp)
+                let pending_exact = !guest_descriptors::direct_record(&record)
+                    && pending.get(&index) == Some(&(record, pool_gen, res_gen));
+                let skip = ((record == [0; 12] || is_freelist_slot(&record, h.count)) && !has_stamp)
                     || non_view_cleared_zero
                     || self.mirror_current(h, index, record, pool_gen, res_gen)
                     || non_view_pending
-                    || !guest_descriptors::direct_record(&record)
-                        && h.pending_mirror.borrow().get(&index) == Some(&(record, pool_gen, res_gen))
-                {
+                    || pending_exact;
+                drop(pending);
+                if skip {
                     continue;
                 }
                 mirror_entry(index, record, read, Quick::General, res_gen);

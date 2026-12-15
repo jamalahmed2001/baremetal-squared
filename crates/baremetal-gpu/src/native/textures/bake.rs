@@ -1904,6 +1904,15 @@ struct TableScanDedup {
     seen_table_slots: HashMap<(u64, u64), ScannedTableSlots>,
 }
 
+impl TableScanDedup {
+    fn clear_reuse(&mut self) {
+        self.seen_tables.clear();
+        for slots in self.seen_table_slots.values_mut() {
+            slots.clear_reuse();
+        }
+    }
+}
+
 /// Submit-scoped table-span claims shared by the 6 parallel list-scan workers (draws ≠ dispatches).
 #[derive(Default)]
 pub(in crate::native) struct SharedTableScanDedup {
@@ -1916,6 +1925,13 @@ impl SharedTableScanDedup {
         match work {
             Work::Draws => &self.draws,
             Work::Dispatches => &self.dispatches,
+        }
+    }
+
+    #[allow(dead_code)] // list_local can recycle submit-scoped dedup without dropping maps
+    pub(in crate::native) fn clear_reuse(&self) {
+        for part in [&self.draws, &self.dispatches] {
+            part.lock().unwrap_or_else(|e| e.into_inner()).clear_reuse();
         }
     }
 }
@@ -1948,6 +1964,38 @@ fn claim_table_span(
         .claim_span(at, end, cbv_mask, sbuf_mask)
 }
 
+/// `(bindless_heap, table_heap, first, end, cbv_mask, sbuf_mask)` — work_kind is the ScanPart.
+type ExactTableClaim = (u64, u64, usize, usize, u64, u64);
+
+#[inline]
+fn claim_table_span_exact(
+    shared: Option<*const SharedTableScanDedup>,
+    work: Work,
+    local_slots: &mut HashMap<(u64, u64), ScannedTableSlots>,
+    local_exact: &mut HashSet<ExactTableClaim>,
+    heap_start: u64,
+    table_start: u64,
+    at: usize,
+    end: usize,
+    cbv_mask: u64,
+    sbuf_mask: u64,
+) -> u64 {
+    if !local_exact.insert((heap_start, table_start, at, end, cbv_mask, sbuf_mask)) {
+        return 0;
+    }
+    claim_table_span(
+        shared,
+        work,
+        local_slots,
+        heap_start,
+        table_start,
+        at,
+        end,
+        cbv_mask,
+        sbuf_mask,
+    )
+}
+
 #[inline]
 fn insert_seen_table(
     shared: Option<*const SharedTableScanDedup>,
@@ -1955,12 +2003,15 @@ fn insert_seen_table(
     local: &mut HashSet<(u64, u64, usize, usize, u64)>,
     key: (u64, u64, usize, usize, u64),
 ) -> bool {
+    if !local.insert(key) {
+        return false;
+    }
     if let Some(ptr) = shared {
         // SAFETY: submit-scoped SharedTableScanDedup lives until helpers::run joins.
         let mut guard = unsafe { (*ptr).part(work).lock().unwrap_or_else(|e| e.into_inner()) };
         return guard.seen_tables.insert(key);
     }
-    local.insert(key)
+    true
 }
 
 impl ScannedTableSlots {
@@ -2100,6 +2151,7 @@ struct ScanPart<B: PresentBackend + DescriptorBackend> {
     seen_texture_spans: HashSet<(u64, u64, u32, u32)>,
     seen_texture_words: HashSet<(u64, u64)>,
     seen_tables: HashSet<(u64, u64, usize, usize, u64)>,
+    seen_table_claims: HashSet<ExactTableClaim>,
     /// Per-(bindless heap, table heap) slot bitsets so overlapping/subrange tables never rescan slots.
     seen_table_slots: HashMap<(u64, u64), ScannedTableSlots>,
     seen_indices: HashSet<(u64, usize)>,
@@ -2115,6 +2167,7 @@ impl<B: PresentBackend + DescriptorBackend> Default for ScanPart<B> {
             seen_texture_spans: HashSet::default(),
             seen_texture_words: HashSet::default(),
             seen_tables: HashSet::default(),
+            seen_table_claims: HashSet::default(),
             seen_table_slots: HashMap::default(),
             seen_indices: HashSet::default(),
             heaps: Vec::with_capacity(2),
@@ -2188,6 +2241,7 @@ impl<B: PresentBackend + DescriptorBackend> ScanPart<B> {
         }
         self.seen_texture_words.clear();
         self.seen_tables.clear();
+        self.seen_table_claims.clear();
         for slots in self.seen_table_slots.values_mut() {
             slots.clear_reuse();
         }
@@ -2214,6 +2268,8 @@ pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     /// Scratch of a bound table's span: its records and the buffers they name.
     records: Vec<[u8; 12]>,
     vvie_records: Vec<(usize, [u8; 12])>,
+    hints_to_scan: Vec<(u64, usize)>,
+    hints_misses: Vec<[u8; 12]>,
     raw_view_cache: HashMap<(u64, usize, bool), CachedRawView>,
     static_record_buf_cache: HashMap<u64, CachedViewBuf>,
     record_buf_cache: HashMap<u64, CachedViewBuf>,
@@ -2291,6 +2347,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             buf: Vec::new(),
             records: Vec::new(),
             vvie_records: Vec::new(),
+            hints_to_scan: Vec::new(),
+            hints_misses: Vec::new(),
             raw_view_cache: HashMap::default(),
             static_record_buf_cache: HashMap::default(),
             record_buf_cache: HashMap::default(),
@@ -2342,6 +2400,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.buf.clear();
         self.records.clear();
         self.vvie_records.clear();
+        self.hints_to_scan.clear();
+        self.hints_misses.clear();
         self.raw_view_cache.clear();
         let epoch = crate::resource::object_epoch();
         if self.record_buf_cache_epoch != epoch || self.record_buf_cache.len() > 32_768 {
@@ -2405,6 +2465,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.buf.clear();
         self.records.clear();
         self.vvie_records.clear();
+        self.hints_to_scan.clear();
+        self.hints_misses.clear();
         self.seen_dep_records.clear();
         self.seen_dep_words.clear();
         self.found.clear();
@@ -2528,6 +2590,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             seen_texture_spans,
             seen_texture_words,
             seen_tables,
+            seen_table_claims,
             seen_table_slots,
             seen_indices,
             heaps,
@@ -2807,10 +2870,11 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                             continue;
                         }
                         if deps.is_none() {
-                            let need = claim_table_span(
+                            let need = claim_table_span_exact(
                                 shared_table_dedup,
                                 work,
                                 seen_table_slots,
+                                seen_table_claims,
                                 heap_start,
                                 th.start,
                                 at,
@@ -3564,6 +3628,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             buf,
             records,
             vvie_records,
+            hints_to_scan,
+            hints_misses,
             static_record_buf_cache,
             record_buf_cache,
             draws,
@@ -3671,15 +3737,15 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             if vvie_records.is_empty() {
                 continue;
             }
-            let mut to_scan: Vec<(u64, usize)> = Vec::new();
-            let mut misses: Vec<[u8; 12]> = Vec::new();
+            hints_to_scan.clear();
+            hints_misses.clear();
             for &(slot, rec) in vvie_records.iter() {
                 if is_direct_guest(&rec) {
                     if let Some((addr, size, is_cbv)) = read_direct_guest_buf(&title.host, table_heap, slot, Some(readable)) {
                         if is_cbv {
-                            to_scan.push((addr, (size as usize).min(CBV_BYTES)));
+                            hints_to_scan.push((addr, (size as usize).min(CBV_BYTES)));
                         } else if (size as usize) <= SBUF_BYTES {
-                            to_scan.push((addr, size as usize));
+                            hints_to_scan.push((addr, size as usize));
                         }
                     }
                     continue;
@@ -3691,25 +3757,25 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                 {
                     match cached {
                         CachedViewBuf::Constant(cb_addr, cb_size) => {
-                            to_scan.push((cb_addr, (cb_size as usize).min(CBV_BYTES)));
+                            hints_to_scan.push((cb_addr, (cb_size as usize).min(CBV_BYTES)));
                         }
                         CachedViewBuf::Buffer { addr, size, srv: true } if (size as usize) <= SBUF_BYTES => {
-                            to_scan.push((addr, size as usize));
+                            hints_to_scan.push((addr, size as usize));
                         }
                         _ => {}
                     }
                 } else {
-                    misses.push(rec);
+                    hints_misses.push(rec);
                 }
             }
-            if !misses.is_empty() {
+            if !hints_misses.is_empty() {
                 let views = crate::descriptor::view_records();
                 let resources = title.host.resources_borrow();
-                for rec in misses {
+                for &rec in hints_misses.iter() {
                     let Ok(view) = views.get(rec) else { continue };
                     let cached = match view {
                         View::Constant(cb_addr, cb_size) if *cb_addr != 0 && *cb_size != 0 => {
-                            to_scan.push((*cb_addr, (*cb_size as usize).min(CBV_BYTES)));
+                            hints_to_scan.push((*cb_addr, (*cb_size as usize).min(CBV_BYTES)));
                             CachedViewBuf::Constant(*cb_addr, *cb_size)
                         }
                         _ => {
@@ -3717,7 +3783,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                             match crate::native::host::NativeHost::<B>::view_buffer_with_resources(view, &resources) {
                                 Some((sb_addr, sb_size)) => {
                                     if srv && (sb_size as usize) <= SBUF_BYTES {
-                                        to_scan.push((sb_addr, sb_size as usize));
+                                        hints_to_scan.push((sb_addr, sb_size as usize));
                                     }
                                     CachedViewBuf::Buffer { addr: sb_addr, size: sb_size, srv }
                                 }
@@ -3734,7 +3800,8 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                     }
                 }
             }
-            for (addr, max_len) in to_scan {
+            for i in 0..hints_to_scan.len() {
+                let (addr, max_len) = hints_to_scan[i];
                 scan_cbv(part, heap, addr, max_len, buf, map_cache);
             }
         }
@@ -6587,6 +6654,79 @@ mod tests {
         let got = fallback.found_sorted_by_work();
         let has_23 = got[1].iter().any(|(_, ix)| ix.contains(&23));
         assert!(has_23, "desynced direct push must fall back and scan the new dispatch: {got:?}");
+
+        drop((pool_mem, records));
+    }
+
+    /// Repeated draws/dispatches with identical root table spans and CBVs must match a legacy
+    /// (`fast=false`) scan's `found_sorted_by_work` (exact-claim + buffer dedup is bit-exact).
+    #[test]
+    fn repeated_identical_roots_match_legacy_found_sorted_by_work() {
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::memory::PoolObserver as _;
+
+        let mem = std::sync::Arc::new(PoolTable::default());
+        let title = Title::new(Recording::default(), mem.clone());
+        let mut pool_mem = vec![0u32; 65536 / 4];
+        pool_mem[0] = 11;
+        pool_mem[64] = 22;
+        pool_mem[128] = 33;
+        let pool = crate::native::memory::PoolInfo {
+            id: 1,
+            base: pool_mem.as_mut_ptr() as usize,
+            len: 65536,
+            memory_entry: None,
+        };
+        mem.mapped(0x7200_0000, 65536, &pool, 0);
+
+        let mut records = vec![0u32; 64 * 8];
+        let start = records.as_mut_ptr() as u64;
+        let heap = title.host.heap(HeapKind::Resource, start, 64).unwrap();
+        crate::descriptor::record(start, crate::descriptor::View::Constant(0x7200_0000, 256));
+        crate::descriptor::record(start + 32, crate::descriptor::View::Constant(0x7200_0100, 256));
+
+        let mut masks = [0u64; 16];
+        masks[0] = 0b11;
+        let binding = Binding {
+            heap: true,
+            name: "dedup_roots".into(),
+            table_entries: vec![(0, 2)],
+            bake_buf_masks: Some(masks),
+            views: vec![(1, crate::native::list::View::Cbv)],
+            ..Binding::default()
+        };
+        // Root CBV at slot 1 carries index 33; table slots 0/1 carry 11 and 22.
+        let roots = [
+            (0, RootRef::Table(&heap, 0)),
+            (1, RootRef::View(0x7200_0200)),
+        ];
+
+        let visit_many = |fast: bool| {
+            let mut scan = HeapDrawScan::<Recording>::new_fast(mem.clone(), fast);
+            for _ in 0..8 {
+                scan.visit_draw(&title, &binding, &heap, roots.iter().copied(), None);
+                scan.visit_dispatch(&title, &binding, &heap, roots.iter().copied(), None);
+            }
+            scan.found_sorted_by_work()
+        };
+
+        let deduped = visit_many(true);
+        let legacy = visit_many(false);
+        assert_eq!(
+            deduped, legacy,
+            "fast exact-claim dedup must match legacy found_sorted_by_work"
+        );
+        let draw_ix = &deduped[0];
+        let disp_ix = &deduped[1];
+        assert_eq!(draw_ix, disp_ix, "draws and dispatches use separate buckets but same roots");
+        let indices: Vec<usize> = draw_ix.iter().flat_map(|(_, ix)| ix.iter().copied()).collect();
+        assert!(indices.contains(&11) && indices.contains(&22) && indices.contains(&33), "{indices:?}");
+
+        // One visit equals eight: dedup must not drop finds, only skip guest re-reads.
+        let mut once = HeapDrawScan::<Recording>::new_fast(mem.clone(), true);
+        once.visit_draw(&title, &binding, &heap, roots.iter().copied(), None);
+        once.visit_dispatch(&title, &binding, &heap, roots.iter().copied(), None);
+        assert_eq!(once.found_sorted_by_work(), deduped);
 
         drop((pool_mem, records));
     }
