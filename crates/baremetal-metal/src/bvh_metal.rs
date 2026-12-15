@@ -3008,8 +3008,9 @@ fn build_live_tlas<'a>(
         ring.structures[slot] = Some(structure.clone());
         structure
     };
-    // Keep BLAS refits/builds and this TLAS on the same AS encoder: Metal executes AS
-    // commands in encode order, so an encoder split only added create/end overhead.
+    // Op::Split (matches metalx): end BLAS encoder so Metal finishes BLAS builds/refits
+    // before the TLAS encoder reads them (AGX AS encoders overlap commands within one encoder).
+    cache.end_pending_as_encoder();
     // SAFETY: buffer + descriptor are NSObject subclasses; retained until flush.
     let hold_buf: Retained<AnyObject> = unsafe { Retained::cast_unchecked(buf) };
     let hold_desc: Retained<AnyObject> = unsafe { Retained::cast_unchecked(desc.clone()) };
@@ -3303,7 +3304,7 @@ mod a_rt_scratch_per_job {
                 .expect("batched TLAS");
             assert!(
                 cache.has_pending_builds() && cache.has_pending_as_encoder(),
-                "TLAS must stay on the open BLAS AS encoder (one commit)"
+                "TLAS must stay on the same pending CB with an open AS encoder (one commit)"
             );
             cache.flush_pending_builds();
             assert!(!cache.has_pending_builds());
