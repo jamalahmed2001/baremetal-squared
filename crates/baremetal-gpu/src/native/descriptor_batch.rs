@@ -817,16 +817,29 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     ordered: scratch.ordered.clone(),
                 });
             }
+            // Merge blocked (ordered-only) slots into `scratch.ordered` so spans containing a few
+            // `Quick::General`/stalled slots still use `mark_partial` instead of re-scanning every
+            // already-mirrored slot in `remirror_tables`.
+            let merge_blocked = check.dependencies.is_none() && !scratch.blocked.is_empty();
+            if merge_blocked {
+                for bad in &scratch.blocked {
+                    scratch.ordered.extend(bad.start..bad.end);
+                }
+                scratch.ordered.sort_unstable();
+                scratch.ordered.dedup();
+            }
             for span in &hb.spans {
-                let first = scratch
-                    .blocked
-                    .partition_point(|bad| bad.end <= span.start);
-                if scratch
-                    .blocked
-                    .get(first)
-                    .is_some_and(|bad| bad.start < span.end)
-                {
-                    continue;
+                if !merge_blocked {
+                    let first = scratch
+                        .blocked
+                        .partition_point(|bad| bad.end <= span.start);
+                    if scratch
+                        .blocked
+                        .get(first)
+                        .is_some_and(|bad| bad.start < span.end)
+                    {
+                        continue;
+                    }
                 }
                 let table = (heap.start, identity, span.start, span.end);
                 let typed = scratch.ordered.partition_point(|&i| i < span.start)
@@ -1933,6 +1946,84 @@ mod tests {
                 && caps_after_second.3 >= caps_after_first.3
                 && caps_after_second.4 >= caps_after_first.4,
             "scratch capacities must not shrink across submissions: {caps_after_first:?} → {caps_after_second:?}"
+        );
+        let _ = slots;
+    }
+
+    #[test]
+    fn batch_tables_guest_blocked_span_marks_partial_only_for_blocked_slots() {
+        use super::mirror_tests::Recording;
+        use crate::descriptor::{View, record};
+        use crate::native::memory::{PoolInfo, PoolObserver};
+        use mirror_cache::PrepMode;
+
+        let mut host = NativeHost::new(Recording::default());
+        host.guest_mode = PrepMode::On;
+        host.descriptor_batch = Mode::On;
+        host.quick_run = quick_run::Switch::new(PrepMode::On);
+        host.remirror_fast = quick_run::Switch::new(PrepMode::On);
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.record_loads = true;
+        host.table_clean = true;
+        host.cache_mirrors = true;
+        host.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        host.release_generation.set(host.memory.generation());
+
+        const N: usize = 16;
+        let mut slots = [0u32; 8 * N];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, N)
+            .unwrap();
+        // Slot 5 is an unmapped buffer (stalls quick_buffer -> lands in `blocked`).
+        // All other 15 slots are mapped Constants mirrored by batch_tables_guest.
+        for i in 0..N as u64 {
+            let addr = if i == 5 { 0x8000_0000 } else { 0x7000_0000 + i * 256 };
+            record(heap.start + i * 32, View::Constant(addr, 256));
+        }
+        // Prime last_pool so quick_buffer handles slots != 5 and stalls on slot 5.
+        assert!(host.resolve_pool_cached(0x7000_0000, 256).unwrap().is_some());
+
+        let mut list = NativeList::default();
+        let pso = Rc::new(ComputePso {
+            pso: (),
+            threads: [1; 3],
+            binding: Some(Binding {
+                table_entries: vec![(0, N)],
+                ..Binding::default()
+            }),
+        });
+        list.set_heaps(Some(&heap), None);
+        list.set_compute_pipeline(&pso);
+        list.set_compute_root_table(0, &heap, 0);
+        list.dispatch(1, 1, 1).unwrap();
+
+        let _scope = host.clean_tables.begin(true);
+        let deps = host.batch_dependencies();
+        let check = host.batch_tables(&[&list]);
+        let table = (heap.start, Rc::as_ptr(&heap).cast(), 0, N);
+        assert!(
+            !host.clean_tables.is_clean(table, deps),
+            "span with blocked slot must not be marked fully clean"
+        );
+        let ordered = host
+            .clean_tables
+            .ordered_slots(table, deps)
+            .expect("blocked span must be marked partial with only the blocked slot");
+        assert_eq!(
+            check.ordered_slots(table.1, ordered),
+            &[5],
+            "only the single blocked slot should remain for ordered remirror_tables"
         );
         let _ = slots;
     }
