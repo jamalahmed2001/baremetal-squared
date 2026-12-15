@@ -1,0 +1,2235 @@
+//! Drain Stage-4 BVH build requests into `BvhMetalCache` (PoolTable → MTLBuffer).
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use super::host::NativeHost;
+use super::hw_rt::{
+    self, HwRtBlasBuild, HwRtCommand, HwRtGeometry, HwRtInstance, HwRtPostbuild, HwRtTlasBuild,
+    geometry_supported, index_stride, metal_vertex_format, postbuild_info, resolve_tlas_instances,
+};
+use super::hw_rt_decode::{self, DecodePlan};
+use super::title::Title;
+use baremetal_metal::bvh_metal::{HwRtMetalBuffer, LiveInstance, LiveTriangleGeom};
+use baremetal_metal::metal::{Buffer, Metal, Queue};
+
+type MetalTitle = Title<Metal>;
+type MetalHost = NativeHost<Metal>;
+
+static FEED_FRAMES: AtomicU64 = AtomicU64::new(0);
+static FEED_MISSED_BLAS: AtomicU64 = AtomicU64::new(0);
+static FEED_TLAS_INSTANCES: AtomicU64 = AtomicU64::new(0);
+static FEED_ALLOW_UPDATE: AtomicU64 = AtomicU64::new(0);
+static FEED_PERFORM_UPDATE: AtomicU64 = AtomicU64::new(0);
+static FEED_VRT1_SKIPPED_BOUNDS: AtomicU64 = AtomicU64::new(0);
+static FEED_VRT1_COPIES: AtomicU64 = AtomicU64::new(0);
+static FEED_DECODE_Q16: AtomicU64 = AtomicU64::new(0);
+static FEED_DECODE_M53: AtomicU64 = AtomicU64::new(0);
+static FEED_DECODE_ERR: AtomicU64 = AtomicU64::new(0);
+static FEED_BLAS_EPOCH: AtomicU64 = AtomicU64::new(0);
+static FEED_POSTBUILD: AtomicU64 = AtomicU64::new(0);
+static FEED_TRANSFORM_GEOMS: AtomicU64 = AtomicU64::new(0);
+static FEED_EMPTY_GEOMS: AtomicU64 = AtomicU64::new(0);
+static FEED_Q16_TYPED_IDX: AtomicU64 = AtomicU64::new(0);
+static FEED_PAST_VTX: AtomicU64 = AtomicU64::new(0);
+static FEED_TLAS_TRUNC: AtomicU64 = AtomicU64::new(0);
+static FEED_BLAS_TRUNC: AtomicU64 = AtomicU64::new(0);
+static FEED_FLIP_NON_M53: AtomicU64 = AtomicU64::new(0);
+static FEED_REHYD_EMPTY: AtomicU64 = AtomicU64::new(0);
+static FEED_REHYD_GEOMS: AtomicU64 = AtomicU64::new(0);
+static FEED_DIAG_TLAS_COUNT: AtomicU64 = AtomicU64::new(0);
+static FEED_BLAS_REFIT_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static FEED_FILTER_LOGS: AtomicU64 = AtomicU64::new(0);
+
+fn diag_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_HW_RT_DIAG").ok().as_deref() == Some("1"))
+}
+static FEED_FLAGS_DIAG: AtomicBool = AtomicBool::new(false);
+
+/// `BAREMETAL_HW_RT_MAX_INSTANCES`: 0/unset = unlimited; N>0 caps TLAS after dynamic priority.
+#[inline]
+pub(crate) fn parse_hw_rt_max_instances(value: Option<&str>) -> usize {
+    match value.map(str::trim) {
+        None | Some("") | Some("0") => 0,
+        Some(other) => other.parse::<usize>().ok().unwrap_or(0),
+    }
+}
+
+/// `BAREMETAL_HW_RT_NEAR_RADIUS`: 0/unset = unlimited; R>0 keeps instances within R meters of center.
+#[inline]
+pub(crate) fn parse_hw_rt_near_radius(value: Option<&str>) -> f32 {
+    match value.map(str::trim) {
+        None | Some("") | Some("0") | Some("0.0") => 0.0,
+        Some(other) => other
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0),
+    }
+}
+
+/// `BAREMETAL_HW_RT_CULL_FAR_REFITS`: 0/unset = off; `1` skips far dynamic BLAS refits.
+#[inline]
+pub(crate) fn parse_hw_rt_cull_far_refits(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1"))
+}
+
+/// `BAREMETAL_HW_RT_STATIC_CAP`: unset/empty = off; `N` (incl. `0`) caps static TLAS only.
+#[inline]
+pub(crate) fn parse_hw_rt_static_cap(value: Option<&str>) -> Option<usize> {
+    match value.map(str::trim) {
+        None | Some("") => None,
+        Some(other) => other.parse::<usize>().ok(),
+    }
+}
+
+/// `BAREMETAL_HW_RT_DYNAMIC_CAP`: unset/empty/`0`/invalid = off; `N>0` caps dynamic TLAS.
+#[inline]
+pub(crate) fn parse_hw_rt_dynamic_cap(value: Option<&str>) -> Option<usize> {
+    match value.map(str::trim) {
+        None | Some("") => None,
+        Some(other) => other.parse::<usize>().ok().filter(|&n| n > 0),
+    }
+}
+
+/// `BAREMETAL_HW_RT_ANCHOR_SMALL_TLAS`: default ON; `0` disables player/local-TLAS focus.
+#[inline]
+pub(crate) fn parse_hw_rt_anchor_small_tlas(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("0"))
+}
+
+/// Max age (feed frames) for a recorded small-TLAS focus center.
+pub(crate) const SMALL_TLAS_ANCHOR_MAX_AGE: u64 = 8;
+
+/// Feed-side state for near-field TLAS focus (player/local hero TLAS anchor).
+pub(crate) struct HwRtFeed {
+    /// World translation of the most recent small (`1..=4`) dynamic/finite TLAS + feed frame.
+    small_tlas_anchor: Option<([f32; 3], u64)>,
+}
+
+fn hw_rt_feed_state() -> &'static std::sync::Mutex<HwRtFeed> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<HwRtFeed>> = std::sync::OnceLock::new();
+    STATE.get_or_init(|| {
+        std::sync::Mutex::new(HwRtFeed {
+            small_tlas_anchor: None,
+        })
+    })
+}
+
+#[inline]
+fn anchor_small_tlas_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_hw_rt_anchor_small_tlas(
+            std::env::var("BAREMETAL_HW_RT_ANCHOR_SMALL_TLAS")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// Fresh small-TLAS focus when `frame - anchor_frame <= max_age`; else `None` (median fallback).
+#[inline]
+pub(crate) fn fresh_small_tlas_anchor(
+    anchor: Option<([f32; 3], u64)>,
+    frame: u64,
+    max_age: u64,
+) -> Option<[f32; 3]> {
+    let (pos, anchor_frame) = anchor?;
+    (frame.saturating_sub(anchor_frame) <= max_age).then_some(pos)
+}
+
+/// Record world translation of a tiny local/hero TLAS (`1..=4` instances) as the focus center.
+fn maybe_update_small_tlas_anchor(instances: &[LiveInstance], is_dynamic: &[bool], frame: u64) {
+    let n = instances.len().min(is_dynamic.len());
+    if !(1..=4).contains(&n) {
+        return;
+    }
+    let has_dynamic = is_dynamic[..n].iter().any(|&d| d);
+    let has_finite = instances[..n]
+        .iter()
+        .any(|i| instance_translation(&i.transform).is_some());
+    if !has_dynamic && !has_finite {
+        return;
+    }
+    let Some(center) = near_field_reference_center(&instances[..n], &is_dynamic[..n]) else {
+        return;
+    };
+    let mut feed = hw_rt_feed_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    feed.small_tlas_anchor = Some((center, frame));
+}
+
+#[inline]
+fn hw_rt_max_instances() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        parse_hw_rt_max_instances(std::env::var("BAREMETAL_HW_RT_MAX_INSTANCES").ok().as_deref())
+    })
+}
+
+#[inline]
+fn hw_rt_near_radius() -> f32 {
+    static R: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *R.get_or_init(|| {
+        parse_hw_rt_near_radius(std::env::var("BAREMETAL_HW_RT_NEAR_RADIUS").ok().as_deref())
+    })
+}
+
+#[inline]
+fn hw_rt_cull_far_refits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_hw_rt_cull_far_refits(std::env::var("BAREMETAL_HW_RT_CULL_FAR_REFITS").ok().as_deref())
+    })
+}
+
+#[inline]
+fn hw_rt_static_cap() -> Option<usize> {
+    static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        parse_hw_rt_static_cap(std::env::var("BAREMETAL_HW_RT_STATIC_CAP").ok().as_deref())
+    })
+}
+
+#[inline]
+fn hw_rt_dynamic_cap() -> Option<usize> {
+    static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        parse_hw_rt_dynamic_cap(std::env::var("BAREMETAL_HW_RT_DYNAMIC_CAP").ok().as_deref())
+    })
+}
+
+/// Translation of a row-major 3×4 instance matrix (`(tx,ty,tz)` at column 3).
+#[inline]
+pub(crate) fn instance_translation(transform: &[[f32; 4]; 3]) -> Option<[f32; 3]> {
+    let t = [transform[0][3], transform[1][3], transform[2][3]];
+    t.iter().all(|v| v.is_finite()).then_some(t)
+}
+
+#[inline]
+fn dist_sq_to(t: [f32; 3], center: [f32; 3]) -> f32 {
+    let dx = t[0] - center[0];
+    let dy = t[1] - center[1];
+    let dz = t[2] - center[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Median of a non-empty sorted slice (average of two middle values when even).
+#[inline]
+pub(crate) fn median_of_sorted(sorted: &[f32]) -> f32 {
+    let n = sorted.len();
+    debug_assert!(n > 0);
+    if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        let a = sorted[n / 2 - 1];
+        let b = sorted[n / 2];
+        (a + b) * 0.5
+    }
+}
+
+/// Coordinate-wise median of finite points (resists distant outliers vs arithmetic mean).
+#[inline]
+pub(crate) fn coordinate_wise_median(points: &[[f32; 3]]) -> Option<[f32; 3]> {
+    if points.is_empty() {
+        return None;
+    }
+    let mut xs: Vec<f32> = points.iter().map(|p| p[0]).collect();
+    let mut ys: Vec<f32> = points.iter().map(|p| p[1]).collect();
+    let mut zs: Vec<f32> = points.iter().map(|p| p[2]).collect();
+    let cmp = |a: &f32, b: &f32| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
+    xs.sort_by(cmp);
+    ys.sort_by(cmp);
+    zs.sort_by(cmp);
+    Some([median_of_sorted(&xs), median_of_sorted(&ys), median_of_sorted(&zs)])
+}
+
+/// Median focus of dynamic finite translations; else median of all finite translations.
+#[inline]
+pub(crate) fn near_field_reference_center(
+    instances: &[LiveInstance],
+    is_dynamic: &[bool],
+) -> Option<[f32; 3]> {
+    let n = instances.len().min(is_dynamic.len());
+    let mut dyn_pts: Vec<[f32; 3]> = Vec::new();
+    for i in 0..n {
+        if !is_dynamic[i] {
+            continue;
+        }
+        if let Some(t) = instance_translation(&instances[i].transform) {
+            dyn_pts.push(t);
+        }
+    }
+    if let Some(c) = coordinate_wise_median(&dyn_pts) {
+        return Some(c);
+    }
+    let mut all_pts: Vec<[f32; 3]> = Vec::new();
+    for inst in &instances[..n] {
+        if let Some(t) = instance_translation(&inst.transform) {
+            all_pts.push(t);
+        }
+    }
+    coordinate_wise_median(&all_pts)
+}
+
+fn sort_by_dist_then_idx(items: &mut [(f32, usize)]) {
+    items.sort_by(|a, b| {
+        a.0.partial_cmp(&b.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.1.cmp(&b.1))
+    });
+}
+
+/// Cap static and/or dynamic TLAS instances to the N closest to focus.
+/// `static_cap = Some(0)` drops all static; `None` keeps all of that class.
+fn filter_static_dynamic_cap_indices(
+    instances: &[LiveInstance],
+    is_dynamic: &[bool],
+    static_cap: Option<usize>,
+    dynamic_cap: Option<usize>,
+    focus_center: Option<[f32; 3]>,
+) -> Vec<usize> {
+    let n = instances.len().min(is_dynamic.len());
+    let mut dyn_idxs: Vec<usize> = Vec::new();
+    let mut static_idxs: Vec<usize> = Vec::new();
+    for i in 0..n {
+        if is_dynamic[i] {
+            dyn_idxs.push(i);
+        } else {
+            static_idxs.push(i);
+        }
+    }
+
+    let need_dyn_focus = matches!(dynamic_cap, Some(dcap) if dyn_idxs.len() > dcap);
+    let need_static_focus =
+        matches!(static_cap, Some(scap) if scap > 0 && static_idxs.len() > scap);
+    let center = if need_dyn_focus || need_static_focus {
+        Some(
+            focus_center
+                .or_else(|| near_field_reference_center(&instances[..n], &is_dynamic[..n]))
+                .unwrap_or([0.0; 3]),
+        )
+    } else {
+        None
+    };
+
+    let mut out: Vec<usize> = Vec::with_capacity(n);
+    if let Some(dcap) = dynamic_cap {
+        if let Some(center) = center.filter(|_| dyn_idxs.len() > dcap) {
+            let mut cands: Vec<(f32, usize)> = dyn_idxs
+                .into_iter()
+                .map(|i| {
+                    let dist_sq = match instance_translation(&instances[i].transform) {
+                        Some(t) => dist_sq_to(t, center),
+                        None => f32::INFINITY,
+                    };
+                    (dist_sq, i)
+                })
+                .collect();
+            let cmp = |a: &(f32, usize), b: &(f32, usize)| {
+                a.0.partial_cmp(&b.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.1.cmp(&b.1))
+            };
+            cands.select_nth_unstable_by(dcap, cmp);
+            out.extend(cands[..dcap].iter().map(|&(_, i)| i));
+        } else {
+            out.extend(dyn_idxs);
+        }
+    } else {
+        out.extend(dyn_idxs);
+    }
+
+    match static_cap {
+        Some(0) => {}
+        Some(scap) => {
+            if let Some(center) = center.filter(|_| static_idxs.len() > scap) {
+                let mut cands: Vec<(f32, usize)> = static_idxs
+                    .into_iter()
+                    .map(|i| {
+                        let dist_sq = match instance_translation(&instances[i].transform) {
+                            Some(t) => dist_sq_to(t, center),
+                            None => f32::INFINITY,
+                        };
+                        (dist_sq, i)
+                    })
+                    .collect();
+                let cmp = |a: &(f32, usize), b: &(f32, usize)| {
+                    a.0.partial_cmp(&b.0)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(a.1.cmp(&b.1))
+                };
+                cands.select_nth_unstable_by(scap, cmp);
+                out.extend(cands[..scap].iter().map(|&(_, i)| i));
+            } else {
+                out.extend(static_idxs);
+            }
+        }
+        None => out.extend(static_idxs),
+    }
+
+    out.sort_unstable();
+    out
+}
+
+/// Near-field TLAS budget: optional player-anchor focus (else median), radius cull, strict max.
+/// When `static_cap` / `dynamic_cap` is set, those caps take priority over max/radius.
+pub(crate) fn filter_near_field_indices(
+    instances: &[LiveInstance],
+    is_dynamic: &[bool],
+    max_instances: usize,
+    near_radius: f32,
+    static_cap: Option<usize>,
+    focus_center: Option<[f32; 3]>,
+) -> Vec<usize> {
+    filter_near_field_indices_with_caps(
+        instances,
+        is_dynamic,
+        max_instances,
+        near_radius,
+        static_cap,
+        None,
+        focus_center,
+    )
+}
+
+/// Like [`filter_near_field_indices`], with an optional dynamic-instance cap.
+pub(crate) fn filter_near_field_indices_with_caps(
+    instances: &[LiveInstance],
+    is_dynamic: &[bool],
+    max_instances: usize,
+    near_radius: f32,
+    static_cap: Option<usize>,
+    dynamic_cap: Option<usize>,
+    focus_center: Option<[f32; 3]>,
+) -> Vec<usize> {
+    let n = instances.len().min(is_dynamic.len());
+    if n == 0 {
+        return Vec::new();
+    }
+    if static_cap.is_some() || dynamic_cap.is_some() {
+        return filter_static_dynamic_cap_indices(
+            instances,
+            is_dynamic,
+            static_cap,
+            dynamic_cap,
+            focus_center,
+        );
+    }
+    let unlimited_max = max_instances == 0;
+    let unlimited_radius = !(near_radius > 0.0 && near_radius.is_finite());
+    if unlimited_max && unlimited_radius {
+        return (0..n).collect();
+    }
+
+    let center = focus_center
+        .or_else(|| near_field_reference_center(&instances[..n], &is_dynamic[..n]))
+        .unwrap_or([0.0; 3]);
+    let radius_sq = if unlimited_radius {
+        f32::INFINITY
+    } else {
+        near_radius * near_radius
+    };
+
+    let mut dynamic_all: Vec<(f32, usize)> = Vec::with_capacity(n);
+    let mut static_all: Vec<(f32, usize)> = Vec::with_capacity(n);
+    for i in 0..n {
+        let dist_sq = match instance_translation(&instances[i].transform) {
+            Some(t) => dist_sq_to(t, center),
+            None => f32::INFINITY,
+        };
+        if is_dynamic[i] {
+            dynamic_all.push((dist_sq, i));
+        } else {
+            static_all.push((dist_sq, i));
+        }
+    }
+    sort_by_dist_then_idx(&mut dynamic_all);
+    sort_by_dist_then_idx(&mut static_all);
+
+    let mut dynamic_cands: Vec<(f32, usize)> = if unlimited_radius {
+        dynamic_all
+    } else {
+        let within: Vec<(f32, usize)> = dynamic_all
+            .iter()
+            .copied()
+            .filter(|(d, _)| *d <= radius_sq)
+            .collect();
+        if within.is_empty() {
+            // No dynamics inside radius: fall back to closest dynamics so we never drop all.
+            dynamic_all
+        } else {
+            within
+        }
+    };
+    let mut static_cands: Vec<(f32, usize)> = static_all
+        .into_iter()
+        .filter(|(d, _)| *d <= radius_sq)
+        .collect();
+
+    let mut kept = if unlimited_max {
+        let mut out: Vec<usize> = dynamic_cands.into_iter().map(|(_, i)| i).collect();
+        out.extend(static_cands.into_iter().map(|(_, i)| i));
+        out
+    } else {
+        // Strict budget: ~3/4 closest dynamic, remaining (~1/4) closest static; leftover → dynamic.
+        let dynamic_cap = ((max_instances * 3) / 4).max(1);
+        let take_dyn = dynamic_cands.len().min(dynamic_cap);
+        let mut out: Vec<usize> = Vec::with_capacity(max_instances);
+        out.extend(dynamic_cands.drain(..take_dyn).map(|(_, i)| i));
+        let static_slots = max_instances.saturating_sub(out.len());
+        let take_static = static_cands.len().min(static_slots);
+        out.extend(static_cands.drain(..take_static).map(|(_, i)| i));
+        let leftover = max_instances.saturating_sub(out.len());
+        if leftover > 0 {
+            out.extend(dynamic_cands.into_iter().take(leftover).map(|(_, i)| i));
+        }
+        debug_assert!(out.len() <= max_instances);
+        out
+    };
+
+    if kept.is_empty() {
+        // Radius / non-finite cull emptied the set: keep the closest finite instance, else index 0.
+        let mut best: Option<(f32, usize)> = None;
+        for i in 0..n {
+            let dist_sq = match instance_translation(&instances[i].transform) {
+                Some(t) => dist_sq_to(t, center),
+                None => continue,
+            };
+            if best.map(|(d, _)| dist_sq < d).unwrap_or(true) {
+                best = Some((dist_sq, i));
+            }
+        }
+        kept.push(best.map(|(_, i)| i).unwrap_or(0));
+        if !unlimited_max && kept.len() > max_instances {
+            kept.truncate(max_instances);
+        }
+    }
+    if !unlimited_max && kept.len() > max_instances {
+        kept.truncate(max_instances);
+    }
+    kept
+}
+
+fn note_near_field_filter(
+    kept: usize,
+    total: usize,
+    dynamic_kept: usize,
+    static_kept: usize,
+    anchored: bool,
+) {
+    let prev = FEED_FILTER_LOGS.fetch_add(1, Ordering::Relaxed);
+    if prev == 0 || prev % 256 == 0 {
+        tracing::info!(
+            kept,
+            total,
+            dynamic_kept,
+            static_kept,
+            anchored,
+            max_instances = hw_rt_max_instances(),
+            near_radius = hw_rt_near_radius(),
+            static_cap = ?hw_rt_static_cap(),
+            dynamic_cap = ?hw_rt_dynamic_cap(),
+            "hw_rt: near-field TLAS filter kept={kept} total={total} dynamic_kept={dynamic_kept} static_kept={static_kept} anchored={anchored}"
+        );
+    }
+}
+
+const MAX_TYPED_IDX_CACHE: usize = 4096;
+
+/// Default feed frames at full rate before cadence / cull-far may skip dynamic BLAS refits.
+pub(crate) const METAL_BLAS_REFIT_DEFAULT_WARMUP: u64 = 160;
+
+fn kept_near_field_blas_keys() -> &'static std::sync::Mutex<std::collections::HashSet<u64>> {
+    static KEYS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
+        std::sync::OnceLock::new();
+    KEYS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn update_kept_near_field_blas_keys(keys: impl IntoIterator<Item = u64>) {
+    let mut guard = kept_near_field_blas_keys()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.clear();
+    guard.extend(keys);
+}
+
+/// Pure cull-far predicate: skip existing dynamic BLAS refits not in the last kept near-field TLAS.
+#[inline]
+pub(crate) fn should_skip_far_blas_refit_with(
+    cull_far: bool,
+    filtering_active: bool,
+    frame: u64,
+    warmup: u64,
+    is_existing_dynamic: bool,
+    kept_set_populated: bool,
+    in_kept_tlas: bool,
+) -> bool {
+    if !cull_far || !filtering_active || !is_existing_dynamic {
+        return false;
+    }
+    if frame < warmup || !kept_set_populated {
+        return false;
+    }
+    !in_kept_tlas
+}
+
+fn should_skip_far_blas_refit(blas_va: u64, is_existing_dynamic: bool, frame: u64) -> bool {
+    let filtering_active = hw_rt_max_instances() > 0
+        || hw_rt_near_radius() > 0.0
+        || hw_rt_static_cap().is_some()
+        || hw_rt_dynamic_cap().is_some();
+    let guard = kept_near_field_blas_keys()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    should_skip_far_blas_refit_with(
+        hw_rt_cull_far_refits(),
+        filtering_active,
+        frame,
+        METAL_BLAS_REFIT_DEFAULT_WARMUP,
+        is_existing_dynamic,
+        !guard.is_empty(),
+        guard.contains(&blas_va),
+    )
+}
+
+/// `BAREMETAL_METAL_BLAS_REFIT_CADENCE`: 0/1/unset off; N≥2 → refit existing dynamic BLASes every Nth feed frame after warmup. Brand-new BLASes always build.
+#[inline]
+pub(crate) fn parse_metal_blas_refit_cadence(value: Option<&str>) -> u32 {
+    match value.map(str::trim) {
+        None | Some("") | Some("0") | Some("1") => 0,
+        Some(other) => other.parse::<u32>().ok().filter(|&n| n >= 2).unwrap_or(0),
+    }
+}
+
+#[inline]
+fn metal_blas_refit_cadence() -> u32 {
+    static CADENCE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CADENCE.get_or_init(|| {
+        parse_metal_blas_refit_cadence(
+            std::env::var("BAREMETAL_METAL_BLAS_REFIT_CADENCE")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// Pure Metal BLAS refit-cadence predicate (`cadence` from [`parse_metal_blas_refit_cadence`]).
+#[inline]
+pub(crate) fn should_skip_metal_blas_refit_with(
+    cadence: u32,
+    frame: u64,
+    warmup: u64,
+    is_existing_dynamic: bool,
+) -> bool {
+    if cadence < 2 || !is_existing_dynamic {
+        return false;
+    }
+    if frame < warmup {
+        return false;
+    }
+    (frame - warmup) % u64::from(cadence) != 0
+}
+
+fn note_skipped_metal_blas_refit(cadence: u32, frame: u64) {
+    let prev = FEED_BLAS_REFIT_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    let total = prev + 1;
+    if prev == 0 || total / 1024 > prev / 1024 {
+        tracing::info!(
+            skipped = total,
+            cadence,
+            frame,
+            "metal BLAS refit cadence skipped refits"
+        );
+    }
+}
+
+/// Cached `max_idx + 1` for typed U16/U32 index buffers so `vf6_scan` never culls
+/// valid Xbox triangles whose index reaches past the pool-bucket `VertexCount`.
+fn typed_index_used(host: &MetalHost, g: &HwRtGeometry) -> Option<u32> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    let stride = index_stride(g.index_format)?;
+    if stride == 0 || g.index_count < 3 || g.index_va == 0 {
+        return None;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<(u64, u32, u32), u32>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (g.index_va, g.index_count, g.index_format);
+    if let Some(&used) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Some(used);
+    }
+    let bytes = read_title(host, g.index_va, index_len(g) as usize)?;
+    let used = hw_rt_decode::index_max(&bytes, u64::from(stride))?.checked_add(1)?;
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_TYPED_IDX_CACHE {
+        guard.clear();
+    }
+    guard.insert(key, used);
+    Some(used)
+}
+
+/// Copy a VRT1 BLAS image from `src` to `dst` (or publish a fresh VRT1 BLAS stub at `dst`).
+fn publish_vrt1_copy(host: &MetalHost, dst: u64, src: u64) {
+    if !hw_rt::vrt1_mode() {
+        return;
+    }
+    let Some((dst_ptr, dst_avail)) = resolve_vrt1_dest(host, dst) else {
+        FEED_VRT1_SKIPPED_BOUNDS.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    if let Some((src_ptr, src_avail)) = resolve_vrt1_dest(host, src) {
+        // SAFETY: both pointers validated for at least VRT1_MIN_IMAGE_BYTES.
+        let hdr = unsafe { std::slice::from_raw_parts(src_ptr as *const u8, hw_rt::VRT1_MIN_IMAGE_BYTES) };
+        let magic = u32::from_le_bytes(hdr[0x40..0x44].try_into().unwrap_or([0; 4]));
+        if magic == hw_rt::VRT1_STUB_MAGIC {
+            let last_node = u32::from_le_bytes(hdr[4..8].try_into().unwrap_or([0; 4])) as usize;
+            let image_len = (last_node + 1)
+                .saturating_mul(64)
+                .max(hw_rt::VRT1_MIN_IMAGE_BYTES)
+                .min(src_avail)
+                .min(dst_avail);
+            // SAFETY: non-overlapping or overlapping title memory; use ptr::copy.
+            unsafe {
+                std::ptr::copy(src_ptr as *const u8, dst_ptr, image_len);
+            }
+            FEED_VRT1_COPIES.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    let _ = hw_rt::write_vrt1_blas_image_bounded(dst_ptr, dst_avail, &[]);
+    FEED_VRT1_COPIES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Apply pending unattached Xbox BVH builds (fallback / unit tests). No-op when HW RT is off.
+pub(crate) fn drain(title: &mut MetalTitle) {
+    if !hw_rt::enabled() {
+        return;
+    }
+    let pending = hw_rt::take_pending();
+    if pending.is_empty() {
+        return;
+    }
+    drain_commands(&title.host, pending);
+}
+
+/// `BAREMETAL_HW_RT_EMPTY_SCENE=1` (opt-in performance mode, default off): keep the warmed VRT1
+/// shader bucket (`d301175c036e30ef`) while skipping Metal BLAS/TLAS builds and binding VRT1
+/// slot 0 (`empty_top`) so RayQuery exits in 1 cycle; pair with `BAREMETAL_AMBIENT=estimate`.
+#[inline]
+fn hw_rt_empty_scene() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_HW_RT_EMPTY_SCENE").as_deref() == Ok("1"))
+}
+
+/// Apply per-list ordered HW-RT batches right at their command-list position: waits for
+/// preceding work on `queue` (skinning & instance-transform compute shaders) before reading
+/// vertices/transforms and building/refitting Metal BLASes & TLASes.
+pub(crate) fn drain_batches_on_host(
+    host: &MetalHost,
+    queue: Option<&Queue>,
+    batch_ids: &[u64],
+) {
+    if !hw_rt::enabled() || batch_ids.is_empty() {
+        return;
+    }
+    // Single Vec for all batches (avoid per-batch intermediate allocs).
+    let mut commands = Vec::new();
+    for &id in batch_ids {
+        let batch = hw_rt::take_batch(id);
+        if commands.capacity() < commands.len() + batch.len() {
+            commands.reserve(batch.len());
+        }
+        commands.extend(batch);
+    }
+    if commands.is_empty() {
+        return;
+    }
+    if hw_rt_empty_scene() {
+        drain_commands(host, commands);
+        return;
+    }
+    if let Some(q) = queue {
+        static WAIT_IDLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let cpu_wait = *WAIT_IDLE.get_or_init(|| {
+            std::env::var("BAREMETAL_HW_RT_WAIT_IDLE").ok().as_deref() == Some("1")
+        });
+        if cpu_wait {
+            q.wait_idle();
+        } else {
+            host.backend.hw_rt_order_after_queue(q);
+        }
+    }
+    drain_commands(host, commands);
+}
+
+fn drain_commands(host: &MetalHost, pending: Vec<HwRtCommand>) {
+    if hw_rt_empty_scene() {
+        if hw_rt::vrt1_mode() {
+            let _ = host.backend.hw_rt_ensure_vrt1_slots();
+        }
+        for cmd in pending {
+            match cmd {
+                HwRtCommand::Blas(b) => {
+                    write_postbuild(host, &b.postbuild, false, b.geometries.len() as u32);
+                }
+                HwRtCommand::Tlas(t) => {
+                    if hw_rt::vrt1_mode() {
+                        publish_vrt1_tlas(host, t.dest_va, 0, &[]);
+                    }
+                    write_postbuild(host, &t.postbuild, true, 0);
+                }
+                HwRtCommand::Copy { .. } => {}
+            }
+        }
+        maybe_log_feed(host, 0);
+        return;
+    }
+    let mut drained_instances = 0u64;
+    for cmd in pending {
+        match cmd {
+            HwRtCommand::Blas(b) => {
+                let _ = feed_blas(host, &b);
+            }
+            HwRtCommand::Tlas(t) => {
+                if let Ok(n) = feed_tlas(host, &t) {
+                    drained_instances = drained_instances.saturating_add(n);
+                }
+            }
+            HwRtCommand::Copy { dst, src, .. } => {
+                host.backend.hw_rt_copy_as(dst, src);
+                publish_vrt1_copy(host, dst, src);
+            }
+        }
+    }
+    FEED_TLAS_INSTANCES.fetch_add(drained_instances, Ordering::Relaxed);
+    maybe_log_feed(host, drained_instances);
+}
+
+fn maybe_log_feed(host: &MetalHost, _drained_instances: u64) {
+    let frame = FEED_FRAMES.fetch_add(1, Ordering::Relaxed);
+    if frame % 64 != 0 {
+        return;
+    }
+    let (blas_rec, tlas_rec) = hw_rt::recorded_blas_tlas();
+    let (blas_live, tlas_live, tlas_instances, tlas_max_instances, blas_aliases) =
+        host.backend.hw_rt_feed_stats();
+    let missed = FEED_MISSED_BLAS.load(Ordering::Relaxed);
+    let blas_deduped = host.backend.hw_rt_blas_deduped();
+    let allow_update = FEED_ALLOW_UPDATE.load(Ordering::Relaxed);
+    let perform_update = FEED_PERFORM_UPDATE.load(Ordering::Relaxed);
+    let vrt1_skipped_bounds = FEED_VRT1_SKIPPED_BOUNDS.load(Ordering::Relaxed);
+    let vrt1_copies = FEED_VRT1_COPIES.load(Ordering::Relaxed);
+    let decode_q16 = FEED_DECODE_Q16.load(Ordering::Relaxed);
+    let decode_m53 = FEED_DECODE_M53.load(Ordering::Relaxed);
+    let decode_err = FEED_DECODE_ERR.load(Ordering::Relaxed);
+    let postbuild = FEED_POSTBUILD.load(Ordering::Relaxed);
+    let transform_geoms = FEED_TRANSFORM_GEOMS.load(Ordering::Relaxed);
+    let empty_geoms = FEED_EMPTY_GEOMS.load(Ordering::Relaxed);
+    let q16_typed_idx = FEED_Q16_TYPED_IDX.load(Ordering::Relaxed);
+    let past_vtx = FEED_PAST_VTX.load(Ordering::Relaxed);
+    let tlas_trunc = FEED_TLAS_TRUNC.load(Ordering::Relaxed);
+    let blas_trunc = FEED_BLAS_TRUNC.load(Ordering::Relaxed);
+    let flip_non_m53 = FEED_FLIP_NON_M53.load(Ordering::Relaxed);
+    let rehyd_empty = FEED_REHYD_EMPTY.load(Ordering::Relaxed);
+    let rehyd_geoms = FEED_REHYD_GEOMS.load(Ordering::Relaxed);
+    let blas_refitted = host.backend.hw_rt_blas_refitted();
+    let blas_refit_skipped = FEED_BLAS_REFIT_SKIPPED.load(Ordering::Relaxed);
+    tracing::info!(
+        frame,
+        blas_live,
+        tlas_live,
+        tlas_instances,
+        tlas_max_instances,
+        blas_aliases,
+        missed_blas = missed,
+        blas_deduped,
+        blas_refitted,
+        blas_refit_skipped,
+        blas_recorded = blas_rec,
+        tlas_recorded = tlas_rec,
+        allow_update,
+        perform_update,
+        vrt1_skipped_bounds,
+        vrt1_copies,
+        decode_q16,
+        decode_m53,
+        decode_err,
+        postbuild,
+        transform_geoms,
+        empty_geoms,
+        q16_typed_idx,
+        past_vtx,
+        tlas_trunc,
+        blas_trunc,
+        flip_non_m53,
+        rehyd_empty,
+        rehyd_geoms,
+        "hw_rt: feed frame={frame} blas_live={blas_live} tlas_live={tlas_live} tlas_instances={tlas_instances} tlas_max_instances={tlas_max_instances} blas_aliases={blas_aliases} missed_blas={missed} blas_deduped={blas_deduped} blas_refitted={blas_refitted} blas_refit_skipped={blas_refit_skipped} allow_update={allow_update} perform_update={perform_update} vrt1_skipped_bounds={vrt1_skipped_bounds} vrt1_copies={vrt1_copies} decode_q16={decode_q16} decode_m53={decode_m53} decode_err={decode_err} postbuild={postbuild} transform_geoms={transform_geoms} empty_geoms={empty_geoms} q16_typed_idx={q16_typed_idx} past_vtx={past_vtx} tlas_trunc={tlas_trunc} blas_trunc={blas_trunc} flip_non_m53={flip_non_m53} rehyd_empty={rehyd_empty} rehyd_geoms={rehyd_geoms}"
+    );
+}
+
+fn write_postbuild(host: &MetalHost, postbuild: &[HwRtPostbuild], is_tlas: bool, elements: u32) {
+    if postbuild.is_empty() {
+        return;
+    }
+    let compact_size: u64 = if is_tlas {
+        1024
+    } else {
+        (hw_rt::vrt1_image_len(false, elements) as u64)
+            .next_multiple_of(1024)
+            .max(1024)
+    };
+    for p in postbuild {
+        if p.dest_va == 0 {
+            continue;
+        }
+        match p.info_type {
+            postbuild_info::COMPACTED_SIZE | postbuild_info::CURRENT_SIZE => {
+                if let Ok((_buf, ptr)) = host.resolve(p.dest_va, 8) {
+                    // SAFETY: resolved 8 writable bytes in title memory.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            compact_size.to_le_bytes().as_ptr(),
+                            ptr as *mut u8,
+                            8,
+                        );
+                    }
+                    FEED_POSTBUILD.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            postbuild_info::SERIALIZATION => {
+                if let Ok((_buf, ptr)) = host.resolve(p.dest_va, 16) {
+                    let pointers: u64 = if is_tlas { u64::from(elements) } else { 0 };
+                    let mut out = [0u8; 16];
+                    out[0..8].copy_from_slice(&compact_size.to_le_bytes());
+                    out[8..16].copy_from_slice(&pointers.to_le_bytes());
+                    // SAFETY: resolved 16 writable bytes in title memory.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(out.as_ptr(), ptr as *mut u8, 16);
+                    }
+                    FEED_POSTBUILD.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn content_hash_blas(b: &HwRtBlasBuild) -> u64 {
+    let mut h = b.dest_va ^ u64::from(b.flags);
+    for g in &b.geometries {
+        h ^= g
+            .vertex_va
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ g.index_va
+            ^ (u64::from(g.vertex_count) << 32)
+            ^ u64::from(g.index_count);
+    }
+    h
+}
+
+fn content_hash_tlas(t: &HwRtTlasBuild, instances: &[HwRtInstance]) -> u64 {
+    let mut h = t
+        .dest_va
+        .wrapping_add((instances.len() as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F))
+        ^ FEED_BLAS_EPOCH
+            .load(Ordering::Relaxed)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for i in instances {
+        h = h.rotate_left(7)
+            ^ i.blas_va
+            ^ (u64::from(i.instance_id) << 32)
+            ^ (u64::from(i.contribution) << 8)
+            ^ u64::from(i.mask)
+            ^ (u64::from(i.flags) << 56);
+        for row in &i.transform {
+            let a = u64::from(row[0].to_bits()) | (u64::from(row[1].to_bits()) << 32);
+            let b = u64::from(row[2].to_bits()) | (u64::from(row[3].to_bits()) << 32);
+            h = h.rotate_left(13) ^ a ^ b.wrapping_mul(0x517C_C1B7_2722_0A95);
+        }
+    }
+    h
+}
+
+fn resolve_buf(host: &MetalHost, va: u64, len: u64) -> Option<(std::rc::Rc<Buffer>, usize)> {
+    let (buf, ptr) = host.resolve(va, len.max(1)).ok()?;
+    let offset = (ptr as usize).checked_sub(buf.title_base() as usize)?;
+    Some((buf, offset))
+}
+
+/// Resolve `dest_va` to a writable pointer + remaining capacity for a VRT1 image.
+fn resolve_vrt1_dest(host: &MetalHost, dest_va: u64) -> Option<(*mut u8, usize)> {
+    let min = hw_rt::VRT1_MIN_IMAGE_BYTES as u64;
+    // Pool mapping: exact remaining writable bytes from PoolInfo.len − offset.
+    if let Some((pool, ptr)) = host.memory().resolve(dest_va, min) {
+        let offset = (ptr as usize).checked_sub(pool.base)?;
+        let avail = pool.len.saturating_sub(offset);
+        if avail < hw_rt::VRT1_MIN_IMAGE_BYTES {
+            return None;
+        }
+        return Some((ptr as *mut u8, avail));
+    }
+    // Non-pool host buffer: use exact remaining buffer bytes so TLAS instance nodes are never truncated.
+    let (buf, ptr) = host.resolve(dest_va, min).ok()?;
+    let offset = (ptr as usize).checked_sub(buf.title_base() as usize)?;
+    let avail = buf.byte_len().saturating_sub(offset);
+    if avail < hw_rt::VRT1_MIN_IMAGE_BYTES {
+        return None;
+    }
+    Some((ptr as *mut u8, avail))
+}
+
+fn publish_vrt1_blas(host: &MetalHost, dest_va: u64, flags: &[u8]) {
+    match resolve_vrt1_dest(host, dest_va) {
+        Some((ptr, avail)) => {
+            if avail < hw_rt::vrt1_image_len(false, flags.len() as u32) {
+                FEED_BLAS_TRUNC.fetch_add(1, Ordering::Relaxed);
+            }
+            let _ = hw_rt::write_vrt1_blas_image_bounded(ptr, avail, flags);
+        }
+        None => {
+            FEED_VRT1_SKIPPED_BOUNDS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn publish_vrt1_tlas(host: &MetalHost, dest_va: u64, slot: u32, instances: &[HwRtInstance]) {
+    match resolve_vrt1_dest(host, dest_va) {
+        Some((ptr, avail)) => {
+            let max_inst = (avail.saturating_sub(hw_rt::VRT1_INSTANCE_BASE))
+                / hw_rt::VRT1_INSTANCE_STRIDE;
+            if max_inst < instances.len() {
+                FEED_TLAS_TRUNC.fetch_add(
+                    (instances.len() - max_inst) as u64,
+                    Ordering::Relaxed,
+                );
+            }
+            if diag_enabled() {
+                let n = FEED_DIAG_TLAS_COUNT.fetch_add(1, Ordering::Relaxed);
+                if n < 10 || (n % 500 < 5) {
+                    let mut cull_dis = 0u32;
+                    let mut ccw = 0u32;
+                    let mut f_op = 0u32;
+                    let mut f_no = 0u32;
+                    let mut zero_mask = 0u32;
+                    let mut nonfin = 0u32;
+                    let mut det_neg = 0u32;
+                    for inst in instances {
+                        if inst.flags & 1 != 0 { cull_dis += 1; }
+                        if inst.flags & 2 != 0 { ccw += 1; }
+                        if inst.flags & 4 != 0 { f_op += 1; }
+                        if inst.flags & 8 != 0 { f_no += 1; }
+                        if inst.mask == 0 { zero_mask += 1; }
+                        if !inst.transform.iter().flatten().all(|v| v.is_finite()) {
+                            nonfin += 1;
+                        } else {
+                            let m = &inst.transform;
+                            let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+                                - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+                                + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+                            if det < 0.0 { det_neg += 1; }
+                        }
+                    }
+                    tracing::info!(
+                        "hw_rt: DIAG tlas#{n} dest={dest_va:#x} slot={slot} count={} avail={avail} max_inst={max_inst} flags=[cull_dis={cull_dis},ccw={ccw},op={f_op},nonop={f_no}] zero_mask={zero_mask} nonfin={nonfin} det_neg={det_neg}",
+                        instances.len()
+                    );
+                }
+            }
+            let _ = hw_rt::write_vrt1_tlas_image_bounded(ptr, avail, slot, instances);
+        }
+        None => {
+            FEED_VRT1_SKIPPED_BOUNDS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn vertex_len(g: &HwRtGeometry) -> u64 {
+    u64::from(g.vertex_count)
+        .saturating_mul((g.vertex_stride & 0x7fff).max(1))
+        .max(12)
+}
+
+fn index_len(g: &HwRtGeometry) -> u64 {
+    let stride = u64::from(index_stride(g.index_format).unwrap_or(0));
+    u64::from(g.index_count).saturating_mul(stride).max(6)
+}
+
+fn note_blas_flags(flags: u32) {
+    if flags & hw_rt::build_flags::ALLOW_UPDATE != 0 {
+        FEED_ALLOW_UPDATE.fetch_add(1, Ordering::Relaxed);
+    }
+    if flags & hw_rt::build_flags::PERFORM_UPDATE != 0 {
+        FEED_PERFORM_UPDATE.fetch_add(1, Ordering::Relaxed);
+    }
+    if !FEED_FLAGS_DIAG.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            flags,
+            allow_update = flags & hw_rt::build_flags::ALLOW_UPDATE != 0,
+            perform_update = flags & hw_rt::build_flags::PERFORM_UPDATE != 0,
+            "hw_rt: feed first BLAS build flags (ALLOW_UPDATE=0x1 PERFORM_UPDATE=0x20)"
+        );
+    }
+}
+
+fn read_title(host: &MetalHost, va: u64, len: usize) -> Option<Vec<u8>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let (_buf, ptr) = host.resolve(va, len as u64).ok()?;
+    // SAFETY: resolve proved `len` bytes readable at `ptr`.
+    Some(unsafe { std::slice::from_raw_parts(ptr, len).to_vec() })
+}
+
+/// Title-resolved or Xbox-decoded geometry ready for `LiveTriangleGeom`.
+enum ResolvedBlasGeom {
+    /// 0-triangle placeholder to preserve 1:1 D3D12 `geometry_index` ordering.
+    Empty { opaque: bool },
+    Title {
+        g: HwRtGeometry,
+        vbuf: std::rc::Rc<Buffer>,
+        voff: usize,
+        vertex_count: u32,
+        index: Option<(std::rc::Rc<Buffer>, usize)>,
+        transform: Option<(std::rc::Rc<Buffer>, usize)>,
+    },
+    /// Fully decoded (format-16 vertices ± format-53 meshlet or title U16/U32 indices).
+    Decoded {
+        g: HwRtGeometry,
+        vbuf: HwRtMetalBuffer,
+        ibuf: Option<HwRtMetalBuffer>,
+        title_index: Option<(std::rc::Rc<Buffer>, usize)>,
+        vertex_count: u32,
+        index_count: u32,
+        transform: Option<(std::rc::Rc<Buffer>, usize)>,
+    },
+    /// Title Float3 vertices + decoded meshlet indices (format 53 only).
+    TitleVertsDecodedIdx {
+        g: HwRtGeometry,
+        vbuf: std::rc::Rc<Buffer>,
+        voff: usize,
+        vertex_count: u32,
+        ibuf: HwRtMetalBuffer,
+        index_count: u32,
+        transform: Option<(std::rc::Rc<Buffer>, usize)>,
+    },
+}
+
+fn resolve_transform(host: &MetalHost, va: u64) -> Option<(std::rc::Rc<Buffer>, usize)> {
+    if va == 0 {
+        return None;
+    }
+    let hit = resolve_buf(host, va, 48);
+    if hit.is_some() {
+        FEED_TRANSFORM_GEOMS.fetch_add(1, Ordering::Relaxed);
+    }
+    hit
+}
+
+fn feed_blas(host: &MetalHost, build: &HwRtBlasBuild) -> Result<(), ()> {
+    note_blas_flags(build.flags);
+    let any_supported = build.geometries.iter().any(geometry_supported);
+    if build.rehydrate {
+        if any_supported {
+            FEED_REHYD_GEOMS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            FEED_REHYD_EMPTY.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    if !any_supported {
+        if build.rehydrate && build.source_va != 0 {
+            host
+                .backend
+                .hw_rt_copy_as(build.dest_va, build.source_va);
+            publish_vrt1_copy(host, build.dest_va, build.source_va);
+            write_postbuild(host, &build.postbuild, false, build.geometries.len() as u32);
+            return Ok(());
+        }
+        return Err(());
+    }
+    let decode_on = hw_rt_decode::enabled();
+    let is_update = hw_rt::is_blas_update(build.flags);
+    let allow_update = build.flags & hw_rt::build_flags::ALLOW_UPDATE != 0;
+    let geom_sig = hw_rt::geometry_signature(build.geometries.iter());
+    if !is_update && !allow_update && host.backend.hw_rt_blas_matches(build.dest_va, geom_sig) {
+        if hw_rt::vrt1_mode() {
+            let flags: Vec<u8> = build
+                .geometries
+                .iter()
+                .map(|g| (g.flags & 0xff) as u8)
+                .collect();
+            publish_vrt1_blas(host, build.dest_va, &flags);
+        }
+        write_postbuild(host, &build.postbuild, false, build.geometries.len() as u32);
+        return Ok(());
+    }
+    // Opt-in: skip existing PERFORM_UPDATE refits on cadence / cull-far; brand-new BLASes always build.
+    let cadence = metal_blas_refit_cadence();
+    let existing = host.backend.hw_rt_has_blas(build.dest_va);
+    let is_existing_dynamic = existing && is_update;
+    let frame = FEED_FRAMES.load(Ordering::Relaxed);
+    let skip_cadence = cadence >= 2
+        && should_skip_metal_blas_refit_with(
+            cadence,
+            frame,
+            METAL_BLAS_REFIT_DEFAULT_WARMUP,
+            is_existing_dynamic,
+        );
+    let skip_far = should_skip_far_blas_refit(build.dest_va, is_existing_dynamic, frame);
+    if skip_cadence || skip_far {
+        if skip_cadence {
+            note_skipped_metal_blas_refit(cadence, frame);
+        } else {
+            note_skipped_metal_blas_refit(0, frame);
+        }
+        if hw_rt::vrt1_mode() {
+            let flags: Vec<u8> = build
+                .geometries
+                .iter()
+                .map(|g| (g.flags & 0xff) as u8)
+                .collect();
+            publish_vrt1_blas(host, build.dest_va, &flags);
+        }
+        write_postbuild(host, &build.postbuild, false, build.geometries.len() as u32);
+        return Ok(());
+    }
+    let mut resolved = Vec::with_capacity(build.geometries.len());
+    let mut non_empty = 0usize;
+    for g in &build.geometries {
+        let opaque = g.flags & 1 != 0;
+        if !geometry_supported(g) {
+            FEED_EMPTY_GEOMS.fetch_add(1, Ordering::Relaxed);
+            resolved.push(ResolvedBlasGeom::Empty { opaque });
+            continue;
+        }
+        let transform = resolve_transform(host, g.transform_va);
+        if decode_on && hw_rt_decode::needs_decode(g) {
+            let plan = DecodePlan::from_geometry(g);
+            let sig = hw_rt_decode::content_signature(g);
+            if plan.q16 {
+                if let Some((vbuf, vertex_count, ibuf, index_count)) =
+                    host.backend.hw_rt_get_decoded(sig)
+                {
+                    let (title_index, eff_index_count) = if ibuf.is_some() {
+                        (None, index_count)
+                    } else if index_stride(g.index_format).unwrap_or(0) > 0 && g.index_count >= 3 {
+                        let Some(ib) = resolve_buf(host, g.index_va, index_len(g)) else {
+                            FEED_EMPTY_GEOMS.fetch_add(1, Ordering::Relaxed);
+                            resolved.push(ResolvedBlasGeom::Empty { opaque });
+                            continue;
+                        };
+                        FEED_Q16_TYPED_IDX.fetch_add(1, Ordering::Relaxed);
+                        (Some(ib), g.index_count)
+                    } else {
+                        (None, 0)
+                    };
+                    non_empty += 1;
+                    resolved.push(ResolvedBlasGeom::Decoded {
+                        g: g.clone(),
+                        vbuf,
+                        ibuf,
+                        title_index,
+                        vertex_count,
+                        index_count: eff_index_count,
+                        transform,
+                    });
+                    continue;
+                }
+            } else if let Some((ibuf, index_count, used_verts)) =
+                host.backend.hw_rt_get_decoded_indices(sig)
+            {
+                let vertex_count = used_verts.max(g.vertex_count);
+                if vertex_count > g.vertex_count {
+                    FEED_PAST_VTX.fetch_add(1, Ordering::Relaxed);
+                }
+                let vlen = u64::from(vertex_count)
+                    .saturating_mul((g.vertex_stride & 0x7fff).max(1))
+                    .max(12);
+                let Some((vbuf, voff)) = resolve_buf(host, g.vertex_va, vlen) else {
+                    FEED_EMPTY_GEOMS.fetch_add(1, Ordering::Relaxed);
+                    resolved.push(ResolvedBlasGeom::Empty { opaque });
+                    continue;
+                };
+                non_empty += 1;
+                resolved.push(ResolvedBlasGeom::TitleVertsDecodedIdx {
+                    g: g.clone(),
+                    vbuf,
+                    voff,
+                    vertex_count,
+                    ibuf,
+                    index_count,
+                    transform,
+                });
+                continue;
+            }
+            let read = |va: u64, len: usize| read_title(host, va, len);
+            let decoded = match hw_rt_decode::decode_cached(sig, &plan, &read, false) {
+                Ok(d) => {
+                    if plan.q16 {
+                        FEED_DECODE_Q16.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        FEED_DECODE_M53.fetch_add(1, Ordering::Relaxed);
+                    }
+                    d
+                }
+                Err(_) => {
+                    FEED_DECODE_ERR.fetch_add(1, Ordering::Relaxed);
+                    FEED_EMPTY_GEOMS.fetch_add(1, Ordering::Relaxed);
+                    resolved.push(ResolvedBlasGeom::Empty { opaque });
+                    continue;
+                }
+            };
+            let vertex_count = decoded.used.unwrap_or(g.vertex_count);
+            let index_count = decoded
+                .indices
+                .as_ref()
+                .map(|b| (b.len() / 2) as u32)
+                .unwrap_or(0);
+            if plan.q16 {
+                let Some(verts) = decoded.vertices.as_deref() else {
+                    FEED_EMPTY_GEOMS.fetch_add(1, Ordering::Relaxed);
+                    resolved.push(ResolvedBlasGeom::Empty { opaque });
+                    continue;
+                };
+                let Some((vbuf, ibuf)) = host.backend.hw_rt_ensure_decoded(
+                    sig,
+                    verts,
+                    decoded.indices.as_deref(),
+                ) else {
+                    FEED_EMPTY_GEOMS.fetch_add(1, Ordering::Relaxed);
+                    resolved.push(ResolvedBlasGeom::Empty { opaque });
+                    continue;
+                };
+                let (title_index, eff_index_count) = if ibuf.is_some() {
+                    (None, index_count)
+                } else if index_stride(g.index_format).unwrap_or(0) > 0 && g.index_count >= 3 {
+                    let Some(ib) = resolve_buf(host, g.index_va, index_len(g)) else {
+                        FEED_EMPTY_GEOMS.fetch_add(1, Ordering::Relaxed);
+                        resolved.push(ResolvedBlasGeom::Empty { opaque });
+                        continue;
+                    };
+                    FEED_Q16_TYPED_IDX.fetch_add(1, Ordering::Relaxed);
+                    (Some(ib), g.index_count)
+                } else {
+                    (None, 0)
+                };
+                non_empty += 1;
+                resolved.push(ResolvedBlasGeom::Decoded {
+                    g: g.clone(),
+                    vbuf,
+                    ibuf,
+                    title_index,
+                    vertex_count,
+                    index_count: eff_index_count,
+                    transform,
+                });
+                continue;
+            }
+            let Some(inds) = decoded.indices.as_deref() else {
+                FEED_EMPTY_GEOMS.fetch_add(1, Ordering::Relaxed);
+                resolved.push(ResolvedBlasGeom::Empty { opaque });
+                continue;
+            };
+            let vertex_count = decoded.used.unwrap_or(g.vertex_count).max(g.vertex_count);
+            if vertex_count > g.vertex_count {
+                FEED_PAST_VTX.fetch_add(1, Ordering::Relaxed);
+            }
+            let vlen = u64::from(vertex_count)
+                .saturating_mul((g.vertex_stride & 0x7fff).max(1))
+                .max(12);
+            let Some((vbuf, voff)) = resolve_buf(host, g.vertex_va, vlen) else {
+                FEED_EMPTY_GEOMS.fetch_add(1, Ordering::Relaxed);
+                resolved.push(ResolvedBlasGeom::Empty { opaque });
+                continue;
+            };
+            let Some(ibuf) = host
+                .backend
+                .hw_rt_ensure_decoded_indices(sig, inds, vertex_count)
+            else {
+                FEED_EMPTY_GEOMS.fetch_add(1, Ordering::Relaxed);
+                resolved.push(ResolvedBlasGeom::Empty { opaque });
+                continue;
+            };
+            non_empty += 1;
+            resolved.push(ResolvedBlasGeom::TitleVertsDecodedIdx {
+                g: g.clone(),
+                vbuf,
+                voff,
+                vertex_count,
+                ibuf,
+                index_count,
+                transform,
+            });
+            continue;
+        }
+        if g.index_format != hw_rt::dxgi::R16_TYPELESS && (g.vertex_stride & 0x8000) != 0 {
+            FEED_FLIP_NON_M53.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut eff_vertex_count = g.vertex_count;
+        if decode_on
+            && let Some(used) = typed_index_used(host, g)
+            && used > eff_vertex_count
+        {
+            eff_vertex_count = used;
+            FEED_PAST_VTX.fetch_add(1, Ordering::Relaxed);
+        }
+        let eff_vlen = u64::from(eff_vertex_count)
+            .saturating_mul((g.vertex_stride & 0x7fff).max(1))
+            .max(12);
+        let Some((vbuf, voff)) = resolve_buf(host, g.vertex_va, eff_vlen)
+            .or_else(|| {
+                eff_vertex_count = g.vertex_count;
+                resolve_buf(host, g.vertex_va, vertex_len(g))
+            })
+        else {
+            FEED_EMPTY_GEOMS.fetch_add(1, Ordering::Relaxed);
+            resolved.push(ResolvedBlasGeom::Empty { opaque });
+            continue;
+        };
+        let index = if index_stride(g.index_format).unwrap_or(0) > 0 && g.index_count >= 3 {
+            let Some(ib) = resolve_buf(host, g.index_va, index_len(g)) else {
+                FEED_EMPTY_GEOMS.fetch_add(1, Ordering::Relaxed);
+                resolved.push(ResolvedBlasGeom::Empty { opaque });
+                continue;
+            };
+            Some(ib)
+        } else {
+            None
+        };
+        non_empty += 1;
+        resolved.push(ResolvedBlasGeom::Title {
+            g: g.clone(),
+            vbuf,
+            voff,
+            vertex_count: eff_vertex_count,
+            index,
+            transform,
+        });
+    }
+    if non_empty == 0 {
+        return Err(());
+    }
+    let dummy_vbuf = resolved
+        .iter()
+        .find_map(|r| match r {
+            ResolvedBlasGeom::Title { vbuf, .. }
+            | ResolvedBlasGeom::TitleVertsDecodedIdx { vbuf, .. } => Some(vbuf.metal_buffer()),
+            ResolvedBlasGeom::Decoded { vbuf, .. } => Some(vbuf.as_ref()),
+            ResolvedBlasGeom::Empty { .. } => None,
+        })
+        .ok_or(())?;
+    let geoms: Vec<LiveTriangleGeom<'_>> = resolved
+        .iter()
+        .map(|r| match r {
+            ResolvedBlasGeom::Empty { opaque } => LiveTriangleGeom {
+                vertex: dummy_vbuf,
+                vertex_offset: 0,
+                vertex_stride: 12,
+                vertex_count: 0,
+                vertex_format: 30,
+                index: None,
+                index_stride: 0,
+                index_count: 0,
+                transform: None,
+                opaque: *opaque,
+            },
+            ResolvedBlasGeom::Title {
+                g,
+                vbuf,
+                voff,
+                vertex_count,
+                index,
+                transform,
+            } => LiveTriangleGeom {
+                vertex: vbuf.metal_buffer(),
+                vertex_offset: *voff,
+                vertex_stride: (g.vertex_stride & 0x7fff) as usize,
+                vertex_count: *vertex_count,
+                vertex_format: metal_vertex_format(g.vertex_format).unwrap_or(30),
+                index: index.as_ref().map(|(b, o)| (b.metal_buffer(), *o)),
+                index_stride: index_stride(g.index_format).unwrap_or(0),
+                index_count: g.index_count,
+                transform: transform.as_ref().map(|(b, o)| (b.metal_buffer(), *o)),
+                opaque: g.flags & 1 != 0,
+            },
+            ResolvedBlasGeom::Decoded {
+                g,
+                vbuf,
+                ibuf,
+                title_index,
+                vertex_count,
+                index_count,
+                transform,
+            } => {
+                let (index, idx_stride) = if let Some(b) = ibuf.as_ref() {
+                    (Some((b.as_ref(), 0usize)), if *index_count >= 3 { 2 } else { 0 })
+                } else if let Some((b, o)) = title_index.as_ref() {
+                    (Some((b.metal_buffer(), *o)), index_stride(g.index_format).unwrap_or(0))
+                } else {
+                    (None, 0)
+                };
+                LiveTriangleGeom {
+                    vertex: vbuf.as_ref(),
+                    vertex_offset: 0,
+                    vertex_stride: 12,
+                    vertex_count: *vertex_count,
+                    vertex_format: 30,
+                    index,
+                    index_stride: idx_stride,
+                    index_count: *index_count,
+                    transform: transform.as_ref().map(|(b, o)| (b.metal_buffer(), *o)),
+                    opaque: g.flags & 1 != 0,
+                }
+            }
+            ResolvedBlasGeom::TitleVertsDecodedIdx {
+                g,
+                vbuf,
+                voff,
+                vertex_count,
+                ibuf,
+                index_count,
+                transform,
+            } => LiveTriangleGeom {
+                vertex: vbuf.metal_buffer(),
+                vertex_offset: *voff,
+                vertex_stride: (g.vertex_stride & 0x7fff) as usize,
+                vertex_count: *vertex_count,
+                vertex_format: metal_vertex_format(g.vertex_format).unwrap_or(30),
+                index: Some((ibuf.as_ref(), 0)),
+                index_stride: 2,
+                index_count: *index_count,
+                transform: transform.as_ref().map(|(b, o)| (b.metal_buffer(), *o)),
+                opaque: g.flags & 1 != 0,
+            },
+        })
+        .collect();
+    host
+        .backend
+        .hw_rt_ensure_blas(
+            build.dest_va,
+            content_hash_blas(build),
+            &geoms,
+            geom_sig,
+            is_update,
+            build.flags & hw_rt::build_flags::ALLOW_UPDATE != 0,
+        )
+        .map_err(|_| ())?;
+    FEED_BLAS_EPOCH.fetch_add(1, Ordering::Relaxed);
+    if hw_rt::vrt1_mode() {
+        let flags: Vec<u8> = build
+            .geometries
+            .iter()
+            .map(|g| (g.flags & 0xff) as u8)
+            .collect();
+        publish_vrt1_blas(host, build.dest_va, &flags);
+    }
+    write_postbuild(host, &build.postbuild, false, build.geometries.len() as u32);
+    Ok(())
+}
+
+/// Returns the number of instances published into the live TLAS.
+fn feed_tlas(host: &MetalHost, build: &HwRtTlasBuild) -> Result<u64, ()> {
+    let resolved = resolve_tlas_instances(build);
+    if resolved.is_empty() {
+        return Err(());
+    }
+    let max_instances = hw_rt_max_instances();
+    let near_radius = hw_rt_near_radius();
+    let static_cap = hw_rt_static_cap();
+    let dynamic_cap = hw_rt_dynamic_cap();
+    let filtering =
+        max_instances > 0 || near_radius > 0.0 || static_cap.is_some() || dynamic_cap.is_some();
+
+    let mut missed = 0u64;
+    let mut present = 0u64;
+    // Keep 1:1 ordinal alignment with `publish_vrt1_tlas`; `build_live_tlas`
+    // emits masked-out dummy descriptors for any unresolved BLAS.
+    let mut live = Vec::with_capacity(resolved.len());
+    let mut is_dynamic = if filtering {
+        Vec::with_capacity(resolved.len())
+    } else {
+        Vec::new()
+    };
+    for i in &resolved {
+        if filtering {
+            match host.backend.hw_rt_blas_is_dynamic(i.blas_va) {
+                Some(d) => {
+                    present += 1;
+                    is_dynamic.push(d);
+                }
+                None => {
+                    missed += 1;
+                    is_dynamic.push(false);
+                }
+            }
+        } else if host.backend.hw_rt_has_blas(i.blas_va) {
+            present += 1;
+        } else {
+            missed += 1;
+        }
+        live.push(live_instance(i));
+    }
+    if missed > 0 {
+        FEED_MISSED_BLAS.fetch_add(missed, Ordering::Relaxed);
+    }
+    if present == 0 {
+        return Err(());
+    }
+
+    let frame = FEED_FRAMES.load(Ordering::Relaxed);
+    if (1..=4).contains(&live.len()) {
+        if is_dynamic.len() == live.len() {
+            maybe_update_small_tlas_anchor(&live, &is_dynamic, frame);
+        } else {
+            let dyn_flags: Vec<bool> = live
+                .iter()
+                .map(|i| {
+                    host.backend
+                        .hw_rt_blas_is_dynamic(i.blas_va)
+                        .unwrap_or(false)
+                })
+                .collect();
+            maybe_update_small_tlas_anchor(&live, &dyn_flags, frame);
+        }
+    }
+
+    let (live, resolved) = if filtering {
+        let focus = if live.len() > 4 && anchor_small_tlas_enabled() {
+            let feed = hw_rt_feed_state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            fresh_small_tlas_anchor(feed.small_tlas_anchor, frame, SMALL_TLAS_ANCHOR_MAX_AGE)
+        } else {
+            None
+        };
+        let anchored = focus.is_some();
+        let kept = filter_near_field_indices_with_caps(
+            &live,
+            &is_dynamic,
+            max_instances,
+            near_radius,
+            static_cap,
+            dynamic_cap,
+            focus,
+        );
+        let dynamic_kept = kept.iter().filter(|&&i| is_dynamic[i]).count();
+        let static_kept = kept.len().saturating_sub(dynamic_kept);
+        note_near_field_filter(kept.len(), live.len(), dynamic_kept, static_kept, anchored);
+        let live_f: Vec<LiveInstance> = kept.iter().map(|&i| live[i]).collect();
+        let resolved_f: Vec<HwRtInstance> = kept.iter().map(|&i| resolved[i]).collect();
+        if hw_rt_cull_far_refits() {
+            update_kept_near_field_blas_keys(live_f.iter().map(|i| i.blas_va));
+        }
+        (live_f, resolved_f)
+    } else {
+        (live, resolved)
+    };
+
+    if hw_rt::vrt1_mode() {
+        let _ = host.backend.hw_rt_ensure_vrt1_slots();
+    }
+    host
+        .backend
+        .hw_rt_ensure_tlas(build.dest_va, content_hash_tlas(build, &resolved), &live)
+        .map_err(|_| ())?;
+    if hw_rt::vrt1_mode() {
+        if let Some(slot) = host.backend.hw_rt_tlas_slot(build.dest_va) {
+            publish_vrt1_tlas(host, build.dest_va, slot, &resolved);
+        }
+    }
+    write_postbuild(host, &build.postbuild, true, resolved.len() as u32);
+    Ok(live.len() as u64)
+}
+
+fn live_instance(i: &HwRtInstance) -> LiveInstance {
+    LiveInstance {
+        transform: i.transform,
+        instance_id: i.instance_id,
+        mask: i.mask,
+        contribution: i.contribution,
+        flags: i.flags,
+        blas_va: i.blas_va,
+    }
+}
+
+#[cfg(test)]
+mod metal_blas_refit_cadence_tests {
+    use super::{
+        parse_metal_blas_refit_cadence, should_skip_metal_blas_refit_with,
+        METAL_BLAS_REFIT_DEFAULT_WARMUP,
+    };
+
+    #[test]
+    fn cadence_zero_or_one_never_skips() {
+        assert_eq!(parse_metal_blas_refit_cadence(None), 0);
+        assert_eq!(parse_metal_blas_refit_cadence(Some("")), 0);
+        assert_eq!(parse_metal_blas_refit_cadence(Some("0")), 0);
+        assert_eq!(parse_metal_blas_refit_cadence(Some("1")), 0);
+        assert_eq!(parse_metal_blas_refit_cadence(Some("2")), 2);
+        let warmup = METAL_BLAS_REFIT_DEFAULT_WARMUP;
+        for frame in [0, warmup, warmup + 1, 999] {
+            assert!(
+                !should_skip_metal_blas_refit_with(0, frame, warmup, true),
+                "cadence 0 must never skip frame {frame}"
+            );
+            assert!(
+                !should_skip_metal_blas_refit_with(1, frame, warmup, true),
+                "cadence 1 must never skip frame {frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn cadence_two_skips_odd_frames_after_warmup() {
+        let warmup = METAL_BLAS_REFIT_DEFAULT_WARMUP;
+        let cadence = 2u32;
+        for frame in 0..warmup {
+            assert!(
+                !should_skip_metal_blas_refit_with(cadence, frame, warmup, true),
+                "warmup frame {frame} must refit"
+            );
+        }
+        // After warmup: even offsets run, odd offsets skip.
+        assert!(!should_skip_metal_blas_refit_with(cadence, 160, warmup, true));
+        assert!(should_skip_metal_blas_refit_with(cadence, 161, warmup, true));
+        assert!(!should_skip_metal_blas_refit_with(cadence, 162, warmup, true));
+        assert!(should_skip_metal_blas_refit_with(cadence, 163, warmup, true));
+    }
+
+    #[test]
+    fn brand_new_blas_never_skips() {
+        let warmup = METAL_BLAS_REFIT_DEFAULT_WARMUP;
+        let cadence = 2u32;
+        for frame in [0, warmup, warmup + 1, warmup + 7, 999] {
+            assert!(
+                !should_skip_metal_blas_refit_with(cadence, frame, warmup, false),
+                "new BLAS must always build at frame {frame}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod cull_far_refit_tests {
+    use super::{
+        parse_hw_rt_cull_far_refits, should_skip_far_blas_refit_with, METAL_BLAS_REFIT_DEFAULT_WARMUP,
+    };
+
+    #[test]
+    fn cull_far_parse_default_off() {
+        assert!(!parse_hw_rt_cull_far_refits(None));
+        assert!(!parse_hw_rt_cull_far_refits(Some("")));
+        assert!(!parse_hw_rt_cull_far_refits(Some("0")));
+        assert!(!parse_hw_rt_cull_far_refits(Some("2")));
+        assert!(parse_hw_rt_cull_far_refits(Some("1")));
+    }
+
+    #[test]
+    fn cull_far_skips_only_after_warmup_when_not_in_kept_tlas() {
+        let warmup = METAL_BLAS_REFIT_DEFAULT_WARMUP;
+        assert!(!should_skip_far_blas_refit_with(
+            true, true, warmup - 1, warmup, true, true, false
+        ));
+        assert!(should_skip_far_blas_refit_with(
+            true, true, warmup, warmup, true, true, false
+        ));
+        assert!(!should_skip_far_blas_refit_with(
+            true, true, warmup, warmup, true, true, true
+        ));
+        assert!(!should_skip_far_blas_refit_with(
+            true, true, warmup, warmup, false, true, false
+        ));
+        assert!(!should_skip_far_blas_refit_with(
+            false, true, warmup, warmup, true, true, false
+        ));
+        assert!(!should_skip_far_blas_refit_with(
+            true, false, warmup, warmup, true, true, false
+        ));
+        assert!(!should_skip_far_blas_refit_with(
+            true, true, warmup, warmup, true, false, false
+        ));
+    }
+}
+
+#[cfg(test)]
+mod near_field_filter_tests {
+    use super::{
+        coordinate_wise_median, filter_near_field_indices, filter_near_field_indices_with_caps,
+        fresh_small_tlas_anchor, instance_translation, near_field_reference_center,
+        parse_hw_rt_anchor_small_tlas, parse_hw_rt_cull_far_refits, parse_hw_rt_dynamic_cap,
+        parse_hw_rt_max_instances, parse_hw_rt_near_radius, parse_hw_rt_static_cap,
+        SMALL_TLAS_ANCHOR_MAX_AGE,
+    };
+    use baremetal_metal::bvh_metal::LiveInstance;
+
+    fn live(blas_va: u64, tx: f32, ty: f32, tz: f32) -> LiveInstance {
+        LiveInstance {
+            transform: [
+                [1.0, 0.0, 0.0, tx],
+                [0.0, 1.0, 0.0, ty],
+                [0.0, 0.0, 1.0, tz],
+            ],
+            instance_id: blas_va as u32,
+            mask: 0xff,
+            contribution: 0,
+            flags: 0,
+            blas_va,
+        }
+    }
+
+    fn live_nan(blas_va: u64) -> LiveInstance {
+        LiveInstance {
+            transform: [
+                [1.0, 0.0, 0.0, f32::NAN],
+                [0.0, 1.0, 0.0, f32::INFINITY],
+                [0.0, 0.0, 1.0, f32::NEG_INFINITY],
+            ],
+            instance_id: blas_va as u32,
+            mask: 0xff,
+            contribution: 0,
+            flags: 0,
+            blas_va,
+        }
+    }
+
+    #[test]
+    fn translation_is_column_three_of_row_major_3x4() {
+        let m = [[1.0, 0.0, 0.0, 3.0], [0.0, 1.0, 0.0, 4.0], [0.0, 0.0, 1.0, 5.0]];
+        assert_eq!(instance_translation(&m), Some([3.0, 4.0, 5.0]));
+        assert!(instance_translation(&live_nan(1).transform).is_none());
+    }
+
+    #[test]
+    fn parse_defaults_are_unlimited() {
+        assert_eq!(parse_hw_rt_max_instances(None), 0);
+        assert_eq!(parse_hw_rt_max_instances(Some("")), 0);
+        assert_eq!(parse_hw_rt_max_instances(Some("0")), 0);
+        assert_eq!(parse_hw_rt_max_instances(Some("256")), 256);
+        assert_eq!(parse_hw_rt_near_radius(None), 0.0);
+        assert_eq!(parse_hw_rt_near_radius(Some("0")), 0.0);
+        assert_eq!(parse_hw_rt_near_radius(Some("32.5")), 32.5);
+        assert_eq!(parse_hw_rt_near_radius(Some("-1")), 0.0);
+        assert_eq!(parse_hw_rt_near_radius(Some("nan")), 0.0);
+        assert!(!parse_hw_rt_cull_far_refits(None));
+        assert!(parse_hw_rt_cull_far_refits(Some("1")));
+        assert_eq!(parse_hw_rt_static_cap(None), None);
+        assert_eq!(parse_hw_rt_static_cap(Some("")), None);
+        assert_eq!(parse_hw_rt_static_cap(Some("0")), Some(0));
+        assert_eq!(parse_hw_rt_static_cap(Some("32")), Some(32));
+        assert_eq!(parse_hw_rt_static_cap(Some("64")), Some(64));
+        assert_eq!(parse_hw_rt_static_cap(Some("128")), Some(128));
+        assert_eq!(parse_hw_rt_static_cap(Some("nope")), None);
+        assert!(parse_hw_rt_anchor_small_tlas(None));
+        assert!(parse_hw_rt_anchor_small_tlas(Some("")));
+        assert!(parse_hw_rt_anchor_small_tlas(Some("1")));
+        assert!(!parse_hw_rt_anchor_small_tlas(Some("0")));
+    }
+
+    #[test]
+    fn max_zero_and_radius_zero_leave_all_untouched() {
+        let instances = [live(1, 0.0, 0.0, 0.0), live(2, 100.0, 0.0, 0.0), live(3, 200.0, 0.0, 0.0)];
+        let is_dynamic = [true, false, false];
+        let kept = filter_near_field_indices(&instances, &is_dynamic, 0, 0.0, None, None);
+        assert_eq!(kept, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn median_focus_resists_distant_outlier_vehicles() {
+        // Dense cluster near origin + one far vehicle at x=10000. Mean ≈ 1111; median stays ~0.
+        let mut instances = Vec::new();
+        let mut is_dynamic = Vec::new();
+        for i in 0..8 {
+            instances.push(live(i + 1, i as f32 * 0.1, 0.0, 0.0));
+            is_dynamic.push(true);
+        }
+        instances.push(live(99, 10_000.0, 0.0, 0.0));
+        is_dynamic.push(true);
+        let center = near_field_reference_center(&instances, &is_dynamic).unwrap();
+        assert!(
+            center[0].abs() < 1.0,
+            "median x should stay near cluster, got {}",
+            center[0]
+        );
+        let mean_x: f32 = instances
+            .iter()
+            .filter_map(|i| instance_translation(&i.transform).map(|t| t[0]))
+            .sum::<f32>()
+            / instances.len() as f32;
+        assert!(mean_x > 1000.0, "sanity: arithmetic mean is outlier-pulled");
+        let pts: Vec<[f32; 3]> = instances
+            .iter()
+            .filter_map(|i| instance_translation(&i.transform))
+            .collect();
+        let med = coordinate_wise_median(&pts).unwrap();
+        assert!((med[0] - center[0]).abs() < 1e-5);
+    }
+
+    #[test]
+    fn max_budget_keeps_closest_dynamic_and_static_to_median() {
+        // Two dynamics at x=0 and x=10 → median x=5. Statics at 6, 8, 100.
+        let instances = [
+            live(10, 100.0, 0.0, 0.0), // static far
+            live(1, 0.0, 0.0, 0.0),    // dynamic
+            live(11, 6.0, 0.0, 0.0),   // static closest to median 5
+            live(2, 10.0, 0.0, 0.0),   // dynamic
+            live(12, 8.0, 0.0, 0.0),   // static next
+        ];
+        let is_dynamic = [false, true, false, true, false];
+        let center = near_field_reference_center(&instances, &is_dynamic).unwrap();
+        assert!((center[0] - 5.0).abs() < 1e-5);
+
+        let kept = filter_near_field_indices(&instances, &is_dynamic, 4, 0.0, None, None);
+        assert!(kept.len() <= 4);
+        assert!(kept.contains(&1) && kept.contains(&3), "both nearby dynamics kept");
+        assert!(kept.contains(&2), "closest static kept");
+        assert!(!kept.contains(&0), "far static dropped by max budget");
+    }
+
+    #[test]
+    fn max_ten_splits_fifty_dynamic_fifty_static_nearest_to_median() {
+        let mut instances = Vec::with_capacity(100);
+        let mut is_dynamic = Vec::with_capacity(100);
+        // Dynamics: 0..49 at x = i (cluster + far tail). Statics: 50..99 at x = i.
+        for i in 0..50u64 {
+            instances.push(live(i + 1, i as f32, 0.0, 0.0));
+            is_dynamic.push(true);
+        }
+        for i in 0..50u64 {
+            instances.push(live(1000 + i, i as f32, 0.0, 0.0));
+            is_dynamic.push(false);
+        }
+        let center = near_field_reference_center(&instances, &is_dynamic).unwrap();
+        // Odd count 50 → median of sorted x is average of idx 24 and 25 → 24.5
+        assert!((center[0] - 24.5).abs() < 1e-3);
+
+        let kept = filter_near_field_indices(&instances, &is_dynamic, 10, 0.0, None, None);
+        assert!(kept.len() <= 10);
+        assert_eq!(kept.len(), 10);
+        let dyn_kept: Vec<usize> = kept.iter().copied().filter(|&i| is_dynamic[i]).collect();
+        let static_kept: Vec<usize> = kept.iter().copied().filter(|&i| !is_dynamic[i]).collect();
+        assert_eq!(dyn_kept.len(), 7, "dynamic_cap = (10*3)/4 = 7");
+        assert_eq!(static_kept.len(), 3, "remaining quarter for closest static");
+
+        // Closest dynamics to 24.5 among 0..49: indices 24,25,23,26,22,27,21
+        let mut expected_dyn = [24usize, 25, 23, 26, 22, 27, 21];
+        expected_dyn.sort_unstable();
+        let mut got_dyn = dyn_kept;
+        got_dyn.sort_unstable();
+        assert_eq!(got_dyn, expected_dyn.to_vec());
+
+        // Closest statics: instance indices 50+24, 50+25, 50+23 = 74, 75, 73
+        let mut expected_static = [74usize, 75, 73];
+        expected_static.sort_unstable();
+        let mut got_static = static_kept;
+        got_static.sort_unstable();
+        assert_eq!(got_static, expected_static.to_vec());
+    }
+
+    #[test]
+    fn leftover_static_budget_flows_back_to_dynamic() {
+        // max=10 → dynamic_cap=7; only 1 static → leftover 2 go to next-closest dynamics.
+        let mut instances = Vec::new();
+        let mut is_dynamic = Vec::new();
+        for i in 0..20u64 {
+            instances.push(live(i + 1, i as f32, 0.0, 0.0));
+            is_dynamic.push(true);
+        }
+        instances.push(live(999, 0.0, 0.0, 0.0)); // static at origin
+        is_dynamic.push(false);
+
+        let kept = filter_near_field_indices(&instances, &is_dynamic, 10, 0.0, None, None);
+        assert_eq!(kept.len(), 10);
+        let dyn_kept = kept.iter().filter(|&&i| is_dynamic[i]).count();
+        let static_kept = kept.iter().filter(|&&i| !is_dynamic[i]).count();
+        assert_eq!(static_kept, 1);
+        assert_eq!(dyn_kept, 9, "7 reserved + 2 leftover from unused static slots");
+        assert!(kept.contains(&20), "the lone static must be kept");
+    }
+
+    #[test]
+    fn near_radius_filters_distant_dynamic_and_static_with_fallback() {
+        // Three near dynamics pin the median at the origin so radius culls the far vehicle.
+        let instances = [
+            live(1, 0.0, 0.0, 0.0),     // dynamic near
+            live(2, 1.0, 0.0, 0.0),     // dynamic near
+            live(3, 2.0, 0.0, 0.0),     // dynamic near → median x=1
+            live(4, 100.0, 0.0, 0.0),   // dynamic far
+            live(10, 5.0, 0.0, 0.0),    // static within 10m of median
+            live(11, 50.0, 0.0, 0.0),   // static far
+            live(12, 9.0, 0.0, 0.0),    // static within 10m
+        ];
+        let is_dynamic = [true, true, true, true, false, false, false];
+        let center = near_field_reference_center(&instances, &is_dynamic).unwrap();
+        assert!(center[0].abs() < 2.0, "median stays near the cluster");
+        let kept = filter_near_field_indices(&instances, &is_dynamic, 0, 10.0, None, None);
+        assert!(kept.contains(&0) && kept.contains(&1) && kept.contains(&2));
+        assert!(!kept.contains(&3), "far dynamic culled by radius");
+        assert!(kept.contains(&4) && kept.contains(&6));
+        assert!(!kept.contains(&5));
+
+        // All dynamics outside radius → fall back to closest dynamics (never drop all).
+        // Median of dynamics at 100/200 is 150; place static far from that median.
+        let far_only = [
+            live(1, 100.0, 0.0, 0.0),
+            live(2, 200.0, 0.0, 0.0),
+            live(10, 500.0, 0.0, 0.0),
+        ];
+        let is_dynamic = [true, true, false];
+        let kept = filter_near_field_indices(&far_only, &is_dynamic, 0, 10.0, None, None);
+        assert!(kept.contains(&0) && kept.contains(&1), "dynamic fallback keeps closest dynamics");
+        assert!(!kept.contains(&2), "far static stays culled");
+    }
+
+    #[test]
+    fn non_finite_and_zero_dynamic_fallback_never_empty() {
+        let instances = [live_nan(1), live_nan(2), live(3, 20.0, 0.0, 0.0)];
+        let is_dynamic = [false, false, false];
+        let kept = filter_near_field_indices(&instances, &is_dynamic, 1, 1.0, None, None);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0], 2, "only finite static survives radius+fallback");
+
+        let all_nan = [live_nan(1), live_nan(2)];
+        let is_dynamic = [false, false];
+        let kept = filter_near_field_indices(&all_nan, &is_dynamic, 1, 5.0, None, None);
+        assert_eq!(kept.len(), 1, "must not return empty on all-NaN input");
+        assert!(kept[0] < all_nan.len());
+
+        let kept = filter_near_field_indices(&all_nan, &is_dynamic, 0, 0.0, None, None);
+        assert_eq!(kept, vec![0, 1]);
+    }
+
+    #[test]
+    fn max_strictly_caps_even_when_dynamics_exceed_budget() {
+        let instances = [
+            live(1, 0.0, 0.0, 0.0),
+            live(2, 1.0, 0.0, 0.0),
+            live(3, 2.0, 0.0, 0.0),
+            live(10, 0.5, 0.0, 0.0),
+        ];
+        let is_dynamic = [true, true, true, false];
+        // Median of dynamics at 0/1/2 → 1.0
+        let center = near_field_reference_center(&instances, &is_dynamic).unwrap();
+        assert!((center[0] - 1.0).abs() < 1e-5);
+        let kept = filter_near_field_indices(&instances, &is_dynamic, 2, 0.0, None, None);
+        assert!(kept.len() <= 2);
+        assert_eq!(kept.len(), 2);
+        // dynamic_cap = max(1, (2*3)/4) = 1 → 1 closest dyn + 1 closest static
+        let dyn_kept = kept.iter().filter(|&&i| is_dynamic[i]).count();
+        let static_kept = kept.iter().filter(|&&i| !is_dynamic[i]).count();
+        assert_eq!(dyn_kept, 1);
+        assert_eq!(static_kept, 1);
+        assert!(kept.contains(&3), "closest static at 0.5 kept");
+        assert!(kept.contains(&1), "closest dynamic at x=1 (median) kept");
+    }
+
+    #[test]
+    fn static_cap_zero_keeps_all_dynamic_drops_all_static() {
+        let mut instances = Vec::with_capacity(150);
+        let mut is_dynamic = Vec::with_capacity(150);
+        for i in 0..50u64 {
+            instances.push(live(i + 1, i as f32, 0.0, 0.0));
+            is_dynamic.push(true);
+        }
+        for i in 0..100u64 {
+            instances.push(live(1000 + i, i as f32, 0.0, 0.0));
+            is_dynamic.push(false);
+        }
+        let kept = filter_near_field_indices(&instances, &is_dynamic, 0, 0.0, Some(0), None);
+        assert_eq!(kept.len(), 50);
+        assert!(kept.iter().all(|&i| is_dynamic[i]));
+        let dyn_kept = kept.iter().filter(|&&i| is_dynamic[i]).count();
+        let static_kept = kept.iter().filter(|&&i| !is_dynamic[i]).count();
+        assert_eq!(dyn_kept, 50);
+        assert_eq!(static_kept, 0);
+    }
+
+    #[test]
+    fn static_cap_five_keeps_all_dynamic_and_closest_static_to_median() {
+        let mut instances = Vec::with_capacity(150);
+        let mut is_dynamic = Vec::with_capacity(150);
+        for i in 0..50u64 {
+            instances.push(live(i + 1, i as f32, 0.0, 0.0));
+            is_dynamic.push(true);
+        }
+        for i in 0..100u64 {
+            // Statics at x = i so closest to dynamic median 24.5 are indices 50+24.. 
+            instances.push(live(1000 + i, i as f32, 0.0, 0.0));
+            is_dynamic.push(false);
+        }
+        let center = near_field_reference_center(&instances, &is_dynamic).unwrap();
+        assert!((center[0] - 24.5).abs() < 1e-3);
+
+        let kept = filter_near_field_indices(&instances, &is_dynamic, 0, 0.0, Some(5), None);
+        let dyn_kept: Vec<usize> = kept.iter().copied().filter(|&i| is_dynamic[i]).collect();
+        let static_kept: Vec<usize> = kept.iter().copied().filter(|&i| !is_dynamic[i]).collect();
+        assert_eq!(dyn_kept.len(), 50, "all dynamics kept");
+        assert_eq!(static_kept.len(), 5);
+
+        // Closest statics to median 24.5 among x=0..99: 24,25,23,26,22 → indices 74,75,73,76,72
+        let mut expected_static = [74usize, 75, 73, 76, 72];
+        expected_static.sort_unstable();
+        let mut got_static = static_kept;
+        got_static.sort_unstable();
+        assert_eq!(got_static, expected_static.to_vec());
+    }
+
+    #[test]
+    fn static_cap_none_with_unlimited_max_radius_keeps_all() {
+        let mut instances = Vec::with_capacity(150);
+        let mut is_dynamic = Vec::with_capacity(150);
+        for i in 0..50u64 {
+            instances.push(live(i + 1, i as f32, 0.0, 0.0));
+            is_dynamic.push(true);
+        }
+        for i in 0..100u64 {
+            instances.push(live(1000 + i, i as f32, 0.0, 0.0));
+            is_dynamic.push(false);
+        }
+        let kept = filter_near_field_indices(&instances, &is_dynamic, 0, 0.0, None, None);
+        assert_eq!(kept.len(), 150);
+        assert_eq!(kept, (0..150).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn player_anchor_keeps_hero_instances_over_city_median() {
+        let mut instances = Vec::with_capacity(53);
+        let mut is_dynamic = Vec::with_capacity(53);
+        for i in 0..50u64 {
+            instances.push(live(i + 1, 0.0, 0.0, 0.0));
+            is_dynamic.push(true);
+        }
+        for i in 0..3u64 {
+            instances.push(live(1000 + i, 1000.0, 0.0, 0.0));
+            is_dynamic.push(true);
+        }
+        // Median of 53 dynamics ≈ 0 — without anchor, heroes at 1000 are dropped.
+        let median_kept =
+            filter_near_field_indices(&instances, &is_dynamic, 4, 0.0, None, None);
+        assert!(
+            !median_kept.contains(&50) && !median_kept.contains(&51) && !median_kept.contains(&52),
+            "median focus must drop all three heroes"
+        );
+
+        let anchor = [1000.0, 0.0, 0.0];
+        let kept =
+            filter_near_field_indices(&instances, &is_dynamic, 4, 0.0, None, Some(anchor));
+        assert!(kept.contains(&50) && kept.contains(&51) && kept.contains(&52));
+        assert_eq!(kept.len(), 4);
+    }
+
+    #[test]
+    fn stale_small_tlas_anchor_falls_back_to_median() {
+        let anchor = ([1000.0, 0.0, 0.0], 0u64);
+        assert_eq!(
+            fresh_small_tlas_anchor(Some(anchor), SMALL_TLAS_ANCHOR_MAX_AGE, SMALL_TLAS_ANCHOR_MAX_AGE),
+            Some([1000.0, 0.0, 0.0])
+        );
+        assert_eq!(
+            fresh_small_tlas_anchor(
+                Some(anchor),
+                SMALL_TLAS_ANCHOR_MAX_AGE + 1,
+                SMALL_TLAS_ANCHOR_MAX_AGE
+            ),
+            None
+        );
+
+        let mut instances = Vec::with_capacity(53);
+        let mut is_dynamic = Vec::with_capacity(53);
+        for i in 0..50u64 {
+            instances.push(live(i + 1, 0.0, 0.0, 0.0));
+            is_dynamic.push(true);
+        }
+        for i in 0..3u64 {
+            instances.push(live(1000 + i, 1000.0, 0.0, 0.0));
+            is_dynamic.push(true);
+        }
+        let focus = fresh_small_tlas_anchor(
+            Some(([1000.0, 0.0, 0.0], 0)),
+            9,
+            SMALL_TLAS_ANCHOR_MAX_AGE,
+        );
+        assert!(focus.is_none());
+        let kept = filter_near_field_indices(&instances, &is_dynamic, 4, 0.0, None, focus);
+        // Median ≈ 0 → keep city cluster; heroes at 1000 dropped.
+        assert!(!kept.contains(&50) && !kept.contains(&51) && !kept.contains(&52));
+        assert!(kept.iter().all(|&i| i < 50));
+    }
+
+    #[test]
+    fn player_anchor_static_cap_picks_walls_near_player() {
+        let mut instances = Vec::with_capacity(70);
+        let mut is_dynamic = Vec::with_capacity(70);
+        // One hero dynamic at player anchor.
+        instances.push(live(1, 1000.0, 0.0, 0.0));
+        is_dynamic.push(true);
+        // 50 distant statics at origin + 19 room walls near player anchor.
+        for i in 0..50u64 {
+            instances.push(live(100 + i, 0.0, 0.0, 0.0));
+            is_dynamic.push(false);
+        }
+        for i in 0..19u64 {
+            instances.push(live(200 + i, 1000.0 + i as f32 * 0.1, 0.0, 0.0));
+            is_dynamic.push(false);
+        }
+        let kept = filter_near_field_indices(
+            &instances,
+            &is_dynamic,
+            0,
+            0.0,
+            Some(8),
+            Some([1000.0, 0.0, 0.0]),
+        );
+        assert!(kept.contains(&0), "hero dynamic kept");
+        let static_kept: Vec<usize> = kept.iter().copied().filter(|&i| !is_dynamic[i]).collect();
+        assert_eq!(static_kept.len(), 8);
+        assert!(
+            static_kept.iter().all(|&i| i >= 51),
+            "static_cap with player anchor must pick room walls near player, got {static_kept:?}"
+        );
+    }
+
+    #[test]
+    fn parse_hw_rt_dynamic_cap_rules() {
+        assert_eq!(parse_hw_rt_dynamic_cap(None), None);
+        assert_eq!(parse_hw_rt_dynamic_cap(Some("")), None);
+        assert_eq!(parse_hw_rt_dynamic_cap(Some("0")), None);
+        assert_eq!(parse_hw_rt_dynamic_cap(Some("nope")), None);
+        assert_eq!(parse_hw_rt_dynamic_cap(Some("128")), Some(128));
+        assert_eq!(parse_hw_rt_dynamic_cap(Some("256")), Some(256));
+    }
+
+    #[test]
+    fn static_cap_zero_with_dynamic_cap_keeps_closest_dynamics_to_player_anchor() {
+        let mut instances = Vec::with_capacity(15);
+        let mut is_dynamic = Vec::with_capacity(15);
+        // 3 dynamics near player anchor + 7 distant dynamics.
+        for i in 0..3u64 {
+            instances.push(live(i + 1, 1000.0 + i as f32, 0.0, 0.0));
+            is_dynamic.push(true);
+        }
+        for i in 0..7u64 {
+            instances.push(live(10 + i, i as f32 * 10.0, 0.0, 0.0));
+            is_dynamic.push(true);
+        }
+        // 5 static walls (must all be dropped by static_cap=0).
+        for i in 0..5u64 {
+            instances.push(live(100 + i, 1000.0 + i as f32 * 0.5, 0.0, 0.0));
+            is_dynamic.push(false);
+        }
+        let kept = filter_near_field_indices_with_caps(
+            &instances,
+            &is_dynamic,
+            0,
+            0.0,
+            Some(0),
+            Some(3),
+            Some([1000.0, 0.0, 0.0]),
+        );
+        assert_eq!(kept, vec![0, 1, 2]);
+        assert!(kept.iter().all(|&i| is_dynamic[i]));
+        assert_eq!(kept.iter().filter(|&&i| !is_dynamic[i]).count(), 0);
+    }
+}

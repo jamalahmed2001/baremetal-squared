@@ -1,0 +1,8 @@
+{
+  "id": "max-fps",
+  "order": 3,
+  "name": "Max FPS",
+  "symbol": "hare.fill",
+  "summary": "Set 720p output at full render scale.",
+  "quick": { "quality": "performance" }
+}

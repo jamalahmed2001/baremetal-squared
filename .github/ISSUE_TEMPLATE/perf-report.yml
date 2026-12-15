@@ -1,0 +1,63 @@
+name: Performance report
+description: A frame rate or GPU time measurement, before and after a change or on one commit.
+title: "[Perf] <scene>: <what you measured>"
+labels: ["performance", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for measuring! Please never attach or link game files, and do not post screenshots of the game.
+  - type: input
+    id: mac
+    attributes:
+      label: Mac
+      description: Chip, RAM and macOS version
+      placeholder: "M3 Max, 64 GB, macOS 15.6"
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Commit or pull request
+      description: The commit you measured (`git rev-parse --short HEAD`), and the pull request if you compared one.
+    validations:
+      required: true
+  - type: input
+    id: switch
+    attributes:
+      label: Switch
+      description: The `BAREMETAL_*` variables you set, or "none".
+      placeholder: "BAREMETAL_BVH_BUILDER=1"
+  - type: input
+    id: scene
+    attributes:
+      label: Scene or save
+      description: Where you measured. Describe the place; do not attach the save.
+    validations:
+      required: true
+  - type: input
+    id: duration
+    attributes:
+      label: Duration
+      description: How long each measured run was.
+      placeholder: "60 s after the first world frame"
+    validations:
+      required: true
+  - type: textarea
+    id: numbers
+    attributes:
+      label: FPS and GPU ms, before and after
+      description: Write "n/a" in the before column if you measured one commit only.
+      value: |
+        | | Before | After |
+        | --- | --- | --- |
+        | FPS | | |
+        | GPU ms per frame | | |
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: A log excerpt or a run summary (`tools/macos/run-summary.sh`). No game content.
+      render: text

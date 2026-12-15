@@ -1,0 +1,27 @@
+name: Cross tools
+description: Install the tools for the Windows target and PE fixtures
+runs:
+  using: composite
+  steps:
+    - name: Homebrew cache key
+      id: bottles
+      shell: bash
+      run: |
+        printf 'key=homebrew-cross-v1-macos-15-%s-%s\n' "$RUNNER_ARCH" "$ImageVersion" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      id: restore
+      with:
+        path: ${{ runner.temp }}/cross-bottles/downloads
+        key: ${{ steps.bottles.outputs.key }}
+    - name: Install LLVM, LLD and MinGW
+      shell: bash
+      env:
+        HOMEBREW_CACHE: ${{ runner.temp }}/cross-bottles
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      run: brew install llvm lld mingw-w64
+    - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+      if: github.ref == 'refs/heads/main' && steps.restore.outputs.cache-hit != 'true'
+      with:
+        path: ${{ runner.temp }}/cross-bottles/downloads
+        key: ${{ steps.bottles.outputs.key }}

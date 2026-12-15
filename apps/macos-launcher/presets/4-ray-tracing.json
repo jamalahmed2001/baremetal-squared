@@ -1,0 +1,9 @@
+{
+  "id": "ray-tracing",
+  "order": 4,
+  "name": "Ray tracing",
+  "symbol": "rays",
+  "summary": "Experimental: runs the title's ray-tracing structure builder.",
+  "quick": { "quality": "performance", "rayTracing": true, "warmup": "smooth", "mute": false },
+  "warning": "The ambient light turns off and shaders are translated again for this mode, so the first run is slow."
+}

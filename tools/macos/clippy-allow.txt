@@ -1,0 +1,31 @@
+# Lints that fail on the macOS target today and are allowed by tools/macos/clippy-macos.sh.
+# This list may only shrink: fix a lint everywhere, then delete its line. Never add one.
+# One lint per line; blank lines and lines starting with # are ignored.
+dead_code
+unused_assignments
+clippy::undocumented_unsafe_blocks
+clippy::type_complexity
+clippy::not_unsafe_ptr_arg_deref
+clippy::needless_range_loop
+clippy::too_many_arguments
+clippy::never_loop
+clippy::manual_is_multiple_of
+clippy::iter_cloned_collect
+clippy::chunks_exact_to_as_chunks
+clippy::collapsible_if
+clippy::useless_vec
+clippy::precedence
+clippy::unnecessary_cast
+unused_variables
+unused_imports
+dropping_copy_types
+clippy::let_unit_value
+clippy::err_expect
+clippy::empty_line_after_doc_comments
+clippy::bool_assert_comparison
+clippy::manual_range_contains
+clippy::int_plus_one
+clippy::cloned_ref_to_slice_refs
+clippy::items_after_test_module
+clippy::upper_case_acronyms
+unused_unsafe

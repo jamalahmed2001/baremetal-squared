@@ -1,0 +1,902 @@
+//! Ordered table mirrors with heap state borrowed across consecutive quick entries.
+use super::mirror_cache::PrepMode;
+use super::*;
+
+type Classified = (usize, [u8; 12], Quick);
+pub(super) type Views = Vec<(usize, crate::descriptor::View)>;
+type TableWords = ([u32; 8], u32);
+
+#[inline]
+#[allow(dead_code)] // remirror-fast foreign helper; call sites inline today
+pub(super) fn reusable_foreign<B: GraphicsBackend>(
+    heap: &NativeHeap<B>,
+    index: usize,
+    previous: &[u8; 12],
+) -> bool {
+    // A pending non-view records a prior clear. With no stamp or auxiliary views, only
+    // the pending bytes would change, and those bytes cannot match a future view record.
+    previous[..4] != baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes()
+        && heap.slot_has_views.borrow().get(index >> 6)
+            .is_none_or(|word| word & (1u64 << (index & 63)) == 0)
+}
+
+pub(super) struct Switch {
+    mode: PrepMode,
+    differences: Cell<u64>,
+}
+
+impl Switch {
+    pub(super) fn new(mode: PrepMode) -> Self {
+        Self {
+            mode,
+            differences: Cell::new(0),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn is_off(&self) -> bool {
+        self.mode == PrepMode::Off
+    }
+
+    pub(super) fn mode(&self, descriptor_trace: bool) -> PrepMode {
+        // These traces inspect the old slot through the ordered mirror callback.
+        if self.mode != PrepMode::Off && (descriptor_trace || super::super::silent::on()) {
+            PrepMode::Off
+        } else {
+            self.mode
+        }
+    }
+
+    #[cfg(test)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) fn differences(&self) -> u64 {
+        self.differences.get()
+    }
+}
+
+struct Buffer<Buf> {
+    buf: Rc<Buf>,
+    ptr: *const u8,
+    sig: Option<u64>,
+    words: Option<[u64; 3]>,
+    pool_way: Option<usize>,
+}
+
+/// Per-table filter telling `run_quick` which heap indices may promote cached `TypedBuffer` views.
+#[derive(Clone, Copy)]
+pub(super) enum TypedPromote<'a> {
+    None,
+    All,
+    Mask(usize, u64),
+    /// Sorted unique heap indices (from `HeapBatch::promote_slots`).
+    Slots(&'a [usize]),
+}
+
+impl TypedPromote<'_> {
+    #[inline]
+    pub(super) fn wants(self, index: usize) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Mask(base, bits) => index.checked_sub(base).is_some_and(|o| o < 64 && (bits >> o) & 1 != 0),
+            Self::Slots(slots) => slots.binary_search(&index).is_ok(),
+        }
+    }
+}
+
+struct LazyWriter<'a, B: DescriptorBackend> {
+    backend: &'a B,
+    heap: &'a B::Heap,
+    writer: Option<B::HeapWriter<'a>>,
+}
+
+impl<'a, B: DescriptorBackend> LazyWriter<'a, B> {
+    #[inline]
+    fn get(&mut self) -> &mut B::HeapWriter<'a> {
+        self.writer
+            .get_or_insert_with(|| self.backend.begin_heap_writes(self.heap))
+    }
+}
+
+impl<B: DescriptorBackend> mirror_cache::HeapWriteSink<B> for LazyWriter<'_, B> {
+    #[inline]
+    fn write_descriptor(&mut self, index: usize, entry: &B::Descriptor) {
+        self.get().write_descriptor(index, entry);
+    }
+
+    #[inline]
+    fn write_buffer_words(&mut self, index: usize, buffer: &B::Buffer, words: [u64; 3], size: u32) {
+        self.get().write_buffer_words(index, buffer, words, size);
+    }
+
+    #[inline]
+    fn write_buffer(&mut self, index: usize, buffer: &B::Buffer, ptr: *const u8, size: u32) {
+        self.get().write_buffer(index, buffer, ptr, size);
+    }
+}
+
+impl<B: DescriptorBackend> NativeHost<B> {
+    pub(super) fn run_quick(
+        &self,
+        heap: &NativeHeap<B>,
+        mut entries: &[Classified],
+        cached_hits: &[Rc<mirror_cache::CachedMirror<B::Descriptor>>],
+        views: &Views,
+        deps: (u64, u64),
+        (mode, fast): (PrepMode, PrepMode),
+        promote_typed: TypedPromote<'_>,
+        mut ordered: impl FnMut(Classified),
+    ) -> Option<usize> {
+        while let Some(&(_, _, kind)) = entries.first() {
+            if mode == PrepMode::On && !matches!(kind, Quick::General) {
+                let n = match fast {
+                    PrepMode::Off => self.quick_run_prefix::<0, _>(
+                        heap,
+                        entries,
+                        cached_hits,
+                        views,
+                        deps,
+                        promote_typed,
+                        self.backend.begin_heap_writes(&heap.heap),
+                    ),
+                    PrepMode::On => self.quick_run_prefix::<1, _>(
+                        heap,
+                        entries,
+                        cached_hits,
+                        views,
+                        deps,
+                        promote_typed,
+                        LazyWriter {
+                            backend: &self.backend,
+                            heap: &heap.heap,
+                            writer: None,
+                        },
+                    ),
+                    PrepMode::Verify => self.quick_run_prefix::<2, _>(
+                        heap,
+                        entries,
+                        cached_hits,
+                        views,
+                        deps,
+                        promote_typed,
+                        self.backend.begin_heap_writes(&heap.heap),
+                    ),
+                };
+                if n != 0 && self.resources_epoch.get() != deps.1 {
+                    return Some(entries[n - 1].0 + 1);
+                }
+                entries = &entries[n..];
+            }
+            let Some(&entry) = entries.first() else { break };
+            let expected = (mode == PrepMode::Verify)
+                .then(|| self.predict_quick(heap, entry, views, deps))
+                .flatten();
+            ordered(entry);
+            if let Some((generation, expected)) = expected
+                && generation == self.memory.generation()
+            {
+                self.compare_quick(heap, entry.0, expected);
+            }
+            if self.resources_epoch.get() != deps.1 {
+                return Some(entry.0 + 1);
+            }
+            entries = &entries[1..];
+        }
+        None
+    }
+
+    /// Processes as many leading `entries` as can complete without ordered fallback, returning the
+    /// number of entries mirrored (used by `descriptor_batch::batch_tables` under `GUEST_DESCRIPTORS=1`).
+    pub(super) fn run_quick_batch(
+        &self,
+        heap: &NativeHeap<B>,
+        entries: &[Classified],
+        cached_hits: &[Rc<mirror_cache::CachedMirror<B::Descriptor>>],
+        views: &Views,
+        deps: (u64, u64),
+        fast: PrepMode,
+    ) -> usize {
+        self.run_quick_batch_promoted(heap, entries, cached_hits, views, deps, fast, TypedPromote::None)
+    }
+
+    /// Like `run_quick_batch`, but may promote cached typed-buffer descriptors for selected slots.
+    pub(super) fn run_quick_batch_promoted(
+        &self,
+        heap: &NativeHeap<B>,
+        entries: &[Classified],
+        cached_hits: &[Rc<mirror_cache::CachedMirror<B::Descriptor>>],
+        views: &Views,
+        deps: (u64, u64),
+        fast: PrepMode,
+        promote_typed: TypedPromote<'_>,
+    ) -> usize {
+        if entries.is_empty() {
+            return 0;
+        }
+        match fast {
+            PrepMode::Off => self.quick_run_prefix::<0, _>(
+                heap,
+                entries,
+                cached_hits,
+                views,
+                deps,
+                promote_typed,
+                self.backend.begin_heap_writes(&heap.heap),
+            ),
+            PrepMode::On => self.quick_run_prefix::<1, _>(
+                heap,
+                entries,
+                cached_hits,
+                views,
+                deps,
+                promote_typed,
+                LazyWriter {
+                    backend: &self.backend,
+                    heap: &heap.heap,
+                    writer: None,
+                },
+            ),
+            PrepMode::Verify => self.quick_run_prefix::<2, _>(
+                heap,
+                entries,
+                cached_hits,
+                views,
+                deps,
+                promote_typed,
+                self.backend.begin_heap_writes(&heap.heap),
+            ),
+        }
+    }
+
+    fn quick_run_prefix<const FAST: u8, W: mirror_cache::HeapWriteSink<B>>(
+        &self,
+        heap: &NativeHeap<B>,
+        entries: &[Classified],
+        cached_hits: &[Rc<mirror_cache::CachedMirror<B::Descriptor>>],
+        views: &Views,
+        (memory, epoch): (u64, u64),
+        promote_typed: TypedPromote<'_>,
+        mut writer: W,
+    ) -> usize {
+        struct AuxViews<'a> {
+            spanned: std::cell::RefMut<'a, super::super::list::SpannedEntries>,
+            unmapped: std::cell::RefMut<'a, std::collections::BTreeMap<usize, (u64, u64)>>,
+            own: std::cell::RefMut<'a, super::super::list::OwnShown>,
+            uavs: std::cell::RefMut<'a, super::super::entries::Entries<usize>>,
+            srvs: std::cell::RefMut<'a, super::super::entries::Entries<usize>>,
+            depth: std::cell::RefMut<'a, super::super::entries::Entries<usize>>,
+            live: u8,
+        }
+        const LIVE_SPANNED: u8 = 1 << 0;
+        const LIVE_UNMAPPED: u8 = 1 << 1;
+        const LIVE_OWN: u8 = 1 << 2;
+        const LIVE_UAVS: u8 = 1 << 3;
+        const LIVE_SRVS: u8 = 1 << 4;
+        const LIVE_DEPTH: u8 = 1 << 5;
+        impl<'a> AuxViews<'a> {
+            #[cold]
+            #[inline(never)]
+            fn borrow<B: GraphicsBackend>(heap: &'a NativeHeap<B>) -> Self {
+                let spanned = heap.spanned.borrow_mut();
+                let unmapped = heap.unmapped.borrow_mut();
+                let own = heap.own_buffers.borrow_mut();
+                let uavs = heap.twin_uavs.borrow_mut();
+                let srvs = heap.twin_srvs.borrow_mut();
+                let depth = heap.depth_srvs.borrow_mut();
+                let live = (u8::from(!spanned.is_empty()) * LIVE_SPANNED)
+                    | (u8::from(!unmapped.is_empty()) * LIVE_UNMAPPED)
+                    | (u8::from(!own.of.is_empty()) * LIVE_OWN)
+                    | (u8::from(!uavs.is_empty()) * LIVE_UAVS)
+                    | (u8::from(!srvs.is_empty()) * LIVE_SRVS)
+                    | (u8::from(!depth.is_empty()) * LIVE_DEPTH);
+                Self { spanned, unmapped, own, uavs, srvs, depth, live }
+            }
+
+            #[inline]
+            fn remove(&mut self, index: usize) {
+                if self.live == 0 {
+                    return;
+                }
+                if self.live & LIVE_SPANNED != 0 {
+                    self.spanned.remove(&index);
+                    if self.spanned.is_empty() { self.live &= !LIVE_SPANNED; }
+                }
+                if self.live & LIVE_UNMAPPED != 0 {
+                    self.unmapped.remove(&index);
+                    if self.unmapped.is_empty() { self.live &= !LIVE_UNMAPPED; }
+                }
+                if self.live & LIVE_OWN != 0 {
+                    self.own.of.remove(&index);
+                    if self.own.of.is_empty() { self.live &= !LIVE_OWN; }
+                }
+                if self.live & LIVE_UAVS != 0 {
+                    self.uavs.remove(&index);
+                    if self.uavs.is_empty() { self.live &= !LIVE_UAVS; }
+                }
+                if self.live & LIVE_SRVS != 0 {
+                    self.srvs.remove(&index);
+                    if self.srvs.is_empty() { self.live &= !LIVE_SRVS; }
+                }
+                if self.live & LIVE_DEPTH != 0 {
+                    self.depth.remove(&index);
+                    if self.depth.is_empty() { self.live &= !LIVE_DEPTH; }
+                }
+            }
+        }
+        let (mut mirrored, mut pending) =
+            (heap.mirrored.borrow_mut(), heap.pending_mirror.borrow_mut());
+        let (addresses, strides) = (heap.addresses.borrow(), heap.strides.borrow());
+        let mut title = None;
+        let mut typed = None;
+        let mut images = None;
+        let mut slot_views = heap.slot_has_views.borrow_mut();
+        let mut cleared_zero = heap.cleared_zero.borrow_mut();
+        let mut aux: Option<AuxViews<'_>> = None;
+        let mut has_pending = !pending.is_empty();
+        #[inline(always)]
+        fn clear_bit(bits: &mut [u64], index: usize) {
+            if let Some(word) = bits.get_mut(index >> 6) {
+                *word &= !(1u64 << (index & 63));
+            }
+        }
+        #[inline(always)]
+        fn take_slot_view_bit(bits: &mut [u64], index: usize) -> bool {
+            let word_idx = index >> 6;
+            if let Some(word) = bits.get_mut(word_idx) {
+                let mask = 1u64 << (index & 63);
+                if (*word & mask) != 0 {
+                    *word &= !mask;
+                    return true;
+                }
+            }
+            false
+        }
+        #[inline(always)]
+        fn set_slot_view_bit(bits: &mut Vec<u64>, index: usize) {
+            let word_idx = index >> 6;
+            if word_idx >= bits.len() {
+                bits.resize(word_idx + 1, 0);
+            }
+            bits[word_idx] |= 1u64 << (index & 63);
+        }
+        let has_tables = addresses.is_some() || strides.is_some();
+        let tables = |index, kind| {
+            let (address, stride) = self.quick_table_words(index, kind, views);
+            if let Some(pages) = &*addresses {
+                pages.write_at(8 * index, &address);
+            }
+            if let Some(pages) = &*strides {
+                Self::write_stride_words(pages, index, stride, 0);
+            }
+        };
+        let mut pool = None;
+        let mut cache = None;
+        let mut pool_chunks = None;
+        let entry_on = self.entry_mode.get() == EntryMode::On;
+        let freed_views = crate::descriptor::freed_views();
+        let view_tag = baremetal_backend::guest_descriptor::VIEW_TAG.to_le_bytes();
+        let mut processed = 0;
+        let mut local_entry_hits = 0u64;
+        #[cfg(target_os = "macos")]
+        let mut local_pool_last = 0u64;
+        #[cfg(target_os = "macos")]
+        let mut local_mirror_cached = 0u64;
+        for &(index, record, kind) in entries {
+            let verify_foreign = FAST == 2 && matches!(kind, Quick::VerifyForeign);
+            let kind = if verify_foreign {
+                Quick::Nothing { kind: Nothing::Foreign, words: Some(([0; 8], 0)) }
+            } else {
+                kind
+            };
+            match kind {
+                Quick::Cached(hit_idx) => {
+                    // Already validated and captured in `classify_changes` under the exact same
+                    // `(memory, epoch)` and `spans` versions — zero second hash lookup!
+                    let c = &cached_hits[hit_idx as usize];
+                    if self.trace_mirrors {
+                        self.observe_cached_record(c, record);
+                    }
+                    let mut st = (*c.stamp).clone();
+                    st.memory = memory;
+                    let clean = !mirrored.replace_with_prev_pred(index, st, |s| s.quick_buffer());
+                    if clean && take_slot_view_bit(&mut slot_views, index) {
+                        aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
+                    }
+                    let direct_typed = if promote_typed.wants(index) && let Some((entry, is_typed)) = c.typed.get() {
+                        writer.write_descriptor(index, entry);
+                        self.typed_views
+                            .set(self.typed_views.get() + u64::from(*is_typed));
+                        true
+                    } else {
+                        writer.write_descriptor(index, &c.entry);
+                        false
+                    };
+                    clear_bit(&mut cleared_zero, index);
+                    if let Some(pages) = &*addresses {
+                        pages.write_at(8 * index, &c.address);
+                    }
+                    if let Some(pages) = &*strides {
+                        Self::write_stride_words(pages, index, c.stride, c.image_word);
+                    }
+                    if c.has_aux {
+                        let a = aux.get_or_insert_with(|| AuxViews::borrow(heap));
+                        if let Some(span) = c.span {
+                            a.spanned.insert(index, span);
+                            a.live |= LIVE_SPANNED;
+                        }
+                        if let Some(key) = c.twin_uav {
+                            a.uavs.insert(index, key);
+                            a.live |= LIVE_UAVS;
+                        }
+                        if let Some(key) = c.twin_srv {
+                            a.srvs.insert(index, key);
+                            a.live |= LIVE_SRVS;
+                        }
+                        if let Some(key) = c.depth_srv {
+                            a.depth.insert(index, key);
+                            a.live |= LIVE_DEPTH;
+                        }
+                        set_slot_view_bit(&mut slot_views, index);
+                    }
+                    let title = title.get_or_insert_with(|| heap.title_views.borrow_mut());
+                    if let Some(tv) = c.title {
+                        title.insert(index, tv);
+                    } else if !title.is_empty() {
+                        title.remove(&index);
+                    }
+                    let images = images.get_or_insert_with(|| heap.images.borrow_mut());
+                    match c.image {
+                        Some(key) => {
+                            if images.of.insert(index, key) != Some(key) {
+                                let list = images.entries.entry(key).or_default();
+                                if list.last() != Some(&index) {
+                                    list.push(index);
+                                }
+                            }
+                        }
+                        None if clean && !images.of.is_empty() => {
+                            images.of.remove(&index);
+                        }
+                        None => {}
+                    }
+                    let typed = typed.get_or_insert_with(|| heap.typed_pending.borrow_mut());
+                    if !direct_typed && (c.pending.0 || c.pending.1) {
+                        typed.set(index, c.pending.0, c.pending.1);
+                    } else if typed.has_slot_metadata(index) {
+                        typed.set(index, false, false);
+                    }
+                    if has_pending {
+                        pending.remove(&index);
+                        has_pending = !pending.is_empty();
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        local_mirror_cached += 1;
+                    }
+                }
+                Quick::Buffer {
+                    addr,
+                    size,
+                    key,
+                    constant,
+                    ..
+                } => {
+                    let pool = pool.get_or_insert_with(|| self.last_pool.borrow_mut());
+                    let cache_ref = if entry_on {
+                        Some(&**cache.get_or_insert_with(|| self.entry_cache.borrow()))
+                    } else {
+                        None
+                    };
+                    let pc = pool_chunks.get_or_insert_with(|| self.pool_chunks.borrow_buffers());
+                    let Some(buffer) =
+                        self.quick_buffer(record, addr, size, pool, pc.as_deref(), cache_ref, freed_views)
+                    else {
+                        // Let the ordered path drain releases or resolve a new pool or span
+                        // once these borrows have been dropped.
+                        break;
+                    };
+                    if let Some(way) = buffer.pool_way
+                        && way != 0
+                    {
+                        pool.hits.swap(0, way);
+                    }
+                    if buffer.pool_way.is_none() {
+                        local_entry_hits += 1;
+                    } else {
+                        #[cfg(target_os = "macos")]
+                        {
+                            local_pool_last += 1;
+                        }
+                    }
+                    let clean = !mirrored.replace_with_prev_pred(
+                        index,
+                        self.quick_stamp(record, memory, epoch, key),
+                        |s| s.quick_buffer(),
+                    );
+                    if clean && take_slot_view_bit(&mut slot_views, index) {
+                        aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
+                    }
+                    if has_tables {
+                        tables(index, kind);
+                    }
+                    let title = title.get_or_insert_with(|| heap.title_views.borrow_mut());
+                    if let Some(sig) = buffer.sig {
+                        title.insert(index, (addr, u64::from(size), Some(sig)));
+                    } else if !title.is_empty() {
+                        title.remove(&index);
+                    }
+                    // Raw backend writes only touch the backend heap.
+                    if let Some(words) = buffer.words {
+                        writer.write_buffer_words(index, &buffer.buf, words, size);
+                    } else {
+                        writer.write_buffer(index, &buffer.buf, buffer.ptr, size);
+                    }
+                    clear_bit(&mut cleared_zero, index);
+                    if clean {
+                        let typed = typed.get_or_insert_with(|| heap.typed_pending.borrow_mut());
+                        if typed.has_slot_metadata(index) {
+                            typed.set(index, false, false);
+                        }
+                        let images = images.get_or_insert_with(|| heap.images.borrow_mut());
+                        if !images.of.is_empty() {
+                            images.of.remove(&index);
+                        }
+                    }
+                    if has_pending {
+                        pending.remove(&index);
+                        has_pending = !pending.is_empty();
+                    }
+                    self.count_quick(record, None, constant);
+                }
+                Quick::Nothing { kind: reason, .. }
+                    if record[..4] != view_tag
+                        || !(self.cache_mirrors && self.mirror_cache.borrow().contains_key(&record)) =>
+                {
+                    let before = if FAST == 2 && verify_foreign {
+                        Some(Self::quick_slot_words(
+                            index,
+                            self.backend.argument_words(&heap.heap, index),
+                            addresses.as_deref(),
+                            strides.as_deref(),
+                        ))
+                    } else {
+                        None
+                    };
+                    let previous = mirrored.remove(&index);
+                    let prev_pending = if record == [0; 12]
+                        || super::is_freelist_slot(&record, heap.count)
+                    {
+                        let old = pending.remove(&index);
+                        has_pending = !pending.is_empty();
+                        old
+                    } else {
+                        has_pending = true;
+                        pending.insert(index, (record, memory, epoch))
+                    };
+                    let removed_views = !previous.as_ref().is_some_and(|s| s.quick_buffer())
+                        && take_slot_view_bit(&mut slot_views, index);
+                    if removed_views {
+                        aux.get_or_insert_with(|| AuxViews::borrow(heap)).remove(index);
+                    }
+                    let zero_nothing = matches!(reason, Nothing::Empty | Nothing::Foreign);
+                    let already_zeroed = previous.is_none()
+                        && zero_nothing
+                        && prev_pending.is_some_and(|(old_record, ..)| old_record[..4] != view_tag);
+                    if !already_zeroed && has_tables {
+                        tables(index, kind);
+                    }
+                    let no_aux = slot_views
+                        .get(index >> 6)
+                        .is_none_or(|word| word & (1u64 << (index & 63)) == 0);
+                    if zero_nothing && no_aux {
+                        set_slot_view_bit(&mut cleared_zero, index);
+                    } else {
+                        clear_bit(&mut cleared_zero, index);
+                    }
+                    if FAST == 2
+                        && let Some(before) = before
+                        && (!already_zeroed
+                            || removed_views
+                            || before
+                                != Self::quick_slot_words(
+                                    index,
+                                    self.backend.argument_words(&heap.heap, index),
+                                    addresses.as_deref(),
+                                    strides.as_deref(),
+                                )
+                            || mirrored.contains_key(&index)
+                            || pending.get(&index) != Some(&(record, memory, epoch)))
+                    {
+                        self.remirror_foreign_difference(heap, index);
+                    }
+                    self.count_quick(record, Some(reason), false);
+                }
+                _ => break,
+            }
+            processed += 1;
+            if self.resources_epoch.get() != epoch {
+                break;
+            }
+        }
+        drop(writer);
+        if local_entry_hits != 0 {
+            self.entry_hits.set(self.entry_hits.get() + local_entry_hits);
+        }
+        #[cfg(target_os = "macos")]
+        if self.trace_mirrors {
+            if processed != 0 {
+                frame_time::count(Metric::Mirrors, processed as u64);
+            }
+            if local_mirror_cached != 0 {
+                frame_time::count(Metric::MirrorCached, local_mirror_cached);
+            }
+            if local_entry_hits != 0 {
+                frame_time::count(Metric::EntryCacheHits, local_entry_hits);
+            }
+            if local_pool_last != 0 {
+                frame_time::count(Metric::PoolLast, local_pool_last);
+            }
+        }
+        processed
+    }
+
+    #[inline]
+    fn quick_buffer(
+        &self,
+        record: [u8; 12],
+        addr: u64,
+        size: u32,
+        pool: &PoolHits<B::Buffer>,
+        pool_chunks: Option<&baremetal_core::fast_hash::HashMap<(usize, usize, usize), Rc<B::Buffer>>>,
+        cache: Option<&EntryCache<B::Buffer>>,
+        freed_views: u64,
+    ) -> Option<Buffer<B::Buffer>> {
+        if self.entry_mode.get() == EntryMode::Verify
+            || self.quick_buffer_cleanup == PrepMode::Verify
+        {
+            return None;
+        }
+        let generation = self.memory.generation();
+        if generation != self.release_generation.get() {
+            return None;
+        }
+        if cache.is_some_and(|c| {
+            c.generation != generation
+                || c.freed_views != freed_views
+                || c.map.len() >= ENTRY_CACHE_LIMIT
+        }) {
+            return None;
+        }
+
+        // When counting cache hits and pool searches, keep their original lookup order.
+        #[cfg(target_os = "macos")]
+        let mapping_first = cache.is_none() || !self.trace_mirrors;
+        #[cfg(not(target_os = "macos"))]
+        let mapping_first = true;
+        if mapping_first && pool.generation == generation {
+            let end = addr.checked_add(u64::from(size.max(1)))?;
+            for (way, hit) in pool.hits.iter().enumerate() {
+                let Some((mapping, buf, buf_start, buf_end, sig)) = hit else {
+                    continue;
+                };
+                if !(mapping.at <= addr && end <= mapping.at.saturating_add(mapping.len)) {
+                    continue;
+                }
+                let ptr_u = mapping.base + mapping.offset as usize + (addr - mapping.at) as usize;
+                let need_end = ptr_u.saturating_add(size.max(1) as usize);
+                let hit_buf = if ptr_u >= *buf_start && need_end <= *buf_end {
+                    buf.clone()
+                } else if let Some(chunks) = pool_chunks
+                    && let Some(chunk_buf) = self.pool_chunks.lookup_cached(
+                        chunks,
+                        mapping.pool,
+                        mapping.base,
+                        mapping.pool_len as usize,
+                        ptr_u,
+                        size,
+                    )
+                {
+                    chunk_buf
+                } else {
+                    continue;
+                };
+                // A buffer at an unaligned mapping edge can fit while its followed pages cross
+                // the edge. Let the ordered resolver compute that signature.
+                let sig = if !self.follow_pool_views || size == 0 {
+                    None
+                } else {
+                    let (base, end) = Self::alias_range(addr, u64::from(size))?;
+                    if base < mapping.at || end > mapping.at.saturating_add(mapping.len) {
+                        return None;
+                    }
+                    *sig
+                };
+                let ptr = ptr_u as *const u8;
+                let words = cache.and_then(|_| self.backend.buffer_words(&hit_buf, ptr, size));
+                return Some(Buffer {
+                    buf: hit_buf,
+                    ptr,
+                    sig,
+                    words,
+                    pool_way: Some(way),
+                });
+            }
+        }
+
+        let ticket = u64::from_ne_bytes(record[4..].try_into().expect("8 bytes"));
+        let hit = cache?
+            .map
+            .get(&ticket)
+            .filter(|h| h.addr == addr && h.size == size)?;
+        Some(Buffer {
+            buf: hit.buf.upgrade()?,
+            ptr: hit.ptr,
+            sig: hit.sig,
+            words: Some(hit.words),
+            pool_way: None,
+        })
+    }
+
+    #[inline]
+    fn quick_table_words(&self, index: usize, kind: Quick, views: &Views) -> TableWords {
+        match kind {
+            Quick::Buffer {
+                words: Some(words), ..
+            }
+            | Quick::Nothing {
+                words: Some(words), ..
+            } => words,
+            _ => {
+                // Only undecoded views need the saved description. Read object metadata after
+                // releasing the view-record lock, as in mirror_quick_with.
+                let view = views
+                    .binary_search_by_key(&index, |(i, _)| *i)
+                    .ok()
+                    .map(|i| &views[i].1);
+                (self.address_words(view), self.stride_word(view))
+            }
+        }
+    }
+
+    pub(super) fn quick_stamp(
+        &self,
+        record: [u8; 12],
+        memory: u64,
+        epoch: u64,
+        key: Option<usize>,
+    ) -> MirrorStamp {
+        MirrorStamp::new(
+            record,
+            memory,
+            epoch,
+            false,
+            false,
+            true,
+            key.map(|key| (key, self.resource_version(key))),
+        )
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Slot {
+    words: SlotWords,
+    stamp: Option<MirrorStamp>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SlotWords {
+    backend: Option<[u64; 3]>,
+    address: Option<[u32; 8]>,
+    stride: Option<[u32; 2]>,
+}
+
+impl<B: DescriptorBackend> NativeHost<B> {
+    #[cold]
+    fn remirror_foreign_difference(&self, heap: &NativeHeap<B>, index: usize) {
+        let differences = self.remirror_fast.differences.get() + 1;
+        self.remirror_fast.differences.set(differences);
+        #[cfg(target_os = "macos")]
+        frame_time::count(Metric::RemirrorFastMismatch, 1);
+        if differences <= 64 {
+            tracing::warn!(differences, heap = heap.start, index, "remirror foreign reuse differs from the legacy mirror");
+        }
+    }
+
+    fn quick_slot_words(
+        index: usize,
+        backend: Option<[u64; 3]>,
+        addresses: Option<&Pages<B>>,
+        strides: Option<&Pages<B>>,
+    ) -> SlotWords {
+        let views = baremetal_shader::emit::HEAP_VIEWS as usize;
+        let read = |pages: &Pages<B>, at: usize| {
+            // SAFETY: the tables allocate aligned dwords for these slots.
+            unsafe { pages.ptr().cast::<u32>().add(at).read_volatile() }
+        };
+        SlotWords {
+            backend,
+            address: addresses.map(|p| std::array::from_fn(|i| read(p, 8 * index + i))),
+            stride: strides.filter(|_| index < views).map(|p| [read(p, index), read(p, views + index)]),
+        }
+    }
+
+    fn predict_quick(
+        &self,
+        heap: &NativeHeap<B>,
+        (index, record, kind): Classified,
+        views: &Views,
+        (memory, epoch): (u64, u64),
+    ) -> Option<(u64, Slot)> {
+        let generation = self.memory.generation();
+        let (backend, stamp) = match kind {
+            Quick::Buffer {
+                addr, size, key, ..
+            } => {
+                let cache =
+                    (self.entry_mode.get() == EntryMode::On).then(|| self.entry_cache.borrow());
+                let pool_chunks = self.pool_chunks.borrow_buffers();
+                let b = self.quick_buffer(
+                    record,
+                    addr,
+                    size,
+                    &self.last_pool.borrow(),
+                    pool_chunks.as_deref(),
+                    cache.as_deref(),
+                    crate::descriptor::freed_views(),
+                )?;
+                let words = b
+                    .words
+                    .or_else(|| self.backend.buffer_words(&b.buf, b.ptr, size));
+                (words, Some(self.quick_stamp(record, memory, epoch, key)))
+            }
+            Quick::Nothing { .. }
+                if !self.cache_mirrors || !self.mirror_cache.borrow().contains_key(&record) =>
+            {
+                (self.backend.argument_words(&heap.heap, index), None)
+            }
+            _ => return None,
+        };
+        let address = heap.addresses.borrow().is_some();
+        let stride =
+            heap.strides.borrow().is_some() && index < baremetal_shader::emit::HEAP_VIEWS as usize;
+        let words = (address || stride).then(|| self.quick_table_words(index, kind, views));
+        Some((
+            generation,
+            Slot {
+                words: SlotWords {
+                    backend,
+                    address: words.filter(|_| address).map(|w| w.0),
+                    stride: words.filter(|_| stride).map(|w| [w.1, 0]),
+                },
+                stamp,
+            },
+        ))
+    }
+
+    fn compare_quick(&self, heap: &NativeHeap<B>, index: usize, expected: Slot) {
+        let words = Self::quick_slot_words(
+            index,
+            expected.words.backend.and_then(|_| self.backend.argument_words(&heap.heap, index)),
+            heap.addresses.borrow().as_deref(),
+            heap.strides.borrow().as_deref(),
+        );
+        let actual = Slot {
+            words,
+            stamp: heap.mirrored.borrow().get(&index).cloned(),
+        };
+        if expected != actual {
+            let differences = self.quick_run.differences.get() + 1;
+            self.quick_run.differences.set(differences);
+            if differences <= 64 {
+                tracing::warn!(
+                    differences,
+                    heap = heap.start,
+                    index,
+                    ?expected,
+                    ?actual,
+                    "BAREMETAL_QUICK_RUN: descriptor mirror differs"
+                );
+            }
+        }
+    }
+}

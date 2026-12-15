@@ -1,0 +1,1224 @@
+//! Static DXIL classification of unbounded (bindless-indexed) resource-heap accesses.
+//!
+//! Splits legacy `unbounded` into [`StageHeapAccess::unbounded_textures`] (DXIL `ResourceKind`
+//! `1..=9`) and [`StageHeapAccess::unbounded_buffers`] (DXIL `ResourceKind` `10..=16`, or any
+//! unannotated or unrecognized handle) so compute hazard planning can soundly elide buffer RAW
+//! barriers when only textures are bindless-indexed without ignoring unified-heap buffer SRVs.
+
+use super::{HEAP_VIEWS, MEMORY_SPACE, ROOT_SRV_VIEW, ROOT_UAV_VIEW, USER_DATA_SPACE, UserData};
+use crate::RootType;
+
+/// Resource-heap unbounded access summary of a translated shader stage.
+///
+/// Always maintains `unbounded == (unbounded_textures || unbounded_buffers)` and
+/// `unbounded_writes == (unbounded_texture_writes || unbounded_buffer_writes)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StageHeapAccess {
+    /// Legacy combined flag: whether this stage has any unbounded resource-heap access.
+    pub unbounded: bool,
+    /// Whether this stage has any unbounded texture (`ResourceKind` `1..=9`) heap access.
+    pub unbounded_textures: bool,
+    /// Whether this stage has any unbounded buffer/CBV/typed-buffer/RTAS or unknown/unannotated
+    /// resource-heap access (`ResourceKind` outside `1..=9`, or unannotated).
+    pub unbounded_buffers: bool,
+    /// Whether any unbounded resource-heap handle in this stage is writable (UAV).
+    pub unbounded_writes: bool,
+    /// Whether any unbounded texture handle in this stage is writable (UAV).
+    pub unbounded_texture_writes: bool,
+    /// Whether any unbounded buffer/non-texture handle in this stage is writable (UAV).
+    pub unbounded_buffer_writes: bool,
+}
+
+impl Default for StageHeapAccess {
+    /// Conservative fallback when DXIL bitcode cannot be decoded: every kind may be unbounded.
+    fn default() -> Self {
+        Self::conservative()
+    }
+}
+
+impl StageHeapAccess {
+    /// No unbounded resource-heap accesses of any kind.
+    pub const fn none() -> Self {
+        Self {
+            unbounded: false,
+            unbounded_textures: false,
+            unbounded_buffers: false,
+            unbounded_writes: false,
+            unbounded_texture_writes: false,
+            unbounded_buffer_writes: false,
+        }
+    }
+
+    /// Conservative summary when a shader's DXIL bitcode cannot be classified.
+    pub const fn conservative() -> Self {
+        Self {
+            unbounded: true,
+            unbounded_textures: true,
+            unbounded_buffers: true,
+            unbounded_writes: true,
+            unbounded_texture_writes: true,
+            unbounded_buffer_writes: true,
+        }
+    }
+
+    /// Backward-compatible accessor matching `self.unbounded`.
+    pub const fn any_unbounded(&self) -> bool {
+        self.unbounded_textures || self.unbounded_buffers
+    }
+}
+
+/// Inspects a DXBC-wrapped DXIL module emitted by `baremetal-shader` and classifies every
+/// resource-heap `dx.op.createHandleFromHeap` / `dx.op.annotateHandle` pair as statically
+/// bounded or unbounded, splitting unbounded accesses into textures (`ResourceKind` `1..=9`)
+/// and buffers/non-textures (`10..=16` or unannotated/unknown).
+///
+/// Defaults conservatively to [`StageHeapAccess::conservative`] on unrecognized or abbreviated
+/// bitcode.
+pub fn classify_heap_access(dxil: &[u8], user_data: &[UserData]) -> StageHeapAccess {
+    dxil_bitcode(dxil)
+        .and_then(|bc| scan_dxil_heap_access(bc, user_data))
+        .unwrap_or_else(StageHeapAccess::conservative)
+}
+
+/// Extracts the LLVM 3.7 bitcode stream (after the `BC\xC0\xDE` magic) from a DXBC container's
+/// `DXIL` part.
+fn dxil_bitcode(dxil: &[u8]) -> Option<&[u8]> {
+    if dxil.len() < 32 || &dxil[..4] != b"DXBC" {
+        return None;
+    }
+    let parts = u32::from_le_bytes(dxil[28..32].try_into().ok()?) as usize;
+    if 32usize.checked_add(parts.checked_mul(4)?)? > dxil.len() {
+        return None;
+    }
+    for i in 0..parts {
+        let off = u32::from_le_bytes(dxil[32 + i * 4..36 + i * 4].try_into().ok()?) as usize;
+        let hdr = dxil.get(off..off.checked_add(8)?)?;
+        if &hdr[..4] != b"DXIL" {
+            continue;
+        }
+        let part_len = u32::from_le_bytes(hdr[4..8].try_into().ok()?) as usize;
+        let part = dxil.get(off + 8..(off + 8).checked_add(part_len)?)?;
+        if part.len() < 24 || &part[8..12] != b"DXIL" {
+            return None;
+        }
+        let bc_off = 8usize.checked_add(u32::from_le_bytes(part[16..20].try_into().ok()?) as usize)?;
+        let bc_len = u32::from_le_bytes(part[20..24].try_into().ok()?) as usize;
+        let bc = part.get(bc_off..bc_off.checked_add(bc_len)?)?;
+        return (bc.len() >= 4 && &bc[..4] == b"BC\xC0\xDE" && bc.len().is_multiple_of(4))
+            .then(|| &bc[4..]);
+    }
+    None
+}
+
+struct BitReader<'a> {
+    words: &'a [u8],
+    bit: usize,
+}
+
+impl BitReader<'_> {
+    fn bits(&mut self, width: u32, end: usize) -> Option<u64> {
+        let mut left = width as usize;
+        if self.bit.checked_add(left)? > end {
+            return None;
+        }
+        let (mut out, mut shift) = (0u64, 0usize);
+        while left > 0 {
+            let word_idx = self.bit >> 5;
+            let bit_in_word = self.bit & 31;
+            let bytes: [u8; 4] = self.words.get(word_idx * 4..word_idx * 4 + 4)?.try_into().ok()?;
+            let word = u32::from_le_bytes(bytes);
+            let take = left.min(32 - bit_in_word);
+            let mask = if take == 32 { u64::from(u32::MAX) } else { (1u64 << take) - 1 };
+            out |= ((u64::from(word) >> bit_in_word) & mask) << shift;
+            self.bit += take;
+            shift += take;
+            left -= take;
+        }
+        Some(out)
+    }
+
+    fn vbr(&mut self, width: u32, end: usize) -> Option<u64> {
+        let step = width - 1;
+        let hi = 1u64 << step;
+        let (mut out, mut shift) = (0u64, 0u32);
+        loop {
+            let chunk = self.bits(width, end)?;
+            if shift >= 64 {
+                return None;
+            }
+            out |= (chunk & (hi - 1)) << shift;
+            if chunk & hi == 0 {
+                return Some(out);
+            }
+            shift += step;
+        }
+    }
+
+    fn align32(&mut self) {
+        self.bit = (self.bit + 31) & !31;
+    }
+}
+
+fn decode_signed(raw: u64) -> i64 {
+    if raw & 1 == 0 {
+        (raw >> 1) as i64
+    } else {
+        -((raw >> 1) as i64)
+    }
+}
+
+/// Whether DXIL `ResourceProperties` word 0 names a texture resource (`1..=9`:
+/// Texture1D, Texture2D, Texture2DMS, Texture3D, TextureCube, Texture1DArray,
+/// Texture2DArray, Texture2DMSArray, TextureCubeArray).
+const fn is_texture_kind(kind: u32) -> bool {
+    matches!(kind, 1..=9)
+}
+
+fn scan_dxil_heap_access(bc: &[u8], user_data: &[UserData]) -> Option<StageHeapAccess> {
+    #[derive(Clone, Copy)]
+    enum PendingStruct {
+        None,
+        Props,
+        Bind,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Node {
+        Other,
+        UserCbv,
+        MemoryTable,
+        UserRow(u32),
+        UserDword(u32),
+        MemLoadVec,
+        MemLoadF32,
+        PairIndex,
+        Add(u32, u32),
+        Sub(u32, u32),
+        LShr(u32, u32),
+        And(u32, u32),
+        Select(u32, u32),
+        Phi(u32, u16),
+    }
+
+    struct HeapHandle {
+        id: u32,
+        index: u32,
+        annotated: bool,
+        has_texture: bool,
+        has_buffer: bool,
+        unknown_props: bool,
+        writes: bool,
+        texture_writes: bool,
+        buffer_writes: bool,
+    }
+
+    let total_bits = bc.len().checked_mul(8)?;
+    let mut r = BitReader { words: bc, bit: 0 };
+    if r.bits(2, total_bits)? != 1 || r.vbr(8, total_bits)? != 8 {
+        return None;
+    }
+    let mod_w = r.vbr(4, total_bits)? as u32;
+    r.align32();
+    let mod_words = r.bits(32, total_bits)? as usize;
+    let mod_end = r.bit.checked_add(mod_words.checked_mul(32)?)?;
+    if mod_end > total_bits {
+        return None;
+    }
+
+    let mut void_ty: Option<u64> = None;
+    let mut props_ty: Option<u64> = None;
+    let mut bind_ty: Option<u64> = None;
+    let mut func_types: Vec<Option<(bool, u32)>> = Vec::new();
+    let mut defined_func_tys: Vec<u64> = Vec::new();
+    let mut func_idx = 0usize;
+    let mut value_base = 0u64;
+    let mut const_int: Vec<Option<u32>> = Vec::new();
+    let mut res_props: Vec<Option<u32>> = Vec::new();
+    let mut res_bind: Vec<Option<(u32, u32, u8)>> = Vec::new();
+    let mut seen_symtab = false;
+    let mut fn_create_from_binding: Option<u64> = None;
+    let mut fn_create_from_heap: Option<u64> = None;
+    let mut fn_annotate: Option<u64> = None;
+    let mut fn_cbuf_load_i32: Option<u64> = None;
+    let mut fn_raw_buf_load_f32: Option<u64> = None;
+    let mut unknown_create_handle = false;
+    let mut out = StageHeapAccess::none();
+    let mut scratch = Vec::new();
+    let mut ops = Vec::new();
+
+    while r.bit < mod_end {
+        match r.bits(mod_w, mod_end)? {
+            0 => break,
+            3 => {
+                let code = r.vbr(6, mod_end)?;
+                let n = r.vbr(6, mod_end)? as usize;
+                ops.clear();
+                for _ in 0..n {
+                    ops.push(r.vbr(6, mod_end)?);
+                }
+                if code == 7 {
+                    value_base += 1;
+                } else if code == 8 {
+                    value_base += 1;
+                    if ops.len() >= 3 && ops[2] == 0 {
+                        defined_func_tys.push(ops[0]);
+                    }
+                }
+            }
+            1 => {
+                let sub_id = r.vbr(8, mod_end)?;
+                let sub_w = r.vbr(4, mod_end)? as u32;
+                r.align32();
+                let sub_words = r.bits(32, mod_end)? as usize;
+                let sub_end = r.bit.checked_add(sub_words.checked_mul(32)?)?;
+                if sub_end > mod_end {
+                    return None;
+                }
+                match sub_id {
+                    // TYPE_BLOCK
+                    17 => {
+                        let (mut ty_idx, mut pending) = (0u64, PendingStruct::None);
+                        while r.bit < sub_end {
+                            match r.bits(sub_w, sub_end)? {
+                                0 => break,
+                                3 => {
+                                    let code = r.vbr(6, sub_end)?;
+                                    let n = r.vbr(6, sub_end)? as usize;
+                                    if code == 19 {
+                                        scratch.clear();
+                                        for _ in 0..n {
+                                            scratch.push(r.vbr(6, sub_end)? as u8);
+                                        }
+                                        pending = if scratch == b"dx.types.ResourceProperties" {
+                                            PendingStruct::Props
+                                        } else if scratch == b"dx.types.ResBind" {
+                                            PendingStruct::Bind
+                                        } else {
+                                            PendingStruct::None
+                                        };
+                                    } else {
+                                        ops.clear();
+                                        for _ in 0..n {
+                                            ops.push(r.vbr(6, sub_end)?);
+                                        }
+                                        if code != 1 {
+                                            let fty = if code == 2 {
+                                                void_ty = Some(ty_idx);
+                                                None
+                                            } else if code == 20 {
+                                                match pending {
+                                                    PendingStruct::Props => props_ty = Some(ty_idx),
+                                                    PendingStruct::Bind => bind_ty = Some(ty_idx),
+                                                    PendingStruct::None => {}
+                                                }
+                                                None
+                                            } else if code == 21 && ops.len() >= 2 {
+                                                Some((Some(ops[1]) == void_ty, (ops.len() - 2) as u32))
+                                            } else {
+                                                None
+                                            };
+                                            func_types.push(fty);
+                                            pending = PendingStruct::None;
+                                            ty_idx += 1;
+                                        }
+                                    }
+                                }
+                                _ => return None,
+                            }
+                        }
+                        r.bit = sub_end;
+                    }
+                    // CONSTANTS_BLOCK
+                    11 => {
+                        let mut cur_ty = None;
+                        while r.bit < sub_end {
+                            match r.bits(sub_w, sub_end)? {
+                                0 => break,
+                                3 => {
+                                    let code = r.vbr(6, sub_end)?;
+                                    let n = r.vbr(6, sub_end)? as usize;
+                                    ops.clear();
+                                    for _ in 0..n {
+                                        ops.push(r.vbr(6, sub_end)?);
+                                    }
+                                    if code == 1 && !ops.is_empty() {
+                                        cur_ty = Some(ops[0]);
+                                    } else if code == 2 {
+                                        const_int.push(Some(0));
+                                        res_props.push((cur_ty == props_ty && props_ty.is_some()).then_some(0));
+                                        res_bind.push((cur_ty == bind_ty && bind_ty.is_some()).then_some((0, 0, 0)));
+                                    } else if code == 4 && !ops.is_empty() {
+                                        let val = decode_signed(ops[0]) as u32;
+                                        const_int.push(Some(val));
+                                        res_props.push(None);
+                                        res_bind.push(None);
+                                    } else if code == 7 {
+                                        let int_at = |id: u64, ci: &[Option<u32>]| {
+                                            id.checked_sub(value_base)
+                                                .and_then(|k| ci.get(k as usize).copied().flatten())
+                                        };
+                                        let p = if cur_ty == props_ty && props_ty.is_some() && !ops.is_empty() {
+                                            int_at(ops[0], &const_int)
+                                        } else {
+                                            None
+                                        };
+                                        let b = if cur_ty == bind_ty && bind_ty.is_some() && ops.len() >= 4 {
+                                            match (
+                                                int_at(ops[0], &const_int),
+                                                int_at(ops[2], &const_int),
+                                                int_at(ops[3], &const_int),
+                                            ) {
+                                                (Some(lo), Some(sp), Some(cl)) => Some((lo, sp, cl as u8)),
+                                                _ => None,
+                                            }
+                                        } else {
+                                            None
+                                        };
+                                        const_int.push(None);
+                                        res_props.push(p);
+                                        res_bind.push(b);
+                                    } else {
+                                        const_int.push(None);
+                                        res_props.push(None);
+                                        res_bind.push(None);
+                                    }
+                                }
+                                _ => return None,
+                            }
+                        }
+                        r.bit = sub_end;
+                    }
+                    // VALUE_SYMTAB_BLOCK
+                    14 => {
+                        seen_symtab = true;
+                        while r.bit < sub_end {
+                            match r.bits(sub_w, sub_end)? {
+                                0 => break,
+                                3 => {
+                                    let code = r.vbr(6, sub_end)?;
+                                    let n = r.vbr(6, sub_end)? as usize;
+                                    if code == 1 && n >= 1 {
+                                        let val_id = r.vbr(6, sub_end)?;
+                                        scratch.clear();
+                                        for _ in 1..n {
+                                            scratch.push(r.vbr(6, sub_end)? as u8);
+                                        }
+                                        if scratch == b"dx.op.createHandleFromBinding" {
+                                            fn_create_from_binding = Some(val_id);
+                                        } else if scratch == b"dx.op.createHandleFromHeap" {
+                                            fn_create_from_heap = Some(val_id);
+                                        } else if scratch.starts_with(b"dx.op.createHandle") {
+                                            unknown_create_handle = true;
+                                        } else if scratch == b"dx.op.annotateHandle" {
+                                            fn_annotate = Some(val_id);
+                                        } else if scratch == b"dx.op.cbufferLoadLegacy.i32" {
+                                            fn_cbuf_load_i32 = Some(val_id);
+                                        } else if scratch == b"dx.op.rawBufferLoad.f32" {
+                                            fn_raw_buf_load_f32 = Some(val_id);
+                                        }
+                                    } else {
+                                        for _ in 0..n {
+                                            r.vbr(6, sub_end)?;
+                                        }
+                                    }
+                                }
+                                _ => return None,
+                            }
+                        }
+                        r.bit = sub_end;
+                    }
+                    // FUNCTION_BLOCK
+                    12 => {
+                        if !seen_symtab {
+                            return None;
+                        }
+                        let fty = *defined_func_tys.get(func_idx)?;
+                        func_idx += 1;
+                        if unknown_create_handle {
+                            return None;
+                        }
+                        if fn_create_from_heap.is_none() {
+                            r.bit = sub_end;
+                            continue;
+                        }
+                        let (_, n_params) = (*func_types.get(fty as usize)?)?;
+                        let inst_base = value_base
+                            .checked_add(const_int.len() as u64)?
+                            .checked_add(u64::from(n_params))?;
+                        let mut inst_id = inst_base;
+                        let mut nodes: Vec<Node> = Vec::new();
+                        let mut phi_args: Vec<u32> = Vec::new();
+                        let mut heap_handles: Vec<HeapHandle> = Vec::new();
+
+                        let const_raw = |id: u64| -> Option<u32> {
+                            id.checked_sub(value_base)
+                                .and_then(|k| const_int.get(k as usize).copied().flatten())
+                        };
+                        let props_raw = |id: u64| -> Option<u32> {
+                            id.checked_sub(value_base)
+                                .and_then(|k| res_props.get(k as usize).copied().flatten())
+                        };
+                        let bind_raw = |id: u64| -> Option<(u32, u32, u8)> {
+                            id.checked_sub(value_base)
+                                .and_then(|k| res_bind.get(k as usize).copied().flatten())
+                        };
+
+                        while r.bit < sub_end {
+                            match r.bits(sub_w, sub_end)? {
+                                0 => break,
+                                3 => {
+                                    let code = r.vbr(6, sub_end)?;
+                                    let n = r.vbr(6, sub_end)? as usize;
+                                    ops.clear();
+                                    for _ in 0..n {
+                                        ops.push(r.vbr(6, sub_end)?);
+                                    }
+                                    let node_at = |id: u32, nodes: &[Node]| -> Option<Node> {
+                                        u64::from(id)
+                                            .checked_sub(inst_base)
+                                            .and_then(|k| nodes.get(k as usize).copied())
+                                    };
+                                    match code {
+                                        1 | 10 | 11 | 44 => {}
+                                        2 => {
+                                            if ops.len() < 3 {
+                                                return None;
+                                            }
+                                            let a = u32::try_from(inst_id.checked_sub(ops[0])?).ok()?;
+                                            let b = u32::try_from(inst_id.checked_sub(ops[1])?).ok()?;
+                                            let node = match ops[2] {
+                                                0 => Node::Add(a, b),
+                                                1 => Node::Sub(a, b),
+                                                8 => Node::LShr(a, b),
+                                                10 => Node::And(a, b),
+                                                _ => Node::Other,
+                                            };
+                                            nodes.push(node);
+                                            inst_id += 1;
+                                        }
+                                        3 => {
+                                            if ops.is_empty() {
+                                                return None;
+                                            }
+                                            let v = u32::try_from(inst_id.checked_sub(ops[0])?).ok()?;
+                                            let node = match node_at(v, &nodes) {
+                                                Some(Node::MemLoadF32) => Node::PairIndex,
+                                                _ => Node::Other,
+                                            };
+                                            nodes.push(node);
+                                            inst_id += 1;
+                                        }
+                                        26 => {
+                                            if ops.len() < 2 {
+                                                return None;
+                                            }
+                                            let agg = u32::try_from(inst_id.checked_sub(ops[0])?).ok()?;
+                                            let idx = ops[1];
+                                            let node = match node_at(agg, &nodes) {
+                                                Some(Node::UserRow(row)) if idx < 4 => {
+                                                    Node::UserDword(row * 4 + idx as u32)
+                                                }
+                                                Some(Node::MemLoadVec) if idx == 0 => Node::MemLoadF32,
+                                                _ => Node::Other,
+                                            };
+                                            nodes.push(node);
+                                            inst_id += 1;
+                                        }
+                                        29 => {
+                                            if ops.len() < 3 {
+                                                return None;
+                                            }
+                                            let t = u32::try_from(inst_id.checked_sub(ops[0])?).ok()?;
+                                            let f = u32::try_from(inst_id.checked_sub(ops[1])?).ok()?;
+                                            nodes.push(Node::Select(t, f));
+                                            inst_id += 1;
+                                        }
+                                        16 => {
+                                            if ops.is_empty() || !(ops.len() - 1).is_multiple_of(2) {
+                                                return None;
+                                            }
+                                            let pairs = (ops.len() - 1) / 2;
+                                            let start = u32::try_from(phi_args.len()).ok()?;
+                                            let len = u16::try_from(pairs).ok()?;
+                                            for k in 0..pairs {
+                                                let srel = decode_signed(ops[1 + 2 * k]);
+                                                let target = i64::try_from(inst_id).ok()?.checked_sub(srel)?;
+                                                phi_args.push(u32::try_from(target).ok()?);
+                                            }
+                                            nodes.push(Node::Phi(start, len));
+                                            inst_id += 1;
+                                        }
+                                        20 | 28 | 38 | 43 | 46 => {
+                                            nodes.push(Node::Other);
+                                            inst_id += 1;
+                                        }
+                                        34 => {
+                                            if ops.len() < 4 || ops[1] & (1 << 15) == 0 {
+                                                return None;
+                                            }
+                                            let (is_void, _) = (*func_types.get(ops[2] as usize)?)?;
+                                            let callee = inst_id.checked_sub(ops[3])?;
+                                            if is_void {
+                                                continue;
+                                            }
+                                            let arg = |k: usize| -> Option<u64> {
+                                                inst_id.checked_sub(*ops.get(4 + k)?)
+                                            };
+                                            let node = if Some(callee) == fn_create_from_binding && ops.len() == 8 {
+                                                match bind_raw(arg(1)?) {
+                                                    Some((0, USER_DATA_SPACE, 2)) => Node::UserCbv,
+                                                    Some((0, MEMORY_SPACE, 0)) => Node::MemoryTable,
+                                                    _ => Node::Other,
+                                                }
+                                            } else if Some(callee) == fn_annotate && ops.len() == 7 {
+                                                let h_val = u32::try_from(arg(1)?).ok()?;
+                                                let p_val = arg(2)?;
+                                                let props = props_raw(p_val);
+                                                if let Some(handle) = heap_handles.iter_mut().find(|h| h.id == h_val) {
+                                                    handle.annotated = true;
+                                                    match props {
+                                                        Some(p0) => {
+                                                            let is_uav = p0 & 0x1000 != 0;
+                                                            let kind = p0 & 0xFF;
+                                                            handle.writes |= is_uav;
+                                                            if is_texture_kind(kind) {
+                                                                handle.has_texture = true;
+                                                                handle.texture_writes |= is_uav;
+                                                            } else {
+                                                                handle.has_buffer = true;
+                                                                handle.buffer_writes |= is_uav;
+                                                            }
+                                                        }
+                                                        None => {
+                                                            handle.unknown_props = true;
+                                                            handle.has_texture = true;
+                                                            handle.has_buffer = true;
+                                                            handle.writes = true;
+                                                            handle.texture_writes = true;
+                                                            handle.buffer_writes = true;
+                                                        }
+                                                    }
+                                                }
+                                                match node_at(h_val, &nodes) {
+                                                    Some(Node::UserCbv) => Node::UserCbv,
+                                                    Some(Node::MemoryTable) => Node::MemoryTable,
+                                                    _ => Node::Other,
+                                                }
+                                            } else if Some(callee) == fn_cbuf_load_i32 && ops.len() == 7 {
+                                                let cbv_h = u32::try_from(arg(1)?).ok()?;
+                                                match (node_at(cbv_h, &nodes), const_raw(arg(2)?)) {
+                                                    (Some(Node::UserCbv), Some(row)) => Node::UserRow(row),
+                                                    _ => Node::Other,
+                                                }
+                                            } else if Some(callee) == fn_raw_buf_load_f32 && ops.len() == 10 {
+                                                let srv_h = u32::try_from(arg(1)?).ok()?;
+                                                match node_at(srv_h, &nodes) {
+                                                    Some(Node::MemoryTable) => Node::MemLoadVec,
+                                                    _ => Node::Other,
+                                                }
+                                            } else if Some(callee) == fn_create_from_heap && ops.len() == 8 {
+                                                let idx_val = u32::try_from(arg(1)?).ok()?;
+                                                match const_raw(arg(2)?) {
+                                                    // Sampler heap handle (`i1 true` is encoded as
+                                                    // `-1` in LLVM 3.7 bitcode, or `1`): does not
+                                                    // alias the resource heap.
+                                                    Some(1 | u32::MAX) => {}
+                                                    Some(0) => {
+                                                        let h_id = u32::try_from(inst_id).ok()?;
+                                                        heap_handles.push(HeapHandle {
+                                                            id: h_id,
+                                                            index: idx_val,
+                                                            annotated: false,
+                                                            has_texture: false,
+                                                            has_buffer: false,
+                                                            unknown_props: false,
+                                                            writes: false,
+                                                            texture_writes: false,
+                                                            buffer_writes: false,
+                                                        });
+                                                    }
+                                                    // Non-constant sampler-heap selector: conservative.
+                                                    _ => {
+                                                        let h_id = u32::try_from(inst_id).ok()?;
+                                                        heap_handles.push(HeapHandle {
+                                                            id: h_id,
+                                                            index: idx_val,
+                                                            annotated: false,
+                                                            has_texture: true,
+                                                            has_buffer: true,
+                                                            unknown_props: true,
+                                                            writes: true,
+                                                            texture_writes: true,
+                                                            buffer_writes: true,
+                                                        });
+                                                    }
+                                                }
+                                                Node::Other
+                                            } else {
+                                                Node::Other
+                                            };
+                                            nodes.push(node);
+                                            inst_id += 1;
+                                        }
+                                        _ => return None,
+                                    }
+                                }
+                                _ => return None,
+                            }
+                        }
+                        r.bit = sub_end;
+
+                        let node_of = |id: u32| -> Option<Node> {
+                            u64::from(id)
+                                .checked_sub(inst_base)
+                                .and_then(|k| nodes.get(k as usize).copied())
+                        };
+                        fn eval_const(
+                            v: u32,
+                            depth: u8,
+                            value_base: u64,
+                            const_int: &[Option<u32>],
+                            inst_base: u64,
+                            nodes: &[Node],
+                        ) -> Option<u32> {
+                            if depth > 16 {
+                                return None;
+                            }
+                            if let Some(c) = u64::from(v)
+                                .checked_sub(value_base)
+                                .and_then(|k| const_int.get(k as usize).copied().flatten())
+                            {
+                                return Some(c);
+                            }
+                            let n = u64::from(v)
+                                .checked_sub(inst_base)
+                                .and_then(|k| nodes.get(k as usize).copied())?;
+                            match n {
+                                Node::Add(a, b) => Some(
+                                    eval_const(a, depth + 1, value_base, const_int, inst_base, nodes)?
+                                        .wrapping_add(eval_const(
+                                            b,
+                                            depth + 1,
+                                            value_base,
+                                            const_int,
+                                            inst_base,
+                                            nodes,
+                                        )?),
+                                ),
+                                Node::Sub(a, b) => Some(
+                                    eval_const(a, depth + 1, value_base, const_int, inst_base, nodes)?
+                                        .wrapping_sub(eval_const(
+                                            b,
+                                            depth + 1,
+                                            value_base,
+                                            const_int,
+                                            inst_base,
+                                            nodes,
+                                        )?),
+                                ),
+                                Node::And(a, b) => Some(
+                                    eval_const(a, depth + 1, value_base, const_int, inst_base, nodes)?
+                                        & eval_const(b, depth + 1, value_base, const_int, inst_base, nodes)?,
+                                ),
+                                Node::LShr(a, b) => {
+                                    let s = eval_const(b, depth + 1, value_base, const_int, inst_base, nodes)?;
+                                    (s < 32).then(|| {
+                                        eval_const(a, depth + 1, value_base, const_int, inst_base, nodes)
+                                            .map(|x| x >> s)
+                                    })?
+                                }
+                                _ => None,
+                            }
+                        }
+                        fn eval_table_bytes(
+                            v: u32,
+                            depth: u8,
+                            user_data: &[UserData],
+                            value_base: u64,
+                            const_int: &[Option<u32>],
+                            inst_base: u64,
+                            nodes: &[Node],
+                        ) -> Option<(u8, u32)> {
+                            if depth > 16 {
+                                return None;
+                            }
+                            let n = u64::from(v)
+                                .checked_sub(inst_base)
+                                .and_then(|k| nodes.get(k as usize).copied())?;
+                            match n {
+                                Node::UserDword(ud_idx) => user_data
+                                    .iter()
+                                    .find(|u| u.index == ud_idx && u.root == RootType::Table && u.dword == 0)
+                                    .map(|u| (u.slot, 0)),
+                                Node::Add(a, b) => {
+                                    if let (Some((slot, off)), Some(k)) = (
+                                        eval_table_bytes(a, depth + 1, user_data, value_base, const_int, inst_base, nodes),
+                                        eval_const(b, depth + 1, value_base, const_int, inst_base, nodes),
+                                    ) {
+                                        Some((slot, off.wrapping_add(k)))
+                                    } else if let (Some(k), Some((slot, off))) = (
+                                        eval_const(a, depth + 1, value_base, const_int, inst_base, nodes),
+                                        eval_table_bytes(b, depth + 1, user_data, value_base, const_int, inst_base, nodes),
+                                    ) {
+                                        Some((slot, off.wrapping_add(k)))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                Node::Sub(a, b) => {
+                                    let (slot, off) = eval_table_bytes(
+                                        a,
+                                        depth + 1,
+                                        user_data,
+                                        value_base,
+                                        const_int,
+                                        inst_base,
+                                        nodes,
+                                    )?;
+                                    let k = eval_const(b, depth + 1, value_base, const_int, inst_base, nodes)?;
+                                    Some((slot, off.wrapping_sub(k)))
+                                }
+                                _ => None,
+                            }
+                        }
+                        #[allow(clippy::too_many_arguments)]
+                        fn is_bounded_index(
+                            v: u32,
+                            user_data: &[UserData],
+                            value_base: u64,
+                            const_int: &[Option<u32>],
+                            inst_base: u64,
+                            nodes: &[Node],
+                            phi_args: &[u32],
+                            visiting: &mut Vec<u32>,
+                            seen: &mut Vec<u32>,
+                            leaves: &mut usize,
+                        ) -> bool {
+                            if seen.contains(&v) {
+                                return true;
+                            }
+                            if *leaves > 128 {
+                                return false;
+                            }
+                            if eval_const(v, 0, value_base, const_int, inst_base, nodes).is_some() {
+                                *leaves += 1;
+                                seen.push(v);
+                                return true;
+                            }
+                            let Some(n) = u64::from(v)
+                                .checked_sub(inst_base)
+                                .and_then(|k| nodes.get(k as usize).copied())
+                            else {
+                                return false;
+                            };
+                            let ok = match n {
+                                Node::PairIndex => {
+                                    *leaves += 1;
+                                    true
+                                }
+                                Node::Add(a, b) => {
+                                    let node_a = u64::from(a)
+                                        .checked_sub(inst_base)
+                                        .and_then(|k| nodes.get(k as usize).copied());
+                                    let node_b = u64::from(b)
+                                        .checked_sub(inst_base)
+                                        .and_then(|k| nodes.get(k as usize).copied());
+                                    let is_pair_plus_one = (matches!(node_a, Some(Node::PairIndex))
+                                        && eval_const(b, 0, value_base, const_int, inst_base, nodes) == Some(1))
+                                        || (eval_const(a, 0, value_base, const_int, inst_base, nodes) == Some(1)
+                                            && matches!(node_b, Some(Node::PairIndex)));
+                                    if is_pair_plus_one {
+                                        *leaves += 1;
+                                    }
+                                    is_pair_plus_one
+                                }
+                                Node::UserDword(ud_idx) => {
+                                    let is_root_pair = user_data.iter().any(|u| {
+                                        u.index == ud_idx
+                                            && u.root == RootType::Descriptor
+                                            && matches!(u.dword, ROOT_SRV_VIEW | ROOT_UAV_VIEW)
+                                    });
+                                    if is_root_pair {
+                                        *leaves += 1;
+                                    }
+                                    is_root_pair
+                                }
+                                Node::LShr(addr, shift)
+                                    if eval_const(shift, 0, value_base, const_int, inst_base, nodes) == Some(5) =>
+                                {
+                                    if let Some((_, byte_off)) = eval_table_bytes(
+                                        addr,
+                                        0,
+                                        user_data,
+                                        value_base,
+                                        const_int,
+                                        inst_base,
+                                        nodes,
+                                    ) && (byte_off as i32) >= 0
+                                    {
+                                        *leaves += 1;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                Node::Select(t, f) => {
+                                    is_bounded_index(
+                                        t, user_data, value_base, const_int, inst_base, nodes, phi_args, visiting,
+                                        seen, leaves,
+                                    ) && is_bounded_index(
+                                        f, user_data, value_base, const_int, inst_base, nodes, phi_args, visiting,
+                                        seen, leaves,
+                                    )
+                                }
+                                Node::Phi(start, len) => {
+                                    if len == 0 || visiting.contains(&v) {
+                                        return false;
+                                    }
+                                    visiting.push(v);
+                                    let args = &phi_args[start as usize..start as usize + usize::from(len)];
+                                    let all_ok = args.iter().all(|&arg| {
+                                        is_bounded_index(
+                                            arg, user_data, value_base, const_int, inst_base, nodes, phi_args,
+                                            visiting, seen, leaves,
+                                        )
+                                    });
+                                    visiting.pop();
+                                    all_ok
+                                }
+                                _ => false,
+                            };
+                            if ok {
+                                seen.push(v);
+                            }
+                            ok
+                        }
+
+                        let constant = |v| eval_const(v, 0, value_base, &const_int, inst_base, &nodes);
+                        let skip_null_guard = |v| match node_of(v) {
+                            Some(Node::Select(t, f)) if constant(t) == Some(HEAP_VIEWS - 1) => f,
+                            _ => v,
+                        };
+                        let mut visiting = Vec::new();
+                        let mut seen = Vec::new();
+                        for handle in heap_handles {
+                            let idx_id = skip_null_guard(handle.index);
+                            visiting.clear();
+                            seen.clear();
+                            let mut leaves = 0usize;
+                            if is_bounded_index(
+                                idx_id,
+                                user_data,
+                                value_base,
+                                &const_int,
+                                inst_base,
+                                &nodes,
+                                &phi_args,
+                                &mut visiting,
+                                &mut seen,
+                                &mut leaves,
+                            ) {
+                                continue;
+                            }
+                            if !handle.annotated || handle.unknown_props {
+                                out.unbounded_textures = true;
+                                out.unbounded_buffers = true;
+                                out.unbounded_writes = true;
+                                out.unbounded_texture_writes = true;
+                                out.unbounded_buffer_writes = true;
+                            } else {
+                                out.unbounded_textures |= handle.has_texture;
+                                out.unbounded_buffers |= handle.has_buffer;
+                                out.unbounded_writes |= handle.writes;
+                                out.unbounded_texture_writes |= handle.texture_writes;
+                                out.unbounded_buffer_writes |= handle.buffer_writes;
+                            }
+                        }
+                    }
+                    _ => r.bit = sub_end,
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    if !seen_symtab || defined_func_tys.is_empty() || func_idx != defined_func_tys.len() {
+        return None;
+    }
+    out.unbounded = out.unbounded_textures || out.unbounded_buffers;
+    out.unbounded_writes = out.unbounded_texture_writes || out.unbounded_buffer_writes;
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::bitcode::{Attr, Bin, Term};
+    use crate::emit::shader::Shader;
+
+    /// Builds a minimal valid DXBC-wrapped DXIL compute shader using `Shader` with custom
+    /// `createHandleFromHeap` / `annotateHandle` emissions for classification testing.
+    fn build_cs_with_handles(
+        user_data: &[UserData],
+        emit_handles: impl FnOnce(&mut Shader),
+    ) -> Vec<u8> {
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        s.user_data = user_data.iter().map(|u| u.index + 1).max().unwrap_or(0);
+        emit_handles(&mut s);
+        let b = s.entry;
+        s.m.terminate(b, Term::Ret);
+        s.finish()
+    }
+
+    fn emit_raw_store(s: &mut Shader, h: crate::emit::bitcode::V, val: crate::emit::bitcode::V) {
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let undef = s.m.undef(s.t.i32);
+        let f_undef = s.m.undef(s.t.f32);
+        let mask = s.m.i8(1);
+        let align = s.m.i32(4);
+        let void_t = s.t.void;
+        s.op(
+            b,
+            "rawBufferStore.f32",
+            Attr::NoUnwind,
+            void_t,
+            140,
+            &[h, zero, undef, val, f_undef, f_undef, f_undef, mask, align],
+        );
+    }
+
+    #[test]
+    fn no_heap_handles_is_bounded() {
+        let dxil = build_cs_with_handles(&[], |_| {});
+        let access = classify_heap_access(&dxil, &[]);
+        assert_eq!(access, StageHeapAccess::none());
+        assert!(!access.unbounded && !access.unbounded_textures && !access.unbounded_buffers);
+        assert!(!access.any_unbounded());
+    }
+
+    #[test]
+    fn statically_bounded_texture_and_buffer_handles_are_not_unbounded() {
+        let user_data = vec![UserData {
+            index: 0,
+            slot: 0,
+            root: RootType::Table,
+            dword: 0,
+        }];
+        let dxil = build_cs_with_handles(&user_data, |s| {
+            let b = s.entry;
+            // Fixed constant index 7 as Texture2D SRV (kind 2).
+            let fixed = s.m.i32(7);
+            let h_tex = s.heap_handle(b, fixed, false, false, (2, 0));
+            // Table-relative index (user_data[0] + 32) >> 5 as RawBuffer UAV (kind 11 | 0x1000).
+            let cbv = s.user_data_handle();
+            let zero = s.m.i32(0);
+            let cb_ret = s.t.cbuf_ret;
+            let row = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, cb_ret, 59, &[cbv, zero]);
+            let base = s.m.extract(b, row, 0);
+            let off = s.m.i32(32);
+            let addr = s.m.bin(b, Bin::Add, base, off);
+            let five = s.m.i32(5);
+            let idx = s.m.bin(b, Bin::LShr, addr, five);
+            let h_buf = s.heap_handle(b, idx, false, false, (11 | 0x1000, 0));
+            let undef = s.m.undef(s.t.i32);
+            let res_ret = s.t.res_ret;
+            let tex_ret = s.op(
+                b,
+                "textureLoad.f32",
+                Attr::ReadOnly,
+                res_ret,
+                66,
+                &[h_tex, zero, zero, zero, undef, undef, undef, undef],
+            );
+            let val = s.m.extract(b, tex_ret, 0);
+            emit_raw_store(s, h_buf, val);
+        });
+        let access = classify_heap_access(&dxil, &user_data);
+        assert_eq!(access, StageHeapAccess::none());
+    }
+
+    #[test]
+    fn bindless_texture_only_sets_unbounded_textures_and_not_buffers() {
+        let dxil = build_cs_with_handles(&[], |s| {
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let i32_t = s.t.i32;
+            let tid = s.op(b, "threadId.i32", Attr::ReadNone, i32_t, 93, &[zero]);
+            // Dynamic Texture2D SRV (kind 2) + dynamic Sampler (ignored for resource heap).
+            let h_tex = s.heap_handle(b, tid, false, true, (2, 0));
+            let h_samp = s.heap_handle(b, tid, true, true, (14, 0));
+            // Bounded fixed RawBuffer UAV (kind 11 | 0x1000) to sink the value.
+            let h_out = s.heap_handle(b, zero, false, false, (11 | 0x1000, 0));
+            let fzero = s.m.f32(0);
+            let fundef = s.m.undef(s.t.f32);
+            let iundef = s.m.undef(s.t.i32);
+            let res_ret = s.t.res_ret;
+            let tex_ret = s.op(
+                b,
+                "sampleLevel.f32",
+                Attr::ReadOnly,
+                res_ret,
+                62,
+                &[h_tex, h_samp, fzero, fzero, fundef, fundef, iundef, iundef, iundef, fzero],
+            );
+            let val = s.m.extract(b, tex_ret, 0);
+            emit_raw_store(s, h_out, val);
+        });
+        let access = classify_heap_access(&dxil, &[]);
+        assert!(access.unbounded && access.any_unbounded());
+        assert!(access.unbounded_textures);
+        assert!(!access.unbounded_buffers);
+        assert!(!access.unbounded_writes);
+        assert!(!access.unbounded_texture_writes);
+        assert!(!access.unbounded_buffer_writes);
+    }
+
+    #[test]
+    fn bindless_texture_uav_sets_unbounded_texture_writes_only() {
+        let dxil = build_cs_with_handles(&[], |s| {
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let i32_t = s.t.i32;
+            let tid = s.op(b, "threadId.i32", Attr::ReadNone, i32_t, 93, &[zero]);
+            let h_tex = s.heap_handle(b, tid, false, true, (2 | 0x1000, 0));
+            let fzero = s.m.f32(0);
+            let undef = s.m.undef(s.t.i32);
+            let mask = s.m.i8(15);
+            let void_t = s.t.void;
+            s.op(
+                b,
+                "textureStore.f32",
+                Attr::NoUnwind,
+                void_t,
+                67,
+                &[h_tex, zero, zero, undef, fzero, fzero, fzero, fzero, mask],
+            );
+        });
+        let access = classify_heap_access(&dxil, &[]);
+        assert!(access.unbounded);
+        assert!(access.unbounded_textures);
+        assert!(!access.unbounded_buffers);
+        assert!(access.unbounded_writes);
+        assert!(access.unbounded_texture_writes);
+        assert!(!access.unbounded_buffer_writes);
+    }
+
+    #[test]
+    fn bindless_buffer_srv_and_uav_set_unbounded_buffers_and_not_textures() {
+        for (props, expect_write) in [
+            (11u32, false),          // RawBuffer SRV
+            (11u32 | 0x1000, true),  // RawBuffer UAV
+            (10u32, false),          // TypedBuffer SRV
+            (12u32, false),          // StructuredBuffer SRV
+        ] {
+            let dxil = build_cs_with_handles(&[], |s| {
+                let b = s.entry;
+                let zero = s.m.i32(0);
+                let i32_t = s.t.i32;
+                let tid = s.op(b, "threadId.i32", Attr::ReadNone, i32_t, 93, &[zero]);
+                let h_dyn = s.heap_handle(b, tid, false, true, (props, 0));
+                let h_out = s.heap_handle(b, zero, false, false, (11 | 0x1000, 0));
+                let undef = s.m.undef(s.t.i32);
+                let mask = s.m.i8(1);
+                let align = s.m.i32(4);
+                let res_ret = s.t.res_ret;
+                if expect_write {
+                    let fz = s.m.f32(0);
+                    emit_raw_store(s, h_dyn, fz);
+                } else {
+                    let ret = if props & 0xFF == 10 {
+                        s.op(b, "bufferLoad.f32", Attr::ReadOnly, res_ret, 68, &[h_dyn, zero, undef])
+                    } else {
+                        s.op(
+                            b,
+                            "rawBufferLoad.f32",
+                            Attr::ReadOnly,
+                            res_ret,
+                            139,
+                            &[h_dyn, zero, undef, mask, align],
+                        )
+                    };
+                    let val = s.m.extract(b, ret, 0);
+                    emit_raw_store(s, h_out, val);
+                }
+            });
+            let access = classify_heap_access(&dxil, &[]);
+            assert!(access.unbounded, "props={props:#x}");
+            assert!(!access.unbounded_textures, "props={props:#x}");
+            assert!(access.unbounded_buffers, "props={props:#x}");
+            assert_eq!(access.unbounded_writes, expect_write, "props={props:#x}");
+            assert!(!access.unbounded_texture_writes, "props={props:#x}");
+            assert_eq!(access.unbounded_buffer_writes, expect_write, "props={props:#x}");
+        }
+    }
+
+    #[test]
+    fn unified_heap_bindless_texture_and_buffer_sets_both() {
+        let dxil = build_cs_with_handles(&[], |s| {
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let i32_t = s.t.i32;
+            let tid = s.op(b, "threadId.i32", Attr::ReadNone, i32_t, 93, &[zero]);
+            let h_tex = s.heap_handle(b, tid, false, true, (2, 0));
+            let h_buf = s.heap_handle(b, tid, false, true, (11, 0));
+            let h_out = s.heap_handle(b, zero, false, false, (11 | 0x1000, 0));
+            let undef = s.m.undef(s.t.i32);
+            let mask = s.m.i8(1);
+            let align = s.m.i32(4);
+            let res_ret = s.t.res_ret;
+            let tex_ret = s.op(
+                b,
+                "textureLoad.f32",
+                Attr::ReadOnly,
+                res_ret,
+                66,
+                &[h_tex, zero, zero, zero, undef, undef, undef, undef],
+            );
+            let buf_ret = s.op(
+                b,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                res_ret,
+                139,
+                &[h_buf, zero, undef, mask, align],
+            );
+            let a = s.m.extract(b, tex_ret, 0);
+            let c = s.m.extract(b, buf_ret, 0);
+            emit_raw_store(s, h_out, a);
+            emit_raw_store(s, h_out, c);
+        });
+        let access = classify_heap_access(&dxil, &[]);
+        assert!(access.unbounded);
+        assert!(access.unbounded_textures);
+        assert!(access.unbounded_buffers);
+        assert!(!access.unbounded_writes);
+    }
+
+    #[test]
+    fn unannotated_dynamic_handle_and_malformed_dxil_fall_back_conservatively() {
+        let dxil = build_cs_with_handles(&[], |s| {
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let i32_t = s.t.i32;
+            let tid = s.op(b, "threadId.i32", Attr::ReadNone, i32_t, 93, &[zero]);
+            // Emit raw createHandleFromHeap without annotateHandle.
+            let is_sampler = s.m.bool(false);
+            let non_uniform = s.m.bool(true);
+            let handle_t = s.t.handle;
+            let h_raw = s.op(
+                b,
+                "createHandleFromHeap",
+                Attr::ReadNone,
+                handle_t,
+                218,
+                &[tid, is_sampler, non_uniform],
+            );
+            let fzero = s.m.f32(0);
+            emit_raw_store(s, h_raw, fzero);
+        });
+        assert_eq!(classify_heap_access(&dxil, &[]), StageHeapAccess::conservative());
+        assert_eq!(classify_heap_access(b"not dxbc", &[]), StageHeapAccess::conservative());
+    }
+}

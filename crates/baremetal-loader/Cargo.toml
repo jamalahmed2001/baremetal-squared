@@ -1,0 +1,29 @@
+[package]
+name = "baremetal-loader"
+description = "Runs an Xbox title's original x86-64 image natively inside our process."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+baremetal-core.workspace = true
+baremetal-pe.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+blake3.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+baremetal-platform.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[features]
+# Debugging switches (scheduled stack dumps and the like).
+diagnostics = []
+
+[lints]
+workspace = true

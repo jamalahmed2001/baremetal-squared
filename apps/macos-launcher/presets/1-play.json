@@ -1,0 +1,7 @@
+{
+  "id": "play",
+  "order": 1,
+  "name": "Play",
+  "symbol": "gamecontroller.fill",
+  "summary": "Use the selected build's defaults."
+}

@@ -1,0 +1,75 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*", "xtask"]
+# Fixtures are standalone crates built on demand by integration tests; apps/macos-launcher is
+# the SwiftUI tester launcher, a Swift package.
+exclude = ["tests/fixtures", "apps/macos-launcher"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+# Internal crates
+baremetal-core = { path = "crates/baremetal-core" }
+baremetal-platform = { path = "crates/baremetal-platform" }
+baremetal-pe = { path = "crates/baremetal-pe" }
+baremetal-loader = { path = "crates/baremetal-loader" }
+baremetal-hle = { path = "crates/baremetal-hle" }
+baremetal-gpu = { path = "crates/baremetal-gpu" }
+baremetal-shader = { path = "crates/baremetal-shader" }
+baremetal-formats = { path = "crates/baremetal-formats" }
+baremetal-pipeline = { path = "crates/baremetal-pipeline" }
+baremetal-game = { path = "crates/baremetal-game" }
+baremetal-backend = { path = "crates/baremetal-backend" }
+baremetal-recomp = { path = "crates/baremetal-recomp" }
+baremetal-rt = { path = "crates/baremetal-rt" }
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info", "intel"] }
+
+# External crates
+anyhow = "1.0.104"
+thiserror = "2.0.21"
+clap = { version = "4.6.9", features = ["derive"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.2"
+object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "coff", "archive", "std"] }
+windows-sys = "0.101.0"
+windows = "0.101.0"
+blake3 = "1.8.7"
+memchr = "2.8.3"
+miniz_oxide = "0.9.1"
+walkdir = "2.5.1"
+tempfile = "3.27.0"
+# Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
+opus-pure = "0.2.4"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
+
+[profile.dev.package."*"]
+# Dependencies (hashing, parsing) are hot paths when chewing through
+# gigabytes of game data; keep them fast even in debug builds.
+opt-level = 2
+
+[profile.release]
+debug = "line-tables-only"
+# Whole-program optimisation of the host: about -4 ms per frame on the house
+# scene (#30). Keep panic = "unwind": several paths catch panics.
+lto = "fat"
+codegen-units = 1
+
+# The development build: release code generation plus the `diagnostics`
+# feature (`cargo build --profile diag -p baremetal --features diagnostics`),
+# kept in its own folder so it does not evict the plain release build.
+[profile.diag]
+inherits = "release"

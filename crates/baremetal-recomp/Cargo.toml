@@ -1,0 +1,20 @@
+[package]
+name = "baremetal-recomp"
+description = "Static x86-64 to ARM64 recompiler: code discovery, analysis and a C-emitting lifter."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+baremetal-core.workspace = true
+baremetal-pe.workspace = true
+iced-x86.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+iced-x86 = { workspace = true, features = ["code_asm", "op_code_info", "instr_info"] }
+
+[lints]
+workspace = true

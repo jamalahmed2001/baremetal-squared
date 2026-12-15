@@ -1,0 +1,277 @@
+//! When to show a generated picture between two real ones (MetalFX frame interpolation at
+//! present, #153): pure pacing and state, no Metal calls.
+//!
+//! Each real frame the title presents is fed in with the time it is presented and what its
+//! picture is ([`PresentPair::real_frame`]). The answer ([`Step`]) says whether to keep the
+//! picture only (the first one, or one of a new size or format: there is nothing to interpolate
+//! from), or to encode the interpolation, with or without dropping MetalFX's history, and whether
+//! the result is a real midpoint that can be shown. A shown one goes on screen at once and the
+//! real picture half an interval later, so presents come at an even pace; half an interval is
+//! half the median of the last few gaps between real frames.
+//!
+//! The history is dropped after a gap over [`STALL`] (loading, a pause), on a change of size or
+//! format, and when the caller says so ([`PresentPair::reset`]: a camera cut). After a drop the
+//! first [`WARM_UP`] encodes return the current picture unchanged (measured in
+//! `metalfx_interpolate_tests`), so they are encoded but not ready.
+
+use std::time::{Duration, Instant};
+
+/// A gap between real frames longer than this is a stall, not a frame time: it is not halved and
+/// the history is dropped.
+pub const STALL: Duration = Duration::from_millis(250);
+
+/// Encodes after a reset that return the current picture rather than a midpoint.
+pub const WARM_UP: u32 = 2;
+
+/// The mean luminance difference (0 to 1, on a 32 by 18 grid, [`crate::present_cut`]) above
+/// which two pictures are a hard cut: no midpoint is shown between them. On high-contrast blobs a
+/// pan of 48 pixels at 1080p measured 0.05 and one of 96 pixels 0.10; another scene 0.35
+/// (`present_cut_tests`). In the title's intro, frames 0.12 to 0.14 apart showed double images
+/// at about 8 real fps; in the world the difference stays near 0.02 (#153).
+pub const CUT: f32 = 0.10;
+
+/// Whether a difference of the cut metric is a hard cut; an unknown (NaN) one is not.
+pub fn is_cut(diff: f32) -> bool {
+    diff > CUT
+}
+
+/// How many of the last gaps the pace looks at.
+const GAPS: usize = 4;
+
+/// `BAREMETAL_PRESENT_INTERPOLATION`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Present as before.
+    Off,
+    /// Encode the interpolation each frame, present as before, and count.
+    Check,
+    /// Show the generated picture, then the real one.
+    On,
+}
+
+impl Mode {
+    /// Unset, empty, `off` or `0` is off; `check`; `on` or `1`.
+    pub fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value.map(str::trim) {
+            None | Some("" | "off" | "0") => Ok(Self::Off),
+            Some("check") => Ok(Self::Check),
+            Some("on" | "1") => Ok(Self::On),
+            Some(other) => Err(format!("{other:?} is not off, check or on")),
+        }
+    }
+}
+
+/// What a real frame shows, as far as the interpolator cares: a change drops the history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Picture {
+    pub size: [usize; 2],
+    /// The pixel format, as a number (Metal's).
+    pub format: usize,
+}
+
+/// The gaps between the last real frames.
+#[derive(Default)]
+pub struct Pace {
+    last: Option<Instant>,
+    /// Oldest first, at most [`GAPS`], none over [`STALL`].
+    gaps: Vec<Duration>,
+}
+
+impl Pace {
+    /// A real frame at `now`: the gap since the one before, if there was one. A gap over
+    /// [`STALL`] is returned but not kept, and the kept ones are dropped.
+    pub fn note(&mut self, now: Instant) -> Option<Duration> {
+        let gap = self
+            .last
+            .replace(now)
+            .map(|last| now.saturating_duration_since(last))?;
+        if gap > STALL {
+            self.gaps.clear();
+        } else {
+            if self.gaps.len() == GAPS {
+                self.gaps.remove(0);
+            }
+            self.gaps.push(gap);
+        }
+        Some(gap)
+    }
+
+    /// Half the median of the kept gaps, once there are two.
+    pub fn half_interval(&self) -> Option<Duration> {
+        if self.gaps.len() < 2 {
+            return None;
+        }
+        let mut sorted = self.gaps.clone();
+        sorted.sort_unstable();
+        let n = sorted.len();
+        let median = if n % 2 == 1 {
+            sorted[n / 2]
+        } else {
+            (sorted[n / 2 - 1] + sorted[n / 2]) / 2
+        };
+        Some(median / 2)
+    }
+
+    /// Forget the kept gaps; the time of the last frame stays.
+    pub fn clear(&mut self) {
+        self.gaps.clear();
+    }
+}
+
+/// What to do with a real frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// The mode is off: present as before.
+    Off,
+    /// Keep this picture as the previous one; encode nothing.
+    Keep,
+    /// Encode the picture between the previous one and this one, then keep this one.
+    Encode {
+        /// Drop MetalFX's history first.
+        reset: bool,
+        /// The time between the two pictures (for MetalFX), at most [`STALL`].
+        delta: Duration,
+        /// A real midpoint: show it now and the real picture this much later. `None` in the
+        /// warm-up and while there is no pace.
+        ready: Option<Duration>,
+    },
+}
+
+/// What happened so far, for the periodic log line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counters {
+    /// Real frames fed in (mode not off).
+    pub real: u64,
+    pub encodes: u64,
+    /// Encodes that were real midpoints with a pace.
+    pub ready: u64,
+    /// Generated pictures put on screen.
+    pub shown: u64,
+    /// History drops: first picture, size or format change, stall, cut.
+    pub resets: u64,
+    /// Hard cuts found in the pictures ([`PresentPair::cut`]).
+    pub cuts: u64,
+    pub stalls: u64,
+    /// Encodes in the warm-up after a reset.
+    pub warm_up: u64,
+    /// Warm encodes not ready because there was no pace.
+    pub skipped_pace: u64,
+    /// Ready pictures not shown because a second drawable was not there.
+    pub skipped_no_drawable: u64,
+    /// Shown pairs whose real picture the drawable worker presented (no second drawable at the
+    /// present).
+    pub deferred: u64,
+    /// Frames the interpolator could not be made or encoded for.
+    pub failed: u64,
+}
+
+/// The pacing and history state of one surface.
+pub struct PresentPair {
+    mode: Mode,
+    pace: Pace,
+    picture: Option<Picture>,
+    /// Encodes since the last reset (the reset one is 1).
+    since_reset: u32,
+    reset_next: bool,
+    pub counters: Counters,
+}
+
+impl PresentPair {
+    pub fn new(mode: Mode) -> Self {
+        Self {
+            mode,
+            pace: Pace::default(),
+            picture: None,
+            since_reset: 0,
+            reset_next: true,
+            counters: Counters::default(),
+        }
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// A real frame showing `picture` is presented at `now`.
+    pub fn real_frame(&mut self, now: Instant, picture: Picture) -> Step {
+        if self.mode == Mode::Off {
+            return Step::Off;
+        }
+        let c = &mut self.counters;
+        c.real += 1;
+        let gap = self.pace.note(now);
+        if self.picture.replace(picture) != Some(picture) {
+            c.resets += 1;
+            self.reset_next = true;
+            return Step::Keep;
+        }
+        let gap = gap.unwrap_or_default();
+        if gap > STALL {
+            c.stalls += 1;
+            c.resets += 1;
+            self.reset_next = true;
+        }
+        let reset = std::mem::take(&mut self.reset_next);
+        self.since_reset = if reset {
+            1
+        } else {
+            self.since_reset.saturating_add(1)
+        };
+        c.encodes += 1;
+        let ready = if self.since_reset <= WARM_UP {
+            c.warm_up += 1;
+            None
+        } else {
+            let half = self.pace.half_interval();
+            match half {
+                Some(_) => c.ready += 1,
+                None => c.skipped_pace += 1,
+            }
+            half
+        };
+        Step::Encode {
+            reset,
+            delta: gap.min(STALL),
+            ready,
+        }
+    }
+
+    /// Drop the history at the next frame (a camera cut, a menu, a refused encode).
+    pub fn reset(&mut self) {
+        if !self.reset_next {
+            self.counters.resets += 1;
+        }
+        self.reset_next = true;
+    }
+
+    /// The last two pictures were a hard cut (found by the GPU a frame late; that frame showed
+    /// the real picture twice): drop the history at the next frame.
+    pub fn cut(&mut self) {
+        self.counters.cuts += 1;
+        self.reset();
+    }
+
+    /// A ready picture was put on screen.
+    pub fn shown(&mut self) {
+        self.counters.shown += 1;
+    }
+
+    /// A shown pair's real picture went to the drawable worker.
+    pub fn deferred(&mut self) {
+        self.counters.deferred += 1;
+    }
+
+    /// A ready picture was not shown: no second drawable.
+    pub fn no_drawable(&mut self) {
+        self.counters.skipped_no_drawable += 1;
+    }
+
+    /// The interpolator could not be made, or refused the frame.
+    pub fn failed(&mut self) {
+        self.counters.failed += 1;
+    }
+}
+
+#[cfg(test)]
+#[path = "present_pair_tests.rs"]
+mod tests;

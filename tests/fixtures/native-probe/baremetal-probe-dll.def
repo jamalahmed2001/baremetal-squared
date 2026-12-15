@@ -1,0 +1,16 @@
+LIBRARY baremetal-probe-dll.dll
+EXPORTS
+DllProbeState
+DllProbeAdd
+DllProbeTls
+DllProbeThreadAttaches
+DllProbeTlsThreadAttaches
+DllProbeThrow
+DllProbeFinallyRuns
+DllProbeCatchInside
+DllProbeCall
+SetError=KERNEL32.SetLastError
+AddAlias=baremetal-probe-dll.DllProbeAdd
+Loop=baremetal-probe-dll.Loop
+Missing=KERNEL32.NoSuchBaremetalFunction
+Initialize=xgameruntime.XGameRuntimeInitialize

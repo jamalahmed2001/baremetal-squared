@@ -1,0 +1,11 @@
+{
+  "id": "debug",
+  "order": 5,
+  "name": "Debug / tester",
+  "symbol": "ladybug.fill",
+  "summary": "Muted, statistics overlay, frame time breakdown in the log, a window screenshot every 15 s.",
+  "quick": { "quality": "performance", "warmup": "smooth", "mute": true, "hud": true },
+  "switches": { "BAREMETAL_TRACE_FRAME_TIME": "1" },
+  "captureEvery": 15,
+  "showQuickSettings": true
+}

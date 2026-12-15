@@ -1,0 +1,6 @@
+LIBRARY baremetal-probe-host.dll
+EXPORTS
+ProbeSum8
+ProbeScale
+ProbeCall
+ProbeNotImplemented

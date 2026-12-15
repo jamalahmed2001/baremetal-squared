@@ -1,0 +1,22 @@
+[package]
+name = "baremetal-rt"
+description = "Native arm64 host for statically recompiled title code: maps the image, binds imports to Rust functions, runs exports."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+baremetal-recomp.workspace = true
+baremetal-pe.workspace = true
+anyhow.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+baremetal-core.workspace = true
+baremetal-hle.workspace = true
+baremetal-loader.workspace = true
+baremetal-platform.workspace = true

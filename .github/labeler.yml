@@ -1,0 +1,73 @@
+# Area labels for pull requests, by the paths they change (actions/labeler v5+ format).
+# Used by .github/workflows/labeler.yml. Labels are only added, never removed.
+
+shader:
+  - changed-files:
+      - any-glob-to-any-file: crates/baremetal-shader/**
+
+hle:
+  - changed-files:
+      - any-glob-to-any-file:
+          - crates/baremetal-hle/**
+          - crates/baremetal-loader/**
+          - crates/baremetal-pe/**
+
+gpu-host:
+  - changed-files:
+      - any-glob-to-any-file:
+          - crates/baremetal-gpu/**
+          - crates/baremetal-backend/**
+
+metal:
+  - changed-files:
+      - any-glob-to-any-file: crates/baremetal-metal/**
+
+loading:
+  - changed-files:
+      - any-glob-to-any-file: crates/baremetal-pipeline/**
+
+textures:
+  - changed-files:
+      - any-glob-to-any-file:
+          - crates/baremetal-formats/src/texture*
+          - crates/baremetal-formats/src/bcpack*
+
+memory:
+  - changed-files:
+      - any-glob-to-any-file:
+          - crates/baremetal-platform/src/mem.rs
+          - crates/baremetal-hle/src/modules/xmem*
+
+audio:
+  - changed-files:
+      - any-glob-to-any-file:
+          - crates/baremetal-hle/src/modules/audio.rs
+          - crates/baremetal-hle/src/modules/audio/**
+          - crates/baremetal-hle/src/modules/apu.rs
+          - crates/baremetal-hle/src/modules/dsp.rs
+          - crates/baremetal-formats/src/xma*
+          - crates/baremetal-formats/src/xma/**
+
+input:
+  - changed-files:
+      - any-glob-to-any-file: crates/baremetal-hle/src/modules/gameinput*
+
+rt:
+  - changed-files:
+      - any-glob-to-any-file:
+          - crates/baremetal-rt/**
+          - crates/baremetal-recomp/**
+
+tooling:
+  - changed-files:
+      - any-glob-to-any-file:
+          - tools/**
+          - xtask/**
+          - .github/**
+          - .githooks/**
+
+documentation:
+  - changed-files:
+      - any-glob-to-any-file:
+          - docs/**
+          - '*.md'

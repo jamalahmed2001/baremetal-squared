@@ -1,0 +1,37 @@
+[package]
+name = "baremetal-hle"
+description = "Our implementation of the Xbox system API surface the title imports."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+baremetal-core.workspace = true
+baremetal-gpu.workspace = true
+baremetal-loader.workspace = true
+baremetal-pe.workspace = true
+baremetal-formats.workspace = true
+opus-pure.workspace = true
+miniz_oxide.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+baremetal-platform.workspace = true
+libc = "0.2"
+
+# The arm64 host runs the recompiled title through the runtime.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+baremetal-rt.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[features]
+# Debugging switches (scripted keys and the like).
+diagnostics = ["baremetal-gpu/diagnostics", "baremetal-loader/diagnostics"]
+
+[lints]
+workspace = true

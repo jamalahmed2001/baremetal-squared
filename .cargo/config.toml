@@ -1,0 +1,12 @@
+[alias]
+xtask = "run --quiet --package xtask --"
+
+# macOS cross build for running under Wine (see docs/macos.md).
+[target.x86_64-pc-windows-gnullvm]
+linker = "tools/macos/gnullvm-cc.sh"
+
+# Tests run one at a time unless told otherwise (#20): with libtest's default thread count,
+# `cargo test -p baremetal-gpu` hung a 16 GB M1 Pro's GPU within a second and the Mac panicked.
+# `RUST_TEST_THREADS` in the environment, or `-- --test-threads=N`, overrides this.
+[env]
+RUST_TEST_THREADS = { value = "1", force = false }

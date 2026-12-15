@@ -1,0 +1,36 @@
+name: Bug
+description: Something in the code, the build or the scripts is wrong, with a command that shows it.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A bug needs a command that shows it: a `tools/macos/bench.sh` scene or a failing test. Until the three bench scenes ship (M0), a `tools/macos/run-native.sh` command plus the `tools/macos/run-summary.sh` output of its log is accepted. Never attach or link game files, and do not post screenshots of the game. No repro yet? Comment on an existing issue, or use the tester report.
+  - type: textarea
+    id: what
+    attributes:
+      label: What went wrong
+      description: What you expected and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Repro command
+      description: The exact command: `BENCH_PROFILES=<dir> tools/macos/bench.sh <scene> <game folder>`, a `tools/macos/run-native.sh` command (and the `run-summary.sh` output below), or a failing test (`cargo test ...`).
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Mac, macOS version and commit
+      placeholder: "M1, 16 GB, macOS 15.5, commit abc1234"
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: The tail of the output of the repro command.
+      render: text

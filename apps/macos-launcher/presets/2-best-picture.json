@@ -1,0 +1,15 @@
+{
+  "id": "best-picture",
+  "order": 2,
+  "name": "Best picture",
+  "symbol": "sparkles",
+  "summary": "Today's best picture, the switch set the README's step 3 names: stream pipelines, residency sets, 720p.",
+  "console": "series-s",
+  "quick": { "quality": "performance", "warmup": "smooth", "mute": false },
+  "switches": {
+    "BAREMETAL_CONSOLE_PIPELINES": "0",
+    "BAREMETAL_METAL_RESIDENCY_SETS": "1",
+    "BAREMETAL_TEXTURE_DROP_TOP_MIP": "1",
+    "BAREMETAL_UPSCALER": "6"
+  }
+}
