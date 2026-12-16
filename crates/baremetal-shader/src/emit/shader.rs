@@ -684,7 +684,11 @@ impl Shader {
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
-        let opt_passes = crate::emit::bitcode_opt_passes();
+        let opt_passes = crate::emit::bitcode_opt_passes_for_stage(if self.pixel {
+            crate::HwStage::Ps
+        } else {
+            crate::HwStage::Cs
+        });
         if opt_passes != 0 {
             if opt_passes == super::bitcode::opt::RT_DIET {
                 let _ = self.m.rt_diet();

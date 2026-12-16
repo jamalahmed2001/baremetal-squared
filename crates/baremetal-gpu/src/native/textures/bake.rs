@@ -1483,6 +1483,91 @@ pub(in crate::native) fn parallel_sync_named_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_PARALLEL_SYNC_NAMED").as_deref() != Ok("0"))
 }
 
+#[inline]
+fn native_list_scan_cmd_count<B: PresentBackend + DescriptorBackend>(list: &NativeList<B>) -> usize {
+    if list.heap_draw_cmds_synced == list.cmds.len() {
+        list.heap_draw_cmds.len()
+    } else {
+        list.cmds.len()
+    }
+}
+
+fn warm_native_list_readable<B: PresentBackend + DescriptorBackend>(
+    title: &Title<B>,
+    list: &NativeList<B>,
+    cache: &mut HashMap<u64, bool>,
+) {
+    let mut note = |heap: &Rc<NativeHeap<B>>| {
+        cache
+            .entry(heap.start)
+            .or_insert_with(|| title.host.records_readable_heap(heap));
+    };
+    for cmd in &list.cmds {
+        match cmd {
+            Cmd::Draw {
+                heaps: (Some(h), _),
+                root,
+                ..
+            }
+            | Cmd::Dispatch {
+                heaps: (Some(h), _),
+                root,
+                ..
+            } => {
+                note(h);
+                for r in root.iter().flatten() {
+                    if let Root::Table(th, _) = r {
+                        note(th);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn push_native_list_scan_chunks<B: PresentBackend + DescriptorBackend>(
+    list: &NativeList<B>,
+    chunk_size: usize,
+    out: &mut Vec<KeepListScanChunk<B>>,
+) {
+    if list.heap_draw_cmds_synced == list.cmds.len() {
+        let n = list.heap_draw_cmds.len();
+        if n == 0 {
+            return;
+        }
+        let mut start = 0;
+        while start < n {
+            let end = (start + chunk_size).min(n);
+            out.push(KeepListScanChunk::Slice {
+                list: list as *const NativeList<B>,
+                start,
+                end,
+            });
+            start = end;
+        }
+    } else if !list.cmds.is_empty() {
+        out.push(KeepListScanChunk::Whole(list as *const NativeList<B>));
+    }
+}
+
+enum KeepListScanChunk<B: PresentBackend + DescriptorBackend> {
+    Slice {
+        list: *const NativeList<B>,
+        start: usize,
+        end: usize,
+    },
+    Whole(*const NativeList<B>),
+}
+// SAFETY: chunks claimed once; list refs stay live until helpers::run joins + merge.
+unsafe impl<B: PresentBackend + DescriptorBackend> Sync for KeepListScanChunk<B> {}
+impl<B: PresentBackend + DescriptorBackend> Clone for KeepListScanChunk<B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<B: PresentBackend + DescriptorBackend> Copy for KeepListScanChunk<B> {}
+
 /// `fp` with a scan's dependencies besides its buffers folded in (`BAREMETAL_BAKE_RESCAN_AGE`).
 fn deps_fp<B: PresentBackend + DescriptorBackend>(fp: u64, deps: &HeldDeps<B>) -> u64 {
     let fp = deps.records.iter().fold(fp, |h, (heap, at, end, hash)| {
@@ -3977,7 +4062,6 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// Takes the 6-slot parallel list-scan worker pool (matches SYNC_THREADS; creates on first use).
-    #[cfg(target_os = "macos")]
     pub(crate) fn take_bake_scan_workers(&mut self, fast: bool) -> Box<[HeapDrawScan<B>; 6]> {
         let memory = self.host.memory();
         match self.bake_scan_workers.take() {
@@ -3987,7 +4071,6 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
     }
 
     /// Returns workers after merge; clears in place so the next submit reuses capacity.
-    #[cfg(target_os = "macos")]
     pub(crate) fn put_bake_scan_workers(&mut self, mut workers: Box<[HeapDrawScan<B>; 6]>) {
         let memory = self.host.memory();
         for w in workers.iter_mut() {
@@ -4068,6 +4151,9 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
                         tracing::debug!("BAREMETAL_BAKE_SCAN_FAST=verify: transient concurrent mutation during scan");
                     }
                 }
+            } else if fast_mode == FastMode::On && parallel_sync_named_enabled() {
+                let collected: Vec<&NativeList<B>> = lists.collect();
+                self.visit_lists_heap_draws(&collected, &mut scan);
             } else {
                 for list in lists {
                     scan.visit_native_list(self, list);
@@ -4076,6 +4162,115 @@ impl<B: PresentBackend + DescriptorBackend> Title<B> {
         }
         self.scan_held(&mut scan);
         self.finish_heap_draw_scan(scan);
+    }
+
+    /// Scans `lists` into `scan`; ≥128 cmds → 6-way `bake_scan_workers` + shared table dedup.
+    fn visit_lists_heap_draws(&mut self, lists: &[&NativeList<B>], scan: &mut HeapDrawScan<B>) {
+        const PARALLEL_MIN_CMDS: usize = 128;
+        const SLOTS: usize = 6;
+
+        let total_cmds: usize = lists.iter().map(|l| native_list_scan_cmd_count(l)).sum();
+        if total_cmds < PARALLEL_MIN_CMDS {
+            for &list in lists {
+                scan.visit_native_list(self, list);
+            }
+            return;
+        }
+
+        let chunk_size = total_cmds.div_ceil(SLOTS).clamp(8, 128);
+        let mut work_items: Vec<KeepListScanChunk<B>> =
+            Vec::with_capacity(total_cmds.div_ceil(chunk_size).saturating_add(lists.len()));
+        for &list in lists {
+            push_native_list_scan_chunks(list, chunk_size, &mut work_items);
+        }
+        if work_items.is_empty() {
+            return;
+        }
+
+        self.host.begin_mirror_scope();
+        let mut readable = HashMap::default();
+        for &list in lists {
+            warm_native_list_readable(self, list, &mut readable);
+        }
+
+        let resources_lock = std::sync::Mutex::new(());
+        let shared_tables = SharedTableScanDedup::default();
+        let fast = scan.fast;
+        let memory = self.host.memory();
+        let mut workers = self.take_bake_scan_workers(fast);
+        let readable_ptr = &readable as *const _;
+        let lock_ptr = &resources_lock as *const std::sync::Mutex<()>;
+        let tables_ptr = &shared_tables as *const SharedTableScanDedup;
+        for w in workers.iter_mut() {
+            w.prepare_worker_reuse(memory.clone(), fast, readable_ptr, lock_ptr, tables_ptr);
+        }
+
+        use std::cell::UnsafeCell;
+        let outs: [UnsafeCell<HeapDrawScan<B>>; SLOTS] = (*workers).map(UnsafeCell::new);
+        struct Outs<B: PresentBackend + DescriptorBackend>(*const [UnsafeCell<HeapDrawScan<B>>; SLOTS]);
+        // SAFETY: each slot claimed once; pointee lives until after join + merge.
+        unsafe impl<B: PresentBackend + DescriptorBackend> Sync for Outs<B> {}
+        struct Ctx<B: PresentBackend + DescriptorBackend> {
+            title: *const Title<B>,
+            work: *const [KeepListScanChunk<B>],
+        }
+        // SAFETY: TITLE held; lists immutable for the duration of helpers::run.
+        unsafe impl<B: PresentBackend + DescriptorBackend> Sync for Ctx<B> {}
+
+        let outs_ptr = Outs(&outs);
+        let ctx = Ctx {
+            title: self as *const Title<B>,
+            work: work_items.as_slice() as *const [KeepListScanChunk<B>],
+        };
+        let next_item = AtomicUsize::new(0);
+        let next_slot = AtomicUsize::new(0);
+        let work = || {
+            let slot = next_slot.fetch_add(1, Ordering::Relaxed);
+            if slot >= SLOTS {
+                return;
+            }
+            let (outs_ref, ctx_ref) = (&outs_ptr, &ctx);
+            // SAFETY: slot claimed once; outs/ctx live until join.
+            let (local, title, items) = unsafe {
+                (
+                    &mut *(*outs_ref.0)[slot].get(),
+                    &*ctx_ref.title,
+                    &*ctx_ref.work,
+                )
+            };
+            loop {
+                let i = next_item.fetch_add(1, Ordering::Relaxed);
+                let Some(chunk) = items.get(i) else { break };
+                match *chunk {
+                    KeepListScanChunk::Slice { list, start, end } => {
+                        // SAFETY: list outlives helpers::run (caller holds refs).
+                        let list = unsafe { &*list };
+                        local.visit_native_list_cmd_indices(
+                            title,
+                            list,
+                            &list.heap_draw_cmds[start..end],
+                        );
+                    }
+                    KeepListScanChunk::Whole(list) => {
+                        // SAFETY: list outlives helpers::run (caller holds refs).
+                        local.visit_native_list(title, unsafe { &*list });
+                    }
+                }
+            }
+        };
+        if !super::helpers::run(&work) {
+            for _ in 0..SLOTS {
+                work();
+            }
+        }
+        let mut reused = outs.map(|cell| cell.into_inner());
+        for w in reused.iter_mut() {
+            scan.merge_from(w);
+        }
+        self.put_bake_scan_workers(Box::new(reused));
+        drop(shared_tables);
+        drop(resources_lock);
+        drop(work_items);
     }
 
     /// Submission-sync pass accepting pre-deduplicated recording-time [`BindlessHints`] so callers
@@ -6731,6 +6926,112 @@ mod tests {
         let got = fallback.found_sorted_by_work();
         let has_23 = got[1].iter().any(|(_, ix)| ix.contains(&23));
         assert!(has_23, "desynced direct push must fall back and scan the new dispatch: {got:?}");
+
+        drop((pool_mem, records));
+    }
+
+    /// Parallel `visit_lists_heap_draws` (multi-list and single ≥128) must match serial finds.
+    #[test]
+    fn parallel_keep_heap_draw_sources_matches_serial_multi_and_single_large() {
+        use crate::native::host::mirror_tests::Recording;
+        use crate::native::list::{ComputePso, NativeList};
+        use crate::native::memory::PoolObserver as _;
+        use baremetal_backend::resources::HeapKind;
+
+        if !parallel_sync_named_enabled() {
+            return;
+        }
+
+        let mem = std::sync::Arc::new(PoolTable::default());
+        let mut title = Title::new(Recording::default(), mem.clone());
+        let mut pool_mem = vec![0u32; 65536 / 4];
+        pool_mem[0] = 7;
+        pool_mem[1] = 19;
+        pool_mem[2] = 23;
+        let pool = crate::native::memory::PoolInfo {
+            id: 1,
+            base: pool_mem.as_mut_ptr() as usize,
+            len: 65536,
+            memory_entry: None,
+        };
+        mem.mapped(0x7100_0000, 65536, &pool, 0);
+
+        let mut records = vec![0u32; 64 * 8];
+        let start = records.as_mut_ptr() as u64;
+        let heap = title.host.heap(HeapKind::Resource, start, 64).unwrap();
+        crate::descriptor::record(start, crate::descriptor::View::Constant(0x7100_0000, 256));
+
+        let heap_b = Binding {
+            heap: true,
+            name: "parallel_keep".into(),
+            table_entries: vec![(0, 1)],
+            bake_buf_masks: Some({
+                let mut m = [0u64; 16];
+                m[0] = 1;
+                m
+            }),
+            ..Binding::default()
+        };
+        let pso = Rc::new(ComputePso {
+            pso: (),
+            threads: [64, 1, 1],
+            binding: Some(heap_b),
+        });
+
+        let make_list = |n: usize, idx_base: u32| {
+            let mut list = NativeList::<Recording>::default();
+            list.set_heaps(Some(&heap), None);
+            list.set_compute_pipeline(&pso);
+            list.set_compute_root_table(0, &heap, 0);
+            for i in 0..n {
+                list.set_compute_root_constants(1, &[idx_base.wrapping_add(i as u32) % 64]);
+                list.dispatch(1, 1, 1).unwrap();
+            }
+            assert_eq!(list.heap_draw_cmds_synced, list.cmds.len());
+            list
+        };
+
+        let assert_parallel_matches = |title: &mut Title<Recording>, lists: &[&NativeList<Recording>]| {
+            let total: usize = lists.iter().map(|l| native_list_scan_cmd_count(l)).sum();
+            assert!(
+                total >= 128,
+                "fixture needs ≥128 scan cmds for parallel path, got {total}"
+            );
+            let mut serial = HeapDrawScan::<Recording>::new_fast(mem.clone(), true);
+            for &list in lists {
+                serial.visit_native_list(title, list);
+            }
+            let expected = serial.found_sorted_by_work();
+            assert!(
+                !expected[0].is_empty() || !expected[1].is_empty(),
+                "fixture must discover at least one heap index"
+            );
+
+            for _ in 0..3 {
+                let mut parallel = HeapDrawScan::<Recording>::new_fast(mem.clone(), true);
+                title.visit_lists_heap_draws(lists, &mut parallel);
+                assert_eq!(
+                    parallel.found_sorted_by_work(),
+                    expected,
+                    "parallel keep scan must match serial visit_native_list"
+                );
+            }
+        };
+
+        // Multi-list: 4×36 synced heap draws (≥128 across lists).
+        let multi: [NativeList<Recording>; 4] = [
+            make_list(36, 0),
+            make_list(36, 1),
+            make_list(36, 2),
+            make_list(36, 3),
+        ];
+        let multi_refs: [&NativeList<Recording>; 4] = [&multi[0], &multi[1], &multi[2], &multi[3]];
+        assert_parallel_matches(&mut title, &multi_refs);
+
+        // Single large list ≥128 cmds chunked across workers.
+        let large = make_list(160, 5);
+        assert!(native_list_scan_cmd_count(&large) >= 128);
+        assert_parallel_matches(&mut title, &[&large]);
 
         drop((pool_mem, records));
     }

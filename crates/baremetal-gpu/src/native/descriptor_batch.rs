@@ -151,13 +151,19 @@ impl Check {
 
     #[inline]
     fn try_fast_skip_sync_tables<B: DescriptorBackend>(
-        &self,
+        &mut self,
         host: &NativeHost<B>,
         root: &[Option<Root<B>>],
         binding: Option<&Binding>,
     ) -> bool {
+        let Some(batch_deps) = self.batch_deps else {
+            return false;
+        };
+        let cur_deps = host.batch_dependencies();
+        // spans_made-only bumps cannot invalidate already-clean heaps; memory/resources/inv still fail closed.
         if self.dependencies.is_some()
-            || self.batch_deps != Some(host.batch_dependencies())
+            || clean_mark_deps(batch_deps, cur_deps).is_none()
+            || cur_deps.spans < batch_deps.spans
             || self.batch_inv != host.clean_tables.invalidations()
             || super::super::descriptor_trace::on()
             || super::heap_set_trace().is_some()
@@ -175,13 +181,20 @@ impl Check {
                 return false;
             }
             let identity = Rc::as_ptr(h).cast::<()>();
-            let Some(ch) = self.clean_heaps.iter().find(|ch| ch.identity == identity) else {
-                return false;
-            };
             let span = NativeHost::table_span(h, slot, *at, binding);
             if span.is_empty() {
                 continue;
             }
+            let table = (h.start, identity, span.start, span.end);
+            // O(1) MRU: batch_deps survives spans-only bumps; cur_deps covers remirror fallthrough notes.
+            if self.is_mru_clean(table, batch_deps) || self.is_mru_clean(table, cur_deps) {
+                skipped_tables += 1;
+                skipped_entries += (span.end - span.start) as u64;
+                continue;
+            }
+            let Some(ch) = self.clean_heaps.iter().find(|ch| ch.identity == identity) else {
+                return false;
+            };
             // Contained in one sorted non-overlapping merged range.
             let mi = ch.merged.partition_point(|r| r.end <= span.start);
             let Some(cov) = ch.merged.get(mi) else {
@@ -200,6 +213,7 @@ impl Check {
             if ch.ordered.get(oi).is_some_and(|&i| i < span.end) {
                 return false;
             }
+            self.note_clean(table, batch_deps);
             skipped_tables += 1;
             skipped_entries += (span.end - span.start) as u64;
         }
@@ -1921,7 +1935,7 @@ mod tests {
         let _scope = host.clean_tables.begin(true);
         let deps = host.batch_dependencies();
         // Same heap: span 0..16 clean, span 32..48 has a blocked slot — classic GTA VI case.
-        let check = seed_clean_heap_check(
+        let mut check = seed_clean_heap_check(
             &heap,
             deps,
             host.clean_tables.invalidations(),
@@ -1939,6 +1953,76 @@ mod tests {
             !check.try_fast_skip_sync_tables(&host, &blocked_root, None),
             "span overlapping blocked must fall through"
         );
+        let _ = slots;
+    }
+
+    #[test]
+    fn try_fast_skip_survives_spans_made_only_bump() {
+        use super::mirror_tests::Recording;
+        use crate::native::memory::{PoolInfo, PoolObserver};
+
+        let host = NativeHost::new(Recording::default());
+        host.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        let mut slots = [0u32; 8 * 32];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, 32)
+            .unwrap();
+        let _scope = host.clean_tables.begin(true);
+        let deps = host.batch_dependencies();
+        let inv = host.clean_tables.invalidations();
+        let mut check = seed_clean_heap_check(&heap, deps, inv, vec![0..16], vec![], vec![]);
+        let root = [Some(Root::Table(heap.clone(), 0))];
+        assert!(check.try_fast_skip_sync_tables(&host, &root, None));
+
+        // spans_made-only (new span buffer): still fast-skip.
+        host.spans_made.set(host.spans_made.get() + 1);
+        assert_ne!(host.batch_dependencies(), deps);
+        assert_eq!(host.batch_dependencies().memory, deps.memory);
+        assert_eq!(host.batch_dependencies().resources, deps.resources);
+        assert!(
+            check.try_fast_skip_sync_tables(&host, &root, None),
+            "spans_made-only bump must not force remirror"
+        );
+        // MRU: second call with the same root stays a fast skip.
+        assert!(check.try_fast_skip_sync_tables(&host, &root, None));
+
+        // resources_epoch advance: fail closed.
+        host.resources_epoch
+            .set(host.resources_epoch.get().wrapping_add(1));
+        assert!(!check.try_fast_skip_sync_tables(&host, &root, None));
+        check.batch_deps = Some(host.batch_dependencies());
+        assert!(check.try_fast_skip_sync_tables(&host, &root, None));
+
+        // memory.generation advance: fail closed.
+        host.memory.mapped(
+            0x7001_0000,
+            65536,
+            &PoolInfo {
+                id: 2,
+                base: 0x3001_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        assert!(!check.try_fast_skip_sync_tables(&host, &root, None));
+        check.batch_deps = Some(host.batch_dependencies());
+        assert!(check.try_fast_skip_sync_tables(&host, &root, None));
+
+        // clean_tables.invalidations() bump: fail closed.
+        host.clean_tables.invalidate(heap.start, 0, 1);
+        assert_ne!(host.clean_tables.invalidations(), check.batch_inv);
+        assert!(!check.try_fast_skip_sync_tables(&host, &root, None));
         let _ = slots;
     }
 

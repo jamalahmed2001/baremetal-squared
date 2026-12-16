@@ -366,6 +366,7 @@ pub const TRANSLATION_SWITCHES: &[&str] = &[
     "BAREMETAL_RT_FORCE_OPAQUE",
     "BAREMETAL_SHADER_RT_DIET",
     "BAREMETAL_BITCODE_OPT",
+    "BAREMETAL_BITCODE_OPT_PS",
     "BAREMETAL_F16_PACKED",
     "BAREMETAL_CVT_LEAN",
     "BAREMETAL_VRT1_FLIP_FACING",
@@ -553,9 +554,16 @@ pub fn rt_diet_enabled_for(value: Option<&str>) -> bool {
     value.map(str::trim) != Some("0")
 }
 
+thread_local! {
+    static FORCE_F16_PACKED_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// `BAREMETAL_F16_PACKED=1`: lower `v_{add,sub,subrev,mul,min,max}_f16` and
 /// `v_pk_{add,mul,min,max,fma,fmac}_f16` directly as native DXIL `half` (Apple9 2x FP16 ALU).
 pub fn f16_packed_enabled() -> bool {
+    if FORCE_F16_PACKED_OFF.get() {
+        return false;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         matches!(
@@ -563,6 +571,20 @@ pub fn f16_packed_enabled() -> bool {
             Some("1" | "on")
         )
     })
+}
+
+/// Run `f` with [`f16_packed_enabled`] forced off; restores the prior thread-local on exit/panic.
+pub fn with_f16_packed_disabled<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            FORCE_F16_PACKED_OFF.set(self.0);
+        }
+    }
+    let prev = FORCE_F16_PACKED_OFF.get();
+    FORCE_F16_PACKED_OFF.set(true);
+    let _guard = Guard(prev);
+    f()
 }
 
 /// `BAREMETAL_CVT_LEAN=1`: lower `v_cvt_u32_f32` in 6 instructions (exact bit-for-bit).
@@ -639,6 +661,19 @@ pub fn bitcode_opt_passes() -> u32 {
             rt_diet_enabled(),
         )
     })
+}
+
+/// [`bitcode_opt_passes`], or non-empty `BAREMETAL_BITCODE_OPT_PS` for [`HwStage::Ps`].
+pub fn bitcode_opt_passes_for_stage(stage: HwStage) -> u32 {
+    if stage == HwStage::Ps {
+        if let Ok(val) = std::env::var("BAREMETAL_BITCODE_OPT_PS") {
+            let val = val.trim();
+            if !val.is_empty() {
+                return bitcode_opt_passes_for(Some(val), rt_diet_enabled());
+            }
+        }
+    }
+    bitcode_opt_passes()
 }
 
 pub fn bitcode_opt_passes_for(value: Option<&str>, rt_diet: bool) -> u32 {
@@ -2217,6 +2252,36 @@ mod tests {
     use super::shader::Shader;
     use super::*;
     use crate::native::{ComputeIo, StageIo};
+
+    #[test]
+    fn with_f16_packed_disabled_forces_off_and_restores() {
+        let before = f16_packed_enabled();
+        with_f16_packed_disabled(|| {
+            assert!(!f16_packed_enabled());
+        });
+        assert_eq!(f16_packed_enabled(), before);
+    }
+
+    #[test]
+    fn bitcode_opt_passes_for_stage_applies_ps_override_only_to_pixel() {
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => unsafe { std::env::set_var("BAREMETAL_BITCODE_OPT_PS", v) },
+                    None => unsafe { std::env::remove_var("BAREMETAL_BITCODE_OPT_PS") },
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os("BAREMETAL_BITCODE_OPT_PS"));
+        let ps = "0xb83ff01f";
+        unsafe { std::env::set_var("BAREMETAL_BITCODE_OPT_PS", ps) };
+        let expected = bitcode_opt_passes_for(Some(ps), rt_diet_enabled());
+        let base = bitcode_opt_passes();
+        assert_eq!(bitcode_opt_passes_for_stage(HwStage::Ps), expected);
+        assert_eq!(bitcode_opt_passes_for_stage(HwStage::Cs), base);
+        assert_eq!(bitcode_opt_passes_for_stage(HwStage::Vs), base);
+    }
 
     // The original compute path built relative-move ranges with full entry EXEC,
     // then structured the resulting program again for a thread-count dispatch.

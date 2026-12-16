@@ -1026,6 +1026,9 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
     let mut held = Held::new(dedup);
     let mut last_heaps = None;
     let mut wave_wrote_textures = false;
+    // Hoisted: one `useResources:count:usage:` per dispatch when len > 1 (no per-dispatch alloc).
+    let mut use_scratch: Vec<NonNull<ProtocolObject<dyn MTLResource>>> = Vec::new();
+    let use_usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
     for (idx, &(d, before)) in active.iter().enumerate() {
         let barrier_before = before.is_set();
         let buffer_only_synth = planned.buffer_only_synthetic[idx];
@@ -1146,15 +1149,17 @@ pub(super) fn encode_compute_dispatches_into<'d, 'r>(
             &mut bound_static,
             &mut held,
         );
+        use_scratch.clear();
         for b in d.resources.iter() {
             if !(set_on_queue && b.is_resident()) {
                 on_use_resource();
                 let r = ProtocolObject::from_ref(&*b.buf);
-                if held.use_changed(r, (MTLResourceUsage::Read | MTLResourceUsage::Write).0, 0) {
-                    e.useResource_usage(r, MTLResourceUsage::Read | MTLResourceUsage::Write);
+                if held.use_changed(r, use_usage.0, 0) {
+                    use_scratch.push(NonNull::from(r));
                 }
             }
         }
+        use_compute_resources_batched(e, &mut use_scratch, use_usage);
         match gated {
             // SAFETY: the gate wrote three words there.
             Some((g, at)) => unsafe {
@@ -1882,6 +1887,7 @@ fn plan_multi_clear_fold_inner(
     None
 }
 
+// Targetless / depth-only (empty color) already merge via vacuous zip; never across barrier/clear.
 fn can_merge_render_passes(first: &RenderPass<'_, Metal>, next: &RenderPass<'_, Metal>) -> bool {
     // Indirect/count OK: gates for all merged passes hoist into one compute encoder before the shared render encoder.
     if next.barrier_before
@@ -1903,6 +1909,28 @@ fn can_merge_render_passes(first: &RenderPass<'_, Metal>, next: &RenderPass<'_, 
                 && b.clear_stencil.is_none()
         }
         _ => false,
+    }
+}
+
+/// One `useResources:count:usage:` when N>1; `useResource_usage` when N==1.
+#[inline]
+fn use_compute_resources_batched(
+    e: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    scratch: &mut [NonNull<ProtocolObject<dyn MTLResource>>],
+    usage: MTLResourceUsage,
+) {
+    match scratch.len() {
+        0 => {}
+        1 => {
+            // SAFETY: scratch[0] is a live MTLResource retained by the dispatch buffers.
+            e.useResource_usage(unsafe { scratch[0].as_ref() }, usage);
+        }
+        n => {
+            if let Some(ptr) = NonNull::new(scratch.as_mut_ptr()) {
+                // SAFETY: scratch holds live MTLResource pointers for this encoder call.
+                unsafe { e.useResources_count_usage(ptr, n, usage) };
+            }
+        }
     }
 }
 
@@ -2202,8 +2230,8 @@ mod tests {
     use crate::backend::{BarrierBefore, Dispatch, HeapAccess, HeapRange, Heaps, RootArgs};
     use baremetal_backend::resources::{HeapKind, ResourceBackend};
     use objc2_metal::{
-        MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLDispatchType,
-        MTLLibrary,
+        MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLDevice,
+        MTLDispatchType, MTLGPUFamily, MTLLibrary, MTLResourceUsage,
     };
 
     #[test]
@@ -2311,6 +2339,39 @@ mod tests {
         e.endEncoding();
         cb.commit();
         cb.waitUntilCompleted();
+    }
+
+    #[test]
+    fn batched_use_resources_count_usage_on_apple9_compute() {
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        if !metal.dev.supportsFamily(MTLGPUFamily::Apple9) {
+            return;
+        }
+        let (b0, _) = metal.host_buffer(64).unwrap();
+        let (b1, _) = metal.host_buffer(64).unwrap();
+        let (b2, _) = metal.host_buffer(64).unwrap();
+        let usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
+        let mut scratch = vec![
+            NonNull::from(ProtocolObject::from_ref(&*b0.buf)),
+            NonNull::from(ProtocolObject::from_ref(&*b1.buf)),
+            NonNull::from(ProtocolObject::from_ref(&*b2.buf)),
+        ];
+        let queue = metal.dev.newCommandQueue().unwrap();
+        let cb = queue.commandBuffer().unwrap();
+        let e = cb.computeCommandEncoder().unwrap();
+        use_compute_resources_batched(&e, &mut scratch, usage);
+        use_compute_resources_batched(&e, &mut scratch[..1], MTLResourceUsage::Read);
+        e.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert_eq!(
+            cb.status(),
+            MTLCommandBufferStatus::Completed,
+            "{:?}",
+            cb.error()
+        );
     }
 }
 
@@ -2722,8 +2783,8 @@ mod render_pass_merge_tests {
     use super::{can_merge_render_passes, Buffer, Metal, RenderPipeline, Texture};
     use baremetal_backend::backend::{ComputeBackend as _, Heaps, RootArgs};
     use baremetal_backend::resources::{
-        ColorTarget, Draw, DrawCall, DrawState, Format, RenderPass, ResourceBackend as _,
-        TextureDesc, Topology,
+        ColorTarget, DepthTarget, Draw, DrawCall, DrawState, Format, RenderPass,
+        ResourceBackend as _, TextureDesc, Topology,
     };
     use objc2_foundation::NSString;
     use objc2_metal::{MTLDevice, MTLLibrary, MTLPixelFormat, MTLRenderPipelineDescriptor};
@@ -2822,6 +2883,46 @@ mod render_pass_merge_tests {
         }
     }
 
+    fn targetless_pass<'a>(
+        draws: Vec<Draw<'a, Metal>>,
+        barrier_before: bool,
+    ) -> RenderPass<'a, Metal> {
+        RenderPass {
+            color: Vec::new(),
+            depth: None,
+            draws,
+            barrier_before,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    fn depth_only_pass<'a>(
+        depth: &'a Texture,
+        draws: Vec<Draw<'a, Metal>>,
+        clear: Option<f32>,
+        barrier_before: bool,
+    ) -> RenderPass<'a, Metal> {
+        RenderPass {
+            color: Vec::new(),
+            depth: Some(DepthTarget {
+                texture: depth,
+                clear,
+                clear_stencil: None,
+            }),
+            draws,
+            barrier_before,
+            discard_color_mask: 0,
+            discard_depth: false,
+        }
+    }
+
+    fn depth_tex(m: &Metal) -> Texture {
+        let mut d = TextureDesc::d2(Format::D32Float, 4, 4);
+        d.render_target = true;
+        m.create_texture(&d).unwrap()
+    }
+
     #[test]
     fn same_attachment_indirect_merges_barrier_or_clear_blocks() {
         let Ok(m) = Metal::new() else { return };
@@ -2871,6 +2972,42 @@ mod render_pass_merge_tests {
         assert!(
             !can_merge_render_passes(&first, &barred),
             "a clear on the next pass must still block merging"
+        );
+    }
+
+    #[test]
+    fn targetless_and_depth_only_consecutive_passes_merge() {
+        let Ok(m) = Metal::new() else { return };
+        let pipe = test_pipe(&m);
+        let depth = depth_tex(&m);
+
+        let tl0 = targetless_pass(vec![arrays_draw(&pipe, None, None)], false);
+        let tl1 = targetless_pass(vec![arrays_draw(&pipe, None, None)], false);
+        assert!(
+            can_merge_render_passes(&tl0, &tl1),
+            "consecutive targetless passes with draws must merge"
+        );
+        let tl_barred = targetless_pass(vec![arrays_draw(&pipe, None, None)], true);
+        assert!(
+            !can_merge_render_passes(&tl0, &tl_barred),
+            "barrier_before must still block targetless merge"
+        );
+
+        let d0 = depth_only_pass(&depth, vec![arrays_draw(&pipe, None, None)], None, false);
+        let d1 = depth_only_pass(&depth, vec![arrays_draw(&pipe, None, None)], None, false);
+        assert!(
+            can_merge_render_passes(&d0, &d1),
+            "consecutive depth-only (empty color) passes must merge"
+        );
+        let d_clear = depth_only_pass(
+            &depth,
+            vec![arrays_draw(&pipe, None, None)],
+            Some(1.0),
+            false,
+        );
+        assert!(
+            !can_merge_render_passes(&d0, &d_clear),
+            "a depth clear on the next pass must still block merging"
         );
     }
 }
