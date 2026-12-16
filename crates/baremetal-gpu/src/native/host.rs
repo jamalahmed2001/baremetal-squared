@@ -6278,6 +6278,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
         });
         let mut views: Option<quick_run::Views> = None;
         let mut mirrored_any = false;
+        let mut past = Vec::new();
         for (slot, r) in root.iter().enumerate() {
             let Some(Root::Table(h, at)) = r else { continue };
             let slot_promote = if !promote_typed {
@@ -6304,10 +6305,10 @@ impl<B: DescriptorBackend> NativeHost<B> {
             };
             let past_from = reach.map(|n| at.saturating_add(n).min(end));
             if trace {
+                past.clear();
                 let needed_end = reach.map_or(end, |n| at.saturating_add(n).min(h.count));
                 super::descriptor_trace::needed(h.start, (*at, needed_end));
             }
-            let mut past = Vec::new();
             if heap_set_trace().is_some() {
                 let frame = (crate::frame::current() as u32).saturating_add(1);
                 let mut used = h.used.borrow_mut();
@@ -6317,6 +6318,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 used[*at..end].fill(frame);
             }
             let table = (h.start, Rc::as_ptr(h).cast(), *at, end);
+            let start_spans_replaced = self.spans_replaced.get();
             let dependencies = table_clean::Dependencies {
                 memory: pool_gen, resources: self.resources_epoch.get(), spans: self.spans_made.get(),
             };
@@ -6547,9 +6549,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
             self.clean_tables.recycle(gaps);
             // A UAV can create a twin during this scan; never certify earlier entries against
             // an epoch they were not checked against. Mapping changes likewise force a retry.
-            if live && complete && whole_all && dependencies == (table_clean::Dependencies {
-                memory: self.memory.generation(), resources: self.resources_epoch.get(), spans: self.spans_made.get(),
-            }) { self.clean_tables.mark(table, dependencies); }
+            // Fresh spans bump `spans_made` only: mark under post-scan `spans_made`; replacements refuse.
+            if live
+                && complete
+                && whole_all
+                && self.memory.generation() == dependencies.memory
+                && self.resources_epoch.get() == dependencies.resources
+                && self.spans_replaced.get() == start_spans_replaced
+            {
+                let final_deps = table_clean::Dependencies {
+                    memory: dependencies.memory,
+                    resources: dependencies.resources,
+                    spans: self.spans_made.get(),
+                };
+                self.clean_tables.mark(table, final_deps);
+                if let Some(b) = batch.as_mut() {
+                    b.note_clean(table, final_deps);
+                }
+            }
             causes.reads_failed = reads_failed;
             super::descriptor_trace::record(h.start, slot, (*at, end), checked, &causes);
             if let Some(from) = past_from {
@@ -13689,6 +13706,97 @@ mod tests {
         let _ = h.span(VA as u64, (2 * PAGE) as u64).unwrap();
         assert_eq!(h.spans_made.get(), 2);
         assert_eq!(h.spans_replaced.get(), 1, "same key remap must bump spans_replaced");
+    }
+
+    /// Fresh span creates during a table scan must not self-invalidate the clean mark;
+    /// a span *replacement* during the scan still refuses it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn remirror_marks_clean_after_fresh_span_not_after_replacement() {
+        use crate::descriptor::{View, record};
+        use super::super::memory::{PoolInfo, PoolObserver};
+
+        const PAGE: usize = 65536;
+        const VA: usize = 0x24_5670_0000;
+        let pools: Vec<_> = (0..3)
+            .map(|i| PoolInfo {
+                id: i + 21,
+                base: 0x1000_8000 + i * 2 * PAGE,
+                len: 2 * PAGE,
+                memory_entry: None,
+            })
+            .collect();
+
+        // Fresh span create during scan → mark clean under post-scan spans_made; second call skips.
+        {
+            let h = NativeHost::new(super::mirror_tests::Recording::default());
+            h.memory.mapped(VA, PAGE, &pools[0], PAGE);
+            h.memory.mapped(VA + PAGE, PAGE, &pools[1], 0);
+            let records = [0u32; 128];
+            let start = records.as_ptr() as u64;
+            let heap = h.heap(HeapKind::Resource, start, 16).unwrap();
+            let roots = [Some(Root::Table(heap.clone(), 0))];
+            record(start, View::Constant(VA as u64 + (PAGE as u64 - 16), 64));
+            let table = (heap.start, Rc::as_ptr(&heap).cast(), 0, 16);
+            let _scope = h.clean_tables.begin(true);
+
+            assert_eq!(h.spans_made.get(), 0);
+            assert_eq!(h.spans_replaced.get(), 0);
+            h.remirror_tables_with_batch(&roots, None, None);
+            assert!(h.spans_made.get() >= 1, "scan must create a fresh span");
+            assert_eq!(h.spans_replaced.get(), 0, "fresh create must not bump spans_replaced");
+            let deps = table_clean::Dependencies {
+                memory: h.memory.generation(),
+                resources: h.resources_epoch.get(),
+                spans: h.spans_made.get(),
+            };
+            assert!(
+                h.clean_tables.is_clean(table, deps),
+                "table must be marked clean under post-scan spans_made"
+            );
+
+            let made = h.spans_made.get();
+            heap.heap.borrow_mut().clear();
+            h.remirror_tables_with_batch(&roots, None, None);
+            assert_eq!(h.spans_made.get(), made, "second remirror must not re-create spans");
+            assert!(heap.heap.borrow().is_empty(), "clean hit must skip re-mirroring");
+            assert!(h.clean_tables.is_clean(table, deps));
+        }
+
+        // Span replacement during scan must refuse the clean mark.
+        {
+            let h = NativeHost::new(super::mirror_tests::Recording::default());
+            h.memory.mapped(VA, PAGE, &pools[0], PAGE);
+            h.memory.mapped(VA + PAGE, PAGE, &pools[1], 0);
+            let _ = h.span(VA as u64, (2 * PAGE) as u64).unwrap();
+            assert_eq!(h.spans_made.get(), 1);
+            assert_eq!(h.spans_replaced.get(), 0);
+            h.memory.mapped(VA + PAGE, PAGE, &pools[2], 0);
+
+            let records = [0u32; 128];
+            let start = records.as_ptr() as u64;
+            let heap = h.heap(HeapKind::Resource, start, 16).unwrap();
+            let roots = [Some(Root::Table(heap.clone(), 0))];
+            record(start, View::Constant(VA as u64 + (PAGE as u64 - 16), 64));
+            let table = (heap.start, Rc::as_ptr(&heap).cast(), 0, 16);
+            let _scope = h.clean_tables.begin(true);
+
+            let replaced_before = h.spans_replaced.get();
+            h.remirror_tables_with_batch(&roots, None, None);
+            assert!(
+                h.spans_replaced.get() > replaced_before,
+                "scan must replace the existing span"
+            );
+            let deps = table_clean::Dependencies {
+                memory: h.memory.generation(),
+                resources: h.resources_epoch.get(),
+                spans: h.spans_made.get(),
+            };
+            assert!(
+                !h.clean_tables.is_clean(table, deps),
+                "spans_replaced bump during scan must refuse clean mark"
+            );
+        }
     }
 
     /// Call-site / internal fast-skip: no typed_buffers → no promotion; typed_buffers still promotes.

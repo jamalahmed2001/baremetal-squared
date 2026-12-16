@@ -79,6 +79,9 @@ pub(crate) struct Shader {
     /// Its standalone translation for the native host.
     #[cfg(target_os = "macos")]
     native: std::sync::OnceLock<Result<Arc<baremetal_shader::emit::HostShader>, String>>,
+    /// F16_PACKED-off retry; filled only on MSC refusal, never via the f16_packed=1 disk cache.
+    #[cfg(target_os = "macos")]
+    native_no_f16: std::sync::OnceLock<Result<Arc<baremetal_shader::emit::HostShader>, String>>,
     /// Its translation for rectangle lists (guessed vertex shaders; made at the first such draw).
     #[cfg(target_os = "macos")]
     rect: std::sync::OnceLock<Result<Arc<baremetal_shader::emit::HostShader>, String>>,
@@ -312,6 +315,8 @@ impl Shader {
             container: Mutex::new(bytes.to_vec()),
             #[cfg(target_os = "macos")]
             native: std::sync::OnceLock::new(),
+            #[cfg(target_os = "macos")]
+            native_no_f16: std::sync::OnceLock::new(),
             #[cfg(target_os = "macos")]
             rect: std::sync::OnceLock::new(),
             #[cfg(target_os = "macos")]
@@ -653,6 +658,54 @@ impl Shader {
     /// cost ~110 MB of host memory).
     pub(crate) fn translate_targets(&self, integer: u8) -> Result<Arc<baremetal_shader::emit::HostShader>, String> {
         crate::native::shaders::translate_targets(&self.container_again()?, integer).map(Arc::new)
+    }
+
+    /// Host translation with F16_PACKED forced off; cached in `native_no_f16`, bypasses disk cache.
+    pub(crate) fn native_no_f16_packed(&self) -> Result<Arc<baremetal_shader::emit::HostShader>, String> {
+        self.native_no_f16
+            .get_or_init(|| {
+                baremetal_shader::emit::with_f16_packed_disabled(|| {
+                    #[cfg(test)]
+                    assert!(
+                        !baremetal_shader::emit::f16_packed_enabled(),
+                        "native_no_f16_packed must translate with F16_PACKED forced off"
+                    );
+                    let bytes = self.container_again()?;
+                    let options = crate::native::shaders::fenced_builder(
+                        baremetal_core::switches::BVH_BUILDER.on(),
+                        &bytes,
+                        crate::native::exposure::configure(&bytes, crate::native::shaders::options()),
+                    );
+                    baremetal_shader::emit::translate_with(&bytes, options)
+                        .map(Arc::new)
+                        .map_err(|e| e.to_string())
+                })
+            })
+            .clone()
+    }
+
+    /// Integer-target translation with F16_PACKED off; direct `translate_with`, no disk cache.
+    pub(crate) fn translate_targets_no_f16_packed(
+        &self,
+        integer: u8,
+    ) -> Result<Arc<baremetal_shader::emit::HostShader>, String> {
+        baremetal_shader::emit::with_f16_packed_disabled(|| {
+            let bytes = self.container_again()?;
+            let options = crate::native::shaders::fenced_builder(
+                baremetal_core::switches::BVH_BUILDER.on(),
+                &bytes,
+                crate::native::exposure::configure(
+                    &bytes,
+                    baremetal_shader::emit::Options {
+                        integer_targets: integer,
+                        ..crate::native::shaders::options()
+                    },
+                ),
+            );
+            baremetal_shader::emit::translate_with(&bytes, options)
+                .map(Arc::new)
+                .map_err(|e| e.to_string())
+        })
     }
 
     /// Whether [`Self::translate_targets`] would find its translation on disk.
@@ -2133,6 +2186,31 @@ mod pieces_tests {
         pipeline(p).shaders[0].at.store(0x10, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(native_threads(p).1.err().as_deref(), Some("its container is no longer in title memory"));
         release(p);
+    }
+
+    /// Forces F16_PACKED off, refuses an invalid container without panic, caches in `native_no_f16`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_no_f16_packed_disables_f16_and_caches_refusal() {
+        let before = baremetal_shader::emit::f16_packed_enabled();
+        let s = Shader::for_test("compute", b"not a container, no-f16 retry");
+        assert!(s.native_no_f16.get().is_none());
+
+        let first = s.native_no_f16_packed();
+        assert!(first.is_err(), "invalid container must refuse: {first:?}");
+        assert_eq!(baremetal_shader::emit::f16_packed_enabled(), before);
+        assert!(s.native_no_f16.get().is_some_and(|r| r.is_err()));
+
+        let second = s.native_no_f16_packed();
+        assert_eq!(first.as_ref().unwrap_err(), second.as_ref().unwrap_err());
+        // Nested disable must restore the outer force-off (with_f16_packed_disabled nesting).
+        baremetal_shader::emit::with_f16_packed_disabled(|| {
+            assert!(!baremetal_shader::emit::f16_packed_enabled());
+            let again = s.native_no_f16_packed();
+            assert!(again.is_err());
+            assert!(!baremetal_shader::emit::f16_packed_enabled());
+        });
+        assert_eq!(baremetal_shader::emit::f16_packed_enabled(), before);
     }
 
     /// A pixel shader keeps its container once translated: its integer-target translation is

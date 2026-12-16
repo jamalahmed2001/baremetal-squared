@@ -5509,7 +5509,18 @@ fn make_host_pipe(
     let find = |stage: &str| hosts.iter().find(|h| h.0 == stage).map(|h| &*h.1);
     match graphics {
         None => match find("compute") {
-            Some(cs) => t.compute_pipe(cs, &name),
+            Some(cs) => {
+                let made = t.compute_pipe(cs, &name);
+                if matches!(made, Pipe::Refused(why::CONVERSION))
+                    && baremetal_shader::emit::f16_packed_enabled()
+                    && let Some((_, src)) = stages.iter().find(|s| s.0 == "compute")
+                    && let Ok(cs_fb) = src.native_no_f16_packed()
+                {
+                    t.compute_pipe(&cs_fb, &name)
+                } else {
+                    made
+                }
+            }
             None => Pipe::Refused(why::NO_COMPUTE),
         },
         Some(g) if g.is_guessed() => match hosts.iter().find(|h| h.0 == "vertex") {
@@ -5524,7 +5535,36 @@ fn make_host_pipe(
             None => Pipe::Refused(why::NO_VERTEX),
         },
         Some(g) => match find("vertex") {
-            Some(vs) => t.render_pipe(vs, find("pixel"), &g, &name),
+            Some(vs) => {
+                let made = t.render_pipe(vs, find("pixel"), &g, &name);
+                if matches!(made, Pipe::Refused(why::CONVERSION))
+                    && baremetal_shader::emit::f16_packed_enabled()
+                {
+                    let vs_fb = stages
+                        .iter()
+                        .find(|s| s.0 == "vertex")
+                        .and_then(|(_, s)| s.native_no_f16_packed().ok());
+                    let ps_fb = stages.iter().find(|s| s.0 == "pixel").and_then(|(_, s)| {
+                        if integer != 0 {
+                            s.translate_targets_no_f16_packed(integer).ok()
+                        } else {
+                            s.native_no_f16_packed().ok()
+                        }
+                    });
+                    if vs_fb.is_some() || ps_fb.is_some() {
+                        t.render_pipe(
+                            vs_fb.as_deref().unwrap_or(vs),
+                            ps_fb.as_deref().or_else(|| find("pixel")),
+                            &g,
+                            &name,
+                        )
+                    } else {
+                        made
+                    }
+                } else {
+                    made
+                }
+            }
             None => {
                 t.refused_translation(&name, "a graphics pipeline without a vertex shader".into());
                 Pipe::Refused(why::NO_VERTEX)

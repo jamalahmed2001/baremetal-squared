@@ -2752,6 +2752,7 @@ impl Metal {
         resource_heap: Option<&Heap>,
         root_scratch: &mut Vec<u8>,
         tlas_root_offset: u32,
+        held: &mut Held,
     ) {
         if self.residency_sets
             && let Some((headers, ring_idx, header_vas)) = self.hw_rt_vrt1_bind_headers_only()
@@ -2765,7 +2766,10 @@ impl Metal {
             );
             // `rt_residency_set` on the CB already covers headers, TLASes, and all BLAS children;
             // keep `headers` read-used once for safety in case `encode_hw_rt_build_wait` wasn't called.
-            e.useResource_usage(ProtocolObject::from_ref(&*headers), MTLResourceUsage::Read);
+            let r = ProtocolObject::from_ref(&*headers);
+            if held.use_changed(r, MTLResourceUsage::Read.0, 0) {
+                e.useResource_usage(r, MTLResourceUsage::Read);
+            }
             return;
         }
         if let Some((tlases, children, headers, ring_idx, header_vas)) = self.hw_rt_vrt1_bind() {
@@ -7848,7 +7852,7 @@ fn bind_root_compute_into(
         // HW-RT always rebuilds bytes so the IR AS heap index lands before setBytes.
         StaticSamplers::with_args(statics, &root.0, |root| {
             let mut scratch = root.to_vec();
-            metal.use_hw_rt_tlas_compute(e, heaps.resource, &mut scratch, offset);
+            metal.use_hw_rt_tlas_compute(e, heaps.resource, &mut scratch, offset, held);
             if !scratch.is_empty() {
                 // SAFETY: setBytes copies `root` (at most 4 KiB) before returning.
                 unsafe {
@@ -8023,7 +8027,9 @@ fn bind_root_render_into(
         && let Some(metal) = metal
     {
         let stages = producer_stages(mesh) | MTLRenderStages::Fragment;
-        if let Some((tlases, children, headers, ring_idx, header_vas)) = metal.hw_rt_vrt1_bind() {
+        if metal.residency_sets
+            && let Some((headers, ring_idx, header_vas)) = metal.hw_rt_vrt1_bind_headers_only()
+        {
             let mut scratch = fragment.0.clone();
             if metal
                 .patch_hw_rt_vrt1_headers(heaps.resource, &mut scratch, offset, ring_idx, &header_vas)
@@ -8039,24 +8045,44 @@ fn bind_root_render_into(
                     );
                 }
             }
-            e.useResource_usage_stages(
-                ProtocolObject::from_ref(&*headers),
-                MTLResourceUsage::Read,
-                stages,
-            );
+            // `rt_residency_set` on the CB already covers headers, TLASes, and all BLAS children;
+            // keep `headers` read-used once for safety in case `encode_hw_rt_build_wait` wasn't called.
+            let r = ProtocolObject::from_ref(&*headers);
+            if sent.held.use_changed(r, MTLResourceUsage::Read.0, stages.0) {
+                e.useResource_usage_stages(r, MTLResourceUsage::Read, stages);
+            }
+        } else if let Some((tlases, children, headers, ring_idx, header_vas)) = metal.hw_rt_vrt1_bind()
+        {
+            let mut scratch = fragment.0.clone();
+            if metal
+                .patch_hw_rt_vrt1_headers(heaps.resource, &mut scratch, offset, ring_idx, &header_vas)
+                .is_some()
+                && !scratch.is_empty()
+            {
+                // SAFETY: setBytes copies before returning.
+                unsafe {
+                    e.setFragmentBytes_length_atIndex(
+                        NonNull::new(scratch.as_ptr().cast_mut().cast()).unwrap(),
+                        scratch.len(),
+                        ARGUMENT_BUFFER,
+                    );
+                }
+            }
+            let r = ProtocolObject::from_ref(&*headers);
+            if sent.held.use_changed(r, MTLResourceUsage::Read.0, stages.0) {
+                e.useResource_usage_stages(r, MTLResourceUsage::Read, stages);
+            }
             for tlas in &tlases {
-                e.useResource_usage_stages(
-                    ProtocolObject::from_ref(&**tlas),
-                    MTLResourceUsage::Read,
-                    stages,
-                );
+                let r = ProtocolObject::from_ref(&**tlas);
+                if sent.held.use_changed(r, MTLResourceUsage::Read.0, stages.0) {
+                    e.useResource_usage_stages(r, MTLResourceUsage::Read, stages);
+                }
             }
             for child in &children {
-                e.useResource_usage_stages(
-                    ProtocolObject::from_ref(&**child),
-                    MTLResourceUsage::Read,
-                    stages,
-                );
+                let r = ProtocolObject::from_ref(&**child);
+                if sent.held.use_changed(r, MTLResourceUsage::Read.0, stages.0) {
+                    e.useResource_usage_stages(r, MTLResourceUsage::Read, stages);
+                }
             }
         } else if let Some((tlas, children, header, header_va)) = metal.hw_rt_tlas_bind() {
             let mut scratch = fragment.0.clone();
@@ -8074,24 +8100,96 @@ fn bind_root_render_into(
                     );
                 }
             }
-            e.useResource_usage_stages(
-                ProtocolObject::from_ref(&*header),
-                MTLResourceUsage::Read,
-                stages,
-            );
-            e.useResource_usage_stages(
-                ProtocolObject::from_ref(&*tlas),
-                MTLResourceUsage::Read,
-                stages,
-            );
+            let r = ProtocolObject::from_ref(&*header);
+            if sent.held.use_changed(r, MTLResourceUsage::Read.0, stages.0) {
+                e.useResource_usage_stages(r, MTLResourceUsage::Read, stages);
+            }
+            let r = ProtocolObject::from_ref(&*tlas);
+            if sent.held.use_changed(r, MTLResourceUsage::Read.0, stages.0) {
+                e.useResource_usage_stages(r, MTLResourceUsage::Read, stages);
+            }
             for child in &children {
-                e.useResource_usage_stages(
-                    ProtocolObject::from_ref(&**child),
-                    MTLResourceUsage::Read,
-                    stages,
-                );
+                let r = ProtocolObject::from_ref(&**child);
+                if sent.held.use_changed(r, MTLResourceUsage::Read.0, stages.0) {
+                    e.useResource_usage_stages(r, MTLResourceUsage::Read, stages);
+                }
             }
         }
+    }
+}
+
+/// One `useResources:count:usage:stages:` when N>1; `useResource_usage_stages` when N==1.
+#[inline]
+fn use_render_resources_batched(
+    e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    scratch: &mut [NonNull<ProtocolObject<dyn MTLResource>>],
+    usage: MTLResourceUsage,
+    stages: MTLRenderStages,
+) {
+    match scratch.len() {
+        0 => {}
+        1 => {
+            // SAFETY: scratch[0] is a live MTLResource retained by the draw buffers.
+            e.useResource_usage_stages(unsafe { scratch[0].as_ref() }, usage, stages);
+        }
+        n => {
+            if let Some(ptr) = NonNull::new(scratch.as_mut_ptr()) {
+                // SAFETY: scratch holds live MTLResource pointers for this encoder call.
+                unsafe { e.useResources_count_usage_stages(ptr, n, usage, stages) };
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod use_render_resources_batched_tests {
+    use super::*;
+    use crate::backend::ComputeBackend;
+
+    #[test]
+    fn batched_use_resources_count_usage_stages_on_apple9_render() {
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        if !metal.dev.supportsFamily(MTLGPUFamily::Apple9) {
+            return;
+        }
+        let (b0, _) = metal.host_buffer(64).unwrap();
+        let (b1, _) = metal.host_buffer(64).unwrap();
+        let (b2, _) = metal.host_buffer(64).unwrap();
+        let usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
+        let stages = MTLRenderStages::Vertex | MTLRenderStages::Fragment;
+        let mut scratch = vec![
+            NonNull::from(ProtocolObject::from_ref(&*b0.buf)),
+            NonNull::from(ProtocolObject::from_ref(&*b1.buf)),
+            NonNull::from(ProtocolObject::from_ref(&*b2.buf)),
+        ];
+        let color = metal
+            .create_texture(&TextureDesc {
+                render_target: true,
+                ..TextureDesc::d2(Format::Rgba8Unorm, 4, 4)
+            })
+            .unwrap();
+        let pass = MTLRenderPassDescriptor::new();
+        // SAFETY: color attachment 0 exists.
+        let a = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+        a.setTexture(Some(&color.tex));
+        a.setLoadAction(MTLLoadAction::DontCare);
+        a.setStoreAction(MTLStoreAction::DontCare);
+        let queue = metal.dev.newCommandQueue().unwrap();
+        let cb = queue.commandBuffer().unwrap();
+        let e = cb.renderCommandEncoderWithDescriptor(&pass).unwrap();
+        use_render_resources_batched(&e, &mut scratch, usage, stages);
+        use_render_resources_batched(&e, &mut scratch[..1], MTLResourceUsage::Read, MTLRenderStages::Vertex);
+        e.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert_eq!(
+            cb.status(),
+            MTLCommandBufferStatus::Completed,
+            "{:?}",
+            cb.error()
+        );
     }
 }
 
@@ -8213,6 +8311,8 @@ pub(crate) fn encode_render_draws_slice(
         held: Held::new(dedup),
         ..Default::default()
     };
+    // Hoisted: one `useResources:count:usage:stages:` per draw when len > 1 (no per-draw alloc).
+    let mut use_scratch: Vec<NonNull<ProtocolObject<dyn MTLResource>>> = Vec::new();
     for (k, d) in draws.iter().enumerate() {
         let first = match (d.pipeline.mesh.is_some(), d.call) {
             (true, DrawCall::Mesh { .. }) => MTLRenderStages::Mesh,
@@ -8353,23 +8453,16 @@ pub(crate) fn encode_render_draws_slice(
         }
         bind_root_render_into(e, d, &mut sent, metal);
         let producer = producer_stages(d.pipeline.mesh.as_ref());
+        let res_stages = producer | MTLRenderStages::Fragment;
+        let res_usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
+        use_scratch.clear();
         for b in d.resources.iter().filter(|b| names(b)) {
-            let (r, stages) = (
-                ProtocolObject::from_ref(&*b.buf),
-                producer | MTLRenderStages::Fragment,
-            );
-            if sent.held.use_changed(
-                r,
-                (MTLResourceUsage::Read | MTLResourceUsage::Write).0,
-                stages.0,
-            ) {
-                e.useResource_usage_stages(
-                    r,
-                    MTLResourceUsage::Read | MTLResourceUsage::Write,
-                    stages,
-                );
+            let r = ProtocolObject::from_ref(&*b.buf);
+            if sent.held.use_changed(r, res_usage.0, res_stages.0) {
+                use_scratch.push(NonNull::from(r));
             }
         }
+        use_render_resources_batched(e, &mut use_scratch, res_usage, res_stages);
         if let (DrawCall::Mesh { groups }, Some(m)) = (d.call, &d.pipeline.mesh) {
             let indirect = d.indirect.map(|(ab, title)| {
                 if names(ab) {
@@ -8418,6 +8511,7 @@ pub(crate) fn encode_render_draws_slice(
             });
             continue;
         }
+        use_scratch.clear();
         for &(slot, b, title) in &d.vertex_buffers {
             let off = title as usize - b.base as usize;
             if sent.vertex_changed(slot, (Retained::as_ptr(&b.buf) as *const u8 as usize, off)) {
@@ -8429,10 +8523,16 @@ pub(crate) fn encode_render_draws_slice(
             if names(b) {
                 let r = ProtocolObject::from_ref(&*b.buf);
                 if sent.held.use_changed(r, MTLResourceUsage::Read.0, MTLRenderStages::Vertex.0) {
-                    e.useResource_usage_stages(r, MTLResourceUsage::Read, MTLRenderStages::Vertex);
+                    use_scratch.push(NonNull::from(r));
                 }
             }
         }
+        use_render_resources_batched(
+            e,
+            &mut use_scratch,
+            MTLResourceUsage::Read,
+            MTLRenderStages::Vertex,
+        );
         let prim = match d.topology {
             Topology::Triangles | Topology::Rectangles => MTLPrimitiveType::Triangle,
             Topology::TriangleStrip => MTLPrimitiveType::TriangleStrip,
