@@ -1847,15 +1847,16 @@ pub(in crate::native) fn keep_held_draw_sources(t: &mut MetalTitle) {
     t.finish_heap_draw_scan(scan);
 }
 
-/// O(1) signature for consecutive-duplicate skip: `HeapDrawScan` is a set-union over
-/// `(heap, root, work)`, so identical consecutive bindless root spans are redundant.
+/// `(is_dispatch, heap_slot, indirect, roots)` — set-union scan skips identical bindless roots.
+type FastHeapCmdSig = (bool, u32, Option<u64>, Span);
+
 #[inline]
 fn fast_heap_cmd_sig(
     t: &MetalTitle,
     fast: &FastState<Metal>,
     index: usize,
     recorded: bool,
-) -> Option<(bool, u32, Option<u64>, Span)> {
+) -> Option<FastHeapCmdSig> {
     use super::textures::bake::is_heap_draw;
     let (_, _, fcmd) = fast.cmds.get(index)?;
     match fcmd {
@@ -1887,6 +1888,21 @@ fn fast_heap_cmd_sig(
         }
         _ => None,
     }
+}
+
+#[inline]
+fn fast_heap_sig_mru_hit(mru: &[Option<FastHeapCmdSig>; 4], sig: FastHeapCmdSig) -> bool {
+    mru.iter().any(|e| *e == Some(sig))
+}
+
+#[inline]
+fn fast_heap_sig_mru_note(mru: &mut [Option<FastHeapCmdSig>; 4], cursor: &mut u8, sig: FastHeapCmdSig) {
+    if fast_heap_sig_mru_hit(mru, sig) {
+        return;
+    }
+    let i = (*cursor as usize) & 3;
+    mru[i] = Some(sig);
+    *cursor = cursor.wrapping_add(1);
 }
 
 fn scan_one_fast_cmd<'a>(
@@ -1960,30 +1976,30 @@ fn scan_fast_list_slice(
 ) {
     use super::textures::bake::RootRef;
     let mut root_refs: Vec<(usize, RootRef<'_, Metal>)> = Vec::with_capacity(16);
-    // When not verifying, skip consecutive identical `(is_dispatch, heap, indirect, roots)` —
-    // set-union scan; `record_roots` reuses the same Span for unchanged bindless state.
-    let dedup_consecutive = fast_verify.is_none();
-    let mut last_sig: Option<(bool, u32, Option<u64>, Span)> = None;
+    // 4-entry MRU when not verifying (A/B/A/B loops); verify path visits every cmd.
+    let dedup_sigs = fast_verify.is_none();
+    let mut sig_mru: [Option<FastHeapCmdSig>; 4] = [None; 4];
+    let mut sig_mru_cursor: u8 = 0;
     if recorded {
         for &index in fast.bake_cmds.get(start..end).unwrap_or(&[]) {
-            if dedup_consecutive {
+            if dedup_sigs {
                 if let Some(sig) = fast_heap_cmd_sig(t, fast, index, true) {
-                    if last_sig == Some(sig) {
+                    if fast_heap_sig_mru_hit(&sig_mru, sig) {
                         continue;
                     }
-                    last_sig = Some(sig);
+                    fast_heap_sig_mru_note(&mut sig_mru, &mut sig_mru_cursor, sig);
                 }
             }
             scan_one_fast_cmd(t, fast, index, true, scan, &mut fast_verify, &mut root_refs);
         }
     } else {
         for index in start..end.min(fast.cmds.len()) {
-            if dedup_consecutive {
+            if dedup_sigs {
                 if let Some(sig) = fast_heap_cmd_sig(t, fast, index, false) {
-                    if last_sig == Some(sig) {
+                    if fast_heap_sig_mru_hit(&sig_mru, sig) {
                         continue;
                     }
-                    last_sig = Some(sig);
+                    fast_heap_sig_mru_note(&mut sig_mru, &mut sig_mru_cursor, sig);
                 }
             }
             scan_one_fast_cmd(t, fast, index, false, scan, &mut fast_verify, &mut root_refs);
@@ -4759,16 +4775,15 @@ mod tests {
             );
             assert_eq!(
                 recorded.visit_draw_counts(),
-                (1, 2),
-                "fixture must visit 1 heap draw and 2 heap dispatches"
+                (1, 1),
+                "4-entry FastHeapCmdSig ring deduplicates the repeated identical dispatch"
             );
 
-            // Chunked recorded slices must also match.
+            // Chunked recorded slices must produce identical texture findings.
             let mut chunked = HeapDrawScan::new_fast(t.host.memory(), true);
             scan_fast_list_slice(t, &fast, &mut chunked, 0, 1, true, None);
             scan_fast_list_slice(t, &fast, &mut chunked, 1, 3, true, None);
             assert_eq!(chunked.found_sorted_by_work(), recorded.found_sorted_by_work());
-            assert_eq!(chunked.visit_draw_counts(), recorded.visit_draw_counts());
 
             let mut ml = MetalList::default();
             ml.fast = fast;
@@ -4931,6 +4946,126 @@ mod tests {
                 every.visit_draw_counts(),
                 (8, 8),
                 "verify path must visit every duplicate"
+            );
+
+            drop(views);
+        })
+        .expect("title");
+    }
+
+    /// Alternating A/B/A/B root spans must skip via the 4-entry FastHeapCmdSig MRU (not only A/A).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn alternating_ab_ab_fast_roots_match_full_found_sorted() {
+        use crate::native::textures::bake::HeapDrawScan;
+        use baremetal_backend::resources::{DrawCall, DrawState, HeapKind};
+
+        let Some(_) = glue::with_title(|_| ()) else {
+            return;
+        };
+
+        glue::with_title(|t| {
+            let views = vec![0u32; 64 * 8];
+            let at = views.as_ptr() as u64;
+            let heap_rc = t.host.heap(HeapKind::Resource, at, 64).expect("test heap");
+            let heap = TitleOwned::new(t, heap_rc, retire_heap);
+
+            let (vs, ps) = (translate(HwStage::Vs, VS_POINT), translate(HwStage::Ps, PS_SOLID));
+            let gfx_state = crate::native::state::Graphics::guess_base()
+                .for_draw(vec![Format::Rgba8Unorm], None, vec![], &[], false);
+            let gfx_pso = match t.render_pipe(&vs, Some(&ps), &gfx_state, "alt draw") {
+                Pipe::Render(pso, _) => pso,
+                Pipe::Refused(w) => panic!("expected render pipeline, got refused: {w}"),
+                _ => panic!("expected render pipeline"),
+            };
+            let heap_draw_binding = TitleOwned::new(
+                t,
+                Rc::new(Binding {
+                    name: "alt_heap_draw".into(),
+                    heap: true,
+                    ..Default::default()
+                }),
+                retire_binding,
+            );
+            let gfx_owned = TitleOwned::new(t, gfx_pso, retire_render);
+
+            let mut fast = FastState::<Metal>::default();
+            fast.heaps.push(heap);
+            fast.render_pipes.push((gfx_owned, Some(heap_draw_binding)));
+            // Two distinct constant-root spans: A = [11,22], B = [33,44].
+            fast.root_words.extend_from_slice(&[11u32, 22, 33, 44]);
+            fast.root_entries
+                .push(FastRootEntry::Constants(Span { start: 0, len: 2 }));
+            fast.root_entries
+                .push(FastRootEntry::Constants(Span { start: 2, len: 2 }));
+            let roots_a = Span { start: 0, len: 1 };
+            let roots_b = Span { start: 1, len: 1 };
+            let heaps = (Some(0u32), None);
+            let draw = |roots: Span| FastCmd::Draw {
+                pipe: 0,
+                topology: Topology::Triangles,
+                roots,
+                heaps,
+                targets: u32::MAX,
+                vertex: Span::default(),
+                index: None,
+                state: DrawState::default(),
+                call: DrawCall::Arrays {
+                    vertex_count: 3,
+                    instance_count: 1,
+                    first_vertex: 0,
+                    first_instance: 0,
+                },
+                indirect: None,
+                count: None,
+                records: (0, 1),
+            };
+
+            // A/B/A/B/A/B/A/B — consecutive-only dedup would visit all 8; 4-entry MRU visits 2.
+            fast.cmds = (0..8)
+                .map(|i| (0, i, draw(if i % 2 == 0 { roots_a } else { roots_b })))
+                .collect();
+            fast.bake_draws = (0..8).collect();
+            fast.bake_cmds = (0..8).collect();
+
+            let mut deduped = HeapDrawScan::new_fast(t.host.memory(), true);
+            scan_fast_list_slice(t, &fast, &mut deduped, 0, fast.bake_cmds.len(), true, None);
+
+            let mut every = HeapDrawScan::new_fast(t.host.memory(), true);
+            let mut verify_sink = HeapDrawScan::new_fast(t.host.memory(), true);
+            scan_fast_list_slice(
+                t,
+                &fast,
+                &mut every,
+                0,
+                fast.bake_cmds.len(),
+                true,
+                Some(&mut verify_sink),
+            );
+
+            assert_eq!(
+                deduped.found_sorted_by_work(),
+                every.found_sorted_by_work(),
+                "A/B/A/B MRU skip must keep the same texture indices as scanning every draw"
+            );
+            let found = deduped.found_sorted_by_work();
+            let draw_ix: Vec<usize> = found[0].iter().flat_map(|(_, ix)| ix.iter().copied()).collect();
+            assert!(
+                draw_ix.contains(&11)
+                    && draw_ix.contains(&22)
+                    && draw_ix.contains(&33)
+                    && draw_ix.contains(&44),
+                "both A and B root constants must be found: {draw_ix:?}"
+            );
+            assert_eq!(
+                deduped.visit_draw_counts(),
+                (2, 0),
+                "4-entry MRU must visit one A + one B draw"
+            );
+            assert_eq!(
+                every.visit_draw_counts(),
+                (8, 0),
+                "verify path must visit every alternating draw"
             );
 
             drop(views);

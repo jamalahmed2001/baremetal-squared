@@ -586,6 +586,37 @@ fn is_direct_guest(record: &[u8; 12]) -> bool {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecKind {
+    EmptyOrOther,
+    DirectGuest,
+    ViewTicket,
+}
+
+#[inline]
+fn rec_kind_words(rec: &[u8; 12]) -> RecKind {
+    let w0 = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
+    let w1 = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
+    let w2 = u32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
+    if (w0 | w1 | w2) == 0 {
+        return RecKind::EmptyOrOther;
+    }
+    if w0 != baremetal_backend::guest_descriptor::VIEW_TAG {
+        return RecKind::EmptyOrOther;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if w1 == crate::descriptor::DIRECT_GUEST_INDEX || w1 == crate::descriptor::DIRECT_GUEST_UAV_INDEX {
+            return RecKind::DirectGuest;
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = w1;
+    }
+    RecKind::ViewTicket
+}
+
 /// Decodes a lock-free direct-guest 32-byte resource descriptor slot into `(addr, size, is_cbv)`
 /// via `descriptor::direct_guest_view` without acquiring the global view table lock.
 #[inline]
@@ -688,21 +719,27 @@ fn dep_record<B: DescriptorBackend>(
 
 #[inline]
 fn vvie_ticket(rec: &[u8; 12]) -> Option<u64> {
-    (rec[0..4] == *b"vVIE").then(|| u64::from_ne_bytes(rec[4..12].try_into().expect("8 bytes")))
+    (u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]])
+        == baremetal_backend::guest_descriptor::VIEW_TAG)
+        .then(|| u64::from_ne_bytes(rec[4..12].try_into().expect("8 bytes")))
 }
 
 #[inline]
 unsafe fn load_vvie_head(handle: u64) -> Option<([u8; 12], u32)> {
     // SAFETY: caller guarantees `handle..handle + 16` is mapped readable in the 32-byte slot.
     let head = unsafe { crate::native::host::read_volatile_16(handle as *const u8) };
-    if &head[..4] != b"vVIE" {
+    let w0 = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+    let w1 = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+    let w2 = u32::from_le_bytes([head[8], head[9], head[10], head[11]]);
+    // Skip empty `[0,0,0]` and non-`VIEW_TAG` before copying `[u8; 12]`.
+    if (w0 | w1 | w2) == 0 || w0 != baremetal_backend::guest_descriptor::VIEW_TAG {
         return None;
     }
-    let rec: [u8; 12] = [
-        head[0], head[1], head[2], head[3], head[4], head[5],
-        head[6], head[7], head[8], head[9], head[10], head[11],
-    ];
     let check = u32::from_le_bytes([head[12], head[13], head[14], head[15]]);
+    let mut rec = [0u8; 12];
+    rec[0..4].copy_from_slice(&w0.to_le_bytes());
+    rec[4..8].copy_from_slice(&w1.to_le_bytes());
+    rec[8..12].copy_from_slice(&w2.to_le_bytes());
     Some((rec, check))
 }
 
@@ -2203,16 +2240,57 @@ fn claim_table_span_exact(
     )
 }
 
+type SeenTableMruKey = (u64, u64, usize, usize, bool);
+
+#[inline]
+fn seen_tables_mru_hit(
+    mru: &[Option<SeenTableMruKey>; 8],
+    mru_sbuf: &[u64; 8],
+    key: (u64, u64, usize, usize, u64),
+    is_dispatch: bool,
+) -> bool {
+    let (h, t, at, end, sbuf) = key;
+    let want = (h, t, at, end, is_dispatch);
+    mru.iter().enumerate().any(|(i, e)| *e == Some(want) && mru_sbuf[i] == sbuf)
+}
+
+#[inline]
+fn seen_tables_mru_note(
+    mru: &mut [Option<SeenTableMruKey>; 8],
+    mru_sbuf: &mut [u64; 8],
+    cursor: &mut u8,
+    key: (u64, u64, usize, usize, u64),
+    is_dispatch: bool,
+) {
+    if seen_tables_mru_hit(mru, mru_sbuf, key, is_dispatch) {
+        return;
+    }
+    let i = (*cursor as usize) & 7;
+    let (h, t, at, end, sbuf) = key;
+    mru[i] = Some((h, t, at, end, is_dispatch));
+    mru_sbuf[i] = sbuf;
+    *cursor = cursor.wrapping_add(1);
+}
+
 #[inline]
 fn insert_seen_table(
     shared: Option<*const SharedTableScanDedup>,
     work: Work,
     local: &mut HashSet<(u64, u64, usize, usize, u64)>,
+    mru: &mut [Option<SeenTableMruKey>; 8],
+    mru_sbuf: &mut [u64; 8],
+    mru_cursor: &mut u8,
     key: (u64, u64, usize, usize, u64),
 ) -> bool {
-    if !local.insert(key) {
+    let is_dispatch = work == Work::Dispatches;
+    if seen_tables_mru_hit(mru, mru_sbuf, key, is_dispatch) {
         return false;
     }
+    if !local.insert(key) {
+        seen_tables_mru_note(mru, mru_sbuf, mru_cursor, key, is_dispatch);
+        return false;
+    }
+    seen_tables_mru_note(mru, mru_sbuf, mru_cursor, key, is_dispatch);
     if let Some(ptr) = shared {
         // SAFETY: submit-scoped SharedTableScanDedup lives until helpers::run joins.
         let mut guard = unsafe { (*ptr).part(work).lock().unwrap_or_else(|e| e.into_inner()) };
@@ -2532,6 +2610,9 @@ pub(crate) struct HeapDrawScan<B: PresentBackend + DescriptorBackend> {
     /// Reused across `ensure_sources_with_fast` Off/Verify calls (avoids per-heap `Vec::new`).
     ensure_misses: Vec<(usize, bool)>,
     ensure_miss_records: Vec<[u8; 12]>,
+    seen_tables_mru: [Option<SeenTableMruKey>; 8],
+    seen_tables_mru_sbuf: [u64; 8],
+    seen_tables_mru_cursor: u8,
 }
 
 /// A buffer a held segment's scan read: where, how big, whether the first 256 bytes stood in for
@@ -2601,6 +2682,9 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             since: None,
             ensure_misses: Vec::new(),
             ensure_miss_records: Vec::new(),
+            seen_tables_mru: [None; 8],
+            seen_tables_mru_sbuf: [0; 8],
+            seen_tables_mru_cursor: 0,
         }
     }
 
@@ -2663,6 +2747,9 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.since = None;
         self.ensure_misses.clear();
         self.ensure_miss_records.clear();
+        self.seen_tables_mru = [None; 8];
+        self.seen_tables_mru_sbuf = [0; 8];
+        self.seen_tables_mru_cursor = 0;
     }
 
     /// Lightweight reset when taking back a scratch scan that was already cleared on restore.
@@ -2709,6 +2796,9 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
         self.since = None;
         self.ensure_misses.clear();
         self.ensure_miss_records.clear();
+        self.seen_tables_mru = [None; 8];
+        self.seen_tables_mru_sbuf = [0; 8];
+        self.seen_tables_mru_cursor = 0;
     }
 
     pub(crate) fn visit_draw<'a>(
@@ -2788,6 +2878,9 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             has_trace_spec,
             bufs,
             deps,
+            seen_tables_mru,
+            seen_tables_mru_sbuf,
+            seen_tables_mru_cursor,
             ..
         } = self;
         let part = if work == Work::Draws { draws } else { dispatches };
@@ -3138,6 +3231,9 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                 shared_table_dedup,
                                 work,
                                 seen_tables,
+                                seen_tables_mru,
+                                seen_tables_mru_sbuf,
+                                seen_tables_mru_cursor,
                                 (heap_start, th.start, at, end, sbuf_mask & want_cbv),
                             ) {
                                 continue;
@@ -3147,6 +3243,9 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                         shared_table_dedup,
                         work,
                         seen_tables,
+                        seen_tables_mru,
+                        seen_tables_mru_sbuf,
+                        seen_tables_mru_cursor,
                         (heap_start, th.start, at, end, sbuf_mask),
                     ) {
                         continue;
@@ -3486,22 +3585,34 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                                     for e in at..end {
                                         // SAFETY: `readable` came from `records_readable` over the whole heap.
                                         let rec = unsafe { crate::native::host::record_loaded(th.start + e as u64 * step) };
-                                        any_vvie |= &rec[..4] == b"vVIE";
-                                        any_direct |= is_direct_guest(&rec);
+                                        match rec_kind_words(&rec) {
+                                            RecKind::EmptyOrOther => {}
+                                            RecKind::DirectGuest => {
+                                                any_vvie = true;
+                                                any_direct = true;
+                                            }
+                                            RecKind::ViewTicket => any_vvie = true,
+                                        }
                                         records.push(rec);
                                     }
                                 } else {
                                     for e in at..end {
                                         let rec = crate::native::host::record_at(th.start + e as u64 * step);
-                                        any_vvie |= &rec[..4] == b"vVIE";
-                                        any_direct |= is_direct_guest(&rec);
+                                        match rec_kind_words(&rec) {
+                                            RecKind::EmptyOrOther => {}
+                                            RecKind::DirectGuest => {
+                                                any_vvie = true;
+                                                any_direct = true;
+                                            }
+                                            RecKind::ViewTicket => any_vvie = true,
+                                        }
                                         records.push(rec);
                                     }
                                 }
                             } else {
                                 records.extend((at..end).map(|e| {
                                     let rec = host.entry_record(th, e);
-                                    any_direct |= is_direct_guest(&rec);
+                                    any_direct |= rec_kind_words(&rec) == RecKind::DirectGuest;
                                     rec
                                 }));
                             }
@@ -3532,25 +3643,31 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                             if any_vvie {
                                 let mut need_views = false;
                                 for (k, rec) in records.iter().enumerate() {
-                                    if fast && &rec[..4] != b"vVIE" {
-                                        continue;
-                                    }
-                                    if is_direct_guest(rec) {
-                                        if let Some((addr, size, is_cbv)) = read_direct_guest_buf(host, th, at + k, None) {
-                                            if is_cbv {
-                                                found.push(TableSource::Constant(addr, (size as usize).min(CBV_BYTES)));
-                                            } else if is_sbuf_offset(b, slot, k, sbuf_mask) && (size as usize) <= SBUF_BYTES {
-                                                found.push(TableSource::ParametersBuf(addr, size));
+                                    match rec_kind_words(rec) {
+                                        RecKind::EmptyOrOther => continue,
+                                        RecKind::DirectGuest => {
+                                            if let Some((addr, size, is_cbv)) =
+                                                read_direct_guest_buf(host, th, at + k, None)
+                                            {
+                                                if is_cbv {
+                                                    found.push(TableSource::Constant(
+                                                        addr,
+                                                        (size as usize).min(CBV_BYTES),
+                                                    ));
+                                                } else if is_sbuf_offset(b, slot, k, sbuf_mask)
+                                                    && (size as usize) <= SBUF_BYTES
+                                                {
+                                                    found.push(TableSource::ParametersBuf(addr, size));
+                                                }
                                             }
                                         }
-                                    } else {
-                                        need_views = true;
+                                        RecKind::ViewTicket => need_views = true,
                                     }
                                 }
                                 if need_views {
                                     let views = crate::descriptor::view_records();
                                     for (k, rec) in records.iter().enumerate() {
-                                        if (fast && &rec[..4] != b"vVIE") || is_direct_guest(rec) {
+                                        if rec_kind_words(rec) != RecKind::ViewTicket {
                                             continue;
                                         }
                                         let Ok(view) = views.get(*rec) else { continue };
@@ -4000,7 +4117,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
                 } else {
                     title.host.entry_record(table_heap, slot)
                 };
-                if &rec[..4] == b"vVIE" {
+                if rec_kind_words(&rec) != RecKind::EmptyOrOther {
                     vvie_records.push((slot, rec));
                 }
             }
@@ -4010,7 +4127,7 @@ impl<B: PresentBackend + DescriptorBackend> HeapDrawScan<B> {
             hints_to_scan.clear();
             hints_misses.clear();
             for &(slot, rec) in vvie_records.iter() {
-                if is_direct_guest(&rec) {
+                if rec_kind_words(&rec) == RecKind::DirectGuest {
                     if let Some((addr, size, is_cbv)) = read_direct_guest_buf(&title.host, table_heap, slot, Some(readable)) {
                         if is_cbv {
                             hints_to_scan.push((addr, (size as usize).min(CBV_BYTES)));
@@ -6813,6 +6930,72 @@ mod tests {
         assert!(claim_shared_cbv(None, Work::Draws, 0x300, 0x7200_0000, 4096));
     }
 
+    /// 8-entry `seen_tables` MRU skips exact repeat inserts without HashSet and clears on `clear_reuse`.
+    #[test]
+    fn seen_tables_mru_skips_repeats_and_clears_on_reuse() {
+        use crate::native::host::mirror_tests::Recording;
+
+        let mem = std::sync::Arc::new(PoolTable::default());
+        let mut scan = HeapDrawScan::<Recording>::new_fast(mem.clone(), true);
+        let key = (0x100u64, 0x200u64, 0usize, 16usize, 0x3u64);
+        assert!(insert_seen_table(
+            None,
+            Work::Draws,
+            &mut scan.draws.seen_tables,
+            &mut scan.seen_tables_mru,
+            &mut scan.seen_tables_mru_sbuf,
+            &mut scan.seen_tables_mru_cursor,
+            key,
+        ));
+        assert!(
+            seen_tables_mru_hit(&scan.seen_tables_mru, &scan.seen_tables_mru_sbuf, key, false),
+            "first insert must note the MRU"
+        );
+        // Warm MRU alone: clear HashSet so a miss would insert again without the MRU.
+        scan.draws.seen_tables.clear();
+        assert!(
+            !insert_seen_table(
+                None,
+                Work::Draws,
+                &mut scan.draws.seen_tables,
+                &mut scan.seen_tables_mru,
+                &mut scan.seen_tables_mru_sbuf,
+                &mut scan.seen_tables_mru_cursor,
+                key,
+            ),
+            "MRU hit must skip before HashSet"
+        );
+        assert!(
+            scan.draws.seen_tables.is_empty(),
+            "MRU skip must not touch HashSet"
+        );
+        // Distinct sbuf_mask under the same span must still scan (zero missed textures).
+        let other = (0x100u64, 0x200u64, 0usize, 16usize, 0xcu64);
+        assert!(insert_seen_table(
+            None,
+            Work::Draws,
+            &mut scan.draws.seen_tables,
+            &mut scan.seen_tables_mru,
+            &mut scan.seen_tables_mru_sbuf,
+            &mut scan.seen_tables_mru_cursor,
+            other,
+        ));
+        scan.clear_reuse(mem, true);
+        assert!(
+            scan.seen_tables_mru.iter().all(|e| e.is_none()),
+            "clear_reuse must wipe the MRU"
+        );
+        assert!(insert_seen_table(
+            None,
+            Work::Draws,
+            &mut scan.draws.seen_tables,
+            &mut scan.seen_tables_mru,
+            &mut scan.seen_tables_mru_sbuf,
+            &mut scan.seen_tables_mru_cursor,
+            key,
+        ));
+    }
+
     /// Shared cross-worker table claims must match a serial local `claim_span` sequence bit-for-bit.
     #[test]
     fn shared_table_scan_dedup_matches_serial_local_claims() {
@@ -6854,16 +7037,25 @@ mod tests {
             0,
         );
         assert_eq!(dispatch_need, (1u64 << 16) - 1);
+        let mut mru = [None; 8];
+        let mut mru_sbuf = [0u64; 8];
+        let mut mru_cursor = 0u8;
         assert!(insert_seen_table(
             Some(&shared as *const _),
             Work::Draws,
             &mut HashSet::default(),
+            &mut mru,
+            &mut mru_sbuf,
+            &mut mru_cursor,
             (0x100, 0x200, 0, 80, 0)
         ));
         assert!(!insert_seen_table(
             Some(&shared as *const _),
             Work::Draws,
             &mut HashSet::default(),
+            &mut mru,
+            &mut mru_sbuf,
+            &mut mru_cursor,
             (0x100, 0x200, 0, 80, 0)
         ));
     }

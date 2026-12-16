@@ -323,16 +323,20 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
             }
         }
+        // Batch-scoped heap borrows (writer/helpers never re-borrow these).
         let (mut mirrored, mut pending) =
             (heap.mirrored.borrow_mut(), heap.pending_mirror.borrow_mut());
         let (addresses, strides) = (heap.addresses.borrow(), heap.strides.borrow());
-        let mut title = None;
-        let mut typed = None;
-        let mut images = None;
+        let mut title = heap.title_views.borrow_mut();
+        let mut title_nonempty = !title.is_empty();
+        let mut typed = heap.typed_pending.borrow_mut();
+        let mut images = heap.images.borrow_mut();
+        let mut images_nonempty = !images.of.is_empty();
         let mut slot_views = heap.slot_has_views.borrow_mut();
         let mut cleared_zero = heap.cleared_zero.borrow_mut();
         let mut aux: Option<AuxViews<'_>> = None;
         let mut has_pending = !pending.is_empty();
+        let mirror_cache = self.cache_mirrors.then(|| self.mirror_cache.borrow());
         #[inline(always)]
         fn clear_bit(bits: &mut [u64], index: usize) {
             if let Some(word) = bits.get_mut(index >> 6) {
@@ -470,13 +474,13 @@ impl<B: DescriptorBackend> NativeHost<B> {
                         }
                         set_slot_view_bit(&mut slot_views, index);
                     }
-                    let title = title.get_or_insert_with(|| heap.title_views.borrow_mut());
                     if let Some(tv) = c.title {
                         title.insert(index, tv);
-                    } else if !title.is_empty() {
+                        title_nonempty = true;
+                    } else if title_nonempty {
                         title.remove(&index);
+                        title_nonempty = !title.is_empty();
                     }
-                    let images = images.get_or_insert_with(|| heap.images.borrow_mut());
                     match c.image {
                         Some(key) => {
                             if images.of.insert(index, key) != Some(key) {
@@ -485,13 +489,14 @@ impl<B: DescriptorBackend> NativeHost<B> {
                                     list.push(index);
                                 }
                             }
+                            images_nonempty = true;
                         }
-                        None if clean && !images.of.is_empty() => {
+                        None if clean && images_nonempty => {
                             images.of.remove(&index);
+                            images_nonempty = !images.of.is_empty();
                         }
                         None => {}
                     }
-                    let typed = typed.get_or_insert_with(|| heap.typed_pending.borrow_mut());
                     if !direct_typed && (c.pending.0 || c.pending.1) {
                         typed.set(index, c.pending.0, c.pending.1);
                     } else if typed.has_slot_metadata(index) {
@@ -551,11 +556,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     if has_tables {
                         tables(index, kind);
                     }
-                    let title = title.get_or_insert_with(|| heap.title_views.borrow_mut());
                     if let Some(sig) = buffer.sig {
                         title.insert(index, (addr, u64::from(size), Some(sig)));
-                    } else if !title.is_empty() {
+                        title_nonempty = true;
+                    } else if title_nonempty {
                         title.remove(&index);
+                        title_nonempty = !title.is_empty();
                     }
                     // Raw backend writes only touch the backend heap.
                     if let Some(words) = buffer.words {
@@ -565,13 +571,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     }
                     clear_bit(&mut cleared_zero, index);
                     if clean {
-                        let typed = typed.get_or_insert_with(|| heap.typed_pending.borrow_mut());
                         if typed.has_slot_metadata(index) {
                             typed.set(index, false, false);
                         }
-                        let images = images.get_or_insert_with(|| heap.images.borrow_mut());
-                        if !images.of.is_empty() {
+                        if images_nonempty {
                             images.of.remove(&index);
+                            images_nonempty = !images.of.is_empty();
                         }
                     }
                     if has_pending {
@@ -582,7 +587,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 }
                 Quick::Nothing { kind: reason, .. }
                     if super::record_tag(&record) != view_tag
-                        || !(self.cache_mirrors && self.mirror_cache.borrow().contains_key(&record)) =>
+                        || mirror_cache.as_ref().is_none_or(|c| !c.contains_key(&record)) =>
                 {
                     // No Metal clear_entry here (matches mirror_quick_with); skip table stores when already_zeroed.
                     let before = if FAST == 2 && verify_foreign {
@@ -942,5 +947,187 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::mirror_tests::Recording;
+    use baremetal_backend::resources::{Format, TextureDesc};
+    use crate::descriptor::{View, record};
+    use crate::native::memory::{PoolInfo, PoolObserver};
+    use mirror_cache::PrepMode;
+
+    /// Direct `run_quick_batch_promoted` parity: Cached replay, typed promote, Foreign/Empty, title cleanup.
+    #[test]
+    fn quick_run_prefix_cached_typed_foreign_empty_and_title_cleanup() {
+        let mut host = NativeHost::new(Recording::default());
+        host.quick_run = Switch::new(PrepMode::On);
+        host.remirror_fast = Switch::new(PrepMode::Off);
+        host.cache_mirrors = true;
+        host.dense_entries = true;
+        host.fast_buffers = true;
+        host.record_loads = true;
+        host.memory.mapped(
+            0x7000_0000,
+            65536,
+            &PoolInfo {
+                id: 1,
+                base: 0x3000_0000,
+                len: 65536,
+                memory_entry: None,
+            },
+            0,
+        );
+        host.release_generation.set(host.memory.generation());
+
+        const N: usize = 6;
+        let mut slots = [0u32; 8 * N];
+        let heap = host
+            .heap(HeapKind::Resource, slots.as_mut_ptr() as u64, N)
+            .unwrap();
+
+        // Slot 0: typed Placed buffer (Cached + typed OnceCell after materialize).
+        let mut res = [0u32; 14];
+        res[0] = 1;
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[6]) = (2, 1, 8);
+        (desc[10], desc[11]) = (0x7000_0000, 0);
+        let typed_view = View::Placed(false, res, desc);
+        record(heap.start, typed_view.clone());
+        assert!(host.mirror(heap.start).unwrap());
+        let binding = Binding {
+            table_entries: vec![(0, N)],
+            typed_buffers: true,
+            ..Binding::default()
+        };
+        host.materialize_typed_buffers(&[Some(Root::Table(heap.clone(), 0))], Some(&binding), None);
+        let typed_rec = super::super::record_at(heap.start);
+        let typed_hit = Rc::clone(
+            host.mirror_cache
+                .borrow()
+                .get(&typed_rec)
+                .expect("typed CachedMirror"),
+        );
+        assert!(typed_hit.typed.get().is_some(), "seed must fill CachedMirror::typed");
+
+        // Slot 1: plain texture SRV → Cached with title: None (clears stale title_views).
+        let tex_key = 0xCACE_0001usize;
+        let tex = host
+            .backend
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4))
+            .unwrap();
+        host.register_texture(tex_key, &Rc::new(tex));
+        let mut srv = [0u32; 10];
+        (srv[0], srv[1], srv[5]) = (28, 4, 1);
+        crate::descriptor::create_srv(
+            std::ptr::null(),
+            tex_key as crate::object::This,
+            &srv,
+            heap.start + 32,
+        );
+        assert!(host.mirror(heap.start + 32).unwrap());
+        let srv_rec = super::super::record_at(heap.start + 32);
+        let srv_hit = Rc::clone(
+            host.mirror_cache
+                .borrow()
+                .get(&srv_rec)
+                .expect("SRV CachedMirror"),
+        );
+        assert!(
+            srv_hit.title.is_none(),
+            "texture SRV cache entry must omit title_views"
+        );
+
+        // Stale title on slot 1 so Cached(None title) must clear it.
+        heap.title_views
+            .borrow_mut()
+            .insert(1, (0x7000_0100, 256, Some(0xDEAD)));
+        assert!(heap.title_views.borrow().get(&1).is_some());
+
+        // Clear stamps so the batch actually writes.
+        heap.mirrored.borrow_mut().clear();
+        heap.pending_mirror.borrow_mut().clear();
+        heap.typed_pending.borrow_mut().set(0, false, false);
+        heap.heap.borrow_mut().clear();
+
+        let foreign = {
+            let mut r = [0u8; 12];
+            r[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+            r
+        };
+        let empty = [0u8; 12];
+        let cached_hits = vec![typed_hit, srv_hit];
+        let entries = [
+            (0usize, typed_rec, Quick::Cached(0)),
+            (1, srv_rec, Quick::Cached(1)),
+            (
+                2,
+                foreign,
+                Quick::Nothing {
+                    kind: Nothing::Foreign,
+                    words: Some(([0; 8], 0)),
+                },
+            ),
+            (
+                3,
+                empty,
+                Quick::Nothing {
+                    kind: Nothing::Empty,
+                    words: Some(([0; 8], 0)),
+                },
+            ),
+        ];
+        let views = Views::new();
+        let deps = (host.memory.generation(), host.resources_epoch.get());
+        let typed_before = host.typed_views();
+        let done = host.run_quick_batch_promoted(
+            &heap,
+            &entries,
+            &cached_hits,
+            &views,
+            deps,
+            PrepMode::Off,
+            TypedPromote::All,
+        );
+        assert_eq!(done, entries.len(), "prefix must consume the whole quick batch");
+        assert!(
+            heap.mirrored.borrow().contains_key(&0),
+            "Cached typed must stamp slot 0"
+        );
+        assert!(
+            heap.mirrored.borrow().contains_key(&1),
+            "Cached SRV must stamp slot 1"
+        );
+        assert!(
+            heap.heap.borrow().contains_key(&0),
+            "typed promote must write the backend descriptor"
+        );
+        assert!(
+            host.typed_views() > typed_before,
+            "typed promote must bump typed_views"
+        );
+        assert!(
+            heap.title_views.borrow().get(&1).is_none(),
+            "Cached without title must clear stale title_views"
+        );
+        assert!(
+            !heap.mirrored.borrow().contains_key(&2),
+            "Foreign must remove stamp"
+        );
+        assert!(
+            heap.pending_mirror.borrow().contains_key(&2),
+            "Foreign must land in pending_mirror"
+        );
+        assert!(
+            !heap.mirrored.borrow().contains_key(&3),
+            "Empty must remove stamp"
+        );
+        assert!(
+            !heap.pending_mirror.borrow().contains_key(&3),
+            "Empty zero record must not leave pending"
+        );
+        let _ = slots;
     }
 }

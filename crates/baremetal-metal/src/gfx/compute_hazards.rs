@@ -20,6 +20,8 @@ thread_local! {
     static FORCE_WAVE_NARROW: Cell<Option<bool>> = const { Cell::new(None) };
     /// Test-only override for `BAREMETAL_COMPUTE_IMAGE_ONLY_NARROW` (OnceLock is process-latched).
     static FORCE_IMAGE_ONLY_NARROW: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Test-only override for `BAREMETAL_COMPUTE_TRUST_NO_TEX_WRITES` (OnceLock is process-latched).
+    static FORCE_TRUST_NO_TEX_WRITES: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 #[inline]
@@ -46,6 +48,20 @@ fn image_only_narrow_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("BAREMETAL_COMPUTE_IMAGE_ONLY_NARROW").as_deref() == Ok("1"))
 }
 
+/// `BAREMETAL_COMPUTE_TRUST_NO_TEX_WRITES=1` (default off): trust `writes_textures == false`
+/// (fail-closed DXIL scan) and skip `range_writes_tex` / root-view texture poisoning.
+#[inline]
+fn trust_no_tex_writes_enabled() -> bool {
+    #[cfg(test)]
+    {
+        if let Some(v) = FORCE_TRUST_NO_TEX_WRITES.with(|c| c.get()) {
+            return v;
+        }
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BAREMETAL_COMPUTE_TRUST_NO_TEX_WRITES").as_deref() == Ok("1"))
+}
+
 #[inline]
 fn trace_compute_barrier_why() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -54,7 +70,10 @@ fn trace_compute_barrier_why() -> bool {
 
 struct BarrierWhyCounters {
     total: std::sync::atomic::AtomicU64,
-    owed_tex: std::sync::atomic::AtomicU64,
+    /// `owed_tex_write` from a dispatch with `writes_textures || all_writes`.
+    owed_tex_shader: std::sync::atomic::AtomicU64,
+    /// `owed_tex_write` only from `range_writes_tex` / root views (no shader tex writes).
+    owed_tex_range: std::sync::atomic::AtomicU64,
     wave_tex_reads_typed: std::sync::atomic::AtomicU64,
     wave_tex_writes_tex: std::sync::atomic::AtomicU64,
     wave_tex_root_unsafe: std::sync::atomic::AtomicU64,
@@ -66,7 +85,8 @@ struct BarrierWhyCounters {
 
 static BARRIER_WHY: BarrierWhyCounters = BarrierWhyCounters {
     total: std::sync::atomic::AtomicU64::new(0),
-    owed_tex: std::sync::atomic::AtomicU64::new(0),
+    owed_tex_shader: std::sync::atomic::AtomicU64::new(0),
+    owed_tex_range: std::sync::atomic::AtomicU64::new(0),
     wave_tex_reads_typed: std::sync::atomic::AtomicU64::new(0),
     wave_tex_writes_tex: std::sync::atomic::AtomicU64::new(0),
     wave_tex_root_unsafe: std::sync::atomic::AtomicU64::new(0),
@@ -78,12 +98,17 @@ static BARRIER_WHY: BarrierWhyCounters = BarrierWhyCounters {
 
 fn record_barrier_why_blocked(
     owed_tex_write: bool,
+    owed_tex_from_shader: bool,
     prev_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
     next_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
 ) {
     use std::sync::atomic::Ordering::Relaxed;
     if owed_tex_write {
-        BARRIER_WHY.owed_tex.fetch_add(1, Relaxed);
+        if owed_tex_from_shader {
+            BARRIER_WHY.owed_tex_shader.fetch_add(1, Relaxed);
+        } else {
+            BARRIER_WHY.owed_tex_range.fetch_add(1, Relaxed);
+        }
         return;
     }
     if next_wave
@@ -136,6 +161,7 @@ fn record_barrier_why_and_maybe_log(
     narrow: bool,
     narrowed_via_raw_waw: bool,
     owed_tex_write: bool,
+    owed_tex_from_shader: bool,
     prev_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
     next_wave: &[(&Dispatch<'_, Metal>, BarrierBefore)],
 ) {
@@ -148,11 +174,12 @@ fn record_barrier_why_and_maybe_log(
             BARRIER_WHY.narrowed_no_wave_tex.fetch_add(1, Relaxed);
         }
     } else {
-        record_barrier_why_blocked(owed_tex_write, prev_wave, next_wave);
+        record_barrier_why_blocked(owed_tex_write, owed_tex_from_shader, prev_wave, next_wave);
     }
     if n % 5000 == 0 {
         tracing::info!(
-            owed_tex = BARRIER_WHY.owed_tex.load(Relaxed),
+            owed_tex_shader = BARRIER_WHY.owed_tex_shader.load(Relaxed),
+            owed_tex_range = BARRIER_WHY.owed_tex_range.load(Relaxed),
             wave_tex_reads_typed = BARRIER_WHY.wave_tex_reads_typed.load(Relaxed),
             wave_tex_writes_tex = BARRIER_WHY.wave_tex_writes_tex.load(Relaxed),
             wave_tex_root_unsafe = BARRIER_WHY.wave_tex_root_unsafe.load(Relaxed),
@@ -617,11 +644,13 @@ fn dispatch_needs_tex_barrier(d: &Dispatch<'_, Metal>, range_needs_tex: bool) ->
 }
 
 /// Owed `Textures` invalidation. `buffer_only` ignores unresolved raw `range_writes_tex` (no tex/typed ops).
+/// With `BAREMETAL_COMPUTE_TRUST_NO_TEX_WRITES=1`, also trust fail-closed `writes_textures == false`
+/// (no texture/typed-buffer UAVs in DXIL) and skip range/root poisoning.
 fn dispatch_has_tex_writes(d: &Dispatch<'_, Metal>, range_writes_tex: bool) -> bool {
     if d.heap_access.writes_textures || d.heap_access.all_writes {
         return true;
     }
-    if d.heap_access.buffer_only {
+    if d.heap_access.buffer_only || trust_no_tex_writes_enabled() {
         return false;
     }
     if range_writes_tex {
@@ -1266,6 +1295,9 @@ fn plan_with_mode_scratch<'d, 'r>(
     let mut buffer_only_synthetic = vec![false; active.len()];
     if buffer_barriers && !active.is_empty() {
         let mut owed_tex_write = false;
+        // True when any wave since last full barrier had `writes_textures || all_writes`
+        // (independent of range/root poisoning that also sets `owed_tex_write`).
+        let mut owed_tex_from_shader = false;
         let mut since_full_start = 0usize;
         let mut start = 0usize;
         while start < active.len() {
@@ -1275,6 +1307,9 @@ fn plan_with_mode_scratch<'d, 'r>(
             }
             let wave_tex = dispatch_needs_tex[start..end].iter().any(|&t| t);
             let wave_writes_tex = dispatch_writes_tex[start..end].iter().any(|&t| t);
+            let wave_shader_tex = active[start..end].iter().any(|(d, _)| {
+                d.heap_access.writes_textures || d.heap_access.all_writes
+            });
             let wave_reads_any_tex = active[start..end]
                 .iter()
                 .any(|(d, _)| !d.heap_access.buffer_only);
@@ -1307,6 +1342,7 @@ fn plan_with_mode_scratch<'d, 'r>(
                     narrow,
                     narrowed_via_raw_waw,
                     owed_tex_write,
+                    owed_tex_from_shader,
                     &active[since_full_start..start],
                     &active[start..end],
                 );
@@ -1316,9 +1352,11 @@ fn plan_with_mode_scratch<'d, 'r>(
             } else if start > 0 {
                 // Full Buffers|Textures barrier clears any owed texture/typed write debt.
                 owed_tex_write = false;
+                owed_tex_from_shader = false;
                 since_full_start = start;
             }
             owed_tex_write |= wave_writes_tex;
+            owed_tex_from_shader |= wave_shader_tex;
             start = end;
         }
     }
@@ -5251,6 +5289,209 @@ mod tests {
         assert!(
             !planned_owed.buffer_only_synthetic[1],
             "writes_textures must still set owed_tex_write so the next image read stays full"
+        );
+    }
+
+    #[test]
+    fn trust_no_tex_writes_ignores_range_writes_tex_for_owed_tex() {
+        use crate::backend::{HeapAccess, HeapRange, Heaps, RootArgs};
+        use baremetal_backend::guest_descriptor::{GuestCompactEntry, buffer_dword3, buffer_words};
+        use baremetal_backend::resources::{Format, HeapKind, ResourceBackend, TextureDesc};
+
+        let Some(metal) = crate::msc::test_resource(Metal::new()) else {
+            return;
+        };
+        let (p1, p2) = make_test_pipelines(&metal);
+        let heap = metal.create_heap(HeapKind::Resource, 16).unwrap();
+        let tex = metal
+            .create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 16, 16))
+            .unwrap();
+        metal.write_texture(&heap, 0, &tex, 0.0);
+        let resolve = |gpu, len| metal.compute_pool_ranges.resolve(gpu, len);
+
+        // Unresolved guest write → decode sets range_writes_tex; buffer_only=false + static tex read
+        // would poison owed_tex_write without TRUST_NO_TEX_WRITES.
+        let (empty_table, _) = metal.host_buffer(4096 * 4).unwrap();
+        let addr = 0x1000_0000u64;
+        let entries = [GuestCompactEntry {
+            index: 5,
+            v: buffer_words(addr, 0, 64, buffer_dword3(true)),
+        }];
+        heap.guest
+            .stage_entries_compact(&entries, 2, &empty_table.buf, 8, 16);
+        assert_eq!(
+            heap.guest.lookup_or_resolve(heap.buf(), 5),
+            Some(Option::None)
+        );
+
+        let unresolved_write = [HeapRange {
+            start: 5,
+            end: 6,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let image_read = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: false,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let tex_uav = [HeapRange {
+            start: 0,
+            end: 1,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let typed_read = [
+            HeapRange {
+                start: 2,
+                end: 3,
+                writes: false,
+                fragment: false,
+                pool_pairs: false,
+            },
+            HeapRange {
+                start: 4,
+                end: 5,
+                writes: false,
+                fragment: false,
+                pool_pairs: false,
+            },
+        ];
+        let mk = |pipe, ranges, writes_textures, reads_typed, guest, barrier_before| Dispatch {
+            pipeline: pipe,
+            root: RootArgs::default(),
+            resources: Vec::new(),
+            heaps: Heaps {
+                resource: Some(&heap),
+                sampler: Option::None,
+            },
+            heap_access: HeapAccess {
+                all_stages: 0,
+                all_writes: false,
+                ranges,
+                ranges_complete: true,
+                guest_descriptors: guest,
+                buffer_only: false,
+                writes_textures,
+                reads_typed_buffers: reads_typed,
+                unbounded_buffers: reads_typed,
+                va_aliases: guest,
+                untracked_resources: false,
+                root_cbv_reads: &[],
+            },
+            root_heap_views: Option::None,
+            groups: [1; 3],
+            threads_per_group: [1; 3],
+            indirect: Option::None,
+            count: Option::None,
+            barrier_before,
+        };
+
+        FORCE_TRUST_NO_TEX_WRITES.with(|c| c.set(Some(true)));
+        FORCE_IMAGE_ONLY_NARROW.with(|c| c.set(Some(true)));
+
+        // Direct: trust switch ignores range_writes_tex when writes_textures is false.
+        let range_poison_probe = mk(&p1, &unresolved_write, false, false, true, None);
+        assert!(
+            !dispatch_has_tex_writes(&range_poison_probe, true),
+            "TRUST_NO_TEX_WRITES must ignore range_writes_tex when writes_textures=false"
+        );
+        let real_tex_probe = mk(&p1, &tex_uav, true, false, false, None);
+        assert!(
+            dispatch_has_tex_writes(&real_tex_probe, false),
+            "writes_textures=true must still set owed tex write under TRUST_NO_TEX_WRITES"
+        );
+
+        // Integration: range_writes_tex poison must not block IMAGE_ONLY_NARROW when trust is on.
+        let no_poison = [
+            mk(&p1, &unresolved_write, false, false, true, None),
+            mk(
+                &p2,
+                &image_read,
+                false,
+                false,
+                false,
+                BarrierBefore::TitleBuffers,
+            ),
+        ];
+        let (planned_ok, _) = plan_with_mode(
+            &metal,
+            &no_poison,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve,
+        );
+        assert_eq!(planned_ok.active[1].1, BarrierBefore::TitleBuffers);
+        assert!(
+            planned_ok.buffer_only_synthetic[1],
+            "TRUST_NO_TEX_WRITES + IMAGE_ONLY_NARROW must narrow after range_writes_tex-only wave"
+        );
+
+        // Real texture write still keeps full Textures for the following image read.
+        let real_owed = [
+            mk(&p1, &tex_uav, true, false, false, None),
+            mk(
+                &p2,
+                &image_read,
+                false,
+                false,
+                false,
+                BarrierBefore::TitleBuffers,
+            ),
+        ];
+        let (planned_owed, _) = plan_with_mode(
+            &metal,
+            &real_owed,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve,
+        );
+        assert_eq!(planned_owed.active[1].1, BarrierBefore::TitleBuffers);
+        assert!(
+            !planned_owed.buffer_only_synthetic[1],
+            "writes_textures must still set owed_tex_write under both switches"
+        );
+
+        // Typed-buffer reads still keep full Textures (wave_tex_reads_typed path).
+        let (pool_b1, base_b1) = metal.host_buffer(4096).unwrap();
+        let (pool_b2, base_b2) = metal.host_buffer(4096).unwrap();
+        metal.write_buffer(&heap, 4, &pool_b1, base_b1, 64);
+        assert!(metal.write_typed_buffer(&heap, 2, &pool_b2, base_b2, 64, Format::R32Float, false));
+        let resolve_typed = pool_resolver(&[&pool_b1, &pool_b2]);
+        let raw_write = [HeapRange {
+            start: 4,
+            end: 5,
+            writes: true,
+            fragment: false,
+            pool_pairs: false,
+        }];
+        let typed_chain = [
+            mk(&p1, &raw_write, false, false, false, None),
+            mk(&p2, &typed_read, false, true, false, None),
+        ];
+        let (planned_typed, _) = plan_with_mode(
+            &metal,
+            &typed_chain,
+            true,
+            true,
+            DependencyMode::Off,
+            |_| false,
+            &resolve_typed,
+        );
+        FORCE_TRUST_NO_TEX_WRITES.with(|c| c.set(Option::None));
+        FORCE_IMAGE_ONLY_NARROW.with(|c| c.set(Option::None));
+        assert_eq!(planned_typed.active[1].1, Required);
+        assert!(
+            !planned_typed.buffer_only_synthetic[1],
+            "reads_typed_buffers must keep full Textures even with both switches ON"
         );
     }
 }

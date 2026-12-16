@@ -452,6 +452,9 @@ pub struct NativeHost<B: DescriptorBackend> {
             )>; 6],
         >,
     >,
+    /// Reused 6-way span partitions for parallel remirror classify.
+    #[cfg(target_os = "macos")]
+    parallel_classify_parts: RefCell<Option<[Vec<std::ops::Range<usize>>; 6]>>,
     twin_fast: super::command_verify::PrepMode,
     last_pool: PoolHit<B::Buffer>,
     span_mru: RefCell<super::span_mru::SpanMru<B::Buffer>>,
@@ -1272,13 +1275,16 @@ fn try_retire_submit_arena_offlock<B: DescriptorBackend>(
 }
 
 #[cfg(target_os = "macos")]
-fn partition_remirror_spans<const PARTS: usize>(
+fn partition_remirror_spans_into<const PARTS: usize>(
+    out: &mut [Vec<std::ops::Range<usize>>; PARTS],
     spans: &[std::ops::Range<usize>],
     total_slots: usize,
-) -> [Vec<std::ops::Range<usize>>; PARTS] {
-    let mut out: [Vec<std::ops::Range<usize>>; PARTS] = std::array::from_fn(|_| Vec::new());
+) {
+    for v in out.iter_mut() {
+        v.clear();
+    }
     if total_slots == 0 || spans.is_empty() {
-        return out;
+        return;
     }
     let step = total_slots.div_ceil(PARTS).max(1);
     let mut span_i = 0usize;
@@ -1309,7 +1315,6 @@ fn partition_remirror_spans<const PARTS: usize>(
             }
         }
     }
-    out
 }
 
 /// Packed bitflags for [`MirrorStamp`]; bit 0 is always 1 so `NonZeroU8` gives `Option<MirrorStamp>`
@@ -1578,6 +1583,8 @@ impl<B: DescriptorBackend> NativeHost<B> {
             submit_arena: RefCell::default(),
             #[cfg(target_os = "macos")]
             parallel_classify_out: RefCell::new(None),
+            #[cfg(target_os = "macos")]
+            parallel_classify_parts: RefCell::new(None),
             twin_fast: super::command_verify::PrepMode::read(&baremetal_core::switches::TWIN_FAST),
             last_pool: RefCell::default(),
             span_mru: RefCell::default(),
@@ -4956,15 +4963,28 @@ impl<B: DescriptorBackend> NativeHost<B> {
             return;
         }
 
-        let mut clamped: Vec<std::ops::Range<usize>> = Vec::with_capacity(spans.len());
-        let mut total_slots = 0usize;
-        for span in spans {
-            let end = span.end.min(heap.count);
-            if span.start < end {
-                total_slots += end - span.start;
-                clamped.push(span.start..end);
+        // batch_tables_guest pre-clamps; reuse `spans` when already in-bounds.
+        let already_clamped = spans
+            .iter()
+            .all(|s| s.end <= heap.count && s.start < s.end);
+        let mut clamped_owned: Vec<std::ops::Range<usize>> = Vec::new();
+        let (clamped, total_slots): (&[std::ops::Range<usize>], usize) = if already_clamped {
+            (
+                spans,
+                spans.iter().map(|s| s.end - s.start).sum(),
+            )
+        } else {
+            let mut total_slots = 0usize;
+            clamped_owned.reserve(spans.len());
+            for span in spans {
+                let end = span.end.min(heap.count);
+                if span.start < end {
+                    total_slots += end - span.start;
+                    clamped_owned.push(span.start..end);
+                }
             }
-        }
+            (clamped_owned.as_slice(), total_slots)
+        };
         if clamped.is_empty() {
             return;
         }
@@ -4975,24 +4995,24 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 match fast {
                     mirror_cache::PrepMode::Off => {
                         self.classify_changes_tiled_guest_with::<512, 8, 0>(
-                            heap, &clamped, dependencies, quick, cached_hits, saved,
+                            heap, clamped, dependencies, quick, cached_hits, saved,
                         );
                     }
                     mirror_cache::PrepMode::On => {
                         self.classify_changes_tiled_guest_with::<512, 8, 1>(
-                            heap, &clamped, dependencies, quick, cached_hits, saved,
+                            heap, clamped, dependencies, quick, cached_hits, saved,
                         );
                     }
                     mirror_cache::PrepMode::Verify => {
                         self.classify_changes_tiled_guest_with::<512, 8, 2>(
-                            heap, &clamped, dependencies, quick, cached_hits, saved,
+                            heap, clamped, dependencies, quick, cached_hits, saved,
                         );
                     }
                 }
                 return;
             }
         }
-        for span in &clamped {
+        for span in clamped {
             self.classify_changes_tiled_guest(
                 heap,
                 span.start,
@@ -5119,7 +5139,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     mem_dep_floor: self.mem_dep_floor.get(),
                     view_tag,
                 };
-                let part_ranges = partition_remirror_spans::<PARTS>(slot_spans, total_slots);
+                let mut part_ranges = self
+                    .parallel_classify_parts
+                    .borrow_mut()
+                    .take()
+                    .unwrap_or_else(|| std::array::from_fn(|_| Vec::new()));
+                partition_remirror_spans_into::<PARTS>(&mut part_ranges, slot_spans, total_slots);
                 let mut reused = self
                     .parallel_classify_out
                     .borrow_mut()
@@ -5136,6 +5161,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let out_ptr = OutPtr(&out);
                 let any_guest_flag = std::sync::atomic::AtomicBool::new(false);
                 let next_part = std::sync::atomic::AtomicUsize::new(0);
+                let hits = {
                 let ctx_ref = &ctx;
                 let out_ref = &out_ptr;
                 let parts_ref = &part_ranges;
@@ -5315,6 +5341,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
                     *self.parallel_classify_out.borrow_mut() = Some(back);
                     None
                 }
+                };
+                for v in &mut part_ranges {
+                    v.clear();
+                }
+                *self.parallel_classify_parts.borrow_mut() = Some(part_ranges);
+                hits
             } else {
                 None
             }
@@ -5322,10 +5354,12 @@ impl<B: DescriptorBackend> NativeHost<B> {
         #[cfg(not(target_os = "macos"))]
         let parallel_hits: Option<[Vec<ParallelHit<B::Descriptor>>; 6]> = None;
 
-        let span_guest_flags: Vec<bool> = slot_spans
-            .iter()
-            .map(|s| guest_state.has_any_in_range(s.start, s.end))
-            .collect();
+        let span_guest_flags: Option<Vec<bool>> = parallel_hits.is_none().then(|| {
+            slot_spans
+                .iter()
+                .map(|s| guest_state.has_any_in_range(s.start, s.end))
+                .collect()
+        });
         let mut process_slot =
             |index: usize, head: [u8; 16], is_guest: bool, tile_has_guest: bool, pre_cached: PreCached<B::Descriptor>| {
             let record = record_from_head16(&head);
@@ -5549,6 +5583,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 let _ = chunks;
             }
         } else {
+            let span_guest_flags = span_guest_flags.as_deref().unwrap_or(&[]);
             let mut heads = [const { std::mem::MaybeUninit::<[u8; 16]>::uninit() }; TILE_SLOTS];
             let mut guest_bits = [0u64; BIT_WORDS];
             for (si, span) in slot_spans.iter().enumerate() {
@@ -5556,7 +5591,7 @@ impl<B: DescriptorBackend> NativeHost<B> {
                 if at >= end {
                     continue;
                 }
-                let span_has_guest = span_guest_flags[si];
+                let span_has_guest = span_guest_flags.get(si).copied().unwrap_or(false);
                 let mut cursor = at;
                 while cursor < end {
                     let tile_len = (end - cursor).min(TILE_SLOTS);
